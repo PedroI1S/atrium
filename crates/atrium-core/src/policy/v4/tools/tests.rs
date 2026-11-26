@@ -1,4 +1,5 @@
-use atrium_protocol::policy::HOME_READONLY_COMMANDS;
+// D-177 item 2: `dev`'s table is a test fixture now
+use crate::policy::dev_parity::home_readonly::HOME_READONLY_COMMANDS;
 
 use crate::policy::model::{
     AccessMode, ByteProvenance, CodeExecution, CommandUnit, ComputeBudget, DerivedDestinations,

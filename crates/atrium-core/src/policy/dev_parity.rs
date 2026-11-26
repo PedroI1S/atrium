@@ -339,3 +339,201 @@ pub(super) mod engine {
         "library/keychains",
     ];
 }
+
+/// `dev`'s Home read-only table, `atrium_protocol::policy::HOME_READONLY_COMMANDS`
+/// at `5c4d154f`, moved here from `atrium-protocol` (D-177 item 2; review 2,
+/// finding 11). Rev 4's live table is `policy::tools`; the P0 and P3 parity
+/// tests compare it with this one.
+pub(super) mod home_readonly {
+    use atrium_protocol::policy::Recursion;
+
+    /// A command Home allows without asking.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ReadOnlyCommand {
+        /// The argv prefix, e.g. `["git", "log"]`.
+        pub(crate) prefix: &'static [&'static str],
+        /// Flags that make it write, execute or configure something.
+        pub(crate) forbidden: &'static [&'static str],
+        /// If set, every further argument must be one of these flags.
+        pub(crate) only: Option<&'static [&'static str]>,
+        /// Whether it searches recursively (D-050).
+        pub(crate) recursion: Recursion,
+    }
+
+    pub(crate) const GIT_FORBIDDEN: &[&str] = &[
+        "--output",
+        "--ext-diff",
+        "--exec-path",
+        "--config-env",
+        "-c",
+    ];
+
+    const fn cmd(prefix: &'static [&'static str]) -> ReadOnlyCommand {
+        ReadOnlyCommand {
+            prefix,
+            forbidden: &[],
+            only: None,
+            recursion: Recursion::Never,
+        }
+    }
+
+    const fn git(sub: &'static [&'static str]) -> ReadOnlyCommand {
+        ReadOnlyCommand {
+            prefix: sub,
+            forbidden: GIT_FORBIDDEN,
+            only: None,
+            recursion: Recursion::Never,
+        }
+    }
+
+    pub(crate) const HOME_READONLY_COMMANDS: &[ReadOnlyCommand] = &[
+        cmd(&["ls"]),
+        cmd(&["pwd"]),
+        cmd(&["cat"]),
+        cmd(&["head"]),
+        cmd(&["tail"]),
+        cmd(&["wc"]),
+        ReadOnlyCommand {
+            prefix: &["file"],
+            forbidden: &[
+                "-C",
+                "--compile",
+                "-m",
+                "--magic-file",
+                "-f",
+                "--files-from",
+            ],
+            only: None,
+            recursion: Recursion::Never,
+        },
+        cmd(&["stat"]),
+        cmd(&["du"]),
+        cmd(&["df"]),
+        cmd(&["which"]),
+        cmd(&["uname"]),
+        ReadOnlyCommand {
+            prefix: &["date"],
+            forbidden: &["-s", "--set", "-f", "--file"],
+            only: None,
+            recursion: Recursion::Never,
+        },
+        cmd(&["whoami"]),
+        ReadOnlyCommand {
+            prefix: &["tree"],
+            forbidden: &["-o", "--output", "-R"],
+            only: None,
+            recursion: Recursion::Never,
+        },
+        ReadOnlyCommand {
+            prefix: &["rg"],
+            forbidden: &[
+                "--pre",
+                "--pre-glob",
+                "-z",
+                "--search-zip",
+                "--hostname-bin",
+                "-f",
+                "--file",
+            ],
+            only: None,
+            recursion: Recursion::Always,
+        },
+        ReadOnlyCommand {
+            prefix: &["grep"],
+            forbidden: &["-f", "--file"],
+            only: None,
+            recursion: Recursion::WithFlags(&[
+                "-r",
+                "-R",
+                "--recursive",
+                "--dereference-recursive",
+                "-d",
+                "--directories",
+            ]),
+        },
+        git(&["git", "status"]),
+        git(&["git", "log"]),
+        git(&["git", "diff"]),
+        git(&["git", "show"]),
+        ReadOnlyCommand {
+            prefix: &["git", "branch"],
+            forbidden: GIT_FORBIDDEN,
+            only: Some(&[
+                "-a",
+                "--all",
+                "-r",
+                "--remotes",
+                "-v",
+                "-vv",
+                "--verbose",
+                "--list",
+                "-l",
+                "--show-current",
+            ]),
+            recursion: Recursion::Never,
+        },
+        git(&["git", "rev-parse"]),
+        git(&["git", "ls-files"]),
+    ];
+
+    /// Moved from `atrium-protocol` with the table.
+    #[test]
+    fn home_readonly_commands_invariants_and_rev4_parity() {
+        use std::collections::HashSet;
+
+        assert_eq!(
+            HOME_READONLY_COMMANDS.len(),
+            24,
+            "15 HomeReadOnly tools + 2 Search tools (rg, grep) + 7 git subcommands"
+        );
+        let mut seen: HashSet<&[&str]> = HashSet::new();
+        for entry in HOME_READONLY_COMMANDS {
+            assert!(!entry.prefix.is_empty(), "prefix must be non-empty");
+            assert!(
+                seen.insert(entry.prefix),
+                "duplicate prefix: {:?}",
+                entry.prefix
+            );
+            for &word in entry.prefix {
+                assert!(!word.is_empty());
+                assert_eq!(word, word.to_ascii_lowercase());
+            }
+            for &flag in entry.forbidden {
+                assert!(flag.starts_with('-'), "{flag:?} on {:?}", entry.prefix);
+            }
+            if entry.prefix.first() == Some(&"git") {
+                assert_eq!(entry.prefix.len(), 2);
+                assert_eq!(entry.forbidden, GIT_FORBIDDEN);
+                assert_eq!(entry.recursion, Recursion::Never);
+            }
+        }
+        let expected: &[&[&str]] = &[
+            &["ls"],
+            &["pwd"],
+            &["cat"],
+            &["head"],
+            &["tail"],
+            &["wc"],
+            &["file"],
+            &["stat"],
+            &["du"],
+            &["df"],
+            &["which"],
+            &["uname"],
+            &["date"],
+            &["whoami"],
+            &["tree"],
+            &["rg"],
+            &["grep"],
+            &["git", "status"],
+            &["git", "log"],
+            &["git", "diff"],
+            &["git", "show"],
+            &["git", "branch"],
+            &["git", "rev-parse"],
+            &["git", "ls-files"],
+        ];
+        let actual: Vec<&[&str]> = HOME_READONLY_COMMANDS.iter().map(|e| e.prefix).collect();
+        assert_eq!(actual, expected);
+    }
+}
