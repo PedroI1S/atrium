@@ -1040,6 +1040,21 @@ fn exec_unit_sequence(
         {
             cwd_state = CwdState::Unknown;
         }
+        // `builtin` runs the builtin it names in this shell too (`builtin
+        // eval …`, `builtin cd …`), and it isn't a §4 wrapper, so the model
+        // never sees that command (P5 review 2, finding 16). `command` and
+        // `exec` are §4 wrappers and already unwrapped above; `nohup` and
+        // the other external wrappers run a child, which can't move this
+        // shell.
+        if unit.argv.len() >= 2 && ctx.budget.charge(16).is_ok() {
+            let w0 = unit.argv[0].literal_bytes();
+            let w1 = unit.argv[1].literal_bytes();
+            if w0.eq_ignore_ascii_case(b"builtin")
+                && matches!(w1, b"eval" | b"source" | b"." | b"cd" | b"pushd" | b"popd")
+            {
+                cwd_state = CwdState::Unknown;
+            }
+        }
 
         // Record possible-writer status for later units.
         if let Some(w) = ctx.subtree_writers[idx] {

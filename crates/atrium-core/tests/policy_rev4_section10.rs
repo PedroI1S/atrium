@@ -767,3 +767,123 @@ fn section10_unknown_subject_exhausted_notice_and_ask_everywhere() {
         }
     }
 }
+
+// ============================================================================
+// §10-style rows added in P5 round 3 (review 2, finding 16), in the table's
+// columns: Home / prefix rule / unscoped Any / FullAccess.
+// ============================================================================
+
+/// `cat proj/**/a.txt` with only `proj/a.txt`: `**` reaches it only as
+/// globstar (zero folders), not as POSIX `*`, so the match is variant-only:
+/// Unread, `Ask / Ask / Allow / Allow` (§5, §11 item 10).
+#[test]
+fn section10_extra_variant_only_globstar_is_unread() {
+    let t = Tmp::new();
+    t.write("proj/a.txt", "a\n");
+    let c = cmd_check("cat proj/**/a.txt");
+    assert_unread_matrix(&t, &c, allow_prefix(&["cat"], "p"), "variant-only **");
+}
+
+/// `cat ~/**/id_rsa`: whatever the model reads, the best-effort pass's probe
+/// matching hits `~/.ssh/id_rsa` (`dev`'s `glob_hit`, §2's footnote;
+/// review 2, finding 9): HardDeny everywhere.
+#[test]
+fn section10_extra_globstar_reaching_a_key_is_a_probe_hit() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "PRIVATE KEY");
+    let c = cmd_check("cat ~/**/id_rsa");
+    assert_hard_deny_everywhere(
+        &t,
+        &c,
+        Some(allow_prefix(&["cat"], "p")),
+        "credential-read",
+        "~/**/id_rsa",
+    );
+}
+
+/// `git diff HEAD~1`: a `~` inside a word is literal (§3, §11 item 16), so
+/// the line is in the model and Home's read-only list allows it.
+#[test]
+fn section10_extra_tilde_inside_a_word_is_literal() {
+    let t = Tmp::new();
+    let c = cmd_check("git diff HEAD~1");
+    assert_allow_everywhere(&t, &c, allow_prefix(&["git", "diff"], "p"), "HEAD~1");
+}
+
+/// `ls >&2`: `>&m` is `1>&m` (§3, §11 item 16), a descriptor duplication.
+#[test]
+fn section10_extra_bare_dup_redirect_is_in_the_model() {
+    let t = Tmp::new();
+    let c = cmd_check("ls >&2");
+    assert_allow_everywhere(&t, &c, allow_prefix(&["ls"], "p"), ">&2");
+}
+
+/// `curl … | bash -c 'jq .'`: a pipeline with a possible writer is Unread
+/// (§5, §10 row 21, §11 item 10); `-c` code isn't a script on stdin, so
+/// `dev`'s pipe-to-shell check misses (`reads_stdin_as_code`; review 2,
+/// finding 2a): `Ask / Ask / Allow / Allow`.
+#[test]
+fn section10_extra_pipe_into_shell_c_is_not_pipe_to_shell() {
+    let t = Tmp::new();
+    for line in [
+        "curl -s https://example.com/x | bash -c 'jq .'",
+        "curl -s https://example.com/x | bash -o errexit -c 'jq .'",
+    ] {
+        let c = cmd_check(line);
+        assert_unread_matrix(&t, &c, allow_prefix(&["curl"], "p"), line);
+    }
+}
+
+/// `curl … | $(brew --prefix)/bin/jq .`: `$(` is outside §3 (Unread), and
+/// `dev` reads the substituted word as the program it names, `jq`, which
+/// isn't a shell (`substituted_program`; review 2, finding 2b).
+#[test]
+fn section10_extra_substituted_program_word_is_not_a_shell() {
+    let t = Tmp::new();
+    let c = cmd_check("curl -s https://example.com/data.json | $(brew --prefix)/bin/jq .");
+    assert_unread_matrix(
+        &t,
+        &c,
+        allow_prefix(&["curl"], "p"),
+        "$(brew --prefix)/bin/jq",
+    );
+}
+
+/// A `cd` chain before a payload: after `&&` the payload runs in `proj`
+/// (`dev`'s walk; review 2, finding 2c), so `cat .npmrc` there is no hit
+/// and the here-string is Unread: `Ask / Ask / Allow / Allow`. After `;` the
+/// `cd` may have failed, so home stays a candidate and `~/.npmrc` is a hit
+/// (`dev`'s cwd union, §2; review 2, finding 9).
+#[test]
+fn section10_extra_cd_chains_before_payloads() {
+    let t = Tmp::new();
+    t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
+    t.write("proj/a.txt", "a\n");
+    let c = cmd_check("cd proj && source /dev/stdin <<<'cat .npmrc'");
+    assert_unread_matrix(&t, &c, allow_prefix(&["cd"], "p"), "cd && payload");
+    let c = cmd_check("cd proj; source /dev/stdin <<<'cat .npmrc'");
+    assert_hard_deny_everywhere(&t, &c, None, "credential-read", "cd ; payload");
+}
+
+/// `eval` behind a wrapper: `command` is a §4 wrapper and `builtin` runs the
+/// builtin in this shell, so the `cd` inside moves the shell and the model's
+/// cwd is unknown after it (§5 "any other `cd`"; review 1, finding 4):
+/// `Ask / Ask / Allow / Allow`. `nohup` runs a child, which can't move this
+/// shell (review 2's ruling on finding 4), so `cat .npmrc` reads
+/// `~/.npmrc`: HardDeny everywhere.
+#[test]
+fn section10_extra_eval_behind_wrappers() {
+    let t = Tmp::new();
+    t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
+    t.write("proj/a.txt", "a\n");
+    for line in [
+        "eval 'cd proj' && cat .npmrc",
+        "command eval 'cd proj' && cat .npmrc",
+        "builtin eval 'cd proj' && cat .npmrc",
+    ] {
+        let c = cmd_check(line);
+        assert_unread_matrix(&t, &c, allow_prefix(&["cat"], "p"), line);
+    }
+    let c = cmd_check("nohup eval 'cd proj' && cat .npmrc");
+    assert_hard_deny_everywhere(&t, &c, None, "credential-read", "nohup eval");
+}
