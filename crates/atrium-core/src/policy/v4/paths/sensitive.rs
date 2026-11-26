@@ -2554,6 +2554,13 @@ struct Collector<'r> {
     lists: IdentityLists,
     gaps: Vec<IdentityGap>,
     dir_cache: DirCache,
+    /// One aggregate set of caps for every discovery listing of the build
+    /// (P5 review 2, finding 6), apart from the caps the roots are recorded
+    /// with, so a huge folder can't use those up.
+    listing_caps: FsCaps,
+    /// Configured spellings `dir/comp` already shown to name the entry every
+    /// listed-fold spelling of `comp` names (see `same_entry_spelling`).
+    folding_dirs: HashSet<Vec<u8>>,
 }
 
 /// Maps a resolver failure that is not absence to the Unread reason it
@@ -2689,10 +2696,22 @@ impl Collector<'_> {
     /// folder is not something a line controls (§2), and an open-ended gap
     /// there would make every write Unread (P5 review 1, finding 1).
     ///
-    /// Each discovery listing has its own filesystem caps (P5 review 1,
-    /// finding 1): a huge ancestor (a build folder holding the executable,
-    /// say) fails only its own listing, and never uses up the builder's caps
-    /// for every root after it.
+    /// P5 review 2, findings 6 and 17:
+    /// - a folder that folds case (two case spellings of `comp` name one
+    ///   entry) is not listed: every listed-fold spelling of `comp` there is
+    ///   the entry the configured spelling names (`same_entry_spelling`);
+    /// - every discovery listing shares one aggregate set of caps
+    ///   (`listing_caps`), apart from the caps the roots are recorded with;
+    /// - a listing that stops at a cap is a `HardLinks` gap, never one
+    ///   through the folder. The configured spelling is still recorded, and a
+    ///   target spelled through an unlisted spelling folds to the protected
+    ///   name, so the name match catches it (§5); what the listing could
+    ///   still have shown is the identity of an entry a target reaches
+    ///   without spelling it, which for a file is a hard link. So a huge
+    ///   ancestor (home with thousands of entries, a build folder) leaves
+    ///   plain writes under it rememberable, and no `stat` of the folder is
+    ///   needed (that `stat`'s failure was an `AnyTarget` gap). An unreadable
+    ///   folder stays `AnyTarget` (D-145 rule 4).
     fn folded_spellings(
         &mut self,
         abs: &[u8],
@@ -2706,8 +2725,18 @@ impl Collector<'_> {
             let comp_folded = fold_listed_component(comp, self.folds, budget)?;
             let mut next: Vec<Vec<u8>> = Vec::new();
             for dir in &frontier {
-                let mut listing_caps = FsCaps::with_default_limits();
-                let listing = self.list_dir(dir, &mut listing_caps, budget)?;
+                if let Some(p) = self.same_entry_spelling(dir, comp, caps, budget)? {
+                    budget.charge(next.len() as u64 + 1)?;
+                    if !next.contains(&p) {
+                        push_charged(&mut next, p, budget)?;
+                    }
+                    continue;
+                }
+                let mut listing_caps =
+                    std::mem::replace(&mut self.listing_caps, FsCaps::with_default_limits());
+                let listing = self.list_dir(dir, &mut listing_caps, budget);
+                self.listing_caps = listing_caps;
+                let listing = listing?;
                 let names: Vec<&[u8]> = match &listing {
                     Listing::Entries(entries) => {
                         budget.charge(2 * entries.len() as u64 + 1)?;
@@ -2723,11 +2752,7 @@ impl Collector<'_> {
                     Listing::Absent => continue,
                     Listing::Failed(reason) => {
                         let scope = if matches!(reason, UnreadReason::WalkCapReached(_)) {
-                            match self.resolver.stat(dir, caps, budget) {
-                                Ok(m) => root_scope(m.identity),
-                                Err(ResolveError::Exhausted(e)) => return Err(e),
-                                Err(_) => GapScope::AnyTarget,
-                            }
+                            GapScope::HardLinks
                         } else {
                             GapScope::AnyTarget
                         };
@@ -2760,6 +2785,53 @@ impl Collector<'_> {
             }
         }
         Ok(frontier)
+    }
+
+    /// `dir/comp` when `dir` folds case: the configured spelling and the
+    /// same name with one ASCII letter's case flipped both exist and name one
+    /// entry, so every listed-fold spelling of `comp` there names it (a
+    /// folder that folds ASCII case folds the other listed folds too: APFS
+    /// and ext4/f2fs casefold use Unicode case folding, which maps `ſ` to `s`
+    /// and `K` to `k`). `None` when that isn't shown (no ASCII letter, an
+    /// absent name, a case-sensitive folder, a filesystem cap): the caller
+    /// lists `dir`. Two `lstat`s on the builder's caps, charged first (§8).
+    fn same_entry_spelling(
+        &mut self,
+        dir: &[u8],
+        comp: &[u8],
+        caps: &mut FsCaps,
+        budget: &mut ComputeBudget,
+    ) -> Result<Option<Vec<u8>>, Exhausted> {
+        budget.charge((comp.len() as u64).saturating_add(1))?;
+        let Some(pos) = comp.iter().position(u8::is_ascii_alphabetic) else {
+            return Ok(None);
+        };
+        budget.charge_alloc(2 * (dir.len() + 1 + comp.len()))?;
+        let p = join_folded(dir, comp);
+        budget.charge(p.len() as u64 + 1)?;
+        if self.folding_dirs.contains(&p) {
+            return Ok(Some(p));
+        }
+        let mut alt_comp = comp.to_vec();
+        alt_comp[pos] ^= 0x20;
+        let alt = join_folded(dir, &alt_comp);
+        let lstat = |path: &[u8], caps: &mut FsCaps, budget: &mut ComputeBudget| match self
+            .resolver
+            .lstat(path, caps, budget)
+        {
+            Ok(m) => Ok(m.identity),
+            Err(ResolveError::Exhausted(e)) => Err(e),
+            Err(_) => Ok(None),
+        };
+        let (Some(a), Some(b)) = (lstat(&p, caps, budget)?, lstat(&alt, caps, budget)?) else {
+            return Ok(None);
+        };
+        if a != b {
+            return Ok(None);
+        }
+        budget.charge_alloc(p.len() + 32)?;
+        self.folding_dirs.insert(p.clone());
+        Ok(Some(p))
     }
 
     /// `home` joined with the relative protected name `rel`.
@@ -3108,6 +3180,8 @@ pub(crate) fn build_protected_set(
         lists: IdentityLists::default(),
         gaps: Vec::new(),
         dir_cache: HashMap::new(),
+        listing_caps: FsCaps::with_default_limits(),
+        folding_dirs: HashSet::new(),
     };
     let hd = ListKind::HardDeny;
 

@@ -2790,21 +2790,60 @@ fn round2_finding1_huge_protected_ancestor_keeps_plain_writes_rememberable() {
     std::fs::write(big.join("atriumd"), "bin").unwrap();
     t.write("notes.txt", "x");
     let g = t.gate_protecting(Preset::Home, vec![big.join("atriumd")]);
-    for line in ["touch notes.txt", "echo synthetic > out.txt"] {
-        match block_on(g.gate.check(&cmd_check(line))) {
-            GateDecision::Ask { ticket } => {
-                assert!(ticket.rememberable, "{line}: not rememberable");
-                assert_eq!(ticket.unread, None, "{line}");
-            }
-            other => panic!("{line}: wanted a rememberable Ask, got {other:?}"),
-        }
-    }
+    plain_writes_stay_ordinary_asks(&g);
     // the protected executable itself is still Atrium's
     let d = block_on(g.gate.check(&cmd_check("rm build/deps/atriumd")));
     assert!(
         matches!(&d, GateDecision::Deny { reason } if reason.contains("atrium-self")),
         "{d:?}"
     );
+}
+
+/// Home's ordinary Asks for plain writes (§9): `touch notes.txt` and `echo
+/// synthetic` (the daemon's case) are rememberable with no unread notice.
+/// `echo synthetic > out.txt` has no notice either, but no rule covers a path
+/// redirect (§11 "Unchanged on purpose", `dev`'s `engine.rs` `harmless`), so
+/// "always…" is never offered for it. (Round 2 expected it rememberable:
+/// review 2, finding 6's "not traced" case.)
+fn plain_writes_stay_ordinary_asks(g: &TestGate) {
+    for (line, rememberable) in [
+        ("touch notes.txt", true),
+        ("echo synthetic", true),
+        ("echo synthetic > out.txt", false),
+    ] {
+        match block_on(g.gate.check(&cmd_check(line))) {
+            GateDecision::Ask { ticket } => {
+                assert_eq!(ticket.rememberable, rememberable, "{line}");
+                assert_eq!(ticket.unread, None, "{line}");
+            }
+            other => panic!("{line}: wanted an ordinary Ask, got {other:?}"),
+        }
+    }
+}
+
+/// Review 2, finding 6: a huge folder that is an ancestor of home (the temp
+/// folder holding it) gives at most a `HardLinks` gap, so plain writes in
+/// home stay ordinary Asks, and the protected paths below home stay hits.
+#[test]
+fn round3_finding6_huge_ancestor_of_home_keeps_plain_writes_ordinary() {
+    let t = Tmp::new();
+    for i in 0..16_500 {
+        std::fs::write(t.root.join(format!("f{i}")), "").unwrap();
+    }
+    t.write("notes.txt", "x");
+    t.write(".npmrc", "//registry.npmjs.org/:_authToken=x\n");
+    let g = t.gate_protecting(Preset::Home, vec![]);
+    plain_writes_stay_ordinary_asks(&g);
+    for (line, id) in [
+        ("rm -f ~/.config/atrium/config.toml", "atrium-self"),
+        ("cat ~/.npmrc", "credential-read"),
+    ] {
+        let d = block_on(g.gate.check(&cmd_check(line)));
+        assert!(
+            matches!(&d, GateDecision::Deny { reason } if reason.contains(id)),
+            "{line}: {d:?}"
+        );
+    }
 }
 
 /// Round 2, finding 4: `eval`, `source` and `.` run code in this shell and

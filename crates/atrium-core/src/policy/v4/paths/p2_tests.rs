@@ -6802,6 +6802,66 @@ fn round11_charge_ordering_exact_minimum_alloc_budgets() {
     assert!(min_s8_long - min_s8_short >= 120);
 }
 
+/// P5 review 2, finding 6 (review 1, finding 1): an ancestor of home larger
+/// than the listing cap leaves only a `HardLinks` gap (the identity of an
+/// unlisted fold spelling is reached without spelling it only through a hard
+/// link), never one through the folder or `AnyTarget`, and no `stat` of the
+/// folder is made, so no `stat` error can widen it. Plain reads and writes
+/// under it, existing or absent, stay Clear; a protected name spelled under
+/// it is still a hit by name; a hard-linked target carries the gap.
+#[test]
+fn p5r3_huge_ancestor_of_home_is_a_hard_links_gap() {
+    let mut fs = FakeFs::new();
+    for i in 0..(limits::FS_MAX_ENTRIES_READ + 16) {
+        fs.add_file(format!("/h/f{i:05}").as_bytes());
+    }
+    fs.add_file(b"/h/u/notes.txt");
+    fs.add_file(b"/h/u/.npmrc");
+    fs.add_file(b"/h/u/proj/a");
+    fs.add_hard_link(b"/h/u/proj/a", b"/h/u/proj/b");
+    let prot = default_build(&fs);
+    assert!(
+        prot.identity_gaps
+            .iter()
+            .any(|g| g.scope == GapScope::HardLinks
+                && matches!(g.reason, UnreadReason::WalkCapReached(_))),
+        "{:?}",
+        prot.identity_gaps
+    );
+    assert!(
+        !prot
+            .identity_gaps
+            .iter()
+            .any(|g| matches!(g.scope, GapScope::AnyTarget | GapScope::Through(_))),
+        "{:?}",
+        prot.identity_gaps
+    );
+    for (path, access) in [
+        ("notes.txt", AccessMode::Read),
+        ("notes.txt", AccessMode::Write),
+        ("out.txt", AccessMode::Write),
+        ("proj/new", AccessMode::Write),
+    ] {
+        let r = subject(path, access, &prot, &fs);
+        assert!(
+            all_clear(&r.outcomes),
+            "{path} {access:?}: {:?}",
+            r.outcomes
+        );
+    }
+    let named = subject("~/.npmrc", AccessMode::Read, &prot, &fs);
+    assert!(has_hard_deny(&named.outcomes, "credential-read"));
+    let linked = subject("proj/b", AccessMode::Write, &prot, &fs);
+    assert!(
+        has_unread(&linked.outcomes, |r| matches!(
+            r,
+            UnreadReason::WalkCapReached(_)
+        )),
+        "{:?}",
+        linked.outcomes
+    );
+}
+
 #[test]
 fn round11_r10f1_ssh_member_file_linked_tree_and_cutoff_cases() {
     // Review 9, Test gaps for round 10 finding 1:
