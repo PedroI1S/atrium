@@ -1,7 +1,7 @@
 //! Rev 4 decision procedure and end-to-end call evaluation (owned by P5;
 //! contract §1, §2, §8, §9).
 
-mod best_effort;
+mod dev;
 #[cfg(test)]
 mod tests;
 
@@ -32,12 +32,9 @@ use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
 use crate::policy::v4::units::{UnitReasonSink, build_units_with_hook};
 use crate::{PolicyInput, PolicyVerdict};
 
-use best_effort::{
-    BestEffortOptions, check_search_glob_best_effort, raw_text_checks, run_best_effort_into,
-};
-
 /// Runs the §2 best-effort pass over raw text, tolerant-lexer units (including
-/// derived `-c` script units), and hard-deny glob/search-filter probes.
+/// derived `-c` script units), and hard-deny glob/search-filter probes: `dev`'s
+/// own matching, restored in `evaluate/dev/` (D-178).
 ///
 /// **Owned by:** P5 · **Contract:** §2, §8.
 pub(crate) fn run_best_effort(
@@ -46,11 +43,12 @@ pub(crate) fn run_best_effort(
     budget: &mut ComputeBudget,
 ) -> Result<Vec<PartResult>, Exhausted> {
     let mut out = Vec::new();
-    match run_best_effort_into(
-        record,
-        protected,
+    match dev::check_command(
+        &record.raw_texts,
+        &record.units,
         &protected.cwd,
-        &BestEffortOptions::default(),
+        ToolKind::Execute,
+        protected,
         budget,
         &mut out,
     ) {
@@ -524,8 +522,6 @@ fn evaluate_command(
     // 2. P3: reuse `ToolEffects` computed during the hook (or classify units
     //    the hook did not visit) + Git name-selection / wildcard checks.
     let mut effects: Vec<ToolEffects> = Vec::with_capacity(parsed.units.len());
-    let mut quoted_literal_words: HashSet<Vec<u8>> = HashSet::new();
-    let mut unquoted_glob_words: HashSet<Vec<u8>> = HashSet::new();
     let mut hook_iter = hook_effects.into_iter().peekable();
     for u in &parsed.units {
         if budget.is_exhausted() {
@@ -536,36 +532,6 @@ fn evaluate_command(
                     .exhausted_reason()
                     .unwrap_or(ExhaustReason::ComputeBudget),
             );
-            break;
-        }
-        // Record exact quoted literal words that have NO unquoted glob chars (§3, §10 row 9).
-        // If the same byte spelling also appears unquoted with glob chars elsewhere in
-        // the call, do not suppress best-effort glob matching on it.
-        for w in &u.argv {
-            let lb = w.literal_bytes();
-            if let Err(e) = budget.charge(lb.len().max(1) as u64) {
-                record_exhausted(&mut outcome.parts, PartId::Unit(u.index), e.reason);
-                break;
-            }
-            if lb.iter().any(|&b| matches!(b, b'*' | b'?' | b'[')) {
-                if w.has_unquoted_glob() {
-                    if !unquoted_glob_words.contains(lb) {
-                        if let Err(e) = budget.charge_alloc(lb.len() + 24) {
-                            record_exhausted(&mut outcome.parts, PartId::Unit(u.index), e.reason);
-                            break;
-                        }
-                        unquoted_glob_words.insert(lb.to_vec());
-                    }
-                } else if !quoted_literal_words.contains(lb) {
-                    if let Err(e) = budget.charge_alloc(lb.len() + 24) {
-                        record_exhausted(&mut outcome.parts, PartId::Unit(u.index), e.reason);
-                        break;
-                    }
-                    quoted_literal_words.insert(lb.to_vec());
-                }
-            }
-        }
-        if budget.is_exhausted() {
             break;
         }
 
@@ -638,10 +604,6 @@ fn evaluate_command(
             }
         }
     }
-    for w in &unquoted_glob_words {
-        quoted_literal_words.remove(w);
-    }
-
     // 3. P2: resolve command targets, globs, recursive roots, filters, writers, cd.
     let mut targets: Vec<Target> = Vec::new();
     if !budget.is_exhausted() && !parsed.units.is_empty() {
@@ -685,16 +647,15 @@ fn evaluate_command(
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
-    // 4. §2 best-effort pass over raw text and tolerant-lexer units.
+    // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
+    //    text and every tolerant-lexer unit.
     if !budget.is_exhausted() {
-        let opts = BestEffortOptions {
-            quoted_literal_words: Some(&quoted_literal_words),
-        };
-        if let Err(e) = run_best_effort_into(
-            &parsed.best_effort,
-            protected,
+        if let Err(e) = dev::check_command(
+            &parsed.best_effort.raw_texts,
+            &parsed.best_effort.units,
             &effective_start_cwd,
-            &opts,
+            input.check.kind,
+            protected,
             budget,
             &mut outcome.parts,
         ) {
@@ -1130,10 +1091,11 @@ fn evaluate_paths(
     // Best-effort search-glob brace/escape/probe pass (§2, D-100).
     if let Some(g) = glob
         && !budget.is_exhausted()
-        && let Err(e) = check_search_glob_best_effort(
+        && let Err(e) = dev::check_search(
             paths,
             g,
             recursive,
+            input.check.kind,
             protected,
             budget,
             &mut outcome.parts,
@@ -1286,6 +1248,19 @@ fn evaluate_fetch(
             Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
         }
     }
+    // §2 best-effort: `dev`'s pseudo-use of a `file://` path (`deny.rs`).
+    if let Some(file_path) = strip_file_url(url)
+        && !budget.is_exhausted()
+        && let Err(e) = dev::check_path_strings(
+            &[file_path.as_str()],
+            input.check.kind,
+            protected,
+            budget,
+            &mut outcome.parts,
+        )
+    {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
 
     let empty_be = BestEffortRecord::default();
     let rule_ctx = RuleEvalContext {
@@ -1362,7 +1337,13 @@ fn evaluate_mcp(
         let mut path_candidates: Vec<String> = Vec::new();
         let mut alloc_err = None;
         for &s in &strings {
-            if !s.is_empty() && !s.contains('\0') {
+            // `dev` read only strings that look like one path (`deny.rs:296`;
+            // review 2, finding 5): free text is not a path.
+            if budget.charge(s.len().max(1) as u64).is_err() {
+                alloc_err = budget.exhausted_reason().map(|reason| Exhausted { reason });
+                break;
+            }
+            if dev::path_like(s) {
                 if let Err(e) = budget
                     .charge(s.len() as u64)
                     .and_then(|()| budget.charge_alloc(s.len() + std::mem::size_of::<String>()))
@@ -1395,21 +1376,18 @@ fn evaluate_mcp(
                 Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
             }
         }
-        // Best-effort raw-text checks on MCP string values (matches `dev`'s `raw` check).
-        if !budget.is_exhausted() && !strings.is_empty() {
-            match SharedSensitive::for_protected_budgeted(protected, budget) {
-                Ok(shared) => {
-                    for &s in &strings {
-                        if let Err(e) =
-                            raw_text_checks(s, &shared, folds, budget, &mut outcome.parts)
-                        {
-                            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
-                            break;
-                        }
-                    }
-                }
-                Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
-            }
+        // §2 best-effort: `dev`'s pseudo-uses of the `path_like` strings.
+        if !budget.is_exhausted()
+            && !strings.is_empty()
+            && let Err(e) = dev::check_path_strings(
+                &strings,
+                input.check.kind,
+                protected,
+                budget,
+                &mut outcome.parts,
+            )
+        {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
         }
     }
 
@@ -1531,11 +1509,12 @@ fn evaluate_unknown(
         match lex_best_effort(&strings, budget) {
             Ok(be) => {
                 best_effort = be;
-                if let Err(e) = run_best_effort_into(
-                    &best_effort,
-                    protected,
+                if let Err(e) = dev::check_command(
+                    &best_effort.raw_texts,
+                    &best_effort.units,
                     &protected.cwd,
-                    &BestEffortOptions::default(),
+                    input.check.kind,
+                    protected,
                     budget,
                     &mut outcome.parts,
                 ) {

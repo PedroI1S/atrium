@@ -769,7 +769,24 @@ fn round2_finding9_deny_rule_decides_past_exhaustion() {
 /// is recursive (S8), and the escape stays Unread (D-100).
 #[test]
 fn round2_finding3_parent_selectors_reaching_home_are_not_hits() {
-    use super::best_effort::check_search_glob_best_effort;
+    // round 3 (D-178): pointed at the restored `dev` search-filter matching
+    let check_search_glob_best_effort =
+        |roots: &[String],
+         g: &str,
+         recursive: bool,
+         protected: &ProtectedSet,
+         budget: &mut ComputeBudget,
+         out: &mut Vec<PartResult>| {
+            super::dev::check_search(
+                roots,
+                g,
+                recursive,
+                atrium_protocol::agent::ToolKind::Search,
+                protected,
+                budget,
+                out,
+            )
+        };
     let mut protected = default_protected();
     protected.cwd = b"/h/u/proj".to_vec();
     let hits = |out: &[PartResult]| {
