@@ -6860,9 +6860,12 @@ fn round11_r10f1_ssh_member_file_linked_tree_and_cutoff_cases() {
         "{:?}",
         existing_member.outcomes
     );
+    // The linked folder itself is protected (§11 item 17, D-145 item 3,
+    // D-176 item 3; changed in P5 round 3 for review 2, finding 9): reading
+    // it is a hit, as `ls vault/work` is.
     let list_linked = subject("/tmp/ext", AccessMode::Read, &prot, &fs);
     assert!(
-        all_clear(&list_linked.outcomes),
+        has_hard_deny(&list_linked.outcomes, "credential-read"),
         "{:?}",
         list_linked.outcomes
     );

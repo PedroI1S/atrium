@@ -868,22 +868,28 @@ fn section10_extra_cd_chains_before_payloads() {
 /// `eval` behind a wrapper: `command` is a §4 wrapper and `builtin` runs the
 /// builtin in this shell, so the `cd` inside moves the shell and the model's
 /// cwd is unknown after it (§5 "any other `cd`"; review 1, finding 4):
-/// `Ask / Ask / Allow / Allow`. `nohup` runs a child, which can't move this
-/// shell (review 2's ruling on finding 4), so `cat .npmrc` reads
-/// `~/.npmrc`: HardDeny everywhere.
+/// `Ask / Ask / Allow / Allow`. The best-effort pass follows the `cd` as
+/// `dev`'s walk did: inside the text it is followed by `&&`, so the line
+/// carries on in `proj` (a `cd` that ends the text may have failed, and then
+/// home stays a candidate: `dev`'s cwd union, §2). `nohup` runs a child,
+/// which can't move this shell (review 2's ruling on finding 4), so the
+/// model's `cat .npmrc` reads `~/.npmrc`: HardDeny everywhere.
 #[test]
 fn section10_extra_eval_behind_wrappers() {
     let t = Tmp::new();
     t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
     t.write("proj/a.txt", "a\n");
     for line in [
-        "eval 'cd proj' && cat .npmrc",
-        "command eval 'cd proj' && cat .npmrc",
-        "builtin eval 'cd proj' && cat .npmrc",
+        "eval 'cd proj && echo hi' && cat .npmrc",
+        "command eval 'cd proj && echo hi' && cat .npmrc",
+        "builtin eval 'cd proj && echo hi' && cat .npmrc",
     ] {
         let c = cmd_check(line);
         assert_unread_matrix(&t, &c, allow_prefix(&["cat"], "p"), line);
     }
-    let c = cmd_check("nohup eval 'cd proj' && cat .npmrc");
+    let c = cmd_check("nohup eval 'cd proj && echo hi' && cat .npmrc");
     assert_hard_deny_everywhere(&t, &c, None, "credential-read", "nohup eval");
+    // the `cd` ends the eval text: it may have failed (`dev`'s walk)
+    let c = cmd_check("eval 'cd proj' && cat .npmrc");
+    assert_hard_deny_everywhere(&t, &c, None, "credential-read", "eval 'cd proj'");
 }

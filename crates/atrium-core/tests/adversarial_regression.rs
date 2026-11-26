@@ -1786,12 +1786,14 @@ fn round_6_items_1_and_2_generated_globs_and_readers_reaching_a_linked_folder() 
     symlink(t.home.join("vault/work"), t.home.join(".ssh/work")).unwrap();
     let mut failures = vec![];
     // item 1: globs
-    // `~/**/id_work`, `~/**/id_*` and `./**/id_work` reach
-    // `vault/work/id_work` only under the recursive-`**` variant (the three
-    // dialects read `**` as `*`, and `vault/id_work` doesn't exist), so they
-    // are Unread, never hits: Ask / Allow / Allow (§5 "Matches found only
-    // under a variant … are Unread", §11 item 10, §1).
-    let variant_only = ["~/**/id_work", "~/**/id_*", "./**/id_work"];
+    // `~/**/id_work` and `./**/id_work` reach `vault/work/id_work` only
+    // under the recursive-`**` variant (the three dialects read `**` as `*`,
+    // and `vault/id_work` doesn't exist), so they are Unread, never hits:
+    // Ask / Allow / Allow (§5 "Matches found only under a variant … are
+    // Unread", §11 item 10, §1). `~/**/id_*` is a hit by the best-effort
+    // pass's probe matching (`dev`'s `glob_hit` matches the `~/.ssh/id_rsa`
+    // probe; §2's footnote, review 2, finding 9), so it is with the denies.
+    let variant_only = ["~/**/id_work", "./**/id_work"];
     let mut unread3: Vec<String> = vec![];
     for g in variant_only {
         for r in [
@@ -1817,6 +1819,7 @@ fn round_6_items_1_and_2_generated_globs_and_readers_reaching_a_linked_folder() 
         "~/vault/*/*",
         "vault/**/id_work",
         "~/**/../vault/work/*",
+        "~/**/id_*",
     ];
     let mut deny: Vec<String> = vec![];
     for g in globs {

@@ -2818,15 +2818,32 @@ fn round2_finding4_cwd_unknown_after_eval_source_and_dot() {
     t.write(".npmrc", "//registry.npmjs.org/:_authToken=x\n");
     t.write("proj/a.txt", "x");
     let mut failures = vec![];
+    // Review 2, finding 9: with `&&` inside the text and after it, `dev`'s
+    // walk follows the `cd` into `proj`, so the best-effort pass has no hit
+    // and the model's cwd is unknown (§5): Ask in Home, Allow under Any and
+    // FullAccess.
     for line in [
         "eval 'cd proj && echo hi' && cat .npmrc",
+        "eval 'cd proj && true' && cat .npmrc",
+        "source /dev/stdin <<< 'cd proj && true' && cat .npmrc",
+        ". /dev/stdin <<< 'cd proj && true' && cat .npmrc",
+    ] {
+        let got = gate_run(&t, line);
+        if got != ["Ask", "Allow", "Allow"] {
+            failures.push(format!("{line:?}: wanted [Ask, Allow, Allow], got {got:?}"));
+        }
+    }
+    // After `;` (or a `cd` that ends its text) the `cd` may have failed, so
+    // home stays a candidate and `~/.npmrc` is a best-effort hit (`dev`'s cwd
+    // union, §2; review 2, finding 9): HardDeny everywhere.
+    for line in [
         "eval cd proj; cat .npmrc",
         "source /dev/stdin <<< 'cd proj'; cat .npmrc",
         ". /dev/stdin <<< 'cd proj'; cat .npmrc",
     ] {
         let got = gate_run(&t, line);
-        if got != ["Ask", "Allow", "Allow"] {
-            failures.push(format!("{line:?}: wanted [Ask, Allow, Allow], got {got:?}"));
+        if got.iter().any(|g| !g.starts_with("Deny")) {
+            failures.push(format!("{line:?}: wanted Deny everywhere, got {got:?}"));
         }
     }
     // without the same-shell runner the cwd is known and the hit stands
