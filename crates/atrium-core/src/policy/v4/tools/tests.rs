@@ -103,6 +103,20 @@ fn home_readonly_accepted_as_written_and_case_folding() {
         "{:?}",
         diff.operand_access
     );
+    // Review 2, finding 7: the exact line, with `~/.ssh/config` (readable,
+    // write-only protected: §5, D-142), reads every operand and stays
+    // Home-eligible.
+    let cfg = classify(&["git", "diff", "--no-index", "~/.ssh/config", "x"]);
+    assert_eq!(cfg.subcommand, Some("diff"));
+    assert!(!cfg.writes);
+    assert!(cfg.home_readonly_eligible);
+    assert!(
+        cfg.operand_access[2..]
+            .iter()
+            .all(|a| *a == AccessMode::Read),
+        "{:?}",
+        cfg.operand_access
+    );
 
     // §10 row 1 & §11 "Unchanged on purpose": Home eligibility matches command word as written.
     for non_exact in [&["/bin/cat", "README.md"][..], &["CAT", "README.md"][..]] {

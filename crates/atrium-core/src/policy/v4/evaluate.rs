@@ -311,9 +311,49 @@ pub(crate) fn evaluate_call_with_budget(
     resolver: &dyn PathResolver,
     budget: &mut ComputeBudget,
 ) -> CallEvaluation {
+    evaluate_call_seeded(
+        input,
+        rules,
+        protected,
+        resolver,
+        budget,
+        CallOutcome::default(),
+    )
+}
+
+/// [`evaluate_call`] for a call whose protected set could not be built: no
+/// identity is known, so the call starts with an Exhausted part (Ask in
+/// every setting, §2), and only a higher step of §1 (a size limit, a hit by
+/// name or by the best-effort pass, a winning Deny) decides otherwise (§8;
+/// review 1, finding 9). One evaluation, against the names in `protected`
+/// (review 2, finding 8).
+pub(crate) fn evaluate_call_exhausted(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    reason: ExhaustReason,
+) -> CallEvaluation {
+    let mut budget = ComputeBudget::with_default_limits();
+    let mut seed = CallOutcome::default();
+    seed.parts.push(PartResult {
+        part: PartId::WholeCall,
+        outcome: PartOutcome::Exhausted(reason),
+    });
+    evaluate_call_seeded(input, rules, protected, resolver, &mut budget, seed)
+}
+
+fn evaluate_call_seeded(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    budget: &mut ComputeBudget,
+    seed: CallOutcome,
+) -> CallEvaluation {
     let mut fs_caps = FsCaps::with_default_limits();
     let folds = protected.folds;
-    let mut outcome = CallOutcome::default();
+    let mut outcome = seed;
 
     match &input.check.subject {
         ToolSubject::Command { line, cwd } => evaluate_command(
@@ -1668,9 +1708,8 @@ fn evaluate_rules_reserving_deny(
         }
     }
     let mut reserve = ComputeBudget::with_default_limits();
-    let deny = evaluate_rules(ctx, rules, &mut reserve)
-        .ok()
-        .and_then(|cov| cov.deny);
+    let mut second = ComputeBudget::with_default_limits();
+    let deny = deny_past_exhaustion(ctx, rules, &mut reserve, &mut second);
     (
         RuleCoverage {
             deny,
@@ -1678,6 +1717,39 @@ fn evaluate_rules_reserving_deny(
         },
         caused,
     )
+}
+
+/// The winning Deny past the call's exhaustion (review 2, finding 8): every
+/// rule on `reserve`, with `dev`'s precedence; if that run itself exhausts
+/// (P3's `evaluate_rules` keeps no partial coverage on `Err`), each Deny rule
+/// alone, in order, on `second`, and the first that matches is kept. That
+/// last reading skips a higher-ranked Allow's suppression, the stricter
+/// reading: the call is Exhausted, so without the Deny it asks anyway (§1
+/// step 3 before step 5). A Deny found is never dropped; a rule not reached
+/// before `second` runs out can't match, so exhaustion creates no Deny.
+fn deny_past_exhaustion(
+    ctx: &RuleEvalContext<'_>,
+    rules: &[Rule],
+    reserve: &mut ComputeBudget,
+    second: &mut ComputeBudget,
+) -> Option<(String, atrium_protocol::policy::RuleId)> {
+    if let Ok(cov) = evaluate_rules(ctx, rules, reserve) {
+        return cov.deny;
+    }
+    for r in rules {
+        if second.is_exhausted() {
+            return None;
+        }
+        if r.decision != atrium_protocol::policy::RuleDecision::Deny {
+            continue;
+        }
+        if let Ok(cov) = evaluate_rules(ctx, std::slice::from_ref(r), second)
+            && cov.deny.is_some()
+        {
+            return cov.deny;
+        }
+    }
+    None
 }
 
 /// `dev` `Home::root_ok`: recursive search roots in Home must lie strictly

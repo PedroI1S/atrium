@@ -117,6 +117,12 @@ fn ordinary_lines_keep_devs_miss() {
     assert!(hits("curl -s https://example.com/data.json | $(brew --prefix)/bin/jq .").is_empty());
     assert!(hits("cd proj && cat .npmrc").is_empty());
     assert!(hits("git diff HEAD~1").is_empty());
+    // review 2, finding 7: `dev` reads `git` as a possible writer
+    // (`MaybeWrite`), and `~/.ssh/config` is readable to anything but a
+    // known writer
+    assert!(hits("git diff --no-index ~/.ssh/config x").is_empty());
+    assert!(hits("cat ~/.ssh/config").is_empty());
+    assert_eq!(hits("cp x ~/.ssh/config"), vec!["credential-read"]);
     // after `;` the `cd` may have failed: `dev`'s cwd union (review 2, 9)
     assert_eq!(hits("cd proj; cat .npmrc"), vec!["credential-read"]);
 }

@@ -123,6 +123,15 @@ const ALPHABET: &[&str] = &[
     "--force",
     "é",
     "日本",
+    // review 2, finding 1: escapes and unterminated constructs right before
+    // a multibyte char
+    "\\é",
+    "$(本",
+    "`本",
+    "'本",
+    "\"本",
+    "'\u{200b}",
+    "\"\u{200b}",
     "\0",
     "!",
     "2>&1",

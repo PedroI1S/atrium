@@ -259,13 +259,14 @@ fn evaluate_sync(
         &mut protected_budget,
     ) {
         Ok(p) => p,
-        Err(_) => {
+        Err(e) => {
             // The protected set could not be built: no identity is known, so
             // the call is Exhausted (Ask in every setting, §2). A higher step
-            // of §1 still decides (§8; P5 review 1, finding 9): the call is
-            // evaluated against the names alone, and only what a missing
-            // identity can't create is kept, a hit found by name or by the
-            // best-effort pass, a size limit, or a winning Deny rule.
+            // of §1 still decides (§8; P5 review 1, finding 9): one
+            // evaluation against the names alone, seeded with the Exhausted
+            // part, so a hit found by name or by the best-effort pass, a
+            // size limit, or a winning Deny rule decides (review 2,
+            // finding 8).
             let names_only = ProtectedSet {
                 home: home_bytes,
                 cwd: cwd_bytes,
@@ -274,13 +275,15 @@ fn evaluate_sync(
                 folds: FoldRules::REV4,
                 ..ProtectedSet::default()
             };
-            let eval = v4::evaluate::evaluate_call(&input, rules, &names_only, &resolver);
-            let verdict = match eval.verdict {
-                v @ (PolicyVerdict::HardDeny { .. } | PolicyVerdict::Deny { .. }) => v,
-                PolicyVerdict::Allow { .. } | PolicyVerdict::Ask => PolicyVerdict::Ask,
-            };
+            let eval = v4::evaluate::evaluate_call_exhausted(
+                &input,
+                rules,
+                &names_only,
+                &resolver,
+                e.reason,
+            );
             return Ok(Evaluated {
-                verdict,
+                verdict: eval.verdict,
                 remember_matcher: None,
                 unread: Some(UnreadNotice::Exhausted),
             });

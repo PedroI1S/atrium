@@ -844,3 +844,66 @@ fn round2_finding3_parent_selectors_reaching_home_are_not_hits() {
     .unwrap();
     assert!(hits(&out), "{out:?}");
 }
+
+fn rule(id: &str, scope: RuleScope, argv: &[&str], decision: RuleDecision) -> Rule {
+    Rule {
+        id: RuleId(id.into()),
+        scope,
+        tool_kind: ToolKind::Execute,
+        tool_name: None,
+        matcher: RuleMatcher::CommandPrefix {
+            argv: argv.iter().map(|s| (*s).to_string()).collect(),
+        },
+        path_scope: None,
+        decision,
+        origin: RuleOrigin::Settings,
+        created_at_ms: 0,
+    }
+}
+
+/// Review 2, finding 8: a Deny found past exhaustion is never dropped, even
+/// when the reserve run itself exhausts; and exhaustion creates no Deny (§1
+/// step 3 before step 5, §8).
+#[test]
+fn round3_finding8_deny_kept_when_the_reserve_exhausts() {
+    let folds = FoldRules::REV4;
+    let line = "cat x";
+    let mut b = ComputeBudget::with_default_limits();
+    let parsed = crate::policy::v4::units::build_units(line, &folds, &mut b).unwrap();
+    let effects: Vec<_> = parsed
+        .units
+        .iter()
+        .map(|u| crate::policy::v4::tools::classify_unit(u, &folds, &mut b).unwrap())
+        .collect();
+    let check = cmd_check(line);
+    let thread = ThreadId("t1".into());
+    let ctx = crate::policy::model::RuleEvalContext {
+        check: &check,
+        thread_id: &thread,
+        preset: Preset::FullAccess,
+        units: &parsed.units,
+        effects: &effects,
+        targets: &[],
+        outcomes: &[],
+        best_effort: &parsed.best_effort,
+        folds: &folds,
+    };
+    let rules = [
+        rule("allow-ls", RuleScope::Global, &["ls"], RuleDecision::Allow),
+        rule("deny-cat", RuleScope::Global, &["cat"], RuleDecision::Deny),
+    ];
+    // the reserve is spent at once: the Deny comes from the per-rule run
+    let mut reserve = ComputeBudget::new(0, 0);
+    let mut second = ComputeBudget::with_default_limits();
+    let d = super::deny_past_exhaustion(&ctx, &rules, &mut reserve, &mut second);
+    assert_eq!(d.map(|(_, id)| id.0), Some("deny-cat".to_string()));
+    // with the reserve intact, the full run decides
+    let mut reserve = ComputeBudget::with_default_limits();
+    let mut second = ComputeBudget::new(0, 0);
+    let d = super::deny_past_exhaustion(&ctx, &rules, &mut reserve, &mut second);
+    assert_eq!(d.map(|(_, id)| id.0), Some("deny-cat".to_string()));
+    // both spent: no Deny is created
+    let mut reserve = ComputeBudget::new(0, 0);
+    let mut second = ComputeBudget::new(0, 0);
+    assert!(super::deny_past_exhaustion(&ctx, &rules, &mut reserve, &mut second).is_none());
+}
