@@ -334,3 +334,119 @@ Round 2 adds no platform `cfg`. The new code uses only std string, byte and `fs`
   - accept the unit sweeps.
 - **Property 1:** done. Each generator must now give at least one Unread Ask in Home.
 - **The review's other test gaps:** there is no §10 row for variant-only `**`, `HEAD~1` or `>&2`. They are covered by the tests above, but not added to `policy_rev4_section10.rs`.
+
+---
+
+## Round 3
+
+Rework for reviews 1 and 2 under D-178 (restore `dev`'s matching, don't rewrite it), written by Opus 5.5 (D-176). Verdicts come from `dev`'s copies of the contract, `decisions.md` (D-176 to D-178) and the corrected brief. Under D-123 the worker ran only `cargo fmt --all` and `cargo check --workspace --tests`. **No test was run.**
+
+### Step 1: the map, before anything is deleted
+
+Every function of round 1's `v4/evaluate/best_effort.rs` (6,302 lines) and round 2's `v4/evaluate/best_effort/dev_readings.rs` (1,758 lines). **Replaced** names the `dev` function (at `5c4d154f`, in `deny.rs`, `shell.rs` or `words.rs`) restored under `v4/evaluate/dev/` that does the same job. **Kept** says why the code is rev 4–specific. `v4/lex/best_effort.rs` (P1's tolerant lexer) is not touched.
+
+#### `v4/evaluate/best_effort.rs`
+
+| Line | Function / item | Disposition |
+|---|---|---|
+| 35 | `DOWNLOADERS` | replaced: `deny::DOWNLOADERS` |
+| 39–52 | `MAX_DEV_PAYLOAD_DEPTH`, `DEV_PAYLOAD_DEPTH`, `DevDepthGuard` (+ `drop`) | replaced: `shell::MAX_DEPTH` / `lex_depth_cached`'s depth cap |
+| 57 | `check_dev_payloads` | replaced: `shell::lex_depth_uncached`'s payload, here-doc, here-string and piped-text lexing (`code_texts_bounded`, `stdin_texts`, `echo_printf_texts`) |
+| 224 | `BestEffortOptions` (`quoted_literal_words`) | replaced: `dev`'s `Ctx::check` reads globs from the word as `dev` did (`u.word.contains(['*', '?', '['])`) |
+| 232 | `run_best_effort_into` | replaced: `deny::analyze_with` + `deny::hard_deny` (`Ctx::check`). The rev 4 glue that runs it on the raw text and on P1's units is new code in `dev/mod.rs` (kept role: the §2 wiring) |
+| 559 | `raw_text_checks` | replaced: `Sensitive::raw_hit` + `raw_pipe_to_shell` (inside `Ctx::check`) |
+| 594 | `push_be_hit` | kept (moved to `dev/mod.rs`): turns a `dev` hit id into a rev 4 `PartResult` with `HitSource::BestEffort` |
+| 621 | `fold_cmd_cr19` | replaced: `shell::base`, with CR-19's fold as a seam (§4, §10 row 3, D-118) |
+| 634 | `fold_str_listed` | replaced: `deny::lower`, with rev 4's `fold_path_listed` as the seam |
+| 645 | `clone_str_budgeted` | replaced: the charge helpers in `dev/mod.rs` |
+| 655 | `raw_hit_budgeted` | replaced: `Sensitive::raw_hit` |
+| 740 | `raw_pipe_to_shell_budgeted` | replaced: `raw_pipe_to_shell` |
+| 776 | `raw_words_budgeted` | replaced: `raw_words` |
+| 826 | `short_cluster_takes_next` | replaced: `shell::read_opt` / `take_opt` |
+| 843 | `match_gnu_long_opt` | replaced: `shell::long_name` |
+| 854, 862 | `unwrap_simple_be`, `unwrap_simple_be_mode` | replaced: `shell::unwrap_reading_steps` / `unwrap_readings_bounded` |
+| 1387 | `is_posix_name_be` | replaced: `shell::is_name` |
+| 1399 | `opens_body_be` | replaced: `shell::opens_body` |
+| 1431 | `is_known_env_noarg_opt` | replaced: `shell::scan_env` / `env_long` |
+| 1458 | `scan_top_level_meta` | replaced: `shell::lex_depth_uncached` (joins, compounds, pipes) |
+| 1973, 2014 | `skip_balanced_paren_be`, `skip_balanced_brace_be` | replaced: `shell::scan_paren`, `scan_dollar_brace`, `skip_dq`, `scan_backtick` |
+| 2055 | `unquote_heredoc_delim_be` | replaced: `shell::lex_redirect` |
+| 2095–2672 | `BeCwdTracker` / `CwdFrame` (`new`, `close_compound_frame`, `flush_top_pool`, `enter_unit`, `current_cands`, `is_unknown`, `push_seen`, `lost_cands`, `after_unit`, `apply_same_shell_payload`, `resolve_cd_arg`), `merge_cands_into` | replaced: `words::walk`, `close_frame`, `flush_pool`, `too_many`, `push_seen`, `lost_cands`, `cd_effect`, `exits_after` |
+| 2689 | `split_payload_segments` | replaced: `shell::lex_depth_uncached` |
+| 2782 | `unquote_herestring_be` | replaced: `shell::lex_depth_uncached`'s here-string |
+| 2815 | `extract_piped_echo_for_source` | replaced: `shell::echo_printf_texts` on piped stages |
+| 2867 | `extract_env_chdir_cands` | replaced: `shell::env_payloads_bounded` / `scan_env` (`cd DIR && …` payloads) |
+| 3000 | `extract_proc_sub_echo_payloads` | replaced: `shell::code_texts_bounded`'s `<(…)` |
+| 3047 | `extra_readings_from_raw` | replaced: `shell::unwrap_readings_bounded` |
+| 3100 | `extract_env_split_string_be` | replaced: `shell::scan_env`, `expand_unknown_env_cmd` |
+| 3221 | `check_inline_payload_be` | replaced: `shell::lex_depth_fresh` of each payload |
+| 3271, 3277 | `clone_bytes`, `clone_bytes_vec` | replaced: the charge helpers |
+| 3292 | `check_unit_reading` | replaced: `Ctx::check`'s per-unit section |
+| 3591 | `check_unit_assignments_and_redirects` | replaced: `words::raw_words_of` + `Ctx::check`'s redirect loop |
+| 3652 | `check_reading_operands` | replaced: `words::raw_words_of` / `words_of` + `Ctx::check`'s uses loop |
+| 3918 | `check_script_tokens` | replaced: `words::push_script_tokens` |
+| 3956, 3974 | `check_candidate_word`, `check_candidate_word_ex` | replaced: `Sensitive::hit`, `glob_hit`, `is_ssh_dir` + `Ctx::ssh_dir_hit` |
+| 4077 | `is_s8_exempt_be` | replaced: `dev`'s best-effort matching has no S8 (S8 stays P2's exact-model rule, §5) |
+| 4085 | `is_ssh_dir_folded` | replaced: `Sensitive::is_ssh_dir` |
+| 4092 | `glob_hit_budgeted` | replaced: `Sensitive::glob_hit` |
+| 4189–4268 | `ShellGlobBe` (`compile`, `is_match`, `matches_dir_prefix`, `matches_strict_descendant`) | replaced: `deny::ShellGlob` |
+| 4301 | `check_search_glob_best_effort` | replaced: `Ctx::search_glob_hit` + `Ctx::check`'s `glob_escape` patterns (`expand_glob_candidates`, `search_variants_from_cands`, `escape_from_cands`) |
+| 4593, 4604 | `selector_ends_in_parent`, `dir_selector_hit_be` | replaced: `deny::check_escape_variant` / `apply_dotdot` (round 2's finding 3 fix to round 1's rewrite falls away with it) |
+| 4674–5163 | `class_may_match_dot`, `may_be_dot_component`, `widen_pattern_dots_budgeted`, `widen_pattern_slashes_budgeted`, `expand_glob_vars_budgeted`, `expand_glob_candidates_budgeted`, `apply_dotdot_budgeted`, `normalize_glob_variants_budgeted`, `escape_from_cands_budgeted`, `search_variants_from_cands_budgeted` | replaced: the same-named `deny.rs` functions |
+| 5239 | `expand_home_be` | replaced: `words::expand_home` |
+| 5295, 5307 | `join_lexical_bytes`, `lexical_normalize_bytes` | replaced: `words::lexical_resolve`, `normalize` |
+| 5336 | `is_device_word` | replaced: `Ctx::is_device` |
+| 5370 | `diskutil_wipes` | replaced: `Ctx::check`'s `diskutil` arms |
+| 5402, 5439 | `is_known_writer_be`, `is_writer_be` | replaced: `words::is_known_writer`, `is_writer` |
+| 5508 | `force_push_budgeted` | replaced: `force_push` |
+| 5609 | `rm_recursive_budgeted` | replaced: `rm_recursive` |
+| 5634, 5642 | `has_find_exec_flag`, `find_roots_budgeted` | replaced: `shell::find_roots`, `find_exec_units` |
+| 5691 | `find_delete_budgeted` | replaced: `find_delete` |
+| 5714 | `delete_blocked_budgeted` | replaced: `Ctx::delete_blocked` |
+| 5781, 5788 | `parent_bytes`, `basename_bytes` | replaced: the `Path` calls in `Ctx::delete_blocked` |
+| 5799 | `is_shell_folded` | replaced: `shell::is_shell` |
+| 5810 | `is_interpreter_folded` | replaced: `is_interpreter` |
+| 5821 | `is_executor_be` | replaced: `is_executor` |
+| 5828 | `extract_script_flock_c_code` | replaced: `shell::unwrap_reading_steps`'s `flock`/`script` arm |
+| 5899 | `reads_stdin_as_script_budgeted` | replaced: `shell::reads_stdin_as_script` |
+| 5989 | `reads_stdin_as_code_budgeted` | replaced: `reads_stdin_as_code` |
+| 6115 | `extract_shell_c_code` | replaced: `shell::shell_c_codes` |
+| 6161 | `substituted_program_simple` | replaced: `shell::substituted_program` |
+| 6204, 6222, 6267 | `unit_subs_have_downloader`, `sub_string_contains_downloader`, `body_has_downloader` | replaced: `contains_downloader` + `Ctx::check`'s executor-with-downloader arm |
+| 6289 | `is_home_readonly_tool` | deleted: nothing calls it (CR-P5-1 is closed in `classify_home_readonly`) |
+
+#### `v4/evaluate/best_effort/dev_readings.rs`
+
+Everything here was a port of `dev`'s readings, so every item is **replaced**:
+
+| Line | Function | Replaced by |
+|---|---|---|
+| 53 | `charge_str` | the charge helpers in `dev/mod.rs` |
+| 66, 139, 170, 310 | `unescape_one`, `unescape_to`, `format_printf`, `echo_printf_texts` | the same-named `shell.rs` functions |
+| 420 | `skip_construct` | `shell::scan_paren`, `skip_dq`, `scan_backtick`, `scan_dollar_brace` |
+| 470, 481 | `is_word_boundary`, `at_command_position` | `shell::lex_depth_uncached`'s word loop, `opens_body` |
+| 521, 731, 851, 893, 964 | `split_pipelines`, `stage_commands`, `strip_compound_words`, `command_parts`, `cooked` | `shell::lex_depth_uncached` |
+| 968 | `has_substitution` | `shell::has_command_substitution` |
+| 974, 994 | `substitution_outputs`, `expand_substitutions` | `shell::output_texts`, `code_texts_bounded` |
+| 1041 | `maybe_shell` | `shell::maybe_shell` |
+| 1056 | `readings` | `shell::unwrap_readings_bounded` |
+| 1088 | `reads_stdin_code` | `reads_stdin_as_code`, `shell::stdin_code_eff`, `pipe_code_eff` |
+| 1131, 1154, 1169 | `command_sink`, `text_sink`, `stage_outputs` | `shell::lex_depth_uncached`'s stdin and piped texts |
+| 1191 | `push_payload` | `shell::code_texts_bounded`'s `add` |
+| 1215 | `script_commands` | `shell::unwrap_reading_steps`'s `script` arm |
+| 1267 | `extend_cd_context` | `words::walk`'s same-shell levels |
+| 1286, 1301 | `dev_payloads`, `dev_payloads_of_pipeline` | `shell::lex_depth_uncached` |
+| 1555 | `crontab_commands` | `shell::crontab_commands` |
+| 1588 | `shell_quote` | `shell::quote` |
+| 1598–1758 | `mod tests` (7 tests) | removed with the file; the decode tests that pin `dev`'s behaviour are rewritten against the restored functions (see below) |
+
+#### `v4/evaluate.rs` callers
+
+| Caller | Disposition |
+|---|---|
+| `run_best_effort` (P0 stub) | kept (frozen signature), now calls the restored pass over the record's raw texts and units |
+| `evaluate_command` step 4 | kept, rewired to `dev::check_command` |
+| `evaluate_paths`' `check_search_glob_best_effort` | rewired to `dev::check_search` (`search_glob_hit` + escape patterns) |
+| `evaluate_mcp`'s `raw_text_checks` on every string | rewired to `dev::check_path_strings`: `dev`'s pseudo-uses for `path_like` strings only (R2-5) |
+| `evaluate_fetch` | rewired to `dev::check_path_strings` for a `file://` path, as `dev`'s `analyze_with` did |
+| `evaluate_unknown` | rewired to `dev::check_command` per string |
