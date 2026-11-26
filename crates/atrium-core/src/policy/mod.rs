@@ -293,4 +293,8 @@ pub struct SessionGate {
     rules: Arc<dyn RulesSource>,
     /// The policy context each open ticket was evaluated under.
     opened: Mutex<HashMap<String, PolicyContext>>,
+    /// Test-only compute budget limits `(units, allocation bytes)` for each
+    /// call (D-177 item 1); `None` in production, which uses the frozen
+    /// `limits` values.
+    budget_limits: Option<(u64, usize)>,
 }

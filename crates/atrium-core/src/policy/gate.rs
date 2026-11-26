@@ -205,6 +205,7 @@ fn evaluate_sync(
     check: &ToolCheck,
     rules: &[Rule],
     preset: Preset,
+    budget_limits: Option<(u64, usize)>,
 ) -> Result<Evaluated, String> {
     if precheck_too_large(check) {
         return Ok(Evaluated {
@@ -290,7 +291,19 @@ fn evaluate_sync(
         }
     };
 
-    let eval = v4::evaluate::evaluate_call(&input, rules, &protected, &resolver);
+    let eval = match budget_limits {
+        None => v4::evaluate::evaluate_call(&input, rules, &protected, &resolver),
+        Some((units, alloc)) => {
+            let mut budget = ComputeBudget::new(units, alloc);
+            v4::evaluate::evaluate_call_with_budget(
+                &input,
+                rules,
+                &protected,
+                &resolver,
+                &mut budget,
+            )
+        }
+    };
     let unread = v4::evaluate::unread_notice_for_outcome(&eval.outcome);
     let remember_matcher = if unread.is_some() {
         None
@@ -320,6 +333,26 @@ impl SessionGate {
             ledger,
             rules,
             opened: Mutex::new(HashMap::new()),
+            budget_limits: None,
+        }
+    }
+
+    /// Test only (D-177 item 1): a gate whose calls run on a compute budget
+    /// of `units` and `alloc_bytes` instead of the frozen `limits` values, so
+    /// §13's properties 3 and 4 run through the gate. Everything else is
+    /// [`SessionGate::new`]; production never calls this.
+    #[doc(hidden)]
+    pub fn with_budget_limits(
+        config: SessionGateConfig,
+        policy: Arc<dyn PolicyEngine>,
+        ledger: Arc<dyn ApprovalLedger>,
+        rules: Arc<dyn RulesSource>,
+        units: u64,
+        alloc_bytes: usize,
+    ) -> Self {
+        Self {
+            budget_limits: Some((units, alloc_bytes)),
+            ..Self::new(config, policy, ledger, rules)
         }
     }
 
@@ -347,9 +380,10 @@ impl SessionGate {
         let policy = self.policy.clone();
         let check = check.clone();
         let rules = rules.to_vec();
+        let limits = self.budget_limits;
         tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                evaluate_sync(&cfg, policy.as_ref(), &check, &rules, preset)
+                evaluate_sync(&cfg, policy.as_ref(), &check, &rules, preset, limits)
             }))
             .map_err(|_| "internal error while checking".to_string())?
         })

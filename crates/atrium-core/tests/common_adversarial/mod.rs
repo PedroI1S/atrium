@@ -257,6 +257,47 @@ impl Tmp {
     pub fn gate(&self, preset: Preset, rules: Vec<Rule>) -> TestGate {
         self.gate_with("t1", 1, &self.home, preset, rules, None)
     }
+    /// A gate at home whose calls run on a compute budget of `units` and
+    /// `alloc_bytes` (D-177 item 1: `SessionGate::with_budget_limits`).
+    pub fn gate_with_budget(
+        &self,
+        preset: Preset,
+        rules: Vec<Rule>,
+        units: u64,
+        alloc_bytes: usize,
+    ) -> TestGate {
+        let store: Arc<MemStore> = Arc::default();
+        {
+            let mut g = store.0.lock().unwrap();
+            g.current.insert(ThreadId("t1".into()), 1);
+            if !rules.is_empty() {
+                g.rules = rules;
+            }
+        }
+        let ledger: Arc<dyn ApprovalLedger> = Arc::new(Ledger::new(store.clone()));
+        let gate = SessionGate::with_budget_limits(
+            SessionGateConfig {
+                thread: ThreadId("t1".into()),
+                incarnation: 1,
+                cwd: self.home.clone(),
+                home: self.home.clone(),
+                atrium_data_paths: vec![self.home.join(".local/share/atrium")],
+                atrium_protected_paths: vec![self.home.join(".config/atrium")],
+                preset,
+                provider: Provider::Claude,
+            },
+            Arc::new(DefaultPolicy::new()),
+            ledger.clone(),
+            Arc::new(MemRules(store.clone())),
+            units,
+            alloc_bytes,
+        );
+        TestGate {
+            gate,
+            ledger,
+            store,
+        }
+    }
     /// A gate at home whose Atrium-protected paths also include `extra`
     /// (the daemon protects its own executable, for example).
     pub fn gate_protecting(&self, preset: Preset, extra: Vec<PathBuf>) -> TestGate {

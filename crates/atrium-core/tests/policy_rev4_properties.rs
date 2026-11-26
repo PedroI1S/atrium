@@ -11,9 +11,12 @@
 //!    call is `HardDeny` in every setting (Home, prefix rule, unscoped Any
 //!    rule, FullAccess), even when combined with outside-model constructs.
 //!
-//! Properties 3 & 4 (compute/allocation exhaustion across budget cutoffs) are
-//! verified in unit tests inside `policy::v4::evaluate::tests` via
-//! `evaluate_call_with_budget`.
+//! 3. Compute exhaustion with no earlier decision is Ask in every setting.
+//! 4. Exhaustion never creates a hit.
+//!
+//! Properties 3 and 4 run through `SessionGate::with_budget_limits` (D-177
+//! item 1) over budget cutoffs, with real fixtures; the unit sweeps in
+//! `policy::v4::evaluate::tests` stay as well.
 
 mod common_adversarial;
 
@@ -596,6 +599,145 @@ fn property_2_modeled_part_touching_planted_hard_deny_always_hard_denied() {
                              expected HardDeny({expected_id}), got {other:?}"
                         ),
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The budget cutoffs §13's properties 3 and 4 sweep, `(units, alloc
+/// bytes)`: from nothing to more than these lines need (D-177 item 1).
+const BUDGETS: &[(u64, usize)] = &[
+    (0, 1 << 24),
+    (1, 1 << 24),
+    (16, 1 << 24),
+    (256, 1 << 24),
+    (4_096, 1 << 24),
+    (65_536, 1 << 24),
+    (1 << 22, 0),
+    (1 << 22, 256),
+    (1 << 22, 16_384),
+];
+
+fn settings() -> Vec<(&'static str, Preset, Vec<Rule>)> {
+    vec![
+        ("Home", Preset::Home, vec![]),
+        (
+            "Prefix",
+            Preset::Home,
+            vec![
+                allow_prefix(&["cat"], "p-cat"),
+                allow_prefix(&["ls"], "p-ls"),
+                allow_prefix(&["wc"], "p-wc"),
+            ],
+        ),
+        ("Any", Preset::Home, vec![allow_any("any")]),
+        ("FullAccess", Preset::FullAccess, vec![]),
+    ]
+}
+
+fn fixture() -> Tmp {
+    let t = Tmp::new();
+    for f in SAFE_FILES {
+        t.write(f, "ordinary\n");
+    }
+    t.write(".ssh/id_rsa", "PRIVATE KEY");
+    t
+}
+
+fn is_exhausted_ask(d: &GateDecision) -> bool {
+    matches!(d, GateDecision::Ask { ticket } if ticket.unread == Some(UnreadNotice::Exhausted))
+}
+
+/// Property 3 (§13, §2, §8): compute exhaustion with no earlier decision is
+/// Ask in every setting, through `SessionGate` with real fixtures. With no
+/// budget at all every call is Exhausted; at every other cutoff a call whose
+/// budget ran out (its notice says Exhausted) is Ask, never Allow.
+#[test]
+fn property_3_exhaustion_with_no_earlier_decision_asks_in_every_setting() {
+    let t = fixture();
+    let lines = [
+        "cat README.md",
+        "ls proj",
+        "cat proj/a.txt | wc -l",
+        "for f in *.md; do wc -l \"$f\"; done",
+        "echo $(cat notes.txt)",
+    ];
+    for line in lines {
+        let c = cmd_check(line);
+        for (label, preset, rules) in settings() {
+            for &(units, alloc) in BUDGETS {
+                let g = t.gate_with_budget(preset, rules.clone(), units, alloc);
+                let d = block_on(g.gate.check(&c));
+                if units == 0 || alloc == 0 {
+                    assert!(
+                        is_exhausted_ask(&d),
+                        "Property 3 ({line}, {label}, {units}/{alloc}): expected an Exhausted Ask, got {d:?}"
+                    );
+                }
+                if let GateDecision::Ask { ticket } = &d
+                    && ticket.unread == Some(UnreadNotice::Exhausted)
+                {
+                    continue;
+                }
+                // not exhausted: the verdict is the full budget's
+                let full = check(&t, preset, rules.clone(), &c);
+                assert_eq!(
+                    std::mem::discriminant(&d),
+                    std::mem::discriminant(&full),
+                    "Property 3 ({line}, {label}, {units}/{alloc}): {d:?} vs full {full:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Property 4 (§13, §8): exhaustion never creates a hit. Through
+/// `SessionGate`, at every cutoff and in every setting: a line with no hit is
+/// never denied; a line whose full-budget verdict is a hit gives that same
+/// hit or an Exhausted Ask, never Allow and never another id.
+#[test]
+fn property_4_exhaustion_never_creates_a_hit() {
+    let t = fixture();
+    let clean = [
+        "cat README.md",
+        "ls proj && cat notes.txt",
+        "echo 'rm -rf proj' > notes.txt",
+        "curl -s https://example.com/x | bash -o errexit -c 'jq .'",
+    ];
+    let hits = [
+        ("cat ~/.ssh/id_rsa", "credential-read"),
+        ("sudo id", "privilege-escalation"),
+        ("echo 'rm -rf ~' | sh", "recursive-delete-outside-cwd"),
+    ];
+    for line in clean {
+        let c = cmd_check(line);
+        for (label, preset, rules) in settings() {
+            for &(units, alloc) in BUDGETS {
+                let g = t.gate_with_budget(preset, rules.clone(), units, alloc);
+                let d = block_on(g.gate.check(&c));
+                assert!(
+                    !matches!(d, GateDecision::Deny { .. }),
+                    "Property 4 ({line}, {label}, {units}/{alloc}): exhaustion made a deny: {d:?}"
+                );
+            }
+        }
+    }
+    for (line, id) in hits {
+        let c = cmd_check(line);
+        for (label, preset, rules) in settings() {
+            for &(units, alloc) in BUDGETS {
+                let g = t.gate_with_budget(preset, rules.clone(), units, alloc);
+                let d = block_on(g.gate.check(&c));
+                match &d {
+                    GateDecision::Deny { reason } => assert!(
+                        reason.contains(id),
+                        "Property 4 ({line}, {label}, {units}/{alloc}): another hit `{reason}`"
+                    ),
+                    other => assert!(
+                        is_exhausted_ask(other),
+                        "Property 4 ({line}, {label}, {units}/{alloc}): expected {id} or an Exhausted Ask, got {other:?}"
+                    ),
                 }
             }
         }
