@@ -889,11 +889,16 @@ fn group_exists(pgid: u32) -> bool {
 const LEAVE_GROUP_HELPER_ENV: &str = "ATRIUM_SUPERVISE_LEAVE_GROUP_HELPER";
 
 /// In helper mode (the env var set), this test binary is the provider leader:
-/// it moves itself out of the group `spawn_group` gave it, prints `LEFT <pgid>`
-/// and sleeps. A process-group leader can't `setsid` (`EPERM`) and
-/// `setpgid(0, 0)` would keep it in its own group, so it joins a new group
-/// made by a short-lived child of its own, which it then kills and reaps.
-/// Without the env var this test does nothing.
+/// it waits for one byte on stdin, moves itself out of the group `spawn_group`
+/// gave it, prints `LEFT <pgid>` and sleeps. A process-group leader can't
+/// `setsid` (`EPERM`) and `setpgid(0, 0)` would keep it in its own group, so it
+/// joins a new group made by a short-lived child of its own, which it then
+/// kills and reaps. Without the env var this test does nothing.
+///
+/// The byte is the start signal. The test sends it only after `spawn_group`
+/// has returned, that is, after `spawn_group` has checked that the child leads
+/// its own group. Without it, a helper that left its group before that check
+/// ran (likely under load) made `spawn_group` rightly refuse it (N19).
 #[test]
 fn helper_leader_leaves_its_group() {
     use std::os::unix::process::CommandExt;
@@ -901,6 +906,11 @@ fn helper_leader_leaves_its_group() {
     if std::env::var_os(LEAVE_GROUP_HELPER_ENV).is_none() {
         return;
     }
+    // Block until the test says `spawn_group` is done with this process. EOF
+    // (the test died without sending the byte) is a failure, not a go.
+    let mut start = [0u8; 1];
+    std::io::Read::read_exact(&mut std::io::stdin().lock(), &mut start)
+        .expect("helper: read the start byte from stdin");
     let mut kid = std::process::Command::new("sleep")
         .arg("60")
         .process_group(0)
@@ -935,14 +945,29 @@ fn leave_group_command() -> Command {
         .arg("--nocapture")
         .arg("--quiet")
         .env(LEAVE_GROUP_HELPER_ENV, "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     cmd
 }
 
-/// Reads stdout up to `LEFT <pgid>` and checks the leader really moved.
+/// How long the old group may take to disappear after the leader left it.
+/// XNU frees the old process group after the leader's `setpgid` returns, so
+/// `kill(-old_pgid, 0)` can still find it for a moment (N19).
+const OLD_GROUP_GONE_TIMEOUT: Duration = Duration::from_secs(2);
+const OLD_GROUP_GONE_POLL: Duration = Duration::from_millis(10);
+
+/// Call only after `spawn_group` returned. Sends the helper its start byte,
+/// reads stdout up to `LEFT <pgid>`, checks the leader really moved, and waits
+/// (bounded) for the old group to be gone.
 async fn wait_until_left(sup: &mut atrium_host::supervise::SupervisedChild) -> u32 {
+    let mut stdin = sup.child.stdin.take().expect("helper stdin");
+    stdin
+        .write_all(b"g")
+        .await
+        .expect("write the start byte to the helper");
+    stdin.flush().await.expect("flush the start byte");
+    drop(stdin);
     let stdout = sup.child.stdout.take().expect("stdout");
     let mut lines = BufReader::new(stdout).lines();
     let new_pgid: u32 = loop {
@@ -961,10 +986,16 @@ async fn wait_until_left(sup: &mut atrium_host::supervise::SupervisedChild) -> u
         .unwrap()
         .expect("leader alive after leaving");
     assert_eq!(live.pgid, new_pgid, "the leader must be in its new group");
-    assert!(
-        !group_exists(old_pgid),
-        "the old group must hold nobody now"
-    );
+    let deadline = std::time::Instant::now() + OLD_GROUP_GONE_TIMEOUT;
+    while group_exists(old_pgid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the old group {old_pgid} still had a member {OLD_GROUP_GONE_TIMEOUT:?} after \
+             the leader {} moved to group {new_pgid}",
+            sup.identity.pid
+        );
+        tokio::time::sleep(OLD_GROUP_GONE_POLL).await;
+    }
     new_pgid
 }
 
