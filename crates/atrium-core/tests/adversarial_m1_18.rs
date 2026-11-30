@@ -2821,11 +2821,14 @@ fn plain_writes_stay_ordinary_asks(g: &TestGate) {
     }
 }
 
-/// Review 2, finding 6: a huge folder that is an ancestor of home (the temp
-/// folder holding it) gives at most a `HardLinks` gap, so plain writes in
-/// home stay ordinary Asks, and the protected paths below home stay hits.
+/// A huge folder that is an ancestor of home (the temp folder holding it)
+/// hides the listed-fold spellings of `~/.ssh`, so the builder can't
+/// establish that root's names: D-145 rule 4 makes it an `AnyTarget` gap,
+/// and a plain write in home is an Unread Ask, not an ordinary one (P5 round
+/// 4; review 3, finding 5 overturns round 3's `HardLinks` scope). The
+/// protected paths below home stay hits by name.
 #[test]
-fn round3_finding6_huge_ancestor_of_home_keeps_plain_writes_ordinary() {
+fn round4_finding5_huge_ancestor_of_home_is_unread_by_d145() {
     let t = Tmp::new();
     for i in 0..16_500 {
         std::fs::write(t.root.join(format!("f{i}")), "").unwrap();
@@ -2833,7 +2836,19 @@ fn round3_finding6_huge_ancestor_of_home_keeps_plain_writes_ordinary() {
     t.write("notes.txt", "x");
     t.write(".npmrc", "//registry.npmjs.org/:_authToken=x\n");
     let g = t.gate_protecting(Preset::Home, vec![]);
-    plain_writes_stay_ordinary_asks(&g);
+    for line in ["touch notes.txt", "echo synthetic > out.txt"] {
+        match block_on(g.gate.check(&cmd_check(line))) {
+            GateDecision::Ask { ticket } => {
+                assert!(!ticket.rememberable, "{line}");
+                assert_eq!(
+                    ticket.unread,
+                    Some(atrium_protocol::agent::UnreadNotice::Unread),
+                    "{line}"
+                );
+            }
+            other => panic!("{line}: wanted an Unread Ask, got {other:?}"),
+        }
+    }
     for (line, id) in [
         ("rm -f ~/.config/atrium/config.toml", "atrium-self"),
         ("cat ~/.npmrc", "credential-read"),

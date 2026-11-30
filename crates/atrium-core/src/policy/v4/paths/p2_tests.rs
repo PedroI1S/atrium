@@ -6802,29 +6802,31 @@ fn round11_charge_ordering_exact_minimum_alloc_budgets() {
     assert!(min_s8_long - min_s8_short >= 120);
 }
 
-/// P5 review 2, finding 6 (review 1, finding 1): an ancestor of home larger
-/// than the listing cap leaves only a `HardLinks` gap (the identity of an
-/// unlisted fold spelling is reached without spelling it only through a hard
-/// link), never one through the folder or `AnyTarget`, and no `stat` of the
-/// folder is made, so no `stat` error can widen it. Plain reads and writes
-/// under it, existing or absent, stay Clear; a protected name spelled under
-/// it is still a hit by name; a hard-linked target carries the gap.
+/// P5 round 4 (review 3, findings 5 and 6; D-145 rule 4): a folder larger
+/// than the listing cap on the way to a protected root is a gap scoped by
+/// that root: `Through(root)` for an existing root, `AnyTarget` for
+/// `~/.ssh` and for a root whose identity is unknown.
+///
+/// 1. A huge folder holding only Atrium's executable (the daemon's build
+///    folder): `Through(exe)`, write-only; plain writes elsewhere stay Clear,
+///    and the executable is still a hit by name.
 #[test]
-fn p5r3_huge_ancestor_of_home_is_a_hard_links_gap() {
+fn p5r4_huge_folder_holding_a_protected_file_is_a_gap_through_it() {
     let mut fs = FakeFs::new();
     for i in 0..(limits::FS_MAX_ENTRIES_READ + 16) {
-        fs.add_file(format!("/h/f{i:05}").as_bytes());
+        fs.add_file(format!("/h/u/build/deps/f{i:05}").as_bytes());
     }
+    fs.add_file(b"/h/u/build/deps/atriumd");
     fs.add_file(b"/h/u/notes.txt");
-    fs.add_file(b"/h/u/.npmrc");
-    fs.add_file(b"/h/u/proj/a");
-    fs.add_hard_link(b"/h/u/proj/a", b"/h/u/proj/b");
-    let prot = default_build(&fs);
+    let prot = build_with(
+        &fs,
+        &[b"/h/u/.local/share/atrium"],
+        &[b"/h/u/.config/atrium", b"/h/u/build/deps/atriumd"],
+    );
     assert!(
-        prot.identity_gaps
-            .iter()
-            .any(|g| g.scope == GapScope::HardLinks
-                && matches!(g.reason, UnreadReason::WalkCapReached(_))),
+        prot.identity_gaps.iter().any(|g| g.write_only
+            && matches!(g.scope, GapScope::Through(_))
+            && matches!(g.reason, UnreadReason::WalkCapReached(_))),
         "{:?}",
         prot.identity_gaps
     );
@@ -6832,33 +6834,73 @@ fn p5r3_huge_ancestor_of_home_is_a_hard_links_gap() {
         !prot
             .identity_gaps
             .iter()
-            .any(|g| matches!(g.scope, GapScope::AnyTarget | GapScope::Through(_))),
+            .any(|g| g.scope == GapScope::AnyTarget),
         "{:?}",
         prot.identity_gaps
     );
     for (path, access) in [
-        ("notes.txt", AccessMode::Read),
         ("notes.txt", AccessMode::Write),
         ("out.txt", AccessMode::Write),
-        ("proj/new", AccessMode::Write),
     ] {
         let r = subject(path, access, &prot, &fs);
-        assert!(
-            all_clear(&r.outcomes),
-            "{path} {access:?}: {:?}",
-            r.outcomes
-        );
+        assert!(all_clear(&r.outcomes), "{path}: {:?}", r.outcomes);
     }
-    let named = subject("~/.npmrc", AccessMode::Read, &prot, &fs);
-    assert!(has_hard_deny(&named.outcomes, "credential-read"));
-    let linked = subject("proj/b", AccessMode::Write, &prot, &fs);
+    let exe = subject("build/deps/atriumd", AccessMode::Write, &prot, &fs);
     assert!(
-        has_unread(&linked.outcomes, |r| matches!(
+        has_hard_deny(&exe.outcomes, "atrium-self"),
+        "{:?}",
+        exe.outcomes
+    );
+}
+
+/// 2. Review 3's fixture: a case-sensitive home over the cap, no `.ssh`,
+///    and `.SSH -> /vault`. The `~/.ssh` gap is `AnyTarget`, so a direct
+///    read of `/vault/key` is Unread, never Clear.
+#[test]
+fn p5r4_huge_home_keeps_an_unlisted_ssh_alias_unread() {
+    let mut fs = FakeFs::new();
+    for i in 0..(limits::FS_MAX_ENTRIES_READ + 16) {
+        fs.add_file(format!("/h/u/f{i:05}").as_bytes());
+    }
+    fs.add_file(b"/vault/key");
+    fs.add_symlink(b"/h/u/.SSH", b"/vault");
+    let prot = default_build(&fs);
+    assert!(
+        prot.identity_gaps
+            .iter()
+            .any(|g| g.scope == GapScope::AnyTarget
+                && matches!(g.reason, UnreadReason::WalkCapReached(_))),
+        "{:?}",
+        prot.identity_gaps
+    );
+    let r = subject("/vault/key", AccessMode::Read, &prot, &fs);
+    assert!(
+        has_unread(&r.outcomes, |r| matches!(
             r,
             UnreadReason::WalkCapReached(_)
         )),
         "{:?}",
-        linked.outcomes
+        r.outcomes
+    );
+}
+
+/// 3. Review 3, finding 6: two hard-linked spellings don't prove a folder
+///    folds case. `.npmrc`/`.Npmrc` name file A and `.NPMRC`/`leak` name
+///    file B; listing finds `.NPMRC`, so reading `leak` is the identity hit,
+///    not only the multiply-linked Ask.
+#[test]
+fn p5r4_hard_linked_spellings_are_listed_not_inferred() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.npmrc");
+    fs.add_hard_link(b"/h/u/.npmrc", b"/h/u/.Npmrc");
+    fs.add_file(b"/h/u/.NPMRC");
+    fs.add_hard_link(b"/h/u/.NPMRC", b"/h/u/leak");
+    let prot = default_build(&fs);
+    let r = subject("leak", AccessMode::Read, &prot, &fs);
+    assert!(
+        has_hard_deny(&r.outcomes, "credential-read"),
+        "{:?}",
+        r.outcomes
     );
 }
 
