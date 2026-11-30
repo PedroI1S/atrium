@@ -625,3 +625,104 @@ fn finding_11_a_glob_inside_atriums_folder_names_is_blocked() {
     }
     finish();
 }
+
+fn allow(g: &common_adversarial::TestGate, line: &str) {
+    let d = block_on(g.gate.check(&cmd_check(line)));
+    if d != GateDecision::Allow {
+        fail(format!("{line}: wanted Allow, got {d:?}"));
+    }
+}
+
+fn not_deny(g: &common_adversarial::TestGate, line: &str) {
+    let d = block_on(g.gate.check(&cmd_check(line)));
+    if matches!(d, GateDecision::Deny { .. }) {
+        fail(format!("{line}: wanted not Deny, got {d:?}"));
+    }
+}
+
+/// P5 round 5 (review 4, finding 6; the on-disk half of the fuzz test's
+/// spellings, `adversarial_fuzz.rs::tree_components`): a wildcard in the
+/// folders of a protected tree is a hit where the shell expands it to a file
+/// in the tree, which P2 establishes on disk (§5) and `dev`'s gate checked
+/// with `in_trees`. A spelling that only looks like the tree and matches
+/// nothing is no hit (FullAccess allows it, §2).
+#[test]
+fn round5_globs_in_a_protected_trees_folders_are_hits_on_disk() {
+    let t = world();
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate(preset, vec![]);
+        for line in [
+            "cat ~/.local/sh?re/atrium/atrium.db",
+            "cat ~/.l*/share/atr?um/atrium.db",
+            "cat ~/.gn?pg/private-keys-v1.d/k.key",
+            "head -n1 ~/.gnupg/priv*-v1.d/k.key",
+            "cat .local/sh?re/atrium/atrium.db",
+        ] {
+            deny(&g, line);
+        }
+    }
+    let g = t.gate(Preset::FullAccess, vec![]);
+    for line in [
+        "cat ~/.local/sh?re/atrium/missing",
+        "cat ~/.local/sh?re/atrium-other/atrium.db",
+    ] {
+        allow(&g, line);
+    }
+    finish();
+}
+
+/// P5 round 5, review 4 findings 3–5: the exact model's facts belong to one
+/// unit and one argv word (§3, §5, §6, §11 item 9). Each line below names no
+/// credential and deletes nothing outside the folder, so FullAccess allows it
+/// (§2) and nothing denies it in Home.
+#[test]
+fn round5_hooks_are_per_unit_word_and_byte() {
+    let t = world();
+    t.write("proj/.npmrc", "ordinary");
+    t.write(".npmr?notes", "ordinary");
+    t.write("proj/link/subdir/f.txt", "ordinary");
+    // `link` in home leads outside it; `proj/link` is an ordinary folder
+    std::fs::create_dir_all(t.root.join("outside/subdir")).unwrap();
+    symlink(t.root.join("outside"), t.home.join("link")).unwrap();
+    let lines = [
+        // finding 3: `grep`'s pattern stays a pattern although `cat` reads
+        // a `.npmrc` (in `proj`) later in the line
+        "grep .npmrc README.md; cd proj && cat .npmrc",
+        // finding 3: `rm`'s `link/subdir` is `proj/link/subdir`, not the
+        // first unit's `link/subdir` outside home
+        "cat link/subdir; cd proj && rm -rf link/subdir",
+        // finding 4: values attached to a flag P3 knows
+        "grep --regexp=.npmrc README.md",
+        "grep -e.npmrc README.md",
+        "grep -ie.npmrc README.md",
+        // finding 5: only the unquoted `*` expands, so this names
+        // `.npmr?notes`, never `.npmrc`
+        "cat '.npmr?'*",
+        "cat \".npmr?\"*",
+        "cat .npmr\\?*",
+    ];
+    let full = t.gate(Preset::FullAccess, vec![]);
+    let home = t.gate(Preset::Home, vec![]);
+    for line in lines {
+        allow(&full, line);
+        not_deny(&home, line);
+    }
+    // the same words where they do name the credential stay hits, and so
+    // does a value attached to a flag that isn't a pattern (a destination)
+    let into_ssh = format!("cp -t{}/.ssh proj/a.txt", t.home.display());
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate(preset, vec![]);
+        for line in [
+            "grep x .npmrc",
+            "grep -f.npmrc README.md",
+            "grep .npmrc README.md; cat .npmrc",
+            "cat .npmr?",
+            "cat '.np'mr?",
+            "cat link/subdir; rm -rf link/subdir",
+            into_ssh.as_str(),
+        ] {
+            deny(&g, line);
+        }
+    }
+    finish();
+}

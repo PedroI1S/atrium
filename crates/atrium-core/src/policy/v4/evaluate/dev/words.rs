@@ -15,7 +15,7 @@ use crate::policy::model::ComputeBudget;
 use super::shell::{Compound, Join, Unit, base, own};
 use super::{spent, spent_alloc};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Role {
     Read,
     /// Known to write (redirects, `rm`, `cp`, `of=`, …).
@@ -51,6 +51,22 @@ pub(super) struct Use {
     pub(super) unit: usize,
     /// One resolution per cwd candidate.
     pub(super) paths: Vec<PathBuf>,
+    /// The argv word of the unit (`seg.argv`) the word came from (P5 round
+    /// 5; review 4, findings 3 and 4): the rev 4 hooks are looked up per
+    /// unit and per argv word, not per spelling.
+    pub(super) src: Src,
+}
+
+/// Where a [`Use`]'s word came from in its unit (P5 round 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Src {
+    /// `seg.argv[k]` itself (after brace expansion).
+    Argv(usize),
+    /// A value read out of `seg.argv[k]`: a suffix of a short-flag cluster
+    /// (`-e.npmrc`), the value of `--flag=value`, or of `key=value`.
+    FromArgv(usize),
+    /// An assignment, a redirect target, or a token of a `sed`/`awk` script.
+    Other,
 }
 
 #[derive(Debug, Default)]
@@ -554,16 +570,16 @@ fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
 }
 
 /// Words that name paths, in the order the gate and the engine both use.
-fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<(String, Role)> {
+fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> {
     let mut out = vec![];
-    for (w, role) in raw_words_of(unit, m) {
+    for (w, role, src) in raw_words_of(unit, m) {
         match brace_expand(&w, m) {
             Some(v) => {
                 for e in v {
                     if super::grow(&mut out, m) {
                         return out;
                     }
-                    out.push((e, role));
+                    out.push((e, role, src));
                 }
             }
             None => {
@@ -585,7 +601,7 @@ fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<(Str
 fn push_script_tokens(
     script: &str,
     role: Role,
-    out: &mut Vec<(String, Role)>,
+    out: &mut Vec<(String, Role, Src)>,
     m: &mut ComputeBudget,
 ) {
     for tok in script.split_whitespace().take(64) {
@@ -597,18 +613,18 @@ fn push_script_tokens(
             if super::grow(out, m) {
                 return;
             }
-            out.push((own(t, m), role));
+            out.push((own(t, m), role, Src::Other));
         }
     }
 }
 
-fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
+fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> {
     let mut out = vec![];
     for (_, v) in &unit.seg.assignments {
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(v, m), Role::Read));
+        out.push((own(v, m), Role::Read, Src::Other));
     }
     let role = if is_known_writer(&unit.eff, m) {
         Role::Write
@@ -631,7 +647,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(w, m), Role::Read));
+                out.push((own(w, m), Role::Read, Src::Argv(0)));
             }
             continue;
         }
@@ -640,7 +656,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), role));
+                out.push((own(v, m), role, Src::FromArgv(idx)));
                 if script_cmd {
                     push_script_tokens(v, role, &mut out, m);
                 }
@@ -666,7 +682,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
                     if super::grow(&mut out, m) {
                         return out;
                     }
-                    out.push((rest.to_string(), role));
+                    out.push((rest.to_string(), role, Src::FromArgv(idx)));
                     if script_cmd {
                         push_script_tokens(rest, role, &mut out, m);
                     }
@@ -676,7 +692,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
             if super::grow(&mut out, m) {
                 return out;
             }
-            out.push((own(w, m), role));
+            out.push((own(w, m), role, Src::Argv(idx)));
             if script_cmd {
                 push_script_tokens(w, role, &mut out, m);
             }
@@ -688,7 +704,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), r));
+                out.push((own(v, m), r, Src::FromArgv(idx)));
             }
         }
     }
@@ -703,7 +719,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(&r.target, m), role));
+        out.push((own(&r.target, m), role, Src::Other));
     }
     out
 }
@@ -1042,7 +1058,7 @@ pub(super) fn walk(
                 return w;
             }
             w.unit_cwd.push(CwdState::Known(vec![start.to_path_buf()]));
-            for (word, role) in words_of(unit, &mut w.overflow, m) {
+            for (word, role, src) in words_of(unit, &mut w.overflow, m) {
                 let e = expand_home(&word, home, start, m);
                 if !Path::new(&e).is_absolute() {
                     continue;
@@ -1057,6 +1073,7 @@ pub(super) fn walk(
                     return w;
                 }
                 w.uses.push(Use {
+                    src,
                     word,
                     role,
                     unit: i,
@@ -1210,7 +1227,7 @@ pub(super) fn walk(
         } else {
             CwdState::Known(c)
         });
-        for (word, role) in words_of(unit, &mut w.overflow, m) {
+        for (word, role, src) in words_of(unit, &mut w.overflow, m) {
             let paths: Vec<PathBuf> = lv
                 .cands
                 .iter()
@@ -1225,6 +1242,7 @@ pub(super) fn walk(
                 return w;
             }
             w.uses.push(Use {
+                src,
                 word,
                 role,
                 unit: i,

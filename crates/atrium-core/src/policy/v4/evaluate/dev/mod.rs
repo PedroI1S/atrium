@@ -41,7 +41,7 @@ use crate::policy::model::{
 use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
-pub(crate) use deny::Hooks;
+pub(crate) use deny::{GlobExpand, Hooks, WordGlob, WordHook};
 
 /// Charges `n` units of work before it runs (§8). `true` once the budget is
 /// spent: the caller stops.
@@ -213,6 +213,56 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
     })
 }
 
+/// The units of the raw texts' finished analyses, by argv (P5 round 5,
+/// timing). A P1 unit that reads exactly as one of them (same assignments,
+/// argv, redirects, effective argv and other readings) and is not in a
+/// pipeline adds nothing to the P1 pass: P1's units are read with
+/// `WalkOpts::fixed_cwd`, which checks the subset of that unit's checks that
+/// doesn't depend on the working directory (its absolute and `~` words, the
+/// same paths from every directory), and the raw analysis already ran all of
+/// them on the same words, roles and hooks (the hooks are looked up by the
+/// effective argv), and more (its relative words, its delete targets from
+/// every directory). Units in a pipeline stay, since the pipe-to-shell check
+/// reads the units around them, which P1 may have grouped differently.
+struct RawUnits<'a> {
+    by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>>,
+}
+
+impl<'a> RawUnits<'a> {
+    fn of(analyses: &'a [deny::Analysis], m: &mut ComputeBudget) -> Self {
+        let mut by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>> =
+            std::collections::HashMap::new();
+        for a in analyses {
+            for u in &a.units {
+                // hashing the argv reads it once; one slot per unit
+                if spent(m, strings_bytes(&u.seg.argv)) || spent_alloc(m, 64) {
+                    return Self {
+                        by_argv: std::collections::HashMap::new(),
+                    };
+                }
+                by_argv.entry(u.seg.argv.as_slice()).or_default().push(u);
+            }
+        }
+        Self { by_argv }
+    }
+
+    fn covers(&self, c: &shell::Unit, m: &mut ComputeBudget) -> bool {
+        if c.pipe != 0 || c.seg.piped || c.grouped {
+            return false;
+        }
+        if spent(m, strings_bytes(&c.seg.argv)) {
+            return false;
+        }
+        let Some(raw) = self.by_argv.get(c.seg.argv.as_slice()) else {
+            return false;
+        };
+        raw.iter().any(|r| {
+            // each comparison reads both units once
+            !spent(m, shell::unit_bytes(c)) && r.seg == c.seg && r.eff == c.eff && r.alt == c.alt
+        })
+    }
+}
+
 /// The best-effort pass for command text: `dev`'s analysis of each raw text
 /// (`line`s: the command line, or each string of an Unknown subject), from
 /// `start_cwd`, and of P1's tolerant `units`.
@@ -241,6 +291,8 @@ pub(super) fn check_command(
         search: None,
         hooks,
     };
+    // the raw texts' analyses that ran to the end, for the P1 pass below
+    let mut checked: Vec<deny::Analysis> = vec![];
     for line in lines {
         if m.is_exhausted() {
             break;
@@ -270,14 +322,26 @@ pub(super) fn check_command(
         };
         let ids = deny::hard_deny(&facts, &a, &s, m);
         record(ids, out, m)?;
+        // (an overflowing analysis was replaced above, with no units)
+        if !m.is_exhausted() && !a.units.is_empty() {
+            checked.push(a);
+        }
     }
     if !units.is_empty() && !m.is_exhausted() {
+        let seen = RawUnits::of(&checked, m);
         let mut conv = Vec::with_capacity(units.len().min(shell::MAX_UNITS + 1));
         for u in units.iter().take(shell::MAX_UNITS + 1) {
             match convert(u, m) {
-                Some(c) => conv.push(c),
+                Some(c) => {
+                    if !seen.covers(&c, m) {
+                        conv.push(c);
+                    }
+                }
                 None => return finish(m),
             }
+        }
+        if conv.is_empty() {
+            return finish(m);
         }
         let a = deny::analyze_units(conv, &start, &home, m);
         if !a.overflow {

@@ -5,7 +5,7 @@ mod dev;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use atrium_protocol::agent::{ToolKind, UnreadNotice};
 use atrium_protocol::policy::{HARD_DENY_DEFAULTS, Preset, Rule, ToolSubject};
@@ -691,21 +691,29 @@ fn evaluate_command(
 
     // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
     //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
-    //    (P5 round 4).
-    let hooks = command_hooks(&parsed.units, &effects, &targets, budget);
-    if !budget.is_exhausted()
-        && let Err(e) = dev::check_command(
-            &parsed.best_effort.raw_texts,
-            &parsed.best_effort.units,
-            &effective_start_cwd,
-            input.check.kind,
-            protected,
-            &hooks,
-            budget,
-            &mut outcome.parts,
-        )
+    //    (P5 rounds 4 and 5).
     {
-        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        let expander = P2Expand {
+            resolver,
+            caps: std::cell::RefCell::new(&mut *fs_caps),
+            home: &protected.home,
+        };
+        let mut hooks: dev::Hooks<'_> = command_hooks(&parsed.units, &effects, &targets, budget);
+        hooks.expand = Some(&expander);
+        if !budget.is_exhausted()
+            && let Err(e) = dev::check_command(
+                &parsed.best_effort.raw_texts,
+                &parsed.best_effort.units,
+                &effective_start_cwd,
+                input.check.kind,
+                protected,
+                &hooks,
+                budget,
+                &mut outcome.parts,
+            )
+        {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
     }
 
     // 5. P3: evaluate rules (a winning Deny decides even past exhaustion,
@@ -767,20 +775,19 @@ fn evaluate_command(
     }
 }
 
-/// The rev 4 facts the restored `dev` matching keeps (P5 round 4; review 3,
-/// findings 2, 3 and 4), from the exact model's units, P3's operand roles
-/// and P2's targets. Charged as built (§8); on exhaustion what was built so
+/// The rev 4 facts the restored `dev` matching keeps (P5 rounds 4 and 5;
+/// review 3, findings 2–4; review 4, findings 3–6), from the exact model's
+/// units, P3's operand roles and P2's targets, per unit and per argv word
+/// (`dev::Hooks`). Charged as built (§8); on exhaustion what was built so
 /// far is returned (the pass then stops on the spent budget).
 fn command_hooks(
     units: &[CommandUnit],
     effects: &[ToolEffects],
     targets: &[Target],
     budget: &mut ComputeBudget,
-) -> dev::Hooks {
+) -> dev::Hooks<'static> {
     use crate::policy::model::ValueRole;
     let mut hooks = dev::Hooks::default();
-    let mut path_words: HashSet<String> = HashSet::new();
-    let mut unquoted_glob: HashSet<String> = HashSet::new();
     let word_string = |w: &crate::policy::model::Word, budget: &mut ComputeBudget| {
         let b = w.literal_bytes();
         budget
@@ -789,77 +796,270 @@ fn command_hooks(
             .ok()
             .map(|()| String::from_utf8_lossy(b).into_owned())
     };
+    let path_of = |b: &[u8], budget: &mut ComputeBudget| {
+        budget
+            .charge_alloc(b.len() + 32)
+            .ok()
+            .map(|()| std::path::PathBuf::from(&*String::from_utf8_lossy(b)))
+    };
+    // each unit's argv as text and its words' facts, in `units` order
+    let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
+    let mut at: HashMap<UnitIndex, usize> = HashMap::new();
     for (u, e) in units.iter().zip(effects) {
-        for (k, w) in u.argv.iter().enumerate().skip(1) {
+        if budget
+            .charge_alloc(u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 24) + 64)
+            .is_err()
+        {
+            return hooks;
+        }
+        let mut argv = Vec::with_capacity(u.argv.len());
+        let mut words = Vec::with_capacity(u.argv.len());
+        for (k, w) in u.argv.iter().enumerate() {
             let Some(s) = word_string(w, budget) else {
                 return hooks;
             };
-            // §3 provenance: glob characters that are all quoted or escaped
-            if s.contains(['*', '?', '[']) {
-                if w.has_unquoted_glob() {
-                    unquoted_glob.insert(s.clone());
-                } else {
-                    hooks.quoted_literal.insert(s.clone());
-                }
-            }
-            // §11 item 9: pattern, text, ref and member operands
-            let non_path = matches!(
-                e.roles.get(k),
-                Some(
-                    OperandRole::Pattern
+            // §11 item 9: pattern, text, ref and member operands, and a
+            // flag P3 knows (its attached value, if any, is not a path: an
+            // attached path value has the role `Path`; review 4, finding 4)
+            let non_path_value = |r: ValueRole| {
+                matches!(
+                    r,
+                    ValueRole::Pattern
+                        | ValueRole::ArchiveMember
+                        | ValueRole::Ref
+                        | ValueRole::Text
+                )
+            };
+            let non_path = k > 0
+                && match e.roles.get(k) {
+                    Some(
+                        OperandRole::Pattern
                         | OperandRole::ArchiveMember
                         | OperandRole::Ref
-                        | OperandRole::Text
-                        | OperandRole::FlagValue(
-                            ValueRole::Pattern
-                                | ValueRole::ArchiveMember
-                                | ValueRole::Ref
-                                | ValueRole::Text
-                        )
-                )
-            );
-            if non_path && let Some(name) = e.tool_name {
-                hooks.non_path.insert((name.to_owned(), s));
-            } else {
-                path_words.insert(s);
+                        | OperandRole::Text,
+                    ) => true,
+                    Some(OperandRole::FlagValue(r)) => non_path_value(*r),
+                    // a flag word: only when the value attached to it has a
+                    // non-path role in P3's table (`-e.npmrc`), not a
+                    // destination, program file or code (`cp -t/h/u/.ssh`),
+                    // and not a cluster of flags with no value
+                    Some(OperandRole::Flag) => {
+                        match attached_value_role(e.tool_name, w.literal_bytes(), budget) {
+                            Ok(r) => r.is_some_and(non_path_value),
+                            Err(()) => return hooks,
+                        }
+                    }
+                    _ => false,
+                };
+            let Some(glob) = word_glob(w, budget) else {
+                return hooks;
+            };
+            argv.push(s);
+            words.push(dev::WordHook {
+                non_path,
+                glob,
+                ..dev::WordHook::default()
+            });
+        }
+        at.insert(u.index, built.len());
+        built.push((argv, words));
+    }
+    // §5: P2's canonical paths for operand words, and its established glob
+    // matches (not the literal no-match fallback, which still spells the
+    // glob characters)
+    for t in targets {
+        let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
+            continue;
+        };
+        let (unit, k, is_match) = match &t.origin {
+            TargetOrigin::Operand { unit, argv_index } => (*unit, *argv_index, false),
+            TargetOrigin::ExpandedFrom {
+                source: PartId::Operand { unit, argv_index },
+                variant_only: false,
+            } => (*unit, *argv_index, true),
+            _ => continue,
+        };
+        if budget.charge(canonical.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        if is_match && canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+            continue;
+        }
+        let Some((argv, words)) = at.get(&unit).and_then(|&i| built.get_mut(i)) else {
+            continue;
+        };
+        let (Some(s), Some(h)) = (argv.get(k), words.get_mut(k)) else {
+            continue;
+        };
+        let Some(p) = path_of(canonical, budget) else {
+            return hooks;
+        };
+        if is_match {
+            h.matches.push(p);
+        } else {
+            if budget
+                .charge_alloc(s.len() + p.as_os_str().len() + 64)
+                .is_err()
+            {
+                return hooks;
+            }
+            hooks.by_word.entry(s.clone()).or_default().push(p.clone());
+            h.canonical.push(p);
+        }
+    }
+    for (argv, words) in built {
+        match hooks.units.entry(argv) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(words);
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                for (h, w) in o.get_mut().iter_mut().zip(words) {
+                    h.merge(w);
+                }
             }
         }
     }
-    // a word read as a path anywhere in the call stays a path; one with an
-    // unquoted glob anywhere stays a glob
-    hooks.non_path.retain(|(_, w)| !path_words.contains(w));
-    hooks.quoted_literal.retain(|w| !unquoted_glob.contains(w));
-    // §5: P2's canonical paths for operand words
-    for t in targets {
-        let (
-            TargetOrigin::Operand { unit, argv_index },
-            TargetResolution::Resolved { canonical, .. },
-        ) = (&t.origin, &t.resolution)
-        else {
-            continue;
-        };
-        let Some(w) = units
-            .iter()
-            .find(|u| u.index == *unit)
-            .and_then(|u| u.argv.get(*argv_index))
-        else {
-            continue;
-        };
-        let Some(s) = word_string(w, budget) else {
-            return hooks;
-        };
-        if budget.charge_alloc(canonical.len() + 32).is_err() {
-            return hooks;
-        }
-        hooks
-            .canonical
-            .entry(s)
-            .or_default()
-            .push(std::path::PathBuf::from(&*String::from_utf8_lossy(
-                canonical,
-            )));
-    }
     hooks
+}
+
+/// P2's glob expansion on the call's resolver and caps, for the best-effort
+/// pass's globs that the exact model has no reading of (review 4, finding
+/// 6): `dev`'s gate expanded those on disk (`expand_glob`) before
+/// `in_trees`. The pattern is the absolute path `dev` resolved, read as an
+/// unquoted glob; only established matches come back, never the literal
+/// no-match fallback. Charged through P2 (§8).
+struct P2Expand<'r> {
+    resolver: &'r dyn PathResolver,
+    caps: std::cell::RefCell<&'r mut FsCaps>,
+    home: &'r [u8],
+}
+
+impl dev::GlobExpand for P2Expand<'_> {
+    fn matches(&self, pattern: &std::path::Path, m: &mut ComputeBudget) -> Vec<std::path::PathBuf> {
+        use crate::policy::model::{ByteProvenance, Word};
+        let raw = pattern.as_os_str().as_encoded_bytes();
+        if m.charge(raw.len() as u64 + 1).is_err() || m.charge_alloc(2 * raw.len() + 64).is_err() {
+            return vec![];
+        }
+        let mut word = Word::new();
+        word.extend_with_provenance(raw, ByteProvenance::Unquoted);
+        let Ok(mut caps) = self.caps.try_borrow_mut() else {
+            return vec![];
+        };
+        let Ok(exp) = crate::policy::v4::paths::expand_shell_glob(
+            &word,
+            b"/",
+            self.home,
+            PartId::WholeCall,
+            AccessMode::Read,
+            self.resolver,
+            &mut caps,
+            m,
+        ) else {
+            return vec![];
+        };
+        let mut out = vec![];
+        for t in exp.exact_matches {
+            let TargetResolution::Resolved { canonical, .. } = t.resolution else {
+                continue;
+            };
+            if canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+                continue;
+            }
+            if m.charge_alloc(canonical.len() + 32).is_err() {
+                return vec![];
+            }
+            out.push(std::path::PathBuf::from(&*String::from_utf8_lossy(
+                &canonical,
+            )));
+        }
+        out
+    }
+}
+
+/// The role P3's table gives the value attached to flag word `word` of
+/// `tool` (`--name=value`, or the rest of a short cluster after its first
+/// value-taking letter: `-ie.npmrc`), as P3 reads the word (review 4,
+/// finding 4). `Ok(None)` when the word carries no value or the table has
+/// no entry for it; `Err` once the budget is spent.
+fn attached_value_role(
+    tool: Option<&'static str>,
+    word: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<Option<crate::policy::model::ValueRole>, ()> {
+    use crate::policy::tools::FlagKind;
+    let Some(spec) = tool.and_then(tools::lookup) else {
+        return Ok(None);
+    };
+    let flags = spec.flags();
+    // each letter or the name is looked up once in the table
+    budget
+        .charge((word.len().saturating_mul(flags.len() + 1)).max(1) as u64)
+        .map_err(|_| ())?;
+    let Ok(s) = std::str::from_utf8(word) else {
+        return Ok(None);
+    };
+    if let Some(rest) = s.strip_prefix("--") {
+        let Some((name, _)) = rest.split_once('=') else {
+            return Ok(None);
+        };
+        return Ok(match tools::flag_long(flags, name).map(|f| f.kind) {
+            Some(FlagKind::Value(r)) => Some(r),
+            _ => None,
+        });
+    }
+    let Some(rest) = s.strip_prefix('-') else {
+        return Ok(None);
+    };
+    for (i, c) in rest.char_indices() {
+        match tools::flag_short(flags, c).map(|f| f.kind) {
+            Some(FlagKind::Value(r)) => {
+                return Ok((i + c.len_utf8() < rest.len()).then_some(r));
+            }
+            Some(FlagKind::Bool) => {}
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// §3 provenance of a word's glob characters, per byte (review 4, finding
+/// 5). `None` once the budget is spent.
+fn word_glob(w: &crate::policy::model::Word, budget: &mut ComputeBudget) -> Option<dev::WordGlob> {
+    use crate::policy::model::ByteProvenance;
+    let bytes = w.literal_bytes();
+    let prov = w.provenance();
+    budget.charge(bytes.len().max(1) as u64).ok()?;
+    let is_glob = |b: u8| matches!(b, b'*' | b'?' | b'[');
+    let mut quoted = false;
+    let mut unquoted = false;
+    for (&b, &p) in bytes.iter().zip(prov) {
+        if is_glob(b) {
+            if p == ByteProvenance::Unquoted {
+                unquoted = true;
+            } else {
+                quoted = true;
+            }
+        }
+    }
+    Some(match (quoted, unquoted) {
+        (false, _) => dev::WordGlob::Text,
+        (true, false) => dev::WordGlob::Literal,
+        (true, true) => {
+            // each glob character, `]` and backslash written quoted or
+            // escaped is escaped, so only the unquoted ones match
+            budget.charge(2 * bytes.len() as u64).ok()?;
+            budget.charge_alloc(2 * bytes.len() + 8).ok()?;
+            let mut out = Vec::with_capacity(2 * bytes.len());
+            for (&b, &p) in bytes.iter().zip(prov) {
+                if p != ByteProvenance::Unquoted && matches!(b, b'*' | b'?' | b'[' | b']' | b'\\') {
+                    out.push(b'\\');
+                }
+                out.push(b);
+            }
+            dev::WordGlob::Mixed(String::from_utf8_lossy(&out).into_owned())
+        }
+    })
 }
 
 /// The written working directory P2 resolved operand `argv_index` of unit

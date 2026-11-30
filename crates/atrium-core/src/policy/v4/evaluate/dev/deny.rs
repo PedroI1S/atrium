@@ -79,27 +79,93 @@ pub(super) struct CallFacts<'a> {
     /// `Some((roots, glob, recursive))` for a `Paths` subject with a glob.
     pub(super) search: Option<(&'a [String], &'a str, bool)>,
     /// The rev 4 facts the restored matching keeps (P5 round 4).
-    pub(super) hooks: &'a Hooks,
+    pub(super) hooks: &'a Hooks<'a>,
 }
 
-/// Rev 4 facts the restored `dev` matching is run with (P5 round 4; review 3,
-/// findings 2, 3 and 4). Each comes from the exact model, so the hook applies
-/// only where the model read the same word.
-#[derive(Debug, Default)]
-pub(crate) struct Hooks {
-    /// `(command name, word)` of operands P3's table reads as a pattern,
-    /// text, ref or archive member, and never as a path in the same call
-    /// (§11 item 9, §6): `grep .npmrc README.md` reads no `~/.npmrc`.
-    pub(crate) non_path: std::collections::HashSet<(String, String)>,
-    /// Words whose glob characters are all quoted or escaped, and that never
-    /// appear with an unquoted glob character (§3 provenance, §5, §10 row
-    /// 9): the restored matching reads them as literal names, not globs.
-    pub(crate) quoted_literal: std::collections::HashSet<String>,
-    /// P2's established canonical paths for an operand word (§5), fed into
-    /// `dev`'s command-specific checks as `dev`'s gate fed its resolutions
-    /// (`aligned`, `all_paths`): `rm -rf link/subdir` with `link` outside the
-    /// folder is a recursive delete outside it.
-    pub(crate) canonical: HashMap<String, Vec<PathBuf>>,
+/// Rev 4 facts the restored `dev` matching is run with (P5 rounds 4 and 5;
+/// review 3, findings 2–4; review 4, findings 3–6). Each comes from the
+/// exact model and is tied to one unit and one argv word of it (review 4,
+/// finding 3): a `dev` unit takes the facts of the exact units whose
+/// effective argv reads the same, and a use takes those of the argv word it
+/// came from. A unit or word the exact model has no facts for keeps `dev`'s
+/// own reading.
+#[derive(Default)]
+pub(crate) struct Hooks<'f> {
+    /// The exact model's units by their effective argv as text
+    /// (`CommandUnit::argv`), one entry per argv word; units with the same
+    /// argv are merged (`WordHook::merge`).
+    pub(crate) units: HashMap<Vec<String>, Vec<WordHook>>,
+    /// P2's canonical paths for each operand word, over the whole call: used
+    /// only for a delete target that is not a word of its own unit (`find …
+    /// -exec rm -rf {} +`, whose `{}` stands for `find`'s roots).
+    pub(crate) by_word: HashMap<String, Vec<PathBuf>>,
+    /// P2's glob expansion on the call's resolver, for a glob the exact
+    /// model has no reading of (a word with braces or a variable, a value
+    /// read out of a flag): `dev`'s gate expanded those on disk too
+    /// (`expand_glob`) before `in_trees` (review 4, finding 6). `None` runs
+    /// the pass without it.
+    pub(crate) expand: Option<&'f dyn GlobExpand>,
+}
+
+/// Expands an absolute shell glob, written unquoted, on the filesystem, as
+/// P2 does (§5): the established matches, not the literal no-match
+/// fallback. Empty once the budget is spent.
+pub(crate) trait GlobExpand {
+    fn matches(&self, pattern: &Path, m: &mut ComputeBudget) -> Vec<PathBuf>;
+}
+
+/// The exact model's facts for one argv word of one unit.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct WordHook {
+    /// P3 reads the word as a pattern, text, ref or archive member, or as a
+    /// flag whose attached value P3's table reads as one of those (§11 item
+    /// 9, §6; review 4, finding 4): `grep .npmrc README.md`,
+    /// `grep --regexp=.npmrc`, `grep -e.npmrc`, `grep -ie.npmrc` read no
+    /// `~/.npmrc`. An attached path value (`grep -f.npmrc`) has the role
+    /// `Path`, and a destination, program file or code value keeps `dev`'s
+    /// reading.
+    pub(crate) non_path: bool,
+    /// Where the word's glob characters came from (§3 provenance).
+    pub(crate) glob: WordGlob,
+    /// P2's canonical paths for the word (§5), fed into `dev`'s
+    /// command-specific checks as `dev`'s gate fed its resolutions
+    /// (`aligned`, `all_paths`): `rm -rf link/subdir` with `link` outside
+    /// the folder is a recursive delete outside it.
+    pub(crate) canonical: Vec<PathBuf>,
+    /// P2's established filesystem matches of the word as a shell glob (§5;
+    /// review 4, finding 6): what `dev`'s gate expanded on disk
+    /// (`expand_glob`) before `in_trees`. The literal no-match fallback is
+    /// not a match.
+    pub(crate) matches: Vec<PathBuf>,
+}
+
+/// §3 provenance of a word's glob characters (review 4, finding 5).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) enum WordGlob {
+    /// `dev`'s own test on the text: no glob character, or every one of
+    /// them unquoted.
+    #[default]
+    Text,
+    /// Every glob character quoted or escaped: a literal name.
+    Literal,
+    /// Some quoted, some not: the pattern with each quoted glob character
+    /// (and backslash) escaped, so only the unquoted ones match
+    /// (`'.npmr?'*` is `.npmr\?*`).
+    Mixed(String),
+}
+
+impl WordHook {
+    /// Facts for the same argv read by two exact units: a word is not a path
+    /// only if neither reads it as one, provenance that differs falls back
+    /// to `dev`'s text test, and the paths are the union.
+    pub(crate) fn merge(&mut self, other: WordHook) {
+        self.non_path &= other.non_path;
+        if self.glob != other.glob {
+            self.glob = WordGlob::Text;
+        }
+        self.canonical.extend(other.canonical);
+        self.matches.extend(other.matches);
+    }
 }
 
 fn unknown_tok_dangerous(
@@ -334,6 +400,7 @@ pub(super) fn analyze_path_strings(
             role: Role::Read,
             unit: usize::MAX,
             paths,
+            src: words::Src::Other,
         });
     }
     index_uses(&mut a, m);
@@ -429,6 +496,31 @@ pub(super) struct Sensitive {
     /// too (P5 round 4).
     ssh_linked: Vec<String>,
     raw_forms: Vec<(String, &'static str)>,
+    /// `dev`'s gate trees (`trees_of`) as folded paths, for
+    /// [`Sensitive::tree_match_hit`].
+    trees: Vec<Tree>,
+    // Built once per call, on first use (P5 round 5, timing): `dev` rebuilt
+    // each list on every call of the routine that reads it. Each is a fixed
+    // function of the fields above, charged when it is built.
+    probes: std::cell::OnceCell<Vec<(String, Option<&'static str>)>>,
+    ancestors: std::cell::OnceCell<Vec<String>>,
+    /// `glob_hit`'s answer (literal prefix and probes) per folded pattern
+    /// and role, kept only when it was computed in full (P5 round 5,
+    /// timing): the raw text's analysis and P1's units name the same globs,
+    /// and compiling one is the costly step.
+    glob_memo: std::cell::RefCell<HashMap<(String, Role), Option<&'static str>>>,
+}
+
+/// One of `dev`'s gate trees (`Tree`, `trees_of`), folded.
+struct Tree {
+    path: String,
+    id: &'static str,
+    /// Reading counts, not only writing.
+    read: bool,
+    /// A walking reader given a folder that holds it reaches it.
+    held: bool,
+    /// A credential file: the entry itself counts (`dev`: `!real.is_dir()`).
+    file: bool,
 }
 
 impl Sensitive {
@@ -460,12 +552,61 @@ impl Sensitive {
             }
             raw_forms.push((d.clone(), "atrium-self"));
         }
+        // `dev`'s gate trees: credential files and trees (read), Atrium's
+        // data (read), Atrium's protected paths (write only), and the
+        // folders linked from `~/.ssh` (read; §11 item 17)
+        let mut trees = vec![];
+        let count =
+            data.len() + protected.len() + ssh_linked.len() + CRED_FILES.len() + CRED_TREES.len();
+        if !spent_alloc(
+            m,
+            count.saturating_mul(home.len() + 48 + std::mem::size_of::<Tree>()),
+        ) {
+            let tree = |path: String, id, read, held, file| Tree {
+                path,
+                id,
+                read,
+                held,
+                file,
+            };
+            for d in &data {
+                trees.push(tree(d.clone(), "atrium-self", true, false, false));
+            }
+            for d in &protected {
+                trees.push(tree(d.clone(), "atrium-self", false, false, false));
+            }
+            for d in &ssh_linked {
+                trees.push(tree(d.clone(), "credential-read", true, true, false));
+            }
+            for f in CRED_FILES {
+                trees.push(tree(
+                    format!("{home}/{f}"),
+                    "credential-read",
+                    true,
+                    true,
+                    true,
+                ));
+            }
+            for t in CRED_TREES {
+                trees.push(tree(
+                    format!("{home}/{t}"),
+                    "credential-read",
+                    true,
+                    true,
+                    false,
+                ));
+            }
+        }
         Self {
             home,
             data,
             protected,
             ssh_linked,
             raw_forms,
+            trees,
+            probes: std::cell::OnceCell::new(),
+            ancestors: std::cell::OnceCell::new(),
+            glob_memo: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -480,44 +621,35 @@ impl Sensitive {
         (inside, holds)
     }
 
-    /// A glob whose leading components match a protected tree's, as the
-    /// shell would expand them, reaches into that tree: `dev`'s gate expanded
-    /// the glob on disk (`expand_glob`, `glob_reaches`, `in_trees`); the
-    /// restored pass reads the components against rev 4's protected trees
-    /// instead (P5 round 4): Atrium's data (any access), Atrium's protected
-    /// paths (writes), folders linked from `~/.ssh`, and the credential
-    /// trees. `~/.ssh` itself is left to `dev`'s key probes, so a glob that
-    /// names a public key stays ordinary.
-    fn tree_glob_hit(
+    /// `dev`'s gate `in_trees` over a glob's established filesystem matches
+    /// (P5 round 5; review 4, finding 6): `dev` expanded the glob on disk
+    /// (`expand_glob`) and asked whether a match is in a tree (a tree's own
+    /// folder only for a walking reader, `names_dir`), or, for a walking
+    /// reader, holds a credential tree. The matches are P2's (§5), so a glob
+    /// whose leading components only look like a tree's
+    /// (`~/.local/sh?re/atrium/missing`) is no hit. `dev`'s probe matching
+    /// stays in [`Sensitive::glob_hit`].
+    fn tree_match_hit(
         &self,
-        glob: &ShellGlob,
+        matches: &[PathBuf],
         role: Role,
+        names_dir: bool,
         m: &mut ComputeBudget,
     ) -> Option<&'static str> {
-        for d in &self.data {
-            if glob.reaches(d, m) {
-                return Some("atrium-self");
-            }
-        }
-        if role != Role::Read {
-            for d in &self.protected {
-                if glob.reaches(d, m) {
-                    return Some("atrium-self");
-                }
-            }
-        }
-        for d in &self.ssh_linked {
-            if glob.reaches(d, m) {
-                return Some("credential-read");
-            }
-        }
-        for t in CRED_TREES {
-            if spent_alloc(m, self.home.len() + 1 + t.len()) {
+        let write = role != Role::Read;
+        for p in matches {
+            let real = lower(p, m);
+            if spent(m, real.len().saturating_mul(2 * self.trees.len() + 1)) {
                 return None;
             }
-            let tree = format!("{}/{t}", self.home);
-            if glob.reaches(&tree, m) {
-                return Some("credential-read");
+            let found = self.trees.iter().find(|t| {
+                (t.read || write)
+                    && ((under(&real, &t.path).is_some() && (real != t.path || t.file))
+                        || (names_dir
+                            && (t.path == real || (t.held && under(&t.path, &real).is_some()))))
+            });
+            if let Some(t) = found {
+                return Some(t.id);
             }
         }
         None
@@ -526,6 +658,12 @@ impl Sensitive {
     /// The hard-deny entry hit by reading (or, for `Write`, writing) `p`.
     pub(super) fn hit(&self, p: &Path, role: Role, m: &mut ComputeBudget) -> Option<&'static str> {
         let pl = lower(p, m);
+        self.hit_folded(&pl, role, m)
+    }
+
+    /// [`Sensitive::hit`] on a path already folded by `lower` (P5 round 5,
+    /// timing: a use's path is folded once for every check).
+    fn hit_folded(&self, pl: &str, role: Role, m: &mut ComputeBudget) -> Option<&'static str> {
         // every comparison below reads `pl` at most once per entry
         if spent(
             m,
@@ -582,8 +720,34 @@ impl Sensitive {
         None
     }
 
-    /// Representative sensitive paths a glob could be hitting.
-    fn probes(&self, m: &mut ComputeBudget) -> Vec<String> {
+    /// Representative sensitive paths a glob could be hitting, each with the
+    /// entry reading it hits (`hit(probe, Read)`): built once per call (P5
+    /// round 5, timing). Empty once the budget is spent.
+    fn probes(&self, m: &mut ComputeBudget) -> &[(String, Option<&'static str>)] {
+        if let Some(v) = self.probes.get() {
+            return v;
+        }
+        let built = self.build_probes(m);
+        let mut v = Vec::new();
+        if spent_alloc(
+            m,
+            built.len() * std::mem::size_of::<(String, Option<&'static str>)>(),
+        ) {
+            return &[];
+        }
+        v.reserve_exact(built.len());
+        for p in built {
+            let h = self.hit(Path::new(&p), Role::Read, m);
+            v.push((p, h));
+        }
+        if m.is_exhausted() {
+            return &[];
+        }
+        let _ = self.probes.set(v);
+        self.probes.get().map_or(&[], Vec::as_slice)
+    }
+
+    fn build_probes(&self, m: &mut ComputeBudget) -> Vec<String> {
         let count = CRED_FILES.len()
             + 2 * CRED_TREES.len()
             + SSH_PROBES.len()
@@ -629,12 +793,40 @@ impl Sensitive {
     /// A word with glob characters: does the pattern reach a sensitive path?
     fn glob_hit(&self, pattern: &Path, role: Role, m: &mut ComputeBudget) -> Option<&'static str> {
         let pl = lower(pattern, m);
+        self.glob_hit_folded(&pl, role, m)
+    }
+
+    /// [`Sensitive::glob_hit`] on a folded pattern: its literal directory
+    /// prefix, then `dev`'s probes. The answer is a function of `(pl, role)`
+    /// and the fields of `self`, so it is kept per call and reused when the
+    /// same pattern comes again (P5 round 5, timing); an answer cut short by
+    /// the budget is not kept.
+    fn glob_hit_folded(&self, pl: &str, role: Role, m: &mut ComputeBudget) -> Option<&'static str> {
+        if spent(m, pl.len()) {
+            return None;
+        }
+        if let Some(h) = self.glob_memo.borrow().get(&(pl.to_owned(), role)) {
+            return *h;
+        }
+        let h = self.glob_hit_uncached(pl, role, m);
+        if !m.is_exhausted() && !spent_alloc(m, pl.len() + 64) {
+            self.glob_memo.borrow_mut().insert((pl.to_owned(), role), h);
+        }
+        h
+    }
+
+    fn glob_hit_uncached(
+        &self,
+        pl: &str,
+        role: Role,
+        m: &mut ComputeBudget,
+    ) -> Option<&'static str> {
         // literal directory prefix
         if spent(m, pl.len()) || spent_alloc(m, pl.len() + 8) {
             return None;
         }
         let mut prefix = PathBuf::new();
-        for c in Path::new(&pl).components() {
+        for c in Path::new(pl).components() {
             let s = c.as_os_str().to_string_lossy();
             if s.contains(['*', '?', '[']) {
                 break;
@@ -646,23 +838,27 @@ impl Sensitive {
         {
             return Some(h);
         }
-        let glob = ShellGlob::new(&pl, m);
-        for probe in self.probes(m) {
-            if glob.is_match(&probe, m)
-                && let Some(h) = self.hit(Path::new(&probe), Role::Read, m)
+        let glob = ShellGlob::new(pl, m);
+        for (probe, h) in self.probes(m) {
+            if let Some(h) = *h
+                && glob.is_match(probe, m)
             {
                 return Some(h);
             }
         }
-        self.tree_glob_hit(&glob, role, m)
+        None
     }
 
     pub(super) fn is_ssh_dir(&self, p: &Path, m: &mut ComputeBudget) -> bool {
         let pl = lower(p, m);
-        if spent(m, pl.len()) || spent_alloc(m, self.home.len() + 5) {
+        self.is_ssh_dir_folded(&pl, m)
+    }
+
+    fn is_ssh_dir_folded(&self, pl: &str, m: &mut ComputeBudget) -> bool {
+        if spent(m, pl.len()) {
             return false;
         }
-        pl == format!("{}/.ssh", self.home)
+        pl.strip_prefix(self.home.as_str()) == Some("/.ssh")
     }
 
     /// `dev`'s `ask_hit`: a credential store that asks (CR-12, CR-17), or a
@@ -703,24 +899,36 @@ impl Sensitive {
             + ASK_TREES.len()
             + ASK_NAME_PREFIXES.len()
             + 1;
-        if spent(m, n.saturating_mul(pl.len() + self.home.len() + 40))
-            || spent_alloc(m, n.saturating_mul(self.home.len() + 48))
-        {
+        if spent(m, n.saturating_mul(pl.len() + self.home.len() + 40)) {
             return false;
         }
-        let abs = |rel: &str| format!("{}/{rel}", self.home);
-        let mut all: Vec<String> = self.data.clone();
-        all.extend(self.protected.iter().cloned());
-        for r in CRED_FILES.iter().chain(CRED_TREES).chain(BROWSER_ROOTS) {
-            all.push(abs(r));
-        }
-        all.push(abs(".ssh"));
-        for (r, _) in ASK_FILES.iter().chain(ASK_TREES) {
-            all.push(abs(r));
-        }
-        for (dir, pre, _) in ASK_NAME_PREFIXES {
-            all.push(abs(&format!("{dir}/{pre}")));
-        }
+        let all = match self.ancestors.get() {
+            Some(all) => all,
+            None => {
+                // built once per call (P5 round 5, timing)
+                if spent_alloc(m, n.saturating_mul(self.home.len() + 48)) {
+                    return false;
+                }
+                let abs = |rel: &str| format!("{}/{rel}", self.home);
+                let mut all: Vec<String> = self.data.clone();
+                all.extend(self.protected.iter().cloned());
+                for r in CRED_FILES.iter().chain(CRED_TREES).chain(BROWSER_ROOTS) {
+                    all.push(abs(r));
+                }
+                all.push(abs(".ssh"));
+                for (r, _) in ASK_FILES.iter().chain(ASK_TREES) {
+                    all.push(abs(r));
+                }
+                for (dir, pre, _) in ASK_NAME_PREFIXES {
+                    all.push(abs(&format!("{dir}/{pre}")));
+                }
+                let _ = self.ancestors.set(all);
+                match self.ancestors.get() {
+                    Some(all) => all,
+                    None => return false,
+                }
+            }
+        };
         all.iter().any(|s| under(s, &pl).is_some())
     }
 
@@ -936,24 +1144,6 @@ impl ShellGlob {
                 .map(|c| (c.starts_with('.'), compile(c, m)))
                 .collect(),
         }
-    }
-
-    /// Whether the pattern's leading components match every component of
-    /// `tree` (folded, absolute), shell-style (`*` and `?` don't match a
-    /// leading dot), so its expansions are `tree` or below it. A `**`
-    /// pattern is left to the probes.
-    fn reaches(&self, tree: &str, m: &mut ComputeBudget) -> bool {
-        if self.whole.is_some() || self.parts.is_empty() {
-            return false;
-        }
-        if spent(m, tree.len().saturating_mul(4)) {
-            return false;
-        }
-        let tc: Vec<&str> = tree.split('/').collect();
-        self.parts.len() >= tc.len()
-            && self.parts.iter().zip(&tc).all(|((dot, g), q)| {
-                (*dot || !q.starts_with('.')) && g.as_ref().is_some_and(|g| g.is_match(q))
-            })
     }
 
     fn is_match(&self, probe: &str, m: &mut ComputeBudget) -> bool {
@@ -1338,6 +1528,56 @@ struct Ctx<'a> {
     facts: &'a CallFacts<'a>,
     a: &'a Analysis,
     s: &'a Sensitive,
+    /// One per unit of `a`, built once (P5 round 5).
+    units: Vec<UnitFacts<'a>>,
+}
+
+/// What `check` reads about a unit for each of its uses, computed once per
+/// unit (P5 round 5, timing: `dev` recomputed the command name, and whether
+/// the command walks trees, for every use of the unit).
+struct UnitFacts<'a> {
+    /// `dev`'s gate `recursive_reader || tree_walker`.
+    walks: bool,
+    /// Plain `ls` (not walking): `dev`'s gate skipped its globs in
+    /// `in_trees` ("`ls proj/*` only names what it lists").
+    lister: bool,
+    /// `(k0, words)`: the exact model's facts for `seg.argv[k0..]`, which
+    /// reads as the unit's effective argv (review 4, finding 3).
+    hooks: Option<(usize, &'a [WordHook])>,
+}
+
+fn unit_facts<'a>(
+    hooks: &'a Hooks<'_>,
+    units: &[Unit],
+    m: &mut ComputeBudget,
+) -> Option<Vec<UnitFacts<'a>>> {
+    if spent_alloc(m, units.len() * std::mem::size_of::<UnitFacts<'_>>()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(units.len());
+    for x in units {
+        let walks = recursive_reader(&x.eff, m) || tree_walker(&x.eff, m);
+        let lister = !walks && x.eff.first().is_some_and(|f| base(f, m) == "ls");
+        // hashing and comparing the argv reads each word a bounded number
+        // of times
+        if spent(m, strings_bytes(&x.eff).saturating_mul(3)) {
+            return None;
+        }
+        let hooks = if hooks.units.is_empty() {
+            None
+        } else {
+            hooks.units.get(x.eff.as_slice()).and_then(|w| {
+                let k0 = x.seg.argv.len().checked_sub(x.eff.len())?;
+                (x.seg.argv[k0..] == x.eff[..]).then_some((k0, w.as_slice()))
+            })
+        };
+        out.push(UnitFacts {
+            walks,
+            lister,
+            hooks,
+        });
+    }
+    Some(out)
 }
 
 /// The hits found so far. A hit is recorded only while the budget is not
@@ -1369,16 +1609,69 @@ impl Ctx<'_> {
 
     fn is_home_or_ancestor(&self, p: &Path, m: &mut ComputeBudget) -> bool {
         let pl = lower(p, m);
-        under(&lower(self.home(), m), &pl).is_some()
+        // `self.s.home` is `lower(self.home())`, folded once per call
+        under(&self.s.home, &pl).is_some()
     }
 
-    /// `dev`'s glob test on a word (`*`, `?`, `[`), minus the words whose
-    /// glob characters the exact model saw quoted (§3 provenance hook).
-    fn globby(&self, word: &str, m: &mut ComputeBudget) -> bool {
+    /// The exact model's facts for the argv words of unit `i` that read
+    /// `word` (review 4, finding 3: per unit, not per spelling).
+    fn word_hooks<'s>(
+        &'s self,
+        i: usize,
+        word: &'s str,
+        m: &mut ComputeBudget,
+    ) -> impl Iterator<Item = &'s WordHook> + 's {
+        let unit = self.a.units.get(i);
+        let hooks = self.units.get(i).and_then(|f| f.hooks);
+        if let Some(x) = unit {
+            let _ = spent(m, strings_bytes(&x.seg.argv));
+        }
+        hooks.into_iter().flat_map(move |(k0, ws)| {
+            unit.into_iter().flat_map(move |x| {
+                x.seg.argv[k0..]
+                    .iter()
+                    .zip(ws)
+                    .filter(move |(w, _)| w.as_str() == word)
+                    .map(|(_, h)| h)
+            })
+        })
+    }
+
+    /// The exact model's facts for the argv word use `u` came from, and
+    /// whether the use is that word as written (no brace expansion, not a
+    /// value read out of a flag). `None` where the model has none, or where
+    /// brace expansion may have moved words (`{` in the argv word).
+    fn use_hook(&self, u: &Use) -> Option<(&WordHook, bool)> {
+        let (k, whole) = match u.src {
+            words::Src::Argv(k) => (k, true),
+            words::Src::FromArgv(k) => (k, false),
+            words::Src::Other => return None,
+        };
+        let (k0, ws) = self.units.get(u.unit)?.hooks?;
+        let argv = &self.a.units.get(u.unit)?.seg.argv;
+        let written = argv.get(k)?;
+        if written.contains('{') {
+            return None;
+        }
+        let h = ws.get(k.checked_sub(k0)?)?;
+        Some((h, whole && *written == u.word))
+    }
+
+    /// `dev`'s glob test on a word (`*`, `?`, `[`), minus a word of unit `i`
+    /// whose glob characters the exact model saw all quoted (§3 provenance;
+    /// review 4, finding 3: per unit).
+    fn globby(&self, i: usize, word: &str, m: &mut ComputeBudget) -> bool {
         if spent(m, word.len().saturating_mul(2)) {
             return false;
         }
-        word.contains(['*', '?', '[']) && !self.facts.hooks.quoted_literal.contains(word)
+        if !word.contains(['*', '?', '[']) {
+            return false;
+        }
+        let mut literal = None;
+        for h in self.word_hooks(i, word, m) {
+            literal = Some(literal.unwrap_or(true) && h.glob == WordGlob::Literal);
+        }
+        literal != Some(true)
     }
 
     /// Resolutions of `word` as used by unit `i`.
@@ -1388,15 +1681,28 @@ impl Ctx<'_> {
         if spent(m, word.len()) || spent_alloc(m, word.len()) {
             return out;
         }
-        // P2's established canonical paths for the word (review 3, finding
-        // 4), as `dev`'s gate added its resolutions (`all_paths`)
-        if let Some(c) = self.facts.hooks.canonical.get(word) {
-            for p in c {
-                if spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
-                    return out;
-                }
-                out.push(p.clone());
+        // P2's established canonical paths for the word in this unit
+        // (review 3, finding 4; review 4, finding 3), as `dev`'s gate added
+        // its resolutions (`all_paths`); a target that is not a word of the
+        // unit (`find … -exec rm -rf {} +`) takes the word's paths in the
+        // call
+        let mut canonical: Vec<&PathBuf> = vec![];
+        for h in self.word_hooks(i, word, m) {
+            canonical.extend(&h.canonical);
+        }
+        let in_unit = self
+            .a
+            .units
+            .get(i)
+            .is_some_and(|x| x.seg.argv.iter().any(|w| w == word));
+        if !in_unit && let Some(c) = self.facts.hooks.by_word.get(word) {
+            canonical.extend(c);
+        }
+        for p in canonical {
+            if spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
+                return out;
             }
+            out.push(p.clone());
         }
         if self.a.fixed_cwd
             && !Path::new(&words::expand_home(word, self.home(), &self.a.start, m)).is_absolute()
@@ -1457,7 +1763,7 @@ impl Ctx<'_> {
             if words::expand_home(t, self.home(), cwd, m).starts_with('~') {
                 return true;
             }
-            let globby = self.globby(t, m);
+            let globby = self.globby(i, t, m);
             for p in self.target_paths(i, t, m) {
                 let pl = lower(&p, m);
                 if pl == "/" || self.is_home_or_ancestor(&p, m) {
@@ -1499,35 +1805,79 @@ impl Ctx<'_> {
             if spent(m, u.word.len()) {
                 return hits.ids;
             }
-            let unit = a.units.get(u.unit);
+            let facts = self.units.get(u.unit);
+            let hook = self.use_hook(u);
             // §11 item 9 hook: an operand P3 reads as a pattern, text, ref or
-            // member is not a path (`grep .npmrc README.md`)
-            if let Some(name) = unit.and_then(|x| x.eff.first()) {
-                let name = base(name, m).into_owned();
-                if spent(m, name.len() + u.word.len())
-                    || self.facts.hooks.non_path.contains(&(name, u.word.clone()))
-                {
-                    continue;
-                }
+            // member, or a value attached to a flag it knows, is not a path
+            // (`grep .npmrc README.md`, `grep -e.npmrc`): per unit and per
+            // argv word (review 4, findings 3 and 4)
+            if hook.is_some_and(|(h, _)| h.non_path) {
+                continue;
             }
-            // §3 provenance hook: quoted glob characters are literal
-            let globby = self.globby(&u.word, m);
+            // §3 provenance hook, per byte for the word as written (review
+            // 4, finding 5): all quoted is a literal name; mixed quoting is
+            // a pattern whose quoted characters are escaped
+            let (globby, mixed) = match hook {
+                Some((h, true)) => match &h.glob {
+                    WordGlob::Literal => (false, None),
+                    WordGlob::Mixed(p) => (true, Some(p.as_str())),
+                    WordGlob::Text => (u.word.contains(['*', '?', '[']), None),
+                },
+                _ => (u.word.contains(['*', '?', '[']), None),
+            };
             // `dev`'s gate: a recursive reader or a tree walker that reaches
             // a folder linked from `~/.ssh`, or one holding it
             // (`reaches_linked_ssh_dir`)
-            let walks = unit.is_some_and(|x| recursive_reader(&x.eff, m) || tree_walker(&x.eff, m));
-            for p in &u.paths {
-                if let Some(h) = self.s.hit(p, u.role, m) {
+            let walks = facts.is_some_and(|f| f.walks);
+            let lister = facts.is_some_and(|f| f.lister);
+            for (n, p) in u.paths.iter().enumerate() {
+                // folded once for every check below (P5 round 5, timing)
+                let pl = lower(p, m);
+                if let Some(h) = self.s.hit_folded(&pl, u.role, m) {
                     hits.push(h, m);
                 }
-                if self.s.is_ssh_dir(p, m) && self.ssh_dir_hit(u, m) {
+                if self.s.is_ssh_dir_folded(&pl, m) && self.ssh_dir_hit(u, m) {
                     hits.push("credential-read", m);
                 }
-                if globby && let Some(h) = self.s.glob_hit(p, u.role, m) {
-                    hits.push(h, m);
+                if globby {
+                    let h = match mixed {
+                        None => self.s.glob_hit_folded(&pl, u.role, m),
+                        Some(pattern) => {
+                            // the same resolution as the use's path `n`,
+                            // of the escaped pattern
+                            let cwd = self
+                                .a
+                                .unit_cwd
+                                .get(u.unit)
+                                .and_then(|c| c.candidates().get(n).map(|c| (*c).clone()))
+                                .unwrap_or_else(|| self.a.start.clone());
+                            let pat = lexical_resolve(pattern, &cwd, self.home(), m);
+                            self.s.glob_hit(&pat, u.role, m)
+                        }
+                    };
+                    hits.extend(h, m);
+                    // `dev`'s gate `in_trees` over the glob's matches on
+                    // disk, which are P2's (review 4, finding 6)
+                    if !lister {
+                        let h = match hook {
+                            // the word as written: P2's own matches
+                            Some((wh, true)) => {
+                                self.s.tree_match_hit(&wh.matches, u.role, walks, m)
+                            }
+                            // no exact reading: P2's expansion of the
+                            // pattern as `dev` resolved it
+                            _ => match self.facts.hooks.expand {
+                                Some(x) => {
+                                    let found = x.matches(p, m);
+                                    self.s.tree_match_hit(&found, u.role, walks, m)
+                                }
+                                None => None,
+                            },
+                        };
+                        hits.extend(h, m);
+                    }
                 }
                 if walks {
-                    let pl = lower(p, m);
                     let (inside, holds) = self.s.ssh_linked_reach(&pl, m);
                     if inside || holds {
                         hits.push("credential-read", m);
@@ -1807,14 +2157,14 @@ impl Ctx<'_> {
                 })
                 .collect()
         };
-        for probe in self.s.probes(m) {
-            let pp = Path::new(&probe);
+        for (probe, hit) in self.s.probes(m) {
+            let pp = Path::new(probe);
             let name = pp.file_name()?.to_string_lossy().to_string();
-            let Some(hit) = self.s.hit(pp, Role::Read, m) else {
+            let Some(hit) = *hit else {
                 continue;
             };
             for rl in &root_lowers {
-                let Some(rel) = under(&probe, rl) else {
+                let Some(rel) = under(probe, rl) else {
                     continue;
                 };
                 let name_allowed = recursive || !rel.contains('/');
@@ -2594,7 +2944,10 @@ pub(super) fn hard_deny(
     s: &Sensitive,
     m: &mut ComputeBudget,
 ) -> Vec<&'static str> {
-    let ctx = Ctx { facts, a, s };
+    let Some(units) = unit_facts(facts.hooks, &a.units, m) else {
+        return vec![];
+    };
+    let ctx = Ctx { facts, a, s, units };
     let hits = ctx.check(m);
     HARD_DENY_DEFAULTS
         .iter()

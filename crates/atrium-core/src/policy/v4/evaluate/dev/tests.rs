@@ -213,17 +213,121 @@ fn hooks_drop_non_path_operands_and_quoted_globs() {
         );
         out.len()
     };
-    let mut hooks = Hooks::default();
+    // the exact model's facts for one unit: its argv as text, one per word
+    let unit = |argv: &[&str], words: Vec<WordHook>| {
+        let mut h = Hooks::default();
+        h.units
+            .insert(argv.iter().map(|s| s.to_string()).collect(), words);
+        h
+    };
+    let plain = WordHook::default;
+    let pattern = || WordHook {
+        non_path: true,
+        ..WordHook::default()
+    };
+    let hooks = Hooks::default();
     assert_eq!(run("grep .npmrc README.md", &hooks), 1, "dev's reading");
-    hooks
-        .non_path
-        .insert(("grep".to_string(), ".npmrc".to_string()));
+    let hooks = unit(
+        &["grep", ".npmrc", "README.md"],
+        vec![plain(), pattern(), plain()],
+    );
     assert_eq!(run("grep .npmrc README.md", &hooks), 0);
     assert_eq!(run("cat .npmrc", &hooks), 1, "only grep's pattern");
-    let mut hooks = Hooks::default();
+    // per unit (review 4, finding 3): `cat`'s `.npmrc` in `proj` is not
+    // `grep`'s pattern, and neither reads `~/.npmrc`
+    assert_eq!(
+        run("grep .npmrc README.md; cd proj && cat .npmrc", &hooks),
+        0
+    );
+    // a value attached to a flag P3 knows (review 4, finding 4)
+    let hooks = unit(
+        &["grep", "-e.npmrc", "README.md"],
+        vec![plain(), pattern(), plain()],
+    );
+    assert_eq!(run("grep -e.npmrc README.md", &hooks), 0);
+    let hooks = unit(
+        &["grep", "--regexp=.npmrc", "README.md"],
+        vec![plain(), pattern(), plain()],
+    );
+    assert_eq!(run("grep --regexp=.npmrc README.md", &hooks), 0);
+    let hooks = Hooks::default();
+    assert_eq!(run("grep -e.npmrc README.md", &hooks), 1, "dev's reading");
+    // §3 provenance per byte (review 4, finding 5)
     assert_eq!(run("cat '.npmr?'", &hooks), 1, "dev read the glob");
-    hooks.quoted_literal.insert(".npmr?".to_string());
+    let hooks = unit(
+        &["cat", ".npmr?"],
+        vec![
+            plain(),
+            WordHook {
+                glob: WordGlob::Literal,
+                ..WordHook::default()
+            },
+        ],
+    );
     assert_eq!(run("cat '.npmr?'", &hooks), 0);
+    let hooks = Hooks::default();
+    assert_eq!(run("cat '.npmr?'*", &hooks), 1, "dev read the glob");
+    let hooks = unit(
+        &["cat", ".npmr?*"],
+        vec![
+            plain(),
+            WordHook {
+                glob: WordGlob::Mixed(".npmr\\?*".to_string()),
+                ..WordHook::default()
+            },
+        ],
+    );
+    assert_eq!(run("cat '.npmr?'*", &hooks), 0);
+    // the other way round: the `?` matches, the `*` must be there
+    let hooks = unit(
+        &["cat", ".npm?c*"],
+        vec![
+            plain(),
+            WordHook {
+                glob: WordGlob::Mixed(".npm?c\\*".to_string()),
+                ..WordHook::default()
+            },
+        ],
+    );
+    assert_eq!(run("cat .npm?c'*'", &hooks), 0, "names `.npmXc*` only");
+}
+
+#[test]
+fn glob_tree_hits_need_established_matches() {
+    // review 4, finding 6: leading components that only look like Atrium's
+    // data folder are no hit; a match P2 established inside it is
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.len()
+    };
+    let line = "cat ~/.local/sh?re/atrium/missing";
+    assert_eq!(run(line, &Hooks::default()), 0);
+    let mut hooks = Hooks::default();
+    hooks.units.insert(
+        vec![
+            "cat".to_string(),
+            "~/.local/sh?re/atrium/missing".to_string(),
+        ],
+        vec![
+            WordHook::default(),
+            WordHook {
+                matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
+                ..WordHook::default()
+            },
+        ],
+    );
+    assert_eq!(run(line, &hooks), 1);
 }
 
 #[test]
