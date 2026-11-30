@@ -924,3 +924,133 @@ None. The best-effort pass calls P2's existing `paths::expand_shell_glob` and re
 - They create a file named `.npmr?notes`, which is valid on APFS and ext4.
 - The row `cat ~/.LOCAL/sh*/…` was left out: it matches only on a case-insensitive filesystem.
 - Nothing else is platform-specific.
+
+## Round 6
+
+This round reworks Codex review 5 (9 findings) and the orchestrator's Linux run of round 5: 1133 passed, 1 failed (the fuzz test's 40 s limit, at 68.5 s), and 5 clippy errors. Written by Opus 5.5.
+
+Under **D-183** the writer ran and timed the tests in its own worktree and `target/`:
+- `cargo test -p atrium-core`, which **all passes** (every target, 0 failures);
+- `cargo clippy --workspace --all-targets -- -D warnings`, which is **clean**;
+- `cargo fmt --all`.
+
+It ran nothing outside `atrium-core` except clippy's build of the workspace, and no pnpm.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `c237d07` | Measured timing fixes; clippy (findings 6–8) |
+| `5126cbc` | Findings 1–5 and 9, with their tests |
+| *(this commit)* | this section |
+
+### How the profile was taken
+
+- No profiler is installed. There's no `perf`, `valgrind` or `samply`, and `gdb` can't attach because `ptrace_scope` is 1.
+- Instead, temporary stage timers (an atomic per stage, printed every N calls when `ATRIUM_PROF` is set) were added to `evaluate_command`, the restored pass, P2's per-target checks and the protected-set builder.
+- The fuzz test and the regression suite were run single-threaded under them, the dominant stage was fixed, and the profile was re-measured.
+- The timers were removed before committing. The instrumented diff is kept outside the repository.
+
+**What the profile showed** (fuzz test alone, 90,000 evaluations):
+
+| Stage | Before | After |
+|---|---|---|
+| whole evaluation | 37.1 s | ~16 s |
+| restored pass, per-use checks | 14.2 s (`glob_hit` 11.7) | ~1 s |
+| restored pass, raw-text analysis | 5.7 s | ~2 s |
+| P2 target resolution | 8.1 s (unlisted equivalence 2.5) | ~6 s |
+| P1 | 3.2 s | 3.4 s |
+| P1-unit pass (round 5's dedupe already) | 0.1 s | 0.1 s |
+
+**Gate suites** (regression suite, single thread): the protected-set build took **32.1 s**, more than all evaluation work (12.7 s). Of that, 31.3 s was `folded_spellings`:
+- reading folders: 9.4 s;
+- folding every entry name: 8.9 s;
+- re-scanning `/` and `/tmp` (8,783 entries on this host) for every protected root: ~13 s.
+
+After the fixes it is 12.3 s, almost all of it reading `/tmp`, which D-145's discovery from `/` requires.
+
+### Timing changes, what each saves, and why it is safe
+
+Every result kept below is a pure function of what it is keyed by. All follow one rule (`Reuse` in `dev/deny.rs`; the same pattern in P2's `SharedSensitive`):
+- a call reuses a kept result only when its budget can pay everything computing that result charged, and it is then charged exactly that;
+- otherwise the result is computed as before. Computing never charges more than those totals, so the call would have run to the end with the same result.
+- So a call's charges, and where it runs out, don't depend on what any cache holds (§8).
+- Lookups use borrowed keys. Reading the key, and the copy a miss stores, are charged first, hit or miss. Nothing is charged after an answer is known, so an answer and the hit it carries are never lost to cache work (review 5, findings 6 and 7).
+- Every per-call check still runs. Nothing is skipped, only computed once.
+
+1. **Compiled glob matchers are kept per thread** (`compile_glob`): −5.6 s on the fuzz test (`glob_hit` 11.7 → 6.1 s). A `globset` matcher is a pure function of `(pattern, literal_separator)`. The §8 charge is taken before the lookup, the same as for compiling.
+2. **The probe list is built once per protected set** (`Core::probes`): −2.3 s. Each probe carries its `hit(probe, Read)`. Every use is charged the build cost.
+3. **`ShellGlob::is_match` counts components without allocating**: part of −0.5 s. It gives the same answer as comparing the collected components.
+4. **`dev`'s `Sensitive` core, `glob_hit`'s prefix/probe answers and raw-text analyses are kept per thread and protected set** (`Core`, `analyze_line_kept`): −5 s (`glob_hit` 3.8 → 1.0 s, analysis 6.0 → ~2 s). Each is a pure function of its key (pattern and role; text, starting folder and core).
+5. **P2's `matches_unlisted_equivalence` answers are kept per `SharedSensitive`**: −2 s. A pure function of the canonical path, the access, and the shared raw paths. This is a P2 file, listed below.
+6. **P2's protected-set builder**: −20 s of the 32.1 s on the regression suite.
+   - An ASCII entry name is compared in place: its listed fold is its ASCII lowercase (`push_listed_str`), so it keeps no folded copy.
+   - Each `(folder, folded component)` match list is computed once per build instead of once per protected root.
+   - Same answers from the same listings; folding is charged where it still runs.
+
+### Timings (Linux, this machine, debug test profile, prebuilt `--no-run` binaries, one run each)
+
+| Suite | `dev` (7a387c6) | round 5 (`f95d301`) | round 6 |
+|---|---|---|---|
+| policy | 5.76 s | 14.0 s | 6.90 s |
+| adversarial_fuzz (binary) | 22.10 s | 67.0 s (fails) | **28.27 s** (passes) |
+| ↳ `random_spellings_…` alone (40 s limit) | ignored on `dev` | 41.3 s | **19.4 s** |
+| ↳ `random_hostile_lines_…` alone | 20.0 s | 40.6 s | 29.2 s |
+| ↳ disk fuzz (new, finding 9) alone | — | — | 11.9 s |
+| adversarial_policy | 0.14 s | 0.0 s | 0.27 s |
+| adversarial_regression | 2.70 s | 17.0 s | 8.70 s |
+| adversarial_ordinary | 0.17 s | 1.0 s | 0.54 s |
+| adversarial_gate | 0.08 s | 3.0 s | 1.53 s |
+| adversarial_m1_18 | 0.84 s | 7.0 s | 3.22 s |
+| adversarial_ledger | 0.19 s | 2.0 s | 0.98 s |
+| policy_rev4_section10 | n/a | 1.0 s | 0.48 s |
+| policy_rev4_properties | n/a | 20.0 s | 8.63 s |
+
+(The round 5 column's whole seconds come from a locale bug in the timing script, since fixed.)
+
+**What is left against `dev`:**
+- **The gate-backed suites** (gate, ledger, regression, m1_18) pay one protected-set build per call. That build reads every folder on the way to each protected root from `/` (D-145), here a `/tmp` of 8,783 entries. `dev` didn't do that discovery, and a machine with a small `/tmp` pays far less.
+- **The engine-level suites** pay P1 (two lexers) and P3 on top of `dev`'s own matching, which is the best-effort pass.
+
+### Review 5, findings 1–9
+
+1. **Identical cooked argv merged.**
+   - *Fix (`5126cbc`):* the hooks keep each exact unit's facts per occurrence (`UnitHooks::each`). The k-th `dev` unit with an argv takes the k-th exact unit when the counts agree, and a conservative merge (`merged`) otherwise.
+   - *Tests:* `dev/tests.rs::hooks_are_per_occurrence`; gate: `cat '.npmr?'; cd proj && cat .npmr?` Allows under FullAccess, while the reverse order is denied.
+2. **Escaped class members.**
+   - *Fix:* each word keeps per-byte quoting. A quoted `-`, `]`, `!`, `^` or `\` counts as special. Inside a bracket class the pattern moves quoted members to where `globset` reads them literally (a `-` last, a `]` first, `!`/`^` not first), because `globset` reads no escape inside a class. That was measured: `[a\-z]` read as a range from `\` to `z`. A quoted backslash inside a class keeps `dev`'s text reading.
+   - *Tests:* `cat .npmr[a\-z]` and `cat .npmr['-'az]` Allow under FullAccess (with `.npmra` beside `.npmrc`); `cat .npmr[a-z]` is denied.
+3. **Values read out of words.**
+   - *Fix:* a use reads the provenance of the bytes it came from: the rest of the argv word after `key=`, `--flag=` or a flag letter (`UseHook::off`).
+   - *Tests:* `dd if='.npmr?' of=/dev/null` and `grep -f'.npmr?' README.md` Allow under FullAccess; the unquoted `dd if=.npmr?` is denied.
+4. **`$PWD`.**
+   - *Fix:* `$PWD`, `${PWD}`, `$OLDPWD`, `~+` and `~-` depend on the working directory (`words::depends_on_cwd`). The fixed-cwd pass leaves them to the raw text's analysis, which follows `cd`.
+   - *Tests:* `cd proj && cat $PWD/.npmrc 2>/dev/null` and `${PWD}` Allow; `cat $PWD/.npmrc` from home is denied.
+5. **grep recursion.**
+   - *Fix:* `dev`'s option-aware reading is restored: `engine::roots_of`'s recursion answer, with its grep tables, from `5c4d154f`, without the char vector.
+   - *Tests:* `grep -- -r vault` and `grep -e -r vault` Allow beside the linked fixture; `grep -r x vault`, `grep -re x vault` and `grep --recursive x vault` are denied.
+6. **Memo insertion after a hit.** The per-call memo is gone. The kept answers charge their lookup and key copy first (above), so nothing is charged after an answer is known.
+7. **Memo lookups allocating.** Lookups use borrowed keys, charged first (above).
+8. **Clippy.** The needless borrows are removed. So are four older `useless_format` errors in `policy_rev4_properties.rs` that the orchestrator's run hadn't reached. `cargo clippy --workspace --all-targets -- -D warnings` is clean.
+9. **Fuzz coverage.**
+   - *Fix:* `adversarial_fuzz.rs::wildcards_in_protected_tree_folders_are_hard_denied_on_disk` runs the subset kept off the virtual engine through the gate on a real home:
+     - all four tree families (`.gnupg`, `.config/gcloud`, Atrium's data, `Library/Keychains`);
+     - a wildcard forced into a tree folder name;
+     - the same command shapes, noise and wrapping shells;
+     - Home, an Any rule and FullAccess, 400 iterations.
+   - Spellings stay ones a shell expands to the file: no case changes (Linux is case-sensitive) and no detour through a missing folder.
+   - Writing it found a real gap: P2 reads an unquoted `$`/backtick word literally, finds no match, and adds its literal fallback. That had been taken as "no matches". P2's matches now stand for a word only when P2 expanded it as written (`WordHook::expanded`). Otherwise the pass expands the pattern through P2 itself.
+
+### Changes to P1, P2 and P3 files (D-176 item 4)
+
+- **P2 `v4/paths/sensitive.rs`:**
+  - `Listed` keeps no folded copy for ASCII names (`folds_to`, `fold_starts_with`);
+  - `Collector::matches` holds each `(folder, folded component)` match list per build;
+  - `SharedSensitive::matches_unlisted_equivalence` keeps its answers (the computation is `matches_unlisted_equivalence_computed`, unchanged).
+- **P1 and P3:** none. P3's table is only read (`tools::lookup`, `flag_short`, `flag_long`).
+
+### Tests run (this round)
+
+- `cargo test -p atrium-core`: all targets pass. That's 604 tests, 0 failed, including the four fuzz tests, `adversarial_gate` (14), `adversarial_regression` (57) and `policy_rev4_properties` (4).
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- Not run: the full workspace suite and pnpm (the orchestrator's verification), and macOS.
