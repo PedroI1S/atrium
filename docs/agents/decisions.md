@@ -1204,3 +1204,10 @@ Review 1's findings 1 and 8 are also still open. Pedro pauses P5 to rethink the 
 **Decided by rodrigo (driver).**
 1. **Go for P5's (M1-41) round 3**, the plan Pedro approved in D-178. The writer is Opus 5.5, a Claude Code subagent on rodrigo's plan, with the prompt `docs/agents/briefs/M1-41-rev4-p5-integration-round3-prompt.md`, in the worktree recreated from `agent/neon/M1-41-rev4-p5-integration` @ `145667af`. D-155 applies as D-175 set it: if review 3 doesn't come in under 17 findings, or a blocker or an interface change appears, the orchestrator brings it to the driver.
 2. **N19's owner is the orchestrator** on rodrigo's shift. It characterises the flake on Linux, quiet and under load. If it reproduces, or the fix is the suggested bounded poll of `group_exists`, the orchestrator proposes a short task with a brief.
+
+## D-180 — 2026-11-30 — rodrigo: go for M1-45 (N19)
+**Decided by rodrigo (driver).** The fix for N19 runs as M1-45 (`docs/agents/briefs/M1-45-n19-supervise-leave-group-race.md`). The Linux characterisation found two races, and both are in the test, not in production code:
+- the helper leaves its group before `spawn_group`'s pgid check;
+- `wait_until_left` checks the old group once.
+
+The writer is Claude Sonnet 5.5, a Claude Code subagent on rodrigo's plan, because agy and Neon usage are spent. Codex Sol reviews it, or Sonnet if Codex usage is spent.
