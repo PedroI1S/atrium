@@ -1169,8 +1169,31 @@ fn evaluate_paths(
             if !recursive {
                 true
             } else {
+                // A selector glob (`~/…`, `/…`, `../…`) is expanded from the
+                // roots, and P2 returns only the entries it selects, not the
+                // roots: Home's rule is still about the roots, as on `dev`
+                // (`Home::root_ok`), so they are resolved here (P5 review 2,
+                // finding 10). Escapes are P2's D-100 Unread.
+                let has_root = targets.iter().any(|t| {
+                    matches!(
+                        t.origin,
+                        TargetOrigin::SubjectPath { .. } | TargetOrigin::ImplicitCwd { unit: None }
+                    )
+                });
+                let roots = if has_root {
+                    None
+                } else {
+                    subject_roots(
+                        paths,
+                        protected,
+                        resolver,
+                        fs_caps,
+                        budget,
+                        &mut outcome.parts,
+                    )
+                };
                 check_subject_recursive_roots_home_ok(
-                    &targets,
+                    roots.as_deref().unwrap_or(&targets),
                     protected,
                     budget,
                     &mut outcome.parts,
@@ -1204,6 +1227,66 @@ fn evaluate_paths(
         outcome: std::mem::take(outcome),
         remember_matcher: remember,
     }
+}
+
+/// The roots of a `Paths` subject (each path, or the cwd when none is given),
+/// resolved for Home's root rule. `None` when one can't be resolved within
+/// the budget (recorded), which leaves Home ineligible.
+fn subject_roots(
+    paths: &[String],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    parts: &mut Vec<PartResult>,
+) -> Option<Vec<Target>> {
+    let mut out = Vec::new();
+    let mut add =
+        |raw: &[u8], origin: TargetOrigin, budget: &mut ComputeBudget| match resolve_literal(
+            raw,
+            &protected.cwd,
+            &protected.home,
+            origin,
+            AccessMode::Read,
+            resolver,
+            fs_caps,
+            budget,
+        ) {
+            Ok(t) => {
+                out.push(t);
+                true
+            }
+            Err(e) => {
+                record_exhausted(parts, PartId::WholeCall, e.reason);
+                false
+            }
+        };
+    if budget
+        .charge_alloc((paths.len() + 1) * std::mem::size_of::<Target>())
+        .is_err()
+    {
+        return None;
+    }
+    if paths.is_empty() {
+        if !add(
+            &protected.cwd,
+            TargetOrigin::ImplicitCwd { unit: None },
+            budget,
+        ) {
+            return None;
+        }
+    } else {
+        for (path_index, p) in paths.iter().enumerate() {
+            if !add(
+                p.as_bytes(),
+                TargetOrigin::SubjectPath { path_index },
+                budget,
+            ) {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn check_subject_recursive_roots_home_ok(
