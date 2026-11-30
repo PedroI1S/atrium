@@ -229,7 +229,7 @@ struct RawUnits<'a> {
 }
 
 impl<'a> RawUnits<'a> {
-    fn of(analyses: &'a [deny::Analysis], m: &mut ComputeBudget) -> Self {
+    fn of(analyses: &'a [std::rc::Rc<deny::Analysis>], m: &mut ComputeBudget) -> Self {
         let mut by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>> =
             std::collections::HashMap::new();
         for a in analyses {
@@ -292,12 +292,12 @@ pub(super) fn check_command(
         hooks,
     };
     // the raw texts' analyses that ran to the end, for the P1 pass below
-    let mut checked: Vec<deny::Analysis> = vec![];
+    let mut checked: Vec<std::rc::Rc<deny::Analysis>> = vec![];
     for line in lines {
         if m.is_exhausted() {
             break;
         }
-        let a = deny::analyze_line(line, &start, &home, &s, m);
+        let a = deny::analyze_line_kept(line, &start, &home, &s, m);
         // §2: "Exhausted asks everywhere, as on `dev` for … K9": `dev`'s
         // M1-18 K1 fail-closed reading of an unbounded unknown wrapper
         // (P5 round 4)
@@ -309,17 +309,8 @@ pub(super) fn check_command(
                 m,
             )?;
         }
-        let a = if a.overflow {
-            // `dev` returned "too large" before its hard-deny list; rev 4's
-            // size caps are P1's (§1 step 1). The raw text is still read.
-            deny::Analysis {
-                raw: a.raw,
-                start: a.start,
-                ..deny::Analysis::default()
-            }
-        } else {
-            a
-        };
+        // (an analysis bigger than `dev` takes on comes back with its raw
+        // text only, `analyze_line_kept`)
         let ids = deny::hard_deny(&facts, &a, &s, m);
         record(ids, out, m)?;
         // (an overflowing analysis was replaced above, with no units)

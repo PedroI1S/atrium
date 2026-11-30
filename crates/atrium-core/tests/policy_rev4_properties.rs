@@ -108,7 +108,7 @@ fn gen_brace_expansion(r: &mut Rng) -> OutsideSample {
     let line = match r.range(0, 3) {
         0 => "cat proj/{a,b}.txt".into(),
         1 => "ls {README.md,notes.txt}".into(),
-        _ => format!("head proj/{{a,b}}.txt"),
+        _ => "head proj/{a,b}.txt".to_string(),
     };
     let lead = if line.starts_with("ls ") {
         "ls"
@@ -247,7 +247,7 @@ fn gen_disallowed_redirect(r: &mut Rng) -> OutsideSample {
         1 => (format!("cat {f} <&3"), true),
         2 => (format!("cat {f} 3>out.txt"), true),
         3 => (format!("cat {f} <>out.txt"), true),
-        4 => (format!("cat <<< hello"), true),
+        4 => ("cat <<< hello".to_string(), true),
         5 => (format!("cat <(cat {f})"), true),
         _ => ("cat <<EOF\nhello\nEOF".into(), false),
     };
@@ -291,8 +291,8 @@ fn gen_wrapper_outside_model(r: &mut Rng) -> OutsideSample {
     let (line, lead) = match r.range(0, 6) {
         0 => (format!("env -i cat {f}"), "env"),
         1 => (format!("env FOO=1 cat {f}"), "env"),
-        2 => (format!("env -C proj cat a.txt"), "env"),
-        3 => (format!("command -v cat"), "command"),
+        2 => ("env -C proj cat a.txt".to_string(), "env"),
+        3 => ("command -v cat".to_string(), "command"),
         4 => (format!("time -p cat {f}"), "time"),
         _ => {
             let n = r.range(9, 15);

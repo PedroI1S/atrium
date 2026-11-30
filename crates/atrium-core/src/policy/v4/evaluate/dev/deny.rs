@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use atrium_protocol::agent::ToolKind;
 use atrium_protocol::policy::HARD_DENY_DEFAULTS;
@@ -486,7 +487,32 @@ fn under<'a>(p: &'a str, base: &str) -> Option<&'a str> {
     p.strip_prefix(b).and_then(|r| r.strip_prefix('/'))
 }
 
+/// `dev`'s `Sensitive` for one call: the call-independent [`Core`] it reads,
+/// and what it builds during the call.
 pub(super) struct Sensitive {
+    core: Rc<Core>,
+    /// `is_or_contains`'s list, built once per call on first use.
+    ancestors: std::cell::OnceCell<Vec<String>>,
+}
+
+impl std::ops::Deref for Sensitive {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.core
+    }
+}
+
+/// What `dev`'s `Sensitive` holds, a pure function of the protected set's
+/// home, Atrium paths and linked folders, and what is derived from it (P5
+/// round 6, timing). It is kept per thread and shared by the calls with the
+/// same protected set, under one rule (`Reuse`): a call reuses a result only
+/// when its budget can pay everything computing it charged, and is then
+/// charged exactly that; otherwise it computes it as before. Computing never
+/// charges more than those totals, so it would have run to the end with the
+/// same result, and a call's charges, and where it runs out, don't depend
+/// on what the cache holds. Every lookup charges reading its key, and the
+/// copy of the key a miss stores, before it runs, hit or miss.
+pub(super) struct Core {
     home: String,
     data: Vec<String>,
     protected: Vec<String>,
@@ -499,16 +525,142 @@ pub(super) struct Sensitive {
     /// `dev`'s gate trees (`trees_of`) as folded paths, for
     /// [`Sensitive::tree_match_hit`].
     trees: Vec<Tree>,
-    // Built once per call, on first use (P5 round 5, timing): `dev` rebuilt
-    // each list on every call of the routine that reads it. Each is a fixed
-    // function of the fields above, charged when it is built.
-    probes: std::cell::OnceCell<Vec<(String, Option<&'static str>)>>,
-    ancestors: std::cell::OnceCell<Vec<String>>,
-    /// `glob_hit`'s answer (literal prefix and probes) per folded pattern
-    /// and role, kept only when it was computed in full (P5 round 5,
-    /// timing): the raw text's analysis and P1's units name the same globs,
-    /// and compiling one is the costly step.
-    glob_memo: std::cell::RefCell<HashMap<(String, Role), Option<&'static str>>>,
+    /// The probe list with each probe's hit, and what building it charged.
+    probes: std::cell::RefCell<Option<Reuse<Probes>>>,
+    /// `glob_hit`'s answer (literal prefix and probes) per folded pattern,
+    /// by role (`Read`, `Write`, `MaybeWrite`).
+    globs: std::cell::RefCell<GlobAnswers>,
+    /// A raw text's analysis (`analyze_line_kept`) per text and starting
+    /// folder.
+    analyses: std::cell::RefCell<KeptAnalyses>,
+}
+
+/// The probe list, each probe with the entry reading it hits.
+type Probes = Rc<Vec<(String, Option<&'static str>)>>;
+
+/// `glob_hit` answers by folded pattern, one slot per role.
+type GlobAnswers = HashMap<String, [Option<Reuse<Option<&'static str>>>; 3]>;
+
+/// Raw-text analyses by text, then starting folder.
+type KeptAnalyses = HashMap<String, Vec<(PathBuf, Reuse<Rc<Analysis>>)>>;
+
+/// Raw-text analyses kept per core before they are dropped.
+const ANALYSES: usize = 4096;
+
+/// `dev`'s analysis of a raw text, as the best-effort pass reads it: an
+/// analysis bigger than `dev` takes on keeps only its raw text (`dev`
+/// returned "too large" before its hard-deny list; rev 4's size caps are
+/// P1's, §1 step 1), and its unbounded-unknown flag. Kept in the core under
+/// its rule (P5 round 6, timing): the analysis is a pure function of the
+/// text, the starting folder, the home and the core (its unknown-word
+/// check).
+pub(super) fn analyze_line_kept(
+    line: &str,
+    start: &Path,
+    home: &Path,
+    s: &Sensitive,
+    m: &mut ComputeBudget,
+) -> Rc<Analysis> {
+    let key = line.len() + start.as_os_str().len();
+    // the lookup reads the key; a miss stores a copy of it
+    if spent(m, key) || spent_alloc(m, key + 128) {
+        return Rc::default();
+    }
+    let kept = s.core.analyses.borrow().get(line).and_then(|v| {
+        v.iter()
+            .find(|(st, _)| st.as_path() == start)
+            .map(|(_, r)| r.clone())
+    });
+    if let Some(a) = kept.and_then(|k| k.take(m)) {
+        return a;
+    }
+    let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
+    let a = analyze_line(line, start, home, s, m);
+    let a = if a.overflow {
+        Analysis {
+            raw: a.raw,
+            start: a.start,
+            unbounded_unknown_dangerous: a.unbounded_unknown_dangerous,
+            ..Analysis::default()
+        }
+    } else {
+        a
+    };
+    let a = Rc::new(a);
+    if !m.is_exhausted() {
+        let (units, alloc) = charged_since(m, units0, alloc0);
+        let mut kept = s.core.analyses.borrow_mut();
+        if kept.len() >= ANALYSES {
+            kept.clear();
+        }
+        kept.entry(line.to_owned()).or_default().push((
+            start.to_path_buf(),
+            Reuse {
+                value: a.clone(),
+                units,
+                alloc,
+            },
+        ));
+    }
+    a
+}
+
+/// A result kept with what computing it charged.
+#[derive(Clone)]
+struct Reuse<T> {
+    value: T,
+    units: u64,
+    alloc: usize,
+}
+
+impl<T: Clone> Reuse<T> {
+    /// The value, charged exactly what computing it charged, when `m` can
+    /// pay all of it; `None` (nothing charged) otherwise.
+    fn take(&self, m: &mut ComputeBudget) -> Option<T> {
+        (m.remaining_units() >= self.units
+            && m.remaining_alloc_bytes() >= self.alloc
+            && m.charge(self.units).is_ok()
+            && m.charge_alloc(self.alloc).is_ok())
+        .then(|| self.value.clone())
+    }
+}
+
+/// What `m` was charged since `(units0, alloc0)`.
+fn charged_since(m: &ComputeBudget, units0: u64, alloc0: usize) -> (u64, usize) {
+    (
+        units0 - m.remaining_units(),
+        alloc0 - m.remaining_alloc_bytes(),
+    )
+}
+
+fn role_slot(role: Role) -> usize {
+    match role {
+        Role::Read => 0,
+        Role::Write => 1,
+        Role::MaybeWrite => 2,
+    }
+}
+
+/// `glob_hit` answers kept per core before they are dropped (a bound on
+/// memory).
+const GLOB_ANSWERS: usize = 8192;
+
+/// A core kept per thread with the protected-set fields it was built from
+/// and what building it charged.
+struct CoreEntry {
+    home: Vec<u8>,
+    data: Vec<Vec<u8>>,
+    protected: Vec<Vec<u8>>,
+    ssh_linked: Vec<Vec<u8>>,
+    core: Reuse<Rc<Core>>,
+}
+
+/// Cores kept per thread (sessions with different homes).
+const CORE_ENTRIES: usize = 8;
+
+std::thread_local! {
+    static CORES: std::cell::RefCell<Vec<CoreEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// One of `dev`'s gate trees (`Tree`, `trees_of`), folded.
@@ -527,6 +679,70 @@ impl Sensitive {
     /// `dev`'s `Sensitive::new`, from rev 4's protected set (the seam):
     /// `home`, `atrium_data_paths` and `atrium_protected_paths`, folded.
     pub(super) fn new(protected: &ProtectedSet, m: &mut ComputeBudget) -> Self {
+        let sensitive = |core| Self {
+            core,
+            ancestors: std::cell::OnceCell::new(),
+        };
+        let p = protected;
+        let key_bytes = p.home.len()
+            + p.atrium_data_paths.iter().map(Vec::len).sum::<usize>()
+            + p.atrium_protected_paths.iter().map(Vec::len).sum::<usize>()
+            + p.ssh_linked_dirs.iter().map(Vec::len).sum::<usize>();
+        let entries =
+            p.atrium_data_paths.len() + p.atrium_protected_paths.len() + p.ssh_linked_dirs.len();
+        // the lookup reads the key; a miss stores a copy of it
+        if spent(m, key_bytes)
+            || spent_alloc(
+                m,
+                key_bytes + entries * std::mem::size_of::<Vec<u8>>() + 256,
+            )
+        {
+            return sensitive(Rc::new(Core::build(p, m)));
+        }
+        let kept = CORES.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|e| {
+                    e.home == p.home
+                        && e.data == p.atrium_data_paths
+                        && e.protected == p.atrium_protected_paths
+                        && e.ssh_linked == p.ssh_linked_dirs
+                })
+                .map(|e| e.core.clone())
+        });
+        if let Some(core) = kept.and_then(|k| k.take(m)) {
+            return sensitive(core);
+        }
+        let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
+        let core = Rc::new(Core::build(p, m));
+        if !m.is_exhausted() {
+            let (units, alloc) = charged_since(m, units0, alloc0);
+            CORES.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.len() >= CORE_ENTRIES {
+                    c.remove(0);
+                }
+                c.push(CoreEntry {
+                    home: p.home.clone(),
+                    data: p.atrium_data_paths.clone(),
+                    protected: p.atrium_protected_paths.clone(),
+                    ssh_linked: p.ssh_linked_dirs.clone(),
+                    core: Reuse {
+                        value: core.clone(),
+                        units,
+                        alloc,
+                    },
+                });
+            });
+        }
+        sensitive(core)
+    }
+}
+
+impl Core {
+    /// `dev`'s `Sensitive::new`, from rev 4's protected set (the seam):
+    /// `home`, `atrium_data_paths` and `atrium_protected_paths`, folded.
+    fn build(protected: &ProtectedSet, m: &mut ComputeBudget) -> Self {
         let home = lower(Path::new(&*String::from_utf8_lossy(&protected.home)), m);
         let fold_all = |v: &[Vec<u8>], m: &mut ComputeBudget| -> Vec<String> {
             v.iter()
@@ -604,12 +820,14 @@ impl Sensitive {
             ssh_linked,
             raw_forms,
             trees,
-            probes: std::cell::OnceCell::new(),
-            ancestors: std::cell::OnceCell::new(),
-            glob_memo: std::cell::RefCell::new(HashMap::new()),
+            probes: std::cell::RefCell::new(None),
+            globs: std::cell::RefCell::new(HashMap::new()),
+            analyses: std::cell::RefCell::new(HashMap::new()),
         }
     }
+}
 
+impl Sensitive {
     /// Whether `pl` (folded) is inside, or is, a folder linked from `~/.ssh`
     /// (`inside`), or holds one (`holds`).
     fn ssh_linked_reach(&self, pl: &str, m: &mut ComputeBudget) -> (bool, bool) {
@@ -680,22 +898,22 @@ impl Sensitive {
             return None;
         }
         for d in &self.data {
-            if under(&pl, d).is_some() {
+            if under(pl, d).is_some() {
                 return Some("atrium-self");
             }
         }
         if role != Role::Read {
             for d in &self.protected {
-                if under(&pl, d).is_some() {
+                if under(pl, d).is_some() {
                     return Some("atrium-self");
                 }
             }
         }
         // §11 item 17 / `dev`'s `reaches_linked_ssh_dir` (seam, P5 round 4)
-        if self.ssh_linked.iter().any(|d| under(&pl, d).is_some()) {
+        if self.ssh_linked.iter().any(|d| under(pl, d).is_some()) {
             return Some("credential-read");
         }
-        let rest = under(&pl, &self.home)?;
+        let rest = under(pl, &self.home)?;
         if CRED_FILES.contains(&rest) || CRED_TREES.iter().any(|t| under(rest, t).is_some()) {
             return Some("credential-read");
         }
@@ -721,19 +939,22 @@ impl Sensitive {
     }
 
     /// Representative sensitive paths a glob could be hitting, each with the
-    /// entry reading it hits (`hit(probe, Read)`): built once per call (P5
-    /// round 5, timing). Empty once the budget is spent.
-    fn probes(&self, m: &mut ComputeBudget) -> &[(String, Option<&'static str>)] {
-        if let Some(v) = self.probes.get() {
+    /// entry reading it hits (`hit(probe, Read)`). Every use is charged what
+    /// building the list charges (`Core`'s rule); the list itself is built
+    /// once per core. Empty once the budget is spent.
+    fn probes(&self, m: &mut ComputeBudget) -> Probes {
+        let kept = self.core.probes.borrow().clone();
+        if let Some(v) = kept.and_then(|k| k.take(m)) {
             return v;
         }
+        let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
         let built = self.build_probes(m);
         let mut v = Vec::new();
         if spent_alloc(
             m,
             built.len() * std::mem::size_of::<(String, Option<&'static str>)>(),
         ) {
-            return &[];
+            return Rc::default();
         }
         v.reserve_exact(built.len());
         for p in built {
@@ -741,10 +962,16 @@ impl Sensitive {
             v.push((p, h));
         }
         if m.is_exhausted() {
-            return &[];
+            return Rc::default();
         }
-        let _ = self.probes.set(v);
-        self.probes.get().map_or(&[], Vec::as_slice)
+        let (units, alloc) = charged_since(m, units0, alloc0);
+        let v = Rc::new(v);
+        *self.core.probes.borrow_mut() = Some(Reuse {
+            value: v.clone(),
+            units,
+            alloc,
+        });
+        v
     }
 
     fn build_probes(&self, m: &mut ComputeBudget) -> Vec<String> {
@@ -802,15 +1029,37 @@ impl Sensitive {
     /// same pattern comes again (P5 round 5, timing); an answer cut short by
     /// the budget is not kept.
     fn glob_hit_folded(&self, pl: &str, role: Role, m: &mut ComputeBudget) -> Option<&'static str> {
-        if spent(m, pl.len()) {
+        // `Core`'s rule: the lookup (by borrowed key) and the copy of the
+        // key a miss stores are charged first, hit or miss, so nothing is
+        // charged after the answer is known: an answer and the hit it
+        // carries are never lost to the cache's own work (review 5,
+        // findings 6 and 7)
+        if spent(m, pl.len()) || spent_alloc(m, pl.len() + 64) {
             return None;
         }
-        if let Some(h) = self.glob_memo.borrow().get(&(pl.to_owned(), role)) {
-            return *h;
+        let slot = role_slot(role);
+        let kept = self
+            .core
+            .globs
+            .borrow()
+            .get(pl)
+            .and_then(|a| a[slot].clone());
+        if let Some(h) = kept.and_then(|k| k.take(m)) {
+            return h;
         }
+        let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
         let h = self.glob_hit_uncached(pl, role, m);
-        if !m.is_exhausted() && !spent_alloc(m, pl.len() + 64) {
-            self.glob_memo.borrow_mut().insert((pl.to_owned(), role), h);
+        if !m.is_exhausted() {
+            let (units, alloc) = charged_since(m, units0, alloc0);
+            let mut globs = self.core.globs.borrow_mut();
+            if globs.len() >= GLOB_ANSWERS {
+                globs.clear();
+            }
+            globs.entry(pl.to_owned()).or_default()[slot] = Some(Reuse {
+                value: h,
+                units,
+                alloc,
+            });
         }
         h
     }
@@ -839,7 +1088,8 @@ impl Sensitive {
             return Some(h);
         }
         let glob = ShellGlob::new(pl, m);
-        for (probe, h) in self.probes(m) {
+        let probes = self.probes(m);
+        for (probe, h) in probes.iter() {
             if let Some(h) = *h
                 && glob.is_match(probe, m)
             {
@@ -1116,13 +1366,39 @@ fn compile_glob(
     {
         return None;
     }
-    Some(
-        GlobBuilder::new(p)
+    // A compiled matcher is a pure function of `(p, literal_separator)`, so
+    // it is kept per thread and reused (P5 round 6, timing: compiling was
+    // most of the best-effort pass). The charge above is the same whether
+    // it is compiled or reused, so budgets and exhaustion don't change.
+    GLOB_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let map = &mut c[usize::from(literal_separator)];
+        if let Some(g) = map.get(p) {
+            return Some(g.clone());
+        }
+        let g = GlobBuilder::new(p)
             .literal_separator(literal_separator)
             .build()
             .map(|g| g.compile_matcher())
-            .map_err(|_| ()),
-    )
+            .map_err(|_| ());
+        if map.len() >= GLOB_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(p.to_owned(), g.clone());
+        Some(g)
+    })
+}
+
+/// Entries kept per map of [`GLOB_CACHE`] before it is emptied (a bound on
+/// memory; the cache holds no call's state).
+const GLOB_CACHE_ENTRIES: usize = 4096;
+
+type GlobMap = HashMap<String, Result<globset::GlobMatcher, ()>>;
+
+std::thread_local! {
+    /// Compiled matchers by pattern, `[literal_separator = false, true]`.
+    static GLOB_CACHE: std::cell::RefCell<[GlobMap; 2]> =
+        std::cell::RefCell::new([HashMap::new(), HashMap::new()]);
 }
 
 impl ShellGlob {
@@ -1156,11 +1432,16 @@ impl ShellGlob {
         if self.parts.is_empty() {
             return false;
         }
-        let qc: Vec<&str> = probe.split('/').collect();
-        qc.len() == self.parts.len()
-            && self.parts.iter().zip(&qc).all(|((dot, g), q)| {
-                (*dot || !q.starts_with('.')) && g.as_ref().is_some_and(|g| g.is_match(q))
-            })
+        // the component count first, with no allocation (P5 round 6,
+        // timing): the same answer as comparing the collected components
+        probe.split('/').count() == self.parts.len()
+            && self
+                .parts
+                .iter()
+                .zip(probe.split('/'))
+                .all(|((dot, g), q)| {
+                    (*dot || !q.starts_with('.')) && g.as_ref().is_some_and(|g| g.is_match(q))
+                })
     }
 }
 
@@ -2157,7 +2438,7 @@ impl Ctx<'_> {
                 })
                 .collect()
         };
-        for (probe, hit) in self.s.probes(m) {
+        for (probe, hit) in self.s.probes(m).iter() {
             let pp = Path::new(probe);
             let name = pp.file_name()?.to_string_lossy().to_string();
             let Some(hit) = *hit else {
@@ -2178,7 +2459,7 @@ impl Ctx<'_> {
                 }
                 if matchers.iter().any(|g| {
                     (name_allowed && g.is_match(&name))
-                        || g.is_match(&probe)
+                        || g.is_match(probe)
                         || (!rel.is_empty() && g.is_match(rel))
                 }) {
                     return Some(hit);
