@@ -450,3 +450,171 @@ Everything here was a port of `dev`'s readings, so every item is **replaced**:
 | `evaluate_mcp`'s `raw_text_checks` on every string | rewired to `dev::check_path_strings`: `dev`'s pseudo-uses for `path_like` strings only (R2-5) |
 | `evaluate_fetch` | rewired to `dev::check_path_strings` for a `file://` path, as `dev`'s `analyze_with` did |
 | `evaluate_unknown` | rewired to `dev::check_command` per string |
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `cdb1db8` | Step 1: the map above, committed before any deletion |
+| `e1b36c8` | Step 2: `dev`'s matching restored under `v4/evaluate/dev/`; `best_effort.rs` and `dev_readings.rs` deleted (`git rm`); R2-5 |
+| `4179b5d` | R2-1, R2-7, R2-8 |
+| `cf0dc1e` | R2-11 (D-177 item 2) |
+| `e06cd23` | R2-15 (D-177 item 1) |
+| `2c4daaa` | R2-16 |
+| `5f7991c` | R2-9 |
+| `1d83b89` | R2-6 / R1-1, R2-17 (listing) |
+| `9897db1` | R2-10 |
+| *(this commit)* | this section |
+
+### Step 2: what was restored, and every change to it
+
+**Restored** from `5c4d154f`, as `v4/evaluate/dev/{shell,words,deny}.rs`, one file per `dev` file so each diffs against its original:
+- `shell.rs`: all of it (the tolerant lexer, the wrapper tables and readings, `env` scanning, payload, here-doc, here-string and piped-text lexing, the `echo`/`printf`/`yes` decoders, `find -exec`).
+- `words.rs`: all of it (path words, roles, brace expansion, `expand_home`, `lexical_resolve`, the `cd` walk).
+- `deny.rs`: `analyze_with` (split per subject into `analyze_line`, `analyze_search`, `analyze_path_strings`; the bodies are `dev`'s arms), `Analysis`, the hard-deny half of `Sensitive` (`hit`, `probes`, `glob_hit`, `is_ssh_dir`, `raw_hit`), `ShellGlob`, `reads_stdin_as_code`, `is_interpreter`, `is_executor`, `contains_downloader`, `force_push`, `rm_recursive`, `find_delete`, `Ctx` (`check`, `target_paths`, `delete_blocked`, `ssh_dir_hit`, `is_device`, `search_glob_hit`), `GlobEscape` and every glob-variant helper, `raw_words`, `raw_pipe_to_shell`, `hard_deny`.
+- **Not restored** (none of it ever made a hard deny): `unknown_tok_dangerous` / `unbounded_unknown_dangerous` (an Ask, M1-18 K1), `reasons` use, `ask_hit` / `ask_probes` / `ask_search_glob_hit` / `is_or_contains` / `ask_roots` / `sensitive_roots` (stores are P2's §5 store probes; the roots were the gate's), the gate's `resolved_paths` / `aligned` (P2's filesystem work), `engine.rs` (`apply_rules`' precedence is P3's `v4/rules.rs`).
+
+`dev/mod.rs` is new glue: the charge helpers, `check_command` (the raw text, then P1's units), `check_search`, `check_path_strings`, the P1-unit conversion and `push_hit` (from round 1).
+
+**Changes to the restored code, all of them:**
+1. **§8 charge points.** Every routine takes the shared budget as `m`. Each loop step charges `m` before it runs (one unit per byte scanned or copied, or per step), and each allocation is charged by size first (`spent`, `spent_alloc`). `dev`'s bounds (`MAX_UNITS`, `MAX_DEPTH`, `MAX_SCAN_NEST`, `MAX_UNKNOWN_STARTS`/`EMIT`, `MAX_BRACE_RESULTS`, `MAX_SEQUENCE`, `MAX_GLOB_VARIANTS`, `MAX_PAD`, `MAX_SEEN`, `MAX_CANDIDATES`, the 4,096-entry lex memo) are unchanged. A routine that finds the budget spent returns what it has. That value is never trusted: exhaustion is sticky, and `deny::Hits` records a hit only while the budget is not exhausted. So a recorded hit came from work that ran to the end, exhaustion never creates one, and one found before stands. The entry points then return `Err(Exhausted)`. This keeps `dev`'s return types, so no control flow was rewritten to thread `Result`s.
+   - **`dev` routines that copy suffixes or rescan, charged as they are (§8 complexity rule), not restructured:**
+     - `shell::read_opt` copies the rest of a flag cluster for every letter;
+     - `words::raw_words_of` copies every suffix of a flag cluster (up to 64);
+     - the word loop's brace check rescans up to 256 chars from each `{`;
+     - `crontab_commands` rescans a line once per schedule field;
+     - `raw_pipe_to_shell` splits the rest of the text at each `curl`/`wget`;
+     - `lex_depth_uncached`'s `splice` moves the tail of `units` once per placed text;
+     - `apply_dotdot` / `normalize_glob_variants` sort and dedup whole states;
+     - every nested `lex` of a substitution, payload or text re-lexes that text (memoised by `dev`'s `LexCache`).
+2. **§11/§12 drops.** None of K7, K9, `$'…'` or the globbed `cd` exists at `5c4d154f`: they were in the unmerged M1-27/M1-28 branches.
+   - `dev`'s lexer keeps `$'…'` as written (comment at the ANSI-C arm).
+   - `cd_effect` reads a `cd` target with a glob as `Lost` (comment there).
+   - There is no positional (`"$1"`) resolution.
+   - `env` handling is M1-18 K1's fail-closed reading, not K9's parity.
+   
+   So nothing is removed, and the comments say so.
+3. **Non-ASCII safety.** `dev` lexes over `chars`. Every byte slice of a `&str` is at a char boundary. The ones that already were have a comment saying why (a one-byte `-`, `[`, `]`, `$`, `=`, `S`, `C`, `u`, `f`, or an index from `find`). Three became checked:
+   - `read_opt` uses `w.get(1..)`;
+   - `take_opt`'s `Split` uses `split_at_checked`;
+   - `widen_pattern_dots`, `widen_pattern_slashes` and `expand_glob_vars` use `s.get(i..)`.
+4. **Names and paths (the seams):**
+   - `shell::base` folds the command name with rev 4's listed fold (`fold_listed_component`, CR-19: §4, §10 row 3, D-118). It is the one place every `dev` name comparison goes through, so `SUDO id` and `/usr/bin/Sudo id` hit. `dev` compared names as written.
+   - `deny::lower` is rev 4's `fold_path_listed`: `to_lowercase`, `ſ`, `K`, the firmlink stripped and the trailing `/` trimmed. `dev` used `to_lowercase().replace('ſ', "s")` and trimmed the `/`.
+   - `deny::Sensitive::new` takes home, Atrium's data paths and Atrium's protected paths from rev 4's `ProtectedSet`, and its tables (`CRED_FILES`, `CRED_TREES`, `BROWSER_ROOTS`, `BROWSER_FILES`, `SSH_PROBES`) from `v4/paths/sensitive.rs`. The matching (`hit`, `probes`, `glob_hit`, `raw_hit`) is `dev`'s.
+   - Resolution is lexical (`dev`'s engine): the filesystem is P2's (§5).
+   - `hard_deny` returns every hit id in `HARD_DENY_DEFAULTS` order; §1 step 2 takes the first.
+5. **Wiring:**
+   - `check_command` runs `dev`'s analysis on each raw text, from the call's start cwd.
+     - If `dev`'s own analysis overflows, only the raw-text checks run. `dev` answered "too large" there, before its hard-deny list; rev 4's size caps are P1's (§1 step 1).
+   - It then runs the analysis on P1's units (derived `-c` units included), converted to `dev`'s `Unit`. P1's units carry no join, compound or text structure, so the walk reads them with `WalkOpts::fixed_cwd`:
+     - every unit is at the start;
+     - only words whose resolution doesn't depend on the cwd (absolute, `~`/`$HOME`) are checked, and relative delete targets are skipped.
+     
+     Otherwise a lost `&&` would resolve `cd proj && cat .npmrc`'s `.npmrc` in home (R2-2c). The raw text's analysis follows `cd` as `dev` did.
+
+### Each finding
+
+- **R2-2, R2-3, R1-2, R1-3 (the rewrite's misses and false hits; the 12 tests).**
+  - *Cause:* rounds 1 and 2 rewrote `dev`'s matching.
+  - *Fix:* step 2. Each line is now read by `dev`'s own code, so:
+    - `-c` code is not stdin (`reads_stdin_as_code`);
+    - `$(brew --prefix)/bin/jq` names `jq` (`substituted_program`);
+    - `&&` moves the walk;
+    - `script -t0`, `env -S mksh`, `eval $(…)`, `$(cat <<EOF)`, `coproc N {`, `time -p {` and compounds in a pipe are `dev`'s readings.
+  - *Tests:* the 12 listed tests and the rest of the adversarial suites, as they are; `dev/tests.rs` (decoders, command words and payloads, ordinary misses, `;` vs `&&`).
+- **R2-1 (panics).**
+  - *Cause:* `dev_readings.rs` sliced inside chars. It is deleted, and the restored lexer works on `chars` (see change 3).
+  - *Tests:* `\é`, `$(本`, `` `本 ``, `'本`, `"本`, `'`+U+200B and `"`+U+200B added to `adversarial_fuzz`'s alphabet; `dev/tests.rs::non_ascii_input_never_panics`. (`4179b5d`)
+- **R2-4 (the `script` gate).** Moot: the raw-text gate lived in round 1's `check_dev_payloads`, which is deleted. Nothing skips a line by its text now.
+- **R2-5 (MCP).**
+  - *Fix:* `dev`'s pseudo-uses, for `path_like` strings only (`dev::check_path_strings`, `deny.rs:296`). The P2 candidates for MCP are the same `path_like` strings.
+  - *Test:* `dev/tests.rs::mcp_strings_are_read_only_when_path_like`. (`e1b36c8`)
+- **R2-6 / R1-1 (listing cap).**
+  - *Cause:* `folded_spellings` lists every ancestor of every root. A capped listing gave a `Through(folder)` gap, after a `stat` of the folder, whose failure gave `AnyTarget`.
+  - *The `echo > out.txt` trace:* not the gap. No rule covers a path redirect (§11 "Unchanged on purpose"; `dev`'s `engine.rs` `harmless`), so `remember_matcher` never offers "always…" for it, as on `dev`. Round 2's test expected it rememberable. The daemon's own case is `echo synthetic` (review 1, finding 1).
+  - *Fix (`sensitive.rs`, P2):*
+    - a capped discovery listing is a `GapScope::HardLinks` gap, with no `stat`. The configured spelling is still recorded, and a target spelled through an unlisted fold spelling folds to the protected name, so the name match catches it (§5). What the listing could still show is the identity of an entry reached without spelling it, which for a file is a hard link. An unreadable folder stays `AnyTarget` (D-145 rule 4).
+    - one aggregate `listing_caps` for every discovery listing of a build (restored), apart from the caps the roots are recorded with;
+    - a folder shown to fold case (two case spellings name one entry) is not listed (`same_entry_spelling`).
+  - *Tests:*
+    - `p2_tests.rs::p5r3_huge_ancestor_of_home_is_a_hard_links_gap`: `/h` above the cap; only a `HardLinks` gap; reads and writes, existing and absent, Clear; `~/.npmrc` a hit; a hard-linked target Unread. No `stat` is made on that path any more, so the round 2 `stat` error case can't occur.
+    - `adversarial_m1_18.rs::round3_finding6_huge_ancestor_of_home_keeps_plain_writes_ordinary` (real disk: 16,500 entries in the folder holding home; `touch`, `echo`, `echo >`, `rm` of a protected path, `cat ~/.npmrc`).
+    - the corrected `round2_finding1_…`. (`1d83b89`)
+- **R2-7 / R1-8 (CR-P5-1).**
+  - *Trace:* `--no-index` isn't in `GIT_FORBIDDEN`, so `classify_home_readonly` already gave the operands Read access, and P2 finds no hit for a Read of `~/.ssh/config`. The hit came from round 1's `check_candidate_word`, which read `git` as an unknown tool with ReadWrite operands. It is deleted. `dev`'s `hit` reads `git` as `MaybeWrite`, for which `config` is readable, and `raw_hit` excludes `config`.
+  - *Tests:* `v4/tools/tests.rs` (the exact line: Read operands, Home-eligible); `dev/tests.rs::ordinary_lines_keep_devs_miss` (no hit; `cp x ~/.ssh/config` still hits). (`4179b5d`)
+- **R2-8 (Deny skipped).**
+  - *Fix:* `deny_past_exhaustion`. Every rule runs on a reserve. If that run itself exhausts (P3's `evaluate_rules` keeps no partial coverage), each Deny rule runs alone on a second reserve, and the first match decides. That reading skips a higher-ranked Allow's suppression, the stricter reading, on a call that asks anyway (§1 step 3 before step 5). Work stays bounded by two reserves.
+  - The gate's failure path is one evaluation seeded with the Exhausted part (`evaluate_call_exhausted`), so §1 decides, with no verdict post-mapping.
+  - *Test:* `evaluate/tests.rs::round3_finding8_deny_kept_when_the_reserve_exhausts` (reserve spent; second spent; both spent → no Deny). (`4179b5d`)
+- **R2-9.** See "Changed expectations". (`5f7991c`)
+- **R2-10 (in-root anchored selectors).**
+  - *Cause:* for a selector glob, P2 returns only the selected entries as targets, not the roots. `check_subject_recursive_roots_home_ok` counted no root, so Home asked.
+  - *Fix (`evaluate.rs`):* when no root target is present, the subject's roots are resolved (`subject_roots`) and checked by `dev`'s `Home::root_ok` rule. Escapes stay P2's D-100 Unread.
+  - *Test:* `p1_anchored_selectors_inside_their_roots_on_a_real_disk`, as it is. (`9897db1`)
+- **R2-11 (D-177 item 2).** `HOME_READONLY_COMMANDS`, `ReadOnlyCommand`, `GIT_FORBIDDEN` and their invariant test move from `atrium-protocol` to `atrium-core`'s `#[cfg(test)]` `policy/dev_parity.rs` (`home_readonly`). `Recursion` stays, since the live `policy/tools.rs` uses it. Nothing in `bindings/` or `app/` referred to them. The orchestrator runs `check-protocol-ts`. (`cf0dc1e`)
+- **R2-12, R2-13, R2-14.** Moot: `dev_readings.rs` is deleted.
+- **R2-15 (D-177 item 1).**
+  - `#[doc(hidden)] SessionGate::with_budget_limits(config, policy, ledger, rules, units, alloc_bytes)`. Production uses `new`, with `budget_limits: None`.
+  - `policy_rev4_properties.rs` gains:
+    - `property_3_exhaustion_with_no_earlier_decision_asks_in_every_setting`;
+    - `property_4_exhaustion_never_creates_a_hit`.
+    
+    Both run through the gate, in Home, prefix, Any and FullAccess, on a real temp home, over nine `(units, alloc)` cutoffs. (`e06cd23`)
+- **R2-16.** New `policy_rev4_section10.rs` rows:
+  - a variant-only `**`;
+  - `~/**/id_rsa`;
+  - `HEAD~1`;
+  - `>&2`;
+  - `| bash -c` and `| bash -o errexit -c`;
+  - `| $(brew --prefix)/bin/jq .`;
+  - `cd proj &&` / `;` before a here-string payload;
+  - `eval`, `command eval`, `builtin eval` and `nohup eval`.
+  
+  Each cites §3, §5, §11, §2 or a review ruling. `builtin` runs its builtin in this shell, so `builtin eval`/`builtin cd` now make the model's cwd unknown (`paths/command.rs`, extending round 2's finding 4 change under D-176 item 4). (`2c4daaa`)
+- **R2-17 / O1 (timings).**
+  - Round 2's hot path 2 (the decoded-payload scanner, up to 64 payloads re-lexed at depth 2) is gone: payloads are read once, by `dev`'s lexer, with `dev`'s memo.
+  - Hot path 1 (the protected set rebuilt per call, listing every ancestor of every root) now probes two spellings per component and lists only folders not shown to fold case. On macOS's case-insensitive APFS that skips `/`, `/private/var/folders/…/T` and the other ancestors. Case-sensitive folders (Linux) are still listed, once per build.
+  - The set is still rebuilt on every call, so the symlink-swap check at `redeem` (`redeem_rechecks_hard_deny_after_symlink_swap`) is unchanged. No cross-call cache was added.
+  - Not timed (D-123): the orchestrator re-times.
+
+### Changed expectations, with citations
+
+- `adversarial_m1_18.rs::round2_finding4_…`:
+  - the Ask rows use `&&` inside and after the text (`eval 'cd proj && true' && …`, the same for `source` and `.`);
+  - the `;` forms are now HardDeny everywhere (`dev`'s cwd union, §2; review 2, finding 9).
+- `adversarial_m1_18.rs::round2_finding1_…`: `echo synthetic > out.txt` is an Ask with no notice and not rememberable (§11 "Rules never cover … path redirects", `dev`'s `harmless`); `echo synthetic` is added as a rememberable Ask (review 1, finding 1).
+- `adversarial_regression.rs::round_6_items_1_and_2_…`: `~/**/id_*` moves from Unread to the denies. `dev`'s `glob_hit` matches the `~/.ssh/id_rsa` probe (§2's footnote; review 2, finding 9). `~/**/id_work` and `./**/id_work` stay Unread (§5, §11 item 10).
+- `p2_tests.rs::round11_r10f1_…`: reading `/tmp/ext` (linked from `~/.ssh/ext`) is `credential-read` (§11 item 17, D-145 item 3, D-176 item 3).
+- `evaluate/tests.rs::round2_finding3_…`: unchanged expectations, pointed at `dev::check_search`. Under `dev`'s escape logic the only escaping variant of `**/..` from `/h/u/proj` is `/h/u`, which isn't a hit.
+
+### Changes to P1, P2 and P3 files (D-176 item 4)
+
+- **P2:**
+  - `v4/paths/sensitive.rs`: `folded_spellings`, `same_entry_spelling`, and `Collector`'s `listing_caps` and `folding_dirs` (R2-6, R2-17);
+  - `v4/paths/command.rs`: `builtin eval|source|.|cd|pushd|popd` makes the cwd unknown (R2-16);
+  - `v4/paths/p2_tests.rs`: one expectation (R2-9) and one new test (R2-6).
+- **P3:** `v4/tools/tests.rs`: the R2-7 assertion; the `HOME_READONLY_COMMANDS` import points at the fixture.
+- **P0:** `policy/tools.rs`: its parity test's import points at the fixture.
+- **P1:** none. `v4/lex/best_effort.rs` is not touched.
+- **Also:**
+  - `atrium-protocol/src/policy.rs` (R2-11);
+  - `policy/mod.rs` and `gate.rs` (R2-15, R2-8);
+  - `tests/common_adversarial/mod.rs` (`gate_with_budget`).
+
+### Cfg audit
+
+- Round 3 adds no platform `cfg`.
+- The restored code uses `OsStr::as_encoded_bytes` (portable) for folding paths, and std string and `Path` calls otherwise.
+- `same_entry_spelling` relies only on `lstat` identities, so a case-sensitive folder simply falls back to listing, on Linux and macOS alike.
+- The new real-disk tests use `std::fs` only. `adversarial_m1_18.rs` already depends on `std::os::unix`.
+- Linux is still unrun.
+
+### Status and open points
+
+Round 3 is complete on the worker side: `cargo check --workspace --tests` is clean with no warnings, and `cargo fmt --all` is applied. No test, clippy or timing was run (D-123). For the driver or the review:
+- `fixed_cwd` for P1's units is a wiring choice (change 5): P1 units have no join structure.
+- The best-effort pass is lexical, as `dev`'s engine was; the filesystem stays P2's.
+- The per-rule Deny fallback in R2-8 skips Allow suppression once two reserves are spent.
+- `same_entry_spelling` assumes a folder that folds ASCII case folds `ſ`/`K` too (APFS, ext4/f2fs casefold).
