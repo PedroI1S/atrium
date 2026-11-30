@@ -344,6 +344,29 @@ pub(super) fn expand_home(word: &str, home: &Path, cwd: &Path, m: &mut ComputeBu
     word.to_string()
 }
 
+/// The word names a place through the working directory (`~+`, `~-`,
+/// `$PWD`, `${PWD}`, `$OLDPWD`): absolute once expanded, but where it
+/// points depends on the folder the command runs in, which
+/// `WalkOpts::fixed_cwd` doesn't know (P5 round 6; review 5, finding 4).
+pub(super) fn depends_on_cwd(word: &str) -> bool {
+    let tilde = |c: char| {
+        word.strip_prefix('~')
+            .and_then(|r| r.strip_prefix(c))
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    tilde('+')
+        || tilde('-')
+        || ["$PWD", "${PWD}", "$OLDPWD", "${OLDPWD}"]
+            .iter()
+            .any(|v| word.starts_with(v))
+}
+
+/// A word `WalkOpts::fixed_cwd` reads: absolute once `~` and `$HOME` are
+/// expanded, and not through the working directory.
+pub(super) fn fixed_cwd_word(word: &str, home: &Path, start: &Path, m: &mut ComputeBudget) -> bool {
+    !depends_on_cwd(word) && Path::new(&expand_home(word, home, start, m)).is_absolute()
+}
+
 pub(super) fn normalize(p: &Path, m: &mut ComputeBudget) -> PathBuf {
     let n = p.as_os_str().len();
     if spent(m, n.saturating_mul(2)) || spent_alloc(m, n + 2) {
@@ -1059,8 +1082,7 @@ pub(super) fn walk(
             }
             w.unit_cwd.push(CwdState::Known(vec![start.to_path_buf()]));
             for (word, role, src) in words_of(unit, &mut w.overflow, m) {
-                let e = expand_home(&word, home, start, m);
-                if !Path::new(&e).is_absolute() {
+                if !fixed_cwd_word(&word, home, start, m) {
                     continue;
                 }
                 let paths = vec![resolve(&word, start, home, m)];

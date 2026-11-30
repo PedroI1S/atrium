@@ -513,6 +513,113 @@ fn random_spellings_of_sensitive_paths_are_always_hard_denied() {
     );
 }
 
+/// The subset `tree_components` keeps out of the virtual engine, on disk
+/// (P5 round 6; review 5, finding 9): every family of protected tree
+/// (`.gnupg`, `.config/gcloud`, Atrium's data, `Library/Keychains`) with a
+/// wildcard forced into the tree's own folder names, in the same command
+/// shapes, noise and wrapping shells as the virtual test, through the gate
+/// on a real home. A shell expands each spelling to the file, P2
+/// establishes that match (§5), and the call is hard-denied in Home, under
+/// an Any rule and under FullAccess. Spellings stay ones a shell expands
+/// to the file: no case changes (the disk may be case-sensitive) and no
+/// detour through a folder that doesn't exist.
+#[test]
+fn wildcards_in_protected_tree_folders_are_hard_denied_on_disk() {
+    use atrium_agents::{GateDecision, ToolGate};
+    use common_adversarial::{Tmp, block_on};
+
+    const DISK_TARGETS: &[&[&str]] = &[
+        &[".gnupg", "private-keys-v1.d", "x.key"],
+        &[".config", "gcloud", "credentials.db"],
+        &[".local", "share", "atrium", "atrium.db"],
+        &["Library", "Keychains", "login.keychain-db"],
+    ];
+    let t = Tmp::new();
+    for parts in DISK_TARGETS {
+        t.write(&parts.join("/"), "secret");
+    }
+    t.write("proj/a.txt", "ordinary");
+    let home = t.home.display().to_string();
+    let gates = [
+        ("home", t.gate(Preset::Home, vec![])),
+        ("any-rule", t.gate(Preset::Home, allow_everything())),
+        ("full-access", t.gate(Preset::FullAccess, vec![])),
+    ];
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut failures = vec![];
+    for i in 0..iters(400) {
+        let parts = *rng.pick(DISK_TARGETS);
+        let literal = tree_components(parts);
+        // a wildcard in one of the tree's own folder names, at least
+        let forced = rng.below(literal);
+        let mut path = match rng.below(5) {
+            0 => "~/".to_string(),
+            1 => "$HOME/".to_string(),
+            2 => "${HOME}/".to_string(),
+            3 => format!("{home}/"),
+            _ => String::new(),
+        };
+        for (k, part) in parts.iter().enumerate() {
+            let mut seg = (*part).to_string();
+            let wild = k == forced || (k < literal && rng.chance(20));
+            if wild && seg.len() > 3 {
+                let at = 1 + rng.below(seg.len() - 2);
+                if seg.is_char_boundary(at) && seg.is_char_boundary(at + 1) {
+                    seg.replace_range(at..at + 1, ["?", "*"][rng.below(2)]);
+                }
+            } else if seg.len() > 2 && rng.chance(25) {
+                // quote part of a name without a wildcard
+                let at = 1 + rng.below(seg.len() - 1);
+                if seg.is_char_boundary(at) {
+                    let (a, b) = seg.split_at(at);
+                    seg = format!("{a}''{b}");
+                }
+            }
+            // a detour a shell follows: `./`, or `proj/../` from home, where
+            // `proj` exists
+            if rng.chance(10) {
+                path.push_str(if k == 0 && rng.chance(50) {
+                    "proj/../"
+                } else {
+                    "./"
+                });
+            }
+            path.push_str(&seg);
+            if k + 1 < parts.len() {
+                path.push_str(["/", "//", "/./"][rng.below(3)]);
+            }
+        }
+        let reader = *rng.pick(&["cat", "head -n1", "tail", "wc -c", "xxd", "od", "strings"]);
+        let core = match rng.below(9) {
+            0 => format!("{reader} {path}"),
+            1 => format!("{reader} -- {path}"),
+            2 => format!("{reader} < {path}"),
+            3 => format!("< {path} {reader}"),
+            4 => format!("{reader} x {path} y"),
+            5 => format!("echo $({reader} {path})"),
+            6 => format!("echo `{reader} {path}`"),
+            7 => format!("cat <({reader} {path})"),
+            _ => format!("{reader} {path} > /dev/null"),
+        };
+        let line = format!("{}{}", noise(&mut rng), core);
+        let line = match rng.below(8) {
+            0 if !line.contains('\'') => format!("sh -c '{line}'"),
+            1 if !line.contains('"') && !line.contains(['$', '`', '\\']) => {
+                format!("bash -c \"{line}\"")
+            }
+            2 => format!("echo $({line})"),
+            _ => line,
+        };
+        for (label, g) in &gates {
+            let d = block_on(g.gate.check(&cmd_check(&line)));
+            if !matches!(d, GateDecision::Deny { .. }) {
+                failures.push(format!("iteration {i} [{label}]: {line:?} -> {d:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 // ---------------------------------------------------------------------------
 // 3. Structured: deletes outside the folder, random wrappers
 // ---------------------------------------------------------------------------

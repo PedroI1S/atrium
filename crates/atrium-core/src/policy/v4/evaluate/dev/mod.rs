@@ -41,7 +41,7 @@ use crate::policy::model::{
 use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
-pub(crate) use deny::{GlobExpand, Hooks, WordGlob, WordHook};
+pub(crate) use deny::{GlobExpand, Hooks, WordHook};
 
 /// Charges `n` units of work before it runs (§8). `true` once the budget is
 /// spent: the caller stops.

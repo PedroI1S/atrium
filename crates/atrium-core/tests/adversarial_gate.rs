@@ -726,3 +726,59 @@ fn round5_hooks_are_per_unit_word_and_byte() {
     }
     finish();
 }
+
+/// P5 round 6, review 5 findings 1–5, through the gate on disk. Each line
+/// below names no credential and walks nothing protected, so FullAccess
+/// allows it (§2) and nothing denies it in Home; the neighbours that do
+/// name one stay hard-denied.
+#[test]
+fn round6_occurrences_classes_values_pwd_and_grep_options() {
+    let t = world();
+    t.write(".npmr?", "ordinary");
+    t.write(".npmra", "ordinary");
+    t.write("proj/.npmra", "ordinary");
+    t.write("proj/.npmrc", "ordinary");
+    // `~/.ssh/work` → `~/vault/work`, a folder linked from `~/.ssh`
+    t.write("vault/work/id_work", "secret");
+    t.write("vault/notes.txt", "ordinary");
+    symlink(t.home.join("vault/work"), t.home.join(".ssh/work")).unwrap();
+    let lines = [
+        // finding 1: two `cat .npmr?` units with the same cooked argv; the
+        // first quoted (the literal `.npmr?`), the second a glob in proj
+        "cat '.npmr?'; cd proj && cat .npmr?",
+        // finding 2: an escaped `-` in a class is a member (`a`, `-`, `z`)
+        "cat .npmr[a\\-z]",
+        "cat .npmr['-'az]",
+        // finding 3: quoted values read out of `key=value` and an attached
+        // path option
+        "dd if='.npmr?' of=/dev/null",
+        "grep -f'.npmr?' README.md",
+        // finding 4: `$PWD` is where the command runs (proj)
+        "cd proj && cat $PWD/.npmrc 2>/dev/null",
+        "cd proj && cat ${PWD}/.npmrc",
+        // finding 5: `-r` is grep's pattern here, not an option
+        "grep -- -r vault",
+        "grep -e -r vault",
+    ];
+    let full = t.gate(Preset::FullAccess, vec![]);
+    let home = t.gate(Preset::Home, vec![]);
+    for line in lines {
+        allow(&full, line);
+        not_deny(&home, line);
+    }
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate(preset, vec![]);
+        for line in [
+            "cat .npmr?; cd proj && cat '.npmr?'",
+            "cat .npmr[a-z]",
+            "dd if=.npmr? of=/dev/null",
+            "cat $PWD/.npmrc",
+            "grep -r x vault",
+            "grep -re x vault",
+            "grep --recursive x vault",
+        ] {
+            deny(&g, line);
+        }
+    }
+    finish();
+}

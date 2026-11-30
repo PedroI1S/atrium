@@ -804,16 +804,19 @@ fn command_hooks(
     };
     // each unit's argv as text and its words' facts, in `units` order
     let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
+    // per unit and word: no unquoted `$` or backtick (P2 reads it as written)
+    let mut plain: Vec<Vec<bool>> = Vec::new();
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
     for (u, e) in units.iter().zip(effects) {
         if budget
-            .charge_alloc(u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 24) + 64)
+            .charge_alloc(u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 25) + 96)
             .is_err()
         {
             return hooks;
         }
         let mut argv = Vec::with_capacity(u.argv.len());
         let mut words = Vec::with_capacity(u.argv.len());
+        let mut word_plain = Vec::with_capacity(u.argv.len());
         for (k, w) in u.argv.iter().enumerate() {
             let Some(s) = word_string(w, budget) else {
                 return hooks;
@@ -851,34 +854,63 @@ fn command_hooks(
                     }
                     _ => false,
                 };
-            let Some(glob) = word_glob(w, budget) else {
+            // §3 provenance per byte: anything but an unquoted byte was
+            // written quoted, escaped, or produced by expansion (literal)
+            if budget.charge(w.len().max(1) as u64).is_err()
+                || budget.charge_alloc(w.len() + 24).is_err()
+            {
                 return hooks;
-            };
+            }
+            let quoted: Vec<bool> = w
+                .provenance()
+                .iter()
+                .map(|&p| p != crate::policy::model::ByteProvenance::Unquoted)
+                .collect();
+            word_plain.push(
+                !w.literal_bytes()
+                    .iter()
+                    .zip(&quoted)
+                    .any(|(&b, &q)| !q && matches!(b, b'$' | b'`')),
+            );
             argv.push(s);
             words.push(dev::WordHook {
                 non_path,
-                glob,
+                quoted,
                 ..dev::WordHook::default()
             });
         }
         at.insert(u.index, built.len());
         built.push((argv, words));
+        plain.push(word_plain);
     }
     // §5: P2's canonical paths for operand words, and its established glob
     // matches (not the literal no-match fallback, which still spells the
     // glob characters)
     for t in targets {
+        let (unit, k, is_match, variant_only) = match &t.origin {
+            TargetOrigin::Operand { unit, argv_index } => (*unit, *argv_index, false, false),
+            TargetOrigin::ExpandedFrom {
+                source: PartId::Operand { unit, argv_index },
+                variant_only,
+            } => (*unit, *argv_index, true, *variant_only),
+            _ => continue,
+        };
+        // P2 expanded this word as a glob and read it as the shell does (no
+        // unquoted `$` or backtick, which it takes literally; `plain`): its
+        // matches are P2's answer
+        if is_match
+            && let Some(&i) = at.get(&unit)
+            && plain.get(i).and_then(|p| p.get(k)).copied() == Some(true)
+            && let Some(h) = built.get_mut(i).and_then(|(_, words)| words.get_mut(k))
+        {
+            h.expanded = true;
+        }
         let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
             continue;
         };
-        let (unit, k, is_match) = match &t.origin {
-            TargetOrigin::Operand { unit, argv_index } => (*unit, *argv_index, false),
-            TargetOrigin::ExpandedFrom {
-                source: PartId::Operand { unit, argv_index },
-                variant_only: false,
-            } => (*unit, *argv_index, true),
-            _ => continue,
-        };
+        if variant_only {
+            continue;
+        }
         if budget.charge(canonical.len() as u64 + 1).is_err() {
             return hooks;
         }
@@ -907,17 +939,17 @@ fn command_hooks(
             h.canonical.push(p);
         }
     }
+    // per occurrence, in the units' order (review 5, finding 1); the merge
+    // a `dev` unit falls back to is charged as a copy of the words
     for (argv, words) in built {
-        match hooks.units.entry(argv) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(words);
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                for (h, w) in o.get_mut().iter_mut().zip(words) {
-                    h.merge(w);
-                }
-            }
+        let bytes: usize = words
+            .iter()
+            .map(|w| w.quoted.len() + std::mem::size_of::<dev::WordHook>())
+            .sum();
+        if budget.charge_alloc(bytes).is_err() {
+            return hooks;
         }
+        hooks.units.entry(argv).or_default().push(words);
     }
     hooks
 }
@@ -941,8 +973,25 @@ impl dev::GlobExpand for P2Expand<'_> {
         if m.charge(raw.len() as u64 + 1).is_err() || m.charge_alloc(2 * raw.len() + 64).is_err() {
             return vec![];
         }
+        // A backslash before a glob-special character is the escape the
+        // best-effort pass writes for a character that was quoted
+        // (`dev::glob_reading`): that character is read literally (review
+        // 5, findings 2 and 3); every other byte is unquoted.
         let mut word = Word::new();
-        word.extend_with_provenance(raw, ByteProvenance::Unquoted);
+        let mut i = 0;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b'\\'
+                && let Some(&next) = raw.get(i + 1)
+                && matches!(next, b'*' | b'?' | b'[' | b']' | b'-' | b'!' | b'^' | b'\\')
+            {
+                word.push(next, ByteProvenance::Escaped);
+                i += 2;
+            } else {
+                word.push(b, ByteProvenance::Unquoted);
+                i += 1;
+            }
+        }
         let Ok(mut caps) = self.caps.try_borrow_mut() else {
             return vec![];
         };
@@ -1021,45 +1070,6 @@ fn attached_value_role(
         }
     }
     Ok(None)
-}
-
-/// §3 provenance of a word's glob characters, per byte (review 4, finding
-/// 5). `None` once the budget is spent.
-fn word_glob(w: &crate::policy::model::Word, budget: &mut ComputeBudget) -> Option<dev::WordGlob> {
-    use crate::policy::model::ByteProvenance;
-    let bytes = w.literal_bytes();
-    let prov = w.provenance();
-    budget.charge(bytes.len().max(1) as u64).ok()?;
-    let is_glob = |b: u8| matches!(b, b'*' | b'?' | b'[');
-    let mut quoted = false;
-    let mut unquoted = false;
-    for (&b, &p) in bytes.iter().zip(prov) {
-        if is_glob(b) {
-            if p == ByteProvenance::Unquoted {
-                unquoted = true;
-            } else {
-                quoted = true;
-            }
-        }
-    }
-    Some(match (quoted, unquoted) {
-        (false, _) => dev::WordGlob::Text,
-        (true, false) => dev::WordGlob::Literal,
-        (true, true) => {
-            // each glob character, `]` and backslash written quoted or
-            // escaped is escaped, so only the unquoted ones match
-            budget.charge(2 * bytes.len() as u64).ok()?;
-            budget.charge_alloc(2 * bytes.len() + 8).ok()?;
-            let mut out = Vec::with_capacity(2 * bytes.len());
-            for (&b, &p) in bytes.iter().zip(prov) {
-                if p != ByteProvenance::Unquoted && matches!(b, b'*' | b'?' | b'[' | b']' | b'\\') {
-                    out.push(b'\\');
-                }
-                out.push(b);
-            }
-            dev::WordGlob::Mixed(String::from_utf8_lossy(&out).into_owned())
-        }
-    })
 }
 
 /// The written working directory P2 resolved operand `argv_index` of unit

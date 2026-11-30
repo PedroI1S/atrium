@@ -93,9 +93,8 @@ pub(super) struct CallFacts<'a> {
 #[derive(Default)]
 pub(crate) struct Hooks<'f> {
     /// The exact model's units by their effective argv as text
-    /// (`CommandUnit::argv`), one entry per argv word; units with the same
-    /// argv are merged (`WordHook::merge`).
-    pub(crate) units: HashMap<Vec<String>, Vec<WordHook>>,
+    /// (`CommandUnit::argv`), each with one entry per argv word.
+    pub(crate) units: HashMap<Vec<String>, UnitHooks>,
     /// P2's canonical paths for each operand word, over the whole call: used
     /// only for a delete target that is not a word of its own unit (`find …
     /// -exec rm -rf {} +`, whose `{}` stands for `find`'s roots).
@@ -126,8 +125,10 @@ pub(crate) struct WordHook {
     /// `Path`, and a destination, program file or code value keeps `dev`'s
     /// reading.
     pub(crate) non_path: bool,
-    /// Where the word's glob characters came from (§3 provenance).
-    pub(crate) glob: WordGlob,
+    /// Per byte of the word (`literal_bytes`): written quoted or escaped
+    /// (§3 provenance), so a use takes the reading of the bytes it came
+    /// from (review 5, findings 2 and 3; [`glob_reading`]).
+    pub(crate) quoted: Vec<bool>,
     /// P2's canonical paths for the word (§5), fed into `dev`'s
     /// command-specific checks as `dev`'s gate fed its resolutions
     /// (`aligned`, `all_paths`): `rm -rf link/subdir` with `link` outside
@@ -138,34 +139,162 @@ pub(crate) struct WordHook {
     /// (`expand_glob`) before `in_trees`. The literal no-match fallback is
     /// not a match.
     pub(crate) matches: Vec<PathBuf>,
+    /// P2 expanded the word as a glob (it has targets from it, the literal
+    /// fallback included), so `matches` is its whole answer. Otherwise
+    /// (a word P2 didn't read: a variable, a substitution) the pass expands
+    /// it through P2 itself (`Hooks::expand`).
+    pub(crate) expanded: bool,
 }
 
-/// §3 provenance of a word's glob characters (review 4, finding 5).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// The exact units that read one argv (P5 round 6; review 5, finding 1).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct UnitHooks {
+    /// Each exact unit's words, in the order of the units: the k-th `dev`
+    /// unit with this argv takes the k-th, when the two counts agree.
+    pub(crate) each: Vec<Vec<WordHook>>,
+    /// All of them merged (`WordHook::merge`), for when the counts differ
+    /// and an occurrence can't be told apart.
+    pub(crate) merged: Vec<WordHook>,
+}
+
+impl UnitHooks {
+    pub(crate) fn push(&mut self, words: Vec<WordHook>) {
+        if self.each.is_empty() {
+            self.merged = words.clone();
+        } else {
+            for (h, w) in self.merged.iter_mut().zip(&words) {
+                h.merge(w.clone());
+            }
+        }
+        self.each.push(words);
+    }
+}
+
+/// §3 provenance of the bytes a use came from (review 4, finding 5;
+/// review 5, findings 2 and 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WordGlob {
-    /// `dev`'s own test on the text: no glob character, or every one of
-    /// them unquoted.
-    #[default]
+    /// `dev`'s own test on the text: no special character written quoted.
     Text,
-    /// Every glob character quoted or escaped: a literal name.
+    /// No glob character unquoted: a literal name.
     Literal,
-    /// Some quoted, some not: the pattern with each quoted glob character
-    /// (and backslash) escaped, so only the unquoted ones match
-    /// (`'.npmr?'*` is `.npmr\?*`).
+    /// Some written quoted, some glob characters not: the pattern with each
+    /// special character written quoted escaped, so only the unquoted ones
+    /// act (`'.npmr?'*` is `.npmr\?*`, `.npmr[a\-z]` keeps its `-`).
     Mixed(String),
+}
+
+/// Characters a glob reads specially: the wildcards, a class's brackets,
+/// range `-` and negation `!`/`^`, and the escape itself.
+fn glob_special(b: u8) -> bool {
+    matches!(b, b'*' | b'?' | b'[' | b']' | b'-' | b'!' | b'^' | b'\\')
+}
+
+/// The reading of `text`, the bytes of a word from `off` on, whose quoting
+/// is `quoted[off..]` (one flag per byte of the whole word). `None` when the
+/// flags don't line up with the text (then `dev`'s text test applies).
+pub(crate) fn glob_reading(
+    text: &str,
+    quoted: &[bool],
+    off: usize,
+    m: &mut ComputeBudget,
+) -> Option<WordGlob> {
+    let q = quoted.get(off..)?;
+    if q.len() != text.len() || spent(m, text.len()) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let quoted_special = bytes.iter().zip(q).any(|(&b, &q)| q && glob_special(b));
+    let unquoted_glob = bytes
+        .iter()
+        .zip(q)
+        .any(|(&b, &q)| !q && matches!(b, b'*' | b'?' | b'['));
+    Some(match (quoted_special, unquoted_glob) {
+        (false, _) => WordGlob::Text,
+        (true, false) => WordGlob::Literal,
+        (true, true) => {
+            if spent(m, 2 * bytes.len()) || spent_alloc(m, 2 * bytes.len() + 8) {
+                return None;
+            }
+            WordGlob::Mixed(String::from_utf8_lossy(&mixed_pattern(bytes, q)?).into_owned())
+        }
+    })
+}
+
+/// The glob for bytes some of which were written quoted: outside a bracket
+/// class each quoted special character is backslash-escaped; inside one
+/// (`globset` doesn't read `\` there) a quoted `-` goes last, a quoted `]`
+/// first, and a quoted `!`/`^` anywhere but first, where each is a plain
+/// member. `None` for a quoted backslash inside a class (`dev`'s text test
+/// then applies).
+fn mixed_pattern(bytes: &[u8], q: &[bool]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(2 * bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let (b, quoted) = (bytes[i], q[i]);
+        if b == b'[' && !quoted {
+            // the class's members up to its unquoted closing `]` (a `]`
+            // right after the `[` is a member)
+            let mut j = i + 1;
+            let mut members: Vec<u8> = vec![];
+            let (mut first, mut last): (Vec<u8>, Vec<u8>) = (vec![], vec![]);
+            let mut closed = false;
+            while j < bytes.len() {
+                let (c, cq) = (bytes[j], q[j]);
+                if c == b']' && !cq && j > i + 1 {
+                    closed = true;
+                    break;
+                }
+                match (c, cq) {
+                    (b'\\', true) => return None,
+                    (b'-', true) => last.push(b'-'),
+                    (b']', true) => first.push(b']'),
+                    (b'!' | b'^', true) => last.push(c),
+                    _ => members.push(c),
+                }
+                j += 1;
+            }
+            if !closed {
+                // not a class: the shell reads the `[` literally
+                out.extend_from_slice(b"\\[");
+                i += 1;
+                continue;
+            }
+            // a quoted `]` can't go first of a negated class
+            if !first.is_empty() && matches!(members.first(), Some(b'!' | b'^')) {
+                return None;
+            }
+            out.push(b'[');
+            out.extend_from_slice(&first);
+            out.extend_from_slice(&members);
+            // `-` last of all, after any `!`/`^`
+            last.sort_by_key(|&c| c == b'-');
+            out.extend_from_slice(&last);
+            out.push(b']');
+            i = j + 1;
+            continue;
+        }
+        if quoted && glob_special(b) {
+            out.push(b'\\');
+        }
+        out.push(b);
+        i += 1;
+    }
+    Some(out)
 }
 
 impl WordHook {
     /// Facts for the same argv read by two exact units: a word is not a path
-    /// only if neither reads it as one, provenance that differs falls back
-    /// to `dev`'s text test, and the paths are the union.
+    /// only if neither reads it as one, quoting that differs is dropped
+    /// (`dev`'s text test), and the paths are the union.
     pub(crate) fn merge(&mut self, other: WordHook) {
         self.non_path &= other.non_path;
-        if self.glob != other.glob {
-            self.glob = WordGlob::Text;
+        if self.quoted != other.quoted {
+            self.quoted.clear();
         }
         self.canonical.extend(other.canonical);
         self.matches.extend(other.matches);
+        self.expanded &= other.expanded;
     }
 }
 
@@ -1583,18 +1712,136 @@ fn recursive_reader(eff: &[String], m: &mut ComputeBudget) -> bool {
     }
     match &*base(first, m) {
         "rg" | "ag" | "ack" | "rgrep" | "find" => true,
-        "grep" | "egrep" | "fgrep" | "zgrep" | "ggrep" => eff[1..].iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "--recursive" | "--dereference-recursive" | "--directories=recurse"
-            ) || a.starts_with("--rec")
-                || a.starts_with("--deref")
-                || (a.starts_with('-')
-                    && !a.starts_with("--")
-                    && (a[1..].contains(['r', 'R']) || a.contains("drecurse")))
-        }),
+        // `dev`'s `engine::search_roots(false, …).is_none_or(|s| s.recursive)`
+        // (P5 round 6; review 5, finding 5): options read with grep's table,
+        // so `--` and option values end the options (`grep -- -r vault`,
+        // `grep -e -r vault` search nothing recursively); an option it
+        // doesn't know counts as recursive
+        "grep" | "egrep" | "fgrep" | "zgrep" | "ggrep" => {
+            grep_recursive(&eff[1..]).is_none_or(|r| r)
+        }
         _ => false,
     }
+}
+
+/// `dev`'s grep option tables (`engine.rs` at `5c4d154f`).
+const GREP_BOOL_S: &str = "ivnclLoqswxhHEFGPaIrRzZbTUy0123456789";
+const GREP_VAL_S: &str = "emABCdD";
+const GREP_BOOL_L: &[&str] = &[
+    "ignore-case",
+    "no-ignore-case",
+    "invert-match",
+    "line-number",
+    "count",
+    "files-with-matches",
+    "files-without-match",
+    "only-matching",
+    "quiet",
+    "silent",
+    "no-messages",
+    "word-regexp",
+    "line-regexp",
+    "no-filename",
+    "with-filename",
+    "extended-regexp",
+    "fixed-strings",
+    "basic-regexp",
+    "perl-regexp",
+    "text",
+    "null-data",
+    "null",
+    "byte-offset",
+    "initial-tab",
+    "recursive",
+    "dereference-recursive",
+    "no-group-separator",
+];
+const GREP_VAL_L: &[&str] = &[
+    "regexp",
+    "max-count",
+    "after-context",
+    "before-context",
+    "context",
+    "directories",
+    "devices",
+    "include",
+    "exclude",
+    "exclude-dir",
+    "label",
+    "color",
+    "colour",
+    "binary-files",
+    "group-separator",
+];
+
+/// `dev`'s `engine::roots_of(false, false, args)`, its `recursive` answer
+/// only: `Some(recursive)`, or `None` for an option the table doesn't know,
+/// `-`, or `-R`/`--dereference-recursive` (which `dev` returned as `None`
+/// too). The caller (`recursive_reader`) bounds the work: `args` were
+/// charged by size.
+fn grep_recursive(args: &[String]) -> Option<bool> {
+    let mut recursive = false;
+    let mut i = 0;
+    let mut dd = false;
+    while i < args.len() {
+        let a = &args[i];
+        i += 1;
+        if dd || !a.starts_with('-') || a == "-" {
+            if a == "-" {
+                return None;
+            }
+            continue;
+        }
+        if a == "--" {
+            dd = true;
+        } else if let Some(rest) = a.strip_prefix("--") {
+            let (name, has_val) = match rest.split_once('=') {
+                Some((n, _)) => (n, true),
+                None => (rest, false),
+            };
+            if name.len() >= 3 && "dereference-recursive".starts_with(name) {
+                return None;
+            }
+            if matches!(name, "recursive" | "dereference-recursive" | "directories")
+                || (name.len() >= 3
+                    && ("recursive".starts_with(name)
+                        || "dereference-recursive".starts_with(name)
+                        || "directories".starts_with(name))
+                    && !GREP_BOOL_L.contains(&name)
+                    && !GREP_VAL_L.contains(&name))
+            {
+                recursive = true;
+            }
+            if GREP_VAL_L.contains(&name) {
+                if !has_val {
+                    i += 1;
+                }
+            } else if !GREP_BOOL_L.contains(&name) {
+                return None;
+            }
+        } else {
+            // `a` starts with the one-byte `-`; no allocation (`dev`
+            // collected the chars)
+            let cluster = &a[1..];
+            for (k, c) in cluster.char_indices() {
+                if c == 'R' {
+                    return None;
+                }
+                if matches!(c, 'r' | 'd') {
+                    recursive = true;
+                }
+                if GREP_VAL_S.contains(c) {
+                    if k + c.len_utf8() == cluster.len() {
+                        i += 1;
+                    }
+                    break;
+                } else if !GREP_BOOL_S.contains(c) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(recursive)
 }
 
 /// `dev`'s gate `tree_walker`: commands that copy or archive whole trees.
@@ -1835,6 +2082,24 @@ fn unit_facts<'a>(
     if spent_alloc(m, units.len() * std::mem::size_of::<UnitFacts<'_>>()) {
         return None;
     }
+    // per occurrence (review 5, finding 1): how many of these units read
+    // each argv, so the k-th of them takes the k-th exact unit when the
+    // counts agree
+    let mut total: HashMap<&[String], usize> = HashMap::new();
+    if !hooks.units.is_empty() {
+        if spent_alloc(m, units.len() * 48) {
+            return None;
+        }
+        for x in units {
+            if spent(m, strings_bytes(&x.eff)) {
+                return None;
+            }
+            if hooks.units.contains_key(x.eff.as_slice()) {
+                *total.entry(x.eff.as_slice()).or_default() += 1;
+            }
+        }
+    }
+    let mut seen: HashMap<&[String], usize> = HashMap::new();
     let mut out = Vec::with_capacity(units.len());
     for x in units {
         let walks = recursive_reader(&x.eff, m) || tree_walker(&x.eff, m);
@@ -1847,9 +2112,19 @@ fn unit_facts<'a>(
         let hooks = if hooks.units.is_empty() {
             None
         } else {
-            hooks.units.get(x.eff.as_slice()).and_then(|w| {
+            hooks.units.get(x.eff.as_slice()).and_then(|u| {
+                let n = seen.entry(x.eff.as_slice()).or_default();
+                let k = *n;
+                *n += 1;
                 let k0 = x.seg.argv.len().checked_sub(x.eff.len())?;
-                (x.seg.argv[k0..] == x.eff[..]).then_some((k0, w.as_slice()))
+                if x.seg.argv[k0..] != x.eff[..] {
+                    return None;
+                }
+                let words = match total.get(x.eff.as_slice()) {
+                    Some(&t) if t == u.each.len() => u.each.get(k)?,
+                    _ => &u.merged,
+                };
+                Some((k0, words.as_slice()))
             })
         };
         out.push(UnitFacts {
@@ -1859,6 +2134,17 @@ fn unit_facts<'a>(
         });
     }
     Some(out)
+}
+
+/// What a use takes from the exact model (`Ctx::use_hook`).
+struct UseHook<'h> {
+    hook: &'h WordHook,
+    /// The argv word as written.
+    written: &'h str,
+    /// Where the use's text starts in `written`, when it is its rest.
+    off: Option<usize>,
+    /// The use is the whole word.
+    whole: bool,
 }
 
 /// The hits found so far. A hit is recorded only while the budget is not
@@ -1918,12 +2204,14 @@ impl Ctx<'_> {
         })
     }
 
-    /// The exact model's facts for the argv word use `u` came from, and
-    /// whether the use is that word as written (no brace expansion, not a
-    /// value read out of a flag). `None` where the model has none, or where
+    /// The exact model's facts for the argv word use `u` came from: the
+    /// word as written, where `u`'s text starts in it (`off`: `u` is the
+    /// rest of the word from there, as for a value read out of `key=value`,
+    /// `--flag=value` or a flag cluster; review 5, finding 3), and whether
+    /// `u` is the whole word. `None` where the model has none, or where
     /// brace expansion may have moved words (`{` in the argv word).
-    fn use_hook(&self, u: &Use) -> Option<(&WordHook, bool)> {
-        let (k, whole) = match u.src {
+    fn use_hook(&self, u: &Use) -> Option<UseHook<'_>> {
+        let (k, from_word) = match u.src {
             words::Src::Argv(k) => (k, true),
             words::Src::FromArgv(k) => (k, false),
             words::Src::Other => return None,
@@ -1934,8 +2222,22 @@ impl Ctx<'_> {
         if written.contains('{') {
             return None;
         }
-        let h = ws.get(k.checked_sub(k0)?)?;
-        Some((h, whole && *written == u.word))
+        let hook = ws.get(k.checked_sub(k0)?)?;
+        let off = written
+            .ends_with(u.word.as_str())
+            .then(|| written.len() - u.word.len());
+        Some(UseHook {
+            hook,
+            written,
+            off,
+            whole: from_word && off == Some(0),
+        })
+    }
+
+    /// §3 provenance of the bytes use `h` reads (review 5, findings 2–3).
+    fn reading(&self, h: &UseHook<'_>, m: &mut ComputeBudget) -> Option<WordGlob> {
+        let off = h.off?;
+        glob_reading(h.written.get(off..)?, &h.hook.quoted, off, m)
     }
 
     /// `dev`'s glob test on a word (`*`, `?`, `[`), minus a word of unit `i`
@@ -1948,9 +2250,11 @@ impl Ctx<'_> {
         if !word.contains(['*', '?', '[']) {
             return false;
         }
+        let hooks: Vec<&WordHook> = self.word_hooks(i, word, m).collect();
         let mut literal = None;
-        for h in self.word_hooks(i, word, m) {
-            literal = Some(literal.unwrap_or(true) && h.glob == WordGlob::Literal);
+        for h in hooks {
+            let lit = glob_reading(word, &h.quoted, 0, m) == Some(WordGlob::Literal);
+            literal = Some(literal.unwrap_or(true) && lit);
         }
         literal != Some(true)
     }
@@ -1985,9 +2289,7 @@ impl Ctx<'_> {
             }
             out.push(p.clone());
         }
-        if self.a.fixed_cwd
-            && !Path::new(&words::expand_home(word, self.home(), &self.a.start, m)).is_absolute()
-        {
+        if self.a.fixed_cwd && !words::fixed_cwd_word(word, self.home(), &self.a.start, m) {
             return out;
         }
         if let Some(idxs) = self.a.use_index.get(&(i, word.to_string())) {
@@ -2034,7 +2336,7 @@ impl Ctx<'_> {
                 let e = words::expand_home(t, self.home(), cwd, m);
                 !Path::new(&e).is_absolute()
             };
-            if self.a.fixed_cwd && relative {
+            if self.a.fixed_cwd && (relative || words::depends_on_cwd(t)) {
                 continue;
             }
             if unknown && relative {
@@ -2092,18 +2394,17 @@ impl Ctx<'_> {
             // member, or a value attached to a flag it knows, is not a path
             // (`grep .npmrc README.md`, `grep -e.npmrc`): per unit and per
             // argv word (review 4, findings 3 and 4)
-            if hook.is_some_and(|(h, _)| h.non_path) {
+            if hook.as_ref().is_some_and(|h| h.hook.non_path) {
                 continue;
             }
-            // §3 provenance hook, per byte for the word as written (review
-            // 4, finding 5): all quoted is a literal name; mixed quoting is
-            // a pattern whose quoted characters are escaped
-            let (globby, mixed) = match hook {
-                Some((h, true)) => match &h.glob {
-                    WordGlob::Literal => (false, None),
-                    WordGlob::Mixed(p) => (true, Some(p.as_str())),
-                    WordGlob::Text => (u.word.contains(['*', '?', '[']), None),
-                },
+            // §3 provenance hook, per byte of the part of the word the use
+            // is (review 4, finding 5; review 5, findings 2 and 3): all
+            // quoted is a literal name; mixed quoting is a pattern whose
+            // quoted special characters are escaped
+            let reading = hook.as_ref().and_then(|h| self.reading(h, m));
+            let (globby, mixed) = match &reading {
+                Some(WordGlob::Literal) => (false, None),
+                Some(WordGlob::Mixed(p)) => (true, Some(p.as_str())),
                 _ => (u.word.contains(['*', '?', '[']), None),
             };
             // `dev`'s gate: a recursive reader or a tree walker that reaches
@@ -2121,35 +2422,36 @@ impl Ctx<'_> {
                     hits.push("credential-read", m);
                 }
                 if globby {
-                    let h = match mixed {
+                    // the same resolution as the use's path `n`, of the
+                    // escaped pattern when quoting is mixed
+                    let pat = mixed.map(|pattern| {
+                        let cwd = self
+                            .a
+                            .unit_cwd
+                            .get(u.unit)
+                            .and_then(|c| c.candidates().get(n).map(|c| (*c).clone()))
+                            .unwrap_or_else(|| self.a.start.clone());
+                        lexical_resolve(pattern, &cwd, self.home(), m)
+                    });
+                    let h = match &pat {
                         None => self.s.glob_hit_folded(&pl, u.role, m),
-                        Some(pattern) => {
-                            // the same resolution as the use's path `n`,
-                            // of the escaped pattern
-                            let cwd = self
-                                .a
-                                .unit_cwd
-                                .get(u.unit)
-                                .and_then(|c| c.candidates().get(n).map(|c| (*c).clone()))
-                                .unwrap_or_else(|| self.a.start.clone());
-                            let pat = lexical_resolve(pattern, &cwd, self.home(), m);
-                            self.s.glob_hit(&pat, u.role, m)
-                        }
+                        Some(pat) => self.s.glob_hit(pat, u.role, m),
                     };
                     hits.extend(h, m);
                     // `dev`'s gate `in_trees` over the glob's matches on
                     // disk, which are P2's (review 4, finding 6)
                     if !lister {
-                        let h = match hook {
+                        let h = match &hook {
                             // the word as written: P2's own matches
-                            Some((wh, true)) => {
-                                self.s.tree_match_hit(&wh.matches, u.role, walks, m)
+                            Some(wh) if wh.whole && wh.hook.expanded => {
+                                self.s.tree_match_hit(&wh.hook.matches, u.role, walks, m)
                             }
                             // no exact reading: P2's expansion of the
-                            // pattern as `dev` resolved it
+                            // pattern as `dev` resolved it (escaped where
+                            // quoted)
                             _ => match self.facts.hooks.expand {
                                 Some(x) => {
-                                    let found = x.matches(p, m);
+                                    let found = x.matches(pat.as_deref().unwrap_or(p), m);
                                     self.s.tree_match_hit(&found, u.role, walks, m)
                                 }
                                 None => None,

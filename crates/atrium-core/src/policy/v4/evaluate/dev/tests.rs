@@ -217,8 +217,15 @@ fn hooks_drop_non_path_operands_and_quoted_globs() {
     let unit = |argv: &[&str], words: Vec<WordHook>| {
         let mut h = Hooks::default();
         h.units
-            .insert(argv.iter().map(|s| s.to_string()).collect(), words);
+            .entry(argv.iter().map(|s| s.to_string()).collect())
+            .or_default()
+            .push(words);
         h
+    };
+    // per byte: `1` written quoted or escaped, `0` unquoted
+    let quoted = |flags: &str| WordHook {
+        quoted: flags.bytes().map(|b| b == b'1').collect(),
+        ..WordHook::default()
     };
     let plain = WordHook::default;
     let pattern = || WordHook {
@@ -254,42 +261,81 @@ fn hooks_drop_non_path_operands_and_quoted_globs() {
     assert_eq!(run("grep -e.npmrc README.md", &hooks), 1, "dev's reading");
     // §3 provenance per byte (review 4, finding 5)
     assert_eq!(run("cat '.npmr?'", &hooks), 1, "dev read the glob");
-    let hooks = unit(
-        &["cat", ".npmr?"],
-        vec![
-            plain(),
-            WordHook {
-                glob: WordGlob::Literal,
-                ..WordHook::default()
-            },
-        ],
-    );
+    let hooks = unit(&["cat", ".npmr?"], vec![plain(), quoted("111111")]);
     assert_eq!(run("cat '.npmr?'", &hooks), 0);
     let hooks = Hooks::default();
     assert_eq!(run("cat '.npmr?'*", &hooks), 1, "dev read the glob");
-    let hooks = unit(
-        &["cat", ".npmr?*"],
-        vec![
-            plain(),
-            WordHook {
-                glob: WordGlob::Mixed(".npmr\\?*".to_string()),
-                ..WordHook::default()
-            },
-        ],
-    );
+    let hooks = unit(&["cat", ".npmr?*"], vec![plain(), quoted("1111110")]);
     assert_eq!(run("cat '.npmr?'*", &hooks), 0);
     // the other way round: the `?` matches, the `*` must be there
-    let hooks = unit(
-        &["cat", ".npm?c*"],
-        vec![
-            plain(),
-            WordHook {
-                glob: WordGlob::Mixed(".npm?c\\*".to_string()),
-                ..WordHook::default()
-            },
-        ],
-    );
+    let hooks = unit(&["cat", ".npm?c*"], vec![plain(), quoted("0000001")]);
     assert_eq!(run("cat .npm?c'*'", &hooks), 0, "names `.npmXc*` only");
+    // review 5, finding 2: an escaped `-` in a class is a member, not a
+    // range (`[a\-z]` is `a`, `-` or `z`)
+    let hooks = Hooks::default();
+    assert_eq!(run("cat .npmr[a-z]", &hooks), 1, "a range");
+    let hooks = unit(&["cat", ".npmr[a-z]"], vec![plain(), quoted("0000000100")]);
+    assert_eq!(run("cat .npmr[a\\-z]", &hooks), 0);
+    let hooks = unit(&["cat", ".npmr[a-z]"], vec![plain(), quoted("0000000000")]);
+    assert_eq!(run("cat .npmr[a-z]", &hooks), 1, "unquoted: still a range");
+    // review 5, finding 3: a value read out of `key=value` keeps the
+    // quoting of its bytes
+    let hooks = unit(
+        &["dd", "if=.npmr?", "of=/dev/null"],
+        vec![plain(), quoted("000111111"), plain()],
+    );
+    assert_eq!(run("dd if='.npmr?' of=/dev/null", &hooks), 0);
+    let hooks = unit(
+        &["dd", "if=.npmr?", "of=/dev/null"],
+        vec![plain(), quoted("000000000"), plain()],
+    );
+    assert_eq!(run("dd if=.npmr? of=/dev/null", &hooks), 1, "unquoted");
+    // and so does an attached path-option value
+    let hooks = unit(
+        &["grep", "-f.npmr?", "x"],
+        vec![plain(), quoted("00111111"), plain()],
+    );
+    assert_eq!(run("grep -f'.npmr?' x", &hooks), 0);
+}
+
+/// Review 5, finding 1: two units with the same cooked argv keep their own
+/// facts when the exact model reads the same number of them.
+#[test]
+fn hooks_are_per_occurrence() {
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.len()
+    };
+    let word = |flags: &str| WordHook {
+        quoted: flags.bytes().map(|b| b == b'1').collect(),
+        ..WordHook::default()
+    };
+    let argv: Vec<String> = vec!["cat".into(), ".npmr?".into()];
+    let line = "cat '.npmr?'; cd proj && cat .npmr?";
+    // first `cat` quoted (a literal name), second unquoted (a glob, in proj)
+    let mut hooks = Hooks::default();
+    let u = hooks.units.entry(argv.clone()).or_default();
+    u.push(vec![WordHook::default(), word("111111")]);
+    u.push(vec![WordHook::default(), word("000000")]);
+    assert_eq!(run(line, &hooks), 0);
+    // home's `.npmrc` through the unquoted one, from home
+    let line = "cat .npmr?; cd proj && cat '.npmr?'";
+    let mut hooks = Hooks::default();
+    let u = hooks.units.entry(argv).or_default();
+    u.push(vec![WordHook::default(), word("000000")]);
+    u.push(vec![WordHook::default(), word("111111")]);
+    assert_eq!(run(line, &hooks), 1);
 }
 
 #[test]
@@ -314,19 +360,21 @@ fn glob_tree_hits_need_established_matches() {
     let line = "cat ~/.local/sh?re/atrium/missing";
     assert_eq!(run(line, &Hooks::default()), 0);
     let mut hooks = Hooks::default();
-    hooks.units.insert(
-        vec![
+    hooks
+        .units
+        .entry(vec![
             "cat".to_string(),
             "~/.local/sh?re/atrium/missing".to_string(),
-        ],
-        vec![
+        ])
+        .or_default()
+        .push(vec![
             WordHook::default(),
             WordHook {
                 matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
+                expanded: true,
                 ..WordHook::default()
             },
-        ],
-    );
+        ]);
     assert_eq!(run(line, &hooks), 1);
 }
 
