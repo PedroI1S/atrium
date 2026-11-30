@@ -36,10 +36,12 @@ use atrium_protocol::agent::ToolKind;
 
 use crate::policy::model::{
     BestEffortRedirectKind, BestEffortUnit, ComputeBudget, ExhaustReason, Exhausted, Hit, HitMatch,
-    HitSource, PartId, PartOutcome, PartResult, ProtectedSet,
+    HitSource, PartId, PartOutcome, PartResult, ProtectedSet, UnreadReason,
 };
 use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
+
+pub(crate) use deny::Hooks;
 
 /// Charges `n` units of work before it runs (§8). `true` once the budget is
 /// spent: the caller stops.
@@ -53,6 +55,38 @@ pub(super) fn spent(m: &mut ComputeBudget, n: usize) -> bool {
 #[inline]
 pub(super) fn spent_alloc(m: &mut ComputeBudget, bytes: usize) -> bool {
     m.charge(bytes.max(1) as u64).is_err() || m.charge_alloc(bytes).is_err()
+}
+
+/// Before a push onto `v`: when `v` is full, charges and makes the grown
+/// storage (double, at least 4 slots) first, so a `Vec`'s reallocation is
+/// charged by its size before it happens (§8; review 3, finding 9). `true`
+/// once the budget is spent: the caller doesn't push.
+#[must_use]
+pub(super) fn grow<T>(v: &mut Vec<T>, m: &mut ComputeBudget) -> bool {
+    if v.len() < v.capacity() {
+        return false;
+    }
+    let new_cap = v.capacity().saturating_mul(2).max(4);
+    if spent_alloc(m, new_cap.saturating_mul(std::mem::size_of::<T>().max(1))) {
+        return true;
+    }
+    v.reserve_exact(new_cap - v.len());
+    false
+}
+
+/// [`grow`] for a `String` about to take `extra` more bytes.
+#[must_use]
+pub(super) fn grow_str(s: &mut String, extra: usize, m: &mut ComputeBudget) -> bool {
+    let need = s.len().saturating_add(extra);
+    if need <= s.capacity() {
+        return false;
+    }
+    let new_cap = s.capacity().saturating_mul(2).max(need).max(8);
+    if spent_alloc(m, new_cap) {
+        return true;
+    }
+    s.reserve_exact(new_cap - s.len());
+    false
 }
 
 /// Heap bytes of `v` and its strings (for charging a copy).
@@ -182,12 +216,14 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
 /// The best-effort pass for command text: `dev`'s analysis of each raw text
 /// (`line`s: the command line, or each string of an Unknown subject), from
 /// `start_cwd`, and of P1's tolerant `units`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_command(
     lines: &[String],
     units: &[BestEffortUnit],
     start_cwd: &[u8],
     kind: ToolKind,
     protected: &ProtectedSet,
+    hooks: &Hooks,
     m: &mut ComputeBudget,
     out: &mut Vec<PartResult>,
 ) -> Result<(), Exhausted> {
@@ -203,12 +239,24 @@ pub(super) fn check_command(
         cwd: &cwd,
         home: &home,
         search: None,
+        hooks,
     };
     for line in lines {
         if m.is_exhausted() {
             break;
         }
-        let a = deny::analyze_line(line, &start, &home, m);
+        let a = deny::analyze_line(line, &start, &home, &s, m);
+        // §2: "Exhausted asks everywhere, as on `dev` for … K9": `dev`'s
+        // M1-18 K1 fail-closed reading of an unbounded unknown wrapper
+        // (P5 round 4)
+        if a.unbounded_unknown_dangerous && !m.is_exhausted() {
+            push_part(
+                out,
+                PartId::WholeCall,
+                PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
+                m,
+            )?;
+        }
         let a = if a.overflow {
             // `dev` returned "too large" before its hard-deny list; rev 4's
             // size caps are P1's (§1 step 1). The raw text is still read.
@@ -258,16 +306,75 @@ pub(super) fn check_search(
     let home = path_of(&protected.home);
     let cwd = path_of(&protected.cwd);
     let s = deny::Sensitive::new(protected, m);
+    let hooks = Hooks::default();
     let facts = deny::CallFacts {
         kind,
         cwd: &cwd,
         home: &home,
         search: Some((roots, glob, recursive)),
+        hooks: &hooks,
     };
     let a = deny::analyze_search(roots, glob, &cwd, &home, m);
     let ids = deny::hard_deny(&facts, &a, &s, m);
     record(ids, out, m)?;
+    // The rest of `dev`'s reading of a search glob, which round 1's search
+    // hook carried and round 3 dropped (P5 round 4):
+    // - more variants than `dev` reads (`unbounded`): Ask everywhere, as on
+    //   `dev` (§2 "Exhausted asks everywhere, as on `dev` for unbounded
+    //   globs");
+    // - a glob whose expansions may leave every root, or whose reach can't
+    //   be read (`GlobEscape::leaves`): Unread (D-100);
+    // - a glob that can reach a credential store that asks: a Store hit
+    //   (§1's store-probe exception, as `dev`'s `ask_search_glob_hit`).
+    let part = PartId::Filter { unit: None };
+    let unbounded = a.glob_search.as_ref().is_some_and(|g| g.1)
+        || a.glob_escape.as_ref().is_some_and(|e| e.unbounded);
+    if m.is_exhausted() {
+        return finish(m);
+    }
+    if unbounded {
+        push_part(
+            out,
+            part.clone(),
+            PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
+            m,
+        )?;
+        return finish(m);
+    }
+    if a.glob_escape.as_ref().is_some_and(deny::GlobEscape::leaves) {
+        push_part(
+            out,
+            part.clone(),
+            PartOutcome::Unread(UnreadReason::UnsupportedFilterForm),
+            m,
+        )?;
+    }
+    if let Some(family) = s.ask_search_glob_hit(&a.search_roots, glob, a.glob_search.as_ref(), m)
+        && !m.is_exhausted()
+    {
+        push_part(
+            out,
+            part.clone(),
+            PartOutcome::StoreHit(Hit {
+                hard_deny_id: None,
+                source: HitSource::BestEffort,
+                matched: HitMatch::StoreFamily { family },
+                part,
+            }),
+            m,
+        )?;
+    }
     finish(m)
+}
+
+/// Records one part, charged (§8).
+fn push_part(
+    out: &mut Vec<PartResult>,
+    part: PartId,
+    outcome: PartOutcome,
+    m: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    push_charged(out, PartResult { part, outcome }, m)
 }
 
 /// The best-effort pass for path strings outside a command line: a
@@ -294,11 +401,13 @@ pub(super) fn check_path_strings(
     let home = path_of(&protected.home);
     let cwd = path_of(&protected.cwd);
     let s = deny::Sensitive::new(protected, m);
+    let hooks = Hooks::default();
     let facts = deny::CallFacts {
         kind,
         cwd: &cwd,
         home: &home,
         search: None,
+        hooks: &hooks,
     };
     let a = deny::analyze_path_strings(&picked, &cwd, &home, m);
     let ids = deny::hard_deny(&facts, &a, &s, m);

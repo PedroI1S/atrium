@@ -49,6 +49,7 @@ pub(crate) fn run_best_effort(
         &protected.cwd,
         ToolKind::Execute,
         protected,
+        &dev::Hooks::default(),
         budget,
         &mut out,
     ) {
@@ -688,19 +689,22 @@ fn evaluate_command(
     }
 
     // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
-    //    text and every tolerant-lexer unit.
-    if !budget.is_exhausted() {
-        if let Err(e) = dev::check_command(
+    //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
+    //    (P5 round 4).
+    let hooks = command_hooks(&parsed.units, &effects, &targets, budget);
+    if !budget.is_exhausted()
+        && let Err(e) = dev::check_command(
             &parsed.best_effort.raw_texts,
             &parsed.best_effort.units,
             &effective_start_cwd,
             input.check.kind,
             protected,
+            &hooks,
             budget,
             &mut outcome.parts,
-        ) {
-            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
-        }
+        )
+    {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
     // 5. P3: evaluate rules (a winning Deny decides even past exhaustion,
@@ -760,6 +764,101 @@ fn evaluate_command(
         outcome: std::mem::take(outcome),
         remember_matcher: remember,
     }
+}
+
+/// The rev 4 facts the restored `dev` matching keeps (P5 round 4; review 3,
+/// findings 2, 3 and 4), from the exact model's units, P3's operand roles
+/// and P2's targets. Charged as built (§8); on exhaustion what was built so
+/// far is returned (the pass then stops on the spent budget).
+fn command_hooks(
+    units: &[CommandUnit],
+    effects: &[ToolEffects],
+    targets: &[Target],
+    budget: &mut ComputeBudget,
+) -> dev::Hooks {
+    use crate::policy::model::ValueRole;
+    let mut hooks = dev::Hooks::default();
+    let mut path_words: HashSet<String> = HashSet::new();
+    let mut unquoted_glob: HashSet<String> = HashSet::new();
+    let word_string = |w: &crate::policy::model::Word, budget: &mut ComputeBudget| {
+        let b = w.literal_bytes();
+        budget
+            .charge(b.len().max(1) as u64)
+            .and_then(|()| budget.charge_alloc(b.len() + 48))
+            .ok()
+            .map(|()| String::from_utf8_lossy(b).into_owned())
+    };
+    for (u, e) in units.iter().zip(effects) {
+        for (k, w) in u.argv.iter().enumerate().skip(1) {
+            let Some(s) = word_string(w, budget) else {
+                return hooks;
+            };
+            // §3 provenance: glob characters that are all quoted or escaped
+            if s.contains(['*', '?', '[']) {
+                if w.has_unquoted_glob() {
+                    unquoted_glob.insert(s.clone());
+                } else {
+                    hooks.quoted_literal.insert(s.clone());
+                }
+            }
+            // §11 item 9: pattern, text, ref and member operands
+            let non_path = matches!(
+                e.roles.get(k),
+                Some(
+                    OperandRole::Pattern
+                        | OperandRole::ArchiveMember
+                        | OperandRole::Ref
+                        | OperandRole::Text
+                        | OperandRole::FlagValue(
+                            ValueRole::Pattern
+                                | ValueRole::ArchiveMember
+                                | ValueRole::Ref
+                                | ValueRole::Text
+                        )
+                )
+            );
+            if non_path && let Some(name) = e.tool_name {
+                hooks.non_path.insert((name.to_owned(), s));
+            } else {
+                path_words.insert(s);
+            }
+        }
+    }
+    // a word read as a path anywhere in the call stays a path; one with an
+    // unquoted glob anywhere stays a glob
+    hooks.non_path.retain(|(_, w)| !path_words.contains(w));
+    hooks.quoted_literal.retain(|w| !unquoted_glob.contains(w));
+    // §5: P2's canonical paths for operand words
+    for t in targets {
+        let (
+            TargetOrigin::Operand { unit, argv_index },
+            TargetResolution::Resolved { canonical, .. },
+        ) = (&t.origin, &t.resolution)
+        else {
+            continue;
+        };
+        let Some(w) = units
+            .iter()
+            .find(|u| u.index == *unit)
+            .and_then(|u| u.argv.get(*argv_index))
+        else {
+            continue;
+        };
+        let Some(s) = word_string(w, budget) else {
+            return hooks;
+        };
+        if budget.charge_alloc(canonical.len() + 32).is_err() {
+            return hooks;
+        }
+        hooks
+            .canonical
+            .entry(s)
+            .or_default()
+            .push(std::path::PathBuf::from(&*String::from_utf8_lossy(
+                canonical,
+            )));
+    }
+    hooks
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1638,6 +1737,7 @@ fn evaluate_unknown(
                     &protected.cwd,
                     input.check.kind,
                     protected,
+                    &dev::Hooks::default(),
                     budget,
                     &mut outcome.parts,
                 ) {

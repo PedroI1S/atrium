@@ -392,14 +392,14 @@ pub(super) fn brace_expand(w: &str, m: &mut ComputeBudget) -> Option<Vec<String>
         for (i, &c) in cs.iter().enumerate() {
             match c {
                 '{' => {
-                    if spent_alloc(m, std::mem::size_of::<(usize, Vec<usize>)>()) {
+                    if super::grow(&mut stack, m) {
                         return None;
                     }
                     stack.push((i, vec![]));
                 }
                 ',' => {
                     if let Some(top) = stack.last_mut() {
-                        if spent_alloc(m, std::mem::size_of::<usize>()) {
+                        if super::grow(&mut top.1, m) {
                             return None;
                         }
                         top.1.push(i);
@@ -437,7 +437,12 @@ pub(super) fn brace_expand(w: &str, m: &mut ComputeBudget) -> Option<Vec<String>
             }
         }
         match best {
-            None => out.push(x),
+            None => {
+                if super::grow(&mut out, m) {
+                    return None;
+                }
+                out.push(x)
+            }
             Some((open, close, alts)) => {
                 if spent_alloc(m, cs.len().saturating_mul(4)) {
                     return None;
@@ -448,6 +453,9 @@ pub(super) fn brace_expand(w: &str, m: &mut ComputeBudget) -> Option<Vec<String>
                     if spent(m, pre.len() + alt.len() + post.len())
                         || spent_alloc(m, pre.len() + alt.len() + post.len())
                     {
+                        return None;
+                    }
+                    if super::grow(&mut work, m) {
                         return None;
                     }
                     work.push(format!("{pre}{alt}{post}"));
@@ -497,7 +505,12 @@ fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
                 return None;
             }
             out.push(char::from(u8::try_from(v).ok()?).to_string());
-            v += dir * step;
+            // checked (review 3, finding 1: `{a..a..9223372036854775807}`
+            // overflowed); past `i64` the sequence ends, as no letter is there
+            let Some(next) = v.checked_add(dir * step) else {
+                break;
+            };
+            v = next;
         }
         return Some(out);
     }
@@ -529,7 +542,9 @@ fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
             return None;
         }
         out.push(if v < 0 {
-            format!("-{:0>w$}", -v, w = width.saturating_sub(1))
+            // `unsigned_abs`: `-v` overflowed for `i64::MIN` (review 3,
+            // finding 1: `{-9223372036854775808..-9223372036854775808}`)
+            format!("-{:0>w$}", v.unsigned_abs(), w = width.saturating_sub(1))
         } else {
             format!("{v:0>width$}")
         });
@@ -543,7 +558,14 @@ fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<(Str
     let mut out = vec![];
     for (w, role) in raw_words_of(unit, m) {
         match brace_expand(&w, m) {
-            Some(v) => out.extend(v.into_iter().map(|e| (e, role))),
+            Some(v) => {
+                for e in v {
+                    if super::grow(&mut out, m) {
+                        return out;
+                    }
+                    out.push((e, role));
+                }
+            }
             None => {
                 if !m.is_exhausted() {
                     *overflow = true;
@@ -572,6 +594,9 @@ fn push_script_tokens(
         }
         let t = tok.trim_matches(|c| "\"'{}();".contains(c));
         if !t.is_empty() {
+            if super::grow(out, m) {
+                return;
+            }
             out.push((own(t, m), role));
         }
     }
@@ -580,6 +605,9 @@ fn push_script_tokens(
 fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
     let mut out = vec![];
     for (_, v) in &unit.seg.assignments {
+        if super::grow(&mut out, m) {
+            return out;
+        }
         out.push((own(v, m), Role::Read));
     }
     let role = if is_known_writer(&unit.eff, m) {
@@ -600,12 +628,18 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
         if idx == 0 {
             // running a binary isn't writing it
             if w.contains('/') {
+                if super::grow(&mut out, m) {
+                    return out;
+                }
                 out.push((own(w, m), Role::Read));
             }
             continue;
         }
         if w.starts_with("--") {
             if let Some((_, v)) = w.split_once('=') {
+                if super::grow(&mut out, m) {
+                    return out;
+                }
                 out.push((own(v, m), role));
                 if script_cmd {
                     push_script_tokens(v, role, &mut out, m);
@@ -629,6 +663,9 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
                 let rest: String = cs[k..].iter().collect();
                 let rest = rest.strip_prefix('=').unwrap_or(&rest);
                 if !rest.is_empty() {
+                    if super::grow(&mut out, m) {
+                        return out;
+                    }
                     out.push((rest.to_string(), role));
                     if script_cmd {
                         push_script_tokens(rest, role, &mut out, m);
@@ -636,6 +673,9 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
                 }
             }
         } else {
+            if super::grow(&mut out, m) {
+                return out;
+            }
             out.push((own(w, m), role));
             if script_cmd {
                 push_script_tokens(w, role, &mut out, m);
@@ -645,6 +685,9 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
                 && !k.is_empty()
             {
                 let r = if k == "of" { Role::Write } else { role };
+                if super::grow(&mut out, m) {
+                    return out;
+                }
                 out.push((own(v, m), r));
             }
         }
@@ -657,6 +700,9 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role)> {
             RedirectOp::Read => Role::Read,
             _ => Role::Write,
         };
+        if super::grow(&mut out, m) {
+            return out;
+        }
         out.push((own(&r.target, m), role));
     }
     out
@@ -992,6 +1038,9 @@ pub(super) fn walk(
             if spent(m, 1) || spent_alloc(m, start.as_os_str().len() + 64) {
                 return w;
             }
+            if super::grow(&mut w.unit_cwd, m) {
+                return w;
+            }
             w.unit_cwd.push(CwdState::Known(vec![start.to_path_buf()]));
             for (word, role) in words_of(unit, &mut w.overflow, m) {
                 let e = expand_home(&word, home, start, m);
@@ -1002,6 +1051,9 @@ pub(super) fn walk(
                 w.total += 1;
                 if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
                     w.overflow = true;
+                    return w;
+                }
+                if super::grow(&mut w.uses, m) {
                     return w;
                 }
                 w.uses.push(Use {
@@ -1150,6 +1202,9 @@ pub(super) fn walk(
             flush_pool(lv, &mut seen, home, start, &mut w, m);
         }
         let c = own_paths(&lv.cands, m);
+        if super::grow(&mut w.unit_cwd, m) {
+            return w;
+        }
         w.unit_cwd.push(if lv.unknown {
             CwdState::Unknown(c)
         } else {
@@ -1164,6 +1219,9 @@ pub(super) fn walk(
             w.total += paths.len();
             if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
                 w.overflow = true;
+                return w;
+            }
+            if super::grow(&mut w.uses, m) {
                 return w;
             }
             w.uses.push(Use {

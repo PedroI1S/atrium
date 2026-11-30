@@ -28,7 +28,8 @@ use globset::GlobBuilder;
 use crate::policy::RedirectOp;
 use crate::policy::model::{ComputeBudget, FoldRules, ProtectedSet};
 use crate::policy::v4::paths::sensitive::{
-    BROWSER_FILES, BROWSER_ROOTS, CRED_FILES, CRED_TREES, SSH_PROBES, fold_path_listed,
+    ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_FILES, BROWSER_ROOTS, CRED_FILES, CRED_TREES,
+    SSH_PROBES, fold_path_listed,
 };
 
 use super::shell::{self, Unit, base, own};
@@ -61,6 +62,11 @@ pub(super) struct Analysis {
     /// target whose resolution depends on the working directory is left to
     /// the raw text's analysis.
     pub(super) fixed_cwd: bool,
+    /// An unknown wrapper invocation whose readings could not be bounded
+    /// and whose words may be dangerous (M1-18, K1 fail-closed).
+    pub(super) unbounded_unknown_dangerous: bool,
+    /// The roots of a search, resolved (`analyze_search`).
+    pub(super) search_roots: Vec<PathBuf>,
 }
 
 /// The call facts `dev`'s checks read from its `PolicyInput`.
@@ -72,6 +78,162 @@ pub(super) struct CallFacts<'a> {
     pub(super) home: &'a Path,
     /// `Some((roots, glob, recursive))` for a `Paths` subject with a glob.
     pub(super) search: Option<(&'a [String], &'a str, bool)>,
+    /// The rev 4 facts the restored matching keeps (P5 round 4).
+    pub(super) hooks: &'a Hooks,
+}
+
+/// Rev 4 facts the restored `dev` matching is run with (P5 round 4; review 3,
+/// findings 2, 3 and 4). Each comes from the exact model, so the hook applies
+/// only where the model read the same word.
+#[derive(Debug, Default)]
+pub(crate) struct Hooks {
+    /// `(command name, word)` of operands P3's table reads as a pattern,
+    /// text, ref or archive member, and never as a path in the same call
+    /// (§11 item 9, §6): `grep .npmrc README.md` reads no `~/.npmrc`.
+    pub(crate) non_path: std::collections::HashSet<(String, String)>,
+    /// Words whose glob characters are all quoted or escaped, and that never
+    /// appear with an unquoted glob character (§3 provenance, §5, §10 row
+    /// 9): the restored matching reads them as literal names, not globs.
+    pub(crate) quoted_literal: std::collections::HashSet<String>,
+    /// P2's established canonical paths for an operand word (§5), fed into
+    /// `dev`'s command-specific checks as `dev`'s gate fed its resolutions
+    /// (`aligned`, `all_paths`): `rm -rf link/subdir` with `link` outside the
+    /// folder is a recursive delete outside it.
+    pub(crate) canonical: HashMap<String, Vec<PathBuf>>,
+}
+
+fn unknown_tok_dangerous(
+    tok: &str,
+    cwd: &Path,
+    home: &Path,
+    s: &Sensitive,
+    piped: bool,
+    m: &mut ComputeBudget,
+) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    if spent(m, tok.len().saturating_mul(4)) {
+        return false;
+    }
+    if tok.contains(['$', '`', '*', '?', '[', '{', ';', '|', '&', '\n'])
+        || tok.starts_with(['/', '~'])
+        || tok.contains("..")
+        || tok.contains("<(")
+        || tok.contains(">(")
+    {
+        return true;
+    }
+    if !tok.starts_with('-') {
+        let p = lexical_resolve(tok, cwd, home, m);
+        if !p.starts_with(cwd)
+            || s.hit(&p, Role::Write, m).is_some()
+            || s.ask_hit(&p, m).is_some()
+            || s.is_or_contains(&p, m)
+        {
+            return true;
+        }
+    }
+    if shell::maybe_shell(tok, m) || (piped && is_interpreter(tok, m)) {
+        return true;
+    }
+    let b = base(tok, m);
+    matches!(
+        &*b,
+        "eval"
+            | "source"
+            | "."
+            | "exec"
+            | "command"
+            | "env"
+            | "xargs"
+            | "find"
+            | "osascript"
+            | "crontab"
+            | "security"
+            | "secret-tool"
+            | "rm"
+            | "dd"
+            | "shred"
+            | "wipefs"
+            | "blkdiscard"
+            | "mke2fs"
+            | "diskutil"
+            | "curl"
+            | "wget"
+            | "fetch"
+            | "git"
+    ) || PRIV.contains(&&*b)
+        || b.starts_with("mkfs")
+        || b.starts_with("newfs")
+        || words::is_known_writer(&[shell::own(tok, m)], m)
+}
+
+/// `dev`'s `unknown_words_could_be_dangerous` (M1-18, K1 fail-closed):
+/// an unknown `env`/`command` invocation whose readings could not be bounded
+/// and whose words may be dangerous. `dev` asked everywhere for it; §2 keeps
+/// that ("Exhausted asks everywhere, as on `dev` for … K9"), so the
+/// best-effort pass records it as an Exhausted part (P5 round 4).
+fn unknown_words_could_be_dangerous(
+    invocations: &[shell::UnboundedUnknown],
+    cwd: &Path,
+    home: &Path,
+    s: &Sensitive,
+    m: &mut ComputeBudget,
+) -> bool {
+    invocations.iter().any(|inv| {
+        let words = &inv.words;
+        let is_script_or_flock = words
+            .first()
+            .is_some_and(|w| matches!(&*base(w, m), "script" | "flock"));
+        (1..words.len()).any(|i| {
+            let w = &words[i];
+            if unknown_tok_dangerous(w, cwd, home, s, inv.piped, m) {
+                return true;
+            }
+            if let Some((_, val)) = w.split_once('=')
+                && val
+                    .split_whitespace()
+                    .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
+            {
+                return true;
+            }
+            if w.starts_with('-') && !w.starts_with("--") {
+                for flag in ['C', 'S'] {
+                    // `w` starts with the one-byte `-`, and `pos` is the
+                    // byte index of a one-byte flag letter
+                    if let Some(pos) = w[1..].find(flag) {
+                        let after = &w[1 + pos + 1..];
+                        if after
+                            .split_whitespace()
+                            .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Separate argument word after -S/--split-string, -C/--chdir, or script/flock -c/--command.
+            let takes_split_arg = (w.starts_with("--")
+                && !w.contains('=')
+                && w.len() >= 3
+                && ("--split-string".starts_with(w.as_str())
+                    || "--chdir".starts_with(w.as_str())
+                    || (is_script_or_flock && "--command".starts_with(w.as_str()))))
+                || (w.starts_with('-')
+                    && !w.starts_with("--")
+                    && (w.ends_with(['S', 'C']) || (is_script_or_flock && w.ends_with('c'))));
+            if takes_split_arg
+                && let Some(next) = words.get(i + 1)
+                && next
+                    .split_whitespace()
+                    .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
+            {
+                return true;
+            }
+            false
+        })
+    })
 }
 
 /// A string that looks like a single path (no whitespace, bounded).
@@ -97,6 +259,7 @@ pub(super) fn analyze_line(
     line: &str,
     start: &Path,
     home: &Path,
+    s: &Sensitive,
     m: &mut ComputeBudget,
 ) -> Analysis {
     let mut a = Analysis {
@@ -109,6 +272,10 @@ pub(super) fn analyze_line(
         return a;
     }
     let l = shell::lex(line, m);
+    if !l.unbounded_unknown_words.is_empty() {
+        a.unbounded_unknown_dangerous =
+            unknown_words_could_be_dangerous(&l.unbounded_unknown_words, start, home, s, m);
+    }
     a.units = l.units;
     if l.overflow || a.units.len() > MAX_UNITS {
         a.overflow = true;
@@ -198,6 +365,7 @@ pub(super) fn analyze_search(
     let cands = expand_glob_candidates(glob, cwd, home, m);
     a.glob_search = Some(search_variants_from_cands(&resolved, cwd, home, &cands, m));
     a.glob_escape = Some(escape_from_cands(&resolved, cwd, home, &cands, m));
+    a.search_roots = resolved;
     a
 }
 
@@ -255,6 +423,11 @@ pub(super) struct Sensitive {
     home: String,
     data: Vec<String>,
     protected: Vec<String>,
+    /// Folders linked from `~/.ssh` (rev 4's `ssh_linked_dirs`, canonical,
+    /// folded): `dev`'s gate hard-denied what reaches them
+    /// (`reaches_linked_ssh_dir`), and §11 item 17 protects them for reads
+    /// too (P5 round 4).
+    ssh_linked: Vec<String>,
     raw_forms: Vec<(String, &'static str)>,
 }
 
@@ -269,6 +442,7 @@ impl Sensitive {
                 .collect()
         };
         let data = fold_all(&protected.atrium_data_paths, m);
+        let ssh_linked = fold_all(&protected.ssh_linked_dirs, m);
         let protected = fold_all(&protected.atrium_protected_paths, m);
         let mut raw_forms = vec![];
         for rel in CRED_FILES.iter().chain(CRED_TREES.iter()) {
@@ -290,8 +464,63 @@ impl Sensitive {
             home,
             data,
             protected,
+            ssh_linked,
             raw_forms,
         }
+    }
+
+    /// Whether `pl` (folded) is inside, or is, a folder linked from `~/.ssh`
+    /// (`inside`), or holds one (`holds`).
+    fn ssh_linked_reach(&self, pl: &str, m: &mut ComputeBudget) -> (bool, bool) {
+        if spent(m, pl.len().saturating_mul(2 * self.ssh_linked.len() + 1)) {
+            return (false, false);
+        }
+        let inside = self.ssh_linked.iter().any(|d| under(pl, d).is_some());
+        let holds = self.ssh_linked.iter().any(|d| under(d, pl).is_some());
+        (inside, holds)
+    }
+
+    /// A glob whose leading components match a protected tree's, as the
+    /// shell would expand them, reaches into that tree: `dev`'s gate expanded
+    /// the glob on disk (`expand_glob`, `glob_reaches`, `in_trees`); the
+    /// restored pass reads the components against rev 4's protected trees
+    /// instead (P5 round 4): Atrium's data (any access), Atrium's protected
+    /// paths (writes), folders linked from `~/.ssh`, and the credential
+    /// trees. `~/.ssh` itself is left to `dev`'s key probes, so a glob that
+    /// names a public key stays ordinary.
+    fn tree_glob_hit(
+        &self,
+        glob: &ShellGlob,
+        role: Role,
+        m: &mut ComputeBudget,
+    ) -> Option<&'static str> {
+        for d in &self.data {
+            if glob.reaches(d, m) {
+                return Some("atrium-self");
+            }
+        }
+        if role != Role::Read {
+            for d in &self.protected {
+                if glob.reaches(d, m) {
+                    return Some("atrium-self");
+                }
+            }
+        }
+        for d in &self.ssh_linked {
+            if glob.reaches(d, m) {
+                return Some("credential-read");
+            }
+        }
+        for t in CRED_TREES {
+            if spent_alloc(m, self.home.len() + 1 + t.len()) {
+                return None;
+            }
+            let tree = format!("{}/{t}", self.home);
+            if glob.reaches(&tree, m) {
+                return Some("credential-read");
+            }
+        }
+        None
     }
 
     /// The hard-deny entry hit by reading (or, for `Write`, writing) `p`.
@@ -323,6 +552,10 @@ impl Sensitive {
                     return Some("atrium-self");
                 }
             }
+        }
+        // §11 item 17 / `dev`'s `reaches_linked_ssh_dir` (seam, P5 round 4)
+        if self.ssh_linked.iter().any(|d| under(&pl, d).is_some()) {
+            return Some("credential-read");
         }
         let rest = under(&pl, &self.home)?;
         if CRED_FILES.contains(&rest) || CRED_TREES.iter().any(|t| under(rest, t).is_some()) {
@@ -421,7 +654,7 @@ impl Sensitive {
                 return Some(h);
             }
         }
-        None
+        self.tree_glob_hit(&glob, role, m)
     }
 
     pub(super) fn is_ssh_dir(&self, p: &Path, m: &mut ComputeBudget) -> bool {
@@ -430,6 +663,182 @@ impl Sensitive {
             return false;
         }
         pl == format!("{}/.ssh", self.home)
+    }
+
+    /// `dev`'s `ask_hit`: a credential store that asks (CR-12, CR-17), or a
+    /// path inside one of its folders. Tables from `v4/paths/sensitive.rs`.
+    fn ask_hit(&self, p: &Path, m: &mut ComputeBudget) -> Option<&'static str> {
+        let pl = lower(p, m);
+        if spent(
+            m,
+            pl.len()
+                .saturating_mul(ASK_FILES.len() + ASK_TREES.len() + ASK_NAME_PREFIXES.len() + 1),
+        ) {
+            return None;
+        }
+        let rest = under(&pl, &self.home)?;
+        if let Some(&(_, family)) = ASK_FILES.iter().find(|(f, _)| *f == rest) {
+            return Some(family);
+        }
+        if let Some(&(_, family)) = ASK_TREES.iter().find(|(t, _)| under(rest, t).is_some()) {
+            return Some(family);
+        }
+        ASK_NAME_PREFIXES.iter().find_map(|(dir, pre, family)| {
+            under(rest, dir)
+                .is_some_and(|r| !r.contains('/') && r.starts_with(pre))
+                .then_some(*family)
+        })
+    }
+
+    /// `dev`'s `is_or_contains`: `p` is a sensitive location or one of its
+    /// ancestors (a recursive search from here could read it).
+    fn is_or_contains(&self, p: &Path, m: &mut ComputeBudget) -> bool {
+        let pl = lower(p, m);
+        let n = self.data.len()
+            + self.protected.len()
+            + CRED_FILES.len()
+            + CRED_TREES.len()
+            + BROWSER_ROOTS.len()
+            + ASK_FILES.len()
+            + ASK_TREES.len()
+            + ASK_NAME_PREFIXES.len()
+            + 1;
+        if spent(m, n.saturating_mul(pl.len() + self.home.len() + 40))
+            || spent_alloc(m, n.saturating_mul(self.home.len() + 48))
+        {
+            return false;
+        }
+        let abs = |rel: &str| format!("{}/{rel}", self.home);
+        let mut all: Vec<String> = self.data.clone();
+        all.extend(self.protected.iter().cloned());
+        for r in CRED_FILES.iter().chain(CRED_TREES).chain(BROWSER_ROOTS) {
+            all.push(abs(r));
+        }
+        all.push(abs(".ssh"));
+        for (r, _) in ASK_FILES.iter().chain(ASK_TREES) {
+            all.push(abs(r));
+        }
+        for (dir, pre, _) in ASK_NAME_PREFIXES {
+            all.push(abs(&format!("{dir}/{pre}")));
+        }
+        all.iter().any(|s| under(s, &pl).is_some())
+    }
+
+    /// `dev`'s `ask_probes`: representative paths of the stores that ask,
+    /// with their family.
+    fn ask_probes(&self, m: &mut ComputeBudget) -> Vec<(String, &'static str)> {
+        let count = ASK_FILES.len() + 2 * ASK_TREES.len() + 2 * ASK_NAME_PREFIXES.len();
+        if spent(m, count.saturating_mul(self.home.len() + 64))
+            || spent_alloc(m, count.saturating_mul(self.home.len() + 96))
+        {
+            return vec![];
+        }
+        let abs = |rel: &str| format!("{}/{rel}", self.home);
+        let mut v: Vec<(String, &'static str)> =
+            ASK_FILES.iter().map(|(f, fam)| (abs(f), *fam)).collect();
+        for (t, fam) in ASK_TREES {
+            v.push((abs(t), fam));
+            v.push((format!("{}/x.json", abs(t)), fam));
+        }
+        for (dir, pre, fam) in ASK_NAME_PREFIXES {
+            v.push((abs(&format!("{dir}/{pre}json")), fam));
+            v.push((abs(&format!("{dir}/{pre}bin")), fam));
+        }
+        v
+    }
+
+    /// `dev`'s `ask_search_glob_hit`: a search over `roots` scoped by `glob`
+    /// that can reach a credential store that asks. Returns the store's
+    /// family (`dev` returned a bool), for §1's store-probe exception: a
+    /// Store hit, as on `dev` (P5 round 4).
+    pub(super) fn ask_search_glob_hit(
+        &self,
+        roots: &[PathBuf],
+        glob: &str,
+        cached: Option<&(Vec<String>, bool)>,
+        m: &mut ComputeBudget,
+    ) -> Option<&'static str> {
+        let owned;
+        let (variants, unbounded) = match cached {
+            Some((v, u)) => (v.as_slice(), *u),
+            None => {
+                let home_path = PathBuf::from(&self.home);
+                owned = glob_search_variants(roots, glob, &home_path, &home_path, m);
+                (owned.0.as_slice(), owned.1)
+            }
+        };
+        // `dev` answered `true` here; with no store named, the unbounded
+        // search is left to the caller's Exhausted part
+        if unbounded {
+            return None;
+        }
+        let mut matchers = Vec::with_capacity(variants.len());
+        for norm in variants {
+            match compile_glob(norm, false, m) {
+                Some(Ok(g)) => matchers.push(g),
+                Some(Err(())) => return Some("search-glob"),
+                None => return None,
+            }
+        }
+        let root_lowers: Vec<String> = roots.iter().map(|r| lower(r, m)).collect();
+        for (probe, family) in self.ask_probes(m) {
+            let name = probe.rsplit('/').next().unwrap_or(&probe).to_string();
+            for rl in &root_lowers {
+                let Some(rel) = under(&probe, rl) else {
+                    continue;
+                };
+                if spent(
+                    m,
+                    matchers
+                        .len()
+                        .saturating_mul(name.len() + probe.len() + rel.len()),
+                ) {
+                    return None;
+                }
+                if matchers.iter().any(|g| {
+                    g.is_match(&name) || g.is_match(&probe) || (!rel.is_empty() && g.is_match(rel))
+                }) {
+                    return Some(family);
+                }
+            }
+        }
+        // Any search of an ASK_TREE with a filename filter (`.zsh_sessions/*.session`).
+        let mut tree_targets: Vec<(String, String, &'static str)> = vec![];
+        for (t, fam) in ASK_TREES {
+            let t_abs = format!("{}/{t}", self.home);
+            for rl in &root_lowers {
+                if under(rl, &t_abs).is_some() {
+                    return Some(fam);
+                }
+                if let Some(tree_rel) = under(&t_abs, rl) {
+                    tree_targets.push((tree_rel.to_string(), t_abs.clone(), fam));
+                }
+            }
+        }
+        if !tree_targets.is_empty() {
+            for norm in variants {
+                for (idx, _) in norm.match_indices('/') {
+                    if idx == 0 {
+                        continue;
+                    }
+                    // `idx` is the one-byte `/`
+                    let dir_pat = &norm[..idx];
+                    let Some(Ok(mt)) = compile_glob(dir_pat, true, m) else {
+                        return None;
+                    };
+                    if spent(m, tree_targets.len().saturating_mul(dir_pat.len() * 2)) {
+                        return None;
+                    }
+                    if let Some((_, _, fam)) = tree_targets
+                        .iter()
+                        .find(|(tree_rel, t_abs, _)| mt.is_match(tree_rel) || mt.is_match(t_abs))
+                    {
+                        return Some(fam);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Raw-text check: home-anchored credential paths and Atrium's data.
@@ -529,6 +938,24 @@ impl ShellGlob {
         }
     }
 
+    /// Whether the pattern's leading components match every component of
+    /// `tree` (folded, absolute), shell-style (`*` and `?` don't match a
+    /// leading dot), so its expansions are `tree` or below it. A `**`
+    /// pattern is left to the probes.
+    fn reaches(&self, tree: &str, m: &mut ComputeBudget) -> bool {
+        if self.whole.is_some() || self.parts.is_empty() {
+            return false;
+        }
+        if spent(m, tree.len().saturating_mul(4)) {
+            return false;
+        }
+        let tc: Vec<&str> = tree.split('/').collect();
+        self.parts.len() >= tc.len()
+            && self.parts.iter().zip(&tc).all(|((dot, g), q)| {
+                (*dot || !q.starts_with('.')) && g.as_ref().is_some_and(|g| g.is_match(q))
+            })
+    }
+
     fn is_match(&self, probe: &str, m: &mut ComputeBudget) -> bool {
         if spent(m, probe.len().saturating_mul(4)) {
             return false;
@@ -554,9 +981,12 @@ impl ShellGlob {
 pub(super) const DOWNLOADERS: &[&str] = &["curl", "wget", "fetch"];
 pub(super) const PRIV: &[&str] = &["sudo", "sudoedit", "su", "doas", "pkexec", "run0"];
 
+/// `cmd` is the word as written: `is_shell` folds its name itself and
+/// matches `$SHELL`-style words as written (P5 round 4: passing the folded
+/// name lost `curl x | $SHELL`).
 fn is_interpreter(cmd: &str, m: &mut ComputeBudget) -> bool {
     let b = base(cmd, m);
-    shell::is_shell(&b, m)
+    shell::is_shell(cmd, m)
         || b.starts_with("python")
         || matches!(
             &*b,
@@ -592,7 +1022,7 @@ fn reads_stdin_as_code_at(eff: &[String], depth: u8, m: &mut ComputeBudget) -> b
     // `| $X -s`: a command named by a variable, told to read a script
     // a word built by a substitution that names a program plainly is read
     // as that program (`$(which python3)`: an interpreter, round 6 item 6)
-    if !is_interpreter(&b, m) && shell::has_command_substitution(first, m) {
+    if !is_interpreter(first, m) && shell::has_command_substitution(first, m) {
         return match shell::substituted_program(first, m) {
             None => true,
             Some(name) => {
@@ -612,17 +1042,17 @@ fn reads_stdin_as_code_at(eff: &[String], depth: u8, m: &mut ComputeBudget) -> b
             }
         };
     }
-    if !is_interpreter(&b, m) && shell::maybe_shell(first, m) {
+    if !is_interpreter(first, m) && shell::maybe_shell(first, m) {
         return args.iter().any(|a| a == "-" || a == "-s");
     }
-    if b == "eval" || !is_interpreter(&b, m) {
+    if b == "eval" || !is_interpreter(first, m) {
         return false;
     }
     if args.iter().any(|a| a == "-" || a == "-s") {
         return true;
     }
     // For a shell only `-c` means code follows; `-e`, `-E`, `-m` are options.
-    let shell = shell::is_shell(&b, m);
+    let shell = shell::is_shell(first, m);
     let code_flag = args.iter().any(|a| {
         // `a` starts with the one-byte `-`, so `a[1..]` is a char boundary
         a.starts_with('-')
@@ -669,10 +1099,71 @@ fn reads_stdin_as_code_at(eff: &[String], depth: u8, m: &mut ComputeBudget) -> b
     !positional
 }
 
+/// `dev`'s gate `recursive_reader`: commands that read every file below a
+/// folder they are given. `grep` counts when a recursive flag is present or
+/// its options can't be read (`dev` used its Home parser, which returned
+/// `None` for those; this reads the recursive spellings directly).
+fn recursive_reader(eff: &[String], m: &mut ComputeBudget) -> bool {
+    let Some(first) = eff.first() else {
+        return false;
+    };
+    if spent(m, strings_bytes(eff)) {
+        return false;
+    }
+    match &*base(first, m) {
+        "rg" | "ag" | "ack" | "rgrep" | "find" => true,
+        "grep" | "egrep" | "fgrep" | "zgrep" | "ggrep" => eff[1..].iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--recursive" | "--dereference-recursive" | "--directories=recurse"
+            ) || a.starts_with("--rec")
+                || a.starts_with("--deref")
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && (a[1..].contains(['r', 'R']) || a.contains("drecurse")))
+        }),
+        _ => false,
+    }
+}
+
+/// `dev`'s gate `tree_walker`: commands that copy or archive whole trees.
+fn tree_walker(eff: &[String], m: &mut ComputeBudget) -> bool {
+    let Some(first) = eff.first() else {
+        return false;
+    };
+    let args = &eff[1..];
+    if spent(m, strings_bytes(args).saturating_mul(2)) {
+        return false;
+    }
+    let short = |letters: &[char]| {
+        args.iter().any(|a| {
+            // `a` starts with the one-byte `-`
+            a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].chars().any(|c| letters.contains(&c))
+        })
+    };
+    let long = |names: &[&str]| {
+        args.iter().any(|a| {
+            names
+                .iter()
+                .any(|n| a == n || a.strip_prefix(n).is_some_and(|r| r.starts_with('=')))
+        })
+    };
+    match &*base(first, m) {
+        "rsync" | "tar" | "bsdtar" | "gtar" | "mv" | "ditto" | "pax" | "cpio" | "7z" | "7za"
+        | "rclone" => true,
+        "cp" | "gcp" | "scp" => short(&['r', 'R', 'a']) || long(&["--recursive", "--archive"]),
+        "rm" | "grm" => short(&['r', 'R']) || long(&["--recursive"]),
+        "zip" => short(&['r', 'R']) || long(&["--recurse-paths"]),
+        _ => false,
+    }
+}
+
 fn is_executor(eff: &[String], m: &mut ComputeBudget) -> bool {
     eff.first().is_some_and(|f| {
         let b = base(f, m);
-        is_interpreter(&b, m) || matches!(&*b, "eval" | "source" | ".")
+        is_interpreter(f, m) || matches!(&*b, "eval" | "source" | ".")
     })
 }
 
@@ -881,12 +1372,31 @@ impl Ctx<'_> {
         under(&lower(self.home(), m), &pl).is_some()
     }
 
+    /// `dev`'s glob test on a word (`*`, `?`, `[`), minus the words whose
+    /// glob characters the exact model saw quoted (§3 provenance hook).
+    fn globby(&self, word: &str, m: &mut ComputeBudget) -> bool {
+        if spent(m, word.len().saturating_mul(2)) {
+            return false;
+        }
+        word.contains(['*', '?', '[']) && !self.facts.hooks.quoted_literal.contains(word)
+    }
+
     /// Resolutions of `word` as used by unit `i`.
     fn target_paths(&self, i: usize, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
         let mut out = vec![];
         let mut found = false;
         if spent(m, word.len()) || spent_alloc(m, word.len()) {
             return out;
+        }
+        // P2's established canonical paths for the word (review 3, finding
+        // 4), as `dev`'s gate added its resolutions (`all_paths`)
+        if let Some(c) = self.facts.hooks.canonical.get(word) {
+            for p in c {
+                if spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
+                    return out;
+                }
+                out.push(p.clone());
+            }
         }
         if self.a.fixed_cwd
             && !Path::new(&words::expand_home(word, self.home(), &self.a.start, m)).is_absolute()
@@ -947,7 +1457,7 @@ impl Ctx<'_> {
             if words::expand_home(t, self.home(), cwd, m).starts_with('~') {
                 return true;
             }
-            let globby = t.contains(['*', '?', '[']);
+            let globby = self.globby(t, m);
             for p in self.target_paths(i, t, m) {
                 let pl = lower(&p, m);
                 if pl == "/" || self.is_home_or_ancestor(&p, m) {
@@ -989,7 +1499,23 @@ impl Ctx<'_> {
             if spent(m, u.word.len()) {
                 return hits.ids;
             }
-            let globby = u.word.contains(['*', '?', '[']);
+            let unit = a.units.get(u.unit);
+            // §11 item 9 hook: an operand P3 reads as a pattern, text, ref or
+            // member is not a path (`grep .npmrc README.md`)
+            if let Some(name) = unit.and_then(|x| x.eff.first()) {
+                let name = base(name, m).into_owned();
+                if spent(m, name.len() + u.word.len())
+                    || self.facts.hooks.non_path.contains(&(name, u.word.clone()))
+                {
+                    continue;
+                }
+            }
+            // §3 provenance hook: quoted glob characters are literal
+            let globby = self.globby(&u.word, m);
+            // `dev`'s gate: a recursive reader or a tree walker that reaches
+            // a folder linked from `~/.ssh`, or one holding it
+            // (`reaches_linked_ssh_dir`)
+            let walks = unit.is_some_and(|x| recursive_reader(&x.eff, m) || tree_walker(&x.eff, m));
             for p in &u.paths {
                 if let Some(h) = self.s.hit(p, u.role, m) {
                     hits.push(h, m);
@@ -999,6 +1525,13 @@ impl Ctx<'_> {
                 }
                 if globby && let Some(h) = self.s.glob_hit(p, u.role, m) {
                     hits.push(h, m);
+                }
+                if walks {
+                    let pl = lower(p, m);
+                    let (inside, holds) = self.s.ssh_linked_reach(&pl, m);
+                    if inside || holds {
+                        hits.push("credential-read", m);
+                    }
                 }
             }
         }
@@ -1289,7 +1822,7 @@ impl Ctx<'_> {
                     m,
                     matchers
                         .len()
-                        .saturating_mul((name.len() + probe.len() + rel.len()).saturating_mul(4)),
+                        .saturating_mul(name.len() + probe.len() + rel.len()),
                 ) {
                     return None;
                 }
@@ -1974,7 +2507,7 @@ fn check_escape_variant(
 /// (`$(brew --prefix)/bin/jq` is one word), for the raw text check.
 fn raw_words(t: &str, m: &mut ComputeBudget) -> Vec<String> {
     let mut out = vec![];
-    if spent(m, t.len()) || spent_alloc(m, t.len().saturating_mul(2)) {
+    if spent(m, t.len()) {
         return out;
     }
     let mut cur = String::new();
@@ -1995,6 +2528,11 @@ fn raw_words(t: &str, m: &mut ComputeBudget) -> Vec<String> {
             ')' if depth > 0 => depth -= 1,
             c if c.is_whitespace() && depth == 0 && !tick => {
                 if !cur.is_empty() {
+                    // the slot, and the word's buffer, are charged as they
+                    // grow (review 3, finding 9)
+                    if super::grow(&mut out, m) {
+                        return out;
+                    }
                     out.push(std::mem::take(&mut cur));
                 }
                 prev = c;
@@ -2002,10 +2540,13 @@ fn raw_words(t: &str, m: &mut ComputeBudget) -> Vec<String> {
             }
             _ => {}
         }
+        if super::grow_str(&mut cur, c.len_utf8(), m) {
+            return out;
+        }
         cur.push(c);
         prev = c;
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() && !super::grow(&mut out, m) {
         out.push(cur);
     }
     out

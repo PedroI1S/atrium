@@ -1046,7 +1046,14 @@ fn exec_unit_sequence(
         // `exec` are §4 wrappers and already unwrapped above; `nohup` and
         // the other external wrappers run a child, which can't move this
         // shell.
-        if unit.argv.len() >= 2 && ctx.budget.charge(16).is_ok() {
+        if unit.argv.len() >= 2 {
+            // the two words compared below, charged first (§8); an exhausted
+            // charge is recorded like every other one here (P5 round 4:
+            // ignoring it lost the Exhausted part at the run's last charge)
+            if let Err(err) = ctx.budget.charge(16) {
+                ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
+                return;
+            }
             let w0 = unit.argv[0].literal_bytes();
             let w1 = unit.argv[1].literal_bytes();
             if w0.eq_ignore_ascii_case(b"builtin")
@@ -2020,7 +2027,12 @@ pub(crate) fn resolve_subject_paths_impl(
                 return finish_call_exhausted(out, filter_part, e);
             }
         }
-        if escaped || anchored {
+        // An anchored selector (`~/…`, `/…`) is Unread only when it escapes
+        // its roots, as on `dev` (`GlobEscape::leaves`): a match outside a
+        // root is `escaped` here, and the best-effort pass reads the
+        // selector's variants for an escape no match shows (P5 round 4,
+        // review 2 finding 10: `Glob ["~/proj"] ~/proj/**/*.md` is Allow).
+        if escaped {
             // D-100: an escaping selector cannot be allowed by Home or
             // scoped/prefix rules; only unscoped Any or FullAccess allows
             // it (unless a HardDeny hit was already recorded above).

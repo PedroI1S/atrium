@@ -25,6 +25,7 @@ fn hits_with(line: &str, budget: &mut ComputeBudget) -> (Vec<&'static str>, bool
         b"/h/u",
         ToolKind::Execute,
         &protected(),
+        &Hooks::default(),
         budget,
         &mut out,
     );
