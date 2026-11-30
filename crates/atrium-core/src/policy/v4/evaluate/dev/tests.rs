@@ -179,6 +179,53 @@ fn mcp_strings_are_read_only_when_path_like() {
     assert_eq!(out.len(), 1);
 }
 
+/// Review 3, finding 9: a `Vec`'s slots and a `String`'s buffer are charged
+/// before they are allocated. 100 words need 100 `String` slots (at least
+/// 2,400 bytes) before their buffers, so a 500-byte allocation budget runs
+/// out and the words aren't all made.
+#[test]
+fn vec_and_string_growth_is_charged_first() {
+    let mut m = ComputeBudget::new(1 << 20, 500);
+    let words = deny::raw_words(&"x ".repeat(100), &mut m);
+    assert!(m.is_exhausted());
+    assert!(words.len() < 100, "{}", words.len());
+    let mut m = budget();
+    assert_eq!(deny::raw_words(&"x ".repeat(100), &mut m).len(), 100);
+}
+
+/// Review 3, findings 2 and 3, at the pass's level: the hooks the exact
+/// model gives keep a pattern operand and a quoted `?` out of `dev`'s path
+/// matching, and nothing else.
+#[test]
+fn hooks_drop_non_path_operands_and_quoted_globs() {
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.len()
+    };
+    let mut hooks = Hooks::default();
+    assert_eq!(run("grep .npmrc README.md", &hooks), 1, "dev's reading");
+    hooks
+        .non_path
+        .insert(("grep".to_string(), ".npmrc".to_string()));
+    assert_eq!(run("grep .npmrc README.md", &hooks), 0);
+    assert_eq!(run("cat .npmrc", &hooks), 1, "only grep's pattern");
+    let mut hooks = Hooks::default();
+    assert_eq!(run("cat '.npmr?'", &hooks), 1, "dev read the glob");
+    hooks.quoted_literal.insert(".npmr?".to_string());
+    assert_eq!(run("cat '.npmr?'", &hooks), 0);
+}
+
 #[test]
 fn search_filters_hit_by_probe() {
     // §2's footnote: `Search(paths=["~/.aws"], glob="credentia?s")` is a hit

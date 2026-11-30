@@ -677,6 +677,7 @@ fn evaluate_command(
         && let Err(e) = resolve_kv_hard_deny_aliases(
             &parsed.units,
             &effects,
+            &targets,
             &effective_start_cwd,
             protected,
             resolver,
@@ -861,10 +862,55 @@ fn command_hooks(
     hooks
 }
 
+/// The written working directory P2 resolved operand `argv_index` of unit
+/// `unit` in: its target's written spelling without the word's own
+/// components. `None` when P2 has no resolved target for it (cwd unknown)
+/// or the word has `.`/`..` components (then the spelling isn't the word
+/// appended).
+fn operand_dir(
+    targets: &[Target],
+    unit: UnitIndex,
+    argv_index: usize,
+    word: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<Option<Vec<u8>>, Exhausted> {
+    budget.charge((targets.len() as u64).saturating_add(word.len() as u64))?;
+    let Some(t) = targets
+        .iter()
+        .find(|t| t.origin == TargetOrigin::Operand { unit, argv_index })
+    else {
+        return Ok(None);
+    };
+    if !matches!(t.resolution, TargetResolution::Resolved { .. }) {
+        return Ok(None);
+    }
+    let Some(written) = &t.written else {
+        return Ok(None);
+    };
+    let comps: Vec<&[u8]> = word
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    if word.starts_with(b"/") || comps.iter().any(|c| *c == b"." || *c == b"..") {
+        return Ok(None);
+    }
+    let mut dir: &[u8] = written;
+    for _ in 0..comps.len() {
+        match dir.iter().rposition(|&b| b == b'/') {
+            Some(0) => dir = b"/",
+            Some(i) => dir = &dir[..i],
+            None => return Ok(None),
+        }
+    }
+    budget.charge_alloc(dir.len())?;
+    Ok(Some(dir.to_vec()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_kv_hard_deny_aliases(
     units: &[CommandUnit],
     effects: &[ToolEffects],
+    targets: &[Target],
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -873,43 +919,8 @@ fn resolve_kv_hard_deny_aliases(
     outcomes: &mut Vec<PartResult>,
 ) -> Result<(), Exhausted> {
     budget.charge(start_cwd.len().max(1) as u64)?;
-    budget.charge_alloc(start_cwd.len())?;
-    let mut cur_cwd = start_cwd.to_vec();
-    let mut cwd_known = true;
     for (idx, u) in units.iter().enumerate() {
         let eff = effects.get(idx);
-        if eff.and_then(|e| e.tool_name) == Some("cd") {
-            // Update tracked cwd for simple `cd DIR`; otherwise stop tracking.
-            if let Some(cd_idx) = eff.and_then(|e| e.cd_target_operand)
-                && let Some(w) = u.argv.get(cd_idx)
-                && cwd_known
-            {
-                let t = resolve_literal(
-                    w.literal_bytes(),
-                    &cur_cwd,
-                    &protected.home,
-                    TargetOrigin::Operand {
-                        unit: u.index,
-                        argv_index: cd_idx,
-                    },
-                    AccessMode::Read,
-                    resolver,
-                    fs_caps,
-                    budget,
-                )?;
-                if let TargetResolution::Resolved { canonical, .. } = t.resolution {
-                    cur_cwd = canonical;
-                } else {
-                    cwd_known = false;
-                }
-            } else {
-                cwd_known = false;
-            }
-            continue;
-        }
-        if !cwd_known {
-            continue;
-        }
         for (argv_index, w) in u.argv.iter().enumerate().skip(1) {
             let role = eff
                 .and_then(|e| e.roles.get(argv_index))
@@ -948,24 +959,28 @@ fn resolve_kv_hard_deny_aliases(
                     .copied()
                     .unwrap_or(AccessMode::ReadWrite)
             };
-            // Resolve RHS relative to `cur_cwd` without cloning `ProtectedSet`:
-            // when `cur_cwd != protected.cwd` and `val` is relative, join onto
-            // `cur_cwd` first so `resolve_subject_paths` still applies full
-            // D-147/D-154 alias checks with zero `ProtectedSet` clone.
-            let joined_val: String =
-                if cur_cwd == protected.cwd || val.starts_with(b"/") || val.starts_with(b"~") {
-                    budget.charge_alloc(val_str.len())?;
-                    val_str.to_owned()
-                } else {
-                    let needed = cur_cwd.len() + 1 + val.len();
-                    budget.charge(needed as u64)?;
-                    budget.charge_alloc(needed)?;
-                    let joined = join_folded(&cur_cwd, val);
-                    match String::from_utf8(joined) {
-                        Ok(s) => s,
-                        Err(_) => continue,
-                    }
+            // The working directory is P2's (P5 round 4; review 3, finding
+            // 8): the directory P2 resolved this same operand in, read off
+            // its target's written spelling. A target P2 could not resolve
+            // (its cwd unknown after `eval`, `source`, `.`, a `cd` it can't
+            // follow) gives no directory, and a relative value is then left
+            // alone, as P2 leaves the word Unread.
+            let joined_val: String = if val.starts_with(b"/") || val.starts_with(b"~") {
+                budget.charge_alloc(val_str.len())?;
+                val_str.to_owned()
+            } else {
+                let Some(dir) = operand_dir(targets, u.index, argv_index, bytes, budget)? else {
+                    continue;
                 };
+                let needed = dir.len() + 1 + val.len();
+                budget.charge(needed as u64)?;
+                budget.charge_alloc(needed)?;
+                let joined = join_folded(&dir, val);
+                match String::from_utf8(joined) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                }
+            };
             let res = resolve_subject_paths(
                 &[joined_val],
                 None,
@@ -1916,20 +1931,31 @@ fn deny_past_exhaustion(
     reserve: &mut ComputeBudget,
     second: &mut ComputeBudget,
 ) -> Option<(String, atrium_protocol::policy::RuleId)> {
+    use atrium_protocol::policy::{RuleDecision, RuleScope};
     if let Ok(cov) = evaluate_rules(ctx, rules, reserve) {
         return cov.deny;
     }
-    for r in rules {
-        if second.is_exhausted() {
-            return None;
-        }
-        if r.decision != atrium_protocol::policy::RuleDecision::Deny {
-            continue;
-        }
-        if let Ok(cov) = evaluate_rules(ctx, std::slice::from_ref(r), second)
-            && cov.deny.is_some()
-        {
-            return cov.deny;
+    // `dev`'s precedence among Deny rules: thread over Home over global (§1
+    // step 3; P5 round 4, review 3 finding 7), in storage order within a
+    // rank. `evaluate_rules` decides whether a thread rule is this thread's.
+    let rank = |r: &Rule| match r.scope {
+        RuleScope::Thread { .. } => 0,
+        RuleScope::Home => 1,
+        RuleScope::Global => 2,
+    };
+    for want in 0..3 {
+        for r in rules {
+            if second.is_exhausted() {
+                return None;
+            }
+            if r.decision != RuleDecision::Deny || rank(r) != want {
+                continue;
+            }
+            if let Ok(cov) = evaluate_rules(ctx, std::slice::from_ref(r), second)
+                && cov.deny.is_some()
+            {
+                return cov.deny;
+            }
         }
     }
     None

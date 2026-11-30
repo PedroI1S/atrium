@@ -906,4 +906,43 @@ fn round3_finding8_deny_kept_when_the_reserve_exhausts() {
     let mut reserve = ComputeBudget::new(0, 0);
     let mut second = ComputeBudget::new(0, 0);
     assert!(super::deny_past_exhaustion(&ctx, &rules, &mut reserve, &mut second).is_none());
+
+    // Review 3, finding 7: with mixed scopes the per-rule run keeps `dev`'s
+    // precedence (thread over Home over global, §1 step 3), whatever the
+    // storage order; another thread's rule doesn't apply.
+    let mixed = [
+        rule(
+            "global-deny",
+            RuleScope::Global,
+            &["cat"],
+            RuleDecision::Deny,
+        ),
+        rule(
+            "other-thread-deny",
+            RuleScope::Thread {
+                thread_id: ThreadId("t2".into()),
+            },
+            &["cat"],
+            RuleDecision::Deny,
+        ),
+        rule("home-deny", RuleScope::Home, &["cat"], RuleDecision::Deny),
+        rule(
+            "thread-deny",
+            RuleScope::Thread {
+                thread_id: ThreadId("t1".into()),
+            },
+            &["cat"],
+            RuleDecision::Deny,
+        ),
+    ];
+    let mut reserve = ComputeBudget::new(0, 0);
+    let mut second = ComputeBudget::with_default_limits();
+    let d = super::deny_past_exhaustion(&ctx, &mixed, &mut reserve, &mut second);
+    assert_eq!(d.map(|(_, id)| id.0), Some("thread-deny".to_string()));
+    let mut reserve = ComputeBudget::new(0, 0);
+    let mut second = ComputeBudget::with_default_limits();
+    // the context is FullAccess, where a Home-scope rule doesn't apply (P3's
+    // `scope_rank`), so the global rule decides
+    let d = super::deny_past_exhaustion(&ctx, &mixed[..3], &mut reserve, &mut second);
+    assert_eq!(d.map(|(_, id)| id.0), Some("global-deny".to_string()));
 }

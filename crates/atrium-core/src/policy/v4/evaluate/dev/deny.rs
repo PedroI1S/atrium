@@ -2505,7 +2505,7 @@ fn check_escape_variant(
 
 /// Words split on blanks, keeping a `$(…)`, `` `…` `` or quoted part whole
 /// (`$(brew --prefix)/bin/jq` is one word), for the raw text check.
-fn raw_words(t: &str, m: &mut ComputeBudget) -> Vec<String> {
+pub(super) fn raw_words(t: &str, m: &mut ComputeBudget) -> Vec<String> {
     let mut out = vec![];
     if spent(m, t.len()) {
         return out;

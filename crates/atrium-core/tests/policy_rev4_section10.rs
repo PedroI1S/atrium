@@ -893,3 +893,99 @@ fn section10_extra_eval_behind_wrappers() {
     let c = cmd_check("eval 'cd proj' && cat .npmrc");
     assert_hard_deny_everywhere(&t, &c, None, "credential-read", "eval 'cd proj'");
 }
+
+// ============================================================================
+// P5 round 4: review 3's cases, through `SessionGate`, in the table's
+// columns (Home / prefix rule / unscoped Any / FullAccess).
+// ============================================================================
+
+/// Review 3, finding 1: brace sequences at `i64`'s limits never panic. A
+/// brace is outside §3, so the line is Unread: `Ask / Ask / Allow / Allow`
+/// (§10 row 6's shape).
+#[test]
+fn round4_brace_sequences_at_the_integer_limits() {
+    let t = Tmp::new();
+    for line in [
+        "echo {-9223372036854775808..-9223372036854775808}",
+        "echo {a..a..9223372036854775807}",
+        "echo {9223372036854775807..9223372036854775806..9223372036854775807}",
+    ] {
+        let c = cmd_check(line);
+        assert_unread_matrix(&t, &c, allow_prefix(&["echo"], "p"), line);
+    }
+}
+
+/// Review 3, finding 2: §11 item 9, pattern operands of a known tool are
+/// not paths, so `grep .npmrc README.md` is Allow everywhere even with
+/// `~/.npmrc` present.
+#[test]
+fn round4_pattern_operands_are_not_paths() {
+    let t = Tmp::new();
+    t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
+    t.write("README.md", "r\n");
+    let c = cmd_check("grep .npmrc README.md");
+    assert_allow_everywhere(&t, &c, allow_prefix(&["grep"], "p"), "grep pattern");
+}
+
+/// Review 3, finding 3: §3 provenance, quoted glob characters are literal.
+/// With a literal file `.npmr?` and `~/.npmrc` present, `cat '.npmr?'`
+/// reads the literal file (§5, §10 row 9's rule): Allow everywhere.
+#[test]
+fn round4_quoted_glob_characters_are_literal() {
+    let t = Tmp::new();
+    t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
+    t.write(".npmr?", "ordinary\n");
+    let c = cmd_check("cat '.npmr?'");
+    assert_allow_everywhere(&t, &c, allow_prefix(&["cat"], "p"), "quoted ?");
+}
+
+fn check_in(
+    t: &Tmp,
+    cwd: &std::path::Path,
+    preset: Preset,
+    rules: Vec<Rule>,
+    c: &ToolCheck,
+) -> GateDecision {
+    let g = t.gate_with("t1", 1, cwd, preset, rules, None);
+    block_on(g.gate.check(c))
+}
+
+/// Review 3, finding 4: `rm -rf link/subdir` at `cwd = proj`, with `link`
+/// a link to a folder outside `proj`, deletes outside the folder: P2's
+/// canonical target feeds `dev`'s recursive-delete check, as `dev`'s gate
+/// did. HardDeny everywhere.
+#[cfg(unix)]
+#[test]
+fn round4_recursive_delete_through_a_link_outside_the_folder() {
+    let t = Tmp::new();
+    t.write("proj/a.txt", "a\n");
+    let outside = t.root.join("outside/work/subdir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(t.root.join("outside/work"), t.home.join("proj/link")).unwrap();
+    let cwd = t.home.join("proj");
+    let c = cmd_check("rm -rf link/subdir");
+    for (label, preset, rules) in [
+        ("Home", Preset::Home, vec![]),
+        ("Rule", Preset::Home, vec![allow_prefix(&["rm"], "p")]),
+        ("Any", Preset::Home, vec![allow_any(ToolKind::Execute, "a")]),
+        ("FullAccess", Preset::FullAccess, vec![]),
+    ] {
+        assert_hard_deny(
+            check_in(&t, &cwd, preset, rules, &c),
+            "recursive-delete-outside-cwd",
+            &format!("rm through link [{label}]"),
+        );
+    }
+}
+
+/// Review 3, finding 8: after `eval` the model's cwd is unknown (§5), and
+/// the `key=value` pass takes its directory from P2, so `.npmrc` is not
+/// resolved in home: `Ask / Ask / Allow / Allow`.
+#[test]
+fn round4_key_value_operands_after_eval_use_p2s_cwd() {
+    let t = Tmp::new();
+    t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
+    t.write("proj/a.txt", "a\n");
+    let c = cmd_check("eval 'cd proj && true' && dd if=.npmrc of=out");
+    assert_unread_matrix(&t, &c, allow_prefix(&["dd"], "p"), "eval then dd");
+}
