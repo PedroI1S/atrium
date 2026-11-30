@@ -244,7 +244,6 @@ impl Tmp {
                 preset,
                 provider: Provider::Claude,
             },
-            Arc::new(DefaultPolicy::new()),
             ledger.clone(),
             Arc::new(MemRules(store.clone())),
         );
@@ -286,7 +285,6 @@ impl Tmp {
                 preset,
                 provider: Provider::Claude,
             },
-            Arc::new(DefaultPolicy::new()),
             ledger.clone(),
             Arc::new(MemRules(store.clone())),
             units,
@@ -322,7 +320,6 @@ impl Tmp {
                 preset,
                 provider: Provider::Claude,
             },
-            Arc::new(DefaultPolicy::new()),
             ledger.clone(),
             Arc::new(MemRules(store.clone())),
         );

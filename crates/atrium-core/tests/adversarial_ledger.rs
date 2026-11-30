@@ -9,7 +9,7 @@ mod common_adversarial;
 use std::sync::Arc;
 
 use atrium_agents::{ApprovalTicket, GateDecision, ToolCheck, ToolGate};
-use atrium_core::policy::{DefaultPolicy, Ledger, SessionGate, SessionGateConfig, StoreRules};
+use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig, StoreRules};
 use atrium_core::store::{SqliteStore, StoreOptions};
 use atrium_core::{
     ApprovalLedger, LedgerError, NewThread, PolicyVerdict, RequestKey, Signal, Store,
@@ -406,7 +406,6 @@ impl Sql {
                 preset: Preset::Home,
                 provider: Provider::Claude,
             },
-            Arc::new(DefaultPolicy::new()),
             self.ledger.clone(),
             Arc::new(StoreRules(self.store.clone())),
         ))

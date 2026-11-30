@@ -1772,7 +1772,6 @@ impl Tmp {
                 preset,
                 provider: Provider::Claude,
             },
-            Arc::new(DefaultPolicy::new()),
             ledger.clone(),
             Arc::new(MemRules(store.clone())),
         );
@@ -1898,12 +1897,7 @@ fn gate_failure_denies() {
         preset: Preset::Home,
         provider: Provider::Codex,
     };
-    let g = SessionGate::new(
-        cfg(1),
-        Arc::new(DefaultPolicy::new()),
-        ledger.clone(),
-        Arc::new(NoRules),
-    );
+    let g = SessionGate::new(cfg(1), ledger.clone(), Arc::new(NoRules));
     for line in ["ls", "touch x"] {
         assert!(
             matches!(
@@ -1915,12 +1909,7 @@ fn gate_failure_denies() {
     }
     // the ledger refuses (stale incarnation): Ask becomes Deny
     let g = t.gate(Preset::Home, vec![]);
-    let stale = SessionGate::new(
-        cfg(0),
-        Arc::new(DefaultPolicy::new()),
-        ledger.clone(),
-        Arc::new(MemRules(store.clone())),
-    );
+    let stale = SessionGate::new(cfg(0), ledger.clone(), Arc::new(MemRules(store.clone())));
     assert!(matches!(
         block_on(stale.check(&cmd_check("touch x"))),
         GateDecision::Deny { .. }

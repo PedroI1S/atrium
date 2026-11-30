@@ -11,7 +11,7 @@ use atrium_protocol::policy::{PolicyContext, Preset};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{ApprovalLedger, PolicyEngine, RequestStore};
+use crate::{ApprovalLedger, RequestStore};
 
 #[cfg(test)]
 mod dev_parity;
@@ -252,7 +252,9 @@ pub fn parse_command(line: &str, cwd: &std::path::Path) -> ParsedCommand {
     ParsedCommand::Segments(segments)
 }
 
-/// The default [`PolicyEngine`]: hard-deny defaults, rules, presets.
+/// The default [`crate::PolicyEngine`]: hard-deny defaults, rules, presets,
+/// over a virtual resolver (nothing on disk). The gate no longer takes one
+/// (CR-P5-3 option (b), D-182); the engine-level test tables still call it.
 #[derive(Debug, Default)]
 pub struct DefaultPolicy {
     _private: (),
@@ -288,7 +290,6 @@ pub struct Ledger {
 pub struct SessionGate {
     config: SessionGateConfig,
     preset: Mutex<Preset>,
-    policy: Arc<dyn PolicyEngine>,
     ledger: Arc<dyn ApprovalLedger>,
     rules: Arc<dyn RulesSource>,
     /// The policy context each open ticket was evaluated under.

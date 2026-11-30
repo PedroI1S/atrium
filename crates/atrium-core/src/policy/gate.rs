@@ -18,7 +18,7 @@ use super::limits;
 use super::model::{ComputeBudget, FoldRules, FsCaps, ProtectedSet};
 use super::v4;
 use super::{SessionGate, input_sha256};
-use crate::{ApprovalLedger, Binding, PolicyEngine, PolicyInput, PolicyVerdict, RequestKey, Store};
+use crate::{ApprovalLedger, Binding, PolicyInput, PolicyVerdict, RequestKey, Store};
 
 /// Where a gate reads the current rules from: `(revision, rules)`. `None`
 /// when they can't be read; the gate then denies.
@@ -178,221 +178,6 @@ fn path_to_bytes(p: &Path) -> Vec<u8> {
     p.as_os_str().as_encoded_bytes().to_vec()
 }
 
-// ---------------------------------------------------------------------------
-// The protected set, reused while nothing it was built from has changed
-// (P5 round 4, R2-17 / O1)
-// ---------------------------------------------------------------------------
-
-/// What the builder asked about a path: the entry itself (`lstat`,
-/// `read_link`), or what the path names after following links (`stat`,
-/// `read_dir`, `canonicalize`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Seen {
-    Entry,
-    Followed,
-}
-
-/// A resolver that records every path the protected-set builder touches, so
-/// the set can be reused only while each of them is unchanged. Each path is
-/// stamped just before the builder's own call: a change after the stamp,
-/// during the build included, makes the next comparison differ.
-#[cfg(unix)]
-struct Recording<'r> {
-    inner: &'r v4::paths::FsResolver,
-    seen: std::cell::RefCell<Vec<(Vec<u8>, Seen, Stamp)>>,
-}
-
-#[cfg(unix)]
-impl Recording<'_> {
-    fn note(&self, path: &[u8], how: Seen) {
-        let s = stamp(path, how);
-        self.seen.borrow_mut().push((path.to_vec(), how, s));
-    }
-}
-
-#[cfg(unix)]
-impl v4::paths::PathResolver for Recording<'_> {
-    fn stat(
-        &self,
-        path: &[u8],
-        caps: &mut FsCaps,
-        budget: &mut ComputeBudget,
-    ) -> Result<super::model::PathMetadata, super::model::ResolveError> {
-        self.note(path, Seen::Followed);
-        self.inner.stat(path, caps, budget)
-    }
-    fn lstat(
-        &self,
-        path: &[u8],
-        caps: &mut FsCaps,
-        budget: &mut ComputeBudget,
-    ) -> Result<super::model::PathMetadata, super::model::ResolveError> {
-        self.note(path, Seen::Entry);
-        self.inner.lstat(path, caps, budget)
-    }
-    fn read_link(
-        &self,
-        path: &[u8],
-        caps: &mut FsCaps,
-        budget: &mut ComputeBudget,
-    ) -> Result<Vec<u8>, super::model::ResolveError> {
-        self.note(path, Seen::Entry);
-        self.inner.read_link(path, caps, budget)
-    }
-    fn canonicalize(
-        &self,
-        path: &[u8],
-        caps: &mut FsCaps,
-        budget: &mut ComputeBudget,
-    ) -> Result<Vec<u8>, super::model::ResolveError> {
-        self.note(path, Seen::Followed);
-        self.note(path, Seen::Entry);
-        self.inner.canonicalize(path, caps, budget)
-    }
-    fn read_dir(
-        &self,
-        path: &[u8],
-        caps: &mut FsCaps,
-        budget: &mut ComputeBudget,
-    ) -> Result<Vec<super::model::DirEntry>, super::model::ResolveError> {
-        self.note(path, Seen::Followed);
-        self.inner.read_dir(path, caps, budget)
-    }
-}
-
-/// A path's state as the builder could observe it: absent or unreadable, or
-/// its device, inode, link count, mode, size, and modification and change
-/// times to the nanosecond. A folder's mtime changes when an entry is added,
-/// removed or renamed; an inode's ctime when it is replaced, relinked or
-/// re-permissioned; a link's target change replaces the link.
-#[cfg(unix)]
-type Stamp = Option<(u64, u64, u64, u32, u64, i64, i64, i64, i64)>;
-
-#[cfg(unix)]
-fn stamp(path: &[u8], how: Seen) -> Stamp {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-    let p = Path::new(std::ffi::OsStr::from_bytes(path));
-    let m = match how {
-        Seen::Entry => std::fs::symlink_metadata(p),
-        Seen::Followed => std::fs::metadata(p),
-    }
-    .ok()?;
-    Some((
-        m.dev(),
-        m.ino(),
-        m.nlink(),
-        m.mode(),
-        m.size(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec(),
-    ))
-}
-
-#[cfg(unix)]
-struct CachedSet {
-    key: (Vec<u8>, Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>),
-    stamps: Vec<(Vec<u8>, Seen, Stamp)>,
-    set: ProtectedSet,
-}
-
-#[cfg(unix)]
-std::thread_local! {
-    static PROTECTED_CACHE: std::cell::RefCell<Vec<CachedSet>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Entries kept per thread (sessions with different homes or folders).
-#[cfg(unix)]
-const PROTECTED_CACHE_ENTRIES: usize = 8;
-
-/// `build_protected_set`, reused while every path it touched is unchanged
-/// (P5 round 4, R2-17 / O1). The set is a function of what the builder saw:
-/// each `lstat`, `stat`, listing, link read and canonicalization of the
-/// paths it recorded. Before a reuse each of those paths is stamped again
-/// and compared, so a new or removed entry in any listed folder (a new
-/// fold spelling, a new `~/.ssh` member), a replaced or relinked file, or a
-/// retargeted link rebuilds the set, as rebuilding on every call did. What
-/// the set never covered stays per call: P2 resolves every target of every
-/// call afresh, so the symlink swap between `check` and `redeem`
-/// (`redeem_rechecks_hard_deny_after_symlink_swap`) is still seen. A build
-/// that failed is not cached.
-#[allow(clippy::too_many_arguments)]
-fn protected_set_cached(
-    resolver: &v4::paths::FsResolver,
-    home: &[u8],
-    cwd: &[u8],
-    data: Vec<Vec<u8>>,
-    prot: Vec<Vec<u8>>,
-    caps: &mut FsCaps,
-    budget: &mut ComputeBudget,
-) -> Result<ProtectedSet, super::model::Exhausted> {
-    #[cfg(unix)]
-    {
-        let key = (home.to_vec(), cwd.to_vec(), data.clone(), prot.clone());
-        let hit = PROTECTED_CACHE.with(|c| {
-            let c = c.borrow();
-            c.iter()
-                .find(|e| e.key == key)
-                .filter(|e| e.stamps.iter().all(|(p, how, s)| stamp(p, *how) == *s))
-                .map(|e| e.set.clone())
-        });
-        if let Some(set) = hit {
-            return Ok(set);
-        }
-        let rec = Recording {
-            inner: resolver,
-            seen: std::cell::RefCell::new(Vec::new()),
-        };
-        let set = v4::paths::sensitive::build_protected_set(
-            home,
-            cwd,
-            data,
-            prot,
-            FoldRules::REV4,
-            &rec,
-            caps,
-            budget,
-        )?;
-        // the first stamp of each path is kept: the earliest observation
-        let mut stamps: Vec<(Vec<u8>, Seen, Stamp)> = Vec::new();
-        let mut keys = std::collections::HashSet::new();
-        for (p, how, s) in rec.seen.into_inner() {
-            if keys.insert((p.clone(), how)) {
-                stamps.push((p, how, s));
-            }
-        }
-        PROTECTED_CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            c.retain(|e| e.key != key);
-            if c.len() >= PROTECTED_CACHE_ENTRIES {
-                c.remove(0);
-            }
-            c.push(CachedSet {
-                key,
-                stamps,
-                set: set.clone(),
-            });
-        });
-        Ok(set)
-    }
-    #[cfg(not(unix))]
-    {
-        v4::paths::sensitive::build_protected_set(
-            home,
-            cwd,
-            data,
-            prot,
-            FoldRules::REV4,
-            resolver,
-            caps,
-            budget,
-        )
-    }
-}
-
 fn precheck_too_large(check: &ToolCheck) -> bool {
     match &check.subject {
         ToolSubject::Command { line, .. } => line.len() > limits::MAX_BYTES,
@@ -416,7 +201,6 @@ pub struct Evaluated {
 
 fn evaluate_sync(
     c: &SessionGateConfig,
-    _policy: &dyn PolicyEngine,
     check: &ToolCheck,
     rules: &[Rule],
     preset: Preset,
@@ -464,12 +248,13 @@ fn evaluate_sync(
         .map(|p| path_to_bytes(p))
         .collect();
 
-    let protected = match protected_set_cached(
-        &resolver,
+    let protected = match v4::paths::sensitive::build_protected_set(
         &home_bytes,
         &cwd_bytes,
         data_bytes.clone(),
         prot_bytes.clone(),
+        FoldRules::REV4,
+        &resolver,
         &mut protected_caps,
         &mut protected_budget,
     ) {
@@ -533,9 +318,10 @@ fn evaluate_sync(
 }
 
 impl SessionGate {
+    /// A gate for one session. It evaluates rev 4 itself on the real
+    /// filesystem; it takes no `PolicyEngine` (CR-P5-3 option (b), D-182).
     pub fn new(
         config: SessionGateConfig,
-        policy: Arc<dyn PolicyEngine>,
         ledger: Arc<dyn ApprovalLedger>,
         rules: Arc<dyn RulesSource>,
     ) -> Self {
@@ -543,7 +329,6 @@ impl SessionGate {
         Self {
             config,
             preset,
-            policy,
             ledger,
             rules,
             opened: Mutex::new(HashMap::new()),
@@ -558,7 +343,6 @@ impl SessionGate {
     #[doc(hidden)]
     pub fn with_budget_limits(
         config: SessionGateConfig,
-        policy: Arc<dyn PolicyEngine>,
         ledger: Arc<dyn ApprovalLedger>,
         rules: Arc<dyn RulesSource>,
         units: u64,
@@ -566,7 +350,7 @@ impl SessionGate {
     ) -> Self {
         Self {
             budget_limits: Some((units, alloc_bytes)),
-            ..Self::new(config, policy, ledger, rules)
+            ..Self::new(config, ledger, rules)
         }
     }
 
@@ -591,13 +375,12 @@ impl SessionGate {
         preset: Preset,
     ) -> Result<Evaluated, String> {
         let cfg = self.config.clone();
-        let policy = self.policy.clone();
         let check = check.clone();
         let rules = rules.to_vec();
         let limits = self.budget_limits;
         tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                evaluate_sync(&cfg, policy.as_ref(), &check, &rules, preset, limits)
+                evaluate_sync(&cfg, &check, &rules, preset, limits)
             }))
             .map_err(|_| "internal error while checking".to_string())?
         })
