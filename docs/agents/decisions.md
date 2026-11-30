@@ -1211,3 +1211,11 @@ Review 1's findings 1 and 8 are also still open. Pedro pauses P5 to rethink the 
 - `wait_until_left` checks the old group once.
 
 The writer is Claude Sonnet 5.5, a Claude Code subagent on rodrigo's plan, because agy and Neon usage are spent. Codex Sol reviews it, or Sonnet if Codex usage is spent.
+
+## D-181 — 2026-11-30 — rodrigo: merge M1-45 (N19)
+**Decided by rodrigo (driver).** M1-45 passes the D-120 gate:
+- Codex approved it with no findings (`reviews/M1-45-n19-supervise-leave-group-race.md`).
+- It is green on Linux (fmt, clippy, workspace rc=0, three core runs).
+- `terminate_blocking_kills_a_leader_that_left_its_group` passed 100 of 100 quiet and 100 of 100 with the CPU oversubscribed (peak load 12.3). Before the fix it failed 1 in 100 under the same load.
+
+The change is test-only. It merges into `dev` locally, and the code reaches origin at handoff (D-005). Pedro repeats the test on macOS on his shift.
