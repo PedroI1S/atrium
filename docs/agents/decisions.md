@@ -1226,3 +1226,16 @@ The change is test-only. It merges into `dev` locally, and the code reaches orig
 Option (b) of CR-P5-3: `SessionGate::new` no longer takes an engine, because the gate owns evaluation (contract §13: P5 removes `dev`'s evaluator). P5 updates the daemon and the tests, and removes `PolicyEngine`/`DefaultPolicy` if nothing else needs them. Otherwise it records what still uses them.
 
 This closes finding 10 inside P5, with no D-120 exception. Under D-155, P5's round 5 continues, since review 4 found 9 findings after 10.
+
+## D-183 — 2026-11-30 — rodrigo: P5's writer may run the core tests and measure time (an exception to D-123)
+**Decided by rodrigo (driver).** P5's (M1-41) review count stalled at 9 (12, 17, 10, 9, 9; `reviews/M1-41-rev4-p5-integration-round5.md`), and the suites are still 2–9× slower than `dev`. Round 5's timing work, done by reading alone, changed nothing measurable (`reviews/M1-41-rev4-p5-integration-verify-r5.md`).
+
+**Exception to D-123, for P5 only, while it is the only worker running:** P5's Opus 5.5 writer may run, in its own worktree and `target/`:
+- `cargo test -p atrium-core`, any target or filter;
+- `cargo clippy --workspace --all-targets -- -D warnings`;
+- timings of the policy suites, prebuilt with `--no-run` and then timed;
+- a profiler, if one is installed.
+
+The orchestrator's single verification task stays the Definition of Done. The hooks' promise is unchanged: rodrigo didn't take the proposed ruling that limits rev 4's relaxations to established facts.
+
+Round 6 is one more Opus round. If its review doesn't come in under 9 findings, it goes back to the driver.
