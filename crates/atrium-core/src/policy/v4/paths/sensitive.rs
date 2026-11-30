@@ -926,6 +926,12 @@ impl SharedSensitive {
 
     /// Convenience wrapper for tests that inspects the thread-local cache
     /// using default limits.
+    /// Forgets the kept unlisted-equivalence answers (cold/warm tests).
+    #[cfg(test)]
+    pub(crate) fn clear_unlisted(&self) {
+        self.unlisted.borrow_mut().clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn for_protected(protected: &ProtectedSet) -> Rc<Self> {
         let mut budget = ComputeBudget::with_default_limits();
@@ -2843,7 +2849,14 @@ impl Collector<'_> {
                         {
                             m.clone()
                         } else {
-                            budget.charge(2 * entries.len() as u64 + 1)?;
+                            // two passes; each entry compares at most the
+                            // component's bytes (lengths must match first;
+                            // review 6, finding 6)
+                            budget.charge(
+                                (entries.len() as u64)
+                                    .saturating_mul(2 * (comp_folded.len() as u64 + 1))
+                                    .saturating_add(1),
+                            )?;
                             let (count, bytes) = entries
                                 .iter()
                                 .filter(|l| l.folds_to(&comp_folded))
@@ -3420,4 +3433,60 @@ pub(crate) fn lossy_lowercase_starts_with(name: &[u8], prefix: &str) -> bool {
         }
     }
     want.next().is_none()
+}
+
+#[cfg(test)]
+mod round7_cache_tests {
+    use super::*;
+
+    /// P5 round 7 (review 6): the kept unlisted-equivalence answers change
+    /// no call's charges. For every budget of a sweep, the answers and the
+    /// budget left are the same with the answers forgotten (cold) and kept
+    /// from a full-budget run (warm), including where the budget runs out
+    /// during the computation.
+    #[test]
+    fn unlisted_answers_change_no_charge_cold_or_warm() {
+        let protected = ProtectedSet {
+            home: b"/h/u".to_vec(),
+            cwd: b"/h/u".to_vec(),
+            atrium_data_paths: vec![b"/h/u/.local/share/atrium".to_vec()],
+            folds: FoldRules::REV4,
+            ..ProtectedSet::default()
+        };
+        let shared = SharedSensitive::for_protected(&protected);
+        let paths: [&[u8]; 4] = [
+            b"/h/u/.npmrc",
+            "/h/u/.\u{0430}ws/credentials".as_bytes(),
+            "/h/u/.local/sha\u{0301}re/atrium/x".as_bytes(),
+            b"/h/u/proj/readme",
+        ];
+        let run = |units: u64, alloc: usize| {
+            let mut m = ComputeBudget::new(units, alloc);
+            let answers: Vec<Result<bool, Exhausted>> = paths
+                .iter()
+                .map(|p| shared.matches_unlisted_equivalence(p, AccessMode::Read, &mut m))
+                .collect();
+            (
+                format!("{answers:?}"),
+                m.remaining_units(),
+                m.remaining_alloc_bytes(),
+            )
+        };
+        let full = ComputeBudget::with_default_limits();
+        let (fu, fa) = (full.remaining_units(), full.remaining_alloc_bytes());
+        shared.clear_unlisted();
+        let (_, left_u, left_a) = run(fu, fa);
+        let (used_u, used_a) = (fu - left_u, fa - left_a);
+        let steps = 61u64;
+        let sweep = (0..=steps)
+            .map(|k| (used_u * k / steps, fa))
+            .chain((0..=steps).map(|k| (fu, (used_a as u64 * k / steps) as usize)));
+        for (units, alloc) in sweep {
+            shared.clear_unlisted();
+            let cold = run(units, alloc);
+            let _ = run(fu, fa);
+            let warm = run(units, alloc);
+            assert_eq!(cold, warm, "budget ({units}, {alloc})");
+        }
+    }
 }

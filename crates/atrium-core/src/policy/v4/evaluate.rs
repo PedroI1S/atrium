@@ -804,6 +804,8 @@ fn command_hooks(
     };
     // each unit's argv as text and its words' facts, in `units` order
     let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
+    // per unit: its nesting depth (P1's `depth`)
+    let mut depths: Vec<u8> = Vec::new();
     // per unit and word: no unquoted `$` or backtick (P2 reads it as written)
     let mut plain: Vec<Vec<bool>> = Vec::new();
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
@@ -866,11 +868,21 @@ fn command_hooks(
                 .iter()
                 .map(|&p| p != crate::policy::model::ByteProvenance::Unquoted)
                 .collect();
+            // P2 reads the word as written only when no `$` or backtick is
+            // live: unquoted, or inside double quotes, where the shell still
+            // expands it (`"$HOME"`; review 6, finding 2)
             word_plain.push(
                 !w.literal_bytes()
                     .iter()
-                    .zip(&quoted)
-                    .any(|(&b, &q)| !q && matches!(b, b'$' | b'`')),
+                    .zip(w.provenance())
+                    .any(|(&b, &p)| {
+                        matches!(b, b'$' | b'`')
+                            && matches!(
+                                p,
+                                crate::policy::model::ByteProvenance::Unquoted
+                                    | crate::policy::model::ByteProvenance::DoubleQuoted
+                            )
+                    }),
             );
             argv.push(s);
             words.push(dev::WordHook {
@@ -882,6 +894,7 @@ fn command_hooks(
         at.insert(u.index, built.len());
         built.push((argv, words));
         plain.push(word_plain);
+        depths.push(u.depth);
     }
     // §5: P2's canonical paths for operand words, and its established glob
     // matches (not the literal no-match fallback, which still spells the
@@ -939,17 +952,18 @@ fn command_hooks(
             h.canonical.push(p);
         }
     }
-    // per occurrence, in the units' order (review 5, finding 1); the merge
-    // a `dev` unit falls back to is charged as a copy of the words
-    for (argv, words) in built {
-        let bytes: usize = words
-            .iter()
-            .map(|w| w.quoted.len() + std::mem::size_of::<dev::WordHook>())
-            .sum();
-        if budget.charge_alloc(bytes).is_err() {
+    // per occurrence, in source order at each nesting depth (review 5,
+    // finding 1; review 6, finding 1); the merge a `dev` unit falls back to
+    // is charged as two deep copies of the words (the copy, and its growth
+    // as later units merge in), paths included (review 6, finding 7)
+    for ((argv, words), depth) in built.into_iter().zip(depths) {
+        let bytes: usize = words.iter().map(dev::WordHook::deep_bytes).sum();
+        if budget.charge(bytes as u64).is_err()
+            || budget.charge_alloc(bytes.saturating_mul(2)).is_err()
+        {
             return hooks;
         }
-        hooks.units.entry(argv).or_default().push(words);
+        hooks.units.entry(argv).or_default().push(depth, words);
     }
     hooks
 }

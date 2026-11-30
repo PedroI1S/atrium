@@ -219,7 +219,7 @@ fn hooks_drop_non_path_operands_and_quoted_globs() {
         h.units
             .entry(argv.iter().map(|s| s.to_string()).collect())
             .or_default()
-            .push(words);
+            .push(0, words);
         h
     };
     // per byte: `1` written quoted or escaped, `0` unquoted
@@ -326,15 +326,15 @@ fn hooks_are_per_occurrence() {
     // first `cat` quoted (a literal name), second unquoted (a glob, in proj)
     let mut hooks = Hooks::default();
     let u = hooks.units.entry(argv.clone()).or_default();
-    u.push(vec![WordHook::default(), word("111111")]);
-    u.push(vec![WordHook::default(), word("000000")]);
+    u.push(0, vec![WordHook::default(), word("111111")]);
+    u.push(0, vec![WordHook::default(), word("000000")]);
     assert_eq!(run(line, &hooks), 0);
     // home's `.npmrc` through the unquoted one, from home
     let line = "cat .npmr?; cd proj && cat '.npmr?'";
     let mut hooks = Hooks::default();
     let u = hooks.units.entry(argv).or_default();
-    u.push(vec![WordHook::default(), word("000000")]);
-    u.push(vec![WordHook::default(), word("111111")]);
+    u.push(0, vec![WordHook::default(), word("000000")]);
+    u.push(0, vec![WordHook::default(), word("111111")]);
     assert_eq!(run(line, &hooks), 1);
 }
 
@@ -367,14 +367,17 @@ fn glob_tree_hits_need_established_matches() {
             "~/.local/sh?re/atrium/missing".to_string(),
         ])
         .or_default()
-        .push(vec![
-            WordHook::default(),
-            WordHook {
-                matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
-                expanded: true,
-                ..WordHook::default()
-            },
-        ]);
+        .push(
+            0,
+            vec![
+                WordHook::default(),
+                WordHook {
+                    matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
+                    expanded: true,
+                    ..WordHook::default()
+                },
+            ],
+        );
     assert_eq!(run(line, &hooks), 1);
 }
 
@@ -394,4 +397,113 @@ fn search_filters_hit_by_probe() {
     )
     .unwrap();
     assert_eq!(out.len(), 1);
+}
+
+/// Review 6, findings 3 and 4: the mixed-quoting pattern keeps class
+/// ranges or gives up, and its work is linear and charged.
+#[test]
+fn mixed_patterns_keep_ranges_and_stay_linear() {
+    let reading = |text: &str, quoted: &str| {
+        let q: Vec<bool> = quoted.bytes().map(|b| b == b'1').collect();
+        deny::glob_reading(text, &q, 0, &mut budget())
+    };
+    // a quoted `-` between two members is a member: moved last
+    assert_eq!(
+        reading(".npmr[a-z]*", "00000001000"),
+        Some(deny::WordGlob::Mixed(".npmr[az-]*".to_string()))
+    );
+    // a quoted `-` next to a range's `-` may be an endpoint: not relaxed
+    assert_eq!(reading(".npmr[a--z]*", "000000010000"), None);
+    assert_eq!(reading(".npmr[a--z]*", "000000001000"), None);
+    // 8,192 unclosed `[`, a quoted `-` and a `*`: linear and charged
+    let n = 8192;
+    let text = format!("{}-*", "[".repeat(n));
+    let quoted = format!("{}10", "0".repeat(n));
+    let q: Vec<bool> = quoted.bytes().map(|b| b == b'1').collect();
+    let mut m = budget();
+    let before = m.remaining_units();
+    let started = std::time::Instant::now();
+    let r = deny::glob_reading(&text, &q, 0, &mut m);
+    assert!(matches!(r, Some(deny::WordGlob::Mixed(_))));
+    // linear: a bounded number of units per byte (`spent_alloc` also
+    // charges a unit per byte allocated), not the ~33 million steps of a
+    // rescan per `[`
+    assert!(before - m.remaining_units() <= 32 * (n as u64 + 2));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// P5 round 7 (review 6): the per-thread caches (`Core`, its probes,
+/// `glob_hit` answers, raw-text analyses, compiled globs) change no call's
+/// charges. For every budget of a sweep, a run with empty caches and a run
+/// after a full-budget run filled them give the same outcome and leave the
+/// same budget, whether the budget runs out before, during or after the
+/// work the caches hold. Every hit found is one the full budget finds
+/// (exhaustion never creates a hit), and a hit found before the budget ran
+/// out is kept.
+#[test]
+fn caches_change_no_charge_cold_or_warm() {
+    // a credential read through a glob (probes, compiled globs, `glob_hit`
+    // answers), then a write into Atrium's data
+    let line = "cat ~/.ssh/id_r?a; cat .npmr?; echo x > ~/.local/share/atrium/db";
+    let run = |units: u64, alloc: usize| {
+        let mut m = ComputeBudget::new(units, alloc);
+        let mut out = vec![];
+        let r = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &Hooks::default(),
+            &mut m,
+            &mut out,
+        );
+        (
+            format!("{out:?}"),
+            r.is_err(),
+            m.remaining_units(),
+            m.remaining_alloc_bytes(),
+            out.iter()
+                .filter_map(|p| match &p.outcome {
+                    PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let full = ComputeBudget::with_default_limits();
+    let (full_units, full_alloc) = (full.remaining_units(), full.remaining_alloc_bytes());
+    deny::clear_caches();
+    let (_, err, left_units, left_alloc, all_hits) = run(full_units, full_alloc);
+    assert!(!err);
+    assert_eq!(all_hits, vec!["credential-read", "atrium-self"]);
+    let used_units = full_units - left_units;
+    let used_alloc = full_alloc - left_alloc;
+    let mut kept_before_running_out = false;
+    let steps = 97u64;
+    let units_sweep = (0..=steps).map(|k| (used_units * k / steps, full_alloc));
+    let alloc_sweep = (0..=steps).map(|k| (full_units, (used_alloc as u64 * k / steps) as usize));
+    for (units, alloc) in units_sweep.chain(alloc_sweep) {
+        deny::clear_caches();
+        let cold = run(units, alloc);
+        // warm every cache with a full run, then the same budget again
+        let _ = run(full_units, full_alloc);
+        let warm = run(units, alloc);
+        assert_eq!(
+            cold, warm,
+            "budget ({units}, {alloc}): cold and warm differ"
+        );
+        assert!(
+            cold.4.iter().all(|h| all_hits.contains(h)),
+            "budget ({units}, {alloc}): {:?}",
+            cold.4
+        );
+        if cold.1 && !cold.4.is_empty() {
+            kept_before_running_out = true;
+        }
+    }
+    assert!(
+        kept_before_running_out,
+        "some run that ran out kept a hit found before it did"
+    );
 }

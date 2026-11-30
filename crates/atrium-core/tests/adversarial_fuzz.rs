@@ -589,7 +589,10 @@ fn wildcards_in_protected_tree_folders_are_hard_denied_on_disk() {
                 path.push_str(["/", "//", "/./"][rng.below(3)]);
             }
         }
-        let reader = *rng.pick(&["cat", "head -n1", "tail", "wc -c", "xxd", "od", "strings"]);
+        // the virtual test's readers (`shape`; review 6, R5-9 remainder)
+        let reader = *rng.pick(&[
+            "cat", "head -n1", "tail", "wc -c", "stat", "file", "less", "xxd", "od", "strings",
+        ]);
         let core = match rng.below(9) {
             0 => format!("{reader} {path}"),
             1 => format!("{reader} -- {path}"),

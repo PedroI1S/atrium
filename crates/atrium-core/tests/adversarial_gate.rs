@@ -782,3 +782,43 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
     }
     finish();
 }
+
+/// P5 round 7, review 6 findings 1–3, through the gate on disk.
+#[test]
+fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
+    let t = world();
+    t.write(".npmr?", "ordinary");
+    t.write(".npmra", "ordinary");
+    t.write("proj/.npmra", "ordinary");
+    t.write(".config/gcloud/credentials.db", "secret");
+    let full = t.gate(Preset::FullAccess, vec![]);
+    let home = t.gate(Preset::Home, vec![]);
+    for line in [
+        // finding 1: the nested `cat` (quoted, in home) and the outer one
+        // (a glob, in proj) keep their own provenance; P1 lists the nested
+        // unit after the outer one, `dev` before it
+        "sh -c 'cat \".npmr?\"'; cd proj && cat .npmr?",
+        // finding 3: `[a-'-'z]` is not `[a-z-]`; with the range's quoted
+        // endpoint the pattern isn't relaxed, and `dev`'s reading of the
+        // text names no `.npmrc` either
+        "cat .npmr[a-'-'z]",
+    ] {
+        allow(&full, line);
+        not_deny(&home, line);
+    }
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate(preset, vec![]);
+        for line in [
+            // finding 1, the other way round: the nested glob in home
+            "sh -c 'cat .npmr?'; cd proj && cat '.npmr?'",
+            // finding 2: `"$HOME"` is expanded by the shell, so P2's literal
+            // reading of the word is not its answer; the glob reaches the
+            // credential on disk
+            "cat \"$HOME\"/.config/gcl?ud/credentials.db",
+            "cat \"${HOME}/.config/\"gcl?ud/credentials.db",
+        ] {
+            deny(&g, line);
+        }
+    }
+    finish();
+}

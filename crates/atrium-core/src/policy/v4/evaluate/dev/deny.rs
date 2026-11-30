@@ -149,16 +149,23 @@ pub(crate) struct WordHook {
 /// The exact units that read one argv (P5 round 6; review 5, finding 1).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UnitHooks {
-    /// Each exact unit's words, in the order of the units: the k-th `dev`
-    /// unit with this argv takes the k-th, when the two counts agree.
-    pub(crate) each: Vec<Vec<WordHook>>,
+    /// Each exact unit's nesting depth (P1's `depth`: 0 for the line, 1 for
+    /// a `-c` script in it, …) and words, in source order. A `dev` unit
+    /// takes the k-th of those at its own nesting level (`Unit::level`)
+    /// when the counts at that level agree (review 6, finding 1): P1 lists
+    /// a nested script's units after the line's, `dev` right after their
+    /// shell, so the order is only comparable within one level.
+    pub(crate) each: Vec<(u8, Vec<WordHook>)>,
     /// All of them merged (`WordHook::merge`), for when the counts differ
     /// and an occurrence can't be told apart.
     pub(crate) merged: Vec<WordHook>,
 }
 
 impl UnitHooks {
-    pub(crate) fn push(&mut self, words: Vec<WordHook>) {
+    /// Adds one exact unit's words. The caller charges
+    /// [`WordHook::deep_bytes`] twice for each word first: one copy into
+    /// `merged`, and its growth when later units merge in.
+    pub(crate) fn push(&mut self, depth: u8, words: Vec<WordHook>) {
         if self.each.is_empty() {
             self.merged = words.clone();
         } else {
@@ -166,7 +173,17 @@ impl UnitHooks {
                 h.merge(w.clone());
             }
         }
-        self.each.push(words);
+        self.each.push((depth, words));
+    }
+
+    /// The words of the k-th unit at nesting `depth`, when `count` (how
+    /// many `dev` units at that level read this argv) matches.
+    fn at(&self, depth: u8, k: usize, count: usize) -> Option<&[WordHook]> {
+        let mut at_depth = self.each.iter().filter(|(d, _)| *d == depth);
+        if at_depth.clone().count() != count {
+            return None;
+        }
+        at_depth.nth(k).map(|(_, w)| w.as_slice())
     }
 }
 
@@ -200,7 +217,8 @@ pub(crate) fn glob_reading(
     m: &mut ComputeBudget,
 ) -> Option<WordGlob> {
     let q = quoted.get(off..)?;
-    if q.len() != text.len() || spent(m, text.len()) {
+    // two scans of the text below
+    if q.len() != text.len() || spent(m, 2 * text.len()) {
         return None;
     }
     let bytes = text.as_bytes();
@@ -213,10 +231,7 @@ pub(crate) fn glob_reading(
         (false, _) => WordGlob::Text,
         (true, false) => WordGlob::Literal,
         (true, true) => {
-            if spent(m, 2 * bytes.len()) || spent_alloc(m, 2 * bytes.len() + 8) {
-                return None;
-            }
-            WordGlob::Mixed(String::from_utf8_lossy(&mixed_pattern(bytes, q)?).into_owned())
+            WordGlob::Mixed(String::from_utf8_lossy(&mixed_pattern(bytes, q, m)?).into_owned())
         }
     })
 }
@@ -225,25 +240,64 @@ pub(crate) fn glob_reading(
 /// class each quoted special character is backslash-escaped; inside one
 /// (`globset` doesn't read `\` there) a quoted `-` goes last, a quoted `]`
 /// first, and a quoted `!`/`^` anywhere but first, where each is a plain
-/// member. `None` for a quoted backslash inside a class (`dev`'s text test
-/// then applies).
-fn mixed_pattern(bytes: &[u8], q: &[bool]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(2 * bytes.len());
+/// member. `None` (then `dev`'s text test applies, so nothing is relaxed)
+/// whenever that move could change what the class matches (review 6,
+/// finding 3): a moved member next to an unquoted `-` (it may be a range's
+/// endpoint, and taking it out may join two others into a new range: `[a-'-'z]`
+/// is not `[a-z-]`), a quoted backslash, or a quoted `]` before a negation.
+///
+/// Linear (review 6, finding 4): each class's closing `]` comes from one
+/// backward pass, every byte is visited once more, and the scratch is
+/// allocated once. All of it is charged first.
+fn mixed_pattern(bytes: &[u8], q: &[bool], m: &mut ComputeBudget) -> Option<Vec<u8>> {
+    let n = bytes.len();
+    // the backward pass, the forward pass, and the moved members' two
+    // passes
+    if spent(m, 4 * n + 1)
+        || spent_alloc(
+            m,
+            (n + 1) * std::mem::size_of::<usize>() + 2 * n + 3 * n + 16,
+        )
+    {
+        return None;
+    }
+    // close[k]: the first unquoted `]` at or after k (n: none)
+    let mut close = vec![n; n + 1];
+    for k in (0..n).rev() {
+        close[k] = if bytes[k] == b']' && !q[k] {
+            k
+        } else {
+            close[k + 1]
+        };
+    }
+    let mut out = Vec::with_capacity(2 * n);
+    let (mut first, mut members, mut last): (Vec<u8>, Vec<u8>, Vec<u8>) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    let unquoted_dash = |k: usize| bytes[k] == b'-' && !q[k];
     let mut i = 0;
-    while i < bytes.len() {
+    while i < n {
         let (b, quoted) = (bytes[i], q[i]);
-        if b == b'[' && !quoted {
-            // the class's members up to its unquoted closing `]` (a `]`
-            // right after the `[` is a member)
-            let mut j = i + 1;
-            let mut members: Vec<u8> = vec![];
-            let (mut first, mut last): (Vec<u8>, Vec<u8>) = (vec![], vec![]);
-            let mut closed = false;
-            while j < bytes.len() {
-                let (c, cq) = (bytes[j], q[j]);
-                if c == b']' && !cq && j > i + 1 {
-                    closed = true;
-                    break;
+        // a class: its closing `]` (one right after the `[` is a member)
+        let end = if b == b'[' && !quoted && i + 2 <= n {
+            close[i + 2]
+        } else {
+            n
+        };
+        if b == b'[' && !quoted && end < n {
+            first.clear();
+            members.clear();
+            last.clear();
+            for p in i + 1..end {
+                let (c, cq) = (bytes[p], q[p]);
+                let moved = cq && matches!(c, b'-' | b']' | b'!' | b'^');
+                if moved
+                    && ((p > i + 1 && unquoted_dash(p - 1))
+                        || (p + 1 < end && unquoted_dash(p + 1)))
+                {
+                    return None;
                 }
                 match (c, cq) {
                     (b'\\', true) => return None,
@@ -252,13 +306,6 @@ fn mixed_pattern(bytes: &[u8], q: &[bool]) -> Option<Vec<u8>> {
                     (b'!' | b'^', true) => last.push(c),
                     _ => members.push(c),
                 }
-                j += 1;
-            }
-            if !closed {
-                // not a class: the shell reads the `[` literally
-                out.extend_from_slice(b"\\[");
-                i += 1;
-                continue;
             }
             // a quoted `]` can't go first of a negated class
             if !first.is_empty() && matches!(members.first(), Some(b'!' | b'^')) {
@@ -267,11 +314,17 @@ fn mixed_pattern(bytes: &[u8], q: &[bool]) -> Option<Vec<u8>> {
             out.push(b'[');
             out.extend_from_slice(&first);
             out.extend_from_slice(&members);
-            // `-` last of all, after any `!`/`^`
-            last.sort_by_key(|&c| c == b'-');
-            out.extend_from_slice(&last);
+            // `!`/`^` before `-`, which goes last of all
+            out.extend(last.iter().filter(|&&c| c != b'-'));
+            out.extend(last.iter().filter(|&&c| c == b'-'));
             out.push(b']');
-            i = j + 1;
+            i = end + 1;
+            continue;
+        }
+        if b == b'[' && !quoted {
+            // not a class: the shell reads the `[` literally
+            out.extend_from_slice(b"\\[");
+            i += 1;
             continue;
         }
         if quoted && glob_special(b) {
@@ -284,6 +337,19 @@ fn mixed_pattern(bytes: &[u8], q: &[bool]) -> Option<Vec<u8>> {
 }
 
 impl WordHook {
+    /// Heap bytes a deep copy of the facts takes (its vectors and paths).
+    pub(crate) fn deep_bytes(&self) -> usize {
+        let paths = |v: &[PathBuf]| {
+            v.iter()
+                .map(|p| p.as_os_str().len() + std::mem::size_of::<PathBuf>())
+                .sum::<usize>()
+        };
+        std::mem::size_of::<Self>()
+            + self.quoted.len()
+            + paths(&self.canonical)
+            + paths(&self.matches)
+    }
+
     /// Facts for the same argv read by two exact units: a word is not a path
     /// only if neither reads it as one, quoting that differs is dropped
     /// (`dev`'s text test), and the paths are the union.
@@ -670,11 +736,23 @@ type Probes = Rc<Vec<(String, Option<&'static str>)>>;
 /// `glob_hit` answers by folded pattern, one slot per role.
 type GlobAnswers = HashMap<String, [Option<Reuse<Option<&'static str>>>; 3]>;
 
-/// Raw-text analyses by text, then starting folder.
-type KeptAnalyses = HashMap<String, Vec<(PathBuf, Reuse<Rc<Analysis>>)>>;
+/// Raw-text analyses indexed by the whole key, text then starting folder
+/// (review 6, finding 5), with how many are kept and the storage they
+/// took (what building them charged for allocation).
+#[derive(Default)]
+struct KeptAnalyses {
+    by_text: HashMap<String, HashMap<PathBuf, Reuse<Rc<Analysis>>>>,
+    entries: usize,
+    bytes: usize,
+}
 
-/// Raw-text analyses kept per core before they are dropped.
+/// Raw-text analyses kept per core, `(text, folder)` pairs in all, before
+/// they are all dropped.
 const ANALYSES: usize = 4096;
+
+/// The storage the kept analyses may take (by their allocation charges)
+/// before they are all dropped.
+const ANALYSES_BYTES: usize = 64 << 20;
 
 /// `dev`'s analysis of a raw text, as the best-effort pass reads it: an
 /// analysis bigger than `dev` takes on keeps only its raw text (`dev`
@@ -691,15 +769,19 @@ pub(super) fn analyze_line_kept(
     m: &mut ComputeBudget,
 ) -> Rc<Analysis> {
     let key = line.len() + start.as_os_str().len();
-    // the lookup reads the key; a miss stores a copy of it
-    if spent(m, key) || spent_alloc(m, key + 128) {
+    // the lookup hashes and compares the whole key once per level; a miss
+    // stores a copy of it
+    if spent(m, 2 * key + 1) || spent_alloc(m, key + 256) {
         return Rc::default();
     }
-    let kept = s.core.analyses.borrow().get(line).and_then(|v| {
-        v.iter()
-            .find(|(st, _)| st.as_path() == start)
-            .map(|(_, r)| r.clone())
-    });
+    let kept = s
+        .core
+        .analyses
+        .borrow()
+        .by_text
+        .get(line)
+        .and_then(|by_start| by_start.get(start))
+        .cloned();
     if let Some(a) = kept.and_then(|k| k.take(m)) {
         return a;
     }
@@ -719,17 +801,26 @@ pub(super) fn analyze_line_kept(
     if !m.is_exhausted() {
         let (units, alloc) = charged_since(m, units0, alloc0);
         let mut kept = s.core.analyses.borrow_mut();
-        if kept.len() >= ANALYSES {
-            kept.clear();
+        if kept.entries >= ANALYSES || kept.bytes.saturating_add(alloc) > ANALYSES_BYTES {
+            *kept = KeptAnalyses::default();
         }
-        kept.entry(line.to_owned()).or_default().push((
-            start.to_path_buf(),
-            Reuse {
-                value: a.clone(),
-                units,
-                alloc,
-            },
-        ));
+        let fresh = kept
+            .by_text
+            .entry(line.to_owned())
+            .or_default()
+            .insert(
+                start.to_path_buf(),
+                Reuse {
+                    value: a.clone(),
+                    units,
+                    alloc,
+                },
+            )
+            .is_none();
+        if fresh {
+            kept.entries += 1;
+            kept.bytes = kept.bytes.saturating_add(alloc + key + 256);
+        }
     }
     a
 }
@@ -786,6 +877,14 @@ struct CoreEntry {
 
 /// Cores kept per thread (sessions with different homes).
 const CORE_ENTRIES: usize = 8;
+
+/// Empties this thread's caches (`Core`s and compiled globs), for the
+/// cold/warm budget tests.
+#[cfg(test)]
+pub(super) fn clear_caches() {
+    CORES.with(|c| c.borrow_mut().clear());
+    GLOB_CACHE.with(|c| c.borrow_mut().iter_mut().for_each(HashMap::clear));
+}
 
 std::thread_local! {
     static CORES: std::cell::RefCell<Vec<CoreEntry>> =
@@ -951,7 +1050,7 @@ impl Core {
             trees,
             probes: std::cell::RefCell::new(None),
             globs: std::cell::RefCell::new(HashMap::new()),
-            analyses: std::cell::RefCell::new(HashMap::new()),
+            analyses: std::cell::RefCell::new(KeptAnalyses::default()),
         }
     }
 }
@@ -2085,7 +2184,8 @@ fn unit_facts<'a>(
     // per occurrence (review 5, finding 1): how many of these units read
     // each argv, so the k-th of them takes the k-th exact unit when the
     // counts agree
-    let mut total: HashMap<&[String], usize> = HashMap::new();
+    // (counted per nesting level: review 6, finding 1)
+    let mut total: HashMap<(&[String], u8), usize> = HashMap::new();
     if !hooks.units.is_empty() {
         if spent_alloc(m, units.len() * 48) {
             return None;
@@ -2095,11 +2195,11 @@ fn unit_facts<'a>(
                 return None;
             }
             if hooks.units.contains_key(x.eff.as_slice()) {
-                *total.entry(x.eff.as_slice()).or_default() += 1;
+                *total.entry((x.eff.as_slice(), x.level)).or_default() += 1;
             }
         }
     }
-    let mut seen: HashMap<&[String], usize> = HashMap::new();
+    let mut seen: HashMap<(&[String], u8), usize> = HashMap::new();
     let mut out = Vec::with_capacity(units.len());
     for x in units {
         let walks = recursive_reader(&x.eff, m) || tree_walker(&x.eff, m);
@@ -2113,18 +2213,21 @@ fn unit_facts<'a>(
             None
         } else {
             hooks.units.get(x.eff.as_slice()).and_then(|u| {
-                let n = seen.entry(x.eff.as_slice()).or_default();
+                let key = (x.eff.as_slice(), x.level);
+                let n = seen.entry(key).or_default();
                 let k = *n;
                 *n += 1;
                 let k0 = x.seg.argv.len().checked_sub(x.eff.len())?;
                 if x.seg.argv[k0..] != x.eff[..] {
                     return None;
                 }
-                let words = match total.get(x.eff.as_slice()) {
-                    Some(&t) if t == u.each.len() => u.each.get(k)?,
-                    _ => &u.merged,
-                };
-                Some((k0, words.as_slice()))
+                // counting the exact units at this level reads the list once
+                if spent(m, u.each.len()) {
+                    return None;
+                }
+                let count = total.get(&key).copied().unwrap_or(0);
+                let words = u.at(x.level, k, count).unwrap_or(&u.merged);
+                Some((k0, words))
             })
         };
         out.push(UnitFacts {
