@@ -618,3 +618,145 @@ Round 3 is complete on the worker side: `cargo check --workspace --tests` is cle
 - The best-effort pass is lexical, as `dev`'s engine was; the filesystem stays P2's.
 - The per-rule Deny fallback in R2-8 skips Allow suppression once two reserves are spent.
 - `same_entry_spelling` assumes a folder that folds ASCII case folds `ſ`/`K` too (APFS, ext4/f2fs casefold).
+
+*(Round 4 overturns the first and third of these, and changes the second: see below.)*
+
+---
+
+## Round 4
+
+Rework for Codex review 3 (10 findings) and the orchestrator's Linux verification of round 3 (24 failing tests, 1 clippy error, slow timings), under D-155 (17 → 10), D-178 and D-179. Written by Opus 5.5. Under D-123 the worker ran only `cargo fmt --all` and `cargo check --workspace --tests` (clean, no warnings). **No test, clippy or timing was run.**
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `4dabfaf` | The rev 4 hooks around the restored matching; findings 1–4 and 9; most failing tests |
+| `6f5a9a5` | Findings 5 and 6; the protected-set reuse (R2-17 / O1) |
+| `19674d1` | Findings 7 and 8; review 3's regressions through `SessionGate` |
+| `f7caf09` | `dev`'s verdicts restored for M1-18 K1's `env` readings |
+| *(this commit)* | this section |
+
+### The step-1 map, corrected
+
+Round 3 marked these "replaced". They carried rev 4 hooks, which are now kept around the restored `dev` code:
+
+| Round 1 item | Rev 4 hook, kept as | Where |
+|---|---|---|
+| `check_reading_operands`' pattern skipping (§11 item 9) | `Hooks::non_path`: operands P3's table gives a Pattern, Text, Ref or ArchiveMember role (directly or as a flag value), keyed by command name and word, and never a path elsewhere in the call. They are skipped as path uses. | `evaluate.rs::command_hooks`, `dev/deny.rs` (`Ctx::check`) |
+| `BestEffortOptions::quoted_literal_words` (§3 provenance) | `Hooks::quoted_literal`: words whose glob characters are all quoted or escaped (and never unquoted elsewhere) aren't globs for `dev`'s checks. | same, `Ctx::globby` |
+| `check_search_glob_best_effort`'s outputs beyond hits | `dev::check_search`: an unbounded variant set is Exhausted (§2 "as on `dev` for unbounded globs"); an escaping or unreadable selector is Unread (D-100, `GlobEscape::leaves`); a store probe is a Store hit (§1's exception, `dev`'s `ask_search_glob_hit`, restored). | `dev/mod.rs`, `dev/deny.rs` |
+| (gate) `dev`'s filesystem resolutions in `target_paths` / `all_paths` | `Hooks::canonical`: P2's canonical path for each operand word feeds `dev`'s command-specific checks (`delete_blocked`, `is_device`), as `dev`'s gate fed `aligned`. | `command_hooks`, `Ctx::target_paths` |
+| (gate) `reaches_linked_ssh_dir`, `glob_reaches` | `Sensitive` holds rev 4's `ssh_linked_dirs`, and `hit` covers them (§11 item 17). A recursive reader or tree walker whose root is in, or holds, a linked folder is a hit. A glob whose leading components match a protected tree (Atrium's data, Atrium's protected paths for writes, linked folders, the credential trees) reaches into it. | `dev/deny.rs` |
+| `deny.rs`'s `unknown_words_could_be_dangerous` (left out in round 3) | Restored. A dangerous unbounded unknown wrapper is an Exhausted part: §2 "Exhausted asks everywhere, as on `dev` for … K9". | `dev/deny.rs`, `dev/mod.rs` |
+
+### Each review 3 finding
+
+1. **Brace arithmetic.**
+   - *Cause:* `brace_sequence` negated `i64::MIN` and added the step unchecked.
+   - *Fix:* `unsigned_abs` and `checked_add`.
+   - *Tests:* `policy_rev4_section10.rs::round4_brace_sequences_at_the_integer_limits`, through `SessionGate`, with both review cases and a third.
+2. **§11 item 9.**
+   - *Fix:* `Hooks::non_path` (above).
+   - *Tests:* `round4_pattern_operands_are_not_paths` (gate), `dev/tests.rs::hooks_drop_non_path_operands_and_quoted_globs`; `evaluate/tests.rs:408` as it is.
+3. **Quoted globs.**
+   - *Fix:* `Hooks::quoted_literal`.
+   - *Tests:* `round4_quoted_glob_characters_are_literal` (a literal `.npmr?` beside `~/.npmrc`), and the unit test above.
+4. **Canonical targets** (overturns round 3's "lexical only").
+   - *Fix:* `Hooks::canonical` into `target_paths`.
+   - *Test:* `round4_recursive_delete_through_a_link_outside_the_folder` (HardDeny in every column).
+5. **Capped discovery.**
+   - *Cause:* round 3's `HardLinks` scope dropped an unlisted alias's targets.
+   - *Fix:* D-145 rule 4's scope, per root being discovered. When a listing on the way to a root reaches its cap, the gap is `Through(root)` when the configured spelling exists and has an identity, and `AnyTarget` for `~/.ssh` and for a root whose identity is unknown.
+   - *Consequence:* a huge build folder holding Atrium's executable leaves plain writes ordinary (review 1, finding 1's real case). A huge ancestor of home makes `~/.ssh`'s gap `AnyTarget`, so plain writes there are Unread Asks; D-145 rule 4 names `~/.ssh` explicitly.
+   - *Tests:*
+     - `p2_tests.rs::p5r4_huge_folder_holding_a_protected_file_is_a_gap_through_it`;
+     - `p5r4_huge_home_keeps_an_unlisted_ssh_alias_unread` (review 3's `.SSH -> /vault` fixture);
+     - `adversarial_m1_18.rs::round4_finding5_huge_ancestor_of_home_is_unread_by_d145` (replaces round 3's `round3_finding6_…`, whose expectation contradicted D-145).
+6. **Case-folding probe.**
+   - *Fix:* `same_entry_spelling` is removed (writer choice (d) withdrawn), so every folder on the way is listed again.
+   - *Test:* `p5r4_hard_linked_spellings_are_listed_not_inferred` (review 3's two-pairs-of-hard-links fixture: reading `leak` is the identity hit).
+7. **Fallback precedence.**
+   - *Fix:* `deny_past_exhaustion`'s per-rule run goes through Thread, then Home, then Global; P3 decides applicability.
+   - *Test:* `round3_finding8_…` extended with mixed scopes: another thread's rule doesn't apply, and a Home rule doesn't apply under FullAccess.
+8. **`key=value` cwd.**
+   - *Cause:* the pass's own `cd` tracker.
+   - *Fix:* it now takes each operand's directory from P2's target for that operand (its written spelling without the word). A target P2 couldn't resolve, as after `eval`, gives none, and the relative value is left alone. The tracker is removed.
+   - *Test:* `round4_key_value_operands_after_eval_use_p2s_cwd` (Ask / Ask / Allow / Allow).
+9. **Allocation accounting.**
+   - *Fix:* `dev::grow` / `grow_str` charge a `Vec`'s or `String`'s grown storage before the reallocation. They apply to `raw_words` (the cited case) and to the main accumulators: `raw_words_of`, `push_script_tokens`, `words_of`, `brace_expand`'s stacks and work lists, and the walk's `uses` and `unit_cwd`.
+   - The lexer's per-character word pushes are pre-charged 4 bytes each, which covers `String` doubling (the cumulative charge ≥ the grown capacity). The other per-element pushes charge their element size first.
+   - *Test:* `dev/tests.rs::vec_and_string_growth_is_charged_first` (review 3's 500-byte case).
+10. **`SessionGate` ignores its `PolicyEngine`.**
+    - Not fixed: it needs an interface change. See CR-P5-3.
+
+### Each verify-r3 failure
+
+| Test | Cause | Fix |
+|---|---|---|
+| `--lib` `home_readonly_reads_ssh_config_…` | finding 2 | `Hooks::non_path` |
+| `--lib` `p2_tests::round2_finding01_hit_preserved_after_later_exhaustion` | my round 3 `builtin` check in `paths/command.rs` ignored a failed `charge(16)`, so the run's last charge recorded no Exhausted | the failure is recorded like the file's other charges (`4dabfaf`) |
+| `adversarial_fuzz` `random_spellings_…` (`$HOME/.l""ocal/SH?RE//ATRIUM/atrium.db`) | `dev`'s gate expanded the glob on disk; the lexical pass had no tree reach | the glob tree reach into Atrium's data |
+| `adversarial_gate` `finding_11` (`echo x > .config/atr*/config.toml`) | the same, for Atrium's protected paths with a write | the same |
+| `adversarial_m1_18`: the 13 `Glob` rows at `:1325` | the search hook's Exhausted, Unread and Store outputs were dropped in round 3 | `dev::check_search` (above) |
+| `adversarial_m1_18` `ordinary5` `Glob ["~"] {1..50}{a,b}/x*/../foo` (wanted Allow, got Ask everywhere) | the restored probe matching charged 4× each matcher's work and exhausted the budget | charged once per byte matched (`search_glob_hit`, `ask_search_glob_hit`) |
+| `adversarial_m1_18` `p1_anchored_selectors_…` | P2 made every anchored selector Unread (`escaped || anchored`) | only an escaping one (`paths/command.rs`); the best-effort escape hook reads variants with no match |
+| `adversarial_m1_18` `p1_search_globs_that_leave_their_roots` | an unbounded variant set wasn't Exhausted | the search hook |
+| `adversarial_m1_18` `fix3_finding2`, `fix4_finding2`, `fix5_finding2` | round 1 changed `dev`'s expectations citing "§12 K9 dropped" | **expectations restored to `dev`'s** (see below); the Exhausted hook gives `dev`'s Ask-everywhere rows |
+| `adversarial_policy` `leftover_wrappers_…` (`curl x \| $SHELL`) | `is_interpreter` / `reads_stdin_as_code` passed the *folded* name to `is_shell`, whose `$SHELL` match needs the word as written | they pass the word as written |
+| `adversarial_regression` `round_6_items_1_and_2`, `round_7_item_1` (braces reaching a folder linked from `~/.ssh`) | the lexical pass didn't know the linked folders | `Sensitive`'s `ssh_linked`, and the recursive-reader reach |
+
+### Changed expectations, with citations
+
+- `adversarial_m1_18.rs`: `fix3_finding2`, `fix4_finding2`, `fix5_finding2`, and `fix2_k1`'s "K1 fix2 unbounded" row are back to `dev`'s tables at `5c4d154f`. These are M1-18 K1's readings, `dev`'s own matching restored under D-178. §12's K9 drop is M1-27's parity work. §2 keeps `dev`'s "Exhausted asks everywhere … K9", and D-178's acceptance target is `dev`'s verdict.
+- `adversarial_m1_18.rs::round4_finding5_…` (was `round3_finding6_…`): plain writes under a huge ancestor of home are Unread Asks (D-145 rule 4; review 3, finding 5).
+- `p2_tests.rs`: round 3's `p5r3_huge_ancestor_of_home_is_a_hard_links_gap` is replaced by the three `p5r4_…` tests (D-145 rule 4; review 3, findings 5 and 6).
+
+### R2-17 / O1: the timings, by reading
+
+- **What was slow:** every gate check rebuilt the protected set. Fold discovery lists every ancestor of every root from `/`, so each check listed `/tmp`, which holds about 8,500 entries in this container, and folded every name. Round 3's case-folding probe skipped some of that, but finding 6 removes it.
+  - The restored `dev` pass, which runs twice (raw text and P1 units), is `dev`'s own cost.
+  - Round 2's payload re-scanning is gone.
+- **The change (`gate.rs`, `6f5a9a5`):** `protected_set_cached` reuses the last set built for the same home, cwd, data and protected paths (per thread, 8 entries), and only while nothing it was built from has changed.
+  - A recording wrapper around `FsResolver` notes every path the builder `lstat`s, `stat`s, lists, `readlink`s or canonicalizes.
+  - Each path is stamped *before* the builder's own call: dev, inode, link count, mode, size, and mtime and ctime in nanoseconds. Entry calls stamp the entry; following calls stamp what the path names.
+  - A reuse re-stamps each path and compares.
+- **Why it is safe:**
+  - The set is a function of what those calls returned.
+  - Any entry added, removed or renamed in a listed folder changes its mtime. That covers a new fold spelling and a new `~/.ssh` member.
+  - Any replaced, relinked or re-permissioned inode changes its ctime, and a retargeted link is a new link.
+  - Stamping before the call means a change during the build mismatches next time.
+  - A failed build isn't cached.
+  - What the set never held stays per call: P2 resolves every target of every call afresh, so `redeem_rechecks_hard_deny_after_symlink_swap` is unaffected.
+  - Not on unix: no cache.
+- **Limits, stated:**
+  - A filesystem with coarse timestamps (one second, HFS+) could miss two changes within that second.
+  - A canonicalization's result could differ with the same final identity if an intermediate link is retargeted to another hard link of the same file.
+- Not timed (D-123).
+
+### Change request
+
+**CR-P5-3 (review 3, finding 10): `SessionGate` doesn't use its injected `PolicyEngine`.** The gate evaluates with rev 4 and the filesystem resolver directly. `DefaultPolicy` is rev 4 over a virtual resolver (no filesystem). Honouring an arbitrary engine needs one of these, each an interface change, so none was made:
+- **(a)** a provided method on `PolicyEngine` (for example `fn uses_rev4_evaluator(&self) -> bool { false }`, `true` for `DefaultPolicy`). The gate keeps its filesystem evaluation for that engine and calls any other engine's `evaluate` with the gate's resolutions in `resolved_paths`.
+- **(b)** drop the engine parameter from `SessionGate::new`, since the gate owns evaluation since P5. This changes the constructor every adapter and the daemon call.
+- **(c)** a provided `PolicyEngine::evaluate_with(&self, input, rules, resolver)` that the gate calls, defaulting to `evaluate`.
+
+Combining the engines' verdicts without an interface change, for example taking the stricter, would change verdicts for the default engine, whose resolver is virtual. The orchestrator brings this to the driver.
+
+### Changes to P1, P2 and P3 files (D-176 item 4)
+
+- **P2 `v4/paths/sensitive.rs`:**
+  - `folded_spellings` uses D-145 rule 4's scope for a capped listing;
+  - `same_entry_spelling` and `folding_dirs` are removed.
+- **P2 `v4/paths/command.rs`:**
+  - the `builtin` check records its exhaustion;
+  - an anchored selector is Unread only when it escapes.
+- **P2 `v4/paths/p2_tests.rs`:** the three `p5r4_…` tests replace round 3's.
+- **P1 and P3:** none.
+
+### Cfg audit
+
+- The protected-set cache and its stamps are `#[cfg(unix)]`. Off unix, the gate builds every call, as before.
+- The real-disk test that needs a symlink (`round4_recursive_delete_…`) is `#[cfg(unix)]`.
+- Nothing else is platform-specific.
+- Linux was run by the orchestrator for round 3; round 4 is unrun.
