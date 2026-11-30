@@ -1219,3 +1219,10 @@ The writer is Claude Sonnet 5.5, a Claude Code subagent on rodrigo's plan, becau
 - `terminate_blocking_kills_a_leader_that_left_its_group` passed 100 of 100 quiet and 100 of 100 with the CPU oversubscribed (peak load 12.3). Before the fix it failed 1 in 100 under the same load.
 
 The change is test-only. It merges into `dev` locally, and the code reaches origin at handoff (D-005). Pedro repeats the test on macOS on his shift.
+
+## D-182 — 2026-11-30 — rodrigo: CR-P5-3, `SessionGate::new` drops its `PolicyEngine` parameter
+**Decided by rodrigo (driver), on the orchestrator's recommendation.** Review 3's finding 10 found that `SessionGate` receives a `PolicyEngine` and ignores it. Since P5, the gate evaluates with rev 4 and the filesystem itself. `DefaultPolicy` is the only implementation, the daemon (`sessions.rs`) is the only production caller, and the other callers are tests.
+
+Option (b) of CR-P5-3: `SessionGate::new` no longer takes an engine, because the gate owns evaluation (contract §13: P5 removes `dev`'s evaluator). P5 updates the daemon and the tests, and removes `PolicyEngine`/`DefaultPolicy` if nothing else needs them. Otherwise it records what still uses them.
+
+This closes finding 10 inside P5, with no D-120 exception. Under D-155, P5's round 5 continues, since review 4 found 9 findings after 10.
