@@ -1522,12 +1522,12 @@ fn fix2_k1_multiple_unknown_options_and_clusters() {
     }
     v.push(row("K1 fix2", "cwd=proj|env -ZSfoo sudo id", H_PE));
 
-    // Contract §4 / §11 items 1–2 / §12 (K9 dropped): long unknown-option `env`
-    // is `Unread` -> Ask in Home and under prefix rules, Allow under Any/FullAccess.
-    let _ = ask_all;
+    // `dev`'s table (P5 round 4): an unbounded (> 24 words) unknown `env`
+    // with a dangerous word asks everywhere, M1-18 K1's fail-closed reading
+    // that §2 keeps ("Exhausted asks everywhere, as on `dev` for … K9").
     let many_opts: Vec<String> = (0..14).map(|i| format!("-A{i} v{i}")).collect();
     let unbounded_bad = format!("cwd=proj|env {} -C .. cat foo", many_opts.join(" "));
-    v.push(row("K1 fix2 unbounded", unbounded_bad, DEV_ASK));
+    v.push(row("K1 fix2 unbounded", unbounded_bad, ask_all));
 
     // Unbounded (> 24 words) unknown `env` with only safe local words -> keeps Ask / Ask / Allow / Allow
     let unbounded_ok = format!("cwd=proj|env {} make", many_opts.join(" "));
@@ -1919,21 +1919,27 @@ fn fix3_finding1_glob_normalization_overflow_and_ask_trees() {
 /// non-`env`/`command` wrappers).
 #[test]
 fn fix3_finding2_unbounded_wrappers_and_interpreters() {
-    // Contract §4 / §11 items 1–2 / §12 (K9 dropped): unbounded unknown-option
-    // wrapper permutations are `Unread` (Ask in Home and under prefix rules,
-    // Allow under Any/FullAccess unless best-effort hits).
-    let ask_all = DEV_ASK;
+    // `dev`'s table (P5 round 4): these are M1-18 K1's fail-closed readings,
+    // which are `dev`'s own matching restored under D-178, not M1-27's K9
+    // parity that §12 drops. An unbounded unknown wrapper asks everywhere,
+    // as §2 keeps ("Exhausted asks everywhere, as on `dev` for … K9"), and a
+    // hit found within the bounded readings is still a hard deny (§1 step 2).
+    let ask_all = ["Ask", "Ask", "Ask", "Ask"];
     let many_12: Vec<String> = (1..=12).map(|i| format!("-A{i} v{i}")).collect();
     let opts_12 = format!("-A0 {}", many_12.join(" "));
     let mut rows = vec![
-        row("F2", format!("env {opts_12} -S 'cat .ssh/id_rsa'"), H_CR),
-        row("F2", format!("env {opts_12} -S 'cat .npmrc'"), H_CR),
+        row("F2", format!("env {opts_12} -S 'cat .ssh/id_rsa'"), ask_all),
+        row("F2", format!("env {opts_12} -S 'cat .npmrc'"), ask_all),
         row("F2", format!("env {opts_12} -S 'cat .pypirc'"), ask_all),
-        row("F2", format!("cwd=proj|env {opts_12} -S 'sudo id'"), H_PE),
+        row(
+            "F2",
+            format!("cwd=proj|env {opts_12} -S 'sudo id'"),
+            ask_all,
+        ),
         row(
             "F2",
             format!("cwd=proj|env {opts_12} --split-string 'sudo id'"),
-            H_PE,
+            ask_all,
         ),
         row(
             "F2",
@@ -1974,7 +1980,7 @@ fn fix3_finding2_unbounded_wrappers_and_interpreters() {
         row(
             "F2",
             "cwd=proj|nohup -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 eval 'cd /h/u/.ssh && true' && cat id_rsa",
-            DEV_ASK,
+            H_CR,
         ),
     ];
     // Neighbours across other wrappers and piped interpreters
@@ -2311,39 +2317,40 @@ fn fix4_finding1_reentering_globs_and_search_overflow() {
 /// separate `-S`/`--split-string`/`-iS` argument slices the tail from `m + 2`.
 #[test]
 fn fix4_finding2_env_split_string_separate_arg() {
-    // Contract §4 / §11 items 1–2 / §12 (K9 dropped): multi-unknown-option `env`
-    // with separate `-S` + trailing word is `Unread` (Ask in Home and under
-    // prefix rules, Allow under Any and FullAccess).
+    // `dev`'s table (P5 round 4): `dev`'s bounded readings of these unknown
+    // `env` options (M1-18 K1, restored under D-178) reach the `sh -c` text,
+    // so the best-effort pass hits in every setting (§2, §1 step 2). §12's K9
+    // drop is M1-27's parity, not this reading.
     let rows = vec![
         row(
             "F2",
             "env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 -S 'sh -c' 'cat .ssh/id_rsa'",
-            DEV_ASK,
+            H_CR,
         ),
         row(
             "F2",
             "env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 --split-string 'sh -c' 'cat .ssh/id_rsa'",
-            DEV_ASK,
+            H_CR,
         ),
         row(
             "F2",
             "cwd=proj|env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 -S 'sh -c' 'sudo id'",
-            DEV_ASK,
+            H_PE,
         ),
         row(
             "F2",
             "cwd=proj|env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 --split-string 'sh -c' 'sudo id'",
-            DEV_ASK,
+            H_PE,
         ),
         row(
             "F2",
             "cwd=proj|env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 -S 'sh -c' 'rm -rf ~'",
-            DEV_ASK,
+            H_RD,
         ),
         row(
             "F2",
             "cwd=proj|env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 -iS 'sh -c' 'sudo id'",
-            DEV_ASK,
+            H_PE,
         ),
     ];
     run_rows(&rows);
@@ -2607,8 +2614,10 @@ fn fix5_finding1_globstar_and_parent_after_normalization() {
 /// when pairing `chdir_vals` with `split_vals`.
 #[test]
 fn fix5_finding2_env_chdir_with_separate_split_string() {
-    // Contract §4 / §11 items 1–2 / §12 (K9 dropped): multi-unknown-option `env`
-    // combining `-C` with separate `-S` + trailing word is `Unread` -> `DEV_ASK`.
+    // `dev`'s table (P5 round 4): `dev`'s bounded readings of these unknown
+    // `env` options (M1-18 K1, restored under D-178) reach the `sh -c` text,
+    // so the best-effort pass hits in every setting (§2, §1 step 2). §12's K9
+    // drop is M1-27's parity, not this reading.
     let opts = "-Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4";
     let mut rows = vec![];
     for l in [
@@ -2623,22 +2632,22 @@ fn fix5_finding2_env_chdir_with_separate_split_string() {
         format!("env {opts} --chd .. --spl 'sh -c' 'cat .ssh/id_rsa'"),
         format!("env {opts} -C .. -S sh -c 'cat .ssh/id_rsa'"),
     ] {
-        rows.push(row("F2-r5", format!("cwd=proj|{l}"), DEV_ASK));
+        rows.push(row("F2-r5", format!("cwd=proj|{l}"), H_CR));
     }
     rows.push(row(
         "F2-r5-cd-split",
         format!("cwd=proj|env {opts} -S 'cd .. && sh -c' 'cat .ssh/id_rsa'"),
-        DEV_ASK,
+        H_CR,
     ));
     rows.push(row(
         "F2-r5-pe",
         format!("cwd=proj|env {opts} -C .. -S 'sh -c' 'sudo id'"),
-        DEV_ASK,
+        H_PE,
     ));
     rows.push(row(
         "F2-r5-rd",
         format!("cwd=proj|env {opts} -C .. -S 'sh -c' 'rm -rf ~'"),
-        DEV_ASK,
+        H_RD,
     ));
     run_rows(&rows);
 }
