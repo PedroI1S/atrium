@@ -198,7 +198,12 @@ pub struct Tmp {
 
 impl Tmp {
     pub fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        // Under cargo's per-target scratch folder, not the system temp
+        // folder (P5 round 8): every gate call lists home's ancestors for
+        // D-145's fold discovery, and a shared `/tmp` with thousands of
+        // entries made the suites measure that instead of the policy. A
+        // real home's ancestors are `/` and `/home` or `/Users`.
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "atrium-m113-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)

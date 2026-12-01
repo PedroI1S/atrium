@@ -1734,7 +1734,9 @@ struct Tmp {
 
 impl Tmp {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        // under cargo's per-target scratch folder, not `/tmp` (P5 round 8;
+        // see `common_adversarial::Tmp::new`)
+        let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "atrium-m103-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
