@@ -802,6 +802,9 @@ fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
         // endpoint the pattern isn't relaxed, and `dev`'s reading of the
         // text names no `.npmrc` either
         "cat .npmr[a-'-'z]",
+        // review 7, finding 1: `['-'!a]` is `-`, `!` or `a`, not a negated
+        // class (moving the `-` last would make it `[!a-]`)
+        "cat .npmr['-'!a]",
     ] {
         allow(&full, line);
         not_deny(&home, line);

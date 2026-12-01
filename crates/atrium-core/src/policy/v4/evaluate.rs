@@ -959,7 +959,10 @@ fn command_hooks(
     for ((argv, words), depth) in built.into_iter().zip(depths) {
         let bytes: usize = words.iter().map(dev::WordHook::deep_bytes).sum();
         if budget.charge(bytes as u64).is_err()
-            || budget.charge_alloc(bytes.saturating_mul(2)).is_err()
+            // (and the unit's slot in the by-depth index)
+            || budget
+                .charge_alloc(bytes.saturating_mul(2).saturating_add(64))
+                .is_err()
         {
             return hooks;
         }

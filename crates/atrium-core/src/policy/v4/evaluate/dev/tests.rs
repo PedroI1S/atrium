@@ -415,6 +415,22 @@ fn mixed_patterns_keep_ranges_and_stay_linear() {
     // a quoted `-` next to a range's `-` may be an endpoint: not relaxed
     assert_eq!(reading(".npmr[a--z]*", "000000010000"), None);
     assert_eq!(reading(".npmr[a--z]*", "000000001000"), None);
+    // review 7, finding 1: no move may change a class's positional meaning
+    // - a moved leading `-` would put `!` first: negation (`['-'!a]`)
+    assert_eq!(reading(".npmr[-!a]*", "00000010000"), None);
+    // - quoted `-` and `!` only: `[!-]` would be negated
+    assert_eq!(reading(".npmr[-!]*", "0000001100"), None);
+    // - a negated class isn't translated
+    assert_eq!(reading(".npmr[!a-b]*", "000000001000"), None);
+    // - a trailing `-` would stop being last (`[ab-!]` is a range)
+    assert_eq!(reading(".npmr[!ab-]*", "000000100000"), None);
+    // - a leading `-` would stop being first (`[]-a]` is a range)
+    assert_eq!(reading(".npmr[-a]]*", "00000000100"), None);
+    // what stays the same still translates
+    assert_eq!(
+        reading(".npmr[a!z]*", "00000001000"),
+        Some(deny::WordGlob::Mixed(".npmr[az!]*".to_string()))
+    );
     // 8,192 unclosed `[`, a quoted `-` and a `*`: linear and charged
     let n = 8192;
     let text = format!("{}-*", "[".repeat(n));
@@ -430,6 +446,48 @@ fn mixed_patterns_keep_ranges_and_stay_linear() {
     // rescan per `[`
     assert!(before - m.remaining_units() <= 32 * (n as u64 + 2));
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // review 7, finding 2: the result is the charged buffer itself, so its
+    // storage is within what was charged for allocation
+    let mut m = budget();
+    let alloc0 = m.remaining_alloc_bytes();
+    let Some(deny::WordGlob::Mixed(s)) = deny::glob_reading(&text, &q, 0, &mut m) else {
+        panic!("mixed");
+    };
+    assert!(s.capacity() <= alloc0 - m.remaining_alloc_bytes());
+}
+
+/// Review 7, finding 3: finding the k-th of many identical units at one
+/// level is constant work, so the charge grows linearly with the units.
+#[test]
+fn occurrence_lookup_is_indexed() {
+    let used = |n: usize| {
+        let argv: Vec<String> = vec!["cat".into(), "x".into()];
+        let mut hooks = Hooks::default();
+        let u = hooks.units.entry(argv).or_default();
+        for _ in 0..n {
+            u.push(0, vec![WordHook::default(), WordHook::default()]);
+        }
+        let line = vec!["cat x"; n].join("; ");
+        let mut m = budget();
+        let before = m.remaining_units();
+        let mut out = vec![];
+        let r = check_command(
+            &[line],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &hooks,
+            &mut m,
+            &mut out,
+        );
+        assert!(r.is_ok() && out.is_empty());
+        before - m.remaining_units()
+    };
+    deny::clear_caches();
+    let (small, large) = (used(128), used(512));
+    // four times the units: about four times the work, not sixteen
+    assert!(large <= 5 * small, "{small} -> {large}");
 }
 
 /// P5 round 7 (review 6): the per-thread caches (`Core`, its probes,

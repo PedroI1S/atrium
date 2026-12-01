@@ -159,6 +159,9 @@ pub(crate) struct UnitHooks {
     /// All of them merged (`WordHook::merge`), for when the counts differ
     /// and an occurrence can't be told apart.
     pub(crate) merged: Vec<WordHook>,
+    /// `each`'s positions by nesting depth, in order, so finding the k-th
+    /// unit at a depth is one lookup (review 7, finding 3).
+    by_depth: HashMap<u8, Vec<usize>>,
 }
 
 impl UnitHooks {
@@ -173,17 +176,22 @@ impl UnitHooks {
                 h.merge(w.clone());
             }
         }
+        self.by_depth
+            .entry(depth)
+            .or_default()
+            .push(self.each.len());
         self.each.push((depth, words));
     }
 
     /// The words of the k-th unit at nesting `depth`, when `count` (how
-    /// many `dev` units at that level read this argv) matches.
+    /// many `dev` units at that level read this argv) matches. Constant
+    /// work: two lookups in the index.
     fn at(&self, depth: u8, k: usize, count: usize) -> Option<&[WordHook]> {
-        let mut at_depth = self.each.iter().filter(|(d, _)| *d == depth);
-        if at_depth.clone().count() != count {
+        let at_depth = self.by_depth.get(&depth)?;
+        if at_depth.len() != count {
             return None;
         }
-        at_depth.nth(k).map(|(_, w)| w.as_slice())
+        self.each.get(*at_depth.get(k)?).map(|(_, w)| w.as_slice())
     }
 }
 
@@ -231,7 +239,10 @@ pub(crate) fn glob_reading(
         (false, _) => WordGlob::Text,
         (true, false) => WordGlob::Literal,
         (true, true) => {
-            WordGlob::Mixed(String::from_utf8_lossy(&mixed_pattern(bytes, q, m)?).into_owned())
+            // the charged vector becomes the string (no second buffer;
+            // review 7, finding 2): `text` is UTF-8 and only ASCII
+            // backslashes and bytes of it are written
+            WordGlob::Mixed(String::from_utf8(mixed_pattern(bytes, q, m)?).ok()?)
         }
     })
 }
@@ -307,8 +318,31 @@ fn mixed_pattern(bytes: &[u8], q: &[bool], m: &mut ComputeBudget) -> Option<Vec<
                     _ => members.push(c),
                 }
             }
-            // a quoted `]` can't go first of a negated class
-            if !first.is_empty() && matches!(members.first(), Some(b'!' | b'^')) {
+            // The class must mean what it meant (review 7, finding 1). With
+            // ranges kept by the adjacency rule above, the other things a
+            // move can change are the positional ones; any of them, and the
+            // pass falls back to `dev`'s reading:
+            // - negation: only an unquoted `!`/`^` first negates; a negated
+            //   class isn't translated at all, and the translation mustn't
+            //   start with `!`/`^` (`['-'!a]` is not `[!a-]`);
+            // - a leading `]` or `-` is a plain member only while it is
+            //   first, so nothing moves in front of one;
+            // - a trailing `-` is a plain member only while it is last, so
+            //   nothing moves after one.
+            let moved = !first.is_empty() || !last.is_empty();
+            let negated = matches!(bytes[i + 1], b'!' | b'^') && !q[i + 1];
+            // the translation's first member (moved `-`s go last of all)
+            let lead = first
+                .first()
+                .or(members.first())
+                .or(last.iter().find(|&&c| c != b'-'))
+                .or(last.first());
+            if moved
+                && (negated
+                    || matches!(lead, Some(b'!' | b'^'))
+                    || (!first.is_empty() && matches!(members.first(), Some(b']' | b'-')))
+                    || (!last.is_empty() && members.last() == Some(&b'-')))
+            {
                 return None;
             }
             out.push(b'[');
@@ -2221,8 +2255,8 @@ fn unit_facts<'a>(
                 if x.seg.argv[k0..] != x.eff[..] {
                     return None;
                 }
-                // counting the exact units at this level reads the list once
-                if spent(m, u.each.len()) {
+                // two lookups in the by-depth index (review 7, finding 3)
+                if spent(m, 2) {
                     return None;
                 }
                 let count = total.get(&key).copied().unwrap_or(0);
