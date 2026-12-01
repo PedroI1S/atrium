@@ -431,6 +431,9 @@ fn mixed_patterns_keep_ranges_and_stay_linear() {
         reading(".npmr[a!z]*", "00000001000"),
         Some(deny::WordGlob::Mixed(".npmr[az!]*".to_string()))
     );
+    // review 8: two quoted `]` can't both lead (`[a']'']']` is not
+    // `[]]a]`, whose second `]` closes the class)
+    assert_eq!(reading("vault[a]]]", "0000000110"), None);
     // 8,192 unclosed `[`, a quoted `-` and a `*`: linear and charged
     let n = 8192;
     let text = format!("{}-*", "[".repeat(n));
@@ -454,6 +457,151 @@ fn mixed_patterns_keep_ranges_and_stay_linear() {
         panic!("mixed");
     };
     assert!(s.capacity() <= alloc0 - m.remaining_alloc_bytes());
+}
+
+/// Review 8: every class of up to four members built from `a`, `-`, `]`,
+/// `!` and `[`, each written quoted or unquoted. Whenever the pass
+/// translates one, the emitted class, as `globset` itself compiles and
+/// matches it, selects exactly the characters the written class selects as
+/// the shell reads it, over printable ASCII.
+#[test]
+fn class_translation_keeps_membership_exhaustively() {
+    const ALPHABET: &[u8] = b"a-]![";
+    // the shell's reading of the written class (contents only)
+    let shell = |items: &[(u8, bool)], c: u8| -> Option<bool> {
+        let (neg, items) = match items.first() {
+            Some((b'!' | b'^', false)) => (true, &items[1..]),
+            _ => (false, items),
+        };
+        let mut hit = false;
+        let mut k = 0;
+        while k < items.len() {
+            let x = items[k].0;
+            if k + 2 < items.len() && items[k + 1] == (b'-', false) {
+                let y = items[k + 2].0;
+                if y < x {
+                    return None;
+                }
+                hit |= (x..=y).contains(&c);
+                k += 3;
+            } else {
+                hit |= x == c;
+                k += 1;
+            }
+        }
+        Some(hit != neg)
+    };
+    let mut checked = 0;
+    for len in 1..=4u32 {
+        for code in 0..(10usize).pow(len) {
+            let mut items = vec![];
+            let mut c = code;
+            for _ in 0..len {
+                items.push((ALPHABET[c % 5], (c / 5) % 2 == 1));
+                c /= 10;
+            }
+            // one class: no unquoted `]` after the first member, which
+            // would close it there (the first after a negation counts too)
+            let first = usize::from(matches!(items[0], (b'!' | b'^', false)));
+            if items
+                .iter()
+                .enumerate()
+                .any(|(j, &(b, q))| b == b']' && !q && j > first)
+            {
+                continue;
+            }
+            let text: String = std::iter::once('[')
+                .chain(items.iter().map(|&(b, _)| char::from(b)))
+                .chain("]*".chars())
+                .collect();
+            let quoted: Vec<bool> = std::iter::once(false)
+                .chain(items.iter().map(|&(_, q)| q))
+                .chain([false, false])
+                .collect();
+            let mut m = budget();
+            let Some(deny::WordGlob::Mixed(p)) = deny::glob_reading(&text, &quoted, 0, &mut m)
+            else {
+                continue;
+            };
+            let class = p.strip_suffix('*').expect("the trailing `*` stays");
+            let g = globset::GlobBuilder::new(class)
+                .literal_separator(true)
+                .build()
+                .unwrap_or_else(|e| panic!("{text:?} {quoted:?} -> {class:?}: {e}"))
+                .compile_matcher();
+            for ch in 0x21u8..0x7f {
+                if ch == b'/' {
+                    continue;
+                }
+                let Some(want) = shell(&items, ch) else {
+                    panic!("{text:?} {quoted:?}: a reversed range was translated");
+                };
+                assert_eq!(
+                    g.is_match(char::from(ch).to_string()),
+                    want,
+                    "{text:?} {quoted:?} -> {class:?} on {:?}",
+                    char::from(ch)
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "{checked}");
+}
+
+/// Review 8's case: Atrium's data folder is `/h/u/vault]a]`. The written
+/// `vault[a']'']']` selects `vaulta`, `vault]` (twice), not that folder;
+/// the old translation `vault[]]a]` would have.
+#[test]
+fn a_quoted_bracket_class_does_not_reach_a_protected_path_with_brackets() {
+    let protected = ProtectedSet {
+        home: b"/h/u".to_vec(),
+        cwd: b"/h/u".to_vec(),
+        atrium_data_paths: vec![b"/h/u/vault]a]".to_vec()],
+        folds: FoldRules::REV4,
+        ..ProtectedSet::default()
+    };
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected,
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.iter()
+            .filter_map(|p| match &p.outcome {
+                PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut hooks = Hooks::default();
+    hooks
+        .units
+        .entry(vec!["cat".into(), "/h/u/vault[a]]]".into()])
+        .or_default()
+        .push(
+            0,
+            vec![
+                WordHook::default(),
+                WordHook {
+                    quoted: "000000000000110".bytes().map(|b| b == b'1').collect(),
+                    ..WordHook::default()
+                },
+            ],
+        );
+    assert!(run("cat /h/u/vault[a']'']']", &hooks).is_empty());
+    // the folder itself, written plainly, is still a hit
+    assert_eq!(
+        run("cat /h/u/vault]a]", &Hooks::default()),
+        vec!["atrium-self"]
+    );
 }
 
 /// Review 7, finding 3: finding the k-th of many identical units at one

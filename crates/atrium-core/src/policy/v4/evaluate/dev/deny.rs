@@ -260,6 +260,57 @@ pub(crate) fn glob_reading(
 /// Linear (review 6, finding 4): each class's closing `]` comes from one
 /// backward pass, every byte is visited once more, and the scratch is
 /// allocated once. All of it is charged first.
+/// The ASCII characters a bracket class selects, from its contents between
+/// `[` and the closing `]` (`item(k)`: the k-th byte and whether it was
+/// written quoted). Read as the shell and `globset` both read an unquoted
+/// class: an unquoted `!`/`^` first negates; the first member (after it) is
+/// a plain member even when it is `]` or `-`; `x-y` with an unquoted `-`
+/// between two members is a range; a `-` last is a plain member. Quoted
+/// bytes are plain members and a quoted `-` makes no range. `None` (the
+/// caller doesn't translate) for what this doesn't model: a non-ASCII
+/// byte, an unquoted `]` after the first member (the class would close
+/// there), `[:` (a character class), or a reversed range.
+fn class_set(len: usize, item: impl Fn(usize) -> (u8, bool)) -> Option<[bool; 128]> {
+    let mut set = [false; 128];
+    let mut k = 0;
+    let negated = len > 0 && matches!(item(0), (b'!' | b'^', false));
+    if negated {
+        k = 1;
+    }
+    let first = k;
+    for j in 0..len {
+        let (c, cq) = item(j);
+        if !c.is_ascii()
+            || (c == b']' && !cq && j > first)
+            || (c == b'[' && !cq && j + 1 < len && item(j + 1).0 == b':')
+        {
+            return None;
+        }
+    }
+    while k < len {
+        let (c, _) = item(k);
+        if k + 2 < len && item(k + 1) == (b'-', false) {
+            let (to, _) = item(k + 2);
+            if to < c {
+                return None;
+            }
+            for x in c..=to {
+                set[usize::from(x)] = true;
+            }
+            k += 3;
+        } else {
+            set[usize::from(c)] = true;
+            k += 1;
+        }
+    }
+    if negated {
+        for s in &mut set {
+            *s = !*s;
+        }
+    }
+    Some(set)
+}
+
 fn mixed_pattern(bytes: &[u8], q: &[bool], m: &mut ComputeBudget) -> Option<Vec<u8>> {
     let n = bytes.len();
     // the backward pass, the forward pass, and the moved members' two
@@ -291,9 +342,13 @@ fn mixed_pattern(bytes: &[u8], q: &[bool], m: &mut ComputeBudget) -> Option<Vec<
     let mut i = 0;
     while i < n {
         let (b, quoted) = (bytes[i], q[i]);
-        // a class: its closing `]` (one right after the `[` is a member)
-        let end = if b == b'[' && !quoted && i + 2 <= n {
-            close[i + 2]
+        // a class: its closing `]` (one right after the `[`, or after the
+        // `[!`/`[^` of a negated class, is a member; review 8's generated
+        // check found the negated case)
+        let negates = i + 1 < n && matches!(bytes[i + 1], b'!' | b'^') && !q[i + 1];
+        let from = i + 2 + usize::from(negates);
+        let end = if b == b'[' && !quoted && from <= n {
+            close[from]
         } else {
             n
         };
@@ -345,6 +400,7 @@ fn mixed_pattern(bytes: &[u8], q: &[bool], m: &mut ComputeBudget) -> Option<Vec<
             {
                 return None;
             }
+            let start = out.len();
             out.push(b'[');
             out.extend_from_slice(&first);
             out.extend_from_slice(&members);
@@ -352,6 +408,25 @@ fn mixed_pattern(bytes: &[u8], q: &[bool], m: &mut ComputeBudget) -> Option<Vec<
             out.extend(last.iter().filter(|&&c| c != b'-'));
             out.extend(last.iter().filter(|&&c| c == b'-'));
             out.push(b']');
+            // Whatever the rules above allowed, the class emitted must
+            // select exactly what the class written selected, or the pass
+            // falls back to `dev`'s reading (review 8): the two are read
+            // over ASCII, the written one with its quoting (the shell's
+            // reading), the emitted one as `globset` reads it, and they must
+            // agree on every character and close at the same `]`. That
+            // covers duplicates of `]`, `-`, `!`/`^` and `[` together
+            // (`[a']'']']` is not `[]]a]`). Charged first; the work is
+            // bounded by the class's length plus the ASCII table.
+            let len = end - i - 1;
+            if spent(m, 4 * (len + 128)) {
+                return None;
+            }
+            let emitted = &out[start + 1..out.len() - 1];
+            let written = class_set(len, |k| (bytes[i + 1 + k], q[i + 1 + k]))?;
+            let read = class_set(emitted.len(), |k| (emitted[k], false))?;
+            if written != read {
+                return None;
+            }
             i = end + 1;
             continue;
         }
