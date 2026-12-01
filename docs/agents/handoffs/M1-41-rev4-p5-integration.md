@@ -1054,3 +1054,76 @@ Every result kept below is a pure function of what it is keyed by. All follow on
 - `cargo test -p atrium-core`: all targets pass. That's 604 tests, 0 failed, including the four fuzz tests, `adversarial_gate` (14), `adversarial_regression` (57) and `policy_rev4_properties` (4).
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - Not run: the full workspace suite and pnpm (the orchestrator's verification), and macOS.
+
+## Round 7
+
+This round reworks Codex review 6: 8 open findings, which are 7 new plus the rest of R5-9. The orchestrator's round 6 verification was the first fully green run. Written by Opus 5.5, under D-183 as in round 6. It ran in its own worktree and `target/`:
+- `cargo fmt --all --check`: clean;
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean;
+- `cargo test -p atrium-core`: **608 passed, 0 failed**.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `ee56b33` | Findings 1–7, the R5-9 readers, and the cold/warm budget tests |
+| `a4191e5` | The disk fuzz in its own test binary |
+| *(this commit)* | this section |
+
+### Review 6
+
+1. **Occurrence order.**
+   - *Cause:* P1 lists a nested `-c` script's units after the line's units, while `dev` lists them right after their shell. So the ordinal over the whole line swapped them (`sh -c 'cat ".npmr?"'; cd proj && cat .npmr?`).
+   - *Fix:* exact units are matched per argv **within one nesting level** (P1's `depth`, `dev`'s `level`), in source order. Both list a level's units in source order. When the counts at a level differ, the conservative merge applies.
+   - *Test:* `adversarial_gate.rs::round7_nested_occurrences_double_quoted_variables_and_class_ranges`. The case above Allows under FullAccess; the reverse (the nested glob in home) is denied.
+2. **Double-quoted variables.**
+   - *Cause:* only an unquoted `$`/backtick stopped P2's literal answer from being reused.
+   - *Fix:* a `$` or backtick inside double quotes is live too (`ByteProvenance::DoubleQuoted`). P2's literal answer then isn't the word's, and the pass expands the pattern through P2.
+   - *Test:* `cat "$HOME"/.config/gcl?ud/credentials.db` and `cat "${HOME}/.config/"gcl?ud/credentials.db` are denied in Home and FullAccess, as `dev` denied them on disk. A backtick substitution (`` `echo ~` ``) is outside `dev`'s matching too (no reading of a substitution's output), so §2 gives it Unread, as on `dev`.
+3. **Class ranges.**
+   - *Fix:* a quoted member is moved only when neither neighbour is an unquoted `-`. Otherwise it may be a range's endpoint, or taking it out may join two members into a new range. In that case nothing is relaxed: the reading falls back to `dev`'s text, and `globset` rejects `dev`'s cooked `[a--z]` as `dev`'s did.
+   - *Tests:* `dev/tests.rs::mixed_patterns_keep_ranges_and_stay_linear` (`[a'-'z]` becomes `[az-]`; `[a-'-'z]` and `[a'-'-z]` give no relaxation). The gate case `cat .npmr[a-'-'z]` Allows under FullAccess.
+4. **Linear parser.**
+   - *Fix:* `mixed_pattern` finds every class's closing `]` in one backward pass, visits each byte once more, allocates its scratch once, and charges all of it before it starts.
+   - *Test:* the reviewer's 8,192 `[` + quoted `-` + `*` finishes within 32 units per byte (the rescan was about 33 million steps) and under a second.
+5. **Analysis cache.**
+   - *Fix:* the cache is indexed by the whole key, text then folder (`HashMap<String, HashMap<PathBuf, _>>`, borrowed lookups). It is bounded to 4,096 `(text, folder)` entries in all, and to 64 MiB of retained storage by allocation charge, and is dropped whole past either limit. The lookup (hashing and comparing the key at both levels) and the key copy are charged first.
+6. **Name comparisons.**
+   - *Fix:* the two passes over a cached listing are charged `2 × entries × (component length + 1)`. Each entry compares at most the component's bytes, since the lengths must match first.
+7. **Hook copies.**
+   - *Fix:* each exact unit's words are charged, before they are kept, as two deep copies (`WordHook::deep_bytes`: the quoting vector, every canonical path and match, and their `PathBuf`s). That covers the copy into the merged fallback and its growth as later units merge in.
+8. **R5-9.**
+   - *Fix:* the disk fuzz uses the virtual test's full reader set (`stat`, `file` and `less` added), with its shapes, noise and wrapping shells.
+   - It moved into **`tests/adversarial_fuzz_disk.rs`** (400 iterations). The machine has an Intel Core Ultra 7 258V (4 performance + 4 efficiency cores). Cargo runs test binaries one after another, so moving it out means the spelling test's 40 s limit no longer shares the processor with a fourth busy test thread. A contended thread lands on an efficiency core and runs about twice as slow: the spelling test once took 47 s in the binary, against 19.9 s alone.
+
+**Cold/warm budget tests** (review 6's test gap):
+- `dev/tests.rs::caches_change_no_charge_cold_or_warm`:
+  - sweeps 98 compute budgets and 98 allocation budgets from zero to what the call needs;
+  - for each budget, a run with every cache emptied (`deny::clear_caches`) and a run after a full-budget run filled them give the same outcome and leave the same budget;
+  - that holds when the budget runs out before, during and after the cached work;
+  - every hit found is one the full budget finds, and some run that ran out kept a hit found before it did.
+- `paths/sensitive.rs::round7_cache_tests::unlisted_answers_change_no_charge_cold_or_warm`: the same sweep for P2's kept unlisted-equivalence answers, over ASCII and non-ASCII paths.
+
+### Timings (Linux, this machine, debug test profile, prebuilt binaries)
+
+| Suite | `dev` | round 6 | round 7 |
+|---|---|---|---|
+| policy | 7.38 s | 6.90 s | 7.87 s |
+| adversarial_fuzz (binary) | 27.16 s | 28.27 s | 34.91 s; 5 repeats: 26.7–31.9 s, all passing |
+| adversarial_fuzz_disk (new binary) | — | (in adversarial_fuzz) | 12.19 s |
+| adversarial_policy | 0.12 s | 0.27 s | 0.30 s |
+| adversarial_regression | 2.23 s | 8.70 s | 8.82 s |
+| adversarial_ordinary | 0.26 s | 0.54 s | 0.52 s |
+| adversarial_gate | 0.08 s | 1.53 s | 1.61 s |
+| adversarial_m1_18 | 0.93 s | 3.22 s | 3.36 s |
+| adversarial_ledger | 0.19 s | 0.98 s | 0.96 s |
+| policy_rev4_section10 | n/a | 0.48 s | 0.50 s |
+| policy_rev4_properties | n/a | 8.63 s | 8.78 s |
+
+- The spelling test alone takes 19.9 s. On this desktop (load average ~2.7), wall times vary by up to 1.5× between runs of the same binary: one round 7 run of the four-test binary took 56 s, while `dev`'s policy suite ranged from 5.76 to 7.38 s across these rounds.
+- The gate-backed suites' gap is still the protected-set build's discovery reading of `/tmp` (8,783 entries here; see Round 6).
+
+### Changes to P1, P2 and P3 files
+
+- **P2 `v4/paths/sensitive.rs`:** the comparison charge (finding 6), a test-only `SharedSensitive::clear_unlisted`, and the `round7_cache_tests` module.
+- **P1 and P3:** none.
