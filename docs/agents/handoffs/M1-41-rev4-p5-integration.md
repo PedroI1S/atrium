@@ -1127,3 +1127,80 @@ This round reworks Codex review 6: 8 open findings, which are 7 new plus the res
 
 - **P2 `v4/paths/sensitive.rs`:** the comparison charge (finding 6), a test-only `SharedSensitive::clear_unlisted`, and the `round7_cache_tests` module.
 - **P1 and P3:** none.
+
+## Round 8
+
+This round reworks Codex review 7 (3 findings) and measures the protected-set build (item 4). Round 7's Linux verification was green. Written by Opus 5.5, under D-183 as before:
+- `cargo fmt --all --check`: clean;
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean;
+- `cargo test -p atrium-core`: **609 passed, 0 failed**.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `ca104f0` | Review 7, findings 1–3, with regressions |
+| `6825d28` | The gate fixtures' temp homes under `CARGO_TARGET_TMPDIR` (item 4) |
+| *(this commit)* | this section |
+
+### Review 7
+
+1. **Class negation.**
+   - *Cause:* moving a quoted leading `-` last turned `['-'!a]` into `[!a-]`, a negated class.
+   - *Fix:* a class is translated only when its meaning provably stays the same. Ranges were already protected by round 7's adjacency rule (no moved member next to an unquoted `-`). The positional cases that remain, each a fallback to `dev`'s reading:
+     - a negated class (unquoted `!`/`^` first) isn't translated;
+     - the translation mustn't start with `!`/`^`;
+     - no moved member goes in front of a leading `]` or `-`, which are plain members only while first;
+     - no moved member goes after a trailing `-`, which is a plain member only while last.
+   - Those are every way a relocation inside a class can change its meaning: what is negated, where a range starts or ends, and what is first or last.
+   - *Tests:* `dev/tests.rs::mixed_patterns_keep_ranges_and_stay_linear`:
+     - None for `['-'!a]`, `['-''!']`, `[!a'-'b]`, `['!'ab-]` and `[-a']']`;
+     - `[a'!'z]` still becomes `[az!]`.
+   - *Gate:* `cat .npmr['-'!a]` Allows under FullAccess (`round7_…` gate test).
+2. **Second buffer.** The charged output vector becomes the string through `String::from_utf8`, with no copy. *Test:* the result's capacity is within the allocation charged for it.
+3. **Occurrence lookup.** `UnitHooks` indexes its units by depth as they are added; the builder charges the slot. The k-th unit at a level is two lookups, charged as such. *Test:* `occurrence_lookup_is_indexed`: 512 identical units cost no more than 5× what 128 cost.
+
+### Item 4: the protected-set build, measured
+
+The measurement used a temporary, uncommitted test. It ran 200 gate checks of `cat proj/a.txt` on one gate, after a warm-up, with home under `std::env::temp_dir()` (set through `TMPDIR`). This is per call, including the build and the evaluation:
+
+| home's ancestors | entries in home | per call |
+|---|---|---|
+| `/tmp` (8,783 entries) | 0 / 100 / 1,000 / 5,000 | 8.2 / 7.0 / 8.9 / 13.2 ms |
+| `target/tmp-small` under the worktree (ancestors hold 19, 1, 106, 20, 15 and 5 entries) | 0 / 100 / 1,000 / 5,000 | 2.2 / 2.2 / 3.1 / 7.0 ms |
+
+- **With a realistic home** (ancestors `/`, `/home`, the user's folder) a call costs about **2.2 ms**, debug build. About 6 ms of the `/tmp` figure is listing `/tmp` alone.
+- **Cost against entries in home itself:** about 1 ms per thousand entries. Home is listed once per build, for the protected roots directly under it (fold discovery, D-145).
+- **The fixture change** (`6825d28`) is a pure test change. `common_adversarial::Tmp::new` and `tests/policy.rs`'s `Tmp::new` now root their temp homes in `env!("CARGO_TARGET_TMPDIR")`, cargo's per-target scratch folder, instead of `std::env::temp_dir()`. Every assertion stays, and the suite passes.
+
+### Timings (Linux, this machine, debug test profile, prebuilt binaries)
+
+These were taken in a slow period: a laptop on the "balanced" power profile with gnome-shell busy. `dev`'s own binaries ran 25–50% slower than earlier the same day, so the `dev` column is from the same runs, side by side.
+
+| Suite | `dev` | round 7 | round 8 |
+|---|---|---|---|
+| policy | 6.10–8.26 s | 7.87 s | 10.30–11.18 s |
+| adversarial_fuzz (binary) | 26.6–34.3 s | 34.9 s | 35.7–51.5 s (see below) |
+| ↳ spelling test alone (40 s limit) | ignored on `dev` | 19.9 s | 20.2–21.1 s |
+| ↳ hostile-lines test alone | 25.6–29.9 s | 33.0 s | 32.7–32.9 s |
+| adversarial_fuzz_disk | — | 12.19 s | 7.32 s |
+| adversarial_policy | 0.12 s | 0.30 s | 0.28 s |
+| adversarial_regression | 2.49–3.34 s | 8.82 s | 6.57–8.62 s |
+| adversarial_ordinary | 0.24 s | 0.52 s | 0.41 s |
+| adversarial_gate | 0.08 s | 1.61 s | **0.39 s** |
+| adversarial_m1_18 | 0.94 s | 3.36 s | **2.01 s** |
+| adversarial_ledger | 0.21 s | 0.96 s | **0.38 s** |
+| policy_rev4_section10 | n/a | 0.50 s | 0.12 s |
+| policy_rev4_properties | n/a | 8.78 s | **3.04 s** |
+
+- **The gate-backed suites** (gate, m1_18, ledger, properties, disk fuzz) dropped 2–4× with the fixtures out of `/tmp`.
+- **`tests/policy.rs`** got slower in these runs (10.3–11.2 s against 7.87 s) while its gate fixtures got cheaper. I read this as the same slow period, since `dev`'s `policy` moved from 5.76 to 8.26 s across these rounds. It should be re-timed on a quiet machine.
+- **The spelling test's 40 s limit holds** with the test alone (20–21 s), but not reliably beside the hostile-lines test on this CPU:
+  - the CPU has four performance and four efficiency cores (Intel Core Ultra 7 258V), and in the "balanced" profile some cores sit at 400 MHz;
+  - one of four binary runs failed at 51.5 s;
+  - in the same period `dev`'s comparable test was itself 25–50% slower than earlier in the day.
+  - The orchestrator's runs have passed it each round. A quieter machine, the "performance" profile, or a limit scaled to the processor would make it reliable. I didn't change the limit: it is the test's design, and the driver's call.
+
+### Changes to P1, P2 and P3 files
+
+None this round.
