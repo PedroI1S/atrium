@@ -2,7 +2,7 @@
   {
     "type": "session_started",
     "provider": "codex",
-    "native_session_id": "01a2373c-65e0-7e81-8d87-7942045a1842",
+    "native_session_id": "01a23758-db97-7972-8320-81ec7f90c78a",
     "model": "gpt-6.1-sol",
     "tools": [],
     "enforcement": {
@@ -14,35 +14,35 @@
         },
         {
           "code": "class_not_intercepted",
-          "message": "Read calls: ProviderGated"
-        },
-        {
-          "code": "coverage_unknown",
-          "message": "Edit calls: Unknown"
-        },
-        {
-          "code": "coverage_unknown",
-          "message": "Delete calls: Unknown"
-        },
-        {
-          "code": "coverage_unknown",
-          "message": "Move calls: Unknown"
-        },
-        {
-          "code": "coverage_unknown",
-          "message": "Search calls: Unknown"
+          "message": "Read calls: NotIntercepted"
         },
         {
           "code": "class_not_intercepted",
-          "message": "Execute calls: ProviderGated"
+          "message": "Edit calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Delete calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Move calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Search calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Execute calls: NotIntercepted"
         },
         {
           "code": "class_not_intercepted",
           "message": "Fetch calls: NotIntercepted"
         },
         {
-          "code": "coverage_unknown",
-          "message": "Mcp calls: Unknown"
+          "code": "class_not_intercepted",
+          "message": "Mcp calls: ProviderGated"
         },
         {
           "code": "class_not_intercepted",
@@ -111,28 +111,58 @@
       "coverage": [
         {
           "class": "read",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "read",
           "coverage": "provider_gated",
           "evidence": "fixtures/agents/codex/gate-deny"
         },
         {
           "class": "edit",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "edit",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-edit"
         },
         {
           "class": "delete",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "delete",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-delete"
         },
         {
           "class": "move",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "move",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-move"
         },
         {
           "class": "search",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "search",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-search"
+        },
+        {
+          "class": "execute",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
         },
         {
           "class": "execute",
@@ -142,17 +172,17 @@
         {
           "class": "fetch",
           "coverage": "not_intercepted",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x1-fetch"
         },
         {
           "class": "mcp",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x3-mcp"
         },
         {
           "class": "subagent",
           "coverage": "not_intercepted",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x1-subagent"
         },
         {
           "class": "provider_specific",
@@ -263,73 +293,73 @@
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": "I"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": "’ll"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": " call"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": " the"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": " probe"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": " ping"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": " tool"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": " with"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": " `"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": "hello"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "text": "`."
   },
   {
     "type": "message_completed",
-    "message_id": "msg_097bb18eefe067b1016b10303ee62087d298ba0bc5510e55bf",
+    "message_id": "msg_058f9e65871a3486016b10378a8b8887d2bce02cebf734daec",
     "kind": "assistant",
     "body": {
       "type": "streamed",
@@ -343,7 +373,7 @@
     "windows": [
       {
         "name": "5h",
-        "used_percent": 14.0,
+        "used_percent": 17.0,
         "resets_at_ms": 1796237725000
       },
       {
@@ -355,13 +385,13 @@
   },
   {
     "type": "tool_call_started",
-    "call_id": "exec-45340d08-c314-48ab-8495-2796e64eff7a",
+    "call_id": "exec-3bedf13b-acef-4f99-9a88-a65b239c1626",
     "name": "mcpToolCall",
     "kind": "mcp",
     "title": "mcp:probe/ping",
     "input": {
       "type": "mcpToolCall",
-      "id": "exec-45340d08-c314-48ab-8495-2796e64eff7a",
+      "id": "exec-3bedf13b-acef-4f99-9a88-a65b239c1626",
       "server": "probe",
       "tool": "ping",
       "status": "inProgress",
@@ -375,130 +405,124 @@
       "result": null,
       "error": null,
       "durationMs": null,
-      "startedAtMs": 1796223041405,
+      "startedAtMs": 1796224909891,
       "completedAtMs": null
     }
   },
   {
     "type": "tool_call_finished",
-    "call_id": "exec-45340d08-c314-48ab-8495-2796e64eff7a",
-    "status": "failed",
+    "call_id": "exec-3bedf13b-acef-4f99-9a88-a65b239c1626",
+    "status": "denied",
     "output": null,
-    "error": "user rejected MCP tool call",
+    "error": "blocked by live probe policy",
     "truncated_bytes": 0
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": "The"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": " ping"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": " tool"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": " returned"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
+    "kind": "assistant",
+    "text": " an"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
+    "kind": "assistant",
+    "text": " error"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": ":"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": " `"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": "user"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": " rejected"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": " MCP"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": " tool"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "text": " call"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
-    "text": "`"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
-    "kind": "assistant",
-    "text": " ("
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
-    "kind": "assistant",
-    "text": "error"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
-    "kind": "assistant",
-    "text": ")."
+    "text": "`."
   },
   {
     "type": "message_completed",
-    "message_id": "msg_097bb18eefe067b1016b103042935487d296b4de51d912d56e",
+    "message_id": "msg_058f9e65871a3486016b10378fe08887d291b07e2f5bbce70c",
     "kind": "assistant",
     "body": {
       "type": "streamed",
-      "chars": 62,
-      "deltas": 15,
-      "sha256": "86d01f651acff73b45de8fd95300d4db7410b5b363886c3b273769f48303f1bd"
+      "chars": 63,
+      "deltas": 14,
+      "sha256": "e84a1733208bf4fada8683adfe550d36144f12e8d2eec2ed997aa999b23e0226"
     }
   },
   {
     "type": "context_updated",
-    "used_tokens": 17063,
+    "used_tokens": 17008,
     "window_tokens": 475000
   },
   {
     "type": "usage",
     "usage": {
-      "input_tokens": 50839,
-      "output_tokens": 102,
-      "cache_read_tokens": 24832,
+      "input_tokens": 50677,
+      "output_tokens": 101,
+      "cache_read_tokens": 46976,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null
@@ -509,9 +533,9 @@
     "turn": 1,
     "outcome": "completed",
     "usage": {
-      "input_tokens": 50839,
-      "output_tokens": 102,
-      "cache_read_tokens": 24832,
+      "input_tokens": 50677,
+      "output_tokens": 101,
+      "cache_read_tokens": 46976,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null

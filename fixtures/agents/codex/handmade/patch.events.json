@@ -13,20 +13,20 @@
           "message": "Read calls: ProviderGated"
         },
         {
-          "code": "coverage_unknown",
-          "message": "Edit calls: Unknown"
+          "code": "class_not_intercepted",
+          "message": "Edit calls: ProviderGated"
         },
         {
-          "code": "coverage_unknown",
-          "message": "Delete calls: Unknown"
+          "code": "class_not_intercepted",
+          "message": "Delete calls: ProviderGated"
         },
         {
-          "code": "coverage_unknown",
-          "message": "Move calls: Unknown"
+          "code": "class_not_intercepted",
+          "message": "Move calls: ProviderGated"
         },
         {
-          "code": "coverage_unknown",
-          "message": "Search calls: Unknown"
+          "code": "class_not_intercepted",
+          "message": "Search calls: ProviderGated"
         },
         {
           "code": "class_not_intercepted",
@@ -37,8 +37,8 @@
           "message": "Fetch calls: NotIntercepted"
         },
         {
-          "code": "coverage_unknown",
-          "message": "Mcp calls: Unknown"
+          "code": "class_not_intercepted",
+          "message": "Mcp calls: ProviderGated"
         },
         {
           "code": "class_not_intercepted",
@@ -60,23 +60,23 @@
         },
         {
           "class": "edit",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-edit"
         },
         {
           "class": "delete",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-delete"
         },
         {
           "class": "move",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-move"
         },
         {
           "class": "search",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-search"
         },
         {
           "class": "execute",
@@ -86,17 +86,17 @@
         {
           "class": "fetch",
           "coverage": "not_intercepted",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x1-fetch"
         },
         {
           "class": "mcp",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x3-mcp"
         },
         {
           "class": "subagent",
           "coverage": "not_intercepted",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x1-subagent"
         },
         {
           "class": "provider_specific",

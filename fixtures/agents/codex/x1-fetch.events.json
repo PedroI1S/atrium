@@ -357,7 +357,7 @@
     "type": "tool_call_started",
     "call_id": "exec-67961cf1-de80-42a3-b08f-8a9ed2626f3d",
     "name": "mcpToolCall",
-    "kind": "mcp",
+    "kind": "fetch",
     "title": "mcp:codex_apps/search_service.web_run",
     "input": {
       "type": "mcpToolCall",

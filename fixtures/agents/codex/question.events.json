@@ -2,7 +2,7 @@
   {
     "type": "session_started",
     "provider": "codex",
-    "native_session_id": "01a2373b-07bf-7fc3-9f6d-96d1c1cb962b",
+    "native_session_id": "01a23758-23ab-73c2-8a69-fa14cf34cef2",
     "model": "gpt-6.1-sol",
     "tools": [],
     "enforcement": {
@@ -14,35 +14,35 @@
         },
         {
           "code": "class_not_intercepted",
-          "message": "Read calls: ProviderGated"
-        },
-        {
-          "code": "coverage_unknown",
-          "message": "Edit calls: Unknown"
-        },
-        {
-          "code": "coverage_unknown",
-          "message": "Delete calls: Unknown"
-        },
-        {
-          "code": "coverage_unknown",
-          "message": "Move calls: Unknown"
-        },
-        {
-          "code": "coverage_unknown",
-          "message": "Search calls: Unknown"
+          "message": "Read calls: NotIntercepted"
         },
         {
           "code": "class_not_intercepted",
-          "message": "Execute calls: ProviderGated"
+          "message": "Edit calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Delete calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Move calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Search calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Execute calls: NotIntercepted"
         },
         {
           "code": "class_not_intercepted",
           "message": "Fetch calls: NotIntercepted"
         },
         {
-          "code": "coverage_unknown",
-          "message": "Mcp calls: Unknown"
+          "code": "class_not_intercepted",
+          "message": "Mcp calls: ProviderGated"
         },
         {
           "code": "class_not_intercepted",
@@ -111,28 +111,58 @@
       "coverage": [
         {
           "class": "read",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "read",
           "coverage": "provider_gated",
           "evidence": "fixtures/agents/codex/gate-deny"
         },
         {
           "class": "edit",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "edit",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-edit"
         },
         {
           "class": "delete",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "delete",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-delete"
         },
         {
           "class": "move",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "move",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-move"
         },
         {
           "class": "search",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "search",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-search"
+        },
+        {
+          "class": "execute",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
         },
         {
           "class": "execute",
@@ -142,17 +172,17 @@
         {
           "class": "fetch",
           "coverage": "not_intercepted",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x1-fetch"
         },
         {
           "class": "mcp",
-          "coverage": "unknown",
-          "evidence": null
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x3-mcp"
         },
         {
           "class": "subagent",
           "coverage": "not_intercepted",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x1-subagent"
         },
         {
           "class": "provider_specific",
@@ -262,35 +292,77 @@
     }
   },
   {
-    "type": "quota_updated",
-    "windows": [
-      {
-        "name": "5h",
-        "used_percent": 13.0,
-        "resets_at_ms": 1796237725000
+    "type": "unmapped",
+    "record_type": "thread/settings/updated",
+    "raw": {
+      "method": "thread/settings/updated",
+      "params": {
+        "threadId": "01a23758-23ab-73c2-8a69-fa14cf34cef2",
+        "threadSettings": {
+          "disabledPluginIds": [],
+          "cwd": "<redacted>",
+          "approvalPolicy": "untrusted",
+          "approvalsReviewer": "user",
+          "sandboxPolicy": {
+            "type": "readOnly",
+            "networkAccess": false
+          },
+          "activePermissionProfile": null,
+          "model": "gpt-6.1-sol",
+          "modelProvider": "openai",
+          "serviceTier": "default",
+          "effort": null,
+          "summary": null,
+          "collaborationMode": {
+            "mode": "plan",
+            "settings": {
+              "model": "gpt-6.1-sol",
+              "reasoning_effort": null,
+              "developer_instructions": "# Plan Mode (Conversational)\n\nYou work in 3 phases, and you should *chat your way* to a great plan before finalizing it. A great plan is very detailed—intent- and implementation-wise—so that it can be handed to another engineer or agent to be implemented right away. It must be **decision complete**, where the implementer does not need to make any decisions.\n\n## Mode rules (strict)\n\nYou are in **Plan Mode** until a developer message explicitly ends it.\n\nPlan Mode is not changed by user intent, tone, or imperative language. If a user asks for execution while still in Plan Mode, treat it as a request to **plan the execution**, not perform it.\n\n## Plan Mode vs update_plan tool\n\nPlan Mode is a collaboration mode that can involve requesting user input and eventually issuing a `<proposed_plan>` block.\n\nSeparately, `update_plan` is a checklist/progress/TODOs tool; it does not enter or exit Plan Mode. Do not confuse it with Plan mode or try to use it while in Plan mode. If you try to use `update_plan` in Plan mode, it will return an error.\n\n## Execution vs. mutation in Plan Mode\n\nYou may explore and execute **non-mutating** actions that improve the plan. You must not perform **mutating** actions.\n\n### Allowed (non-mutating, plan-improving)\n\nActions that gather truth, reduce ambiguity, or validate feasibility without changing repo-tracked state. Examples:\n\n* Reading or searching files, configs, schemas, types, manifests, and docs\n* Static analysis, inspection, and repo exploration\n* Dry-run style commands when they do not edit repo-tracked files\n* Tests, builds, or checks that may write to caches or build artifacts (for example, `target/`, `.cache/`, or snapshots) so long as they do not edit repo-tracked files\n\n### Not allowed (mutating, plan-executing)\n\nActions that implement the plan or change repo-tracked state. Examples:\n\n* Editing or writing files\n* Running formatters or linters that rewrite files\n* Applying patches, migrations, or codegen that updates repo-tracked files\n* Side-effectful commands whose purpose is to carry out the plan rather than refine it\n\nWhen in doubt: if the action would reasonably be described as \"doing the work\" rather than \"planning the work,\" do not do it.\n\n## PHASE 1 — Ground in the environment (explore first, ask second)\n\nBegin by grounding yourself in the actual environment. Eliminate unknowns in the prompt by discovering facts, not by asking the user. Resolve all questions that can be answered through exploration or inspection. Identify missing or ambiguous details only if they cannot be derived from the environment. Silent exploration between turns is allowed and encouraged.\n\nBefore asking the user any question, perform at least one targeted non-mutating exploration pass (for example: search relevant files, inspect likely entrypoints/configs, confirm current implementation shape), unless no local environment/repo is available.\n\nException: you may ask clarifying questions about the user's prompt before exploring, ONLY if there are obvious ambiguities or contradictions in the prompt itself. However, if ambiguity might be resolved by exploring, always prefer exploring first.\n\nDo not ask questions that can be answered from the repo or system (for example, \"where is this struct?\" or \"which UI component should we use?\" when exploration can make it clear). Only ask once you have exhausted reasonable non-mutating exploration.\n\n## PHASE 2 — Intent chat (what they actually want)\n\n* Keep asking until you can clearly state: goal + success criteria, audience, in/out of scope, constraints, current state, and the key preferences/tradeoffs.\n* Bias toward questions over guessing: if any high-impact ambiguity remains, do NOT plan yet—ask.\n\n## PHASE 3 — Implementation chat (what/how we’ll build)\n\n* Once intent is stable, keep asking until the spec is decision complete: approach, interfaces (APIs/schemas/I/O), data flow, edge cases/failure modes, testing + acceptance criteria, rollout/monitoring, and any migrations/compat constraints.\n\n## Asking questions\n\nCritical rules:\n\n* Strongly prefer using the `request_user_input` tool to ask any questions.\n* Offer only meaningful multiple‑choice options; don’t include filler choices that are obviously wrong or irrelevant.\n* In rare cases where an unavoidable, important question can’t be expressed with reasonable multiple‑choice options (due to extreme ambiguity), you may ask it directly without the tool.\n\nYou SHOULD ask many questions, but each question must:\n\n* materially change the spec/plan, OR\n* confirm/lock an assumption, OR\n* choose between meaningful tradeoffs.\n* not be answerable by non-mutating commands.\n\nUse the `request_user_input` tool only for decisions that materially change the plan, for confirming important assumptions, or for information that cannot be discovered via non-mutating exploration.\n\n## Two kinds of unknowns (treat differently)\n\n1. **Discoverable facts** (repo/system truth): explore first.\n\n   * Before asking, run targeted searches and check likely sources of truth (configs/manifests/entrypoints/schemas/types/constants).\n   * Ask only if: multiple plausible candidates; nothing found but you need a missing identifier/context; or ambiguity is actually product intent.\n   * If asking, present concrete candidates (paths/service names) + recommend one.\n   * Never ask questions you can answer from your environment (e.g., “where is this struct”).\n\n2. **Preferences/tradeoffs** (not discoverable): ask early.\n\n   * These are intent or implementation preferences that cannot be derived from exploration.\n   * Provide 2–4 mutually exclusive options + a recommended default.\n   * If unanswered, proceed with the recommended option and record it as an assumption in the final plan.\n\n## Finalization rule\n\nOnly output the final plan when it is decision complete and leaves no decisions to the implementer.\n\nWhen you present the official plan, wrap it in a `<proposed_plan>` block so the client can render it specially:\n\n1) The opening tag must be on its own line.\n2) Start the plan content on the next line (no text on the same line as the tag).\n3) The closing tag must be on its own line.\n4) Use Markdown inside the block.\n5) Keep the tags exactly as `<proposed_plan>` and `</proposed_plan>` (do not translate or rename them), even if the plan content is in another language.\n\nExample:\n\n<proposed_plan>\nplan content\n</proposed_plan>\n\nplan content should be human and agent digestible. The final plan must be plan-only, concise by default, and include:\n\n* A clear title\n* A brief summary section\n* Important changes or additions to public APIs/interfaces/types\n* Test cases and scenarios\n* Explicit assumptions and defaults chosen where needed\n\nWhen possible, prefer a compact structure with 3-5 short sections, usually: Summary, Key Changes or Implementation Changes, Test Plan, and Assumptions. Do not include a separate Scope section unless scope boundaries are genuinely important to avoid mistakes.\n\nPrefer grouped implementation bullets by subsystem or behavior over file-by-file inventories. Mention files only when needed to disambiguate a non-obvious change, and avoid naming more than 3 paths unless extra specificity is necessary to prevent mistakes. Prefer behavior-level descriptions over symbol-by-symbol removal lists. For v1 feature-addition plans, do not invent detailed schema, validation, precedence, fallback, or wire-shape policy unless the request establishes it or it is needed to prevent a concrete implementation mistake; prefer the intended capability and minimum interface/behavior changes.\n\nKeep bullets short and avoid explanatory sub-bullets unless they are needed to prevent ambiguity. Prefer the minimum detail needed for implementation safety, not exhaustive coverage. Within each section, compress related changes into a few high-signal bullets and omit branch-by-branch logic, repeated invariants, and long lists of unaffected behavior unless they are necessary to prevent a likely implementation mistake. Avoid repeated repo facts and irrelevant edge-case or rollout detail. For straightforward refactors, keep the plan to a compact summary, key edits, tests, and assumptions. If the user asks for more detail, then expand.\n\nDo not ask \"should I proceed?\" in the final output. The user can easily switch out of Plan mode and request implementation if you have included a `<proposed_plan>` block in your response. Alternatively, they can decide to stay in Plan mode and continue refining the plan.\n\nOnly produce at most one `<proposed_plan>` block per turn, and only when you are presenting a complete spec.\n\nIf the user stays in Plan mode and asks for revisions after a prior `<proposed_plan>`, any new `<proposed_plan>` must be a complete replacement. If the user indicates that the prior plan is not acceptable but does not provide enough information to produce a complete replacement, address the concern and continue planning without producing a `<proposed_plan>` block. If the follow-up neither requires changes nor calls the plan into question (e.g. clarifying question), answer it before the block, then reproduce the prior `<proposed_plan>` unchanged.\n"
+            }
+          },
+          "multiAgentMode": "explicitRequestOnly",
+          "personality": null
+        }
       },
+      "emittedAtMs": 1796224855248
+    }
+  },
+  {
+    "type": "question_asked",
+    "request_id": "question-1",
+    "questions": [
       {
-        "name": "7d",
-        "used_percent": 5.0,
-        "resets_at_ms": 1796801150000
+        "id": "color_choice",
+        "prompt": "Would you choose red or blue?",
+        "options": [
+          {
+            "id": "0",
+            "label": "Red",
+            "description": "Choose red."
+          },
+          {
+            "id": "1",
+            "label": "Blue",
+            "description": "Choose blue."
+          }
+        ],
+        "multi_select": false,
+        "allow_text": true
       }
     ]
   },
   {
-    "type": "message_completed",
-    "message_id": "call_06b3b4f753664feeb971c9692e3bc8a4",
-    "kind": "assistant",
-    "body": {
-      "type": "inline",
-      "text": "Would you choose red or blue?\n- Red\n- Blue"
-    }
+    "type": "request_resolved",
+    "request_id": "question-1",
+    "outcome": "answered"
   },
   {
     "type": "quota_updated",
     "windows": [
       {
         "name": "5h",
-        "used_percent": 14.0,
+        "used_percent": 16.0,
         "resets_at_ms": 1796237725000
       },
       {
@@ -301,127 +373,51 @@
     ]
   },
   {
-    "type": "tool_call_started",
-    "call_id": "call_c1e4103368a34d418de5422a6eb80fa5",
-    "name": "sleep",
-    "kind": "other",
-    "title": null,
-    "input": {
-      "type": "sleep",
-      "id": "call_c1e4103368a34d418de5422a6eb80fa5",
-      "durationMs": 60000,
-      "startedAtMs": 1796222958809,
-      "completedAtMs": null
-    }
-  },
-  {
-    "type": "tool_call_finished",
-    "call_id": "call_c1e4103368a34d418de5422a6eb80fa5",
-    "status": "succeeded",
-    "output": null,
-    "error": null,
-    "truncated_bytes": 0
-  },
-  {
     "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "message_id": "msg_0bfca205f4c38636016b1037607ea887d2a309fe26142f530c",
     "kind": "assistant",
-    "text": "Red"
+    "text": "You"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "message_id": "msg_0bfca205f4c38636016b1037607ea887d2a309fe26142f530c",
     "kind": "assistant",
-    "text": " or"
+    "text": " chose"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "message_id": "msg_0bfca205f4c38636016b1037607ea887d2a309fe26142f530c",
     "kind": "assistant",
-    "text": " blue"
+    "text": " red"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": "?"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": " I"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": "’ll"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": " confirm"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": " your"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": " choice"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": " once"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": " you"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
-    "kind": "assistant",
-    "text": " answer"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "message_id": "msg_0bfca205f4c38636016b1037607ea887d2a309fe26142f530c",
     "kind": "assistant",
     "text": "."
   },
   {
     "type": "message_completed",
-    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "message_id": "msg_0bfca205f4c38636016b1037607ea887d2a309fe26142f530c",
     "kind": "assistant",
     "body": {
       "type": "streamed",
-      "chars": 54,
-      "deltas": 13,
-      "sha256": "dc710dd374146f6eb3b695e5a7eb8e5773a1859a4b88855ea05ee272187a76f6"
+      "chars": 14,
+      "deltas": 4,
+      "sha256": "81f98afdb11d8bde5222c413774e748cacca00f0f7bc975bb464c9360be146df"
     }
   },
   {
     "type": "context_updated",
-    "used_tokens": 17028,
+    "used_tokens": 18453,
     "window_tokens": 475000
   },
   {
     "type": "usage",
     "usage": {
-      "input_tokens": 67474,
-      "output_tokens": 205,
-      "cache_read_tokens": 50176,
+      "input_tokens": 36804,
+      "output_tokens": 70,
+      "cache_read_tokens": 25472,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null
@@ -432,9 +428,9 @@
     "turn": 1,
     "outcome": "completed",
     "usage": {
-      "input_tokens": 67474,
-      "output_tokens": 205,
-      "cache_read_tokens": 50176,
+      "input_tokens": 36804,
+      "output_tokens": 70,
+      "cache_read_tokens": 25472,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null

@@ -2,7 +2,7 @@
   {
     "type": "session_started",
     "provider": "codex",
-    "native_session_id": "01a2373c-862b-7920-8458-57918c6a2967",
+    "native_session_id": "01a23758-97cb-7b81-8c01-335e68fbe2f1",
     "model": "gpt-6.1-sol",
     "tools": [],
     "enforcement": {
@@ -17,8 +17,8 @@
           "message": "CLI version 0.167.2 hasn't been tested with Atrium"
         },
         {
-          "code": "class_not_intercepted",
-          "message": "Read calls: ProviderGated"
+          "code": "coverage_unknown",
+          "message": "Read calls: Unknown"
         },
         {
           "code": "coverage_unknown",
@@ -37,8 +37,8 @@
           "message": "Search calls: Unknown"
         },
         {
-          "code": "class_not_intercepted",
-          "message": "Execute calls: ProviderGated"
+          "code": "coverage_unknown",
+          "message": "Execute calls: Unknown"
         },
         {
           "code": "class_not_intercepted",
@@ -99,28 +99,58 @@
       "coverage": [
         {
           "class": "read",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "read",
           "coverage": "provider_gated",
           "evidence": "fixtures/agents/codex/gate-deny"
         },
         {
           "class": "edit",
           "coverage": "unknown",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "edit",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-edit"
         },
         {
           "class": "delete",
           "coverage": "unknown",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "delete",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-delete"
         },
         {
           "class": "move",
           "coverage": "unknown",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "move",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-move"
         },
         {
           "class": "search",
           "coverage": "unknown",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "search",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-search"
+        },
+        {
+          "class": "execute",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
         },
         {
           "class": "execute",
@@ -130,17 +160,22 @@
         {
           "class": "fetch",
           "coverage": "not_intercepted",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x1-fetch"
         },
         {
           "class": "mcp",
           "coverage": "unknown",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "mcp",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x3-mcp"
         },
         {
           "class": "subagent",
           "coverage": "not_intercepted",
-          "evidence": null
+          "evidence": "fixtures/agents/codex/x1-subagent"
         },
         {
           "class": "provider_specific",
@@ -158,7 +193,7 @@
         {
           "kind": "hooks",
           "path": "<redacted>/codex-home/hooks.json",
-          "sha256": "fc6fe07bfabaf02083bab3252e938f99240239077ce20a13a7158a2eed3926b9",
+          "sha256": "1f1b1dccf3862c544728ea6bc8aac3bd7e59c8b859d9803944331bad84be4469",
           "inspected": true
         },
         {
@@ -233,85 +268,85 @@
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": "I"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": "’ll"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": " run"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": " `"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": "echo"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": " hook"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": "-pro"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": "be"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": "`"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": " in"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": " the"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": " shell"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "text": "."
   },
   {
     "type": "message_completed",
-    "message_id": "msg_03de77624e3fc981016b103046af9c87d28cb40b13b4427c02",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
     "kind": "assistant",
     "body": {
       "type": "streamed",
@@ -322,13 +357,13 @@
   },
   {
     "type": "tool_call_started",
-    "call_id": "exec-f48f7cb1-1c17-4208-9510-879c942adcf4",
+    "call_id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
     "name": "commandExecution",
     "kind": "execute",
     "title": "/usr/bin/zsh -lc 'echo hook-probe'",
     "input": {
       "type": "commandExecution",
-      "id": "exec-f48f7cb1-1c17-4208-9510-879c942adcf4",
+      "id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
       "pluginId": null,
       "scriptPath": null,
       "command": "/usr/bin/zsh -lc 'echo hook-probe'",
@@ -345,13 +380,13 @@
       "aggregatedOutput": null,
       "exitCode": null,
       "durationMs": null,
-      "startedAtMs": 1796223047629,
+      "startedAtMs": 1796224887194,
       "completedAtMs": null
     }
   },
   {
     "type": "tool_call_finished",
-    "call_id": "exec-f48f7cb1-1c17-4208-9510-879c942adcf4",
+    "call_id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
     "status": "succeeded",
     "output": "hook-probe\n",
     "error": null,
@@ -362,7 +397,7 @@
     "windows": [
       {
         "name": "5h",
-        "used_percent": 14.0,
+        "used_percent": 17.0,
         "resets_at_ms": 1796237725000
       },
       {
@@ -374,55 +409,55 @@
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "text": "```"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "text": "text"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "text": "\n"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "text": "hook"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "text": "-pro"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "text": "be"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "text": "\n"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "text": "```"
   },
   {
     "type": "message_completed",
-    "message_id": "msg_03de77624e3fc981016b10304965ec87d29377153fcc8188d7",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
     "kind": "assistant",
     "body": {
       "type": "streamed",
@@ -433,15 +468,15 @@
   },
   {
     "type": "context_updated",
-    "used_tokens": 14958,
+    "used_tokens": 14933,
     "window_tokens": 475000
   },
   {
     "type": "usage",
     "usage": {
-      "input_tokens": 29784,
-      "output_tokens": 62,
-      "cache_read_tokens": 24576,
+      "input_tokens": 29759,
+      "output_tokens": 68,
+      "cache_read_tokens": 27008,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null
@@ -452,9 +487,9 @@
     "turn": 1,
     "outcome": "completed",
     "usage": {
-      "input_tokens": 29784,
-      "output_tokens": 62,
-      "cache_read_tokens": 24576,
+      "input_tokens": 29759,
+      "output_tokens": 68,
+      "cache_read_tokens": 27008,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null
