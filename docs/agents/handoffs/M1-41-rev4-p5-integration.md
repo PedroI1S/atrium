@@ -1243,3 +1243,44 @@ This round reworks Codex review 8 (1 finding). Review 8 confirmed round 8's thre
 ### Changes to P1, P2 and P3 files
 
 None this round.
+
+## Round 10
+
+This round reworks Codex review 9's two findings, under D-184: the driver kept the class translation and asked for both findings to be fixed. Written by Opus 5.5, under D-183, on an idle machine (load average 1.2, no other `cargo test` running):
+- `cargo fmt --all --check`: clean;
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean;
+- `cargo test -p atrium-core --no-fail-fast`: **611 passed, 0 failed**.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `cdc97bf` | The emitted class read as `globset`'s parser reads it; no chained ranges; range widths charged; tests |
+| *(this commit)* | this section |
+
+### Review 9
+
+1. **Chained ranges.**
+   - *Cause:* round 9's check read the emitted class with the same simple model as the written one. `globset` doesn't read it that way.
+   - *Source:* `globset` 0.4.21's `Parser::parse_class` (`glob.rs`, lines 982–1071 in the registry source), read rather than assumed:
+     - `!`/`^` first negates;
+     - the first character after that is a literal even when it is `]` or `-`;
+     - a `-` sets a pending range, and the next character becomes the end of the **last range pushed**. So `a-b-d` is one range `a..d`, and a chained end can even shrink a range;
+     - a `-` right after a pending `-` ends the range at `-`;
+     - a trailing pending `-` is a literal;
+     - a reversed range is an error, and no escape is read inside a class.
+   - *Fix (`cdc97bf`):*
+     - `globset_class_set` reads the emitted class with exactly those rules.
+     - `shell_class_set` reads the written class with its quoting, and returns nothing for what it doesn't model faithfully: a chained range (an unquoted `-` right after a range, before the end), a reversed range, `[:`, a non-ASCII byte, or an unquoted `]` after the first member.
+     - The two must agree on every ASCII character, or the pass falls back to `dev`'s reading. `cat .npmr[a-b-d']']` was emitted as `[]a-b-d]` (`a..d`, which selects `.npmrc`); it now falls back. `dev`'s reading of the cooked `.npmr[a-b-d]]` needs a trailing `]` and so doesn't select `.npmrc`.
+   - *Tests:*
+     - `mixed_patterns_keep_ranges_and_stay_linear` (no translation of `.npmr[a-b-d']']*`);
+     - gate: `cat .npmr[a-b-d']']` with `.npmra` in home Allows under FullAccess (`round7_…`);
+     - `class_translation_keeps_membership_exhaustively`: its shell oracle now refuses chains (any translated chain fails the test), and beside the exhaustive classes of up to four members it checks 30,000 sampled classes of five to seven members over `a b d - ] ! [` with random quoting. Each translation is compiled by `globset` and compared with the shell's reading over printable ASCII.
+2. **Range widths (§8).**
+   - *Fix:* every range is charged by its width before it is filled (`fill_range`), on both readings.
+   - *Test:* `[` + `0-z` ×100 + `]*?`, with only the final `?` quoted, runs out on 8,000 units (it passed on 7,513 before) and reports Exhausted. It still translates with the default budget.
+
+### Changes to P1, P2 and P3 files
+
+None this round.
