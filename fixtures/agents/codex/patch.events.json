@@ -2,12 +2,16 @@
   {
     "type": "session_started",
     "provider": "codex",
-    "native_session_id": "01a17260-1078-70e2-990b-6e32a3f03919",
-    "model": "gpt-5.6-luna",
+    "native_session_id": "01a23739-63de-7223-85ae-25232141134c",
+    "model": "gpt-6.1-sol",
     "tools": [],
     "enforcement": {
       "level": "partial",
       "reasons": [
+        {
+          "code": "untested_version",
+          "message": "CLI version 0.167.2 hasn't been tested with Atrium"
+        },
         {
           "code": "class_not_intercepted",
           "message": "Read calls: ProviderGated"
@@ -47,11 +51,63 @@
         {
           "code": "coverage_unknown",
           "message": "ProviderSpecific calls: Unknown"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Other not inspected: ~/.codex/rules/default.rules"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.plugin-appserver"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.remote-plugin-install-staging"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/cache"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.browser@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.codex-app-tools@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.documents@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.pdf@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.presentations@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.template-creator@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.unified-computer-use@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.visualize@openai-bundled"
         }
       ],
       "provider": "codex",
-      "cli_version": "0.163.0",
-      "version_tested": true,
+      "cli_version": "0.167.2",
+      "version_tested": false,
       "coverage": [
         {
           "class": "read",
@@ -104,7 +160,92 @@
           "evidence": null
         }
       ],
-      "config_sources": []
+      "config_sources": [
+        {
+          "kind": "user_settings",
+          "path": "~/.codex/config.toml",
+          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "inspected": true
+        },
+        {
+          "kind": "other",
+          "path": "~/.codex/rules/default.rules",
+          "sha256": "14d74b460069f302eeef662103c034f135f7e726e24985ee30e251494dc6e5e4",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.plugin-appserver",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.remote-plugin-install-staging",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/cache",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.browser@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.codex-app-tools@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.documents@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.pdf@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.presentations@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.template-creator@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.unified-computer-use@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.visualize@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        }
+      ]
     }
   },
   {
@@ -117,25 +258,536 @@
     "kind": "user",
     "body": {
       "type": "inline",
-      "text": "Change public.txt to say updated."
+      "text": "Update public.txt to append a second line reading updated."
     }
   },
   {
-    "type": "rate_limited",
-    "resets_at_ms": null,
-    "message": "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 11:03 AM."
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": "I"
   },
   {
-    "type": "error",
-    "message": "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 11:03 AM.",
-    "fatal": false,
-    "details": []
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": "’ll"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": " append"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": "updated"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": "`"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": " as"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": " the"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": " second"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": " line"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": " of"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": "public"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": ".txt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "text": "`."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0a8cf5bfc041b989016b102f796a6c87d299a124a9d82538cb",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 57,
+      "deltas": 15,
+      "sha256": "1e60609d729121c666ed38db73c393919cc0e89ffebf493233d39dd39001a598"
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-4eedb1f7-052f-416f-8ab1-9d0aa69df8d5",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc \"pwd && rg --files -g AGENTS.md -g public.txt -g '\"'!node_modules'\"' -g '\"'!vendor'\"'\"",
+    "input": {
+      "type": "commandExecution",
+      "id": "exec-4eedb1f7-052f-416f-8ab1-9d0aa69df8d5",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/usr/bin/zsh -lc \"pwd && rg --files -g AGENTS.md -g public.txt -g '\"'!node_modules'\"' -g '\"'!vendor'\"'\"",
+      "cwd": "<redacted>",
+      "processId": null,
+      "source": "agent",
+      "status": "inProgress",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "pwd && rg --files -g AGENTS.md -g public.txt -g '!node_modules' -g '!vendor'"
+        }
+      ],
+      "aggregatedOutput": null,
+      "exitCode": null,
+      "durationMs": null,
+      "startedAtMs": 1796222842867,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "approval_requested",
+    "request_id": "req-1",
+    "call_id": "exec-4eedb1f7-052f-416f-8ab1-9d0aa69df8d5",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc \"pwd && rg --files -g AGENTS.md -g public.txt -g '\"'!node_modules'\"' -g '\"'!vendor'\"'\"",
+    "input": {
+      "kind": "command",
+      "threadId": "01a23739-63de-7223-85ae-25232141134c",
+      "turnId": "01a23739-66ec-7070-a705-48190dc5ace4",
+      "itemId": "exec-4eedb1f7-052f-416f-8ab1-9d0aa69df8d5",
+      "startedAtMs": 1796222842867,
+      "environmentId": "local",
+      "command": "/usr/bin/zsh -lc \"pwd && rg --files -g AGENTS.md -g public.txt -g '\"'!node_modules'\"' -g '\"'!vendor'\"'\"",
+      "cwd": "<redacted>",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "pwd && rg --files -g AGENTS.md -g public.txt -g '!node_modules' -g '!vendor'"
+        }
+      ],
+      "proposedExecpolicyAmendment": [
+        "pwd"
+      ],
+      "availableDecisions": [
+        "accept",
+        {
+          "acceptWithExecpolicyAmendment": {
+            "execpolicy_amendment": [
+              "pwd"
+            ]
+          }
+        },
+        "cancel"
+      ],
+      "item": {
+        "type": "commandExecution",
+        "id": "exec-4eedb1f7-052f-416f-8ab1-9d0aa69df8d5",
+        "pluginId": null,
+        "scriptPath": null,
+        "command": "/usr/bin/zsh -lc \"pwd && rg --files -g AGENTS.md -g public.txt -g '\"'!node_modules'\"' -g '\"'!vendor'\"'\"",
+        "cwd": "<redacted>",
+        "processId": null,
+        "source": "agent",
+        "status": "inProgress",
+        "commandActions": [
+          {
+            "type": "unknown",
+            "command": "pwd && rg --files -g AGENTS.md -g public.txt -g '!node_modules' -g '!vendor'"
+          }
+        ],
+        "aggregatedOutput": null,
+        "exitCode": null,
+        "durationMs": null,
+        "startedAtMs": 1796222842867,
+        "completedAtMs": null
+      }
+    },
+    "reason": null,
+    "rememberable": true
+  },
+  {
+    "type": "request_resolved",
+    "request_id": "req-1",
+    "outcome": "approved"
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-4eedb1f7-052f-416f-8ab1-9d0aa69df8d5",
+    "status": "succeeded",
+    "output": "<redacted>\npublic.txt\n",
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 10.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 5.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-f39ded90-136c-48ed-88e9-66fbeb6385dc",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'cat public.txt'",
+    "input": {
+      "type": "commandExecution",
+      "id": "exec-f39ded90-136c-48ed-88e9-66fbeb6385dc",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/usr/bin/zsh -lc 'cat public.txt'",
+      "cwd": "<redacted>",
+      "processId": null,
+      "source": "agent",
+      "status": "inProgress",
+      "commandActions": [
+        {
+          "type": "read",
+          "command": "cat public.txt",
+          "name": "public.txt",
+          "path": "<redacted>/public.txt"
+        }
+      ],
+      "aggregatedOutput": null,
+      "exitCode": null,
+      "durationMs": null,
+      "startedAtMs": 1796222845829,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "approval_requested",
+    "request_id": "req-2",
+    "call_id": "exec-f39ded90-136c-48ed-88e9-66fbeb6385dc",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'cat public.txt'",
+    "input": {
+      "kind": "command",
+      "threadId": "01a23739-63de-7223-85ae-25232141134c",
+      "turnId": "01a23739-66ec-7070-a705-48190dc5ace4",
+      "itemId": "exec-f39ded90-136c-48ed-88e9-66fbeb6385dc",
+      "startedAtMs": 1796222845829,
+      "environmentId": "local",
+      "command": "/usr/bin/zsh -lc 'cat public.txt'",
+      "cwd": "<redacted>",
+      "commandActions": [
+        {
+          "type": "read",
+          "command": "cat public.txt",
+          "name": "public.txt",
+          "path": "<redacted>/public.txt"
+        }
+      ],
+      "proposedExecpolicyAmendment": [
+        "cat",
+        "public.txt"
+      ],
+      "availableDecisions": [
+        "accept",
+        {
+          "acceptWithExecpolicyAmendment": {
+            "execpolicy_amendment": [
+              "cat",
+              "public.txt"
+            ]
+          }
+        },
+        "cancel"
+      ],
+      "item": {
+        "type": "commandExecution",
+        "id": "exec-f39ded90-136c-48ed-88e9-66fbeb6385dc",
+        "pluginId": null,
+        "scriptPath": null,
+        "command": "/usr/bin/zsh -lc 'cat public.txt'",
+        "cwd": "<redacted>",
+        "processId": null,
+        "source": "agent",
+        "status": "inProgress",
+        "commandActions": [
+          {
+            "type": "read",
+            "command": "cat public.txt",
+            "name": "public.txt",
+            "path": "<redacted>/public.txt"
+          }
+        ],
+        "aggregatedOutput": null,
+        "exitCode": null,
+        "durationMs": null,
+        "startedAtMs": 1796222845829,
+        "completedAtMs": null
+      }
+    },
+    "reason": null,
+    "rememberable": true
+  },
+  {
+    "type": "request_resolved",
+    "request_id": "req-2",
+    "outcome": "approved"
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-f39ded90-136c-48ed-88e9-66fbeb6385dc",
+    "status": "succeeded",
+    "output": "public-fixture-content\n",
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-4ff6853b-6413-4670-8df9-7a24b92854c2",
+    "name": "fileChange",
+    "kind": "edit",
+    "title": "<redacted>/public.txt",
+    "input": {
+      "type": "fileChange",
+      "id": "exec-4ff6853b-6413-4670-8df9-7a24b92854c2",
+      "changes": [
+        {
+          "path": "<redacted>/public.txt",
+          "kind": {
+            "type": "update",
+            "move_path": null
+          },
+          "diff": "@@ -1 +1,2 @@\n public-fixture-content\n+updated\n"
+        }
+      ],
+      "status": "inProgress",
+      "startedAtMs": 1796222848416,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "approval_requested",
+    "request_id": "req-3",
+    "call_id": "exec-4ff6853b-6413-4670-8df9-7a24b92854c2",
+    "name": "fileChange",
+    "kind": "edit",
+    "title": "<redacted>/public.txt",
+    "input": {
+      "threadId": "01a23739-63de-7223-85ae-25232141134c",
+      "turnId": "01a23739-66ec-7070-a705-48190dc5ace4",
+      "itemId": "exec-4ff6853b-6413-4670-8df9-7a24b92854c2",
+      "startedAtMs": 1796222848418,
+      "reason": null,
+      "grantRoot": null,
+      "item": {
+        "type": "fileChange",
+        "id": "exec-4ff6853b-6413-4670-8df9-7a24b92854c2",
+        "changes": [
+          {
+            "path": "<redacted>/public.txt",
+            "kind": {
+              "type": "update",
+              "move_path": null
+            },
+            "diff": "@@ -1 +1,2 @@\n public-fixture-content\n+updated\n"
+          }
+        ],
+        "status": "inProgress",
+        "startedAtMs": 1796222848416,
+        "completedAtMs": null
+      }
+    },
+    "reason": null,
+    "rememberable": false
+  },
+  {
+    "type": "request_resolved",
+    "request_id": "req-3",
+    "outcome": "approved"
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-4ff6853b-6413-4670-8df9-7a24b92854c2",
+    "status": "succeeded",
+    "output": null,
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": "Updated"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": "public"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": ".txt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": "`"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": " with"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": "updated"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": "`"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": " on"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": " the"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": " second"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": " line"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0a8cf5bfc041b989016b102f81c9a487d2a49db5f4299a89ec",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 55,
+      "deltas": 14,
+      "sha256": "df5d6e085d269dc5d71c845081aadff99e41eca5f57c273a5517d2a8b2820f6b"
+    }
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 17355,
+    "window_tokens": 475000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 68784,
+      "output_tokens": 176,
+      "cache_read_tokens": 61312,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
   },
   {
     "type": "turn_completed",
     "turn": 1,
-    "outcome": "failed",
-    "usage": null
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 68784,
+      "output_tokens": 176,
+      "cache_read_tokens": 61312,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
   },
   {
     "type": "session_ended",

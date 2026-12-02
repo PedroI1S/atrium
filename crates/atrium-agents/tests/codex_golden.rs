@@ -24,7 +24,9 @@ const RECORDED: &[&str] = &[
     "multi-turn-startup-failure",
     "patch",
     "patch-startup-failure",
+    "probe-fullaccess",
     "question",
+    "question--default-mode",
     "question-startup-failure",
     "quota-usage",
     "quota-usage-startup-failure",
@@ -35,6 +37,23 @@ const RECORDED: &[&str] = &[
     "startup-error",
     "tool-read",
     "tool-read-startup-failure",
+    // M1-08L live probes (codex-cli 0.167.2).
+    "x1-delete",
+    "x1-edit",
+    "x1-fetch",
+    "x1-grant-root",
+    "x1-move",
+    "x1-read",
+    "x1-search",
+    "x1-subagent",
+    "x1-subagent--no-root-completion",
+    "x2-question-decline",
+    "x3-exec-amendment",
+    "x3-granular",
+    "x3-hooks",
+    "x3-mcp",
+    "x3-mcp-allow",
+    "x3-rules",
 ];
 
 const HANDMADE: &[&str] = &[

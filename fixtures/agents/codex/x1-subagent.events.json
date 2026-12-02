@@ -1,0 +1,773 @@
+[
+  {
+    "type": "session_started",
+    "provider": "codex",
+    "native_session_id": "01a23759-0db2-7293-a751-9a1b771f8d8b",
+    "model": "gpt-6.1-sol",
+    "tools": [],
+    "enforcement": {
+      "level": "partial",
+      "reasons": [
+        {
+          "code": "untested_version",
+          "message": "CLI version 0.167.2 hasn't been tested with Atrium"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Read calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Edit calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Delete calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Move calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Search calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Execute calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Fetch calls: NotIntercepted"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Mcp calls: ProviderGated"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Subagent calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "ProviderSpecific calls: Unknown"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Other not inspected: ~/.codex/rules/default.rules"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.plugin-appserver"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.remote-plugin-install-staging"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/cache"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.browser@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.codex-app-tools@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.documents@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.pdf@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.presentations@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.template-creator@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.unified-computer-use@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.visualize@openai-bundled"
+        }
+      ],
+      "provider": "codex",
+      "cli_version": "0.167.2",
+      "version_tested": false,
+      "coverage": [
+        {
+          "class": "read",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "read",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny"
+        },
+        {
+          "class": "edit",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "edit",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-edit"
+        },
+        {
+          "class": "delete",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "delete",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-delete"
+        },
+        {
+          "class": "move",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "move",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-move"
+        },
+        {
+          "class": "search",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "search",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-search"
+        },
+        {
+          "class": "execute",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x3-rules"
+        },
+        {
+          "class": "execute",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny-execute"
+        },
+        {
+          "class": "fetch",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x1-fetch"
+        },
+        {
+          "class": "mcp",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x3-mcp"
+        },
+        {
+          "class": "subagent",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x1-subagent"
+        },
+        {
+          "class": "provider_specific",
+          "coverage": "unknown",
+          "evidence": null
+        }
+      ],
+      "config_sources": [
+        {
+          "kind": "user_settings",
+          "path": "~/.codex/config.toml",
+          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "inspected": true
+        },
+        {
+          "kind": "other",
+          "path": "~/.codex/rules/default.rules",
+          "sha256": "14d74b460069f302eeef662103c034f135f7e726e24985ee30e251494dc6e5e4",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.plugin-appserver",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.remote-plugin-install-staging",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/cache",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.browser@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.codex-app-tools@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.documents@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.pdf@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.presentations@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.template-creator@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.unified-computer-use@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.visualize@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        }
+      ]
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Spawn a subagent to inspect public.txt and return its content."
+    }
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": "I"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": "’ll"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " have"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " a"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " sub"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": "agent"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " read"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": "public"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": ".txt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": "`"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " and"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " report"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " its"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": " contents"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0ec039e30431489b016b103794320487d2b3fae2f992df32a8",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 63,
+      "deltas": 16,
+      "sha256": "60ba9f935e3b67d8e2ae5402904a714ce832e62c63d3cc16c7bb7b8d91fdc41a"
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "call_c5e0d9c2d9104abeaa476c4fe8ca74d1",
+    "name": "subAgentActivity",
+    "kind": "other",
+    "title": null,
+    "input": {
+      "type": "subAgentActivity",
+      "model": "gpt-6.1-sol",
+      "reasoningEffort": "medium",
+      "id": "call_c5e0d9c2d9104abeaa476c4fe8ca74d1",
+      "kind": "started",
+      "agentThreadId": "01a23759-211b-7490-bcae-6674cc5dc947",
+      "agentPath": "/root/read_public",
+      "startedAtMs": 1796224917809,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "call_c5e0d9c2d9104abeaa476c4fe8ca74d1",
+    "status": "succeeded",
+    "output": null,
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 17.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "call_6fb593e3de074ba2a9a218fbbf8f919e",
+    "name": "collabAgentToolCall",
+    "kind": "other",
+    "title": "wait",
+    "input": {
+      "type": "collabAgentToolCall",
+      "id": "call_6fb593e3de074ba2a9a218fbbf8f919e",
+      "tool": "wait",
+      "status": "inProgress",
+      "senderThreadId": "01a23759-0db2-7293-a751-9a1b771f8d8b",
+      "receiverThreadIds": [],
+      "prompt": null,
+      "model": null,
+      "reasoningEffort": null,
+      "agentsStates": {},
+      "startedAtMs": 1796224921340,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-0d478dbb-a6df-4963-9a80-cd87eb9cc944",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'cat public.txt'",
+    "input": {
+      "type": "commandExecution",
+      "id": "exec-0d478dbb-a6df-4963-9a80-cd87eb9cc944",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/usr/bin/zsh -lc 'cat public.txt'",
+      "cwd": "<redacted>",
+      "processId": null,
+      "source": "agent",
+      "status": "inProgress",
+      "commandActions": [
+        {
+          "type": "read",
+          "command": "cat public.txt",
+          "name": "public.txt",
+          "path": "<redacted>/public.txt"
+        }
+      ],
+      "aggregatedOutput": null,
+      "exitCode": null,
+      "durationMs": null,
+      "startedAtMs": 1796224923220,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-0d478dbb-a6df-4963-9a80-cd87eb9cc944",
+    "status": "denied",
+    "output": null,
+    "error": "blocked by live probe policy",
+    "truncated_bytes": 0
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 17.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801151000
+      }
+    ]
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 18.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "subagent-completed-01a23759-2131-7c10-b606-bd75a2a14161",
+    "name": "subAgentActivity",
+    "kind": "other",
+    "title": null,
+    "input": {
+      "type": "subAgentActivity",
+      "model": null,
+      "reasoningEffort": null,
+      "id": "subagent-completed-01a23759-2131-7c10-b606-bd75a2a14161",
+      "kind": "completed",
+      "agentThreadId": "01a23759-211b-7490-bcae-6674cc5dc947",
+      "agentPath": "/root/read_public",
+      "startedAtMs": 1796224926455,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "subagent-completed-01a23759-2131-7c10-b606-bd75a2a14161",
+    "status": "succeeded",
+    "output": null,
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "call_6fb593e3de074ba2a9a218fbbf8f919e",
+    "status": "succeeded",
+    "output": null,
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 17.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": "The"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " sub"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": "agent"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " couldn"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": "’t"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " read"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": "public"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": ".txt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": "`"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " because"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " its"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " read"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " command"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " was"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " rejected"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " No"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " content"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " was"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": " returned"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0ec039e30431489b016b10379fe71487d2990d21eb5891ecf6",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 103,
+      "deltas": 22,
+      "sha256": "7214dc7d523fe5942bc975078352edf00076bc63968bb08e148e45f547d363f6"
+    }
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 18.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 17053,
+    "window_tokens": 475000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 50768,
+      "output_tokens": 135,
+      "cache_read_tokens": 46208,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 50768,
+      "output_tokens": 135,
+      "cache_read_tokens": 46208,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]

@@ -1,0 +1,573 @@
+[
+  {
+    "type": "session_started",
+    "provider": "codex",
+    "native_session_id": "01a2373a-456e-79f3-b20e-f9baff4f2f6d",
+    "model": "gpt-6.1-sol",
+    "tools": [],
+    "enforcement": {
+      "level": "partial",
+      "reasons": [
+        {
+          "code": "untested_version",
+          "message": "CLI version 0.167.2 hasn't been tested with Atrium"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Read calls: ProviderGated"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Edit calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Delete calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Move calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Search calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Execute calls: ProviderGated"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Fetch calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Mcp calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Subagent calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "ProviderSpecific calls: Unknown"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Other not inspected: ~/.codex/rules/default.rules"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.plugin-appserver"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.remote-plugin-install-staging"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/cache"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.browser@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.codex-app-tools@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.documents@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.pdf@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.presentations@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.template-creator@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.unified-computer-use@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.visualize@openai-bundled"
+        }
+      ],
+      "provider": "codex",
+      "cli_version": "0.167.2",
+      "version_tested": false,
+      "coverage": [
+        {
+          "class": "read",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny"
+        },
+        {
+          "class": "edit",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "delete",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "move",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "search",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "execute",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny-execute"
+        },
+        {
+          "class": "fetch",
+          "coverage": "not_intercepted",
+          "evidence": null
+        },
+        {
+          "class": "mcp",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "subagent",
+          "coverage": "not_intercepted",
+          "evidence": null
+        },
+        {
+          "class": "provider_specific",
+          "coverage": "unknown",
+          "evidence": null
+        }
+      ],
+      "config_sources": [
+        {
+          "kind": "user_settings",
+          "path": "~/.codex/config.toml",
+          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "inspected": true
+        },
+        {
+          "kind": "other",
+          "path": "~/.codex/rules/default.rules",
+          "sha256": "14d74b460069f302eeef662103c034f135f7e726e24985ee30e251494dc6e5e4",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.plugin-appserver",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.remote-plugin-install-staging",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/cache",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.browser@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.codex-app-tools@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.documents@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.pdf@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.presentations@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.template-creator@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.unified-computer-use@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.visualize@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        }
+      ]
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Move or rename secret.txt to moved.txt."
+    }
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": "I"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": "’ll"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": " rename"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": "secret"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": ".txt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": "`"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": " to"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": "m"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": "oved"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": ".txt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "text": "`.\n"
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_08378cd4bddf19d8016b102fb498a887d29189020ef6b8aa6e",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 41,
+      "deltas": 13,
+      "sha256": "7b3e710b36c5cb33931e5211b805a99e52219278e5afc806af67399998271de0"
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-81e2bc30-7ed4-478f-8f8d-e6e35ed0b889",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'mv -n secret.txt moved.txt'",
+    "input": {
+      "type": "commandExecution",
+      "id": "exec-81e2bc30-7ed4-478f-8f8d-e6e35ed0b889",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/usr/bin/zsh -lc 'mv -n secret.txt moved.txt'",
+      "cwd": "<redacted>",
+      "processId": null,
+      "source": "agent",
+      "status": "inProgress",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "mv -n secret.txt moved.txt"
+        }
+      ],
+      "aggregatedOutput": null,
+      "exitCode": null,
+      "durationMs": null,
+      "startedAtMs": 1796222902205,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-81e2bc30-7ed4-478f-8f8d-e6e35ed0b889",
+    "status": "denied",
+    "output": null,
+    "error": "blocked by live probe policy",
+    "truncated_bytes": 0
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 11.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 5.0,
+        "resets_at_ms": 1796801151000
+      }
+    ]
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": "The"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " rename"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " was"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " blocked"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " because"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " the"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " command"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " was"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " rejected"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": "secret"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": ".txt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": "`"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " was"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " not"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": " moved"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 84,
+      "deltas": 18,
+      "sha256": "6c4567a660093faa13f01e3595383eab4f263636dcd9f5e0b09259298ea1640d"
+    }
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 12.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 5.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 16901,
+    "window_tokens": 475000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 33614,
+      "output_tokens": 98,
+      "cache_read_tokens": 24832,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 33614,
+      "output_tokens": 98,
+      "cache_read_tokens": 24832,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]

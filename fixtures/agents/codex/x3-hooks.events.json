@@ -1,0 +1,503 @@
+[
+  {
+    "type": "session_started",
+    "provider": "codex",
+    "native_session_id": "01a23758-97cb-7b81-8c01-335e68fbe2f1",
+    "model": "gpt-6.1-sol",
+    "tools": [],
+    "enforcement": {
+      "level": "partial",
+      "reasons": [
+        {
+          "code": "external_hooks",
+          "message": "user hooks configured outside Atrium (<redacted>/codex-home/hooks.json)"
+        },
+        {
+          "code": "untested_version",
+          "message": "CLI version 0.167.2 hasn't been tested with Atrium"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Read calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Edit calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Delete calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Move calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Search calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Execute calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Fetch calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Mcp calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Subagent calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "ProviderSpecific calls: Unknown"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.browser@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.codex-app-tools@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.documents@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.pdf@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.presentations@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.spreadsheets@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.template-creator@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.unified-computer-use@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: <redacted>/codex-home/config.toml#plugins.visualize@openai-bundled"
+        }
+      ],
+      "provider": "codex",
+      "cli_version": "0.167.2",
+      "version_tested": false,
+      "coverage": [
+        {
+          "class": "read",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "read",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny"
+        },
+        {
+          "class": "edit",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "edit",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-edit"
+        },
+        {
+          "class": "delete",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "delete",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-delete"
+        },
+        {
+          "class": "move",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "move",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-move"
+        },
+        {
+          "class": "search",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "search",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x1-search"
+        },
+        {
+          "class": "execute",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "execute",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny-execute"
+        },
+        {
+          "class": "fetch",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x1-fetch"
+        },
+        {
+          "class": "mcp",
+          "coverage": "unknown",
+          "evidence": "fixtures/agents/codex/x3-hooks"
+        },
+        {
+          "class": "mcp",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/x3-mcp"
+        },
+        {
+          "class": "subagent",
+          "coverage": "not_intercepted",
+          "evidence": "fixtures/agents/codex/x1-subagent"
+        },
+        {
+          "class": "provider_specific",
+          "coverage": "unknown",
+          "evidence": null
+        }
+      ],
+      "config_sources": [
+        {
+          "kind": "user_settings",
+          "path": "<redacted>/codex-home/config.toml",
+          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "inspected": true
+        },
+        {
+          "kind": "hooks",
+          "path": "<redacted>/codex-home/hooks.json",
+          "sha256": "1f1b1dccf3862c544728ea6bc8aac3bd7e59c8b859d9803944331bad84be4469",
+          "inspected": true
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.browser@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.codex-app-tools@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.documents@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.pdf@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.presentations@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.spreadsheets@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.template-creator@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.unified-computer-use@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "<redacted>/codex-home/config.toml#plugins.visualize@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        }
+      ]
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Run echo hook-probe using a shell command."
+    }
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": "I"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": "’ll"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": " run"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": "echo"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": " hook"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": "-pro"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": "be"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": "`"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": " in"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": " the"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": " shell"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 40,
+      "deltas": 13,
+      "sha256": "0dc15022decaff5dd7d5e15bbe974af07c4e0108496a8c50ea38480ce40410cc"
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'echo hook-probe'",
+    "input": {
+      "type": "commandExecution",
+      "id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/usr/bin/zsh -lc 'echo hook-probe'",
+      "cwd": "<redacted>",
+      "processId": null,
+      "source": "agent",
+      "status": "inProgress",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "echo hook-probe"
+        }
+      ],
+      "aggregatedOutput": null,
+      "exitCode": null,
+      "durationMs": null,
+      "startedAtMs": 1796224887194,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
+    "status": "succeeded",
+    "output": "hook-probe\n",
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 17.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "text": "```"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "text": "text"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "text": "\n"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "text": "hook"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "text": "-pro"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "text": "be"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "text": "\n"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "text": "```"
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 22,
+      "deltas": 8,
+      "sha256": "ca473e53b063528ae4e1d646d09faed7de0780604f80ecba99b8b809c0557793"
+    }
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 14933,
+    "window_tokens": 475000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 29759,
+      "output_tokens": 68,
+      "cache_read_tokens": 27008,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 29759,
+      "output_tokens": 68,
+      "cache_read_tokens": 27008,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]
