@@ -670,10 +670,11 @@ async fn ask_save_path(
 }
 
 /// A file name nothing is at in `folder`: `name` itself, or `name (2)` and so
-/// on. Only a suggestion for the reopened dialog; the daemon still refuses a
-/// taken path.
+/// on; an error when `folder` or `name` is not a folder and a single plain file
+/// name, or no free name is found. Only a suggestion for the reopened dialog;
+/// the daemon still refuses a taken path.
 #[tauri::command]
-fn free_save_name(folder: String, name: String) -> String {
+fn free_save_name(folder: String, name: String) -> Result<String, String> {
     save::free_save_name(&folder, &name)
 }
 
