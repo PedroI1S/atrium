@@ -500,10 +500,27 @@ fn evaluate_command(
                 return finalize_too_large(std::mem::take(outcome));
             }
             Err(other) => {
+                let ran_out = matches!(other, PartOutcome::Exhausted(_));
                 outcome.parts.push(PartResult {
                     part: PartId::WholeCall,
                     outcome: other,
                 });
+                if ran_out {
+                    // §1 step 3 before step 5: a Deny rule over the
+                    // command still wins once the call's budget is spent
+                    // (by discovery, say), so the line is read and
+                    // classified on the first half of the Deny reserve set
+                    // aside from that same budget, and the rules run on the
+                    // second (integrated review 1, finding 3)
+                    return deny_after_parse_exhaustion(
+                        input,
+                        rules,
+                        line,
+                        folds,
+                        budget,
+                        std::mem::take(outcome),
+                    );
+                }
                 return finalize_exhausted_or_ask(
                     input,
                     rules,
@@ -1791,13 +1808,12 @@ fn strip_file_url(url: &str) -> Option<String> {
     } else {
         return None;
     };
-    let path = if has_prefix(rest, "localhost")
-        && matches!(rest.as_bytes().get(9), None | Some(b'/'))
-    {
-        &rest["localhost".len()..]
-    } else {
-        rest
-    };
+    let path =
+        if has_prefix(rest, "localhost") && matches!(rest.as_bytes().get(9), None | Some(b'/')) {
+            &rest["localhost".len()..]
+        } else {
+            rest
+        };
     Some(path.to_owned())
 }
 
@@ -2410,6 +2426,56 @@ fn record_exhausted(parts: &mut Vec<PartResult>, part: PartId, reason: ExhaustRe
 fn finalize_too_large(outcome: CallOutcome) -> CallEvaluation {
     let rule_coverage = RuleCoverage::default();
     let verdict = decide(&outcome, &rule_coverage, Preset::Home, false);
+    CallEvaluation {
+        verdict,
+        outcome,
+        remember_matcher: None,
+    }
+}
+
+/// The winning Deny for a command whose reading ran out of budget before
+/// P1 finished (§1 step 3 before step 5, §8): the line is read and its
+/// units classified on the first half of the call's Deny reserve, and
+/// `deny_past_exhaustion` runs on the second. A rule not reached before
+/// either half runs out can't match, so exhaustion creates no Deny; the
+/// call stays Exhausted otherwise (Ask everywhere, §2).
+fn deny_after_parse_exhaustion(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    line: &str,
+    folds: FoldRules,
+    budget: &mut ComputeBudget,
+    outcome: CallOutcome,
+) -> CallEvaluation {
+    let (mut read, mut second) = budget.take_deny_reserve();
+    let parsed = crate::policy::v4::units::build_units(line, &folds, &mut read).ok();
+    let (units, best_effort) = parsed.map_or_else(Default::default, |p| (p.units, p.best_effort));
+    let effects: Option<Vec<ToolEffects>> = units
+        .iter()
+        .map(|u| classify_unit(u, &folds, &mut read).ok())
+        .collect();
+    // the rules see the units only with every unit's effects
+    let (units, effects) = match effects {
+        Some(e) => (units, e),
+        None => (vec![], vec![]),
+    };
+    let rule_ctx = RuleEvalContext {
+        check: input.check,
+        preset: input.preset,
+        thread_id: input.thread,
+        units: &units,
+        effects: &effects,
+        best_effort: &best_effort,
+        targets: &[],
+        outcomes: &outcome.parts,
+        folds: &folds,
+    };
+    let deny = deny_past_exhaustion(&rule_ctx, rules, &mut read, &mut second);
+    let rule_coverage = RuleCoverage {
+        deny,
+        ..RuleCoverage::default()
+    };
+    let verdict = decide(&outcome, &rule_coverage, input.preset, false);
     CallEvaluation {
         verdict,
         outcome,
