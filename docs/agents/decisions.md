@@ -1272,3 +1272,20 @@ rodrigo also gave the go to do whatever M1 work the orchestrator can still do th
 - **X3 partly verified.** MCP is asked first. `.rules` and `"never"` bypass the gate. The hooks didn't run.
 
 Six adapter or recorder defects were found, two of them major: a child thread's `turn/completed` ends the root turn, and the MCP approval subject is `…/elicitation`. **M1-47** fixes them, with an Opus 5.5 writer and a Codex reviewer, on a branch cut from the recordings. Coverage changes follow the recorded evidence only.
+
+## D-190 — 2026-12-02 — rodrigo: merge M1-47 (Codex adapter fixes from the live checks)
+**Decided by rodrigo (driver).** M1-47 fixed the six defects that D-189's live checks found:
+- a child thread's turn completion ended the root turn;
+- the MCP approval subject was `…/elicitation` instead of the tool;
+- the descriptor ignored FullAccess, `.rules` and hooks;
+- Fetch was misclassified on 0.167.2;
+- the recorder overwrote runs and lost provenance;
+- async questions were dropped.
+
+Codex review round 2 approved with no findings, and the verification was green. It also brings the live recordings, including the orchestrator's re-runs. **X2 is live-verified in plan mode:** both the answer and the empty-answers decline end the turn cleanly. Coverage now follows the recordings: Read, Edit, Delete, Move, Search, Execute and Mcp are ProviderGated under Atrium's own launch; Fetch and Subagent are NotIntercepted.
+
+**Still open from X3:**
+- the Codex hook never ran in `x3-hooks`;
+- a granular policy runs commands without asking, so Atrium must not launch Codex with one.
+
+**Change requests in M1-47's handoff:** a shared MCP rule subject for Claude and Codex, typed question fields for MCP elicitations, and questions that survive the end of their turn.
