@@ -6,6 +6,22 @@ use serde_json::Value;
 
 use crate::ToolCheck;
 
+/// The JSON-RPC method Codex uses both for MCP tool-call approvals and for
+/// real MCP elicitations (a server asking the user for input).
+pub const ELICITATION_METHOD: &str = "mcpServer/elicitation/request";
+
+/// `_meta.codex_approval_kind` value that marks an elicitation as Codex's
+/// approval prompt for one MCP tool call (`x3-mcp.jsonl`).
+pub const MCP_TOOL_CALL_APPROVAL: &str = "mcp_tool_call";
+
+/// Prefix of the [`ToolCheck::name`] given to an MCP tool-call approval:
+/// `mcp:<server>/<tool>`, so a rule's `tool_name` can name one tool.
+pub const MCP_NAME_PREFIX: &str = "mcp:";
+
+/// The MCP server Codex 0.167.2 uses for its built-in app connectors,
+/// including web access (`x1-fetch.jsonl`).
+const CODEX_APPS_SERVER: &str = "codex_apps";
+
 /// Classifies a Codex item (`item/started`, `item/completed`, or enriched
 /// approval payload) into a canonical [`ToolKind`].
 pub fn tool_kind(item: &Value, item_type: &str) -> ToolKind {
@@ -13,12 +29,128 @@ pub fn tool_kind(item: &Value, item_type: &str) -> ToolKind {
         // Any commandExecution is always Execute, never reclassified from commandActions.
         "commandExecution" | "execCommandApproval" => ToolKind::Execute,
         "fileChange" | "applyPatchApproval" => file_change_kind(item),
-        "mcpToolCall" | "mcpServer/elicitation/request" => ToolKind::Mcp,
+        "mcpToolCall" if is_web_access(item) => ToolKind::Fetch,
+        "mcpToolCall" | ELICITATION_METHOD => ToolKind::Mcp,
+        name if name.starts_with(MCP_NAME_PREFIX) => ToolKind::Mcp,
+        // Codex before 0.167 sent web access as a `webSearch` item.
         "webSearch" => ToolKind::Fetch,
         "collabAgentToolCall" => ToolKind::Other,
         "imageView" => ToolKind::Read,
         _ => ToolKind::Other,
     }
+}
+
+/// Whether an `mcpToolCall` item is Codex's built-in web access: Codex
+/// 0.167.2 sends it on server `codex_apps` as `search_service.web_run`, with
+/// no approval request (`x1-fetch.jsonl`).
+pub fn is_web_access(item: &Value) -> bool {
+    let server = str_field(item, &["/server", "/item/server"]);
+    if server.as_deref() != Some(CODEX_APPS_SERVER) {
+        return false;
+    }
+    let tool = str_field(item, &["/tool", "/item/tool"]);
+    let connector = str_field(
+        item,
+        &["/appContext/connectorId", "/item/appContext/connectorId"],
+    );
+    tool.is_some_and(|t| t.starts_with("search_service."))
+        || connector.as_deref() == Some("connector_openai_search_service")
+}
+
+/// The URL a web-access call opens, when it names exactly one `http(s)` URL.
+fn web_access_url(item: &Value) -> Option<String> {
+    let args = item
+        .get("arguments")
+        .or_else(|| item.pointer("/item/arguments"))?;
+    let mut urls = Vec::new();
+    for key in ["open", "click", "find"] {
+        if let Some(arr) = args.get(key).and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(r) = entry.get("ref_id").and_then(Value::as_str)
+                    && (r.starts_with("https://") || r.starts_with("http://"))
+                {
+                    urls.push(r.to_owned());
+                }
+            }
+        }
+    }
+    if urls.len() == 1 { urls.pop() } else { None }
+}
+
+/// For an `mcpServer/elicitation/request` that is Codex's approval prompt for
+/// one MCP tool call, returns `(server, tool)` from `serverName` and
+/// `_meta.tool_name`. Any other elicitation returns `None`: it is a real
+/// request for user input, not a tool-call approval.
+pub fn mcp_tool_approval(params: &Value) -> Option<(String, String)> {
+    if params
+        .pointer("/_meta/codex_approval_kind")
+        .and_then(Value::as_str)
+        != Some(MCP_TOOL_CALL_APPROVAL)
+    {
+        return None;
+    }
+    let server = str_field(params, &["/serverName"])?;
+    let tool = str_field(params, &["/_meta/tool_name"])?;
+    Some((server, tool))
+}
+
+/// Maps a Codex approval request to the [`ToolCheck::name`] Atrium uses for
+/// it and the call id the request itself carries. `None` means the request
+/// is not a tool-call approval (an unknown method, or an MCP elicitation that
+/// asks the user for input).
+pub fn approval_request(method: &str, params: &Value) -> Option<(String, Option<String>)> {
+    let (name, id_field) = match method {
+        "item/commandExecution/requestApproval" => ("commandExecution".to_owned(), "itemId"),
+        "item/fileChange/requestApproval" => ("fileChange".to_owned(), "itemId"),
+        "item/permissions/requestApproval" => {
+            ("item/permissions/requestApproval".to_owned(), "itemId")
+        }
+        ELICITATION_METHOD => {
+            let (server, tool) = mcp_tool_approval(params)?;
+            // The request carries no item id (`x3-mcp.jsonl`); see `find_mcp_call`.
+            (format!("{MCP_NAME_PREFIX}{server}/{tool}"), "itemId")
+        }
+        "execCommandApproval" => ("execCommandApproval".to_owned(), "callId"),
+        "applyPatchApproval" => ("applyPatchApproval".to_owned(), "callId"),
+        _ => return None,
+    };
+    let pointer = format!("/{id_field}");
+    let call_id = str_field(params, &[pointer.as_str(), "/itemId"]);
+    Some((name, call_id))
+}
+
+/// Ties an MCP tool-call approval to its `mcpToolCall` item. Codex 0.167.2
+/// sends `item/started` for the call just before the approval, and the
+/// approval carries no item id, only `serverName`, `_meta.tool_name` and
+/// `_meta.tool_params` (`x3-mcp.jsonl`). Returns the id of the one in-progress
+/// item with the same server, tool and arguments; `None` when there is no
+/// such item or more than one.
+pub fn find_mcp_call<'a>(
+    params: &Value,
+    items: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Option<String> {
+    let (server, tool) = mcp_tool_approval(params)?;
+    let tool_params = params.pointer("/_meta/tool_params");
+    let mut found: Option<String> = None;
+    for (id, item) in items {
+        if item.get("type").and_then(Value::as_str) != Some("mcpToolCall")
+            || item.get("status").and_then(Value::as_str) != Some("inProgress")
+            || item.get("server").and_then(Value::as_str) != Some(server.as_str())
+            || item.get("tool").and_then(Value::as_str) != Some(tool.as_str())
+        {
+            continue;
+        }
+        if let Some(expected) = tool_params
+            && item.get("arguments") != Some(expected)
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(id.clone());
+    }
+    found
 }
 
 /// Classifies a `fileChange` item or approval payload as `Delete`, `Move`, or `Edit`.
@@ -122,7 +254,8 @@ pub fn tool_title(item: &Value, item_type: &str) -> Option<String> {
                 (None, None) => None,
             }
         }
-        "mcpServer/elicitation/request" => {
+        name if name.starts_with(MCP_NAME_PREFIX) => Some(name.to_owned()),
+        ELICITATION_METHOD => {
             str_field(item, &["/serverName", "/server"]).map(|s| format!("mcp:{s}/elicitation"))
         }
         "webSearch" => str_field(item, &["/query", "/url", "/item/query", "/item/url"]),
@@ -166,6 +299,10 @@ pub fn tool_subject(name: &str, payload: &Value, fallback_cwd: &str) -> ToolSubj
             },
             None => ToolSubject::Unknown,
         },
+        "mcpToolCall" if is_web_access(payload) => match web_access_url(payload) {
+            Some(url) => ToolSubject::Fetch { url },
+            None => ToolSubject::Unknown,
+        },
         "mcpToolCall" => {
             let server = str_field(payload, &["/server", "/item/server"]);
             let tool = str_field(payload, &["/tool", "/item/tool"]);
@@ -174,11 +311,10 @@ pub fn tool_subject(name: &str, payload: &Value, fallback_cwd: &str) -> ToolSubj
                 _ => ToolSubject::Unknown,
             }
         }
-        "mcpServer/elicitation/request" => match str_field(payload, &["/serverName", "/server"]) {
-            Some(server) => ToolSubject::Mcp {
-                server,
-                tool: "elicitation".to_owned(),
-            },
+        // An MCP tool-call approval: the subject comes from the request's own
+        // fields, never from parsing the name (a tool name may contain '/').
+        name if name.starts_with(MCP_NAME_PREFIX) => match mcp_tool_approval(payload) {
+            Some((server, tool)) => ToolSubject::Mcp { server, tool },
             None => ToolSubject::Unknown,
         },
         "webSearch" => match str_field(payload, &["/url", "/item/url"]) {

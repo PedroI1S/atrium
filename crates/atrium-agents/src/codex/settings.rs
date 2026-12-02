@@ -14,6 +14,20 @@ pub struct Inspection {
     pub sources: Vec<ConfigSource>,
     pub reasons: Vec<EnforcementReason>,
     pub active_profile: Option<String>,
+    /// Codex loads execpolicy `.rules` files (or a rules folder it can't
+    /// read). An `allow` prefix rule runs matching commands without an
+    /// approval request (`fixtures/agents/codex/x3-rules`).
+    pub exec_rules: bool,
+}
+
+impl Inspection {
+    /// Hooks outside Atrium may run: a hooks file with entries, a config or
+    /// profile that enables hooks, or a plugin that ships hooks.
+    pub fn external_hooks(&self) -> bool {
+        self.reasons
+            .iter()
+            .any(|r| r.code == ReasonCode::ExternalHooks)
+    }
 }
 
 /// Inputs to configuration inspection.
@@ -216,6 +230,7 @@ fn inspect_rules_dir(out: &mut Inspection, dir: &Path, env: &[(String, String)])
         Ok(rd) => rd,
         Err(e) if e.kind() == ErrorKind::NotFound => return,
         Err(_) => {
+            out.exec_rules = true;
             out.sources.push(ConfigSource {
                 kind: ConfigSourceKind::Other,
                 path: display_path(dir, env),
@@ -232,6 +247,7 @@ fn inspect_rules_dir(out: &mut Inspection, dir: &Path, env: &[(String, String)])
         .collect();
     paths.sort();
     for path in paths {
+        out.exec_rules = true;
         let sha = fs::read(&path).ok().map(|b| sha256_hex(&b));
         out.sources.push(ConfigSource {
             kind: ConfigSourceKind::Other,
@@ -686,6 +702,8 @@ mod tests {
         assert_eq!(rule_src.kind, ConfigSourceKind::Other);
         assert!(!rule_src.inspected);
         assert!(rule_src.sha256.is_some());
+        assert!(i.exec_rules, "a .rules file under $CODEX_HOME/rules");
+        assert!(i.external_hooks(), "a plugin that ships hooks.json");
 
         let plugin_src = i
             .sources

@@ -9,6 +9,6 @@ pub mod tools;
 pub use adapter::{CodexAdapter, CodexOptions, TESTED_VERSIONS, process_args, thread_params};
 pub use normalizer::CodexNormalizer;
 pub use tools::{
-    extract_command_line, file_change_kind, file_change_paths, tool_check, tool_kind, tool_subject,
-    tool_title,
+    approval_request, extract_command_line, file_change_kind, file_change_paths, find_mcp_call,
+    is_web_access, mcp_tool_approval, tool_check, tool_kind, tool_subject, tool_title,
 };

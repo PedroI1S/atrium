@@ -23,7 +23,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
 
-use super::normalizer::{CodexNormalizer, DEADLINE_INTERRUPT, DEADLINE_RECORD_TOO_LARGE, coverage};
+use super::normalizer::{
+    CodexNormalizer, DEADLINE_INTERRUPT, DEADLINE_RECORD_TOO_LARGE, LaunchFacts, coverage_for,
+};
 use super::settings::{self, InspectInput};
 use super::tools;
 use crate::{
@@ -67,6 +69,16 @@ pub struct CodexOptions {
     pub user_dir: Option<PathBuf>,
     /// Optional fixture / telemetry tap receiving every raw [`AdapterInput`].
     pub tap: Option<InputTap>,
+    /// Live probes only (`codex-record`): replaces the `approvalPolicy` that
+    /// `thread/start` derives from [`PermissionPolicy`], e.g. a granular
+    /// policy object. The handshake then expects Codex to report this value,
+    /// and the descriptor claims no provider gating for it.
+    pub approval_policy: Option<Value>,
+    /// Live probes only (`codex-record`): sends
+    /// `collaborationMode: {mode, settings}` with every `turn/start`, e.g.
+    /// `"plan"`, the mode the X2 `request_user_input` probe needs. The
+    /// settings' model is the session's model, or the one Codex reported.
+    pub collaboration_mode: Option<String>,
 }
 
 impl std::fmt::Debug for CodexOptions {
@@ -78,6 +90,8 @@ impl std::fmt::Debug for CodexOptions {
             .field("withdraw_timeout", &self.withdraw_timeout)
             .field("user_dir", &self.user_dir)
             .field("tap", &self.tap.as_ref().map(|_| ".."))
+            .field("approval_policy", &self.approval_policy)
+            .field("collaboration_mode", &self.collaboration_mode)
             .finish()
     }
 }
@@ -172,20 +186,34 @@ fn normalize_sandbox_name(s: &str) -> &str {
     }
 }
 
-fn verify_effective_policy(permissions: PermissionPolicy, result: &Value) -> Result<(), String> {
+fn verify_effective_policy(
+    permissions: PermissionPolicy,
+    approval_override: Option<&Value>,
+    result: &Value,
+) -> Result<(), String> {
     let (expected_sandbox, expected_approval) = expected_thread_policy(permissions);
-    let actual_approval = result
-        .get("approvalPolicy")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            format!(
-                "codex thread response omitted or non-string approvalPolicy (expected '{expected_approval}')"
-            )
-        })?;
-    if actual_approval != expected_approval {
-        return Err(format!(
-            "codex effective approvalPolicy mismatch: requested '{expected_approval}', got '{actual_approval}'"
-        ));
+    if let Some(expected) = approval_override {
+        let actual = result.get("approvalPolicy");
+        if actual != Some(expected) {
+            return Err(format!(
+                "codex effective approvalPolicy mismatch: requested {expected}, got {}",
+                actual.map_or_else(|| "nothing".to_owned(), Value::to_string)
+            ));
+        }
+    } else {
+        let actual_approval = result
+            .get("approvalPolicy")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "codex thread response omitted or non-string approvalPolicy (expected '{expected_approval}')"
+                )
+            })?;
+        if actual_approval != expected_approval {
+            return Err(format!(
+                "codex effective approvalPolicy mismatch: requested '{expected_approval}', got '{actual_approval}'"
+            ));
+        }
     }
     let sandbox_raw = result
         .pointer("/sandbox/type")
@@ -344,6 +372,7 @@ fn build_descriptor(
         args: &opts.extra_args,
         user_dir: user_dir_str.as_deref(),
     });
+    let facts = launch_facts(config, opts, &inspect);
     let mut reasons = inspect.reasons;
     if gate_failed {
         reasons.push(EnforcementReason {
@@ -358,10 +387,26 @@ fn build_descriptor(
         Provider::Codex,
         cli_version,
         version_tested,
-        coverage(),
+        coverage_for(facts),
         inspect.sources,
         reasons,
     )
+}
+
+/// What this launch does to Codex's own gating: the permission policy's
+/// `approvalPolicy`, a probe's override, `.rules` and hooks found on disk.
+fn launch_facts(
+    config: &SessionConfig,
+    opts: &CodexOptions,
+    inspect: &settings::Inspection,
+) -> LaunchFacts {
+    let (_, approval) = expected_thread_policy(config.permissions);
+    LaunchFacts {
+        never_asks: opts.approval_policy.is_none() && approval == "never",
+        custom_approval_policy: opts.approval_policy.is_some(),
+        exec_rules: inspect.exec_rules,
+        external_hooks: inspect.external_hooks(),
+    }
 }
 
 // ---- transport & session runtime ----
@@ -1034,7 +1079,10 @@ impl Driver {
         } else {
             "thread/start"
         };
-        let params = thread_params(&self.config);
+        let mut params = thread_params(&self.config);
+        if let Some(policy) = &self.options.approval_policy {
+            params["approvalPolicy"] = policy.clone();
+        }
         self.write_value(&json!({
             "id": "atrium-thread",
             "method": method,
@@ -1111,7 +1159,13 @@ impl Driver {
                             parsed
                                 .as_ref()
                                 .and_then(|v| v.get("result"))
-                                .map(|res| verify_effective_policy(self.config.permissions, res))
+                                .map(|res| {
+                                    verify_effective_policy(
+                                        self.config.permissions,
+                                        self.options.approval_policy.as_ref(),
+                                        res,
+                                    )
+                                })
                                 .unwrap_or_else(|| {
                                     Err("codex thread response missing result object".into())
                                 })
@@ -1385,7 +1439,7 @@ impl Driver {
                     self.forget_native(&native);
                 }
             }
-            "turn/completed" => {
+            "turn/completed" if ends_root_turn(&self.norm, v) => {
                 self.interrupt_deadline = None;
                 self.clear_requests();
                 self.dispatch_next();
@@ -1429,7 +1483,15 @@ impl Driver {
             return;
         }
 
-        let Some((name, call_id)) = approval_method_name(method, params) else {
+        if method == tools::ELICITATION_METHOD && tools::mcp_tool_approval(params).is_none() {
+            // A real MCP elicitation (a server asking the user for input), not
+            // Codex's approval prompt for a tool call. Atrium can't answer it
+            // yet, so it declines without asking the gate or the user.
+            self.decline_server_request(id_val, method);
+            return;
+        }
+
+        let Some((name, mut call_id)) = tools::approval_request(method, params) else {
             // Unsupported server request: answer with JSON-RPC Method not found error cleanly.
             self.write_value(&json!({
                 "id": id_val,
@@ -1440,6 +1502,9 @@ impl Driver {
             }));
             return;
         };
+        if call_id.is_none() && method == tools::ELICITATION_METHOD {
+            call_id = tools::find_mcp_call(params, &self.items);
+        }
 
         let mut payload = params.clone();
         if let Some(id) = call_id.as_deref()
@@ -1952,15 +2017,23 @@ impl Driver {
             return;
         };
         self.turn_seq += 1;
-        let effort = self.config.effort.as_deref();
+        let model = self
+            .config
+            .model
+            .clone()
+            .filter(|m| !m.is_empty())
+            .or_else(|| self.norm.model().map(str::to_owned));
+        let params = turn_params(
+            &thread_id,
+            &text,
+            self.config.effort.as_deref(),
+            self.options.collaboration_mode.as_deref(),
+            model.as_deref(),
+        );
         self.write_value(&json!({
             "id": format!("atrium-turn-{}", self.turn_seq),
             "method": "turn/start",
-            "params": {
-                "threadId": thread_id,
-                "input": [{ "type": "text", "text": text }],
-                "effort": effort,
-            }
+            "params": params,
         }));
     }
 
@@ -2241,23 +2314,39 @@ fn id_key(v: &Value) -> String {
     }
 }
 
-fn approval_method_name(method: &str, params: &Value) -> Option<(String, Option<String>)> {
-    let (name, id_field) = match method {
-        "item/commandExecution/requestApproval" => ("commandExecution", "itemId"),
-        "item/fileChange/requestApproval" => ("fileChange", "itemId"),
-        "item/permissions/requestApproval" => ("item/permissions/requestApproval", "itemId"),
-        "mcpServer/elicitation/request" => ("mcpServer/elicitation/request", "elicitationId"),
-        "execCommandApproval" => ("execCommandApproval", "callId"),
-        "applyPatchApproval" => ("applyPatchApproval", "callId"),
-        _ => return None,
-    };
-    let cid = params
-        .get(id_field)
-        .or_else(|| params.get("itemId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    Some((name.to_owned(), cid))
+/// Whether a provider line, already fed to the normalizer, completes the
+/// session's root turn. A subagent's `turn/completed` (another thread, with
+/// a `rootTurnId` that isn't its own id) must not clear the root turn's
+/// requests or dispatch the next queued message (`x1-subagent.jsonl`).
+fn ends_root_turn(norm: &CodexNormalizer, v: &Value) -> bool {
+    v.get("method").and_then(Value::as_str) == Some("turn/completed")
+        && !norm.is_subagent_event(&v["params"])
+}
+
+/// `turn/start` parameters for one queued message.
+fn turn_params(
+    thread_id: &str,
+    text: &str,
+    effort: Option<&str>,
+    collaboration_mode: Option<&str>,
+    model: Option<&str>,
+) -> Value {
+    let mut params = json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": text }],
+        "effort": effort,
+    });
+    if let Some(mode) = collaboration_mode {
+        params["collaborationMode"] = json!({
+            "mode": mode,
+            "settings": {
+                "model": model,
+                "reasoning_effort": effort,
+                "developer_instructions": null,
+            }
+        });
+    }
+    params
 }
 
 fn build_question_response(questions: &Value, answers: &[QuestionAnswer]) -> Value {

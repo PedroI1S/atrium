@@ -28,61 +28,124 @@ pub const DEADLINE_RECORD_TOO_LARGE: &str = "record_too_large";
 /// Deadline emitted by the adapter when an interrupt goes unhonoured.
 pub const DEADLINE_INTERRUPT: &str = "interrupt";
 
-/// Default Codex coverage vector shared between `probe`, `start`, and offline
-/// fixture normalization.
+const EVIDENCE_DIR: &str = "fixtures/agents/codex/";
+
+/// The classes Codex 0.167.2 sends as shell commands, each with the recorded
+/// fixture where Codex asked first and a deny blocked it. Under Atrium's own
+/// launch (`approvalPolicy: "untrusted"`), reads, edits, deletes, moves and
+/// searches all arrive as `commandExecution` (`x1-*`).
+const SHELL_GATED: [(ToolClass, &str); 6] = [
+    (ToolClass::Read, "gate-deny"),
+    (ToolClass::Edit, "x1-edit"),
+    (ToolClass::Delete, "x1-delete"),
+    (ToolClass::Move, "x1-move"),
+    (ToolClass::Search, "x1-search"),
+    (ToolClass::Execute, "gate-deny-execute"),
+];
+
+/// What a Codex launch does to provider gating, as `build_descriptor` sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchFacts {
+    /// `approvalPolicy: "never"` (`PermissionPolicy::FullAccess`): Codex sends
+    /// no approval request at all (`probe-fullaccess`).
+    pub never_asks: bool,
+    /// `thread/start`'s `approvalPolicy` was overridden (recorder probes
+    /// only): nothing about gating is verified for it.
+    pub custom_approval_policy: bool,
+    /// Execpolicy `.rules` files are loaded: an `allow` prefix rule runs the
+    /// commands it covers with no approval request (`x3-rules`).
+    pub exec_rules: bool,
+    /// Hooks outside Atrium may run. Their effect on approvals is not
+    /// verified: the probe's hook never ran (`x3-hooks`).
+    pub external_hooks: bool,
+}
+
+fn class_coverage(class: ToolClass, coverage: Coverage, evidence: Option<&str>) -> ClassCoverage {
+    ClassCoverage {
+        class,
+        coverage,
+        evidence: evidence.map(|e| format!("{EVIDENCE_DIR}{e}")),
+    }
+}
+
+/// Coverage under Atrium's own Codex launch (`untrusted` approvals, no
+/// `.rules`, no hooks). Used by offline fixture normalization when a
+/// recording carries no descriptor.
 pub fn coverage() -> Vec<ClassCoverage> {
-    vec![
-        ClassCoverage {
-            class: ToolClass::Read,
-            coverage: Coverage::ProviderGated,
-            evidence: Some("fixtures/agents/codex/gate-deny".into()),
-        },
-        ClassCoverage {
-            class: ToolClass::Edit,
-            coverage: Coverage::Unknown,
-            evidence: None,
-        },
-        ClassCoverage {
-            class: ToolClass::Delete,
-            coverage: Coverage::Unknown,
-            evidence: None,
-        },
-        ClassCoverage {
-            class: ToolClass::Move,
-            coverage: Coverage::Unknown,
-            evidence: None,
-        },
-        ClassCoverage {
-            class: ToolClass::Search,
-            coverage: Coverage::Unknown,
-            evidence: None,
-        },
-        ClassCoverage {
-            class: ToolClass::Execute,
-            coverage: Coverage::ProviderGated,
-            evidence: Some("fixtures/agents/codex/gate-deny-execute".into()),
-        },
-        ClassCoverage {
-            class: ToolClass::Fetch,
-            coverage: Coverage::NotIntercepted,
-            evidence: None,
-        },
-        ClassCoverage {
-            class: ToolClass::Mcp,
-            coverage: Coverage::Unknown,
-            evidence: None,
-        },
-        ClassCoverage {
-            class: ToolClass::Subagent,
-            coverage: Coverage::NotIntercepted,
-            evidence: None,
-        },
-        ClassCoverage {
-            class: ToolClass::ProviderSpecific,
-            coverage: Coverage::Unknown,
-            evidence: None,
-        },
-    ]
+    coverage_for(LaunchFacts::default())
+}
+
+/// Coverage for one launch. When a class has several entries, the weakest
+/// one counts (`EnforcementDescriptor::evaluate`); a caveat entry comes first
+/// so the reason names it.
+pub fn coverage_for(facts: LaunchFacts) -> Vec<ClassCoverage> {
+    let mut out = Vec::new();
+    for (class, evidence) in SHELL_GATED {
+        push_gated(&mut out, facts, class, evidence, true);
+    }
+    out.push(class_coverage(
+        ToolClass::Fetch,
+        Coverage::NotIntercepted,
+        Some("x1-fetch"),
+    ));
+    // User-configured MCP servers: Codex asks through
+    // `mcpServer/elicitation/request` before the call, and a decline blocks it.
+    push_gated(&mut out, facts, ToolClass::Mcp, "x3-mcp", false);
+    out.push(class_coverage(
+        ToolClass::Subagent,
+        Coverage::NotIntercepted,
+        Some("x1-subagent"),
+    ));
+    out.push(class_coverage(
+        ToolClass::ProviderSpecific,
+        Coverage::Unknown,
+        None,
+    ));
+    out
+}
+
+/// Pushes the entries for one class Codex asks about under `untrusted`.
+/// `shell` classes arrive as `commandExecution`, which `.rules` can bypass.
+fn push_gated(
+    out: &mut Vec<ClassCoverage>,
+    facts: LaunchFacts,
+    class: ToolClass,
+    evidence: &str,
+    shell: bool,
+) {
+    if facts.never_asks {
+        // `"never"` suppresses every command and file request. MCP under
+        // `"never"` was not recorded, so it stays Unknown.
+        if shell {
+            out.push(class_coverage(
+                class,
+                Coverage::NotIntercepted,
+                Some("probe-fullaccess"),
+            ));
+        } else {
+            out.push(class_coverage(class, Coverage::Unknown, None));
+        }
+        return;
+    }
+    if facts.custom_approval_policy {
+        out.push(class_coverage(class, Coverage::Unknown, None));
+        return;
+    }
+    if facts.external_hooks {
+        out.push(class_coverage(class, Coverage::Unknown, Some("x3-hooks")));
+    }
+    if facts.exec_rules && shell {
+        out.push(class_coverage(
+            class,
+            Coverage::NotIntercepted,
+            Some("x3-rules"),
+        ));
+    }
+    out.push(class_coverage(
+        class,
+        Coverage::ProviderGated,
+        Some(evidence),
+    ));
 }
 
 fn default_enforcement(cli_version: Option<String>) -> EnforcementDescriptor {
@@ -215,6 +278,10 @@ pub struct CodexNormalizer {
 
     held: Vec<AgentEvent>,
     stderr_tail: VecDeque<String>,
+
+    /// Threads Codex spawned as subagents of the session's root thread,
+    /// learned from a `turn/started` whose `rootTurnId` is another turn.
+    child_threads: HashSet<String>,
 }
 
 impl CodexNormalizer {
@@ -240,6 +307,36 @@ impl CodexNormalizer {
 
     pub fn native_session_id(&self) -> Option<&str> {
         self.init.as_ref().map(|i| i.thread_id.as_str())
+    }
+
+    /// The model Codex reported for the thread, if any.
+    pub fn model(&self) -> Option<&str> {
+        self.init.as_ref().and_then(|i| i.model.as_deref())
+    }
+
+    /// Whether a notification's `params` belong to a subagent's thread rather
+    /// than the session's root thread. In `x1-subagent.jsonl`, the child's
+    /// `turn/started` and `turn/completed` carry the child's own `threadId`
+    /// and a `turn.rootTurnId` that is the root turn's id, not their own.
+    /// Codex never sends a completion for a child turn on the root thread.
+    pub fn is_subagent_event(&self, params: &Value) -> bool {
+        let root = self
+            .init
+            .as_ref()
+            .map(|i| i.thread_id.as_str())
+            .filter(|t| !t.is_empty());
+        let thread = params.get("threadId").and_then(Value::as_str);
+        if thread.is_some() && thread == root {
+            return false;
+        }
+        if let Some(turn) = params.get("turn")
+            && let Some(id) = turn.get("id").and_then(Value::as_str)
+            && let Some(root_turn) = turn.get("rootTurnId").and_then(Value::as_str)
+            && id != root_turn
+        {
+            return true;
+        }
+        thread.is_some_and(|t| self.child_threads.contains(t))
     }
 
     pub fn wants_end(&self) -> bool {
@@ -408,6 +505,20 @@ impl CodexNormalizer {
         raw: &Value,
         out: &mut Vec<AgentEvent>,
     ) {
+        if self.is_subagent_event(params) {
+            if method == "turn/started"
+                && let Some(thread) = params.get("threadId").and_then(Value::as_str)
+            {
+                self.child_threads.insert(thread.to_owned());
+            }
+            if subagent_scoped(method, params) {
+                // A subagent's turn lifecycle, text, plan, usage and errors
+                // stay with the subagent: its result reaches the root turn
+                // through the root's own items. Its tool calls (and their
+                // approvals) still show in the root turn below.
+                return;
+            }
+        }
         match method {
             "thread/started" => {
                 if self.init.is_none()
@@ -568,7 +679,25 @@ impl CodexNormalizer {
             return;
         }
 
-        let Some((name, item_id, mut payload, reason)) = parse_approval_request(method, params)
+        if method == tools::ELICITATION_METHOD && tools::mcp_tool_approval(params).is_none() {
+            // A real MCP elicitation (a server asking the user for input), not
+            // a tool-call approval: the adapter declines it without asking.
+            let server = str_of(params, "serverName").unwrap_or_else(|| "unknown".to_owned());
+            self.emit_or_hold(
+                AgentEvent::Error {
+                    message: diag_line(&format!(
+                        "declined a request for input from MCP server '{server}': Atrium can't answer MCP elicitations yet"
+                    )),
+                    fatal: false,
+                    details: Vec::new(),
+                },
+                out,
+            );
+            return;
+        }
+
+        let Some((name, item_id, mut payload, reason)) =
+            parse_approval_request(method, params, &self.items)
         else {
             self.emit_or_hold(
                 AgentEvent::Unmapped {
@@ -1857,19 +1986,14 @@ fn matches_req(req: &ServerReq, check: &ToolCheck, keys: &[String]) -> bool {
 fn parse_approval_request(
     method: &str,
     params: &Value,
+    items: &HashMap<String, Value>,
 ) -> Option<(String, Option<String>, Value, Option<String>)> {
-    let (name, id_key) = match method {
-        "item/commandExecution/requestApproval" => ("commandExecution", "itemId"),
-        "item/fileChange/requestApproval" => ("fileChange", "itemId"),
-        "item/permissions/requestApproval" => ("item/permissions/requestApproval", "itemId"),
-        "mcpServer/elicitation/request" => ("mcpServer/elicitation/request", "elicitationId"),
-        "execCommandApproval" => ("execCommandApproval", "callId"),
-        "applyPatchApproval" => ("applyPatchApproval", "callId"),
-        _ => return None,
-    };
-    let item_id = str_of(params, id_key).or_else(|| str_of(params, "itemId"));
+    let (name, mut item_id) = tools::approval_request(method, params)?;
+    if item_id.is_none() && method == tools::ELICITATION_METHOD {
+        item_id = tools::find_mcp_call(params, items);
+    }
     let reason = str_of(params, "reason").or_else(|| str_of(params, "message"));
-    Some((name.to_owned(), item_id, params.clone(), reason))
+    Some((name, item_id, params.clone(), reason))
 }
 
 fn parse_questions(val: Option<&Value>) -> Vec<Question> {
@@ -1991,6 +2115,29 @@ fn extract_tool_error(item: &Value) -> Option<String> {
         return Some(err.to_string());
     }
     None
+}
+
+/// Notifications from a subagent's thread that must not touch the root turn:
+/// its turn lifecycle (`turn/completed` would end the root turn, defect 1 of
+/// `reviews/M1-08L-live-codex.md`), its plan, token usage and errors, and its
+/// own messages and reasoning.
+fn subagent_scoped(method: &str, params: &Value) -> bool {
+    match method {
+        "thread/started"
+        | "turn/started"
+        | "turn/completed"
+        | "turn/plan/updated"
+        | "thread/tokenUsage/updated"
+        | "error"
+        | "item/agentMessage/delta"
+        | "item/reasoning/summaryTextDelta"
+        | "item/reasoning/textDelta" => true,
+        "item/started" | "item/completed" => matches!(
+            params.pointer("/item/type").and_then(Value::as_str),
+            Some("agentMessage" | "reasoning" | "userMessage")
+        ),
+        _ => false,
+    }
 }
 
 fn needs_turn(ev: &AgentEvent) -> bool {
