@@ -1259,3 +1259,8 @@ Round 5 moved the fuzz generator's wildcards in protected tree names into the on
 **Decided by rodrigo (driver).** The integrated rev 4 review (D-186) found 4, then 3, then 0 findings (`reviews/rev4-integrated-review-round1.md` to `-round3.md`). P5's rounds 12 and 13 fixed them, and round 13's verification on Linux was green (`reviews/M1-41-rev4-p5-integration-verify-r13.md`). They merged as `246e126`, and the merged code is identical to the verified tree. Rev 4 is complete on `dev`.
 
 rodrigo also gave the go to do whatever M1 work the orchestrator can still do this shift.
+
+## D-188 — 2026-12-02 — rodrigo: merge P5 round 14 (the M1 demo's real-home defect) and M1-46 (CR-M1-44)
+**Decided by rodrigo (driver).**
+- **P5 round 14.** The M1 demo on rodrigo's real home failed at step 2c on `dev` @ `246e126`: in Home, `echo synthetic` was Unread, so it couldn't be remembered. The cause was that a 3,994-folder `~/.gemini` used up the protected-set builder's shared directory-open cap, which left `~/.ssh` unwalked, an AnyTarget gap. The tests missed it because they use small synthetic homes. Round 14 gives the hard-link member walks their own aggregate caps (D-145 rule 2). Integrated review round 4 approved, the verification was green, and the M1 demo passed 27/27 on the real home. Merged as `0e61623`, identical to the verified tree.
+- **M1-46.** CR-M1-44 moves `ClaudeOptions::withdraw_timeout` to a public option and removes the hidden builder. Codex approved it and the verification was green. Merged as `fee151a`.
