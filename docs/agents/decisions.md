@@ -1295,3 +1295,11 @@ Codex review round 2 approved with no findings, and the verification was green. 
 
 ## D-192 — 2026-12-02 — rodrigo: raise the spelling fuzz's time bound (N21)
 **Decided by rodrigo (driver):** "aumente o tempo de tolerância". The `adversarial_fuzz` test `random_spellings_of_sensitive_paths_are_always_hard_denied` had a 40 s debug-build bound that failed at 42.9 s under ordinary load (N21). It becomes 120 s (M1-50, written by the orchestrator, test-only). The other wall-clock bounds are unchanged. The 60 s bound on the same file's hostile-lines fuzz has not failed.
+
+## D-193 — 2026-12-02 — rodrigo: merge M1-48, M1-49 and M1-50
+**Decided by rodrigo (driver).** All three were approved by Codex with no findings and verified green on Linux (`reviews/M1-48-*`, `M1-49-*`, `M1-50-*`).
+- **M1-48 (N20):** the export dialog starts in the last export folder or home, never the cwd. After a taken name it reopens in the same folder with a free name, and the success toast names the taken file. rodrigo retested round 2 on KDE. macOS was written but not compiled: Pedro compiles it and repeats the dialog check.
+- **M1-49 (X3):** the recorder trusts the probe hook the way Codex records a review. The `x3-hooks` live run shows the hook running before the approval request, so hooks stay Unknown for the gated classes.
+- **M1-50 (N21, D-192):** the spelling fuzz bound goes from 40 s to 120 s.
+
+Merged as `f44a8c2`, `314c0ef` and `73cf620`. The final combined `dev` verification follows.
