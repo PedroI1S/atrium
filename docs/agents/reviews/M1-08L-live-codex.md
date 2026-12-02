@@ -53,3 +53,18 @@ The orchestrator ran the probes in `fixtures/agents/codex/LIVE.md` against a rea
 - a native `fileChange` denial and the `grantRoot` decline path;
 - granular policy options;
 - whether `approvalPolicy:"untrusted"` in `thread/start` will survive, now that the `-c` key is rejected.
+
+## Addendum 2026-12-02: why the `x3-hooks` hook never ran (orchestrator diagnosis)
+**Cause: Codex 0.167.2 runs only trusted hooks, and the probe's hook is untrusted.**
+- `codex features list` shows `hooks` as stable and on, so the feature flag is not the cause.
+- The binary carries the message "hooks need review before they can run". It stores approvals in `config.toml` as `hooks.state."<key>".trusted_hash` (also `trusted_content_hash`).
+- The app-server has `hooks/list`, whose `HooksListEntry` carries `trustStatus` (`HookTrustStatus`) and `currentHash`.
+- **The deciding check:** `hooks/list` against the kept probe `CODEX_HOME` returns the recorder's `PreToolUse` hook with `"enabled": true`, `"source": "user"`, `"matcher": null` and **`"trustStatus": "untrusted"`**. Codex skips it silently. There is no error and no `hook/started` notification.
+
+**What it means for Atrium:**
+- A user's `hooks.json` added outside Codex's own review does nothing until it is reviewed in Codex. Codex's own UI lists such hooks, and the app-server has a config write for the trust.
+- Trusted user hooks do run. So M1-47's descriptor is still right to mark the gated classes Unknown when hooks are present. It could be sharpened by asking `hooks/list` and counting only trusted, enabled hooks. That would be a follow-up, not a gate blocker.
+
+**To verify X3's hook row live:** the recorder's `HooksProbe` must also write the trust into the isolated `config.toml`: `[hooks.state."<key>"] trusted_hash = "<currentHash>"`, with the key and hash from `hooks/list`. Alternatively, it can trust the hook through the app-server's config write before the turn. Then rerun `--keep x3-hooks` and check `hook-ran.txt` and the `hook/started`/`hook/completed` notifications.
+
+The scratch homes, which held copies of `auth.json`, were deleted after the check. The rerun's fixture changes were discarded.
