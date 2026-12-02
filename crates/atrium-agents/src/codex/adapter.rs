@@ -2447,3 +2447,96 @@ where
         .ok()
         .and_then(Result::ok)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture;
+
+    fn fixture_lines(name: &str) -> Vec<fixture::FixtureLine> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/agents/codex")
+            .join(format!("{name}.jsonl"));
+        fixture::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// Feeds a recording to a normalizer the way the driver does, and returns
+    /// the stdout lines on which the driver would end the root turn.
+    fn root_turn_ends(name: &str) -> (Vec<Value>, Vec<Value>) {
+        let mut norm = CodexNormalizer::new();
+        let mut ends = Vec::new();
+        let mut completions = Vec::new();
+        for line in fixture_lines(name) {
+            let _ = norm.on_input(&line.input);
+            if let AdapterInput::Stdout { line } = &line.input
+                && let Ok(v) = serde_json::from_str::<Value>(line)
+                && v.get("method").and_then(Value::as_str) == Some("turn/completed")
+            {
+                if ends_root_turn(&norm, &v) {
+                    ends.push(v.clone());
+                }
+                completions.push(v);
+            }
+        }
+        (ends, completions)
+    }
+
+    #[test]
+    fn a_subagent_turn_completed_does_not_end_the_root_turn() {
+        // x1-subagent: the only `turn/completed` is the child's (its turn's
+        // `rootTurnId` is the root turn, not itself).
+        let (ends, completions) = root_turn_ends("x1-subagent");
+        assert_eq!(completions.len(), 1);
+        let turn = &completions[0]["params"]["turn"];
+        assert_ne!(turn["id"], turn["rootTurnId"]);
+        assert!(ends.is_empty(), "{ends:?}");
+    }
+
+    #[test]
+    fn the_root_turn_completed_still_ends_the_turn() {
+        // x3-mcp: one root turn, whose `rootTurnId` is its own id.
+        let (ends, completions) = root_turn_ends("x3-mcp");
+        assert_eq!(completions.len(), 1);
+        let turn = &completions[0]["params"]["turn"];
+        assert_eq!(turn["id"], turn["rootTurnId"]);
+        assert_eq!(ends.len(), 1);
+    }
+
+    #[test]
+    fn turn_params_carry_the_collaboration_mode_only_when_asked() {
+        let plain = turn_params("t1", "hi", None, None, Some("gpt-5"));
+        assert!(plain.get("collaborationMode").is_none());
+        assert_eq!(plain["threadId"], "t1");
+        assert_eq!(plain["input"][0]["text"], "hi");
+
+        let plan = turn_params("t1", "hi", Some("high"), Some("plan"), Some("gpt-5"));
+        assert_eq!(plan["collaborationMode"]["mode"], "plan");
+        assert_eq!(plan["collaborationMode"]["settings"]["model"], "gpt-5");
+        assert_eq!(
+            plan["collaborationMode"]["settings"]["reasoning_effort"],
+            "high"
+        );
+    }
+
+    #[test]
+    fn an_approval_policy_override_is_what_the_handshake_expects() {
+        let granular = json!({ "granular": { "rules": true } });
+        let result = json!({
+            "approvalPolicy": granular,
+            "sandbox": { "type": "readOnly" },
+        });
+        assert!(
+            verify_effective_policy(PermissionPolicy::ReadOnly, Some(&granular), &result).is_ok()
+        );
+        assert!(verify_effective_policy(PermissionPolicy::ReadOnly, None, &result).is_err());
+        let untrusted = json!({
+            "approvalPolicy": "untrusted",
+            "sandbox": { "type": "readOnly" },
+        });
+        assert!(
+            verify_effective_policy(PermissionPolicy::ReadOnly, Some(&granular), &untrusted)
+                .is_err()
+        );
+        assert!(verify_effective_policy(PermissionPolicy::ReadOnly, None, &untrusted).is_ok());
+    }
+}

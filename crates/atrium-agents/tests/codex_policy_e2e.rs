@@ -1,21 +1,28 @@
 #![doc = "End-to-end tests wiring codex::tools::tool_check and CodexAdapter into atrium_core::policy::SessionGate."]
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use atrium_agents::codex::{CodexAdapter, CodexOptions, tools};
+use atrium_agents::fixture;
 use atrium_agents::{
-    AgentAdapter, ApprovalTicket, BoxFuture, GateDecision, PermissionPolicy, Session,
+    AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, GateDecision, PermissionPolicy, Session,
     SessionConfig, ToolCheck, ToolGate, Transport,
 };
 use atrium_core::policy::{RulesSource, SessionGate, SessionGateConfig};
 use atrium_core::{ApprovalLedger, Binding, LedgerError, RequestKey};
-use atrium_protocol::agent::{AgentEvent, ApprovalDecision, Provider, SessionCommand, ToolStatus};
-use atrium_protocol::policy::{Preset, RememberScope, Rule, RuleId};
+use atrium_protocol::agent::{
+    AgentEvent, ApprovalDecision, Provider, SessionCommand, ToolKind, ToolStatus,
+};
+use atrium_protocol::policy::{
+    Preset, RememberScope, Rule, RuleDecision, RuleId, RuleMatcher, RuleOrigin, RuleScope,
+    ToolSubject,
+};
 use atrium_protocol::thread::ThreadId;
-use serde_json::json;
+use serde_json::{Value, json};
 
 struct MemLedger {
     seq: AtomicUsize,
@@ -91,6 +98,28 @@ impl RulesSource for NoRules {
     }
 }
 
+struct FixedRules(Vec<Rule>);
+impl RulesSource for FixedRules {
+    fn snapshot(&self) -> BoxFuture<'_, Option<(u64, Vec<Rule>)>> {
+        let rules = self.0.clone();
+        Box::pin(async move { Some((1, rules)) })
+    }
+}
+
+fn mcp_rule(id: &str, tool_name: &str, decision: RuleDecision) -> Rule {
+    Rule {
+        id: RuleId(id.into()),
+        scope: RuleScope::Global,
+        tool_kind: ToolKind::Mcp,
+        tool_name: Some(tool_name.into()),
+        matcher: RuleMatcher::Any,
+        path_scope: None,
+        decision,
+        origin: RuleOrigin::Settings,
+        created_at_ms: 0,
+    }
+}
+
 struct Layout {
     root: PathBuf,
     home: PathBuf,
@@ -115,6 +144,23 @@ impl Layout {
             home: fs::canonicalize(&home).unwrap(),
             cwd: fs::canonicalize(&cwd).unwrap(),
         }
+    }
+
+    fn gate_with_rules(&self, preset: Preset, rules: Vec<Rule>) -> Arc<SessionGate> {
+        Arc::new(SessionGate::new(
+            SessionGateConfig {
+                thread: ThreadId("th-e2e".into()),
+                incarnation: 0,
+                cwd: self.cwd.clone(),
+                home: self.home.clone(),
+                atrium_data_paths: Vec::new(),
+                atrium_protected_paths: Vec::new(),
+                preset,
+                provider: Provider::Codex,
+            },
+            MemLedger::new(),
+            Arc::new(FixedRules(rules)),
+        ))
     }
 
     fn gate(&self, preset: Preset) -> Arc<SessionGate> {
@@ -446,4 +492,83 @@ async fn hard_deny_command_is_blocked_end_to_end_without_asking() {
         matches!(e, AgentEvent::SessionEnded { .. })
     })
     .await;
+}
+
+/// The check the adapter builds for `x3-mcp.jsonl`'s recorded MCP tool-call
+/// approval: the request, plus the `mcpToolCall` item started just before it.
+fn x3_mcp_check(cwd: &str) -> ToolCheck {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/agents/codex")
+        .join("x3-mcp.jsonl");
+    let lines = fixture::read(&path).expect("x3-mcp fixture");
+    let stdout: Vec<Value> = lines
+        .iter()
+        .filter_map(|l| match &l.input {
+            AdapterInput::Stdout { line } => serde_json::from_str(line).ok(),
+            _ => None,
+        })
+        .collect();
+    let request_idx = stdout
+        .iter()
+        .position(|v| {
+            v.get("method").and_then(Value::as_str) == Some("mcpServer/elicitation/request")
+                && v.get("id").is_some_and(|id| !id.is_null())
+        })
+        .expect("elicitation request");
+    let params = stdout[request_idx]["params"].clone();
+    let item = stdout[..request_idx]
+        .iter()
+        .filter(|v| v.get("method").and_then(Value::as_str) == Some("item/started"))
+        .map(|v| v["params"]["item"].clone())
+        .find(|i| i.get("type").and_then(Value::as_str) == Some("mcpToolCall"))
+        .expect("mcpToolCall item");
+    let item_id = item["id"].as_str().unwrap().to_owned();
+    let (name, _) = tools::approval_request("mcpServer/elicitation/request", &params)
+        .expect("a tool-call approval");
+    let items = HashMap::from([(item_id, item.clone())]);
+    let call_id = tools::find_mcp_call(&params, &items);
+    let mut payload = params;
+    payload["item"] = item;
+    tools::tool_check(call_id, name, &payload, cwd, 1)
+}
+
+#[tokio::test]
+async fn a_rule_on_the_recorded_mcp_tool_matches_its_approval() {
+    let layout = Layout::new("mcp-rule");
+    let cwd = layout.cwd.display().to_string();
+    let check = x3_mcp_check(&cwd);
+    // x3-mcp asked about server `probe`, `_meta.tool_name` `ping`.
+    assert_eq!(check.name, "mcp:probe/ping");
+    assert_eq!(
+        check.subject,
+        ToolSubject::Mcp {
+            server: "probe".into(),
+            tool: "ping".into(),
+        }
+    );
+
+    // A deny rule on `mcp:probe/ping` matches.
+    let gate = layout.gate_with_rules(
+        Preset::Home,
+        vec![mcp_rule("deny-ping", "mcp:probe/ping", RuleDecision::Deny)],
+    );
+    assert!(
+        matches!(gate.check(&check).await, GateDecision::Deny { .. }),
+        "a deny rule on mcp:probe/ping must match the recorded approval"
+    );
+
+    // A rule on another tool of the same server doesn't, and neither does one
+    // on the old name every elicitation shared.
+    let gate = layout.gate_with_rules(
+        Preset::Home,
+        vec![
+            mcp_rule("deny-other", "mcp:probe/other", RuleDecision::Deny),
+            mcp_rule(
+                "deny-elicitation",
+                "mcpServer/elicitation/request",
+                RuleDecision::Deny,
+            ),
+        ],
+    );
+    assert!(matches!(gate.check(&check).await, GateDecision::Ask { .. }));
 }
