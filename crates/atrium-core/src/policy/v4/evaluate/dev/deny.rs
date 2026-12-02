@@ -51,6 +51,10 @@ pub(super) struct Analysis {
     pub(super) cwd_unknown: bool,
     /// Bigger than the checker takes on (line bytes, commands, words, paths).
     pub(super) overflow: bool,
+    /// The overflow is `dev`'s structural "too large" (more than `MAX_USES`
+    /// uses or `MAX_PATHS` paths; `Walk::structural`), not an expansion it
+    /// couldn't bound.
+    pub(super) structural: bool,
     /// Text the raw-string checks run on.
     pub(super) raw: Vec<String>,
     /// The starting directory of a command.
@@ -839,6 +843,7 @@ pub(super) fn analyze_search(
 
 fn finish(mut a: Analysis, walk: Walk, m: &mut ComputeBudget) -> Analysis {
     a.overflow |= walk.overflow;
+    a.structural |= walk.structural;
     a.unit_cwd = walk.unit_cwd;
     a.cwd_unknown = walk.unknown;
     a.uses = walk.uses;
@@ -997,6 +1002,7 @@ pub(super) fn analyze_line_kept(
             raw: a.raw,
             start: a.start,
             unbounded_unknown_dangerous: a.unbounded_unknown_dangerous,
+            structural: a.structural,
             ..Analysis::default()
         }
     } else {

@@ -334,14 +334,17 @@ pub(crate) fn evaluate_call_exhausted(
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
     reason: ExhaustReason,
+    budget: &mut ComputeBudget,
 ) -> CallEvaluation {
-    let mut budget = ComputeBudget::with_default_limits();
+    // the call's own budget, as spent by the failed build (integrated
+    // review 1, finding 3): a hit already found stands, exhaustion creates
+    // none, and the Deny reserve still finds a winning Deny
     let mut seed = CallOutcome::default();
     seed.parts.push(PartResult {
         part: PartId::WholeCall,
         outcome: PartOutcome::Exhausted(reason),
     });
-    evaluate_call_seeded(input, rules, protected, resolver, &mut budget, seed)
+    evaluate_call_seeded(input, rules, protected, resolver, budget, seed)
 }
 
 fn evaluate_call_seeded(
@@ -352,6 +355,9 @@ fn evaluate_call_seeded(
     budget: &mut ComputeBudget,
     seed: CallOutcome,
 ) -> CallEvaluation {
+    // the Deny reserve, from this budget (a caller that reserved before
+    // building the protected set keeps that one)
+    budget.reserve_for_deny();
     let mut fs_caps = FsCaps::with_default_limits();
     let folds = protected.folds;
     let mut outcome = seed;
@@ -536,6 +542,25 @@ fn evaluate_command(
         }
     }
     outcome.parts.extend(parsed.outcomes);
+
+    // §1 step 1, §8: the structural `MAX_USES` cap on the command's uses
+    // (operand words and redirect targets), as on `dev` (integrated review
+    // 1, finding 2). Counted on the exact model's units, so a brace or
+    // variant expansion the best-effort pass reads doesn't count here.
+    // (Charged first; a spent budget is recorded by the steps below.)
+    let _ = budget.charge(parsed.units.len() as u64 + 1);
+    let uses = parsed
+        .units
+        .iter()
+        .map(|u| u.argv.len().saturating_sub(1) + u.redirects.len())
+        .fold(0usize, usize::saturating_add);
+    if uses > limits::MAX_USES {
+        outcome.parts.push(PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::TooLarge(Cap::Uses),
+        });
+        return finalize_too_large(std::mem::take(outcome));
+    }
 
     // Resolve optional per-call `cwd` override relative to `protected.cwd`.
     let mut effective_start_cwd: Vec<u8> = protected.cwd.clone();
@@ -1753,16 +1778,23 @@ fn evaluate_fetch(
 }
 
 fn strip_file_url(url: &str) -> Option<String> {
-    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://") {
-        &url[7..]
+    // prefixes compared on bytes, so a multibyte character right after one
+    // is never split (integrated review 1, finding 4); each prefix is ASCII,
+    // so the slice after a match starts on a char boundary
+    let has_prefix = |s: &str, p: &str| {
+        s.as_bytes()
+            .get(..p.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
+    };
+    let rest = if has_prefix(url, "file://") {
+        &url["file://".len()..]
     } else {
         return None;
     };
-    let path = if rest.len() >= 9
-        && rest[..9].eq_ignore_ascii_case("localhost")
-        && (rest.len() == 9 || rest.as_bytes()[9] == b'/')
+    let path = if has_prefix(rest, "localhost")
+        && matches!(rest.as_bytes().get(9), None | Some(b'/'))
     {
-        &rest[9..]
+        &rest["localhost".len()..]
     } else {
         rest
     };
@@ -2132,8 +2164,9 @@ fn evaluate_rules_reserving_deny(
             Err(e) => caused = Some(e),
         }
     }
-    let mut reserve = ComputeBudget::with_default_limits();
-    let mut second = ComputeBudget::with_default_limits();
+    // capacity set aside from the call's own budget at its start, not fresh
+    // budgets (integrated review 1, finding 3)
+    let (mut reserve, mut second) = budget.take_deny_reserve();
     let deny = deny_past_exhaustion(ctx, rules, &mut reserve, &mut second);
     (
         RuleCoverage {
