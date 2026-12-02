@@ -1289,3 +1289,6 @@ Codex review round 2 approved with no findings, and the verification was green. 
 - a granular policy runs commands without asking, so Atrium must not launch Codex with one.
 
 **Change requests in M1-47's handoff:** a shared MCP rule subject for Claude and Codex, typed question fields for MCP elicitations, and questions that survive the end of their turn.
+
+## D-191 — 2026-12-02 — rodrigo: the Linux save-dialog check is done; fix N20 now (M1-48)
+**Decided by rodrigo (driver).** rodrigo ran the D-140 manual check with `pnpm tauri dev` on KDE. Cancel, Save and picking an existing file all keep the promise: no error, a `0600` file, and the existing file never replaced. The reopened dialog lands in the process's cwd and hides the reason (N20, minor UX). rodrigo chose to fix it before the M1 gate: **M1-48**, with a Sonnet 5.5 writer and a Codex reviewer. rodrigo repeats the existing-file step afterwards.
