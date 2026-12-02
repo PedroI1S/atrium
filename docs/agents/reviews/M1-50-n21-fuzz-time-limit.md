@@ -21,3 +21,7 @@ None.
 ## Test gaps
 
 Runtime tests were not run during this read-only review. The named guards detect targeted performance blowups through fixed time limits; they do not prove asymptotic linearity. No new coverage gaps were introduced.
+
+## Verification (orchestrator, Linux, 2026-12-02)
+
+At `ea49ea9`: fmt, clippy, workspace rc=0.

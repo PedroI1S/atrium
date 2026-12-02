@@ -13,3 +13,7 @@ No new findings in `git diff db5e5ec..HEAD`. The success toast uses the last ref
 ## Test gaps
 
 New tests cover refusal tracking and toast wording. KDE manual confirmation remains pending; macOS remains uncompiled, with no Rust changes this round. Relied on the reported green verification; no files modified.
+
+## Verification (orchestrator, Linux, 2026-12-02)
+
+Round 3 @ `02f113c`: fmt, clippy, workspace rc=0, typecheck, vitest 383/383, build OK. rodrigo's KDE retest on round 2: the dialog reopened with a free name (`teste manual (2).md`), and the missing notice led to round 3.
