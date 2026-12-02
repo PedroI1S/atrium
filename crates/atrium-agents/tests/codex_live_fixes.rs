@@ -972,6 +972,47 @@ fn x3_rules_allow_prefix_caveats_every_shell_class() {
 }
 
 #[test]
+fn x3_granular_ran_a_command_with_no_request() {
+    // The live re-run: Codex accepted and echoed the granular policy, then
+    // ran the command with no approval request and no gate check. A custom
+    // approval policy must therefore never claim ProviderGated.
+    let lines = lines("x3-granular");
+    let start = lines
+        .iter()
+        .filter_map(stdin)
+        .find(|v| method(v) == Some("thread/start"))
+        .expect("thread/start");
+    let sent = start
+        .pointer("/params/approvalPolicy/granular")
+        .and_then(Value::as_object)
+        .expect("granular policy sent");
+    assert!(sent.values().all(|v| v == &Value::Bool(true)));
+    let echoed = lines
+        .iter()
+        .filter_map(stdout)
+        .find(|v| v.get("id").and_then(Value::as_str) == Some("atrium-thread"))
+        .and_then(|v| v.pointer("/result/approvalPolicy").cloned())
+        .expect("thread/start response");
+    assert_eq!(Some(&echoed), start.pointer("/params/approvalPolicy"));
+    assert!(!lines.iter().filter_map(stdout).any(|v| is_request(&v)));
+    assert!(
+        !lines
+            .iter()
+            .any(|l| matches!(l.input, AdapterInput::Gate { .. }))
+    );
+    assert!(lines.iter().filter_map(stdout).any(|v| {
+        method(&v) == Some("item/completed")
+            && v.pointer("/params/item/type").and_then(Value::as_str) == Some("commandExecution")
+            && v.pointer("/params/item/status").and_then(Value::as_str) == Some("completed")
+    }));
+    let cov = coverage_for(LaunchFacts {
+        custom_approval_policy: true,
+        ..LaunchFacts::default()
+    });
+    assert!(cov.iter().all(|c| c.coverage != Coverage::ProviderGated));
+}
+
+#[test]
 fn external_hooks_and_custom_policies_leave_gating_unverified() {
     let hooks = coverage_for(LaunchFacts {
         external_hooks: true,

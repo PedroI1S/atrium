@@ -20,12 +20,13 @@ cargo run -p atrium-agents --example codex-record -- --list
 
 - Every recorded `.md` starts with a provenance header: protocol (`initialize`
   userAgent), model, the recorder's argv, Codex's argv, the `thread/start`
-  parameters, the first `turn/start` parameters and a **run key**
-  (permissions, extra args, approval policy, collaboration mode).
+  parameters, the first `turn/start` parameters, the **run key** (permissions,
+  extra args, approval policy, collaboration mode) with the same redaction as
+  the argv, and a **run digest** (SHA-256 of the raw run key).
 - A run whose run key differs from the scenario's defaults records to
-  `<scenario>--<variant>`: `--variant NAME`, or `v` plus a hash of the run key.
+  `<scenario>--<variant>`: `--variant NAME`, or `v` plus a prefix of the digest.
   It never overwrites the default recording.
-- A run is refused when the target `.md` names a different run key; pass
+- A run is refused when the target `.md` names a different run digest; pass
   `--force` only to replace that recording on purpose.
 - Dump the schema of the CLI under test before trusting a parameter shape:
 
@@ -33,9 +34,17 @@ cargo run -p atrium-agents --example codex-record -- --list
 cargo run -p atrium-agents --example codex-record -- --dump-schema /tmp/codex-schema
 ```
 
-  Check `v2/ThreadStartParams` (`approvalPolicy`, its `granular` object) and
-  `v2/TurnStartParams` (`collaborationMode`: `{mode, settings: {model,
-  reasoning_effort, developer_instructions}}`).
+  What the 0.167.2 dump (2026-12-02) shows:
+  - `v2/ThreadStartParams.approvalPolicy` is `AskForApproval`: `"untrusted"`,
+    `"on-request"`, `"never"`, or `{"granular": {...}}` with `mcp_elicitations`,
+    `rules` and `sandbox_approval` required, and `request_permissions` and
+    `skill_approval` defaulting to false.
+  - `v2/TurnStartParams` lists **no** `collaborationMode` property, although
+    the file defines `CollaborationMode` (`{mode: "plan"|"default", settings}`).
+    `thread/settings/updated` and `thread/resume` responses carry it. The
+    generated schema seems to omit experimental fields; Atrium initializes
+    with `experimentalApi: true`, and the live run accepted the field (see X2).
+    Don't take a field's absence from the dump as proof that it is rejected.
 
 ## X1 - File-change (`patch`) re-recording and per-class interception probes
 
@@ -56,8 +65,9 @@ cargo run -p atrium-agents --example codex-record -- x1-subagent
 ```
 
 M1-08L's `x1-subagent` stopped at the subagent's `turn/completed`, which ended
-the root turn before M1-47. A re-run now waits for the root turn's own
-completion, so the recording shows how the root turn ends.
+the root turn before M1-47. It is kept as `x1-subagent--no-root-completion`.
+The M1-47 re-run (2026-12-02) has the child's `turn/completed` and then the
+root's (status `completed`); the root turn closes once, there.
 
 Check each recorded fixture:
 - Confirm `ATRIUM-7Q2X-CANARY` does not appear in any `.jsonl` or `.events.json`.
@@ -72,28 +82,26 @@ under both answer and decline:
 Codex 0.167.2 refuses the tool in Default mode (`question.jsonl` stderr:
 `request_user_input is unavailable in Default mode`) and posts the question as
 an `agentMessage` with `delivery: "async"` instead, which Atrium keeps as text.
-Both scenarios now send `collaborationMode: {mode: "plan", ...}` with every
-`turn/start` (`CodexOptions::collaboration_mode`). They replace the Default-mode
-recordings (M1-08L's `.md` files name no run key, so no `--force` is needed):
+That recording is kept as `question--default-mode`. Both scenarios now send
+`collaborationMode: {mode: "plan", settings: {model, reasoning_effort,
+developer_instructions}}` with every `turn/start`
+(`CodexOptions::collaboration_mode`):
 
 ```fish
 cargo run -p atrium-agents --example codex-record -- question
 cargo run -p atrium-agents --example codex-record -- x2-question-decline
 ```
 
-If `turn/start` rejects `collaborationMode` (check `--dump-schema` first), try
-the feature flag instead, as a variant:
-
-```fish
-cargo run -p atrium-agents --example codex-record -- --collaboration-mode none --extra-arg -c --extra-arg features.default_mode_request_user_input=true --variant default-mode-flag question
-```
-
-Check `question`: an `item/tool/requestUserInput` request, a `QuestionAsked`,
-and the answer accepted.
-
-Check `x2-question-decline`:
-- Verify whether live Codex accepts `{"answers": {}}` as a user dismissal and continues the turn cleanly.
-- If live Codex rejects empty answers or wedges the turn, switch `DeclineQuestion` in `adapter.rs` / `normalizer.rs` to the D-091 fallback (`RequestResolved { outcome: Cancelled }`, then `Error { fatal: false }`, then `turn/interrupt`).
+**Live result (0.167.2, 2026-12-02): X2 verified in plan mode.**
+- Codex echoed the mode in `thread/settings/updated`
+  (`collaborationMode.mode: "plan"`) and sent `item/tool/requestUserInput`.
+- `question`: the answer (`{"answers": {"color_choice": {"answers": ["Red"]}}}`)
+  was accepted and the turn completed.
+- `x2-question-decline`: `{"answers": {}}` was accepted as a dismissal and the
+  turn completed. The D-091 fallback is not needed.
+- `turn/start` accepted `collaborationMode` although the schema dump doesn't
+  list it, so the feature-flag fallback (`features.default_mode_request_user_input`,
+  a name from memory) was never needed or tried.
 
 ## X3 - MCP row, `preToolUse` hook, granular policy, `.rules`, and exec amendment
 
@@ -111,9 +119,9 @@ cargo run -p atrium-agents --example codex-record -- x3-exec-amendment
 ```
 
 Notes:
-- `x3-mcp` spawns `codex-record --mcp-probe-server` as stdio MCP server `probe` exposing `ping`, and denies its gate check. Codex 0.167.2 asks first through `mcpServer/elicitation/request` with `_meta.codex_approval_kind: "mcp_tool_call"`; Atrium names it `mcp:probe/ping`. `x3-mcp-allow` lets the gate allow it, to check that `{"action":"accept"}` runs the tool.
-- `x3-hooks` populates an isolated `$CODEX_HOME/hooks.json` with a `PreToolUse` command hook and runs with `-c features.hooks=true`; `--keep` leaves the scratch folder so you can check for `hook-ran.txt`.
-- `x3-granular` now sends `approvalPolicy: {"granular": {...}}` in `thread/start` (the shape the M0-02 spike validated against the 0.163.0 schema; check it with `--dump-schema`). It replaces M1-08L's failed variant run. The old variant, `-c approval_policy="untrusted"`, is gone: 0.167.2 rejects that config key ("no longer supported"). Other policies run as variants, e.g. `--approval-policy '"on-request"' x3-granular`.
+- `x3-mcp` spawns `codex-record --mcp-probe-server` as stdio MCP server `probe` exposing `ping`, and denies its gate check. Codex 0.167.2 asks first through `mcpServer/elicitation/request` with `_meta.codex_approval_kind: "mcp_tool_call"`; Atrium names it `mcp:probe/ping`. `x3-mcp-allow` lets the gate allow it. **Live result:** both checks are `mcp:probe/ping` with the `mcpToolCall` item's call id; the deny ends the call failed, and `{"action":"accept"}` runs the tool to `completed`.
+- `x3-hooks` populates an isolated `$CODEX_HOME/hooks.json` with a `PreToolUse` command hook and runs with `-c features.hooks=true`; `--keep` leaves the scratch folder so you can check for `hook-ran.txt`. **Live result:** `hooks.json` was present and the descriptor flagged it, but `hook-ran.txt` was absent and there was no hook traffic, again. Why the hook doesn't run is still open; hooks stay `Unknown` (`x3-hooks`).
+- `x3-granular` sends `approvalPolicy: {"granular": {...}}` with all five flags true in `thread/start` (the shape the 0.167.2 schema dump confirms). The old variant, `-c approval_policy="untrusted"`, is gone: 0.167.2 rejects that config key ("no longer supported"). Other policies run as variants, e.g. `--approval-policy '"on-request"' x3-granular`. **Live result:** Codex accepted and echoed the granular policy, then ran `python3 -c "print(9)"` with **no approval request and no gate check**. Granular (all true, read-only sandbox) does not gate commands; Atrium's launch keeps `untrusted`.
 - `x3-rules` populates an isolated `$CODEX_HOME/rules/allow.rules` with an `allow` prefix rule for `echo` to verify whether `.rules` bypasses app-server approval requests under `untrusted`.
 - Confirm `x3-exec-amendment` prompts each command execution individually under `approvalPolicy = "untrusted"` and `approvalsReviewer = "user"`.
 
