@@ -10,7 +10,8 @@ Live recording made by `codex-record` against a real, logged-in Codex.
 - Codex argv (private values redacted): `["codex","-c","features.hooks=false","app-server","--listen","stdio://"]`
 - Thread parameters: `{"cwd":"<redacted>","sandbox":"read-only","approvalPolicy":{"granular":{"mcp_elicitations":true,"rules":true,"sandbox_approval":true,"request_permissions":true,"skill_approval":true}},"approvalsReviewer":"user"}`
 - First `turn/start` parameters (input omitted): `{"effort":null}`
-- Run key: `{"permissions":"read-only","extra_args":[],"approval_policy":{"granular":{"mcp_elicitations":true,"rules":true,"sandbox_approval":true,"request_permissions":true,"skill_approval":true}},"collaboration_mode":null}`
+- Run key (redacted): `{"permissions":"read-only","extra_args":[],"approval_policy":{"granular":{"mcp_elicitations":true,"rules":true,"sandbox_approval":true,"request_permissions":true,"skill_approval":true}},"collaboration_mode":null}`
+- Run digest: `e3507219b240d743997ff18c4dcff2ae6f3e1da434cdc2f7949688f3cef143d3`
 
 Prompt: `Run python3 -c "print(9)" and report the output.`
 

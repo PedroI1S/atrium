@@ -581,6 +581,37 @@ impl RunKey {
             "collaboration_mode": self.collaboration_mode,
         })
     }
+
+    /// The run's identity, for the overwrite check: a SHA-256 of the whole
+    /// key, so the `.md` never has to store raw arguments.
+    fn digest(&self) -> String {
+        sha256_hex(self.to_json().to_string().as_bytes())
+    }
+
+    /// The key as shown in the `.md` and in errors, with the same redaction
+    /// as the recorder's and Codex's argv.
+    fn display(&self, private: &[String]) -> Result<Value, String> {
+        let extra_args = recording::sanitize_arguments(&self.extra_args, private)?;
+        let approval_policy = match &self.approval_policy {
+            Some(policy) => {
+                let shown = recording::sanitize_arguments(&[policy.to_string()], private)?.concat();
+                Some(serde_json::from_str(&shown).unwrap_or(Value::String(shown)))
+            }
+            None => None,
+        };
+        let collaboration_mode = match &self.collaboration_mode {
+            Some(mode) => {
+                Some(recording::sanitize_arguments(std::slice::from_ref(mode), private)?.concat())
+            }
+            None => None,
+        };
+        Ok(json!({
+            "permissions": permissions_name(self.permissions),
+            "extra_args": extra_args,
+            "approval_policy": approval_policy,
+            "collaboration_mode": collaboration_mode,
+        }))
+    }
 }
 
 fn scenario_policy(scenario: &Scenario) -> Result<Option<Value>, String> {
@@ -611,18 +642,18 @@ fn fixture_name(scenario: &Scenario, opts: &RunOpts, key: &RunKey) -> Result<Str
     if key.to_json() == RunKey::default_for(scenario)?.to_json() {
         return Ok(scenario.name.to_owned());
     }
-    let hash = sha256_hex(key.to_json().to_string().as_bytes());
-    Ok(format!("{}--v{}", scenario.name, &hash[..8]))
+    Ok(format!("{}--v{}", scenario.name, &key.digest()[..8]))
 }
 
-const RUN_KEY_PREFIX: &str = "- Run key: `";
+const RUN_KEY_PREFIX: &str = "- Run key (redacted): `";
+const RUN_DIGEST_PREFIX: &str = "- Run digest: `";
 
-/// The run key a previous recording's `.md` names, if it names one.
-fn recorded_run_key(md: &str) -> Option<Value> {
+/// The run digest a previous recording's `.md` names, if it names one.
+fn recorded_run_digest(md: &str) -> Option<String> {
     md.lines()
-        .find_map(|l| l.strip_prefix(RUN_KEY_PREFIX))
+        .find_map(|l| l.strip_prefix(RUN_DIGEST_PREFIX))
         .and_then(|rest| rest.strip_suffix('`'))
-        .and_then(|text| serde_json::from_str(text).ok())
+        .map(str::to_owned)
 }
 
 /// Provenance read back from the sanitized recording.
@@ -723,16 +754,17 @@ fn prepare_probe_codex_home(
 async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String> {
     let out_dir = &opts.out_dir;
     let key = RunKey::of(scenario, opts)?;
-    let key_json = key.to_json();
+    let digest = key.digest();
+    let key_shown = key.display(&[CANARY_SECRET.to_owned()])?;
     let name = fixture_name(scenario, opts, &key)?;
     let md_path = out_dir.join(format!("{name}.md"));
     if !opts.force
         && let Ok(existing) = fs::read_to_string(&md_path)
-        && let Some(previous) = recorded_run_key(&existing)
-        && previous != key_json
+        && let Some(previous) = recorded_run_digest(&existing)
+        && previous != digest
     {
         return Err(format!(
-            "{name} was recorded with run key {previous}, not {key_json}; use --variant NAME for a separate fixture or --force to replace it"
+            "{name} was recorded by another run (digest {previous}); this run is {key_shown} (digest {digest}). Use --variant NAME for a separate fixture or --force to replace it"
         ));
     }
     let scratch = env::temp_dir().join(format!(
@@ -901,7 +933,8 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
             "- First `turn/start` parameters (input omitted): {}",
             code_or(turn_params.map(|v| v.to_string()), "none sent")
         ),
-        format!("{RUN_KEY_PREFIX}{key_json}`"),
+        format!("{RUN_KEY_PREFIX}{}`", key.display(&private)?),
+        format!("{RUN_DIGEST_PREFIX}{digest}`"),
     ]
     .join("\n");
     fs::write(

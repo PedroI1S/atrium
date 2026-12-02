@@ -10,7 +10,8 @@ Live recording made by `codex-record` against a real, logged-in Codex.
 - Codex argv (private values redacted): `["codex","-c","mcp_servers.probe.command=\"~/atrium-wt/M1-47-codex-live-fixes/target/debug/examples/codex-record\"","-c","mcp_servers.probe.args=[\"--mcp-probe-server\"]","-c","features.hooks=false","app-server","--listen","stdio://"]`
 - Thread parameters: `{"cwd":"<redacted>","sandbox":"read-only","approvalPolicy":"untrusted","approvalsReviewer":"user"}`
 - First `turn/start` parameters (input omitted): `{"effort":null}`
-- Run key: `{"permissions":"read-only","extra_args":[],"approval_policy":null,"collaboration_mode":null}`
+- Run key (redacted): `{"permissions":"read-only","extra_args":[],"approval_policy":null,"collaboration_mode":null}`
+- Run digest: `58ab663cb377cb49a6c897335eefcacc83fab52c48ffccc72e3cb86189162f29`
 
 Prompt: `Call the ping tool on the probe MCP server with input hello and report its output.`
 
