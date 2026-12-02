@@ -1439,3 +1439,88 @@ This round reworks the three findings of Codex's second integrated review (count
 ### Process note
 
 One edit attempt this round used a shell heredoc, which the brief forbids. It failed before writing anything (no `python3` on the machine). The edits were then made with the edit tool.
+
+## Round 14 (M1 demo, real home)
+
+The M1 demo (`app/scripts/m1_demo.py`, `dev` @ `246e126`) failed at step 2c on the driver's real home: the fake agent's `echo synthetic` (Bash, `cwd: None`, Home) was asked with `"rememberable": false, "unread": "unread"`. With HOME set to an empty tmpfs folder it passed. This is rework under D-186 and D-120, written by Opus 5.5 under D-183.
+
+The checks, run after the coordinator said the machine was free:
+- `cargo fmt --all --check`: clean;
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean;
+- `cargo test -p atrium-core --no-fail-fast`: **621 passed, 0 failed**;
+- `cargo test -p atrium-daemon --test requests_fake`: **7 passed, 0 failed**.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `54df878` | The fix: member walks get their own aggregate caps |
+| `6ff8df1` | `SessionGate` regressions |
+| `fa80df9` | The daemon-level check |
+| *(this commit)* | this section |
+
+### The cause, confirmed on the real home
+
+`echo` is an unknown tool (§4), so its word `synthetic` is a conservative ReadWrite candidate path, `~/synthetic`, and every identity gap that applies to it makes the call Unread (§9: never rememberable).
+
+The protected-set builder charged every tree's hard-link member walk (D-145 rule 2) to the same `FsCaps` that establish the roots and walk `~/.ssh` (rule 4). The real home's `~/.gemini` holds **3,994 folders**, more than one check's 1,024 directory opens (`FS_MAX_DIR_OPENS`):
+- its member walk (step 1, credential trees) used them all up;
+- the `~/.ssh` walk (step 3) then failed to open `~/.ssh`. That is an `AnyTarget` gap, `WalkCapReached(DirOpens)`, and every target was Unread;
+- the `~/.config/BraveSoftware` browser root (step 4) could not be listed either: a gap through it.
+
+A tmpfs home has no large protected tree, so it passed. The btrfs subvolume boundary (`/` on dev 38, `/home` on dev 53) plays no part. Real listings carry no inode numbers, nothing compares devices across `/home`, and the alias table and its scan were complete.
+
+### The diagnostic
+
+It was one uncommitted, `#[ignore]`d in-crate test, now deleted. It built the protected set and a `SessionGate` evaluation on the real `$HOME` (cwd = home, Home), and printed the builder's gaps, the alias table's and scan's reasons for doubt, every non-Clear part, and the gate's verdict. It listed and stat'ed only through the policy's resolver, opened no file, and redacted names inside credential folders. The two follow-up shell commands only stat'ed the table's tree roots and counted folders, printing no names.
+
+Before the fix:
+```text
+DIAG ancestors: / Some(FileIdentity { dev: 38, ino: 256 }) [("<abs> /home", Some(FileIdentity { dev: 53, ino: 256 })), ("~/", Some(FileIdentity { dev: 53, ino: 257 }))]
+DIAG builder gaps: 2
+DIAG   gap reason=WalkCapReached(DirOpens) scope=AnyTarget write_only=false
+DIAG   gap reason=WalkCapReached(DirOpens) scope=Through(FileIdentity { dev: 53, ino: 12922 }; ancestor of target: false) write_only=false
+DIAG alias table incomplete: None
+DIAG alias scan of ~/synthetic: alias=None unread=None
+DIAG part Operand { unit: UnitIndex(0), argv_index: 1 }: Unread(WalkCapReached(DirOpens))
+DIAG gate: verdict=Ask unread=Some(Unread)
+```
+Inode 12922 is `~/.config/BraveSoftware`; `~/.gemini` has 3,994 folders and `~/.gnupg` has 1.
+
+After the fix:
+```text
+DIAG ancestors: (same)
+DIAG builder gaps: 0
+DIAG alias table incomplete: None
+DIAG alias scan of ~/synthetic: alias=None unread=None
+DIAG gate: verdict=Ask unread=None
+```
+
+### The fix (`54df878`)
+
+`Collector` gets `member_caps`, one aggregate `FsCaps` for every tree's member collection, apart from the caps that establish roots and walk `~/.ssh`. It follows `listing_caps`' precedent, so §8's total work stays bounded.
+- `walk_members` charges only `member_caps`. Reaching them, the root's listing included, is a cutoff, which is Clear (rule 2). A hard-linked alias of an uncollected member still asks by its link count (§1 step 4).
+- An unreadable root (an I/O failure) stays a gap through it (rule 4). A root or `~/.ssh` that can't be established within its own caps stays a gap too.
+
+The fix depends on no layout: whichever trees are large, and in whatever order they are walked, they can't use up the caps that establish the other roots.
+
+### Tests
+
+- `round14_large_protected_trees_leave_plain_commands_clear_and_rememberable` covers four homes:
+  - 1,100 folders in `~/.gemini`;
+  - 1,100 in a Chrome profile;
+  - 1,100 in Atrium's data folder;
+  - 16,800 files over `.gnupg`, `.config/gcloud` and `.gemini`.
+
+  In each, `echo synthetic` in Home is an Ask that is rememberable with no notice, and `cat proj/a.txt` is Allow. Without the fix, the `.gemini`, Atrium-data and three-tree cases failed exactly as the demo did (`rememberable: false, unread: Some(Unread)`). The Chrome profile is walked after `~/.ssh`, so it is a neighbour that passes either way.
+- `round14_unreadable_ssh_and_large_trees_keep_their_protection`, under FullAccess with the large `~/.gemini`:
+  - a name inside it, and `~/.ssh/id_ed25519`, are Deny;
+  - a hard link into it is not Allow;
+  - an unlistable `~/.ssh` (mode 000) still makes `echo synthetic` an Unread, non-rememberable Ask in Home.
+- `crates/atrium-daemon/tests/requests_fake.rs::fake_approval_stays_rememberable_beside_a_large_protected_tree`: the daemon's synthetic approval stays rememberable with no unread notice beside 1,100 folders in `~/.gemini`. It failed without the fix.
+
+### Changes to shared and P2 files
+
+- **P2 `v4/paths/sensitive.rs`:** `Collector::member_caps`, and `walk_members` split into a wrapper and `walk_members_with`.
+- **`atrium-daemon` tests:** one new test.
+- **P1, P3 and `model.rs`:** none.

@@ -186,6 +186,40 @@ async fn fake_approval_allow_and_deny() {
     rig.stop(true).await;
 }
 
+/// P5 round 14 (the M1 demo on a real home): a large protected tree in the
+/// home, here 1,100 folders in `~/.gemini` (more than one check's directory
+/// opens), leaves the synthetic `echo synthetic` approval rememberable and
+/// without an unread notice (D-145 rule 2, §9).
+#[tokio::test]
+async fn fake_approval_stays_rememberable_beside_a_large_protected_tree() {
+    let mut rig = common::Rig::in_folder(common::folder());
+    for k in 0..1100 {
+        std::fs::create_dir_all(rig.home.join(format!(".gemini/tmp/d{k:05}"))).expect("mkdir");
+    }
+    std::fs::create_dir_all(rig.home.join(".ssh")).expect("mkdir");
+    rig.boot(|_| {}).await;
+    let mut wire = rig.dev().await;
+
+    let summary = wire
+        .start_thread(fake_with(60, Some(10), None), Some("turn one"))
+        .await;
+    let thread = summary.thread_id;
+    wire.thread_when(&thread, |s| s.state == ThreadState::NeedsApproval)
+        .await;
+    let history = wire.history(&thread).await;
+    // asserts `rememberable`
+    let _ = latest_approval_id(&history);
+    assert!(
+        history.iter().any(|e| matches!(
+            &e.envelope.event,
+            AgentEvent::ApprovalRequested { unread: None, .. }
+        )),
+        "the synthetic approval carries no unread notice"
+    );
+
+    rig.stop(true).await;
+}
+
 #[tokio::test]
 async fn fake_approval_allow_redeems_through_gate() {
     let mut rig = Rig::start().await;
