@@ -1292,3 +1292,6 @@ Codex review round 2 approved with no findings, and the verification was green. 
 
 ## D-191 — 2026-12-02 — rodrigo: the Linux save-dialog check is done; fix N20 now (M1-48)
 **Decided by rodrigo (driver).** rodrigo ran the D-140 manual check with `pnpm tauri dev` on KDE. Cancel, Save and picking an existing file all keep the promise: no error, a `0600` file, and the existing file never replaced. The reopened dialog lands in the process's cwd and hides the reason (N20, minor UX). rodrigo chose to fix it before the M1 gate: **M1-48**, with a Sonnet 5.5 writer and a Codex reviewer. rodrigo repeats the existing-file step afterwards.
+
+## D-192 — 2026-12-02 — rodrigo: raise the spelling fuzz's time bound (N21)
+**Decided by rodrigo (driver):** "aumente o tempo de tolerância". The `adversarial_fuzz` test `random_spellings_of_sensitive_paths_are_always_hard_denied` had a 40 s debug-build bound that failed at 42.9 s under ordinary load (N21). It becomes 120 s (M1-50, written by the orchestrator, test-only). The other wall-clock bounds are unchanged. The 60 s bound on the same file's hostile-lines fuzz has not failed.

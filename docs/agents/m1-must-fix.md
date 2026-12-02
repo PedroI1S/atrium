@@ -28,6 +28,7 @@ Each row below starts with its state: ✅ done (with evidence), 🟡 in progress
   - `app/src-tauri/src/save.rs` `run_dialog` (Linux) sets only `set_current_name`, never a folder;
   - `pickNewPath` (`app/src/chat/thread-actions.ts`) shows `EXISTS_TEXT` as a toast, which sits behind the modal dialog, and only changes the dialog's title (`…: pick a new name`), which the KDE portal may not show.
   Fix: reopen in the folder of the refused pick (and start the first dialog somewhere sensible, such as the last export folder or `~`); make the reason visible while the dialog is open, for example in the title the portal shows, or by suggesting a free name such as `… (2).md`. Check macOS too.
+- **N21 (minor, test): `adversarial_fuzz` `random_spellings_of_sensitive_paths_are_always_hard_denied`'s 40 s wall-clock bound fails under ordinary load.** It took 42.9 s in M1-49's verification on Linux (2026-12-02), while `pnpm tauri dev` and workers' `cargo check` ran. Quiet runs take about 21–26 s, and it was marginal before (P5 rounds 3–13). The bound only catches a gross blowup; `policy.rs`'s linearity guards catch superlinear growth. rodrigo raised it to 120 s (D-192, M1-50).
 - **Live and manual checks:**
   - M1-08L: the live Codex checks X1–X3;
   - Pedro's macOS benches;
