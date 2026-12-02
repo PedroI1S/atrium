@@ -2516,6 +2516,30 @@ mod tests {
             plan["collaborationMode"]["settings"]["reasoning_effort"],
             "high"
         );
+
+        // The shape Codex itself reports: resume.jsonl's `thread/resume`
+        // response carries `collaborationMode: {mode, settings: {model,
+        // reasoning_effort, developer_instructions}}`.
+        let recorded = fixture_lines("resume")
+            .iter()
+            .find_map(|l| match &l.input {
+                AdapterInput::Stdout { line } => serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|v| v.pointer("/result/collaborationMode").cloned()),
+                _ => None,
+            })
+            .expect("collaborationMode in resume.jsonl");
+        let keys = |v: &Value| -> Vec<String> {
+            let mut k: Vec<String> = v
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            k.sort();
+            k
+        };
+        let sent = &plan["collaborationMode"];
+        assert_eq!(keys(sent), keys(&recorded));
+        assert_eq!(keys(&sent["settings"]), keys(&recorded["settings"]));
     }
 
     #[test]
