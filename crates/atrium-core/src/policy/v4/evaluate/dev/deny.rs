@@ -263,13 +263,16 @@ fn fill_range(set: &mut [bool; 128], lo: u8, hi: u8, m: &mut ComputeBudget) -> O
 /// with its quoting (`item(k)`: the k-th byte between `[` and its closing
 /// `]`, and whether it was written quoted): an unquoted `!`/`^` first
 /// negates; the first member after it is a plain member even when it is
-/// `]` or `-`; `x-y` with an unquoted `-` is a range (its ends may be
-/// quoted); a `-` last is a plain member; quoted bytes are plain members.
-/// `None` (the caller doesn't translate) for what isn't modelled
-/// faithfully: a non-ASCII byte, an unquoted `]` after the first member
-/// (the class would close there), `[:`, a reversed range, and a chained
-/// range (`a-b-d`: the shell and `globset` read it differently; review 9,
-/// finding 1). Each range is charged by its width before it is filled.
+/// `]` or `-`; `x-y` with an unquoted `-` and unquoted ends is a range
+/// (ASCII order: bash 5's default `globasciiranges`); a `-` last is a plain
+/// member; quoted bytes are plain members. `None` (the caller doesn't
+/// translate) for what isn't modelled faithfully: a non-ASCII byte, an
+/// unquoted `]` after the first member (the class would close there), a
+/// `[` followed by `.`, `=` or `:` (collating symbols, equivalence and
+/// character classes; review 10), a range with a quoted end, a reversed
+/// range, and a chained range (`a-b-d`: the shell and `globset` read it
+/// differently; review 9, finding 1). Each range is charged by its width
+/// before it is filled.
 fn shell_class_set(
     len: usize,
     item: impl Fn(usize) -> (u8, bool),
@@ -284,16 +287,24 @@ fn shell_class_set(
     let first = k;
     for j in 0..len {
         let (c, cq) = item(j);
+        // a `[` followed by `.`, `=` or `:` may open a collating symbol
+        // (`[.x.]`), an equivalence class (`[=x=]`) or a character class
+        // (`[:x:]`), whichever way either is quoted: not modelled, so not
+        // translated (review 10)
         if !c.is_ascii()
             || (c == b']' && !cq && j > first)
-            || (c == b'[' && !cq && j + 1 < len && item(j + 1).0 == b':')
+            || (c == b'[' && j + 1 < len && matches!(item(j + 1).0, b'.' | b'=' | b':'))
         {
             return None;
         }
     }
     while k < len {
-        let (c, _) = item(k);
+        let (c, cq) = item(k);
         if k + 2 < len && item(k + 1) == (b'-', false) {
+            // a quoted endpoint: not established how the shell reads it
+            if cq || item(k + 2).1 {
+                return None;
+            }
             fill_range(&mut set, c, item(k + 2).0, m)?;
             k += 3;
             // another unquoted `-` before the end chains the range

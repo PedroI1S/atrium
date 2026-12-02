@@ -828,3 +828,24 @@ fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
     }
     finish();
 }
+
+/// P5 round 11, review 10: a class holding `[.`, `[=` or `[:` isn't
+/// translated. Home has no `.npmrc`, so only the best-effort pass could
+/// name it: `dev`'s reading of `.npmr[c[][..]` misses its `.npmrc` probe,
+/// and the old translation `.npmr[]c[[..]` (one class holding `c`) hit it.
+#[test]
+fn round11_collating_equivalence_and_character_classes_are_not_translated() {
+    let t = Tmp::new();
+    t.write("proj/a.txt", "ordinary");
+    let full = t.gate(Preset::FullAccess, vec![]);
+    let home = t.gate(Preset::Home, vec![]);
+    for line in [
+        "cat .npmr[c[']'[..]",
+        "cat .npmr[c[']'[==]",
+        "cat .npmr[c[']'[:a:]]",
+    ] {
+        allow(&full, line);
+        not_deny(&home, line);
+    }
+    finish();
+}

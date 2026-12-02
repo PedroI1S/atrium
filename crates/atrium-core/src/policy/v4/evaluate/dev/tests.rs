@@ -434,6 +434,13 @@ fn mixed_patterns_keep_ranges_and_stay_linear() {
     // review 8: two quoted `]` can't both lead (`[a']'']']` is not
     // `[]]a]`, whose second `]` closes the class)
     assert_eq!(reading("vault[a]]]", "0000000110"), None);
+    // review 10: `[.`, `[=` and `[:` inside a class aren't translated
+    // (`[c[']'[..]` was emitted as `[]c[[..]`, one class holding `c`)
+    assert_eq!(reading(".npmr[c[][..]", "0000000010000"), None);
+    assert_eq!(reading(".npmr[c[][==]*", "00000000100000"), None);
+    assert_eq!(reading(".npmr[c[][:a:]]*", "0000000010000000"), None);
+    // nor is a range with a quoted end (`[a-'z'']']`)
+    assert_eq!(reading(".npmr[a-z]]*", "000000001100"), None);
     // review 9, finding 1: a chained range (`a-b-d`) isn't translated
     // (`globset` reads it as `a..d`; `[]a-b-d]` would select `.npmrc`)
     assert_eq!(reading(".npmr[a-b-d]]*", "00000000000100"), None);
@@ -475,15 +482,26 @@ fn mixed_patterns_keep_ranges_and_stay_linear() {
 }
 
 /// Review 8: every class of up to four members built from `a`, `-`, `]`,
-/// `!` and `[`, each written quoted or unquoted. Whenever the pass
+/// `!`, `[`, and (review 10) `.`, `=`, `:`, each written quoted or
+/// unquoted. Whenever the pass
 /// translates one, the emitted class, as `globset` itself compiles and
 /// matches it, selects exactly the characters the written class selects as
 /// the shell reads it, over printable ASCII.
 #[test]
 fn class_translation_keeps_membership_exhaustively() {
-    const ALPHABET: &[u8] = b"a-]![";
+    // review 10: `.`, `=` and `:` too, for `[.`, `[=` and `[:`
+    const ALPHABET: &[u8] = b"a-]![.=:";
     // the shell's reading of the written class (contents only)
     let shell = |items: &[(u8, bool)], c: u8| -> Option<bool> {
+        // `[.`, `[=`, `[:` (any quoting) may open a collating symbol, an
+        // equivalence class or a character class: this oracle doesn't read
+        // them, so a translation of such a class fails the test (review 10)
+        if items
+            .windows(2)
+            .any(|w| w[0].0 == b'[' && matches!(w[1].0, b'.' | b'=' | b':'))
+        {
+            return None;
+        }
         let (neg, items) = match items.first() {
             Some((b'!' | b'^', false)) => (true, &items[1..]),
             _ => (false, items),
@@ -558,12 +576,12 @@ fn class_translation_keeps_membership_exhaustively() {
     };
     let mut checked = 0;
     for len in 1..=4u32 {
-        for code in 0..(10usize).pow(len) {
+        for code in 0..(16usize).pow(len) {
             let mut items = vec![];
             let mut c = code;
             for _ in 0..len {
-                items.push((ALPHABET[c % 5], (c / 5) % 2 == 1));
-                c /= 10;
+                items.push((ALPHABET[c % 8], (c / 8) % 2 == 1));
+                c /= 16;
             }
             checked += usize::from(check(&items));
         }
@@ -571,7 +589,7 @@ fn class_translation_keeps_membership_exhaustively() {
     assert!(checked > 100, "{checked}");
     // review 9: longer classes, five to seven members, with ranges and
     // their chains (`a-b-d`), sampled
-    const LONG: &[u8] = b"abd-]![";
+    const LONG: &[u8] = b"abd-]![.=:";
     let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
     let mut next = || {
         seed ^= seed << 13;
