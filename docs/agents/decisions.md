@@ -1251,3 +1251,6 @@ The orchestrator offered three options: (A) fix both in round 10; (B) translate 
 **Decided by rodrigo (driver).** P5 met D-120: Codex review 11 approved with no findings at `e57f750` (`reviews/M1-41-rev4-p5-integration-round11.md`), and round 11's verification on Linux was green (`…-verify-r11.md`). The count under D-155 went 12, 17, 10, 9, 9, 8, 3, 1, 2, 1, 0. It merged cleanly as `e6d61a5`, and the merged code is identical to the verified tree.
 
 Round 5 moved the fuzz generator's wildcards in protected tree names into the on-disk fuzz (`adversarial_fuzz_disk`). The orchestrator asked rodrigo to confirm it together with the merge, and he raised no objection. Rev 4 is now live in `SessionGate`. Still owed before the M1 gate: the integrated rev 4 review (contract §13 step 5, the driver picks the reviewer) and `app/scripts/m1_demo.py`.
+
+## D-186 — 2026-12-02 — rodrigo: the integrated rev 4 review is Codex, run on `dev` after the P5 merge
+**Decided by rodrigo (driver).** Contract §13 step 5 asks for an integrated policy review by Codex of P5 against the whole contract "before the merge". P5 merged first (D-185), so the review runs on `dev` at `e56766f`: Codex GPT-6.1 Sol `high`, read-only (D-124). Its findings go back as rework under D-120, to P5's writer and branch (rebased on `dev`), not to a new task. The M1 gate waits on its approve.
