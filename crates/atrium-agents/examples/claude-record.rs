@@ -607,6 +607,7 @@ async fn drive(s: &Scenario, config: SessionConfig, turns: &[&str]) -> Result<Ru
             .map(|a| a.replace("{scratch}", &config.cwd.display().to_string()))
             .collect(),
         gate_deadline: Duration::from_secs(60),
+        withdraw_timeout: None,
         tap: Some(tap_tx),
     });
     let mut session = adapter

@@ -110,6 +110,10 @@ pub struct ClaudeOptions {
     pub extra_args: Vec<String>,
     /// How long the gate has to answer a call before it is denied.
     pub gate_deadline: Duration,
+    /// Override for how long `drain_withdrawals` waits before detaching slow
+    /// withdrawals in the background (defaults to `gate_deadline`). Bounds only
+    /// the drain; `gate_deadline` itself is unchanged.
+    pub withdraw_timeout: Option<Duration>,
     /// Managed settings files to inspect; `None` = this platform's defaults.
     pub managed_settings: Option<Vec<PathBuf>>,
     /// Receives every [`AdapterInput`] with the time since the session
@@ -123,6 +127,7 @@ impl Default for ClaudeOptions {
             setting_sources: None,
             extra_args: Vec::new(),
             gate_deadline: Duration::from_secs(20),
+            withdraw_timeout: None,
             managed_settings: None,
             tap: None,
         }
@@ -132,23 +137,11 @@ impl Default for ClaudeOptions {
 #[derive(Default)]
 pub struct ClaudeAdapter {
     options: ClaudeOptions,
-    withdraw_timeout: Option<Duration>,
 }
 
 impl ClaudeAdapter {
     pub fn new(options: ClaudeOptions) -> Self {
-        Self {
-            options,
-            withdraw_timeout: None,
-        }
-    }
-
-    /// Override for how long `drain_withdrawals` waits before detaching slow
-    /// withdrawals in the background (defaults to `options.gate_deadline`).
-    #[doc(hidden)]
-    pub fn with_withdraw_timeout(mut self, timeout: Duration) -> Self {
-        self.withdraw_timeout = Some(timeout);
-        self
+        Self { options }
     }
 }
 
@@ -276,7 +269,6 @@ impl AgentAdapter for ClaudeAdapter {
         transport: Transport,
     ) -> BoxFuture<'_, Result<Session, AdapterError>> {
         let options = self.options.clone();
-        let withdraw_timeout = self.withdraw_timeout;
         Box::pin(async move {
             match transport {
                 Transport::Local => {}
@@ -291,7 +283,6 @@ impl AgentAdapter for ClaudeAdapter {
             let mut actor = Actor::new(
                 config,
                 options,
-                withdraw_timeout,
                 inputs,
                 descriptor.clone(),
                 events_tx,
@@ -574,7 +565,6 @@ type HookAsked = (Option<String>, ApprovalTicket, Option<OwnedSemaphorePermit>);
 struct Actor {
     config: SessionConfig,
     options: ClaudeOptions,
-    withdraw_timeout: Option<Duration>,
     gate: Arc<dyn ToolGate>,
     norm: ClaudeNormalizer,
     started: Instant,
@@ -634,13 +624,11 @@ struct Actor {
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl Actor {
-    /// Single construction site for [`Actor`]: takes `withdraw_timeout`
-    /// directly (no post-construction mutation) so callers cannot silently
-    /// drop the override.
+    /// Single construction site for [`Actor`]; the withdraw timeout comes from
+    /// `options.withdraw_timeout`.
     fn new(
         config: SessionConfig,
         options: ClaudeOptions,
-        withdraw_timeout: Option<Duration>,
         inputs: DescriptorInputs,
         descriptor: EnforcementDescriptor,
         events_tx: mpsc::Sender<AgentEventEnvelope>,
@@ -665,7 +653,6 @@ impl Actor {
             gate: config.gate.clone(),
             config,
             options,
-            withdraw_timeout,
             norm: ClaudeNormalizer::new(),
             started: Instant::now(),
             seq: 0,
@@ -1184,8 +1171,11 @@ impl Actor {
                 gate.withdraw(&ticket).await;
             }));
         }
-        let deadline =
-            TokioInstant::now() + self.withdraw_timeout.unwrap_or(self.options.gate_deadline);
+        let deadline = TokioInstant::now()
+            + self
+                .options
+                .withdraw_timeout
+                .unwrap_or(self.options.gate_deadline);
         for handle in handles {
             if timeout_at(deadline, handle).await.is_err() {
                 // Keep unfinished withdrawals running in the background with
@@ -2254,7 +2244,6 @@ mod tests {
         let mut a = Actor::new(
             config,
             ClaudeOptions::default(),
-            None,
             inputs,
             descriptor,
             events_tx,
@@ -2490,11 +2479,11 @@ mod tests {
 
         let adapter = ClaudeAdapter::new(ClaudeOptions {
             gate_deadline,
+            withdraw_timeout: Some(override_timeout),
             ..ClaudeOptions::default()
-        })
-        .with_withdraw_timeout(override_timeout);
+        });
         assert_eq!(adapter.options.gate_deadline, gate_deadline);
-        assert_eq!(adapter.withdraw_timeout, Some(override_timeout));
+        assert_eq!(adapter.options.withdraw_timeout, Some(override_timeout));
 
         // 1. With an explicit `withdraw_timeout`, `drain_withdrawals` stays
         //    pending before `override_timeout` (11 s) and detaches at exact
@@ -2503,7 +2492,7 @@ mod tests {
         let (release_tx, release_rx) = tokio::sync::watch::channel(false);
         let mut a = actor("withdraw-timeout", &[init_line()]);
         a.options.gate_deadline = gate_deadline;
-        a.withdraw_timeout = Some(override_timeout);
+        a.options.withdraw_timeout = Some(override_timeout);
         a.gate = Arc::new(BlockingWithdrawGate {
             started: started.clone(),
             release: release_rx,
@@ -2548,7 +2537,7 @@ mod tests {
         let (release_fb_tx, release_fb_rx) = tokio::sync::watch::channel(false);
         let mut b = actor("withdraw-timeout-fallback", &[init_line()]);
         b.options.gate_deadline = gate_deadline;
-        b.withdraw_timeout = None;
+        b.options.withdraw_timeout = None;
         b.gate = Arc::new(BlockingWithdrawGate {
             started: started_fb.clone(),
             release: release_fb_rx,
@@ -2588,10 +2577,10 @@ mod tests {
         let _ = release_fb_tx.send(true);
     }
 
-    /// Setting `with_withdraw_timeout` before `start()` must reach the running
-    /// `Actor` through the public `AgentAdapter::start` path.
+    /// Setting `ClaudeOptions::withdraw_timeout` before `start()` must reach the
+    /// running `Actor` through the public `AgentAdapter::start` path.
     #[tokio::test]
-    async fn with_withdraw_timeout_propagates_through_start() {
+    async fn withdraw_timeout_option_propagates_through_start() {
         use std::os::unix::fs::PermissionsExt;
 
         struct QuestionBlockingWithdrawGate {
@@ -2683,10 +2672,10 @@ for line in sys.stdin:
 
         let mut session = ClaudeAdapter::new(ClaudeOptions {
             gate_deadline: Duration::from_secs(600),
+            withdraw_timeout: Some(Duration::from_millis(20)),
             managed_settings: Some(vec![]),
             ..ClaudeOptions::default()
         })
-        .with_withdraw_timeout(Duration::from_millis(20))
         .start(config, Transport::Local)
         .await
         .unwrap();
@@ -2723,7 +2712,7 @@ for line in sys.stdin:
         .expect("timed out waiting for gate.withdraw")
         .unwrap();
 
-        // If `with_withdraw_timeout(20 ms)` did not propagate through `start()`,
+        // If `withdraw_timeout: Some(20 ms)` did not propagate through `start()`,
         // `drain_withdrawals` would block the actor loop for `gate_deadline` (600 s)
         // and this shutdown would time out.
         let _ = session.commands.send(SessionCommand::Shutdown).await;
@@ -2851,7 +2840,6 @@ for line in sys.stdin:
                 gate_deadline: Duration::from_millis(20),
                 ..ClaudeOptions::default()
             },
-            None,
             inputs,
             descriptor,
             events_tx,
