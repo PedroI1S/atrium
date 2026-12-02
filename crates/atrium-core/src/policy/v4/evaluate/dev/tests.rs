@@ -434,6 +434,21 @@ fn mixed_patterns_keep_ranges_and_stay_linear() {
     // review 8: two quoted `]` can't both lead (`[a']'']']` is not
     // `[]]a]`, whose second `]` closes the class)
     assert_eq!(reading("vault[a]]]", "0000000110"), None);
+    // review 9, finding 1: a chained range (`a-b-d`) isn't translated
+    // (`globset` reads it as `a..d`; `[]a-b-d]` would select `.npmrc`)
+    assert_eq!(reading(".npmr[a-b-d]]*", "00000000000100"), None);
+    // review 9, finding 2: each range's width is charged before it is
+    // filled; 100 ranges `0-z` are about 15,000 units, so 8,000 run out
+    let text = format!("[{}]*?", "0-z".repeat(100));
+    let mut q = vec![false; text.len()];
+    *q.last_mut().unwrap() = true;
+    let mut tight = ComputeBudget::new(8_000, 1 << 20);
+    assert_eq!(deny::glob_reading(&text, &q, 0, &mut tight), None);
+    assert!(tight.is_exhausted());
+    assert!(matches!(
+        deny::glob_reading(&text, &q, 0, &mut budget()),
+        Some(deny::WordGlob::Mixed(_))
+    ));
     // 8,192 unclosed `[`, a quoted `-` and a `*`: linear and charged
     let n = 8192;
     let text = format!("{}-*", "[".repeat(n));
@@ -484,12 +499,62 @@ fn class_translation_keeps_membership_exhaustively() {
                 }
                 hit |= (x..=y).contains(&c);
                 k += 3;
+                // a chained range: no single reading (review 9)
+                if k + 1 < items.len() && items[k] == (b'-', false) {
+                    return None;
+                }
             } else {
                 hit |= x == c;
                 k += 1;
             }
         }
         Some(hit != neg)
+    };
+    // checks one class; true when the pass translated it
+    let check = |items: &[(u8, bool)]| -> bool {
+        // one class: no unquoted `]` after the first member, which would
+        // close it there (the first after a negation counts too)
+        let first = usize::from(matches!(items[0], (b'!' | b'^', false)));
+        if items
+            .iter()
+            .enumerate()
+            .any(|(j, &(b, q))| b == b']' && !q && j > first)
+        {
+            return false;
+        }
+        let text: String = std::iter::once('[')
+            .chain(items.iter().map(|&(b, _)| char::from(b)))
+            .chain("]*".chars())
+            .collect();
+        let quoted: Vec<bool> = std::iter::once(false)
+            .chain(items.iter().map(|&(_, q)| q))
+            .chain([false, false])
+            .collect();
+        let mut m = budget();
+        let Some(deny::WordGlob::Mixed(p)) = deny::glob_reading(&text, &quoted, 0, &mut m) else {
+            return false;
+        };
+        let class = p.strip_suffix('*').expect("the trailing `*` stays");
+        let g = globset::GlobBuilder::new(class)
+            .literal_separator(true)
+            .build()
+            .unwrap_or_else(|e| panic!("{text:?} {quoted:?} -> {class:?}: {e}"))
+            .compile_matcher();
+        for ch in 0x21u8..0x7f {
+            if ch == b'/' {
+                continue;
+            }
+            let Some(want) = shell(items, ch) else {
+                panic!("{text:?} {quoted:?}: a reversed or chained range was translated");
+            };
+            assert_eq!(
+                g.is_match(char::from(ch).to_string()),
+                want,
+                "{text:?} {quoted:?} -> {class:?} on {:?}",
+                char::from(ch)
+            );
+        }
+        true
     };
     let mut checked = 0;
     for len in 1..=4u32 {
@@ -500,53 +565,32 @@ fn class_translation_keeps_membership_exhaustively() {
                 items.push((ALPHABET[c % 5], (c / 5) % 2 == 1));
                 c /= 10;
             }
-            // one class: no unquoted `]` after the first member, which
-            // would close it there (the first after a negation counts too)
-            let first = usize::from(matches!(items[0], (b'!' | b'^', false)));
-            if items
-                .iter()
-                .enumerate()
-                .any(|(j, &(b, q))| b == b']' && !q && j > first)
-            {
-                continue;
-            }
-            let text: String = std::iter::once('[')
-                .chain(items.iter().map(|&(b, _)| char::from(b)))
-                .chain("]*".chars())
-                .collect();
-            let quoted: Vec<bool> = std::iter::once(false)
-                .chain(items.iter().map(|&(_, q)| q))
-                .chain([false, false])
-                .collect();
-            let mut m = budget();
-            let Some(deny::WordGlob::Mixed(p)) = deny::glob_reading(&text, &quoted, 0, &mut m)
-            else {
-                continue;
-            };
-            let class = p.strip_suffix('*').expect("the trailing `*` stays");
-            let g = globset::GlobBuilder::new(class)
-                .literal_separator(true)
-                .build()
-                .unwrap_or_else(|e| panic!("{text:?} {quoted:?} -> {class:?}: {e}"))
-                .compile_matcher();
-            for ch in 0x21u8..0x7f {
-                if ch == b'/' {
-                    continue;
-                }
-                let Some(want) = shell(&items, ch) else {
-                    panic!("{text:?} {quoted:?}: a reversed range was translated");
-                };
-                assert_eq!(
-                    g.is_match(char::from(ch).to_string()),
-                    want,
-                    "{text:?} {quoted:?} -> {class:?} on {:?}",
-                    char::from(ch)
-                );
-            }
-            checked += 1;
+            checked += usize::from(check(&items));
         }
     }
     assert!(checked > 100, "{checked}");
+    // review 9: longer classes, five to seven members, with ranges and
+    // their chains (`a-b-d`), sampled
+    const LONG: &[u8] = b"abd-]![";
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut long_checked = 0;
+    for _ in 0..30_000 {
+        let len = 5 + (next() % 3) as usize;
+        let items: Vec<(u8, bool)> = (0..len)
+            .map(|_| {
+                let r = next();
+                (LONG[(r % LONG.len() as u64) as usize], (r >> 8) % 3 == 0)
+            })
+            .collect();
+        long_checked += usize::from(check(&items));
+    }
+    assert!(long_checked > 100, "{long_checked}");
 }
 
 /// Review 8's case: Atrium's data folder is `/h/u/vault]a]`. The written

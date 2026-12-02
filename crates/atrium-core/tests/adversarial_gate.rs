@@ -805,6 +805,9 @@ fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
         // review 7, finding 1: `['-'!a]` is `-`, `!` or `a`, not a negated
         // class (moving the `-` last would make it `[!a-]`)
         "cat .npmr['-'!a]",
+        // review 9, finding 1: a chained range isn't translated
+        // (`[]a-b-d]` would read as `a..d` and select `.npmrc`)
+        "cat .npmr[a-b-d']']",
     ] {
         allow(&full, line);
         not_deny(&home, line);

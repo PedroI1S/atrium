@@ -247,30 +247,34 @@ pub(crate) fn glob_reading(
     })
 }
 
-/// The glob for bytes some of which were written quoted: outside a bracket
-/// class each quoted special character is backslash-escaped; inside one
-/// (`globset` doesn't read `\` there) a quoted `-` goes last, a quoted `]`
-/// first, and a quoted `!`/`^` anywhere but first, where each is a plain
-/// member. `None` (then `dev`'s text test applies, so nothing is relaxed)
-/// whenever that move could change what the class matches (review 6,
-/// finding 3): a moved member next to an unquoted `-` (it may be a range's
-/// endpoint, and taking it out may join two others into a new range: `[a-'-'z]`
-/// is not `[a-z-]`), a quoted backslash, or a quoted `]` before a negation.
-///
-/// Linear (review 6, finding 4): each class's closing `]` comes from one
-/// backward pass, every byte is visited once more, and the scratch is
-/// allocated once. All of it is charged first.
-/// The ASCII characters a bracket class selects, from its contents between
-/// `[` and the closing `]` (`item(k)`: the k-th byte and whether it was
-/// written quoted). Read as the shell and `globset` both read an unquoted
-/// class: an unquoted `!`/`^` first negates; the first member (after it) is
-/// a plain member even when it is `]` or `-`; `x-y` with an unquoted `-`
-/// between two members is a range; a `-` last is a plain member. Quoted
-/// bytes are plain members and a quoted `-` makes no range. `None` (the
-/// caller doesn't translate) for what this doesn't model: a non-ASCII
-/// byte, an unquoted `]` after the first member (the class would close
-/// there), `[:` (a character class), or a reversed range.
-fn class_set(len: usize, item: impl Fn(usize) -> (u8, bool)) -> Option<[bool; 128]> {
+/// Marks `lo..=hi` in `set`, charged by its width first (review 9,
+/// finding 2). `None` once the budget is spent, or for a reversed range.
+fn fill_range(set: &mut [bool; 128], lo: u8, hi: u8, m: &mut ComputeBudget) -> Option<()> {
+    if hi < lo || spent(m, usize::from(hi - lo) + 1) {
+        return None;
+    }
+    for x in lo..=hi {
+        set[usize::from(x)] = true;
+    }
+    Some(())
+}
+
+/// The ASCII characters the written class selects, as the shell reads it
+/// with its quoting (`item(k)`: the k-th byte between `[` and its closing
+/// `]`, and whether it was written quoted): an unquoted `!`/`^` first
+/// negates; the first member after it is a plain member even when it is
+/// `]` or `-`; `x-y` with an unquoted `-` is a range (its ends may be
+/// quoted); a `-` last is a plain member; quoted bytes are plain members.
+/// `None` (the caller doesn't translate) for what isn't modelled
+/// faithfully: a non-ASCII byte, an unquoted `]` after the first member
+/// (the class would close there), `[:`, a reversed range, and a chained
+/// range (`a-b-d`: the shell and `globset` read it differently; review 9,
+/// finding 1). Each range is charged by its width before it is filled.
+fn shell_class_set(
+    len: usize,
+    item: impl Fn(usize) -> (u8, bool),
+    m: &mut ComputeBudget,
+) -> Option<[bool; 128]> {
     let mut set = [false; 128];
     let mut k = 0;
     let negated = len > 0 && matches!(item(0), (b'!' | b'^', false));
@@ -290,14 +294,12 @@ fn class_set(len: usize, item: impl Fn(usize) -> (u8, bool)) -> Option<[bool; 12
     while k < len {
         let (c, _) = item(k);
         if k + 2 < len && item(k + 1) == (b'-', false) {
-            let (to, _) = item(k + 2);
-            if to < c {
+            fill_range(&mut set, c, item(k + 2).0, m)?;
+            k += 3;
+            // another unquoted `-` before the end chains the range
+            if k + 1 < len && item(k) == (b'-', false) {
                 return None;
             }
-            for x in c..=to {
-                set[usize::from(x)] = true;
-            }
-            k += 3;
         } else {
             set[usize::from(c)] = true;
             k += 1;
@@ -311,6 +313,89 @@ fn class_set(len: usize, item: impl Fn(usize) -> (u8, bool)) -> Option<[bool; 12
     Some(set)
 }
 
+/// The ASCII characters the emitted class `class` (contents between `[`
+/// and the closing `]`, all unquoted) selects, read the way `globset`
+/// 0.4.21's parser reads it (`glob.rs`, `Parser::parse_class`): `!`/`^`
+/// first negates; the first character after that is a literal even when it
+/// is `]` or `-`; a `-` makes the next character the end of the last range
+/// pushed (so `a-b-d` is one range `a..d`, and a chained end may shrink it);
+/// a `-` right after a pending `-` ends the range at `-`; a pending `-` at
+/// the end is a literal; a reversed range is an error; no escapes inside.
+/// `None` for an error, a `]` after the first character (it would close
+/// the class), a non-ASCII byte, or a spent budget. Each range is charged
+/// by its width before it is filled.
+fn globset_class_set(class: &[u8], m: &mut ComputeBudget) -> Option<[bool; 128]> {
+    if spent_alloc(m, class.len() * 2 + 16) {
+        return None;
+    }
+    let mut ranges: Vec<(u8, u8)> = Vec::with_capacity(class.len() + 1);
+    let mut rest = class;
+    let negated = matches!(rest.first(), Some(b'!' | b'^'));
+    if negated {
+        rest = &rest[1..];
+    }
+    let mut first = true;
+    let mut in_range = false;
+    for &c in rest {
+        if !c.is_ascii() {
+            return None;
+        }
+        match c {
+            b']' if first => ranges.push((b']', b']')),
+            b']' => return None,
+            b'-' if first => ranges.push((b'-', b'-')),
+            b'-' if in_range => {
+                let r = ranges.last_mut()?;
+                r.1 = b'-';
+                if r.1 < r.0 {
+                    return None;
+                }
+                in_range = false;
+            }
+            b'-' => in_range = true,
+            c => {
+                if in_range {
+                    let r = ranges.last_mut()?;
+                    r.1 = c;
+                    if r.1 < r.0 {
+                        return None;
+                    }
+                } else {
+                    ranges.push((c, c));
+                }
+                in_range = false;
+            }
+        }
+        first = false;
+    }
+    if in_range {
+        ranges.push((b'-', b'-'));
+    }
+    let mut set = [false; 128];
+    for (lo, hi) in ranges {
+        fill_range(&mut set, lo, hi, m)?;
+    }
+    if negated {
+        for s in &mut set {
+            *s = !*s;
+        }
+    }
+    Some(set)
+}
+
+/// The glob for bytes some of which were written quoted: outside a bracket
+/// class each quoted special character is backslash-escaped; inside one
+/// (`globset` doesn't read `\` there) a quoted `-` goes last, a quoted `]`
+/// first, and a quoted `!`/`^` anywhere but first, where each is a plain
+/// member. `None` (then `dev`'s text test applies, so nothing is relaxed)
+/// whenever that move could change what the class matches (review 6,
+/// finding 3): a moved member next to an unquoted `-` (it may be a range's
+/// endpoint, and taking it out may join two others into a new range: `[a-'-'z]`
+/// is not `[a-z-]`), a quoted backslash, or a quoted `]` before a negation.
+///
+/// Linear (review 6, finding 4): each class's closing `]` comes from one
+/// backward pass, every byte is visited once more, and the scratch is
+/// allocated once. All of it is charged first.
 fn mixed_pattern(bytes: &[u8], q: &[bool], m: &mut ComputeBudget) -> Option<Vec<u8>> {
     let n = bytes.len();
     // the backward pass, the forward pass, and the moved members' two
@@ -422,8 +507,8 @@ fn mixed_pattern(bytes: &[u8], q: &[bool], m: &mut ComputeBudget) -> Option<Vec<
                 return None;
             }
             let emitted = &out[start + 1..out.len() - 1];
-            let written = class_set(len, |k| (bytes[i + 1 + k], q[i + 1 + k]))?;
-            let read = class_set(emitted.len(), |k| (emitted[k], false))?;
+            let written = shell_class_set(len, |k| (bytes[i + 1 + k], q[i + 1 + k]), m)?;
+            let read = globset_class_set(emitted, m)?;
             if written != read {
                 return None;
             }
