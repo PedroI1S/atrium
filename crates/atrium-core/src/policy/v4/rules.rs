@@ -898,13 +898,15 @@ fn target_unit_index(origin: &TargetOrigin) -> Option<UnitIndex> {
         TargetOrigin::Operand { unit, .. } | TargetOrigin::Redirect { unit, .. } => Some(*unit),
         TargetOrigin::ImplicitCwd { unit } => *unit,
         TargetOrigin::SubjectPath { .. } => None,
-        TargetOrigin::ExpandedFrom { source, .. } => match source {
-            PartId::Unit(u)
-            | PartId::Operand { unit: u, .. }
-            | PartId::Redirect { unit: u, .. } => Some(*u),
-            PartId::Filter { unit } => *unit,
-            PartId::WholeCall | PartId::SubjectPath { .. } | PartId::BestEffortUnit(_) => None,
-        },
+        TargetOrigin::ExpandedFrom { source, .. } | TargetOrigin::Traversed { source } => {
+            match source {
+                PartId::Unit(u)
+                | PartId::Operand { unit: u, .. }
+                | PartId::Redirect { unit: u, .. } => Some(*u),
+                PartId::Filter { unit } => *unit,
+                PartId::WholeCall | PartId::SubjectPath { .. } | PartId::BestEffortUnit(_) => None,
+            }
+        }
     }
 }
 

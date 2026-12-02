@@ -1449,9 +1449,8 @@ pub(crate) fn check_filter_on_root(
                         &entry_full,
                         &protected.cwd,
                         &protected.home,
-                        TargetOrigin::ExpandedFrom {
+                        TargetOrigin::Traversed {
                             source: filter_part.clone(),
-                            variant_only: false,
                         },
                         AccessMode::Read,
                         resolver,
@@ -1920,9 +1919,8 @@ fn walk_followed_links(
                         &child,
                         &protected.cwd,
                         &protected.home,
-                        TargetOrigin::ExpandedFrom {
+                        TargetOrigin::Traversed {
                             source: part.clone(),
-                            variant_only: false,
                         },
                         AccessMode::Read,
                         resolver,

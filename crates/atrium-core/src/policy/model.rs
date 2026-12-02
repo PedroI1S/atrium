@@ -914,7 +914,7 @@ pub(crate) struct RecursiveRootResult {
     pub(crate) multiply_linked_file: bool,
     /// The targets the walk established beyond the root: entries a filter
     /// selected and links it followed, each resolved, with its originating
-    /// root or filter as `ExpandedFrom { source }` (§5, §7; integrated
+    /// root or filter as `Traversed { source }` (§5, §7; integrated
     /// review 1, finding 1). Rules read them as any other target.
     pub(crate) targets: Vec<Target>,
 }
@@ -941,6 +941,13 @@ pub(crate) enum TargetOrigin {
         /// `true` when matched only by a dialect variant (dot-match or
         /// recursive `**`), never by the sh/bash/zsh intersection (§5).
         variant_only: bool,
+    },
+    /// A path a recursive walk established, not a shell expansion: a link it
+    /// followed or an entry a filter selected, with the root or filter it
+    /// came from. Rules and checks read it as any other target, but it never
+    /// feeds the best-effort shell-glob hook (integrated review 2, finding 1).
+    Traversed {
+        source: PartId,
     },
 }
 
