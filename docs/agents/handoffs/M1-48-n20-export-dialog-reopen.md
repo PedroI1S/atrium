@@ -121,3 +121,17 @@ Same commands as round 1: fmt, clippy, `cargo test --workspace --no-fail-fast` (
 
 ### Manual check
 Unchanged from round 1. Add one case if convenient: `env HOME=/nonexistent pnpm tauri dev`, then Export. Expected: the toast "Couldn't open the save dialog: no folder to open the save dialog in…", and no dialog.
+
+## Round 3 (rodrigo's manual retest on Linux/KDE: no visible warning)
+
+TypeScript only; `cargo fmt --all` and `cargo check --workspace --tests` not needed for it, and nothing in Rust changed. No tests or `pnpm` run (D-123).
+
+- KDE's portal doesn't show the dialog title, and a successful export after a taken pick said nothing about it. Now `pickNewPath` returns the saved pick plus `refused`: the **last** refused pick (`{ name, folder }`), or `null` when none was refused.
+- New pure `exportedText(bytes, picked)` builds the success toast, and `exportThread` uses it:
+  - no refusal: unchanged, `Exported 4 KB to <path>` (so the m1 demo's step 9 checks still match);
+  - after a refusal, when the refused pick was in the folder it was finally saved in: `Exported 4 KB to /home/me/Downloads/teste manual (2).md. “teste manual.md” was already in that folder.`;
+  - saved in another folder, or the refused folder is unknown: `… “a.md” was already taken.`
+  I kept the size and the full path from the old toast, and used the app's curly quotes, so the wording differs a little from the example in the message (`Exported as "…": a "…" was already in that folder.`). Say if you want that exact form.
+- Cancel after a refusal still notifies `NOT_EXPORTED_TEXT`; no free name still notifies `NO_FREE_NAME_TEXT`; neither changed.
+- Tests (`thread-actions.test.ts`): "hands back the last refused pick with the saved one, and none when nothing was refused" (two refusals → the second name), "says on success that a name was taken, using the last refused name; an export with no refusal keeps today's text" (all three wordings). The existing tests now expect `refused` on the result (`null` when nothing was refused; the refused pick in the reopen test).
+- Manual check: repeat step 4–6 of the round 1 steps. At step 6 the toast should now read `Exported … to ~/Downloads/teste manual (2).md. “teste manual.md” was already in that folder.`
