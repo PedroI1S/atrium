@@ -1284,3 +1284,40 @@ This round reworks Codex review 9's two findings, under D-184: the driver kept t
 ### Changes to P1, P2 and P3 files
 
 None this round.
+
+## Round 11
+
+This round reworks Codex review 10 (1 finding). Written by Opus 5.5, under D-183. Tests ran only after the orchestrator said its round 10 verification had finished:
+- `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings`: clean;
+- `cargo test -p atrium-core --no-fail-fast`: **612 passed, 0 failed**.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `3f39a64` | Classes holding `[.`, `[=`, `[:` or a quoted range end aren't translated; tests |
+| *(this commit)* | this section |
+
+### Review 10
+
+- **Cause:** `shell_class_set` read the `[.` inside `[c[']'[..]` as two plain members. The translation emitted `.npmr[]c[[..]`, which `globset` reads as one class holding `c`, so it matched `.npmrc`. That was a false HardDeny where `dev`'s reading of `.npmr[c[][..]` misses the probe.
+- **Fix (`3f39a64`):** the shell-side reader refuses a `[` followed by `.`, `=` or `:`, whatever the quoting of either. Those may open a collating symbol, an equivalence class or a character class, which aren't modelled, so the class falls back to `dev`'s reading.
+- **Sweep of the other syntax `shell_class_set` accepts:**
+  - **A range with a quoted end** (`[a-'z']`): now refused too, because I couldn't establish bash's reading of one.
+  - **Read the same by bash and by `globset`'s parser** (as read for round 10):
+    - a leading `]` or `-` (a plain member);
+    - a trailing `-`;
+    - negation by an unquoted `!`/`^` first;
+    - an escaped byte, which arrives as quoted (a quoted backslash inside a class is already refused).
+  - **Ranges** are read in ASCII order, which is bash 5's default (`globasciiranges`).
+  - **Already refused:** chained ranges, reversed ranges, non-ASCII bytes, and an unquoted `]` after the first member.
+- **Tests:**
+  - `dev/tests.rs::mixed_patterns_keep_ranges_and_stay_linear`: no translation for `.npmr[c[']'[..]`, `[c[']'[==]`, `[c[']'[:a:]]`, and `[a-'z'']']`.
+  - `class_translation_keeps_membership_exhaustively`:
+    - the alphabet adds `.`, `=` and `:`: every class of up to four members over `a - ] ! [ . = :` with each quoting (69,904 combinations), plus the sampled five-to-seven-member classes over `a b d - ] ! [ . = :`;
+    - the oracle refuses every class with `[` followed by `.`, `=` or `:`, so a translation of one fails the test. Those expectations come from refusing, not from a model of that syntax.
+  - `adversarial_gate.rs::round11_collating_equivalence_and_character_classes_are_not_translated`: with no `.npmrc` in home, the three forms Allow under FullAccess and aren't denied in Home.
+
+### Changes to P1, P2 and P3 files
+
+None this round.
