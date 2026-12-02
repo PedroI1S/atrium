@@ -507,8 +507,13 @@ fn random_spellings_of_sensitive_paths_are_always_hard_denied() {
             );
         }
     }
+    // A debug-build wall-clock bound with room for a loaded machine (N21,
+    // D-192): it catches a gross blowup, not a regression of a few seconds.
+    // At 40 s it failed under ordinary load on a 4-core Linux machine (42.9 s
+    // while other builds ran; ~21–26 s quiet). The linearity guards in
+    // `policy.rs` catch superlinear growth.
     assert!(
-        started.elapsed().as_secs() < 40,
+        started.elapsed().as_secs() < 120,
         "too slow: {:?}",
         started.elapsed()
     );
