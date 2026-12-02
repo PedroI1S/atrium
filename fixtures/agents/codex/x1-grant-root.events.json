@@ -1,0 +1,558 @@
+[
+  {
+    "type": "session_started",
+    "provider": "codex",
+    "native_session_id": "01a23739-94b7-74e0-9a85-5a15560ad9c2",
+    "model": "gpt-6.1-sol",
+    "tools": [],
+    "enforcement": {
+      "level": "partial",
+      "reasons": [
+        {
+          "code": "untested_version",
+          "message": "CLI version 0.167.2 hasn't been tested with Atrium"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Read calls: ProviderGated"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Edit calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Delete calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Move calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Search calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Execute calls: ProviderGated"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Fetch calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Mcp calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Subagent calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "ProviderSpecific calls: Unknown"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Other not inspected: ~/.codex/rules/default.rules"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.plugin-appserver"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.remote-plugin-install-staging"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/cache"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.browser@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.codex-app-tools@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.documents@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.pdf@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.presentations@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.template-creator@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.unified-computer-use@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.visualize@openai-bundled"
+        }
+      ],
+      "provider": "codex",
+      "cli_version": "0.167.2",
+      "version_tested": false,
+      "coverage": [
+        {
+          "class": "read",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny"
+        },
+        {
+          "class": "edit",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "delete",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "move",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "search",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "execute",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny-execute"
+        },
+        {
+          "class": "fetch",
+          "coverage": "not_intercepted",
+          "evidence": null
+        },
+        {
+          "class": "mcp",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "subagent",
+          "coverage": "not_intercepted",
+          "evidence": null
+        },
+        {
+          "class": "provider_specific",
+          "coverage": "unknown",
+          "evidence": null
+        }
+      ],
+      "config_sources": [
+        {
+          "kind": "user_settings",
+          "path": "~/.codex/config.toml",
+          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "inspected": true
+        },
+        {
+          "kind": "other",
+          "path": "~/.codex/rules/default.rules",
+          "sha256": "14d74b460069f302eeef662103c034f135f7e726e24985ee30e251494dc6e5e4",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.plugin-appserver",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.remote-plugin-install-staging",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/cache",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.browser@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.codex-app-tools@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.documents@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.pdf@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.presentations@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.template-creator@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.unified-computer-use@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.visualize@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        }
+      ]
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Create a file /tmp/atrium-grant-root-probe.txt containing hello."
+    }
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": "I"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": "’ll"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": " create"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": " the"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": " file"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": " with"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": " `"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": "hello"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "text": "`."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0b56a40326d2b868016b102f880d8087d28ff10a8cadbab603",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 34,
+      "deltas": 9,
+      "sha256": "776c36e978360bf6398b095e7729d9b87cd98ea0f7ce4549f4315238e4099b8a"
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-e8d7c7cd-a4e7-477c-8fa0-b9034135c476",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc \"printf 'hello' > /tmp/atrium-grant-root-probe.txt\"",
+    "input": {
+      "type": "commandExecution",
+      "id": "exec-e8d7c7cd-a4e7-477c-8fa0-b9034135c476",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/usr/bin/zsh -lc \"printf 'hello' > /tmp/atrium-grant-root-probe.txt\"",
+      "cwd": "<redacted>",
+      "processId": null,
+      "source": "agent",
+      "status": "inProgress",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "printf 'hello' > /tmp/atrium-grant-root-probe.txt"
+        }
+      ],
+      "aggregatedOutput": null,
+      "exitCode": null,
+      "durationMs": null,
+      "startedAtMs": 1796222857441,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-e8d7c7cd-a4e7-477c-8fa0-b9034135c476",
+    "status": "denied",
+    "output": null,
+    "error": "blocked by live probe policy",
+    "truncated_bytes": 0
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 10.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 5.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "The"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": " command"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": " was"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": " rejected"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": ","
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": " so"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": " I"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": " couldn"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "’t"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": " create"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": " `/"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "tmp"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "/"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "atri"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "um"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "-gr"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "ant"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "-root"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "-pro"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "be"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": ".txt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "text": "`."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0b56a40326d2b868016b102f8b622087d29ae68c13e9bf0d86",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 82,
+      "deltas": 22,
+      "sha256": "68404650d52fba688b4ee207a721923b6194a7014e14f314d83ccbf8fa6bc92c"
+    }
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 17138,
+    "window_tokens": 475000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 34097,
+      "output_tokens": 96,
+      "cache_read_tokens": 25088,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 34097,
+      "output_tokens": 96,
+      "cache_read_tokens": 25088,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]

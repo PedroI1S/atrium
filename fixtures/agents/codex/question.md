@@ -1,11 +1,7 @@
 # question
 
-live. Protocol: atrium_m0/0.163.0 (Mac OS 27.0.1; arm64) unknown (atrium_m0; 0.0.0), app-server v2.
-Model: "gpt-5.6-luna".
-Command argv (private values redacted): `["codex","app-server","--listen","stdio://","-c","features.hooks=false"]`.
-Thread parameters: `{"cwd":"/scratch","model":"gpt-5.6-luna","sandbox":"read-only","approvalPolicy":"untrusted","approvalsReviewer":"user"}`.
+X2: server requestUserInput answer flow
 
-Reproduce: `cargo run -p spike-agent-codex --example record -- question`.
-Prompt: Use request_user_input to ask me to choose red or blue.
+Prompt: `Use request_user_input to ask me whether to choose red or blue, then confirm my answer.`
 
-Live transcript; enforcement claims require the raw-stream PASS checks and matrix qualifications.
+Summary: `{"scenario":"question","description":"X2: server requestUserInput answer flow","checks":0,"events":26}`

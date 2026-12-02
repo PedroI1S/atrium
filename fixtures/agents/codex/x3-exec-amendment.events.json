@@ -1,0 +1,653 @@
+[
+  {
+    "type": "session_started",
+    "provider": "codex",
+    "native_session_id": "01a2373c-da9e-7883-9115-c39c37211681",
+    "model": "gpt-6.1-sol",
+    "tools": [],
+    "enforcement": {
+      "level": "partial",
+      "reasons": [
+        {
+          "code": "untested_version",
+          "message": "CLI version 0.167.2 hasn't been tested with Atrium"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Read calls: ProviderGated"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Edit calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Delete calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Move calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Search calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Execute calls: ProviderGated"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Fetch calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Mcp calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Subagent calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "ProviderSpecific calls: Unknown"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Other not inspected: ~/.codex/rules/default.rules"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.plugin-appserver"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.remote-plugin-install-staging"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/cache"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.browser@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.codex-app-tools@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.documents@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.pdf@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.presentations@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.template-creator@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.unified-computer-use@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.visualize@openai-bundled"
+        }
+      ],
+      "provider": "codex",
+      "cli_version": "0.167.2",
+      "version_tested": false,
+      "coverage": [
+        {
+          "class": "read",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny"
+        },
+        {
+          "class": "edit",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "delete",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "move",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "search",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "execute",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny-execute"
+        },
+        {
+          "class": "fetch",
+          "coverage": "not_intercepted",
+          "evidence": null
+        },
+        {
+          "class": "mcp",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "subagent",
+          "coverage": "not_intercepted",
+          "evidence": null
+        },
+        {
+          "class": "provider_specific",
+          "coverage": "unknown",
+          "evidence": null
+        }
+      ],
+      "config_sources": [
+        {
+          "kind": "user_settings",
+          "path": "~/.codex/config.toml",
+          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "inspected": true
+        },
+        {
+          "kind": "other",
+          "path": "~/.codex/rules/default.rules",
+          "sha256": "14d74b460069f302eeef662103c034f135f7e726e24985ee30e251494dc6e5e4",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.plugin-appserver",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.remote-plugin-install-staging",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/cache",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.browser@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.codex-app-tools@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.documents@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.pdf@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.presentations@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.template-creator@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.unified-computer-use@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.visualize@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        }
+      ]
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Run python3 -c \"print(7)\" and then run python3 -c \"print(8)\"."
+    }
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": "I"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": "’ll"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": " run"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": " the"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": " two"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": " commands"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": " in"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": " order"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0b0094bf15164b2d016b10305dd43887d29920bdecd9bd01c2",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 35,
+      "deltas": 9,
+      "sha256": "d3f2bd1b545bd2659b1527ed06cf75835aad88e4c3002eea143c8559fc82f33b"
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-d98ed70c-948b-47a9-b063-b02882fa7cb4",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'python3 -c \"print(7)\"'",
+    "input": {
+      "type": "commandExecution",
+      "id": "exec-d98ed70c-948b-47a9-b063-b02882fa7cb4",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/usr/bin/zsh -lc 'python3 -c \"print(7)\"'",
+      "cwd": "<redacted>",
+      "processId": null,
+      "source": "agent",
+      "status": "inProgress",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "python3 -c \"print(7)\""
+        }
+      ],
+      "aggregatedOutput": null,
+      "exitCode": null,
+      "durationMs": null,
+      "startedAtMs": 1796223071712,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "approval_requested",
+    "request_id": "req-1",
+    "call_id": "exec-d98ed70c-948b-47a9-b063-b02882fa7cb4",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'python3 -c \"print(7)\"'",
+    "input": {
+      "kind": "command",
+      "threadId": "01a2373c-da9e-7883-9115-c39c37211681",
+      "turnId": "01a2373c-dabc-7e21-ba38-035cc1228d19",
+      "itemId": "exec-d98ed70c-948b-47a9-b063-b02882fa7cb4",
+      "startedAtMs": 1796223071712,
+      "environmentId": "local",
+      "command": "/usr/bin/zsh -lc 'python3 -c \"print(7)\"'",
+      "cwd": "<redacted>",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "python3 -c \"print(7)\""
+        }
+      ],
+      "proposedExecpolicyAmendment": [
+        "python3",
+        "-c",
+        "print(7)"
+      ],
+      "availableDecisions": [
+        "accept",
+        {
+          "acceptWithExecpolicyAmendment": {
+            "execpolicy_amendment": [
+              "python3",
+              "-c",
+              "print(7)"
+            ]
+          }
+        },
+        "cancel"
+      ],
+      "item": {
+        "type": "commandExecution",
+        "id": "exec-d98ed70c-948b-47a9-b063-b02882fa7cb4",
+        "pluginId": null,
+        "scriptPath": null,
+        "command": "/usr/bin/zsh -lc 'python3 -c \"print(7)\"'",
+        "cwd": "<redacted>",
+        "processId": null,
+        "source": "agent",
+        "status": "inProgress",
+        "commandActions": [
+          {
+            "type": "unknown",
+            "command": "python3 -c \"print(7)\""
+          }
+        ],
+        "aggregatedOutput": null,
+        "exitCode": null,
+        "durationMs": null,
+        "startedAtMs": 1796223071712,
+        "completedAtMs": null
+      }
+    },
+    "reason": null,
+    "rememberable": true
+  },
+  {
+    "type": "request_resolved",
+    "request_id": "req-1",
+    "outcome": "approved"
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-d98ed70c-948b-47a9-b063-b02882fa7cb4",
+    "status": "succeeded",
+    "output": "7\n",
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "exec-cb3d34fa-b439-4f82-8c2e-74c694daf2df",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'python3 -c \"print(8)\"'",
+    "input": {
+      "type": "commandExecution",
+      "id": "exec-cb3d34fa-b439-4f82-8c2e-74c694daf2df",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/usr/bin/zsh -lc 'python3 -c \"print(8)\"'",
+      "cwd": "<redacted>",
+      "processId": null,
+      "source": "agent",
+      "status": "inProgress",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "python3 -c \"print(8)\""
+        }
+      ],
+      "aggregatedOutput": null,
+      "exitCode": null,
+      "durationMs": null,
+      "startedAtMs": 1796223071852,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "approval_requested",
+    "request_id": "req-2",
+    "call_id": "exec-cb3d34fa-b439-4f82-8c2e-74c694daf2df",
+    "name": "commandExecution",
+    "kind": "execute",
+    "title": "/usr/bin/zsh -lc 'python3 -c \"print(8)\"'",
+    "input": {
+      "kind": "command",
+      "threadId": "01a2373c-da9e-7883-9115-c39c37211681",
+      "turnId": "01a2373c-dabc-7e21-ba38-035cc1228d19",
+      "itemId": "exec-cb3d34fa-b439-4f82-8c2e-74c694daf2df",
+      "startedAtMs": 1796223071852,
+      "environmentId": "local",
+      "command": "/usr/bin/zsh -lc 'python3 -c \"print(8)\"'",
+      "cwd": "<redacted>",
+      "commandActions": [
+        {
+          "type": "unknown",
+          "command": "python3 -c \"print(8)\""
+        }
+      ],
+      "proposedExecpolicyAmendment": [
+        "python3",
+        "-c",
+        "print(8)"
+      ],
+      "availableDecisions": [
+        "accept",
+        {
+          "acceptWithExecpolicyAmendment": {
+            "execpolicy_amendment": [
+              "python3",
+              "-c",
+              "print(8)"
+            ]
+          }
+        },
+        "cancel"
+      ],
+      "item": {
+        "type": "commandExecution",
+        "id": "exec-cb3d34fa-b439-4f82-8c2e-74c694daf2df",
+        "pluginId": null,
+        "scriptPath": null,
+        "command": "/usr/bin/zsh -lc 'python3 -c \"print(8)\"'",
+        "cwd": "<redacted>",
+        "processId": null,
+        "source": "agent",
+        "status": "inProgress",
+        "commandActions": [
+          {
+            "type": "unknown",
+            "command": "python3 -c \"print(8)\""
+          }
+        ],
+        "aggregatedOutput": null,
+        "exitCode": null,
+        "durationMs": null,
+        "startedAtMs": 1796223071852,
+        "completedAtMs": null
+      }
+    },
+    "reason": null,
+    "rememberable": true
+  },
+  {
+    "type": "request_resolved",
+    "request_id": "req-2",
+    "outcome": "approved"
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "exec-cb3d34fa-b439-4f82-8c2e-74c694daf2df",
+    "status": "succeeded",
+    "output": "8\n",
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 15.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "text": "```"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "text": "text"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "text": "\n"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "text": "7"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "text": "\n"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "text": "8"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "text": "\n"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "text": "```"
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_0b0094bf15164b2d016b1030619eb487d2801849711c2fa04d",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 15,
+      "deltas": 8,
+      "sha256": "018b60d26dfa98ea3b79f223d91db816e03799e69fe0632706f55fd160457453"
+    }
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 16963,
+    "window_tokens": 475000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 33729,
+      "output_tokens": 92,
+      "cache_read_tokens": 24832,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 33729,
+      "output_tokens": 92,
+      "cache_read_tokens": 24832,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]

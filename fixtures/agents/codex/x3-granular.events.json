@@ -1,0 +1,15 @@
+[
+  {
+    "type": "error",
+    "message": "codex exited with code 1 before the session started",
+    "fatal": true,
+    "details": [
+      "Error: approval_policy = \"untrusted\" is no longer supported; remove this setting"
+    ]
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 1,
+    "reason": "codex exited with code 1"
+  }
+]

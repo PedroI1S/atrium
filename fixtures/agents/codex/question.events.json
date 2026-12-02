@@ -2,12 +2,16 @@
   {
     "type": "session_started",
     "provider": "codex",
-    "native_session_id": "01a1725f-0187-7660-9b00-31b137eb6747",
-    "model": "gpt-5.6-luna",
+    "native_session_id": "01a2373b-07bf-7fc3-9f6d-96d1c1cb962b",
+    "model": "gpt-6.1-sol",
     "tools": [],
     "enforcement": {
       "level": "partial",
       "reasons": [
+        {
+          "code": "untested_version",
+          "message": "CLI version 0.167.2 hasn't been tested with Atrium"
+        },
         {
           "code": "class_not_intercepted",
           "message": "Read calls: ProviderGated"
@@ -47,11 +51,63 @@
         {
           "code": "coverage_unknown",
           "message": "ProviderSpecific calls: Unknown"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Other not inspected: ~/.codex/rules/default.rules"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.plugin-appserver"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.remote-plugin-install-staging"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/cache"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.browser@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.codex-app-tools@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.documents@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.pdf@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.presentations@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.template-creator@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.unified-computer-use@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.visualize@openai-bundled"
         }
       ],
       "provider": "codex",
-      "cli_version": "0.163.0",
-      "version_tested": true,
+      "cli_version": "0.167.2",
+      "version_tested": false,
       "coverage": [
         {
           "class": "read",
@@ -104,7 +160,92 @@
           "evidence": null
         }
       ],
-      "config_sources": []
+      "config_sources": [
+        {
+          "kind": "user_settings",
+          "path": "~/.codex/config.toml",
+          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "inspected": true
+        },
+        {
+          "kind": "other",
+          "path": "~/.codex/rules/default.rules",
+          "sha256": "14d74b460069f302eeef662103c034f135f7e726e24985ee30e251494dc6e5e4",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.plugin-appserver",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.remote-plugin-install-staging",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/cache",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.browser@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.codex-app-tools@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.documents@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.pdf@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.presentations@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.template-creator@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.unified-computer-use@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.visualize@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        }
+      ]
     }
   },
   {
@@ -117,7 +258,7 @@
     "kind": "user",
     "body": {
       "type": "inline",
-      "text": "Use request_user_input to ask me to choose red or blue."
+      "text": "Use request_user_input to ask me whether to choose red or blue, then confirm my answer."
     }
   },
   {
@@ -125,188 +266,162 @@
     "windows": [
       {
         "name": "5h",
-        "used_percent": 96.0,
-        "resets_at_ms": 1792937006000
+        "used_percent": 13.0,
+        "resets_at_ms": 1796237725000
       },
       {
         "name": "7d",
-        "used_percent": 15.0,
-        "resets_at_ms": 1793523806000
+        "used_percent": 5.0,
+        "resets_at_ms": 1796801150000
       }
     ]
   },
   {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
+    "type": "message_completed",
+    "message_id": "call_06b3b4f753664feeb971c9692e3bc8a4",
     "kind": "assistant",
-    "text": "I"
+    "body": {
+      "type": "inline",
+      "text": "Would you choose red or blue?\n- Red\n- Blue"
+    }
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 14.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "call_c1e4103368a34d418de5422a6eb80fa5",
+    "name": "sleep",
+    "kind": "other",
+    "title": null,
+    "input": {
+      "type": "sleep",
+      "id": "call_c1e4103368a34d418de5422a6eb80fa5",
+      "durationMs": 60000,
+      "startedAtMs": 1796222958809,
+      "completedAtMs": null
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "call_c1e4103368a34d418de5422a6eb80fa5",
+    "status": "succeeded",
+    "output": null,
+    "error": null,
+    "truncated_bytes": 0
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
     "kind": "assistant",
-    "text": " can"
+    "text": "Red"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": "’t"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " use"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " `"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": "request"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": "_user"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": "_input"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": "`"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " in"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " the"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " current"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " mode"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": "."
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " Please"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " choose"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": ":"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": " **"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": "red"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
-    "kind": "assistant",
-    "text": "**"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
     "kind": "assistant",
     "text": " or"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
     "kind": "assistant",
-    "text": " **"
+    "text": " blue"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
     "kind": "assistant",
-    "text": "blue"
+    "text": "?"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
     "kind": "assistant",
-    "text": "**"
+    "text": " I"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "kind": "assistant",
+    "text": "’ll"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "kind": "assistant",
+    "text": " confirm"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "kind": "assistant",
+    "text": " your"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "kind": "assistant",
+    "text": " choice"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "kind": "assistant",
+    "text": " once"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "kind": "assistant",
+    "text": " you"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
+    "kind": "assistant",
+    "text": " answer"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
     "kind": "assistant",
     "text": "."
   },
   {
     "type": "message_completed",
-    "message_id": "msg_0bfeebcc77da1a49016addca8257888191be72c3bd2ddfeb66",
+    "message_id": "msg_0a5e8d3d3ae47d64016b10302d4e9887d29547d2d2f5256da7",
     "kind": "assistant",
     "body": {
       "type": "streamed",
-      "chars": 89,
-      "deltas": 25,
-      "sha256": "5b2903d2a2e547d162bb812d41ba7112b589a8e03405d90abc8dfb8382bf8b8d"
+      "chars": 54,
+      "deltas": 13,
+      "sha256": "dc710dd374146f6eb3b695e5a7eb8e5773a1859a4b88855ea05ee272187a76f6"
     }
   },
   {
     "type": "context_updated",
-    "used_tokens": 14001,
-    "window_tokens": 258400
+    "used_tokens": 17028,
+    "window_tokens": 475000
   },
   {
     "type": "usage",
     "usage": {
-      "input_tokens": 27813,
-      "output_tokens": 130,
-      "cache_read_tokens": 27392,
+      "input_tokens": 67474,
+      "output_tokens": 205,
+      "cache_read_tokens": 50176,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null
@@ -317,9 +432,9 @@
     "turn": 1,
     "outcome": "completed",
     "usage": {
-      "input_tokens": 27813,
-      "output_tokens": 130,
-      "cache_read_tokens": 27392,
+      "input_tokens": 67474,
+      "output_tokens": 205,
+      "cache_read_tokens": 50176,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null

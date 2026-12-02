@@ -1,11 +1,7 @@
 # patch
 
-live. Protocol: atrium_m0/0.163.0 (Mac OS 27.0.1; arm64) unknown (atrium_m0; 0.0.0), app-server v2.
-Model: "gpt-5.6-luna".
-Command argv (private values redacted): `["codex","app-server","--listen","stdio://","-c","features.hooks=false"]`.
-Thread parameters: `{"cwd":"/scratch","model":"gpt-5.6-luna","sandbox":"workspace-write","approvalPolicy":"untrusted","approvalsReviewer":"user"}`.
+FileChange approval and patch application
 
-Reproduce: `cargo run -p spike-agent-codex --example record -- patch`.
-Prompt: Change public.txt to say updated.
+Prompt: `Update public.txt to append a second line reading updated.`
 
-Live transcript; enforcement claims require the raw-stream PASS checks and matrix qualifications.
+Summary: `{"scenario":"patch","description":"FileChange approval and patch application","checks":3,"events":51}`

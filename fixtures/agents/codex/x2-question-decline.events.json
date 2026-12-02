@@ -1,0 +1,474 @@
+[
+  {
+    "type": "session_started",
+    "provider": "codex",
+    "native_session_id": "01a2373c-349a-7f91-a039-7b98e36a553e",
+    "model": "gpt-6.1-sol",
+    "tools": [],
+    "enforcement": {
+      "level": "partial",
+      "reasons": [
+        {
+          "code": "untested_version",
+          "message": "CLI version 0.167.2 hasn't been tested with Atrium"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Read calls: ProviderGated"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Edit calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Delete calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Move calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Search calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Execute calls: ProviderGated"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Fetch calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Mcp calls: Unknown"
+        },
+        {
+          "code": "class_not_intercepted",
+          "message": "Subagent calls: NotIntercepted"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "ProviderSpecific calls: Unknown"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Other not inspected: ~/.codex/rules/default.rules"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.plugin-appserver"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/.remote-plugin-install-staging"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/plugins/cache"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.browser@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.codex-app-tools@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.documents@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.pdf@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.presentations@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.template-creator@openai-primary-runtime"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.unified-computer-use@openai-bundled"
+        },
+        {
+          "code": "uninspected_config",
+          "message": "Plugin not inspected: ~/.codex/config.toml#plugins.visualize@openai-bundled"
+        }
+      ],
+      "provider": "codex",
+      "cli_version": "0.167.2",
+      "version_tested": false,
+      "coverage": [
+        {
+          "class": "read",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny"
+        },
+        {
+          "class": "edit",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "delete",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "move",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "search",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "execute",
+          "coverage": "provider_gated",
+          "evidence": "fixtures/agents/codex/gate-deny-execute"
+        },
+        {
+          "class": "fetch",
+          "coverage": "not_intercepted",
+          "evidence": null
+        },
+        {
+          "class": "mcp",
+          "coverage": "unknown",
+          "evidence": null
+        },
+        {
+          "class": "subagent",
+          "coverage": "not_intercepted",
+          "evidence": null
+        },
+        {
+          "class": "provider_specific",
+          "coverage": "unknown",
+          "evidence": null
+        }
+      ],
+      "config_sources": [
+        {
+          "kind": "user_settings",
+          "path": "~/.codex/config.toml",
+          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "inspected": true
+        },
+        {
+          "kind": "other",
+          "path": "~/.codex/rules/default.rules",
+          "sha256": "14d74b460069f302eeef662103c034f135f7e726e24985ee30e251494dc6e5e4",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.plugin-appserver",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/.remote-plugin-install-staging",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/plugins/cache",
+          "sha256": null,
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.browser@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.codex-app-tools@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.documents@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.pdf@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.presentations@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.spreadsheets@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.template-creator@openai-primary-runtime",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.unified-computer-use@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        },
+        {
+          "kind": "plugin",
+          "path": "~/.codex/config.toml#plugins.visualize@openai-bundled",
+          "sha256": "915d5e84ec62383edc7eaf2c5f8b9884c62eb0fc6f7dbf66d3854c7d65a8f0c7",
+          "inspected": false
+        }
+      ]
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Use request_user_input to ask me whether to continue, and handle my dismissal gracefully."
+    }
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 14.0,
+        "resets_at_ms": 1796237725000
+      },
+      {
+        "name": "7d",
+        "used_percent": 6.0,
+        "resets_at_ms": 1796801150000
+      }
+    ]
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": "The"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " question"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " prompt"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " is"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " unavailable"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " in"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " this"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " mode"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " I"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": "’ll"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " stop"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " here"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": ";"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " you"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " can"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " ask"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " me"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " to"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " continue"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " whenever"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " you"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": "’re"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": " ready"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "text": "."
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_02f711bcec211a21016b103039c44c87d2b7ab837078f4fca2",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 114,
+      "deltas": 25,
+      "sha256": "cf60aeb658757ed23d0663708df1ca906f36060a3e014833ebc73143b58cebf5"
+    }
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 16933,
+    "window_tokens": 475000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 33627,
+      "output_tokens": 145,
+      "cache_read_tokens": 24832,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 33627,
+      "output_tokens": 145,
+      "cache_read_tokens": 24832,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]
