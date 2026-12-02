@@ -2667,6 +2667,14 @@ struct Collector<'r> {
     /// (P5 review 2, finding 6), apart from the caps the roots are recorded
     /// with, so a huge folder can't use those up.
     listing_caps: FsCaps,
+    /// One aggregate set of caps for every tree's member collection (D-145
+    /// rule 2), apart from the caps that establish the roots and walk
+    /// `~/.ssh` (rule 4). A large protected tree on a real home (a browser
+    /// profile, Gemini's or gcloud's folders, Atrium's own data) only cuts
+    /// that collection short, which is Clear; it never leaves a later root
+    /// unestablished, an `AnyTarget` gap that made every target Unread (P5
+    /// round 14, the M1 demo).
+    member_caps: FsCaps,
 }
 
 /// Maps a resolver failure that is not absence to the Unread reason it
@@ -3010,7 +3018,7 @@ impl Collector<'_> {
         if let Some(m) = self.record_root(path, kind, tag, caps, budget)?
             && m.file_type == FileType::Dir
         {
-            self.walk_members(path, m, kind, tag, Members::HardLinks, caps, budget)?;
+            self.walk_members(path, m, kind, tag, Members::HardLinks, budget)?;
         }
         Ok(())
     }
@@ -3020,11 +3028,28 @@ impl Collector<'_> {
     /// recording `members` (D-145 rule 2). A folder reached through a link is
     /// walked like the folder; folders are visited once by identity.
     ///
-    /// Only the root's own listing failing is a gap (`Through(root)`, D-145
-    /// rule 4). A cutoff, an unreadable subfolder or a member that cannot be
-    /// stat'ed is Clear, as in §5's bounded hard-link walk.
-    #[allow(clippy::too_many_arguments)]
+    /// Only the root's own listing failing on the filesystem (an unreadable
+    /// root) is a gap (`Through(root)`, D-145 rule 4). A cutoff, a filesystem
+    /// cap of the member collection (`member_caps`, the root's listing
+    /// included), an unreadable subfolder or a member that cannot be stat'ed
+    /// is Clear, as in §5's bounded hard-link walk (rule 2).
     fn walk_members(
+        &mut self,
+        root: &[u8],
+        root_meta: PathMetadata,
+        kind: ListKind,
+        tag: &'static str,
+        members: Members,
+        budget: &mut ComputeBudget,
+    ) -> Result<(), Exhausted> {
+        let mut caps = std::mem::replace(&mut self.member_caps, FsCaps::with_default_limits());
+        let walked = self.walk_members_with(root, root_meta, kind, tag, members, &mut caps, budget);
+        self.member_caps = caps;
+        walked
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_members_with(
         &mut self,
         root: &[u8],
         root_meta: PathMetadata,
@@ -3046,6 +3071,8 @@ impl Collector<'_> {
             let entries = match self.resolver.read_dir(&dir, caps, budget) {
                 Ok(e) => e,
                 Err(ResolveError::Exhausted(e)) => return Err(e),
+                // the member collection's caps: a cutoff (rule 2)
+                Err(ResolveError::CapReached(_)) => continue,
                 Err(err) => {
                     if depth == 0 {
                         let scope = root_scope(root_meta.identity);
@@ -3290,6 +3317,7 @@ pub(crate) fn build_protected_set(
         dir_cache: HashMap::new(),
         matches: HashMap::new(),
         listing_caps: FsCaps::with_default_limits(),
+        member_caps: FsCaps::with_default_limits(),
     };
     let hd = ListKind::HardDeny;
 
@@ -3337,7 +3365,6 @@ pub(crate) fn build_protected_set(
                     hd,
                     "credential-read",
                     Members::BrowserFiles,
-                    caps,
                     budget,
                 )?;
             }
