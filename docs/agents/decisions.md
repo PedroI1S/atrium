@@ -1330,8 +1330,8 @@ Policy rev 4 is complete on `dev` (D-185, D-187, D-188), so the move runs on rev
 ## D-197 — 2026-12-02 — Pedro: go to write the M1 gate review brief (M1-51)
 **Decided by Pedro (driver):** "Yes, write the brief". The orchestrator wrote `briefs/M1-51-gate-review.md`: the PLAN §8 gate review of M1, by GPT-6 Astra (architecture, scope, the overall verdict, a refreshed promise table, since M1-20's audit predates rev 4) and Gemini 4 Argon (security), read-only and independent, on a `dev` snapshot whose code equals `d3864400`'s. Findings go back as rework under D-120 before Pedro's sign-off. **Not in this go:** dispatching the reviewers, and the choice of stand-ins if Codex or Argon usage is out on the dispatching driver's account (the brief lists the options).
 
-## D-198 — 2026-12-02 — Pedro: dispatch the M1 gate review with Neon and Opus
-**Decided by Pedro (driver):** "use neon and opus for the review". The stand-ins named in M1-51's brief:
+## D-198 — 2026-12-02 — Pedro: the M1 gate review will be Neon and Opus; not launched yet
+**Decided by Pedro (driver):** "use neon and opus for the review", then "dont launch them". The reviewers are chosen; **launching them needs Pedro's separate go.** The stand-ins named in M1-51's brief:
 - **Security (Argon's part): Gemini 4 Neon `xhigh`**, through `scripts/agent-run agy`, read-only by its prompt. Same provider as Argon.
 - **Architecture, scope and the overall verdict (Astra's part): Claude Opus 5.5**, a read-only Claude Code subagent.
 
