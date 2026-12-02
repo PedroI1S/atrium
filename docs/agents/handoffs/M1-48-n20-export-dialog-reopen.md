@@ -85,3 +85,39 @@ Pedro's Mac (once): `cargo check -p atrium-app`, then repeat steps 3–7 with th
 - macOS compile, as above.
 - The folder is remembered only in memory (not in the settings file): the first export of each app session starts in the home folder. The brief said "this app session".
 - On KDE the portal may ignore `set_current_folder` in odd cases (the file chooser portal takes the folder from the request); I could only check that the call compiles. Step 4 is the test of that. If the folder is ignored, the fallback is to pass the folder inside the suggested name's path (`set_filename` with a full path); I didn't do it, since the brief asked for `set_current_folder`.
+
+## Round 2 (Codex review round 1: three minor findings)
+
+Again only `cargo fmt --all` and `cargo check --workspace --tests` (clean, Linux). No tests, no `pnpm`. Where this section differs from round 1 above, this section wins.
+
+### 1. `free_save_name` validates its arguments
+- `free_name` now returns `Result<String, String>`, and `free_save_name` (the Tauri command) returns it, so the webview gets a rejected promise on bad input.
+- Before any probe it requires:
+  - `folder`: absolute, and an existing directory;
+  - `name`: exactly one normal path component equal to the whole name. Empty, `.`, `..`, anything with `/` or NUL, `./x`, `x/`, and absolute names are refused.
+- Tests: `free_name_refuses_arguments_that_are_not_a_folder_and_one_plain_file_name` (including `../outer.md` where the target exists, and an absolute name), plus a relative folder in `free_save_name_is_free_name_for_a_folder_string`.
+
+### 2. A suggested name is never a taken one
+- Each candidate is `stem (N).ext`, with the stem cut (on a character boundary) so the whole name is at most 255 bytes. The extension and the ` (N)` suffix are kept. A 252-character name plus `.md` now gets `aaa… (2).md`.
+- `is_taken` returns `Result`: only "not found" is free; any other error from `symlink_metadata` (for example `ENAMETOOLONG`) is an `Err`, never "free" and never silently "taken".
+- It returns `Err` instead of the occupied name when:
+  - the numbers run out (the limit is a parameter of the private `free_name_up_to`, 10 000 in `free_name`);
+  - nothing is left of the stem, or the suffix alone doesn't fit;
+  - a probe fails.
+- TypeScript (`thread-actions.ts`): `suggestFreeName` returns `null` when `freeName` rejects, or the refused pick has no folder or name. Then `pickNewPath` does **not** reopen the dialog (no taken name is ever suggested): it notifies `NO_FREE_NAME_TEXT` ("Nothing was exported: couldn't find a free name in that folder.") after the dialog has closed and returns `null`. This replaces the round 1 fallback to the picked name.
+- Tests (Rust): `a_name_at_the_length_limit_still_gets_a_free_name_within_the_limit`, `a_cut_never_splits_a_character`, `no_room_for_a_number_is_a_failure_not_the_taken_name`, `a_probe_that_fails_is_an_error_not_a_free_or_taken_answer`, `running_out_of_numbers_is_a_failure_not_the_taken_name`. The existing free-name tests now unwrap the `Result`.
+- Tests (TypeScript): "never reopens with a taken name: with no free name found…", "also ends when the refused pick has no folder or no name…", "ends when the free-name search fails on a later round too". They replace "falls back to the picked name…".
+
+### 3. The dialog never opens without a folder
+- `start_folder` returns `Result<PathBuf, String>`: the given folder, else home, else an error ("no folder to open the save dialog in…"). `ask_save_path` propagates it, so the app shows "Couldn't open the save dialog: …" (`exportThread` already catches it). I chose the error, not another fallback (such as the temp folder), so an export never opens somewhere surprising.
+- `run_dialog` takes a required `&Path` and returns `Result<Option<String>, String>` on every platform:
+  - Linux: if `set_current_folder` returns `false`, it returns an error instead of opening the dialog in the cwd. If KDE or GTK returned `false` for a real folder, exports would fail with that error: step 4 of the manual check would show it.
+  - macOS: `setDirectoryURL` is always called; `MainThreadMarker::new()` failing is now an error rather than a silent cancel. **Still not compiled on macOS.** The new code is the same objc2 calls as round 1, plus `Ok(...)` wrapping.
+  - Other platforms: `Ok(None)`.
+- Tests: `an_unavailable_home_is_an_error_so_the_dialog_never_opens_without_a_folder` (no home, a removed home, a relative home, a file as home, a gone last-export folder with a removed home) replaces the old `None` expectation; `the_dialog_starts_in_the_given_folder_else_home_never_the_working_directory` now unwraps.
+
+### For the verification task
+Same commands as round 1: fmt, clippy, `cargo test --workspace --no-fail-fast` (`save::tests`; the long-name tests create 252–255 byte file names in a temp folder), `pnpm typecheck`, `pnpm test`, `pnpm build`, and the m1 demo 27/27.
+
+### Manual check
+Unchanged from round 1. Add one case if convenient: `env HOME=/nonexistent pnpm tauri dev`, then Export. Expected: the toast "Couldn't open the save dialog: no folder to open the save dialog in…", and no dialog.
