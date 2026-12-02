@@ -1246,3 +1246,8 @@ Round 6 is one more Opus round. If its review doesn't come in under 9 findings, 
 2. the equivalence check's range expansion is not charged per range width (§8).
 
 The orchestrator offered three options: (A) fix both in round 10; (B) translate only classes without an unquoted `-`; (C) drop the class translation and use `dev`'s reading for every class with a quoted member. It recommended C. **rodrigo chose A:** round 10 by the same Opus 5.5 writer (D-183's exception still applies), fixing both findings. A class whose emitted form globset would read with a chained range, or any form the check can't model faithfully, falls back to `dev`'s reading; each range is charged by its width before it is filled. D-155 still applies to the next count.
+
+## D-185 — 2026-12-02 — rodrigo: merge P5 (M1-41) into `dev`
+**Decided by rodrigo (driver).** P5 met D-120: Codex review 11 approved with no findings at `e57f750` (`reviews/M1-41-rev4-p5-integration-round11.md`), and round 11's verification on Linux was green (`…-verify-r11.md`). The count under D-155 went 12, 17, 10, 9, 9, 8, 3, 1, 2, 1, 0. It merged cleanly as `e6d61a5`, and the merged code is identical to the verified tree.
+
+Round 5 moved the fuzz generator's wildcards in protected tree names into the on-disk fuzz (`adversarial_fuzz_disk`). The orchestrator asked rodrigo to confirm it together with the merge, and he raised no objection. Rev 4 is now live in `SessionGate`. Still owed before the M1 gate: the integrated rev 4 review (contract §13 step 5, the driver picks the reviewer) and `app/scripts/m1_demo.py`.
