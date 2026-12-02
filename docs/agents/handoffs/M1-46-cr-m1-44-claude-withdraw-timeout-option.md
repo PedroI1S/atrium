@@ -17,7 +17,7 @@ Worker: Claude Sonnet 5.5 · Branch `agent/sonnet/M1-46-cr-m1-44-claude-withdraw
 ## `ClaudeOptions` literals touched
 - `crates/atrium-agents/examples/claude-record.rs` (`drive`): the only literal without `..Default::default()`. I added `withdraw_timeout: None`.
 - `crates/atrium-agents/src/claude/adapter.rs`, unit tests: the literal in `withdraw_timeout_bounds_drain_without_shrinking_gate_deadline` now sets `withdraw_timeout: Some(override_timeout)`. The literal in the renamed `withdraw_timeout_option_propagates_through_start` now sets `withdraw_timeout: Some(Duration::from_millis(20))`.
-- All other literals use `..ClaudeOptions::default()` or `..opts()` and needed no change: `tests/claude_adapter.rs`, `tests/gate_withdraw.rs`, `claude_opts` in `tests/M1-28-followups.rs`, the `actor_with_*` unit-test helpers in `adapter.rs`, and the daemon's `ClaudeOptions::default()`.
+- All other literals use `..ClaudeOptions::default()` or `..opts()` and needed no change: `tests/claude_adapter.rs`, `tests/gate_withdraw.rs`, `claude_opts` in `tests/M1-28-followups.rs`, the `actor` helper and the in-flight-gate test in `adapter.rs`, and the daemon's `ClaudeOptions::default()`.
 
 ## Tests changed (each keeps its assertions)
 - `adapter.rs::withdraw_timeout_bounds_drain_without_shrinking_gate_deadline` (unit). The adapter is built with the option in the literal instead of the builder, and the field check is now `adapter.options.withdraw_timeout == Some(override_timeout)`. The actors set `a.options.withdraw_timeout` (and `= None` for `b`) instead of `a.withdraw_timeout`. All timing assertions (detach at exactly 11 s and at exactly 73 s, `gate_deadline` unchanged) are untouched.
