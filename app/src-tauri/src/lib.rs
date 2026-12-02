@@ -655,15 +655,26 @@ fn reveal_path(path: String) -> Result<(), String> {
 }
 
 /// "Export…" (contract §13): where to save, from the platform's own dialog.
-/// `null` when the user cancels, and whether something is already at the
-/// path. The daemon writes the file (`ExportThread`).
+/// `folder` is where it opens (the last export's, or the refused pick's);
+/// without one, or if it is gone, it opens in the home folder. `null` when
+/// the user cancels, and whether something is already at the path. The
+/// daemon writes the file (`ExportThread`).
 #[tauri::command]
 async fn ask_save_path(
     app: AppHandle,
     title: String,
     name: String,
+    folder: Option<String>,
 ) -> Result<Option<save::SavePick>, String> {
-    save::ask_save_path(&app, title, name).await
+    save::ask_save_path(&app, title, name, folder).await
+}
+
+/// A file name nothing is at in `folder`: `name` itself, or `name (2)` and so
+/// on. Only a suggestion for the reopened dialog; the daemon still refuses a
+/// taken path.
+#[tauri::command]
+fn free_save_name(folder: String, name: String) -> String {
+    save::free_save_name(&folder, &name)
 }
 
 /// The read-only lists Settings → Security shows (the hard-deny list).
@@ -987,6 +998,7 @@ pub fn run() -> ExitCode {
             open_link,
             reveal_path,
             ask_save_path,
+            free_save_name,
             safety_info,
             window_ready,
             ready_states,
