@@ -849,3 +849,178 @@ fn round11_collating_equivalence_and_character_classes_are_not_translated() {
     }
     finish();
 }
+
+fn exec_rule(
+    scope: atrium_protocol::policy::RuleScope,
+    matcher: atrium_protocol::policy::RuleMatcher,
+    decision: atrium_protocol::policy::RuleDecision,
+    path_scope: Option<String>,
+    id: &str,
+) -> atrium_protocol::policy::Rule {
+    let mut r = common_adversarial::rule(scope, ToolKind::Execute, matcher, decision, id);
+    r.path_scope = path_scope;
+    r
+}
+
+/// Integrated review 1, finding 1: the targets a recursive walk establishes
+/// (links it follows, entries a filter selects) are targets the rules read
+/// (§1 step 3, §2's Store-hit row, §5, §7's canonical path scopes).
+#[test]
+fn round12_rules_read_followed_links_and_filter_selected_entries() {
+    use atrium_protocol::policy::{RuleDecision, RuleMatcher, RuleScope};
+    let t = Tmp::new();
+    t.write(".pgpass", "store");
+    t.write("proj/a.txt", "x");
+    t.write("proj/secret.txt", "x");
+    symlink("../.pgpass", t.home.join("proj/key")).unwrap();
+    let home = t.home.display().to_string();
+    // §1 step 3: a winning Deny decides, under FullAccess too; the store
+    // `rg -L` reads through `proj/key` is `.pgpass` itself
+    let deny_store = exec_rule(
+        RuleScope::Global,
+        RuleMatcher::PathGlob {
+            glob: format!("{home}/.pgpass"),
+        },
+        RuleDecision::Deny,
+        None,
+        "no-pgpass",
+    );
+    deny(
+        &t.gate(Preset::FullAccess, vec![deny_store]),
+        "rg -L x proj",
+    );
+    // a filter-selected entry: `rg -g secret.txt` reads `proj/secret.txt`
+    let deny_secret = exec_rule(
+        RuleScope::Global,
+        RuleMatcher::PathGlob {
+            glob: format!("{home}/proj/secret.txt"),
+        },
+        RuleDecision::Deny,
+        None,
+        "no-secret",
+    );
+    deny(
+        &t.gate(Preset::FullAccess, vec![deny_secret]),
+        "rg -g secret.txt x proj",
+    );
+    // §2's Store-hit row, §7: an Allow scoped to `proj` doesn't cover a
+    // read of `.pgpass` through the link, so Home asks
+    let allow_rg_in_proj = exec_rule(
+        RuleScope::Home,
+        common_adversarial::prefix(&["rg"]),
+        RuleDecision::Allow,
+        Some(format!("{home}/proj/**")),
+        "rg-in-proj",
+    );
+    let g = t.gate(Preset::Home, vec![allow_rg_in_proj]);
+    let d = block_on(g.gate.check(&cmd_check("rg -L x proj")));
+    if !matches!(d, GateDecision::Ask { .. }) {
+        fail(format!(
+            "rg -L x proj (Allow scoped to proj): wanted Ask, got {d:?}"
+        ));
+    }
+    finish();
+}
+
+/// Integrated review 1, finding 2: `MAX_USES` (4,096) holds for a command's
+/// uses with ample budgets (§1 step 1, §8): 4,096 operands are checked,
+/// 4,097 are too large to check.
+#[test]
+fn round12_command_uses_at_and_past_max_uses() {
+    let t = Tmp::new();
+    t.write("a", "ordinary");
+    let g = t.gate_with_budget(Preset::FullAccess, vec![], 1 << 40, 1 << 34);
+    allow(&g, &format!("cat {}", "a ".repeat(4096)));
+    let d = block_on(
+        g.gate
+            .check(&cmd_check(&format!("cat {}", "a ".repeat(4097)))),
+    );
+    match d {
+        GateDecision::Deny { reason, .. } if reason.contains("too large") => {}
+        other => fail(format!(
+            "4,097 uses: wanted Deny (too large), got {other:?}"
+        )),
+    }
+    finish();
+}
+
+/// Integrated review 1, finding 3: one budget per call, shared by the
+/// protected set's discovery and the evaluation (§8). Copying 512 names of
+/// 200 bytes from `~/.ssh` alone passes 100,000 allocation bytes, so the
+/// call is Exhausted and asks (§2), where a separate discovery budget let
+/// `pwd` through; a Deny rule still wins on the reserve set aside from that
+/// same budget (§1 step 3 before step 5).
+#[test]
+fn round12_discovery_spends_the_calls_budget_and_deny_keeps_its_reserve() {
+    use atrium_protocol::policy::{RuleDecision, RuleScope};
+    let t = Tmp::new();
+    for k in 0..512 {
+        t.write(&format!(".ssh/{k:0>200}"), "x");
+    }
+    // the default compute budget (`limits::COMPUTE_BUDGET_UNITS`: 128 KiB ×
+    // 128); only the allocation budget is small
+    let units: u64 = 128 * 1024 * 128;
+    let g = t.gate_with_budget(Preset::Home, vec![], units, 100_000);
+    let d = block_on(g.gate.check(&cmd_check("pwd")));
+    if !matches!(d, GateDecision::Ask { .. }) {
+        fail(format!(
+            "pwd on 100,000 bytes with a large ~/.ssh: wanted Ask, got {d:?}"
+        ));
+    }
+    let deny_pwd = exec_rule(
+        RuleScope::Global,
+        common_adversarial::prefix(&["pwd"]),
+        RuleDecision::Deny,
+        None,
+        "no-pwd",
+    );
+    let g = t.gate_with_budget(Preset::Home, vec![deny_pwd], units, 100_000);
+    deny(&g, "pwd");
+    finish();
+}
+
+/// Integrated review 1, finding 4: a `file://` URL with a character past
+/// one byte right after the prefix is read, not a panic (§1 step 6, §2's
+/// Clear row, §5): FullAccess allows an ordinary file, Home asks (a fetch
+/// is never on Home's list).
+#[test]
+fn round12_unicode_file_urls_in_each_preset() {
+    let t = Tmp::new();
+    t.write("aaaé", "ordinary");
+    t.write("é", "ordinary");
+    let home = t.home.display().to_string();
+    let fetch = |url: String| {
+        let mut c = cmd_check("x");
+        c.kind = ToolKind::Fetch;
+        c.subject = ToolSubject::Fetch { url };
+        c
+    };
+    for url in [
+        format!("file://{home}/aaaé"),
+        format!("file://localhost{home}/aaaé"),
+        format!("file://{home}/é"),
+        "file://é".to_string(),
+        "fileé".to_string(),
+    ] {
+        let full = block_on(
+            t.gate(Preset::FullAccess, vec![])
+                .gate
+                .check(&fetch(url.clone())),
+        );
+        let homed = block_on(t.gate(Preset::Home, vec![]).gate.check(&fetch(url.clone())));
+        for (name, d) in [("full", &full), ("home", &homed)] {
+            if let GateDecision::Deny { reason, .. } = d
+                && reason.contains("internal error")
+            {
+                fail(format!("[{name}] {url}: {reason}"));
+            }
+        }
+        if url.ends_with("aaaé") && full != GateDecision::Allow {
+            fail(format!("[full] {url}: wanted Allow, got {full:?}"));
+        }
+        if url.ends_with("aaaé") && !matches!(homed, GateDecision::Ask { .. }) {
+            fail(format!("[home] {url}: wanted Ask, got {homed:?}"));
+        }
+    }
+    finish();
+}
