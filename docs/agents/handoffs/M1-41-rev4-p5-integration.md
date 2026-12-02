@@ -1321,3 +1321,58 @@ This round reworks Codex review 10 (1 finding). Written by Opus 5.5, under D-183
 ### Changes to P1, P2 and P3 files
 
 None this round.
+
+## Round 12 (integrated review 1)
+
+This round reworks the four findings of Codex's integrated review of the live rev 4 policy against the contract (§13 step 5), under D-186 and D-120. The branch had been fast-forwarded to `dev` at `5b43298`, after P5's merge as `e6d61a5` (D-185). Written by Opus 5.5, under D-183, on an idle machine:
+- `cargo fmt --all --check`: clean;
+- `cargo check --workspace --tests`: clean (the gate's internals changed; its callers' interface didn't);
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean;
+- `cargo test -p atrium-core --no-fail-fast`: **616 passed, 0 failed**.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `1e00aa6` | Findings 2–4: `MAX_USES` for commands; one shared budget per call with a Deny reserve; byte-safe `file://` prefixes |
+| `8b68397` | Finding 1: recursive walks hand their established targets to rules |
+| `62bb33e` | Finding 3, continued: a Deny rule still wins when the budget runs out before the command is read |
+| `b179884` | The regressions, through `SessionGate` |
+| *(this commit)* | this section |
+
+### The findings
+
+1. **Recursive targets dropped before rules** (§1 step 3, §2's Store-hit row, §5, §7).
+   - *Cause:* the recursive walk resolved each filter-selected entry and each followed link into a `Target`, checked it, and dropped it. Rules saw only the root.
+   - *Fix (`8b68397`):*
+     - `RecursiveRootResult` now carries `targets`. `check_filter_on_root` and `walk_followed_links` push each target they establish, charged before the copy, with its originating root or filter (`ExpandedFrom { source }`).
+     - P2's callers in `command.rs` (all six consumers and the two direct filter calls) carry them into the call's targets, so `RuleEvalContext.targets` holds them.
+   - *Tests:* `round12_rules_read_followed_links_and_filter_selected_entries`:
+     - `rg -L x proj` with `proj/key → ../.pgpass` and a global Deny `PathGlob(<home>/.pgpass)` is Deny under FullAccess;
+     - `rg -g secret.txt x proj` with a Deny on `proj/secret.txt` is Deny;
+     - a Home Allow prefix `["rg"]` scoped to `<home>/proj/**` gives Ask for `rg -L x proj`.
+2. **`MAX_USES` for commands** (§1 step 1, §8, "as on `dev`").
+   - *Fix (`1e00aa6`):*
+     - after P1, the exact model counts the command's uses (operand words and redirect targets, over every unit), charged first. Past 4,096 the call stops with `TooLarge(Cap::Uses)`.
+     - The restored pass now keeps `dev`'s **structural** overflow apart: its walk stopping on `MAX_USES` or `MAX_PATHS` sets `Walk::structural`, and `check_command` records `TooLarge(Cap::Uses)`.
+     - An unbounded brace or variant expansion still only keeps the raw text, as before.
+   - *Test:* `round12_command_uses_at_and_past_max_uses`, with `with_budget_limits(2^40, 2^34)`: `cat` with 4,096 operands is Allow under FullAccess; with 4,097 it is Deny, "too large to check".
+3. **One budget per call** (§8).
+   - *Fix (`1e00aa6`, `62bb33e`):*
+     - The gate creates a single `ComputeBudget` (default, or the test hook's limits) before discovery. `build_protected_set`, the evaluation, and the names-only evaluation after a failed build (`evaluate_call_exhausted` now takes the budget) all spend it.
+     - The protected set's walks keep their own filesystem caps: §5's walk caps make an Unread, not an Exhausted.
+     - **Deny precedence** is kept by a reserve carved out of that same budget at the call's start. `ComputeBudget::reserve_for_deny` sets aside an eighth, once; `take_deny_reserve` hands it to `deny_past_exhaustion` as its two budgets. That replaces the two fresh default budgets.
+     - When the budget ran out before P1 read the command (discovery spent it), `deny_after_parse_exhaustion` reads and classifies the line on the reserve's first half and runs the Deny pass on the second. A rule not reached can't match, so exhaustion creates no Deny.
+   - *Test:* `round12_discovery_spends_the_calls_budget_and_deny_keeps_its_reserve`: with 512 files of 200-byte names in `~/.ssh`, the default compute budget and **100,000 allocation bytes**, `pwd` in Home is Ask (Exhausted). With a global Deny prefix `["pwd"]` it is Deny.
+4. **Unicode `file://` URLs** (§1 step 6, §2's Clear row, §5).
+   - *Fix (`1e00aa6`):* `strip_file_url` compares `file://` and `localhost` on bytes, with no `url[..7]` or `rest[..9]` slice of a `&str`.
+   - *Audit:* every other string slice in the policy (`v4/`, `dev/`, `tools.rs`) slices bytes or `Vec`s, or slices a `&str` after a checked one-byte ASCII prefix or at the index of an ASCII byte found by `find`/`match_indices`. None splits a character.
+   - *Test:* `round12_unicode_file_urls_in_each_preset`: `file://<home>/aaaé` and `file://localhost<home>/aaaé` are Allow under FullAccess and Ask in Home (a fetch is never on Home's list). `file://<home>/é`, `file://é` and `fileé` never give an internal error.
+
+### Changes to shared and P2 files
+
+- **`policy/model.rs`:**
+  - `RecursiveRootResult::targets`;
+  - `ComputeBudget::deny_reserve` with `reserve_for_deny` and `take_deny_reserve`.
+- **P2 `v4/paths/recursive.rs`, `v4/paths/command.rs`, `v4/paths.rs` (a test initializer):** the walk's targets.
+- **P1 and P3:** none.
