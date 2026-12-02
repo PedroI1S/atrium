@@ -2483,13 +2483,35 @@ mod tests {
 
     #[test]
     fn a_subagent_turn_completed_does_not_end_the_root_turn() {
-        // x1-subagent: the only `turn/completed` is the child's (its turn's
-        // `rootTurnId` is the root turn, not itself).
-        let (ends, completions) = root_turn_ends("x1-subagent");
+        // M1-08L's x1-subagent: the only `turn/completed` is the child's (its
+        // turn's `rootTurnId` is the root turn, not itself).
+        let (ends, completions) = root_turn_ends("x1-subagent--no-root-completion");
         assert_eq!(completions.len(), 1);
         let turn = &completions[0]["params"]["turn"];
         assert_ne!(turn["id"], turn["rootTurnId"]);
         assert!(ends.is_empty(), "{ends:?}");
+    }
+
+    #[test]
+    fn only_the_root_threads_turn_completed_ends_the_turn() {
+        // The re-recorded x1-subagent: the child's `turn/completed`, then the
+        // root's. Only the root's (on the `thread/start` thread) ends it.
+        let lines = fixture_lines("x1-subagent");
+        let root = lines
+            .iter()
+            .find_map(|l| match &l.input {
+                AdapterInput::Stdout { line } => serde_json::from_str::<Value>(line)
+                    .ok()
+                    .filter(|v| v.get("id").and_then(Value::as_str) == Some("atrium-thread"))
+                    .and_then(|v| v.pointer("/result/thread/id").cloned()),
+                _ => None,
+            })
+            .expect("thread/start response");
+        let (ends, completions) = root_turn_ends("x1-subagent");
+        assert_eq!(completions.len(), 2);
+        assert_ne!(completions[0]["params"]["threadId"], root);
+        assert_eq!(completions[1]["params"]["threadId"], root);
+        assert_eq!(ends, vec![completions[1].clone()]);
     }
 
     #[test]

@@ -282,6 +282,10 @@ pub struct CodexNormalizer {
     /// Threads Codex spawned as subagents of the session's root thread,
     /// learned from a `turn/started` whose `rootTurnId` is another turn.
     child_threads: HashSet<String>,
+    /// Other thread ids seen on the turn Atrium itself started (the turn id
+    /// from the `turn/start` response). Real Codex uses the root thread id;
+    /// this only keeps a client that labels its own turn differently working.
+    root_aliases: HashSet<String>,
 }
 
 impl CodexNormalizer {
@@ -314,24 +318,41 @@ impl CodexNormalizer {
         self.init.as_ref().and_then(|i| i.model.as_deref())
     }
 
-    /// Whether a notification's `params` belong to a subagent's thread rather
-    /// than the session's root thread. In `x1-subagent.jsonl`, the child's
-    /// `turn/started` and `turn/completed` carry the child's own `threadId`
-    /// and a `turn.rootTurnId` that is the root turn's id, not their own.
-    /// Codex never sends a completion for a child turn on the root thread.
+    /// Whether a notification's `params` belong to another thread than the
+    /// session's root thread (a subagent's, in `x1-subagent.jsonl`).
+    ///
+    /// - The turn Atrium started (the `turn/start` response's turn id) is
+    ///   always the root's.
+    /// - Otherwise, once the root thread id is known, a `threadId` that isn't
+    ///   it (or an alias learned on Atrium's own turn) is foreign, whatever
+    ///   its turn says about ancestry.
+    /// - Without a usable thread id, ancestry decides: a turn whose
+    ///   `rootTurnId` isn't its own id is a child's, and so is a thread
+    ///   learned from such a turn.
     pub fn is_subagent_event(&self, params: &Value) -> bool {
+        let turn_id = params.pointer("/turn/id").and_then(Value::as_str);
+        if turn_id.is_some() && turn_id == self.provider_turn_id.as_deref() {
+            return false;
+        }
         let root = self
             .init
             .as_ref()
             .map(|i| i.thread_id.as_str())
             .filter(|t| !t.is_empty());
-        let thread = params.get("threadId").and_then(Value::as_str);
-        if thread.is_some() && thread == root {
-            return false;
+        let thread = params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty());
+        if let Some(t) = thread {
+            if Some(t) == root || self.root_aliases.contains(t) {
+                return false;
+            }
+            if root.is_some() {
+                return true;
+            }
         }
-        if let Some(turn) = params.get("turn")
-            && let Some(id) = turn.get("id").and_then(Value::as_str)
-            && let Some(root_turn) = turn.get("rootTurnId").and_then(Value::as_str)
+        if let Some(id) = turn_id
+            && let Some(root_turn) = params.pointer("/turn/rootTurnId").and_then(Value::as_str)
             && id != root_turn
         {
             return true;
@@ -505,6 +526,16 @@ impl CodexNormalizer {
         raw: &Value,
         out: &mut Vec<AgentEvent>,
     ) {
+        if method == "turn/started"
+            && let Some(thread) = params.get("threadId").and_then(Value::as_str)
+            && !thread.is_empty()
+            && params.pointer("/turn/id").and_then(Value::as_str)
+                == self.provider_turn_id.as_deref()
+            && self.provider_turn_id.is_some()
+            && self.native_session_id() != Some(thread)
+        {
+            self.root_aliases.insert(thread.to_owned());
+        }
         if self.is_subagent_event(params) {
             if method == "turn/started"
                 && let Some(thread) = params.get("threadId").and_then(Value::as_str)

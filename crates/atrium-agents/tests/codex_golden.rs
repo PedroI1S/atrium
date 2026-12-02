@@ -26,6 +26,7 @@ const RECORDED: &[&str] = &[
     "patch-startup-failure",
     "probe-fullaccess",
     "question",
+    "question--default-mode",
     "question-startup-failure",
     "quota-usage",
     "quota-usage-startup-failure",
@@ -45,11 +46,13 @@ const RECORDED: &[&str] = &[
     "x1-read",
     "x1-search",
     "x1-subagent",
+    "x1-subagent--no-root-completion",
     "x2-question-decline",
     "x3-exec-amendment",
     "x3-granular",
     "x3-hooks",
     "x3-mcp",
+    "x3-mcp-allow",
     "x3-rules",
 ];
 
