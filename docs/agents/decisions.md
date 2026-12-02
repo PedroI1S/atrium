@@ -1264,3 +1264,11 @@ rodrigo also gave the go to do whatever M1 work the orchestrator can still do th
 **Decided by rodrigo (driver).**
 - **P5 round 14.** The M1 demo on rodrigo's real home failed at step 2c on `dev` @ `246e126`: in Home, `echo synthetic` was Unread, so it couldn't be remembered. The cause was that a 3,994-folder `~/.gemini` used up the protected-set builder's shared directory-open cap, which left `~/.ssh` unwalked, an AnyTarget gap. The tests missed it because they use small synthetic homes. Round 14 gives the hard-link member walks their own aggregate caps (D-145 rule 2). Integrated review round 4 approved, the verification was green, and the M1 demo passed 27/27 on the real home. Merged as `0e61623`, identical to the verified tree.
 - **M1-46.** CR-M1-44 moves `ClaudeOptions::withdraw_timeout` to a public option and removes the hidden builder. Codex approved it and the verification was green. Merged as `fee151a`.
+
+## D-189 — 2026-12-02 — orchestrator, under rodrigo's go (D-187): the live Codex checks X1–X3 ran; M1-47 fixes what they found
+**Go from rodrigo (driver):** "do what you can of M1" (D-187). The orchestrator ran `fixtures/agents/codex/LIVE.md`'s probes against `codex-cli 0.167.2` on rodrigo's machine (`reviews/M1-08L-live-codex.md`, recordings on `agent/orchestrator/M1-08L-live-codex` @ `60a6cdc`). Results:
+- **X1 partly verified.** `patch` approval is live-verified. Fetch and subagent spawn are ungated.
+- **X2 not verified.** `request_user_input` is unavailable in Default mode.
+- **X3 partly verified.** MCP is asked first. `.rules` and `"never"` bypass the gate. The hooks didn't run.
+
+Six adapter or recorder defects were found, two of them major: a child thread's `turn/completed` ends the root turn, and the MCP approval subject is `…/elicitation`. **M1-47** fixes them, with an Opus 5.5 writer and a Codex reviewer, on a branch cut from the recordings. Coverage changes follow the recorded evidence only.
