@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadState, ThreadSummary } from "../daemon/types";
 import type { SavePick } from "../platform";
-import { MAX_TITLE_CHARS, NOT_EXPORTED_TEXT, NO_FREE_NAME_TEXT, type SaveDialog, cleanTitle, exportFileName, hasLiveSession, sizeLabel, mainChatLeft, pickNewPath, exportFailureText, EXISTS_TEXT } from "./thread-actions";
+import { MAX_TITLE_CHARS, NOT_EXPORTED_TEXT, NO_FREE_NAME_TEXT, exportedText, type SaveDialog, cleanTitle, exportFileName, hasLiveSession, sizeLabel, mainChatLeft, pickNewPath, exportFailureText, EXISTS_TEXT } from "./thread-actions";
 
 describe("rename: the title the daemon will keep", () => {
   it("takes the first line with text and collapses spaces", () => {
@@ -98,7 +98,7 @@ describe("export never over an existing file (round 2, minor 5; N20)", () => {
   it("starts in the folder it is given, with the suggested name, and says nothing on success", async () => {
     const { seam, asked, freed } = dialog([fresh("/home/me/Downloads/a.md")]);
     const notes: string[] = [];
-    expect(await pickNewPath(seam, "Export", "a.md", "/home/me/Downloads", (t) => notes.push(t))).toEqual(fresh("/home/me/Downloads/a.md"));
+    expect(await pickNewPath(seam, "Export", "a.md", "/home/me/Downloads", (t) => notes.push(t))).toEqual({ ...fresh("/home/me/Downloads/a.md"), refused: null });
     expect(asked).toEqual([{ title: "Export", name: "a.md", folder: "/home/me/Downloads" }]);
     expect(freed).toEqual([]);
     expect(notes).toEqual([]);
@@ -120,8 +120,16 @@ describe("export never over an existing file (round 2, minor 5; N20)", () => {
       { title: "Export", name: "chat.md", folder: null },
       { title: "Export: pick a new name", name: "teste manual (2).md", folder: "/home/me/Downloads" },
     ]);
-    // Saved in the end: the export's own toast is enough, no "exists" text from here.
+    // Saved in the end: this note stays quiet; the export's own toast says a name was taken (exportedText).
+    expect(pick?.refused).toEqual({ name: "teste manual.md", folder: "/home/me/Downloads" });
     expect(notes).toEqual([]);
+  });
+
+  it("hands back the last refused pick with the saved one, and none when nothing was refused", async () => {
+    const twice = dialog([taken("/x/a.md"), taken("/x/a (2).md"), fresh("/x/a (3).md")]);
+    expect((await pickNewPath(twice.seam, "Export", "a.md", null, () => {}))?.refused).toEqual({ name: "a (2).md", folder: "/x" });
+    const once = dialog([fresh("/x/a.md")]);
+    expect((await pickNewPath(once.seam, "Export", "a.md", null, () => {}))?.refused).toBeNull();
   });
 
   it("keeps refusing and suggesting: each reopened dialog gets the next free name in the refused folder", async () => {
@@ -206,6 +214,17 @@ describe("export never over an existing file (round 2, minor 5; N20)", () => {
     expect(await pickNewPath(seam, "Export", "a.md", null, (t) => notes.push(t))).toBeNull();
     expect(asked.length).toBe(5);
     expect(notes).toEqual([NOT_EXPORTED_TEXT]);
+  });
+
+  it("says on success that a name was taken, using the last refused name; an export with no refusal keeps today's text", () => {
+    const saved: SavePick = { path: "/home/me/Downloads/teste manual (2).md", exists: false, folder: "/home/me/Downloads", name: "teste manual (2).md" };
+    expect(exportedText(4096, { ...saved, refused: null })).toBe("Exported 4 KB to /home/me/Downloads/teste manual (2).md");
+    expect(exportedText(4096, { ...saved, refused: { name: "teste manual.md", folder: "/home/me/Downloads" } })).toBe(
+      "Exported 4 KB to /home/me/Downloads/teste manual (2).md. “teste manual.md” was already in that folder.",
+    );
+    // Saved in another folder than the refused pick: don't claim "that folder".
+    expect(exportedText(12, { ...saved, path: "/y/b.md", folder: "/y", refused: { name: "a.md", folder: "/x" } })).toBe("Exported 12 bytes to /y/b.md. “a.md” was already taken.");
+    expect(exportedText(12, { ...saved, refused: { name: "a.md", folder: null } })).toContain("was already taken.");
   });
 
   it("words the daemon's refusal of a taken path", () => {

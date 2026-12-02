@@ -102,6 +102,24 @@ export interface SaveDialog {
   freeName: (folder: string, name: string) => Promise<string>;
 }
 
+/** A pick that was refused because something was already there. */
+export interface RefusedPick { name: string; folder: string | null }
+/** The path the user finally picked, and the last pick that was refused on the way (null: none was). */
+export type PickedPath = SavePick & { refused: RefusedPick | null };
+
+/**
+ * What the app says when an export is written. After a refusal on the way it says so, since the
+ * reopened dialog's title and its suggested name are easy to miss (N20): the last refused name,
+ * and that it was in the same folder when it was.
+ */
+export function exportedText(bytes: number, picked: PickedPath): string {
+  const done = `Exported ${sizeLabel(bytes)} to ${picked.path}`;
+  const { refused } = picked;
+  if (refused === null) return done;
+  const where = refused.folder !== null && refused.folder === picked.folder ? "in that folder" : "taken";
+  return `${done}. “${refused.name}” was already ${where}.`;
+}
+
 /** The dialog the app really opens. */
 const platformDialog: SaveDialog = { ask: askSavePath, freeName: freeSaveName };
 
@@ -113,18 +131,20 @@ let lastExportFolder: string | null = null;
  * an export only as a new file (contract §13), so a taken path is never sent. The dialog reopens
  * in the refused pick's folder, with a free name suggested (never a taken one: with none, it ends) and the title saying why; the toast
  * waits until the dialog has closed, and only says something when nothing was exported after a
- * refusal (a saved export gets its own toast).
+ * refusal (a saved export gets its own toast, which also names the last refused name: `refused`).
  */
-export async function pickNewPath(dialog: SaveDialog, title: string, name: string, folder: string | null, notify: (text: string) => void): Promise<SavePick | null> {
+export async function pickNewPath(dialog: SaveDialog, title: string, name: string, folder: string | null, notify: (text: string) => void): Promise<PickedPath | null> {
   let suggested = name;
   let startIn = folder;
+  let refused: RefusedPick | null = null;
   for (let asked = 0; asked < MAX_ASKS; asked++) {
     const pick = await dialog.ask(asked === 0 ? title : `${title}: pick a new name`, suggested, startIn);
     if (pick === null) {
       if (asked > 0) notify(NOT_EXPORTED_TEXT);
       return null;
     }
-    if (!pick.exists) return pick;
+    if (!pick.exists) return { ...pick, refused };
+    refused = { name: pick.name ?? pick.path, folder: pick.folder };
     startIn = pick.folder ?? startIn;
     // Never reopen suggesting a name that is taken: with no free name, the export ends here.
     const free = await suggestFreeName(dialog, startIn, pick.name);
@@ -159,7 +179,7 @@ export function exportFailureText(e: unknown): string {
  * 0600, and only as a new file. Resolves with the path, or null when cancelled or refused.
  */
 export async function exportThread(threadId: string, format: ExportFormat): Promise<string | null> {
-  let pick: SavePick | null;
+  let pick: PickedPath | null;
   try {
     pick = await pickNewPath(platformDialog, `Export “${titleOf(threadId)}” as ${FORMAT_LABEL[format]}`, exportFileName(titleOf(threadId), format), lastExportFolder, showToast);
   } catch (e) {
@@ -171,7 +191,7 @@ export async function exportThread(threadId: string, format: ExportFormat): Prom
   try {
     const { bytes } = await command<{ bytes: number }>({ type: "export_thread", thread_id: threadId, format, path });
     lastExportFolder = pick.folder ?? lastExportFolder;
-    showToast(`Exported ${sizeLabel(bytes)} to ${path}`);
+    showToast(exportedText(bytes, pick));
     return path;
   } catch (e) {
     showToast(exportFailureText(e));
