@@ -1105,3 +1105,112 @@ fn round13_max_uses_with_descriptor_duplications_and_file_redirects() {
     );
     finish();
 }
+
+/// `echo synthetic` (an unlisted tool, §4) in Home: Ask, and rememberable
+/// with no unread notice, because every part is Clear (§2's Home row, §7,
+/// §9); `cat proj/a.txt` is on Home's list and Allow.
+fn plain_home_calls(t: &Tmp, label: &str) {
+    let g = t.gate(Preset::Home, vec![]);
+    match block_on(g.gate.check(&cmd_check("echo synthetic"))) {
+        GateDecision::Ask { ticket } if ticket.rememberable && ticket.unread.is_none() => {}
+        other => fail(format!(
+            "[{label}] echo synthetic: wanted a rememberable Ask with no notice, got {other:?}"
+        )),
+    }
+    let d = block_on(g.gate.check(&cmd_check("cat proj/a.txt")));
+    if d != GateDecision::Allow {
+        fail(format!("[{label}] cat proj/a.txt: wanted Allow, got {d:?}"));
+    }
+}
+
+fn mkdirs(t: &Tmp, rel: &str, n: usize) {
+    for k in 0..n {
+        std::fs::create_dir_all(t.home.join(format!("{rel}/d{k:05}"))).unwrap();
+    }
+}
+
+/// Round 14 (the M1 demo on a real home): a protected tree that is large
+/// on a real home (Gemini's or Chrome's folders, gcloud's logs, Atrium's
+/// own data) only bounds its members' hard-link collection, where a cutoff
+/// is Clear (D-145 rule 2). It must not use up the filesystem caps that
+/// establish the other roots and `~/.ssh`, or every target becomes Unread
+/// and a plain command loses "Always…" (D-145 rules 4–5, §2, §8, §9).
+///
+/// The demo's home had 3,994 folders in `~/.gemini`. Before the fix, the
+/// `.gemini`, Atrium-data and three-tree cases failed as the demo did; the
+/// Chrome profile is walked after `~/.ssh` and is a neighbour.
+#[test]
+fn round14_large_protected_trees_leave_plain_commands_clear_and_rememberable() {
+    // more folders than one check's directory opens (1,024)
+    let t = Tmp::new();
+    t.write(".ssh/id_ed25519", "secret");
+    t.write("proj/a.txt", "ordinary");
+    mkdirs(&t, ".gemini/tmp", 1100);
+    plain_home_calls(&t, "1,100 folders in ~/.gemini");
+
+    let t = Tmp::new();
+    t.write(".ssh/id_ed25519", "secret");
+    t.write("proj/a.txt", "ordinary");
+    mkdirs(&t, ".config/google-chrome/Default/IndexedDB", 1100);
+    plain_home_calls(&t, "1,100 folders in a Chrome profile");
+
+    let t = Tmp::new();
+    t.write(".ssh/id_ed25519", "secret");
+    t.write("proj/a.txt", "ordinary");
+    mkdirs(&t, ".local/share/atrium/snapshots", 1100);
+    plain_home_calls(&t, "1,100 folders in Atrium's data folder");
+
+    // more entries, over three trees, than one check reads (16,384)
+    let t = Tmp::new();
+    t.write(".ssh/id_ed25519", "secret");
+    t.write("proj/a.txt", "ordinary");
+    for tree in [".gnupg", ".config/gcloud/logs", ".gemini/history"] {
+        for k in 0..5600 {
+            t.write(&format!("{tree}/f{k:05}"), "x");
+        }
+    }
+    plain_home_calls(&t, "16,800 files in three credential trees");
+    finish();
+}
+
+/// Round 14's neighbours: what the builder cannot establish is still a gap
+/// (D-145 rule 4), and a large tree's protection by name and link count
+/// stands (rules 1–2, §1 steps 2 and 4).
+#[test]
+fn round14_unreadable_ssh_and_large_trees_keep_their_protection() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tmp::new();
+    t.write(".ssh/id_ed25519", "secret");
+    t.write("proj/a.txt", "ordinary");
+    mkdirs(&t, ".gemini/tmp", 1100);
+    t.write(".gemini/tmp/d01099/key", "secret");
+    std::fs::hard_link(
+        t.home.join(".gemini/tmp/d01099/key"),
+        t.home.join("proj/alias"),
+    )
+    .unwrap();
+    let full = t.gate(Preset::FullAccess, vec![]);
+    deny(&full, "cat .gemini/tmp/d01099/key");
+    deny(&full, "cat .ssh/id_ed25519");
+    // a hit if its identity was collected, a multiply-linked Ask if not
+    let d = block_on(full.gate.check(&cmd_check("cat proj/alias")));
+    if d == GateDecision::Allow {
+        fail(format!(
+            "cat proj/alias (hard link into ~/.gemini): wanted not Allow, got {d:?}"
+        ));
+    }
+
+    // `~/.ssh` that can't be listed: every other target is Unread (rule 4)
+    let ssh = t.home.join(".ssh");
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let home = t.gate(Preset::Home, vec![]);
+    let d = block_on(home.gate.check(&cmd_check("echo synthetic")));
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    match d {
+        GateDecision::Ask { ticket } if !ticket.rememberable && ticket.unread.is_some() => {}
+        other => fail(format!(
+            "echo synthetic with an unlistable ~/.ssh: wanted an Unread Ask, got {other:?}"
+        )),
+    }
+    finish();
+}
