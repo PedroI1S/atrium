@@ -76,3 +76,4 @@
 | M1-48-n20-export-dialog-reopen (N20) | Sonnet 5.5 · review: Codex Sol `high` | — | ✅ **merged** `f44a8c2` (D-193), 3 rounds. macOS compiles, clippy clean (2026-12-02); Pedro: the manual dialog check on macOS | `agent/sonnet/M1-48-…` | `.orchestration/logs/M1-48-*` |
 | M1-49-x3-hooks-trust (X3) | orchestrator · review: Codex Sol `high` | — | ✅ **merged** `314c0ef` (D-193), 2 rounds. X3 hook row live-verified | `agent/orchestrator/M1-49-…` | `.orchestration/logs/M1-49-*` |
 | M1-50-n21-fuzz-time-limit (N21) | orchestrator · review: Codex Sol `high` | — | ✅ **merged** `73cf620` (D-193, D-192) | `agent/orchestrator/M1-50-…` | `.orchestration/logs/M1-50-*` |
+| M1-51-gate-review (M1 gate) | GPT-6 Astra (architecture) + Gemini 4 Argon (security), read-only · stand-ins by the driver if usage is out | M1 complete on `dev` (`d3864400` code) | 📝 **brief written** (D-197); dispatch waits for the driver's go. Owed at sign-off too: Pedro's macOS save-panel check | — | — |
