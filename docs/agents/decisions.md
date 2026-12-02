@@ -1323,3 +1323,6 @@ The draft was written in another session while rodrigo held the baton and was ke
 - Claude Code on its own stays the fallback.
 
 Policy rev 4 is complete on `dev` (D-185, D-187, D-188), so the move runs on rev 4's evaluator. Nothing here starts M2 work: M1's gate comes first, and every M2 step still needs the driver's go.
+
+## D-196 — 2026-12-02 — Pedro: §14's whole-millisecond frame reading applies to macOS too; the macOS benches pass
+**Decided by Pedro (driver):** "Yes, record it". WKWebView's rAF timestamps on macOS are whole milliseconds, as WebKitGTK's are (the idle window reads 64 % "over 16.7 ms" with p50 17 ms). So D-111's reading, a frame "over 16.7 ms" is one over 1.5 × the refresh interval, applies on macOS too, and contract §14 now names both. By it the final macOS streaming runs pass: long frames 0–0.1 %, p99 18 ms. With TTI (359 / 384 ms), idle memory (83.5–89.7 MiB) and the daemon (reconnect p95 6.5 ms, idle 20.8 MiB), **the macOS benches owed for the M1 gate are done** (`docs/spikes/M1-macos-checks.md`, last section). `stream_bench.py` still applies the reading on Linux only and crashes on a run with no frames; both are noted there, unfixed.

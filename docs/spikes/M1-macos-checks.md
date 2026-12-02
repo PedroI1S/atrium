@@ -71,7 +71,7 @@ Per-launch medians 83.5–89.7 MiB; the worst sample 149.6 MiB (launch 6, one 2 
 | 2 | 9998 | 60 | 17 / 18 / 18 / 18 | 61.2 % (7.9 %) | 0 | 520 MiB |
 | 3 | 9989 | 59.9 | 17 / 18 / 18 / 18 | 61.8 % (7.8 %) | 0 | 538 MiB |
 
-- **WKWebView's rAF timestamps are whole milliseconds here too:** the same window idle before each run reads 64 % "over 16.7 ms" with p50 17. §14 says that where rAF timestamps are whole milliseconds, "over 16.7 ms" reads as a frame over 1.5 × the refresh interval (D-111). **By that reading every run passes** (long frames 0–0.1 % ≤ 1 %, p99 18 ms ≤ 33 ms). `stream_bench.py` applies that reading only on Linux, so it prints "OVER the gate" on macOS. The 16 Nov run showed the same pattern.
+- **WKWebView's rAF timestamps are whole milliseconds here too:** the same window idle before each run reads 64 % "over 16.7 ms" with p50 17. §14 says that where rAF timestamps are whole milliseconds, "over 16.7 ms" reads as a frame over 1.5 × the refresh interval (D-111). **By that reading every run passes** (long frames 0–0.1 % ≤ 1 %, p99 18 ms ≤ 33 ms). Pedro confirmed the reading applies to macOS (D-196). `stream_bench.py` applies that reading only on Linux, so it prints "OVER the gate" on macOS. The 16 Nov run showed the same pattern.
 - Same as 16 Nov in substance (60 fps, p99 19 then, 18 now), after rev 4 and everything since.
 
 ## Daemon (`examples/perf.rs`, §14) — pass

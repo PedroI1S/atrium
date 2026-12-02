@@ -33,7 +33,7 @@ Each row below starts with its state: ✅ done (with evidence), 🟡 in progress
   - M1-08L: the live Codex checks X1–X3: ✅ ran (D-189, D-190, D-193);
   - the final `dev` on macOS: ✅ green 2026-12-02 (`dev` @ `d386440`: workspace 1193/0/1, vitest 383, M1 demo 27/27; `reviews/dev-verify-macos-2026-12-02.md`);
   - Pedro's macOS manual check of M1-48's save panel (D-140 steps);
-  - Pedro's macOS benches: ✅ run 2026-12-02 (`docs/spikes/M1-macos-checks.md`, last section): TTI 359/384 ms, idle 83.5–89.7 MiB, daemon reconnect p95 6.5 ms and idle 20.8 MiB pass; streaming passes by §14's whole-millisecond reading (long frames ≤ 0.1 %, p99 18 ms), **Pedro to confirm that reading applies to macOS**; two `stream_bench.py` defects noted there;
+  - Pedro's macOS benches: ✅ run 2026-12-02 (`docs/spikes/M1-macos-checks.md`, last section): TTI 359/384 ms, idle 83.5–89.7 MiB, daemon reconnect p95 6.5 ms and idle 20.8 MiB pass; streaming passes by §14's whole-millisecond reading, which applies to macOS too (D-196; long frames ≤ 0.1 %, p99 18 ms); two `stream_bench.py` defects noted there;
   - rodrigo's Linux save-dialog check (D-140): ✅ done 2026-12-02 (Cancel, Save and existing file all keep the promise); UX issue N20.
 - **Later:** N5 and L10.
 - **Decided (D-111):** Linux idle memory < 165 MB; Linux TTI is a gate; the Linux frame statistic counts frames over 1.5 × the interval; `bridge.rs` batching now; damaged messages export marked (CR-16, ✅ M1-25 merged); S5/S7/S8/S11/K5 + four more stores (CR-17) after M1-18; P2 now (CR-18, ✅ M1-26 merged).
