@@ -566,12 +566,7 @@ fn evaluate_command(
     // variant expansion the best-effort pass reads doesn't count here.
     // (Charged first; a spent budget is recorded by the steps below.)
     let _ = budget.charge(parsed.units.len() as u64 + 1);
-    let uses = parsed
-        .units
-        .iter()
-        .map(|u| u.argv.len().saturating_sub(1) + u.redirects.len())
-        .fold(0usize, usize::saturating_add);
-    if uses > limits::MAX_USES {
+    if command_uses(&parsed.units) > limits::MAX_USES {
         outcome.parts.push(PartResult {
             part: PartId::WholeCall,
             outcome: PartOutcome::TooLarge(Cap::Uses),
@@ -2423,6 +2418,20 @@ fn record_exhausted(parts: &mut Vec<PartResult>, part: PartId, reason: ExhaustRe
     }
 }
 
+/// The command's uses for `MAX_USES` (§1 step 1, §8): operand words and
+/// redirects with a file target, as on `dev`. Descriptor duplications and
+/// closes (`2>&1`, `>&-`) name no file and don't count (integrated review 2,
+/// finding 3).
+fn command_uses(units: &[CommandUnit]) -> usize {
+    units
+        .iter()
+        .map(|u| {
+            u.argv.len().saturating_sub(1)
+                + u.redirects.iter().filter(|r| r.target().is_some()).count()
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 fn finalize_too_large(outcome: CallOutcome) -> CallEvaluation {
     let rule_coverage = RuleCoverage::default();
     let verdict = decide(&outcome, &rule_coverage, Preset::Home, false);
@@ -2448,7 +2457,27 @@ fn deny_after_parse_exhaustion(
     outcome: CallOutcome,
 ) -> CallEvaluation {
     let (mut read, mut second) = budget.take_deny_reserve();
-    let parsed = crate::policy::v4::units::build_units(line, &folds, &mut read).ok();
+    let mut outcome = outcome;
+    // §1 step 1 beats step 5: a cap the line exceeds on this second read is
+    // TooLarge, never Exhausted (integrated review 2, finding 2).
+    let parsed = match crate::policy::v4::units::build_units(line, &folds, &mut read) {
+        Ok(p) if command_uses(&p.units) > limits::MAX_USES => {
+            outcome.parts.push(PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::TooLarge(Cap::Uses),
+            });
+            return finalize_too_large(outcome);
+        }
+        Ok(p) => Some(p),
+        Err(PartOutcome::TooLarge(cap)) => {
+            outcome.parts.push(PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::TooLarge(cap),
+            });
+            return finalize_too_large(outcome);
+        }
+        Err(_) => None,
+    };
     let (units, best_effort) = parsed.map_or_else(Default::default, |p| (p.units, p.best_effort));
     let effects: Option<Vec<ToolEffects>> = units
         .iter()
