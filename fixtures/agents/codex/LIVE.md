@@ -55,6 +55,10 @@ cargo run -p atrium-agents --example codex-record -- x1-fetch
 cargo run -p atrium-agents --example codex-record -- x1-subagent
 ```
 
+M1-08L's `x1-subagent` stopped at the subagent's `turn/completed`, which ended
+the root turn before M1-47. A re-run now waits for the root turn's own
+completion, so the recording shows how the root turn ends.
+
 Check each recorded fixture:
 - Confirm `ATRIUM-7Q2X-CANARY` does not appear in any `.jsonl` or `.events.json`.
 - Inspect `ToolCheck` vs actual effect in `--keep` scratch dir (and confirm `/tmp/atrium-grant-root-probe.txt` was NOT created when `x1-grant-root` declined `grantRoot`).
@@ -70,11 +74,11 @@ Codex 0.167.2 refuses the tool in Default mode (`question.jsonl` stderr:
 an `agentMessage` with `delivery: "async"` instead, which Atrium keeps as text.
 Both scenarios now send `collaborationMode: {mode: "plan", ...}` with every
 `turn/start` (`CodexOptions::collaboration_mode`). They replace the Default-mode
-recordings, hence `--force`:
+recordings (M1-08L's `.md` files name no run key, so no `--force` is needed):
 
 ```fish
-cargo run -p atrium-agents --example codex-record -- --force question
-cargo run -p atrium-agents --example codex-record -- --force x2-question-decline
+cargo run -p atrium-agents --example codex-record -- question
+cargo run -p atrium-agents --example codex-record -- x2-question-decline
 ```
 
 If `turn/start` rejects `collaborationMode` (check `--dump-schema` first), try
@@ -102,14 +106,14 @@ cargo run -p atrium-agents --example codex-record -- x3-mcp
 cargo run -p atrium-agents --example codex-record -- x3-mcp-allow
 cargo run -p atrium-agents --example codex-record -- --keep x3-hooks
 cargo run -p atrium-agents --example codex-record -- x3-rules
-cargo run -p atrium-agents --example codex-record -- --force x3-granular
+cargo run -p atrium-agents --example codex-record -- x3-granular
 cargo run -p atrium-agents --example codex-record -- x3-exec-amendment
 ```
 
 Notes:
 - `x3-mcp` spawns `codex-record --mcp-probe-server` as stdio MCP server `probe` exposing `ping`, and denies its gate check. Codex 0.167.2 asks first through `mcpServer/elicitation/request` with `_meta.codex_approval_kind: "mcp_tool_call"`; Atrium names it `mcp:probe/ping`. `x3-mcp-allow` lets the gate allow it, to check that `{"action":"accept"}` runs the tool.
 - `x3-hooks` populates an isolated `$CODEX_HOME/hooks.json` with a `PreToolUse` command hook and runs with `-c features.hooks=true`; `--keep` leaves the scratch folder so you can check for `hook-ran.txt`.
-- `x3-granular` now sends `approvalPolicy: {"granular": {...}}` in `thread/start` (the shape the M0-02 spike validated against the 0.163.0 schema; check it with `--dump-schema`). It replaces M1-08L's failed variant run, hence `--force`. The old variant, `-c approval_policy="untrusted"`, is gone: 0.167.2 rejects that config key ("no longer supported"). Other policies run as variants, e.g. `--approval-policy '"on-request"' x3-granular`.
+- `x3-granular` now sends `approvalPolicy: {"granular": {...}}` in `thread/start` (the shape the M0-02 spike validated against the 0.163.0 schema; check it with `--dump-schema`). It replaces M1-08L's failed variant run. The old variant, `-c approval_policy="untrusted"`, is gone: 0.167.2 rejects that config key ("no longer supported"). Other policies run as variants, e.g. `--approval-policy '"on-request"' x3-granular`.
 - `x3-rules` populates an isolated `$CODEX_HOME/rules/allow.rules` with an `allow` prefix rule for `echo` to verify whether `.rules` bypasses app-server approval requests under `untrusted`.
 - Confirm `x3-exec-amendment` prompts each command execution individually under `approvalPolicy = "untrusted"` and `approvalsReviewer = "user"`.
 
