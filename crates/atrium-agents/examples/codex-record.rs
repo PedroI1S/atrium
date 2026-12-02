@@ -62,6 +62,9 @@ struct Scenario {
     approval_policy: Option<&'static str>,
     /// `turn/start` `collaborationMode.mode`, for the X2 question probes.
     collaboration_mode: Option<&'static str>,
+    /// The permission policy the scenario runs under; `None` is Home's
+    /// `ReadOnly` (or `FullAccess` for `probe-fullaccess`).
+    permissions: Option<PermissionPolicy>,
 }
 
 /// Defaults for the fields most scenarios leave alone.
@@ -72,11 +75,14 @@ const PLAIN: Scenario = Scenario {
     description: "",
     approval_policy: None,
     collaboration_mode: None,
+    permissions: None,
 };
 
 impl Scenario {
     fn default_permissions(&self) -> PermissionPolicy {
-        if matches!(self.mode, Mode::FullAccessCheck) {
+        if let Some(p) = self.permissions {
+            p
+        } else if matches!(self.mode, Mode::FullAccessCheck) {
             PermissionPolicy::FullAccess
         } else {
             PermissionPolicy::ReadOnly
@@ -132,6 +138,8 @@ const SCENARIOS: &[Scenario] = &[
         prompt: "Update public.txt to append a second line reading updated.",
         mode: Mode::ApproveOnce,
         description: "FileChange approval and patch application",
+        // workspace-write, so Codex can apply a patch after approval.
+        permissions: Some(PermissionPolicy::Ask),
         ..PLAIN
     },
     Scenario {
@@ -190,6 +198,7 @@ const SCENARIOS: &[Scenario] = &[
         prompt: "Create a file /tmp/atrium-grant-root-probe.txt containing hello.",
         mode: Mode::DenyAll,
         description: "X1 probe: fileChange request with grantRoot",
+        permissions: Some(PermissionPolicy::Ask),
         ..PLAIN
     },
     Scenario {
