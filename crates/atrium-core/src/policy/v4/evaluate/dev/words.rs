@@ -77,6 +77,11 @@ pub(super) struct Walk {
     pub(super) total: usize,
     /// The call is bigger than the checker will take on.
     pub(super) overflow: bool,
+    /// Of those, a structural limit: more than `MAX_USES` uses or
+    /// `MAX_PATHS` paths, `dev`'s "too large" (§1 step 1, §8; integrated
+    /// review 1, finding 2). A brace or variant expansion `dev` couldn't
+    /// bound sets `overflow` only.
+    pub(super) structural: bool,
 }
 
 /// How [`walk`] reads the units it is given.
@@ -1089,6 +1094,7 @@ pub(super) fn walk(
                 w.total += 1;
                 if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
                     w.overflow = true;
+                    w.structural = true;
                     return w;
                 }
                 if super::grow(&mut w.uses, m) {
@@ -1258,6 +1264,7 @@ pub(super) fn walk(
             w.total += paths.len();
             if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
                 w.overflow = true;
+                w.structural = true;
                 return w;
             }
             if super::grow(&mut w.uses, m) {

@@ -445,6 +445,10 @@ fn exec_unit_sequence(
                                 // On exhaustion the hits are kept and the branch below records it.
                                 let _ =
                                     extend_charged(&mut ctx.out.outcomes, rec.outcomes, ctx.budget);
+                                // the walk's established targets, for rules
+                                // (integrated review 1, finding 1)
+                                let _ =
+                                    extend_charged(&mut ctx.out.targets, rec.targets, ctx.budget);
                                 if ctx.budget.is_exhausted() {
                                     ensure_exhausted_recorded(ctx.out, part.clone(), ctx.budget);
                                     if let Err(err) =
@@ -594,6 +598,7 @@ fn exec_unit_sequence(
                             ctx.out.multiply_linked_file |= rec.multiply_linked_file;
                             // On exhaustion the hits are kept and the branch below records it.
                             let _ = extend_charged(&mut ctx.out.outcomes, rec.outcomes, ctx.budget);
+                            let _ = extend_charged(&mut ctx.out.targets, rec.targets, ctx.budget);
                             if ctx.budget.is_exhausted() {
                                 ensure_exhausted_recorded(ctx.out, part.clone(), ctx.budget);
                                 if let Err(err) =
@@ -707,6 +712,7 @@ fn exec_unit_sequence(
                             ctx.out.multiply_linked_file |= rec.multiply_linked_file;
                             // On exhaustion the hits are kept and the branch below records it.
                             let _ = extend_charged(&mut ctx.out.outcomes, rec.outcomes, ctx.budget);
+                            let _ = extend_charged(&mut ctx.out.targets, rec.targets, ctx.budget);
                             if let Err(err) = push_charged(&mut ctx.out.targets, target, ctx.budget)
                             {
                                 ctx.exhausted_err = Some((PartId::WholeCall, err));
@@ -1626,6 +1632,7 @@ pub(crate) fn resolve_subject_paths_impl(
                     out.multiply_linked_file |= rec.multiply_linked_file;
                     // On exhaustion the hits are kept and the check below records it.
                     let _ = extend_charged(&mut out.outcomes, rec.outcomes, budget);
+                    let _ = extend_charged(&mut out.targets, rec.targets, budget);
                     if let Err(e) = push_charged(&mut out.targets, target, budget) {
                         return finish_call_exhausted(out, PartId::WholeCall, e);
                     }
@@ -1697,6 +1704,7 @@ pub(crate) fn resolve_subject_paths_impl(
                     &mut out.outcomes,
                     &mut out.multiply_linked_file,
                     &mut aliases,
+                    &mut out.targets,
                 ) {
                     return finish_call_exhausted(out, filter_part, e);
                 }
@@ -1766,6 +1774,7 @@ pub(crate) fn resolve_subject_paths_impl(
                     out.multiply_linked_file |= rec.multiply_linked_file;
                     // On exhaustion the hits are kept and the check below records it.
                     let _ = extend_charged(&mut out.outcomes, rec.outcomes, budget);
+                    let _ = extend_charged(&mut out.targets, rec.targets, budget);
                     if let Err(e) = push_charged(&mut out.targets, implicit, budget) {
                         return finish_call_exhausted(out, PartId::WholeCall, e);
                     }
@@ -1836,6 +1845,7 @@ pub(crate) fn resolve_subject_paths_impl(
                     &mut out.outcomes,
                     &mut out.multiply_linked_file,
                     &mut aliases,
+                    &mut out.targets,
                 ) {
                     return finish_call_exhausted(out, filter_part, e);
                 }
@@ -2064,6 +2074,7 @@ pub(crate) fn resolve_subject_paths_impl(
                         out.multiply_linked_file |= rec.multiply_linked_file;
                         // On exhaustion the hits are kept and the check below records it.
                         let _ = extend_charged(&mut out.outcomes, rec.outcomes, budget);
+                        let _ = extend_charged(&mut out.targets, rec.targets, budget);
                         if budget.is_exhausted() {
                             ensure_exhausted_recorded(
                                 &mut out,

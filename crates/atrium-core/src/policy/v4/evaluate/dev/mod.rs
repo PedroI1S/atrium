@@ -309,6 +309,17 @@ pub(super) fn check_command(
                 m,
             )?;
         }
+        // §1 step 1, §8: more uses or paths than `dev` takes on is "too
+        // large", as on `dev` (integrated review 1, finding 2); an
+        // expansion it couldn't bound is not, and keeps the raw text
+        if a.structural && !m.is_exhausted() {
+            push_part(
+                out,
+                PartId::WholeCall,
+                PartOutcome::TooLarge(crate::policy::model::Cap::Uses),
+                m,
+            )?;
+        }
         // (an analysis bigger than `dev` takes on comes back with its raw
         // text only, `analyze_line_kept`)
         let ids = deny::hard_deny(&facts, &a, &s, m);

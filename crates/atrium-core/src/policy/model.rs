@@ -912,6 +912,11 @@ pub(crate) struct RecursiveRootResult {
     /// `nlink > 1` under the root (forces `Ask` in every setting, including
     /// `FullAccess`, per §1 step 4).
     pub(crate) multiply_linked_file: bool,
+    /// The targets the walk established beyond the root: entries a filter
+    /// selected and links it followed, each resolved, with its originating
+    /// root or filter as `Traversed { source }` (§5, §7; integrated
+    /// review 1, finding 1). Rules read them as any other target.
+    pub(crate) targets: Vec<Target>,
 }
 
 /// Where a [`Target`] originated (contract §5).
@@ -936,6 +941,13 @@ pub(crate) enum TargetOrigin {
         /// `true` when matched only by a dialect variant (dot-match or
         /// recursive `**`), never by the sh/bash/zsh intersection (§5).
         variant_only: bool,
+    },
+    /// A path a recursive walk established, not a shell expansion: a link it
+    /// followed or an entry a filter selected, with the root or filter it
+    /// came from. Rules and checks read it as any other target, but it never
+    /// feeds the best-effort shell-glob hook (integrated review 2, finding 1).
+    Traversed {
+        source: PartId,
     },
 }
 
@@ -1199,6 +1211,11 @@ pub(crate) struct ComputeBudget {
     remaining_units: u64,
     remaining_alloc_bytes: usize,
     exhausted: Option<ExhaustReason>,
+    /// Capacity set aside from this same budget for the winning Deny past
+    /// exhaustion (§1 step 3 before step 5, §8; integrated review 1,
+    /// finding 3): `None` until [`ComputeBudget::reserve_for_deny`], then
+    /// what is left of it.
+    deny_reserve: Option<(u64, usize)>,
 }
 
 impl ComputeBudget {
@@ -1207,7 +1224,38 @@ impl ComputeBudget {
             remaining_units: max_units,
             remaining_alloc_bytes: max_alloc_bytes,
             exhausted: None,
+            deny_reserve: None,
         }
+    }
+
+    /// Sets aside an eighth of what remains, once per call, for the
+    /// rule pass that finds a winning Deny after the call's work exhausted
+    /// the rest (§1 step 3 before step 5). The reserve comes out of this
+    /// budget, so the call as a whole never spends more than its one
+    /// budget (§8). Later calls do nothing.
+    pub(crate) fn reserve_for_deny(&mut self) {
+        if self.deny_reserve.is_some() {
+            return;
+        }
+        let units = self.remaining_units / 8;
+        let alloc = self.remaining_alloc_bytes / 8;
+        self.remaining_units -= units;
+        self.remaining_alloc_bytes -= alloc;
+        self.deny_reserve = Some((units, alloc));
+    }
+
+    /// The reserve as the two budgets the Deny pass runs on (every rule,
+    /// then each Deny rule alone), half each; empty once taken or when
+    /// nothing was reserved.
+    pub(crate) fn take_deny_reserve(&mut self) -> (ComputeBudget, ComputeBudget) {
+        let (units, alloc) = self.deny_reserve.unwrap_or((0, 0));
+        if self.deny_reserve.is_some() {
+            self.deny_reserve = Some((0, 0));
+        }
+        (
+            ComputeBudget::new(units / 2, alloc / 2),
+            ComputeBudget::new(units - units / 2, alloc - alloc / 2),
+        )
     }
 
     pub(crate) const fn with_default_limits() -> Self {

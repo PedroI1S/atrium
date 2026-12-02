@@ -230,11 +230,18 @@ fn evaluate_sync(
     };
 
     let resolver = v4::paths::FsResolver::new();
-    // Give `build_protected_set` its own `FsCaps` and `ComputeBudget` so its
-    // discovery/protected-root walks stay strictly bounded without starving the
-    // call's own caps or compute budget (contract §8).
+    // One compute and allocation budget for the whole call, created before
+    // discovery and shared by every stage (§8; integrated review 1, finding
+    // 3); the Deny reserve comes out of it now, so a winning Deny is still
+    // found once discovery or evaluation exhausts the rest. The protected
+    // set's walks keep their own filesystem caps (§5's walk caps make an
+    // Unread, not an Exhausted).
+    let mut budget = match budget_limits {
+        None => ComputeBudget::with_default_limits(),
+        Some((units, alloc)) => ComputeBudget::new(units, alloc),
+    };
+    budget.reserve_for_deny();
     let mut protected_caps = FsCaps::with_default_limits();
-    let mut protected_budget = ComputeBudget::with_default_limits();
     let home_bytes = path_to_bytes(&c.home);
     let cwd_bytes = path_to_bytes(&c.cwd);
     let data_bytes: Vec<Vec<u8>> = c
@@ -256,7 +263,7 @@ fn evaluate_sync(
         FoldRules::REV4,
         &resolver,
         &mut protected_caps,
-        &mut protected_budget,
+        &mut budget,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -281,6 +288,7 @@ fn evaluate_sync(
                 &names_only,
                 &resolver,
                 e.reason,
+                &mut budget,
             );
             return Ok(Evaluated {
                 verdict: eval.verdict,
@@ -290,19 +298,8 @@ fn evaluate_sync(
         }
     };
 
-    let eval = match budget_limits {
-        None => v4::evaluate::evaluate_call(&input, rules, &protected, &resolver),
-        Some((units, alloc)) => {
-            let mut budget = ComputeBudget::new(units, alloc);
-            v4::evaluate::evaluate_call_with_budget(
-                &input,
-                rules,
-                &protected,
-                &resolver,
-                &mut budget,
-            )
-        }
-    };
+    let eval =
+        v4::evaluate::evaluate_call_with_budget(&input, rules, &protected, &resolver, &mut budget);
     let unread = v4::evaluate::unread_notice_for_outcome(&eval.outcome);
     let remember_matcher = if unread.is_some() {
         None

@@ -334,14 +334,17 @@ pub(crate) fn evaluate_call_exhausted(
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
     reason: ExhaustReason,
+    budget: &mut ComputeBudget,
 ) -> CallEvaluation {
-    let mut budget = ComputeBudget::with_default_limits();
+    // the call's own budget, as spent by the failed build (integrated
+    // review 1, finding 3): a hit already found stands, exhaustion creates
+    // none, and the Deny reserve still finds a winning Deny
     let mut seed = CallOutcome::default();
     seed.parts.push(PartResult {
         part: PartId::WholeCall,
         outcome: PartOutcome::Exhausted(reason),
     });
-    evaluate_call_seeded(input, rules, protected, resolver, &mut budget, seed)
+    evaluate_call_seeded(input, rules, protected, resolver, budget, seed)
 }
 
 fn evaluate_call_seeded(
@@ -352,6 +355,9 @@ fn evaluate_call_seeded(
     budget: &mut ComputeBudget,
     seed: CallOutcome,
 ) -> CallEvaluation {
+    // the Deny reserve, from this budget (a caller that reserved before
+    // building the protected set keeps that one)
+    budget.reserve_for_deny();
     let mut fs_caps = FsCaps::with_default_limits();
     let folds = protected.folds;
     let mut outcome = seed;
@@ -494,10 +500,27 @@ fn evaluate_command(
                 return finalize_too_large(std::mem::take(outcome));
             }
             Err(other) => {
+                let ran_out = matches!(other, PartOutcome::Exhausted(_));
                 outcome.parts.push(PartResult {
                     part: PartId::WholeCall,
                     outcome: other,
                 });
+                if ran_out {
+                    // §1 step 3 before step 5: a Deny rule over the
+                    // command still wins once the call's budget is spent
+                    // (by discovery, say), so the line is read and
+                    // classified on the first half of the Deny reserve set
+                    // aside from that same budget, and the rules run on the
+                    // second (integrated review 1, finding 3)
+                    return deny_after_parse_exhaustion(
+                        input,
+                        rules,
+                        line,
+                        folds,
+                        budget,
+                        std::mem::take(outcome),
+                    );
+                }
                 return finalize_exhausted_or_ask(
                     input,
                     rules,
@@ -536,6 +559,20 @@ fn evaluate_command(
         }
     }
     outcome.parts.extend(parsed.outcomes);
+
+    // §1 step 1, §8: the structural `MAX_USES` cap on the command's uses
+    // (operand words and redirect targets), as on `dev` (integrated review
+    // 1, finding 2). Counted on the exact model's units, so a brace or
+    // variant expansion the best-effort pass reads doesn't count here.
+    // (Charged first; a spent budget is recorded by the steps below.)
+    let _ = budget.charge(parsed.units.len() as u64 + 1);
+    if command_uses(&parsed.units) > limits::MAX_USES {
+        outcome.parts.push(PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::TooLarge(Cap::Uses),
+        });
+        return finalize_too_large(std::mem::take(outcome));
+    }
 
     // Resolve optional per-call `cwd` override relative to `protected.cwd`.
     let mut effective_start_cwd: Vec<u8> = protected.cwd.clone();
@@ -1753,19 +1790,25 @@ fn evaluate_fetch(
 }
 
 fn strip_file_url(url: &str) -> Option<String> {
-    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://") {
-        &url[7..]
+    // prefixes compared on bytes, so a multibyte character right after one
+    // is never split (integrated review 1, finding 4); each prefix is ASCII,
+    // so the slice after a match starts on a char boundary
+    let has_prefix = |s: &str, p: &str| {
+        s.as_bytes()
+            .get(..p.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
+    };
+    let rest = if has_prefix(url, "file://") {
+        &url["file://".len()..]
     } else {
         return None;
     };
-    let path = if rest.len() >= 9
-        && rest[..9].eq_ignore_ascii_case("localhost")
-        && (rest.len() == 9 || rest.as_bytes()[9] == b'/')
-    {
-        &rest[9..]
-    } else {
-        rest
-    };
+    let path =
+        if has_prefix(rest, "localhost") && matches!(rest.as_bytes().get(9), None | Some(b'/')) {
+            &rest["localhost".len()..]
+        } else {
+            rest
+        };
     Some(path.to_owned())
 }
 
@@ -2132,8 +2175,9 @@ fn evaluate_rules_reserving_deny(
             Err(e) => caused = Some(e),
         }
     }
-    let mut reserve = ComputeBudget::with_default_limits();
-    let mut second = ComputeBudget::with_default_limits();
+    // capacity set aside from the call's own budget at its start, not fresh
+    // budgets (integrated review 1, finding 3)
+    let (mut reserve, mut second) = budget.take_deny_reserve();
     let deny = deny_past_exhaustion(ctx, rules, &mut reserve, &mut second);
     (
         RuleCoverage {
@@ -2374,9 +2418,93 @@ fn record_exhausted(parts: &mut Vec<PartResult>, part: PartId, reason: ExhaustRe
     }
 }
 
+/// The command's uses for `MAX_USES` (§1 step 1, §8): operand words and
+/// redirects with a file target, as on `dev`. Descriptor duplications and
+/// closes (`2>&1`, `>&-`) name no file and don't count (integrated review 2,
+/// finding 3).
+fn command_uses(units: &[CommandUnit]) -> usize {
+    units
+        .iter()
+        .map(|u| {
+            u.argv.len().saturating_sub(1)
+                + u.redirects.iter().filter(|r| r.target().is_some()).count()
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 fn finalize_too_large(outcome: CallOutcome) -> CallEvaluation {
     let rule_coverage = RuleCoverage::default();
     let verdict = decide(&outcome, &rule_coverage, Preset::Home, false);
+    CallEvaluation {
+        verdict,
+        outcome,
+        remember_matcher: None,
+    }
+}
+
+/// The winning Deny for a command whose reading ran out of budget before
+/// P1 finished (§1 step 3 before step 5, §8): the line is read and its
+/// units classified on the first half of the call's Deny reserve, and
+/// `deny_past_exhaustion` runs on the second. A rule not reached before
+/// either half runs out can't match, so exhaustion creates no Deny; the
+/// call stays Exhausted otherwise (Ask everywhere, §2).
+fn deny_after_parse_exhaustion(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    line: &str,
+    folds: FoldRules,
+    budget: &mut ComputeBudget,
+    outcome: CallOutcome,
+) -> CallEvaluation {
+    let (mut read, mut second) = budget.take_deny_reserve();
+    let mut outcome = outcome;
+    // §1 step 1 beats step 5: a cap the line exceeds on this second read is
+    // TooLarge, never Exhausted (integrated review 2, finding 2).
+    let parsed = match crate::policy::v4::units::build_units(line, &folds, &mut read) {
+        Ok(p) if command_uses(&p.units) > limits::MAX_USES => {
+            outcome.parts.push(PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::TooLarge(Cap::Uses),
+            });
+            return finalize_too_large(outcome);
+        }
+        Ok(p) => Some(p),
+        Err(PartOutcome::TooLarge(cap)) => {
+            outcome.parts.push(PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::TooLarge(cap),
+            });
+            return finalize_too_large(outcome);
+        }
+        Err(_) => None,
+    };
+    let (units, best_effort) = parsed.map_or_else(Default::default, |p| (p.units, p.best_effort));
+    let effects: Option<Vec<ToolEffects>> = units
+        .iter()
+        .map(|u| classify_unit(u, &folds, &mut read).ok())
+        .collect();
+    // the rules see the units only with every unit's effects
+    let (units, effects) = match effects {
+        Some(e) => (units, e),
+        None => (vec![], vec![]),
+    };
+    let rule_ctx = RuleEvalContext {
+        check: input.check,
+        preset: input.preset,
+        thread_id: input.thread,
+        units: &units,
+        effects: &effects,
+        best_effort: &best_effort,
+        targets: &[],
+        outcomes: &outcome.parts,
+        folds: &folds,
+    };
+    let deny = deny_past_exhaustion(&rule_ctx, rules, &mut read, &mut second);
+    let rule_coverage = RuleCoverage {
+        deny,
+        ..RuleCoverage::default()
+    };
+    let verdict = decide(&outcome, &rule_coverage, input.preset, false);
     CallEvaluation {
         verdict,
         outcome,

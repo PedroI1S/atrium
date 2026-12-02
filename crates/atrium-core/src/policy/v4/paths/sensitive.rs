@@ -1430,7 +1430,9 @@ pub(crate) fn origin_to_part(origin: &TargetOrigin) -> PartId {
             path_index: *path_index,
         },
         TargetOrigin::ImplicitCwd { unit } => unit.map_or(PartId::WholeCall, PartId::Unit),
-        TargetOrigin::ExpandedFrom { source, .. } => source.clone(),
+        TargetOrigin::ExpandedFrom { source, .. } | TargetOrigin::Traversed { source } => {
+            source.clone()
+        }
     }
 }
 

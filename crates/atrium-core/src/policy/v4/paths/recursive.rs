@@ -22,6 +22,22 @@ use crate::policy::v4::paths::sensitive::{
     under_str,
 };
 
+/// Charges a copy of `target` (its paths and identities) before it is made
+/// (§8): a resolved target the walk keeps for rules (integrated review 1,
+/// finding 1).
+fn charge_target_copy(target: &Target, budget: &mut ComputeBudget) -> Result<(), Exhausted> {
+    let bytes = match &target.resolution {
+        TargetResolution::Resolved {
+            canonical,
+            identities,
+            ..
+        } => canonical.len() + identities.len() * std::mem::size_of::<FileIdentity>(),
+        TargetResolution::Unread(_) => 64,
+    };
+    budget.charge(bytes as u64 + 1)?;
+    budget.charge_alloc(bytes + target.written.as_ref().map_or(0, Vec::len))
+}
+
 fn finish_recursive_exhausted(
     mut result: RecursiveRootResult,
     part: PartId,
@@ -209,6 +225,7 @@ pub(crate) fn check_recursive_root_impl(
             &mut result.outcomes,
             &mut result.multiply_linked_file,
             aliases,
+            &mut result.targets,
         )
     {
         return finish_recursive_exhausted(result, filter_part, e);
@@ -228,6 +245,7 @@ pub(crate) fn check_recursive_root_impl(
             &mut result.outcomes,
             &mut result.multiply_linked_file,
             aliases,
+            &mut result.targets,
         )
     {
         return finish_recursive_exhausted(result, root_part, e);
@@ -1309,6 +1327,7 @@ pub(crate) fn check_filter_on_root(
     outcomes: &mut Vec<PartResult>,
     multiply_linked_file: &mut bool,
     aliases: &mut RootAliases,
+    targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
     let compiled = match compile_filter(filter, budget)? {
         Ok(c) => c,
@@ -1430,9 +1449,8 @@ pub(crate) fn check_filter_on_root(
                         &entry_full,
                         &protected.cwd,
                         &protected.home,
-                        TargetOrigin::ExpandedFrom {
+                        TargetOrigin::Traversed {
                             source: filter_part.clone(),
-                            variant_only: false,
                         },
                         AccessMode::Read,
                         resolver,
@@ -1459,6 +1477,10 @@ pub(crate) fn check_filter_on_root(
                     push_target_records(
                         &resolved, protected, resolver, caps, budget, aliases, outcomes, false,
                     )?;
+                    // the selected entry is a target rules read (integrated
+                    // review 1, finding 1)
+                    charge_target_copy(&resolved, budget)?;
+                    push_charged(targets, resolved, budget)?;
                 }
                 Ok(false) => {}
                 Err(unread) => {
@@ -1797,6 +1819,7 @@ fn walk_followed_links(
     outcomes: &mut Vec<PartResult>,
     multiply_linked_file: &mut bool,
     aliases: &mut RootAliases,
+    targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
     budget.charge_alloc(root_canon.len().saturating_mul(2))?;
     let mut visited_paths: HashSet<Vec<u8>> = HashSet::new();
@@ -1896,9 +1919,8 @@ fn walk_followed_links(
                         &child,
                         &protected.cwd,
                         &protected.home,
-                        TargetOrigin::ExpandedFrom {
+                        TargetOrigin::Traversed {
                             source: part.clone(),
-                            variant_only: false,
                         },
                         AccessMode::Read,
                         resolver,
@@ -1932,6 +1954,10 @@ fn walk_followed_links(
                         records, &child, part, has_filter, budget, outcomes,
                     )?;
                     collected?;
+                    // the followed link's target is a target rules read
+                    // (integrated review 1, finding 1)
+                    charge_target_copy(&target, budget)?;
+                    push_charged(targets, target.clone(), budget)?;
 
                     if let TargetResolution::Resolved {
                         canonical,

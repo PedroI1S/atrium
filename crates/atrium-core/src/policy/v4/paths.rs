@@ -501,6 +501,7 @@ mod tests {
                 outcome: PartOutcome::Clear,
             }],
             multiply_linked_file: meta.nlink > 1,
+            targets: vec![],
         };
         assert_eq!(res.outcomes.len(), 1);
         assert!(res.multiply_linked_file);
