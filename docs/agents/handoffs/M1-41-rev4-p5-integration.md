@@ -1204,3 +1204,42 @@ These were taken in a slow period: a laptop on the "balanced" power profile with
 ### Changes to P1, P2 and P3 files
 
 None this round.
+
+## Round 9
+
+This round reworks Codex review 8 (1 finding). Review 8 confirmed round 8's three fixes, and confirmed that the fixture move keeps every assertion and D-145's discovery coverage. Written by Opus 5.5, under D-183:
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean;
+- `cargo test -p atrium-core --no-fail-fast`: **611 passed, 0 failed**, run on an idle machine (load average 1.1).
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `0de74c1` | The translated class must select what the written class selects; the negated-class closure; tests |
+| *(this commit)* | this section |
+
+### Review 8
+
+- **Cause:** `mixed_pattern` moved *both* quoted `]` members of `vault[a']'']']` to the front, giving `vault[]]a]`. There the second `]` closes the class, so it reached `/h/u/vault]a]` (a false `atrium-self` hit when that is Atrium's data folder).
+- **Fix (`0de74c1`):** rather than one more positional rule, the translation is checked against what it must mean.
+  - After a class is translated, both classes are read over ASCII (`class_set`): the written one with its quoting, as the shell reads it, and the emitted one as `globset` reads it.
+  - They must select the same characters and close at the same `]`.
+  - Any difference falls back to `dev`'s reading, as do a non-ASCII byte, `[:` and a reversed range.
+  - That covers duplicates of `]`, `-`, `!`/`^` and `[` together, and anything round 8's rules missed. Round 8's rules stay as a first filter.
+  - The check is charged first: `4 × (class length + 128)` units.
+- **A second bug found by the new generated check:** the closing `]` of a negated class was searched one byte too early. In `[!]-]` the `]` right after `[!` is a member, as it is right after `[`. That is fixed: the search starts after the negation.
+- **Tests (`dev/tests.rs`):**
+  - `class_translation_keeps_membership_exhaustively`: every class of up to four members over `a`, `-`, `]`, `!`, `[`, each written quoted or unquoted (11,110 combinations, the single-class ones kept). Whenever one is translated, the emitted class compiled by `globset` itself must select exactly the printable ASCII characters the shell's reading of the written class selects, and must never come from a reversed range.
+  - `a_quoted_bracket_class_does_not_reach_a_protected_path_with_brackets`: review 8's case, with Atrium's data at `/h/u/vault]a]`. `cat /h/u/vault[a']'']']` is no hit; `cat /h/u/vault]a]` still is.
+  - `mixed_patterns_keep_ranges_and_stay_linear`: `vault[a']'']']` gives no relaxation.
+
+### A test run that overlapped the orchestrator's verification
+
+- My first full run of this round started while the orchestrator's round 8 verification (`M1-41-verify-r8`, `cargo test -p atrium-core`) was running on the same machine. Load average reached 6.5, and `random_hostile_lines_…` hit its 60 s limit at 63.7 s.
+- My run may also have slowed the orchestrator's verification; it should be read with that in mind.
+- The rerun above ran after the verification had finished, on an idle machine, and everything passed.
+- From now on I check that no other `cargo test` is running before I start one.
+
+### Changes to P1, P2 and P3 files
+
+None this round.
