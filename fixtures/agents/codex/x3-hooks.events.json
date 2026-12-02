@@ -2,12 +2,16 @@
   {
     "type": "session_started",
     "provider": "codex",
-    "native_session_id": "01a23758-97cb-7b81-8c01-335e68fbe2f1",
+    "native_session_id": "01a23830-157e-7120-9358-aa75fed7ae4e",
     "model": "gpt-6.1-sol",
     "tools": [],
     "enforcement": {
       "level": "partial",
       "reasons": [
+        {
+          "code": "external_hooks",
+          "message": "user config enables Codex hooks (<redacted>/codex-home/config.toml)"
+        },
         {
           "code": "external_hooks",
           "message": "user hooks configured outside Atrium (<redacted>/codex-home/hooks.json)"
@@ -187,13 +191,13 @@
         {
           "kind": "user_settings",
           "path": "<redacted>/codex-home/config.toml",
-          "sha256": "063ff3c31879467db79aad036f913d1a7adda16d5106bead60be44c9431adad8",
+          "sha256": "23523cb08caa63e98990477911dbc876525be58fc225e2ed0b1a924c5e7f1c63",
           "inspected": true
         },
         {
           "kind": "hooks",
           "path": "<redacted>/codex-home/hooks.json",
-          "sha256": "1f1b1dccf3862c544728ea6bc8aac3bd7e59c8b859d9803944331bad84be4469",
+          "sha256": "0c3c166e13cd3ce9305dfc872488a441fbb7d0cbf363f2f4e7fe690010d1c085",
           "inspected": true
         },
         {
@@ -268,85 +272,85 @@
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": "I"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": "’ll"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": " run"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": " `"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": "echo"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": " hook"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": "-pro"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": "be"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": "`"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": " in"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": " the"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": " shell"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "text": "."
   },
   {
     "type": "message_completed",
-    "message_id": "msg_0dc742c31f15dce3016b103776181087d2ba039d21c5b67d44",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
     "kind": "assistant",
     "body": {
       "type": "streamed",
@@ -356,14 +360,70 @@
     }
   },
   {
+    "type": "unmapped",
+    "record_type": "hook/started",
+    "raw": {
+      "method": "hook/started",
+      "params": {
+        "threadId": "01a23830-157e-7120-9358-aa75fed7ae4e",
+        "turnId": "01a23830-1966-7161-b9b5-d6e940d1ff64",
+        "run": {
+          "id": "pre-tool-use:0:<redacted>/codex-home/hooks.json:exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
+          "eventName": "preToolUse",
+          "handlerType": "command",
+          "executionMode": "sync",
+          "scope": "turn",
+          "sourcePath": "<redacted>/codex-home/hooks.json",
+          "source": "user",
+          "displayOrder": 0,
+          "status": "running",
+          "statusMessage": null,
+          "startedAt": 1796239012,
+          "completedAt": null,
+          "durationMs": null,
+          "entries": []
+        }
+      },
+      "emittedAtMs": 1796239012658
+    }
+  },
+  {
+    "type": "unmapped",
+    "record_type": "hook/completed",
+    "raw": {
+      "method": "hook/completed",
+      "params": {
+        "threadId": "01a23830-157e-7120-9358-aa75fed7ae4e",
+        "turnId": "01a23830-1966-7161-b9b5-d6e940d1ff64",
+        "run": {
+          "id": "pre-tool-use:0:<redacted>/codex-home/hooks.json:exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
+          "eventName": "preToolUse",
+          "handlerType": "command",
+          "executionMode": "sync",
+          "scope": "turn",
+          "sourcePath": "<redacted>/codex-home/hooks.json",
+          "source": "user",
+          "displayOrder": 0,
+          "status": "completed",
+          "statusMessage": null,
+          "startedAt": 1796239012,
+          "completedAt": 1796239012,
+          "durationMs": 8,
+          "entries": []
+        }
+      },
+      "emittedAtMs": 1796239012671
+    }
+  },
+  {
     "type": "tool_call_started",
-    "call_id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
+    "call_id": "exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
     "name": "commandExecution",
     "kind": "execute",
     "title": "/usr/bin/zsh -lc 'echo hook-probe'",
     "input": {
       "type": "commandExecution",
-      "id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
+      "id": "exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
       "pluginId": null,
       "scriptPath": null,
       "command": "/usr/bin/zsh -lc 'echo hook-probe'",
@@ -380,13 +440,13 @@
       "aggregatedOutput": null,
       "exitCode": null,
       "durationMs": null,
-      "startedAtMs": 1796224887194,
+      "startedAtMs": 1796239012672,
       "completedAtMs": null
     }
   },
   {
     "type": "tool_call_finished",
-    "call_id": "exec-c29d1b84-55f9-4e79-becc-c86376e918f3",
+    "call_id": "exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
     "status": "succeeded",
     "output": "hook-probe\n",
     "error": null,
@@ -397,67 +457,67 @@
     "windows": [
       {
         "name": "5h",
-        "used_percent": 17.0,
-        "resets_at_ms": 1796237725000
+        "used_percent": 0.0,
+        "resets_at_ms": 1796256783000
       },
       {
         "name": "7d",
-        "used_percent": 6.0,
+        "used_percent": 8.0,
         "resets_at_ms": 1796801150000
       }
     ]
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "text": "```"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "text": "text"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "text": "\n"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "text": "hook"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "text": "-pro"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "text": "be"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "text": "\n"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "text": "```"
   },
   {
     "type": "message_completed",
-    "message_id": "msg_0dc742c31f15dce3016b1037790e7c87d2818d8b44668f09ea",
+    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
     "kind": "assistant",
     "body": {
       "type": "streamed",
@@ -468,15 +528,15 @@
   },
   {
     "type": "context_updated",
-    "used_tokens": 14933,
+    "used_tokens": 14930,
     "window_tokens": 475000
   },
   {
     "type": "usage",
     "usage": {
-      "input_tokens": 29759,
+      "input_tokens": 29753,
       "output_tokens": 68,
-      "cache_read_tokens": 27008,
+      "cache_read_tokens": 24576,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null
@@ -487,9 +547,9 @@
     "turn": 1,
     "outcome": "completed",
     "usage": {
-      "input_tokens": 29759,
+      "input_tokens": 29753,
       "output_tokens": 68,
-      "cache_read_tokens": 27008,
+      "cache_read_tokens": 24576,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
       "cost_usd": null

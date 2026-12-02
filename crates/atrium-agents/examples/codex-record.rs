@@ -708,6 +708,150 @@ fn code_or(v: Option<String>, missing: &str) -> String {
     v.map_or_else(|| missing.to_owned(), |s| format!("`{s}`"))
 }
 
+/// Asks a short-lived `codex app-server`, run on `codex_home`, for its hooks
+/// inventory (`hooks/list`) at `cwd`, and returns the entries whose source is
+/// `codex_home/hooks.json`.
+fn list_probe_hooks(codex_home: &Path, cwd: &Path) -> Result<Vec<Value>, String> {
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let mut child = Command::new("codex")
+        .args([
+            "-c",
+            "features.hooks=true",
+            "app-server",
+            "--listen",
+            "stdio://",
+        ])
+        .env("CODEX_HOME", codex_home)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("hooks/list: can't start codex app-server: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("hooks/list: no stdin")?;
+    let stdout = child.stdout.take().ok_or("hooks/list: no stdout")?;
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && tx.send(v).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let wait_for = |id: u64| -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let v = rx
+                .recv_timeout(left)
+                .map_err(|_| format!("hooks/list: no reply to request {id}"))?;
+            if v.get("id").and_then(Value::as_u64) == Some(id) {
+                return Ok(v);
+            }
+        }
+    };
+    let send = |stdin: &mut std::process::ChildStdin, v: Value| -> Result<(), String> {
+        writeln!(stdin, "{v}").map_err(|e| format!("hooks/list: write failed: {e}"))
+    };
+    let result = (|| {
+        send(
+            &mut stdin,
+            json!({"id": 1, "method": "initialize",
+                   "params": {"clientInfo": {"name": "atrium-codex-record", "version": "0"}}}),
+        )?;
+        wait_for(1)?;
+        send(&mut stdin, json!({"method": "initialized"}))?;
+        send(
+            &mut stdin,
+            json!({"id": 2, "method": "hooks/list",
+                   "params": {"cwds": [cwd.display().to_string()]}}),
+        )?;
+        let reply = wait_for(2)?;
+        if let Some(err) = reply.get("error") {
+            return Err(format!("hooks/list failed: {err}"));
+        }
+        let source = codex_home.join("hooks.json").display().to_string();
+        let hooks = reply
+            .pointer("/result/data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("hooks").and_then(Value::as_array))
+            .flatten()
+            .filter(|h| h.get("sourcePath").and_then(Value::as_str) == Some(source.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(hooks)
+    })();
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+/// A TOML basic string: `"` and `\` escaped, control characters refused.
+fn toml_string(s: &str) -> Result<String, String> {
+    if s.chars().any(char::is_control) {
+        return Err(format!("hook key or hash has a control character: {s:?}"));
+    }
+    Ok(format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// Marks every hook of the probe's `hooks.json` as reviewed, as Codex records
+/// a review (`hooks.state."<key>".trusted_hash = "<currentHash>"` in
+/// `config.toml`), then checks that `hooks/list` reports each one trusted.
+fn trust_probe_hooks(codex_home: &Path, cwd: &Path) -> Result<(), String> {
+    let hooks = list_probe_hooks(codex_home, cwd)?;
+    if hooks.is_empty() {
+        return Err("hooks/list found no hook from the probe's hooks.json".to_owned());
+    }
+    let mut toml = String::new();
+    for hook in &hooks {
+        let key = hook
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or("hook without a key")?;
+        let hash = hook
+            .get("currentHash")
+            .and_then(Value::as_str)
+            .ok_or("hook without a currentHash")?;
+        toml.push_str(&format!(
+            "\n[hooks.state.{}]\ntrusted_hash = {}\n",
+            toml_string(key)?,
+            toml_string(hash)?
+        ));
+    }
+    let config = codex_home.join("config.toml");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&config)
+        .map_err(|e| format!("{}: {e}", config.display()))?;
+    file.write_all(toml.as_bytes())
+        .map_err(|e| format!("{}: {e}", config.display()))?;
+    drop(file);
+    let after = list_probe_hooks(codex_home, cwd)?;
+    let untrusted = after
+        .iter()
+        .filter(|h| h.get("trustStatus").and_then(Value::as_str) != Some("trusted"))
+        .count();
+    if after.len() != hooks.len() || untrusted > 0 {
+        return Err(format!(
+            "after trusting, hooks/list reports {} probe hooks, {untrusted} not trusted",
+            after.len()
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_probe_codex_home(
     scratch: &Path,
     real_home: &str,
@@ -738,6 +882,10 @@ fn prepare_probe_codex_home(
             }
         });
         fs::write(codex_home.join("hooks.json"), hooks.to_string()).map_err(|e| e.to_string())?;
+        // Codex runs only hooks the user has reviewed: an untrusted hook is
+        // skipped silently (M1-08L addendum). Trust the probe's own hook the
+        // way Codex records a review, in the isolated config.toml.
+        trust_probe_hooks(&codex_home, scratch)?;
     }
     if matches!(mode, Mode::RulesProbe) {
         let rules_dir = codex_home.join("rules");
