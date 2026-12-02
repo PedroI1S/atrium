@@ -912,6 +912,11 @@ pub(crate) struct RecursiveRootResult {
     /// `nlink > 1` under the root (forces `Ask` in every setting, including
     /// `FullAccess`, per §1 step 4).
     pub(crate) multiply_linked_file: bool,
+    /// The targets the walk established beyond the root: entries a filter
+    /// selected and links it followed, each resolved, with its originating
+    /// root or filter as `ExpandedFrom { source }` (§5, §7; integrated
+    /// review 1, finding 1). Rules read them as any other target.
+    pub(crate) targets: Vec<Target>,
 }
 
 /// Where a [`Target`] originated (contract §5).
@@ -1236,7 +1241,7 @@ impl ComputeBudget {
     /// then each Deny rule alone), half each; empty once taken or when
     /// nothing was reserved.
     pub(crate) fn take_deny_reserve(&mut self) -> (ComputeBudget, ComputeBudget) {
-        let (units, alloc) = self.deny_reserve.map_or((0, 0), |r| r);
+        let (units, alloc) = self.deny_reserve.unwrap_or((0, 0));
         if self.deny_reserve.is_some() {
             self.deny_reserve = Some((0, 0));
         }
