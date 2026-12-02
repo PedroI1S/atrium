@@ -1239,3 +1239,10 @@ This closes finding 10 inside P5, with no D-120 exception. Under D-155, P5's rou
 The orchestrator's single verification task stays the Definition of Done. The hooks' promise is unchanged: rodrigo didn't take the proposed ruling that limits rev 4's relaxations to established facts.
 
 Round 6 is one more Opus round. If its review doesn't come in under 9 findings, it goes back to the driver.
+
+## D-184 — 2026-12-01 — rodrigo: P5 round 10 keeps the bracket-class translation and fixes review 9's two findings
+**Decided by rodrigo (driver).** P5's review count rose from 1 to 2 (`reviews/M1-41-rev4-p5-integration-round9.md`), which under D-155 goes to the driver. Both findings sit in the translation of bracket classes with quoted members (rounds 6–9):
+1. globset reads a second `-` as extending the preceding range (`.npmr[a-b-d']']` became `[]a-b-d]`, which selects `a-d`, a false HardDeny on `.npmrc`);
+2. the equivalence check's range expansion is not charged per range width (§8).
+
+The orchestrator offered three options: (A) fix both in round 10; (B) translate only classes without an unquoted `-`; (C) drop the class translation and use `dev`'s reading for every class with a quoted member. It recommended C. **rodrigo chose A:** round 10 by the same Opus 5.5 writer (D-183's exception still applies), fixing both findings. A class whose emitted form globset would read with a chained range, or any form the check can't model faithfully, falls back to `dev`'s reading; each range is charged by its width before it is filled. D-155 still applies to the next count.
