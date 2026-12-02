@@ -776,14 +776,23 @@ An agent that knows it runs inside Atrium can use what Atrium gives it: the appr
 - Approval rules ("always…") and the hard-deny list.
 - History basics: native session IDs on every thread, export to Markdown/JSONL, daily DB snapshots.
 
-**M2: Workspaces + definition of done**
-- Add folder(s) and threads, a worktree per thread, checkpoints and revert.
+**M2: Workspaces + definition of done**, in two stages (D-195). Stage 1 is what Atrium needs to build itself; the project moves into Atrium at stage 1's gate (8.7), and stage 2 is built from inside Atrium.
+
+*Stage 1: move-in.* It has its own gate (review + driver sign-off, like any milestone), and `main` moves there.
+- Add folder(s) and threads, a worktree per thread.
+- Checks: `atrium.toml` and the automatic runner, able to run a project's definition of done one task at a time in one shared build folder (D-123).
+- Diff view and terminal.
+- Commit and push. PRs through `gh` are optional; merges are local.
+
+*Stage 2: from inside Atrium.*
+- Checkpoints and revert.
 - Worktree environments: copy, setup/teardown, port leases, preview processes.
-- Checks: `atrium.toml`, the automatic runner, the auto-fix loop, `checks_*` MCP tools, review cards with risk flags, "unverified" labelling.
-- Diff view with inline comments, terminal, editor.
-- Commit/push/PR through `gh`. **OpenCode adapter** over `opencode serve` (first, D-063), then the generic ACP adapter.
-- History import: Claude Code, Codex, `agy` and MonoCode importers, and the build archive (8.7) at graduation.
+- Checks: the auto-fix loop, `checks_*` MCP tools, review cards with risk flags, "unverified" labelling.
+- Inline diff comments and the editor.
+- **OpenCode adapter** over `opencode serve` (first, D-063), then the generic ACP adapter.
+- History import: Claude Code, Codex, `agy` and MonoCode importers, and the build archive (8.7).
 - Agent environment awareness and first run (3.22, CR-21): a compaction spike across the providers first, then the `atrium://environment` resource and `atrium_environment` tool, role-based briefs, the opt-in prompt injection with its compaction handling, the `ContextCompacted` event and its marker, *Settings → Agents → Environment*, and the welcome flow.
+- Slash commands in the composer (CR-22): each agent's reported commands in a `/` menu, terminal-only ones mapped to Atrium controls or greyed out.
 
 **M3: Browser**
 - Discovery and settings, per-thread contexts, the screencast pane with take-over, the browser MCP tools.
@@ -805,6 +814,7 @@ An agent that knows it runs inside Atrium can use what Atrium gives it: the appr
 - Cross-provider auto-review with accept/dismiss and acceptance tracking.
 - Conflict radar, base drift + rebase (agent- or human-resolved), merge queue.
 - Workspace notes + handoff notes + "spawn follow-ups".
+- Atrium's own slash commands (for example `/review`, `/handoff`) in the composer's `/` menu, under an "Atrium" source, never shadowing an agent's command (CR-22).
 
 **M6: Scale**
 - Backlog with quick capture and GitHub/Linear import; queue-to-thread.
@@ -1008,7 +1018,7 @@ Model: <primary> · Reviewer: <other provider> · Depends on: <ids>
 |---|---|---|---|---|---|---|
 | **M0 spikes** | Event enum and normalization; picks the winner of each spike; token architecture for the UI shell | Codex app-server client; daemon socket + replay spike | Claude stream-json + control protocol; CDP screencast → canvas; streaming perf; **UI shell + visual directions** | `agy` stream-json client + ACP client | Recorded protocol transcripts as fixtures; spike reports | Review of the M0 findings and architecture |
 | **M1 daemon + Home + attention** | Protocol, store schema, thread state machine, policy model | `atriumd`, store, `atrium-client`, lifecycle, policy engine | Tauri shell, tray, Home chat UI, inbox, approval queue, question forms | Adversarial tests for the hard-deny list and approval rules; socket permissions | Unit tests, docs, protocol TS generation checks | Gate review |
-| **M2 workspaces + done** | `atrium.toml` schema, checks/env contracts | `atrium-git` (worktrees, checkpoints), `atrium-env` (ports, setup), `atrium-checks` | Diff + inline comments, terminal, editor, review cards | OpenCode adapter (`opencode serve`), then ACP adapter for production | Risk-flag heuristics, check-output trimming, fixtures | n/a |
+| **M2 workspaces + done** (stage 1 first: worktrees, checks runner, diff, terminal; D-195) | `atrium.toml` schema, checks/env contracts | `atrium-git` (worktrees, checkpoints), `atrium-env` (ports, setup), `atrium-checks` | Diff + inline comments, terminal, editor, review cards | OpenCode adapter (`opencode serve`), then ACP adapter for production | Risk-flag heuristics, check-output trimming, fixtures | n/a |
 | **M3 browser** | Browser MCP tool schemas | CDP backend: discovery, contexts, input, a11y snapshot | Screencast pane, take-over, preview/evidence UI | Isolation review (contexts, profiles, pipe) | Tool tests against local fixture pages | n/a |
 | **M3.5 databases** | Normalized schema model + `db_*` tool contracts | Drivers, introspection, statement classifier, staged-edit SQL generation, diff → migration engine | Query editor, table grid, ER diagram (ELK), design mode | Adversarial tests of read-only enforcement (side-effecting functions, `COPY`, writable CTEs, multi-statement tricks) | Fixture databases (SQLite + Postgres in Docker), round-trip migration tests, docs | Review of the migration engine's correctness |
 | **M4 sandbox** | Sandbox contracts, integration | Image builder, rootfs CoW | Sandbox UI, terminal | **libkrun FFI, `atrium-vmm`, `atrium-guest`, vsock, MCP shim** | Guest tests, docs | **Security review of sandbox + credentials** |
@@ -1097,7 +1107,7 @@ Until Atrium can build itself, the orchestrator is a **Claude Code session on Op
 - **Orchestrator sessions** are archived the same way under `.orchestration/archive/_orchestrator/<session-id>/` at rotation.
 - **Never in git**: raw transcripts can contain env values, file contents or tokens, and the repo may go public. Only the curated tier 1 is committed. Anything leaving the machine goes through redaction first (3.18).
 - **Backup**: `~/Documents` is covered by Time Machine, which includes the archive. The provider-native stores stay where they are; the archive is our copy, so tool cleanups or format changes don't lose history.
-- **Graduation**: at M2, Atrium's importer reads `.orchestration/archive/` (same manifest format), so Atrium's own build history becomes searchable inside Atrium.
+- **Graduation**: in M2 stage 2 (D-195), Atrium's importer reads `.orchestration/archive/` (same manifest format), so Atrium's own build history becomes searchable inside Atrium.
 
 **Guardrails:**
 - Concurrency limits from 8.4 (≤ 6 workers at once).
@@ -1111,7 +1121,13 @@ Until Atrium can build itself, the orchestrator is a **Claude Code session on Op
 - A viewer and an interactive fallback. Open the repo there to watch or take over any worktree.
 - If an interactive, visible orchestration is ever preferred, the `/operator` + `app` CLI flow (`worktrees.create`, `sessions.start` with provider/model/effort/`worktreeCwd`, `sessions.send`, `sessions.archive`) maps onto the same task loop.
 
-**Graduation**: once Atrium M2 works (workspaces, checks, inbox), the project moves into Atrium, which then builds itself. Every friction point from this phase becomes an Atrium backlog task. One example: reading only the last few exchanges of a worker is why Atrium's `thread_status` returns the handoff + checks + diff summary.
+**Graduation**: once Atrium passes M2 stage 1's gate (workspaces, checks, diff, terminal, commit and push; inbox from M1), the project moves into Atrium, which then builds itself, starting with M2 stage 2 (D-195). Until M5, the move has these limits:
+- The orchestrator tools (`workspace_*`, `task_*`, `thread_delegate`) are M5, so the orchestrator stays a Claude Code thread inside Atrium that dispatches workers with `Agent` and `scripts/agent-run`.
+- Gemini workers still go through `agy`.
+- A stable Atrium built from `main` is used to work on `dev`, so a broken `dev` never takes the build tool down with it.
+- Claude Code on its own stays the fallback.
+
+Every friction point from this phase becomes an Atrium backlog task. One example: reading only the last few exchanges of a worker is why Atrium's `thread_status` returns the handoff + checks + diff summary.
 
 ### 8.9 Two drivers: handoffs and checkpoints
 

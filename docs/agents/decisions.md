@@ -1303,3 +1303,23 @@ Codex review round 2 approved with no findings, and the verification was green. 
 - **M1-50 (N21, D-192):** the spelling fuzz bound goes from 40 s to 120 s.
 
 Merged as `f44a8c2`, `314c0ef` and `73cf620`. The final combined `dev` verification follows.
+
+## D-194 — 2026-12-02 — Pedro: slash commands in the composer (CR-22)
+**Decided by Pedro (driver).** CR-22 is approved: each adapter reports its agent's slash commands as `AgentEvent::CommandsChanged`, the composer offers them in a per-thread `/` menu, pass-through commands are sent as ordinary messages, and terminal-only commands map to Atrium controls or are greyed out. It is an M2 stage 2 item (D-195). Pedro's answers to the draft's two questions:
+- **Fixtures keep the command lists, with personal names scrubbed** to stable placeholders (`user-skill-1`, `plugin-a`, `project-cmd-1`). Built-in names and the structure stay. A test checks that nothing personal leaks and that the mapping is stable, and the existing fixtures are re-scrubbed offline.
+- **Atrium's own commands go to M5**, with the orchestrator tools (PLAN §5 M5).
+
+The draft was written in another session while rodrigo held the baton and was kept out of git until Pedro took it back.
+
+## D-195 — 2026-12-02 — Pedro: M2 in two stages; the project moves into Atrium after stage 1
+**Decided by Pedro (driver).** PLAN §5 M2 splits in two (proposal by the orchestrator, from the self-hosting feasibility session):
+- **Stage 1 (move-in):** folders and threads with a worktree per thread; `atrium.toml` and the checks runner, able to run the definition of done one task at a time in one shared build folder (D-123); the diff view and terminal; commit and push (`gh` PRs optional, merges local).
+- **Stage 2 (built from inside Atrium):** checkpoints and revert; worktree environments, port leases and previews; the auto-fix loop, `checks_*` tools, review cards with risk flags and "unverified" labelling; inline diff comments and the editor; the OpenCode and ACP adapters; the history importers and the build archive; §3.22; slash commands (CR-22).
+
+**Stage 1 has a real gate** (review and driver sign-off, as for any milestone), and `main` moves there. PLAN §8.7's graduation now happens at stage 1's gate instead of after all of M2, with these limits until M5:
+- the orchestrator tools are M5, so the orchestrator stays a Claude Code thread inside Atrium, dispatching with `Agent` and `scripts/agent-run`;
+- Gemini workers still go through `agy`;
+- a stable Atrium built from `main` is used to work on `dev`;
+- Claude Code on its own stays the fallback.
+
+Policy rev 4 is complete on `dev` (D-185, D-187, D-188), so the move runs on rev 4's evaluator. Nothing here starts M2 work: M1's gate comes first, and every M2 step still needs the driver's go.

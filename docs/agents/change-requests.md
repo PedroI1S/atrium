@@ -258,3 +258,26 @@ Non-blocking; a gap in the wire.
 **Why:** agents that know what Atrium gives them use the approval queue and the other features instead of retrying against the gate, and the move from the user's own tools to Atrium is smoother.
 
 **Affected:** M2 (`atrium-mcp`, the adapters' descriptors, the event enum, Settings, the first-run UI). Nothing in M1.
+
+## CR-22 — PLAN (Pedro, with the orchestrator) — 2026-12-02
+
+**Approved (D-194).**
+
+**Change:** Atrium's composer gets a `/` menu that offers each agent's own slash commands, filled from what the agent reports. Commands that only exist inside a CLI's own terminal screen map to Atrium controls or are shown as unavailable.
+
+1. **Discovery (adapters).** Each adapter reports the commands its agent offers, as a new `AgentEvent::CommandsChanged { commands: Vec<AgentCommand> }`. Each `AgentCommand` has a name, a description, an optional argument hint, a source (built-in, skill, plugin, user or project command, MCP prompt) and a kind (item 3).
+   - **Claude Code:** the `system`/`init` record already lists `slash_commands`, `terminal_slash_commands`, `skills`, `plugins` and `agents`. Read them from there; descriptions may need the skill and command files themselves.
+   - **Codex:** the app-server sends `skills/changed`, which `codex/normalizer.rs` drops today. Check whether there is a list request (skills, custom prompts) and what it returns.
+   - **`agy` and ACP:** unknown. The adapter that lands for each one checks and records what it can report. ACP's `available_commands_update` session notification is worth checking.
+   - An agent that reports nothing gets an empty list, not a guess.
+2. **Fixtures keep the lists, scrubbed (Pedro).** `examples/claude-record.rs` strips these lists from `system/init` today. Instead, the recorder keeps their structure and the built-in names, and replaces every personal name (the user's skills, plugins, agents, user and project commands) with a stable placeholder (`user-skill-1`, `plugin-a`, `project-cmd-1`), the same name mapping to the same placeholder within a recording. A test checks that no personal name leaks into a fixture and that the mapping is stable. The existing fixtures are re-scrubbed with the recorder's offline mode, so the reader has real tested input.
+3. **Kinds of command.**
+   - **Pass-through:** skills, plugin commands, user and project commands. Atrium sends the text as an ordinary user message, and the agent runs it. This keeps the PLAN 3.2 rule: Atrium never rewrites prompts.
+   - **Terminal-only:** commands that exist only in a CLI's own screen (Claude Code's `terminal_slash_commands`, and ones like `/config`, `/permissions`, `/model`, `/compact`, `/clear`, `/resume`). Each maps to an Atrium control where one exists (model picker, Settings, new thread, resume, compaction through 3.22's `ContextCompacted`), or is listed greyed out with "not available in Atrium". It is never sent as text, where it would silently do nothing.
+   - The mapping table lives in one place per adapter and is covered by tests.
+4. **The composer menu (frontend).** Typing `/` at the start of a message opens a filtered list for the thread's agent: name, description, source badge, argument hint. Enter inserts the command; arguments are typed after it. The list is per thread, because the folder and the agent decide which project commands exist.
+5. **Atrium's own commands are not part of this change (Pedro): they go to M5,** with the orchestrator tools. When they come, they sit in the same menu under an "Atrium" source and never shadow an agent's command of the same name; a clash shows both, qualified.
+
+**Why:** users carry skills and commands over from the CLIs they already use (`/design`, `/code-review`, their own). PLAN 3.2 already keeps each agent's skills working, but without a menu nobody knows what's available in a thread, and terminal-only commands typed into Atrium do nothing. This is part of the smooth move from the user's own tools that 3.22's welcome flow aims at.
+
+**Affected:** `atrium-agents` (the event enum, the Claude `init` reader, the Claude recorder's scrub and its fixtures, the Codex normalizer, later the `agy` and ACP adapters), `atrium-protocol` (the new event and its TS types), the composer and the model picker in the frontend. An M2 stage 2 item (D-195), alongside 3.22; Atrium's own commands in M5. Nothing in M1.
