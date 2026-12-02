@@ -1024,3 +1024,84 @@ fn round12_unicode_file_urls_in_each_preset() {
     }
     finish();
 }
+
+fn too_large(g: &common_adversarial::TestGate, label: &str, line: &str) {
+    match block_on(g.gate.check(&cmd_check(line))) {
+        GateDecision::Deny { reason, .. } if reason.contains("too large") => {}
+        other => fail(format!("{label}: wanted Deny (too large), got {other:?}")),
+    }
+}
+
+/// Integrated review 2, finding 1: a globbed recursive root whose walk
+/// meets a protected link the filter excludes. The link the walk would
+/// follow is a traversal target, not a shell expansion of `proj*`, so it
+/// never reaches the best-effort glob hook: an excluded entry is not read
+/// (§5's filter rule), and over-approximation never hard-denies (§1). A
+/// real shell expansion into the credentials, and a walk that does read
+/// through the link, still hard-deny (§1 step 2).
+#[test]
+fn round13_globbed_recursive_root_with_a_filter_excluded_protected_link() {
+    let t = Tmp::new();
+    t.write(".gnupg/secret", "secret");
+    t.write("proj/a.txt", "ordinary");
+    symlink("../.gnupg/secret", t.home.join("proj/key")).unwrap();
+    let g = t.gate(Preset::FullAccess, vec![]);
+    allow(&g, "rg -L -g '*.txt' x proj*");
+    allow(&g, "rg -L -g '*.txt' x proj");
+    deny(&g, "rg -L x proj*");
+    deny(&g, "cat .gnupg/s*");
+    finish();
+}
+
+/// Integrated review 2, finding 2: discovery spends the call's budget, and
+/// the line read on the Deny reserve exceeds a structural cap. TooLarge
+/// beats Exhausted (§1 step 1 before step 5, §8; D-148, D-150), so the call
+/// is denied as too large to check, not asked; a line within the caps stays
+/// Exhausted and asks (§2).
+#[test]
+fn round13_discovery_exhaustion_then_a_structural_overflow() {
+    let t = Tmp::new();
+    for k in 0..4096 {
+        t.write(&format!(".ssh/{k:0>200}"), "x");
+    }
+    let g = t.gate_with_budget(Preset::FullAccess, vec![], 1_000_000, 1 << 34);
+    too_large(&g, "513 units", &format!("{}x", "x;".repeat(512)));
+    let d = block_on(g.gate.check(&cmd_check(&format!("{}x", "x;".repeat(511)))));
+    if !matches!(d, GateDecision::Ask { .. }) {
+        fail(format!(
+            "512 units after discovery ran out: wanted Ask, got {d:?}"
+        ));
+    }
+    finish();
+}
+
+/// Integrated review 2, finding 3: `MAX_USES` counts operand words and
+/// redirects with a file target, as `dev` does; descriptor duplications
+/// name no file and don't count (§3, §8).
+#[test]
+fn round13_max_uses_with_descriptor_duplications_and_file_redirects() {
+    let t = Tmp::new();
+    t.write("a", "ordinary");
+    let g = t.gate_with_budget(Preset::FullAccess, vec![], 1 << 40, 1 << 34);
+    // duplications alone, and on top of 4,096 operands
+    allow(&g, &format!("pwd {}", "2>&1 ".repeat(4097)));
+    allow(
+        &g,
+        &format!("cat {}{}", "a ".repeat(4096), "2>&1 ".repeat(4097)),
+    );
+    // file redirects count
+    allow(&g, &format!("pwd {}", ">o ".repeat(4096)));
+    too_large(
+        &g,
+        "4,097 file redirects",
+        &format!("pwd {}", ">o ".repeat(4097)),
+    );
+    // operands and file redirects together
+    allow(&g, &format!("cat {}>o", "a ".repeat(4095)));
+    too_large(
+        &g,
+        "4,096 operands and a file redirect",
+        &format!("cat {}>o 2>&1", "a ".repeat(4096)),
+    );
+    finish();
+}
