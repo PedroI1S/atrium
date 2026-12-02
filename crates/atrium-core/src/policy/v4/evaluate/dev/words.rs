@@ -1,15 +1,22 @@
-//! The words of a command that name paths, in a fixed order, and the working
-//! directory each is resolved against. The gate resolves them against the
-//! filesystem; the engine redoes it lexically. Both run [`walk`], so the
-//! gate's `resolved_paths` line up with the engine's words one to one.
+//! `dev`'s path words and directory walk (`policy/words.rs` at `5c4d154f`),
+//! restored for the §2 best-effort pass (D-178): the words of a command that
+//! name paths, in a fixed order, and the working directory each is resolved
+//! against. The best-effort pass resolves them lexically, as `dev`'s engine
+//! did; the filesystem is P2's (§5).
+//!
+//! The logic is `dev`'s; the changes are the §8 charges (see `dev/mod.rs`)
+//! and `WalkOpts::fixed_cwd`, the wiring for P1's units (see [`walk`]).
 
 use std::path::{Component, Path, PathBuf};
 
-use super::RedirectOp;
-use super::shell::{Compound, Join, Unit, base};
+use crate::policy::RedirectOp;
+use crate::policy::model::ComputeBudget;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
+use super::shell::{Compound, Join, Unit, base, own};
+use super::{spent, spent_alloc};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Role {
     Read,
     /// Known to write (redirects, `rm`, `cp`, `of=`, …).
     Write,
@@ -19,7 +26,7 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CwdState {
+pub(super) enum CwdState {
     Known(Vec<PathBuf>),
     /// After a `cd` the gate can't follow: every directory the command could
     /// be in (home, the start, every directory seen so far).
@@ -27,37 +34,66 @@ pub enum CwdState {
 }
 
 impl CwdState {
-    pub fn candidates(&self) -> Vec<&PathBuf> {
+    pub(super) fn candidates(&self) -> Vec<&PathBuf> {
         match self {
             CwdState::Known(v) | CwdState::Unknown(v) => v.iter().collect(),
         }
     }
-    pub fn is_unknown(&self) -> bool {
+    pub(super) fn is_unknown(&self) -> bool {
         matches!(self, CwdState::Unknown(_))
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct Use {
-    pub word: String,
-    pub role: Role,
-    pub unit: usize,
+pub(super) struct Use {
+    pub(super) word: String,
+    pub(super) role: Role,
+    pub(super) unit: usize,
     /// One resolution per cwd candidate.
-    pub paths: Vec<PathBuf>,
+    pub(super) paths: Vec<PathBuf>,
+    /// The argv word of the unit (`seg.argv`) the word came from (P5 round
+    /// 5; review 4, findings 3 and 4): the rev 4 hooks are looked up per
+    /// unit and per argv word, not per spelling.
+    pub(super) src: Src,
+}
+
+/// Where a [`Use`]'s word came from in its unit (P5 round 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Src {
+    /// `seg.argv[k]` itself (after brace expansion).
+    Argv(usize),
+    /// A value read out of `seg.argv[k]`: a suffix of a short-flag cluster
+    /// (`-e.npmrc`), the value of `--flag=value`, or of `key=value`.
+    FromArgv(usize),
+    /// An assignment, a redirect target, or a token of a `sed`/`awk` script.
+    Other,
 }
 
 #[derive(Debug, Default)]
-pub struct Walk {
-    pub uses: Vec<Use>,
-    pub unit_cwd: Vec<CwdState>,
-    pub unknown: bool,
-    pub total: usize,
+pub(super) struct Walk {
+    pub(super) uses: Vec<Use>,
+    pub(super) unit_cwd: Vec<CwdState>,
+    pub(super) unknown: bool,
+    pub(super) total: usize,
     /// The call is bigger than the checker will take on.
-    pub overflow: bool,
+    pub(super) overflow: bool,
 }
 
-pub const MAX_USES: usize = 4096;
-pub const MAX_PATHS: usize = 16384;
+/// How [`walk`] reads the units it is given.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct WalkOpts {
+    /// The units carry no join, compound or text structure (P1's tolerant
+    /// units, `BestEffortUnit`): the directory a relative word resolves
+    /// against isn't known from them, so no `cd` is followed and only words
+    /// that don't depend on it (absolute, or `~`/`$HOME`-anchored) are
+    /// checked. The raw text's own analysis, which follows `cd` as `dev`
+    /// did, checks the rest. Without this, a lost `&&` would resolve
+    /// `cd proj && cat .npmrc`'s `.npmrc` in home (review 2, finding 2c).
+    pub(super) fixed_cwd: bool,
+}
+
+pub(super) const MAX_USES: usize = 4096;
+pub(super) const MAX_PATHS: usize = 16384;
 /// Directories a known cwd may be (each `cd` that may fail doubles them).
 const MAX_CANDIDATES: usize = 32;
 /// Directories an unknown cwd is checked against, besides home and the start.
@@ -66,7 +102,7 @@ const MAX_BRACE_RESULTS: usize = 256;
 /// The longest `{x..y}` sequence expanded.
 const MAX_SEQUENCE: usize = 64;
 
-pub type Resolver<'a> = &'a dyn Fn(&str, &Path, &Path) -> PathBuf;
+pub(super) type Resolver<'a> = &'a dyn Fn(&str, &Path, &Path, &mut ComputeBudget) -> PathBuf;
 
 pub(super) const WRITERS: &[&str] = &[
     "rm",
@@ -168,18 +204,26 @@ pub(super) const READERS: &[&str] = &[
     "perl",
 ];
 
+fn strings_len(v: &[String]) -> usize {
+    v.iter().map(String::len).sum::<usize>() + v.len()
+}
+
 /// Whether this command might write to the paths it is given: everything
 /// that isn't a known reader, and the write forms of the readers
 /// (`sort -o`, `find -delete`, …).
-pub fn is_writer(eff: &[String]) -> bool {
+pub(super) fn is_writer(eff: &[String], m: &mut ComputeBudget) -> bool {
     let Some(first) = eff.first() else {
         return false;
     };
-    let b = base(first);
-    if is_known_writer(eff) {
+    let b = base(first, m);
+    if is_known_writer(eff, m) {
         return true;
     }
     let args = &eff[1..];
+    // every argument is read at most a few times below
+    if spent(m, strings_len(args).saturating_mul(4)) {
+        return false;
+    }
     let flag = |a: &String, c: char| a.starts_with('-') && !a.starts_with("--") && a.contains(c);
     let operands = args
         .iter()
@@ -190,7 +234,7 @@ pub fn is_writer(eff: &[String]) -> bool {
         let n = a.split('=').next().unwrap_or(a);
         n.starts_with("--") && n.len() >= 3 && full.starts_with(n)
     };
-    match b {
+    match &*b {
         "sort" => args.iter().any(|a| flag(a, 'o') || long_is(a, "--output")),
         "uniq" => operands >= 2,
         "find" => args.iter().any(|a| {
@@ -206,6 +250,7 @@ pub fn is_writer(eff: &[String]) -> bool {
             let script = if let Some(r) = a.strip_prefix("--expression=") {
                 Some(r)
             } else if a.starts_with("-e") && a.len() > 2 {
+                // `-e` is two one-byte chars, so `a[2..]` is a char boundary
                 Some(&a[2..])
             } else if !a.starts_with('-') && (a.contains(char::is_whitespace) || !a.contains('/')) {
                 Some(a.as_str())
@@ -236,20 +281,23 @@ pub fn is_writer(eff: &[String]) -> bool {
                         || a == "--verify"
                 })
         }
-        _ => !READERS.contains(&b),
+        other => !READERS.contains(&other),
     }
 }
 
 /// Commands known to write to a path or device they are given.
-pub fn is_known_writer(eff: &[String]) -> bool {
+pub(super) fn is_known_writer(eff: &[String], m: &mut ComputeBudget) -> bool {
     let Some(first) = eff.first() else {
         return false;
     };
-    let b = base(first);
-    if WRITERS.contains(&b) {
+    let b = base(first, m);
+    if WRITERS.contains(&&*b) {
         return true;
     }
-    match b {
+    if spent(m, strings_len(eff)) {
+        return false;
+    }
+    match &*b {
         "sed" => eff.iter().skip(1).any(|a| {
             a == "-i" || a.starts_with("-i") && !a.starts_with("--") || a.starts_with("--in-place")
         }),
@@ -261,9 +309,12 @@ pub fn is_known_writer(eff: &[String]) -> bool {
 }
 
 /// `$HOME`, `${HOME}`, `$PWD` and a leading `~` expanded.
-pub fn expand_home(word: &str, home: &Path, cwd: &Path) -> String {
+pub(super) fn expand_home(word: &str, home: &Path, cwd: &Path, m: &mut ComputeBudget) -> String {
     let h = home.to_string_lossy();
     let c = cwd.to_string_lossy();
+    if spent(m, word.len().saturating_mul(4)) || spent_alloc(m, word.len() + h.len().max(c.len())) {
+        return String::new();
+    }
     if let Some(after) = word.strip_prefix('~') {
         let (name, rest) = match after.find('/') {
             Some(i) => (&after[..i], &after[i..]),
@@ -293,7 +344,34 @@ pub fn expand_home(word: &str, home: &Path, cwd: &Path) -> String {
     word.to_string()
 }
 
-pub fn normalize(p: &Path) -> PathBuf {
+/// The word names a place through the working directory (`~+`, `~-`,
+/// `$PWD`, `${PWD}`, `$OLDPWD`): absolute once expanded, but where it
+/// points depends on the folder the command runs in, which
+/// `WalkOpts::fixed_cwd` doesn't know (P5 round 6; review 5, finding 4).
+pub(super) fn depends_on_cwd(word: &str) -> bool {
+    let tilde = |c: char| {
+        word.strip_prefix('~')
+            .and_then(|r| r.strip_prefix(c))
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    tilde('+')
+        || tilde('-')
+        || ["$PWD", "${PWD}", "$OLDPWD", "${OLDPWD}"]
+            .iter()
+            .any(|v| word.starts_with(v))
+}
+
+/// A word `WalkOpts::fixed_cwd` reads: absolute once `~` and `$HOME` are
+/// expanded, and not through the working directory.
+pub(super) fn fixed_cwd_word(word: &str, home: &Path, start: &Path, m: &mut ComputeBudget) -> bool {
+    !depends_on_cwd(word) && Path::new(&expand_home(word, home, start, m)).is_absolute()
+}
+
+pub(super) fn normalize(p: &Path, m: &mut ComputeBudget) -> PathBuf {
+    let n = p.as_os_str().len();
+    if spent(m, n.saturating_mul(2)) || spent_alloc(m, n + 2) {
+        return PathBuf::from("/");
+    }
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -313,13 +391,21 @@ pub fn normalize(p: &Path) -> PathBuf {
 }
 
 /// Pure resolution: expands `~`/`$HOME`, joins onto `cwd`, removes `.`/`..`.
-pub fn lexical_resolve(word: &str, cwd: &Path, home: &Path) -> PathBuf {
-    let w = expand_home(word, home, cwd);
+pub(super) fn lexical_resolve(
+    word: &str,
+    cwd: &Path,
+    home: &Path,
+    m: &mut ComputeBudget,
+) -> PathBuf {
+    let w = expand_home(word, home, cwd, m);
     let p = Path::new(&w);
     if p.is_absolute() {
-        normalize(p)
+        normalize(p, m)
     } else {
-        normalize(&cwd.join(p))
+        if spent_alloc(m, cwd.as_os_str().len() + w.len() + 1) {
+            return PathBuf::from("/");
+        }
+        normalize(&cwd.join(p), m)
     }
 }
 
@@ -330,10 +416,13 @@ fn has_unknown_var(w: &str) -> bool {
 /// `a{b,c}d` → `abd`, `acd`; `{1..3}`, `{a..c}`, `{01..10..2}` as the
 /// shell's sequence expressions (round 7 item 1). `None` when it would make
 /// more than a few hundred words.
-pub(crate) fn brace_expand(w: &str) -> Option<Vec<String>> {
-    let mut work = vec![w.to_string()];
+pub(super) fn brace_expand(w: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
+    let mut work = vec![own(w, m)];
     let mut out = vec![];
     while let Some(x) = work.pop() {
+        if spent(m, x.len()) || spent_alloc(m, x.len().saturating_mul(4)) {
+            return None;
+        }
         let cs: Vec<char> = x.chars().collect();
         // matching braces and their top-level commas, in one pass
         let mut stack: Vec<(usize, Vec<usize>)> = vec![];
@@ -341,9 +430,17 @@ pub(crate) fn brace_expand(w: &str) -> Option<Vec<String>> {
         let mut best: Option<(usize, usize, Vec<String>)> = None;
         for (i, &c) in cs.iter().enumerate() {
             match c {
-                '{' => stack.push((i, vec![])),
+                '{' => {
+                    if super::grow(&mut stack, m) {
+                        return None;
+                    }
+                    stack.push((i, vec![]));
+                }
                 ',' => {
                     if let Some(top) = stack.last_mut() {
+                        if super::grow(&mut top.1, m) {
+                            return None;
+                        }
                         top.1.push(i);
                     }
                 }
@@ -356,9 +453,12 @@ pub(crate) fn brace_expand(w: &str) -> Option<Vec<String>> {
                     {
                         continue;
                     }
+                    if spent(m, i - open) || spent_alloc(m, (i - open).saturating_mul(4)) {
+                        return None;
+                    }
                     let alts = if commas.is_empty() {
                         let inner: String = cs[open + 1..i].iter().collect();
-                        match brace_sequence(&inner) {
+                        match brace_sequence(&inner, m) {
                             Some(v) => v,
                             None => continue,
                         }
@@ -376,11 +476,27 @@ pub(crate) fn brace_expand(w: &str) -> Option<Vec<String>> {
             }
         }
         match best {
-            None => out.push(x),
+            None => {
+                if super::grow(&mut out, m) {
+                    return None;
+                }
+                out.push(x)
+            }
             Some((open, close, alts)) => {
+                if spent_alloc(m, cs.len().saturating_mul(4)) {
+                    return None;
+                }
                 let pre: String = cs[..open].iter().collect();
                 let post: String = cs[close + 1..].iter().collect();
                 for alt in alts {
+                    if spent(m, pre.len() + alt.len() + post.len())
+                        || spent_alloc(m, pre.len() + alt.len() + post.len())
+                    {
+                        return None;
+                    }
+                    if super::grow(&mut work, m) {
+                        return None;
+                    }
                     work.push(format!("{pre}{alt}{post}"));
                 }
             }
@@ -395,7 +511,10 @@ pub(crate) fn brace_expand(w: &str) -> Option<Vec<String>> {
 /// A sequence expression's words: `1..3`, `a..c`, `05..1..2`. `None`: not
 /// a sequence, or a long one (the braces stay as written: a path check then
 /// can't read the word and asks).
-fn brace_sequence(inner: &str) -> Option<Vec<String>> {
+fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
+    if spent(m, inner.len()) {
+        return None;
+    }
     let parts: Vec<&str> = inner.split("..").collect();
     if !(2..=3).contains(&parts.len()) {
         return None;
@@ -421,8 +540,16 @@ fn brace_sequence(inner: &str) -> Option<Vec<String>> {
             if out.len() >= MAX_SEQUENCE {
                 return None;
             }
+            if spent(m, 1) || spent_alloc(m, 32) {
+                return None;
+            }
             out.push(char::from(u8::try_from(v).ok()?).to_string());
-            v += dir * step;
+            // checked (review 3, finding 1: `{a..a..9223372036854775807}`
+            // overflowed); past `i64` the sequence ends, as no letter is there
+            let Some(next) = v.checked_add(dir * step) else {
+                break;
+            };
+            v = next;
         }
         return Some(out);
     }
@@ -450,8 +577,13 @@ fn brace_sequence(inner: &str) -> Option<Vec<String>> {
         if out.len() >= MAX_SEQUENCE {
             return None;
         }
+        if spent(m, width + 20) || spent_alloc(m, width + 20 + std::mem::size_of::<String>()) {
+            return None;
+        }
         out.push(if v < 0 {
-            format!("-{:0>w$}", -v, w = width.saturating_sub(1))
+            // `unsigned_abs`: `-v` overflowed for `i64::MIN` (review 3,
+            // finding 1: `{-9223372036854775808..-9223372036854775808}`)
+            format!("-{:0>w$}", v.unsigned_abs(), w = width.saturating_sub(1))
         } else {
             format!("{v:0>width$}")
         });
@@ -461,13 +593,22 @@ fn brace_sequence(inner: &str) -> Option<Vec<String>> {
 }
 
 /// Words that name paths, in the order the gate and the engine both use.
-fn words_of(unit: &Unit, overflow: &mut bool) -> Vec<(String, Role)> {
+fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> {
     let mut out = vec![];
-    for (w, role) in raw_words_of(unit) {
-        match brace_expand(&w) {
-            Some(v) => out.extend(v.into_iter().map(|e| (e, role))),
+    for (w, role, src) in raw_words_of(unit, m) {
+        match brace_expand(&w, m) {
+            Some(v) => {
+                for e in v {
+                    if super::grow(&mut out, m) {
+                        return out;
+                    }
+                    out.push((e, role, src));
+                }
+            }
             None => {
-                *overflow = true;
+                if !m.is_exhausted() {
+                    *overflow = true;
+                }
                 return out;
             }
         }
@@ -480,23 +621,37 @@ fn words_of(unit: &Unit, overflow: &mut bool) -> Vec<(String, Role)> {
 }
 
 /// Words inside a `sed`/`awk` script (`w /path`, `print > \"/path\"`).
-fn push_script_tokens(script: &str, role: Role, out: &mut Vec<(String, Role)>) {
+fn push_script_tokens(
+    script: &str,
+    role: Role,
+    out: &mut Vec<(String, Role, Src)>,
+    m: &mut ComputeBudget,
+) {
     for tok in script.split_whitespace().take(64) {
+        if spent(m, tok.len()) {
+            return;
+        }
         let t = tok.trim_matches(|c| "\"'{}();".contains(c));
         if !t.is_empty() {
-            out.push((t.to_string(), role));
+            if super::grow(out, m) {
+                return;
+            }
+            out.push((own(t, m), role, Src::Other));
         }
     }
 }
 
-fn raw_words_of(unit: &Unit) -> Vec<(String, Role)> {
+fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> {
     let mut out = vec![];
     for (_, v) in &unit.seg.assignments {
-        out.push((v.clone(), Role::Read));
+        if super::grow(&mut out, m) {
+            return out;
+        }
+        out.push((own(v, m), Role::Read, Src::Other));
     }
-    let role = if is_known_writer(&unit.eff) {
+    let role = if is_known_writer(&unit.eff, m) {
         Role::Write
-    } else if is_writer(&unit.eff) {
+    } else if is_writer(&unit.eff, m) {
         Role::MaybeWrite
     } else {
         Role::Read
@@ -504,49 +659,75 @@ fn raw_words_of(unit: &Unit) -> Vec<(String, Role)> {
     let script_cmd = unit
         .eff
         .first()
-        .is_some_and(|f| matches!(base(f), "sed" | "awk" | "gawk" | "mawk"));
+        .is_some_and(|f| matches!(&*base(f, m), "sed" | "awk" | "gawk" | "mawk"));
     for (idx, w) in unit.seg.argv.iter().enumerate() {
+        if spent(m, w.len()) {
+            return out;
+        }
         if idx == 0 {
             // running a binary isn't writing it
             if w.contains('/') {
-                out.push((w.clone(), Role::Read));
+                if super::grow(&mut out, m) {
+                    return out;
+                }
+                out.push((own(w, m), Role::Read, Src::Argv(0)));
             }
             continue;
         }
         if w.starts_with("--") {
             if let Some((_, v)) = w.split_once('=') {
-                out.push((v.to_string(), role));
+                if super::grow(&mut out, m) {
+                    return out;
+                }
+                out.push((own(v, m), role, Src::FromArgv(idx)));
                 if script_cmd {
-                    push_script_tokens(v, role, &mut out);
+                    push_script_tokens(v, role, &mut out, m);
                 }
             }
         } else if w.starts_with('-') && w.len() > 1 {
             // every suffix after a flag letter: `-uf.npmrc` is `-u -f .npmrc`
+            // (§8: `dev` copies every suffix of the cluster, up to 64 of
+            // them; charged as it is, see the handoff)
+            if spent_alloc(m, w.len().saturating_mul(4)) {
+                return out;
+            }
             let cs: Vec<char> = w.chars().skip(1).collect();
             for k in 1..=cs.len().min(64) {
                 if k >= cs.len() {
                     break;
                 }
+                if spent(m, cs.len() - k) || spent_alloc(m, (cs.len() - k).saturating_mul(4)) {
+                    return out;
+                }
                 let rest: String = cs[k..].iter().collect();
                 let rest = rest.strip_prefix('=').unwrap_or(&rest);
                 if !rest.is_empty() {
-                    out.push((rest.to_string(), role));
+                    if super::grow(&mut out, m) {
+                        return out;
+                    }
+                    out.push((rest.to_string(), role, Src::FromArgv(idx)));
                     if script_cmd {
-                        push_script_tokens(rest, role, &mut out);
+                        push_script_tokens(rest, role, &mut out, m);
                     }
                 }
             }
         } else {
-            out.push((w.clone(), role));
+            if super::grow(&mut out, m) {
+                return out;
+            }
+            out.push((own(w, m), role, Src::Argv(idx)));
             if script_cmd {
-                push_script_tokens(w, role, &mut out);
+                push_script_tokens(w, role, &mut out, m);
             }
             if idx > 0
                 && let Some((k, v)) = w.split_once('=')
                 && !k.is_empty()
             {
                 let r = if k == "of" { Role::Write } else { role };
-                out.push((v.to_string(), r));
+                if super::grow(&mut out, m) {
+                    return out;
+                }
+                out.push((own(v, m), r, Src::FromArgv(idx)));
             }
         }
     }
@@ -558,7 +739,10 @@ fn raw_words_of(unit: &Unit) -> Vec<(String, Role)> {
             RedirectOp::Read => Role::Read,
             _ => Role::Write,
         };
-        out.push((r.target.clone(), role));
+        if super::grow(&mut out, m) {
+            return out;
+        }
+        out.push((own(&r.target, m), role, Src::Other));
     }
     out
 }
@@ -577,6 +761,10 @@ enum Cd {
 /// The effect of `unit` if it changes directory, resolved against every
 /// directory the shell may be in (`cands`). `followed`: where it goes can be
 /// followed (not in a pipeline or the background).
+///
+/// A `cd` whose target has a glob character is `Lost`, as on `dev`: `dev`
+/// never read glob candidates for `cd`, so §12's dropped M1-28 "globbed
+/// `cd` candidates" have nothing to remove here.
 fn cd_effect(
     unit: &Unit,
     followed: bool,
@@ -584,10 +772,11 @@ fn cd_effect(
     start: &Path,
     home: &Path,
     resolve: Resolver<'_>,
+    m: &mut ComputeBudget,
 ) -> Option<Cd> {
     let first = unit.eff.first()?;
-    let name = base(first);
-    if !matches!(name, "cd" | "pushd" | "popd" | "chdir") {
+    let name = base(first, m);
+    if !matches!(&*name, "cd" | "pushd" | "popd" | "chdir") {
         return None;
     }
     if name == "popd" {
@@ -599,11 +788,15 @@ fn cd_effect(
     let mut args: Vec<&String> = unit.eff.iter().skip(1).collect();
     let mut readable = true;
     while let Some(a) = args.first() {
+        if spent(m, a.len() + args.len()) {
+            return Some(Cd::Lost(vec![]));
+        }
         let a = a.as_str();
         if a == "--" {
             args.remove(0);
             break;
         }
+        // `a` starts with the one-byte `-`, so `a[1..]` is a char boundary
         if a.len() > 1 && a.starts_with('-') && !a[1..].starts_with(|c: char| c.is_ascii_digit()) {
             if !a[1..].chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@')) {
                 readable = false;
@@ -613,7 +806,7 @@ fn cd_effect(
             break;
         }
     }
-    let resolve_all = |a: &str| -> Option<Vec<PathBuf>> {
+    let resolve_all = |a: &str, m: &mut ComputeBudget| -> Option<Vec<PathBuf>> {
         // `~-` ($OLDPWD), `~+` ($PWD), `~+N`/`~-N`, `-N`, `+N` (the
         // directory stack): not a directory the line names (round 5
         // blocker 6)
@@ -624,13 +817,18 @@ fn cd_effect(
         if a.starts_with("~+") || a.starts_with("~-") || stack_form(a) {
             return None;
         }
-        let expanded = expand_home(a, home, start);
+        let expanded = expand_home(a, home, start, m);
         if has_unknown_var(&expanded) || expanded.contains(['*', '?', '[']) {
             None
         } else if Path::new(&expanded).is_absolute() {
-            Some(vec![resolve(&expanded, start, home)])
+            Some(vec![resolve(&expanded, start, home, m)])
         } else {
-            Some(cands.iter().map(|c| resolve(&expanded, c, home)).collect())
+            Some(
+                cands
+                    .iter()
+                    .map(|c| resolve(&expanded, c, home, m))
+                    .collect(),
+            )
         }
     };
     let targets: Option<Vec<PathBuf>> = match args.as_slice() {
@@ -638,14 +836,14 @@ fn cd_effect(
         [] => Some(vec![home.to_path_buf()]),
         // `$OLDPWD`: not something the line names
         [a] if a.as_str() == "-" => None,
-        [a] => resolve_all(a),
+        [a] => resolve_all(a, m),
         // `cd OLD NEW` (zsh) and other forms: every word may be the target
         more => {
             readable = false;
             Some(
                 more.iter()
                     .filter(|a| a.as_str() != "-")
-                    .filter_map(|a| resolve_all(a))
+                    .filter_map(|a| resolve_all(a, m))
                     .flatten()
                     .collect(),
             )
@@ -659,12 +857,29 @@ fn cd_effect(
     })
 }
 
+fn paths_bytes(v: &[PathBuf]) -> usize {
+    v.iter()
+        .map(|p| p.as_os_str().len() + std::mem::size_of::<PathBuf>())
+        .sum()
+}
+
+/// Charges and copies `v` (§8). Empty when the budget is spent.
+fn own_paths(v: &[PathBuf], m: &mut ComputeBudget) -> Vec<PathBuf> {
+    if spent(m, v.len()) || spent_alloc(m, paths_bytes(v)) {
+        return vec![];
+    }
+    v.to_vec()
+}
+
 /// Appends up to `MAX_SEEN` directories. No two candidates are compared by
 /// value: the gate (filesystem) and the engine (lexical) must build lists of
 /// the same shape from the same words.
-fn push_seen(seen: &mut Vec<PathBuf>, more: &[PathBuf]) {
+fn push_seen(seen: &mut Vec<PathBuf>, more: &[PathBuf], m: &mut ComputeBudget) {
     for p in more {
         if seen.len() >= MAX_SEEN {
+            return;
+        }
+        if spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
             return;
         }
         seen.push(p.clone());
@@ -672,7 +887,13 @@ fn push_seen(seen: &mut Vec<PathBuf>, more: &[PathBuf]) {
 }
 
 /// An unknown directory: home, the start and every directory the line named.
-fn lost_cands(home: &Path, start: &Path, seen: &[PathBuf]) -> Vec<PathBuf> {
+fn lost_cands(home: &Path, start: &Path, seen: &[PathBuf], m: &mut ComputeBudget) -> Vec<PathBuf> {
+    if spent_alloc(
+        m,
+        home.as_os_str().len() + start.as_os_str().len() + paths_bytes(seen),
+    ) {
+        return vec![];
+    }
     let mut v = vec![home.to_path_buf(), start.to_path_buf()];
     v.extend(seen.iter().cloned());
     v
@@ -683,8 +904,11 @@ fn lost_cands(home: &Path, start: &Path, seen: &[PathBuf]) -> Vec<PathBuf> {
 /// the background (there it leaves only a child: round 5 blocker 6), and not
 /// `return` (which fails outside a function and lets the line go on:
 /// re-review blocker 3).
-fn exits_after(units: &[Unit], i: usize) -> bool {
+fn exits_after(units: &[Unit], i: usize, m: &mut ComputeBudget) -> bool {
     let u = &units[i];
+    if spent(m, units.len() - i) {
+        return false;
+    }
     units[i + 1..]
         .iter()
         .find(|n| n.ctx == u.ctx)
@@ -694,7 +918,7 @@ fn exits_after(units: &[Unit], i: usize) -> bool {
                 && !n.grouped
                 && !n.seg.piped
                 && n.seg.argv.first().is_some_and(|f| f == "exit")
-                && n.eff.first().is_some_and(|f| base(f) == "exit")
+                && n.eff.first().is_some_and(|f| base(f, m) == "exit")
         })
 }
 
@@ -746,9 +970,12 @@ struct Frame {
 /// it (and, unless it is a `{ …; }` that always runs once, where it was
 /// before: the body may not have run); where its chain may have stopped
 /// joins the chain around it, which decides when that counts.
-fn close_frame(lv: &mut Level) {
+fn close_frame(lv: &mut Level, m: &mut ComputeBudget) {
     let Some(f) = lv.frames.pop() else { return };
     let inner = std::mem::take(&mut lv.pool);
+    if spent(m, inner.len() + f.entry.len()) {
+        return;
+    }
     lv.pool = f.saved_pool;
     lv.pool.extend(inner);
     if f.kind != Compound::Brace && !lv.unknown {
@@ -759,30 +986,47 @@ fn close_frame(lv: &mut Level) {
 }
 
 /// Ends a stopped `&&` chain: where it may have stopped becomes a candidate.
-fn flush_pool(lv: &mut Level, seen: &mut Vec<PathBuf>, home: &Path, start: &Path, w: &mut Walk) {
+fn flush_pool(
+    lv: &mut Level,
+    seen: &mut Vec<PathBuf>,
+    home: &Path,
+    start: &Path,
+    w: &mut Walk,
+    m: &mut ComputeBudget,
+) {
     lv.pending = false;
     if lv.pool.is_empty() {
         return;
     }
     if lv.unknown {
-        push_seen(seen, &lv.pool);
+        push_seen(seen, &lv.pool, m);
         lv.pool.clear();
-        lv.cands = lost_cands(home, start, seen);
+        lv.cands = lost_cands(home, start, seen, m);
     } else {
+        if spent(m, lv.pool.len()) {
+            return;
+        }
         lv.cands.append(&mut lv.pool);
     }
-    too_many(lv, seen, home, start, w);
+    too_many(lv, seen, home, start, w, m);
 }
 
 /// Too many candidates to follow: the directory becomes unknown (asks).
-fn too_many(lv: &mut Level, seen: &mut Vec<PathBuf>, home: &Path, start: &Path, w: &mut Walk) {
+fn too_many(
+    lv: &mut Level,
+    seen: &mut Vec<PathBuf>,
+    home: &Path,
+    start: &Path,
+    w: &mut Walk,
+    m: &mut ComputeBudget,
+) {
     if !lv.unknown && lv.cands.len() > MAX_CANDIDATES {
-        push_seen(seen, &lv.cands);
-        push_seen(seen, &lv.pool);
+        push_seen(seen, &lv.cands, m);
+        push_seen(seen, &lv.pool, m);
         lv.pool.clear();
         lv.unknown = true;
         w.unknown = true;
-        lv.cands = lost_cands(home, start, seen);
+        lv.cands = lost_cands(home, start, seen, m);
     }
 }
 
@@ -800,7 +1044,18 @@ fn too_many(lv: &mut Level, seen: &mut Vec<PathBuf>, home: &Path, start: &Path, 
 /// around it is; when it ends, the text around it carries on where it was,
 /// unless the text ran in the same shell (`eval`, `source`), which takes
 /// over where it ended (re-review majors 1 and 2).
-pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) -> Walk {
+///
+/// With `opts.fixed_cwd` (P1's units, wiring for §2): every unit is at
+/// `start`, no `cd` moves it, and only words whose resolution doesn't
+/// depend on the working directory are kept.
+pub(super) fn walk(
+    units: &[Unit],
+    start: &Path,
+    home: &Path,
+    resolve: Resolver<'_>,
+    opts: WalkOpts,
+    m: &mut ComputeBudget,
+) -> Walk {
     let mut w = Walk::default();
     let mut seen: Vec<PathBuf> = vec![];
     let mut stack: Vec<Level> = vec![Level {
@@ -817,7 +1072,46 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
         last_skippable: false,
         frames: vec![],
     }];
+    if opts.fixed_cwd {
+        for (i, unit) in units.iter().enumerate() {
+            if spent(m, 1) || spent_alloc(m, start.as_os_str().len() + 64) {
+                return w;
+            }
+            if super::grow(&mut w.unit_cwd, m) {
+                return w;
+            }
+            w.unit_cwd.push(CwdState::Known(vec![start.to_path_buf()]));
+            for (word, role, src) in words_of(unit, &mut w.overflow, m) {
+                if !fixed_cwd_word(&word, home, start, m) {
+                    continue;
+                }
+                let paths = vec![resolve(&word, start, home, m)];
+                w.total += 1;
+                if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
+                    w.overflow = true;
+                    return w;
+                }
+                if super::grow(&mut w.uses, m) {
+                    return w;
+                }
+                w.uses.push(Use {
+                    src,
+                    word,
+                    role,
+                    unit: i,
+                    paths,
+                });
+            }
+            if w.overflow {
+                return w;
+            }
+        }
+        return w;
+    }
     for (i, unit) in units.iter().enumerate() {
+        if spent(m, 1 + stack.len()) {
+            return w;
+        }
         // leave the texts this unit isn't in
         while stack.len() > 1 {
             let top = &stack[stack.len() - 1];
@@ -828,7 +1122,10 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
             }
             let Some(mut done) = stack.pop() else { break };
             while !done.frames.is_empty() {
-                close_frame(&mut done);
+                if spent(m, 1) {
+                    return w;
+                }
+                close_frame(&mut done, m);
             }
             if done.same_shell
                 && let Some(parent) = stack.last_mut()
@@ -838,13 +1135,16 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
                 // pool (it counts once this text's own chain is over). When
                 // it may have run in a child, the shell may also still be
                 // where it was (round 6 item 7).
+                if spent(m, done.cands.len() + done.pool.len()) {
+                    return w;
+                }
                 if done.unknown && !parent.unknown {
-                    push_seen(&mut seen, &parent.cands);
-                    push_seen(&mut seen, &parent.pool);
+                    push_seen(&mut seen, &parent.cands, m);
+                    push_seen(&mut seen, &parent.pool, m);
                     parent.pool.clear();
                     parent.unknown = true;
                     w.unknown = true;
-                    parent.cands = lost_cands(home, start, &seen);
+                    parent.cands = lost_cands(home, start, &seen, m);
                 } else if done.union {
                     parent.cands.extend(done.cands);
                 } else {
@@ -863,7 +1163,7 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
             let entered = Level {
                 ctx: Some(unit.ctx),
                 depth: unit.level,
-                cands: top.cands.clone(),
+                cands: own_paths(&top.cands, m),
                 pool: vec![],
                 unknown: top.unknown,
                 same_shell: unit.same_shell,
@@ -880,6 +1180,9 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
             return w;
         };
         // leave the compounds this unit isn't in, enter the ones it is in
+        if spent(m, lv.frames.len() + unit.compound.len()) {
+            return w;
+        }
         let common = lv
             .frames
             .iter()
@@ -888,7 +1191,10 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
             .count();
         if lv.frames.len() > common {
             while lv.frames.len() > common {
-                close_frame(lv);
+                close_frame(lv, m);
+                if m.is_exhausted() {
+                    return w;
+                }
             }
             let closer = unit
                 .seg
@@ -900,7 +1206,8 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
                 // written after it (none read: a `;`)
                 let j = lv.last_close.unwrap_or(Join::Seq);
                 if j == Join::And {
-                    lv.pool.extend(lv.cands.iter().cloned());
+                    let c = own_paths(&lv.cands, m);
+                    lv.pool.extend(c);
                 }
                 lv.last_join = j;
                 lv.pending = j != Join::And && !lv.pool.is_empty();
@@ -908,7 +1215,7 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
         }
         for &(kind, id) in &unit.compound[common..] {
             if lv.pending {
-                flush_pool(lv, &mut seen, home, start, &mut w);
+                flush_pool(lv, &mut seen, home, start, &mut w, m);
             }
             // after `||` the compound may not run at all
             let kind = if kind == Compound::Brace && lv.last_join == Join::Or {
@@ -916,43 +1223,62 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
             } else {
                 kind
             };
+            let entry = own_paths(&lv.cands, m);
+            if spent_alloc(m, std::mem::size_of::<Frame>()) {
+                return w;
+            }
             lv.frames.push(Frame {
                 id,
                 kind,
-                entry: lv.cands.clone(),
+                entry,
                 saved_pool: std::mem::take(&mut lv.pool),
                 saved_last_join: lv.last_join,
             });
             lv.last_join = Join::Seq;
         }
-        too_many(lv, &mut seen, home, start, &mut w);
+        too_many(lv, &mut seen, home, start, &mut w, m);
         if lv.pending {
-            flush_pool(lv, &mut seen, home, start, &mut w);
+            flush_pool(lv, &mut seen, home, start, &mut w, m);
+        }
+        let c = own_paths(&lv.cands, m);
+        if super::grow(&mut w.unit_cwd, m) {
+            return w;
         }
         w.unit_cwd.push(if lv.unknown {
-            CwdState::Unknown(lv.cands.clone())
+            CwdState::Unknown(c)
         } else {
-            CwdState::Known(lv.cands.clone())
+            CwdState::Known(c)
         });
-        for (word, role) in words_of(unit, &mut w.overflow) {
-            let paths: Vec<PathBuf> = lv.cands.iter().map(|c| resolve(&word, c, home)).collect();
+        for (word, role, src) in words_of(unit, &mut w.overflow, m) {
+            let paths: Vec<PathBuf> = lv
+                .cands
+                .iter()
+                .map(|c| resolve(&word, c, home, m))
+                .collect();
             w.total += paths.len();
             if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
                 w.overflow = true;
                 return w;
             }
+            if super::grow(&mut w.uses, m) {
+                return w;
+            }
             w.uses.push(Use {
+                src,
                 word,
                 role,
                 unit: i,
                 paths,
             });
         }
-        if w.overflow {
+        if w.overflow || m.is_exhausted() {
             return w;
         }
         // a command piped into the next one doesn't end a chain: the
         // pipeline's status is its last command's
+        if spent(m, units.len() - i) {
+            return w;
+        }
         let mid_pipe = unit.pipe != 0
             && units[i + 1..]
                 .iter()
@@ -964,7 +1290,7 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
         let skipped_from = lv.last_join == Join::Or && !lv.unknown;
         let lv_skippable = lv.last_join == Join::Or;
         let entry = if skipped_from {
-            lv.cands.clone()
+            own_paths(&lv.cands, m)
         } else {
             vec![]
         };
@@ -981,7 +1307,7 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
             && !unit.seg.piped
             && !unit.background;
         let followed = !unit.grouped || in_paren;
-        let effect = match cd_effect(unit, followed, &lv.cands, start, home, resolve) {
+        let effect = match cd_effect(unit, followed, &lv.cands, start, home, resolve, m) {
             Some(Cd::Moved(t)) if repeats => Some(Cd::Lost(t)),
             e => e,
         };
@@ -989,17 +1315,18 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
         match effect {
             None => {
                 if join == Join::And {
-                    lv.pool.extend(lv.cands.iter().cloned());
+                    let c = own_paths(&lv.cands, m);
+                    lv.pool.extend(c);
                 }
             }
             Some(Cd::Moved(targets)) => {
-                push_seen(&mut seen, &targets);
+                push_seen(&mut seen, &targets, m);
                 if lv.unknown {
-                    lv.cands = lost_cands(home, start, &seen);
+                    lv.cands = lost_cands(home, start, &seen, m);
                 } else if join == Join::And {
                     lv.pool.append(&mut lv.cands);
                     lv.cands = targets;
-                } else if join == Join::Or && exits_after(units, i) {
+                } else if join == Join::Or && exits_after(units, i, m) {
                     lv.cands = targets;
                 } else {
                     let mut next = targets;
@@ -1008,15 +1335,15 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
                 }
             }
             Some(Cd::Lost(targets)) => {
-                push_seen(&mut seen, &targets);
+                push_seen(&mut seen, &targets, m);
                 if !lv.unknown {
-                    push_seen(&mut seen, &lv.cands);
-                    push_seen(&mut seen, &lv.pool);
+                    push_seen(&mut seen, &lv.cands, m);
+                    push_seen(&mut seen, &lv.pool, m);
                 }
                 lv.pool.clear();
                 lv.unknown = true;
                 w.unknown = true;
-                lv.cands = lost_cands(home, start, &seen);
+                lv.cands = lost_cands(home, start, &seen, m);
             }
         }
         if skipped_from && moved && !lv.unknown {
@@ -1028,7 +1355,7 @@ pub fn walk(units: &[Unit], start: &Path, home: &Path, resolve: Resolver<'_>) ->
         if join != Join::And && !lv.pool.is_empty() {
             lv.pending = true;
         }
-        too_many(lv, &mut seen, home, start, &mut w);
+        too_many(lv, &mut seen, home, start, &mut w, m);
     }
     w
 }

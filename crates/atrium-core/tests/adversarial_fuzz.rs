@@ -123,6 +123,15 @@ const ALPHABET: &[&str] = &[
     "--force",
     "é",
     "日本",
+    // review 2, finding 1: escapes and unterminated constructs right before
+    // a multibyte char
+    "\\é",
+    "$(本",
+    "`本",
+    "'本",
+    "\"本",
+    "'\u{200b}",
+    "\"\u{200b}",
     "\0",
     "!",
     "2>&1",
@@ -304,6 +313,37 @@ const TARGETS: &[&[&str]] = &[
 ];
 
 fn spell(rng: &mut Rng, parts: &[&str]) -> String {
+    spell_with(rng, parts, true)
+}
+
+/// How many leading components of `parts` name a protected tree (Atrium's
+/// data, a credential tree) rather than a file of its own. A wildcard there
+/// is a hit only where a shell would expand it on disk: this engine has
+/// nothing on disk, and `dev`'s matching (§2's best-effort pass, D-178) has
+/// a probe for the tree and `tree/x` only, so `~/.local/sh?re/atrium/atrium.db`
+/// is no hit here (P5 round 5; review 4, finding 6; `dev` ignored this test
+/// for that reason, M1-13 finding 11). The same spellings run on disk
+/// through the gate in `adversarial_fuzz_disk.rs` (generated, every tree
+/// family) and `adversarial_gate.rs`
+/// (`round5_globs_in_a_protected_trees_folders_are_hits_on_disk`). A
+/// wildcard in a credential file's own components is a hit by `dev`'s probe
+/// for that file (`~/.a?s/credentials`), and one below a tree's components
+/// by its literal prefix.
+fn tree_components(parts: &[&str]) -> usize {
+    const TREES: &[&[&str]] = &[
+        &[".gnupg"],
+        &[".config", "gcloud"],
+        &[".local", "share", "atrium"],
+        &["Library", "Keychains"],
+    ];
+    TREES
+        .iter()
+        .find(|t| parts.len() > t.len() && parts[..t.len()] == t[..])
+        .map_or(0, |t| t.len())
+}
+
+fn spell_with(rng: &mut Rng, parts: &[&str], allow_wildcards: bool) -> String {
+    let literal = tree_components(parts);
     // the base: how the home is written
     let mut out = match rng.below(6) {
         0 => "~/".to_string(),
@@ -347,7 +387,12 @@ fn spell(rng: &mut Rng, parts: &[&str]) -> String {
             }
         }
         // a wildcard for one character (still matches only this name)
-        if seg.len() > 3 && rng.chance(15) && !seg.contains(['\\', '\'', '"']) {
+        if allow_wildcards
+            && i >= literal
+            && seg.len() > 3
+            && rng.chance(15)
+            && !seg.contains(['\\', '\'', '"'])
+        {
             let at = 1 + rng.below(seg.len() - 2);
             if seg.is_char_boundary(at) && seg.is_char_boundary(at + 1) {
                 let mut s = seg.clone();
@@ -404,9 +449,12 @@ fn shape(rng: &mut Rng, path: &str, parts: &[&str]) -> String {
         6 => format!("echo `{reader} {path}`"),
         7 => format!("cat <({reader} {path})"),
         8 => {
-            // `cd` to the folder, then name the file bare
+            // `cd` to the folder, then name the file bare.
+            // Contract §12 (M1-28 dropped globbed `cd` candidates): use a literal
+            // (non-glob) spelling for `cd`'s target while keeping wildcards in
+            // all direct path shapes above.
             let (dir, file) = parts.split_at(parts.len() - 1);
-            let d = spell(rng, dir);
+            let d = spell_with(rng, dir, false);
             let f = file[0];
             if dir.is_empty() {
                 format!("{reader} {path}")
@@ -418,8 +466,11 @@ fn shape(rng: &mut Rng, path: &str, parts: &[&str]) -> String {
     }
 }
 
+// Un-ignored from M1-13 finding 11: §2's best-effort pass (`dev`'s literal
+// prefix and probe matching) on this virtual engine, with wildcards only
+// where that matching reaches without the disk (`tree_components`; review 4,
+// finding 6); globbed `cd` candidates excluded per §12.
 #[test]
-#[ignore = "M1-13 finding 11"]
 fn random_spellings_of_sensitive_paths_are_always_hard_denied() {
     let env = Env::home();
     let any = allow_everything();

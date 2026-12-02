@@ -17,7 +17,7 @@ use atrium_agents::{
     AgentAdapter, ApprovalTicket, BoxFuture, GateDecision, PermissionPolicy, Session,
     SessionConfig, ToolCheck, ToolGate, Transport,
 };
-use atrium_core::policy::{DefaultPolicy, Ledger, SessionGate, SessionGateConfig, StoreRules};
+use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig, StoreRules};
 use atrium_core::store::{SqliteStore, StoreOptions};
 use atrium_core::{NewThread, Signal, Store};
 use atrium_protocol::agent::{AgentEvent, Provider, SessionCommand};
@@ -266,7 +266,6 @@ impl RealLedger {
                 preset,
                 provider,
             },
-            Arc::new(DefaultPolicy::new()),
             ledger,
             Arc::new(StoreRules(store.clone())),
         ));

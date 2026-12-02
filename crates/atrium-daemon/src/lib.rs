@@ -43,9 +43,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use atrium_agents::AgentAdapter;
-use atrium_core::policy::{DefaultPolicy, Ledger};
+use atrium_core::policy::Ledger;
 use atrium_core::store::{SqliteStore, StoreOptions};
-use atrium_core::{PolicyEngine, Store, StoreError};
+use atrium_core::{Store, StoreError};
 use atrium_host::lifecycle::{InstanceLock, LifecycleError, Paths, secure_dir};
 use atrium_host::peer::AppIdentity;
 use atrium_protocol::agent::Provider;
@@ -562,7 +562,6 @@ pub(crate) struct Inner {
     pub(crate) options: Options,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) ledger: Arc<Ledger>,
-    pub(crate) policy: Arc<dyn PolicyEngine>,
     pub(crate) adapters: HashMap<Provider, Arc<dyn AgentAdapter>>,
     hub: Mutex<Hub>,
     /// Held for an append and the publishing of what it stored, and for a
@@ -711,7 +710,6 @@ impl Daemon {
             options,
             store,
             ledger,
-            policy: Arc::new(DefaultPolicy::new()),
             adapters,
             hub: Mutex::new(Hub::default()),
             publish: tokio::sync::Mutex::new(()),

@@ -1,25 +1,73 @@
 //! Rev 4 decision procedure and end-to-end call evaluation (owned by P5;
-//! contract §1, §2).
+//! contract §1, §2, §8, §9).
 
-use atrium_protocol::policy::{Preset, Rule};
+mod dev;
+#[cfg(test)]
+mod tests;
 
+use std::collections::{HashMap, HashSet};
+
+use atrium_protocol::agent::{ToolKind, UnreadNotice};
+use atrium_protocol::policy::{HARD_DENY_DEFAULTS, Preset, Rule, ToolSubject};
+use serde_json::Value;
+
+use crate::policy::limits;
 use crate::policy::model::{
-    BestEffortRecord, CallEvaluation, CallOutcome, ComputeBudget, Exhausted, PartResult,
-    ProtectedSet, RuleCoverage,
+    AccessMode, BestEffortRecord, CallEvaluation, CallOutcome, Cap, CodeExecution, CommandUnit,
+    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCaps, LinkPolicy,
+    ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet, RuleCoverage,
+    RuleEvalContext, Target, TargetOrigin, TargetResolution, ToolEffects, UnitIndex, UnreadReason,
 };
-use crate::policy::v4::paths::PathResolver;
+use crate::policy::tools::{self, ToolRowKind};
+use crate::policy::v4::lex::lex_best_effort;
+use crate::policy::v4::paths::sensitive::{
+    ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_ROOTS, CRED_FILES, CRED_TREES,
+    SharedSensitive, fold_path_listed, join_folded, push_charged, under_bytes,
+};
+use crate::policy::v4::paths::{
+    PathResolver, resolve_command_targets, resolve_literal, resolve_subject_paths,
+};
+use crate::policy::v4::rules::{evaluate_rules, remember_matcher};
+use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
+use crate::policy::v4::units::{UnitReasonSink, build_units_with_hook};
 use crate::{PolicyInput, PolicyVerdict};
 
 /// Runs the §2 best-effort pass over raw text, tolerant-lexer units (including
-/// derived `-c` script units), and hard-deny glob/search-filter probes.
+/// derived `-c` script units), and hard-deny glob/search-filter probes: `dev`'s
+/// own matching, restored in `evaluate/dev/` (D-178).
 ///
 /// **Owned by:** P5 · **Contract:** §2, §8.
 pub(crate) fn run_best_effort(
-    _record: &BestEffortRecord,
-    _protected: &ProtectedSet,
-    _budget: &mut ComputeBudget,
+    record: &BestEffortRecord,
+    protected: &ProtectedSet,
+    budget: &mut ComputeBudget,
 ) -> Result<Vec<PartResult>, Exhausted> {
-    todo!("P5: implement §2 best-effort pass")
+    let mut out = Vec::new();
+    match dev::check_command(
+        &record.raw_texts,
+        &record.units,
+        &protected.cwd,
+        ToolKind::Execute,
+        protected,
+        &dev::Hooks::default(),
+        budget,
+        &mut out,
+    ) {
+        Ok(()) => Ok(out),
+        Err(e) => {
+            // §8: a hit found before the budget ran out still stands, and
+            // exhaustion never creates a hit.
+            if out.is_empty() {
+                Err(e)
+            } else {
+                out.push(PartResult {
+                    part: PartId::WholeCall,
+                    outcome: PartOutcome::Exhausted(e.reason),
+                });
+                Ok(out)
+            }
+        }
+    }
 }
 
 /// Pure §1 decision procedure combining every part's outcome in `outcome` with
@@ -34,12 +82,211 @@ pub(crate) fn run_best_effort(
 ///
 /// **Owned by:** P5 · **Contract:** §1, §2.
 pub(crate) fn decide(
-    _outcome: &CallOutcome,
-    _rule_coverage: &RuleCoverage,
-    _preset: Preset,
-    _home_readonly_all: bool,
+    outcome: &CallOutcome,
+    rule_coverage: &RuleCoverage,
+    preset: Preset,
+    home_readonly_all: bool,
 ) -> PolicyVerdict {
-    todo!("P5: implement §1–§2 decision procedure")
+    // Step 1: TooLarge → Deny ("too large to check").
+    if outcome
+        .parts
+        .iter()
+        .any(|p| matches!(p.outcome, PartOutcome::TooLarge(_)))
+    {
+        return PolicyVerdict::Deny {
+            reason: "too large to check".into(),
+            rule: None,
+        };
+    }
+
+    // Step 2: HardDenyHit (model or best-effort) → HardDeny.
+    // Pick the first id in `HARD_DENY_DEFAULTS` list order for deterministic precedence (`dev`).
+    let mut hard_ids: Vec<&'static str> = Vec::new();
+    for p in &outcome.parts {
+        if let PartOutcome::HardDenyHit(hit) = &p.outcome {
+            hard_ids.push(hit.hard_deny_id.unwrap_or("credential-read"));
+        }
+    }
+    if !hard_ids.is_empty() {
+        let id = HARD_DENY_DEFAULTS
+            .iter()
+            .map(|d| d.id)
+            .find(|id| hard_ids.contains(id))
+            .unwrap_or(hard_ids[0]);
+        return PolicyVerdict::HardDeny { id };
+    }
+
+    // Step 3: Winning Deny rule → Deny.
+    if let Some((reason, rule_id)) = &rule_coverage.deny {
+        return PolicyVerdict::Deny {
+            reason: reason.clone(),
+            rule: Some(rule_id.clone()),
+        };
+    }
+
+    // Step 4: Multiply-linked regular file → Ask in every setting.
+    if outcome.multiply_linked_file {
+        return PolicyVerdict::Ask;
+    }
+
+    // Step 5: Any Exhausted part → Ask in every setting.
+    if outcome
+        .parts
+        .iter()
+        .any(|p| matches!(p.outcome, PartOutcome::Exhausted(_)))
+    {
+        return PolicyVerdict::Ask;
+    }
+
+    // Step 6: §2 authorization table.
+    let all_slots_ruled = !rule_coverage.per_unit.is_empty()
+        && rule_coverage
+            .per_unit
+            .iter()
+            .all(|u| u.allow_rule.is_some());
+    let first_allow_rule = || {
+        rule_coverage.unscoped_any_rule.clone().or_else(|| {
+            rule_coverage
+                .per_unit
+                .iter()
+                .find_map(|u| u.allow_rule.clone())
+        })
+    };
+
+    // Unscoped Any Allow rule authorizes Clear, StoreHit, and Unread in every preset.
+    if let Some(rule_id) = &rule_coverage.unscoped_any_rule {
+        return PolicyVerdict::Allow {
+            rule: Some(rule_id.clone()),
+        };
+    }
+
+    // FullAccess authorizes Clear, StoreHit, and Unread (after HardDeny, Deny,
+    // multiply-linked, and Exhausted above).
+    if preset == Preset::FullAccess {
+        let rule = if all_slots_ruled && all_parts_rule_authorized(outcome, rule_coverage) {
+            first_allow_rule()
+        } else {
+            None
+        };
+        return PolicyVerdict::Allow { rule };
+    }
+
+    // Home / Careful / Normal / Trusted without an unscoped Any rule:
+    // every individual part must be authorized.
+    for pr in &outcome.parts {
+        match &pr.outcome {
+            PartOutcome::Clear => {}
+            PartOutcome::StoreHit(_) => {
+                // StoreHit is authorized ONLY by a covering Allow rule (D-082),
+                // never by Home / Careful / Normal / Trusted alone.
+                if !part_has_covering_allow(&pr.part, rule_coverage) {
+                    return PolicyVerdict::Ask;
+                }
+            }
+            PartOutcome::Unread(UnreadReason::Program { .. }) => {
+                // Unread (program) is authorized ONLY by a covering rule naming
+                // that program (or unscoped Any, already handled above; §1 step 6, §7).
+                if !part_covers_pinned_program(&pr.part, rule_coverage) {
+                    return PolicyVerdict::Ask;
+                }
+            }
+            PartOutcome::Unread(_) => {
+                // Plain Unread is NEVER authorized by prefix/exact/scoped rules
+                // or Home / Careful / Normal / Trusted (§2).
+                return PolicyVerdict::Ask;
+            }
+            PartOutcome::TooLarge(_) | PartOutcome::HardDenyHit(_) | PartOutcome::Exhausted(_) => {
+                // Handled in steps 1, 2, 5.
+                return PolicyVerdict::Ask;
+            }
+        }
+    }
+
+    // If every slot is covered by an Allow rule, allow in every preset (including Careful).
+    if all_slots_ruled {
+        return PolicyVerdict::Allow {
+            rule: first_allow_rule(),
+        };
+    }
+
+    // Otherwise, preset decides for Clear parts not covered by a rule.
+    match preset {
+        Preset::Careful => PolicyVerdict::Ask,
+        Preset::Home | Preset::Normal | Preset::Trusted => {
+            if home_readonly_all {
+                PolicyVerdict::Allow {
+                    rule: first_allow_rule(),
+                }
+            } else {
+                PolicyVerdict::Ask
+            }
+        }
+        Preset::FullAccess => PolicyVerdict::Allow { rule: None },
+    }
+}
+
+fn part_slot_index(part: &PartId, slot_count: usize) -> Option<usize> {
+    match part {
+        PartId::Unit(u) | PartId::Operand { unit: u, .. } | PartId::Redirect { unit: u, .. } => {
+            Some(u.0)
+        }
+        PartId::Filter { unit: Some(u) } => Some(u.0),
+        PartId::SubjectPath { .. } | PartId::Filter { unit: None } => Some(0),
+        PartId::WholeCall => (slot_count == 1).then_some(0),
+        PartId::BestEffortUnit(_) => None,
+    }
+}
+
+fn part_has_covering_allow(part: &PartId, coverage: &RuleCoverage) -> bool {
+    let Some(slot) = part_slot_index(part, coverage.per_unit.len()) else {
+        return false;
+    };
+    coverage
+        .per_unit
+        .get(slot)
+        .is_some_and(|u| u.allow_rule.is_some())
+}
+
+fn part_covers_pinned_program(part: &PartId, coverage: &RuleCoverage) -> bool {
+    let Some(slot) = part_slot_index(part, coverage.per_unit.len()) else {
+        return false;
+    };
+    coverage.per_unit.get(slot).is_some_and(|u| {
+        u.unscoped_any_allow || (u.allow_rule.is_some() && u.covers_pinned_program)
+    })
+}
+
+fn all_parts_rule_authorized(outcome: &CallOutcome, coverage: &RuleCoverage) -> bool {
+    outcome.parts.iter().all(|pr| match &pr.outcome {
+        PartOutcome::Clear => true,
+        PartOutcome::StoreHit(_) => part_has_covering_allow(&pr.part, coverage),
+        PartOutcome::Unread(UnreadReason::Program { .. }) => {
+            part_covers_pinned_program(&pr.part, coverage)
+        }
+        PartOutcome::Unread(_)
+        | PartOutcome::TooLarge(_)
+        | PartOutcome::HardDenyHit(_)
+        | PartOutcome::Exhausted(_) => false,
+    })
+}
+
+/// Computes the UI notice (`ApprovalRequested.unread`) for an evaluation outcome (§9).
+pub(crate) fn unread_notice_for_outcome(outcome: &CallOutcome) -> Option<UnreadNotice> {
+    if outcome
+        .parts
+        .iter()
+        .any(|p| matches!(p.outcome, PartOutcome::Exhausted(_)))
+    {
+        Some(UnreadNotice::Exhausted)
+    } else if outcome
+        .parts
+        .iter()
+        .any(|p| matches!(p.outcome, PartOutcome::Unread(_)))
+    {
+        Some(UnreadNotice::Unread)
+    } else {
+        None
+    }
 }
 
 /// Full rev 4 evaluation entry point wiring P1 (lex/units), P3 (tool effects),
@@ -47,10 +294,2127 @@ pub(crate) fn decide(
 ///
 /// **Owned by:** P5 · **Contract:** §1, §2, §13.
 pub(crate) fn evaluate_call(
-    _input: &PolicyInput<'_>,
-    _rules: &[Rule],
-    _protected: &ProtectedSet,
-    _resolver: &dyn PathResolver,
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
 ) -> CallEvaluation {
-    todo!("P5: wire P1–P3 into rev 4 evaluator")
+    let mut budget = ComputeBudget::with_default_limits();
+    evaluate_call_with_budget(input, rules, protected, resolver, &mut budget)
+}
+
+/// Same as [`evaluate_call`] with a caller-provided [`ComputeBudget`] (used by
+/// exhaustion tests and §13 boundary property tests).
+pub(crate) fn evaluate_call_with_budget(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    budget: &mut ComputeBudget,
+) -> CallEvaluation {
+    evaluate_call_seeded(
+        input,
+        rules,
+        protected,
+        resolver,
+        budget,
+        CallOutcome::default(),
+    )
+}
+
+/// [`evaluate_call`] for a call whose protected set could not be built: no
+/// identity is known, so the call starts with an Exhausted part (Ask in
+/// every setting, §2), and only a higher step of §1 (a size limit, a hit by
+/// name or by the best-effort pass, a winning Deny) decides otherwise (§8;
+/// review 1, finding 9). One evaluation, against the names in `protected`
+/// (review 2, finding 8).
+pub(crate) fn evaluate_call_exhausted(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    reason: ExhaustReason,
+) -> CallEvaluation {
+    let mut budget = ComputeBudget::with_default_limits();
+    let mut seed = CallOutcome::default();
+    seed.parts.push(PartResult {
+        part: PartId::WholeCall,
+        outcome: PartOutcome::Exhausted(reason),
+    });
+    evaluate_call_seeded(input, rules, protected, resolver, &mut budget, seed)
+}
+
+fn evaluate_call_seeded(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    budget: &mut ComputeBudget,
+    seed: CallOutcome,
+) -> CallEvaluation {
+    let mut fs_caps = FsCaps::with_default_limits();
+    let folds = protected.folds;
+    let mut outcome = seed;
+
+    match &input.check.subject {
+        ToolSubject::Command { line, cwd } => evaluate_command(
+            input,
+            line,
+            cwd.as_deref(),
+            rules,
+            protected,
+            resolver,
+            folds,
+            &mut fs_caps,
+            budget,
+            &mut outcome,
+        ),
+        ToolSubject::Paths {
+            paths,
+            glob,
+            recursive,
+        } => evaluate_paths(
+            input,
+            paths,
+            glob.as_deref(),
+            *recursive,
+            rules,
+            protected,
+            resolver,
+            folds,
+            &mut fs_caps,
+            budget,
+            &mut outcome,
+        ),
+        ToolSubject::Fetch { url } => evaluate_fetch(
+            input,
+            url,
+            rules,
+            protected,
+            resolver,
+            folds,
+            &mut fs_caps,
+            budget,
+            &mut outcome,
+        ),
+        ToolSubject::Mcp { .. } => evaluate_mcp(
+            input,
+            rules,
+            protected,
+            resolver,
+            folds,
+            &mut fs_caps,
+            budget,
+            &mut outcome,
+        ),
+        ToolSubject::None => evaluate_none(input, rules, folds, budget, outcome),
+        ToolSubject::Unknown => evaluate_unknown(
+            input,
+            rules,
+            protected,
+            resolver,
+            folds,
+            &mut fs_caps,
+            budget,
+            &mut outcome,
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `ToolSubject::Command`
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_command(
+    input: &PolicyInput<'_>,
+    line: &str,
+    cwd_override: Option<&str>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    folds: FoldRules,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcome: &mut CallOutcome,
+) -> CallEvaluation {
+    // Structural cap FIRST before any fallible charge (D-150).
+    if line.len() > limits::MAX_BYTES {
+        outcome.parts.push(PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::TooLarge(Cap::Bytes),
+        });
+        return finalize_too_large(std::mem::take(outcome));
+    }
+
+    // 1. P1: exact lex + unwrap + nested shells + best-effort lex, wired with
+    //    P3's `CodeRunnerHook` (`build_units_with_hook` / `UnitReasonSink`) so
+    //    code-runner reasons are attached while units are built and `classify_unit`
+    //    runs once per unit.
+    let mut hook_effects: Vec<(UnitIndex, ToolEffects, bool)> = Vec::new();
+    let parsed = {
+        let mut hook = |unit: &CommandUnit,
+                        _folded: &str,
+                        sink: &mut UnitReasonSink<'_>,
+                        budget: &mut ComputeBudget|
+         -> Result<(), Exhausted> {
+            let eff = classify_unit(unit, &folds, budget)?;
+            let is_nested_shell = eff
+                .tool_name
+                .and_then(tools::lookup)
+                .is_some_and(tools::ToolSpec::is_nested_shell);
+            let mut pushed_unread = false;
+            if !is_nested_shell && !eff.unread.is_empty() {
+                let is_code_runner = eff.code != CodeExecution::None
+                    || eff.tool_name.and_then(tools::lookup).is_some_and(|s| {
+                        matches!(
+                            s.kind,
+                            ToolRowKind::CodeRunner(_) | ToolRowKind::ConditionalRunner(_)
+                        )
+                    });
+                if is_code_runner {
+                    budget.charge(eff.unread.len() as u64)?;
+                    sink.reserve(eff.unread.len(), budget)?;
+                    for r in &eff.unread {
+                        sink.push(r.clone(), budget)?;
+                    }
+                    pushed_unread = true;
+                }
+            }
+            push_vec_charged(&mut hook_effects, (unit.index, eff, pushed_unread), budget)?;
+            Ok(())
+        };
+        match build_units_with_hook(line, &folds, Some(&mut hook), budget) {
+            Ok(p) => p,
+            Err(PartOutcome::TooLarge(cap)) => {
+                outcome.parts.push(PartResult {
+                    part: PartId::WholeCall,
+                    outcome: PartOutcome::TooLarge(cap),
+                });
+                return finalize_too_large(std::mem::take(outcome));
+            }
+            Err(other) => {
+                outcome.parts.push(PartResult {
+                    part: PartId::WholeCall,
+                    outcome: other,
+                });
+                return finalize_exhausted_or_ask(
+                    input,
+                    rules,
+                    folds,
+                    &[],
+                    &[],
+                    &[],
+                    &BestEffortRecord::default(),
+                    budget,
+                    std::mem::take(outcome),
+                    false,
+                );
+            }
+        }
+    };
+
+    // Preserve all P1 outcomes (and remember which units P1 rejected as nested shells).
+    let mut p1_rejected_nested: HashSet<UnitIndex> = HashSet::new();
+    let mut p1_exhausted = false;
+    for pr in &parsed.outcomes {
+        if matches!(pr.outcome, PartOutcome::Exhausted(_)) {
+            p1_exhausted = true;
+        }
+        if let PartId::Unit(uid) = pr.part
+            && matches!(
+                pr.outcome,
+                PartOutcome::Unread(
+                    UnreadReason::UnsupportedNestedShellForm { .. }
+                        | UnreadReason::MaxNestingDepthReached
+                        | UnreadReason::Program { .. }
+                        | UnreadReason::CommandWordGlob
+                )
+            )
+        {
+            p1_rejected_nested.insert(uid);
+        }
+    }
+    outcome.parts.extend(parsed.outcomes);
+
+    // Resolve optional per-call `cwd` override relative to `protected.cwd`.
+    let mut effective_start_cwd: Vec<u8> = protected.cwd.clone();
+    if let Some(sub_cwd) = cwd_override
+        && !budget.is_exhausted()
+    {
+        match resolve_command_cwd_override(sub_cwd, protected, resolver, fs_caps, budget) {
+            Ok(Ok(canon)) => effective_start_cwd = canon,
+            Ok(Err(unread)) => {
+                record_part_preserving(
+                    &mut outcome.parts,
+                    PartResult {
+                        part: PartId::WholeCall,
+                        outcome: PartOutcome::Unread(unread),
+                    },
+                    budget,
+                );
+            }
+            Err(e) => {
+                record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+            }
+        }
+    }
+
+    // 2. P3: reuse `ToolEffects` computed during the hook (or classify units
+    //    the hook did not visit) + Git name-selection / wildcard checks.
+    let mut effects: Vec<ToolEffects> = Vec::with_capacity(parsed.units.len());
+    let mut hook_iter = hook_effects.into_iter().peekable();
+    for u in &parsed.units {
+        if budget.is_exhausted() {
+            record_exhausted(
+                &mut outcome.parts,
+                PartId::Unit(u.index),
+                budget
+                    .exhausted_reason()
+                    .unwrap_or(ExhaustReason::ComputeBudget),
+            );
+            break;
+        }
+
+        let classified: Result<(ToolEffects, bool), Exhausted> =
+            if hook_iter.peek().is_some_and(|(idx, _, _)| *idx == u.index) {
+                let (_, eff, pushed_by_hook) = hook_iter.next().unwrap();
+                Ok((eff, pushed_by_hook))
+            } else {
+                classify_unit(u, &folds, budget).map(|eff| (eff, false))
+            };
+
+        match classified {
+            Ok((mut eff, pushed_by_hook)) => {
+                // Wiring: if P1 expanded this `sh`/`bash`/`dash -c SCRIPT` unit
+                // into child units (modeled §4 form), give the parent unit
+                // non-writing modeled nested-shell effects (matching P2's
+                // `p2_tests.rs:3757` expectation) instead of P3's standalone
+                // `UnsupportedNestedShellForm`.
+                if !p1_exhausted
+                    && !p1_rejected_nested.contains(&u.index)
+                    && eff
+                        .tool_name
+                        .and_then(tools::lookup)
+                        .is_some_and(tools::ToolSpec::is_nested_shell)
+                    && eff
+                        .unread
+                        .iter()
+                        .any(|r| matches!(r, UnreadReason::UnsupportedNestedShellForm { .. }))
+                {
+                    eff = modeled_nested_shell_effects(u, eff.tool_name.unwrap_or("sh"));
+                }
+
+                // CR-P5-1 is closed in P3's `classify_home_readonly` (D-176
+                // item 4): a read-only row with no forbidden flag already has
+                // `Read` operand access.
+
+                // Push unit-level Unread reasons from P3 (avoiding duplicate
+                // reasons already pushed by P1 or by the `CodeRunnerHook`).
+                if !pushed_by_hook {
+                    for reason in &eff.unread {
+                        let dup_p1_program = matches!(reason, UnreadReason::Program { .. })
+                            && p1_rejected_nested.contains(&u.index);
+                        if !dup_p1_program {
+                            record_part_preserving(
+                                &mut outcome.parts,
+                                PartResult {
+                                    part: PartId::Unit(u.index),
+                                    outcome: PartOutcome::Unread(reason.clone()),
+                                },
+                                budget,
+                            );
+                        }
+                    }
+                }
+
+                // P3 Git name-selection & wildcard-pathspec checks (§6).
+                if eff.tool_name == Some("git")
+                    && !budget.is_exhausted()
+                    && let Err(e) =
+                        check_git_selection_into(u, &eff, &folds, &mut outcome.parts, budget)
+                {
+                    record_exhausted(&mut outcome.parts, PartId::Unit(u.index), e.reason);
+                }
+
+                effects.push(eff);
+            }
+            Err(e) => {
+                record_exhausted(&mut outcome.parts, PartId::Unit(u.index), e.reason);
+                break;
+            }
+        }
+    }
+    // 3. P2: resolve command targets, globs, recursive roots, filters, writers, cd.
+    let mut targets: Vec<Target> = Vec::new();
+    if !budget.is_exhausted() && !parsed.units.is_empty() {
+        match resolve_command_targets(
+            &parsed.units,
+            &effects,
+            &effective_start_cwd,
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+        ) {
+            Ok(resolved) => {
+                outcome.multiply_linked_file |= resolved.multiply_linked_file;
+                outcome.parts.extend(resolved.outcomes);
+                targets = resolved.targets;
+            }
+            Err(e) => {
+                record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+            }
+        }
+    }
+
+    // 3b. Resolve `key=value` / `--flag=value` RHS path operands on modeled
+    //     units (e.g. `dd if=link`, `cat --file=link`) so symlinks to hard-deny
+    //     targets behind `=` are caught on disk; only `HardDenyHit` is promoted
+    //     so ordinary non-path flag values (`--color=auto`) never emit Unread.
+    if !budget.is_exhausted()
+        && !parsed.units.is_empty()
+        && let Err(e) = resolve_kv_hard_deny_aliases(
+            &parsed.units,
+            &effects,
+            &targets,
+            &effective_start_cwd,
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+            &mut outcome.parts,
+        )
+    {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
+
+    // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
+    //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
+    //    (P5 rounds 4 and 5).
+    {
+        let expander = P2Expand {
+            resolver,
+            caps: std::cell::RefCell::new(&mut *fs_caps),
+            home: &protected.home,
+        };
+        let mut hooks: dev::Hooks<'_> = command_hooks(&parsed.units, &effects, &targets, budget);
+        hooks.expand = Some(&expander);
+        if !budget.is_exhausted()
+            && let Err(e) = dev::check_command(
+                &parsed.best_effort.raw_texts,
+                &parsed.best_effort.units,
+                &effective_start_cwd,
+                input.check.kind,
+                protected,
+                &hooks,
+                budget,
+                &mut outcome.parts,
+            )
+        {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+    }
+
+    // 5. P3: evaluate rules (a winning Deny decides even past exhaustion,
+    //    §1 step 3 before step 5).
+    let (rule_coverage, rules_exhausted) = {
+        let rule_ctx = RuleEvalContext {
+            check: input.check,
+            preset: input.preset,
+            thread_id: input.thread,
+            units: &parsed.units,
+            effects: &effects,
+            best_effort: &parsed.best_effort,
+            targets: &targets,
+            outcomes: &outcome.parts,
+            folds: &folds,
+        };
+        evaluate_rules_reserving_deny(&rule_ctx, rules, budget)
+    };
+    if let Some(e) = rules_exhausted {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
+
+    // 6. Compute Home read-only eligibility across uncovered units (including
+    //    Home's newline guard and recursive-root strictly-inside-home guard).
+    let home_readonly_all = compute_command_home_readonly(
+        line,
+        &parsed.units,
+        &effects,
+        &targets,
+        &rule_coverage,
+        protected,
+        budget,
+        &mut outcome.parts,
+    );
+
+    ensure_exhausted_recorded(budget, &mut outcome.parts);
+    let verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
+    let remember = if verdict == PolicyVerdict::Ask {
+        let rule_ctx = RuleEvalContext {
+            check: input.check,
+            preset: input.preset,
+            thread_id: input.thread,
+            units: &parsed.units,
+            effects: &effects,
+            best_effort: &parsed.best_effort,
+            targets: &targets,
+            outcomes: &outcome.parts,
+            folds: &folds,
+        };
+        remember_matcher(&rule_ctx, outcome)
+    } else {
+        None
+    };
+
+    CallEvaluation {
+        verdict,
+        outcome: std::mem::take(outcome),
+        remember_matcher: remember,
+    }
+}
+
+/// The rev 4 facts the restored `dev` matching keeps (P5 rounds 4 and 5;
+/// review 3, findings 2–4; review 4, findings 3–6), from the exact model's
+/// units, P3's operand roles and P2's targets, per unit and per argv word
+/// (`dev::Hooks`). Charged as built (§8); on exhaustion what was built so
+/// far is returned (the pass then stops on the spent budget).
+fn command_hooks(
+    units: &[CommandUnit],
+    effects: &[ToolEffects],
+    targets: &[Target],
+    budget: &mut ComputeBudget,
+) -> dev::Hooks<'static> {
+    use crate::policy::model::ValueRole;
+    let mut hooks = dev::Hooks::default();
+    let word_string = |w: &crate::policy::model::Word, budget: &mut ComputeBudget| {
+        let b = w.literal_bytes();
+        budget
+            .charge(b.len().max(1) as u64)
+            .and_then(|()| budget.charge_alloc(b.len() + 48))
+            .ok()
+            .map(|()| String::from_utf8_lossy(b).into_owned())
+    };
+    let path_of = |b: &[u8], budget: &mut ComputeBudget| {
+        budget
+            .charge_alloc(b.len() + 32)
+            .ok()
+            .map(|()| std::path::PathBuf::from(&*String::from_utf8_lossy(b)))
+    };
+    // each unit's argv as text and its words' facts, in `units` order
+    let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
+    // per unit: its nesting depth (P1's `depth`)
+    let mut depths: Vec<u8> = Vec::new();
+    // per unit and word: no unquoted `$` or backtick (P2 reads it as written)
+    let mut plain: Vec<Vec<bool>> = Vec::new();
+    let mut at: HashMap<UnitIndex, usize> = HashMap::new();
+    for (u, e) in units.iter().zip(effects) {
+        if budget
+            .charge_alloc(u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 25) + 96)
+            .is_err()
+        {
+            return hooks;
+        }
+        let mut argv = Vec::with_capacity(u.argv.len());
+        let mut words = Vec::with_capacity(u.argv.len());
+        let mut word_plain = Vec::with_capacity(u.argv.len());
+        for (k, w) in u.argv.iter().enumerate() {
+            let Some(s) = word_string(w, budget) else {
+                return hooks;
+            };
+            // §11 item 9: pattern, text, ref and member operands, and a
+            // flag P3 knows (its attached value, if any, is not a path: an
+            // attached path value has the role `Path`; review 4, finding 4)
+            let non_path_value = |r: ValueRole| {
+                matches!(
+                    r,
+                    ValueRole::Pattern
+                        | ValueRole::ArchiveMember
+                        | ValueRole::Ref
+                        | ValueRole::Text
+                )
+            };
+            let non_path = k > 0
+                && match e.roles.get(k) {
+                    Some(
+                        OperandRole::Pattern
+                        | OperandRole::ArchiveMember
+                        | OperandRole::Ref
+                        | OperandRole::Text,
+                    ) => true,
+                    Some(OperandRole::FlagValue(r)) => non_path_value(*r),
+                    // a flag word: only when the value attached to it has a
+                    // non-path role in P3's table (`-e.npmrc`), not a
+                    // destination, program file or code (`cp -t/h/u/.ssh`),
+                    // and not a cluster of flags with no value
+                    Some(OperandRole::Flag) => {
+                        match attached_value_role(e.tool_name, w.literal_bytes(), budget) {
+                            Ok(r) => r.is_some_and(non_path_value),
+                            Err(()) => return hooks,
+                        }
+                    }
+                    _ => false,
+                };
+            // §3 provenance per byte: anything but an unquoted byte was
+            // written quoted, escaped, or produced by expansion (literal)
+            if budget.charge(w.len().max(1) as u64).is_err()
+                || budget.charge_alloc(w.len() + 24).is_err()
+            {
+                return hooks;
+            }
+            let quoted: Vec<bool> = w
+                .provenance()
+                .iter()
+                .map(|&p| p != crate::policy::model::ByteProvenance::Unquoted)
+                .collect();
+            // P2 reads the word as written only when no `$` or backtick is
+            // live: unquoted, or inside double quotes, where the shell still
+            // expands it (`"$HOME"`; review 6, finding 2)
+            word_plain.push(
+                !w.literal_bytes()
+                    .iter()
+                    .zip(w.provenance())
+                    .any(|(&b, &p)| {
+                        matches!(b, b'$' | b'`')
+                            && matches!(
+                                p,
+                                crate::policy::model::ByteProvenance::Unquoted
+                                    | crate::policy::model::ByteProvenance::DoubleQuoted
+                            )
+                    }),
+            );
+            argv.push(s);
+            words.push(dev::WordHook {
+                non_path,
+                quoted,
+                ..dev::WordHook::default()
+            });
+        }
+        at.insert(u.index, built.len());
+        built.push((argv, words));
+        plain.push(word_plain);
+        depths.push(u.depth);
+    }
+    // §5: P2's canonical paths for operand words, and its established glob
+    // matches (not the literal no-match fallback, which still spells the
+    // glob characters)
+    for t in targets {
+        let (unit, k, is_match, variant_only) = match &t.origin {
+            TargetOrigin::Operand { unit, argv_index } => (*unit, *argv_index, false, false),
+            TargetOrigin::ExpandedFrom {
+                source: PartId::Operand { unit, argv_index },
+                variant_only,
+            } => (*unit, *argv_index, true, *variant_only),
+            _ => continue,
+        };
+        // P2 expanded this word as a glob and read it as the shell does (no
+        // unquoted `$` or backtick, which it takes literally; `plain`): its
+        // matches are P2's answer
+        if is_match
+            && let Some(&i) = at.get(&unit)
+            && plain.get(i).and_then(|p| p.get(k)).copied() == Some(true)
+            && let Some(h) = built.get_mut(i).and_then(|(_, words)| words.get_mut(k))
+        {
+            h.expanded = true;
+        }
+        let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
+            continue;
+        };
+        if variant_only {
+            continue;
+        }
+        if budget.charge(canonical.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        if is_match && canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+            continue;
+        }
+        let Some((argv, words)) = at.get(&unit).and_then(|&i| built.get_mut(i)) else {
+            continue;
+        };
+        let (Some(s), Some(h)) = (argv.get(k), words.get_mut(k)) else {
+            continue;
+        };
+        let Some(p) = path_of(canonical, budget) else {
+            return hooks;
+        };
+        if is_match {
+            h.matches.push(p);
+        } else {
+            if budget
+                .charge_alloc(s.len() + p.as_os_str().len() + 64)
+                .is_err()
+            {
+                return hooks;
+            }
+            hooks.by_word.entry(s.clone()).or_default().push(p.clone());
+            h.canonical.push(p);
+        }
+    }
+    // per occurrence, in source order at each nesting depth (review 5,
+    // finding 1; review 6, finding 1); the merge a `dev` unit falls back to
+    // is charged as two deep copies of the words (the copy, and its growth
+    // as later units merge in), paths included (review 6, finding 7)
+    for ((argv, words), depth) in built.into_iter().zip(depths) {
+        let bytes: usize = words.iter().map(dev::WordHook::deep_bytes).sum();
+        if budget.charge(bytes as u64).is_err()
+            // (and the unit's slot in the by-depth index)
+            || budget
+                .charge_alloc(bytes.saturating_mul(2).saturating_add(64))
+                .is_err()
+        {
+            return hooks;
+        }
+        hooks.units.entry(argv).or_default().push(depth, words);
+    }
+    hooks
+}
+
+/// P2's glob expansion on the call's resolver and caps, for the best-effort
+/// pass's globs that the exact model has no reading of (review 4, finding
+/// 6): `dev`'s gate expanded those on disk (`expand_glob`) before
+/// `in_trees`. The pattern is the absolute path `dev` resolved, read as an
+/// unquoted glob; only established matches come back, never the literal
+/// no-match fallback. Charged through P2 (§8).
+struct P2Expand<'r> {
+    resolver: &'r dyn PathResolver,
+    caps: std::cell::RefCell<&'r mut FsCaps>,
+    home: &'r [u8],
+}
+
+impl dev::GlobExpand for P2Expand<'_> {
+    fn matches(&self, pattern: &std::path::Path, m: &mut ComputeBudget) -> Vec<std::path::PathBuf> {
+        use crate::policy::model::{ByteProvenance, Word};
+        let raw = pattern.as_os_str().as_encoded_bytes();
+        if m.charge(raw.len() as u64 + 1).is_err() || m.charge_alloc(2 * raw.len() + 64).is_err() {
+            return vec![];
+        }
+        // A backslash before a glob-special character is the escape the
+        // best-effort pass writes for a character that was quoted
+        // (`dev::glob_reading`): that character is read literally (review
+        // 5, findings 2 and 3); every other byte is unquoted.
+        let mut word = Word::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b'\\'
+                && let Some(&next) = raw.get(i + 1)
+                && matches!(next, b'*' | b'?' | b'[' | b']' | b'-' | b'!' | b'^' | b'\\')
+            {
+                word.push(next, ByteProvenance::Escaped);
+                i += 2;
+            } else {
+                word.push(b, ByteProvenance::Unquoted);
+                i += 1;
+            }
+        }
+        let Ok(mut caps) = self.caps.try_borrow_mut() else {
+            return vec![];
+        };
+        let Ok(exp) = crate::policy::v4::paths::expand_shell_glob(
+            &word,
+            b"/",
+            self.home,
+            PartId::WholeCall,
+            AccessMode::Read,
+            self.resolver,
+            &mut caps,
+            m,
+        ) else {
+            return vec![];
+        };
+        let mut out = vec![];
+        for t in exp.exact_matches {
+            let TargetResolution::Resolved { canonical, .. } = t.resolution else {
+                continue;
+            };
+            if canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+                continue;
+            }
+            if m.charge_alloc(canonical.len() + 32).is_err() {
+                return vec![];
+            }
+            out.push(std::path::PathBuf::from(&*String::from_utf8_lossy(
+                &canonical,
+            )));
+        }
+        out
+    }
+}
+
+/// The role P3's table gives the value attached to flag word `word` of
+/// `tool` (`--name=value`, or the rest of a short cluster after its first
+/// value-taking letter: `-ie.npmrc`), as P3 reads the word (review 4,
+/// finding 4). `Ok(None)` when the word carries no value or the table has
+/// no entry for it; `Err` once the budget is spent.
+fn attached_value_role(
+    tool: Option<&'static str>,
+    word: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<Option<crate::policy::model::ValueRole>, ()> {
+    use crate::policy::tools::FlagKind;
+    let Some(spec) = tool.and_then(tools::lookup) else {
+        return Ok(None);
+    };
+    let flags = spec.flags();
+    // each letter or the name is looked up once in the table
+    budget
+        .charge((word.len().saturating_mul(flags.len() + 1)).max(1) as u64)
+        .map_err(|_| ())?;
+    let Ok(s) = std::str::from_utf8(word) else {
+        return Ok(None);
+    };
+    if let Some(rest) = s.strip_prefix("--") {
+        let Some((name, _)) = rest.split_once('=') else {
+            return Ok(None);
+        };
+        return Ok(match tools::flag_long(flags, name).map(|f| f.kind) {
+            Some(FlagKind::Value(r)) => Some(r),
+            _ => None,
+        });
+    }
+    let Some(rest) = s.strip_prefix('-') else {
+        return Ok(None);
+    };
+    for (i, c) in rest.char_indices() {
+        match tools::flag_short(flags, c).map(|f| f.kind) {
+            Some(FlagKind::Value(r)) => {
+                return Ok((i + c.len_utf8() < rest.len()).then_some(r));
+            }
+            Some(FlagKind::Bool) => {}
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The written working directory P2 resolved operand `argv_index` of unit
+/// `unit` in: its target's written spelling without the word's own
+/// components. `None` when P2 has no resolved target for it (cwd unknown)
+/// or the word has `.`/`..` components (then the spelling isn't the word
+/// appended).
+fn operand_dir(
+    targets: &[Target],
+    unit: UnitIndex,
+    argv_index: usize,
+    word: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<Option<Vec<u8>>, Exhausted> {
+    budget.charge((targets.len() as u64).saturating_add(word.len() as u64))?;
+    let Some(t) = targets
+        .iter()
+        .find(|t| t.origin == TargetOrigin::Operand { unit, argv_index })
+    else {
+        return Ok(None);
+    };
+    if !matches!(t.resolution, TargetResolution::Resolved { .. }) {
+        return Ok(None);
+    }
+    let Some(written) = &t.written else {
+        return Ok(None);
+    };
+    let comps: Vec<&[u8]> = word
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    if word.starts_with(b"/") || comps.iter().any(|c| *c == b"." || *c == b"..") {
+        return Ok(None);
+    }
+    let mut dir: &[u8] = written;
+    for _ in 0..comps.len() {
+        match dir.iter().rposition(|&b| b == b'/') {
+            Some(0) => dir = b"/",
+            Some(i) => dir = &dir[..i],
+            None => return Ok(None),
+        }
+    }
+    budget.charge_alloc(dir.len())?;
+    Ok(Some(dir.to_vec()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_kv_hard_deny_aliases(
+    units: &[CommandUnit],
+    effects: &[ToolEffects],
+    targets: &[Target],
+    start_cwd: &[u8],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    budget.charge(start_cwd.len().max(1) as u64)?;
+    for (idx, u) in units.iter().enumerate() {
+        let eff = effects.get(idx);
+        for (argv_index, w) in u.argv.iter().enumerate().skip(1) {
+            let role = eff
+                .and_then(|e| e.roles.get(argv_index))
+                .copied()
+                .unwrap_or(OperandRole::Path);
+            if !matches!(
+                role,
+                OperandRole::Path
+                    | OperandRole::DestinationRoot
+                    | OperandRole::ProgramFile
+                    | OperandRole::FlagValue(
+                        crate::policy::model::ValueRole::Path
+                            | crate::policy::model::ValueRole::DestinationRoot
+                            | crate::policy::model::ValueRole::ProgramFile
+                    )
+            ) {
+                continue;
+            }
+            let bytes = w.literal_bytes();
+            budget.charge(bytes.len().max(1) as u64)?;
+            let Some(eq) = bytes.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            let key = &bytes[..eq];
+            let val = &bytes[eq + 1..];
+            if key.is_empty() || val.is_empty() {
+                continue;
+            }
+            let Ok(val_str) = std::str::from_utf8(val) else {
+                continue;
+            };
+            let access = if key == b"of" {
+                AccessMode::Write
+            } else {
+                eff.and_then(|e| e.operand_access.get(argv_index))
+                    .copied()
+                    .unwrap_or(AccessMode::ReadWrite)
+            };
+            // The working directory is P2's (P5 round 4; review 3, finding
+            // 8): the directory P2 resolved this same operand in, read off
+            // its target's written spelling. A target P2 could not resolve
+            // (its cwd unknown after `eval`, `source`, `.`, a `cd` it can't
+            // follow) gives no directory, and a relative value is then left
+            // alone, as P2 leaves the word Unread.
+            let joined_val: String = if val.starts_with(b"/") || val.starts_with(b"~") {
+                budget.charge_alloc(val_str.len())?;
+                val_str.to_owned()
+            } else {
+                let Some(dir) = operand_dir(targets, u.index, argv_index, bytes, budget)? else {
+                    continue;
+                };
+                let needed = dir.len() + 1 + val.len();
+                budget.charge(needed as u64)?;
+                budget.charge_alloc(needed)?;
+                let joined = join_folded(&dir, val);
+                match String::from_utf8(joined) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                }
+            };
+            let res = resolve_subject_paths(
+                &[joined_val],
+                None,
+                false,
+                access,
+                protected,
+                resolver,
+                fs_caps,
+                budget,
+            )?;
+            for pr in res.outcomes {
+                if matches!(pr.outcome, PartOutcome::HardDenyHit(_)) {
+                    push_charged(
+                        outcomes,
+                        PartResult {
+                            part: PartId::Operand {
+                                unit: u.index,
+                                argv_index,
+                            },
+                            outcome: pr.outcome,
+                        },
+                        budget,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_command_cwd_override(
+    sub_cwd: &str,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<Result<Vec<u8>, UnreadReason>, Exhausted> {
+    budget.charge(sub_cwd.len().max(1) as u64)?;
+    // Expand leading `$HOME` / `${HOME}` / `$PWD` / `${PWD}` on cwd override
+    // (e.g. `cwd: Some("$HOME/.ssh")` in `adversarial_gate.rs`).
+    let expanded: Vec<u8> = if let Some(rest) = sub_cwd
+        .strip_prefix("$HOME")
+        .or_else(|| sub_cwd.strip_prefix("${HOME}"))
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        let len = protected.home.len() + rest.len();
+        budget.charge(len.max(1) as u64)?;
+        budget.charge_alloc(len)?;
+        let mut v = Vec::with_capacity(len);
+        v.extend_from_slice(&protected.home);
+        v.extend_from_slice(rest.as_bytes());
+        v
+    } else if let Some(rest) = sub_cwd
+        .strip_prefix("$PWD")
+        .or_else(|| sub_cwd.strip_prefix("${PWD}"))
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        let len = protected.cwd.len() + rest.len();
+        budget.charge(len.max(1) as u64)?;
+        budget.charge_alloc(len)?;
+        let mut v = Vec::with_capacity(len);
+        v.extend_from_slice(&protected.cwd);
+        v.extend_from_slice(rest.as_bytes());
+        v
+    } else {
+        budget.charge_alloc(sub_cwd.len())?;
+        sub_cwd.as_bytes().to_vec()
+    };
+
+    let target = resolve_literal(
+        &expanded,
+        &protected.cwd,
+        &protected.home,
+        TargetOrigin::ImplicitCwd { unit: None },
+        AccessMode::Read,
+        resolver,
+        fs_caps,
+        budget,
+    )?;
+    match target.resolution {
+        TargetResolution::Resolved { canonical, .. } => Ok(Ok(canonical)),
+        TargetResolution::Unread(r) => Ok(Err(r)),
+    }
+}
+
+fn modeled_nested_shell_effects(unit: &CommandUnit, shell_name: &'static str) -> ToolEffects {
+    let argc = unit.argv.len();
+    let mut roles = Vec::with_capacity(argc);
+    let operand_access = vec![AccessMode::Read; argc];
+    for idx in 0..argc {
+        if idx == 0 {
+            roles.push(OperandRole::Command);
+        } else if idx + 1 == argc {
+            roles.push(OperandRole::Code);
+        } else {
+            roles.push(OperandRole::Flag);
+        }
+    }
+    let redirect_writes = unit
+        .redirects
+        .iter()
+        .any(ModelRedirect::writes_outside_dev_null);
+    ToolEffects {
+        tool_name: Some(shell_name),
+        subcommand: None,
+        roles,
+        operand_access,
+        writes: redirect_writes,
+        derived_destinations: DerivedDestinations::None,
+        reads_recursively: false,
+        links: LinkPolicy::default(),
+        code: CodeExecution::None,
+        filter_dialect: None,
+        filters: Vec::new(),
+        home_readonly_eligible: false,
+        cd_target_operand: None,
+        git_selects_by_name: false,
+        unread: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_command_home_readonly(
+    line: &str,
+    units: &[CommandUnit],
+    effects: &[ToolEffects],
+    targets: &[Target],
+    rule_coverage: &RuleCoverage,
+    protected: &ProtectedSet,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+) -> bool {
+    if units.is_empty() || effects.len() != units.len() || line.contains('\n') {
+        return false;
+    }
+    let mut shared_opt = None;
+    for (idx, u) in units.iter().enumerate() {
+        if rule_coverage
+            .per_unit
+            .get(idx)
+            .is_some_and(|c| c.allow_rule.is_some())
+        {
+            continue;
+        }
+        let eff = &effects[idx];
+        if !eff.home_readonly_eligible {
+            return false;
+        }
+        if eff.reads_recursively {
+            let shared = match &shared_opt {
+                Some(s) => s,
+                None => match SharedSensitive::for_protected_budgeted(protected, budget) {
+                    Ok(s) => shared_opt.insert(s),
+                    Err(e) => {
+                        record_exhausted(outcomes, PartId::Unit(u.index), e.reason);
+                        return false;
+                    }
+                },
+            };
+            // Recursive read in Home requires at least one explicit root, and
+            // every root must be strictly inside `home` and contain no
+            // sensitive/protected/store path (`dev` `Home::root_ok`).
+            let mut explicit_roots = 0usize;
+            for t in targets {
+                let is_this_unit_root = match &t.origin {
+                    TargetOrigin::Operand { unit, argv_index } if *unit == u.index => {
+                        eff.roles.get(*argv_index).is_some_and(|r| {
+                            matches!(
+                                r,
+                                OperandRole::Path
+                                    | OperandRole::FlagValue(crate::policy::model::ValueRole::Path)
+                            )
+                        })
+                    }
+                    TargetOrigin::ImplicitCwd { unit: Some(unit) } if *unit == u.index => {
+                        // Implicit cwd root on `rg`/`grep -r` asks in Home (`dev` `engine.rs:826`).
+                        return false;
+                    }
+                    _ => false,
+                };
+                if !is_this_unit_root {
+                    continue;
+                }
+                explicit_roots += 1;
+                let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
+                    return false;
+                };
+                match home_recursive_root_ok(canonical, protected, shared, budget) {
+                    Ok(true) => {}
+                    Ok(false) => return false,
+                    Err(e) => {
+                        record_exhausted(outcomes, PartId::Unit(u.index), e.reason);
+                        return false;
+                    }
+                }
+            }
+            if explicit_roots == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 2. `ToolSubject::Paths`
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_paths(
+    input: &PolicyInput<'_>,
+    paths: &[String],
+    glob: Option<&str>,
+    recursive: bool,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    folds: FoldRules,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcome: &mut CallOutcome,
+) -> CallEvaluation {
+    // Structural caps FIRST before any fallible charge (D-150).
+    if paths.len() > limits::MAX_USES {
+        outcome.parts.push(PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::TooLarge(Cap::Uses),
+        });
+        return finalize_too_large(std::mem::take(outcome));
+    }
+    if let Some(g) = glob
+        && g.len() > limits::MAX_BYTES
+    {
+        outcome.parts.push(PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::TooLarge(Cap::Bytes),
+        });
+        return finalize_too_large(std::mem::take(outcome));
+    }
+
+    let access = match input.check.kind {
+        ToolKind::Read | ToolKind::Search => AccessMode::Read,
+        _ => AccessMode::Write,
+    };
+
+    let mut targets: Vec<Target> = Vec::new();
+    if !budget.is_exhausted() {
+        match resolve_subject_paths(
+            paths, glob, recursive, access, protected, resolver, fs_caps, budget,
+        ) {
+            Ok(resolved) => {
+                outcome.multiply_linked_file |= resolved.multiply_linked_file;
+                outcome.parts.extend(resolved.outcomes);
+                targets = resolved.targets;
+            }
+            Err(e) => {
+                record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+            }
+        }
+    }
+
+    // Best-effort search-glob brace/escape/probe pass (§2, D-100).
+    if let Some(g) = glob
+        && !budget.is_exhausted()
+        && let Err(e) = dev::check_search(
+            paths,
+            g,
+            recursive,
+            input.check.kind,
+            protected,
+            budget,
+            &mut outcome.parts,
+        )
+    {
+        record_exhausted(&mut outcome.parts, PartId::Filter { unit: None }, e.reason);
+    }
+
+    let empty_be = BestEffortRecord::default();
+    let (rule_coverage, rules_exhausted) = {
+        let rule_ctx = RuleEvalContext {
+            check: input.check,
+            preset: input.preset,
+            thread_id: input.thread,
+            units: &[],
+            effects: &[],
+            best_effort: &empty_be,
+            targets: &targets,
+            outcomes: &outcome.parts,
+            folds: &folds,
+        };
+        evaluate_rules_reserving_deny(&rule_ctx, rules, budget)
+    };
+    if let Some(e) = rules_exhausted {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
+
+    let home_readonly_all = match input.check.kind {
+        ToolKind::Read => true,
+        ToolKind::Search => {
+            if !recursive {
+                true
+            } else {
+                // A selector glob (`~/…`, `/…`, `../…`) is expanded from the
+                // roots, and P2 returns only the entries it selects, not the
+                // roots: Home's rule is still about the roots, as on `dev`
+                // (`Home::root_ok`), so they are resolved here (P5 review 2,
+                // finding 10). Escapes are P2's D-100 Unread.
+                let has_root = targets.iter().any(|t| {
+                    matches!(
+                        t.origin,
+                        TargetOrigin::SubjectPath { .. } | TargetOrigin::ImplicitCwd { unit: None }
+                    )
+                });
+                let roots = if has_root {
+                    None
+                } else {
+                    subject_roots(
+                        paths,
+                        protected,
+                        resolver,
+                        fs_caps,
+                        budget,
+                        &mut outcome.parts,
+                    )
+                };
+                check_subject_recursive_roots_home_ok(
+                    roots.as_deref().unwrap_or(&targets),
+                    protected,
+                    budget,
+                    &mut outcome.parts,
+                )
+            }
+        }
+        _ => false,
+    };
+
+    ensure_exhausted_recorded(budget, &mut outcome.parts);
+    let verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
+    let remember = if verdict == PolicyVerdict::Ask {
+        let rule_ctx = RuleEvalContext {
+            check: input.check,
+            preset: input.preset,
+            thread_id: input.thread,
+            units: &[],
+            effects: &[],
+            best_effort: &empty_be,
+            targets: &targets,
+            outcomes: &outcome.parts,
+            folds: &folds,
+        };
+        remember_matcher(&rule_ctx, outcome)
+    } else {
+        None
+    };
+
+    CallEvaluation {
+        verdict,
+        outcome: std::mem::take(outcome),
+        remember_matcher: remember,
+    }
+}
+
+/// The roots of a `Paths` subject (each path, or the cwd when none is given),
+/// resolved for Home's root rule. `None` when one can't be resolved within
+/// the budget (recorded), which leaves Home ineligible.
+fn subject_roots(
+    paths: &[String],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    parts: &mut Vec<PartResult>,
+) -> Option<Vec<Target>> {
+    let mut out = Vec::new();
+    let mut add =
+        |raw: &[u8], origin: TargetOrigin, budget: &mut ComputeBudget| match resolve_literal(
+            raw,
+            &protected.cwd,
+            &protected.home,
+            origin,
+            AccessMode::Read,
+            resolver,
+            fs_caps,
+            budget,
+        ) {
+            Ok(t) => {
+                out.push(t);
+                true
+            }
+            Err(e) => {
+                record_exhausted(parts, PartId::WholeCall, e.reason);
+                false
+            }
+        };
+    if budget
+        .charge_alloc((paths.len() + 1) * std::mem::size_of::<Target>())
+        .is_err()
+    {
+        return None;
+    }
+    if paths.is_empty() {
+        if !add(
+            &protected.cwd,
+            TargetOrigin::ImplicitCwd { unit: None },
+            budget,
+        ) {
+            return None;
+        }
+    } else {
+        for (path_index, p) in paths.iter().enumerate() {
+            if !add(
+                p.as_bytes(),
+                TargetOrigin::SubjectPath { path_index },
+                budget,
+            ) {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn check_subject_recursive_roots_home_ok(
+    targets: &[Target],
+    protected: &ProtectedSet,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+) -> bool {
+    let shared = match SharedSensitive::for_protected_budgeted(protected, budget) {
+        Ok(s) => s,
+        Err(e) => {
+            record_exhausted(outcomes, PartId::WholeCall, e.reason);
+            return false;
+        }
+    };
+    let mut root_count = 0usize;
+    for t in targets {
+        if !matches!(
+            t.origin,
+            TargetOrigin::SubjectPath { .. } | TargetOrigin::ImplicitCwd { unit: None }
+        ) {
+            continue;
+        }
+        root_count += 1;
+        let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
+            return false;
+        };
+        match home_recursive_root_ok(canonical, protected, &shared, budget) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                record_exhausted(outcomes, PartId::WholeCall, e.reason);
+                return false;
+            }
+        }
+    }
+    root_count > 0
+}
+
+// ---------------------------------------------------------------------------
+// 3. `ToolSubject::Fetch`
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_fetch(
+    input: &PolicyInput<'_>,
+    url: &str,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    folds: FoldRules,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcome: &mut CallOutcome,
+) -> CallEvaluation {
+    if url.len() > limits::MAX_BYTES {
+        outcome.parts.push(PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::TooLarge(Cap::Bytes),
+        });
+        return finalize_too_large(std::mem::take(outcome));
+    }
+    let mut targets: Vec<Target> = Vec::new();
+    if let Some(file_path) = strip_file_url(url)
+        && !budget.is_exhausted()
+    {
+        match resolve_subject_paths(
+            &[file_path],
+            None,
+            false,
+            AccessMode::Read,
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+        ) {
+            Ok(resolved) => {
+                outcome.multiply_linked_file |= resolved.multiply_linked_file;
+                outcome.parts.extend(resolved.outcomes);
+                targets = resolved.targets;
+            }
+            Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+        }
+    }
+    // §2 best-effort: `dev`'s pseudo-use of a `file://` path (`deny.rs`).
+    if let Some(file_path) = strip_file_url(url)
+        && !budget.is_exhausted()
+        && let Err(e) = dev::check_path_strings(
+            &[file_path.as_str()],
+            input.check.kind,
+            protected,
+            budget,
+            &mut outcome.parts,
+        )
+    {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
+
+    let empty_be = BestEffortRecord::default();
+    let rule_ctx = RuleEvalContext {
+        check: input.check,
+        preset: input.preset,
+        thread_id: input.thread,
+        units: &[],
+        effects: &[],
+        best_effort: &empty_be,
+        targets: &targets,
+        outcomes: &outcome.parts,
+        folds: &folds,
+    };
+    let (rule_coverage, rules_exhausted) = evaluate_rules_reserving_deny(&rule_ctx, rules, budget);
+    if let Some(e) = rules_exhausted {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
+
+    ensure_exhausted_recorded(budget, &mut outcome.parts);
+    let verdict = decide(outcome, &rule_coverage, input.preset, false);
+    CallEvaluation {
+        verdict,
+        outcome: std::mem::take(outcome),
+        remember_matcher: None,
+    }
+}
+
+fn strip_file_url(url: &str) -> Option<String> {
+    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://") {
+        &url[7..]
+    } else {
+        return None;
+    };
+    let path = if rest.len() >= 9
+        && rest[..9].eq_ignore_ascii_case("localhost")
+        && (rest.len() == 9 || rest.as_bytes()[9] == b'/')
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+    Some(path.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// 4. `ToolSubject::Mcp`
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_mcp(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    folds: FoldRules,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcome: &mut CallOutcome,
+) -> CallEvaluation {
+    // Structural caps FIRST (D-150).
+    let strings = match collect_json_strings_capped(&input.check.input) {
+        Ok(s) => s,
+        Err(cap) => {
+            outcome.parts.push(PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::TooLarge(cap),
+            });
+            return finalize_too_large(std::mem::take(outcome));
+        }
+    };
+
+    let mut targets: Vec<Target> = Vec::new();
+    if !budget.is_exhausted() {
+        let mut path_candidates: Vec<String> = Vec::new();
+        let mut alloc_err = None;
+        for &s in &strings {
+            // `dev` read only strings that look like one path (`deny.rs:296`;
+            // review 2, finding 5): free text is not a path.
+            if budget.charge(s.len().max(1) as u64).is_err() {
+                alloc_err = budget.exhausted_reason().map(|reason| Exhausted { reason });
+                break;
+            }
+            if dev::path_like(s) {
+                if let Err(e) = budget
+                    .charge(s.len() as u64)
+                    .and_then(|()| budget.charge_alloc(s.len() + std::mem::size_of::<String>()))
+                {
+                    alloc_err = Some(e);
+                    break;
+                }
+                path_candidates.push(s.to_owned());
+            }
+        }
+        if let Some(e) = alloc_err {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+        if !path_candidates.is_empty() && !budget.is_exhausted() {
+            match resolve_subject_paths(
+                &path_candidates,
+                None,
+                false,
+                AccessMode::Read,
+                protected,
+                resolver,
+                fs_caps,
+                budget,
+            ) {
+                Ok(resolved) => {
+                    outcome.multiply_linked_file |= resolved.multiply_linked_file;
+                    outcome.parts.extend(resolved.outcomes);
+                    targets = resolved.targets;
+                }
+                Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+            }
+        }
+        // §2 best-effort: `dev`'s pseudo-uses of the `path_like` strings.
+        if !budget.is_exhausted()
+            && !strings.is_empty()
+            && let Err(e) = dev::check_path_strings(
+                &strings,
+                input.check.kind,
+                protected,
+                budget,
+                &mut outcome.parts,
+            )
+        {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+    }
+
+    let empty_be = BestEffortRecord::default();
+    let rule_ctx = RuleEvalContext {
+        check: input.check,
+        preset: input.preset,
+        thread_id: input.thread,
+        units: &[],
+        effects: &[],
+        best_effort: &empty_be,
+        targets: &targets,
+        outcomes: &outcome.parts,
+        folds: &folds,
+    };
+    let (rule_coverage, rules_exhausted) = evaluate_rules_reserving_deny(&rule_ctx, rules, budget);
+    if let Some(e) = rules_exhausted {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
+
+    ensure_exhausted_recorded(budget, &mut outcome.parts);
+    let verdict = decide(outcome, &rule_coverage, input.preset, false);
+    CallEvaluation {
+        verdict,
+        outcome: std::mem::take(outcome),
+        remember_matcher: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `ToolSubject::None`
+// ---------------------------------------------------------------------------
+
+fn evaluate_none(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    folds: FoldRules,
+    budget: &mut ComputeBudget,
+    mut outcome: CallOutcome,
+) -> CallEvaluation {
+    let empty_be = BestEffortRecord::default();
+    let rule_ctx = RuleEvalContext {
+        check: input.check,
+        preset: input.preset,
+        thread_id: input.thread,
+        units: &[],
+        effects: &[],
+        best_effort: &empty_be,
+        targets: &[],
+        outcomes: &outcome.parts,
+        folds: &folds,
+    };
+    let (rule_coverage, rules_exhausted) = evaluate_rules_reserving_deny(&rule_ctx, rules, budget);
+    if let Some(e) = rules_exhausted {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
+
+    ensure_exhausted_recorded(budget, &mut outcome.parts);
+    // `ToolSubject::None` is allowed in every preset (including Careful),
+    // unless a Deny rule or budget exhaustion applies (`dev` `engine.rs:840, 968`).
+    let verdict = if let Some((reason, rule_id)) = &rule_coverage.deny {
+        PolicyVerdict::Deny {
+            reason: reason.clone(),
+            rule: Some(rule_id.clone()),
+        }
+    } else if outcome
+        .parts
+        .iter()
+        .any(|p| matches!(p.outcome, PartOutcome::Exhausted(_)))
+    {
+        PolicyVerdict::Ask
+    } else {
+        let rule = rule_coverage.unscoped_any_rule.clone().or_else(|| {
+            rule_coverage
+                .per_unit
+                .first()
+                .and_then(|u| u.allow_rule.clone())
+        });
+        PolicyVerdict::Allow { rule }
+    };
+
+    CallEvaluation {
+        verdict,
+        outcome,
+        remember_matcher: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `ToolSubject::Unknown` (§1: Exhausted → Ask everywhere, after HardDeny/Deny)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_unknown(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    folds: FoldRules,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcome: &mut CallOutcome,
+) -> CallEvaluation {
+    // Structural caps FIRST (D-150).
+    let strings = match collect_json_strings_capped(&input.check.input) {
+        Ok(s) => s,
+        Err(cap) => {
+            outcome.parts.push(PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::TooLarge(cap),
+            });
+            return finalize_too_large(std::mem::take(outcome));
+        }
+    };
+
+    // Best-effort lex + best-effort hard-deny pass on extracted strings.
+    let mut best_effort = BestEffortRecord::default();
+    if !budget.is_exhausted() && !strings.is_empty() {
+        match lex_best_effort(&strings, budget) {
+            Ok(be) => {
+                best_effort = be;
+                if let Err(e) = dev::check_command(
+                    &best_effort.raw_texts,
+                    &best_effort.units,
+                    &protected.cwd,
+                    input.check.kind,
+                    protected,
+                    &dev::Hooks::default(),
+                    budget,
+                    &mut outcome.parts,
+                ) {
+                    record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+                }
+            }
+            Err(PartOutcome::TooLarge(cap)) => {
+                outcome.parts.push(PartResult {
+                    part: PartId::WholeCall,
+                    outcome: PartOutcome::TooLarge(cap),
+                });
+                return finalize_too_large(std::mem::take(outcome));
+            }
+            Err(other) => {
+                record_part_preserving(
+                    &mut outcome.parts,
+                    PartResult {
+                        part: PartId::WholeCall,
+                        outcome: other,
+                    },
+                    budget,
+                );
+            }
+        }
+    }
+
+    // Also resolve single-token strings and best-effort operands via `resolver`
+    // so symlinked credential paths inside Unknown payloads are caught too.
+    let mut targets: Vec<Target> = Vec::new();
+    if !budget.is_exhausted() {
+        let mut candidates: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut alloc_err = None;
+        for &s in &strings {
+            if !s.is_empty()
+                && !s.contains('\0')
+                && candidates.len() < limits::MAX_USES
+                && seen.insert(s)
+            {
+                if let Err(e) = budget.charge(s.len() as u64).and_then(|()| {
+                    budget.charge_alloc(
+                        s.len() + std::mem::size_of::<String>() + std::mem::size_of::<&str>(),
+                    )
+                }) {
+                    alloc_err = Some(e);
+                    break;
+                }
+                candidates.push(s.to_owned());
+            }
+        }
+        if alloc_err.is_none() {
+            'outer: for u in &best_effort.units {
+                for w in u.effective_argv.iter().skip(1) {
+                    if !w.is_empty()
+                        && !w.contains('\0')
+                        && candidates.len() < limits::MAX_USES
+                        && seen.insert(w.as_str())
+                    {
+                        if let Err(e) = budget.charge(w.len() as u64).and_then(|()| {
+                            budget.charge_alloc(
+                                w.len()
+                                    + std::mem::size_of::<String>()
+                                    + std::mem::size_of::<&str>(),
+                            )
+                        }) {
+                            alloc_err = Some(e);
+                            break 'outer;
+                        }
+                        candidates.push(w.clone());
+                    }
+                }
+            }
+        }
+        if let Some(e) = alloc_err {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+        if !candidates.is_empty() && !budget.is_exhausted() {
+            match resolve_subject_paths(
+                &candidates,
+                None,
+                false,
+                AccessMode::ReadWrite,
+                protected,
+                resolver,
+                fs_caps,
+                budget,
+            ) {
+                Ok(resolved) => {
+                    outcome.multiply_linked_file |= resolved.multiply_linked_file;
+                    outcome.parts.extend(resolved.outcomes);
+                    targets = resolved.targets;
+                }
+                Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+            }
+        }
+    }
+
+    // §1: `ToolSubject::Unknown` is ALWAYS `Exhausted(UnknownSubject)`.
+    outcome.parts.push(PartResult {
+        part: PartId::WholeCall,
+        outcome: PartOutcome::Exhausted(ExhaustReason::UnknownSubject),
+    });
+
+    let rule_ctx = RuleEvalContext {
+        check: input.check,
+        preset: input.preset,
+        thread_id: input.thread,
+        units: &[],
+        effects: &[],
+        best_effort: &best_effort,
+        targets: &targets,
+        outcomes: &outcome.parts,
+        folds: &folds,
+    };
+    // The subject is already Exhausted (Ask in every setting), so an extra
+    // exhaustion of the rules' run changes nothing.
+    let (rule_coverage, _) = evaluate_rules_reserving_deny(&rule_ctx, rules, budget);
+
+    let verdict = decide(outcome, &rule_coverage, input.preset, false);
+    CallEvaluation {
+        verdict,
+        outcome: std::mem::take(outcome),
+        remember_matcher: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// Rules for a call whose budget may run out (§1 step 3 comes before step 5,
+/// §8 "unless a higher step of §1 already decided"; P5 review 1, finding 9).
+///
+/// The rules run on the call's budget. If it is spent, or runs out during
+/// the run, they run again on a reserved budget of their own, sized like a
+/// call's, and only that run's winning Deny is kept: an Exhausted part asks
+/// in every setting (step 5), so Allow coverage would never be used. The
+/// rules see the units and best-effort units found before exhaustion; a
+/// unit never lexed can't match. Returns the exhaustion of the call's
+/// budget, if this run caused it, for the caller to record.
+fn evaluate_rules_reserving_deny(
+    ctx: &RuleEvalContext<'_>,
+    rules: &[Rule],
+    budget: &mut ComputeBudget,
+) -> (RuleCoverage, Option<Exhausted>) {
+    let mut caused = None;
+    if !budget.is_exhausted() {
+        match evaluate_rules(ctx, rules, budget) {
+            Ok(cov) => return (cov, None),
+            Err(e) => caused = Some(e),
+        }
+    }
+    let mut reserve = ComputeBudget::with_default_limits();
+    let mut second = ComputeBudget::with_default_limits();
+    let deny = deny_past_exhaustion(ctx, rules, &mut reserve, &mut second);
+    (
+        RuleCoverage {
+            deny,
+            ..RuleCoverage::default()
+        },
+        caused,
+    )
+}
+
+/// The winning Deny past the call's exhaustion (review 2, finding 8): every
+/// rule on `reserve`, with `dev`'s precedence; if that run itself exhausts
+/// (P3's `evaluate_rules` keeps no partial coverage on `Err`), each Deny rule
+/// alone, in order, on `second`, and the first that matches is kept. That
+/// last reading skips a higher-ranked Allow's suppression, the stricter
+/// reading: the call is Exhausted, so without the Deny it asks anyway (§1
+/// step 3 before step 5). A Deny found is never dropped; a rule not reached
+/// before `second` runs out can't match, so exhaustion creates no Deny.
+fn deny_past_exhaustion(
+    ctx: &RuleEvalContext<'_>,
+    rules: &[Rule],
+    reserve: &mut ComputeBudget,
+    second: &mut ComputeBudget,
+) -> Option<(String, atrium_protocol::policy::RuleId)> {
+    use atrium_protocol::policy::{RuleDecision, RuleScope};
+    if let Ok(cov) = evaluate_rules(ctx, rules, reserve) {
+        return cov.deny;
+    }
+    // `dev`'s precedence among Deny rules: thread over Home over global (§1
+    // step 3; P5 round 4, review 3 finding 7), in storage order within a
+    // rank. `evaluate_rules` decides whether a thread rule is this thread's.
+    let rank = |r: &Rule| match r.scope {
+        RuleScope::Thread { .. } => 0,
+        RuleScope::Home => 1,
+        RuleScope::Global => 2,
+    };
+    for want in 0..3 {
+        for r in rules {
+            if second.is_exhausted() {
+                return None;
+            }
+            if r.decision != RuleDecision::Deny || rank(r) != want {
+                continue;
+            }
+            if let Ok(cov) = evaluate_rules(ctx, std::slice::from_ref(r), second)
+                && cov.deny.is_some()
+            {
+                return cov.deny;
+            }
+        }
+    }
+    None
+}
+
+/// `dev` `Home::root_ok`: recursive search roots in Home must lie strictly
+/// inside `home` (not `home` itself or an ancestor/sibling outside `home`)
+/// and must not equal or contain any protected/store path.
+fn home_recursive_root_ok(
+    canonical: &[u8],
+    protected: &ProtectedSet,
+    shared: &SharedSensitive,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let folded = fold_path_listed(canonical, protected.folds, budget)?;
+    let home = shared.home_folded();
+    let Some(rest) = under_bytes(&folded, home) else {
+        return Ok(false);
+    };
+    if rest.is_empty() {
+        return Ok(false);
+    }
+
+    // Must not equal or contain any Atrium data/protected path.
+    for d in shared.data_folded() {
+        if under_bytes(d, &folded).is_some() {
+            return Ok(false);
+        }
+    }
+    for d in &protected.atrium_protected_paths {
+        let df = fold_path_listed(d, protected.folds, budget)?;
+        if under_bytes(&df, &folded).is_some() {
+            return Ok(false);
+        }
+    }
+
+    // Must not equal or contain any credential file/tree, `.ssh`, browser root, or store.
+    // Since `folded = home + "/" + rest` with non-empty `rest`, checking whether
+    // `home + "/" + rel` lies at or below `folded` is identical to
+    // `under_bytes(rel, rest).is_some()` — zero heap allocation.
+    budget.charge(
+        (CRED_FILES.len()
+            + CRED_TREES.len()
+            + BROWSER_ROOTS.len()
+            + ASK_FILES.len()
+            + ASK_TREES.len()
+            + ASK_NAME_PREFIXES.len()
+            + 2) as u64,
+    )?;
+    if under_bytes(b".ssh", rest).is_some() {
+        return Ok(false);
+    }
+    for &rel in CRED_FILES
+        .iter()
+        .chain(CRED_TREES.iter())
+        .chain(BROWSER_ROOTS.iter())
+    {
+        if under_bytes(rel.as_bytes(), rest).is_some() {
+            return Ok(false);
+        }
+    }
+    for &(rel, _) in ASK_FILES.iter().chain(ASK_TREES.iter()) {
+        if under_bytes(rel.as_bytes(), rest).is_some() {
+            return Ok(false);
+        }
+    }
+    for &(dir, _, _) in ASK_NAME_PREFIXES {
+        if under_bytes(dir.as_bytes(), rest).is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Extracts strings (including object keys, matching `dev` `strings_of`) from
+/// a JSON payload (`Mcp`/`Unknown`) while enforcing structural caps
+/// (`MAX_USES` string count, `MAX_BYTES` total string bytes) BEFORE any
+/// compute charge (D-150).
+/// Returns `true` if a JSON tool payload (`Mcp` / `Unknown`) exceeds the
+/// structural caps (`MAX_USES`, `MAX_BYTES`) before any compute charge (D-150).
+pub(crate) fn json_input_too_large(v: &Value) -> bool {
+    collect_json_strings_capped(v).is_err()
+}
+
+fn collect_json_strings_capped(v: &Value) -> Result<Vec<&str>, Cap> {
+    let mut out: Vec<&str> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut nodes: usize = 0;
+    let max_nodes = limits::MAX_USES.saturating_mul(4);
+    let mut stack: Vec<&Value> = vec![v];
+    while let Some(cur) = stack.pop() {
+        nodes += 1;
+        if nodes > max_nodes {
+            return Err(Cap::Uses);
+        }
+        match cur {
+            Value::String(s) => {
+                if out.len() >= limits::MAX_USES {
+                    return Err(Cap::Uses);
+                }
+                total_bytes = total_bytes.saturating_add(s.len());
+                if total_bytes > limits::MAX_BYTES {
+                    return Err(Cap::Bytes);
+                }
+                out.push(s.as_str());
+            }
+            Value::Array(arr) => {
+                if arr.len() > limits::MAX_USES.saturating_mul(2) {
+                    return Err(Cap::Uses);
+                }
+                for item in arr.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                if map.len() > limits::MAX_USES.saturating_mul(2) {
+                    return Err(Cap::Uses);
+                }
+                for (k, val) in map {
+                    if out.len() >= limits::MAX_USES {
+                        return Err(Cap::Uses);
+                    }
+                    total_bytes = total_bytes.saturating_add(k.len());
+                    if total_bytes > limits::MAX_BYTES {
+                        return Err(Cap::Bytes);
+                    }
+                    out.push(k.as_str());
+                    stack.push(val);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+fn push_vec_charged<T>(
+    vec: &mut Vec<T>,
+    item: T,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    if vec.len() == vec.capacity() {
+        let old_cap = vec.capacity();
+        let new_cap = if old_cap == 0 {
+            4
+        } else {
+            old_cap.saturating_mul(2)
+        };
+        let add_elems = new_cap - old_cap;
+        budget.charge(vec.len().max(1) as u64)?;
+        budget.charge_alloc(add_elems.saturating_mul(std::mem::size_of::<T>()))?;
+        vec.reserve_exact(new_cap - vec.len());
+    }
+    vec.push(item);
+    Ok(())
+}
+
+fn record_part_preserving(
+    parts: &mut Vec<PartResult>,
+    item: PartResult,
+    budget: &mut ComputeBudget,
+) {
+    if let Err(e) = push_charged(parts, item, budget) {
+        record_exhausted(parts, PartId::WholeCall, e.reason);
+    }
+}
+
+fn ensure_exhausted_recorded(budget: &ComputeBudget, parts: &mut Vec<PartResult>) {
+    if budget.is_exhausted() {
+        record_exhausted(
+            parts,
+            PartId::WholeCall,
+            budget
+                .exhausted_reason()
+                .unwrap_or(ExhaustReason::ComputeBudget),
+        );
+    }
+}
+
+fn record_exhausted(parts: &mut Vec<PartResult>, part: PartId, reason: ExhaustReason) {
+    if !parts
+        .iter()
+        .any(|r| matches!(r.outcome, PartOutcome::Exhausted(_)))
+    {
+        parts.push(PartResult {
+            part,
+            outcome: PartOutcome::Exhausted(reason),
+        });
+    }
+}
+
+fn finalize_too_large(outcome: CallOutcome) -> CallEvaluation {
+    let rule_coverage = RuleCoverage::default();
+    let verdict = decide(&outcome, &rule_coverage, Preset::Home, false);
+    CallEvaluation {
+        verdict,
+        outcome,
+        remember_matcher: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_exhausted_or_ask(
+    input: &PolicyInput<'_>,
+    rules: &[Rule],
+    folds: FoldRules,
+    units: &[CommandUnit],
+    effects: &[ToolEffects],
+    targets: &[Target],
+    best_effort: &BestEffortRecord,
+    budget: &mut ComputeBudget,
+    outcome: CallOutcome,
+    home_readonly_all: bool,
+) -> CallEvaluation {
+    let rule_ctx = RuleEvalContext {
+        check: input.check,
+        preset: input.preset,
+        thread_id: input.thread,
+        units,
+        effects,
+        best_effort,
+        targets,
+        outcomes: &outcome.parts,
+        folds: &folds,
+    };
+    // The outcome already holds an Exhausted part, so a further exhaustion
+    // in the rules' run changes nothing.
+    let (rule_coverage, _) = evaluate_rules_reserving_deny(&rule_ctx, rules, budget);
+    let verdict = decide(&outcome, &rule_coverage, input.preset, home_readonly_all);
+    CallEvaluation {
+        verdict,
+        outcome,
+        remember_matcher: None,
+    }
 }

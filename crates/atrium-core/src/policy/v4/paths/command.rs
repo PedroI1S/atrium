@@ -1029,6 +1029,40 @@ fn exec_unit_sequence(
             };
         }
 
+        // `eval`, `source` and `.` run their code in this shell, so they may
+        // run a `cd` the model can't see: the cwd of the later units in this
+        // scope is unknown (§5, "any other `cd`"; P5 review 1, finding 4,
+        // changed in P5 under D-176 item 4). Every other code runner, nested
+        // shells included, runs in a child process and can't move this
+        // shell's cwd.
+        if let Some(e) = eff
+            && matches!(e.tool_name, Some("eval" | "source" | "."))
+        {
+            cwd_state = CwdState::Unknown;
+        }
+        // `builtin` runs the builtin it names in this shell too (`builtin
+        // eval …`, `builtin cd …`), and it isn't a §4 wrapper, so the model
+        // never sees that command (P5 review 2, finding 16). `command` and
+        // `exec` are §4 wrappers and already unwrapped above; `nohup` and
+        // the other external wrappers run a child, which can't move this
+        // shell.
+        if unit.argv.len() >= 2 {
+            // the two words compared below, charged first (§8); an exhausted
+            // charge is recorded like every other one here (P5 round 4:
+            // ignoring it lost the Exhausted part at the run's last charge)
+            if let Err(err) = ctx.budget.charge(16) {
+                ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
+                return;
+            }
+            let w0 = unit.argv[0].literal_bytes();
+            let w1 = unit.argv[1].literal_bytes();
+            if w0.eq_ignore_ascii_case(b"builtin")
+                && matches!(w1, b"eval" | b"source" | b"." | b"cd" | b"pushd" | b"popd")
+            {
+                cwd_state = CwdState::Unknown;
+            }
+        }
+
         // Record possible-writer status for later units.
         if let Some(w) = ctx.subtree_writers[idx] {
             if unit.pipeline_id.is_some() {
@@ -1993,7 +2027,12 @@ pub(crate) fn resolve_subject_paths_impl(
                 return finish_call_exhausted(out, filter_part, e);
             }
         }
-        if escaped || anchored {
+        // An anchored selector (`~/…`, `/…`) is Unread only when it escapes
+        // its roots, as on `dev` (`GlobEscape::leaves`): a match outside a
+        // root is `escaped` here, and the best-effort pass reads the
+        // selector's variants for an escape no match shows (P5 round 4,
+        // review 2 finding 10: `Glob ["~/proj"] ~/proj/**/*.md` is Allow).
+        if escaped {
             // D-100: an escaping selector cannot be allowed by Home or
             // scoped/prefix rules; only unscoped Any or FullAccess allows
             // it (unless a HardDeny hit was already recorded above).

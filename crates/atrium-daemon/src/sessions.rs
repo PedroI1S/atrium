@@ -307,7 +307,6 @@ impl Inner {
                 preset,
                 provider,
             },
-            self.policy.clone(),
             self.ledger.clone(),
             Arc::new(StoreRules(self.store.clone())),
         ))

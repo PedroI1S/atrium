@@ -1,0 +1,476 @@
+//! The §2 best-effort pass: `dev`'s own hard-deny matching, restored from
+//! `5c4d154f` (D-178) — `deny.rs`'s `analyze`/`hard_deny` path, `shell.rs`
+//! and `words.rs` — and run on the raw text and on every unit P1's tolerant
+//! lexer produced (derived `-c` units included). A hit is a HardDeny; a miss
+//! is nothing (§2).
+//!
+//! **Budget (§8).** Every restored routine takes the shared
+//! [`ComputeBudget`] as `m` and charges it before each step (one unit per
+//! byte scanned or copied, or per matcher step), and charges every
+//! allocation by size before it is made ([`spent`], [`spent_alloc`]).
+//! `dev`'s own bounds (`MAX_UNITS`, `MAX_DEPTH`, `MAX_SCAN_NEST`,
+//! `MAX_UNKNOWN_EMIT`, …) are kept as they were.
+//!
+//! When a charge fails the routine stops and returns what it has. That value
+//! is never trusted: exhaustion is sticky, and a hit is recorded only while
+//! the budget is not exhausted (`deny::Hits`), so every recorded hit came
+//! from work that ran to the end. Exhaustion therefore never creates a hit,
+//! and a hit found before it stands. The entry points return
+//! `Err(Exhausted)` once the budget is spent, after recording their hits.
+//!
+//! **Changes to `dev`'s code**, all listed in the handoff: the charges; the
+//! CR-19 fold in `shell::base`; rev 4's protected set and fold in
+//! `deny::Sensitive`; lexical resolution only; char-safe slicing; and
+//! `WalkOpts::fixed_cwd` for P1's units.
+
+mod deny;
+mod shell;
+mod words;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+
+use atrium_protocol::agent::ToolKind;
+
+use crate::policy::model::{
+    BestEffortRedirectKind, BestEffortUnit, ComputeBudget, ExhaustReason, Exhausted, Hit, HitMatch,
+    HitSource, PartId, PartOutcome, PartResult, ProtectedSet, UnreadReason,
+};
+use crate::policy::v4::paths::sensitive::push_charged;
+use crate::policy::{Redirect, RedirectOp, Segment};
+
+pub(crate) use deny::{GlobExpand, Hooks, WordHook};
+
+/// Charges `n` units of work before it runs (§8). `true` once the budget is
+/// spent: the caller stops.
+#[inline]
+pub(super) fn spent(m: &mut ComputeBudget, n: usize) -> bool {
+    m.charge(n.max(1) as u64).is_err()
+}
+
+/// Charges an allocation of `bytes`, and copying them, before it is made
+/// (§8). `true` once the budget is spent: the caller stops.
+#[inline]
+pub(super) fn spent_alloc(m: &mut ComputeBudget, bytes: usize) -> bool {
+    m.charge(bytes.max(1) as u64).is_err() || m.charge_alloc(bytes).is_err()
+}
+
+/// Before a push onto `v`: when `v` is full, charges and makes the grown
+/// storage (double, at least 4 slots) first, so a `Vec`'s reallocation is
+/// charged by its size before it happens (§8; review 3, finding 9). `true`
+/// once the budget is spent: the caller doesn't push.
+#[must_use]
+pub(super) fn grow<T>(v: &mut Vec<T>, m: &mut ComputeBudget) -> bool {
+    if v.len() < v.capacity() {
+        return false;
+    }
+    let new_cap = v.capacity().saturating_mul(2).max(4);
+    if spent_alloc(m, new_cap.saturating_mul(std::mem::size_of::<T>().max(1))) {
+        return true;
+    }
+    v.reserve_exact(new_cap - v.len());
+    false
+}
+
+/// [`grow`] for a `String` about to take `extra` more bytes.
+#[must_use]
+pub(super) fn grow_str(s: &mut String, extra: usize, m: &mut ComputeBudget) -> bool {
+    let need = s.len().saturating_add(extra);
+    if need <= s.capacity() {
+        return false;
+    }
+    let new_cap = s.capacity().saturating_mul(2).max(need).max(8);
+    if spent_alloc(m, new_cap) {
+        return true;
+    }
+    s.reserve_exact(new_cap - s.len());
+    false
+}
+
+/// Heap bytes of `v` and its strings (for charging a copy).
+pub(super) fn strings_bytes(v: &[String]) -> usize {
+    v.iter()
+        .map(|s| s.len() + std::mem::size_of::<String>())
+        .sum()
+}
+
+fn path_of(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(&*String::from_utf8_lossy(bytes))
+}
+
+fn exhausted(m: &ComputeBudget) -> Exhausted {
+    Exhausted {
+        reason: m.exhausted_reason().unwrap_or(ExhaustReason::ComputeBudget),
+    }
+}
+
+fn finish(m: &ComputeBudget) -> Result<(), Exhausted> {
+    if m.is_exhausted() {
+        Err(exhausted(m))
+    } else {
+        Ok(())
+    }
+}
+
+/// Records one best-effort hit (kept from round 1's `push_be_hit`).
+fn push_hit(
+    out: &mut Vec<PartResult>,
+    id: &'static str,
+    m: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    if out.iter().any(|p| {
+        matches!(&p.outcome, PartOutcome::HardDenyHit(h)
+            if h.source == HitSource::BestEffort && h.hard_deny_id == Some(id))
+    }) {
+        return Ok(());
+    }
+    push_charged(
+        out,
+        PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::HardDenyHit(Hit {
+                hard_deny_id: Some(id),
+                source: HitSource::BestEffort,
+                matched: HitMatch::CommandWord {
+                    word: id.to_owned(),
+                },
+                part: PartId::WholeCall,
+            }),
+        },
+        m,
+    )
+}
+
+fn record(
+    ids: Vec<&'static str>,
+    out: &mut Vec<PartResult>,
+    m: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    for id in ids {
+        push_hit(out, id, m)?;
+    }
+    Ok(())
+}
+
+/// A P1 tolerant unit as one of `dev`'s units. P1's units carry no join,
+/// compound or text structure, so the walk reads them with
+/// `WalkOpts::fixed_cwd`.
+fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
+    let bytes = strings_bytes(&u.raw_argv)
+        + strings_bytes(&u.effective_argv)
+        + u.alt_argv.iter().map(|a| strings_bytes(a)).sum::<usize>()
+        + u.assignments
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 48)
+            .sum::<usize>()
+        + u.redirects.iter().map(|(_, t)| t.len() + 48).sum::<usize>()
+        + std::mem::size_of::<shell::Unit>();
+    if spent_alloc(m, bytes) {
+        return None;
+    }
+    let redirects = u
+        .redirects
+        .iter()
+        .map(|(k, t)| Redirect {
+            fd: if *k == BestEffortRedirectKind::Read {
+                0
+            } else {
+                1
+            },
+            op: match k {
+                BestEffortRedirectKind::Read => RedirectOp::Read,
+                BestEffortRedirectKind::Write => RedirectOp::Write,
+                BestEffortRedirectKind::Dup => RedirectOp::Dup,
+            },
+            target: t.clone(),
+        })
+        .collect();
+    Some(shell::Unit {
+        seg: Segment {
+            assignments: u.assignments.clone(),
+            argv: u.raw_argv.clone(),
+            redirects,
+            piped: u.piped,
+        },
+        eff: u.effective_argv.clone(),
+        subs: vec![],
+        proc_sub: false,
+        grouped: u.piped || u.pipeline_id.is_some(),
+        exec_roots: None,
+        derived: u.derived,
+        pipe: u.pipeline_id.map_or(0, |p| p.0.saturating_add(1)),
+        join: shell::Join::Seq,
+        ctx: 0,
+        level: u.depth,
+        same_shell: false,
+        background: false,
+        compound: vec![],
+        close_join: None,
+        shell_union: false,
+        alt: u.alt_argv.clone(),
+    })
+}
+
+/// The units of the raw texts' finished analyses, by argv (P5 round 5,
+/// timing). A P1 unit that reads exactly as one of them (same assignments,
+/// argv, redirects, effective argv and other readings) and is not in a
+/// pipeline adds nothing to the P1 pass: P1's units are read with
+/// `WalkOpts::fixed_cwd`, which checks the subset of that unit's checks that
+/// doesn't depend on the working directory (its absolute and `~` words, the
+/// same paths from every directory), and the raw analysis already ran all of
+/// them on the same words, roles and hooks (the hooks are looked up by the
+/// effective argv), and more (its relative words, its delete targets from
+/// every directory). Units in a pipeline stay, since the pipe-to-shell check
+/// reads the units around them, which P1 may have grouped differently.
+struct RawUnits<'a> {
+    by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>>,
+}
+
+impl<'a> RawUnits<'a> {
+    fn of(analyses: &'a [std::rc::Rc<deny::Analysis>], m: &mut ComputeBudget) -> Self {
+        let mut by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>> =
+            std::collections::HashMap::new();
+        for a in analyses {
+            for u in &a.units {
+                // hashing the argv reads it once; one slot per unit
+                if spent(m, strings_bytes(&u.seg.argv)) || spent_alloc(m, 64) {
+                    return Self {
+                        by_argv: std::collections::HashMap::new(),
+                    };
+                }
+                by_argv.entry(u.seg.argv.as_slice()).or_default().push(u);
+            }
+        }
+        Self { by_argv }
+    }
+
+    fn covers(&self, c: &shell::Unit, m: &mut ComputeBudget) -> bool {
+        if c.pipe != 0 || c.seg.piped || c.grouped {
+            return false;
+        }
+        if spent(m, strings_bytes(&c.seg.argv)) {
+            return false;
+        }
+        let Some(raw) = self.by_argv.get(c.seg.argv.as_slice()) else {
+            return false;
+        };
+        raw.iter().any(|r| {
+            // each comparison reads both units once
+            !spent(m, shell::unit_bytes(c)) && r.seg == c.seg && r.eff == c.eff && r.alt == c.alt
+        })
+    }
+}
+
+/// The best-effort pass for command text: `dev`'s analysis of each raw text
+/// (`line`s: the command line, or each string of an Unknown subject), from
+/// `start_cwd`, and of P1's tolerant `units`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_command(
+    lines: &[String],
+    units: &[BestEffortUnit],
+    start_cwd: &[u8],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    hooks: &Hooks,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    if m.is_exhausted() {
+        return Err(exhausted(m));
+    }
+    let home = path_of(&protected.home);
+    let cwd = path_of(&protected.cwd);
+    let start = path_of(start_cwd);
+    let s = deny::Sensitive::new(protected, m);
+    let facts = deny::CallFacts {
+        kind,
+        cwd: &cwd,
+        home: &home,
+        search: None,
+        hooks,
+    };
+    // the raw texts' analyses that ran to the end, for the P1 pass below
+    let mut checked: Vec<std::rc::Rc<deny::Analysis>> = vec![];
+    for line in lines {
+        if m.is_exhausted() {
+            break;
+        }
+        let a = deny::analyze_line_kept(line, &start, &home, &s, m);
+        // §2: "Exhausted asks everywhere, as on `dev` for … K9": `dev`'s
+        // M1-18 K1 fail-closed reading of an unbounded unknown wrapper
+        // (P5 round 4)
+        if a.unbounded_unknown_dangerous && !m.is_exhausted() {
+            push_part(
+                out,
+                PartId::WholeCall,
+                PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
+                m,
+            )?;
+        }
+        // (an analysis bigger than `dev` takes on comes back with its raw
+        // text only, `analyze_line_kept`)
+        let ids = deny::hard_deny(&facts, &a, &s, m);
+        record(ids, out, m)?;
+        // (an overflowing analysis was replaced above, with no units)
+        if !m.is_exhausted() && !a.units.is_empty() {
+            checked.push(a);
+        }
+    }
+    if !units.is_empty() && !m.is_exhausted() {
+        let seen = RawUnits::of(&checked, m);
+        let mut conv = Vec::with_capacity(units.len().min(shell::MAX_UNITS + 1));
+        for u in units.iter().take(shell::MAX_UNITS + 1) {
+            match convert(u, m) {
+                Some(c) => {
+                    if !seen.covers(&c, m) {
+                        conv.push(c);
+                    }
+                }
+                None => return finish(m),
+            }
+        }
+        if conv.is_empty() {
+            return finish(m);
+        }
+        let a = deny::analyze_units(conv, &start, &home, m);
+        if !a.overflow {
+            let ids = deny::hard_deny(&facts, &a, &s, m);
+            record(ids, out, m)?;
+        }
+    }
+    finish(m)
+}
+
+/// The best-effort pass for a search filter (`Paths` with a glob): `dev`'s
+/// `search_glob_hit` probe matching and the expansions that leave the roots
+/// (§2's footnote, D-100).
+pub(super) fn check_search(
+    roots: &[String],
+    glob: &str,
+    recursive: bool,
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    if m.is_exhausted() {
+        return Err(exhausted(m));
+    }
+    let home = path_of(&protected.home);
+    let cwd = path_of(&protected.cwd);
+    let s = deny::Sensitive::new(protected, m);
+    let hooks = Hooks::default();
+    let facts = deny::CallFacts {
+        kind,
+        cwd: &cwd,
+        home: &home,
+        search: Some((roots, glob, recursive)),
+        hooks: &hooks,
+    };
+    let a = deny::analyze_search(roots, glob, &cwd, &home, m);
+    let ids = deny::hard_deny(&facts, &a, &s, m);
+    record(ids, out, m)?;
+    // The rest of `dev`'s reading of a search glob, which round 1's search
+    // hook carried and round 3 dropped (P5 round 4):
+    // - more variants than `dev` reads (`unbounded`): Ask everywhere, as on
+    //   `dev` (§2 "Exhausted asks everywhere, as on `dev` for unbounded
+    //   globs");
+    // - a glob whose expansions may leave every root, or whose reach can't
+    //   be read (`GlobEscape::leaves`): Unread (D-100);
+    // - a glob that can reach a credential store that asks: a Store hit
+    //   (§1's store-probe exception, as `dev`'s `ask_search_glob_hit`).
+    let part = PartId::Filter { unit: None };
+    let unbounded = a.glob_search.as_ref().is_some_and(|g| g.1)
+        || a.glob_escape.as_ref().is_some_and(|e| e.unbounded);
+    if m.is_exhausted() {
+        return finish(m);
+    }
+    if unbounded {
+        push_part(
+            out,
+            part.clone(),
+            PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
+            m,
+        )?;
+        return finish(m);
+    }
+    if a.glob_escape.as_ref().is_some_and(deny::GlobEscape::leaves) {
+        push_part(
+            out,
+            part.clone(),
+            PartOutcome::Unread(UnreadReason::UnsupportedFilterForm),
+            m,
+        )?;
+    }
+    if let Some(family) = s.ask_search_glob_hit(&a.search_roots, glob, a.glob_search.as_ref(), m)
+        && !m.is_exhausted()
+    {
+        push_part(
+            out,
+            part.clone(),
+            PartOutcome::StoreHit(Hit {
+                hard_deny_id: None,
+                source: HitSource::BestEffort,
+                matched: HitMatch::StoreFamily { family },
+                part,
+            }),
+            m,
+        )?;
+    }
+    finish(m)
+}
+
+/// Records one part, charged (§8).
+fn push_part(
+    out: &mut Vec<PartResult>,
+    part: PartId,
+    outcome: PartOutcome,
+    m: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    push_charged(out, PartResult { part, outcome }, m)
+}
+
+/// The best-effort pass for path strings outside a command line: a
+/// `file://` fetch's path, and the `path_like` strings of an MCP call
+/// (`dev`'s `deny.rs:296`; review 2, finding 5). Free text is not read.
+pub(super) fn check_path_strings(
+    strings: &[&str],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    if m.is_exhausted() {
+        return Err(exhausted(m));
+    }
+    let picked: Vec<&str> = strings
+        .iter()
+        .copied()
+        .filter(|s| !spent(m, s.len()) && deny::path_like(s))
+        .collect();
+    if picked.is_empty() {
+        return finish(m);
+    }
+    let home = path_of(&protected.home);
+    let cwd = path_of(&protected.cwd);
+    let s = deny::Sensitive::new(protected, m);
+    let hooks = Hooks::default();
+    let facts = deny::CallFacts {
+        kind,
+        cwd: &cwd,
+        home: &home,
+        search: None,
+        hooks: &hooks,
+    };
+    let a = deny::analyze_path_strings(&picked, &cwd, &home, m);
+    let ids = deny::hard_deny(&facts, &a, &s, m);
+    record(ids, out, m)?;
+    finish(m)
+}
+
+/// `dev`'s `path_like` (for callers that pick MCP strings).
+pub(super) fn path_like(s: &str) -> bool {
+    deny::path_like(s)
+}

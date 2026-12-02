@@ -6802,6 +6802,108 @@ fn round11_charge_ordering_exact_minimum_alloc_budgets() {
     assert!(min_s8_long - min_s8_short >= 120);
 }
 
+/// P5 round 4 (review 3, findings 5 and 6; D-145 rule 4): a folder larger
+/// than the listing cap on the way to a protected root is a gap scoped by
+/// that root: `Through(root)` for an existing root, `AnyTarget` for
+/// `~/.ssh` and for a root whose identity is unknown.
+///
+/// 1. A huge folder holding only Atrium's executable (the daemon's build
+///    folder): `Through(exe)`, write-only; plain writes elsewhere stay Clear,
+///    and the executable is still a hit by name.
+#[test]
+fn p5r4_huge_folder_holding_a_protected_file_is_a_gap_through_it() {
+    let mut fs = FakeFs::new();
+    for i in 0..(limits::FS_MAX_ENTRIES_READ + 16) {
+        fs.add_file(format!("/h/u/build/deps/f{i:05}").as_bytes());
+    }
+    fs.add_file(b"/h/u/build/deps/atriumd");
+    fs.add_file(b"/h/u/notes.txt");
+    let prot = build_with(
+        &fs,
+        &[b"/h/u/.local/share/atrium"],
+        &[b"/h/u/.config/atrium", b"/h/u/build/deps/atriumd"],
+    );
+    assert!(
+        prot.identity_gaps.iter().any(|g| g.write_only
+            && matches!(g.scope, GapScope::Through(_))
+            && matches!(g.reason, UnreadReason::WalkCapReached(_))),
+        "{:?}",
+        prot.identity_gaps
+    );
+    assert!(
+        !prot
+            .identity_gaps
+            .iter()
+            .any(|g| g.scope == GapScope::AnyTarget),
+        "{:?}",
+        prot.identity_gaps
+    );
+    for (path, access) in [
+        ("notes.txt", AccessMode::Write),
+        ("out.txt", AccessMode::Write),
+    ] {
+        let r = subject(path, access, &prot, &fs);
+        assert!(all_clear(&r.outcomes), "{path}: {:?}", r.outcomes);
+    }
+    let exe = subject("build/deps/atriumd", AccessMode::Write, &prot, &fs);
+    assert!(
+        has_hard_deny(&exe.outcomes, "atrium-self"),
+        "{:?}",
+        exe.outcomes
+    );
+}
+
+/// 2. Review 3's fixture: a case-sensitive home over the cap, no `.ssh`,
+///    and `.SSH -> /vault`. The `~/.ssh` gap is `AnyTarget`, so a direct
+///    read of `/vault/key` is Unread, never Clear.
+#[test]
+fn p5r4_huge_home_keeps_an_unlisted_ssh_alias_unread() {
+    let mut fs = FakeFs::new();
+    for i in 0..(limits::FS_MAX_ENTRIES_READ + 16) {
+        fs.add_file(format!("/h/u/f{i:05}").as_bytes());
+    }
+    fs.add_file(b"/vault/key");
+    fs.add_symlink(b"/h/u/.SSH", b"/vault");
+    let prot = default_build(&fs);
+    assert!(
+        prot.identity_gaps
+            .iter()
+            .any(|g| g.scope == GapScope::AnyTarget
+                && matches!(g.reason, UnreadReason::WalkCapReached(_))),
+        "{:?}",
+        prot.identity_gaps
+    );
+    let r = subject("/vault/key", AccessMode::Read, &prot, &fs);
+    assert!(
+        has_unread(&r.outcomes, |r| matches!(
+            r,
+            UnreadReason::WalkCapReached(_)
+        )),
+        "{:?}",
+        r.outcomes
+    );
+}
+
+/// 3. Review 3, finding 6: two hard-linked spellings don't prove a folder
+///    folds case. `.npmrc`/`.Npmrc` name file A and `.NPMRC`/`leak` name
+///    file B; listing finds `.NPMRC`, so reading `leak` is the identity hit,
+///    not only the multiply-linked Ask.
+#[test]
+fn p5r4_hard_linked_spellings_are_listed_not_inferred() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.npmrc");
+    fs.add_hard_link(b"/h/u/.npmrc", b"/h/u/.Npmrc");
+    fs.add_file(b"/h/u/.NPMRC");
+    fs.add_hard_link(b"/h/u/.NPMRC", b"/h/u/leak");
+    let prot = default_build(&fs);
+    let r = subject("leak", AccessMode::Read, &prot, &fs);
+    assert!(
+        has_hard_deny(&r.outcomes, "credential-read"),
+        "{:?}",
+        r.outcomes
+    );
+}
+
 #[test]
 fn round11_r10f1_ssh_member_file_linked_tree_and_cutoff_cases() {
     // Review 9, Test gaps for round 10 finding 1:
@@ -6860,9 +6962,12 @@ fn round11_r10f1_ssh_member_file_linked_tree_and_cutoff_cases() {
         "{:?}",
         existing_member.outcomes
     );
+    // The linked folder itself is protected (§11 item 17, D-145 item 3,
+    // D-176 item 3; changed in P5 round 3 for review 2, finding 9): reading
+    // it is a hit, as `ls vault/work` is.
     let list_linked = subject("/tmp/ext", AccessMode::Read, &prot, &fs);
     assert!(
-        all_clear(&list_linked.outcomes),
+        has_hard_deny(&list_linked.outcomes, "credential-read"),
         "{:?}",
         list_linked.outcomes
     );

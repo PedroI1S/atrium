@@ -10,7 +10,7 @@ use atrium_agents::{
     AgentAdapter, ApprovalTicket, BoxFuture, GateDecision, PermissionPolicy, Session,
     SessionConfig, ToolCheck, ToolGate, Transport,
 };
-use atrium_core::policy::{DefaultPolicy, RulesSource, SessionGate, SessionGateConfig};
+use atrium_core::policy::{RulesSource, SessionGate, SessionGateConfig};
 use atrium_core::{ApprovalLedger, Binding, LedgerError, RequestKey};
 use atrium_protocol::agent::{AgentEvent, ApprovalDecision, Provider, SessionCommand, ToolStatus};
 use atrium_protocol::policy::{Preset, RememberScope, Rule, RuleId};
@@ -129,7 +129,6 @@ impl Layout {
                 preset,
                 provider: Provider::Codex,
             },
-            Arc::new(DefaultPolicy::new()),
             MemLedger::new(),
             Arc::new(NoRules),
         ))

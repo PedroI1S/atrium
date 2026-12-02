@@ -1,20 +1,31 @@
-//! A tolerant shell lexer: one pass that yields simple commands (argv,
-//! assignments, redirects) and notes everything a rule must not trust
-//! (substitution, globs, expansion, backgrounding, here-docs, subshells).
-//! The hard-deny list reads the same output but looks inside substitutions
-//! and payloads (`sh -c`, `eval`, `find -exec`) too.
+//! `dev`'s tolerant shell lexer (`policy/shell.rs` at `5c4d154f`), restored
+//! for the §2 best-effort pass (D-178): one pass that yields simple commands
+//! (argv, assignments, redirects) and looks inside substitutions and payloads
+//! (`sh -c`, `eval`, `find -exec`, here-docs, piped `echo`).
+//!
+//! The logic is `dev`'s. The only changes (see `dev/mod.rs`):
+//! - every scan, copy and match charges the shared budget `m` before it runs,
+//!   and allocations are charged by size first (§8); a routine that finds the
+//!   budget spent stops and returns what it has, which nothing trusts;
+//! - `base` compares command names folded (CR-19, §4, §10 row 3);
+//! - byte slices of a `&str` are at char boundaries.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{Redirect, RedirectOp, Segment};
+use crate::policy::model::{ComputeBudget, FoldRules};
+use crate::policy::v4::paths::sensitive::fold_listed_component;
+use crate::policy::{Redirect, RedirectOp, Segment};
+
+use super::{spent, spent_alloc, strings_bytes};
 
 pub(super) const MAX_DEPTH: u8 = 6;
 
 /// How a command is joined to the one after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Join {
+pub(super) enum Join {
     /// `;`, a newline, `&`, `|` or the end of the line.
     #[default]
     Seq,
@@ -26,65 +37,87 @@ pub enum Join {
 
 /// One simple command, plus what the lexer saw inside it.
 #[derive(Debug, Clone)]
-pub struct Unit {
-    pub seg: Segment,
+pub(super) struct Unit {
+    pub(super) seg: Segment,
     /// argv after reserved words and wrappers (`env`, `command`, `exec`, …).
-    pub eff: Vec<String>,
+    pub(super) eff: Vec<String>,
     /// Command and process substitution bodies found in this command.
-    pub subs: Vec<String>,
+    pub(super) subs: Vec<String>,
     /// One of `subs` is a process substitution (`<(…)` / `>(…)`), whose
     /// output or input is another process rather than text.
-    pub proc_sub: bool,
+    pub(super) proc_sub: bool,
     /// Inside parentheses, a pipeline, or otherwise not in plain sequence:
     /// a `cd` here makes the working directory unknown.
-    pub grouped: bool,
+    pub(super) grouped: bool,
     /// For `find … -exec CMD {} …`: the directories `find` walks.
-    pub exec_roots: Option<Vec<String>>,
+    pub(super) exec_roots: Option<Vec<String>>,
     /// Produced by a payload or substitution, not written at top level.
-    pub derived: bool,
+    pub(super) derived: bool,
     /// Non-zero: the units sharing this number are one pipeline.
-    pub pipe: u32,
+    pub(super) pipe: u32,
     /// The operator after this command, as written (top level of its text).
-    pub join: Join,
+    pub(super) join: Join,
     /// Which text this command was written in: every `lex` call (the line,
     /// one payload, one substitution, one here-doc) has its own number, so
     /// the directory walk can keep one `&&` chain per text.
-    pub ctx: u32,
+    pub(super) ctx: u32,
     /// How deeply that text is nested (0: the line itself).
-    pub level: u8,
+    pub(super) level: u8,
     /// The text runs in the shell of the text around it (`eval`, `source`,
     /// `.`), so a `cd` in it moves that shell too; otherwise it runs in a
     /// child (`sh -c`, a substitution, `find -exec`, a pipe).
-    pub same_shell: bool,
+    pub(super) same_shell: bool,
     /// Followed by `&`: it runs in the background, in a child.
-    pub background: bool,
+    pub(super) background: bool,
     /// The compound commands of its text it is inside, outermost first, each
     /// with a number unique to that compound (round 6 item 4): the directory
     /// walk keeps one `&&` chain per compound and joins it to the chain
     /// around it when the compound ends.
-    pub compound: Vec<(Compound, u32)>,
+    pub(super) compound: Vec<(Compound, u32)>,
     /// The join written right after a `( … )` group this command ends
     /// (`(true) && x`): the group's own place in the chain around it.
-    pub close_join: Option<Join>,
+    pub(super) close_join: Option<Join>,
     /// With `same_shell`: the owner (`eval`, `source`) may run in a child
     /// instead (in a pipeline, a group or the background), so the shell
     /// after it may be where it was or where the text ended (round 6 item 7).
-    pub shell_union: bool,
+    pub(super) shell_union: bool,
     /// The other readings of its wrappers (`eff` is the first): every check
     /// of what the command runs looks at all of them (M1-18, K1).
-    pub alt: Vec<Vec<String>>,
+    pub(super) alt: Vec<Vec<String>>,
 }
 
 impl Unit {
     /// `eff` and every other reading of the command's wrappers.
-    pub fn readings(&self) -> impl Iterator<Item = &[String]> {
+    pub(super) fn readings(&self) -> impl Iterator<Item = &[String]> {
         std::iter::once(self.eff.as_slice()).chain(self.alt.iter().map(Vec::as_slice))
     }
 }
 
+/// Heap bytes a copy of `u` allocates (charged before a copy, §8).
+pub(super) fn unit_bytes(u: &Unit) -> usize {
+    let seg = strings_bytes(&u.seg.argv)
+        + u.seg
+            .assignments
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 2 * std::mem::size_of::<String>())
+            .sum::<usize>()
+        + u.seg
+            .redirects
+            .iter()
+            .map(|r| r.target.len() + std::mem::size_of::<Redirect>())
+            .sum::<usize>();
+    std::mem::size_of::<Unit>()
+        + seg
+        + strings_bytes(&u.eff)
+        + strings_bytes(&u.subs)
+        + u.exec_roots.as_deref().map_or(0, strings_bytes)
+        + u.compound.len() * std::mem::size_of::<(Compound, u32)>()
+        + u.alt.iter().map(|a| strings_bytes(a)).sum::<usize>()
+}
+
 /// What kind of compound command a command is inside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Compound {
+pub(super) enum Compound {
     /// `( … )`: a subshell.
     Paren,
     /// `{ …; }`: runs once, in this shell.
@@ -100,28 +133,84 @@ pub enum Compound {
 /// An unknown wrapper invocation whose readings exceeded the bounded search
 /// limit, together with whether the command sits downstream of a pipe.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnboundedUnknown {
-    pub words: Vec<String>,
-    pub piped: bool,
+pub(super) struct UnboundedUnknown {
+    pub(super) words: Vec<String>,
+    pub(super) piped: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Lexed {
-    pub units: Vec<Unit>,
+pub(super) struct Lexed {
+    pub(super) units: Vec<Unit>,
     /// Why rules and Home's read-only list must not allow the line.
-    pub reasons: Vec<String>,
+    pub(super) reasons: Vec<String>,
     /// More commands than the checker takes on (`MAX_UNITS`).
-    pub overflow: bool,
+    pub(super) overflow: bool,
     /// Words of an unknown wrapper invocation whose readings could not be
     /// bounded (M1-18, K1 fail-closed).
-    pub unbounded_unknown_words: Vec<UnboundedUnknown>,
+    pub(super) unbounded_unknown_words: Vec<UnboundedUnknown>,
     /// Every here-doc and here-string body at this level.
-    pub stdin_texts: Vec<String>,
+    pub(super) stdin_texts: Vec<String>,
     /// The number of this text (`Unit::ctx`).
-    pub ctx: u32,
+    pub(super) ctx: u32,
 }
 
-pub const MAX_UNITS: usize = 512;
+/// Heap bytes a copy of `l` allocates.
+fn lexed_bytes(l: &Lexed) -> usize {
+    std::mem::size_of::<Lexed>()
+        + l.units.iter().map(unit_bytes).sum::<usize>()
+        + strings_bytes(&l.reasons)
+        + strings_bytes(&l.stdin_texts)
+        + l.unbounded_unknown_words
+            .iter()
+            .map(|u| strings_bytes(&u.words) + std::mem::size_of::<UnboundedUnknown>())
+            .sum::<usize>()
+}
+
+/// Charges and copies `l` (§8).
+fn clone_lexed(l: &Lexed, m: &mut ComputeBudget) -> Lexed {
+    let n = l.units.len() + l.reasons.len() + l.stdin_texts.len();
+    if spent(m, n) || spent_alloc(m, lexed_bytes(l)) {
+        return Lexed {
+            ctx: l.ctx,
+            ..Lexed::default()
+        };
+    }
+    l.clone()
+}
+
+/// Charges and copies `s` (§8). Empty when the budget is spent.
+pub(super) fn own(s: &str, m: &mut ComputeBudget) -> String {
+    if spent_alloc(m, s.len()) {
+        return String::new();
+    }
+    s.to_string()
+}
+
+/// Charges and copies `v` (§8). Empty when the budget is spent.
+pub(super) fn own_vec(v: &[String], m: &mut ComputeBudget) -> Vec<String> {
+    if spent(m, v.len()) || spent_alloc(m, strings_bytes(v)) {
+        return vec![];
+    }
+    v.to_vec()
+}
+
+/// `v.contains(x)`, charged by the bytes compared (§8).
+pub(super) fn contains_vec(v: &[Vec<String>], x: &[String], m: &mut ComputeBudget) -> bool {
+    if spent(m, v.len().saturating_mul(strings_bytes(x).max(1))) {
+        return true;
+    }
+    v.iter().any(|e| e == x)
+}
+
+/// `v.contains(x)`, charged by the bytes compared (§8).
+pub(super) fn contains_str(v: &[String], x: &str, m: &mut ComputeBudget) -> bool {
+    if spent(m, v.len().saturating_mul(x.len().max(1))) {
+        return true;
+    }
+    v.iter().any(|e| e == x)
+}
+
+pub(super) const MAX_UNITS: usize = 512;
 
 struct Builder {
     assignments: Vec<(String, String)>,
@@ -169,7 +258,7 @@ enum Pending {
     HereString,
 }
 
-fn is_name(s: &str) -> bool {
+pub(super) fn is_name(s: &str) -> bool {
     let mut it = s.chars();
     match it.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
@@ -182,6 +271,17 @@ fn is_name(s: &str) -> bool {
 /// they give up and report the construct as unclosed (fail closed).
 const MAX_SCAN_NEST: u16 = 128;
 
+/// `chars[from..to]` as a `String`, charged by size (§8).
+fn collect_chars(chars: &[char], from: usize, to: usize, m: &mut ComputeBudget) -> String {
+    let from = from.min(chars.len());
+    let to = to.min(chars.len()).max(from);
+    let n = to - from;
+    if spent_alloc(m, n.saturating_mul(4)) {
+        return String::new();
+    }
+    chars[from..to].iter().collect()
+}
+
 /// `start` is just after the opening delimiter; returns the body and the
 /// index just past the matching `)`.
 ///
@@ -190,14 +290,19 @@ const MAX_SCAN_NEST: u16 = 128;
 /// quotes, `${…}`, `` `…` `` and nested `$(…)`/`$((…))`; in a `"…"`,
 /// `$(…)`, `` `…` `` and `${…}`; in a `${…}`, all of them (a `'` only
 /// outside double quotes).
-fn scan_paren(chars: &[char], start: usize) -> (String, usize, bool) {
-    scan_paren_n(chars, start, 0)
+fn scan_paren(chars: &[char], start: usize, m: &mut ComputeBudget) -> (String, usize, bool) {
+    scan_paren_n(chars, start, 0, m)
 }
 
-fn scan_paren_n(chars: &[char], start: usize, n: u16) -> (String, usize, bool) {
+fn scan_paren_n(
+    chars: &[char],
+    start: usize,
+    n: u16,
+    m: &mut ComputeBudget,
+) -> (String, usize, bool) {
     if n > MAX_SCAN_NEST {
         return (
-            chars[start.min(chars.len())..].iter().collect(),
+            collect_chars(chars, start, chars.len(), m),
             chars.len(),
             false,
         );
@@ -205,28 +310,38 @@ fn scan_paren_n(chars: &[char], start: usize, n: u16) -> (String, usize, bool) {
     let mut depth = 1usize;
     let mut i = start;
     while i < chars.len() {
+        if spent(m, 1) {
+            return (String::new(), chars.len(), false);
+        }
         match chars[i] {
             '\\' => i += 1,
             '\'' => {
                 i += 1;
                 while i < chars.len() && chars[i] != '\'' {
+                    if spent(m, 1) {
+                        return (String::new(), chars.len(), false);
+                    }
                     i += 1;
                 }
             }
             '"' => {
-                let (end, _) = skip_dq(chars, i + 1, n + 1);
+                let (end, _) = skip_dq(chars, i + 1, n + 1, m);
                 i = end;
                 continue;
             }
             '`' => {
-                let (_, end, _) = scan_backtick(chars, i + 1);
+                let (_, end, _) = scan_backtick(chars, i + 1, m);
                 i = end;
                 continue;
             }
             '$' if chars.get(i + 1) == Some(&'{') => {
-                let (_, j, closed) = scan_dollar_brace_n(chars, i + 2, false, n + 1);
+                let (_, j, closed) = scan_dollar_brace_n(chars, i + 2, false, n + 1, m);
                 if !closed {
-                    return (chars[start..].iter().collect(), chars.len(), false);
+                    return (
+                        collect_chars(chars, start, chars.len(), m),
+                        chars.len(),
+                        false,
+                    );
                 }
                 i = j + 1;
                 continue;
@@ -235,7 +350,7 @@ fn scan_paren_n(chars: &[char], start: usize, n: u16) -> (String, usize, bool) {
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return (chars[start..i].iter().collect(), i + 1, true);
+                    return (collect_chars(chars, start, i, m), i + 1, true);
                 }
             }
             _ => {}
@@ -243,7 +358,7 @@ fn scan_paren_n(chars: &[char], start: usize, n: u16) -> (String, usize, bool) {
         i += 1;
     }
     (
-        chars[start.min(chars.len())..].iter().collect(),
+        collect_chars(chars, start, chars.len(), m),
         chars.len(),
         false,
     )
@@ -252,31 +367,34 @@ fn scan_paren_n(chars: &[char], start: usize, n: u16) -> (String, usize, bool) {
 /// From just after an opening `"`: the index just past the closing `"`, and
 /// whether there was one. `$(…)`, `` `…` `` and `${…}` inside are skipped
 /// whole (their quotes are their own).
-fn skip_dq(chars: &[char], start: usize, n: u16) -> (usize, bool) {
+fn skip_dq(chars: &[char], start: usize, n: u16, m: &mut ComputeBudget) -> (usize, bool) {
     if n > MAX_SCAN_NEST {
         return (chars.len(), false);
     }
     let mut i = start;
     while i < chars.len() {
+        if spent(m, 1) {
+            return (chars.len(), false);
+        }
         match chars[i] {
             '"' => return (i + 1, true),
             '\\' => i += 2,
             '$' if chars.get(i + 1) == Some(&'(') => {
-                let (_, end, ok) = scan_paren_n(chars, i + 2, n + 1);
+                let (_, end, ok) = scan_paren_n(chars, i + 2, n + 1, m);
                 if !ok {
                     return (chars.len(), false);
                 }
                 i = end;
             }
             '$' if chars.get(i + 1) == Some(&'{') => {
-                let (_, j, closed) = scan_dollar_brace_n(chars, i + 2, true, n + 1);
+                let (_, j, closed) = scan_dollar_brace_n(chars, i + 2, true, n + 1, m);
                 if !closed {
                     return (chars.len(), false);
                 }
                 i = j + 1;
             }
             '`' => {
-                let (_, end, ok) = scan_backtick(chars, i + 1);
+                let (_, end, ok) = scan_backtick(chars, i + 1, m);
                 if !ok {
                     return (chars.len(), false);
                 }
@@ -288,10 +406,13 @@ fn skip_dq(chars: &[char], start: usize, n: u16) -> (usize, bool) {
     (chars.len(), false)
 }
 
-fn scan_backtick(chars: &[char], start: usize) -> (String, usize, bool) {
+fn scan_backtick(chars: &[char], start: usize, m: &mut ComputeBudget) -> (String, usize, bool) {
     let mut i = start;
     let mut body = String::new();
     while i < chars.len() {
+        if spent(m, 1) || spent_alloc(m, 4) {
+            return (String::new(), chars.len(), false);
+        }
         match chars[i] {
             '\\' if i + 1 < chars.len() => {
                 body.push(chars[i + 1]);
@@ -308,17 +429,29 @@ fn scan_backtick(chars: &[char], start: usize) -> (String, usize, bool) {
 
 /// Substitution bodies in text that is expanded but not word-split (here-doc
 /// bodies, `$((…))`).
-fn find_substitutions(text: &str) -> Vec<String> {
+pub(super) fn find_substitutions(text: &str, m: &mut ComputeBudget) -> Vec<String> {
+    if spent(m, text.len()) || spent_alloc(m, text.len().saturating_mul(4)) {
+        return vec![];
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = vec![];
     let mut i = 0;
     while i < chars.len() {
+        if spent(m, 1) {
+            return out;
+        }
         if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
-            let (body, end, _) = scan_paren(&chars, i + 2);
+            let (body, end, _) = scan_paren(&chars, i + 2, m);
+            if spent_alloc(m, std::mem::size_of::<String>()) {
+                return out;
+            }
             out.push(body);
             i = end;
         } else if chars[i] == '`' {
-            let (body, end, _) = scan_backtick(&chars, i + 1);
+            let (body, end, _) = scan_backtick(&chars, i + 1, m);
+            if spent_alloc(m, std::mem::size_of::<String>()) {
+                return out;
+            }
             out.push(body);
             i = end;
         } else {
@@ -333,81 +466,106 @@ fn find_substitutions(text: &str) -> Vec<String> {
 /// `${…}` inside don't end it (`${x:-"}"}`, `"${x:-"'"}"`,
 /// `"${x:-$(echo '"')}"`). Inside double quotes (`in_dq`) a single quote is
 /// an ordinary character. The flag is false when no closing `}` was found.
-fn scan_dollar_brace(chars: &[char], start: usize, in_dq: bool) -> (String, usize, bool) {
-    scan_dollar_brace_n(chars, start, in_dq, 0)
+fn scan_dollar_brace(
+    chars: &[char],
+    start: usize,
+    in_dq: bool,
+    m: &mut ComputeBudget,
+) -> (String, usize, bool) {
+    scan_dollar_brace_n(chars, start, in_dq, 0, m)
 }
 
-fn scan_dollar_brace_n(chars: &[char], start: usize, in_dq: bool, n: u16) -> (String, usize, bool) {
+fn scan_dollar_brace_n(
+    chars: &[char],
+    start: usize,
+    in_dq: bool,
+    n: u16,
+    m: &mut ComputeBudget,
+) -> (String, usize, bool) {
     let start = start.min(chars.len());
     if n > MAX_SCAN_NEST {
-        return (chars[start..].iter().collect(), chars.len(), false);
+        return (
+            collect_chars(chars, start, chars.len(), m),
+            chars.len(),
+            false,
+        );
     }
     let mut j = start;
-    let unclosed = || {
+    let unclosed = |m: &mut ComputeBudget| {
         (
-            chars[start..].iter().collect::<String>(),
+            collect_chars(chars, start, chars.len(), m),
             chars.len(),
             false,
         )
     };
     while j < chars.len() {
+        if spent(m, 1) {
+            return (String::new(), chars.len(), false);
+        }
         match chars[j] {
-            '}' => return (chars[start..j].iter().collect(), j, true),
+            '}' => return (collect_chars(chars, start, j, m), j, true),
             '\\' => j += 2,
             '$' if chars.get(j + 1) == Some(&'(') => {
-                let (_, end, ok) = scan_paren_n(chars, j + 2, n + 1);
+                let (_, end, ok) = scan_paren_n(chars, j + 2, n + 1, m);
                 if !ok {
-                    return unclosed();
+                    return unclosed(m);
                 }
                 j = end;
             }
             '$' if chars.get(j + 1) == Some(&'{') => {
-                let (_, k, closed) = scan_dollar_brace_n(chars, j + 2, in_dq, n + 1);
+                let (_, k, closed) = scan_dollar_brace_n(chars, j + 2, in_dq, n + 1, m);
                 if !closed {
-                    return unclosed();
+                    return unclosed(m);
                 }
                 j = k + 1;
             }
             '`' => {
-                let (_, end, ok) = scan_backtick(chars, j + 1);
+                let (_, end, ok) = scan_backtick(chars, j + 1, m);
                 if !ok {
-                    return unclosed();
+                    return unclosed(m);
                 }
                 j = end;
             }
             '"' => {
-                let (end, ok) = skip_dq(chars, j + 1, n + 1);
+                let (end, ok) = skip_dq(chars, j + 1, n + 1, m);
                 if !ok {
-                    return unclosed();
+                    return unclosed(m);
                 }
                 j = end;
             }
             '\'' if !in_dq => {
                 j += 1;
                 while j < chars.len() && chars[j] != '\'' {
+                    if spent(m, 1) {
+                        return (String::new(), chars.len(), false);
+                    }
                     j += 1;
                 }
                 if j >= chars.len() {
-                    return unclosed();
+                    return unclosed(m);
                 }
                 j += 1;
             }
             _ => j += 1,
         }
     }
-    unclosed()
+    unclosed(m)
 }
 
 /// A `${…}` with no closing `}` where quotes are read the shell's way: a
 /// shell that reads them otherwise ends it at the first `}`, and what
 /// follows is a command line too, checked as one (round 5 blocker 2).
-fn ambiguous_tail(chars: &[char], start: usize, tails: &mut Vec<String>) {
-    if let Some(k) = chars[start.min(chars.len())..]
-        .iter()
-        .position(|c| *c == '}')
-    {
-        let rest: String = chars[start + k + 1..].iter().collect();
-        if !rest.trim().is_empty() {
+fn ambiguous_tail(chars: &[char], start: usize, tails: &mut Vec<String>, m: &mut ComputeBudget) {
+    let start = start.min(chars.len());
+    if spent(m, chars.len() - start) {
+        return;
+    }
+    if let Some(k) = chars[start..].iter().position(|c| *c == '}') {
+        let rest = collect_chars(chars, start + k + 1, chars.len(), m);
+        if spent(m, rest.len()) {
+            return;
+        }
+        if !rest.trim().is_empty() && !spent_alloc(m, std::mem::size_of::<String>()) {
             tails.push(rest);
         }
     }
@@ -415,7 +573,11 @@ fn ambiguous_tail(chars: &[char], start: usize, tails: &mut Vec<String>) {
 
 type LexCache = HashMap<(String, u8), Rc<Lexed>>;
 
-fn refresh_ids(l: &mut Lexed) {
+fn refresh_ids(l: &mut Lexed, m: &mut ComputeBudget) {
+    let n = l.units.len() + l.units.iter().map(|u| u.compound.len()).sum::<usize>();
+    if spent(m, n) || spent_alloc(m, n.saturating_mul(24)) {
+        return;
+    }
     let mut ctx_map: HashMap<u32, u32> = HashMap::new();
     let mut pipe_map: HashMap<u32, u32> = HashMap::new();
     let mut group_map: HashMap<u32, u32> = HashMap::new();
@@ -439,43 +601,72 @@ fn refresh_ids(l: &mut Lexed) {
     }
 }
 
-pub fn lex(line: &str) -> Lexed {
+pub(super) fn lex(line: &str, m: &mut ComputeBudget) -> Lexed {
     let mut cache = LexCache::default();
-    lex_depth_uncached(line, 0, false, &mut cache)
+    lex_depth_uncached(line, 0, false, &mut cache, m)
 }
 
-fn lex_depth_cached(line: &str, depth: u8, cache: &mut LexCache) -> Rc<Lexed> {
+fn lex_depth_cached(
+    line: &str,
+    depth: u8,
+    cache: &mut LexCache,
+    m: &mut ComputeBudget,
+) -> Rc<Lexed> {
     if depth > MAX_DEPTH {
+        if spent_alloc(m, 32) {
+            return Rc::new(Lexed::default());
+        }
         return Rc::new(Lexed {
             ctx: CTX_IDS.fetch_add(1, Ordering::Relaxed),
             reasons: vec!["nested too deeply".into()],
             ..Lexed::default()
         });
     }
+    // building the key copies the line; the lookup hashes and compares it
+    if spent(m, line.len().saturating_mul(2)) || spent_alloc(m, line.len()) {
+        return Rc::new(Lexed::default());
+    }
     let key = (line.to_string(), depth);
     if let Some(hit) = cache.get(&key) {
         return Rc::clone(hit);
     }
-    let res = Rc::new(lex_depth_uncached(line, depth, true, cache));
-    if cache.len() < 4096 {
+    let res = Rc::new(lex_depth_uncached(line, depth, true, cache, m));
+    if cache.len() < 4096 && !spent_alloc(m, line.len() + 64) {
         cache.insert(key, Rc::clone(&res));
     }
     res
 }
 
-fn lex_depth_fresh(line: &str, depth: u8, cache: &mut LexCache) -> Lexed {
-    let mut l = (*lex_depth_cached(line, depth, cache)).clone();
-    refresh_ids(&mut l);
+fn lex_depth_fresh(line: &str, depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> Lexed {
+    let cached = lex_depth_cached(line, depth, cache, m);
+    let mut l = clone_lexed(&cached, m);
+    refresh_ids(&mut l, m);
     l
 }
 
-fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache) -> Lexed {
+/// Pushes a reason, charged by size (§8).
+fn reason(out: &mut Lexed, r: &str, m: &mut ComputeBudget) {
+    if !spent_alloc(m, r.len() + std::mem::size_of::<String>()) {
+        out.reasons.push(r.to_string());
+    }
+}
+
+fn lex_depth_uncached(
+    line: &str,
+    depth: u8,
+    derived: bool,
+    cache: &mut LexCache,
+    m: &mut ComputeBudget,
+) -> Lexed {
     let mut out = Lexed {
         ctx: CTX_IDS.fetch_add(1, Ordering::Relaxed),
         ..Lexed::default()
     };
     if depth > MAX_DEPTH {
-        out.reasons.push("nested too deeply".into());
+        reason(&mut out, "nested too deeply", m);
+        return out;
+    }
+    if spent(m, line.len().saturating_mul(2)) || spent_alloc(m, line.len().saturating_mul(4)) {
         return out;
     }
     let chars: Vec<char> = line.chars().collect();
@@ -484,7 +675,7 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
     if chars.iter().any(|c| {
         (c.is_control() && !matches!(c, '\n' | '\t' | '\r')) || matches!(c, '\u{2028}' | '\u{2029}')
     }) {
-        out.reasons.push("control character".into());
+        reason(&mut out, "control character", m);
     }
     let mut bodies: Vec<(usize, String)> = vec![];
     let mut i = 0usize;
@@ -529,6 +720,15 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             let next = fresh!();
             let mut b = std::mem::replace(&mut cur, next);
             if !b.is_empty() {
+                if spent(m, groups.len())
+                    || spent_alloc(
+                        m,
+                        std::mem::size_of::<Builder>()
+                            + groups.len() * std::mem::size_of::<(Compound, u32)>(),
+                    )
+                {
+                    return out;
+                }
                 b.compound = groups.iter().map(|g| (g.0, g.2)).collect();
                 raw_units.push(b);
             }
@@ -536,6 +736,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
     }
 
     while i < chars.len() {
+        if spent(m, 1) {
+            return out;
+        }
         let c = chars[i];
         // Separators and whitespace.
         match c {
@@ -563,25 +766,39 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                         }
                         let mut j = i;
                         while j < chars.len() && chars[j] != '\n' {
+                            if spent(m, 1) {
+                                return out;
+                            }
                             j += 1;
                         }
-                        let l: String = chars[i..j].iter().collect();
+                        let l = collect_chars(&chars, i, j, m);
                         i = (j + 1).min(chars.len());
                         let t = if strip {
                             l.trim_start_matches('\t')
                         } else {
                             l.as_str()
                         };
+                        if spent(m, t.len()) {
+                            return out;
+                        }
                         if t == delim {
                             break;
+                        }
+                        if spent_alloc(m, l.len() + 1) {
+                            return out;
                         }
                         body.push_str(&l);
                         body.push('\n');
                     }
+                    if spent_alloc(m, body.len() + std::mem::size_of::<(usize, String)>()) {
+                        return out;
+                    }
                     bodies.push((owner, body.clone()));
                     if !quoted {
-                        for sub in find_substitutions(&body) {
-                            if let Some(last) = raw_units.last_mut() {
+                        for sub in find_substitutions(&body, m) {
+                            if let Some(last) = raw_units.last_mut()
+                                && !spent_alloc(m, std::mem::size_of::<String>())
+                            {
                                 last.subs.push(sub);
                             }
                         }
@@ -595,24 +812,27 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 continue;
             }
             '(' | ')' => {
-                out.reasons.push("subshell".into());
+                reason(&mut out, "subshell", m);
                 i += 1;
                 if c == '(' {
                     // `f()` / `f ()`: a function definition, not a subshell
                     let mut k = i;
                     while matches!(chars.get(k), Some(' ' | '\t')) {
+                        if spent(m, 1) {
+                            return out;
+                        }
                         k += 1;
                     }
                     // at any command position: after `{`, `!`, `time -p`,
                     // `coproc`, `then`, … too (round 7 item 4)
                     let n = cur.argv.len();
                     let def_position = n >= 1
-                        && (opens_body(&cur.argv[..n - 1])
+                        && (opens_body(&cur.argv[..n - 1], m)
                             || (n >= 2
                                 && cur.argv[n - 2] == "function"
-                                && opens_body(&cur.argv[..n - 2])));
+                                && opens_body(&cur.argv[..n - 2], m)));
                     if chars.get(k) == Some(&')') && cur.assignments.is_empty() && def_position {
-                        out.reasons.push("function definition".into());
+                        reason(&mut out, "function definition", m);
                         i = k + 1;
                         // the name and the body are one command: its place
                         // in a chain is the join after the body
@@ -630,6 +850,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                     };
                     flush!();
                     paren_depth += 1;
+                    if spent_alloc(m, std::mem::size_of::<(Compound, Option<u32>, u32)>()) {
+                        return out;
+                    }
                     groups.push((kind, g, GROUP_IDS.fetch_add(1, Ordering::Relaxed)));
                     cur = fresh!();
                     cur.grouped = true;
@@ -675,7 +898,7 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 continue;
             }
             '&' => {
-                out.reasons.push("backgrounding".into());
+                reason(&mut out, "backgrounding", m);
                 i += 1;
                 cur.background = true;
                 flush!();
@@ -724,6 +947,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             }
             '#' => {
                 while i < chars.len() && chars[i] != '\n' {
+                    if spent(m, 1) {
+                        return out;
+                    }
                     i += 1;
                 }
                 continue;
@@ -738,8 +964,19 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             } else {
                 let fd_default = if c == '<' { 0 } else { 1 };
                 let before = heredocs.len();
-                i = lex_redirect(&chars, i, fd_default, &mut pending, &mut heredocs, &mut out);
+                i = lex_redirect(
+                    &chars,
+                    i,
+                    fd_default,
+                    &mut pending,
+                    &mut heredocs,
+                    &mut out,
+                    m,
+                );
                 if heredocs.len() > before {
+                    if spent_alloc(m, std::mem::size_of::<usize>()) {
+                        return out;
+                    }
                     heredoc_owners.push(raw_units.len());
                 }
                 continue;
@@ -755,6 +992,10 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
         let mut assign_name_end: Option<usize> = None;
         let start_i = i;
         while i < chars.len() {
+            // one step, and at most one char (4 bytes) copied into the word
+            if spent(m, 1) || spent_alloc(m, 4) {
+                return out;
+            }
             let c = chars[i];
             match c {
                 ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' => break,
@@ -778,6 +1019,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                     quoted_prefix_empty = false;
                     let mut closed = false;
                     while i < chars.len() {
+                        if spent(m, 1) || spent_alloc(m, 4) {
+                            return out;
+                        }
                         if chars[i] == '\'' {
                             closed = true;
                             i += 1;
@@ -787,7 +1031,7 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                         i += 1;
                     }
                     if !closed {
-                        out.reasons.push("unterminated quote".into());
+                        reason(&mut out, "unterminated quote", m);
                     }
                 }
                 '"' => {
@@ -795,6 +1039,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                     quoted_prefix_empty = false;
                     let mut closed = false;
                     while i < chars.len() {
+                        if spent(m, 1) || spent_alloc(m, 4) {
+                            return out;
+                        }
                         match chars[i] {
                             '"' => {
                                 closed = true;
@@ -812,9 +1059,12 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                                 i += 2;
                             }
                             '$' if chars.get(i + 1) == Some(&'(') => {
-                                let (body, end, ok) = scan_paren(&chars, i + 2);
+                                let (body, end, ok) = scan_paren(&chars, i + 2, m);
                                 if !ok {
-                                    out.reasons.push("unterminated substitution".into());
+                                    reason(&mut out, "unterminated substitution", m);
+                                }
+                                if spent_alloc(m, body.len() + 3) {
+                                    return out;
                                 }
                                 word.push_str("$(");
                                 word.push_str(&body);
@@ -824,9 +1074,12 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                                 i = end;
                             }
                             '`' => {
-                                let (body, end, ok) = scan_backtick(&chars, i + 1);
+                                let (body, end, ok) = scan_backtick(&chars, i + 1, m);
                                 if !ok {
-                                    out.reasons.push("unterminated substitution".into());
+                                    reason(&mut out, "unterminated substitution", m);
+                                }
+                                if spent_alloc(m, body.len() + 2) {
+                                    return out;
                                 }
                                 word.push('`');
                                 word.push_str(&body);
@@ -838,14 +1091,17 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                             '$' if chars.get(i + 1) == Some(&'{') => {
                                 // `"${x:-"'"}"`: the inner quotes belong to
                                 // the expansion (round 5 blocker 2)
-                                let (body, j, closed) = scan_dollar_brace(&chars, i + 2, true);
+                                let (body, j, closed) = scan_dollar_brace(&chars, i + 2, true, m);
                                 if !closed {
-                                    ambiguous_tail(&chars, i + 2, &mut tails);
+                                    ambiguous_tail(&chars, i + 2, &mut tails, m);
+                                }
+                                if spent_alloc(m, body.len() + 3) {
+                                    return out;
                                 }
                                 word.push_str("${");
                                 word.push_str(&body);
                                 word.push('}');
-                                for sub in find_substitutions(&body) {
+                                for sub in find_substitutions(&body, m) {
                                     cur.subs.push(sub);
                                 }
                                 expansion = true;
@@ -863,22 +1119,25 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                         }
                     }
                     if !closed {
-                        out.reasons.push("unterminated quote".into());
+                        reason(&mut out, "unterminated quote", m);
                     }
                 }
                 '$' => {
                     expansion = true;
                     if chars.get(i + 1) == Some(&'(') {
                         let dbl = chars.get(i + 2) == Some(&'(');
-                        let (body, end, ok) = scan_paren(&chars, i + 2);
+                        let (body, end, ok) = scan_paren(&chars, i + 2, m);
                         if !ok {
-                            out.reasons.push("unterminated substitution".into());
+                            reason(&mut out, "unterminated substitution", m);
+                        }
+                        if spent_alloc(m, body.len() + 3) {
+                            return out;
                         }
                         word.push_str("$(");
                         word.push_str(&body);
                         word.push(')');
                         if dbl {
-                            for s in find_substitutions(&body) {
+                            for s in find_substitutions(&body, m) {
                                 cur.subs.push(s);
                             }
                         }
@@ -886,18 +1145,23 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                         i = end;
                     } else if chars.get(i + 1) == Some(&'\'') {
                         // ANSI-C quoting: contents are escape sequences.
+                        // (`dev` reads the word as written; no `$'…'`
+                        // decoding, so nothing here for §12's M1-28 drop.)
                         word.push('$');
                         i += 1;
                     } else if chars.get(i + 1) == Some(&'{') {
-                        let (body, j, closed) = scan_dollar_brace(&chars, i + 2, false);
+                        let (body, j, closed) = scan_dollar_brace(&chars, i + 2, false, m);
                         if !closed {
-                            ambiguous_tail(&chars, i + 2, &mut tails);
+                            ambiguous_tail(&chars, i + 2, &mut tails, m);
+                        }
+                        if spent_alloc(m, body.len() + 3) {
+                            return out;
                         }
                         word.push_str("${");
                         word.push_str(&body);
                         word.push('}');
                         i = (j + 1).min(chars.len());
-                        for s in find_substitutions(&body) {
+                        for s in find_substitutions(&body, m) {
                             cur.subs.push(s);
                         }
                     } else {
@@ -906,9 +1170,12 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                     }
                 }
                 '`' => {
-                    let (body, end, ok) = scan_backtick(&chars, i + 1);
+                    let (body, end, ok) = scan_backtick(&chars, i + 1, m);
                     if !ok {
-                        out.reasons.push("unterminated substitution".into());
+                        reason(&mut out, "unterminated substitution", m);
+                    }
+                    if spent_alloc(m, body.len() + 2) {
+                        return out;
                     }
                     word.push('`');
                     word.push_str(&body);
@@ -919,9 +1186,12 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 }
                 '<' | '>' => {
                     // process substitution `<(…)` / `>(…)`
-                    let (body, end, ok) = scan_paren(&chars, i + 2);
+                    let (body, end, ok) = scan_paren(&chars, i + 2, m);
                     if !ok {
-                        out.reasons.push("unterminated substitution".into());
+                        reason(&mut out, "unterminated substitution", m);
+                    }
+                    if spent_alloc(m, body.len() + 3) {
+                        return out;
                     }
                     word.push(c);
                     word.push('(');
@@ -939,10 +1209,15 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 }
                 '{' => {
                     // brace expansion needs a `,` or `..` at depth 1
+                    // (§8: `dev` rescans up to 256 chars from each `{`;
+                    // charged as it is, see the handoff)
                     let mut j = i + 1;
                     let mut d = 1;
                     let mut has = false;
                     while j < chars.len() && d > 0 {
+                        if spent(m, 1) {
+                            return out;
+                        }
                         if j - i > 256 {
                             // too far to tell: count it as expanding (asks)
                             has = true;
@@ -970,7 +1245,7 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                     match chars.get(i + 1) {
                         None | Some('/') | Some(' ') | Some('\t') | Some('\n') | Some(';')
                         | Some('&') | Some('|') | Some(')') => {}
-                        Some(_) => out.reasons.push("tilde expansion".into()),
+                        Some(_) => reason(&mut out, "tilde expansion", m),
                     }
                     word.push('~');
                     i += 1;
@@ -994,17 +1269,20 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             i += 1;
             continue;
         }
+        if spent(m, word.len()) {
+            return out;
+        }
         if word.starts_with('-') && !word.starts_with("--") && word.chars().count() > 64 {
-            out.reasons.push("flag cluster too long".into());
+            reason(&mut out, "flag cluster too long", m);
         }
         if unq_glob {
-            out.reasons.push("glob".into());
+            reason(&mut out, "glob", m);
         }
         if brace {
-            out.reasons.push("brace expansion".into());
+            reason(&mut out, "brace expansion", m);
         }
         if expansion {
-            out.reasons.push("expansion".into());
+            reason(&mut out, "expansion", m);
         }
         // `2>file` / `3<file`: a number glued to a redirect is its fd.
         if let Some(op_c) = chars.get(i)
@@ -1018,24 +1296,42 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             let fd_default = fd;
             let mut dummy = None;
             let before = heredocs.len();
-            let new_i = lex_redirect(&chars, i, fd_default, &mut dummy, &mut heredocs, &mut out);
+            let new_i = lex_redirect(
+                &chars,
+                i,
+                fd_default,
+                &mut dummy,
+                &mut heredocs,
+                &mut out,
+                m,
+            );
             if heredocs.len() > before {
+                if spent_alloc(m, std::mem::size_of::<usize>()) {
+                    return out;
+                }
                 heredoc_owners.push(raw_units.len());
             }
             pending = dummy;
             i = new_i;
             continue;
         }
+        if spent_alloc(
+            m,
+            std::mem::size_of::<Redirect>().max(std::mem::size_of::<(String, String)>()),
+        ) {
+            return out;
+        }
         match pending.take() {
             Some(Pending::Redirect(fd, op)) => {
+                let op = fix_dup(op, &word);
                 cur.redirects.push(Redirect {
                     fd,
-                    op: fix_dup(op, &word),
+                    op,
                     target: word,
                 });
             }
             Some(Pending::HereString) => {
-                out.reasons.push("here-string".into());
+                reason(&mut out, "here-string", m);
                 bodies.push((raw_units.len(), word));
             }
             None => {
@@ -1043,8 +1339,11 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 // command position: nothing yet, or only words that start
                 // a body (`then {`, `do if …`, `else (…)`) — round 5
                 // blocker 3
-                let command_position = cur.assignments.is_empty() && opens_body(&cur.argv);
+                let command_position = cur.assignments.is_empty() && opens_body(&cur.argv, m);
                 if command_position && quoted_prefix_empty {
+                    if spent(m, cur.argv.len()) {
+                        return out;
+                    }
                     let kind = match word.as_str() {
                         "{" if std::mem::take(&mut fn_def)
                             || cur.argv.iter().any(|w| w == "function") =>
@@ -1063,6 +1362,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                         } else {
                             kind
                         };
+                        if spent_alloc(m, std::mem::size_of::<(Compound, Option<u32>, u32)>()) {
+                            return out;
+                        }
                         groups.push((
                             kind,
                             cur.piped.then_some(cur.pipe),
@@ -1072,7 +1374,7 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                         if groups.last().is_some_and(|g| g.0 != Compound::Paren) {
                             groups.pop();
                         } else {
-                            out.reasons.push("unbalanced compound".into());
+                            reason(&mut out, "unbalanced compound", m);
                         }
                     } else {
                         fn_def = false;
@@ -1081,6 +1383,11 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 after_paren = false;
                 if cur.argv.is_empty() && assign_name_end.is_some() {
                     let n = assign_name_end.unwrap_or(0);
+                    if spent_alloc(m, word.len()) {
+                        return out;
+                    }
+                    // `n` is the byte length of the name, which is ASCII
+                    // (`is_name`), so both slices are at char boundaries.
                     cur.assignments
                         .push((word[..n].to_string(), word[n + 1..].to_string()));
                 } else {
@@ -1091,10 +1398,10 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
     }
     flush!();
     if !groups.is_empty() {
-        out.reasons.push("unbalanced compound".into());
+        reason(&mut out, "unbalanced compound", m);
     }
     if pending.is_some() {
-        out.reasons.push("redirect without target".into());
+        reason(&mut out, "redirect without target", m);
     }
     if !heredocs.is_empty() {
         // here-doc body never started (no newline after the operator)
@@ -1103,6 +1410,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
     // Reserved words and wrappers; payloads become extra units.
     let mut raw_pos: Vec<usize> = vec![];
     for b in raw_units {
+        if spent(m, 1) || spent_alloc(m, std::mem::size_of::<usize>()) {
+            return out;
+        }
         raw_pos.push(out.units.len());
         if out.units.len() > MAX_UNITS {
             out.overflow = true;
@@ -1128,9 +1438,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             redirects,
             piped,
         };
-        let (eff, unknown_option) = unwrap_checked_at(&seg.argv, depth, cache);
+        let (eff, unknown_option) = unwrap_checked_at(&seg.argv, depth, cache, m);
         if unknown_option {
-            out.reasons.push("unknown wrapper option".into());
+            reason(&mut out, "unknown wrapper option", m);
         }
         // the other ways its wrappers can be read (round 7 item 6): each is
         // checked as a command of its own
@@ -1142,11 +1452,12 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 cache,
                 piped,
                 &mut out.unbounded_unknown_words,
+                m,
             )
             .into_iter()
             .skip(1)
             {
-                if !e.is_empty() && !readings.contains(&e) {
+                if !e.is_empty() && !contains_vec(&readings, &e, m) {
                     readings.push(e);
                 }
             }
@@ -1158,28 +1469,37 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
         // plainly (`$(which sudo) id`, `$(which env) rm -rf ~`) is also read
         // as that program, behind its wrappers (round 7, beside item 5)
         if let Some(f) = eff.first()
-            && has_command_substitution(f)
-            && let Some(name) = substituted_program_at(f, depth, cache)
+            && has_command_substitution(f, m)
+            && let Some(name) = substituted_program_at(f, depth, cache, m)
         {
-            let mut e = eff.clone();
-            e[0] = name;
-            for r in unwrap_readings(&e, depth, cache) {
-                if !r.is_empty() && r != eff && !other_readings.contains(&r) {
-                    other_readings.push(r);
+            let mut e = own_vec(&eff, m);
+            if !e.is_empty() {
+                e[0] = name;
+                for r in unwrap_readings(&e, depth, cache, m) {
+                    if !r.is_empty()
+                        && !spent(m, strings_bytes(&r))
+                        && r != eff
+                        && !contains_vec(&other_readings, &r, m)
+                    {
+                        other_readings.push(r);
+                    }
                 }
             }
         }
         if let Some(first) = seg.argv.first()
             && RESERVED.contains(&first.as_str())
         {
-            out.reasons.push("compound command".into());
+            reason(&mut out, "compound command", m);
         }
         let mut extra: Vec<Lexed> = vec![];
         for body in &subs {
-            let l = lex_depth_fresh(body, depth + 1, cache);
+            let l = lex_depth_fresh(body, depth + 1, cache, m);
             out.overflow |= l.overflow;
-            out.unbounded_unknown_words
-                .extend(l.unbounded_unknown_words.iter().cloned());
+            extend_unbounded(
+                &mut out.unbounded_unknown_words,
+                &l.unbounded_unknown_words,
+                m,
+            );
             extra.push(l);
         }
         let mut payload_units: Vec<Unit> = vec![];
@@ -1188,16 +1508,18 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
         // env) eval`: round 8 blocker 1)
         // Every reading of the wrappers counts (M1-18, K1): `command -Z X
         // eval …` runs `eval` in the reading where `-Z` takes `X`.
-        let mut effs: Vec<Vec<String>> = vec![eff.clone()];
-        effs.extend(other_readings.iter().cloned());
-        let here: Vec<bool> = effs.iter().map(|e| runs_here(e, depth, cache)).collect();
+        let mut effs: Vec<Vec<String>> = vec![own_vec(&eff, m)];
+        for r in &other_readings {
+            effs.push(own_vec(r, m));
+        }
+        let here: Vec<bool> = effs.iter().map(|e| runs_here(e, depth, cache, m)).collect();
         let same_shell_owner = here.iter().any(|h| *h);
         // in a pipeline, a group or the background it may run in a child;
         // when only some readings run the text here, the shell after it may
         // be where it was or where the text ended
         let owner_maybe_child =
             pipe != 0 || grouped || background || piped || !here.iter().all(|h| *h);
-        let targets: Vec<String> = seg.redirects.iter().map(|r| r.target.clone()).collect();
+        let targets: Vec<String> = seg.redirects.iter().map(|r| own(&r.target, m)).collect();
         let payloads = code_texts_bounded(
             &seg.argv,
             &effs,
@@ -1206,14 +1528,19 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             cache,
             piped,
             &mut out.unbounded_unknown_words,
+            m,
         );
         for p in &payloads {
-            let l = lex_depth_fresh(p, depth + 1, cache);
+            let l = lex_depth_fresh(p, depth + 1, cache, m);
             out.overflow |= l.overflow;
-            out.unbounded_unknown_words
-                .extend(l.unbounded_unknown_words.iter().cloned());
+            extend_unbounded(
+                &mut out.unbounded_unknown_words,
+                &l.unbounded_unknown_words,
+                m,
+            );
+            let ctx = l.ctx;
             payload_units.extend(l.units.into_iter().map(|mut u| {
-                if u.ctx == l.ctx {
+                if u.ctx == ctx {
                     u.same_shell = same_shell_owner;
                     u.shell_union = same_shell_owner && owner_maybe_child;
                 }
@@ -1226,7 +1553,7 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
         let exec_roots = None;
         let unit = Unit {
             seg,
-            eff: eff.clone(),
+            eff: own_vec(&eff, m),
             subs,
             proc_sub,
             grouped,
@@ -1241,11 +1568,14 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             compound,
             close_join,
             shell_union: false,
-            alt: other_readings.clone(),
+            alt: other_readings.iter().map(|r| own_vec(r, m)).collect(),
         };
-        let readings: Vec<Unit> = other_readings
-            .into_iter()
-            .map(|e| Unit {
+        let mut readings: Vec<Unit> = vec![];
+        for e in other_readings {
+            if spent(m, 1) || spent_alloc(m, unit_bytes(&unit)) {
+                return out;
+            }
+            readings.push(Unit {
                 eff: e,
                 subs: vec![],
                 grouped: true,
@@ -1258,44 +1588,61 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 close_join: None,
                 alt: vec![],
                 ..unit.clone()
-            })
-            .collect();
+            });
+        }
+        if spent_alloc(m, std::mem::size_of::<Unit>()) {
+            return out;
+        }
         out.units.push(unit);
-        if eff.first().map(|s| base(s)) == Some("find") {
-            find_exec_units(&eff, &mut out, depth + 1, cache);
+        if eff.first().is_some_and(|s| base(s, m) == "find") {
+            find_exec_units(&eff, &mut out, depth + 1, cache, m);
         }
         for u in readings {
-            if u.eff.first().map(|s| base(s)) == Some("find") {
-                let e = u.eff.clone();
+            if spent_alloc(m, std::mem::size_of::<Unit>()) {
+                return out;
+            }
+            if u.eff.first().is_some_and(|s| base(s, m) == "find") {
+                let e = own_vec(&u.eff, m);
                 out.units.push(u);
-                find_exec_units(&e, &mut out, depth + 1, cache);
+                find_exec_units(&e, &mut out, depth + 1, cache, m);
             } else {
                 out.units.push(u);
             }
         }
         for l in extra {
             for mut u in l.units {
+                if spent(m, 1) || spent_alloc(m, std::mem::size_of::<Unit>()) {
+                    return out;
+                }
                 u.grouped = true;
                 u.derived = true;
                 out.units.push(u);
             }
         }
         for mut u in payload_units {
+            if spent(m, 1) || spent_alloc(m, std::mem::size_of::<Unit>()) {
+                return out;
+            }
             u.derived = true;
             out.units.push(u);
         }
+    }
+    if m.is_exhausted() {
+        return out;
     }
     // Text fed to a shell on stdin (here-docs, here-strings, `echo … | sh`) is
     // a command line too. Any shell, `eval` or `source` marks it; each text is
     // lexed once.
     // Every reading of a command's wrappers counts (M1-18, K1).
-    let is_stdin_code = |u: &Unit, cache: &mut LexCache| {
-        u.readings().any(|e| stdin_code_eff(e, depth, cache)) || runs_here_any(u, depth, cache)
+    let is_stdin_code = |u: &Unit, cache: &mut LexCache, m: &mut ComputeBudget| {
+        u.readings().any(|e| stdin_code_eff(e, depth, cache, m))
+            || runs_here_any(u, depth, cache, m)
     };
     // A pipe into a command named at run time (`| $PAGER`) is read only when
     // it asks for a script on stdin (`-s`, `-`).
-    let is_pipe_code =
-        |u: &Unit, cache: &mut LexCache| u.readings().any(|e| pipe_code_eff(e, depth, cache));
+    let is_pipe_code = |u: &Unit, cache: &mut LexCache, m: &mut ComputeBudget| {
+        u.readings().any(|e| pipe_code_eff(e, depth, cache, m))
+    };
     if out.units.len() > MAX_UNITS {
         out.overflow = true;
         return out;
@@ -1306,27 +1653,46 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
     // text: its owner is a simple command that isn't a shell, `eval`,
     // `source` or an interpreter, and whose output isn't piped or
     // process-substituted. Groups, loops, subshells and anything piped count.
-    let reads_code = |u: &Unit, cache: &mut LexCache| {
-        is_stdin_code(u, cache)
+    let reads_code = |u: &Unit, cache: &mut LexCache, m: &mut ComputeBudget| {
+        is_stdin_code(u, cache, m)
             || u.readings().any(|e| {
                 e.first().is_some_and(|f| {
-                    let b = base(f);
+                    let b = base(f, m);
                     b.starts_with("python")
-                        || matches!(b, "perl" | "ruby" | "node" | "deno" | "bun" | "php" | "lua")
+                        || matches!(
+                            &*b,
+                            "perl" | "ruby" | "node" | "deno" | "bun" | "php" | "lua"
+                        )
                 })
             })
     };
+    if spent(m, bodies.len())
+        || spent_alloc(
+            m,
+            bodies
+                .iter()
+                .map(|(_, t)| t.len() + std::mem::size_of::<String>())
+                .sum::<usize>(),
+        )
+    {
+        return out;
+    }
     out.stdin_texts = bodies.iter().map(|(_, t)| t.clone()).collect();
-    let is_crontab = |u: &Unit| u.eff.first().is_some_and(|f| base(f) == "crontab");
+    let is_crontab =
+        |u: &Unit, m: &mut ComputeBudget| u.eff.first().is_some_and(|f| base(f, m) == "crontab");
     for (owner, text) in &bodies {
+        if spent(m, 1) {
+            return out;
+        }
         let owner_unit = raw_pos.get(*owner).and_then(|p| out.units.get(*p));
-        if owner_unit.is_some_and(is_crontab) {
-            texts.push((crontab_commands(text), None, false));
+        if owner_unit.is_some_and(|u| is_crontab(u, m)) {
+            let jobs = crontab_commands(text, m);
+            texts.push((jobs, None, false));
         }
         let same_shell = raw_pos.get(*owner).copied().filter(|p| {
             out.units
                 .get(*p)
-                .is_some_and(|u| runs_here_any(u, depth, cache))
+                .is_some_and(|u| runs_here_any(u, depth, cache, m))
         });
         // in a child, or only in some readings of its wrappers: both
         let union = same_shell.and_then(|p| out.units.get(p)).is_some_and(|u| {
@@ -1334,7 +1700,7 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
                 || u.grouped
                 || u.background
                 || u.seg.piped
-                || !u.readings().all(|e| runs_here(e, depth, cache))
+                || !u.readings().all(|e| runs_here(e, depth, cache, m))
         });
         let clearly_text = raw_pos
             .get(*owner)
@@ -1342,41 +1708,47 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             .is_some_and(|u| {
                 !u.seg.argv.first().is_some_and(|w| {
                     (RESERVED.contains(&w.as_str()) && w != "!") || w == "}" || w == ")"
-                }) && !reads_code(u, cache)
+                }) && !reads_code(u, cache, m)
                     // `ssh host $(echo bash) <<EOF`: for a command that runs
                     // another one, a word built by a substitution may name
                     // the program that reads the body
-                    && !(u.eff.first().is_some_and(|f| COMMAND_RUNNERS.contains(&base(f)))
-                        && u.seg.argv.iter().any(|w| has_command_substitution(w)))
+                    && !(u
+                        .eff
+                        .first()
+                        .is_some_and(|f| COMMAND_RUNNERS.contains(&&*base(f, m)))
+                        && u.seg.argv.iter().any(|w| has_command_substitution(w, m)))
                     && u.pipe == 0
                     && !u.proc_sub
                     && !u.grouped
             });
         if !clearly_text {
-            texts.push((text.clone(), same_shell, union));
+            texts.push((own(text, m), same_shell, union));
         }
     }
     let mut seen_pipes: Vec<u32> = vec![];
     for k in 0..out.units.len() {
+        if spent(m, 1 + seen_pipes.len()) {
+            return out;
+        }
         let pipe = out.units[k].pipe;
         if pipe == 0 || !out.units[k].seg.piped || seen_pipes.contains(&pipe) {
             continue;
         }
-        if !is_pipe_code(&out.units[k], cache) {
+        if !is_pipe_code(&out.units[k], cache, m) {
             continue;
         }
         seen_pipes.push(pipe);
         let mut piped: Vec<String> = vec![];
         for prev in out.units.iter().filter(|p| p.pipe == pipe) {
-            echo_printf_texts(&prev.eff, &mut piped);
+            echo_printf_texts(&prev.eff, &mut piped, m);
         }
-        if is_crontab(&out.units[k]) {
-            let jobs: Vec<String> = piped.iter().map(|t| crontab_commands(t)).collect();
+        if is_crontab(&out.units[k], m) {
+            let jobs: Vec<String> = piped.iter().map(|t| crontab_commands(t, m)).collect();
             piped.extend(jobs);
         }
         // a pipeline's commands run in children, except (zsh) its last
         // one: `… | source /dev/stdin` may run in this shell
-        let same_shell = runs_here_any(&out.units[k], depth, cache).then_some(k);
+        let same_shell = runs_here_any(&out.units[k], depth, cache, m).then_some(k);
         // ... in a child for other shells: both (round 6 item 7)
         texts.extend(piped.into_iter().map(|t| (t, same_shell, true)));
     }
@@ -1386,12 +1758,18 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
     // own payloads), so the directory walk sees its `cd`s in order
     let mut placed: Vec<(usize, Vec<Unit>)> = vec![];
     for (t, owner, union) in &texts {
-        let l = lex_depth_fresh(t, depth + 1, cache);
+        let l = lex_depth_fresh(t, depth + 1, cache, m);
         out.overflow |= l.overflow;
-        out.unbounded_unknown_words
-            .extend(l.unbounded_unknown_words.iter().cloned());
+        extend_unbounded(
+            &mut out.unbounded_unknown_words,
+            &l.unbounded_unknown_words,
+            m,
+        );
         let mut units = vec![];
         for mut u in l.units {
+            if spent(m, 1) || spent_alloc(m, std::mem::size_of::<Unit>()) {
+                return out;
+            }
             u.derived = true;
             if u.ctx == l.ctx {
                 u.same_shell = owner.is_some();
@@ -1406,6 +1784,9 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
         }
         match owner {
             Some(k) => {
+                if spent(m, out.units.len()) {
+                    return out;
+                }
                 let at = out.units[k + 1..]
                     .iter()
                     .position(|n| n.ctx == out.ctx)
@@ -1415,14 +1796,44 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
             None => extra_units.extend(units),
         }
     }
+    let total = extra_units.len() + placed.iter().map(|p| p.1.len()).sum::<usize>();
+    // the splices below move the tail of `units` once per text (§8: charged
+    // as it is, see the handoff)
+    if spent(
+        m,
+        total.saturating_add(placed.len().saturating_mul(out.units.len())),
+    ) || spent_alloc(m, total.saturating_mul(std::mem::size_of::<Unit>()))
+    {
+        return out;
+    }
     out.units.extend(extra_units);
     placed.sort_by_key(|p| std::cmp::Reverse(p.0));
     for (at, units) in placed {
         out.units.splice(at..at, units);
     }
+    if spent(m, out.reasons.len().saturating_mul(8)) {
+        return out;
+    }
     out.reasons.sort();
     out.reasons.dedup();
     out
+}
+
+/// Appends `more` to `out`, charged by size (§8).
+fn extend_unbounded(
+    out: &mut Vec<UnboundedUnknown>,
+    more: &[UnboundedUnknown],
+    m: &mut ComputeBudget,
+) {
+    for u in more {
+        if spent_alloc(
+            m,
+            strings_bytes(&u.words) + std::mem::size_of::<UnboundedUnknown>(),
+        ) {
+            return;
+        }
+        out.push(u.clone());
+    }
 }
 
 /// Whether the words read so far leave the next word in command position,
@@ -1430,9 +1841,12 @@ fn lex_depth_uncached(line: &str, depth: u8, derived: bool, cache: &mut LexCache
 /// only words that can precede a command (`then`, `do`, `else`, `elif`,
 /// `!`, `{`, `if`, `while`, `until`, `time [-p]`, `coproc [NAME]`,
 /// `function NAME`) — round 6 item 4.
-fn opens_body(argv: &[String]) -> bool {
+fn opens_body(argv: &[String], m: &mut ComputeBudget) -> bool {
     let mut k = 0;
     while k < argv.len() {
+        if spent(m, 1) {
+            return false;
+        }
         match argv[k].as_str() {
             "then" | "do" | "else" | "elif" | "!" | "{" | "if" | "while" | "until" => k += 1,
             "time" => {
@@ -1490,6 +1904,7 @@ fn lex_redirect(
     pending: &mut Option<Pending>,
     heredocs: &mut Vec<(String, bool, bool)>,
     out: &mut Lexed,
+    m: &mut ComputeBudget,
 ) -> usize {
     let c = chars[i];
     let n1 = chars.get(i + 1).copied();
@@ -1506,6 +1921,9 @@ fn lex_redirect(
             i += 1;
         }
         while matches!(chars.get(i), Some(' ' | '\t')) {
+            if spent(m, 1) {
+                return chars.len();
+            }
             i += 1;
         }
         let mut delim = String::new();
@@ -1516,13 +1934,19 @@ fn lex_redirect(
                 ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
             )
         {
+            if spent(m, 1) || spent_alloc(m, 4) {
+                return chars.len();
+            }
             match chars[i] {
                 '\'' | '"' | '\\' => quoted = true,
                 ch => delim.push(ch),
             }
             i += 1;
         }
-        out.reasons.push("here-doc".into());
+        reason(out, "here-doc", m);
+        if spent_alloc(m, std::mem::size_of::<(String, bool, bool)>()) {
+            return chars.len();
+        }
         heredocs.push((delim, strip, quoted));
         return i;
     }
@@ -1537,14 +1961,31 @@ fn lex_redirect(
     };
     i += n;
     while matches!(chars.get(i), Some(' ' | '\t')) {
+        if spent(m, 1) {
+            return chars.len();
+        }
         i += 1;
     }
     *pending = Some(Pending::Redirect(fd_default, op));
     i
 }
 
-pub fn base(s: &str) -> &str {
-    s.rsplit('/').next().unwrap_or(s)
+/// The command name of a word: its last path component, folded as CR-19
+/// folds a command word (§4, §10 row 3, D-118: `SUDO`, `/usr/bin/Sudo`).
+/// `dev` compared the name as written; every name comparison of the restored
+/// code goes through here, so this is the one place the fold applies.
+pub(super) fn base<'a>(s: &'a str, m: &mut ComputeBudget) -> Cow<'a, str> {
+    if spent(m, s.len()) {
+        return Cow::Borrowed("");
+    }
+    let b = s.rsplit('/').next().unwrap_or(s);
+    if b.bytes().all(|c| c.is_ascii() && !c.is_ascii_uppercase()) {
+        return Cow::Borrowed(b);
+    }
+    match fold_listed_component(b.as_bytes(), FoldRules::REV4, m) {
+        Ok(v) => Cow::Owned(String::from_utf8_lossy(&v).into_owned()),
+        Err(_) => Cow::Borrowed(""),
+    }
 }
 
 /// The options a wrapper takes (round 6 item 5): short letters that are
@@ -1781,8 +2222,11 @@ enum Opt {
     Split(usize),
 }
 
-fn read_opt(a: &[String], j: usize, o: &Opts, shell_c: bool) -> Opt {
+fn read_opt(a: &[String], j: usize, o: &Opts, shell_c: bool, m: &mut ComputeBudget) -> Opt {
     let w = a[j].as_str();
+    if spent(m, w.len()) {
+        return Opt::Words(1);
+    }
     if let Some(long) = w.strip_prefix("--") {
         let (name, has_val) = match long.split_once('=') {
             Some((n, _)) => (n, true),
@@ -1790,11 +2234,11 @@ fn read_opt(a: &[String], j: usize, o: &Opts, shell_c: bool) -> Opt {
         };
         // GNU `getopt_long` takes any unambiguous prefix (`--sig`,
         // `--adj`, `--comm`: round 8 blocker 5)
-        let name = long_name(&format!("--{name}"), o, shell_c);
+        let name = long_name(&format!("--{name}"), o, shell_c, m);
         if shell_c && name == "--command" {
             return Opt::Shell(match w.split_once('=') {
-                Some((_, v)) => Some(v.to_string()),
-                None => a.get(j + 1).cloned(),
+                Some((_, v)) => Some(own(v, m)),
+                None => a.get(j + 1).map(|v| own(v, m)),
             });
         }
         if o.long_vals.contains(&name.as_str()) {
@@ -1814,15 +2258,27 @@ fn read_opt(a: &[String], j: usize, o: &Opts, shell_c: bool) -> Opt {
         }
         return Opt::Unknown;
     }
-    let cs: Vec<char> = w[1..].chars().collect();
+    // `w` is an option (`is_option`), so it starts with the one-byte `-`.
+    let Some(flags) = w.get(1..) else {
+        return Opt::Unknown;
+    };
+    if spent_alloc(m, flags.len().saturating_mul(4)) {
+        return Opt::Words(1);
+    }
+    let cs: Vec<char> = flags.chars().collect();
     if o.numeric && cs.iter().all(|c| c.is_ascii_digit()) {
         return Opt::Words(1);
     }
     for (k, c) in cs.iter().enumerate() {
-        let rest: String = cs[k + 1..].iter().collect();
+        // §8: `dev` copies the rest of the cluster for every letter; charged
+        // as it is (see the handoff)
+        if spent(m, 1) {
+            return Opt::Words(1);
+        }
+        let rest: String = collect_chars(&cs, k + 1, cs.len(), m);
         if shell_c && *c == 'c' {
             return Opt::Shell(if rest.is_empty() {
-                a.get(j + 1).cloned()
+                a.get(j + 1).map(|v| own(v, m))
             } else {
                 Some(rest)
             });
@@ -1853,7 +2309,7 @@ fn read_opt(a: &[String], j: usize, o: &Opts, shell_c: bool) -> Opt {
 
 /// A long option's full name in a table, from the name as written or an
 /// unambiguous prefix of one; as written otherwise.
-fn long_name(written: &str, o: &Opts, shell_c: bool) -> String {
+fn long_name(written: &str, o: &Opts, shell_c: bool, m: &mut ComputeBudget) -> String {
     let all = o
         .long_flags
         .iter()
@@ -1863,17 +2319,23 @@ fn long_name(written: &str, o: &Opts, shell_c: bool) -> String {
         .chain(shell_c.then_some(&"--command"));
     let mut found: Option<&str> = None;
     for n in all {
+        if spent(m, written.len()) {
+            return String::new();
+        }
         if *n == written {
-            return written.to_string();
+            return own(written, m);
         }
         if written.len() > 3 && n.starts_with(written) {
             if found.is_some_and(|f| f != *n) {
-                return written.to_string();
+                return own(written, m);
             }
             found = Some(n);
         }
     }
-    found.map_or_else(|| written.to_string(), str::to_string)
+    match found {
+        Some(f) => own(f, m),
+        None => own(written, m),
+    }
 }
 
 fn is_option(w: &str) -> bool {
@@ -1881,8 +2343,8 @@ fn is_option(w: &str) -> bool {
 }
 
 /// Strips reserved words and transparent wrappers off the front of `argv`.
-pub fn unwrap(argv: &[String]) -> Vec<String> {
-    unwrap_checked(argv).0
+pub(super) fn unwrap(argv: &[String], m: &mut ComputeBudget) -> Vec<String> {
+    unwrap_checked(argv, m).0
 }
 
 /// [`unwrap`], and whether a wrapper had an option its table doesn't know
@@ -1890,70 +2352,80 @@ pub fn unwrap(argv: &[String]) -> Vec<String> {
 /// 6): the command it runs is then not known for sure, and the line must
 /// not be allowed by a rule (it is read as if the option were a flag, as
 /// before).
-pub fn unwrap_checked(argv: &[String]) -> (Vec<String>, bool) {
+pub(super) fn unwrap_checked(argv: &[String], m: &mut ComputeBudget) -> (Vec<String>, bool) {
     let mut cache = LexCache::default();
-    unwrap_checked_at(argv, 0, &mut cache)
+    unwrap_checked_at(argv, 0, &mut cache, m)
 }
 
-fn unwrap_checked_at(argv: &[String], depth: u8, cache: &mut LexCache) -> (Vec<String>, bool) {
-    let (eff, unknown, choices) = unwrap_reading(argv, 0, Some(depth), Some(cache));
+fn unwrap_checked_at(
+    argv: &[String],
+    depth: u8,
+    cache: &mut LexCache,
+    m: &mut ComputeBudget,
+) -> (Vec<String>, bool) {
+    let (eff, unknown, choices) = unwrap_reading(argv, 0, Some(depth), Some(cache), m);
     (eff, unknown || choices > 0)
 }
 
 /// Whether the command runs text in this shell (`eval`, `source`, `.`), in
 /// any reading of its wrappers, also when a substitution names it.
-fn runs_here(eff: &[String], depth: u8, cache: &mut LexCache) -> bool {
-    let here = |e: &[String]| {
+fn runs_here(eff: &[String], depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> bool {
+    let here = |e: &[String], m: &mut ComputeBudget| {
         e.first()
-            .is_some_and(|f| matches!(base(f), "eval" | "source" | "."))
+            .is_some_and(|f| matches!(&*base(f, m), "eval" | "source" | "."))
     };
-    here(eff)
-        || (eff.iter().any(|w| has_command_substitution(w))
-            && unwrap_readings(eff, depth, cache).iter().any(|e| here(e)))
+    here(eff, m)
+        || (eff.iter().any(|w| has_command_substitution(w, m))
+            && unwrap_readings(eff, depth, cache, m)
+                .iter()
+                .any(|e| here(e, m)))
 }
 
 /// [`runs_here`] for any reading of a unit's wrappers.
-fn runs_here_any(u: &Unit, depth: u8, cache: &mut LexCache) -> bool {
-    u.readings().any(|e| runs_here(e, depth, cache))
+fn runs_here_any(u: &Unit, depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> bool {
+    u.readings().any(|e| runs_here(e, depth, cache, m))
 }
 
 /// Whether one reading of a command reads a script on stdin: a shell (or a
 /// word that may name one), `eval`/`source`/`.`, or a stdin script reader.
-fn stdin_code_eff(e: &[String], depth: u8, cache: &mut LexCache) -> bool {
-    e.first().is_some_and(|f| maybe_shell(f))
-        || runs_here(e, depth, cache)
-        || reads_stdin_as_script(e)
+fn stdin_code_eff(e: &[String], depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> bool {
+    e.first().is_some_and(|f| maybe_shell(f, m))
+        || runs_here(e, depth, cache, m)
+        || reads_stdin_as_script(e, m)
 }
 
 /// Whether one reading of a command runs what is piped into it as code.
-fn pipe_code_eff(e: &[String], depth: u8, cache: &mut LexCache) -> bool {
+fn pipe_code_eff(e: &[String], depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> bool {
     e.first().is_some_and(|f| {
-        is_shell(f)
-            || matches!(base(f), "eval" | "source" | ".")
+        is_shell(f, m)
+            || matches!(&*base(f, m), "eval" | "source" | ".")
             // `| s$(echo h)`, `| $(echo sh)`: a word built by running
             // something may name a shell (a variable alone, `| $PAGER`,
             // is read only with `-s` or `-`)
-            || (has_command_substitution(f)
-                && substituted_program_at(f, depth, cache).is_none_or(|n| {
-                    let mut e = e.to_vec();
+            || (has_command_substitution(f, m)
+                && substituted_program_at(f, depth, cache, m).is_none_or(|n| {
+                    let mut e = own_vec(e, m);
+                    if e.is_empty() {
+                        return false;
+                    }
                     e[0] = n;
                     // the wrappers in front of it too (round 7 item 5)
-                    let (e, unknown) = unwrap_checked(&e);
+                    let (e, unknown) = unwrap_checked(&e, m);
                     unknown
                         || e.first().is_some_and(|f| {
-                            maybe_shell(f) || matches!(base(f), "eval" | "source" | ".")
+                            maybe_shell(f, m) || matches!(&*base(f, m), "eval" | "source" | ".")
                         })
-                        || reads_stdin_as_script(&e)
+                        || reads_stdin_as_script(&e, m)
                 }))
-            || (maybe_shell(f) && e[1..].iter().any(|a| a == "-s" || a == "-"))
-    }) || reads_stdin_as_script(e)
-        || runs_here(e, depth, cache)
+            || (maybe_shell(f, m) && e[1..].iter().any(|a| a == "-s" || a == "-"))
+    }) || reads_stdin_as_script(e, m)
+        || runs_here(e, depth, cache, m)
         // `| sh -c bash`, `| script -c bash f`, `| $(which script) -c
         // bash f` (round 8 blocker 3)
-        || unwrap_readings(e, depth, cache).iter().any(|r| {
-            is_shell(r.first().map_or("", |f| f.as_str()))
-                && !shell_c_codes(r).is_empty()
-                && super::deny::reads_stdin_as_code(r)
+        || unwrap_readings(e, depth, cache, m).iter().any(|r| {
+            is_shell(r.first().map_or("", |f| f.as_str()), m)
+                && !shell_c_codes(r, m).is_empty()
+                && super::deny::reads_stdin_as_code(r, m)
         })
 }
 
@@ -1963,6 +2435,7 @@ fn pipe_code_eff(e: &[String], depth: u8, cache: &mut LexCache) -> bool {
 /// substitution names `env`: `$(which env) -C ..`), the output of a `$(…)`
 /// run as code or as the command word, and a process substitution a shell
 /// or `source` runs (`bash <(…)`, `bash < <(…)`).
+#[allow(clippy::too_many_arguments)]
 fn code_texts_bounded(
     argv: &[String],
     effs: &[Vec<String>],
@@ -1971,36 +2444,34 @@ fn code_texts_bounded(
     cache: &mut LexCache,
     piped: bool,
     unbounded_words: &mut Vec<UnboundedUnknown>,
+    m: &mut ComputeBudget,
 ) -> Vec<String> {
     let mut payloads: Vec<String> = vec![];
-    let add = |v: Vec<String>, out: &mut Vec<String>| {
+    let add = |v: Vec<String>, out: &mut Vec<String>, m: &mut ComputeBudget| {
         for p in v {
-            if !out.contains(&p) {
+            if !contains_str(out, &p, m) {
                 out.push(p);
             }
         }
     };
     for e in effs {
-        add(payloads_of(e), &mut payloads);
+        let p = payloads_of(e, m);
+        add(p, &mut payloads, m);
     }
-    add(
-        env_payloads_bounded(argv, depth, cache, piped, unbounded_words),
-        &mut payloads,
-    );
-    for step in unwrap_steps(argv, depth, cache) {
-        if step.first().is_some_and(|f| base(f) == "env") {
-            add(
-                env_payloads_bounded(&step, depth, cache, piped, unbounded_words),
-                &mut payloads,
-            );
+    let p = env_payloads_bounded(argv, depth, cache, piped, unbounded_words, m);
+    add(p, &mut payloads, m);
+    for step in unwrap_steps(argv, depth, cache, m) {
+        if step.first().is_some_and(|f| base(f, m) == "env") {
+            let p = env_payloads_bounded(&step, depth, cache, piped, unbounded_words, m);
+            add(p, &mut payloads, m);
         }
     }
     // the output of a `$(…)` that is run as code: `sh -c "$(echo …)"`,
     // `eval $(…)`, `$(…)` as the command word
-    let mut code_subs: Vec<String> = payloads
-        .iter()
-        .flat_map(|p| find_substitutions(p))
-        .collect();
+    let mut code_subs: Vec<String> = vec![];
+    for p in &payloads {
+        code_subs.extend(find_substitutions(p, m));
+    }
     // the command word, also behind a wrapper (`env $(…)`, `nohup $(…)`:
     // round 5 blocker 7), in every reading
     for w0 in argv
@@ -2008,29 +2479,36 @@ fn code_texts_bounded(
         .into_iter()
         .chain(effs.iter().filter_map(|e| e.first()))
     {
-        if has_command_substitution(w0) {
-            code_subs.extend(find_substitutions(w0));
+        if has_command_substitution(w0, m) {
+            code_subs.extend(find_substitutions(w0, m));
         }
     }
     // `bash < <(echo …)`, `source <(…)`, `bash <(…)`: a process
     // substitution a shell runs (part 1's finding 9), in any reading
     if effs.iter().any(|e| {
         e.first()
-            .is_some_and(|f| maybe_shell(f) || matches!(base(f), "source" | "."))
+            .is_some_and(|f| maybe_shell(f, m) || matches!(&*base(f, m), "source" | "."))
     }) {
         for w in argv.iter().skip(1).chain(targets) {
+            if spent(m, w.len()) {
+                break;
+            }
             if let Some(b) = w.strip_prefix("<(").and_then(|r| r.strip_suffix(')')) {
-                code_subs.push(b.to_string());
+                code_subs.push(own(b, m));
             }
         }
     }
     let mut seen: Vec<&String> = vec![];
     for s in &code_subs {
+        if spent(m, seen.len().saturating_mul(s.len().max(1))) {
+            break;
+        }
         if seen.contains(&s) {
             continue;
         }
         seen.push(s);
-        add(output_texts(s, depth, cache), &mut payloads);
+        let t = output_texts(s, depth, cache, m);
+        add(t, &mut payloads, m);
     }
     payloads
 }
@@ -2041,13 +2519,16 @@ fn code_texts_bounded(
 /// `--init-file` and `--emulate` take the next word. For each reading:
 /// whether `-c` (or `--command`) was given, and the index of the first
 /// operand.
-fn shell_operand_starts(eff: &[String]) -> Vec<(bool, usize)> {
+fn shell_operand_starts(eff: &[String], m: &mut ComputeBudget) -> Vec<(bool, usize)> {
     let mut out = vec![];
     for valued in [false, true] {
         let mut seen_c = false;
         let mut j = 1;
         while j < eff.len() {
             let a = eff[j].as_str();
+            if spent(m, a.len()) {
+                return out;
+            }
             if a == "--" {
                 j += 1;
                 break;
@@ -2066,6 +2547,7 @@ fn shell_operand_starts(eff: &[String]) -> Vec<(bool, usize)> {
                 continue;
             }
             if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+                // the first byte is the one-byte `-` or `+`
                 let letters = &a[1..];
                 if a.starts_with('-') {
                     seen_c |= letters.contains('c');
@@ -2087,14 +2569,14 @@ fn shell_operand_starts(eff: &[String]) -> Vec<(bool, usize)> {
 
 /// The code a shell is given with `-c` (`sh -c CODE`, `bash -ec CODE`,
 /// `bash -o errexit -c CODE`), under every reading of its options.
-pub fn shell_c_codes(eff: &[String]) -> Vec<String> {
+pub(super) fn shell_c_codes(eff: &[String], m: &mut ComputeBudget) -> Vec<String> {
     let mut out = vec![];
-    for (seen_c, j) in shell_operand_starts(eff) {
+    for (seen_c, j) in shell_operand_starts(eff, m) {
         if seen_c
             && let Some(code) = eff.get(j)
-            && !out.contains(code)
+            && !contains_str(&out, code, m)
         {
-            out.push(code.clone());
+            out.push(own(code, m));
         }
     }
     out
@@ -2110,9 +2592,14 @@ pub fn shell_c_codes(eff: &[String]) -> Vec<String> {
 const MAX_UNKNOWN_STARTS: usize = 24;
 const MAX_UNKNOWN_EMIT: usize = 32;
 
-fn unwrap_readings(argv: &[String], depth: u8, cache: &mut LexCache) -> Vec<Vec<String>> {
+fn unwrap_readings(
+    argv: &[String],
+    depth: u8,
+    cache: &mut LexCache,
+    m: &mut ComputeBudget,
+) -> Vec<Vec<String>> {
     let mut unused = vec![];
-    unwrap_readings_bounded(argv, depth, cache, false, &mut unused)
+    unwrap_readings_bounded(argv, depth, cache, false, &mut unused, m)
 }
 
 fn unwrap_readings_bounded(
@@ -2121,6 +2608,7 @@ fn unwrap_readings_bounded(
     cache: &mut LexCache,
     piped: bool,
     unbounded_words: &mut Vec<UnboundedUnknown>,
+    m: &mut ComputeBudget,
 ) -> Vec<Vec<String>> {
     let mut invs: Vec<(Vec<String>, bool)> = vec![];
     let mut unbounded = false;
@@ -2132,10 +2620,14 @@ fn unwrap_readings_bounded(
         Some(cache),
         Some(&mut invs),
         &mut unbounded,
+        m,
     );
     let mut out = vec![first];
     let mut mask = 1u32;
     while mask < (1u32 << choices.min(4)) {
+        if m.is_exhausted() {
+            return out;
+        }
         let (e, _, cur_choices) = unwrap_reading_steps(
             argv,
             mask,
@@ -2144,9 +2636,10 @@ fn unwrap_readings_bounded(
             Some(cache),
             Some(&mut invs),
             &mut unbounded,
+            m,
         );
         choices = choices.max(cur_choices);
-        if !out.contains(&e) {
+        if !contains_vec(&out, &e, m) {
             out.push(e);
         }
         mask += 1;
@@ -2160,8 +2653,9 @@ fn unwrap_readings_bounded(
             Some(cache),
             Some(&mut invs),
             &mut unbounded,
+            m,
         );
-        if !out.contains(&e) {
+        if !contains_vec(&out, &e, m) {
             out.push(e);
         }
         if invs.is_empty() {
@@ -2170,6 +2664,9 @@ fn unwrap_readings_bounded(
     }
     let mut any_pushed = false;
     for (inv, is_env) in invs {
+        if m.is_exhausted() {
+            return out;
+        }
         let mut inv_unbounded = false;
         expand_unknown_env_cmd(
             &inv,
@@ -2180,6 +2677,7 @@ fn unwrap_readings_bounded(
             None,
             &mut inv_unbounded,
             0,
+            m,
         );
         if inv_unbounded {
             any_pushed = true;
@@ -2191,7 +2689,7 @@ fn unwrap_readings_bounded(
     }
     if unbounded && !any_pushed {
         let entry = UnboundedUnknown {
-            words: argv.to_vec(),
+            words: own_vec(argv, m),
             piped,
         };
         if !unbounded_words.contains(&entry) {
@@ -2204,6 +2702,7 @@ fn unwrap_readings_bounded(
 /// One option word read for one reading: how many words it uses, or the
 /// shell string of `-c`. `mask` picks, bit by bit, the reading of each
 /// option that can be read two ways (`choices` counts them).
+#[allow(clippy::too_many_arguments)]
 fn take_opt(
     a: &mut Vec<String>,
     j: usize,
@@ -2212,6 +2711,7 @@ fn take_opt(
     mask: u32,
     choices: &mut u32,
     unknown: &mut bool,
+    m: &mut ComputeBudget,
 ) -> Opt {
     let mut pick = || {
         let bit = *choices < 32 && (mask >> *choices) & 1 == 1;
@@ -2231,12 +2731,12 @@ fn take_opt(
         *unknown = true;
         if pick() {
             return Opt::Shell(match long.split_once('=') {
-                Some((_, v)) => Some(v.to_string()),
-                None => a.get(j + 1).cloned(),
+                Some((_, v)) => Some(own(v, m)),
+                None => a.get(j + 1).map(|v| own(v, m)),
             });
         }
     }
-    match read_opt(a, j, o, shell_c) {
+    match read_opt(a, j, o, shell_c, m) {
         // an option the table doesn't know may take the next word as its
         // value or not: both (round 8 blocker 5)
         Opt::Unknown => {
@@ -2248,10 +2748,15 @@ fn take_opt(
         Opt::Split(at) => {
             *unknown = true;
             if pick() {
-                let w = a[j].clone();
-                let (head, rest) = w.split_at(at);
-                let rest = rest.strip_prefix('=').unwrap_or(rest);
-                a.splice(j..=j, [head.to_string(), rest.to_string()]);
+                let w = own(&a[j], m);
+                // `at` is a char boundary (`read_opt` sums `len_utf8` or
+                // finds the one-byte `=`); `split_at_checked` keeps it safe
+                if let Some((head, rest)) = w.split_at_checked(at) {
+                    let rest = rest.strip_prefix('=').unwrap_or(rest);
+                    if !spent(m, a.len()) && !spent_alloc(m, w.len()) {
+                        a.splice(j..=j, [head.to_string(), rest.to_string()]);
+                    }
+                }
             }
             Opt::Words(1)
         }
@@ -2262,13 +2767,21 @@ fn take_opt(
 /// Every intermediate argv of every reading of the wrappers in front of
 /// `argv` (substituted command words resolved): `env -i $(which env) -C ..
 /// cat x` passes through `env -C .. cat x` (M1-18, K1).
-fn unwrap_steps(argv: &[String], depth: u8, cache: &mut LexCache) -> Vec<Vec<String>> {
+fn unwrap_steps(
+    argv: &[String],
+    depth: u8,
+    cache: &mut LexCache,
+    m: &mut ComputeBudget,
+) -> Vec<Vec<String>> {
     let mut steps: Vec<Vec<String>> = vec![];
     let mut invs: Vec<(Vec<String>, bool)> = vec![];
     let mut unbounded = false;
     let mut choices = 0u32;
     let mut mask = 0u32;
     loop {
+        if m.is_exhausted() {
+            return steps;
+        }
         let (_, _, cur_choices) = unwrap_reading_steps(
             argv,
             mask,
@@ -2277,6 +2790,7 @@ fn unwrap_steps(argv: &[String], depth: u8, cache: &mut LexCache) -> Vec<Vec<Str
             Some(cache),
             Some(&mut invs),
             &mut unbounded,
+            m,
         );
         choices = choices.max(cur_choices);
         mask += 1;
@@ -2293,6 +2807,7 @@ fn unwrap_steps(argv: &[String], depth: u8, cache: &mut LexCache) -> Vec<Vec<Str
             Some(cache),
             Some(&mut invs),
             &mut unbounded,
+            m,
         );
     }
     let mut extra_readings: Vec<Vec<String>> = vec![];
@@ -2306,10 +2821,11 @@ fn unwrap_steps(argv: &[String], depth: u8, cache: &mut LexCache) -> Vec<Vec<Str
             None,
             &mut unbounded,
             0,
+            m,
         );
     }
     for r in extra_readings {
-        if steps.len() < 64 && !steps.contains(&r) {
+        if steps.len() < 64 && !contains_vec(&steps, &r, m) {
             steps.push(r);
         }
     }
@@ -2321,11 +2837,13 @@ fn unwrap_reading(
     mask: u32,
     resolve: Option<u8>,
     cache: Option<&mut LexCache>,
+    m: &mut ComputeBudget,
 ) -> (Vec<String>, bool, u32) {
     let mut unbounded = false;
-    unwrap_reading_steps(argv, mask, resolve, None, cache, None, &mut unbounded)
+    unwrap_reading_steps(argv, mask, resolve, None, cache, None, &mut unbounded, m)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unwrap_reading_steps(
     argv: &[String],
     mask: u32,
@@ -2334,19 +2852,23 @@ fn unwrap_reading_steps(
     mut cache: Option<&mut LexCache>,
     mut unknown_invs: Option<&mut Vec<(Vec<String>, bool)>>,
     unbounded: &mut bool,
+    m: &mut ComputeBudget,
 ) -> (Vec<String>, bool, u32) {
     let mut local_cache = LexCache::default();
     let depth = resolve.unwrap_or(0);
-    let mut a: Vec<String> = argv.to_vec();
+    let mut a: Vec<String> = own_vec(argv, m);
     let mut unknown = false;
     let mut choices = 0u32;
     for _ in 0..12 {
+        if spent(m, 1) {
+            break;
+        }
         let Some(first) = a.first() else { break };
         if let Some(d) = resolve
-            && has_command_substitution(first)
+            && has_command_substitution(first, m)
             && let Some(name) = match cache.as_deref_mut() {
-                Some(c) => substituted_program_at(first, d, c),
-                None => substituted_program_at(first, d, &mut local_cache),
+                Some(c) => substituted_program_at(first, d, c, m),
+                None => substituted_program_at(first, d, &mut local_cache, m),
             }
         {
             a[0] = name;
@@ -2354,20 +2876,24 @@ fn unwrap_reading_steps(
         }
         if let Some(st) = steps.as_deref_mut()
             && st.len() < 64
-            && !st.contains(&a)
+            && !contains_vec(st, &a, m)
         {
-            st.push(a.clone());
+            st.push(own_vec(&a, m));
         }
-        let b = base(first).to_string();
+        let b = base(first, m).into_owned();
         // options with a table, then `operands` words before the command
         let table = |a: &mut Vec<String>,
                      o: &Opts,
                      operands: usize,
                      choices: &mut u32,
-                     unk: &mut bool|
+                     unk: &mut bool,
+                     m: &mut ComputeBudget|
          -> usize {
             let mut j = 1;
             while j < a.len() {
+                if spent(m, 1) {
+                    return a.len();
+                }
                 let w = a[j].as_str();
                 if w == "--" {
                     j += 1;
@@ -2376,7 +2902,7 @@ fn unwrap_reading_steps(
                 if !is_option(w) {
                     break;
                 }
-                match take_opt(a, j, o, false, mask, choices, unk) {
+                match take_opt(a, j, o, false, mask, choices, unk, m) {
                     Opt::Words(n) => j += n,
                     _ => j += 1,
                 }
@@ -2387,7 +2913,7 @@ fn unwrap_reading_steps(
         let orig_a = (unknown_invs.is_some()
             && (b == "env" || b == "arch" || wrapper_opts(&b).is_some())
             && a[1..].iter().any(|w| is_option(w)))
-        .then(|| a.clone());
+        .then(|| own_vec(&a, m));
         let n = match b.as_str() {
             "{" | "}" | "!" | "do" | "then" | "else" | "elif" | "if" | "while" | "until"
             | "coproc" => 1,
@@ -2398,7 +2924,7 @@ fn unwrap_reading_steps(
                 if matches!(b.as_str(), "busybox" | "toybox") {
                     1
                 } else {
-                    table(&mut a, &o, 0, &mut choices, &mut step_unknown)
+                    table(&mut a, &o, 0, &mut choices, &mut step_unknown, m)
                 }
             }
             "timeout" | "chrt" | "taskset" => {
@@ -2412,13 +2938,16 @@ fn unwrap_reading_steps(
                 {
                     0
                 } else {
-                    table(&mut a, &o, 1, &mut choices, &mut step_unknown)
+                    table(&mut a, &o, 1, &mut choices, &mut step_unknown, m)
                 }
             }
             "arch" => {
                 // `arch [-32|-64|-x86_64|-arm64|…] [-c] [-e VAR=v] [-d VAR] CMD`
                 let mut j = 1;
                 while j < a.len() && is_option(&a[j]) {
+                    if spent(m, 1) {
+                        break;
+                    }
                     match a[j].as_str() {
                         "-arch" | "-e" | "-d" => j += 2,
                         "-c" | "-h" | "-32" | "-64" | "-x86_64" | "-arm64" | "-arm64e"
@@ -2435,7 +2964,7 @@ fn unwrap_reading_steps(
                 // `chroot [opts] NEWROOT [COMMAND…]`; without a command it
                 // starts a shell (see `reads_stdin_as_script`).
                 let o = wrapper_opts(&b).unwrap_or(NO_OPTS);
-                let j = table(&mut a, &o, 0, &mut choices, &mut step_unknown);
+                let j = table(&mut a, &o, 0, &mut choices, &mut step_unknown, m);
                 if j + 1 < a.len() { j + 1 } else { 0 }
             }
             "flock" | "script" => {
@@ -2451,6 +2980,9 @@ fn unwrap_reading_steps(
                 let mut file_seen = false;
                 let mut shell_string: Option<String> = None;
                 while j < a.len() {
+                    if spent(m, 1) {
+                        break;
+                    }
                     let w = a[j].as_str();
                     if w == "--" {
                         j += 1;
@@ -2461,7 +2993,16 @@ fn unwrap_reading_steps(
                         break;
                     }
                     if is_option(w) {
-                        match take_opt(&mut a, j, &o, true, mask, &mut choices, &mut step_unknown) {
+                        match take_opt(
+                            &mut a,
+                            j,
+                            &o,
+                            true,
+                            mask,
+                            &mut choices,
+                            &mut step_unknown,
+                            m,
+                        ) {
                             Opt::Words(n) => j += n,
                             Opt::Shell(s) => {
                                 shell_string = s;
@@ -2506,7 +3047,16 @@ fn unwrap_reading_steps(
             }
             "env" => {
                 let c = cache.as_deref_mut().unwrap_or(&mut local_cache);
-                let scan = scan_env(&mut a, 1, mask, &mut choices, &mut step_unknown, depth, c);
+                let scan = scan_env(
+                    &mut a,
+                    1,
+                    mask,
+                    &mut choices,
+                    &mut step_unknown,
+                    depth,
+                    c,
+                    m,
+                );
                 *unbounded |= scan.unbounded;
                 scan.cmd_index.min(a.len())
             }
@@ -2529,6 +3079,9 @@ fn unwrap_reading_steps(
             a.clear();
             break;
         }
+        if spent(m, a.len()) {
+            break;
+        }
         a.drain(..n);
     }
     (a, unknown, choices)
@@ -2537,7 +3090,9 @@ fn unwrap_reading_steps(
 /// The flag letters of an `env` cluster before its first value letter are
 /// all known (`-i`, `-0`, `-v`).
 fn env_flags_ok(w: &str) -> bool {
-    w[1..]
+    // callers pass an option, whose first byte is the one-byte `-`
+    w.get(1..)
+        .unwrap_or("")
         .chars()
         .take_while(|c| !matches!(c, 'u' | 'C' | 'P' | 'a' | 'S'))
         .all(|c| matches!(c, 'i' | '0' | 'v'))
@@ -2547,37 +3102,54 @@ fn env_flags_ok(w: &str) -> bool {
 /// first letter that takes a value (`u`, `C`, `P`, `a`, `S`) and the rest of
 /// the word after it (its value, or empty when the value is the next word).
 /// `None` when every letter is a flag (or the word isn't a cluster).
-fn env_cluster(w: &str) -> Option<(char, String)> {
+fn env_cluster(w: &str, m: &mut ComputeBudget) -> Option<(char, String)> {
     let flags = w.strip_prefix('-')?;
     if flags.is_empty() || flags.starts_with('-') {
+        return None;
+    }
+    if spent(m, flags.len()) || spent_alloc(m, flags.len().saturating_mul(4)) {
         return None;
     }
     let cs: Vec<char> = flags.chars().collect();
     let k = cs
         .iter()
         .position(|c| matches!(c, 'u' | 'C' | 'P' | 'a' | 'S'))?;
-    Some((cs[k], cs[k + 1..].iter().collect()))
+    Some((cs[k], collect_chars(&cs, k + 1, cs.len(), m)))
 }
 
 /// Splits a string into words the way a shell would (quotes, escapes);
 /// assignments stay words. Used for `env -S`.
-fn split_words(text: &str, depth: u8, cache: &mut LexCache) -> (Vec<String>, bool) {
-    let l = lex_depth_cached(text, depth, cache);
+fn split_words(
+    text: &str,
+    depth: u8,
+    cache: &mut LexCache,
+    m: &mut ComputeBudget,
+) -> (Vec<String>, bool) {
+    let l = lex_depth_cached(text, depth, cache, m);
     if depth > MAX_DEPTH {
+        if spent_alloc(m, text.len().saturating_mul(2)) {
+            return (vec![], true);
+        }
         return (text.split_whitespace().map(str::to_string).collect(), true);
     }
     let words = match l.units.iter().find(|u| !u.derived) {
         Some(u) => {
-            let mut w: Vec<String> = u
-                .seg
-                .assignments
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            w.extend(u.seg.argv.iter().cloned());
+            let mut w: Vec<String> = vec![];
+            for (k, v) in &u.seg.assignments {
+                if spent_alloc(m, k.len() + v.len() + 1) {
+                    return (vec![], false);
+                }
+                w.push(format!("{k}={v}"));
+            }
+            w.extend(own_vec(&u.seg.argv, m));
             w
         }
-        None => text.split_whitespace().map(str::to_string).collect(),
+        None => {
+            if spent_alloc(m, text.len().saturating_mul(2)) {
+                return (vec![], false);
+            }
+            text.split_whitespace().map(str::to_string).collect()
+        }
     };
     (words, false)
 }
@@ -2592,8 +3164,8 @@ pub(super) const SHELLS: &[&str] = &[
 ];
 
 /// A shell by name, or by the variables that hold one (`$SHELL`, `$BASH`).
-pub fn is_shell(cmd: &str) -> bool {
-    SHELLS.contains(&base(cmd))
+pub(super) fn is_shell(cmd: &str, m: &mut ComputeBudget) -> bool {
+    SHELLS.contains(&&*base(cmd, m))
         || matches!(
             cmd,
             "$SHELL" | "${SHELL}" | "$BASH" | "${BASH}" | "$0" | "${0}"
@@ -2604,11 +3176,14 @@ pub fn is_shell(cmd: &str) -> bool {
 /// `s$(echo h)`, `` `which bash` ``, `s${E}h`), which may be one. Used where
 /// text is handed to the command as a script (here-docs, `-c` payloads); a
 /// pipe into `$PAGER` is not read as code unless it says `-s` or `-`.
-pub fn maybe_shell(cmd: &str) -> bool {
-    is_shell(cmd) || has_substitution_or_var(cmd)
+pub(super) fn maybe_shell(cmd: &str, m: &mut ComputeBudget) -> bool {
+    is_shell(cmd, m) || has_substitution_or_var(cmd, m)
 }
 
-fn has_substitution_or_var(w: &str) -> bool {
+fn has_substitution_or_var(w: &str, m: &mut ComputeBudget) -> bool {
+    if spent(m, w.len()) {
+        return false;
+    }
     w.contains('$') || w.contains('`')
 }
 
@@ -2647,7 +3222,10 @@ pub(super) const COMMAND_RUNNERS: &[&str] = &[
 ];
 
 /// A word holding a command substitution.
-pub fn has_command_substitution(w: &str) -> bool {
+pub(super) fn has_command_substitution(w: &str, m: &mut ComputeBudget) -> bool {
+    if spent(m, w.len()) {
+        return false;
+    }
     w.contains("$(") || w.contains('`')
 }
 
@@ -2658,20 +3236,28 @@ pub fn has_command_substitution(w: &str) -> bool {
 /// `None` when it may be anything (`s$(echo h)`, `$(x)/bin/$Y`, `$(x)/bin/s*`,
 /// known output with a space that splits into more words): the caller then
 /// reads it as a shell.
-pub fn substituted_program(w: &str) -> Option<String> {
+pub(super) fn substituted_program(w: &str, m: &mut ComputeBudget) -> Option<String> {
     let mut cache = LexCache::default();
-    substituted_program_at(w, 0, &mut cache)
+    substituted_program_at(w, 0, &mut cache, m)
 }
 
-fn substituted_program_at(w: &str, depth: u8, cache: &mut LexCache) -> Option<String> {
-    if !has_command_substitution(w) || depth >= MAX_DEPTH {
+fn substituted_program_at(
+    w: &str,
+    depth: u8,
+    cache: &mut LexCache,
+    m: &mut ComputeBudget,
+) -> Option<String> {
+    if !has_command_substitution(w, m) || depth >= MAX_DEPTH {
         return None;
     }
-    let bodies = find_substitutions(w);
+    let bodies = find_substitutions(w, m);
     let mut outputs: Vec<String> = vec![];
     for body in &bodies {
-        for t in output_texts(body, depth, cache) {
-            let t = t.trim().to_string();
+        for t in output_texts(body, depth, cache, m) {
+            if spent(m, t.len()) {
+                return None;
+            }
+            let t = own(t.trim(), m);
             // output that splits into words picks the program itself
             if t.chars().any(char::is_whitespace) {
                 return None;
@@ -2679,13 +3265,16 @@ fn substituted_program_at(w: &str, depth: u8, cache: &mut LexCache) -> Option<St
             outputs.push(t);
         }
     }
+    if spent(m, w.len()) || spent_alloc(m, w.len()) {
+        return None;
+    }
     let unquoted: String = w.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
     let literal_name = |n: &str| {
         !n.is_empty()
             && n.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/'))
     };
-    let last_of = |n: &str| n.rsplit('/').next().unwrap_or(n).to_string();
+    let last_of = |n: &str, m: &mut ComputeBudget| own(n.rsplit('/').next().unwrap_or(n), m);
     // `$(brew --prefix)/bin/jq`: a literal program after the last `/`
     if let Some((_, last)) = unquoted.rsplit_once('/')
         && !last.contains('\\')
@@ -2693,7 +3282,7 @@ fn substituted_program_at(w: &str, depth: u8, cache: &mut LexCache) -> Option<St
         && !unquoted.ends_with(')')
         && !unquoted.ends_with('`')
     {
-        return Some(last.to_string());
+        return Some(own(last, m));
     }
     let whole = unquoted
         .strip_prefix("$(")
@@ -2711,13 +3300,13 @@ fn substituted_program_at(w: &str, depth: u8, cache: &mut LexCache) -> Option<St
             _ => None,
         };
         if let Some(n) = name {
-            return literal_name(n).then(|| last_of(n));
+            return literal_name(n).then(|| last_of(n, m));
         }
         // `$(echo node)`: one known word
         if let [one] = outputs.as_slice()
             && literal_name(one)
         {
-            return Some(last_of(one));
+            return Some(last_of(one, m));
         }
     }
     None
@@ -2725,13 +3314,16 @@ fn substituted_program_at(w: &str, depth: u8, cache: &mut LexCache) -> Option<St
 
 /// Commands that run their standard input as a script of commands without
 /// being a shell: `at`, `batch`, `crontab -`, `make -f -`, `script`.
-pub fn reads_stdin_as_script(eff: &[String]) -> bool {
+pub(super) fn reads_stdin_as_script(eff: &[String], m: &mut ComputeBudget) -> bool {
     let Some(first) = eff.first() else {
         return false;
     };
     let args = &eff[1..];
+    if spent(m, strings_bytes(args)) {
+        return false;
+    }
     let stdin = |w: &str| matches!(w, "-" | "/dev/stdin" | "/dev/fd/0");
-    match base(first) {
+    match &*base(first, m) {
         // with `-f FILE` the job comes from the file, but a body given on
         // stdin is still read as one (it costs nothing to check)
         "at" | "batch" => true,
@@ -2813,8 +3405,12 @@ pub fn reads_stdin_as_script(eff: &[String]) -> bool {
 
 /// The commands of a crontab: each line without its five schedule fields
 /// (or its `@reboot`-style word); variable lines and comments dropped.
-fn crontab_commands(text: &str) -> String {
+fn crontab_commands(text: &str, m: &mut ComputeBudget) -> String {
     let mut out = String::new();
+    // §8: each line is rescanned once per schedule field; charged as it is
+    if spent(m, text.len().saturating_mul(6)) || spent_alloc(m, text.len() + 1) {
+        return out;
+    }
     for line in text.lines() {
         let l = line.trim_start();
         if l.is_empty() || l.starts_with('#') {
@@ -2846,7 +3442,17 @@ const MAX_PAD: usize = 256;
 /// `echo -e`, zsh's and dash's `echo`, `printf` formats and `%b` do.
 /// `octal0`: octal is `\0NNN` (echo, `%b`) rather than `\NNN` (a format).
 /// Returns the index after the escape, or `None` for `\c` (output stops).
-fn unescape_one(cs: &[char], i: usize, octal0: bool, out: &mut String) -> Option<usize> {
+pub(super) fn unescape_one(
+    cs: &[char],
+    i: usize,
+    octal0: bool,
+    out: &mut String,
+    m: &mut ComputeBudget,
+) -> Option<usize> {
+    // at most nine chars read and two pushed
+    if spent(m, 9) || spent_alloc(m, 8) {
+        return None;
+    }
     let Some(&c) = cs.get(i) else {
         out.push('\\');
         return Some(i);
@@ -2930,12 +3536,18 @@ fn unescape_one(cs: &[char], i: usize, octal0: bool, out: &mut String) -> Option
 }
 
 /// `s` with every escape decoded; `false` when a `\c` stopped the output.
-fn unescape_to(s: &str, octal0: bool, out: &mut String) -> bool {
+pub(super) fn unescape_to(s: &str, octal0: bool, out: &mut String, m: &mut ComputeBudget) -> bool {
+    if spent(m, s.len()) || spent_alloc(m, s.len().saturating_mul(4)) {
+        return false;
+    }
     let cs: Vec<char> = s.chars().collect();
     let mut i = 0;
     while i < cs.len() {
+        if spent(m, 1) || spent_alloc(m, 4) {
+            return false;
+        }
         if cs[i] == '\\' {
-            match unescape_one(&cs, i + 1, octal0, out) {
+            match unescape_one(&cs, i + 1, octal0, out, m) {
                 Some(n) => i = n,
                 None => return false,
             }
@@ -2950,18 +3562,29 @@ fn unescape_to(s: &str, octal0: bool, out: &mut String) -> bool {
 /// What `printf FORMAT ARGS…` prints: the format is reused while arguments
 /// remain; a conversion with no argument left prints nothing (or `0`);
 /// width, precision (`*` takes an argument), `%c` and `%b` are applied.
-fn format_printf(fmt: &str, args: &[String], b_octal0: bool) -> String {
-    let cs: Vec<char> = fmt.chars().collect();
+pub(super) fn format_printf(
+    fmt: &str,
+    args: &[String],
+    b_octal0: bool,
+    m: &mut ComputeBudget,
+) -> String {
     let mut out = String::new();
+    if spent(m, fmt.len()) || spent_alloc(m, fmt.len().saturating_mul(4)) {
+        return out;
+    }
+    let cs: Vec<char> = fmt.chars().collect();
     let mut idx = 0usize;
     let mut used_positional = false;
     loop {
         let before = idx;
         let mut i = 0;
         while i < cs.len() {
+            if spent(m, 1) || spent_alloc(m, 4) {
+                return out;
+            }
             let c = cs[i];
             if c == '\\' {
-                match unescape_one(&cs, i + 1, false, &mut out) {
+                match unescape_one(&cs, i + 1, false, &mut out, m) {
                     Some(n) => i = n,
                     None => return out,
                 }
@@ -2982,6 +3605,9 @@ fn format_printf(fmt: &str, args: &[String], b_octal0: bool) -> String {
             // format is then not reused (re-review blocker 5)
             let mut digits = 0;
             while cs.get(i + digits).is_some_and(|c| c.is_ascii_digit()) {
+                if spent(m, 1) {
+                    return out;
+                }
                 digits += 1;
             }
             let positional: Option<usize> = (digits > 0 && cs.get(i + digits) == Some(&'$'))
@@ -3004,11 +3630,18 @@ fn format_printf(fmt: &str, args: &[String], b_octal0: bool) -> String {
             let mut left = false;
             while let Some(&f) = cs.get(i) {
                 if matches!(f, '-' | '+' | ' ' | '#' | '0' | '\'') {
+                    if spent(m, 1) {
+                        return out;
+                    }
                     left |= f == '-';
                     i += 1;
                 } else {
                     break;
                 }
+            }
+            // a number is at most the rest of the format; charged up front
+            if spent(m, cs.len().saturating_sub(i).saturating_mul(2)) {
+                return out;
             }
             let number = |i: &mut usize, next_arg: &mut dyn FnMut() -> Option<String>| {
                 if cs.get(*i) == Some(&'*') {
@@ -3027,6 +3660,12 @@ fn format_printf(fmt: &str, args: &[String], b_octal0: bool) -> String {
                 }
                 v
             };
+            // the arguments a conversion may copy (`*` width and precision,
+            // and the converted one)
+            let arg_bytes = args.iter().map(String::len).max().unwrap_or(0);
+            if spent_alloc(m, arg_bytes.saturating_mul(3)) {
+                return out;
+            }
             let width = number(&mut i, &mut next_arg);
             let precision = if cs.get(i) == Some(&'.') {
                 i += 1;
@@ -3035,32 +3674,53 @@ fn format_printf(fmt: &str, args: &[String], b_octal0: bool) -> String {
                 None
             };
             while matches!(cs.get(i), Some('h' | 'l' | 'L' | 'q' | 'j' | 'z' | 't')) {
+                if spent(m, 1) {
+                    return out;
+                }
                 i += 1;
             }
             let conv = cs.get(i).copied();
             i += 1;
             let arg = next_arg();
+            let arg_len = arg.as_deref().map_or(1, str::len);
+            if spent(m, arg_len)
+                || spent_alloc(m, arg_len.saturating_mul(4).saturating_add(MAX_PAD))
+            {
+                return out;
+            }
             let mut piece = String::new();
             let mut stop = false;
             match conv {
                 Some('s') => piece.push_str(arg.as_deref().unwrap_or("")),
                 Some('b') => {
-                    stop = !unescape_to(arg.as_deref().unwrap_or(""), b_octal0, &mut piece);
+                    stop = !unescape_to(arg.as_deref().unwrap_or(""), b_octal0, &mut piece, m);
                 }
                 Some('c') => piece.extend(arg.as_deref().unwrap_or("").chars().next()),
                 Some(_) => piece.push_str(arg.as_deref().unwrap_or("0")),
                 None => {}
             }
             if let (Some(p), Some('s' | 'b')) = (precision, conv) {
+                if spent(m, piece.len()) || spent_alloc(m, piece.len()) {
+                    return out;
+                }
                 piece = piece.chars().take(p.max(0) as usize).collect();
             }
             if let Some(w) = width {
                 let (w, left) = (w.unsigned_abs() as usize, left || w < 0);
+                if spent(m, piece.len()) {
+                    return out;
+                }
                 let n = piece.chars().count();
                 if w > n && w <= MAX_PAD {
+                    if spent_alloc(m, piece.len() + 2 * w) {
+                        return out;
+                    }
                     let pad = " ".repeat(w - n);
                     piece = if left { piece + &pad } else { pad + &piece };
                 }
+            }
+            if spent(m, piece.len()) || spent_alloc(m, piece.len()) {
+                return out;
             }
             out.push_str(&piece);
             if stop {
@@ -3077,15 +3737,18 @@ fn format_printf(fmt: &str, args: &[String], b_octal0: bool) -> String {
 /// The text `echo`, `printf` or `yes` writes, in every reading a shell might
 /// give it (escapes decoded or not, either octal form). Nothing for other
 /// commands.
-fn echo_printf_texts(eff: &[String], texts: &mut Vec<String>) {
+pub(super) fn echo_printf_texts(eff: &[String], texts: &mut Vec<String>, m: &mut ComputeBudget) {
     let Some(first) = eff.first() else {
         return;
     };
-    match base(first) {
+    match &*base(first, m) {
         "echo" => {
             let mut j = 1;
             while j < eff.len() {
                 let w = eff[j].as_str();
+                if spent(m, w.len()) {
+                    return;
+                }
                 if w.starts_with('-')
                     && w.len() > 1
                     && w[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
@@ -3096,10 +3759,17 @@ fn echo_printf_texts(eff: &[String], texts: &mut Vec<String>) {
                 }
             }
             if j < eff.len() {
+                let bytes = strings_bytes(&eff[j..]);
+                if spent_alloc(m, bytes) {
+                    return;
+                }
                 let joined = eff[j..].join(" ");
                 for octal0 in [true, false] {
                     let mut unesc = String::new();
-                    unescape_to(&joined, octal0, &mut unesc);
+                    unescape_to(&joined, octal0, &mut unesc, m);
+                    if spent(m, joined.len()) {
+                        return;
+                    }
                     if unesc != joined {
                         texts.push(unesc);
                     }
@@ -3110,6 +3780,9 @@ fn echo_printf_texts(eff: &[String], texts: &mut Vec<String>) {
         "printf" => {
             let mut j = 1;
             while j < eff.len() {
+                if spent(m, 1) {
+                    return;
+                }
                 let w = eff[j].as_str();
                 if w == "--" {
                     j += 1;
@@ -3123,15 +3796,22 @@ fn echo_printf_texts(eff: &[String], texts: &mut Vec<String>) {
             if j < eff.len() {
                 let rest = &eff[j..];
                 for b_octal0 in [true, false] {
-                    texts.push(format_printf(&rest[0], &rest[1..], b_octal0));
+                    let t = format_printf(&rest[0], &rest[1..], b_octal0, m);
+                    texts.push(t);
                 }
                 if rest.len() > 1 {
+                    if spent_alloc(m, strings_bytes(&rest[1..])) {
+                        return;
+                    }
                     texts.push(rest[1..].join(" "));
                 }
             }
         }
         "yes" => {
             let t = if eff.len() > 1 {
+                if spent_alloc(m, strings_bytes(&eff[1..])) {
+                    return;
+                }
                 eff[1..].join(" ")
             } else {
                 "y".to_string()
@@ -3146,11 +3826,11 @@ fn echo_printf_texts(eff: &[String], texts: &mut Vec<String>) {
 /// it (`echo`, `printf`, `yes`, here-docs and here-strings), for a `$(…)`
 /// whose output is run as code (`sh -c "$(…)"`, `eval $(…)`, `$(…)` as the
 /// command word).
-fn output_texts(body: &str, depth: u8, cache: &mut LexCache) -> Vec<String> {
-    let l = lex_depth_cached(body, depth + 1, cache);
-    let mut texts = l.stdin_texts.clone();
+fn output_texts(body: &str, depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> Vec<String> {
+    let l = lex_depth_cached(body, depth + 1, cache, m);
+    let mut texts = own_vec(&l.stdin_texts, m);
     for u in &l.units {
-        echo_printf_texts(&u.eff, &mut texts);
+        echo_printf_texts(&u.eff, &mut texts, m);
     }
     texts
 }
@@ -3158,21 +3838,25 @@ fn output_texts(body: &str, depth: u8, cache: &mut LexCache) -> Vec<String> {
 /// The strings a shell or `eval` will run: a shell's `-c` string, fish's
 /// `-C`/`--init-command`, `eval`'s arguments. Options that take a value
 /// (`--rcfile F`, `--emulate sh`, `-o pipefail`) are skipped.
-fn payloads_of(eff: &[String]) -> Vec<String> {
+fn payloads_of(eff: &[String], m: &mut ComputeBudget) -> Vec<String> {
     let mut out = vec![];
     let Some(f) = eff.first() else {
         return out;
     };
-    let first = base(f);
-    if maybe_shell(f) {
+    let first = base(f, m);
+    if maybe_shell(f, m) {
         let mut has_c = false;
         let mut j = 1;
         while j < eff.len() {
             let w = &eff[j];
+            if spent(m, w.len()) {
+                return out;
+            }
             if w == "--" {
                 j += 1;
                 break;
             }
+            // `w` starts with the one-byte `-`, so `w[1..]` is a char boundary
             if (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('c'))
                 || w == "--command"
             {
@@ -3184,12 +3868,12 @@ fn payloads_of(eff: &[String]) -> Vec<String> {
                 .strip_prefix("--command=")
                 .or_else(|| w.strip_prefix("--init-command="))
             {
-                out.push(rest.to_string());
+                out.push(own(rest, m));
                 j += 1;
                 continue;
             }
             if matches!(w.as_str(), "-C" | "--init-command") {
-                out.extend(eff.get(j + 1).cloned());
+                out.extend(eff.get(j + 1).map(|v| own(v, m)));
                 j += 2;
                 continue;
             }
@@ -3207,11 +3891,11 @@ fn payloads_of(eff: &[String]) -> Vec<String> {
             break;
         }
         if has_c {
-            out.extend(eff.get(j).cloned());
+            out.extend(eff.get(j).map(|v| own(v, m)));
         }
         // and as the shell reads its options (`-eo pipefail -c CODE`: K3)
-        for code in shell_c_codes(eff) {
-            if !out.contains(&code) {
+        for code in shell_c_codes(eff, m) {
+            if !contains_str(&out, &code, m) {
                 out.push(code);
             }
         }
@@ -3221,7 +3905,7 @@ fn payloads_of(eff: &[String]) -> Vec<String> {
         } else {
             &eff[1..]
         };
-        if !args.is_empty() {
+        if !args.is_empty() && !spent_alloc(m, strings_bytes(args)) {
             out.push(args.join(" "));
         }
     }
@@ -3232,7 +3916,7 @@ fn payloads_of(eff: &[String]) -> Vec<String> {
 /// text (`cd DIR && CMD…` for `-C`), so its words are checked as paths too.
 /// GNU `env`'s long options, by name or unambiguous prefix (`--chd` is
 /// `--chdir`), keeping a `=value`; `None` for one it doesn't know.
-fn env_long(w: &str) -> Option<String> {
+fn env_long(w: &str, m: &mut ComputeBudget) -> Option<String> {
     const LONGS: &[&str] = &[
         "--ignore-environment",
         "--null",
@@ -3248,6 +3932,9 @@ fn env_long(w: &str) -> Option<String> {
         "--help",
         "--version",
     ];
+    if spent(m, w.len().saturating_mul(LONGS.len())) || spent_alloc(m, w.len() + 24) {
+        return None;
+    }
     let (name, val) = match w.split_once('=') {
         Some((n, v)) => (n, Some(v)),
         None => (w, None),
@@ -3281,6 +3968,7 @@ struct EnvScan {
 /// Scans `env` options starting at `start`, reading unknown long and short
 /// options both as flags and as taking a value (controlled by `mask`/`choices`)
 /// and splicing `-S`/`--split-string` words into `a` (M1-18, K1).
+#[allow(clippy::too_many_arguments)]
 fn scan_env(
     a: &mut Vec<String>,
     start: usize,
@@ -3289,6 +3977,7 @@ fn scan_env(
     unknown: &mut bool,
     depth: u8,
     cache: &mut LexCache,
+    m: &mut ComputeBudget,
 ) -> EnvScan {
     let mut pick = || {
         let bit = *choices < 32 && (mask >> *choices) & 1 == 1;
@@ -3301,25 +3990,31 @@ fn scan_env(
     let mut unbounded = false;
     let mut j = start;
     while j < a.len() {
+        if spent(m, 1) {
+            break;
+        }
         // `--chd`, `--spl`, `--arg`: GNU prefixes (round 8 blocker 1)
         if a[j].starts_with("--")
-            && let Some(full) = env_long(&a[j])
+            && let Some(full) = env_long(&a[j], m)
         {
             a[j] = full;
         }
         let w = a[j].as_str();
+        if spent(m, w.len()) {
+            break;
+        }
         if w == "--" {
             j += 1;
             break;
         }
-        let cluster = env_cluster(w);
+        let cluster = env_cluster(w, m);
         if matches!(w, "--unset" | "--chdir" | "--argv0") {
             if w == "--chdir" {
-                chdir = a.get(j + 1).cloned();
+                chdir = a.get(j + 1).map(|v| own(v, m));
             }
             j += 2;
         } else if let Some(d) = w.strip_prefix("--chdir=") {
-            chdir = Some(d.to_string());
+            chdir = Some(own(d, m));
             j += 1;
         } else if w == "-" {
             // `env -`: the same as `-i`
@@ -3343,22 +4038,25 @@ fn scan_env(
             };
             let (text, width) =
                 if w == "--split-string" || (!w.starts_with("--") && after_s.is_empty()) {
-                    (a.get(j + 1).cloned(), 2)
+                    (a.get(j + 1).map(|v| own(v, m)), 2)
                 } else if let Some(v) = w.strip_prefix("--split-string=") {
-                    (Some(v.to_string()), 1)
+                    (Some(own(v, m)), 1)
                 } else {
                     (Some(after_s), 1)
                 };
             if let Some(text) = text {
-                split_texts.push(text.clone());
+                split_texts.push(own(&text, m));
                 if splices < 16 {
                     splices += 1;
-                    let (words, depth_exceeded) = split_words(&text, depth + 1, cache);
+                    let (words, depth_exceeded) = split_words(&text, depth + 1, cache, m);
                     if depth_exceeded {
                         *unknown = true;
                         unbounded = true;
                     }
                     let end = (j + width).min(a.len());
+                    if spent(m, a.len() + words.len()) {
+                        break;
+                    }
                     a.splice(j..end, words);
                 } else {
                     *unknown = true;
@@ -3386,7 +4084,7 @@ fn scan_env(
             if letter == 'C' {
                 if rest.is_empty() {
                     if take_two {
-                        chdir = a.get(j + 1).cloned();
+                        chdir = a.get(j + 1).map(|v| own(v, m));
                     }
                 } else {
                     chdir = Some(rest);
@@ -3440,8 +4138,13 @@ fn scan_env(
     }
 }
 
-fn push_bounded_str(out: &mut Vec<String>, val: String, unbounded: &mut bool) {
-    if out.contains(&val) {
+fn push_bounded_str(
+    out: &mut Vec<String>,
+    val: String,
+    unbounded: &mut bool,
+    m: &mut ComputeBudget,
+) {
+    if contains_str(out, &val, m) {
         return;
     }
     if out.len() < MAX_UNKNOWN_EMIT {
@@ -3451,8 +4154,13 @@ fn push_bounded_str(out: &mut Vec<String>, val: String, unbounded: &mut bool) {
     }
 }
 
-fn push_bounded_vec(out: &mut Vec<Vec<String>>, val: Vec<String>, unbounded: &mut bool) {
-    if val.is_empty() || out.contains(&val) {
+fn push_bounded_vec(
+    out: &mut Vec<Vec<String>>,
+    val: Vec<String>,
+    unbounded: &mut bool,
+    m: &mut ComputeBudget,
+) {
+    if val.is_empty() || contains_vec(out, &val, m) {
         return;
     }
     if out.len() < MAX_UNKNOWN_EMIT {
@@ -3475,80 +4183,97 @@ fn expand_unknown_env_cmd(
     mut payloads: Option<&mut Vec<String>>,
     unbounded: &mut bool,
     rec_depth: u8,
+    m: &mut ComputeBudget,
 ) {
     if rec_depth > 4 || a.len() > MAX_UNKNOWN_STARTS {
         *unbounded = true;
         return;
     }
+    if m.is_exhausted() {
+        return;
+    }
     let mut split_vals: Vec<(usize, String)> = vec![];
     let mut chdir_vals: Vec<(usize, String)> = vec![];
     if is_env {
-        for m in 1..a.len() {
-            let w = &a[m];
+        for mi in 1..a.len() {
+            let w = &a[mi];
+            if spent(m, w.len()) {
+                return;
+            }
             let long = if w.starts_with("--") {
-                env_long(w)
+                env_long(w, m)
             } else {
                 None
             };
             let lw = long.as_deref().unwrap_or(w.as_str());
             if lw == "--split-string" {
-                if let Some(v) = a.get(m + 1) {
-                    split_vals.push((m + 2, v.clone()));
+                if let Some(v) = a.get(mi + 1) {
+                    split_vals.push((mi + 2, own(v, m)));
                 }
             } else if let Some(v) = lw.strip_prefix("--split-string=") {
-                split_vals.push((m + 1, v.to_string()));
+                split_vals.push((mi + 1, own(v, m)));
             } else if lw == "--chdir" {
-                if let Some(v) = a.get(m + 1) {
-                    chdir_vals.push((m, v.clone()));
+                if let Some(v) = a.get(mi + 1) {
+                    chdir_vals.push((mi, own(v, m)));
                 }
             } else if let Some(v) = lw.strip_prefix("--chdir=") {
-                chdir_vals.push((m, v.to_string()));
+                chdir_vals.push((mi, own(v, m)));
             } else if w.starts_with('-') && !w.starts_with("--") {
+                // `w` starts with the one-byte `-`; `pos` is the byte index
+                // of a one-byte `S`/`C`, so every slice is at a char boundary
                 for (pos, _) in w[1..].match_indices('S') {
                     let after = &w[1 + pos + 1..];
                     if !after.is_empty() {
-                        split_vals.push((m + 1, after.to_string()));
-                    } else if let Some(v) = a.get(m + 1) {
-                        split_vals.push((m + 2, v.clone()));
+                        split_vals.push((mi + 1, own(after, m)));
+                    } else if let Some(v) = a.get(mi + 1) {
+                        split_vals.push((mi + 2, own(v, m)));
                     }
                 }
                 for (pos, _) in w[1..].match_indices('C') {
                     let after = &w[1 + pos + 1..];
                     if !after.is_empty() {
-                        chdir_vals.push((m, after.to_string()));
-                    } else if let Some(v) = a.get(m + 1) {
-                        chdir_vals.push((m, v.clone()));
+                        chdir_vals.push((mi, own(after, m)));
+                    } else if let Some(v) = a.get(mi + 1) {
+                        chdir_vals.push((mi, own(v, m)));
                     }
                 }
             }
         }
     }
 
-    let with_tail = |tail: usize, s: &str| -> String {
+    let with_tail = |tail: usize, s: &str, m: &mut ComputeBudget| -> String {
         if tail >= a.len() {
-            s.to_string()
+            own(s, m)
         } else {
-            let tail_words: Vec<String> = a[tail..].iter().map(|w| quote(w)).collect();
+            let tail_words: Vec<String> = a[tail..].iter().map(|w| quote(w, m)).collect();
+            if spent_alloc(m, s.len() + strings_bytes(&tail_words) + 1) {
+                return String::new();
+            }
             format!("{s} {}", tail_words.join(" "))
         }
     };
 
     for (tail, s) in &split_vals {
-        if let Some(p) = payloads.as_deref_mut() {
-            push_bounded_str(p, with_tail(*tail, s), unbounded);
+        if m.is_exhausted() {
+            return;
         }
-        let (sw, depth_exceeded) = split_words(s, depth + 1, cache);
+        if let Some(p) = payloads.as_deref_mut() {
+            let t = with_tail(*tail, s, m);
+            push_bounded_str(p, t, unbounded, m);
+        }
+        let (sw, depth_exceeded) = split_words(s, depth + 1, cache, m);
         if depth_exceeded {
             *unbounded = true;
         }
         let mut sp = sw;
-        sp.extend_from_slice(&a[*tail..]);
+        sp.extend(own_vec(&a[(*tail).min(a.len())..], m));
         if !sp.is_empty() {
             if sp.len() > MAX_UNKNOWN_STARTS {
                 *unbounded = true;
             } else {
                 if let Some(r) = readings.as_deref_mut() {
-                    push_bounded_vec(r, sp.clone(), unbounded);
+                    let c = own_vec(&sp, m);
+                    push_bounded_vec(r, c, unbounded, m);
                 }
                 if sp[0].starts_with('-') || is_assignment_word(&sp[0]) {
                     let mut wrapped = vec!["env".to_string()];
@@ -3562,9 +4287,10 @@ fn expand_unknown_env_cmd(
                         payloads.as_deref_mut(),
                         unbounded,
                         rec_depth + 1,
+                        m,
                     );
                 } else {
-                    let b0 = base(&sp[0]);
+                    let b0 = base(&sp[0], m).into_owned();
                     if b0 == "env" || b0 == "command" {
                         expand_unknown_env_cmd(
                             &sp,
@@ -3575,14 +4301,20 @@ fn expand_unknown_env_cmd(
                             payloads.as_deref_mut(),
                             unbounded,
                             rec_depth + 1,
+                            m,
                         );
-                    } else if wrapper_opts(b0).is_some() || b0 == "arch" {
+                    } else if wrapper_opts(&b0).is_some() || b0 == "arch" {
                         let mut local_unbounded = vec![];
-                        for r_sub in
-                            unwrap_readings_bounded(&sp, depth, cache, false, &mut local_unbounded)
-                        {
+                        for r_sub in unwrap_readings_bounded(
+                            &sp,
+                            depth,
+                            cache,
+                            false,
+                            &mut local_unbounded,
+                            m,
+                        ) {
                             if let Some(r) = readings.as_deref_mut() {
-                                push_bounded_vec(r, r_sub, unbounded);
+                                push_bounded_vec(r, r_sub, unbounded, m);
                             }
                         }
                         if !local_unbounded.is_empty() {
@@ -3594,46 +4326,58 @@ fn expand_unknown_env_cmd(
         }
     }
 
-    let is_script_or_flock = matches!(a.first().map(|s| base(s)), Some("script" | "flock"));
+    let is_script_or_flock = a
+        .first()
+        .is_some_and(|s| matches!(&*base(s, m), "script" | "flock"));
     if is_script_or_flock && let Some(r) = readings.as_deref_mut() {
-        for m in 1..a.len() {
-            let w = a[m].as_str();
+        for mi in 1..a.len() {
+            let w = a[mi].as_str();
+            if spent(m, w.len()) {
+                return;
+            }
             let cmd = if w == "-c"
                 || (w.starts_with("--")
                     && !w.contains('=')
                     && w.len() >= 3
                     && "--command".starts_with(w))
             {
-                a.get(m + 1).cloned()
+                a.get(mi + 1).map(|v| own(v, m))
             } else if let Some((name, val)) = w.split_once('=') {
-                (name.len() >= 3 && "--command".starts_with(name)).then(|| val.to_string())
+                (name.len() >= 3 && "--command".starts_with(name)).then(|| own(val, m))
             } else if w.starts_with('-') && !w.starts_with("--") && w.ends_with('c') {
-                a.get(m + 1).cloned()
+                a.get(mi + 1).map(|v| own(v, m))
             } else {
                 None
             };
             if let Some(c) = cmd {
-                push_bounded_vec(r, vec!["sh".into(), "-c".into(), c], unbounded);
+                push_bounded_vec(r, vec!["sh".into(), "-c".into(), c], unbounded, m);
             }
         }
     }
 
     for i in 1..a.len() {
+        if m.is_exhausted() {
+            return;
+        }
         let w = &a[i];
         if w == "--" || is_assignment_word(w) || is_option(w) {
             continue;
         }
         let cand = &a[i..];
-        let mut resolved = cand.to_vec();
-        if has_command_substitution(&resolved[0])
-            && let Some(name) = substituted_program_at(&resolved[0], depth, cache)
+        let mut resolved = own_vec(cand, m);
+        if resolved.is_empty() {
+            return;
+        }
+        if has_command_substitution(&resolved[0], m)
+            && let Some(name) = substituted_program_at(&resolved[0], depth, cache, m)
         {
             resolved[0] = name;
         }
         if let Some(r) = readings.as_deref_mut() {
-            push_bounded_vec(r, resolved.clone(), unbounded);
+            let c = own_vec(&resolved, m);
+            push_bounded_vec(r, c, unbounded, m);
         }
-        let b0 = base(&resolved[0]).to_string();
+        let b0 = base(&resolved[0], m).into_owned();
         if b0 == "env" || b0 == "command" {
             expand_unknown_env_cmd(
                 &resolved,
@@ -3644,14 +4388,15 @@ fn expand_unknown_env_cmd(
                 payloads.as_deref_mut(),
                 unbounded,
                 rec_depth + 1,
+                m,
             );
         } else if wrapper_opts(&b0).is_some() || b0 == "arch" {
             let mut local_unbounded = vec![];
             for r_sub in
-                unwrap_readings_bounded(&resolved, depth, cache, false, &mut local_unbounded)
+                unwrap_readings_bounded(&resolved, depth, cache, false, &mut local_unbounded, m)
             {
                 if let Some(r) = readings.as_deref_mut() {
-                    push_bounded_vec(r, r_sub, unbounded);
+                    push_bounded_vec(r, r_sub, unbounded, m);
                 }
             }
             if !local_unbounded.is_empty() {
@@ -3659,14 +4404,14 @@ fn expand_unknown_env_cmd(
             }
         }
         if is_env && let Some(p) = payloads.as_deref_mut() {
-            for (m, d) in &chdir_vals {
-                if *m < i {
-                    let rest: Vec<String> = cand.iter().map(|cw| quote(cw)).collect();
-                    push_bounded_str(
-                        p,
-                        format!("cd {} && {}", quote(d), rest.join(" ")),
-                        unbounded,
-                    );
+            for (mi, d) in &chdir_vals {
+                if *mi < i {
+                    let rest: Vec<String> = cand.iter().map(|cw| quote(cw, m)).collect();
+                    let qd = quote(d, m);
+                    if spent_alloc(m, qd.len() + strings_bytes(&rest) + 8) {
+                        return;
+                    }
+                    push_bounded_str(p, format!("cd {} && {}", qd, rest.join(" ")), unbounded, m);
                 }
             }
         }
@@ -3675,8 +4420,12 @@ fn expand_unknown_env_cmd(
     if is_env && let Some(p) = payloads {
         for (_, d) in &chdir_vals {
             for (tail, s) in &split_vals {
-                let cmd = with_tail(*tail, s);
-                push_bounded_str(p, format!("cd {} && {cmd}", quote(d)), unbounded);
+                let cmd = with_tail(*tail, s, m);
+                let qd = quote(d, m);
+                if spent_alloc(m, qd.len() + cmd.len() + 8) {
+                    return;
+                }
+                push_bounded_str(p, format!("cd {qd} && {cmd}"), unbounded, m);
             }
         }
     }
@@ -3688,45 +4437,64 @@ fn env_payloads_bounded(
     cache: &mut LexCache,
     piped: bool,
     unbounded_words: &mut Vec<UnboundedUnknown>,
+    m: &mut ComputeBudget,
 ) -> Vec<String> {
-    let mut out = vec![];
-    let Some(k) = argv.iter().position(|w| base(w) == "env") else {
+    let mut out: Vec<String> = vec![];
+    let Some(k) = argv.iter().position(|w| base(w, m) == "env") else {
         return out;
-    };
-    let mut push = |p: String| {
-        if !out.contains(&p) {
-            out.push(p);
-        }
     };
     let mut choices = 0u32;
     let mut mask = 0u32;
     let mut any_unknown = false;
     let mut unbounded = false;
-    let mut run_mask = |m: u32,
-                        out_push: &mut dyn FnMut(String),
-                        any_unknown: &mut bool,
-                        unbounded: &mut bool|
+    let run_mask = |mk: u32,
+                    out: &mut Vec<String>,
+                    any_unknown: &mut bool,
+                    unbounded: &mut bool,
+                    cache: &mut LexCache,
+                    m: &mut ComputeBudget|
      -> u32 {
-        let mut a = argv[k..].to_vec();
+        let mut a = own_vec(&argv[k..], m);
         let mut cur_choices = 0u32;
         let mut unknown = false;
-        let res = scan_env(&mut a, 1, m, &mut cur_choices, &mut unknown, depth, cache);
+        let res = scan_env(
+            &mut a,
+            1,
+            mk,
+            &mut cur_choices,
+            &mut unknown,
+            depth,
+            cache,
+            m,
+        );
         *any_unknown |= unknown;
         *unbounded |= res.unbounded;
         for t in res.split_texts {
-            out_push(t);
+            if !contains_str(out, &t, m) {
+                out.push(t);
+            }
         }
         if let Some(d) = res.chdir {
             let rest: Vec<String> = a[res.cmd_index.min(a.len())..]
                 .iter()
-                .map(|w| quote(w))
+                .map(|w| quote(w, m))
                 .collect();
-            out_push(format!("cd {} && {}", quote(&d), rest.join(" ")));
+            let qd = quote(&d, m);
+            if spent_alloc(m, qd.len() + strings_bytes(&rest) + 8) {
+                return cur_choices;
+            }
+            let p = format!("cd {} && {}", qd, rest.join(" "));
+            if !contains_str(out, &p, m) {
+                out.push(p);
+            }
         }
         cur_choices
     };
     loop {
-        let cur_choices = run_mask(mask, &mut push, &mut any_unknown, &mut unbounded);
+        if m.is_exhausted() {
+            return out;
+        }
+        let cur_choices = run_mask(mask, &mut out, &mut any_unknown, &mut unbounded, cache, m);
         choices = choices.max(cur_choices);
         mask += 1;
         if mask >= (1u32 << choices.min(4)) {
@@ -3734,7 +4502,14 @@ fn env_payloads_bounded(
         }
     }
     if choices > 4 {
-        run_mask(u32::MAX, &mut push, &mut any_unknown, &mut unbounded);
+        run_mask(
+            u32::MAX,
+            &mut out,
+            &mut any_unknown,
+            &mut unbounded,
+            cache,
+            m,
+        );
     }
     if any_unknown || unbounded {
         expand_unknown_env_cmd(
@@ -3746,10 +4521,11 @@ fn env_payloads_bounded(
             Some(&mut out),
             &mut unbounded,
             0,
+            m,
         );
         if unbounded {
             let entry = UnboundedUnknown {
-                words: argv[k..].to_vec(),
+                words: own_vec(&argv[k..], m),
                 piped,
             };
             if !unbounded_words.contains(&entry) {
@@ -3761,7 +4537,10 @@ fn env_payloads_bounded(
 }
 
 /// Single-quotes a word for re-lexing.
-fn quote(w: &str) -> String {
+fn quote(w: &str, m: &mut ComputeBudget) -> String {
+    if spent(m, w.len()) || spent_alloc(m, w.len().saturating_mul(4) + 2) {
+        return String::new();
+    }
     format!("'{}'", w.replace('\'', "'\\''"))
 }
 
@@ -3769,18 +4548,24 @@ fn quote(w: &str) -> String {
 /// Skips the leading options with a table (round 6 item 2): GNU `-H -L -P`,
 /// `-O<n>`, `-D <debug>`; BSD `-E -X -d -s -x` and `-f PATH` (a root).
 /// Without a root `find` walks `.`.
-pub fn find_roots(eff: &[String]) -> (Vec<String>, usize) {
-    let (roots, j, _) = find_roots_explicit(eff);
+pub(super) fn find_roots(eff: &[String], m: &mut ComputeBudget) -> (Vec<String>, usize) {
+    let (roots, j, _) = find_roots_explicit(eff, m);
     (roots, j)
 }
 
 /// [`find_roots`], and whether a root was written (`false`: it walks `.`,
 /// the directory it runs in).
-pub fn find_roots_explicit(eff: &[String]) -> (Vec<String>, usize, bool) {
+pub(super) fn find_roots_explicit(
+    eff: &[String],
+    m: &mut ComputeBudget,
+) -> (Vec<String>, usize, bool) {
     let mut roots = vec![];
     let mut j = 1;
     while j < eff.len() {
         let w = eff[j].as_str();
+        if spent(m, w.len()) {
+            return (roots, eff.len(), true);
+        }
         if w == "--" {
             j += 1;
             break;
@@ -3789,7 +4574,7 @@ pub fn find_roots_explicit(eff: &[String]) -> (Vec<String>, usize, bool) {
             j += 2;
         } else if w == "-f" {
             if let Some(r) = eff.get(j + 1) {
-                roots.push(r.clone());
+                roots.push(own(r, m));
             }
             j += 2;
         } else if (w.starts_with("-O") && w.len() > 2 && w[2..].chars().all(|c| c.is_ascii_digit()))
@@ -3808,7 +4593,7 @@ pub fn find_roots_explicit(eff: &[String]) -> (Vec<String>, usize, bool) {
         if (w.starts_with('-') && w != "-") || w == "!" || w == "(" {
             break;
         }
-        roots.push(eff[j].clone());
+        roots.push(own(&eff[j], m));
         j += 1;
     }
     let explicit = !roots.is_empty();
@@ -3823,32 +4608,42 @@ pub fn find_roots_explicit(eff: &[String]) -> (Vec<String>, usize, bool) {
 /// `env -C DIR …`, `eval`, a substitution) becomes units too, read the same
 /// way as for a command written on the line (M1-18, K4), and a `find` it
 /// runs is read again.
-fn find_exec_units(eff: &[String], out: &mut Lexed, level: u8, cache: &mut LexCache) {
-    let (roots, j) = find_roots(eff);
+fn find_exec_units(
+    eff: &[String],
+    out: &mut Lexed,
+    level: u8,
+    cache: &mut LexCache,
+    m: &mut ComputeBudget,
+) {
+    let (roots, j) = find_roots(eff, m);
     let mut k = j;
     while k < eff.len() {
+        if spent(m, 1) {
+            return;
+        }
         if matches!(eff[k].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
             let mut argv = vec![];
-            let mut m = k + 1;
-            while m < eff.len() && eff[m] != ";" && eff[m] != "+" {
-                argv.push(eff[m].clone());
-                m += 1;
+            let mut mi = k + 1;
+            while mi < eff.len() && eff[mi] != ";" && eff[mi] != "+" {
+                argv.push(own(&eff[mi], m));
+                mi += 1;
             }
-            k = m + 1;
+            k = mi + 1;
             if argv.is_empty() {
                 continue;
             }
             // every reading of its wrappers and substituted words (`-exec
             // $(which sudo) id`: round 8 blocker 4)
-            let mut effs = vec![unwrap_checked_at(&argv, level, cache).0];
+            let mut effs = vec![unwrap_checked_at(&argv, level, cache, m).0];
             for r in unwrap_readings_bounded(
                 &argv,
                 level,
                 cache,
                 false,
                 &mut out.unbounded_unknown_words,
+                m,
             ) {
-                if !r.is_empty() && !effs.contains(&r) {
+                if !r.is_empty() && !contains_vec(&effs, &r, m) {
                     effs.push(r);
                 }
             }
@@ -3860,8 +4655,20 @@ fn find_exec_units(eff: &[String], out: &mut Lexed, level: u8, cache: &mut LexCa
                 cache,
                 false,
                 &mut out.unbounded_unknown_words,
+                m,
             );
             for e in &effs {
+                if spent(m, 1)
+                    || spent_alloc(
+                        m,
+                        std::mem::size_of::<Unit>()
+                            + strings_bytes(&argv)
+                            + strings_bytes(e)
+                            + strings_bytes(&roots),
+                    )
+                {
+                    return;
+                }
                 out.units.push(Unit {
                     seg: Segment {
                         assignments: vec![],
@@ -3886,17 +4693,23 @@ fn find_exec_units(eff: &[String], out: &mut Lexed, level: u8, cache: &mut LexCa
                     shell_union: false,
                     alt: vec![],
                 });
-                if level < MAX_DEPTH && e.first().is_some_and(|f| base(f) == "find") {
-                    find_exec_units(e, out, level + 1, cache);
+                if level < MAX_DEPTH && e.first().is_some_and(|f| base(f, m) == "find") {
+                    find_exec_units(e, out, level + 1, cache, m);
                 }
             }
             // `find` runs it in a child: nothing it runs moves this shell
             for p in &payloads {
-                let l = lex_depth_fresh(p, level + 1, cache);
+                let l = lex_depth_fresh(p, level + 1, cache, m);
                 out.overflow |= l.overflow;
-                out.unbounded_unknown_words
-                    .extend(l.unbounded_unknown_words.iter().cloned());
+                extend_unbounded(
+                    &mut out.unbounded_unknown_words,
+                    &l.unbounded_unknown_words,
+                    m,
+                );
                 for mut u in l.units {
+                    if spent_alloc(m, std::mem::size_of::<Unit>()) {
+                        return;
+                    }
                     u.derived = true;
                     out.units.push(u);
                 }

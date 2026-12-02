@@ -1,0 +1,777 @@
+//! Unit tests of the restored `dev` matching (D-178). Expectations come from
+//! `dev`'s code at `5c4d154f` (the decoders), and from §2, §8 and §10 for
+//! the pass as a whole.
+
+use atrium_protocol::agent::ToolKind;
+
+use super::*;
+use crate::policy::model::{ComputeBudget, FoldRules, PartOutcome, ProtectedSet};
+
+fn protected() -> ProtectedSet {
+    ProtectedSet {
+        home: b"/h/u".to_vec(),
+        cwd: b"/h/u".to_vec(),
+        atrium_data_paths: vec![b"/h/u/.local/share/atrium".to_vec()],
+        folds: FoldRules::REV4,
+        ..ProtectedSet::default()
+    }
+}
+
+fn hits_with(line: &str, budget: &mut ComputeBudget) -> (Vec<&'static str>, bool) {
+    let mut out = vec![];
+    let r = check_command(
+        &[line.to_string()],
+        &[],
+        b"/h/u",
+        ToolKind::Execute,
+        &protected(),
+        &Hooks::default(),
+        budget,
+        &mut out,
+    );
+    let ids = out
+        .iter()
+        .filter_map(|p| match &p.outcome {
+            PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+            _ => None,
+        })
+        .collect();
+    (ids, r.is_err())
+}
+
+fn hits(line: &str) -> Vec<&'static str> {
+    let mut b = ComputeBudget::with_default_limits();
+    hits_with(line, &mut b).0
+}
+
+fn budget() -> ComputeBudget {
+    ComputeBudget::with_default_limits()
+}
+
+#[test]
+fn unescape_decodes_like_dev() {
+    let mut m = budget();
+    let mut out = String::new();
+    assert!(shell::unescape_to("a\\x41\\0101", true, &mut out, &mut m));
+    assert_eq!(out, "aAA");
+    let mut out = String::new();
+    // `\c` stops the output
+    assert!(!shell::unescape_to("ab\\cde", true, &mut out, &mut m));
+    assert_eq!(out, "ab");
+}
+
+#[test]
+fn printf_formats_like_dev() {
+    let mut m = budget();
+    let args = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    // the format is reused while arguments remain
+    assert_eq!(
+        shell::format_printf("%s-%s\\n", &args, true, &mut m),
+        "a-b\nc-\n"
+    );
+    let args = vec!["ab".to_string()];
+    assert_eq!(shell::format_printf("%5s", &args, true, &mut m), "   ab");
+}
+
+#[test]
+fn echo_printf_and_yes_texts_like_dev() {
+    let mut m = budget();
+    let mut texts = vec![];
+    let eff: Vec<String> = ["echo", "-e", "a\\nb"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    shell::echo_printf_texts(&eff, &mut texts, &mut m);
+    assert!(texts.iter().any(|t| t == "a\nb"));
+    assert!(texts.iter().any(|t| t == "a\\nb"));
+    let mut texts = vec![];
+    shell::echo_printf_texts(&["yes".to_string()], &mut texts, &mut m);
+    assert_eq!(texts, vec!["y".to_string()]);
+}
+
+#[test]
+fn command_words_and_payloads_hit() {
+    // §10 rows 3 and 4; `dev`'s payload readings (review 1, finding 2)
+    assert_eq!(hits("sudo id"), vec!["privilege-escalation"]);
+    assert_eq!(hits("SUDO id"), vec!["privilege-escalation"]);
+    assert_eq!(hits("/usr/bin/Sudo id"), vec!["privilege-escalation"]);
+    assert_eq!(
+        hits("sh -c 'X=\"$1\" sudo id' _ foo"),
+        vec!["privilege-escalation"]
+    );
+    assert_eq!(
+        hits("echo 'rm -rf ~' | sh"),
+        vec!["recursive-delete-outside-cwd"]
+    );
+    assert_eq!(
+        hits("script -t0 rm -rf ~/"),
+        vec!["recursive-delete-outside-cwd"]
+    );
+    assert_eq!(hits("cat ~/.ssh/id_rsa"), vec!["credential-read"]);
+}
+
+#[test]
+fn ordinary_lines_keep_devs_miss() {
+    // review 2, finding 2: `-c` code isn't stdin, a substituted program word
+    // is read as the program it names, and `&&` moves the directory
+    assert!(hits("curl -s https://example.com/x | bash -o errexit -c 'jq .'").is_empty());
+    assert!(hits("curl -s https://example.com/data.json | $(brew --prefix)/bin/jq .").is_empty());
+    assert!(hits("cd proj && cat .npmrc").is_empty());
+    assert!(hits("git diff HEAD~1").is_empty());
+    // review 2, finding 7: `dev` reads `git` as a possible writer
+    // (`MaybeWrite`), and `~/.ssh/config` is readable to anything but a
+    // known writer
+    assert!(hits("git diff --no-index ~/.ssh/config x").is_empty());
+    assert!(hits("cat ~/.ssh/config").is_empty());
+    assert_eq!(hits("cp x ~/.ssh/config"), vec!["credential-read"]);
+    // after `;` the `cd` may have failed: `dev`'s cwd union (review 2, 9)
+    assert_eq!(hits("cd proj; cat .npmrc"), vec!["credential-read"]);
+}
+
+#[test]
+fn non_ascii_input_never_panics() {
+    // review 2, finding 1
+    for line in [
+        "echo 'a\u{200b}",
+        "echo \"a\u{200b}",
+        "echo `本",
+        "echo $(本",
+        "echo \\é | cat",
+        "cat -é日本 ~/x",
+        "env -Sé 'sudo id'",
+        "script -t本 sudo id",
+    ] {
+        let _ = hits(line);
+    }
+}
+
+#[test]
+fn exhaustion_never_creates_a_hit() {
+    // §8: with every budget, a hit is either `dev`'s or absent, and a spent
+    // budget is reported
+    let line = "echo 'rm -rf ~' | sh";
+    let full = hits(line);
+    for units in [0u64, 1, 10, 100, 1_000, 10_000] {
+        let mut b = ComputeBudget::new(units, 1 << 20);
+        let (ids, exhausted) = hits_with(line, &mut b);
+        assert!(ids.iter().all(|id| full.contains(id)), "{units}: {ids:?}");
+        if ids.is_empty() && !full.is_empty() {
+            assert!(exhausted, "{units}: a miss without exhaustion");
+        }
+    }
+}
+
+#[test]
+fn mcp_strings_are_read_only_when_path_like() {
+    // review 2, finding 5: `dev` read only `path_like` strings (deny.rs:296)
+    let mut m = budget();
+    let mut out = vec![];
+    check_path_strings(
+        &["put your token in ~/.npmrc"],
+        ToolKind::Mcp,
+        &protected(),
+        &mut m,
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty());
+    check_path_strings(&["~/.npmrc"], ToolKind::Mcp, &protected(), &mut m, &mut out).unwrap();
+    assert_eq!(out.len(), 1);
+}
+
+/// Review 3, finding 9: a `Vec`'s slots and a `String`'s buffer are charged
+/// before they are allocated. 100 words need 100 `String` slots (at least
+/// 2,400 bytes) before their buffers, so a 500-byte allocation budget runs
+/// out and the words aren't all made.
+#[test]
+fn vec_and_string_growth_is_charged_first() {
+    let mut m = ComputeBudget::new(1 << 20, 500);
+    let words = deny::raw_words(&"x ".repeat(100), &mut m);
+    assert!(m.is_exhausted());
+    assert!(words.len() < 100, "{}", words.len());
+    let mut m = budget();
+    assert_eq!(deny::raw_words(&"x ".repeat(100), &mut m).len(), 100);
+}
+
+/// Review 3, findings 2 and 3, at the pass's level: the hooks the exact
+/// model gives keep a pattern operand and a quoted `?` out of `dev`'s path
+/// matching, and nothing else.
+#[test]
+fn hooks_drop_non_path_operands_and_quoted_globs() {
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.len()
+    };
+    // the exact model's facts for one unit: its argv as text, one per word
+    let unit = |argv: &[&str], words: Vec<WordHook>| {
+        let mut h = Hooks::default();
+        h.units
+            .entry(argv.iter().map(|s| s.to_string()).collect())
+            .or_default()
+            .push(0, words);
+        h
+    };
+    // per byte: `1` written quoted or escaped, `0` unquoted
+    let quoted = |flags: &str| WordHook {
+        quoted: flags.bytes().map(|b| b == b'1').collect(),
+        ..WordHook::default()
+    };
+    let plain = WordHook::default;
+    let pattern = || WordHook {
+        non_path: true,
+        ..WordHook::default()
+    };
+    let hooks = Hooks::default();
+    assert_eq!(run("grep .npmrc README.md", &hooks), 1, "dev's reading");
+    let hooks = unit(
+        &["grep", ".npmrc", "README.md"],
+        vec![plain(), pattern(), plain()],
+    );
+    assert_eq!(run("grep .npmrc README.md", &hooks), 0);
+    assert_eq!(run("cat .npmrc", &hooks), 1, "only grep's pattern");
+    // per unit (review 4, finding 3): `cat`'s `.npmrc` in `proj` is not
+    // `grep`'s pattern, and neither reads `~/.npmrc`
+    assert_eq!(
+        run("grep .npmrc README.md; cd proj && cat .npmrc", &hooks),
+        0
+    );
+    // a value attached to a flag P3 knows (review 4, finding 4)
+    let hooks = unit(
+        &["grep", "-e.npmrc", "README.md"],
+        vec![plain(), pattern(), plain()],
+    );
+    assert_eq!(run("grep -e.npmrc README.md", &hooks), 0);
+    let hooks = unit(
+        &["grep", "--regexp=.npmrc", "README.md"],
+        vec![plain(), pattern(), plain()],
+    );
+    assert_eq!(run("grep --regexp=.npmrc README.md", &hooks), 0);
+    let hooks = Hooks::default();
+    assert_eq!(run("grep -e.npmrc README.md", &hooks), 1, "dev's reading");
+    // §3 provenance per byte (review 4, finding 5)
+    assert_eq!(run("cat '.npmr?'", &hooks), 1, "dev read the glob");
+    let hooks = unit(&["cat", ".npmr?"], vec![plain(), quoted("111111")]);
+    assert_eq!(run("cat '.npmr?'", &hooks), 0);
+    let hooks = Hooks::default();
+    assert_eq!(run("cat '.npmr?'*", &hooks), 1, "dev read the glob");
+    let hooks = unit(&["cat", ".npmr?*"], vec![plain(), quoted("1111110")]);
+    assert_eq!(run("cat '.npmr?'*", &hooks), 0);
+    // the other way round: the `?` matches, the `*` must be there
+    let hooks = unit(&["cat", ".npm?c*"], vec![plain(), quoted("0000001")]);
+    assert_eq!(run("cat .npm?c'*'", &hooks), 0, "names `.npmXc*` only");
+    // review 5, finding 2: an escaped `-` in a class is a member, not a
+    // range (`[a\-z]` is `a`, `-` or `z`)
+    let hooks = Hooks::default();
+    assert_eq!(run("cat .npmr[a-z]", &hooks), 1, "a range");
+    let hooks = unit(&["cat", ".npmr[a-z]"], vec![plain(), quoted("0000000100")]);
+    assert_eq!(run("cat .npmr[a\\-z]", &hooks), 0);
+    let hooks = unit(&["cat", ".npmr[a-z]"], vec![plain(), quoted("0000000000")]);
+    assert_eq!(run("cat .npmr[a-z]", &hooks), 1, "unquoted: still a range");
+    // review 5, finding 3: a value read out of `key=value` keeps the
+    // quoting of its bytes
+    let hooks = unit(
+        &["dd", "if=.npmr?", "of=/dev/null"],
+        vec![plain(), quoted("000111111"), plain()],
+    );
+    assert_eq!(run("dd if='.npmr?' of=/dev/null", &hooks), 0);
+    let hooks = unit(
+        &["dd", "if=.npmr?", "of=/dev/null"],
+        vec![plain(), quoted("000000000"), plain()],
+    );
+    assert_eq!(run("dd if=.npmr? of=/dev/null", &hooks), 1, "unquoted");
+    // and so does an attached path-option value
+    let hooks = unit(
+        &["grep", "-f.npmr?", "x"],
+        vec![plain(), quoted("00111111"), plain()],
+    );
+    assert_eq!(run("grep -f'.npmr?' x", &hooks), 0);
+}
+
+/// Review 5, finding 1: two units with the same cooked argv keep their own
+/// facts when the exact model reads the same number of them.
+#[test]
+fn hooks_are_per_occurrence() {
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.len()
+    };
+    let word = |flags: &str| WordHook {
+        quoted: flags.bytes().map(|b| b == b'1').collect(),
+        ..WordHook::default()
+    };
+    let argv: Vec<String> = vec!["cat".into(), ".npmr?".into()];
+    let line = "cat '.npmr?'; cd proj && cat .npmr?";
+    // first `cat` quoted (a literal name), second unquoted (a glob, in proj)
+    let mut hooks = Hooks::default();
+    let u = hooks.units.entry(argv.clone()).or_default();
+    u.push(0, vec![WordHook::default(), word("111111")]);
+    u.push(0, vec![WordHook::default(), word("000000")]);
+    assert_eq!(run(line, &hooks), 0);
+    // home's `.npmrc` through the unquoted one, from home
+    let line = "cat .npmr?; cd proj && cat '.npmr?'";
+    let mut hooks = Hooks::default();
+    let u = hooks.units.entry(argv).or_default();
+    u.push(0, vec![WordHook::default(), word("000000")]);
+    u.push(0, vec![WordHook::default(), word("111111")]);
+    assert_eq!(run(line, &hooks), 1);
+}
+
+#[test]
+fn glob_tree_hits_need_established_matches() {
+    // review 4, finding 6: leading components that only look like Atrium's
+    // data folder are no hit; a match P2 established inside it is
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.len()
+    };
+    let line = "cat ~/.local/sh?re/atrium/missing";
+    assert_eq!(run(line, &Hooks::default()), 0);
+    let mut hooks = Hooks::default();
+    hooks
+        .units
+        .entry(vec![
+            "cat".to_string(),
+            "~/.local/sh?re/atrium/missing".to_string(),
+        ])
+        .or_default()
+        .push(
+            0,
+            vec![
+                WordHook::default(),
+                WordHook {
+                    matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
+                    expanded: true,
+                    ..WordHook::default()
+                },
+            ],
+        );
+    assert_eq!(run(line, &hooks), 1);
+}
+
+#[test]
+fn search_filters_hit_by_probe() {
+    // §2's footnote: `Search(paths=["~/.aws"], glob="credentia?s")` is a hit
+    let mut m = budget();
+    let mut out = vec![];
+    check_search(
+        &["~/.aws".to_string()],
+        "credentia?s",
+        true,
+        ToolKind::Search,
+        &protected(),
+        &mut m,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.len(), 1);
+}
+
+/// Review 6, findings 3 and 4: the mixed-quoting pattern keeps class
+/// ranges or gives up, and its work is linear and charged.
+#[test]
+fn mixed_patterns_keep_ranges_and_stay_linear() {
+    let reading = |text: &str, quoted: &str| {
+        let q: Vec<bool> = quoted.bytes().map(|b| b == b'1').collect();
+        deny::glob_reading(text, &q, 0, &mut budget())
+    };
+    // a quoted `-` between two members is a member: moved last
+    assert_eq!(
+        reading(".npmr[a-z]*", "00000001000"),
+        Some(deny::WordGlob::Mixed(".npmr[az-]*".to_string()))
+    );
+    // a quoted `-` next to a range's `-` may be an endpoint: not relaxed
+    assert_eq!(reading(".npmr[a--z]*", "000000010000"), None);
+    assert_eq!(reading(".npmr[a--z]*", "000000001000"), None);
+    // review 7, finding 1: no move may change a class's positional meaning
+    // - a moved leading `-` would put `!` first: negation (`['-'!a]`)
+    assert_eq!(reading(".npmr[-!a]*", "00000010000"), None);
+    // - quoted `-` and `!` only: `[!-]` would be negated
+    assert_eq!(reading(".npmr[-!]*", "0000001100"), None);
+    // - a negated class isn't translated
+    assert_eq!(reading(".npmr[!a-b]*", "000000001000"), None);
+    // - a trailing `-` would stop being last (`[ab-!]` is a range)
+    assert_eq!(reading(".npmr[!ab-]*", "000000100000"), None);
+    // - a leading `-` would stop being first (`[]-a]` is a range)
+    assert_eq!(reading(".npmr[-a]]*", "00000000100"), None);
+    // what stays the same still translates
+    assert_eq!(
+        reading(".npmr[a!z]*", "00000001000"),
+        Some(deny::WordGlob::Mixed(".npmr[az!]*".to_string()))
+    );
+    // review 8: two quoted `]` can't both lead (`[a']'']']` is not
+    // `[]]a]`, whose second `]` closes the class)
+    assert_eq!(reading("vault[a]]]", "0000000110"), None);
+    // review 10: `[.`, `[=` and `[:` inside a class aren't translated
+    // (`[c[']'[..]` was emitted as `[]c[[..]`, one class holding `c`)
+    assert_eq!(reading(".npmr[c[][..]", "0000000010000"), None);
+    assert_eq!(reading(".npmr[c[][==]*", "00000000100000"), None);
+    assert_eq!(reading(".npmr[c[][:a:]]*", "0000000010000000"), None);
+    // nor is a range with a quoted end (`[a-'z'']']`)
+    assert_eq!(reading(".npmr[a-z]]*", "000000001100"), None);
+    // review 9, finding 1: a chained range (`a-b-d`) isn't translated
+    // (`globset` reads it as `a..d`; `[]a-b-d]` would select `.npmrc`)
+    assert_eq!(reading(".npmr[a-b-d]]*", "00000000000100"), None);
+    // review 9, finding 2: each range's width is charged before it is
+    // filled; 100 ranges `0-z` are about 15,000 units, so 8,000 run out
+    let text = format!("[{}]*?", "0-z".repeat(100));
+    let mut q = vec![false; text.len()];
+    *q.last_mut().unwrap() = true;
+    let mut tight = ComputeBudget::new(8_000, 1 << 20);
+    assert_eq!(deny::glob_reading(&text, &q, 0, &mut tight), None);
+    assert!(tight.is_exhausted());
+    assert!(matches!(
+        deny::glob_reading(&text, &q, 0, &mut budget()),
+        Some(deny::WordGlob::Mixed(_))
+    ));
+    // 8,192 unclosed `[`, a quoted `-` and a `*`: linear and charged
+    let n = 8192;
+    let text = format!("{}-*", "[".repeat(n));
+    let quoted = format!("{}10", "0".repeat(n));
+    let q: Vec<bool> = quoted.bytes().map(|b| b == b'1').collect();
+    let mut m = budget();
+    let before = m.remaining_units();
+    let started = std::time::Instant::now();
+    let r = deny::glob_reading(&text, &q, 0, &mut m);
+    assert!(matches!(r, Some(deny::WordGlob::Mixed(_))));
+    // linear: a bounded number of units per byte (`spent_alloc` also
+    // charges a unit per byte allocated), not the ~33 million steps of a
+    // rescan per `[`
+    assert!(before - m.remaining_units() <= 32 * (n as u64 + 2));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // review 7, finding 2: the result is the charged buffer itself, so its
+    // storage is within what was charged for allocation
+    let mut m = budget();
+    let alloc0 = m.remaining_alloc_bytes();
+    let Some(deny::WordGlob::Mixed(s)) = deny::glob_reading(&text, &q, 0, &mut m) else {
+        panic!("mixed");
+    };
+    assert!(s.capacity() <= alloc0 - m.remaining_alloc_bytes());
+}
+
+/// Review 8: every class of up to four members built from `a`, `-`, `]`,
+/// `!`, `[`, and (review 10) `.`, `=`, `:`, each written quoted or
+/// unquoted. Whenever the pass
+/// translates one, the emitted class, as `globset` itself compiles and
+/// matches it, selects exactly the characters the written class selects as
+/// the shell reads it, over printable ASCII.
+#[test]
+fn class_translation_keeps_membership_exhaustively() {
+    // review 10: `.`, `=` and `:` too, for `[.`, `[=` and `[:`
+    const ALPHABET: &[u8] = b"a-]![.=:";
+    // the shell's reading of the written class (contents only)
+    let shell = |items: &[(u8, bool)], c: u8| -> Option<bool> {
+        // `[.`, `[=`, `[:` (any quoting) may open a collating symbol, an
+        // equivalence class or a character class: this oracle doesn't read
+        // them, so a translation of such a class fails the test (review 10)
+        if items
+            .windows(2)
+            .any(|w| w[0].0 == b'[' && matches!(w[1].0, b'.' | b'=' | b':'))
+        {
+            return None;
+        }
+        let (neg, items) = match items.first() {
+            Some((b'!' | b'^', false)) => (true, &items[1..]),
+            _ => (false, items),
+        };
+        let mut hit = false;
+        let mut k = 0;
+        while k < items.len() {
+            let x = items[k].0;
+            if k + 2 < items.len() && items[k + 1] == (b'-', false) {
+                let y = items[k + 2].0;
+                if y < x {
+                    return None;
+                }
+                hit |= (x..=y).contains(&c);
+                k += 3;
+                // a chained range: no single reading (review 9)
+                if k + 1 < items.len() && items[k] == (b'-', false) {
+                    return None;
+                }
+            } else {
+                hit |= x == c;
+                k += 1;
+            }
+        }
+        Some(hit != neg)
+    };
+    // checks one class; true when the pass translated it
+    let check = |items: &[(u8, bool)]| -> bool {
+        // one class: no unquoted `]` after the first member, which would
+        // close it there (the first after a negation counts too)
+        let first = usize::from(matches!(items[0], (b'!' | b'^', false)));
+        if items
+            .iter()
+            .enumerate()
+            .any(|(j, &(b, q))| b == b']' && !q && j > first)
+        {
+            return false;
+        }
+        let text: String = std::iter::once('[')
+            .chain(items.iter().map(|&(b, _)| char::from(b)))
+            .chain("]*".chars())
+            .collect();
+        let quoted: Vec<bool> = std::iter::once(false)
+            .chain(items.iter().map(|&(_, q)| q))
+            .chain([false, false])
+            .collect();
+        let mut m = budget();
+        let Some(deny::WordGlob::Mixed(p)) = deny::glob_reading(&text, &quoted, 0, &mut m) else {
+            return false;
+        };
+        let class = p.strip_suffix('*').expect("the trailing `*` stays");
+        let g = globset::GlobBuilder::new(class)
+            .literal_separator(true)
+            .build()
+            .unwrap_or_else(|e| panic!("{text:?} {quoted:?} -> {class:?}: {e}"))
+            .compile_matcher();
+        for ch in 0x21u8..0x7f {
+            if ch == b'/' {
+                continue;
+            }
+            let Some(want) = shell(items, ch) else {
+                panic!("{text:?} {quoted:?}: a reversed or chained range was translated");
+            };
+            assert_eq!(
+                g.is_match(char::from(ch).to_string()),
+                want,
+                "{text:?} {quoted:?} -> {class:?} on {:?}",
+                char::from(ch)
+            );
+        }
+        true
+    };
+    let mut checked = 0;
+    for len in 1..=4u32 {
+        for code in 0..(16usize).pow(len) {
+            let mut items = vec![];
+            let mut c = code;
+            for _ in 0..len {
+                items.push((ALPHABET[c % 8], (c / 8) % 2 == 1));
+                c /= 16;
+            }
+            checked += usize::from(check(&items));
+        }
+    }
+    assert!(checked > 100, "{checked}");
+    // review 9: longer classes, five to seven members, with ranges and
+    // their chains (`a-b-d`), sampled
+    const LONG: &[u8] = b"abd-]![.=:";
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut long_checked = 0;
+    for _ in 0..30_000 {
+        let len = 5 + (next() % 3) as usize;
+        let items: Vec<(u8, bool)> = (0..len)
+            .map(|_| {
+                let r = next();
+                (LONG[(r % LONG.len() as u64) as usize], (r >> 8) % 3 == 0)
+            })
+            .collect();
+        long_checked += usize::from(check(&items));
+    }
+    assert!(long_checked > 100, "{long_checked}");
+}
+
+/// Review 8's case: Atrium's data folder is `/h/u/vault]a]`. The written
+/// `vault[a']'']']` selects `vaulta`, `vault]` (twice), not that folder;
+/// the old translation `vault[]]a]` would have.
+#[test]
+fn a_quoted_bracket_class_does_not_reach_a_protected_path_with_brackets() {
+    let protected = ProtectedSet {
+        home: b"/h/u".to_vec(),
+        cwd: b"/h/u".to_vec(),
+        atrium_data_paths: vec![b"/h/u/vault]a]".to_vec()],
+        folds: FoldRules::REV4,
+        ..ProtectedSet::default()
+    };
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected,
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.iter()
+            .filter_map(|p| match &p.outcome {
+                PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut hooks = Hooks::default();
+    hooks
+        .units
+        .entry(vec!["cat".into(), "/h/u/vault[a]]]".into()])
+        .or_default()
+        .push(
+            0,
+            vec![
+                WordHook::default(),
+                WordHook {
+                    quoted: "000000000000110".bytes().map(|b| b == b'1').collect(),
+                    ..WordHook::default()
+                },
+            ],
+        );
+    assert!(run("cat /h/u/vault[a']'']']", &hooks).is_empty());
+    // the folder itself, written plainly, is still a hit
+    assert_eq!(
+        run("cat /h/u/vault]a]", &Hooks::default()),
+        vec!["atrium-self"]
+    );
+}
+
+/// Review 7, finding 3: finding the k-th of many identical units at one
+/// level is constant work, so the charge grows linearly with the units.
+#[test]
+fn occurrence_lookup_is_indexed() {
+    let used = |n: usize| {
+        let argv: Vec<String> = vec!["cat".into(), "x".into()];
+        let mut hooks = Hooks::default();
+        let u = hooks.units.entry(argv).or_default();
+        for _ in 0..n {
+            u.push(0, vec![WordHook::default(), WordHook::default()]);
+        }
+        let line = vec!["cat x"; n].join("; ");
+        let mut m = budget();
+        let before = m.remaining_units();
+        let mut out = vec![];
+        let r = check_command(
+            &[line],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &hooks,
+            &mut m,
+            &mut out,
+        );
+        assert!(r.is_ok() && out.is_empty());
+        before - m.remaining_units()
+    };
+    deny::clear_caches();
+    let (small, large) = (used(128), used(512));
+    // four times the units: about four times the work, not sixteen
+    assert!(large <= 5 * small, "{small} -> {large}");
+}
+
+/// P5 round 7 (review 6): the per-thread caches (`Core`, its probes,
+/// `glob_hit` answers, raw-text analyses, compiled globs) change no call's
+/// charges. For every budget of a sweep, a run with empty caches and a run
+/// after a full-budget run filled them give the same outcome and leave the
+/// same budget, whether the budget runs out before, during or after the
+/// work the caches hold. Every hit found is one the full budget finds
+/// (exhaustion never creates a hit), and a hit found before the budget ran
+/// out is kept.
+#[test]
+fn caches_change_no_charge_cold_or_warm() {
+    // a credential read through a glob (probes, compiled globs, `glob_hit`
+    // answers), then a write into Atrium's data
+    let line = "cat ~/.ssh/id_r?a; cat .npmr?; echo x > ~/.local/share/atrium/db";
+    let run = |units: u64, alloc: usize| {
+        let mut m = ComputeBudget::new(units, alloc);
+        let mut out = vec![];
+        let r = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &Hooks::default(),
+            &mut m,
+            &mut out,
+        );
+        (
+            format!("{out:?}"),
+            r.is_err(),
+            m.remaining_units(),
+            m.remaining_alloc_bytes(),
+            out.iter()
+                .filter_map(|p| match &p.outcome {
+                    PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let full = ComputeBudget::with_default_limits();
+    let (full_units, full_alloc) = (full.remaining_units(), full.remaining_alloc_bytes());
+    deny::clear_caches();
+    let (_, err, left_units, left_alloc, all_hits) = run(full_units, full_alloc);
+    assert!(!err);
+    assert_eq!(all_hits, vec!["credential-read", "atrium-self"]);
+    let used_units = full_units - left_units;
+    let used_alloc = full_alloc - left_alloc;
+    let mut kept_before_running_out = false;
+    let steps = 97u64;
+    let units_sweep = (0..=steps).map(|k| (used_units * k / steps, full_alloc));
+    let alloc_sweep = (0..=steps).map(|k| (full_units, (used_alloc as u64 * k / steps) as usize));
+    for (units, alloc) in units_sweep.chain(alloc_sweep) {
+        deny::clear_caches();
+        let cold = run(units, alloc);
+        // warm every cache with a full run, then the same budget again
+        let _ = run(full_units, full_alloc);
+        let warm = run(units, alloc);
+        assert_eq!(
+            cold, warm,
+            "budget ({units}, {alloc}): cold and warm differ"
+        );
+        assert!(
+            cold.4.iter().all(|h| all_hits.contains(h)),
+            "budget ({units}, {alloc}): {:?}",
+            cold.4
+        );
+        if cold.1 && !cold.4.is_empty() {
+            kept_before_running_out = true;
+        }
+    }
+    assert!(
+        kept_before_running_out,
+        "some run that ran out kept a hit found before it did"
+    );
+}

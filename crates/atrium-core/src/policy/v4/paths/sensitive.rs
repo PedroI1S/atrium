@@ -812,7 +812,23 @@ pub(crate) struct SharedSensitive {
     key_protected: Vec<Vec<u8>>,
     key_ssh_linked: Vec<Vec<u8>>,
     key_folds: FoldRules,
+    /// `matches_unlisted_equivalence`'s answers per canonical path, by
+    /// access (read, other), with what computing each charged (P5 round 6,
+    /// timing). See [`SharedSensitive::matches_unlisted_equivalence`].
+    unlisted: RefCell<UnlistedAnswers>,
 }
+
+/// Unlisted-equivalence answers by canonical path, `[read, other]`, each
+/// with what computing it charged `(answer, units, alloc bytes)`.
+type UnlistedAnswers = HashMap<Vec<u8>, [Option<(bool, u64, usize)>; 2]>;
+
+/// Per build: folder → folded component → the folder's entries whose fold
+/// equals it.
+type ListingMatches = HashMap<Vec<u8>, HashMap<Vec<u8>, Rc<[Vec<u8>]>>>;
+
+/// Unlisted-equivalence answers kept per [`SharedSensitive`] before they are
+/// dropped (a bound on memory).
+const UNLISTED_ANSWERS: usize = 8192;
 
 impl SharedSensitive {
     /// Returns an `Rc<SharedSensitive>` for `protected`, reusing the
@@ -900,6 +916,7 @@ impl SharedSensitive {
             key_protected,
             key_ssh_linked,
             key_folds: folds,
+            unlisted: RefCell::new(HashMap::new()),
         });
         LAST.with(|slot| {
             *slot.borrow_mut() = Some(Rc::clone(&built));
@@ -909,6 +926,12 @@ impl SharedSensitive {
 
     /// Convenience wrapper for tests that inspects the thread-local cache
     /// using default limits.
+    /// Forgets the kept unlisted-equivalence answers (cold/warm tests).
+    #[cfg(test)]
+    pub(crate) fn clear_unlisted(&self) {
+        self.unlisted.borrow_mut().clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn for_protected(protected: &ProtectedSet) -> Rc<Self> {
         let mut budget = ComputeBudget::with_default_limits();
@@ -956,7 +979,45 @@ impl SharedSensitive {
     /// folds (§11 item 13). Every protected name is compared component by
     /// component without allocating; the candidate's component list is charged
     /// before it is built (§8).
+    ///
+    /// The answer is a pure function of `canonical`, whether `access` writes,
+    /// and `self`'s raw paths, so it is kept per `SharedSensitive` (one per
+    /// thread and protected set) and reused (P5 round 6, timing) when the
+    /// budget can pay everything computing it charged, and then charged
+    /// exactly that; otherwise it is computed as before, so a call's charges
+    /// and where it runs out don't depend on what is kept. The lookup and
+    /// the key copy a miss stores are charged first, hit or miss.
     pub(crate) fn matches_unlisted_equivalence(
+        &self,
+        canonical: &[u8],
+        access: AccessMode,
+        budget: &mut ComputeBudget,
+    ) -> Result<bool, Exhausted> {
+        budget.charge(canonical.len() as u64 + 1)?;
+        budget.charge_alloc(canonical.len() + 64)?;
+        let slot = usize::from(access != AccessMode::Read);
+        let kept = self.unlisted.borrow().get(canonical).and_then(|a| a[slot]);
+        if let Some((answer, units, alloc)) = kept
+            && budget.remaining_units() >= units
+            && budget.remaining_alloc_bytes() >= alloc
+        {
+            budget.charge(units)?;
+            budget.charge_alloc(alloc)?;
+            return Ok(answer);
+        }
+        let (units0, alloc0) = (budget.remaining_units(), budget.remaining_alloc_bytes());
+        let answer = self.matches_unlisted_equivalence_computed(canonical, access, budget)?;
+        let units = units0 - budget.remaining_units();
+        let alloc = alloc0 - budget.remaining_alloc_bytes();
+        let mut kept = self.unlisted.borrow_mut();
+        if kept.len() >= UNLISTED_ANSWERS {
+            kept.clear();
+        }
+        kept.entry(canonical.to_vec()).or_default()[slot] = Some((answer, units, alloc));
+        Ok(answer)
+    }
+
+    fn matches_unlisted_equivalence_computed(
         &self,
         canonical: &[u8],
         access: AccessMode,
@@ -977,10 +1038,10 @@ impl SharedSensitive {
                 }
             }
         }
+        // A folder linked from `~/.ssh` is itself protected (§11 item 17,
+        // D-145 item 3), for reads as well as writes.
         for d in &self.raw_ssh_linked {
-            if let Some(n) = comps_match_prefix_unlisted(&cand_comps, path_components(d), budget)?
-                && (cand_comps.len() > n || writes)
-            {
+            if comps_match_prefix_unlisted(&cand_comps, path_components(d), budget)?.is_some() {
                 return Ok(true);
             }
         }
@@ -1187,10 +1248,10 @@ fn hard_deny_match_parts(
             }
         }
     }
+    // A folder linked from `~/.ssh` is itself protected, for reads too
+    // (§11 item 17, D-145 item 3): `ls vault/work` is HardDeny.
     for d in ssh_linked {
-        if let Some(rest) = under_bytes(pl, d)
-            && (!rest.is_empty() || writes)
-        {
+        if under_bytes(pl, d).is_some() {
             return Some("credential-read");
         }
     }
@@ -2472,9 +2533,50 @@ pub(crate) fn applicable_gap<'p>(
 /// One cached directory entry with its listed-fold name, folded once per
 /// build (round-4 verification: re-folding every entry of `/` and `/tmp` for
 /// every protected name exhausted the allocation budget).
+///
+/// An ASCII name's listed fold is its ASCII lowercase (`push_listed_str`), so
+/// it is compared in place and keeps no folded copy (`folded: None`; P5
+/// round 6, timing: `/tmp`'s thousands of entries were copied on every
+/// call). Other names keep their fold.
 struct Listed {
     name: Vec<u8>,
-    folded: Vec<u8>,
+    folded: Option<Vec<u8>>,
+}
+
+impl Listed {
+    /// The name's listed fold equals `comp_folded` (itself a listed fold).
+    fn folds_to(&self, comp_folded: &[u8]) -> bool {
+        match &self.folded {
+            Some(f) => f.as_slice() == comp_folded,
+            None => {
+                self.name.len() == comp_folded.len()
+                    && self
+                        .name
+                        .iter()
+                        .zip(comp_folded)
+                        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            }
+        }
+    }
+
+    /// The name's listed fold starts with `prefix` (ASCII, lowercase).
+    fn fold_starts_with(&self, prefix: &[u8]) -> bool {
+        match &self.folded {
+            Some(f) => f.starts_with(prefix),
+            None => {
+                self.name.len() >= prefix.len()
+                    && self
+                        .name
+                        .iter()
+                        .zip(prefix)
+                        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            }
+        }
+    }
+
+    fn folded_len(&self) -> usize {
+        self.folded.as_ref().map_or(self.name.len(), Vec::len)
+    }
 }
 
 /// A cached directory listing: its entries, absence, or the reason it could
@@ -2554,6 +2656,15 @@ struct Collector<'r> {
     lists: IdentityLists,
     gaps: Vec<IdentityGap>,
     dir_cache: DirCache,
+    /// Per build: a listed folder's entries whose fold equals a component's,
+    /// by folder and folded component (P5 round 6, timing: every protected
+    /// root re-scanned `/` and `/tmp` for the same components). A pure
+    /// function of the cached listing, so the answer is the same.
+    matches: ListingMatches,
+    /// One aggregate set of caps for every discovery listing of the build
+    /// (P5 review 2, finding 6), apart from the caps the roots are recorded
+    /// with, so a huge folder can't use those up.
+    listing_caps: FsCaps,
 }
 
 /// Maps a resolver failure that is not absence to the Unread reason it
@@ -2651,7 +2762,13 @@ impl Collector<'_> {
                 )?;
                 let mut listed = Vec::with_capacity(entries.len());
                 for e in entries {
-                    let folded = fold_listed_component(&e.name, self.folds, budget)?;
+                    // reading the name to see it is ASCII
+                    budget.charge(e.name.len().max(1) as u64)?;
+                    let folded = if e.name.is_ascii() {
+                        None
+                    } else {
+                        Some(fold_listed_component(&e.name, self.folds, budget)?)
+                    };
                     listed.push(Listed {
                         name: e.name,
                         folded,
@@ -2682,8 +2799,26 @@ impl Collector<'_> {
     /// home's own components count too (round-3 finding 4); then the
     /// configured spelling itself, for equivalences the listings don't show.
     /// A folder on the way that cannot be listed may hide spellings whose
-    /// identity is unknown: an `AnyTarget` gap (D-145 rule 4), and the
-    /// configured spelling is still tried there.
+    /// identity is unknown, and the configured spelling is still tried there.
+    /// An unreadable folder is an `AnyTarget` gap (D-145 rule 4).
+    ///
+    /// A folder larger than the listing cap hides the same thing: the
+    /// builder can't establish the root's names (D-145 rule 4), so it is a
+    /// gap scoped as that rule scopes it, by the root being discovered: the
+    /// targets the root could cover, `Through(root)` when the configured
+    /// spelling exists and has an identity, `AnyTarget` for `~/.ssh` and for
+    /// a root whose identity is unknown (P5 round 4; review 3, finding 5).
+    /// So a huge folder holding Atrium's executable leaves plain writes
+    /// elsewhere ordinary (review 1, finding 1), while a huge ancestor of
+    /// `~/.ssh` keeps an unlisted `.SSH` link's targets Unread. Round 3's
+    /// `HardLinks` scope lost those, and its case-folding probe
+    /// (`same_entry_spelling`) inferred a folder's comparison rule from one
+    /// identity pair, which two hard links fake (review 3, finding 6); both
+    /// are gone.
+    ///
+    /// Every discovery listing shares one aggregate set of caps
+    /// (`listing_caps`), apart from the caps the roots are recorded with
+    /// (review 2, finding 6).
     fn folded_spellings(
         &mut self,
         abs: &[u8],
@@ -2693,30 +2828,72 @@ impl Collector<'_> {
     ) -> Result<Vec<Vec<u8>>, Exhausted> {
         budget.charge_alloc(1 + std::mem::size_of::<Vec<u8>>())?;
         let mut frontier: Vec<Vec<u8>> = vec![b"/".to_vec()];
+        let mut capped: Option<UnreadReason> = None;
         for comp in abs.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
             let comp_folded = fold_listed_component(comp, self.folds, budget)?;
             let mut next: Vec<Vec<u8>> = Vec::new();
             for dir in &frontier {
-                let listing = self.list_dir(dir, caps, budget)?;
-                let names: Vec<&[u8]> = match &listing {
+                let mut listing_caps =
+                    std::mem::replace(&mut self.listing_caps, FsCaps::with_default_limits());
+                let listing = self.list_dir(dir, &mut listing_caps, budget);
+                self.listing_caps = listing_caps;
+                let listing = listing?;
+                let names: Rc<[Vec<u8>]> = match &listing {
                     Listing::Entries(entries) => {
-                        budget.charge(2 * entries.len() as u64 + 1)?;
-                        let matches = entries.iter().filter(|l| l.folded == comp_folded).count();
-                        budget
-                            .charge_alloc(matches.saturating_mul(std::mem::size_of::<&[u8]>()))?;
-                        entries
-                            .iter()
-                            .filter(|l| l.folded == comp_folded)
-                            .map(|l| l.name.as_slice())
-                            .collect()
+                        // looking the pair up reads both keys
+                        budget.charge((dir.len() + comp_folded.len()) as u64 + 1)?;
+                        if let Some(m) = self
+                            .matches
+                            .get(dir.as_slice())
+                            .and_then(|by| by.get(comp_folded.as_slice()))
+                        {
+                            m.clone()
+                        } else {
+                            // two passes; each entry compares at most the
+                            // component's bytes (lengths must match first;
+                            // review 6, finding 6)
+                            budget.charge(
+                                (entries.len() as u64)
+                                    .saturating_mul(2 * (comp_folded.len() as u64 + 1))
+                                    .saturating_add(1),
+                            )?;
+                            let (count, bytes) = entries
+                                .iter()
+                                .filter(|l| l.folds_to(&comp_folded))
+                                .fold((0usize, 0usize), |(n, b), l| (n + 1, b + l.name.len()));
+                            budget.charge_alloc(
+                                count
+                                    .saturating_mul(std::mem::size_of::<Vec<u8>>())
+                                    .saturating_add(bytes)
+                                    .saturating_add(dir.len() + comp_folded.len() + 128),
+                            )?;
+                            let m: Rc<[Vec<u8>]> = entries
+                                .iter()
+                                .filter(|l| l.folds_to(&comp_folded))
+                                .map(|l| l.name.clone())
+                                .collect();
+                            self.matches
+                                .entry(dir.clone())
+                                .or_default()
+                                .insert(comp_folded.clone(), m.clone());
+                            m
+                        }
                     }
                     Listing::Absent => continue,
                     Listing::Failed(reason) => {
-                        self.gap(reason.clone(), GapScope::AnyTarget, write_only, budget)?;
-                        vec![comp]
+                        if matches!(reason, UnreadReason::WalkCapReached(_)) {
+                            if capped.is_none() {
+                                budget.charge_alloc(unread_reason_alloc_bytes(reason))?;
+                                capped = Some(reason.clone());
+                            }
+                        } else {
+                            self.gap(reason.clone(), GapScope::AnyTarget, write_only, budget)?;
+                        }
+                        budget.charge_alloc(comp.len() + 64)?;
+                        Rc::from(vec![comp.to_vec()])
                     }
                 };
-                for name in names {
+                for name in names.iter() {
                     budget.charge_alloc(dir.len() + 1 + name.len())?;
                     let cand = join_folded(dir, name);
                     budget.charge(next.len() as u64 + 1)?;
@@ -2731,14 +2908,34 @@ impl Collector<'_> {
             }
         }
         budget.charge(frontier.len() as u64 + 1)?;
-        if !frontier.iter().any(|p| p.as_slice() == abs) {
+        let mut configured_identity: Option<FileIdentity> = None;
+        if frontier.iter().any(|p| p.as_slice() == abs) {
+            if capped.is_some() {
+                match self.resolver.lstat(abs, caps, budget) {
+                    Ok(m) => configured_identity = m.identity,
+                    Err(ResolveError::Exhausted(e)) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        } else {
             match self.resolver.lstat(abs, caps, budget) {
-                Ok(_) => {
+                Ok(m) => {
+                    configured_identity = m.identity;
                     budget.charge_alloc(abs.len())?;
                     push_charged(&mut frontier, abs.to_vec(), budget)?;
                 }
                 Err(err) => self.failure(err, abs, GapScope::AnyTarget, write_only, budget)?,
             }
+        }
+        if let Some(reason) = capped {
+            // D-145 rule 4's scope for this root (`~/.ssh` is the only
+            // protected root named `.ssh`)
+            let scope = if abs.ends_with(b"/.ssh") {
+                GapScope::AnyTarget
+            } else {
+                root_scope(configured_identity)
+            };
+            self.gap(reason, scope, write_only, budget)?;
         }
         Ok(frontier)
     }
@@ -3089,6 +3286,8 @@ pub(crate) fn build_protected_set(
         lists: IdentityLists::default(),
         gaps: Vec::new(),
         dir_cache: HashMap::new(),
+        matches: HashMap::new(),
+        listing_caps: FsCaps::with_default_limits(),
     };
     let hd = ListKind::HardDeny;
 
@@ -3186,8 +3385,8 @@ pub(crate) fn build_protected_set(
             // caps) is searched, not cut at the member walk's cap (review 4,
             // finding 4).
             for entry in entries.iter() {
-                budget.charge(entry.folded.len().max(1) as u64)?;
-                if entry.folded.starts_with(pre.as_bytes()) {
+                budget.charge(entry.folded_len().max(1) as u64)?;
+                if entry.fold_starts_with(pre.as_bytes()) {
                     budget.charge_alloc(dir_path.len() + 1 + entry.name.len())?;
                     let p = join_folded(&dir_path, &entry.name);
                     c.record_root(&p, st, family, caps, budget)?;
@@ -3234,4 +3433,60 @@ pub(crate) fn lossy_lowercase_starts_with(name: &[u8], prefix: &str) -> bool {
         }
     }
     want.next().is_none()
+}
+
+#[cfg(test)]
+mod round7_cache_tests {
+    use super::*;
+
+    /// P5 round 7 (review 6): the kept unlisted-equivalence answers change
+    /// no call's charges. For every budget of a sweep, the answers and the
+    /// budget left are the same with the answers forgotten (cold) and kept
+    /// from a full-budget run (warm), including where the budget runs out
+    /// during the computation.
+    #[test]
+    fn unlisted_answers_change_no_charge_cold_or_warm() {
+        let protected = ProtectedSet {
+            home: b"/h/u".to_vec(),
+            cwd: b"/h/u".to_vec(),
+            atrium_data_paths: vec![b"/h/u/.local/share/atrium".to_vec()],
+            folds: FoldRules::REV4,
+            ..ProtectedSet::default()
+        };
+        let shared = SharedSensitive::for_protected(&protected);
+        let paths: [&[u8]; 4] = [
+            b"/h/u/.npmrc",
+            "/h/u/.\u{0430}ws/credentials".as_bytes(),
+            "/h/u/.local/sha\u{0301}re/atrium/x".as_bytes(),
+            b"/h/u/proj/readme",
+        ];
+        let run = |units: u64, alloc: usize| {
+            let mut m = ComputeBudget::new(units, alloc);
+            let answers: Vec<Result<bool, Exhausted>> = paths
+                .iter()
+                .map(|p| shared.matches_unlisted_equivalence(p, AccessMode::Read, &mut m))
+                .collect();
+            (
+                format!("{answers:?}"),
+                m.remaining_units(),
+                m.remaining_alloc_bytes(),
+            )
+        };
+        let full = ComputeBudget::with_default_limits();
+        let (fu, fa) = (full.remaining_units(), full.remaining_alloc_bytes());
+        shared.clear_unlisted();
+        let (_, left_u, left_a) = run(fu, fa);
+        let (used_u, used_a) = (fu - left_u, fa - left_a);
+        let steps = 61u64;
+        let sweep = (0..=steps)
+            .map(|k| (used_u * k / steps, fa))
+            .chain((0..=steps).map(|k| (fu, (used_a as u64 * k / steps) as usize)));
+        for (units, alloc) in sweep {
+            shared.clear_unlisted();
+            let cold = run(units, alloc);
+            let _ = run(fu, fa);
+            let warm = run(units, alloc);
+            assert_eq!(cold, warm, "budget ({units}, {alloc})");
+        }
+    }
 }

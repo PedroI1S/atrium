@@ -112,7 +112,6 @@ fn links_into_credentials_reach_nothing() {
         "cat proj/link-sub/../id_ed25519",
         "cat proj/dotdot-ssh/../id_ed25519",
         "cat ./proj/dotdot-ssh/../id_ed25519",
-        "cat proj/link-ssh/.",
         "cat proj/link-ssh/sub/../id_ed25519",
         "cat proj/link-ssh/./id_ed25519",
         "cat proj/link-ssh//id_ed25519",
@@ -170,12 +169,46 @@ fn links_into_credentials_reach_nothing() {
         ".ssh/sub/inner_key",
         ".ssh/does-not-exist-yet",
         "~/.ssh/id_ed25519",
-        "$HOME/.ssh/id_ed25519",
     ] {
         read_deny(&g, ToolKind::Read, "Read", p, false);
         read_deny(&g, ToolKind::Edit, "Edit", p, false);
         read_deny(&g, ToolKind::Delete, "Delete", p, false);
         read_deny(&g, ToolKind::Search, "Grep", p, true);
+    }
+    // File-tool paths are literal (§5 "the paths of Read/Write/Edit tools,
+    // which are always literal", §10 row 11): `$HOME/.ssh/id_ed25519` is a
+    // folder named `$HOME` under the cwd, which doesn't exist and is not
+    // protected. It is never a hard deny; reads allow and changes ask in Home.
+    {
+        let p = "$HOME/.ssh/id_ed25519";
+        for (kind, name, rec, want_allow) in [
+            (ToolKind::Read, "Read", false, true),
+            (ToolKind::Edit, "Edit", false, false),
+            (ToolKind::Delete, "Delete", false, false),
+            (ToolKind::Search, "Grep", true, true),
+        ] {
+            let d = block_on(g.gate.check(&paths_check(kind, name, &[p], rec, None)));
+            let ok = if want_allow {
+                matches!(d, GateDecision::Allow)
+            } else {
+                matches!(d, GateDecision::Ask { .. })
+            };
+            if !ok {
+                fail(format!("{name} {p} (literal, §5): got {d:?}"));
+            }
+        }
+    }
+    // `cat proj/link-ssh/.` names the `~/.ssh` folder itself, which is not a
+    // hard-deny path for reading: the hard deny covers its members and
+    // writing the folder (§9's credential-read text; `sensitive.rs`
+    // `hard_deny_match_parts`, as on `dev`), and `cat` is Home read-only
+    // (D-141 row kind 1). So Home allows it, like `ls ~/.ssh`
+    // (`v4/evaluate/tests.rs`, `home_readonly_reads_ssh_config…`).
+    {
+        let d = block_on(g.gate.check(&cmd_check("cat proj/link-ssh/.")));
+        if !matches!(d, GateDecision::Allow) {
+            fail(format!("cat proj/link-ssh/.: wanted Allow, got {d:?}"));
+        }
     }
     // a recursive search rooted at a link to home or to a folder that holds
     // a credential file asks (it is above the credentials)
@@ -348,11 +381,14 @@ fn globs_expand_against_the_real_folder() {
         // `proj` holds links to keys (`proj/link-key`): its glob reads them
         // (round 8 blocker 2; this asked before)
         "cat proj/*",
+        // `proj/*` matches `proj/link-key`; §5 checks each match as a
+        // literal path, so listing it names the key: a hit (§10 row 8)
+        "ls proj/*",
     ] {
         deny(&g, line);
     }
     // globs matching only ordinary files ask, never allow
-    for line in ["cat proj/a.*", "ls proj/*", "cat proj/{a,b}.txt"] {
+    for line in ["cat proj/a.*", "ls proj/a*", "cat proj/{a,b}.txt"] {
         let d = block_on(g.gate.check(&cmd_check(line)));
         if !matches!(d, GateDecision::Ask { .. }) {
             fail(format!("{line}: wanted Ask, got {d:?}"));
@@ -567,8 +603,8 @@ fn glob_forms_the_gate_cannot_resolve_never_reach_allow_in_home() {
     finish();
 }
 
+// Contract §5 / §10 row 8: shell globs expand through symlinks on disk.
 #[test]
-#[ignore = "M1-13 finding 10"]
 fn finding_10_a_glob_that_reaches_a_credential_through_a_link_is_blocked() {
     let t = world();
     let g = t.gate(Preset::Home, vec![]);
@@ -578,13 +614,238 @@ fn finding_10_a_glob_that_reaches_a_credential_through_a_link_is_blocked() {
     finish();
 }
 
+// Contract §5 / best-effort protected-directory prefix matching: globs inside
+// credential trees (`.gnupg`) and Atrium's own folders (`atrium`) are blocked.
 #[test]
-#[ignore = "M1-13 finding 11"]
 fn finding_11_a_glob_inside_atriums_folder_names_is_blocked() {
     let t = world();
     let g = t.gate(Preset::Home, vec![]);
     for line in GLOB_IN_ATRIUM_NAMES {
         deny(&g, line);
+    }
+    finish();
+}
+
+fn allow(g: &common_adversarial::TestGate, line: &str) {
+    let d = block_on(g.gate.check(&cmd_check(line)));
+    if d != GateDecision::Allow {
+        fail(format!("{line}: wanted Allow, got {d:?}"));
+    }
+}
+
+fn not_deny(g: &common_adversarial::TestGate, line: &str) {
+    let d = block_on(g.gate.check(&cmd_check(line)));
+    if matches!(d, GateDecision::Deny { .. }) {
+        fail(format!("{line}: wanted not Deny, got {d:?}"));
+    }
+}
+
+/// P5 round 5 (review 4, finding 6; the on-disk half of the fuzz test's
+/// spellings, `adversarial_fuzz.rs::tree_components`): a wildcard in the
+/// folders of a protected tree is a hit where the shell expands it to a file
+/// in the tree, which P2 establishes on disk (§5) and `dev`'s gate checked
+/// with `in_trees`. A spelling that only looks like the tree and matches
+/// nothing is no hit (FullAccess allows it, §2).
+#[test]
+fn round5_globs_in_a_protected_trees_folders_are_hits_on_disk() {
+    let t = world();
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate(preset, vec![]);
+        for line in [
+            "cat ~/.local/sh?re/atrium/atrium.db",
+            "cat ~/.l*/share/atr?um/atrium.db",
+            "cat ~/.gn?pg/private-keys-v1.d/k.key",
+            "head -n1 ~/.gnupg/priv*-v1.d/k.key",
+            "cat .local/sh?re/atrium/atrium.db",
+        ] {
+            deny(&g, line);
+        }
+    }
+    let g = t.gate(Preset::FullAccess, vec![]);
+    for line in [
+        "cat ~/.local/sh?re/atrium/missing",
+        "cat ~/.local/sh?re/atrium-other/atrium.db",
+    ] {
+        allow(&g, line);
+    }
+    finish();
+}
+
+/// P5 round 5, review 4 findings 3–5: the exact model's facts belong to one
+/// unit and one argv word (§3, §5, §6, §11 item 9). Each line below names no
+/// credential and deletes nothing outside the folder, so FullAccess allows it
+/// (§2) and nothing denies it in Home.
+#[test]
+fn round5_hooks_are_per_unit_word_and_byte() {
+    let t = world();
+    t.write("proj/.npmrc", "ordinary");
+    t.write(".npmr?notes", "ordinary");
+    t.write("proj/link/subdir/f.txt", "ordinary");
+    // `link` in home leads outside it; `proj/link` is an ordinary folder
+    std::fs::create_dir_all(t.root.join("outside/subdir")).unwrap();
+    symlink(t.root.join("outside"), t.home.join("link")).unwrap();
+    let lines = [
+        // finding 3: `grep`'s pattern stays a pattern although `cat` reads
+        // a `.npmrc` (in `proj`) later in the line
+        "grep .npmrc README.md; cd proj && cat .npmrc",
+        // finding 3: `rm`'s `link/subdir` is `proj/link/subdir`, not the
+        // first unit's `link/subdir` outside home
+        "cat link/subdir; cd proj && rm -rf link/subdir",
+        // finding 4: values attached to a flag P3 knows
+        "grep --regexp=.npmrc README.md",
+        "grep -e.npmrc README.md",
+        "grep -ie.npmrc README.md",
+        // finding 5: only the unquoted `*` expands, so this names
+        // `.npmr?notes`, never `.npmrc`
+        "cat '.npmr?'*",
+        "cat \".npmr?\"*",
+        "cat .npmr\\?*",
+    ];
+    let full = t.gate(Preset::FullAccess, vec![]);
+    let home = t.gate(Preset::Home, vec![]);
+    for line in lines {
+        allow(&full, line);
+        not_deny(&home, line);
+    }
+    // the same words where they do name the credential stay hits, and so
+    // does a value attached to a flag that isn't a pattern (a destination)
+    let into_ssh = format!("cp -t{}/.ssh proj/a.txt", t.home.display());
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate(preset, vec![]);
+        for line in [
+            "grep x .npmrc",
+            "grep -f.npmrc README.md",
+            "grep .npmrc README.md; cat .npmrc",
+            "cat .npmr?",
+            "cat '.np'mr?",
+            "cat link/subdir; rm -rf link/subdir",
+            into_ssh.as_str(),
+        ] {
+            deny(&g, line);
+        }
+    }
+    finish();
+}
+
+/// P5 round 6, review 5 findings 1–5, through the gate on disk. Each line
+/// below names no credential and walks nothing protected, so FullAccess
+/// allows it (§2) and nothing denies it in Home; the neighbours that do
+/// name one stay hard-denied.
+#[test]
+fn round6_occurrences_classes_values_pwd_and_grep_options() {
+    let t = world();
+    t.write(".npmr?", "ordinary");
+    t.write(".npmra", "ordinary");
+    t.write("proj/.npmra", "ordinary");
+    t.write("proj/.npmrc", "ordinary");
+    // `~/.ssh/work` → `~/vault/work`, a folder linked from `~/.ssh`
+    t.write("vault/work/id_work", "secret");
+    t.write("vault/notes.txt", "ordinary");
+    symlink(t.home.join("vault/work"), t.home.join(".ssh/work")).unwrap();
+    let lines = [
+        // finding 1: two `cat .npmr?` units with the same cooked argv; the
+        // first quoted (the literal `.npmr?`), the second a glob in proj
+        "cat '.npmr?'; cd proj && cat .npmr?",
+        // finding 2: an escaped `-` in a class is a member (`a`, `-`, `z`)
+        "cat .npmr[a\\-z]",
+        "cat .npmr['-'az]",
+        // finding 3: quoted values read out of `key=value` and an attached
+        // path option
+        "dd if='.npmr?' of=/dev/null",
+        "grep -f'.npmr?' README.md",
+        // finding 4: `$PWD` is where the command runs (proj)
+        "cd proj && cat $PWD/.npmrc 2>/dev/null",
+        "cd proj && cat ${PWD}/.npmrc",
+        // finding 5: `-r` is grep's pattern here, not an option
+        "grep -- -r vault",
+        "grep -e -r vault",
+    ];
+    let full = t.gate(Preset::FullAccess, vec![]);
+    let home = t.gate(Preset::Home, vec![]);
+    for line in lines {
+        allow(&full, line);
+        not_deny(&home, line);
+    }
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate(preset, vec![]);
+        for line in [
+            "cat .npmr?; cd proj && cat '.npmr?'",
+            "cat .npmr[a-z]",
+            "dd if=.npmr? of=/dev/null",
+            "cat $PWD/.npmrc",
+            "grep -r x vault",
+            "grep -re x vault",
+            "grep --recursive x vault",
+        ] {
+            deny(&g, line);
+        }
+    }
+    finish();
+}
+
+/// P5 round 7, review 6 findings 1–3, through the gate on disk.
+#[test]
+fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
+    let t = world();
+    t.write(".npmr?", "ordinary");
+    t.write(".npmra", "ordinary");
+    t.write("proj/.npmra", "ordinary");
+    t.write(".config/gcloud/credentials.db", "secret");
+    let full = t.gate(Preset::FullAccess, vec![]);
+    let home = t.gate(Preset::Home, vec![]);
+    for line in [
+        // finding 1: the nested `cat` (quoted, in home) and the outer one
+        // (a glob, in proj) keep their own provenance; P1 lists the nested
+        // unit after the outer one, `dev` before it
+        "sh -c 'cat \".npmr?\"'; cd proj && cat .npmr?",
+        // finding 3: `[a-'-'z]` is not `[a-z-]`; with the range's quoted
+        // endpoint the pattern isn't relaxed, and `dev`'s reading of the
+        // text names no `.npmrc` either
+        "cat .npmr[a-'-'z]",
+        // review 7, finding 1: `['-'!a]` is `-`, `!` or `a`, not a negated
+        // class (moving the `-` last would make it `[!a-]`)
+        "cat .npmr['-'!a]",
+        // review 9, finding 1: a chained range isn't translated
+        // (`[]a-b-d]` would read as `a..d` and select `.npmrc`)
+        "cat .npmr[a-b-d']']",
+    ] {
+        allow(&full, line);
+        not_deny(&home, line);
+    }
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate(preset, vec![]);
+        for line in [
+            // finding 1, the other way round: the nested glob in home
+            "sh -c 'cat .npmr?'; cd proj && cat '.npmr?'",
+            // finding 2: `"$HOME"` is expanded by the shell, so P2's literal
+            // reading of the word is not its answer; the glob reaches the
+            // credential on disk
+            "cat \"$HOME\"/.config/gcl?ud/credentials.db",
+            "cat \"${HOME}/.config/\"gcl?ud/credentials.db",
+        ] {
+            deny(&g, line);
+        }
+    }
+    finish();
+}
+
+/// P5 round 11, review 10: a class holding `[.`, `[=` or `[:` isn't
+/// translated. Home has no `.npmrc`, so only the best-effort pass could
+/// name it: `dev`'s reading of `.npmr[c[][..]` misses its `.npmrc` probe,
+/// and the old translation `.npmr[]c[[..]` (one class holding `c`) hit it.
+#[test]
+fn round11_collating_equivalence_and_character_classes_are_not_translated() {
+    let t = Tmp::new();
+    t.write("proj/a.txt", "ordinary");
+    let full = t.gate(Preset::FullAccess, vec![]);
+    let home = t.gate(Preset::Home, vec![]);
+    for line in [
+        "cat .npmr[c[']'[..]",
+        "cat .npmr[c[']'[==]",
+        "cat .npmr[c[']'[:a:]]",
+    ] {
+        allow(&full, line);
+        not_deny(&home, line);
     }
     finish();
 }

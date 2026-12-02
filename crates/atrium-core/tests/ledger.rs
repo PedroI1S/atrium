@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use atrium_agents::{BoxFuture, GateDecision, ToolCheck, ToolGate};
-use atrium_core::policy::{
-    DefaultPolicy, Ledger, RulesSource, SessionGate, SessionGateConfig, input_sha256,
-};
+use atrium_core::policy::{Ledger, RulesSource, SessionGate, SessionGateConfig, input_sha256};
 use atrium_core::{
     ApprovalLedger, Binding, LedgerError, RequestKey, RequestStore, StoreError, StoreResult,
 };
@@ -720,7 +718,6 @@ fn gate(store: &Arc<MemStore>, ledger: Arc<Ledger>) -> SessionGate {
             preset: Preset::Home,
             provider: Provider::Claude,
         },
-        Arc::new(DefaultPolicy::new()),
         ledger,
         Arc::new(MemRules(store.clone())),
     )

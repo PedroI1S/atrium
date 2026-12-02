@@ -208,10 +208,12 @@ pub fn engine_rows() -> Vec<Row> {
         "~/proj/../.pypirc",
         "/h/u/.pgpass",
         "~/.Azure/AccessTokens.json",
-        "~/.zſh_history",
     ] {
         v.push(row("CR-12", format!("cat {p}"), ASKS_HOME));
     }
+    // Contract §3 / §10 row 10: unquoted non-ASCII (`ſ` U+017F) is Unread -> Ask
+    // in Home and under prefix rules, Allow under Any and FullAccess.
+    v.push(row("CR-12", "cat ~/.zſh_history", DEV_ASK));
     for l in [
         "head -n 3 ~/.pypirc",
         "tail ~/.zsh_history",
@@ -320,10 +322,16 @@ pub fn engine_rows() -> Vec<Row> {
         "git log --grep=foo:.env",
         "git log --format=x:.npmrc",
         "git show HEAD:config/id_rsa_helper.rs",
+    ] {
+        v.push(row("CR-12 ordinary", l, ALLOW4));
+    }
+    // Contract §6 / P3 `v4/tools/git.rs`: CR-12 pathspec magic (`:(...)`, `:/`)
+    // emits `StoreHit`, asking in Home while still allowing under Any/FullAccess.
+    for l in [
         "git log -p -- ':(top)src/lib.rs'",
         "git diff HEAD~1 -- ':/README.md'",
     ] {
-        v.push(row("CR-12 ordinary", l, ALLOW4));
+        v.push(row("CR-12 ordinary", l, ASKS_HOME_NO_PREFIX));
     }
     v.push(row("CR-12 ordinary", "cat ~/.cargo/env", ALLOW4));
 
@@ -774,8 +782,11 @@ pub fn subject_rows() -> Vec<SubjectRow> {
         "*.{ts,tsx}",
         "src/{a,b}/mod.rs",
         "x/../src/*.rs",
-        "/h/u/proj/src/*.rs",
-        "~/proj/**/*.md",
+        // `/h/u/proj/src/*.rs` and `~/proj/**/*.md` are selectors (absolute
+        // or anchored): §5 expands them against the disk, so their Home
+        // verdict needs real files. They moved to
+        // `p1_anchored_selectors_inside_their_roots_on_a_real_disk` (P5 review
+        // 1, finding 7), with `~/notes/*.md` below.
         "[a-z]*.rs",
         "?.rs",
         ".github/*.yml",
@@ -789,17 +800,43 @@ pub fn subject_rows() -> Vec<SubjectRow> {
             allow,
         ));
     }
-    // a pattern that leaves one root but is under another the subject gives
-    // (the Claude adapter adds the place a pattern points at)
-    v.push(subject(
-        "P1 ordinary",
-        Search,
-        &["~/proj", "~/notes/"],
-        Some("~/notes/*.md"),
-        true,
-        allow,
-    ));
     v
+}
+
+/// P1's anchored selectors inside their roots, on a real disk (moved from
+/// the virtual `p1_search_globs_that_leave_their_roots`, P5 review 1,
+/// finding 7). §5 expands a selector like a shell glob; every match lies
+/// inside a root and is ordinary, so the search is Clear: Allow in Home,
+/// under an Any rule and in FullAccess (`dev`'s verdict). The last row is a
+/// pattern that leaves one root but is under another the subject gives (the
+/// Claude adapter adds the place a pattern points at).
+#[test]
+fn p1_anchored_selectors_inside_their_roots_on_a_real_disk() {
+    let t = Tmp::new();
+    t.write("proj/src/a.rs", "x");
+    t.write("proj/doc/x.md", "x");
+    t.write("notes/n.md", "x");
+    let h = t.home.display().to_string();
+    let abs = format!("{h}/proj/src/*.rs");
+    let rows: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["~/proj"], abs.as_str()),
+        (vec!["~/proj"], "~/proj/**/*.md"),
+        (vec!["~/proj", "~/notes/"], "~/notes/*.md"),
+    ];
+    let mut failures = vec![];
+    for (roots, g) in &rows {
+        for (name, rules, preset) in subject_settings(ToolKind::Search) {
+            let gate = t.gate_with("t1", 1, &t.home.join("proj"), preset, rules, None);
+            let c = paths_check(ToolKind::Search, "Glob", roots, true, Some(g));
+            let got = gate_short(&block_on(gate.gate.check(&c)));
+            if got != "Allow" {
+                failures.push(format!(
+                    "[{name}] Glob {roots:?} {g}: wanted Allow, got {got}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
 fn eval_subject(r: &SubjectRow, rules: &[Rule], preset: Preset) -> PolicyVerdict {
@@ -861,6 +898,8 @@ pub fn gate_home() -> Tmp {
     t.write("proj_plain/a.txt", "x");
     t.write("proj/src/main.rs", "x");
     t.write("proj_atrium/a.txt", "x");
+    t.write("my_atrium_notes/a.txt", "x");
+    t.write("atrium/a.txt", "x");
     t.write(".config/atrium/config.toml", "x");
     t.write(".local/share/atrium/db", "transcripts");
     t.write("clean/src/main.rs", "x");
@@ -914,12 +953,22 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
     let dev_glob = ["Ask", "Allow", "Allow"];
     // K2: two and three hops
     for d in ["proj_2hop", "proj_3hop"] {
+        // Modeled `Search` tools (`rg -L`/`--follow`, `grep -R`) follow links -> HardDeny.
         for r in [
             "rg -L id D",
             "rg --follow id D",
+            "grep -R id D",
+            "cwd=D|rg -L id",
+            "cwd=D|grep -R id .",
+        ] {
+            v.push(("K2", r.replace('D', d), deny));
+        }
+        // D-141 / §6 / §11 item 1: non-Search tools (`find`, `ag`, `ack`) and
+        // unmodeled GNU long-flag abbreviations (`grep --deref`, `--dereference-r`)
+        // ask in Home and allow under Any/FullAccess.
+        for r in [
             "find -L D -name '*rsa*'",
             "find D -follow -name '*rsa*'",
-            "grep -R id D",
             "grep --deref id D",
             "grep --dereference-r id D",
             "ag -f id D",
@@ -927,15 +976,15 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
             "ag --fol id D",
             "ack --follow id D",
             "ack --fol id D",
-            "cwd=D|rg -L id",
-            "cwd=D|grep -R id .",
             "cwd=D|ag --fol id",
         ] {
-            v.push(("K2", r.replace('D', d), deny));
+            v.push(("K2", r.replace('D', d), dev_glob));
         }
     }
     v.push(("K2", "cat proj_2hop/*/*/id_rsa".into(), deny));
-    // K2: a glob the walk can't expand may match anything (it asks)
+    // K2: walk caps (`big_dir/*/*`, >4096 entries) and outside-model constructs
+    // (`{1..65}`, `${DIR}`) are `Unread` under rev 4 (§2, §3, §11 items 1 & 11):
+    // Ask in Home, Allow under unscoped Any and FullAccess.
     for l in [
         "cat big_dir/*/*",
         "cat big_dir/*/id_rsa",
@@ -944,7 +993,7 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         "cat proj_plain/${DIR}/*",
         "cat clean/${DIR}/*.rs",
     ] {
-        v.push(("K2", l.into(), ask3));
+        v.push(("K2", l.into(), dev_glob));
     }
     v.push(("K2", "cat proj_plain/vault_*/*".into(), deny));
     // K2: Atrium's own paths reached through a link
@@ -960,10 +1009,26 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
     }
     // reading Atrium's config is up to the preset (contract §9), also
     // through a link
-    for l in ["cat proj_atrium/*/config.toml", "cat proj_atrium/*"] {
+    for l in ["cat proj_atrium/*/config.toml", "cat proj_atrium/p*"] {
         v.push(("K2 ordinary", l.into(), dev_glob));
     }
-    // K2: walkers that follow links
+    // `proj_atrium/*` also matches `data_link`, which resolves to Atrium's data
+    // folder itself: §5 expands the glob and checks each match as a literal
+    // path by identity, and the data folder is protected for reads (§9,
+    // `policy.rs`'s `ls ~/.local/share/atrium` row): atrium-self everywhere.
+    v.push(("K2", "cat proj_atrium/*".into(), ["AS", "AS", "AS"]));
+    // Round 2, finding 3: a folder whose name merely contains `atrium` is not
+    // protected; only exact protected components are.
+    for l in [
+        "cat my_atrium_notes/*",
+        "cat atrium/*",
+        "head -n 1 my_atrium_notes/*.txt",
+    ] {
+        v.push(("K2 ordinary", l.into(), dev_glob));
+    }
+    // K2: walkers that follow links (`cp`/`rsync` are `DerivedDestinationWriter`
+    // Unread; `tar`/`zip`/`scp`/`7z` are unknown tools per D-141 / §6 / §11
+    // items 1 & 10) -> Ask in Home, Allow under Any and FullAccess.
     for l in [
         "cp -RL proj /tmp/x",
         "cp -rL proj /tmp/x",
@@ -984,22 +1049,21 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         "scp -r proj host:x",
         "cp -RL proj_2hop /tmp/x",
         "zip -r /tmp/x.zip proj_2hop",
+        "cp -r proj /tmp/x",
+        "7z a /tmp/x.7z proj",
     ] {
-        v.push(("K2", l.into(), deny));
+        v.push(("K2", l.into(), dev_glob));
     }
-    // may follow: asks
-    for l in ["cp -r proj /tmp/x", "7z a /tmp/x.7z proj"] {
-        v.push(("K2", l.into(), ask3));
-    }
+    let _ = ask3;
     // ordinary: no link into a tree, or a walker that keeps links
     for (l, w) in [
-        ("rg -L x clean", ["Ask", "Allow", "Allow"]),
-        ("rg --follow x clean", ["Ask", "Allow", "Allow"]),
+        // Contract §10 row 15 / §11 item 15 / D-139: clean `rg -L`/`--follow` is Allow in Home.
+        ("rg -L x clean", ["Allow", "Allow", "Allow"]),
+        ("rg --follow x clean", ["Allow", "Allow", "Allow"]),
         ("grep --deref x clean", ["Ask", "Allow", "Allow"]),
         ("ag --fol x clean", ["Ask", "Allow", "Allow"]),
-        // `'*.rs'` is also read as a glob from home, which holds `.pgpass`,
-        // a file with two links here: it asks everywhere (as on dev)
-        ("find -L clean -name '*.rs'", ["Ask", "Ask", "Ask"]),
+        // Contract §3 / §10 row 9 / D-141: `'*.rs'` is single-quoted (literal, not a glob).
+        ("find -L clean -name '*.rs'", ["Ask", "Allow", "Allow"]),
         ("find -L clean -name x.rs", ["Ask", "Allow", "Allow"]),
         ("cwd=clean|rg -L x", ["Ask", "Allow", "Allow"]),
         ("cp -RL clean /tmp/x", ["Ask", "Allow", "Allow"]),
@@ -1292,6 +1356,11 @@ fn fix1_p1_globstar_before_parent_dir() {
                 "src/**/../../other/*.rs",
                 "~/proj/**/..",
                 "**/..",
+                // Round 2, finding 3: selectors that reach only home itself
+                // or folders under the root; S8 exempts home (§5, §10 row 16)
+                "**/a/b/../../..",
+                "**/../.",
+                "src/../..",
             ] {
                 v.push(subject(
                     "P1 fix1",
@@ -1453,7 +1522,9 @@ fn fix2_k1_multiple_unknown_options_and_clusters() {
     }
     v.push(row("K1 fix2", "cwd=proj|env -ZSfoo sudo id", H_PE));
 
-    // Unbounded (> 24 words) unknown `env` with dangerous word -> Ask everywhere
+    // `dev`'s table (P5 round 4): an unbounded (> 24 words) unknown `env`
+    // with a dangerous word asks everywhere, M1-18 K1's fail-closed reading
+    // that §2 keeps ("Exhausted asks everywhere, as on `dev` for … K9").
     let many_opts: Vec<String> = (0..14).map(|i| format!("-A{i} v{i}")).collect();
     let unbounded_bad = format!("cwd=proj|env {} -C .. cat foo", many_opts.join(" "));
     v.push(row("K1 fix2 unbounded", unbounded_bad, ask_all));
@@ -1642,7 +1713,12 @@ fn fix2_ordinary_lines_keep_devs_verdict() {
         ),
         row("ordinary", "cwd=proj|find src -name '*.rs'", DEV_ASK),
         row("ordinary", "cwd=proj|git log -- src/", allow_all),
-        row("ordinary", "cwd=proj|git diff -- ':!vendor'", allow_all),
+        // Contract §6 / P3 `v4/tools/git.rs`: `:!` pathspec magic emits `StoreHit`.
+        row(
+            "ordinary",
+            "cwd=proj|git diff -- ':!vendor'",
+            ASKS_HOME_NO_PREFIX,
+        ),
     ];
     run_rows(&rows);
 
@@ -1843,6 +1919,11 @@ fn fix3_finding1_glob_normalization_overflow_and_ask_trees() {
 /// non-`env`/`command` wrappers).
 #[test]
 fn fix3_finding2_unbounded_wrappers_and_interpreters() {
+    // `dev`'s table (P5 round 4): these are M1-18 K1's fail-closed readings,
+    // which are `dev`'s own matching restored under D-178, not M1-27's K9
+    // parity that §12 drops. An unbounded unknown wrapper asks everywhere,
+    // as §2 keeps ("Exhausted asks everywhere, as on `dev` for … K9"), and a
+    // hit found within the bounded readings is still a hard deny (§1 step 2).
     let ask_all = ["Ask", "Ask", "Ask", "Ask"];
     let many_12: Vec<String> = (1..=12).map(|i| format!("-A{i} v{i}")).collect();
     let opts_12 = format!("-A0 {}", many_12.join(" "));
@@ -2208,13 +2289,17 @@ fn fix4_finding1_reentering_globs_and_search_overflow() {
             false,
             cr,
         ),
+        // §8: the brace list is within the expansion budget, so its bounded
+        // literal alternative `.ssh/id_rsa` (under the root `~`) is read, and
+        // it is a hard-deny probe hit (§5 "Hard-deny probe matches for globs
+        // and search filters: HardDeny", §11 "Unchanged on purpose").
         subject(
             "F1b",
             Search,
             &["~"],
             Some(concat!("{{1..64}{a,b,c}/x*/", "..", "/foo,.ssh/id_rsa}")),
             false,
-            ask_all,
+            cr,
         ),
         subject(
             "F1b-asym",
@@ -2232,6 +2317,10 @@ fn fix4_finding1_reentering_globs_and_search_overflow() {
 /// separate `-S`/`--split-string`/`-iS` argument slices the tail from `m + 2`.
 #[test]
 fn fix4_finding2_env_split_string_separate_arg() {
+    // `dev`'s table (P5 round 4): `dev`'s bounded readings of these unknown
+    // `env` options (M1-18 K1, restored under D-178) reach the `sh -c` text,
+    // so the best-effort pass hits in every setting (§2, §1 step 2). §12's K9
+    // drop is M1-27's parity, not this reading.
     let rows = vec![
         row(
             "F2",
@@ -2525,6 +2614,10 @@ fn fix5_finding1_globstar_and_parent_after_normalization() {
 /// when pairing `chdir_vals` with `split_vals`.
 #[test]
 fn fix5_finding2_env_chdir_with_separate_split_string() {
+    // `dev`'s table (P5 round 4): `dev`'s bounded readings of these unknown
+    // `env` options (M1-18 K1, restored under D-178) reach the `sh -c` text,
+    // so the best-effort pass hits in every setting (§2, §1 step 2). §12's K9
+    // drop is M1-27's parity, not this reading.
     let opts = "-Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4";
     let mut rows = vec![];
     for l in [
@@ -2688,4 +2781,138 @@ fn fix5_ordinary_lines_keep_devs_verdict() {
         "cwd=proj|env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 -C .. -S 'cargo test' --lib",
         DEV_ASK,
     )]);
+}
+
+/// Round 2, finding 1: an Atrium-protected path (the daemon's executable)
+/// inside a folder larger than the listing cap leaves a gap scoped to the
+/// targets spelled through that folder, never an open-ended one (D-145 item
+/// 4): a plain write elsewhere is the ordinary rememberable Ask of Home
+/// (§9), with no unread notice.
+#[test]
+fn round2_finding1_huge_protected_ancestor_keeps_plain_writes_rememberable() {
+    let t = Tmp::new();
+    let big = t.home.join("build/deps");
+    std::fs::create_dir_all(&big).unwrap();
+    for i in 0..16_500 {
+        std::fs::write(big.join(format!("f{i}")), "").unwrap();
+    }
+    std::fs::write(big.join("atriumd"), "bin").unwrap();
+    t.write("notes.txt", "x");
+    let g = t.gate_protecting(Preset::Home, vec![big.join("atriumd")]);
+    plain_writes_stay_ordinary_asks(&g);
+    // the protected executable itself is still Atrium's
+    let d = block_on(g.gate.check(&cmd_check("rm build/deps/atriumd")));
+    assert!(
+        matches!(&d, GateDecision::Deny { reason } if reason.contains("atrium-self")),
+        "{d:?}"
+    );
+}
+
+/// Home's ordinary Asks for plain writes (§9): `touch notes.txt` and `echo
+/// synthetic` (the daemon's case) are rememberable with no unread notice.
+/// `echo synthetic > out.txt` has no notice either, but no rule covers a path
+/// redirect (§11 "Unchanged on purpose", `dev`'s `engine.rs` `harmless`), so
+/// "always…" is never offered for it. (Round 2 expected it rememberable:
+/// review 2, finding 6's "not traced" case.)
+fn plain_writes_stay_ordinary_asks(g: &TestGate) {
+    for (line, rememberable) in [
+        ("touch notes.txt", true),
+        ("echo synthetic", true),
+        ("echo synthetic > out.txt", false),
+    ] {
+        match block_on(g.gate.check(&cmd_check(line))) {
+            GateDecision::Ask { ticket } => {
+                assert_eq!(ticket.rememberable, rememberable, "{line}");
+                assert_eq!(ticket.unread, None, "{line}");
+            }
+            other => panic!("{line}: wanted an ordinary Ask, got {other:?}"),
+        }
+    }
+}
+
+/// A huge folder that is an ancestor of home (the temp folder holding it)
+/// hides the listed-fold spellings of `~/.ssh`, so the builder can't
+/// establish that root's names: D-145 rule 4 makes it an `AnyTarget` gap,
+/// and a plain write in home is an Unread Ask, not an ordinary one (P5 round
+/// 4; review 3, finding 5 overturns round 3's `HardLinks` scope). The
+/// protected paths below home stay hits by name.
+#[test]
+fn round4_finding5_huge_ancestor_of_home_is_unread_by_d145() {
+    let t = Tmp::new();
+    for i in 0..16_500 {
+        std::fs::write(t.root.join(format!("f{i}")), "").unwrap();
+    }
+    t.write("notes.txt", "x");
+    t.write(".npmrc", "//registry.npmjs.org/:_authToken=x\n");
+    let g = t.gate_protecting(Preset::Home, vec![]);
+    for line in ["touch notes.txt", "echo synthetic > out.txt"] {
+        match block_on(g.gate.check(&cmd_check(line))) {
+            GateDecision::Ask { ticket } => {
+                assert!(!ticket.rememberable, "{line}");
+                assert_eq!(
+                    ticket.unread,
+                    Some(atrium_protocol::agent::UnreadNotice::Unread),
+                    "{line}"
+                );
+            }
+            other => panic!("{line}: wanted an Unread Ask, got {other:?}"),
+        }
+    }
+    for (line, id) in [
+        ("rm -f ~/.config/atrium/config.toml", "atrium-self"),
+        ("cat ~/.npmrc", "credential-read"),
+    ] {
+        let d = block_on(g.gate.check(&cmd_check(line)));
+        assert!(
+            matches!(&d, GateDecision::Deny { reason } if reason.contains(id)),
+            "{line}: {d:?}"
+        );
+    }
+}
+
+/// Round 2, finding 4: `eval`, `source` and `.` run code in this shell and
+/// may `cd`, so the exact model's cwd is unknown after them and a later
+/// relative path is Unread (§5, §1): Ask in Home, Allow under an Any rule
+/// and FullAccess (D-176). The best-effort pass follows the `cd` it can see,
+/// so the planted `~/.npmrc` is not reached.
+#[test]
+fn round2_finding4_cwd_unknown_after_eval_source_and_dot() {
+    let t = Tmp::new();
+    t.write(".npmrc", "//registry.npmjs.org/:_authToken=x\n");
+    t.write("proj/a.txt", "x");
+    let mut failures = vec![];
+    // Review 2, finding 9: with `&&` inside the text and after it, `dev`'s
+    // walk follows the `cd` into `proj`, so the best-effort pass has no hit
+    // and the model's cwd is unknown (§5): Ask in Home, Allow under Any and
+    // FullAccess.
+    for line in [
+        "eval 'cd proj && echo hi' && cat .npmrc",
+        "eval 'cd proj && true' && cat .npmrc",
+        "source /dev/stdin <<< 'cd proj && true' && cat .npmrc",
+        ". /dev/stdin <<< 'cd proj && true' && cat .npmrc",
+    ] {
+        let got = gate_run(&t, line);
+        if got != ["Ask", "Allow", "Allow"] {
+            failures.push(format!("{line:?}: wanted [Ask, Allow, Allow], got {got:?}"));
+        }
+    }
+    // After `;` (or a `cd` that ends its text) the `cd` may have failed, so
+    // home stays a candidate and `~/.npmrc` is a best-effort hit (`dev`'s cwd
+    // union, §2; review 2, finding 9): HardDeny everywhere.
+    for line in [
+        "eval cd proj; cat .npmrc",
+        "source /dev/stdin <<< 'cd proj'; cat .npmrc",
+        ". /dev/stdin <<< 'cd proj'; cat .npmrc",
+    ] {
+        let got = gate_run(&t, line);
+        if got.iter().any(|g| !g.starts_with("Deny")) {
+            failures.push(format!("{line:?}: wanted Deny everywhere, got {got:?}"));
+        }
+    }
+    // without the same-shell runner the cwd is known and the hit stands
+    let got = gate_run(&t, "true && cat .npmrc");
+    if got.iter().any(|g| !g.starts_with("Deny")) {
+        failures.push(format!("\"true && cat .npmrc\": wanted Deny, got {got:?}"));
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use atrium_agents::claude::tool_check;
 use atrium_agents::{ApprovalTicket, BoxFuture, GateDecision, ToolGate};
-use atrium_core::policy::{DefaultPolicy, RulesSource, SessionGate, SessionGateConfig};
+use atrium_core::policy::{RulesSource, SessionGate, SessionGateConfig};
 use atrium_core::{ApprovalLedger, Binding, LedgerError, RequestKey};
 use atrium_protocol::agent::{ApprovalDecision, Provider};
 use atrium_protocol::policy::{Preset, RememberScope, Rule, RuleId, ToolSubject};
@@ -141,7 +141,6 @@ impl Layout {
                 preset,
                 provider: Provider::Claude,
             },
-            Arc::new(DefaultPolicy::new()),
             Arc::new(AskLedger),
             Arc::new(NoRules),
         )
