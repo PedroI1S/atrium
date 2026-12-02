@@ -1254,3 +1254,8 @@ Round 5 moved the fuzz generator's wildcards in protected tree names into the on
 
 ## D-186 — 2026-12-02 — rodrigo: the integrated rev 4 review is Codex, run on `dev` after the P5 merge
 **Decided by rodrigo (driver).** Contract §13 step 5 asks for an integrated policy review by Codex of P5 against the whole contract "before the merge". P5 merged first (D-185), so the review runs on `dev` at `e56766f`: Codex GPT-6.1 Sol `high`, read-only (D-124). Its findings go back as rework under D-120, to P5's writer and branch (rebased on `dev`), not to a new task. The M1 gate waits on its approve.
+
+## D-187 — 2026-12-02 — rodrigo: merge P5 rounds 12–13 (the integrated review's fixes); §13 step 5 is closed
+**Decided by rodrigo (driver).** The integrated rev 4 review (D-186) found 4, then 3, then 0 findings (`reviews/rev4-integrated-review-round1.md` to `-round3.md`). P5's rounds 12 and 13 fixed them, and round 13's verification on Linux was green (`reviews/M1-41-rev4-p5-integration-verify-r13.md`). They merged as `246e126`, and the merged code is identical to the verified tree. Rev 4 is complete on `dev`.
+
+rodrigo also gave the go to do whatever M1 work the orchestrator can still do this shift.
