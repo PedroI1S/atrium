@@ -1379,11 +1379,11 @@ This round reworks the four findings of Codex's integrated review of the live re
 
 ## Round 13 (integrated review 2)
 
-This round reworks the three findings of Codex's second integrated review (count 4 → 3) at `00e3186`, under D-155, D-186 and D-120. Written by Opus 5.5. The coordinator's round-12 verification was running on this machine, so this round ran only:
+This round reworks the three findings of Codex's second integrated review (count 4 → 3) at `00e3186`, under D-155, D-186 and D-120. Written by Opus 5.5. The coordinator's round-12 verification was running on this machine, so the first three checks ran then, and the tests ran after the coordinator said the machine was free (D-183):
 - `cargo fmt --all`: clean;
 - `cargo check --workspace --tests`: clean;
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean (also re-run after touching `atrium-core`, to rule out a stale cache);
-- `cargo test -p atrium-core`: **not run yet**, waiting for the coordinator's go (D-183).
+- `cargo test -p atrium-core --no-fail-fast`: **619 passed, 0 failed** (616 in round 12, plus the three `round13_*` regressions).
 
 ### Commits
 
