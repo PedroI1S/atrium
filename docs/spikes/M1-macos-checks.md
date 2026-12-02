@@ -45,3 +45,43 @@ Interleaved runs: 3 rounds × 10 warm launches each, of the binaries `atrium-hea
 - **Rounds 1 and 2 are within ±6 ms of each other.**
 - **Round 3's gap comes from the load, not the preload.** Head was measured while the load average jumped to 14, and preload ran after the peak.
 - **Conclusion:** on macOS the font preload makes no difference to TTI that this machine can measure. A quiet re-run would only firm this up. **Decision D-102:** Pedro kept it for now, for Linux's gain, and it has landed in `app/index.html`. It can be dropped later if a quiet re-run still shows a gap this small.
+
+# Final M1 macOS benches (2026-12-02)
+
+Run by the orchestrator on Pedro's MacBook Air (Apple M4, 16 GB) on `dev` @ `d3864400` (rev 4 complete, M1-45 to M1-50 merged), `perf` profile, under `/usr/bin/lockf -k /tmp/atrium-gui-measure.lock`, no build or worker running. The raw logs and JSON are in the orchestrator's scratchpad, not in the repository.
+
+**The first GUI run doesn't count.** The Mac was on battery with Low Power Mode on: every startup phase took about twice as long (TTI median 686 ms) and WebKit capped animation frames at 30 fps (33 ms frames even with the window idle). Pedro turned Low Power Mode off and the startup and streaming benches were run again (still on battery). Idle memory and the daemon numbers from the first run stand: idle memory is far below the gate either way, and the daemon is not a GUI process.
+
+## Startup (`startup_bench.py --only tti`, 30 warm launches) — pass
+| Phase (ms) | median | p90 | min | max |
+|---|---|---|---|---|
+| main → first JS | 254.3 | 266.6 | 236.1 | 336.3 |
+| first JS → mounted | 69.0 | 70.0 | 68.0 | 74.0 |
+| **TTI** | **359.1** | **383.8** | 337.1 | 439.3 |
+
+Gate: median < 400 ms and p90 < 450 ms (`ttiPass: true`). Load average 6.1 at the start, 9.9 at the end (the bench's own `perf` build ran first): read it as an upper bound. 16 Nov: 330.9 / 341.8.
+
+## Idle memory (one window, 9 launches; first run) — pass
+Per-launch medians 83.5–89.7 MiB; the worst sample 149.6 MiB (launch 6, one 2 s spike; no run over 150 MB). Gate: < 150 MB.
+
+## Streaming (`stream_bench.py --runs 3`; 10 threads × 1000 tokens/s, 30 s)
+| Run | tokens/s | fps | frame p50 / p95 / p99 / max (ms) | over 16.7 ms (beyond 1 ms resolution) | long frames (> 1.5 intervals) | web content peak |
+|---|---|---|---|---|---|---|
+| 1 | 9981 | 59.8 | 17 / 18 / 18 / 99 | 61 % (7.5 %) | 1 (0.1 %) | 531 MiB |
+| 2 | 9998 | 60 | 17 / 18 / 18 / 18 | 61.2 % (7.9 %) | 0 | 520 MiB |
+| 3 | 9989 | 59.9 | 17 / 18 / 18 / 18 | 61.8 % (7.8 %) | 0 | 538 MiB |
+
+- **WKWebView's rAF timestamps are whole milliseconds here too:** the same window idle before each run reads 64 % "over 16.7 ms" with p50 17. §14 says that where rAF timestamps are whole milliseconds, "over 16.7 ms" reads as a frame over 1.5 × the refresh interval (D-111). **By that reading every run passes** (long frames 0–0.1 % ≤ 1 %, p99 18 ms ≤ 33 ms). `stream_bench.py` applies that reading only on Linux, so it prints "OVER the gate" on macOS. The 16 Nov run showed the same pattern.
+- Same as 16 Nov in substance (60 fps, p99 19 then, 18 now), after rev 4 and everything since.
+
+## Daemon (`examples/perf.rs`, §14) — pass
+| Measure | Result | Gate |
+|---|---|---|
+| Reconnect 1,000 events behind, 20 runs | p95 **6.53 ms** (median 5.26) | p95 < 100 ms |
+| Full replay of 100k events | 191–198 ms | reported |
+| Idle RSS 60 s after a 3M-token session closed (snapshot included) | median **20.8 MiB** | < 50 MB |
+| Peak RSS during the 3M load | 18.1 MiB | reported |
+
+## Tool defects found
+- `stream_bench.py` crashes with a `TypeError` on a run with no frames (the first run's run 3, when the screen dimmed): it compares `p99` (None) against the gate before it checks that the run is valid, so it never prints "INVALID".
+- `stream_bench.py` applies §14's whole-millisecond reading only on Linux, though macOS's timestamps are whole milliseconds too.
