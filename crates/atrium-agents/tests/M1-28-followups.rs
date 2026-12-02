@@ -338,6 +338,15 @@ fn claude_opts(deadline: Duration) -> ClaudeOptions {
     }
 }
 
+/// Like [`claude_opts`] with `gate_deadline` at its default (20 s), plus a
+/// `withdraw_timeout` that bounds only `drain_withdrawals`.
+fn claude_opts_with_withdraw(withdraw_timeout: Duration) -> ClaudeOptions {
+    ClaudeOptions {
+        withdraw_timeout: Some(withdraw_timeout),
+        ..claude_opts(ClaudeOptions::default().gate_deadline)
+    }
+}
+
 fn claude_cfg(dir: &Path, program: PathBuf, gate: Arc<dyn ToolGate>) -> SessionConfig {
     SessionConfig {
         cwd: dir.to_path_buf(),
@@ -499,9 +508,8 @@ for line in sys.stdin:
     let deadline = Duration::from_secs(1);
     // Keep `gate_deadline` at its default (20 s): it also bounds real SQLite
     // checks and tickets, so shrinking it causes spurious timeouts under load;
-    // bound only `drain_withdrawals` via `with_withdraw_timeout`.
-    let mut session = ClaudeAdapter::new(claude_opts(ClaudeOptions::default().gate_deadline))
-        .with_withdraw_timeout(deadline)
+    // bound only `drain_withdrawals` via `ClaudeOptions::withdraw_timeout`.
+    let mut session = ClaudeAdapter::new(claude_opts_with_withdraw(deadline))
         .start(
             claude_cfg(&dir, script, ledger.gate.clone()),
             Transport::Local,
@@ -1698,9 +1706,8 @@ for line in sys.stdin:
     let wait_deadline = Duration::from_millis(150);
     // Keep `gate_deadline` at its default (20 s): it also bounds real SQLite
     // checks and tickets, so shrinking it causes spurious timeouts under load;
-    // bound only `drain_withdrawals` via `with_withdraw_timeout`.
-    let mut session = ClaudeAdapter::new(claude_opts(ClaudeOptions::default().gate_deadline))
-        .with_withdraw_timeout(wait_deadline)
+    // bound only `drain_withdrawals` via `ClaudeOptions::withdraw_timeout`.
+    let mut session = ClaudeAdapter::new(claude_opts_with_withdraw(wait_deadline))
         .start(claude_cfg(&dir, script, gate.clone()), Transport::Local)
         .await
         .unwrap();
@@ -2305,9 +2312,8 @@ for line in sys.stdin:
 
     // Keep `gate_deadline` at its default (20 s): it also bounds real SQLite
     // checks and tickets, so shrinking it causes spurious timeouts under load;
-    // bound only `drain_withdrawals` via `with_withdraw_timeout`.
-    let mut session = ClaudeAdapter::new(claude_opts(ClaudeOptions::default().gate_deadline))
-        .with_withdraw_timeout(Duration::from_millis(20))
+    // bound only `drain_withdrawals` via `ClaudeOptions::withdraw_timeout`.
+    let mut session = ClaudeAdapter::new(claude_opts_with_withdraw(Duration::from_millis(20)))
         .start(claude_cfg(&dir, script, gate.clone()), Transport::Local)
         .await
         .unwrap();
