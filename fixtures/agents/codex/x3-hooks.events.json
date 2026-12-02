@@ -2,7 +2,7 @@
   {
     "type": "session_started",
     "provider": "codex",
-    "native_session_id": "01a23830-157e-7120-9358-aa75fed7ae4e",
+    "native_session_id": "01a23834-9b70-75e2-92c2-7255b6e5d317",
     "model": "gpt-6.1-sol",
     "tools": [],
     "enforcement": {
@@ -191,13 +191,13 @@
         {
           "kind": "user_settings",
           "path": "<redacted>/codex-home/config.toml",
-          "sha256": "23523cb08caa63e98990477911dbc876525be58fc225e2ed0b1a924c5e7f1c63",
+          "sha256": "68ff6edeed871051f99e220eed874610178a23b0f6b7807e4c8e0f5593f02718",
           "inspected": true
         },
         {
           "kind": "hooks",
           "path": "<redacted>/codex-home/hooks.json",
-          "sha256": "0c3c166e13cd3ce9305dfc872488a441fbb7d0cbf363f2f4e7fe690010d1c085",
+          "sha256": "e6510f54166d0db915322bff05a76cf4074d4491d774391e28a46adf3358c257",
           "inspected": true
         },
         {
@@ -272,91 +272,61 @@
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
     "kind": "assistant",
     "text": "I"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
     "kind": "assistant",
     "text": "’ll"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
     "kind": "assistant",
     "text": " run"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
-    "kind": "assistant",
-    "text": " `"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
-    "kind": "assistant",
-    "text": "echo"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
-    "kind": "assistant",
-    "text": " hook"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
-    "kind": "assistant",
-    "text": "-pro"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
-    "kind": "assistant",
-    "text": "be"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
-    "kind": "assistant",
-    "text": "`"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
-    "kind": "assistant",
-    "text": " in"
-  },
-  {
-    "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
     "kind": "assistant",
     "text": " the"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
     "kind": "assistant",
     "text": " shell"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
+    "kind": "assistant",
+    "text": " command"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
+    "kind": "assistant",
+    "text": " now"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
     "kind": "assistant",
     "text": "."
   },
   {
     "type": "message_completed",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea33cf487d28c6584d33dcc259e",
+    "message_id": "msg_0d90736544ccf304016b106fcc871887d29d40dc1996aa2b7e",
     "kind": "assistant",
     "body": {
       "type": "streamed",
-      "chars": 40,
-      "deltas": 13,
-      "sha256": "0dc15022decaff5dd7d5e15bbe974af07c4e0108496a8c50ea38480ce40410cc"
+      "chars": 31,
+      "deltas": 8,
+      "sha256": "43c15cade6bbe77738a9108f5f5706f94ed64661b605d2cdaa8400a45930afce"
     }
   },
   {
@@ -365,10 +335,10 @@
     "raw": {
       "method": "hook/started",
       "params": {
-        "threadId": "01a23830-157e-7120-9358-aa75fed7ae4e",
-        "turnId": "01a23830-1966-7161-b9b5-d6e940d1ff64",
+        "threadId": "01a23834-9b70-75e2-92c2-7255b6e5d317",
+        "turnId": "01a23834-a493-7350-8b57-83f95701b4df",
         "run": {
-          "id": "pre-tool-use:0:<redacted>/codex-home/hooks.json:exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
+          "id": "pre-tool-use:0:<redacted>/codex-home/hooks.json:exec-30f17a4c-9d1d-477c-a34a-3b66c221f956",
           "eventName": "preToolUse",
           "handlerType": "command",
           "executionMode": "sync",
@@ -378,13 +348,13 @@
           "displayOrder": 0,
           "status": "running",
           "statusMessage": null,
-          "startedAt": 1796239012,
+          "startedAt": 1796239309,
           "completedAt": null,
           "durationMs": null,
           "entries": []
         }
       },
-      "emittedAtMs": 1796239012658
+      "emittedAtMs": 1796239309234
     }
   },
   {
@@ -393,10 +363,10 @@
     "raw": {
       "method": "hook/completed",
       "params": {
-        "threadId": "01a23830-157e-7120-9358-aa75fed7ae4e",
-        "turnId": "01a23830-1966-7161-b9b5-d6e940d1ff64",
+        "threadId": "01a23834-9b70-75e2-92c2-7255b6e5d317",
+        "turnId": "01a23834-a493-7350-8b57-83f95701b4df",
         "run": {
-          "id": "pre-tool-use:0:<redacted>/codex-home/hooks.json:exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
+          "id": "pre-tool-use:0:<redacted>/codex-home/hooks.json:exec-30f17a4c-9d1d-477c-a34a-3b66c221f956",
           "eventName": "preToolUse",
           "handlerType": "command",
           "executionMode": "sync",
@@ -406,24 +376,24 @@
           "displayOrder": 0,
           "status": "completed",
           "statusMessage": null,
-          "startedAt": 1796239012,
-          "completedAt": 1796239012,
-          "durationMs": 8,
+          "startedAt": 1796239309,
+          "completedAt": 1796239309,
+          "durationMs": 7,
           "entries": []
         }
       },
-      "emittedAtMs": 1796239012671
+      "emittedAtMs": 1796239309245
     }
   },
   {
     "type": "tool_call_started",
-    "call_id": "exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
+    "call_id": "exec-30f17a4c-9d1d-477c-a34a-3b66c221f956",
     "name": "commandExecution",
     "kind": "execute",
     "title": "/usr/bin/zsh -lc 'echo hook-probe'",
     "input": {
       "type": "commandExecution",
-      "id": "exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
+      "id": "exec-30f17a4c-9d1d-477c-a34a-3b66c221f956",
       "pluginId": null,
       "scriptPath": null,
       "command": "/usr/bin/zsh -lc 'echo hook-probe'",
@@ -440,13 +410,13 @@
       "aggregatedOutput": null,
       "exitCode": null,
       "durationMs": null,
-      "startedAtMs": 1796239012672,
+      "startedAtMs": 1796239309246,
       "completedAtMs": null
     }
   },
   {
     "type": "tool_call_finished",
-    "call_id": "exec-d777ebf2-a80b-4b35-aebd-b747337b80c3",
+    "call_id": "exec-30f17a4c-9d1d-477c-a34a-3b66c221f956",
     "status": "succeeded",
     "output": "hook-probe\n",
     "error": null,
@@ -457,67 +427,67 @@
     "windows": [
       {
         "name": "5h",
-        "used_percent": 0.0,
+        "used_percent": 4.0,
         "resets_at_ms": 1796256783000
       },
       {
         "name": "7d",
-        "used_percent": 8.0,
+        "used_percent": 9.0,
         "resets_at_ms": 1796801150000
       }
     ]
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "text": "```"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "text": "text"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "text": "\n"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "text": "hook"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "text": "-pro"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "text": "be"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "text": "\n"
   },
   {
     "type": "message_delta",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "text": "```"
   },
   {
     "type": "message_completed",
-    "message_id": "msg_0ccd16d2b43baa77016b106ea6ccf487d2bcbb747f92bd8208",
+    "message_id": "msg_0d90736544ccf304016b106fce972087d28cc6715403109c71",
     "kind": "assistant",
     "body": {
       "type": "streamed",
@@ -528,14 +498,14 @@
   },
   {
     "type": "context_updated",
-    "used_tokens": 14930,
+    "used_tokens": 14952,
     "window_tokens": 475000
   },
   {
     "type": "usage",
     "usage": {
-      "input_tokens": 29753,
-      "output_tokens": 68,
+      "input_tokens": 29775,
+      "output_tokens": 57,
       "cache_read_tokens": 24576,
       "cache_write_tokens": null,
       "reasoning_tokens": null,
@@ -547,8 +517,8 @@
     "turn": 1,
     "outcome": "completed",
     "usage": {
-      "input_tokens": 29753,
-      "output_tokens": 68,
+      "input_tokens": 29775,
+      "output_tokens": 57,
       "cache_read_tokens": 24576,
       "cache_write_tokens": null,
       "reasoning_tokens": null,

@@ -137,9 +137,10 @@ Verify whether `approvalPolicy: "never"` suppresses app-server approval requests
 
 ## Re-sanitizing and missing `enforcement` records note
 
-Note that the checked-in M1 fixtures do not currently contain recorded
-`{"dir":"enforcement",...}` wire lines, so `consistency_all_fixtures` evaluates
-them against `default_enforcement(cli_version)` with empty `config_sources`.
+Recordings made before M1-47 carry no `{"dir":"enforcement",...}` wire line, so
+`consistency_all_fixtures` evaluates those against `default_enforcement(cli_version)`
+with empty `config_sources`. Recordings from M1-47 on (the X1–X3 probes,
+`x3-hooks` included) carry the recorded enforcement line, which the normalizer uses in place of the default.
 
 After recording live `patch`, `question`, `interrupt`, `quota-usage`, and probe
 runs, copy/re-sanitize verified fixtures and run:

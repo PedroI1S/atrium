@@ -55,8 +55,9 @@ pub struct LaunchFacts {
     /// Execpolicy `.rules` files are loaded: an `allow` prefix rule runs the
     /// commands it covers with no approval request (`x3-rules`).
     pub exec_rules: bool,
-    /// Hooks outside Atrium may run. Their effect on approvals is not
-    /// verified: the probe's hook never ran (`x3-hooks`).
+    /// Hooks outside Atrium may run. A trusted user hook runs before the
+    /// tool's approval request, outside Atrium's gate (`x3-hooks`), so the
+    /// gated classes can't be claimed while hooks are configured.
     pub external_hooks: bool,
 }
 
