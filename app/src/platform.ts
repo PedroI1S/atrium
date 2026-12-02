@@ -95,7 +95,7 @@ export async function askSavePath(title: string, name: string, folder: string | 
   return invoke<SavePick | null>("ask_save_path", { title, name, folder });
 }
 
-/** A file name nothing is at in `folder`: `name`, or `name (2)`, `name (3)`… with the extension kept. */
+/** A file name nothing is at in `folder`: `name`, or `name (2)`, `name (3)`… with the extension kept. Rejects when there is no such name or the arguments are bad. */
 export async function freeSaveName(folder: string, name: string): Promise<string> {
   if (saveDirOverride !== null || !inTauri) return name;
   return invoke<string>("free_save_name", { folder, name });

@@ -89,6 +89,8 @@ export const EXISTS_TEXT = "That file already exists, and an export never replac
  * cancelled (or kept picking taken names): the toast would sit behind the open dialog, so it waits.
  */
 export const NOT_EXPORTED_TEXT = "Nothing was exported: that file already exists.";
+/** What the app says, after the dialog has closed, when a taken name was picked and no free name could be found to suggest. */
+export const NO_FREE_NAME_TEXT = "Nothing was exported: couldn't find a free name in that folder.";
 /** How many times the dialog opens again for a taken name before the export gives up. */
 const MAX_ASKS = 5;
 
@@ -96,7 +98,7 @@ const MAX_ASKS = 5;
 export interface SaveDialog {
   /** Opens the save dialog in `folder` (null: the platform's default), suggesting `name`. */
   ask: (title: string, name: string, folder: string | null) => Promise<SavePick | null>;
-  /** A name nothing is at in `folder`: `name`, or `name (2)`… */
+  /** A name nothing is at in `folder`: `name`, or `name (2)`…; rejects when there is none (or the arguments are bad). */
   freeName: (folder: string, name: string) => Promise<string>;
 }
 
@@ -109,7 +111,7 @@ let lastExportFolder: string | null = null;
 /**
  * Asks where to save until the user picks a path with nothing at it, or cancels. The daemon writes
  * an export only as a new file (contract §13), so a taken path is never sent. The dialog reopens
- * in the refused pick's folder, with a free name suggested and the title saying why; the toast
+ * in the refused pick's folder, with a free name suggested (never a taken one: with none, it ends) and the title saying why; the toast
  * waits until the dialog has closed, and only says something when nothing was exported after a
  * refusal (a saved export gets its own toast).
  */
@@ -124,19 +126,25 @@ export async function pickNewPath(dialog: SaveDialog, title: string, name: strin
     }
     if (!pick.exists) return pick;
     startIn = pick.folder ?? startIn;
-    suggested = await suggestFreeName(dialog, startIn, pick.name ?? suggested);
+    // Never reopen suggesting a name that is taken: with no free name, the export ends here.
+    const free = await suggestFreeName(dialog, startIn, pick.name);
+    if (free === null) {
+      notify(NO_FREE_NAME_TEXT);
+      return null;
+    }
+    suggested = free;
   }
   notify(NOT_EXPORTED_TEXT);
   return null;
 }
 
-/** A free variant of `name` in `folder`; `name` itself when there is no folder or the check fails. */
-async function suggestFreeName(dialog: SaveDialog, folder: string | null, name: string): Promise<string> {
-  if (folder === null) return name;
+/** A free variant of `name` in `folder`; null when either is unknown or the check fails (no free name found, a bad folder). */
+async function suggestFreeName(dialog: SaveDialog, folder: string | null, name: string | null): Promise<string | null> {
+  if (folder === null || name === null) return null;
   try {
     return await dialog.freeName(folder, name);
   } catch {
-    return name;
+    return null;
   }
 }
 

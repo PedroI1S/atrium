@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadState, ThreadSummary } from "../daemon/types";
 import type { SavePick } from "../platform";
-import { MAX_TITLE_CHARS, NOT_EXPORTED_TEXT, type SaveDialog, cleanTitle, exportFileName, hasLiveSession, sizeLabel, mainChatLeft, pickNewPath, exportFailureText, EXISTS_TEXT } from "./thread-actions";
+import { MAX_TITLE_CHARS, NOT_EXPORTED_TEXT, NO_FREE_NAME_TEXT, type SaveDialog, cleanTitle, exportFileName, hasLiveSession, sizeLabel, mainChatLeft, pickNewPath, exportFailureText, EXISTS_TEXT } from "./thread-actions";
 
 describe("rename: the title the daemon will keep", () => {
   it("takes the first line with text and collapses spaces", () => {
@@ -141,16 +141,39 @@ describe("export never over an existing file (round 2, minor 5; N20)", () => {
     ]);
   });
 
-  it("falls back to the picked name when the free-name check fails or the pick has no folder", async () => {
-    const failing = dialog([taken("/x/a.md"), null], async () => {
-      throw new Error("no such command");
+  it("never reopens with a taken name: with no free name found, the export ends with a note once the dialog has closed", async () => {
+    const failing = dialog([taken("/x/a.md"), fresh("/x/never.md")], async () => {
+      throw new Error("no free name like “a.md” in /x");
     });
-    expect(await pickNewPath(failing.seam, "Export", "a.md", null, () => {})).toBeNull();
-    expect(failing.asked[1]).toEqual({ title: "Export: pick a new name", name: "a.md", folder: "/x" });
-    const bare = dialog([{ path: "a.md", exists: true, folder: null, name: null }, null]);
-    await pickNewPath(bare.seam, "Export", "chat.md", null, () => {});
-    expect(bare.freed).toEqual([]);
-    expect(bare.asked[1]).toEqual({ title: "Export: pick a new name", name: "chat.md", folder: null });
+    const notes: string[] = [];
+    expect(await pickNewPath(failing.seam, "Export", "a.md", null, (t) => notes.push(t))).toBeNull();
+    // The dialog was not reopened (so no taken name was suggested), and the note says why.
+    expect(failing.asked.length).toBe(1);
+    expect(notes).toEqual([NO_FREE_NAME_TEXT]);
+  });
+
+  it("also ends when the refused pick has no folder or no name to look for a free one in", async () => {
+    for (const odd of [{ path: "a.md", exists: true, folder: null, name: null }, { path: "/x/a.md", exists: true, folder: "/x", name: null }, { path: "/x/a.md", exists: true, folder: null, name: "a.md" }]) {
+      const bare = dialog([odd, fresh("/x/b.md")]);
+      const notes: string[] = [];
+      // The starting folder is unknown too, so nothing can be checked.
+      expect(await pickNewPath(bare.seam, "Export", "chat.md", null, (t) => notes.push(t))).toBeNull();
+      expect(bare.asked.length).toBe(1);
+      expect(bare.freed).toEqual([]);
+      expect(notes).toEqual([NO_FREE_NAME_TEXT]);
+    }
+  });
+
+  it("ends when the free-name search fails on a later round too", async () => {
+    let calls = 0;
+    const later = dialog([taken("/x/a.md"), taken("/x/a (2).md"), fresh("/x/never.md")], async (_folder, name) => {
+      if (++calls > 1) throw new Error("exhausted");
+      return name.replace(".md", " (2).md");
+    });
+    const notes: string[] = [];
+    expect(await pickNewPath(later.seam, "Export", "a.md", null, (t) => notes.push(t))).toBeNull();
+    expect(later.asked.length).toBe(2);
+    expect(notes).toEqual([NO_FREE_NAME_TEXT]);
   });
 
   it("says nothing was exported when the user cancels after a refusal, after the dialog has closed", async () => {
