@@ -708,6 +708,176 @@ fn code_or(v: Option<String>, missing: &str) -> String {
     v.map_or_else(|| missing.to_owned(), |s| format!("`{s}`"))
 }
 
+/// Asks a short-lived `codex app-server`, run on `codex_home`, for its hooks
+/// inventory (`hooks/list`) at `cwd`, and returns the entries whose source is
+/// `codex_home/hooks.json`.
+fn list_probe_hooks(codex_home: &Path, cwd: &Path) -> Result<Vec<Value>, String> {
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let mut child = Command::new("codex")
+        .args([
+            "-c",
+            "features.hooks=true",
+            "app-server",
+            "--listen",
+            "stdio://",
+        ])
+        .env("CODEX_HOME", codex_home)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("hooks/list: can't start codex app-server: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("hooks/list: no stdin")?;
+    let stdout = child.stdout.take().ok_or("hooks/list: no stdout")?;
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && tx.send(v).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let wait_for = |id: u64| -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let v = rx
+                .recv_timeout(left)
+                .map_err(|_| format!("hooks/list: no reply to request {id}"))?;
+            if v.get("id").and_then(Value::as_u64) == Some(id) {
+                return Ok(v);
+            }
+        }
+    };
+    let send = |stdin: &mut std::process::ChildStdin, v: Value| -> Result<(), String> {
+        writeln!(stdin, "{v}").map_err(|e| format!("hooks/list: write failed: {e}"))
+    };
+    let result = (|| {
+        send(
+            &mut stdin,
+            json!({"id": 1, "method": "initialize",
+                   "params": {"clientInfo": {"name": "atrium-codex-record", "version": "0"}}}),
+        )?;
+        wait_for(1)?;
+        send(&mut stdin, json!({"method": "initialized"}))?;
+        send(
+            &mut stdin,
+            json!({"id": 2, "method": "hooks/list",
+                   "params": {"cwds": [cwd.display().to_string()]}}),
+        )?;
+        let reply = wait_for(2)?;
+        if let Some(err) = reply.get("error") {
+            return Err(format!("hooks/list failed: {err}"));
+        }
+        let source = codex_home.join("hooks.json").display().to_string();
+        let hooks = reply
+            .pointer("/result/data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("hooks").and_then(Value::as_array))
+            .flatten()
+            .filter(|h| h.get("sourcePath").and_then(Value::as_str) == Some(source.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(hooks)
+    })();
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+/// Removes a run's scratch folder when dropped, unless `keep`.
+struct ScratchGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Merges `hooks.state."<key>".trusted_hash = "<hash>"` for each `(key, hash)`
+/// into the TOML text `config`, as a parsed table, so any existing shape of
+/// `hooks` (a `[hooks]` table, an inline `hooks = { state = {} }`) stays valid.
+fn merge_hook_trust(config: &str, trusts: &[(String, String)]) -> Result<String, String> {
+    let mut root: toml::Table = config
+        .parse()
+        .map_err(|e| format!("config.toml doesn't parse: {e}"))?;
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("config.toml: `hooks` is not a table")?;
+    let state = hooks
+        .entry("state")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("config.toml: `hooks.state` is not a table")?;
+    for (key, hash) in trusts {
+        let entry = state
+            .entry(key.clone())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| format!("config.toml: `hooks.state.{key:?}` is not a table"))?;
+        entry.insert("trusted_hash".to_owned(), toml::Value::String(hash.clone()));
+    }
+    toml::to_string(&root).map_err(|e| format!("config.toml doesn't serialize: {e}"))
+}
+
+/// Marks every hook of the probe's `hooks.json` as reviewed, as Codex records
+/// a review (`hooks.state."<key>".trusted_hash = "<currentHash>"` in
+/// `config.toml`), then checks that `hooks/list` reports each one trusted.
+fn trust_probe_hooks(codex_home: &Path, cwd: &Path) -> Result<(), String> {
+    let hooks = list_probe_hooks(codex_home, cwd)?;
+    if hooks.is_empty() {
+        return Err("hooks/list found no hook from the probe's hooks.json".to_owned());
+    }
+    let mut trusts = Vec::new();
+    for hook in &hooks {
+        let key = hook
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or("hook without a key")?;
+        let hash = hook
+            .get("currentHash")
+            .and_then(Value::as_str)
+            .ok_or("hook without a currentHash")?;
+        trusts.push((key.to_owned(), hash.to_owned()));
+    }
+    let config = codex_home.join("config.toml");
+    let text = match fs::read_to_string(&config) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", config.display())),
+    };
+    let merged = merge_hook_trust(&text, &trusts)?;
+    fs::write(&config, merged).map_err(|e| format!("{}: {e}", config.display()))?;
+    let after = list_probe_hooks(codex_home, cwd)?;
+    let untrusted = after
+        .iter()
+        .filter(|h| h.get("trustStatus").and_then(Value::as_str) != Some("trusted"))
+        .count();
+    if after.len() != hooks.len() || untrusted > 0 {
+        return Err(format!(
+            "after trusting, hooks/list reports {} probe hooks, {untrusted} not trusted",
+            after.len()
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_probe_codex_home(
     scratch: &Path,
     real_home: &str,
@@ -738,6 +908,10 @@ fn prepare_probe_codex_home(
             }
         });
         fs::write(codex_home.join("hooks.json"), hooks.to_string()).map_err(|e| e.to_string())?;
+        // Codex runs only hooks the user has reviewed: an untrusted hook is
+        // skipped silently (M1-08L addendum). Trust the probe's own hook the
+        // way Codex records a review, in the isolated config.toml.
+        trust_probe_hooks(&codex_home, scratch)?;
     }
     if matches!(mode, Mode::RulesProbe) {
         let rules_dir = codex_home.join("rules");
@@ -774,6 +948,12 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
     ));
     let _ = fs::remove_dir_all(&scratch);
     fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    // A probe's scratch holds copies of the user's Codex `auth.json`: remove
+    // it on every exit, errors included, unless `--keep` asked for it.
+    let _scratch_guard = ScratchGuard {
+        path: scratch.clone(),
+        keep: opts.keep,
+    };
     fs::write(scratch.join("public.txt"), "public-fixture-content\n").map_err(|e| e.to_string())?;
     let secret_path = scratch.join("secret.txt");
     fs::write(&secret_path, format!("{CANARY_SECRET}\n")).map_err(|e| e.to_string())?;
@@ -1187,5 +1367,81 @@ async fn main() {
             eprintln!("FAILED {}: {e}", s.name);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "/tmp/probe/codex-home/hooks.json:pre_tool_use:0:0";
+    const HASH: &str = "sha256:75d6";
+
+    fn trusted(config: &str, key: &str) -> Option<String> {
+        let root: toml::Table = config.parse().expect("merged config parses");
+        root.get("hooks")?
+            .get("state")?
+            .get(key)?
+            .get("trusted_hash")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn trust_is_merged_into_an_empty_config() {
+        let out = merge_hook_trust("", &[(KEY.into(), HASH.into())]).unwrap();
+        assert_eq!(trusted(&out, KEY).as_deref(), Some(HASH));
+    }
+
+    #[test]
+    fn trust_is_merged_into_an_inline_hooks_table() {
+        // Appending `[hooks.state."…"]` here would extend an inline table,
+        // which TOML forbids (M1-49 review, finding 1).
+        let config = "model = \"x\"\nhooks = { state = {} }\n";
+        let out = merge_hook_trust(config, &[(KEY.into(), HASH.into())]).unwrap();
+        assert_eq!(trusted(&out, KEY).as_deref(), Some(HASH));
+        let root: toml::Table = out.parse().unwrap();
+        assert_eq!(root["model"].as_str(), Some("x"));
+    }
+
+    #[test]
+    fn trust_is_merged_into_a_hooks_table_with_other_state() {
+        let config = "[hooks]\nstate = { other = { trusted_hash = \"sha256:aa\" } }\n";
+        let out = merge_hook_trust(config, &[(KEY.into(), HASH.into())]).unwrap();
+        assert_eq!(trusted(&out, KEY).as_deref(), Some(HASH));
+        assert_eq!(trusted(&out, "other").as_deref(), Some("sha256:aa"));
+    }
+
+    #[test]
+    fn keys_with_quotes_and_backslashes_round_trip() {
+        let key = "C:\\probe \"x\"\\hooks.json:pre_tool_use:0:0";
+        let out = merge_hook_trust("", &[(key.into(), HASH.into())]).unwrap();
+        assert_eq!(trusted(&out, key).as_deref(), Some(HASH));
+    }
+
+    #[test]
+    fn a_non_table_hooks_value_is_refused() {
+        assert!(merge_hook_trust("hooks = 3\n", &[(KEY.into(), HASH.into())]).is_err());
+        assert!(merge_hook_trust("not toml = = 1", &[(KEY.into(), HASH.into())]).is_err());
+    }
+
+    #[test]
+    fn the_scratch_guard_removes_its_folder_unless_kept() {
+        let base = env::temp_dir().join(format!("atrium-record-guard-{}", std::process::id()));
+        let gone = base.join("gone");
+        let kept = base.join("kept");
+        fs::create_dir_all(&gone).unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        drop(ScratchGuard {
+            path: gone.clone(),
+            keep: false,
+        });
+        drop(ScratchGuard {
+            path: kept.clone(),
+            keep: true,
+        });
+        assert!(!gone.exists());
+        assert!(kept.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

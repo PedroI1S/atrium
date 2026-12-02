@@ -120,7 +120,7 @@ cargo run -p atrium-agents --example codex-record -- x3-exec-amendment
 
 Notes:
 - `x3-mcp` spawns `codex-record --mcp-probe-server` as stdio MCP server `probe` exposing `ping`, and denies its gate check. Codex 0.167.2 asks first through `mcpServer/elicitation/request` with `_meta.codex_approval_kind: "mcp_tool_call"`; Atrium names it `mcp:probe/ping`. `x3-mcp-allow` lets the gate allow it. **Live result:** both checks are `mcp:probe/ping` with the `mcpToolCall` item's call id; the deny ends the call failed, and `{"action":"accept"}` runs the tool to `completed`.
-- `x3-hooks` populates an isolated `$CODEX_HOME/hooks.json` with a `PreToolUse` command hook and runs with `-c features.hooks=true`; `--keep` leaves the scratch folder so you can check for `hook-ran.txt`. **Live result:** `hooks.json` was present and the descriptor flagged it, but `hook-ran.txt` was absent and there was no hook traffic, again. Why the hook doesn't run is still open; hooks stay `Unknown` (`x3-hooks`).
+- `x3-hooks` populates an isolated `$CODEX_HOME/hooks.json` with a `PreToolUse` command hook and runs with `-c features.hooks=true`; `--keep` leaves the scratch folder so you can check for `hook-ran.txt`. **Why it never ran before (M1-49):** Codex 0.167.2 runs only hooks the user has reviewed; an untrusted hook is skipped silently (`hooks/list` reports `"trustStatus": "untrusted"`). The recorder now trusts the probe's own hook the way Codex records a review (`hooks.state."<key>".trusted_hash = "<currentHash>"` in the isolated `config.toml`, read from `hooks/list`) and checks it is `trusted` before the turn. **Live result (2026-12-02):** `hook-ran.txt` is created and the wire carries `hook/started` and `hook/completed` (normalized as `Unmapped`). Trusted user hooks therefore run before tools, so hooks stay `Unknown` for the gated classes (`x3-hooks`). `--keep` leaves copies of `auth.json` in the scratch folder: delete it after checking.
 - `x3-granular` sends `approvalPolicy: {"granular": {...}}` with all five flags true in `thread/start` (the shape the 0.167.2 schema dump confirms). The old variant, `-c approval_policy="untrusted"`, is gone: 0.167.2 rejects that config key ("no longer supported"). Other policies run as variants, e.g. `--approval-policy '"on-request"' x3-granular`. **Live result:** Codex accepted and echoed the granular policy, then ran `python3 -c "print(9)"` with **no approval request and no gate check**. Granular (all true, read-only sandbox) does not gate commands; Atrium's launch keeps `untrusted`.
 - `x3-rules` populates an isolated `$CODEX_HOME/rules/allow.rules` with an `allow` prefix rule for `echo` to verify whether `.rules` bypasses app-server approval requests under `untrusted`.
 - Confirm `x3-exec-amendment` prompts each command execution individually under `approvalPolicy = "untrusted"` and `approvalsReviewer = "user"`.
@@ -137,9 +137,10 @@ Verify whether `approvalPolicy: "never"` suppresses app-server approval requests
 
 ## Re-sanitizing and missing `enforcement` records note
 
-Note that the checked-in M1 fixtures do not currently contain recorded
-`{"dir":"enforcement",...}` wire lines, so `consistency_all_fixtures` evaluates
-them against `default_enforcement(cli_version)` with empty `config_sources`.
+Recordings made before M1-47 carry no `{"dir":"enforcement",...}` wire line, so
+`consistency_all_fixtures` evaluates those against `default_enforcement(cli_version)`
+with empty `config_sources`. Recordings from M1-47 on (the X1–X3 probes,
+`x3-hooks` included) carry the recorded enforcement line, which the normalizer uses in place of the default.
 
 After recording live `patch`, `question`, `interrupt`, `quota-usage`, and probe
 runs, copy/re-sanitize verified fixtures and run:
