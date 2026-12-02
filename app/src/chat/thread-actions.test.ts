@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadState, ThreadSummary } from "../daemon/types";
-import { MAX_TITLE_CHARS, cleanTitle, exportFileName, hasLiveSession, sizeLabel, mainChatLeft, pickNewPath, exportFailureText, EXISTS_TEXT } from "./thread-actions";
+import type { SavePick } from "../platform";
+import { MAX_TITLE_CHARS, NOT_EXPORTED_TEXT, type SaveDialog, cleanTitle, exportFileName, hasLiveSession, sizeLabel, mainChatLeft, pickNewPath, exportFailureText, EXISTS_TEXT } from "./thread-actions";
 
 describe("rename: the title the daemon will keep", () => {
   it("takes the first line with text and collapses spaces", () => {
@@ -70,26 +71,120 @@ describe("the main card when its chat leaves the list (round 2, minor 6)", () =>
   });
 });
 
-describe("export never over an existing file (round 2, minor 5)", () => {
-  const asker = (picks: ({ path: string; exists: boolean } | null)[]) => {
-    const titles: string[] = [];
-    const ask = async (title: string, _name: string) => { titles.push(title); return picks.shift() ?? null; };
-    return { ask, titles };
+describe("export never over an existing file (round 2, minor 5; N20)", () => {
+  const taken = (path: string): SavePick => {
+    const slash = path.lastIndexOf("/");
+    return { path, exists: true, folder: path.slice(0, slash), name: path.slice(slash + 1) };
   };
-  it("asks again, saying why, until the user picks a new name", async () => {
-    const { ask, titles } = asker([{ path: "/x/a.md", exists: true }, { path: "/x/b.md", exists: false }]);
+  const fresh = (path: string): SavePick => ({ ...taken(path), exists: false });
+  interface Asked { title: string; name: string; folder: string | null }
+  /** A scripted dialog: the picks come in order (then cancel); `freeName` is its own seam. */
+  const dialog = (picks: (SavePick | null)[], freeName: SaveDialog["freeName"] = async (_folder, name) => name.replace(/( \(\d+\))?\.md$/, (_m, n) => ` (${n ? Number(/\d+/.exec(n)![0]) + 1 : 2}).md`)) => {
+    const asked: Asked[] = [];
+    const freed: { folder: string; name: string }[] = [];
+    const seam: SaveDialog = {
+      ask: async (title, name, folder) => {
+        asked.push({ title, name, folder });
+        return picks.shift() ?? null;
+      },
+      freeName: async (folder, name) => {
+        freed.push({ folder, name });
+        return freeName(folder, name);
+      },
+    };
+    return { seam, asked, freed };
+  };
+
+  it("starts in the folder it is given, with the suggested name, and says nothing on success", async () => {
+    const { seam, asked, freed } = dialog([fresh("/home/me/Downloads/a.md")]);
     const notes: string[] = [];
-    expect(await pickNewPath(ask, "Export", "a.md", (t) => notes.push(t))).toBe("/x/b.md");
-    expect(notes).toEqual([EXISTS_TEXT]);
-    expect(titles).toEqual(["Export", "Export: pick a new name"]);
+    expect(await pickNewPath(seam, "Export", "a.md", "/home/me/Downloads", (t) => notes.push(t))).toEqual(fresh("/home/me/Downloads/a.md"));
+    expect(asked).toEqual([{ title: "Export", name: "a.md", folder: "/home/me/Downloads" }]);
+    expect(freed).toEqual([]);
+    expect(notes).toEqual([]);
   });
-  it("stops when the user cancels, or keeps picking taken names", async () => {
-    expect(await pickNewPath(asker([{ path: "/x/a.md", exists: true }, null]).ask, "Export", "a.md", () => {})).toBeNull();
-    const taken = Array.from({ length: 10 }, () => ({ path: "/x/a.md", exists: true }));
+
+  it("asks without a folder when there is none yet (the platform then uses home)", async () => {
+    const { seam, asked } = dialog([fresh("/h/a.md")]);
+    await pickNewPath(seam, "Export", "a.md", null, () => {});
+    expect(asked[0]!.folder).toBeNull();
+  });
+
+  it("reopens in the refused pick's folder with a free name and a title saying why", async () => {
+    const { seam, asked, freed } = dialog([taken("/home/me/Downloads/teste manual.md"), fresh("/home/me/Downloads/teste manual (2).md")]);
     const notes: string[] = [];
-    expect(await pickNewPath(asker(taken).ask, "Export", "a.md", (t) => notes.push(t))).toBeNull();
-    expect(notes.length).toBe(5);
+    const pick = await pickNewPath(seam, "Export", "chat.md", null, (t) => notes.push(t));
+    expect(pick?.path).toBe("/home/me/Downloads/teste manual (2).md");
+    expect(freed).toEqual([{ folder: "/home/me/Downloads", name: "teste manual.md" }]);
+    expect(asked).toEqual([
+      { title: "Export", name: "chat.md", folder: null },
+      { title: "Export: pick a new name", name: "teste manual (2).md", folder: "/home/me/Downloads" },
+    ]);
+    // Saved in the end: the export's own toast is enough, no "exists" text from here.
+    expect(notes).toEqual([]);
   });
+
+  it("keeps refusing and suggesting: each reopened dialog gets the next free name in the refused folder", async () => {
+    const { seam, asked, freed } = dialog([taken("/x/a.md"), taken("/x/a (2).md"), taken("/y/a (3).md"), fresh("/y/a (4).md")]);
+    expect((await pickNewPath(seam, "Export", "a.md", "/start", () => {}))?.path).toBe("/y/a (4).md");
+    // The suggestion is computed from the refused pick's folder and name, so it skips taken names.
+    expect(freed).toEqual([
+      { folder: "/x", name: "a.md" },
+      { folder: "/x", name: "a (2).md" },
+      { folder: "/y", name: "a (3).md" },
+    ]);
+    expect(asked.map((a) => [a.name, a.folder])).toEqual([
+      ["a.md", "/start"],
+      ["a (2).md", "/x"],
+      ["a (3).md", "/x"],
+      ["a (4).md", "/y"],
+    ]);
+  });
+
+  it("falls back to the picked name when the free-name check fails or the pick has no folder", async () => {
+    const failing = dialog([taken("/x/a.md"), null], async () => {
+      throw new Error("no such command");
+    });
+    expect(await pickNewPath(failing.seam, "Export", "a.md", null, () => {})).toBeNull();
+    expect(failing.asked[1]).toEqual({ title: "Export: pick a new name", name: "a.md", folder: "/x" });
+    const bare = dialog([{ path: "a.md", exists: true, folder: null, name: null }, null]);
+    await pickNewPath(bare.seam, "Export", "chat.md", null, () => {});
+    expect(bare.freed).toEqual([]);
+    expect(bare.asked[1]).toEqual({ title: "Export: pick a new name", name: "chat.md", folder: null });
+  });
+
+  it("says nothing was exported when the user cancels after a refusal, after the dialog has closed", async () => {
+    const events: string[] = [];
+    const seam: SaveDialog = {
+      ask: async (_title, _name, _folder) => {
+        events.push("ask");
+        const call = events.filter((e) => e === "ask").length;
+        await Promise.resolve();
+        events.push("closed");
+        return call === 1 ? taken("/x/a.md") : null;
+      },
+      freeName: async (_folder, name) => name,
+    };
+    expect(await pickNewPath(seam, "Export", "a.md", null, (t) => events.push(`note: ${t}`))).toBeNull();
+    // The note comes only after the last dialog has closed.
+    expect(events).toEqual(["ask", "closed", "ask", "closed", `note: ${NOT_EXPORTED_TEXT}`]);
+  });
+
+  it("is silent when the user cancels the first dialog", async () => {
+    const notes: string[] = [];
+    expect(await pickNewPath(dialog([null]).seam, "Export", "a.md", null, (t) => notes.push(t))).toBeNull();
+    expect(notes).toEqual([]);
+  });
+
+  it("stops after MAX_ASKS taken names, with one note once the dialog is closed", async () => {
+    const all = Array.from({ length: 10 }, () => taken("/x/a.md"));
+    const { seam, asked } = dialog(all);
+    const notes: string[] = [];
+    expect(await pickNewPath(seam, "Export", "a.md", null, (t) => notes.push(t))).toBeNull();
+    expect(asked.length).toBe(5);
+    expect(notes).toEqual([NOT_EXPORTED_TEXT]);
+  });
+
   it("words the daemon's refusal of a taken path", () => {
     expect(exportFailureText({ kind: "rejected", code: "invalid", message: "something already exists at the export path" })).toBe(`Couldn't export the chat: ${EXISTS_TEXT}`);
     expect(exportFailureText({ kind: "rejected", code: "invalid", message: "the export folder doesn't exist" })).toBe("Couldn't export the chat: the export folder doesn't exist");

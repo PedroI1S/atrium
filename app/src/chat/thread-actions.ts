@@ -5,7 +5,7 @@
 import { createSignal } from "solid-js";
 import { command, daemon } from "../daemon/client";
 import { type ExportFormat, type ThreadSummary, isCommandFailure } from "../daemon/types";
-import { type SavePick, askSavePath } from "../platform";
+import { type SavePick, askSavePath, freeSaveName } from "../platform";
 import { showToast } from "../state";
 
 /** The daemon's limit (`atrium-daemon` `MAX_TITLE_CHARS`): longer titles are cut there. */
@@ -82,24 +82,62 @@ export async function renameThread(threadId: string, input: string): Promise<boo
   }
 }
 
-/** What the app says when the user picks a file that is already there (round 2, minor 5). */
+/** What the app says when the daemon refuses a path that something is at (round 2, minor 5). */
 export const EXISTS_TEXT = "That file already exists, and an export never replaces a file: pick a new name.";
+/**
+ * What the app says, after the dialog has closed, when the user picked a taken name and then
+ * cancelled (or kept picking taken names): the toast would sit behind the open dialog, so it waits.
+ */
+export const NOT_EXPORTED_TEXT = "Nothing was exported: that file already exists.";
 /** How many times the dialog opens again for a taken name before the export gives up. */
 const MAX_ASKS = 5;
 
+/** The two things the app needs from the platform to pick a path; injected so tests need no dialog. */
+export interface SaveDialog {
+  /** Opens the save dialog in `folder` (null: the platform's default), suggesting `name`. */
+  ask: (title: string, name: string, folder: string | null) => Promise<SavePick | null>;
+  /** A name nothing is at in `folder`: `name`, or `name (2)`… */
+  freeName: (folder: string, name: string) => Promise<string>;
+}
+
+/** The dialog the app really opens. */
+const platformDialog: SaveDialog = { ask: askSavePath, freeName: freeSaveName };
+
+/** The folder of the last export that was written in this session; the next dialog starts there. */
+let lastExportFolder: string | null = null;
+
 /**
  * Asks where to save until the user picks a path with nothing at it, or cancels. The daemon writes
- * an export only as a new file (contract §13), so a taken path is never sent: the app says why and
- * asks again, the title saying so too.
+ * an export only as a new file (contract §13), so a taken path is never sent. The dialog reopens
+ * in the refused pick's folder, with a free name suggested and the title saying why; the toast
+ * waits until the dialog has closed, and only says something when nothing was exported after a
+ * refusal (a saved export gets its own toast).
  */
-export async function pickNewPath(ask: (title: string, name: string) => Promise<SavePick | null>, title: string, name: string, notify: (text: string) => void): Promise<string | null> {
+export async function pickNewPath(dialog: SaveDialog, title: string, name: string, folder: string | null, notify: (text: string) => void): Promise<SavePick | null> {
+  let suggested = name;
+  let startIn = folder;
   for (let asked = 0; asked < MAX_ASKS; asked++) {
-    const pick = await ask(asked === 0 ? title : `${title}: pick a new name`, name);
-    if (pick === null) return null;
-    if (!pick.exists) return pick.path;
-    notify(EXISTS_TEXT);
+    const pick = await dialog.ask(asked === 0 ? title : `${title}: pick a new name`, suggested, startIn);
+    if (pick === null) {
+      if (asked > 0) notify(NOT_EXPORTED_TEXT);
+      return null;
+    }
+    if (!pick.exists) return pick;
+    startIn = pick.folder ?? startIn;
+    suggested = await suggestFreeName(dialog, startIn, pick.name ?? suggested);
   }
+  notify(NOT_EXPORTED_TEXT);
   return null;
+}
+
+/** A free variant of `name` in `folder`; `name` itself when there is no folder or the check fails. */
+async function suggestFreeName(dialog: SaveDialog, folder: string | null, name: string): Promise<string> {
+  if (folder === null) return name;
+  try {
+    return await dialog.freeName(folder, name);
+  } catch {
+    return name;
+  }
 }
 
 /** A refused export, in words; a file that appeared at the path since the dialog says what to do. */
@@ -113,16 +151,18 @@ export function exportFailureText(e: unknown): string {
  * 0600, and only as a new file. Resolves with the path, or null when cancelled or refused.
  */
 export async function exportThread(threadId: string, format: ExportFormat): Promise<string | null> {
-  let path: string | null;
+  let pick: SavePick | null;
   try {
-    path = await pickNewPath(askSavePath, `Export “${titleOf(threadId)}” as ${FORMAT_LABEL[format]}`, exportFileName(titleOf(threadId), format), showToast);
+    pick = await pickNewPath(platformDialog, `Export “${titleOf(threadId)}” as ${FORMAT_LABEL[format]}`, exportFileName(titleOf(threadId), format), lastExportFolder, showToast);
   } catch (e) {
     showToast(`Couldn't open the save dialog: ${failureText(e)}`);
     return null;
   }
-  if (path === null) return null;
+  if (pick === null) return null;
+  const { path } = pick;
   try {
     const { bytes } = await command<{ bytes: number }>({ type: "export_thread", thread_id: threadId, format, path });
+    lastExportFolder = pick.folder ?? lastExportFolder;
     showToast(`Exported ${sizeLabel(bytes)} to ${path}`);
     return path;
   } catch (e) {

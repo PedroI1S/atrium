@@ -73,17 +73,32 @@ export async function revealPath(path: string): Promise<void> {
   if (inTauri) await invoke("reveal_path", { path });
 }
 
-/**
- * Where to save a file, from the platform's save dialog ("Export…"); null when cancelled. In the
- * M1 demo (`setSaveDirOverride`) no dialog opens: the file goes to the demo's folder.
- */
 /** Where the user chose to save, and whether something is already there. */
-export interface SavePick { path: string; exists: boolean }
+export interface SavePick {
+  path: string;
+  exists: boolean;
+  /** The folder of `path`, for the next dialog to open in. */
+  folder: string | null;
+  /** The file name in `path`. */
+  name: string | null;
+}
 
-export async function askSavePath(title: string, name: string): Promise<SavePick | null> {
-  if (saveDirOverride !== null) return { path: `${saveDirOverride}/${name}`, exists: false };
+/**
+ * Where to save a file, from the platform's save dialog ("Export…"); null when cancelled. The
+ * dialog opens in `folder` when it still exists, otherwise in the home folder (never the app's
+ * working folder, N20). In the M1 demo (`setSaveDirOverride`) no dialog opens: the file goes to
+ * the demo's folder.
+ */
+export async function askSavePath(title: string, name: string, folder: string | null = null): Promise<SavePick | null> {
+  if (saveDirOverride !== null) return { path: `${saveDirOverride}/${name}`, exists: false, folder: saveDirOverride, name };
   if (!inTauri) return null;
-  return invoke<SavePick | null>("ask_save_path", { title, name });
+  return invoke<SavePick | null>("ask_save_path", { title, name, folder });
+}
+
+/** A file name nothing is at in `folder`: `name`, or `name (2)`, `name (3)`… with the extension kept. */
+export async function freeSaveName(folder: string, name: string): Promise<string> {
+  if (saveDirOverride !== null || !inTauri) return name;
+  return invoke<string>("free_save_name", { folder, name });
 }
 
 let saveDirOverride: string | null = null;
