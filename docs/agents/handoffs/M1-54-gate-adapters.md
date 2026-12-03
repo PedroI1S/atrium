@@ -174,7 +174,9 @@ The reserved names, each with the reason it is reserved:
 | `OPENAI_*` | The API key and the base URL. |
 | `LD_*` | The Linux `ld.so` loader: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`. |
 | `DYLD_*` | The macOS `dyld` loader. |
-| `NODE_*` | The npm `codex` is a Node launcher, and `NODE_OPTIONS` can preload code. |
+| `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE` (exact names; round 2) | The npm `codex` is a Node launcher. These load code: preloads, the module search path, and a module in place of the REPL. |
+| `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF` (exact names; round 2) | Which TLS roots Node trusts, and whether it checks them. `OPENSSL_CONF` is the OpenSSL configuration file Node loads at startup. |
+| `NODE_USE_ENV_PROXY` (exact name; round 2) | Node routes its requests through the proxy variables. |
 | `XDG_*` | Configuration and cache folders. |
 | `GIT_*` | Codex runs `git` for the project root and status, and `GIT_DIR` or `GIT_CONFIG_*` would change what it runs. |
 
@@ -242,3 +244,56 @@ cargo test -p atrium-agents --test codex_adapter a_hooks_file_added_between_turn
 The full Definition of Done above still applies. The `0000` part of `broken_requirements_and_project_configs_fail_closed` is skipped when run as root.
 
 As before, I ran only `cargo fmt --all`, `cargo check --workspace --tests` and `cargo clippy -p atrium-agents --tests --examples -- -D warnings`, all clean, with `CARGO_TARGET_DIR=/Users/pedro/atrium-wt/.target-workers` and the changed sources touched first. None of the tests were run.
+
+## Round 2 rework
+
+Sonnet's round 2 review (`docs/agents/reviews/M1-54-gate-adapters-round2.md`) found one minor issue and one nit, both in the reserved MCP env names. The round 1 table above is updated to match.
+
+### Finding 1 (minor): Node variables by exact name, not a `NODE_` prefix (`b248d84e`)
+
+**Cause.** The `NODE_` entry in `RESERVED_ENV_PREFIXES` also refused `NODE_ENV` and other ordinary settings for Node MCP servers, with no security gain.
+
+**Fix.** `NODE_` is gone from `RESERVED_ENV_PREFIXES`. `RESERVED_ENV_NAMES` gains the exact names below. I took them from the "Environment variables" list in Node's CLI documentation (nodejs.org/api/cli.html), keeping those that load code, change TLS trust or reroute traffic:
+
+- **Load code:**
+  - `NODE_OPTIONS`: `--require` and `--import` preload modules;
+  - `NODE_PATH`: where modules load from;
+  - `NODE_REPL_EXTERNAL_MODULE`: a module loaded in place of the REPL.
+- **Change TLS trust:**
+  - `NODE_EXTRA_CA_CERTS`;
+  - `NODE_TLS_REJECT_UNAUTHORIZED`;
+  - `NODE_USE_SYSTEM_CA`;
+  - `OPENSSL_CONF`: an OpenSSL configuration file Node loads at startup. It is not `NODE_`-prefixed, but Node documents it, and it can change TLS settings and load OpenSSL providers.
+- **Reroute traffic:** `NODE_USE_ENV_PROXY`. Node then routes requests through `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, which are already reserved.
+
+Matching is still case-insensitive. I considered and did not reserve:
+- `NODE_COMPILE_CACHE`: a folder for V8's cache of modules Node loads anyway. I didn't confirm how Node validates the cache, so the reviewer may want it added;
+- `NODE_ICU_DATA`: `Intl` data;
+- `NODE_PRESERVE_SYMLINKS`;
+- `NODE_DEBUG` and `NODE_REDIRECT_WARNINGS`;
+- `NODE_ENV` and the colour and warning switches.
+
+The `McpServer` doc comment in `lib.rs` now names the Node variables and says other `NODE_*` names such as `NODE_ENV` are fine.
+
+**Test.** `codex_adapter::node_env_is_accepted_but_node_variables_that_load_code_are_refused`:
+- `process_env` accepts `NODE_ENV=production` and passes it through;
+- the start is refused before the spawn, with no value in the error, for each of: `NODE_OPTIONS`, `node_options`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF`, `NODE_USE_ENV_PROXY`.
+
+`NODE_OPTIONS` is also still in `mcp_env_names_that_reconfigure_codex_refuse_the_start`.
+
+### Finding 2 (nit): the reserved-name refusal offers a way out (`0e5fecf8`)
+
+**Fix.** The `Unsupported` message for a reserved name now ends: "Give the server this value under another variable name (for example MY_SERVER_API_KEY) and have the server read that one". It still names the variable and the server, but no value. The `McpServer` doc comment says the same.
+
+**Test.** `codex_adapter::a_reserved_name_refusal_offers_another_variable_name`. For an MCP `OPENAI_API_KEY`, the error names `OPENAI_API_KEY`, contains "another variable name" and `MY_SERVER_API_KEY`, and doesn't contain the value.
+
+### Round 2 tests to run
+
+```fish
+cargo test -p atrium-agents --test codex_adapter node_env_is_accepted_but_node_variables_that_load_code_are_refused
+cargo test -p atrium-agents --test codex_adapter a_reserved_name_refusal_offers_another_variable_name
+cargo test -p atrium-agents --test codex_adapter mcp_env_names_that_reconfigure_codex_refuse_the_start
+cargo test -p atrium-agents --test codex_adapter
+```
+
+The same three commands as before were run and were clean. No tests were run.
