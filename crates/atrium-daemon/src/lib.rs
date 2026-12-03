@@ -465,7 +465,9 @@ impl Notifier for NoNotifier {
 pub enum AppIdentitySource {
     /// No identity is known: every `App` connection is refused.
     None,
-    /// Compiled into release daemons.
+    /// A fixed identity. Release builds will use it once M8 packaging
+    /// compiles the identity in (D-200); today it is a test seam, and
+    /// release daemons know no app identity.
     Fixed(AppIdentity),
     /// Development builds: `Paths::app_identity`, read at each `Hello` (the
     /// dev app rewrites it when it is rebuilt). The file must be the user's
