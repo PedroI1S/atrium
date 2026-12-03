@@ -501,6 +501,10 @@ pub struct Options {
     /// once; past it, one is closed at once, unanswered. A test seam;
     /// production uses [`Options::new`]'s [`MAX_REFUSALS`].
     pub max_refusals: usize,
+    /// The daemon's own executable, which the protected paths are found
+    /// from (it and its app). A test seam; production uses
+    /// [`Options::new`]'s `None`, meaning `std::env::current_exe()`.
+    pub daemon_executable: Option<PathBuf>,
 }
 
 /// Connections without a place (all `MAX_CONNECTIONS` taken) that are
@@ -523,6 +527,7 @@ impl Options {
             snapshot_check_every: std::time::Duration::from_secs(10 * 60),
             store_wrapper: None,
             max_refusals: MAX_REFUSALS,
+            daemon_executable: None,
         }
     }
 }
@@ -724,13 +729,23 @@ fn app_path(daemon_executable: &Path) -> Option<PathBuf> {
 
 /// Everything sessions may never write (`atrium-self`; D-050, contract §9):
 /// the runtime and data folders, the daemon, its app, and the login service
-/// files "keep agents running" installs, each resolved whether it exists yet
-/// or not.
+/// files "keep agents running" installs.
+///
+/// The service files are protected whether they exist yet or not: an agent
+/// creating the plist or the unit is what must be blocked. The app is
+/// protected when it is there (its bundle always is, holding the daemon):
+/// an app missing beside the daemon is nothing anyone starts, so there is
+/// nothing to replace. Naming a missing file in a very large folder (a
+/// build's `target/debug/deps`, past the gate's listing caps) would also
+/// leave the gate unable to establish it, which makes every call in every
+/// thread Unread and never rememberable (M1-53 verification).
 fn protected_paths(paths: &Paths, home: &Path, daemon_executable: Option<&Path>) -> Vec<PathBuf> {
     let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
     if let Some(daemon) = daemon_executable {
         let daemon = resolved(daemon);
-        if let Some(app) = app_path(&daemon) {
+        if let Some(app) = app_path(&daemon)
+            && std::fs::symlink_metadata(&app).is_ok()
+        {
             found.extend(entry_and_target(&app));
         }
         found.push(daemon);
@@ -802,7 +817,10 @@ impl Daemon {
             resolved(&paths.snapshots_dir),
             resolved(&paths.logs_dir),
         ];
-        let daemon_executable = std::env::current_exe().ok();
+        let daemon_executable = match &options.daemon_executable {
+            Some(path) => Some(path.clone()),
+            None => std::env::current_exe().ok(),
+        };
         let protected_paths = protected_paths(&paths, &home, daemon_executable.as_deref());
 
         let adapters = options
@@ -1274,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_paths_name_the_service_files_and_the_app_before_they_exist() {
+    fn protected_paths_name_the_service_files_before_they_exist_and_the_app_when_present() {
         use super::protected_paths;
         let folder = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(folder.path()).expect("canonical");
@@ -1294,6 +1312,13 @@ mod tests {
         std::fs::create_dir(&bin).expect("bin");
         let daemon = bin.join("atriumd");
         std::fs::write(&daemon, "").expect("daemon");
+        // No app beside the daemon: nothing to protect there (a missing name
+        // in a huge folder would leave the gate unable to read any call).
+        let protected = protected_paths(&paths, &home, Some(&daemon));
+        assert!(!protected.contains(&bin.join("atrium")), "{protected:?}");
+        assert!(protected.contains(&daemon), "{protected:?}");
+        // With the app there.
+        std::fs::write(bin.join("atrium"), "").expect("app");
         // Through the unresolved spelling of the temp folder (`/tmp` and
         // `/var` are links on macOS).
         let protected = protected_paths(&paths, &folder.path().join("home"), Some(&daemon));

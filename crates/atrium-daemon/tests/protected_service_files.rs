@@ -182,16 +182,83 @@ async fn an_unrelated_file_beside_the_service_files_is_unchanged() {
     }
 }
 
-/// The app beside the daemon (here, beside the test binary that runs the
-/// daemon) is protected too.
+/// A folder holding a daemon executable (`atriumd`), with `extra` more
+/// empty files beside it and, if `with_app`, the app (`atrium`). Returns the
+/// daemon's path.
+fn daemon_folder(rig: &Rig, extra: usize, with_app: bool) -> PathBuf {
+    let bin = rig.folder.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    for k in 0..extra {
+        std::fs::File::create(bin.join(format!("f{k:05}"))).expect("a file");
+    }
+    std::fs::write(bin.join("atriumd"), "").expect("daemon");
+    if with_app {
+        std::fs::write(bin.join("atrium"), "").expect("app");
+    }
+    bin.join("atriumd")
+}
+
+/// The app beside the daemon is protected too.
 #[tokio::test]
 async fn the_app_beside_the_daemon_is_hard_denied() {
-    let exe = std::fs::canonicalize(std::env::current_exe().expect("exe")).expect("canonical");
-    let app = text(&exe.parent().expect("a folder").join("atrium"));
     for preset in [Preset::FullAccess, Preset::Home] {
-        let mut rig = Rig::start().await;
+        let mut rig = Rig::in_folder(common::folder());
+        let daemon = daemon_folder(&rig, 0, true);
+        let app = text(&daemon.with_file_name("atrium"));
+        rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+            .await;
         let script = session(&mut rig, preset).await;
         assert_self_denied(&script, &writes(&app, &app), "app").await;
         rig.stop(true).await;
     }
+}
+
+/// Asserts an ordinary write in the home (a file in a project folder) asks,
+/// rememberable and fully read.
+async fn assert_rememberable(script: &Script, home: &Path, what: &str) {
+    for check in [
+        Script::write_check(1, "proj/notes.txt"),
+        file_tool("Write", &text(&home.join("proj/a.txt"))),
+    ] {
+        match script.config.gate.check(&check).await {
+            GateDecision::Ask { ticket } => {
+                assert!(ticket.rememberable, "{what}: {check:?}: {ticket:?}");
+                assert_eq!(ticket.unread, None, "{what}: {check:?}");
+            }
+            other => panic!("{what}: {check:?} should ask, got {other:?}"),
+        }
+    }
+}
+
+/// M1-53 verification regression: protecting the service files and the app
+/// must not make ordinary approvals non-rememberable. The daemon here sits in
+/// a folder larger than one check's listing budget (as a build's
+/// `target/debug/deps` is), first with no app beside it, then with one; the
+/// service files are first missing, then installed.
+#[tokio::test]
+async fn an_ordinary_approval_stays_rememberable_with_the_new_protected_paths() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    // More entries than `FS_MAX_ENTRIES_READ` (16,384) in the daemon's folder.
+    let daemon = daemon_folder(&rig, 17_000, false);
+
+    rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+        .await;
+    let script = session(&mut rig, Preset::Home).await;
+    assert_rememberable(&script, &home, "no app, no service files").await;
+    install_fake_service_files(&home);
+    assert_rememberable(&script, &home, "no app, service files installed").await;
+    rig.stop(true).await;
+
+    // The app appears beside the daemon; a daemon started now protects it.
+    std::fs::write(daemon.with_file_name("atrium"), "").expect("app");
+    rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+        .await;
+    let script = session(&mut rig, Preset::Home).await;
+    assert_rememberable(&script, &home, "app beside the daemon").await;
+    let app = text(&daemon.with_file_name("atrium"));
+    assert_self_denied(&script, &writes(&app, &app), "app in a large folder").await;
+    rig.stop(true).await;
 }
