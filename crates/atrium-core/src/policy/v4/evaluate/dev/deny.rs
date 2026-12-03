@@ -2979,7 +2979,7 @@ impl Ctx<'_> {
                 hits.push("disk-wipe", m);
             }
             if matches!(&*b, "shred" | "wipefs" | "blkdiscard")
-                && eff.iter().skip(1).any(|w| self.is_device(i, w, m))
+                && eff.iter().skip(1).any(|w| self.writes_device(i, w, m))
             {
                 hits.push("disk-wipe", m);
             }
@@ -3004,7 +3004,7 @@ impl Ctx<'_> {
             }
             if words::is_known_writer(eff, m)
                 && !matches!(&*b, "chmod" | "chown" | "chgrp")
-                && eff.iter().skip(1).any(|w| self.is_device(i, w, m))
+                && eff.iter().skip(1).any(|w| self.writes_device(i, w, m))
             {
                 hits.push("disk-wipe", m);
             }
@@ -3117,6 +3117,22 @@ impl Ctx<'_> {
                     || (k == ToolKind::Search && self.facts.search.is_some_and(|s| s.2))
             }
         }
+    }
+
+    /// A writer's argv word `w` names a device: the word itself, or the value
+    /// of a `--flag=value` / `-o=value` flag word (`patch --output=link`,
+    /// with P2's resolution of the value at the unit's cwd through
+    /// `value_hooks`; §5, M1-52 round 1, finding 4). Only flag words are
+    /// split, so an operand that merely contains `=` stays one name.
+    fn writes_device(&self, i: usize, w: &str, m: &mut ComputeBudget) -> bool {
+        if self.is_device(i, w, m) {
+            return true;
+        }
+        if spent(m, w.len()) || !w.starts_with('-') {
+            return false;
+        }
+        w.split_once('=')
+            .is_some_and(|(k, v)| k.len() > 1 && !v.is_empty() && self.is_device(i, v, m))
     }
 
     fn is_device(&self, i: usize, word: &str, m: &mut ComputeBudget) -> bool {

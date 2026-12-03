@@ -684,3 +684,40 @@ fn r1_f3_physical_cd_and_dot_dot_without_links_still_move_resolution() {
     }
     r.finish();
 }
+
+/// Round 1, finding 4 (brief B2, §1 step 2, §2's best-effort pass with
+/// P2's resolutions): a known writer's `--flag=value` that names a device
+/// writes it. `patch --output=…` writes its result to the value, here
+/// `/dev/sda` directly or through a link (resolved at the unit's cwd, `.`
+/// included): HardDeny disk-wipe in every setting, a `patch` rule included.
+#[test]
+fn r1_f4_writer_flag_value_to_device_is_disk_wipe() {
+    let (t, p) = b2_world();
+    std::fs::write(p.join("a.patch"), "").unwrap();
+    let mut r = Report::default();
+    let mut settings = every_setting();
+    settings.push(home_prefix(&["patch"]));
+    for s in &settings {
+        for line in [
+            "patch --output=sub/./devlink a.patch",
+            "patch --output=devlink a.patch",
+            "patch --output=/dev/sda a.patch",
+        ] {
+            r.cmd(&t, &p, s, line, Want::Hard("disk-wipe"));
+        }
+    }
+    r.finish();
+}
+
+/// An ordinary `--output=` value is no device: `patch` is an unknown tool,
+/// never Clear for Home's list (§4), so Home asks and FullAccess allows.
+#[test]
+fn r1_f4_writer_flag_value_to_ordinary_file_is_unchanged() {
+    let (t, p) = b2_world();
+    std::fs::write(p.join("a.patch"), "").unwrap();
+    let mut r = Report::default();
+    let line = "patch --output=out.c a.patch";
+    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.finish();
+}
