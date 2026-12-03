@@ -66,6 +66,7 @@ pub struct InspectInput<'a> {
     /// Extra CLI arguments (`--settings`, `--plugin-dir` are read from here).
     pub extra_args: &'a [String],
     /// Managed settings files; `None` = this platform's default locations.
+    /// A path whose name ends in `.d` is a folder of `*.json` files.
     pub managed: Option<&'a [PathBuf]>,
 }
 
@@ -92,26 +93,73 @@ fn user_dir(env: &[(String, String)]) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".claude"))
 }
 
+/// This platform's managed settings: two files and two folders. A path
+/// whose name ends in `.d` is a folder whose `*.json` files are read.
 fn default_managed() -> Vec<PathBuf> {
-    let mut v = vec![
+    vec![
         PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json"),
         PathBuf::from("/etc/claude-code/managed-settings.json"),
-    ];
-    for dir in [
-        "/Library/Application Support/ClaudeCode/managed-settings.d",
-        "/etc/claude-code/managed-settings.d",
-    ] {
-        if let Ok(rd) = fs::read_dir(dir) {
-            let mut files: Vec<PathBuf> = rd
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "json"))
-                .collect();
-            files.sort();
-            v.extend(files);
+        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.d"),
+        PathBuf::from("/etc/claude-code/managed-settings.d"),
+    ]
+}
+
+/// The `*.json` files of a managed-settings folder, sorted. A folder that
+/// exists but can't be listed (or has an entry that can't be read) is
+/// recorded as not inspected: it may hold settings that run commands. A
+/// missing folder loads nothing.
+fn managed_folder(out: &mut Inspection, env: &[(String, String)], dir: &Path) -> Vec<PathBuf> {
+    let unreadable = |out: &mut Inspection| {
+        out.sources.push(ConfigSource {
+            kind: ConfigSourceKind::ManagedPolicy,
+            path: display_path(dir, env),
+            sha256: None,
+            inspected: false,
+        });
+    };
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(_) => {
+            unreadable(out);
+            return Vec::new();
+        }
+    };
+    let mut files = Vec::new();
+    let mut failed = false;
+    for entry in rd {
+        match entry {
+            Ok(e) => {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "json") {
+                    files.push(p);
+                }
+            }
+            Err(_) => failed = true,
         }
     }
-    v
+    if failed {
+        unreadable(out);
+    }
+    files.sort();
+    files
+}
+
+/// macOS managed preferences (MDM) are a plist this adapter doesn't parse:
+/// listed as not inspected when it exists, readable or not.
+#[cfg(any(target_os = "macos", test))]
+fn mdm_plist(out: &mut Inspection, plist: &Path) {
+    let sha256 = match fs::read(plist) {
+        Ok(bytes) => Some(sha256_hex(&bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(_) => None,
+    };
+    out.sources.push(ConfigSource {
+        kind: ConfigSourceKind::ManagedPolicy,
+        path: plist.display().to_string(),
+        sha256,
+        inspected: false,
+    });
 }
 
 /// The home directory shown as `~`.
@@ -152,7 +200,13 @@ pub fn inspect(input: &InspectInput<'_>) -> Inspection {
         None => default_managed(),
     };
     for m in managed {
-        files.push((ConfigSourceKind::ManagedPolicy, "managed", m));
+        if m.extension().is_some_and(|x| x == "d") {
+            for f in managed_folder(&mut out, input.env, &m) {
+                files.push((ConfigSourceKind::ManagedPolicy, "managed", f));
+            }
+        } else {
+            files.push((ConfigSourceKind::ManagedPolicy, "managed", m));
+        }
     }
     if wanted("user") {
         files.push((
@@ -165,10 +219,11 @@ pub fn inspect(input: &InspectInput<'_>) -> Inspection {
         // The project directory is the cwd or one of its parents.
         for dir in input.cwd.ancestors() {
             let claude = dir.join(".claude");
-            if claude == user_dir {
-                continue;
-            }
-            if wanted("project") {
+            // In the home folder the project's `settings.json` is the
+            // user's, read once above; its `settings.local.json` is still
+            // the local settings (gate finding N8).
+            let is_user_dir = claude == user_dir;
+            if wanted("project") && !(is_user_dir && wanted("user")) {
                 files.push((
                     ConfigSourceKind::ProjectSettings,
                     "project",
@@ -239,15 +294,10 @@ pub fn inspect(input: &InspectInput<'_>) -> Inspection {
     // macOS managed preferences (MDM) are a plist this adapter doesn't parse.
     #[cfg(target_os = "macos")]
     if input.managed.is_none() {
-        let plist = Path::new("/Library/Managed Preferences/com.anthropic.claudecode.plist");
-        if let Ok(bytes) = fs::read(plist) {
-            out.sources.push(ConfigSource {
-                kind: ConfigSourceKind::ManagedPolicy,
-                path: plist.display().to_string(),
-                sha256: Some(sha256_hex(&bytes)),
-                inspected: false,
-            });
-        }
+        mdm_plist(
+            &mut out,
+            Path::new("/Library/Managed Preferences/com.anthropic.claudecode.plist"),
+        );
     }
 
     // Plugins: enabled ones from settings (found in the installed list when
@@ -827,5 +877,168 @@ mod tests {
             display_path(Path::new("/home/ana/.claude/settings.json"), &env),
             "~/.claude/settings.json"
         );
+    }
+
+    /// A Home thread: the cwd is the (temp) home folder, whose `.claude` is
+    /// the user's settings folder.
+    fn run_at_home(home: &Path, sources: Option<&str>) -> Inspection {
+        let env = vec![
+            (
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                home.join(".claude").display().to_string(),
+            ),
+            ("HOME".to_owned(), home.display().to_string()),
+        ];
+        inspect(&InspectInput {
+            cwd: home,
+            env: &env,
+            setting_sources: sources,
+            extra_args: &[],
+            managed: Some(&[]),
+        })
+    }
+
+    /// Gate finding N8: for a Home thread the walk over the cwd's parents
+    /// skipped `~/.claude` entirely, so hooks in `~/.claude/settings.local.json`
+    /// never downgraded enforcement.
+    #[test]
+    fn a_home_threads_local_settings_are_read_once() {
+        let root = tmp("home-local");
+        let home = root.join("home");
+        write(&home.join(".claude/settings.json"), r#"{"permissions":{}}"#);
+        write(&home.join(".claude/settings.local.json"), HOOKS);
+
+        let i = run_at_home(&home, None);
+        let kinds: Vec<_> = i
+            .sources
+            .iter()
+            .map(|s| (s.kind, s.path.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (ConfigSourceKind::UserSettings, "~/.claude/settings.json"),
+                (
+                    ConfigSourceKind::LocalSettings,
+                    "~/.claude/settings.local.json"
+                ),
+            ],
+            "{:?}",
+            i.sources
+        );
+        assert!(i.sources.iter().all(|s| s.inspected));
+        assert_eq!(i.reasons.len(), 2, "{:?}", i.reasons);
+        assert!(
+            i.reasons.iter().all(|r| r.code == ReasonCode::ExternalHooks
+                && r.message.contains("settings.local.json"))
+        );
+        let d = atrium_protocol::policy::EnforcementDescriptor::evaluate(
+            atrium_protocol::agent::Provider::Claude,
+            Some("2.1.308".into()),
+            true,
+            vec![],
+            i.sources,
+            i.reasons,
+        );
+        assert_eq!(d.level, atrium_protocol::policy::EnforcementLevel::Partial);
+
+        // Without the user source, the home folder's `settings.json` is still
+        // loaded, as the project's.
+        let i = run_at_home(&home, Some("project,local"));
+        let kinds: Vec<_> = i.sources.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ConfigSourceKind::ProjectSettings,
+                ConfigSourceKind::LocalSettings
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_settings_folders_are_read_and_an_unreadable_one_is_not_inspected() {
+        let root = tmp("managed-folders");
+        let folder = root.join("managed-settings.d");
+        write(&folder.join("20-b.json"), HOOKS);
+        write(&folder.join("10-a.json"), r#"{"permissions":{}}"#);
+        write(&folder.join("notes.txt"), "not settings");
+        let missing = root.join("missing.d");
+        let i = run(
+            &root,
+            &root.join("u"),
+            Some(""),
+            &[],
+            &[folder.clone(), missing],
+        );
+        let paths: Vec<_> = i.sources.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths.len(), 2, "{:?}", i.sources);
+        assert!(paths[0].ends_with("10-a.json") && paths[1].ends_with("20-b.json"));
+        assert!(
+            i.sources
+                .iter()
+                .all(|s| s.kind == ConfigSourceKind::ManagedPolicy && s.inspected)
+        );
+        assert_eq!(i.reasons.len(), 2);
+
+        // Something at the folder's path that can't be listed.
+        let not_a_folder = root.join("file.d");
+        write(&not_a_folder, "{}");
+        let i = run(&root, &root.join("u"), Some(""), &[], &[not_a_folder]);
+        assert_eq!(i.sources.len(), 1, "{:?}", i.sources);
+        assert_eq!(i.sources[0].kind, ConfigSourceKind::ManagedPolicy);
+        assert!(!i.sources[0].inspected && i.sources[0].sha256.is_none());
+
+        // A folder without permission to list it (skipped when running as
+        // root, which lists it anyway).
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&folder).is_err() {
+            let i = run(
+                &root,
+                &root.join("u"),
+                Some(""),
+                &[],
+                std::slice::from_ref(&folder),
+            );
+            assert_eq!(i.sources.len(), 1, "{:?}", i.sources);
+            assert!(i.sources[0].path.ends_with("managed-settings.d"));
+            assert!(!i.sources[0].inspected && i.sources[0].sha256.is_none());
+            let d = atrium_protocol::policy::EnforcementDescriptor::evaluate(
+                atrium_protocol::agent::Provider::Claude,
+                Some("2.1.308".into()),
+                true,
+                vec![],
+                i.sources,
+                i.reasons,
+            );
+            assert_eq!(d.level, atrium_protocol::policy::EnforcementLevel::Partial);
+        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_mdm_plist_is_listed_even_when_it_cannot_be_read() {
+        let root = tmp("mdm");
+        let mut out = Inspection::default();
+        mdm_plist(&mut out, &root.join("missing.plist"));
+        assert!(out.sources.is_empty());
+
+        let readable = root.join("readable.plist");
+        write(&readable, "<plist/>");
+        mdm_plist(&mut out, &readable);
+        assert_eq!(out.sources.len(), 1);
+        assert!(!out.sources[0].inspected && out.sources[0].sha256.is_some());
+
+        // Exists, can't be read: a folder at the path.
+        let unreadable = root.join("unreadable.plist");
+        fs::create_dir_all(&unreadable).unwrap();
+        let mut out = Inspection::default();
+        mdm_plist(&mut out, &unreadable);
+        assert_eq!(out.sources.len(), 1);
+        assert_eq!(out.sources[0].kind, ConfigSourceKind::ManagedPolicy);
+        assert!(!out.sources[0].inspected && out.sources[0].sha256.is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }
