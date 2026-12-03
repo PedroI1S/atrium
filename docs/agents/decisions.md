@@ -1336,3 +1336,6 @@ Policy rev 4 is complete on `dev` (D-185, D-187, D-188), so the move runs on rev
 - **Architecture, scope and the overall verdict (Astra's part): Claude Opus 5.5**, a read-only Claude Code subagent.
 
 Both review the same snapshot, `dev` @ `ec9a3247` (code identical to `d3864400`), in the worktree `../atrium-wt/M1-51-gate-review`. Neither builds or tests (D-123 isn't at stake). Much of M1 was written by Opus, Sonnet and Neon, so neither review is fully cross-provider; each reviewer is told which parts its own provider wrote.
+
+## D-199 — 2026-12-02 — Pedro: the macOS save-dialog check passes
+**Checked by Pedro (driver), by hand:** "everything okay". On `dev` (code of `d3864400`), `pnpm tauri dev` with a throwaway `ATRIUM_HOME`, a synthetic thread exported as Markdown: the panel opened in home, not the repo; Cancel did nothing and showed no error; Save wrote the file and the toast named it; picking the existing file didn't replace it, the panel reopened in the same folder with a `(2)` name, and the toast named the taken file. This closes M1-48's macOS check (D-193) and the last manual check owed for the M1 gate. What is left is the gate review (M1-51, reviewers chosen in D-198, not launched) and Pedro's sign-off.

@@ -65,5 +65,5 @@ Decide whether M1 ("Daemon + Home + attention", PLAN §5) is delivered well enou
 ## After the reviews (for the driver)
 1. The orchestrator merges both reviews into one list for the driver, with duplicates marked.
 2. Every finding becomes rework under D-120, each in a task with the driver's go. The same reviewer re-reviews the fixes.
-3. Still owed at sign-off, outside the review: Pedro's manual check of M1-48's save panel on macOS (D-193).
+3. Pedro's manual check of M1-48's save panel on macOS is done (D-199).
 4. Pedro signs off: `dev` is merged into `main` and pushed (PLAN §8.9), and the decision is recorded.
