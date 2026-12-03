@@ -729,10 +729,11 @@ fn app_path(daemon_executable: &Path) -> Option<PathBuf> {
 
 /// Everything sessions may never write (`atrium-self`; D-050, contract §9):
 /// the runtime and data folders, the daemon, its app, and the login service
-/// files "keep agents running" installs.
+/// files "keep agents running" installs, with the systemd unit's drop-in
+/// folder `atriumd.service.d` on Linux (a tree, like every protected path).
 ///
 /// The service files are protected whether they exist yet or not: an agent
-/// creating the plist or the unit is what must be blocked. The app is
+/// creating the plist, the unit or a drop-in is what must be blocked. The app is
 /// protected when it is there (its bundle always is, holding the daemon):
 /// an app missing beside the daemon is nothing anyone starts, so there is
 /// nothing to replace. Naming a missing file in a very large folder (a
@@ -1335,6 +1336,7 @@ mod tests {
         {
             has(home.join(".config/systemd/user/atriumd.service"));
             has(home.join(".config/systemd/user/default.target.wants/atriumd.service"));
+            has(home.join(".config/systemd/user/atriumd.service.d"));
         }
 
         // In a bundle, the whole bundle.

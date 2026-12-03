@@ -152,6 +152,57 @@ async fn service_files_are_hard_denied_under_home() {
     service_files_are_self_denied(Preset::Home).await;
 }
 
+/// The unit's drop-in folder and a drop-in in it, relative to the home.
+#[cfg(target_os = "linux")]
+const DROP_IN_DIR: &str = ".config/systemd/user/atriumd.service.d";
+#[cfg(target_os = "linux")]
+const DROP_IN_CONF: &str = ".config/systemd/user/atriumd.service.d/override.conf";
+
+/// Every write of `override.conf` in the drop-in folder (absolute and `~`),
+/// and removing the folder, is HardDeny `atrium-self`.
+#[cfg(target_os = "linux")]
+async fn assert_drop_in_self_denied(script: &Script, home: &Path, stage: &str) {
+    let conf = text(&home.join(DROP_IN_CONF));
+    let tilde = format!("~/{DROP_IN_CONF}");
+    assert_self_denied(script, &writes(&conf, &conf), stage).await;
+    assert_self_denied(script, &writes(&conf, &tilde), stage).await;
+    let folder = text(&home.join(DROP_IN_DIR));
+    assert_self_denied(script, &[shell(&format!("rm -rf {folder}"))], stage).await;
+}
+
+/// Linux: a drop-in in the unit's own `atriumd.service.d` folder is applied
+/// over the unit at login (an `ExecStart=` there replaces the daemon), so
+/// the folder is protected as a tree, whether it exists yet or not (review
+/// round 1, finding 1).
+#[cfg(target_os = "linux")]
+async fn the_drop_in_folder_is_self_denied(preset: Preset) {
+    let mut rig = Rig::start().await;
+    let home = rig.home.clone();
+    let script = session(&mut rig, preset).await;
+    // Nothing installed: no `.config` folder yet.
+    assert_drop_in_self_denied(&script, &home, "missing").await;
+    // The unit installed, the drop-in folder still missing.
+    install_fake_service_files(&home);
+    assert_drop_in_self_denied(&script, &home, "unit installed").await;
+    // A drop-in already there.
+    std::fs::create_dir_all(home.join(DROP_IN_DIR)).expect("drop-in folder");
+    std::fs::write(home.join(DROP_IN_CONF), "[Service]\nNice=5\n").expect("drop-in");
+    assert_drop_in_self_denied(&script, &home, "drop-in present").await;
+    rig.stop(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_unit_drop_in_folder_is_hard_denied_under_full_access() {
+    the_drop_in_folder_is_self_denied(Preset::FullAccess).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_unit_drop_in_folder_is_hard_denied_under_home() {
+    the_drop_in_folder_is_self_denied(Preset::Home).await;
+}
+
 /// Another program's file beside Atrium's is no business of `atrium-self`:
 /// FullAccess allows the write, Home asks, as before the fix.
 #[tokio::test]
