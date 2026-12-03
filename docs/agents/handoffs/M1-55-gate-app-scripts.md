@@ -22,3 +22,13 @@ Status: done (all three items written; nothing run except `pnpm typecheck` and `
 - Stream: `/usr/bin/lockf -k /tmp/atrium-gui-measure.lock python3 app/scripts/stream_bench.py --runs 3`
 - Startup incl. pop-out (macOS): `/usr/bin/lockf -k /tmp/atrium-gui-measure.lock python3 app/scripts/startup_bench.py --out /tmp/startup-mac.json` (add `--only popout --popout-launches 5` for the pop-out number alone; `--ignore-load` if the load is above 2.5 after the build).
 - Check: an INVALID stream run prints the reason and no verdict (cover the window); a load above 2.5 without `--ignore-load` refuses.
+
+## Round 1 rework (commits 30f1898b, 6f557018, a234ddbd)
+1. (major) `startup_bench.py`: `sample_window` is bounded by wall-clock time (30 s), so slow `footprint` calls give fewer samples, not a longer window. After the before window, `window_overran(before_end, opened)` compares its end with the pop-out request time (`opened["at"] - opened["readyMs"]`); an overrun launch prints INVALID with the reason, is stored with an `invalid` key and left out of the median (`popoutInvalidLaunches` in the JSON; no valid launch prints INVALID for the cost). Each launch prints both windows' actual durations. Footprint calls are not parallelised (optional).
+2. `stream_bench.py`: the late share is `100 * longFrames / frames`, printed with three decimals.
+3. `Security.tsx` export limit: the reviewer's text, checked against `redact.rs` (tokens by shape, Authorization/Cookie, `user:password@host`, key-name values; base64 and percent-encoding are listed there as not caught); says "export a chat"; vitest updated.
+4. Hooks limit: added "A Codex rule can also let a command run without Atrium being asked."; vitest updated.
+5. Pure `verdict(report)` in `stream_bench.py` with `app/scripts/test_stream_bench.py` (no frames and null p99, hidden, hiddenDuring, missing stats, within/OVER, 18 of 1,795 → OVER, p99 33/34); `window_overran` is tested in `app/scripts/test_startup_bench.py`.
+6. Docstrings reflowed; startup_bench says "at every sample".
+
+Run: `cd app/scripts; and python3 -m unittest test_stream_bench test_startup_bench test_linuxmem` (19 tests pass here); `cd app; and pnpm typecheck; and pnpm vitest run src/ui/security.test.ts`. The macOS benches are as listed above.
