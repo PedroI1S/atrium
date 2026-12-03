@@ -16,9 +16,10 @@ page no presentation timestamps) against the gate (at most 1 % of frames late, p
 33 ms). rAF timestamps are whole milliseconds, so on both platforms (D-111, D-196) "late" means
 over 1.5 refresh intervals, not over 16.7 ms; the raw share over 16.7 ms is printed beside it,
 labelled, and isn't the verdict. A run that isn't valid (window hidden, no frames) prints
-INVALID with the reason and no verdict. It also prints the peak memory while it ran, sampled at 1 Hz: the web content process, and
-the app with all its webview processes (D-040's private PSS on Linux, from `linuxmem.py`, with
-the GPU memory peak beside it; `phys_footprint` on macOS).
+INVALID with the reason and no verdict. The share is computed from the frame counts, not from
+the app's rounded percentage. It also prints the peak memory while it ran, sampled at 1 Hz:
+the web content process, and the app with all its webview processes (D-040's private PSS on
+Linux, from `linuxmem.py`, with the GPU memory peak beside it; `phys_footprint` on macOS).
 
 The window must stay visible and uncovered: a hidden window gets no animation frames, and such
 a run is reported as invalid. Run it on the machine's own desktop session.
@@ -53,9 +54,21 @@ def invalid_reason(report: dict) -> str | None:
     if not report.get("frames"):
         return "no animation frames were recorded"
     frame = report.get("frameMs") or {}
-    if frame.get("p99") is None or report.get("longFramesPct") is None:
+    if frame.get("p99") is None or report.get("longFrames") is None:
         return "the frame statistics are missing"
     return None
+
+
+def verdict(report: dict) -> dict:
+    """The gate's verdict for one run: {"status": "INVALID" | "within" | "OVER", "reason", "latePct"}.
+    The late share is computed from the integers (the app's percentage is rounded to 0.1, so
+    1.003 % would read 1.0 and pass)."""
+    reason = invalid_reason(report)
+    if reason:
+        return {"status": "INVALID", "reason": reason, "latePct": None}
+    late_pct = 100 * report["longFrames"] / report["frames"]
+    within = late_pct <= GATE_LATE_PCT and report["frameMs"]["p99"] <= GATE_P99_MS
+    return {"status": "within" if within else "OVER", "reason": None, "latePct": late_pct}
 
 
 def command_of(pid: int) -> str:
@@ -132,17 +145,16 @@ def main() -> int:
         report = one_run(app_path, run, args.mode)
         reports.append(report)
         frame = report.get("frameMs") or {}
-        invalid = invalid_reason(report)
+        result = verdict(report)
         gpu = f", GPU resident peak {report['peakGpuResidentMiB']} MiB" if LINUX else ""
         memory = (f"web content peak {report['peakWebContentMiB']} MiB, app and webviews peak "
                   f"{report['peakAppAndWebviewsMiB']} MiB ({kind}){gpu}")
-        if invalid:
+        if result["status"] == "INVALID":
             # No verdict from a run that didn't measure a visible window (and nothing here may crash).
-            print(f"run {run}: INVALID: {invalid}; no verdict. {memory}")
+            print(f"run {run}: INVALID: {result['reason']}; no verdict. {memory}")
             invalid_runs += 1
         else:
-            late_pct = report["longFramesPct"]
-            within = late_pct <= GATE_LATE_PCT and frame["p99"] <= GATE_P99_MS
+            late_pct = f"{result['latePct']:.3f}"
             print(f"run {run}: {report['tokensPerSecond']} tokens/s over {report['seconds']} s, {report['fps']} fps, "
                   f"frame p50 {frame['p50']} / p95 {frame['p95']} / p99 {frame['p99']} / max {frame['max']} ms, "
                   f"verdict share: {late_pct} % of {report['frames']} frames over 1.5 refresh intervals "
@@ -150,7 +162,7 @@ def main() -> int:
                   f"raw share, not the verdict: {report['overGateFramePct']} % over 16.7 ms "
                   f"({report.get('overGateBeyondResolutionPct')} % over it by more than the 1 ms timestamp resolution), "
                   f"{memory}"
-                  f"  -> {'within' if within else 'OVER'} the gate")
+                  f"  -> {result['status']} the gate")
         print(f"        main-thread work while streaming: {json.dumps(report.get('work', {}))}")
         print(f"        frames: {json.dumps(report.get('frameWork', {}))}")
         print(f"        the same window idle, before the run: {json.dumps(report.get('idleFrames', {}))}")
