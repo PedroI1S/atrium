@@ -150,6 +150,9 @@ fn opts(dir: &Path) -> CodexOptions {
     CodexOptions {
         user_dir: Some(dir.join("empty-codex-home")),
         system_dir: Some(dir.join("empty-codex-system")),
+        // `process_env` checks MCP variables against this, not the test
+        // runner's own environment.
+        inherited_env: Some(Vec::new()),
         ..CodexOptions::default()
     }
 }
@@ -1049,7 +1052,7 @@ fn mcp_env_values_never_reach_the_codex_argv() {
         "{args:?}"
     );
     assert_eq!(
-        process_env(&cfg).unwrap(),
+        process_env(&cfg, &opts(&dir)).unwrap(),
         vec![
             ("API_KEY".to_owned(), "sk-secret".to_owned()),
             ("OTHER".to_owned(), "sk-other".to_owned()),
@@ -1077,22 +1080,7 @@ async fn conflicting_mcp_env_values_or_bad_names_refuse_the_start() {
         vec![mcp("a", &[("", "sk-x")])],
     ];
     for servers in cases {
-        let mut cfg = config(&dir, "simple", allow());
-        cfg.mcp_servers = servers.clone();
-        let spawned = Arc::new(AtomicBool::new(false));
-        let sp = spawned.clone();
-        cfg.on_spawn = Some(Arc::new(move |_| sp.store(true, Ordering::Release)));
-        match CodexAdapter::with_options(opts(&dir))
-            .start(cfg, Transport::Local)
-            .await
-        {
-            Err(AdapterError::Unsupported(msg)) => {
-                assert!(!msg.contains("sk-"), "a value in the error: {msg}");
-            }
-            Err(other) => panic!("{servers:?}: {other:?}"),
-            Ok(_) => panic!("{servers:?}: started"),
-        }
-        assert!(!spawned.load(Ordering::Acquire), "{servers:?}");
+        assert_start_refused(&dir, servers, opts(&dir)).await;
     }
     // The same value twice is one variable, and is fine.
     let mut cfg = config(&dir, "simple", allow());
@@ -1101,9 +1089,96 @@ async fn conflicting_mcp_env_values_or_bad_names_refuse_the_start() {
         mcp("b", &[("TOKEN", "sk-one")]),
     ];
     assert_eq!(
-        process_env(&cfg).unwrap(),
+        process_env(&cfg, &opts(&dir)).unwrap(),
         vec![("TOKEN".to_owned(), "sk-one".to_owned())]
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Starting with `servers` fails with `Unsupported`, names no value, and
+/// spawns nothing.
+async fn assert_start_refused(dir: &Path, servers: Vec<McpServer>, options: CodexOptions) {
+    let mut cfg = config(dir, "simple", allow());
+    cfg.mcp_servers = servers.clone();
+    let spawned = Arc::new(AtomicBool::new(false));
+    let sp = spawned.clone();
+    cfg.on_spawn = Some(Arc::new(move |_| sp.store(true, Ordering::Release)));
+    match CodexAdapter::with_options(options)
+        .start(cfg, Transport::Local)
+        .await
+    {
+        Err(AdapterError::Unsupported(msg)) => {
+            assert!(!msg.contains("sk-"), "a value in the error: {msg}");
+        }
+        Err(other) => panic!("{servers:?}: {other:?}"),
+        Ok(_) => panic!("{servers:?}: started"),
+    }
+    assert!(!spawned.load(Ordering::Acquire), "{servers:?}");
+}
+
+/// Round 1, finding 2: MCP values are set on the Codex process, so a name
+/// that would reconfigure Codex itself (its home, `CODEX_HOME`, `PATH`, the
+/// loader, its API endpoint, proxies, git) is refused before the spawn.
+#[tokio::test]
+async fn mcp_env_names_that_reconfigure_codex_refuse_the_start() {
+    let dir = scratch("mcp-env-reserved");
+    for name in [
+        "HOME",
+        "CODEX_HOME",
+        "PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "SHELL",
+        "BASH_ENV",
+        "TMPDIR",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_KEY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "SSL_CERT_FILE",
+        "NODE_OPTIONS",
+        "GIT_CONFIG_GLOBAL",
+        "XDG_CONFIG_HOME",
+        "RUST_LOG",
+        "Codex_Sandbox",
+    ] {
+        assert_start_refused(&dir, vec![mcp("a", &[(name, "sk-reserved")])], opts(&dir)).await;
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Round 1, finding 2: a name Codex already inherits from Atrium with a
+/// different value is refused; with the same value it's fine. The inherited
+/// environment comes through `CodexOptions::inherited_env`, never by
+/// changing the test process's own.
+#[tokio::test]
+async fn an_mcp_env_name_inherited_with_another_value_refuses_the_start() {
+    let dir = scratch("mcp-env-inherited");
+    let mut options = opts(&dir);
+    options.inherited_env = Some(vec![("MCP_TOKEN".into(), "sk-parent".into())]);
+    assert_start_refused(
+        &dir,
+        vec![mcp("a", &[("MCP_TOKEN", "sk-child")])],
+        options.clone(),
+    )
+    .await;
+
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![mcp("a", &[("MCP_TOKEN", "sk-parent")])];
+    assert_eq!(
+        process_env(&cfg, &options).unwrap(),
+        vec![("MCP_TOKEN".to_owned(), "sk-parent".to_owned())]
+    );
+    // The session's own value wins over the inherited one, as in the child.
+    cfg.env.push(("MCP_TOKEN".into(), "sk-session".into()));
+    cfg.mcp_servers = vec![mcp("a", &[("MCP_TOKEN", "sk-session")])];
+    assert!(process_env(&cfg, &options).is_ok());
+    cfg.mcp_servers = vec![mcp("a", &[("MCP_TOKEN", "sk-parent")])];
+    assert!(matches!(
+        process_env(&cfg, &options),
+        Err(AdapterError::Unsupported(_))
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
 

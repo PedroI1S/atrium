@@ -70,6 +70,10 @@ pub struct CodexOptions {
     /// Override for the system Codex folder inspected for enforcement
     /// reporting (`None` = `/etc/codex`). Tests point it at a temp folder.
     pub system_dir: Option<PathBuf>,
+    /// The environment the Codex child inherits from Atrium, as
+    /// [`process_env`] checks it (`None` = this process's own). Tests set it
+    /// instead of changing their own environment.
+    pub inherited_env: Option<Vec<(String, String)>>,
     /// Optional fixture / telemetry tap receiving every raw [`AdapterInput`].
     pub tap: Option<InputTap>,
     /// Live probes only (`codex-record`): replaces the `approvalPolicy` that
@@ -93,6 +97,14 @@ impl std::fmt::Debug for CodexOptions {
             .field("withdraw_timeout", &self.withdraw_timeout)
             .field("user_dir", &self.user_dir)
             .field("system_dir", &self.system_dir)
+            // Values can be credentials: names only.
+            .field(
+                "inherited_env",
+                &self
+                    .inherited_env
+                    .as_ref()
+                    .map(|env| env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()),
+            )
             .field("tap", &self.tap.as_ref().map(|_| ".."))
             .field("approval_policy", &self.approval_policy)
             .field("collaboration_mode", &self.collaboration_mode)
@@ -185,26 +197,64 @@ pub fn process_args(
 /// own environment to the server. A child's environment is readable only by
 /// its own user.
 ///
-/// A variable reaches the server under its own name, so the start is refused
-/// when two servers (or one server twice) give the same name different
-/// values, or when a name is already in `config.env` with a different value.
-pub fn process_env(config: &SessionConfig) -> Result<Vec<(String, String)>, AdapterError> {
+/// The values are set on Codex itself, so the start is refused
+/// (`AdapterError::Unsupported`, before anything is spawned) when a name
+/// would change how Codex, its loader or the commands it runs behave, or
+/// would make Codex read other configuration than the inspected one
+/// ([`RESERVED_ENV_NAMES`], [`RESERVED_ENV_PREFIXES`]; round 1, finding 2).
+///
+/// A variable reaches the server under its own name, so the start is also
+/// refused when two servers (or one server twice) give the same name
+/// different values, or when the child would already have the name with a
+/// different value: from `config.env`, or else inherited from Atrium's own
+/// environment (`opts.inherited_env`, `None` = this process's).
+pub fn process_env(
+    config: &SessionConfig,
+    opts: &CodexOptions,
+) -> Result<Vec<(String, String)>, AdapterError> {
+    let inherited = |name: &str| -> Option<String> {
+        match &opts.inherited_env {
+            Some(env) => env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone()),
+            None => std::env::var(name).ok(),
+        }
+    };
     let mut out: BTreeMap<&str, &str> = BTreeMap::new();
     for server in &config.mcp_servers {
         for (name, value) in &server.env {
             validate_env_name(&server.name, name)?;
+            if is_reserved_env_name(name) {
+                return Err(AdapterError::Unsupported(format!(
+                    "MCP server '{}' sets the variable {name}, which would change how Codex \
+                     itself runs or what configuration it reads; Codex forwards MCP variables \
+                     from its own environment, so Atrium can't set it for the server alone",
+                    server.name
+                )));
+            }
+            if let Some(earlier) = out.get(name.as_str())
+                && earlier != value
+            {
+                return Err(AdapterError::Unsupported(format!(
+                    "MCP server '{}' sets the variable {name}, which another MCP server sets \
+                     to a different value; Codex forwards a variable to MCP servers under its \
+                     own name",
+                    server.name
+                )));
+            }
             let session = config
                 .env
                 .iter()
                 .rev()
                 .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_str());
-            let earlier = out.get(name.as_str()).copied().or(session);
-            if earlier.is_some_and(|v| v != value) {
+                .map(|(_, v)| v.clone());
+            let child = session.or_else(|| inherited(name));
+            if child.is_some_and(|v| v != *value) {
                 return Err(AdapterError::Unsupported(format!(
-                    "MCP server '{}' sets the variable {name}, which another MCP server or \
-                     the session's environment sets to a different value; Codex forwards a \
-                     variable to MCP servers under its own name",
+                    "MCP server '{}' sets the variable {name}, which Codex already gets with a \
+                     different value from the session's or Atrium's environment",
                     server.name
                 )));
             }
@@ -215,6 +265,62 @@ pub fn process_env(config: &SessionConfig) -> Result<Vec<(String, String)>, Adap
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect())
+}
+
+/// Names an MCP server may not set through Codex's environment (compared
+/// without case: proxy variables are read in both cases).
+///
+/// - `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TMP`, `TEMP`:
+///   where Codex finds programs, its home (`~/.codex`), who it runs as, the
+///   shell it runs commands with, where it writes temporary files.
+/// - `BASH_ENV`, `ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `IFS`: shell startup
+///   files and parsing for the commands Codex runs, which inherit its
+///   environment.
+/// - `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`,
+///   `SSL_CERT_DIR`: where Codex's model traffic goes and which TLS roots it
+///   trusts.
+/// - `RUST_LOG`: what Codex (a Rust binary) logs, and where secrets could end up.
+pub const RESERVED_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "IFS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "RUST_LOG",
+];
+
+/// Prefixes an MCP server's variable names may not start with:
+/// - `CODEX_`: Codex's own settings (`CODEX_HOME` picks the configuration
+///   folder the inspector reads);
+/// - `OPENAI_`: Codex's API key and base URL;
+/// - `LD_` (Linux `ld.so`: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`) and
+///   `DYLD_` (macOS `dyld`): code the loader injects into Codex;
+/// - `NODE_`: the npm-installed `codex` is a Node launcher (`NODE_OPTIONS`
+///   can preload code);
+/// - `XDG_`: configuration and cache folders;
+/// - `GIT_`: Codex runs `git` for the project root and status, and
+///   `GIT_CONFIG_*`, `GIT_DIR` and the like change what it runs.
+pub const RESERVED_ENV_PREFIXES: &[&str] =
+    &["CODEX_", "OPENAI_", "LD_", "DYLD_", "NODE_", "XDG_", "GIT_"];
+
+fn is_reserved_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    RESERVED_ENV_NAMES.contains(&upper.as_str())
+        || RESERVED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
 }
 
 /// An MCP `env` name Codex can forward: a portable shell variable name.
@@ -663,7 +769,7 @@ async fn start_session(
 
     let program = resolve_program(&config);
     let args = process_args(&config, &options)?;
-    let mcp_env = process_env(&config)?;
+    let mcp_env = process_env(&config, &options)?;
     let initial_version = probe_version(&program, &config.env).await;
     let initial_descriptor = build_descriptor(&config, &options, initial_version.clone(), false);
 

@@ -198,8 +198,11 @@ pub enum PermissionPolicy {
 ///   line (`mcp_servers.<name>.env_vars`) and the values in its own
 ///   environment, readable only by the same user; Codex itself, and the
 ///   commands it runs as its shell environment policy allows, can see them.
-///   Names must be portable variable names (`[A-Za-z_][A-Za-z0-9_]*`), and
-///   a Codex session refuses two values for the same name.
+///   Names must be portable variable names (`[A-Za-z_][A-Za-z0-9_]*`). A
+///   Codex session refuses two values for the same name, a name Codex
+///   already gets with another value, and names that would reconfigure Codex
+///   itself (`PATH`, `HOME`, `CODEX_*`, `LD_*`, `DYLD_*` and more: see
+///   `codex::adapter::RESERVED_ENV_NAMES` and `RESERVED_ENV_PREFIXES`).
 /// - `args` must **not** hold secrets: Codex reads per-session MCP servers
 ///   only from `-c` overrides, so `args` are on its command line, which other
 ///   local users can read (`ps`). Put a credential in `env` instead.
