@@ -113,9 +113,9 @@ async fn run(dev_socket: bool) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("HOME is not set")?;
     let mut options = Options::new(paths.clone(), home);
     options.dev_socket = dev_socket;
-    // Release daemons get the app's identity compiled in when the app is
-    // packaged; until then only development builds know one, from the file
-    // the dev app writes.
+    // Only development builds know the app's identity, from the file the
+    // dev app writes. Release builds know none until M8 packaging compiles
+    // one in (D-200), so a release daemon refuses the app until then.
     options.app_identity = if cfg!(debug_assertions) {
         AppIdentitySource::File(paths.app_identity)
     } else {
