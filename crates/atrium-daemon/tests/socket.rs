@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use atrium_daemon::AppIdentitySource;
+use atrium_daemon::{AppIdentitySource, MAX_REFUSALS};
 use atrium_protocol::PROTOCOL_VERSION;
 use atrium_protocol::agent::AgentEvent;
 use atrium_protocol::limits::{HELLO_TIMEOUT, MAX_CLIENT_FRAME_LEN, MAX_CONNECTIONS};
@@ -15,7 +15,7 @@ use atrium_protocol::thread::{ThreadId, ThreadState};
 use atrium_protocol::wire::{
     ClientMessage, ClientRole, DaemonCommand, ErrorCode, EventId, ServerMessage,
 };
-use common::{Rig, Wire, native, soon};
+use common::{Rig, Wire, native, soon, until};
 
 fn incompatible(first: Option<ServerMessage>) -> String {
     match first {
@@ -227,6 +227,96 @@ async fn connections_are_limited() {
 
     // A place that is given back can be taken again.
     held.truncate(MAX_CONNECTIONS - 2);
+    soon(async {
+        loop {
+            let (_, first) = Wire::hello(rig.socket(), ClientRole::Dev).await;
+            if matches!(first, Some(ServerMessage::Welcome { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    rig.stop(true).await;
+}
+
+/// Gate review N11 (m5): silent sockets that hold every place can't lock the
+/// app out. Its connection is identified as the app before it takes a
+/// place, waits, and gets the first place that frees.
+#[tokio::test]
+async fn the_app_gets_the_first_place_that_frees_while_silent_sockets_hold_them_all() {
+    let me = atrium_host::peer::current_app_identity().expect("this binary's identity");
+    let mut rig = Rig::start_with(|options| {
+        options.app_identity = AppIdentitySource::Fixed(me);
+    })
+    .await;
+    // Never say `Hello`: each holds a place until the Hello deadline.
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        held.push(Wire::connect(rig.socket()).await);
+    }
+    let (mut app, first) = Wire::hello(rig.socket(), ClientRole::App).await;
+    assert!(
+        matches!(
+            first,
+            Some(ServerMessage::Welcome {
+                role: ClientRole::App,
+                ..
+            })
+        ),
+        "{first:?}"
+    );
+    assert!(app.ok(DaemonCommand::ListThreads).await.is_array());
+    // The silent ones were closed at their deadline, unanswered.
+    for mut silent in held {
+        assert!(silent.read().await.is_none());
+    }
+    rig.stop(true).await;
+}
+
+/// Gate review N11 (m5): connections that find no place are handled by at
+/// most `MAX_REFUSALS` tasks; the rest are closed at once, unanswered, and
+/// none is left hanging.
+#[tokio::test]
+async fn connections_without_a_place_never_grow_the_refusals_past_the_bound() {
+    let in_flight = |rig: &Rig| rig.daemon.as_ref().expect("running").refusals_in_flight();
+
+    let mut rig = Rig::start().await;
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        held.push(Wire::connect(rig.socket()).await);
+    }
+    let mut over = Vec::new();
+    for _ in 0..40 {
+        over.push(Wire::connect(rig.socket()).await);
+        assert!(in_flight(&rig) <= MAX_REFUSALS);
+    }
+    for mut wire in over {
+        match wire.read().await {
+            None => {}
+            first => assert_eq!(incompatible(first), "too many clients"),
+        }
+        assert!(in_flight(&rig) <= MAX_REFUSALS);
+    }
+    until(|| in_flight(&rig) == 0).await;
+    drop(held);
+    rig.stop(true).await;
+
+    // With no refusal allowed, a connection without a place is closed at
+    // once and unanswered, and no task is left for it.
+    let mut rig = Rig::start_with(|options| options.max_refusals = 0).await;
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        held.push(rig.dev().await);
+    }
+    for _ in 0..10 {
+        let (mut wire, first) = Wire::hello(rig.socket(), ClientRole::Dev).await;
+        assert!(first.is_none(), "{first:?}");
+        assert!(wire.closed().await);
+        assert_eq!(in_flight(&rig), 0);
+    }
+    // The places themselves are as before: one given back is taken again.
+    held.pop();
     soon(async {
         loop {
             let (_, first) = Wire::hello(rig.socket(), ClientRole::Dev).await;

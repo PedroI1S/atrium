@@ -28,6 +28,11 @@ use crate::{AppIdentitySource, DAEMON_VERSION, Inner, Phase, codec, commands};
 /// How long a refusal (`Incompatible`) may take to write.
 const REFUSAL_PATIENCE: Duration = Duration::from_secs(2);
 
+/// How long the app waits for a place when every one is taken: a little
+/// longer than `HELLO_TIMEOUT`, so a place held by a silent connection
+/// accepted before it frees within the wait.
+const APP_PLACE_WAIT: Duration = HELLO_TIMEOUT.saturating_add(Duration::from_secs(1));
+
 /// How long connections get to take their last answers when the daemon
 /// stops.
 const FINISH_PATIENCE: Duration = Duration::from_secs(2);
@@ -70,9 +75,20 @@ pub(crate) async fn serve(inner: Arc<Inner>, listener: UnixListener) {
                     Ok(slot) => {
                         connections.spawn(connection(inner.clone(), stream, slot));
                     }
-                    Err(_) => {
-                        connections.spawn(refuse(inner.clone(), stream, "too many clients"));
-                    }
+                    // No place: a bounded number of tasks handle such
+                    // connections (gate review N11); past the bound one is
+                    // closed at once, so opening sockets can't grow them.
+                    Err(_) => match inner.refusals.clone().try_acquire_owned() {
+                        Ok(refusing) => {
+                            connections.spawn(without_place(
+                                inner.clone(),
+                                stream,
+                                slots.clone(),
+                                refusing,
+                            ));
+                        }
+                        Err(_) => drop(stream),
+                    },
                 },
                 // Out of file descriptors, most likely: let some close.
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -101,6 +117,47 @@ fn incompatible(inner: &Inner, message: &str) -> ServerMessage {
         daemon_version: DAEMON_VERSION.to_owned(),
         daemon_pid: std::process::id(),
         running_turns: inner.running_turns(),
+    }
+}
+
+/// A connection that came when every place was taken (gate review N11).
+/// Its peer is identified first: the app, which unverified sockets must not
+/// lock out, waits in line for the next place that frees (the semaphore is
+/// fair, so a place freed goes to it before any newer connection), for a
+/// little longer than a `Hello` may take. Anyone else, or the app after
+/// that, is told "too many clients", as before.
+async fn without_place(
+    inner: Arc<Inner>,
+    stream: UnixStream,
+    slots: Arc<Semaphore>,
+    refusing: OwnedSemaphorePermit,
+) {
+    if is_the_app(&inner, &stream)
+        && let Ok(Ok(slot)) = tokio::time::timeout(APP_PLACE_WAIT, slots.acquire_owned()).await
+    {
+        // From here on it is an ordinary connection, holding a place.
+        drop(refusing);
+        return connection(inner, stream, slot).await;
+    }
+    refuse(inner, stream, "too many clients").await;
+}
+
+/// Whether the peer is the process the daemon knows as the app, checked on
+/// the socket alone (no `Hello` needed). `grant` still checks the role the
+/// connection asks for.
+fn is_the_app(inner: &Inner, stream: &UnixStream) -> bool {
+    match known_app_identity(inner) {
+        Ok(identity) => peer::verify_app_peer(stream, &identity).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// The app identity this daemon trusts, if it knows one.
+fn known_app_identity(inner: &Inner) -> Result<AppIdentity, String> {
+    match &inner.options.app_identity {
+        AppIdentitySource::None => Err("no app identity is known".into()),
+        AppIdentitySource::Fixed(identity) => Ok(identity.clone()),
+        AppIdentitySource::File(path) => read_identity(path),
     }
 }
 
@@ -150,11 +207,7 @@ fn read_identity(path: &Path) -> Result<AppIdentity, String> {
 fn grant(inner: &Inner, stream: &UnixStream, role: &ClientRole) -> Result<(), String> {
     match role {
         ClientRole::App => {
-            let identity = match &inner.options.app_identity {
-                AppIdentitySource::None => return Err("no app identity is known".into()),
-                AppIdentitySource::Fixed(identity) => identity.clone(),
-                AppIdentitySource::File(path) => read_identity(path)?,
-            };
+            let identity = known_app_identity(inner)?;
             peer::verify_app_peer(stream, &identity)
                 .map(|_| ())
                 .map_err(|error| error.to_string())

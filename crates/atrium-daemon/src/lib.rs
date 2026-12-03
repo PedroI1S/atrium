@@ -497,7 +497,16 @@ pub struct Options {
     /// production uses [`Options::new`]'s `None`.
     #[allow(clippy::type_complexity)]
     pub store_wrapper: Option<Arc<dyn Fn(Arc<dyn Store>) -> Arc<dyn Store> + Send + Sync>>,
+    /// How many connections the daemon has no place for may be answered at
+    /// once; past it, one is closed at once, unanswered. A test seam;
+    /// production uses [`Options::new`]'s [`MAX_REFUSALS`].
+    pub max_refusals: usize,
 }
+
+/// Connections without a place (all `MAX_CONNECTIONS` taken) that are
+/// handled at once: told "too many clients", or, for the app, kept until a
+/// place frees (gate review N11). Past it, a connection is closed at once.
+pub const MAX_REFUSALS: usize = 8;
 
 impl Options {
     pub fn new(paths: Paths, home: PathBuf) -> Self {
@@ -513,6 +522,7 @@ impl Options {
             connection_queue_bytes: MAX_CONNECTION_QUEUE_BYTES,
             snapshot_check_every: std::time::Duration::from_secs(10 * 60),
             store_wrapper: None,
+            max_refusals: MAX_REFUSALS,
         }
     }
 }
@@ -574,6 +584,9 @@ pub(crate) struct Inner {
     /// Slow commands (`commands::is_slow`) running beside their
     /// connections' readers, across the daemon.
     pub(crate) slow: Arc<tokio::sync::Semaphore>,
+    /// Bounds the tasks that handle connections without a place
+    /// (`Options::max_refusals` permits).
+    pub(crate) refusals: Arc<tokio::sync::Semaphore>,
     /// Held while the keep-running setting and the login service change.
     pub(crate) service: tokio::sync::Mutex<()>,
     pub(crate) conn_ids: AtomicU64,
@@ -798,6 +811,7 @@ impl Daemon {
             .map(|adapter| (adapter.provider(), adapter.clone()))
             .collect();
         let (phase, _) = watch::channel(Phase::Running);
+        let refusals = Arc::new(tokio::sync::Semaphore::new(options.max_refusals));
         let inner = Arc::new(Inner {
             options,
             store,
@@ -808,6 +822,7 @@ impl Daemon {
             refresh: tokio::sync::Mutex::new(()),
             sessions: Mutex::new(HashMap::new()),
             slow: Arc::new(tokio::sync::Semaphore::new(MAX_SLOW_COMMANDS)),
+            refusals,
             service: tokio::sync::Mutex::new(()),
             conn_ids: AtomicU64::new(1),
             rule_ids: AtomicU64::new(1),
@@ -850,6 +865,15 @@ impl Daemon {
 
     pub fn socket(&self) -> &Path {
         &self.inner.options.paths.socket
+    }
+
+    /// Connections without a place being handled now: never more than
+    /// `Options::max_refusals` (gate review N11).
+    pub fn refusals_in_flight(&self) -> usize {
+        self.inner
+            .options
+            .max_refusals
+            .saturating_sub(self.inner.refusals.available_permits())
     }
 
     /// `force: false` stops once no turn is running (`SIGTERM`); `true`
