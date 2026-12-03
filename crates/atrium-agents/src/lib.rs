@@ -201,8 +201,11 @@ pub enum PermissionPolicy {
 ///   Names must be portable variable names (`[A-Za-z_][A-Za-z0-9_]*`). A
 ///   Codex session refuses two values for the same name, a name Codex
 ///   already gets with another value, and names that would reconfigure Codex
-///   itself (`PATH`, `HOME`, `CODEX_*`, `LD_*`, `DYLD_*` and more: see
-///   `codex::adapter::RESERVED_ENV_NAMES` and `RESERVED_ENV_PREFIXES`).
+///   itself (`PATH`, `HOME`, `CODEX_*`, `OPENAI_*`, `LD_*`, `DYLD_*`, the
+///   Node variables that load code or change TLS trust such as
+///   `NODE_OPTIONS`, and more: see `codex::adapter::RESERVED_ENV_NAMES` and
+///   `RESERVED_ENV_PREFIXES`). Other `NODE_*` names, such as `NODE_ENV`, are
+///   fine.
 /// - `args` must **not** hold secrets: Codex reads per-session MCP servers
 ///   only from `-c` overrides, so `args` are on its command line, which other
 ///   local users can read (`ps`). Put a credential in `env` instead.

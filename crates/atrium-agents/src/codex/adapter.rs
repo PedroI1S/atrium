@@ -280,6 +280,19 @@ pub fn process_env(
 ///   `SSL_CERT_DIR`: where Codex's model traffic goes and which TLS roots it
 ///   trusts.
 /// - `RUST_LOG`: what Codex (a Rust binary) logs, and where secrets could end up.
+/// - The npm-installed `codex` is a Node launcher, so the Node variables
+///   that load code, change TLS trust or reroute traffic (Node's CLI
+///   documentation, "Environment variables"), by exact name, as other
+///   `NODE_*` names such as `NODE_ENV` are ordinary server settings (round
+///   2, finding 1):
+///   - `NODE_OPTIONS` (`--require`/`--import` preload code), `NODE_PATH`
+///     (where modules load from), `NODE_REPL_EXTERNAL_MODULE` (a module
+///     loaded in place of the REPL);
+///   - `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
+///     `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF` (an OpenSSL configuration file
+///     Node loads at startup): which TLS roots Node trusts and how;
+///   - `NODE_USE_ENV_PROXY`: Node routes its requests through the proxy
+///     variables.
 pub const RESERVED_ENV_NAMES: &[&str] = &[
     "PATH",
     "HOME",
@@ -301,6 +314,14 @@ pub const RESERVED_ENV_NAMES: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "RUST_LOG",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_REPL_EXTERNAL_MODULE",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_USE_SYSTEM_CA",
+    "OPENSSL_CONF",
+    "NODE_USE_ENV_PROXY",
 ];
 
 /// Prefixes an MCP server's variable names may not start with:
@@ -309,13 +330,13 @@ pub const RESERVED_ENV_NAMES: &[&str] = &[
 /// - `OPENAI_`: Codex's API key and base URL;
 /// - `LD_` (Linux `ld.so`: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`) and
 ///   `DYLD_` (macOS `dyld`): code the loader injects into Codex;
-/// - `NODE_`: the npm-installed `codex` is a Node launcher (`NODE_OPTIONS`
-///   can preload code);
 /// - `XDG_`: configuration and cache folders;
 /// - `GIT_`: Codex runs `git` for the project root and status, and
 ///   `GIT_CONFIG_*`, `GIT_DIR` and the like change what it runs.
-pub const RESERVED_ENV_PREFIXES: &[&str] =
-    &["CODEX_", "OPENAI_", "LD_", "DYLD_", "NODE_", "XDG_", "GIT_"];
+///
+/// The Node variables are exact names in [`RESERVED_ENV_NAMES`], not a
+/// `NODE_` prefix (round 2, finding 1).
+pub const RESERVED_ENV_PREFIXES: &[&str] = &["CODEX_", "OPENAI_", "LD_", "DYLD_", "XDG_", "GIT_"];
 
 fn is_reserved_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();

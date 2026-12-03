@@ -1148,6 +1148,38 @@ async fn mcp_env_names_that_reconfigure_codex_refuse_the_start() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Round 2, finding 1: Node variables are reserved by exact name, not by a
+/// `NODE_` prefix. The ones Node's CLI documentation lists as loading code
+/// (`NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`), changing TLS
+/// trust (`NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
+/// `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF`) or rerouting traffic
+/// (`NODE_USE_ENV_PROXY`) are refused; `NODE_ENV`, an ordinary setting for
+/// Node MCP servers, is accepted.
+#[tokio::test]
+async fn node_env_is_accepted_but_node_variables_that_load_code_are_refused() {
+    let dir = scratch("mcp-env-node");
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![mcp("a", &[("NODE_ENV", "production")])];
+    assert_eq!(
+        process_env(&cfg, &opts(&dir)).unwrap(),
+        vec![("NODE_ENV".to_owned(), "production".to_owned())]
+    );
+    for name in [
+        "NODE_OPTIONS",
+        "node_options",
+        "NODE_PATH",
+        "NODE_REPL_EXTERNAL_MODULE",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "NODE_USE_SYSTEM_CA",
+        "OPENSSL_CONF",
+        "NODE_USE_ENV_PROXY",
+    ] {
+        assert_start_refused(&dir, vec![mcp("a", &[(name, "sk-reserved")])], opts(&dir)).await;
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Round 1, finding 2: a name Codex already inherits from Atrium with a
 /// different value is refused; with the same value it's fine. The inherited
 /// environment comes through `CodexOptions::inherited_env`, never by
