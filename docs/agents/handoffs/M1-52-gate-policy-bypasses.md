@@ -2,7 +2,7 @@
 
 Worker: Claude Opus 5.5 · Branch `agent/opus/M1-52-gate-policy-bypasses` (from `dev` @ `54a47d1d`) · Brief: `docs/agents/briefs/M1-52-gate-policy-bypasses.md` · Sources: `docs/agents/reviews/M1-gate-findings.md` (B1–B3, m1), `M1-gate-argon.md` (findings 1, 2, 3, 5), D-201.
 
-Status: **done**. All four items are fixed, with tests, one commit each.
+Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework" at the end.
 
 I ran only `cargo fmt --all` and `cargo check --workspace --tests` with `CARGO_TARGET_DIR=/Users/pedro/atrium-wt/.target-workers`. Both are clean, with no warnings. I ran no tests (D-123), so every expected verdict below comes from the contract and the decisions, not from running the code.
 
@@ -149,3 +149,123 @@ The changes touch P1, P2, P5 and the restored `dev` matching, so the whole polic
 ## Change requests
 
 None. No public type changed: `Word`'s flag, `ResolvedCallPaths.unit_cwds` and `WordHook.value_canonical` are all `pub(crate)`.
+
+## Round 1 rework
+
+Source: Neon's review, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md` (3 blockers, 2 majors, 3 minors). Same branch and worktree. I ran only `cargo fmt --all` and `cargo check --workspace --tests` with the shared `CARGO_TARGET_DIR`, both clean with no warnings, touching the changed sources so cargo didn't reuse a stale build. No tests were run (D-123): every verdict comes from contract rev 4 §1–§8 and D-201. No heredocs or inline scripts were used in this round. No existing test was changed.
+
+| Finding | Commit |
+|---|---|
+| 1 (blocker) | `16190452` only the builtin cd moves P2's cwd |
+| 2 (blocker) | `e146f1c2` a cd with a redirect that may fail, or into a home it can't enter, makes the cwd unknown |
+| 3 (blocker) | `e3b9e518` a logical cd .. across a link makes the cwd unknown |
+| 4 (major) | `41cc663e` a writer's --flag=value that names a device is disk-wipe |
+| 5 (major) | `972ab8b1` keep a value's store hits, multiply-linked files and path doubts |
+| 6 (minor) | `1a2bd66e` a P1-unread cd, pushd, popd or chdir makes the cwd unknown |
+| 7 (minor) | `8d178435` charged cwd index, one alias table, no format after a spent budget |
+| 8 (minor) | `29364f30` unit tests for the paths and cwd byte caps |
+
+The `cd` fixes (1, 2, 3, 6) take D-201's conservative reading: a `cd` moves resolution only when the model knows it runs and succeeds; otherwise the cwd is unknown and later relative operands are Unread (`UnknownCwd`). There is no logical `$PWD` tracking and no union of cwds. Plain `cd sub`, `cd sub && cd deep`, `cd ..` with no link in the way, and `cd -P` keep moving resolution.
+
+"The Unread rows" below means §2 for an Unread part that the best-effort pass doesn't hit (`b3_unread_rows`, `r1_unread_delete_rows`): Ask in Home, Ask in Home with a `cd` prefix rule (§7: an Unread part isn't covered by a rule), Allow\* under an unscoped Any rule and under FullAccess. As in B3, the Allow\* rows assert the actual verdict, derived by reading the code (`dev` reads `x` and `victim/dir` lexically, and P2 gives it no canonical path when the cwd is unknown). If verification shows a best-effort hit there, the right expectation is HardDeny, not a regression.
+
+### Finding 1: wrapped or external `cd`, unportable `cd` flags
+
+- **Cause:** `classify_unit` classifies any unit whose folded command word is `cd`, so `env cd`, `nice cd`, `time cd`, `timeout 5 cd`, `exec cd`, `/usr/bin/cd` and `CD` all moved the cwd, though none of them runs the builtin in this shell. `classify_cd` also accepted `-e` and `-@`, which fail in some of §3's shells.
+- **Fix:**
+  - `v4/tools.rs` `classify_cd`: only `L` and `P` flag letters are accepted. `-e`, `-@` and `-Pe` give `UnknownFlag`.
+  - `v4/paths/command.rs` `next_cwd_after_cd`: the cwd is unknown unless `argv[0]`'s literal bytes are exactly `cd` and every removed wrapper is `command` (`WrapperKind::Command`).
+- **Tests** (`tests/m1_gate_bypasses.rs`):
+  - `r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown`: `env cd sub`, `nice cd sub`, `time cd sub`, `timeout 5 cd sub`, `/usr/bin/cd sub`, `CD sub`, `cd -@ sub`, `cd -e sub`, `cd -Pe sub`, each followed by `; cat x` and by `; rm -rf victim/dir`: the Unread rows.
+  - `r1_f1_builtin_cd_forms_still_move_resolution`: `command cd sub`, `cd -P sub`, `cd -L sub`, `cd -LP sub &&`, `cd -- sub`, then `cat y` (`sub/y` links to the key, no `proj/y`): HardDeny credential-read in every setting.
+- **Contract vs review:** none. Neon's required verdicts are §2's Unread rows.
+
+### Finding 2: a `cd` with a redirect that may fail; a bare `cd` into a home it can't enter
+
+- **Cause:** `next_cwd_after_cd` ignored the unit's redirects (the shell opens them first, and `< /missing` makes the `cd` not run), and a bare `cd` moved to home without checking that home can be entered.
+- **Fix** (`v4/paths/command.rs`):
+  - Any redirect whose target isn't `/dev/null` makes the cwd unknown (charged per redirect). Fd duplications and `/dev/null` can't fail, so `cd sub >/dev/null 2>&1` still moves.
+  - New `dir_enterable`: stats `dir/.` (search permission, as `chdir` needs). It is used for both the operand and the bare `cd`. A bare `cd` whose home is missing, is not a folder or can't be entered makes the cwd unknown.
+  - With findings 1, 2, 3 and 6 closed, `prev_cd_succeeded` (the `&&` rule) is set only after a `cd` the model followed, as Neon says it then is sound.
+- **Tests:**
+  - `r1_f2_cd_with_a_redirect_that_may_fail_makes_cwd_unknown`: `cd sub < /missing; cat x` and `cd sub < /missing; rm -rf victim/dir`: the Unread rows.
+  - `r1_f2_cd_with_dev_null_redirects_still_moves_resolution`: `cd sub >/dev/null 2>&1; cat y`: HardDeny credential-read in every setting.
+  - `policy::v4::paths::p2_tests::m1_52_r1_bare_cd_moves_home_only_when_home_can_be_entered` (FakeFs): bare `cd; cat x` with home a file, home missing, or home not enterable gives `UnknownCwd`; with an ordinary home, `unit_cwds` records `(UnitIndex(1), "/h/u", "/h/u")`.
+- **Contract vs review:** none.
+
+### Finding 3: a logical `cd ..` across a link
+
+- **Cause:** P2 resolves `..` physically. A logical `cd` (the default) removes `..` against the written path, so `cd dir/link/..` enters `dir` while P2 entered the link target's parent.
+- **Fix** (`v4/paths/command.rs`): new `cd_is_physical` (the last `-L`/`-P` before the operand wins, stopping at `--`). For a logical `cd` whose operand has a `..` component (`has_dot_dot`), P2 also resolves the written (lexical) spelling. If that doesn't resolve to the same canonical folder, the cwd is unknown. A physical `cd -P` records its written cwd as the canonical one, so a later logical `cd ..` from it agrees. No `$PWD` is tracked.
+- **Tests:**
+  - `r1_f3_logical_cd_dot_dot_across_a_link_makes_cwd_unknown`: `cd dir/link && cd .. && cat x` and `cd dir/link/..; cat x`, and `cd dir/link && cd .. && rm -rf victim/dir`: the Unread rows.
+  - `r1_f3_physical_cd_and_dot_dot_without_links_still_move_resolution`: `cd -P dir/link/..; cat w`, `cd dir/link && cd -P .. && cat w`, `cd sub/..; cat x`, `cd sub && cd .. && cat x`: HardDeny credential-read in every setting.
+- **Contract vs review:** none. I took Neon's "fail closed" option, not logical resolution.
+
+### Finding 4: a known writer's `--flag=value` naming a device
+
+- **Cause:** `dev`'s device checks for known writers (`is_known_writer`) and for `shred`/`wipefs`/`blkdiscard` tested the whole word (`--output=sub/./devlink`), which never matched a device or a value's canonical path.
+- **Fix** (`v4/evaluate/dev/deny.rs`): new `writes_device`. A word is a device if `is_device` says so, or, for a flag word starting with `-`, if its text after the first `=` (with a key longer than one byte and a non-empty value) is a device. `is_device` already sees the value's canonical path from B2's `value_canonical`. Only flag words are split, to keep the best-effort pass from over-blocking plain operands that contain `=`. `dd` is unchanged.
+- **Tests:**
+  - `r1_f4_writer_flag_value_to_device_is_disk_wipe`: `patch --output=sub/./devlink a.patch`, `patch --output=devlink a.patch`, `patch --output=/dev/sda a.patch`: HardDeny disk-wipe in every setting and with a `patch` prefix rule.
+  - `r1_f4_writer_flag_value_to_ordinary_file_is_unchanged`: `patch --output=out.c a.patch`: Ask in Home (an unknown tool is never Clear for Home, §4), Allow under FullAccess.
+- **Contract vs review:** none.
+
+### Finding 5: a value's Store hits, multiply-linked files and path doubts
+
+- **Cause:** `resolve_kv_hard_deny_aliases` kept only `HardDenyHit`s from a `key=value` value and never reported a multiply-linked file.
+- **Fix** (`v4/evaluate.rs`): it now also promotes `StoreHit`, `Unread(ProcessDependentPath)`, `Unread(UnresolvablePath)` and `Unread(WalkCapReached)` as the value's operand part (`PartId::Operand`), and ORs a resolved value's `multiply_linked` into the call's `multiply_linked_file`. A value that names nothing (`--color=auto`) resolves Clear, so none of these fires on it. Neon's `FsCapReached` is spelled `WalkCapReached` in the model; the other caps already surface as Exhausted or TooLarge.
+- **Tests:**
+  - `r1_f5_value_store_hits_and_doubts_are_kept`:
+    - `wc --files0-from=sub/./pglink` and `du --files0-from=sub/./pglink` (to `~/.pgpass`, a Store hit): Ask in Home, Allow under FullAccess; `wc …` Allow under a `wc` prefix rule.
+    - `wc --files0-from=/proc/self/environ`: Ask in Home and under a `wc` prefix rule, Allow under FullAccess.
+    - `wc --files0-from=sub/./hlink` (a hard link): Ask in every setting.
+  - `r1_f5_plain_values_stay_clear`: `wc --files0-from=list.txt` and `ls --color=auto`: Allow in Home.
+- **Contract vs review:** Neon asked only for Ask in default Home, which the tests assert. The other rows follow the contract, not a stricter reading:
+  - A Store hit is Allow under FullAccess and under a covering Allow rule (§2's table, D-082), not Ask.
+  - `/proc/self/environ` is a process-dependent path, so Unread (§3): Ask under a prefix rule, but Allow\* under FullAccess.
+  - A multiply-linked regular file named directly is Ask in every setting (§1 step 4).
+
+### Finding 6: a `cd` in a subshell or the background, `pushd`, `popd`, `chdir`
+
+- **Cause:** P2 never saw P1's per-unit Unread outcomes, so `(cd sub)` and `cd sub &` (Unread in P1 as constructs) still moved the cwd. `pushd`, `popd` and `chdir` (outside the tool model) left the cwd where it was. In both cases a later operand could be resolved in the wrong folder and give a false hard-deny hit (§1).
+- **Fix:**
+  - `v4/evaluate.rs`: the P1 loop collects the units that have a P1 Unread outcome (`PartId::Unit` with `Unread`, charged). They go to the new crate-private `v4::paths::resolve_command_targets_with_unread`. `resolve_command_targets` keeps its signature and passes none.
+  - `v4/paths/command.rs`: `resolve_command_targets_impl` puts them in a charged set on `ExecCtx` (`p1_unread`). A `cd` unit in the set makes the cwd unknown. A unit whose command word is `pushd`, `popd` or `chdir` (any case) makes the cwd unknown (charged).
+  - **No public type changed**, so no change request was needed: the per-unit Unread reaches P2 through a `pub(crate)` function parameter.
+- **Tests:**
+  - `r1_f6_subshell_background_and_pushd_cd_make_cwd_unknown`:
+    - `(cd sub); cat x` and `cd sub & cat x`, with an ordinary `proj/x` and `proj/sub/x` linking to the key: Ask in Home, Allow under an Any rule and FullAccess (no hard-deny hit).
+    - `pushd sub; cat x`, with `proj/x` linking to the key and an ordinary `proj/sub/x`: Ask in Home, Allow under an Any rule and FullAccess.
+  - `policy::v4::paths::p2_tests::m1_52_r1_p1_unread_cd_and_pushd_make_cwd_unknown`: a `cd` unit listed as P1-unread, and a `pushd`, leave the next unit's relative operand `UnknownCwd`.
+- **Contract vs review:** none. Neon's required verdicts are §2's.
+
+### Finding 7: §8 charging in the value pass and the best-effort pass
+
+- **Cause:** `resolve_kv_hard_deny_aliases` scanned `unit_cwds` per operand without a charge (quadratic) and built a new `RootAliases` per operand. `deny.rs` allocated `format!("./{pattern}")` even after `spent_alloc` reported the budget spent.
+- **Fix:**
+  - `v4/evaluate.rs`: one per-unit cwd index (a `HashMap<UnitIndex, (&[u8], &[u8])>`, the first record of a unit wins as the old `find` did) is built once before the loop. Its entries are charged by the existing `unit_cwds.len() + 1`, and its allocation by `charge_alloc` first. One `RootAliases` serves the whole call, as in P2. `RootAliases` is per call by design: it holds the protected roots and a bounded ancestor cache.
+  - `v4/evaluate/dev/deny.rs`: when `spent_alloc` reports the budget spent, no string is made. The pattern reads as `/`, as `lexical_resolve` does when spent. The budget is sticky and `deny::Hits` records nothing once it is spent, so this can't create a hit.
+- **Tests:** none new. A unit test can't observe a charge order without changing the budget's API; the existing exhaustion tests still cover the paths. By reading, the work per call is now linear in the operands.
+
+### Finding 8: m1's caps through `evaluate_call`
+
+- **Cause:** the m1 tests went through `SessionGate::check`, whose `precheck_too_large` returns before `evaluate_command` / `evaluate_paths`.
+- **Fix:** unit tests in `src/policy/v4/evaluate/tests.rs` call `evaluate_call` (default budget) and `evaluate_call_with_budget` (a zero budget, D-150: the cap comes before any charge), under FullAccess, with no rules:
+  - `m1_52_r1_paths_over_max_bytes_in_total_are_too_large`: 20 paths of 25 KiB: Deny "too large to check" with a `TooLarge(Cap::Bytes)` part, with both budgets.
+  - `m1_52_r1_paths_of_exactly_max_bytes_are_not_too_large`: 4 paths totalling exactly `MAX_BYTES`: no `TooLarge` part and no "too large" Deny.
+  - `m1_52_r1_command_cwd_over_max_bytes_is_too_large`: `ls` with a `cwd` of `MAX_BYTES + 1`: as above, with both budgets.
+  - `m1_52_r1_command_cwd_of_exactly_max_bytes_is_not_too_large`: a `cwd` of exactly `MAX_BYTES`: not too large.
+- **Contract vs review:** none.
+
+### For the verification task (round 1)
+
+Run these one at a time in the shared build folder (fish-safe), then the whole policy suite (`env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core`), since findings 1–3 and 6 change when P2 follows a `cd`:
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r1_
+```
+
+By reading, no existing expectation changes: the existing chains of `cd`s use the builtin with plain operands and no failing redirects, and the existing `cd ..` rows have no link in the way. The existing rows with the forms these findings touch (`adversarial_regression.rs`: `cd -Pe .ssh`, `cd -eP .ssh`, `(cd .config; …)`, `pushd`/`popd`; `adversarial_policy.rs`: `env cd .ssh`, `exec cd .ssh`, `pushd .ssh`, `(cd .ssh); …`; `policy.rs`: `pushd .ssh && cat id_rsa`) run on `common_adversarial`'s virtual home, where nothing exists on disk. There P2's `cd` was already unknown, and their HardDeny comes from `dev`'s own `cd` handling, which these fixes leave alone (a new `UnknownFlag` Unread can't outrank a HardDeny, §1 step 2).
