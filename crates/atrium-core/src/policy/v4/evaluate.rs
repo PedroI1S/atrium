@@ -925,6 +925,8 @@ fn command_hooks(
             words.push(dev::WordHook {
                 non_path,
                 quoted,
+                // §3: P1's reading of a leading unquoted `~` (M1-52 B1)
+                tilde_literal: w.has_literal_unquoted_tilde(),
                 ..dev::WordHook::default()
             });
         }

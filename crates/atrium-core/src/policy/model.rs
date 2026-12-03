@@ -43,6 +43,14 @@ pub(crate) enum ByteProvenance {
 pub(crate) struct Word {
     bytes: Vec<u8>,
     provenance: Vec<ByteProvenance>,
+    /// The word's first byte is an unquoted `~` that the shell does NOT
+    /// tilde-expand (§3: "`~` only as a word's first byte, followed by `/` or
+    /// the end of the word"; M1-52 B1). Set by the lexer when quotes or
+    /// escapes that produced no bytes came before the `~` (`''~/x`,
+    /// `""~/x`), or when the tilde-prefix holds a quote or an escape
+    /// (`~''/x`, `~"/x"`): the cooked bytes and their provenance can't tell
+    /// those from `~/x`, so the word carries the lexer's reading.
+    tilde_literal: bool,
 }
 
 impl Word {
@@ -51,19 +59,43 @@ impl Word {
         Self {
             bytes: Vec::new(),
             provenance: Vec::new(),
+            tilde_literal: false,
         }
     }
 
     /// Creates a word from pre-built byte and provenance buffers if their
     /// lengths match.
     pub(crate) fn from_parts(bytes: Vec<u8>, provenance: Vec<ByteProvenance>) -> Option<Self> {
-        (bytes.len() == provenance.len()).then_some(Self { bytes, provenance })
+        (bytes.len() == provenance.len()).then_some(Self {
+            bytes,
+            provenance,
+            tilde_literal: false,
+        })
     }
 
     /// Creates a word whose bytes are all marked [`ByteProvenance::Derived`].
     pub(crate) fn derived(bytes: Vec<u8>) -> Self {
         let provenance = vec![ByteProvenance::Derived; bytes.len()];
-        Self { bytes, provenance }
+        Self {
+            bytes,
+            provenance,
+            tilde_literal: false,
+        }
+    }
+
+    /// Records whether the word's leading unquoted `~` is a literal byte
+    /// rather than a tilde expansion (see the field; M1-52 B1).
+    pub(crate) fn set_tilde_literal(&mut self, literal: bool) {
+        self.tilde_literal = literal;
+    }
+
+    /// The word starts with an unquoted `~` that the shell takes literally
+    /// (`''~/x`, `~''/x`; M1-52 B1). A quoted or escaped leading `~` is
+    /// literal too, but its provenance already says so.
+    pub(crate) fn has_literal_unquoted_tilde(&self) -> bool {
+        self.tilde_literal
+            && self.bytes.first() == Some(&b'~')
+            && self.provenance.first() == Some(&ByteProvenance::Unquoted)
     }
 
     /// Appends one byte with its provenance.
@@ -121,10 +153,14 @@ impl Word {
             .all(|&p| p == ByteProvenance::Unquoted)
     }
 
-    /// Returns `true` iff the word starts with an unquoted `~` (contract §3).
+    /// Returns `true` iff the word starts with an unquoted `~` that the shell
+    /// tilde-expands (contract §3). A `~` the lexer read as literal
+    /// ([`Self::has_literal_unquoted_tilde`]: `''~/x`, `~''/x`) is not one,
+    /// whatever its cooked provenance says (M1-52 B1).
     pub(crate) fn starts_with_unquoted_tilde(&self) -> bool {
         self.bytes.first() == Some(&b'~')
             && self.provenance.first() == Some(&ByteProvenance::Unquoted)
+            && !self.tilde_literal
     }
 }
 

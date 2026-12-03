@@ -148,6 +148,10 @@ pub(crate) struct WordHook {
     /// (a word P2 didn't read: a variable, a substitution) the pass expands
     /// it through P2 itself (`Hooks::expand`).
     pub(crate) expanded: bool,
+    /// The exact model reads the word's leading unquoted `~` as a literal
+    /// byte (§3; M1-52 B1): `''~/x`, `""~/x`, `~''/x` name `./~/x`, while
+    /// `dev`'s cooked text `~/x` would read as the home folder.
+    pub(crate) tilde_literal: bool,
 }
 
 /// The exact units that read one argv (P5 round 6; review 5, finding 1).
@@ -561,7 +565,9 @@ impl WordHook {
 
     /// Facts for the same argv read by two exact units: a word is not a path
     /// only if neither reads it as one, quoting that differs is dropped
-    /// (`dev`'s text test), and the paths are the union.
+    /// (`dev`'s text test), a leading `~` is literal only if both read it so
+    /// (otherwise the home reading stays, and P2's canonical paths add the
+    /// literal one), and the paths are the union.
     pub(crate) fn merge(&mut self, other: WordHook) {
         self.non_path &= other.non_path;
         if self.quoted != other.quoted {
@@ -570,6 +576,7 @@ impl WordHook {
         self.canonical.extend(other.canonical);
         self.matches.extend(other.matches);
         self.expanded &= other.expanded;
+        self.tilde_literal &= other.tilde_literal;
     }
 }
 
@@ -2573,6 +2580,46 @@ impl Ctx<'_> {
         literal != Some(true)
     }
 
+    /// How the exact model reads a leading `~` of `word` in unit `i` (§3;
+    /// M1-52 B1): `(literal, home)`. `literal`: an argv word of the unit
+    /// with this text has a leading unquoted `~` the shell doesn't expand
+    /// (`''~/x`, `~''/x`), so it names `./~…`. `home`: `dev`'s reading of
+    /// the text still applies, because no exact word has this text, or one
+    /// does and expands its `~` (or has none).
+    fn tilde_readings(&self, i: usize, word: &str, m: &mut ComputeBudget) -> (bool, bool) {
+        if !word.starts_with('~') {
+            return (false, true);
+        }
+        let (mut literal, mut home, mut any) = (false, false, false);
+        for h in self.word_hooks(i, word, m) {
+            any = true;
+            if h.tilde_literal {
+                literal = true;
+            } else {
+                home = true;
+            }
+        }
+        (literal, home || !any)
+    }
+
+    /// `word` (whose leading `~` is a literal byte) as a name in each of unit
+    /// `i`'s working directories: `./~…` resolved lexically, as `dev`
+    /// resolves every relative word (M1-52 B1). Charged before it is built.
+    fn literal_tilde_paths(&self, i: usize, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
+        if spent_alloc(m, word.len() + 2) {
+            return vec![];
+        }
+        let rel = format!("./{word}");
+        match self.a.unit_cwd.get(i) {
+            Some(c) => c
+                .candidates()
+                .into_iter()
+                .map(|c| lexical_resolve(&rel, c, self.home(), m))
+                .collect(),
+            None => vec![lexical_resolve(&rel, &self.a.start, self.home(), m)],
+        }
+    }
+
     /// Resolutions of `word` as used by unit `i`.
     fn target_paths(&self, i: usize, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
         let mut out = vec![];
@@ -2602,6 +2649,17 @@ impl Ctx<'_> {
                 return out;
             }
             out.push(p.clone());
+        }
+        // §3 (M1-52 B1): a leading `~` the exact model reads as a literal
+        // byte names `./~…` at the unit's working directory, not home
+        let (literal, home_reading) = self.tilde_readings(i, word, m);
+        if literal && !self.a.fixed_cwd {
+            for p in self.literal_tilde_paths(i, word, m) {
+                out.push(p);
+            }
+        }
+        if !home_reading {
+            return out;
         }
         if self.a.fixed_cwd && !words::fixed_cwd_word(word, self.home(), &self.a.start, m) {
             return out;
@@ -2646,18 +2704,24 @@ impl Ctx<'_> {
             if !seen.insert(t.as_str()) {
                 continue;
             }
-            let relative = {
+            // §3 (M1-52 B1): a leading `~` the exact model reads as a
+            // literal byte makes the target relative (`./~…`)
+            let (literal, home_reading) = self.tilde_readings(i, t, m);
+            let home_relative = home_reading && {
                 let e = words::expand_home(t, self.home(), cwd, m);
                 !Path::new(&e).is_absolute()
             };
-            if self.a.fixed_cwd && (relative || words::depends_on_cwd(t)) {
+            let relative = literal || home_relative;
+            if self.a.fixed_cwd
+                && ((literal && !home_reading) || home_relative || words::depends_on_cwd(t))
+            {
                 continue;
             }
             if unknown && relative {
                 return true;
             }
             // `~name` for anyone but the user: can't tell where it points
-            if words::expand_home(t, self.home(), cwd, m).starts_with('~') {
+            if home_reading && words::expand_home(t, self.home(), cwd, m).starts_with('~') {
                 return true;
             }
             let globby = self.globby(i, t, m);
@@ -2726,7 +2790,28 @@ impl Ctx<'_> {
             // (`reaches_linked_ssh_dir`)
             let walks = facts.is_some_and(|f| f.walks);
             let lister = facts.is_some_and(|f| f.lister);
-            for (n, p) in u.paths.iter().enumerate() {
+            // §3 provenance hook for a leading `~` (M1-52 B1): the exact
+            // model reads the word's unquoted `~` as a literal byte (`''~/x`,
+            // `~''/x`), so the use names `./~…` in each working directory,
+            // not home. Under `fixed_cwd` that is a relative word, which the
+            // pass doesn't read there.
+            let literal_tilde = hook
+                .as_ref()
+                .is_some_and(|h| h.whole && h.hook.tilde_literal);
+            if literal_tilde && a.fixed_cwd {
+                continue;
+            }
+            let literal_paths = if literal_tilde {
+                self.literal_tilde_paths(u.unit, &u.word, m)
+            } else {
+                vec![]
+            };
+            let paths: &[PathBuf] = if literal_tilde {
+                &literal_paths
+            } else {
+                &u.paths
+            };
+            for (n, p) in paths.iter().enumerate() {
                 // folded once for every check below (P5 round 5, timing)
                 let pl = lower(p, m);
                 if let Some(h) = self.s.hit_folded(&pl, u.role, m) {
@@ -2745,7 +2830,14 @@ impl Ctx<'_> {
                             .get(u.unit)
                             .and_then(|c| c.candidates().get(n).map(|c| (*c).clone()))
                             .unwrap_or_else(|| self.a.start.clone());
-                        lexical_resolve(pattern, &cwd, self.home(), m)
+                        if literal_tilde {
+                            // (M1-52 B1: `./~…`, charged first; a spent
+                            // budget is sticky and stops the pass)
+                            let _ = spent_alloc(m, pattern.len() + 2);
+                            lexical_resolve(&format!("./{pattern}"), &cwd, self.home(), m)
+                        } else {
+                            lexical_resolve(pattern, &cwd, self.home(), m)
+                        }
                     });
                     let h = match &pat {
                         None => self.s.glob_hit_folded(&pl, u.role, m),

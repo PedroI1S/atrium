@@ -151,7 +151,15 @@ pub(super) fn slice_word_budgeted(
     b.extend_from_slice(bytes);
     let mut p = Vec::with_capacity(len);
     p.extend_from_slice(prov);
-    Ok(Word::from_parts(b, p).unwrap_or_default())
+    let mut out = Word::from_parts(b, p).unwrap_or_default();
+    // §3 (M1-52 B1): a `~` that was not the original word's first byte is a
+    // literal byte, and the whole word keeps the lexer's reading.
+    out.set_tilde_literal(if start == 0 {
+        word.has_literal_unquoted_tilde()
+    } else {
+        true
+    });
+    Ok(out)
 }
 
 /// Views `word` as UTF-8 after charging its byte length for the UTF-8 check.

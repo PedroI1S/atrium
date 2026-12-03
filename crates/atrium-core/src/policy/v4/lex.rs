@@ -1169,10 +1169,21 @@ fn read_word(
     let mut assign_prefix = AssignPrefix::Empty;
     let mut seen_first_unquoted_eq = false;
     let mut assignment_name_end: Option<usize> = None;
+    // M1-52 B1, §3: a word-initial `~` expands only when its tilde-prefix
+    // (up to the first unquoted `/` or the end of the word) holds no quote or
+    // escape, and a `~` after quotes that produced no bytes (`''~/x`) is not
+    // the word's first byte at all. The cooked word can't show either, so
+    // the reading is recorded on the word.
+    let mut tilde_prefix_open = false;
+    let mut tilde_literal = false;
 
     while let Some(b) = scanner.peek() {
         if is_word_boundary(b) {
             break;
+        }
+        if tilde_prefix_open && b == b'/' {
+            tilde_prefix_open = false;
+            tilde_literal = contained_quoting;
         }
         match b {
             b'\'' => {
@@ -1208,6 +1219,14 @@ fn read_word(
                 all_unquoted_digits = false;
                 assign_prefix = AssignPrefix::Invalid;
                 scanner.next_byte()?;
+                if at_word_start {
+                    tilde_prefix_open = true;
+                } else if word.is_empty() {
+                    // `''~/x`, `""~/x`: quotes came first, so this `~` is
+                    // not the word's first byte and stays literal (§3), even
+                    // though it lands at index 0 of the cooked word.
+                    tilde_literal = true;
+                }
                 if at_word_start {
                     match scanner.peek() {
                         None | Some(b'/') => {}
@@ -1437,8 +1456,13 @@ fn read_word(
         all_unquoted_digits = false;
     }
 
+    if tilde_prefix_open {
+        tilde_literal = contained_quoting;
+    }
+
     let is_digits = started && all_unquoted_digits && !word.is_empty();
     let mut rw = ReadWordOutcome::from_builder(word);
+    rw.word.set_tilde_literal(tilde_literal);
     rw.all_unquoted_digits = is_digits;
     rw.digits_value = digits_value;
     rw.contained_quoting = contained_quoting;

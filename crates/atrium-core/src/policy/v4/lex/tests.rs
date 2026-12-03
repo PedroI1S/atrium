@@ -283,6 +283,68 @@ fn lex_exact_tilde_rules() {
     }
 }
 
+/// M1-52 B1, §3: "`~` only as a word's first byte, followed by `/` or the
+/// end of the word". After quotes that produced no bytes (`''~/x`, `""~/x`)
+/// the `~` is not the word's first byte, and a tilde-prefix holding a quote
+/// or an escape (`~''/x`, `~""/x`, `~"/x"`, `~\/x`) is not expanded either:
+/// the word is the literal `~/x`, though the `~` lands unquoted at index 0
+/// of the cooked word.
+#[test]
+fn m1_52_b1_tilde_after_or_in_quotes_is_literal() {
+    // In the model: no Unread, and the word is literal.
+    for line in ["cat ''~/id_rsa", "cat \"\"~/id_rsa", "cat ''~", "cat ''~/*"] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(
+            unread_reasons(&out).is_empty(),
+            "{line}: {:?}",
+            out.outcomes
+        );
+        let w = &out.units[0].argv[1];
+        assert_eq!(w.literal_bytes()[0], b'~', "{line}");
+        assert_eq!(w.provenance()[0], ByteProvenance::Unquoted, "{line}");
+        assert!(!w.starts_with_unquoted_tilde(), "{line}");
+        assert!(w.has_literal_unquoted_tilde(), "{line}");
+    }
+    // Outside the model already (`UnsupportedTildeForm`), and literal too, so
+    // nothing reads them as `$HOME`.
+    for line in ["cat ~''/x", "cat ~\"\"/x", "cat ~\"/x\"", "cat ~\\/x"] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(
+            unread_reasons(&out)
+                .iter()
+                .any(|r| matches!(r, UnreadReason::UnsupportedTildeForm)),
+            "{line}: {:?}",
+            out.outcomes
+        );
+        let w = &out.units[0].argv[1];
+        assert_eq!(w.literal_bytes(), b"~/x", "{line}");
+        assert!(!w.starts_with_unquoted_tilde(), "{line}");
+        assert!(w.has_literal_unquoted_tilde(), "{line}");
+    }
+    // Unchanged: a plain leading `~` expands, and a quote after the first
+    // unquoted `/` doesn't touch the tilde-prefix.
+    for line in ["cat ~/x", "cat ~", "cat ~/'x'", "cat ~/\"x\""] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(
+            unread_reasons(&out).is_empty(),
+            "{line}: {:?}",
+            out.outcomes
+        );
+        let w = &out.units[0].argv[1];
+        assert!(w.starts_with_unquoted_tilde(), "{line}");
+        assert!(!w.has_literal_unquoted_tilde(), "{line}");
+    }
+    // A redirect target carries the reading too.
+    let mut budget = ComputeBudget::with_default_limits();
+    let out = lex_exact("cat x > ''~/out", 0, None, &mut budget).unwrap();
+    let target = out.units[0].redirects[0].target().expect("file redirect");
+    assert!(!target.starts_with_unquoted_tilde());
+    assert!(target.has_literal_unquoted_tilde());
+}
+
 #[test]
 fn lex_exact_quotes_escapes_and_provenance() {
     // Brief provenance check: `cat 'proj/key*'` vs `cat proj/key*`.
