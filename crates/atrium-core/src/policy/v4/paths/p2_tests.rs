@@ -27,7 +27,8 @@ use crate::policy::v4::paths::sensitive::{
 };
 use crate::policy::v4::paths::{
     FsResolver, PathResolver, check_recursive_root, check_target, expand_shell_glob,
-    resolve_command_targets, resolve_literal, resolve_subject_paths,
+    resolve_command_targets, resolve_command_targets_with_unread, resolve_literal,
+    resolve_subject_paths,
 };
 
 const HOME: &[u8] = b"/h/u";
@@ -11405,4 +11406,75 @@ fn m1_52_r1_bare_cd_moves_home_only_when_home_can_be_entered() {
         "{:?}",
         res.unit_cwds
     );
+}
+
+/// M1-52 round 1, finding 6 (§5, D-201): a `cd` unit P1 left Unread (a
+/// subshell, the background) may not move this shell, and `pushd` moves it
+/// in a way the model doesn't follow, so the next unit's cwd is unknown and
+/// no hit is claimed at the wrong cwd (§1). Without the P1 record the same
+/// `cd` still moves resolution.
+#[test]
+fn m1_52_r1_p1_unread_cd_and_pushd_make_cwd_unknown() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
+    let prot = default_protected(&fs);
+    let mut cd_eff = reader_effects("cd", 2);
+    cd_eff.cd_target_operand = Some(1);
+    let units = |cmd: &[u8]| {
+        vec![
+            unit(
+                0,
+                vec![unquoted(cmd), unquoted(b"sub")],
+                vec![],
+                Separator::Start,
+                None,
+            ),
+            unit(
+                1,
+                vec![unquoted(b"cat"), unquoted(b"y")],
+                vec![],
+                Separator::Semi,
+                None,
+            ),
+        ]
+    };
+    let run = |units: Vec<CommandUnit>, eff0: ToolEffects, p1_unread: &[UnitIndex]| {
+        resolve_command_targets_with_unread(
+            &units,
+            &[eff0, reader_effects("cat", 2)],
+            p1_unread,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+
+    // `(cd sub); cat y` / `cd sub & cat y`: P1 left the `cd` Unread
+    let res = run(units(b"cd"), cd_eff.clone(), &[UnitIndex(0)]);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+
+    // `cd sub; cat y`: no P1 record, the `cd` moves resolution
+    let res = run(units(b"cd"), cd_eff, &[]);
+    assert!(!unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+
+    // `pushd sub; cat y`
+    let res = run(units(b"pushd"), reader_effects("pushd", 2), &[]);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
 }

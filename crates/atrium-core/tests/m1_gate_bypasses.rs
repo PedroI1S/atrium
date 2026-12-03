@@ -770,6 +770,41 @@ fn r1_f5_value_store_hits_and_doubts_are_kept() {
     r.finish();
 }
 
+/// Round 1, finding 6 (§1 "over-approximation never produces a hard-deny
+/// hit", §5, D-201): a `cd` in a subshell or in the background doesn't move
+/// this shell, and `pushd` moves it in a way the model doesn't follow. Here
+/// the shell reads an ordinary `x`, and only the wrong cwd would read the
+/// key: the cwd is unknown, so `cat x` is Unread, never a hit. §2: Ask in
+/// Home; Allow\* under an Any rule and FullAccess (`dev` reads `x`
+/// lexically: no hit).
+#[test]
+fn r1_f6_subshell_background_and_pushd_cd_make_cwd_unknown() {
+    // `proj/x` is ordinary and `proj/sub/x` links to the key
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::write(p.join("x"), "hello").unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/x")).unwrap();
+    let mut r = Report::default();
+    for line in ["(cd sub); cat x", "cd sub & cat x"] {
+        r.cmd(&t, &p, &home(), line, Want::Ask);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+
+    // `proj/x` links to the key and `proj/sub/x` is ordinary
+    let (t, p) = b3_world();
+    std::fs::write(p.join("sub/x"), "hello").unwrap();
+    let mut r = Report::default();
+    let line = "pushd sub; cat x";
+    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &home_any(), line, Want::Allow);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.finish();
+}
+
 /// Plain values stay Clear: `wc --files0-from=list.txt` (an ordinary file)
 /// and `ls --color=auto` (a value that names nothing) are read-only Home
 /// commands, so Home allows them (§2: "the preset").

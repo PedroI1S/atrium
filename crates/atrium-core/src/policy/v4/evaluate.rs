@@ -25,7 +25,7 @@ use crate::policy::v4::paths::sensitive::{
     SharedSensitive, fold_path_listed, push_charged, push_target_records, under_bytes,
 };
 use crate::policy::v4::paths::{
-    PathResolver, resolve_command_targets, resolve_literal, resolve_subject_paths,
+    PathResolver, resolve_command_targets_with_unread, resolve_literal, resolve_subject_paths,
     resolve_word_target,
 };
 use crate::policy::v4::rules::{evaluate_rules, remember_matcher};
@@ -542,9 +542,20 @@ fn evaluate_command(
     // Preserve all P1 outcomes (and remember which units P1 rejected as nested shells).
     let mut p1_rejected_nested: HashSet<UnitIndex> = HashSet::new();
     let mut p1_exhausted = false;
+    // the units P1 left Unread, for P2's `cd` tracking (round 1, finding 6);
+    // charged as collected (§8), and a spent budget is recorded below
+    let mut p1_unread: Vec<UnitIndex> = Vec::new();
     for pr in &parsed.outcomes {
         if matches!(pr.outcome, PartOutcome::Exhausted(_)) {
             p1_exhausted = true;
+        }
+        if let PartId::Unit(uid) = pr.part
+            && matches!(pr.outcome, PartOutcome::Unread(_))
+            && budget
+                .charge_alloc(std::mem::size_of::<UnitIndex>())
+                .is_ok()
+        {
+            p1_unread.push(uid);
         }
         if let PartId::Unit(uid) = pr.part
             && matches!(
@@ -688,9 +699,10 @@ fn evaluate_command(
     let mut targets: Vec<Target> = Vec::new();
     let mut unit_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)> = Vec::new();
     if !budget.is_exhausted() && !parsed.units.is_empty() {
-        match resolve_command_targets(
+        match resolve_command_targets_with_unread(
             &parsed.units,
             &effects,
+            &p1_unread,
             &effective_start_cwd,
             protected,
             resolver,

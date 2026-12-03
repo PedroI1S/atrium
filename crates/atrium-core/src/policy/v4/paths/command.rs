@@ -197,6 +197,9 @@ fn compute_subtree_writer(
 struct ExecCtx<'a> {
     units: &'a [CommandUnit],
     effects: &'a [ToolEffects],
+    /// Units P1 left Unread (subshell, background, redirect outside the
+    /// model): a `cd` among them may not move this shell (round 1, finding 6).
+    p1_unread: &'a std::collections::HashSet<UnitIndex>,
     start_cwd: &'a [u8],
     protected: &'a ProtectedSet,
     resolver: &'a dyn PathResolver,
@@ -1045,7 +1048,12 @@ fn exec_unit_sequence(
         if let Some(e) = eff
             && is_cd
         {
-            cwd_state = if earlier_writer.is_some() || cd_may_not_run {
+            // a `cd` P1 left Unread may run in a subshell (`(cd sub)`), in
+            // the background (`cd sub &`) or not at all (round 1, finding 6)
+            cwd_state = if earlier_writer.is_some()
+                || cd_may_not_run
+                || ctx.p1_unread.contains(&unit.index)
+            {
                 CwdState::Unknown
             } else {
                 match next_cwd_after_cd(
@@ -1077,6 +1085,21 @@ fn exec_unit_sequence(
             && matches!(e.tool_name, Some("eval" | "source" | "."))
         {
             cwd_state = CwdState::Unknown;
+        }
+        // `pushd`, `popd` (and zsh's `chdir`) move this shell's cwd in ways
+        // the model doesn't follow: any other `cd` (§5; round 1, finding 6).
+        if let Some(w0) = unit.argv.first() {
+            let w0 = w0.literal_bytes();
+            if let Err(err) = ctx.budget.charge(w0.len().min(8) as u64 + 1) {
+                ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
+                return;
+            }
+            if w0.eq_ignore_ascii_case(b"pushd")
+                || w0.eq_ignore_ascii_case(b"popd")
+                || w0.eq_ignore_ascii_case(b"chdir")
+            {
+                cwd_state = CwdState::Unknown;
+            }
         }
         // `builtin` runs the builtin it names in this shell too (`builtin
         // eval …`, `builtin cd …`), and it isn't a §4 wrapper, so the model
@@ -1117,9 +1140,11 @@ fn exec_unit_sequence(
 }
 
 /// Implementation of `v4::paths::resolve_command_targets` (contract §5, §8).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_command_targets_impl(
     units: &[CommandUnit],
     effects: &[ToolEffects],
+    p1_unread: &[UnitIndex],
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -1230,10 +1255,21 @@ pub(crate) fn resolve_command_targets_impl(
 
     let top_level: Vec<usize> = children_by_parent.get(&None).cloned().unwrap_or_default();
 
+    // P1's Unread units, for the `cd` check (round 1, finding 6), charged
+    // before the set is built (§8)
+    if let Err(e) = budget
+        .charge(p1_unread.len() as u64 + 1)
+        .and_then(|()| budget.charge_alloc(p1_unread.len() * 16 + 64))
+    {
+        return finish_call_exhausted(out, PartId::WholeCall, e);
+    }
+    let p1_unread: std::collections::HashSet<UnitIndex> = p1_unread.iter().copied().collect();
+
     let mut aliases = RootAliases::default();
     let mut ctx = ExecCtx {
         units,
         effects,
+        p1_unread: &p1_unread,
         start_cwd,
         protected,
         resolver,

@@ -17,7 +17,7 @@ pub(crate) use resolver::FsResolver;
 use crate::policy::model::{
     AccessMode, CommandUnit, ComputeBudget, DirEntry, Exhausted, FsCaps, GlobExpansion, LinkPolicy,
     PartId, PartResult, PathMetadata, ProtectedSet, RecursiveRootResult, ResolveError,
-    ResolvedCallPaths, SearchFilter, Target, TargetOrigin, ToolEffects, Word,
+    ResolvedCallPaths, SearchFilter, Target, TargetOrigin, ToolEffects, UnitIndex, Word,
 };
 
 /// Filesystem abstraction used by P2; implemented by `SessionGate`'s resolver
@@ -211,7 +211,36 @@ pub(crate) fn resolve_command_targets(
     budget: &mut ComputeBudget,
 ) -> Result<ResolvedCallPaths, Exhausted> {
     command::resolve_command_targets_impl(
-        units, effects, start_cwd, protected, resolver, caps, budget,
+        units,
+        effects,
+        &[],
+        start_cwd,
+        protected,
+        resolver,
+        caps,
+        budget,
+    )
+}
+
+/// [`resolve_command_targets`] for units of which `p1_unread` (P1 left them
+/// Unread: in a subshell, in the background, with a redirect outside the
+/// model) may not run in this shell as written: a `cd` among them makes the
+/// cwd unknown (§5, D-201; M1-52 round 1, finding 6).
+///
+/// **Owned by:** P2 · **Contract:** §5, §8.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_command_targets_with_unread(
+    units: &[CommandUnit],
+    effects: &[ToolEffects],
+    p1_unread: &[UnitIndex],
+    start_cwd: &[u8],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<ResolvedCallPaths, Exhausted> {
+    command::resolve_command_targets_impl(
+        units, effects, p1_unread, start_cwd, protected, resolver, caps, budget,
     )
 }
 
