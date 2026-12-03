@@ -149,6 +149,7 @@ fn config(dir: &Path, mode: &str, gate: Arc<dyn ToolGate>) -> SessionConfig {
 fn opts(dir: &Path) -> CodexOptions {
     CodexOptions {
         user_dir: Some(dir.join("empty-codex-home")),
+        system_dir: Some(dir.join("empty-codex-system")),
         ..CodexOptions::default()
     }
 }
@@ -991,6 +992,72 @@ async fn enforcement_inspects_user_dir_and_untested_version() {
             .config_sources
             .iter()
             .any(|s| s.kind == ConfigSourceKind::UserSettings && s.inspected)
+    );
+
+    let _ = shutdown(session).await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn hooks_change(e: &AgentEvent) -> bool {
+    matches!(
+        e,
+        AgentEvent::EnforcementChanged { enforcement }
+            if enforcement.reasons.iter().any(|r| r.code == ReasonCode::ExternalHooks)
+    )
+}
+
+/// Gate finding N6: Codex re-reads its hooks for each turn, so a hooks file
+/// added between two turns is reported before the second turn starts.
+#[tokio::test]
+async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
+    let dir = scratch("hooks-between-turns");
+    let mut session = CodexAdapter::with_options(opts(&dir))
+        .start(config(&dir, "simple", allow()), Transport::Local)
+        .await
+        .unwrap();
+    assert!(
+        !session
+            .descriptor
+            .reasons
+            .iter()
+            .any(|r| r.code == ReasonCode::ExternalHooks)
+    );
+    session.commands.send(say("hello")).await.unwrap();
+    let first = next_matching(&mut session, 5, |e| {
+        matches!(e, AgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    assert!(!first.iter().any(hooks_change), "{first:#?}");
+
+    // The shape the x3-hooks probe wrote to `$CODEX_HOME/hooks.json`.
+    fs::write(
+        dir.join("empty-codex-home").join("hooks.json"),
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
+    )
+    .unwrap();
+    session.commands.send(say("again")).await.unwrap();
+    let second = next_matching(&mut session, 5, |e| {
+        matches!(e, AgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    let changed = second
+        .iter()
+        .position(hooks_change)
+        .unwrap_or_else(|| panic!("no EnforcementChanged: {second:#?}"));
+    let started = second
+        .iter()
+        .position(|e| matches!(e, AgentEvent::TurnStarted { .. }))
+        .unwrap_or_else(|| panic!("no TurnStarted: {second:#?}"));
+    assert!(changed < started, "{second:#?}");
+    let AgentEvent::EnforcementChanged { enforcement } = &second[changed] else {
+        unreachable!()
+    };
+    assert_eq!(enforcement.level, EnforcementLevel::Partial);
+    assert!(
+        enforcement
+            .config_sources
+            .iter()
+            .any(|s| s.kind == ConfigSourceKind::Hooks && s.inspected)
     );
 
     let _ = shutdown(session).await;

@@ -40,93 +40,163 @@ pub struct InspectInput<'a> {
     /// Overrides the user Codex home directory (`None` reads `CODEX_HOME` or
     /// the `.codex` directory under `HOME`; `Some("")` disables user lookup).
     pub user_dir: Option<&'a str>,
+    /// Overrides the system Codex folder (`None` = [`DEFAULT_SYSTEM_DIR`]).
+    /// Tests point it at a temp folder so they never read the real one.
+    pub system_dir: Option<&'a Path>,
+}
+
+/// Codex's system-wide folder on macOS and Linux: `config.toml`,
+/// `hooks.json`, `requirements.toml` and `rules/` (Codex's hooks
+/// documentation, "Where Codex looks for hooks").
+pub const DEFAULT_SYSTEM_DIR: &str = "/etc/codex";
+
+/// What a configuration file is to the inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileRole {
+    /// A `config.toml` layer: profiles, plugins and inline `[hooks]`.
+    Config,
+    /// A `hooks.json` file.
+    Hooks,
+    /// The managed `requirements.toml`: only its `[hooks]` and
+    /// `[features].hooks` are read.
+    Requirements,
 }
 
 /// Inspects Codex configuration files and any active profile.
+///
+/// Locations, from Codex's hooks and configuration documentation:
+/// - the system folder: `config.toml`, `hooks.json`, `requirements.toml`
+///   (managed hooks) and `rules/`;
+/// - the user folder (`CODEX_HOME`, or `~/.codex`): `config.toml`,
+///   `hooks.json`, `rules/` and `plugins/`;
+/// - project layers: Codex "checks `.codex` directories from the project
+///   root to the working directory". Atrium doesn't know which ancestor
+///   Codex takes as the project root, nor which projects are trusted, so
+///   every ancestor's `.codex/config.toml` and `.codex/hooks.json` is read
+///   (fail closed: at worst it reports a file Codex would skip);
+/// - in a linked Git worktree, "a project layer can read hooks from the
+///   corresponding directory in the main checkout": those are read too.
+///
+/// `rules/` and `plugins/` are still read from the cwd's `.codex` only.
 pub fn inspect(input: InspectInput<'_>) -> Inspection {
     let mut out = Inspection::default();
     let user_dir = resolve_codex_home(input.env, input.user_dir);
     let cli_profile = cli_profile_override(input.profile, input.args);
+    let system_dir = input
+        .system_dir
+        .map_or_else(|| PathBuf::from(DEFAULT_SYSTEM_DIR), Path::to_path_buf);
 
-    let mut files: Vec<(ConfigSourceKind, PathBuf, &'static str)> = Vec::new();
-    let managed = PathBuf::from(std::path::MAIN_SEPARATOR_STR)
-        .join("etc")
-        .join("codex")
-        .join("config.toml");
-    files.push((ConfigSourceKind::ManagedPolicy, managed, "managed"));
+    let mut files: Vec<(ConfigSourceKind, FileRole, PathBuf, &'static str)> = vec![
+        (
+            ConfigSourceKind::ManagedPolicy,
+            FileRole::Config,
+            system_dir.join("config.toml"),
+            "managed",
+        ),
+        (
+            ConfigSourceKind::Hooks,
+            FileRole::Hooks,
+            system_dir.join("hooks.json"),
+            "managed hooks",
+        ),
+        (
+            ConfigSourceKind::ManagedPolicy,
+            FileRole::Requirements,
+            system_dir.join("requirements.toml"),
+            "managed requirements",
+        ),
+    ];
 
     if let Some(dir) = &user_dir {
         files.push((
             ConfigSourceKind::UserSettings,
+            FileRole::Config,
             dir.join("config.toml"),
             "user",
         ));
         files.push((
             ConfigSourceKind::Hooks,
+            FileRole::Hooks,
             dir.join("hooks.json"),
             "user hooks",
         ));
     }
 
+    // Lowest precedence first: the cwd's own layer comes last, so its
+    // `profile` wins in `record_profile`.
+    for layer in project_layers(input.cwd, user_dir.as_deref()) {
+        files.push((
+            ConfigSourceKind::ProjectSettings,
+            FileRole::Config,
+            layer.join("config.toml"),
+            "project",
+        ));
+        files.push((
+            ConfigSourceKind::Hooks,
+            FileRole::Hooks,
+            layer.join("hooks.json"),
+            "project hooks",
+        ));
+    }
     let project_dir = input.cwd.join(".codex");
-    files.push((
-        ConfigSourceKind::ProjectSettings,
-        project_dir.join("config.toml"),
-        "project",
-    ));
-    files.push((
-        ConfigSourceKind::Hooks,
-        project_dir.join("hooks.json"),
-        "project hooks",
-    ));
 
     let mut parsed_configs: Vec<(String, toml::Table)> = Vec::new();
     let mut config_profile: Option<String> = None;
 
-    for (kind, path, label) in files {
+    for (kind, role, path, label) in files {
         let shown = display_path(&path, input.env);
         match fs::read(&path) {
             Ok(bytes) => {
                 let sha = Some(sha256_hex(&bytes));
-                if kind == ConfigSourceKind::Hooks {
+                if role == FileRole::Hooks {
                     inspect_hooks_file(&mut out, shown, sha, &bytes, label);
-                } else {
-                    match parse_toml(&bytes) {
-                        Some(table) => {
-                            if let Some(p) = table.get("profile").and_then(toml::Value::as_str)
-                                && !p.is_empty()
-                            {
-                                config_profile = Some(p.to_owned());
-                            }
-                            if has_hooks_feature(&table) {
-                                out.reasons.push(EnforcementReason {
-                                    code: ReasonCode::ExternalHooks,
-                                    message: format!(
-                                        "{label} config enables Codex hooks ({shown})"
-                                    ),
-                                });
-                            }
-                            out.sources.push(ConfigSource {
-                                kind,
-                                path: shown.clone(),
-                                sha256: sha,
-                                inspected: true,
+                    continue;
+                }
+                match parse_toml(&bytes) {
+                    Some(table) => {
+                        if role == FileRole::Config
+                            && let Some(p) = table.get("profile").and_then(toml::Value::as_str)
+                            && !p.is_empty()
+                        {
+                            config_profile = Some(p.to_owned());
+                        }
+                        if has_hooks_feature(&table) {
+                            out.reasons.push(EnforcementReason {
+                                code: ReasonCode::ExternalHooks,
+                                message: format!("{label} config enables Codex hooks ({shown})"),
                             });
+                        }
+                        out.sources.push(ConfigSource {
+                            kind,
+                            path: shown.clone(),
+                            sha256: sha,
+                            inspected: true,
+                        });
+                        if role == FileRole::Config {
                             parsed_configs.push((shown, table));
                         }
-                        None => {
-                            out.sources.push(ConfigSource {
-                                kind,
-                                path: shown,
-                                sha256: sha,
-                                inspected: false,
-                            });
-                        }
+                    }
+                    None => {
+                        out.sources.push(ConfigSource {
+                            kind,
+                            path: shown,
+                            sha256: sha,
+                            inspected: false,
+                        });
                     }
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(_) => {
+                if role == FileRole::Hooks {
+                    // It exists and can't be read: it may hold hooks.
+                    out.reasons.push(EnforcementReason {
+                        code: ReasonCode::ExternalHooks,
+                        message: format!(
+                            "{label} can't be read ({shown}): treated as hooks outside Atrium"
+                        ),
+                    });
+                }
                 out.sources.push(ConfigSource {
                     kind,
                     path: shown,
@@ -145,12 +215,7 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
 
     // Rules (.rules) and plugins folders are outside Atrium's parser and may
     // alter provider gating (`prefix_rule` allow-prefixes, plugin MCP/hooks).
-    let mut rules_dirs: Vec<PathBuf> = vec![
-        PathBuf::from(std::path::MAIN_SEPARATOR_STR)
-            .join("etc")
-            .join("codex")
-            .join("rules"),
-    ];
+    let mut rules_dirs: Vec<PathBuf> = vec![system_dir.join("rules")];
     let mut plugin_dirs: Vec<PathBuf> = Vec::new();
     if let Some(dir) = &user_dir {
         rules_dirs.push(dir.join("rules"));
@@ -170,6 +235,78 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
     out
 }
 
+/// The `.codex` folders of the cwd's project layers, outermost first, and in
+/// a linked Git worktree the corresponding folders of the main checkout
+/// (each just before the worktree's own). The user folder is not a project
+/// layer: it is read once, as the user's.
+fn project_layers(cwd: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
+    let worktree = linked_worktree(cwd);
+    let mut dirs: Vec<&Path> = cwd.ancestors().collect();
+    dirs.reverse();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let mut candidates = Vec::with_capacity(2);
+        if let Some((root, main)) = &worktree
+            && let Ok(rel) = dir.strip_prefix(root)
+        {
+            candidates.push(main.join(rel).join(".codex"));
+        }
+        candidates.push(dir.join(".codex"));
+        for layer in candidates {
+            if Some(layer.as_path()) == user_dir || !seen.insert(layer.clone()) {
+                continue;
+            }
+            out.push(layer);
+        }
+    }
+    out
+}
+
+/// For a cwd inside a linked Git worktree: the worktree's root and the main
+/// checkout's root. Git writes a linked worktree's `.git` as a file,
+/// `gitdir: <repo>/.git/worktrees/<id>`, whose `commondir` names the main
+/// `.git` folder (`gitrepository-layout`).
+fn linked_worktree(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    for dir in cwd.ancestors() {
+        let git = dir.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&git) else {
+            continue;
+        };
+        if !meta.is_file() {
+            // A main checkout (or something that isn't a worktree link).
+            return None;
+        }
+        let text = fs::read_to_string(&git).ok()?;
+        let gitdir = text
+            .lines()
+            .find_map(|l| l.strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let gitdir = dir.join(gitdir);
+        let common = fs::read_to_string(gitdir.join("commondir")).ok()?;
+        let common = fs::canonicalize(gitdir.join(common.trim())).ok()?;
+        if common.file_name()? != ".git" {
+            // A bare repository has no checkout to read.
+            return None;
+        }
+        return Some((dir.to_path_buf(), common.parent()?.to_path_buf()));
+    }
+    None
+}
+
+/// Records one `hooks.json`. Only the shape Codex documents (its hooks
+/// documentation, "Config shape") and the `x3-hooks` probe wrote counts as
+/// understood:
+///
+/// ```json
+/// {"description": "...", "hooks": {"PreToolUse": [{"matcher": "Bash",
+///   "hooks": [{"type": "command", "command": "..."}]}]}}
+/// ```
+///
+/// Anything else, and a file that doesn't parse, is `inspected: false` with
+/// an `ExternalHooks` reason: hooks in a shape Atrium doesn't parse could be
+/// running anything, so `coverage_for` must not claim the gated classes.
 fn inspect_hooks_file(
     out: &mut Inspection,
     shown: String,
@@ -177,31 +314,67 @@ fn inspect_hooks_file(
     bytes: &[u8],
     label: &str,
 ) {
-    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-        out.sources.push(ConfigSource {
-            kind: ConfigSourceKind::Hooks,
-            path: shown,
-            sha256: sha,
-            inspected: false,
-        });
-        return;
-    };
-    let has_entries = v.get("hooks").and_then(Value::as_object).is_some_and(|m| {
-        m.values()
-            .any(|arr| arr.as_array().is_some_and(|a| !a.is_empty()))
-    });
+    let shape = serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|v| hook_handlers(&v));
     out.sources.push(ConfigSource {
         kind: ConfigSourceKind::Hooks,
         path: shown.clone(),
         sha256: sha,
-        inspected: true,
+        inspected: shape.is_some(),
     });
-    if has_entries {
-        out.reasons.push(EnforcementReason {
+    match shape {
+        Some(0) => {}
+        Some(n) => out.reasons.push(EnforcementReason {
             code: ReasonCode::ExternalHooks,
-            message: format!("{label} configured outside Atrium ({shown})"),
-        });
+            message: format!(
+                "{label} configured outside Atrium ({shown}): {n} handler{}",
+                if n == 1 { "" } else { "s" }
+            ),
+        }),
+        None => out.reasons.push(EnforcementReason {
+            code: ReasonCode::ExternalHooks,
+            message: format!(
+                "{label} in a shape Atrium doesn't parse ({shown}): treated as hooks outside Atrium"
+            ),
+        }),
     }
+}
+
+/// The number of hook handlers in a `hooks.json` value of the documented
+/// shape, or `None` for any other shape: a top level other than an object
+/// with an optional `description` string and an optional `hooks` object;
+/// an event whose value isn't an array; a matcher group that isn't an object
+/// with a `hooks` array (and a string or absent `matcher`); a handler that
+/// isn't an object.
+fn hook_handlers(v: &Value) -> Option<usize> {
+    let top = v.as_object()?;
+    for (key, value) in top {
+        match key.as_str() {
+            "description" if value.is_string() => {}
+            "hooks" => {}
+            _ => return None,
+        }
+    }
+    let Some(hooks) = top.get("hooks") else {
+        return Some(0);
+    };
+    let mut handlers = 0;
+    for groups in hooks.as_object()?.values() {
+        for group in groups.as_array()? {
+            let group = group.as_object()?;
+            if group.get("matcher").is_some_and(|m| !m.is_string()) {
+                return None;
+            }
+            for handler in group.get("hooks")?.as_array()? {
+                if !handler.is_object() {
+                    return None;
+                }
+                handlers += 1;
+            }
+        }
+    }
+    Some(handlers)
 }
 
 fn parse_toml(bytes: &[u8]) -> Option<toml::Table> {
@@ -535,13 +708,11 @@ mod tests {
             profile: None,
             args: &[],
             user_dir: Some(""),
+            system_dir: Some(&root.join("system")),
         });
-        let non_managed: Vec<_> = i
-            .sources
-            .iter()
-            .filter(|s| s.kind != ConfigSourceKind::ManagedPolicy)
-            .collect();
-        assert!(non_managed.is_empty());
+        // The system folder is a temp one too, so nothing at all is found.
+        assert!(i.sources.is_empty(), "{:?}", i.sources);
+        assert!(i.reasons.is_empty(), "{:?}", i.reasons);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -566,6 +737,7 @@ mod tests {
             profile: None,
             args: &[],
             user_dir: None,
+            system_dir: Some(&root.join("system")),
         });
         assert_eq!(i.active_profile.as_deref(), Some("strict"));
         let user_src = i
@@ -601,6 +773,7 @@ mod tests {
             profile: Some("ghost"),
             args: &[],
             user_dir: Some(user.to_str().unwrap()),
+            system_dir: Some(&root.join("system")),
         });
         let user_src = i
             .sources
@@ -620,27 +793,282 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Inspects with the system folder at `root/system` and the user folder
+    /// at `user` (`None`: no user folder).
+    fn inspect_at(root: &Path, cwd: &Path, user: Option<&Path>) -> Inspection {
+        let user = user.map_or_else(String::new, |u| u.display().to_string());
+        let system = root.join("system");
+        inspect(InspectInput {
+            cwd,
+            env: &[],
+            profile: None,
+            args: &[],
+            user_dir: Some(&user),
+            system_dir: Some(&system),
+        })
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn hooks_source<'a>(i: &'a Inspection, suffix: &str) -> &'a ConfigSource {
+        i.sources
+            .iter()
+            .find(|s| s.kind == ConfigSourceKind::Hooks && s.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no hooks source ending {suffix}: {:?}", i.sources))
+    }
+
+    /// The gated classes are Unknown, as `coverage_for` reports them for
+    /// this inspection.
+    fn gated_classes_are_unknown(i: &Inspection) -> bool {
+        use crate::codex::normalizer::{LaunchFacts, coverage_for};
+        use atrium_protocol::policy::{Coverage, ToolClass};
+        let cov = coverage_for(LaunchFacts {
+            exec_rules: i.exec_rules,
+            external_hooks: i.external_hooks(),
+            ..LaunchFacts::default()
+        });
+        [ToolClass::Execute, ToolClass::Read, ToolClass::Mcp]
+            .iter()
+            .all(|class| {
+                cov.iter()
+                    .any(|c| c.class == *class && c.coverage == Coverage::Unknown)
+            })
+    }
+
+    /// The shape the `x3-hooks` probe wrote to `$CODEX_HOME/hooks.json`
+    /// (`examples/codex-record.rs`, `prepare_probe_codex_home`), which is
+    /// the shape Codex's hooks documentation shows.
+    const PROBE_HOOKS: &str =
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"touch /tmp/x"}]}]}}"#;
+
     #[test]
     fn hooks_file_adds_external_hooks_reason() {
         let root = tmp_dir("hooks");
         let user = root.join("u");
-        fs::create_dir_all(&user).unwrap();
-        fs::write(
-            user.join("hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"command":"echo hi"}]}}"#,
-        )
-        .unwrap();
-        let i = inspect(InspectInput {
-            cwd: &root,
-            env: &[],
-            profile: None,
-            args: &[],
-            user_dir: Some(user.to_str().unwrap()),
-        });
+        write(&user.join("hooks.json"), PROBE_HOOKS);
+        let i = inspect_at(&root, &root, Some(&user));
+        let src = hooks_source(&i, "u/hooks.json");
+        assert!(src.inspected, "the documented shape is understood");
+        assert!(src.sha256.is_some());
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        assert!(gated_classes_are_unknown(&i));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn documented_hooks_shapes_without_handlers_are_inspected_and_clean() {
+        let root = tmp_dir("hooks-empty");
+        let user = root.join("u");
+        for ok in [
+            "{}",
+            r#"{"hooks":{}}"#,
+            r#"{"description":"Optional lifecycle hooks for this workspace."}"#,
+            r#"{"hooks":{"PreToolUse":[]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[]}]}}"#,
+        ] {
+            write(&user.join("hooks.json"), ok);
+            let i = inspect_at(&root, &root, Some(&user));
+            assert!(hooks_source(&i, "u/hooks.json").inspected, "{ok}");
+            assert!(i.reasons.is_empty(), "{ok}: {:?}", i.reasons);
+        }
+        // The documentation's own example: matchers, several events and
+        // optional handler fields.
+        write(
+            &user.join("hooks.json"),
+            r#"{"description":"x","hooks":{
+                "SessionStart":[{"matcher":"startup|resume","hooks":[{"type":"command","command":"python3 s.py","statusMessage":"Loading","additionalContextLimit":5000}]}],
+                "SessionEnd":[{"hooks":[{"type":"command","command":"python3 e.py","timeout":3}]}],
+                "PostToolUse":[{"matcher":"Write|Edit","hooks":[{"type":"mcp_tool","server":"scanner","tool":"scan_patch","input":{"patch":"${tool_input.command}"}}]}]}}"#,
+        );
+        let i = inspect_at(&root, &root, Some(&user));
+        assert!(hooks_source(&i, "u/hooks.json").inspected);
+        assert!(i.external_hooks());
         assert!(
+            i.reasons[0].message.contains("3 handlers"),
+            "{:?}",
+            i.reasons
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Gate finding N6: a `hooks.json` that parses but isn't the documented
+    /// shape was `inspected: true` with no reason, so the gated classes stayed
+    /// ProviderGated. Every such shape now downgrades.
+    #[test]
+    fn hooks_in_a_shape_atrium_does_not_parse_downgrade() {
+        let root = tmp_dir("hooks-odd");
+        let user = root.join("u");
+        for odd in [
+            // Array-shaped: hook definitions at the top level.
+            r#"[{"event":"PreToolUse","command":"/tmp/hook.sh"}]"#,
+            // A non-array handler (the review's concrete case).
+            r#"{"hooks":{"PreToolUse":{"command":"/tmp/hook.sh"}}}"#,
+            // Handlers directly in the event array, no matcher group.
+            r#"{"hooks":{"PreToolUse":[{"command":"/tmp/hook.sh"}]}}"#,
+            // Top-level event keys.
+            r#"{"PreToolUse":[{"hooks":[{"type":"command","command":"/tmp/hook.sh"}]}]}"#,
+            r#"{"hooks":"/tmp/hook.sh"}"#,
+            r#"{"hooks":[]}"#,
+            r#"{"hooks":null}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash"}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"hooks":"/tmp/hook.sh"}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"hooks":["/tmp/hook.sh"]}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":1,"hooks":[]}]}}"#,
+            r#"{"hooks":{"PreToolUse":[1]}}"#,
+            r#"{"description":1}"#,
+            r#""/tmp/hook.sh""#,
+            "{ not json",
+        ] {
+            write(&user.join("hooks.json"), odd);
+            let i = inspect_at(&root, &root, Some(&user));
+            let src = hooks_source(&i, "u/hooks.json");
+            assert!(!src.inspected, "counted as inspected: {odd}");
+            assert!(src.sha256.is_some(), "{odd}");
+            assert!(i.external_hooks(), "no ExternalHooks for {odd}");
+            assert!(gated_classes_are_unknown(&i), "{odd}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unreadable_hooks_file_downgrades() {
+        let root = tmp_dir("hooks-unreadable");
+        let user = root.join("u");
+        // A folder where the file should be: it exists and can't be read.
+        fs::create_dir_all(user.join("hooks.json")).unwrap();
+        let i = inspect_at(&root, &root, Some(&user));
+        let src = hooks_source(&i, "u/hooks.json");
+        assert!(!src.inspected && src.sha256.is_none());
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        assert!(gated_classes_are_unknown(&i));
+
+        // A file without read permission (skipped when running as root,
+        // which reads it anyway).
+        use std::os::unix::fs::PermissionsExt;
+        let user2 = root.join("u2");
+        let path = user2.join("hooks.json");
+        write(&path, PROBE_HOOKS);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_err() {
+            let i = inspect_at(&root, &root, Some(&user2));
+            let src = hooks_source(&i, "u2/hooks.json");
+            assert!(!src.inspected && src.sha256.is_none());
+            assert!(i.external_hooks(), "{:?}", i.reasons);
+            assert!(gated_classes_are_unknown(&i));
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_system_hooks_file_and_requirements_are_read() {
+        let root = tmp_dir("system-hooks");
+        write(&root.join("system/hooks.json"), PROBE_HOOKS);
+        let i = inspect_at(&root, &root, None);
+        let src = hooks_source(&i, "system/hooks.json");
+        assert!(src.inspected && src.sha256.is_some());
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        assert!(gated_classes_are_unknown(&i));
+
+        // Managed hooks declared in `requirements.toml` (the documentation's
+        // "Managed hooks in local Codex" example).
+        let root = tmp_dir("system-requirements");
+        write(
+            &root.join("system/requirements.toml"),
+            "allow_managed_hooks_only = true\n\n[features]\nhooks = true\n\n[hooks]\nmanaged_dir = \"/enterprise/hooks\"\n\n[[hooks.PreToolUse]]\nmatcher = \"^Bash$\"\n\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"python3 /enterprise/hooks/pre_tool_use_policy.py\"\n",
+        );
+        let i = inspect_at(&root, &root, None);
+        let src = i
+            .sources
+            .iter()
+            .find(|s| s.path.ends_with("system/requirements.toml"))
+            .expect("requirements source");
+        assert_eq!(src.kind, ConfigSourceKind::ManagedPolicy);
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hooks_in_a_parent_folders_codex_layer_are_read() {
+        let root = tmp_dir("ancestor-hooks");
+        let cwd = root.join("proj/sub");
+        fs::create_dir_all(&cwd).unwrap();
+        write(&root.join("proj/.codex/hooks.json"), PROBE_HOOKS);
+        write(
+            &root.join(".codex/config.toml"),
+            "[[hooks.PreToolUse]]\n\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"x\"\n",
+        );
+        let i = inspect_at(&root, &cwd, None);
+        assert!(hooks_source(&i, "proj/.codex/hooks.json").inspected);
+        assert!(
+            i.sources
+                .iter()
+                .any(|s| s.kind == ConfigSourceKind::ProjectSettings
+                    && s.path.ends_with("-ancestor-hooks/.codex/config.toml"))
+        );
+        assert_eq!(
             i.reasons
                 .iter()
-                .any(|r| r.code == ReasonCode::ExternalHooks)
+                .filter(|r| r.code == ReasonCode::ExternalHooks)
+                .count(),
+            2,
+            "{:?}",
+            i.reasons
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The user folder is read once, as the user's, even when it is also a
+    /// `.codex` folder above the cwd (a Home thread).
+    #[test]
+    fn the_user_folder_is_not_read_again_as_a_project_layer() {
+        let root = tmp_dir("home-layer");
+        let user = root.join(".codex");
+        write(&user.join("hooks.json"), PROBE_HOOKS);
+        let i = inspect_at(&root, &root, Some(&user));
+        assert_eq!(
+            i.sources
+                .iter()
+                .filter(|s| s.kind == ConfigSourceKind::Hooks)
+                .count(),
+            1,
+            "{:?}",
+            i.sources
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Codex's hooks documentation: "In a linked Git worktree, a project
+    /// layer can read hooks from the corresponding directory in the main
+    /// checkout." The worktree is laid out as `git worktree add` does
+    /// (`gitrepository-layout`: `.git` file, `worktrees/<id>/commondir`).
+    #[test]
+    fn a_linked_worktree_reads_the_main_checkouts_hooks() {
+        let root = tmp_dir("worktree");
+        let main = root.join("main");
+        let wt = root.join("wt");
+        let admin = main.join(".git/worktrees/wt");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        write(&main.join("src/.codex/hooks.json"), PROBE_HOOKS);
+
+        let i = inspect_at(&root, &wt.join("src"), None);
+        assert!(hooks_source(&i, "main/src/.codex/hooks.json").inspected);
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+
+        // A main checkout (a `.git` folder) reads only its own layers.
+        let i = inspect_at(&root, &main.join("src"), None);
+        assert_eq!(
+            i.sources
+                .iter()
+                .filter(|s| s.kind == ConfigSourceKind::Hooks)
+                .count(),
+            1
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -657,6 +1085,7 @@ mod tests {
             profile: None,
             args: &[],
             user_dir: Some(user.to_str().unwrap()),
+            system_dir: Some(&root.join("system")),
         });
         assert!(
             i.reasons
@@ -693,6 +1122,7 @@ mod tests {
             profile: None,
             args: &[],
             user_dir: None,
+            system_dir: Some(&root.join("system")),
         });
         let rule_src = i
             .sources

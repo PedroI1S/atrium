@@ -67,6 +67,9 @@ pub struct CodexOptions {
     pub withdraw_timeout: Option<Duration>,
     /// Override for the user config directory inspected for enforcement reporting.
     pub user_dir: Option<PathBuf>,
+    /// Override for the system Codex folder inspected for enforcement
+    /// reporting (`None` = `/etc/codex`). Tests point it at a temp folder.
+    pub system_dir: Option<PathBuf>,
     /// Optional fixture / telemetry tap receiving every raw [`AdapterInput`].
     pub tap: Option<InputTap>,
     /// Live probes only (`codex-record`): replaces the `approvalPolicy` that
@@ -89,6 +92,7 @@ impl std::fmt::Debug for CodexOptions {
             .field("startup_timeout", &self.startup_timeout)
             .field("withdraw_timeout", &self.withdraw_timeout)
             .field("user_dir", &self.user_dir)
+            .field("system_dir", &self.system_dir)
             .field("tap", &self.tap.as_ref().map(|_| ".."))
             .field("approval_policy", &self.approval_policy)
             .field("collaboration_mode", &self.collaboration_mode)
@@ -371,6 +375,7 @@ fn build_descriptor(
         profile: opts.profile.as_deref(),
         args: &opts.extra_args,
         user_dir: user_dir_str.as_deref(),
+        system_dir: opts.system_dir.as_deref(),
     });
     let facts = launch_facts(config, opts, &inspect);
     let mut reasons = inspect.reasons;
@@ -2016,6 +2021,9 @@ impl Driver {
         let Some(thread_id) = self.norm.native_session_id().map(str::to_owned) else {
             return;
         };
+        // A config, `hooks.json`, `.rules` file or plugin may have changed
+        // since the last turn (gate finding N6).
+        self.refresh_enforcement();
         self.turn_seq += 1;
         let model = self
             .config
@@ -2282,7 +2290,18 @@ impl Driver {
             return;
         }
         self.gate_failed = true;
-        let updated = build_descriptor(&self.config, &self.options, self.cli_version.clone(), true);
+        self.refresh_enforcement();
+    }
+
+    /// Re-inspects the configuration sources and emits `EnforcementChanged`
+    /// when the descriptor differs from the last one sent.
+    fn refresh_enforcement(&mut self) {
+        let updated = build_descriptor(
+            &self.config,
+            &self.options,
+            self.cli_version.clone(),
+            self.gate_failed,
+        );
         if updated != self.descriptor {
             self.descriptor = updated.clone();
             self.feed(AdapterInput::Enforcement {
