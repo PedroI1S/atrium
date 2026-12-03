@@ -11188,3 +11188,141 @@ fn round15_attach_applicable_gap_edge_cases() {
     );
     assert!(cmd_mid_budget.is_exhausted());
 }
+
+/// M1-52 B3 (§5, "`cd`"; D-201): a `cd` moves resolution only when the
+/// model knows it runs and succeeds. One that may not run (after `||`, or
+/// after `&&` behind a unit that isn't a followed `cd`) or may fail (its
+/// folder can't be entered) leaves the later units' cwd unknown, so they are
+/// `Unread(UnknownCwd)` and no hit is claimed at either cwd. A chain of
+/// followed `cd`s still moves it, and P2 records the cwd each unit ran in
+/// (M1-52 B2).
+#[test]
+fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/x", b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub/deep");
+    fs.mkdir_all(b"/h/u/other");
+    fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/sub/deep/z", b"/h/u/.ssh/id_rsa");
+    fs.set_dir_unreadable(b"/h/u/locked", FsIoError::PermissionDenied);
+    let prot = default_protected(&fs);
+    let mut cd_eff = reader_effects("cd", 2);
+    cd_eff.cd_target_operand = Some(1);
+    let run = |units: Vec<CommandUnit>, effs: Vec<ToolEffects>| {
+        resolve_command_targets(
+            &units,
+            &effs,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths, i: usize| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(i))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+    let cd = |i: usize, dir: &[u8], sep: Separator| {
+        unit(i, vec![unquoted(b"cd"), unquoted(dir)], vec![], sep, None)
+    };
+    let cat = |i: usize, file: &[u8], sep: Separator| {
+        unit(i, vec![unquoted(b"cat"), unquoted(file)], vec![], sep, None)
+    };
+
+    // `pwd || cd sub; cat x`: the `cd` may not run
+    let res = run(
+        vec![
+            unit(0, vec![unquoted(b"pwd")], vec![], Separator::Start, None),
+            cd(1, b"sub", Separator::Or),
+            cat(2, b"x", Separator::Semi),
+        ],
+        vec![
+            reader_effects("pwd", 1),
+            cd_eff.clone(),
+            reader_effects("cat", 2),
+        ],
+    );
+    assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+
+    // `cat /missing && cd sub; cat x`: the `cd` runs only if `cat` worked
+    let res = run(
+        vec![
+            cat(0, b"/missing", Separator::Start),
+            cd(1, b"sub", Separator::And),
+            cat(2, b"x", Separator::Semi),
+        ],
+        vec![
+            reader_effects("cat", 2),
+            cd_eff.clone(),
+            reader_effects("cat", 2),
+        ],
+    );
+    assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+
+    // `cd locked; cat x`: the folder can't be entered, so the `cd` fails
+    let res = run(
+        vec![
+            cd(0, b"locked", Separator::Start),
+            cat(1, b"x", Separator::Semi),
+        ],
+        vec![cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(unknown_cwd(&res, 1), "{:?}", res.outcomes);
+
+    // `cd sub || cd other; cat y`: after a followed `cd`, a `||` `cd` is
+    // read as unknown too (fail closed)
+    let res = run(
+        vec![
+            cd(0, b"sub", Separator::Start),
+            cd(1, b"other", Separator::Or),
+            cat(2, b"y", Separator::Semi),
+        ],
+        vec![cd_eff.clone(), cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+
+    // `cd sub; cat y`: an ordinary `cd` moves resolution, as on `dev`
+    let res = run(
+        vec![
+            cd(0, b"sub", Separator::Start),
+            cat(1, b"y", Separator::Semi),
+        ],
+        vec![cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(!unknown_cwd(&res, 1), "{:?}", res.outcomes);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+    assert!(
+        res.unit_cwds
+            .contains(&(UnitIndex(1), b"/h/u/sub".to_vec(), b"/h/u/sub".to_vec())),
+        "{:?}",
+        res.unit_cwds
+    );
+
+    // `cd sub && cd deep && cat z`: each `cd` runs only if the one before
+    // it worked, and the model followed that one
+    let res = run(
+        vec![
+            cd(0, b"sub", Separator::Start),
+            cd(1, b"deep", Separator::And),
+            cat(2, b"z", Separator::And),
+        ],
+        vec![cd_eff.clone(), cd_eff, reader_effects("cat", 2)],
+    );
+    assert!(!unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+}

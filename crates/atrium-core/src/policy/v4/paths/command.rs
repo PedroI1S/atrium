@@ -8,8 +8,8 @@ use crate::policy::model::{
     AccessMode, ByteProvenance, Cap, CodeExecution, CommandUnit, ComputeBudget,
     DerivedDestinations, Exhausted, FileType, FilterDialect, FsCaps, Hit, HitMatch, HitSource,
     ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, PipelineId, ProtectedSet,
-    ResolveError, ResolvedCallPaths, SearchFilter, Target, TargetOrigin, TargetResolution,
-    ToolEffects, UnitIndex, UnreadReason, ValueRole, Word,
+    ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target, TargetOrigin,
+    TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word,
 };
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
@@ -226,6 +226,9 @@ fn exec_unit_sequence(
     let mut cwd_state = initial_cwd;
     let mut active_pipeline: Option<PipelineId> = None;
     let mut active_pipeline_writer: Option<UnitIndex> = None;
+    // The unit just before is a `cd` the model followed: it knows that `cd`
+    // ran and succeeded (§5, D-201; M1-52 B3).
+    let mut prev_cd_succeeded = false;
 
     for &idx in indices {
         if ctx.stopped_too_large || ctx.exhausted_err.is_some() {
@@ -1025,10 +1028,24 @@ fn exec_unit_sequence(
         }
 
         // Update `cd` state for subsequent sibling units in THIS scope only (§5).
+        // §5, D-201 (M1-52 B3): a `cd` moves resolution only when the model
+        // knows it runs and succeeds. After `&&` it runs only if the unit
+        // before succeeded, which the model knows only for a `cd` it
+        // followed (`cd a && cd b`); after `||` it may run or not (`pwd ||
+        // cd sub`), or certainly doesn't (after a followed `cd`), which the
+        // model also reads as unknown (fail closed). Pipelines are handled
+        // in `next_cwd_after_cd`; a background `&` is outside the model (§3).
+        let is_cd = eff.is_some_and(|e| e.tool_name == Some("cd"));
+        let cd_may_not_run = match unit.separator_before {
+            Separator::And => !prev_cd_succeeded,
+            Separator::Or => true,
+            Separator::Start | Separator::Semi | Separator::Newline | Separator::Pipe => false,
+        };
+        prev_cd_succeeded = false;
         if let Some(e) = eff
-            && e.tool_name == Some("cd")
+            && is_cd
         {
-            cwd_state = if earlier_writer.is_some() {
+            cwd_state = if earlier_writer.is_some() || cd_may_not_run {
                 CwdState::Unknown
             } else {
                 match next_cwd_after_cd(
@@ -1047,6 +1064,7 @@ fn exec_unit_sequence(
                     }
                 }
             };
+            prev_cd_succeeded = matches!(cwd_state, CwdState::Known(..));
         }
 
         // `eval`, `source` and `.` run their code in this shell, so they may
@@ -1357,10 +1375,21 @@ fn next_cwd_after_cd(
             )?;
             match resolved.resolution {
                 TargetResolution::Resolved { canonical, .. } => {
-                    // Only move cwd when the destination is an existing directory;
-                    // otherwise `cd` fails at runtime and later units run in the
-                    // prior directory, so treat cwd as Unknown (fail closed).
-                    match resolver.stat(&canonical, caps, budget) {
+                    // Only move cwd when the destination is an existing directory
+                    // the user can enter; otherwise `cd` fails at runtime and later
+                    // units run in the prior directory, so treat cwd as Unknown
+                    // (fail closed). `stat` of `dir/.` needs search permission on
+                    // `dir`, as `chdir` does, so a folder that can't be entered
+                    // fails here too (§5, D-201; M1-52 B3).
+                    let sep = usize::from(canonical.last() != Some(&b'/'));
+                    budget.charge_alloc(canonical.len() + sep + 1)?;
+                    let mut enter = Vec::with_capacity(canonical.len() + sep + 1);
+                    enter.extend_from_slice(&canonical);
+                    if sep == 1 {
+                        enter.push(b'/');
+                    }
+                    enter.push(b'.');
+                    match resolver.stat(&enter, caps, budget) {
                         Ok(md) if md.file_type == FileType::Dir => {
                             Ok(CwdState::Known(canonical, written))
                         }

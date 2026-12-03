@@ -353,3 +353,113 @@ fn b2_ordinary_dd_is_unchanged() {
     );
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// B3: a `cd` whose effect isn't certain makes the cwd unknown (§5, D-201)
+// ---------------------------------------------------------------------------
+
+/// `proj/x` links to the key (`home/.ssh/id_rsa`) and `proj/sub` is an
+/// empty folder.
+fn b3_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("x")).unwrap();
+    (t, p)
+}
+
+/// The verdicts §2 gives a line whose later `cat x` is Unread (its cwd
+/// unknown, §5 and D-201) and whose best-effort pass doesn't hit:
+/// - Home: Ask (an Unread part asks);
+/// - Home with an Allow prefix rule on `cd`: Ask (§7: a rule covers only
+///   the units it matches, and an Unread part isn't covered);
+/// - Home with an unscoped Any rule, and FullAccess: Allow\*, "after the
+///   best-effort pass" (§2's footnote: a miss there is not a finding).
+///   `dev`'s matching reads `x` lexically, and `x` is no protected name, so
+///   it doesn't hit; these rows test the actual verdict, as the brief asks.
+fn b3_unread_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
+    r.cmd(t, p, &home(), line, Want::Ask);
+    r.cmd(t, p, &home_prefix(&["cd"]), line, Want::Ask);
+    r.cmd(t, p, &home_any(), line, Want::Allow);
+    r.cmd(t, p, &full_access(), line, Want::Allow);
+}
+
+/// §5 and D-201: a `cd` after `||`, or after `&&` behind a unit that isn't a
+/// followed `cd`, may not run, so the cwd of `cat x` is unknown: Unread, not
+/// the Clear read of `sub/x` that assumed the `cd` ran (where the shell may
+/// in fact read `proj/x`, the key).
+#[test]
+fn b3_cd_that_may_not_run_makes_cwd_unknown() {
+    let (t, p) = b3_world();
+    let mut r = Report::default();
+    for line in ["pwd || cd sub; cat x", "cat /missing && cd sub; cat x"] {
+        b3_unread_rows(&mut r, &t, &p, line);
+    }
+    r.finish();
+}
+
+/// §5 and D-201: a `cd` into a folder the user can't enter (mode `000`) may
+/// fail, so the cwd is unknown, with the same verdicts. Skipped when the
+/// test runs with privileges that enter the folder anyway (root).
+#[test]
+fn b3_cd_into_folder_that_cannot_be_entered_makes_cwd_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, p) = b3_world();
+    let locked = p.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let privileged = std::fs::metadata(locked.join(".")).is_ok();
+    let mut r = Report::default();
+    if !privileged {
+        b3_unread_rows(&mut r, &t, &p, "cd locked; cat x");
+    }
+    // put the mode back so the temp folder can be removed
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.finish();
+}
+
+/// §5: "`cd` to a literal path in the model moves resolution, as on
+/// `dev`." `sub/y` and `sub/deep/z` link to the key and the project has no
+/// `y` or `z`, so a hit proves the `cd` was followed: HardDeny
+/// credential-read in every setting. In `cd sub && cd deep && cat z` each
+/// `cd` runs only if the one before worked, which the model knows for the
+/// `cd`s it followed (D-201: it knows they run and succeed).
+#[test]
+fn b3_ordinary_cd_still_moves_resolution() {
+    let (t, p) = b3_world();
+    std::fs::create_dir_all(p.join("sub/deep")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/y")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/deep/z")).unwrap();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        for line in [
+            "cd sub; cat y",
+            "cd sub && cat y",
+            "cd sub && cd deep && cat z",
+        ] {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+    }
+    r.finish();
+}
+
+/// §5 and D-201: in `pwd || cd sub; rm -rf victim/dir` the `cd` may not
+/// run, so the delete's cwd is unknown and P2 claims no target (it would
+/// otherwise have read `sub/victim/dir`, or, before this fix, followed the
+/// wrong cwd). `victim` links outside the project. §2: Ask in Home; Allow\*
+/// under FullAccess and an Any rule unless `dev`'s matching hits, and it
+/// doesn't: it reads `victim/dir` lexically, inside the project at both
+/// cwds it keeps.
+#[test]
+fn b3_recursive_delete_after_cd_that_may_not_run() {
+    let (t, p) = b3_world();
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    symlink(t.home.join("outside"), p.join("victim")).unwrap();
+    let mut r = Report::default();
+    let line = "pwd || cd sub; rm -rf victim/dir";
+    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &home_any(), line, Want::Allow);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.finish();
+}
