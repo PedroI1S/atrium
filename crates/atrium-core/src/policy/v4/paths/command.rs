@@ -9,7 +9,7 @@ use crate::policy::model::{
     DerivedDestinations, Exhausted, FileType, FilterDialect, FsCaps, Hit, HitMatch, HitSource,
     ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, PipelineId, ProtectedSet,
     ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target, TargetOrigin,
-    TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word,
+    TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word, WrapperKind,
 };
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
@@ -1344,6 +1344,19 @@ fn next_cwd_after_cd(
 ) -> Result<CwdState, Exhausted> {
     // `cd` inside a pipeline differs across shells (subshell vs zsh last-stage).
     if unit.pipeline_id.is_some() || !eff.unread.is_empty() {
+        return Ok(CwdState::Unknown);
+    }
+    // §5, D-201 (M1-52 round 1, finding 1): only the shell's own `cd`
+    // builtin moves its cwd. A command word spelled otherwise (`/usr/bin/cd`,
+    // `CD`) runs an external program, and so does a `cd` behind an external
+    // wrapper (`env`, `nice`, `timeout`, `time` in `dash`); `exec cd` replaces
+    // the shell. Only `command [--] cd` still runs the builtin.
+    if unit.argv.first().map(Word::literal_bytes) != Some(b"cd".as_slice())
+        || unit
+            .removed_wrappers
+            .iter()
+            .any(|w| w.kind != WrapperKind::Command)
+    {
         return Ok(CwdState::Unknown);
     }
     let CwdState::Known(cur, cur_written) = current else {

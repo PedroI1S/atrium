@@ -528,3 +528,75 @@ fn m1_command_cwd_over_max_bytes_is_too_large() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 1 rework (`M1-52-gate-policy-bypasses-round1.md`)
+// ---------------------------------------------------------------------------
+
+/// `b3_world`, plus `sub/y` linking to the key (no `proj/y`), and `victim`
+/// linking to `home/outside`, which holds `dir`.
+fn r1_world() -> (Tmp, PathBuf) {
+    let (t, p) = b3_world();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/y")).unwrap();
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    symlink(t.home.join("outside"), p.join("victim")).unwrap();
+    (t, p)
+}
+
+/// §2 for a recursive delete whose cwd is unknown (§5, D-201) and that the
+/// best-effort pass doesn't hit (`dev` reads `victim/dir` lexically, inside
+/// the project): Ask in Home, Allow\* under an Any rule and FullAccess.
+fn r1_unread_delete_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
+    r.cmd(t, p, &home(), line, Want::Ask);
+    r.cmd(t, p, &home_any(), line, Want::Allow);
+    r.cmd(t, p, &full_access(), line, Want::Allow);
+}
+
+/// Round 1, finding 1 (§5, D-201): only the shell's own `cd` builtin moves
+/// its cwd. A `cd` behind an external wrapper, or spelled as another
+/// command word, runs a program that can't move the shell; and `-e` / `-@`
+/// are outside §3's intersection of `sh`, `bash` and `zsh` (the `cd` fails
+/// in some of them). The model can't be sure the shell is in `sub`, so the
+/// cwd is unknown: §2's Unread rows.
+#[test]
+fn r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown() {
+    let (t, p) = r1_world();
+    let mut r = Report::default();
+    for cd in [
+        "env cd sub",
+        "nice cd sub",
+        "time cd sub",
+        "timeout 5 cd sub",
+        "/usr/bin/cd sub",
+        "CD sub",
+        "cd -@ sub",
+        "cd -e sub",
+        "cd -Pe sub",
+    ] {
+        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat x"));
+        r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+    }
+    r.finish();
+}
+
+/// The `cd` forms that still move resolution (§5: "`cd` to a literal path
+/// in the model moves resolution, as on `dev`"): the builtin through
+/// `command`, with `-L`, `-P` or `--`. `sub/y` links to the key and there is
+/// no `proj/y`, so HardDeny credential-read in every setting proves the move.
+#[test]
+fn r1_f1_builtin_cd_forms_still_move_resolution() {
+    let (t, p) = r1_world();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        for line in [
+            "command cd sub; cat y",
+            "cd -P sub; cat y",
+            "cd -L sub; cat y",
+            "cd -LP sub && cat y",
+            "cd -- sub; cat y",
+        ] {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+    }
+    r.finish();
+}

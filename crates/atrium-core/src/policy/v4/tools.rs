@@ -591,7 +591,10 @@ fn classify_cd(
             && !tok[1..].starts_with(|c: char| c.is_ascii_digit())
         {
             budget.charge(tok.len() as u64)?;
-            if tok[1..].chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@')) {
+            // §3's intersection of `sh`, `bash` and `zsh`: only `-L` and
+            // `-P`. `-e` fails in `dash`, `zsh` and macOS's `sh`/`bash` 3.2,
+            // and `-@` in all of them (M1-52 round 1, finding 1).
+            if tok[1..].chars().all(|c| matches!(c, 'L' | 'P')) {
                 effects.roles[idx] = OperandRole::Flag;
                 effects.operand_access[idx] = AccessMode::Read;
             } else {
