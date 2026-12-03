@@ -46,7 +46,7 @@ use atrium_agents::AgentAdapter;
 use atrium_core::policy::Ledger;
 use atrium_core::store::{SqliteStore, StoreOptions};
 use atrium_core::{Store, StoreError};
-use atrium_host::lifecycle::{InstanceLock, LifecycleError, Paths, secure_dir};
+use atrium_host::lifecycle::{InstanceLock, LifecycleError, Paths, keep_running_files, secure_dir};
 use atrium_host::peer::AppIdentity;
 use atrium_protocol::agent::Provider;
 use atrium_protocol::limits::MAX_CONNECTION_QUEUE_BYTES;
@@ -659,8 +659,102 @@ pub struct Daemon {
     serving: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// `path` with its links followed. A path that doesn't exist (yet) is its
+/// deepest existing ancestor, canonicalized, with the missing rest joined as
+/// written: the spelling the session gate resolves a not-yet-created target
+/// to (contract §9, "deepest existing ancestor canonicalized"). A path with
+/// no readable ancestor stays as given.
 fn resolved(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(found) = std::fs::canonicalize(path) {
+        return found;
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
+        missing.push(name);
+        if let Ok(mut found) = std::fs::canonicalize(parent) {
+            found.extend(missing.iter().rev());
+            return found;
+        }
+        current = parent;
+    }
+    path.to_path_buf()
+}
+
+/// What the daemon's app is (D-050, contract §9): the whole `X.app` when the
+/// daemon runs from a macOS bundle (`X.app/Contents/MacOS/atriumd`), and
+/// otherwise the `atrium` executable beside the daemon, the pair the app's
+/// `bridge::daemon_executable()` starts.
+fn app_path(daemon_executable: &Path) -> Option<PathBuf> {
+    let folder = daemon_executable.parent()?;
+    let named = |path: &Path, name: &str| {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+    };
+    let bundle = Some(folder)
+        .filter(|macos| named(macos, "MacOS"))
+        .and_then(Path::parent)
+        .filter(|contents| named(contents, "Contents"))
+        .and_then(Path::parent)
+        .filter(|bundle| {
+            bundle
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        });
+    Some(match bundle {
+        Some(bundle) => bundle.to_path_buf(),
+        None => folder.join("atrium"),
+    })
+}
+
+/// Everything sessions may never write (`atrium-self`; D-050, contract §9):
+/// the runtime and data folders, the daemon, its app, and the login service
+/// files "keep agents running" installs, each resolved whether it exists yet
+/// or not.
+fn protected_paths(paths: &Paths, home: &Path, daemon_executable: Option<&Path>) -> Vec<PathBuf> {
+    let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
+    if let Some(daemon) = daemon_executable {
+        let daemon = resolved(daemon);
+        if let Some(app) = app_path(&daemon) {
+            found.extend(entry_and_target(&app));
+        }
+        found.push(daemon);
+    }
+    // Where this environment's install puts the service files, and on Linux
+    // also the default `~/.config` place, which systemd's user manager reads
+    // when its own environment has no `XDG_CONFIG_HOME`.
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    for files in [
+        keep_running_files(home, xdg_config_home.as_deref()),
+        keep_running_files(home, None),
+    ] {
+        for path in files.paths() {
+            found.extend(entry_and_target(&path));
+        }
+    }
+    let mut seen = HashSet::new();
+    found.retain(|path| seen.insert(path.clone()));
+    found
+}
+
+/// Both spellings of a protected file that may be a link: the entry itself
+/// (its folder resolved), so the link can't be replaced, and what it leads
+/// to. One path when they are the same.
+fn entry_and_target(path: &Path) -> Vec<PathBuf> {
+    let target = resolved(path);
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => {
+            let entry = resolved(folder).join(name);
+            if entry == target {
+                vec![target]
+            } else {
+                vec![entry, target]
+            }
+        }
+        _ => vec![target],
+    }
 }
 
 impl Daemon {
@@ -695,10 +789,8 @@ impl Daemon {
             resolved(&paths.snapshots_dir),
             resolved(&paths.logs_dir),
         ];
-        let mut protected_paths = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
-        if let Ok(exe) = std::env::current_exe() {
-            protected_paths.push(resolved(&exe));
-        }
+        let daemon_executable = std::env::current_exe().ok();
+        let protected_paths = protected_paths(&paths, &home, daemon_executable.as_deref());
 
         let adapters = options
             .adapters
@@ -1099,5 +1191,113 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(attempts, 1);
         assert!(sleeps.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Protected paths (gate review N4 / O1.1: D-050, contract §9)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_app_is_its_bundle_or_the_executable_beside_the_daemon() {
+        use super::app_path;
+        assert_eq!(
+            app_path(Path::new("/Applications/Atrium.app/Contents/MacOS/atriumd")),
+            Some(PathBuf::from("/Applications/Atrium.app"))
+        );
+        // Any case of the bundle's parts, as on a case-insensitive volume.
+        assert_eq!(
+            app_path(Path::new("/Apps/Atrium Dev.APP/contents/macos/atriumd")),
+            Some(PathBuf::from("/Apps/Atrium Dev.APP"))
+        );
+        // Not a bundle: the `atrium` beside the daemon.
+        for (daemon, app) in [
+            ("/opt/atrium/bin/atriumd", "/opt/atrium/bin/atrium"),
+            ("/x/Contents/MacOS/atriumd", "/x/Contents/MacOS/atrium"),
+            ("/x/Atrium.app/MacOS/atriumd", "/x/Atrium.app/MacOS/atrium"),
+            (
+                "/x/Atrium.app/Contents/bin/atriumd",
+                "/x/Atrium.app/Contents/bin/atrium",
+            ),
+        ] {
+            assert_eq!(
+                app_path(Path::new(daemon)),
+                Some(PathBuf::from(app)),
+                "{daemon}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_path_resolves_through_its_deepest_existing_folder() {
+        use super::resolved;
+        let folder = tempfile::tempdir().expect("tempdir");
+        let real = std::fs::canonicalize(folder.path()).expect("canonical");
+        std::fs::create_dir(real.join("real")).expect("dir");
+        std::os::unix::fs::symlink(real.join("real"), real.join("link")).expect("link");
+        // Written through the link and not created yet.
+        assert_eq!(
+            resolved(&folder.path().join("link/a/b.plist")),
+            real.join("real/a/b.plist")
+        );
+        // An existing path is canonical as before.
+        assert_eq!(resolved(&folder.path().join("link")), real.join("real"));
+        // A dangling link names itself, its folder resolved.
+        std::os::unix::fs::symlink(real.join("nowhere"), real.join("real/dangling")).expect("link");
+        assert_eq!(
+            resolved(&folder.path().join("link/dangling")),
+            real.join("real/dangling")
+        );
+    }
+
+    #[test]
+    fn protected_paths_name_the_service_files_and_the_app_before_they_exist() {
+        use super::protected_paths;
+        let folder = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(folder.path()).expect("canonical");
+        let home = root.join("home");
+        std::fs::create_dir(&home).expect("home");
+        let paths = atrium_host::lifecycle::Paths {
+            runtime_dir: root.join("run"),
+            data_dir: root.join("data"),
+            socket: root.join("run/daemon.sock"),
+            lock: root.join("run/daemon.lock"),
+            store: root.join("data/atrium.db"),
+            snapshots_dir: root.join("data/snapshots"),
+            logs_dir: root.join("data/logs"),
+            app_identity: root.join("data/app-identity.json"),
+        };
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        let daemon = bin.join("atriumd");
+        std::fs::write(&daemon, "").expect("daemon");
+        // Through the unresolved spelling of the temp folder (`/tmp` and
+        // `/var` are links on macOS).
+        let protected = protected_paths(&paths, &folder.path().join("home"), Some(&daemon));
+        let has = |path: PathBuf| {
+            assert!(protected.contains(&path), "{path:?} in {protected:?}");
+        };
+        has(root.join("run"));
+        has(root.join("data"));
+        has(daemon.clone());
+        has(bin.join("atrium"));
+        #[cfg(target_os = "macos")]
+        has(home.join("Library/LaunchAgents/dev.atrium.daemon.plist"));
+        #[cfg(target_os = "linux")]
+        {
+            has(home.join(".config/systemd/user/atriumd.service"));
+            has(home.join(".config/systemd/user/default.target.wants/atriumd.service"));
+        }
+
+        // In a bundle, the whole bundle.
+        let macos = root.join("Atrium.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).expect("bundle");
+        let bundled = macos.join("atriumd");
+        std::fs::write(&bundled, "").expect("daemon");
+        let protected = protected_paths(&paths, &home, Some(&bundled));
+        assert!(
+            protected.contains(&root.join("Atrium.app")),
+            "{protected:?}"
+        );
+        assert!(protected.contains(&bundled), "{protected:?}");
     }
 }
