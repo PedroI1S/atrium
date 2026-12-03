@@ -1182,6 +1182,10 @@ async fn an_mcp_env_name_inherited_with_another_value_refuses_the_start() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn enforcement_changed(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::EnforcementChanged { .. })
+}
+
 fn hooks_change(e: &AgentEvent) -> bool {
     matches!(
         e,
@@ -1211,7 +1215,9 @@ async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
-    assert!(!first.iter().any(hooks_change), "{first:#?}");
+    // Nothing changed since the start: no EnforcementChanged at all
+    // (round 1, finding 4).
+    assert!(!first.iter().any(enforcement_changed), "{first:#?}");
 
     // The shape the x3-hooks probe wrote to `$CODEX_HOME/hooks.json`.
     fs::write(
@@ -1243,6 +1249,26 @@ async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
             .iter()
             .any(|s| s.kind == ConfigSourceKind::Hooks && s.inspected)
     );
+    assert_eq!(
+        second.iter().filter(|e| enforcement_changed(e)).count(),
+        1,
+        "{second:#?}"
+    );
+
+    // A third turn with nothing changed since the second reports nothing
+    // new (round 1, finding 4).
+    session.commands.send(say("once more")).await.unwrap();
+    let third = next_matching(&mut session, 5, |e| {
+        matches!(e, AgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    assert!(
+        third
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnStarted { .. })),
+        "{third:#?}"
+    );
+    assert!(!third.iter().any(enforcement_changed), "{third:#?}");
 
     let _ = shutdown(session).await;
     let _ = fs::remove_dir_all(&dir);
