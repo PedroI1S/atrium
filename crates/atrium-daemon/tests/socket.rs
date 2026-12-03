@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use atrium_daemon::{AppIdentitySource, MAX_REFUSALS};
+use atrium_daemon::AppIdentitySource;
 use atrium_protocol::PROTOCOL_VERSION;
 use atrium_protocol::agent::AgentEvent;
 use atrium_protocol::limits::{HELLO_TIMEOUT, MAX_CLIENT_FRAME_LEN, MAX_CONNECTIONS};
@@ -274,59 +274,73 @@ async fn the_app_gets_the_first_place_that_frees_while_silent_sockets_hold_them_
     rig.stop(true).await;
 }
 
-/// Gate review N11 (m5): connections that find no place are handled by at
-/// most `MAX_REFUSALS` tasks; the rest are closed at once, unanswered, and
-/// none is left hanging.
+/// Gate review N11 (m5), review round 1 finding 4: connections that find no
+/// place are handled by at most `max_refusals` tasks. Here the bound is 2:
+/// two app connections wait for a place, each holding one; a third finds
+/// the bound reached and is closed at once, unanswered, without waiting;
+/// the two waiters still get in once places free.
 #[tokio::test]
-async fn connections_without_a_place_never_grow_the_refusals_past_the_bound() {
+async fn past_the_refusal_bound_a_connection_is_closed_at_once_and_the_waiters_still_get_in() {
     let in_flight = |rig: &Rig| rig.daemon.as_ref().expect("running").refusals_in_flight();
-
-    let mut rig = Rig::start().await;
-    let mut held = Vec::new();
-    for _ in 0..MAX_CONNECTIONS {
-        held.push(Wire::connect(rig.socket()).await);
-    }
-    let mut over = Vec::new();
-    for _ in 0..40 {
-        over.push(Wire::connect(rig.socket()).await);
-        assert!(in_flight(&rig) <= MAX_REFUSALS);
-    }
-    for mut wire in over {
-        match wire.read().await {
-            None => {}
-            first => assert_eq!(incompatible(first), "too many clients"),
-        }
-        assert!(in_flight(&rig) <= MAX_REFUSALS);
-    }
-    until(|| in_flight(&rig) == 0).await;
-    drop(held);
-    rig.stop(true).await;
-
-    // With no refusal allowed, a connection without a place is closed at
-    // once and unanswered, and no task is left for it.
-    let mut rig = Rig::start_with(|options| options.max_refusals = 0).await;
+    let me = atrium_host::peer::current_app_identity().expect("this binary's identity");
+    let mut rig = Rig::start_with(|options| {
+        options.app_identity = AppIdentitySource::Fixed(me);
+        options.max_refusals = 2;
+    })
+    .await;
+    // Every place held by a greeted connection, freed only when the test
+    // drops it.
     let mut held = Vec::new();
     for _ in 0..MAX_CONNECTIONS {
         held.push(rig.dev().await);
     }
-    for _ in 0..10 {
-        let (mut wire, first) = Wire::hello(rig.socket(), ClientRole::Dev).await;
-        assert!(first.is_none(), "{first:?}");
-        assert!(wire.closed().await);
-        assert_eq!(in_flight(&rig), 0);
+    assert_eq!(in_flight(&rig), 0);
+
+    // Two app connections without a place: each waits, holding a refusal.
+    // Their `Hello` is sent now and read once they have a place.
+    let mut waiters = Vec::new();
+    for _ in 0..2 {
+        let mut wire = Wire::connect(rig.socket()).await;
+        wire.send(&ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "test".into(),
+            role: ClientRole::App,
+        })
+        .await;
+        waiters.push(wire);
     }
-    // The places themselves are as before: one given back is taken again.
-    held.pop();
-    soon(async {
-        loop {
-            let (_, first) = Wire::hello(rig.socket(), ClientRole::Dev).await;
-            if matches!(first, Some(ServerMessage::Welcome { .. })) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    until(|| in_flight(&rig) == 2).await;
+
+    // A third, past the bound: closed at once (well before the app's wait
+    // or a Hello deadline could end), with no answer; no task is added.
+    let started = Instant::now();
+    let (mut third, first) = Wire::hello(rig.socket(), ClientRole::App).await;
+    assert!(first.is_none(), "{first:?}");
+    assert!(third.closed().await);
+    assert!(
+        started.elapsed() < HELLO_TIMEOUT,
+        "closed after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(in_flight(&rig), 2);
+
+    // Two places free: both waiters get in, as the app.
+    held.truncate(MAX_CONNECTIONS - 2);
+    for mut waiter in waiters {
+        let first = waiter.read().await;
+        assert!(
+            matches!(
+                first,
+                Some(ServerMessage::Welcome {
+                    role: ClientRole::App,
+                    ..
+                })
+            ),
+            "{first:?}"
+        );
+        assert!(waiter.ok(DaemonCommand::ListThreads).await.is_array());
+    }
+    until(|| in_flight(&rig) == 0).await;
     rig.stop(true).await;
 }
 
