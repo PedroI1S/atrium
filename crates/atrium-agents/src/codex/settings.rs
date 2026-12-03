@@ -124,7 +124,25 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
 
     // Lowest precedence first: the cwd's own layer comes last, so its
     // `profile` wins in `record_profile`.
-    for layer in project_layers(input.cwd, user_dir.as_deref()) {
+    let (layers, unresolved_worktree) = project_layers(input.cwd, user_dir.as_deref());
+    if let Some(git) = unresolved_worktree {
+        // It looks like a linked worktree, but its main checkout, whose
+        // `.codex` hooks Codex may load, can't be found (round 1, finding 3).
+        let shown = display_path(&git, input.env);
+        out.reasons.push(EnforcementReason {
+            code: ReasonCode::ExternalHooks,
+            message: format!(
+                "linked worktree whose main checkout can't be resolved ({shown}): its project hooks are treated as hooks outside Atrium"
+            ),
+        });
+        out.sources.push(ConfigSource {
+            kind: ConfigSourceKind::Other,
+            path: shown,
+            sha256: None,
+            inspected: false,
+        });
+    }
+    for layer in layers {
         files.push((
             ConfigSourceKind::ProjectSettings,
             FileRole::Config,
@@ -246,16 +264,21 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
 /// The `.codex` folders of the cwd's project layers, outermost first, and in
 /// a linked Git worktree the corresponding folders of the main checkout
 /// (each just before the worktree's own). The user folder is not a project
-/// layer: it is read once, as the user's.
-fn project_layers(cwd: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
-    let worktree = linked_worktree(cwd);
+/// layer: it is read once, as the user's. The second value is the `.git`
+/// file of a worktree whose main checkout can't be resolved, if any.
+fn project_layers(cwd: &Path, user_dir: Option<&Path>) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let (linked, unresolved) = match linked_worktree(cwd) {
+        Worktree::Linked { root, main } => (Some((root, main)), None),
+        Worktree::Unresolved(git) => (None, Some(git)),
+        Worktree::NotLinked => (None, None),
+    };
     let mut dirs: Vec<&Path> = cwd.ancestors().collect();
     dirs.reverse();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for dir in dirs {
         let mut candidates = Vec::with_capacity(2);
-        if let Some((root, main)) = &worktree
+        if let Some((root, main)) = &linked
             && let Ok(rel) = dir.strip_prefix(root)
         {
             candidates.push(main.join(rel).join(".codex"));
@@ -268,39 +291,86 @@ fn project_layers(cwd: &Path, user_dir: Option<&Path>) -> Vec<PathBuf> {
             out.push(layer);
         }
     }
-    out
+    (out, unresolved)
 }
 
-/// For a cwd inside a linked Git worktree: the worktree's root and the main
-/// checkout's root. Git writes a linked worktree's `.git` as a file,
+/// What the cwd's nearest `.git` says about a main checkout to read.
+#[derive(Debug, PartialEq, Eq)]
+enum Worktree {
+    /// No `.git` above the cwd; a `.git` folder (a main checkout); a `.git`
+    /// file whose git folder has no `commondir` (a submodule or a separate
+    /// git folder); or a worktree of a bare repository. No main checkout.
+    NotLinked,
+    /// A linked worktree: its root and the main checkout's root.
+    Linked { root: PathBuf, main: PathBuf },
+    /// Something at `.git` (this path) that looks like a linked worktree
+    /// but can't be resolved: the `.git` file or its git folder can't be
+    /// read, it has no `gitdir:` line, or `commondir` can't be read or
+    /// doesn't lead to a folder.
+    Unresolved(PathBuf),
+}
+
+/// Git writes a linked worktree's `.git` as a file,
 /// `gitdir: <repo>/.git/worktrees/<id>`, whose `commondir` names the main
-/// `.git` folder (`gitrepository-layout`).
-fn linked_worktree(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+/// `.git` folder (`gitrepository-layout`). A submodule's `.git` file points
+/// at `<repo>/.git/modules/<name>`, which has no `commondir`.
+fn linked_worktree(cwd: &Path) -> Worktree {
     for dir in cwd.ancestors() {
         let git = dir.join(".git");
-        let Ok(meta) = fs::symlink_metadata(&git) else {
-            continue;
+        let meta = match fs::metadata(&git) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Worktree::Unresolved(git),
         };
-        if !meta.is_file() {
-            // A main checkout (or something that isn't a worktree link).
-            return None;
+        if meta.is_dir() {
+            return Worktree::NotLinked;
         }
-        let text = fs::read_to_string(&git).ok()?;
-        let gitdir = text
+        if !meta.is_file() {
+            return Worktree::Unresolved(git);
+        }
+        let Ok(text) = fs::read_to_string(&git) else {
+            return Worktree::Unresolved(git);
+        };
+        let Some(gitdir) = text
             .lines()
             .find_map(|l| l.strip_prefix("gitdir:"))
             .map(str::trim)
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty())
+        else {
+            return Worktree::Unresolved(git);
+        };
         let gitdir = dir.join(gitdir);
-        let common = fs::read_to_string(gitdir.join("commondir")).ok()?;
-        let common = fs::canonicalize(gitdir.join(common.trim())).ok()?;
-        if common.file_name()? != ".git" {
-            // A bare repository has no checkout to read.
-            return None;
+        if !gitdir.is_dir() {
+            return Worktree::Unresolved(git);
         }
-        return Some((dir.to_path_buf(), common.parent()?.to_path_buf()));
+        let common = match fs::read_to_string(gitdir.join("commondir")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Worktree::NotLinked,
+            Err(_) => return Worktree::Unresolved(git),
+        };
+        let common = common.trim();
+        if common.is_empty() {
+            return Worktree::Unresolved(git);
+        }
+        let Ok(common) = fs::canonicalize(gitdir.join(common)) else {
+            return Worktree::Unresolved(git);
+        };
+        if !common.is_dir() {
+            return Worktree::Unresolved(git);
+        }
+        if common.file_name() != Some(std::ffi::OsStr::new(".git")) {
+            // A bare repository has no checkout to read.
+            return Worktree::NotLinked;
+        }
+        let Some(main) = common.parent() else {
+            return Worktree::Unresolved(git);
+        };
+        return Worktree::Linked {
+            root: dir.to_path_buf(),
+            main: main.to_path_buf(),
+        };
     }
-    None
+    Worktree::NotLinked
 }
 
 /// Records one `hooks.json`. Only the shape Codex documents (its hooks
@@ -1165,6 +1235,92 @@ mod tests {
                 .count(),
             1
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round 1, finding 3: a `.git` file that looks like a linked worktree
+    /// but whose main checkout can't be found is not "no worktree": the main
+    /// checkout's hooks may load, so it is an uninspected source with
+    /// `ExternalHooks`. A submodule (git folder without `commondir`) is not
+    /// a linked worktree and reports nothing.
+    #[test]
+    fn a_linked_worktree_that_cannot_be_resolved_downgrades() {
+        // Each case lays out `wt/.git` (and maybe a git folder) under a
+        // fresh root; the cwd is `wt/src`.
+        type Layout = fn(&Path);
+        let cases: [(&str, Layout); 5] = [
+            ("no-gitdir-line", |root| {
+                fs::write(root.join("wt/.git"), "not a gitdir line\n").unwrap();
+            }),
+            ("missing-gitdir", |root| {
+                let admin = root.join("main/.git/worktrees/gone");
+                fs::write(
+                    root.join("wt/.git"),
+                    format!("gitdir: {}\n", admin.display()),
+                )
+                .unwrap();
+            }),
+            ("commondir-nowhere", |root| {
+                let admin = root.join("main/.git/worktrees/wt");
+                fs::create_dir_all(&admin).unwrap();
+                fs::write(admin.join("commondir"), "../../../missing\n").unwrap();
+                fs::write(
+                    root.join("wt/.git"),
+                    format!("gitdir: {}\n", admin.display()),
+                )
+                .unwrap();
+            }),
+            ("commondir-unreadable", |root| {
+                let admin = root.join("main/.git/worktrees/wt");
+                // A folder where the `commondir` file should be.
+                fs::create_dir_all(admin.join("commondir")).unwrap();
+                fs::write(
+                    root.join("wt/.git"),
+                    format!("gitdir: {}\n", admin.display()),
+                )
+                .unwrap();
+            }),
+            ("commondir-empty", |root| {
+                let admin = root.join("main/.git/worktrees/wt");
+                fs::create_dir_all(&admin).unwrap();
+                fs::write(admin.join("commondir"), "\n").unwrap();
+                fs::write(
+                    root.join("wt/.git"),
+                    format!("gitdir: {}\n", admin.display()),
+                )
+                .unwrap();
+            }),
+        ];
+        for (name, layout) in cases {
+            let root = tmp_dir(&format!("worktree-unresolved-{name}"));
+            fs::create_dir_all(root.join("wt/src")).unwrap();
+            layout(&root);
+            let i = inspect_at(&root, &root.join("wt/src"), None);
+            let src = i
+                .sources
+                .iter()
+                .find(|s| s.kind == ConfigSourceKind::Other && s.path.ends_with("wt/.git"))
+                .unwrap_or_else(|| panic!("{name}: no source for wt/.git in {:?}", i.sources));
+            assert!(!src.inspected && src.sha256.is_none(), "{name}");
+            assert!(i.external_hooks(), "{name}: {:?}", i.reasons);
+            assert!(gated_classes_are_unknown(&i), "{name}");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // A submodule: `.git` file into `.git/modules/<name>`, no
+        // `commondir`. Not a linked worktree, nothing to report.
+        let root = tmp_dir("worktree-submodule");
+        let modules = root.join("super/.git/modules/sub");
+        fs::create_dir_all(&modules).unwrap();
+        fs::create_dir_all(root.join("super/sub/src")).unwrap();
+        fs::write(
+            root.join("super/sub/.git"),
+            format!("gitdir: {}\n", modules.display()),
+        )
+        .unwrap();
+        let i = inspect_at(&root, &root.join("super/sub/src"), None);
+        assert!(i.sources.is_empty(), "{:?}", i.sources);
+        assert!(i.reasons.is_empty(), "{:?}", i.reasons);
         let _ = fs::remove_dir_all(&root);
     }
 
