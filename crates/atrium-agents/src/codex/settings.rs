@@ -177,6 +177,15 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
                         }
                     }
                     None => {
+                        // A config that doesn't parse may declare inline
+                        // `[hooks]` or enable them: fail closed (round 1,
+                        // finding 1).
+                        out.reasons.push(EnforcementReason {
+                            code: ReasonCode::ExternalHooks,
+                            message: format!(
+                                "{label} config doesn't parse ({shown}): treated as hooks outside Atrium"
+                            ),
+                        });
                         out.sources.push(ConfigSource {
                             kind,
                             path: shown,
@@ -188,15 +197,14 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(_) => {
-                if role == FileRole::Hooks {
-                    // It exists and can't be read: it may hold hooks.
-                    out.reasons.push(EnforcementReason {
-                        code: ReasonCode::ExternalHooks,
-                        message: format!(
-                            "{label} can't be read ({shown}): treated as hooks outside Atrium"
-                        ),
-                    });
-                }
+                // It exists and can't be read: a hooks file, a config or the
+                // requirements may declare hooks. Fail closed.
+                out.reasons.push(EnforcementReason {
+                    code: ReasonCode::ExternalHooks,
+                    message: format!(
+                        "{label} can't be read ({shown}): treated as hooks outside Atrium"
+                    ),
+                });
                 out.sources.push(ConfigSource {
                     kind,
                     path: shown,
@@ -436,9 +444,18 @@ fn inspect_plugins_dir(out: &mut Inspection, dir: &Path, env: &[(String, String)
         Ok(rd) => rd,
         Err(e) if e.kind() == ErrorKind::NotFound => return,
         Err(_) => {
+            // Plugins it holds may ship hooks: fail closed, as for an
+            // unreadable hooks file.
+            let shown = display_path(dir, env);
+            out.reasons.push(EnforcementReason {
+                code: ReasonCode::ExternalHooks,
+                message: format!(
+                    "Codex plugins folder can't be read ({shown}): treated as hooks outside Atrium"
+                ),
+            });
             out.sources.push(ConfigSource {
                 kind: ConfigSourceKind::Plugin,
-                path: display_path(dir, env),
+                path: shown,
                 sha256: None,
                 inspected: false,
             });
@@ -988,6 +1005,84 @@ mod tests {
             .expect("requirements source");
         assert_eq!(src.kind, ConfigSourceKind::ManagedPolicy);
         assert!(i.external_hooks(), "{:?}", i.reasons);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round 1, finding 1: a `requirements.toml` or project-layer
+    /// `config.toml` that doesn't parse or can't be read may declare hooks,
+    /// so it downgrades like a broken `hooks.json`.
+    #[test]
+    fn broken_requirements_and_project_configs_fail_closed() {
+        // Malformed managed requirements.
+        let root = tmp_dir("broken-requirements");
+        write(
+            &root.join("system/requirements.toml"),
+            "[hooks\nmanaged_dir = \"/enterprise/hooks\"\n",
+        );
+        let i = inspect_at(&root, &root, None);
+        let src = i
+            .sources
+            .iter()
+            .find(|s| s.path.ends_with("system/requirements.toml"))
+            .expect("requirements source");
+        assert!(!src.inspected && src.sha256.is_some());
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        assert!(gated_classes_are_unknown(&i));
+
+        // Unreadable managed requirements: a folder at the path.
+        let root = tmp_dir("unreadable-requirements");
+        fs::create_dir_all(root.join("system/requirements.toml")).unwrap();
+        let i = inspect_at(&root, &root, None);
+        let src = i
+            .sources
+            .iter()
+            .find(|s| s.path.ends_with("system/requirements.toml"))
+            .expect("requirements source");
+        assert!(!src.inspected && src.sha256.is_none());
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        assert!(gated_classes_are_unknown(&i));
+
+        // Unreadable managed requirements: no read permission (skipped as
+        // root, which reads it anyway).
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp_dir("unreadable-requirements-mode");
+        let path = root.join("system/requirements.toml");
+        write(&path, "[features]\nhooks = false\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_err() {
+            let i = inspect_at(&root, &root, None);
+            assert!(i.external_hooks(), "{:?}", i.reasons);
+            assert!(gated_classes_are_unknown(&i));
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Malformed config in a parent folder's `.codex` layer.
+        let root = tmp_dir("broken-ancestor-config");
+        let cwd = root.join("proj/sub");
+        fs::create_dir_all(&cwd).unwrap();
+        write(&root.join("proj/.codex/config.toml"), "not valid = [toml");
+        let i = inspect_at(&root, &cwd, None);
+        let src = i
+            .sources
+            .iter()
+            .find(|s| s.path.ends_with("proj/.codex/config.toml"))
+            .expect("ancestor config source");
+        assert_eq!(src.kind, ConfigSourceKind::ProjectSettings);
+        assert!(!src.inspected);
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        assert!(gated_classes_are_unknown(&i));
+
+        // A plugins folder that can't be listed (a file at its path).
+        let root = tmp_dir("unreadable-plugins");
+        write(&root.join(".codex/plugins"), "not a folder");
+        let i = inspect_at(&root, &root, None);
+        assert!(
+            i.sources
+                .iter()
+                .any(|s| s.kind == ConfigSourceKind::Plugin && !s.inspected)
+        );
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+
         let _ = fs::remove_dir_all(&root);
     }
 
