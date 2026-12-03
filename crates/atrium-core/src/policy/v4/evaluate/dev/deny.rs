@@ -2871,9 +2871,14 @@ impl Ctx<'_> {
                             .unwrap_or_else(|| self.a.start.clone());
                         if literal_tilde {
                             // (M1-52 B1: `./~…`, charged first; a spent
-                            // budget is sticky and stops the pass)
-                            let _ = spent_alloc(m, pattern.len() + 2);
-                            lexical_resolve(&format!("./{pattern}"), &cwd, self.home(), m)
+                            // budget is sticky and stops the pass; nothing
+                            // is made once it is spent, as `lexical_resolve`
+                            // does: M1-52 round 1, finding 7)
+                            if spent_alloc(m, pattern.len() + 2) {
+                                PathBuf::from("/")
+                            } else {
+                                lexical_resolve(&format!("./{pattern}"), &cwd, self.home(), m)
+                            }
                         } else {
                             lexical_resolve(pattern, &cwd, self.home(), m)
                         }

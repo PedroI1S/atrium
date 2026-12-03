@@ -1201,6 +1201,16 @@ fn resolve_kv_hard_deny_aliases(
     use crate::policy::model::ByteProvenance;
     budget.charge(start_cwd.len().max(1) as u64)?;
     budget.charge(unit_cwds.len() as u64 + 1)?;
+    // One charged index of P2's cwds, built once, and one alias table for
+    // the call (§8; M1-52 round 1, finding 7): no scan per operand. The
+    // first record of a unit wins, as a linear `find` would.
+    budget.charge_alloc(unit_cwds.len() * 48 + 64)?;
+    let mut cwd_of: std::collections::HashMap<UnitIndex, (&[u8], &[u8])> =
+        std::collections::HashMap::with_capacity(unit_cwds.len());
+    for (unit, c, w) in unit_cwds {
+        cwd_of.entry(*unit).or_insert((c.as_slice(), w.as_slice()));
+    }
+    let mut aliases = RootAliases::default();
     for (idx, u) in units.iter().enumerate() {
         let eff = effects.get(idx);
         for (argv_index, w) in u.argv.iter().enumerate().skip(1) {
@@ -1250,10 +1260,7 @@ fn resolve_kv_hard_deny_aliases(
             // whose cwd P2 doesn't know (after `eval`, `source`, `.`, a `cd`
             // it can't follow) has none, and a relative value is then left
             // alone, as P2 leaves the unit Unread.
-            let cwd = unit_cwds
-                .iter()
-                .find(|(unit, _, _)| *unit == u.index)
-                .map(|(_, c, w)| (c.as_slice(), w.as_slice()));
+            let cwd = cwd_of.get(&u.index).copied();
             let (cwd, written_cwd) = match cwd {
                 Some(c) => c,
                 None if val.starts_with(b"/") || value.starts_with_unquoted_tilde() => {
@@ -1294,7 +1301,7 @@ fn resolve_kv_hard_deny_aliases(
                 resolver,
                 fs_caps,
                 budget,
-                &mut RootAliases::default(),
+                &mut aliases,
                 &mut found,
                 true,
             )?;
