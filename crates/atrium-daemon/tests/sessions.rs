@@ -1399,6 +1399,86 @@ async fn the_synthetic_agent_runs_turns_and_stops() {
     rig.stop(true).await;
 }
 
+/// Gate review O2.3 (m8): a synthetic thread is listed under a real provider
+/// (the wire needs one), but its exports name the synthetic agent; a Claude
+/// thread's still say Claude Code.
+#[tokio::test]
+async fn a_synthetic_thread_exports_as_the_synthetic_agent() {
+    let mut rig = Rig::start().await;
+    let mut wire = rig.dev().await;
+    let export = |thread: &ThreadId, format, path: &std::path::Path| DaemonCommand::ExportThread {
+        thread_id: thread.clone(),
+        format,
+        path: path.to_string_lossy().into_owned(),
+    };
+    let agent_of = |jsonl: &str| -> Vec<Value> {
+        jsonl
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+            .filter(|line| line["envelope"]["event"]["type"] == "session_started")
+            .map(|line| line["agent"].clone())
+            .collect()
+    };
+
+    let synthetic = wire
+        .start_thread(
+            AgentLaunch::Fake {
+                tokens_per_second: 2_000,
+                chunk_chars: 16,
+                duration_ms: 100,
+                tool_call_every_ms: 1_000,
+                approval_at_ms: None,
+                question_at_ms: None,
+            },
+            Some("hi"),
+        )
+        .await
+        .thread_id;
+    let summary = wire
+        .thread_when(&synthetic, |summary| summary.state == ThreadState::Idle)
+        .await;
+    assert!(
+        summary
+            .native_session_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("atrium-fake:")),
+        "{summary:?}"
+    );
+    let md = rig.home.join("synthetic.md");
+    wire.ok(export(&synthetic, ExportFormat::Markdown, &md))
+        .await;
+    let text = std::fs::read_to_string(&md).expect("the export");
+    assert!(
+        text.contains("## Session 1: Synthetic agent (test)"),
+        "{text}"
+    );
+    assert!(!text.contains("Claude Code"), "{text}");
+    let jsonl = rig.home.join("synthetic.jsonl");
+    wire.ok(export(&synthetic, ExportFormat::Jsonl, &jsonl))
+        .await;
+    let text = std::fs::read_to_string(&jsonl).expect("the export");
+    assert_eq!(agent_of(&text), vec![json!("Synthetic agent (test)")]);
+    assert!(!text.contains("Claude Code"), "{text}");
+
+    // A thread of the (scripted) Claude adapter.
+    let (claude, mut script) = running(&mut rig, &mut wire).await;
+    script.delta("m1", "Hello.").await;
+    script.completed("m1", &["Hello."]).await;
+    script.turn_done(1).await;
+    wire.thread_when(&claude, |summary| summary.state == ThreadState::Idle)
+        .await;
+    let md = rig.home.join("claude.md");
+    wire.ok(export(&claude, ExportFormat::Markdown, &md)).await;
+    let text = std::fs::read_to_string(&md).expect("the export");
+    assert!(text.contains("## Session 1: Claude Code"), "{text}");
+    assert!(!text.contains("Synthetic agent"), "{text}");
+    let jsonl = rig.home.join("claude.jsonl");
+    wire.ok(export(&claude, ExportFormat::Jsonl, &jsonl)).await;
+    let text = std::fs::read_to_string(&jsonl).expect("the export");
+    assert_eq!(agent_of(&text), vec![json!("Claude Code")]);
+    rig.stop(true).await;
+}
+
 #[tokio::test]
 async fn a_snapshot_is_made_once_a_day_when_no_turn_runs() {
     let mut rig = Rig::start_with(|options| {

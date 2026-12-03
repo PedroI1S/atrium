@@ -21,7 +21,12 @@ import { TranscriptView } from "./Transcript";
 import { IconButton, Pill, Spacer } from "./controls";
 
 const PROVIDER: Record<ThreadSummary["provider"], string> = { claude: "Claude Code", codex: "Codex", agy: "Gemini", acp: "ACP" };
-export const providerLabel = (t: ThreadSummary): string => (t.model ? `${PROVIDER[t.provider]} · ${t.model}` : PROVIDER[t.provider]);
+/** Native ids of the daemon's synthetic agent start with this (`fake.rs` `NATIVE_ID_PREFIX`). */
+const SYNTHETIC_PREFIX = "atrium-fake:";
+/** A synthetic thread is listed under a real provider (the wire needs one); its id says what it is. */
+const isSynthetic = (t: ThreadSummary): boolean => (t.native_session_id ?? "").startsWith(SYNTHETIC_PREFIX);
+const agentName = (t: ThreadSummary): string => (isSynthetic(t) ? "Synthetic agent (test)" : PROVIDER[t.provider]);
+export const providerLabel = (t: ThreadSummary): string => (t.model ? `${agentName(t)} · ${t.model}` : agentName(t));
 
 /** The title, or the field that renames it ("Rename" in the ⋯ menu or the palette). */
 /**
@@ -196,7 +201,7 @@ export function ThreadCard() {
         <Show when={thread()}>
           {(t) => (
             <>
-              <Show when={t().state.type === "interrupted" && !(t().native_session_id ?? "").startsWith("atrium-fake:")}>
+              <Show when={t().state.type === "interrupted" && !isSynthetic(t())}>
                 <button type="button" class="btn sm" title="Starts the agent again from where it was cut off" onClick={() => void resumeThread(t().thread_id)}><RotateCcw class="i xs" aria-hidden="true" />Resume</button>
               </Show>
               <span class="chip">{providerLabel(t())}</span>
