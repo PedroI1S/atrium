@@ -274,6 +274,20 @@ fn exec_unit_sequence(
             ctx.exhausted_err = Some((PartId::WholeCall, err));
             return;
         }
+        // The cwd this unit runs in, for checks that resolve part of one of
+        // its words later (`key=value` values; §5, M1-52 B2). Charged first.
+        if let CwdState::Known(c, w) = &cwd_state {
+            let bytes = c.len() + w.len() + std::mem::size_of::<(UnitIndex, Vec<u8>, Vec<u8>)>();
+            if let Err(err) = ctx
+                .budget
+                .charge(bytes as u64)
+                .and_then(|()| ctx.budget.charge_alloc(bytes))
+            {
+                ctx.exhausted_err = Some((PartId::WholeCall, err));
+                return;
+            }
+            ctx.out.unit_cwds.push((unit.index, c.clone(), w.clone()));
+        }
 
         // `mv`'s trigger is a directory SOURCE (annex: `WhenSourceIsDir`). With
         // the table's all-`Path` operands, the last path operand is the

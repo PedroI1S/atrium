@@ -1051,6 +1051,11 @@ pub(crate) struct ResolvedCallPaths {
     pub(crate) targets: Vec<Target>,
     pub(crate) outcomes: Vec<PartResult>,
     pub(crate) multiply_linked_file: bool,
+    /// The working directory each command unit ran in, where P2 knew it:
+    /// `(unit, real (canonical) cwd, written cwd)` (§5; M1-52 B2). A unit
+    /// whose cwd is unknown has no entry. Later checks that resolve a part of
+    /// a unit's word (a `key=value` value) take the cwd from here.
+    pub(crate) unit_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)>,
 }
 
 // ---------------------------------------------------------------------------

@@ -109,6 +109,32 @@ pub(crate) fn resolve_literal(
     resolve::resolve_literal_impl(raw, cwd, home, origin, access, resolver, caps, budget)
 }
 
+/// Resolves a [`Word`] as one literal path at a unit's working directory:
+/// `cwd` the real one, `written_cwd` its written spelling (§3, §5, D-147).
+/// A leading `~` the shell doesn't expand (quoted, or literal per the
+/// lexer) names an entry in the cwd; `.` and `..` components are followed
+/// as the filesystem resolves them. Used for the value of a `key=value`
+/// operand (M1-52 B2), cut from its word with its provenance.
+///
+/// **Owned by:** P2 · **Contract:** §3, §5, §8.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_word_target(
+    word: &Word,
+    cwd: &[u8],
+    written_cwd: &[u8],
+    home: &[u8],
+    origin: TargetOrigin,
+    access: AccessMode,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<Target, Exhausted> {
+    let mut target =
+        resolve::resolve_word_literal(word, cwd, home, origin, access, resolver, caps, budget)?;
+    target.written = resolve::word_spelling(word, written_cwd, home, budget)?;
+    Ok(target)
+}
+
 /// Expands an unquoted shell glob against `cwd` via `resolver`, separating
 /// intersection matches (`sh`/`bash`/`zsh` defaults) from dialect-variant-only
 /// matches (dot-matching, recursive `**`).

@@ -21,11 +21,12 @@ use crate::policy::model::{
 use crate::policy::tools::{self, ToolRowKind};
 use crate::policy::v4::lex::lex_best_effort;
 use crate::policy::v4::paths::sensitive::{
-    ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_ROOTS, CRED_FILES, CRED_TREES,
-    SharedSensitive, fold_path_listed, join_folded, push_charged, under_bytes,
+    ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_ROOTS, CRED_FILES, CRED_TREES, RootAliases,
+    SharedSensitive, fold_path_listed, push_charged, push_target_records, under_bytes,
 };
 use crate::policy::v4::paths::{
     PathResolver, resolve_command_targets, resolve_literal, resolve_subject_paths,
+    resolve_word_target,
 };
 use crate::policy::v4::rules::{evaluate_rules, remember_matcher};
 use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
@@ -684,6 +685,7 @@ fn evaluate_command(
     }
     // 3. P2: resolve command targets, globs, recursive roots, filters, writers, cd.
     let mut targets: Vec<Target> = Vec::new();
+    let mut unit_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)> = Vec::new();
     if !budget.is_exhausted() && !parsed.units.is_empty() {
         match resolve_command_targets(
             &parsed.units,
@@ -698,6 +700,7 @@ fn evaluate_command(
                 outcome.multiply_linked_file |= resolved.multiply_linked_file;
                 outcome.parts.extend(resolved.outcomes);
                 targets = resolved.targets;
+                unit_cwds = resolved.unit_cwds;
             }
             Err(e) => {
                 record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
@@ -706,21 +709,26 @@ fn evaluate_command(
     }
 
     // 3b. Resolve `key=value` / `--flag=value` RHS path operands on modeled
-    //     units (e.g. `dd if=link`, `cat --file=link`) so symlinks to hard-deny
-    //     targets behind `=` are caught on disk; only `HardDenyHit` is promoted
-    //     so ordinary non-path flag values (`--color=auto`) never emit Unread.
+    //     units (e.g. `dd if=link`, `cat --file=link`) at the unit's cwd so
+    //     symlinks to hard-deny targets behind `=` are caught on disk; only
+    //     `HardDenyHit` is promoted so ordinary non-path flag values
+    //     (`--color=auto`) never emit Unread. The values' canonical paths go
+    //     on to `dev`'s checks that need them (`dd of=link` to a device;
+    //     M1-52 B2).
+    let mut value_paths: Vec<(UnitIndex, usize, Vec<u8>)> = Vec::new();
     if !budget.is_exhausted()
         && !parsed.units.is_empty()
         && let Err(e) = resolve_kv_hard_deny_aliases(
             &parsed.units,
             &effects,
-            &targets,
+            &unit_cwds,
             &effective_start_cwd,
             protected,
             resolver,
             fs_caps,
             budget,
             &mut outcome.parts,
+            &mut value_paths,
         )
     {
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
@@ -735,7 +743,8 @@ fn evaluate_command(
             caps: std::cell::RefCell::new(&mut *fs_caps),
             home: &protected.home,
         };
-        let mut hooks: dev::Hooks<'_> = command_hooks(&parsed.units, &effects, &targets, budget);
+        let mut hooks: dev::Hooks<'_> =
+            command_hooks(&parsed.units, &effects, &targets, &value_paths, budget);
         hooks.expand = Some(&expander);
         if !budget.is_exhausted()
             && let Err(e) = dev::check_command(
@@ -821,6 +830,7 @@ fn command_hooks(
     units: &[CommandUnit],
     effects: &[ToolEffects],
     targets: &[Target],
+    value_paths: &[(UnitIndex, usize, Vec<u8>)],
     budget: &mut ComputeBudget,
 ) -> dev::Hooks<'static> {
     use crate::policy::model::ValueRole;
@@ -991,6 +1001,24 @@ fn command_hooks(
             h.canonical.push(p);
         }
     }
+    // §5 (M1-52 B2): P2's canonical paths for the value of a `key=value`
+    // word, resolved at the unit's cwd (`resolve_kv_hard_deny_aliases`)
+    for (unit, k, canonical) in value_paths {
+        if budget.charge(canonical.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        let Some(h) = at
+            .get(unit)
+            .and_then(|&i| built.get_mut(i))
+            .and_then(|(_, words)| words.get_mut(*k))
+        else {
+            continue;
+        };
+        let Some(p) = path_of(canonical, budget) else {
+            return hooks;
+        };
+        h.value_canonical.push(p);
+    }
     // per occurrence, in source order at each nesting depth (review 5,
     // finding 1; review 6, finding 1); the merge a `dev` unit falls back to
     // is charged as two deep copies of the words (the copy, and its growth
@@ -1128,63 +1156,35 @@ fn attached_value_role(
     Ok(None)
 }
 
-/// The written working directory P2 resolved operand `argv_index` of unit
-/// `unit` in: its target's written spelling without the word's own
-/// components. `None` when P2 has no resolved target for it (cwd unknown)
-/// or the word has `.`/`..` components (then the spelling isn't the word
-/// appended).
-fn operand_dir(
-    targets: &[Target],
-    unit: UnitIndex,
-    argv_index: usize,
-    word: &[u8],
-    budget: &mut ComputeBudget,
-) -> Result<Option<Vec<u8>>, Exhausted> {
-    budget.charge((targets.len() as u64).saturating_add(word.len() as u64))?;
-    let Some(t) = targets
-        .iter()
-        .find(|t| t.origin == TargetOrigin::Operand { unit, argv_index })
-    else {
-        return Ok(None);
-    };
-    if !matches!(t.resolution, TargetResolution::Resolved { .. }) {
-        return Ok(None);
-    }
-    let Some(written) = &t.written else {
-        return Ok(None);
-    };
-    let comps: Vec<&[u8]> = word
-        .split(|&b| b == b'/')
-        .filter(|c| !c.is_empty())
-        .collect();
-    if word.starts_with(b"/") || comps.iter().any(|c| *c == b"." || *c == b"..") {
-        return Ok(None);
-    }
-    let mut dir: &[u8] = written;
-    for _ in 0..comps.len() {
-        match dir.iter().rposition(|&b| b == b'/') {
-            Some(0) => dir = b"/",
-            Some(i) => dir = &dir[..i],
-            None => return Ok(None),
-        }
-    }
-    budget.charge_alloc(dir.len())?;
-    Ok(Some(dir.to_vec()))
-}
-
+/// Resolves the value of each `key=value` / `--flag=value` path operand of
+/// the modeled units at the unit's working directory, as P2 recorded it
+/// (`ResolvedCallPaths::unit_cwds`; §5, M1-52 B2), keeps its `HardDenyHit`s
+/// in `outcomes`, and collects the values' canonical paths in
+/// `value_paths` as `(unit, argv index, canonical)` for `dev`'s checks.
+///
+/// The value is cut from its word with its provenance (§3), so a quoted `~`
+/// right after `=` names an entry in the cwd, and `.`/`..` components are
+/// followed as the filesystem resolves them. An unquoted `~` there is
+/// outside the model (the lexer already marked the line Unread, §3 as
+/// amended by D-176); it keeps the home reading so a hard-deny target is
+/// still caught. A relative value of a unit whose cwd P2 doesn't know is
+/// left alone: P2 already left the unit Unread.
 #[allow(clippy::too_many_arguments)]
 fn resolve_kv_hard_deny_aliases(
     units: &[CommandUnit],
     effects: &[ToolEffects],
-    targets: &[Target],
+    unit_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
     fs_caps: &mut FsCaps,
     budget: &mut ComputeBudget,
     outcomes: &mut Vec<PartResult>,
+    value_paths: &mut Vec<(UnitIndex, usize, Vec<u8>)>,
 ) -> Result<(), Exhausted> {
+    use crate::policy::model::ByteProvenance;
     budget.charge(start_cwd.len().max(1) as u64)?;
+    budget.charge(unit_cwds.len() as u64 + 1)?;
     for (idx, u) in units.iter().enumerate() {
         let eff = effects.get(idx);
         for (argv_index, w) in u.argv.iter().enumerate().skip(1) {
@@ -1215,9 +1215,6 @@ fn resolve_kv_hard_deny_aliases(
             if key.is_empty() || val.is_empty() {
                 continue;
             }
-            let Ok(val_str) = std::str::from_utf8(val) else {
-                continue;
-            };
             let access = if key == b"of" {
                 AccessMode::Write
             } else {
@@ -1225,39 +1222,59 @@ fn resolve_kv_hard_deny_aliases(
                     .copied()
                     .unwrap_or(AccessMode::ReadWrite)
             };
-            // The working directory is P2's (P5 round 4; review 3, finding
-            // 8): the directory P2 resolved this same operand in, read off
-            // its target's written spelling. A target P2 could not resolve
-            // (its cwd unknown after `eval`, `source`, `.`, a `cd` it can't
-            // follow) gives no directory, and a relative value is then left
-            // alone, as P2 leaves the word Unread.
-            let joined_val: String = if val.starts_with(b"/") || val.starts_with(b"~") {
-                budget.charge_alloc(val_str.len())?;
-                val_str.to_owned()
-            } else {
-                let Some(dir) = operand_dir(targets, u.index, argv_index, bytes, budget)? else {
-                    continue;
-                };
-                let needed = dir.len() + 1 + val.len();
-                budget.charge(needed as u64)?;
-                budget.charge_alloc(needed)?;
-                let joined = join_folded(&dir, val);
-                match String::from_utf8(joined) {
-                    Ok(s) => s,
-                    Err(_) => continue,
+            // §3: the value with its own provenance. A `~` right after `=`
+            // is literal unless it was written unquoted (then the home
+            // reading, see above): never test the raw bytes.
+            let mut value = crate::policy::v4::tools::slice_word_budgeted(w, eq + 1, budget)?;
+            let home_tilde = val.first() == Some(&b'~')
+                && w.provenance().get(eq + 1) == Some(&ByteProvenance::Unquoted);
+            value.set_tilde_literal(!home_tilde);
+            // The working directory is P2's, recorded where it resolved
+            // the unit (P5 round 4; review 3, finding 8; M1-52 B2). A unit
+            // whose cwd P2 doesn't know (after `eval`, `source`, `.`, a `cd`
+            // it can't follow) has none, and a relative value is then left
+            // alone, as P2 leaves the unit Unread.
+            let cwd = unit_cwds
+                .iter()
+                .find(|(unit, _, _)| *unit == u.index)
+                .map(|(_, c, w)| (c.as_slice(), w.as_slice()));
+            let (cwd, written_cwd) = match cwd {
+                Some(c) => c,
+                None if val.starts_with(b"/") || value.starts_with_unquoted_tilde() => {
+                    (start_cwd, start_cwd)
                 }
+                None => continue,
             };
-            let res = resolve_subject_paths(
-                &[joined_val],
-                None,
-                false,
+            let target = resolve_word_target(
+                &value,
+                cwd,
+                written_cwd,
+                &protected.home,
+                TargetOrigin::Operand {
+                    unit: u.index,
+                    argv_index,
+                },
                 access,
-                protected,
                 resolver,
                 fs_caps,
                 budget,
             )?;
-            for pr in res.outcomes {
+            if let TargetResolution::Resolved { canonical, .. } = &target.resolution {
+                budget.charge_alloc(canonical.len() + 48)?;
+                value_paths.push((u.index, argv_index, canonical.clone()));
+            }
+            let mut found: Vec<PartResult> = Vec::new();
+            push_target_records(
+                &target,
+                protected,
+                resolver,
+                fs_caps,
+                budget,
+                &mut RootAliases::default(),
+                &mut found,
+                true,
+            )?;
+            for pr in found {
                 if matches!(pr.outcome, PartOutcome::HardDenyHit(_)) {
                     push_charged(
                         outcomes,

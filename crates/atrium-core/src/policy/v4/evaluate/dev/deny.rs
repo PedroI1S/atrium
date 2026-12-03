@@ -152,6 +152,10 @@ pub(crate) struct WordHook {
     /// byte (§3; M1-52 B1): `''~/x`, `""~/x`, `~''/x` name `./~/x`, while
     /// `dev`'s cooked text `~/x` would read as the home folder.
     pub(crate) tilde_literal: bool,
+    /// P2's canonical paths for the value of a `key=value` / `--flag=value`
+    /// word, resolved at the unit's cwd (§5; M1-52 B2): `dd of=link` with
+    /// `link -> /dev/sda` writes the device.
+    pub(crate) value_canonical: Vec<PathBuf>,
 }
 
 /// The exact units that read one argv (P5 round 6; review 5, finding 1).
@@ -561,6 +565,7 @@ impl WordHook {
             + self.quoted.len()
             + paths(&self.canonical)
             + paths(&self.matches)
+            + paths(&self.value_canonical)
     }
 
     /// Facts for the same argv read by two exact units: a word is not a path
@@ -575,6 +580,7 @@ impl WordHook {
         }
         self.canonical.extend(other.canonical);
         self.matches.extend(other.matches);
+        self.value_canonical.extend(other.value_canonical);
         self.expanded &= other.expanded;
         self.tilde_literal &= other.tilde_literal;
     }
@@ -2525,6 +2531,34 @@ impl Ctx<'_> {
         })
     }
 
+    /// The exact model's facts for the argv words of unit `i` whose value
+    /// after their first `=` is `value` (`of=value`, `--flag=value`; M1-52
+    /// B2).
+    fn value_hooks<'s>(
+        &'s self,
+        i: usize,
+        value: &'s str,
+        m: &mut ComputeBudget,
+    ) -> impl Iterator<Item = &'s WordHook> + 's {
+        let unit = self.a.units.get(i);
+        let hooks = self.units.get(i).and_then(|f| f.hooks);
+        if let Some(x) = unit {
+            let _ = spent(m, strings_bytes(&x.seg.argv));
+        }
+        hooks.into_iter().flat_map(move |(k0, ws)| {
+            unit.into_iter().flat_map(move |x| {
+                x.seg.argv[k0..]
+                    .iter()
+                    .zip(ws)
+                    .filter(move |(w, _)| {
+                        w.split_once('=')
+                            .is_some_and(|(k, v)| !k.is_empty() && v == value)
+                    })
+                    .map(|(_, h)| h)
+            })
+        })
+    }
+
     /// The exact model's facts for the argv word use `u` came from: the
     /// word as written, where `u`'s text starts in it (`off`: `u` is the
     /// rest of the word from there, as for a value read out of `key=value`,
@@ -2635,6 +2669,11 @@ impl Ctx<'_> {
         let mut canonical: Vec<&PathBuf> = vec![];
         for h in self.word_hooks(i, word, m) {
             canonical.extend(&h.canonical);
+        }
+        // the value of a `key=value` word of the unit, resolved by P2 at the
+        // unit's cwd (§5; M1-52 B2): `dd of=link`'s `link`
+        for h in self.value_hooks(i, word, m) {
+            canonical.extend(&h.value_canonical);
         }
         let in_unit = self
             .a

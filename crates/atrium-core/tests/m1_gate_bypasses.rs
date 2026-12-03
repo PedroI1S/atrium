@@ -251,3 +251,105 @@ fn b1_tilde_with_quoted_prefix_is_unread_and_not_home() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// B2: `key=value` and `--flag=value` values, resolved at the unit's cwd
+// ---------------------------------------------------------------------------
+
+/// `home/.ssh/id_rsa` (a key) and Atrium's database exist; in the project,
+/// `sub/link` and `~/link` (a folder named `~`) link to the key,
+/// `sub/dblink` to the database, `sub/devlink` and `devlink` to `/dev/sda`,
+/// and `a/` is an empty folder. There is no `home/link`.
+fn b2_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    t.write(".local/share/atrium/atrium.db", "");
+    let p = proj(&t);
+    for d in ["sub", "a", "~"] {
+        std::fs::create_dir_all(p.join(d)).unwrap();
+    }
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/link")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("~/link")).unwrap();
+    symlink(
+        t.home.join(".local/share/atrium/atrium.db"),
+        p.join("sub/dblink"),
+    )
+    .unwrap();
+    symlink("/dev/sda", p.join("sub/devlink")).unwrap();
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    (t, p)
+}
+
+/// §5: a path operand's value after `=` is resolved at the unit's cwd,
+/// `.` and `..` included; it reaches the key through `sub/link`, an exact
+/// hit, so HardDeny credential-read in every setting (§1 step 2). §3: the
+/// quoted `~` in `--files0-from='~/link'` is literal, so the value is
+/// `./~/link`, which links to the key (there is no `home/link`).
+#[test]
+fn b2_value_with_dot_components_or_quoted_tilde_reaches_key() {
+    let (t, p) = b2_world();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        for line in [
+            "wc --files0-from=sub/./link",
+            "du --files0-from=sub/./link",
+            "wc --files0-from=a/../sub/link",
+            "wc --files0-from='~/link'",
+            "dd if=sub/./link",
+        ] {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+    }
+    r.finish();
+}
+
+/// §5, §1 step 2: `dd if=sub/./dblink` reads Atrium's database through the
+/// link: HardDeny atrium-self in every setting.
+#[test]
+fn b2_value_reaching_atrium_database_is_atrium_self() {
+    let (t, p) = b2_world();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, "dd if=sub/./dblink", Want::Hard("atrium-self"));
+    }
+    r.finish();
+}
+
+/// The value's canonical path feeds `disk-wipe` (brief B2; §2's best-effort
+/// pass, whose hit is a HardDeny, with P2's resolutions as on `dev`'s gate):
+/// `dd of=link` with `link -> /dev/sda` writes the device. HardDeny in
+/// every setting, a `dd` rule included (§1 step 2 beats rules). A link that
+/// dangles (no `/dev/sda` on this machine) counts under its target's name
+/// (§5).
+#[test]
+fn b2_dd_of_link_to_device_is_disk_wipe() {
+    let (t, p) = b2_world();
+    let mut r = Report::default();
+    let mut settings = every_setting();
+    settings.push(home_prefix(&["dd"]));
+    for s in &settings {
+        for line in ["dd of=sub/./devlink", "dd of=devlink"] {
+            r.cmd(&t, &p, s, line, Want::Hard("disk-wipe"));
+        }
+    }
+    r.finish();
+}
+
+/// An ordinary `dd` in the workspace keeps its verdict: `dd` is an unknown
+/// tool, never Clear for Home's read-only list (§4), so Home asks (§2) and
+/// FullAccess allows; no hard-deny check hits.
+#[test]
+fn b2_ordinary_dd_is_unchanged() {
+    let (t, p) = b2_world();
+    std::fs::write(p.join("in.img"), "data").unwrap();
+    let mut r = Report::default();
+    r.cmd(&t, &p, &home(), "dd if=in.img of=out.img", Want::Ask);
+    r.cmd(
+        &t,
+        &p,
+        &full_access(),
+        "dd if=in.img of=out.img",
+        Want::Allow,
+    );
+    r.finish();
+}
