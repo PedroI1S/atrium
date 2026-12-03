@@ -173,6 +173,67 @@ pub fn process_args(
     Ok(args)
 }
 
+/// The variables the Codex child gets on top of `config.env`: every MCP
+/// server's `env`, by name and value (gate finding N7).
+///
+/// MCP `env` values can be credentials, and a process's argv is readable by
+/// other local users (`ps`, `/proc/<pid>/cmdline`), so they never go on
+/// Codex's command line. [`process_args`] names them in
+/// `mcp_servers.<name>.env_vars` instead, which Codex documents as
+/// "additional environment variables to whitelist for an MCP stdio server"
+/// (Codex configuration reference), and Codex forwards each one from its
+/// own environment to the server. A child's environment is readable only by
+/// its own user.
+///
+/// A variable reaches the server under its own name, so the start is refused
+/// when two servers (or one server twice) give the same name different
+/// values, or when a name is already in `config.env` with a different value.
+pub fn process_env(config: &SessionConfig) -> Result<Vec<(String, String)>, AdapterError> {
+    let mut out: BTreeMap<&str, &str> = BTreeMap::new();
+    for server in &config.mcp_servers {
+        for (name, value) in &server.env {
+            validate_env_name(&server.name, name)?;
+            let session = config
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str());
+            let earlier = out.get(name.as_str()).copied().or(session);
+            if earlier.is_some_and(|v| v != value) {
+                return Err(AdapterError::Unsupported(format!(
+                    "MCP server '{}' sets the variable {name}, which another MCP server or \
+                     the session's environment sets to a different value; Codex forwards a \
+                     variable to MCP servers under its own name",
+                    server.name
+                )));
+            }
+            out.insert(name.as_str(), value.as_str());
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect())
+}
+
+/// An MCP `env` name Codex can forward: a portable shell variable name.
+fn validate_env_name(server: &str, name: &str) -> Result<(), AdapterError> {
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(AdapterError::Unsupported(format!(
+            "MCP server '{server}' has an environment variable name Codex can't forward \
+             ('{name}'): only ASCII letters, digits and '_', not starting with a digit"
+        )))
+    }
+}
+
 fn expected_thread_policy(permissions: PermissionPolicy) -> (&'static str, &'static str) {
     match permissions {
         PermissionPolicy::ReadOnly => ("read-only", "untrusted"),
@@ -296,22 +357,25 @@ fn append_mcp_overrides(args: &mut Vec<String>, server: &McpServer) -> Result<()
         "{prefix}.command={}",
         toml_literal(&command.as_ref())?
     ));
+    // `args` stay on the command line: Codex reads per-session MCP servers
+    // only from `-c` overrides (no per-session config file), so `McpServer`
+    // documents that `args` must not hold secrets.
     if !server.args.is_empty() {
         args.push("-c".into());
         args.push(format!("{prefix}.args={}", toml_literal(&server.args)?));
     }
+    // `env`: names only. The values go into the child's environment
+    // (`process_env`), never into argv (gate finding N7).
     if !server.env.is_empty() {
-        let env_map: BTreeMap<&str, &str> = server
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let mut pairs = Vec::with_capacity(env_map.len());
-        for (k, v) in env_map {
-            pairs.push(format!("{} = {}", toml_literal(&k)?, toml_literal(&v)?));
+        let mut names: Vec<&str> = Vec::with_capacity(server.env.len());
+        for (k, _) in &server.env {
+            validate_env_name(&server.name, k)?;
+            names.push(k.as_str());
         }
+        names.sort_unstable();
+        names.dedup();
         args.push("-c".into());
-        args.push(format!("{prefix}.env={{ {} }}", pairs.join(", ")));
+        args.push(format!("{prefix}.env_vars={}", toml_literal(&names)?));
     }
     Ok(())
 }
@@ -599,6 +663,7 @@ async fn start_session(
 
     let program = resolve_program(&config);
     let args = process_args(&config, &options)?;
+    let mcp_env = process_env(&config)?;
     let initial_version = probe_version(&program, &config.env).await;
     let initial_descriptor = build_descriptor(&config, &options, initial_version.clone(), false);
 
@@ -609,6 +674,10 @@ async fn start_session(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in &config.env {
+        cmd.env(k, v);
+    }
+    // MCP `env` values, forwarded by name through `env_vars` (never argv).
+    for (k, v) in &mcp_env {
         cmd.env(k, v);
     }
 

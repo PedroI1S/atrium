@@ -191,6 +191,18 @@ pub enum PermissionPolicy {
     FullAccess,
 }
 
+/// An MCP server a session starts with.
+///
+/// - `env` may hold credentials. Claude Code gets it in a `0600` config file
+///   in a `0700` folder. Codex gets only the variable names on its command
+///   line (`mcp_servers.<name>.env_vars`) and the values in its own
+///   environment, readable only by the same user; Codex itself, and the
+///   commands it runs as its shell environment policy allows, can see them.
+///   Names must be portable variable names (`[A-Za-z_][A-Za-z0-9_]*`), and
+///   a Codex session refuses two values for the same name.
+/// - `args` must **not** hold secrets: Codex reads per-session MCP servers
+///   only from `-c` overrides, so `args` are on its command line, which other
+///   local users can read (`ps`). Put a credential in `env` instead.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServer {
     pub name: String,

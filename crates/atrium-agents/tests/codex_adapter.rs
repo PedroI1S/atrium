@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use atrium_agents::codex::{CodexAdapter, CodexOptions};
+use atrium_agents::codex::{CodexAdapter, CodexOptions, process_args, process_env};
 use atrium_agents::{
     AdapterError, AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, GateDecision,
     MAX_QUEUED_MESSAGES, McpServer, PermissionPolicy, SHUTDOWN_GRACE, Session, SessionConfig,
@@ -498,6 +498,7 @@ async fn config_becomes_cli_arguments_and_thread_params() {
             args: vec!["--stdio".into()],
             env: vec![("API_KEY".into(), "secret".into())],
         });
+        cfg.env.push(("FAKE_AUDIT_ENV".into(), "API_KEY".into()));
         let mut options = opts(&dir);
         options.profile = Some("work".into());
 
@@ -522,6 +523,15 @@ async fn config_becomes_cli_arguments_and_thread_params() {
             .collect();
         assert!(args.windows(2).any(|w| w == ["-p", "work"]));
         assert!(args.iter().any(|a| a.contains("mcp_servers.docs.command=")));
+        // Gate finding N7: the MCP env value never reaches argv; Codex is
+        // told the name and reads the value from its own environment.
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", r#"mcp_servers.docs.env_vars=["API_KEY"]"#]),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a.contains("secret")), "{args:?}");
+        assert_eq!(audit["env"]["API_KEY"], "secret");
         assert!(
             args.windows(3)
                 .any(|w| w == ["app-server", "--listen", "stdio://"])
@@ -995,6 +1005,105 @@ async fn enforcement_inspects_user_dir_and_untested_version() {
     );
 
     let _ = shutdown(session).await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn mcp(name: &str, env: &[(&str, &str)]) -> McpServer {
+    McpServer {
+        name: name.into(),
+        command: PathBuf::from("/bin/mcp"),
+        args: Vec::new(),
+        env: env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    }
+}
+
+/// Gate finding N7: `McpServer { env: [("API_KEY", "sk-secret")] }` used to
+/// put `mcp_servers.svc.env={ "API_KEY" = "sk-secret" }` in Codex's argv.
+#[test]
+fn mcp_env_values_never_reach_the_codex_argv() {
+    let dir = scratch("mcp-env-argv");
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![
+        mcp("svc", &[("API_KEY", "sk-secret"), ("OTHER", "sk-other")]),
+        mcp("two", &[("API_KEY", "sk-secret")]),
+    ];
+    let args = process_args(&cfg, &opts(&dir)).unwrap();
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains("sk-secret") || a.contains("sk-other")),
+        "{args:?}"
+    );
+    assert!(!args.iter().any(|a| a.contains(".env=")), "{args:?}");
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-c", r#"mcp_servers.svc.env_vars=["API_KEY", "OTHER"]"#]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-c", r#"mcp_servers.two.env_vars=["API_KEY"]"#]),
+        "{args:?}"
+    );
+    assert_eq!(
+        process_env(&cfg).unwrap(),
+        vec![
+            ("API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("OTHER".to_owned(), "sk-other".to_owned()),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Codex forwards a variable under its own name, so two values for one name
+/// can't both reach their servers: the start is refused before anything is
+/// spawned, rather than one server getting the other's credential.
+#[tokio::test]
+async fn conflicting_mcp_env_values_or_bad_names_refuse_the_start() {
+    let dir = scratch("mcp-env-conflict");
+    let cases: Vec<Vec<McpServer>> = vec![
+        vec![
+            mcp("a", &[("TOKEN", "sk-one")]),
+            mcp("b", &[("TOKEN", "sk-two")]),
+        ],
+        vec![mcp("a", &[("TOKEN", "sk-one"), ("TOKEN", "sk-two")])],
+        // Already in the session's environment with another value.
+        vec![mcp("a", &[("FAKE_MODE", "sk-other")])],
+        vec![mcp("a", &[("BAD=NAME", "sk-x")])],
+        vec![mcp("a", &[("1ABC", "sk-x")])],
+        vec![mcp("a", &[("", "sk-x")])],
+    ];
+    for servers in cases {
+        let mut cfg = config(&dir, "simple", allow());
+        cfg.mcp_servers = servers.clone();
+        let spawned = Arc::new(AtomicBool::new(false));
+        let sp = spawned.clone();
+        cfg.on_spawn = Some(Arc::new(move |_| sp.store(true, Ordering::Release)));
+        match CodexAdapter::with_options(opts(&dir))
+            .start(cfg, Transport::Local)
+            .await
+        {
+            Err(AdapterError::Unsupported(msg)) => {
+                assert!(!msg.contains("sk-"), "a value in the error: {msg}");
+            }
+            Err(other) => panic!("{servers:?}: {other:?}"),
+            Ok(_) => panic!("{servers:?}: started"),
+        }
+        assert!(!spawned.load(Ordering::Acquire), "{servers:?}");
+    }
+    // The same value twice is one variable, and is fine.
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![
+        mcp("a", &[("TOKEN", "sk-one")]),
+        mcp("b", &[("TOKEN", "sk-one")]),
+    ];
+    assert_eq!(
+        process_env(&cfg).unwrap(),
+        vec![("TOKEN".to_owned(), "sk-one".to_owned())]
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
