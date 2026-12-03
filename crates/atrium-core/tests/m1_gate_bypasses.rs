@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_protocol::agent::ToolKind;
-use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
-use common_adversarial::{Tmp, block_on, cmd_check, prefix, rule};
+use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
+use common_adversarial::{Tmp, block_on, cmd_check, paths_check, prefix, rule};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,15 +26,22 @@ enum Want {
     Hard(&'static str),
     Allow,
     Ask,
+    /// `Deny("too large to check")` (§1 step 1).
+    TooLarge,
+    /// Anything but "too large to check": under the size limit (§1 step 1).
+    NotTooLarge,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
+    let too_large = matches!(d, GateDecision::Deny { reason } if reason.contains("too large"));
     match (want, d) {
         (Want::Hard(id), GateDecision::Deny { reason }) => {
             reason.starts_with(&format!("Always blocked ({id})"))
         }
         (Want::Allow, GateDecision::Allow) => true,
         (Want::Ask, GateDecision::Ask { .. }) => true,
+        (Want::TooLarge, _) => too_large,
+        (Want::NotTooLarge, _) => !too_large,
         _ => false,
     }
 }
@@ -461,5 +468,63 @@ fn b3_recursive_delete_after_cd_that_may_not_run() {
     r.cmd(&t, &p, &home(), line, Want::Ask);
     r.cmd(&t, &p, &home_any(), line, Want::Allow);
     r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// m1: size caps on a file tool's paths and a command's cwd (§1 step 1, §8)
+// ---------------------------------------------------------------------------
+
+/// `limits::MAX_BYTES` (128 KiB, `dev`'s `deny::MAX_BYTES`; §8), which an
+/// integration test can't import.
+const MAX_BYTES: usize = 128 * 1024;
+
+/// §1 step 1: over `MAX_BYTES` is Deny "too large to check" in every
+/// setting. 20 paths of 25 KiB are 500 KiB together, though each is small
+/// and their count is far under `MAX_USES`.
+#[test]
+fn m1_paths_over_max_bytes_in_total_are_too_large() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    let paths: Vec<String> = (0..20)
+        .map(|i| format!("{i:02}{}", "a".repeat(25 * 1024 - 2)))
+        .collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let check = paths_check(ToolKind::Read, "Read", &refs, false, None);
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.check(&t, &p, s, &check, Want::TooLarge);
+    }
+    r.finish();
+}
+
+/// `ls` run in a given directory.
+fn ls_in(cwd: String) -> ToolCheck {
+    let mut check = cmd_check("ls");
+    check.subject = ToolSubject::Command {
+        line: "ls".into(),
+        cwd: Some(cwd),
+    };
+    check
+}
+
+/// §1 step 1: a command whose `cwd` is over `MAX_BYTES` is Deny "too large
+/// to check" in every setting. The review's case, a 100 KiB `cwd`, assumed
+/// `MAX_BYTES` is 64 KiB; it is 128 KiB (§8, `limits.rs`), so a 100 KiB
+/// `cwd` is under the limit and is not denied as too large (the check is
+/// "over `MAX_BYTES`", §1). The limit itself is the boundary.
+#[test]
+fn m1_command_cwd_over_max_bytes_is_too_large() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    let over = format!("/{}", "a".repeat(MAX_BYTES));
+    let at_limit = format!("/{}", "a".repeat(MAX_BYTES - 1));
+    let review_case = format!("/{}", "a".repeat(100 * 1024 - 1));
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.check(&t, &p, s, &ls_in(over.clone()), Want::TooLarge);
+        r.check(&t, &p, s, &ls_in(at_limit.clone()), Want::NotTooLarge);
+        r.check(&t, &p, s, &ls_in(review_case.clone()), Want::NotTooLarge);
+    }
     r.finish();
 }

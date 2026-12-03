@@ -180,9 +180,15 @@ fn path_to_bytes(p: &Path) -> Vec<u8> {
 
 fn precheck_too_large(check: &ToolCheck) -> bool {
     match &check.subject {
-        ToolSubject::Command { line, .. } => line.len() > limits::MAX_BYTES,
+        // §1 step 1, §8 (M1-52 m1): the line and the directory it runs in
+        ToolSubject::Command { line, cwd } => {
+            line.len() > limits::MAX_BYTES
+                || cwd.as_deref().is_some_and(|c| c.len() > limits::MAX_BYTES)
+        }
+        // the count of paths, their total bytes (M1-52 m1), and the glob
         ToolSubject::Paths { paths, glob, .. } => {
             paths.len() > limits::MAX_USES
+                || v4::evaluate::paths_too_large(paths)
                 || glob.as_deref().is_some_and(|g| g.len() > limits::MAX_BYTES)
         }
         ToolSubject::Fetch { url } => url.len() > limits::MAX_BYTES,

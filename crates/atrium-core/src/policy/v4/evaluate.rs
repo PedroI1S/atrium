@@ -445,8 +445,9 @@ fn evaluate_command(
     budget: &mut ComputeBudget,
     outcome: &mut CallOutcome,
 ) -> CallEvaluation {
-    // Structural cap FIRST before any fallible charge (D-150).
-    if line.len() > limits::MAX_BYTES {
+    // Structural cap FIRST before any fallible charge (D-150): the line and
+    // the directory it runs in (§1 step 1, §8; M1-52 m1).
+    if line.len() > limits::MAX_BYTES || cwd_override.is_some_and(|c| c.len() > limits::MAX_BYTES) {
         outcome.parts.push(PartResult {
             part: PartId::WholeCall,
             outcome: PartOutcome::TooLarge(Cap::Bytes),
@@ -1494,9 +1495,8 @@ fn evaluate_paths(
         });
         return finalize_too_large(std::mem::take(outcome));
     }
-    if let Some(g) = glob
-        && g.len() > limits::MAX_BYTES
-    {
+    // the paths' total bytes, and the glob (§1 step 1, §8; M1-52 m1)
+    if paths_too_large(paths) || glob.is_some_and(|g| g.len() > limits::MAX_BYTES) {
         outcome.parts.push(PartResult {
             part: PartId::WholeCall,
             outcome: PartOutcome::TooLarge(Cap::Bytes),
@@ -2318,6 +2318,20 @@ fn home_recursive_root_ok(
         }
     }
     Ok(true)
+}
+
+/// Returns `true` if a file tool's paths together exceed `MAX_BYTES` (§1
+/// step 1, §8; M1-52 m1): a structural cap, checked before any compute
+/// charge (D-150). Stops counting once over the limit.
+pub(crate) fn paths_too_large(paths: &[String]) -> bool {
+    let mut total = 0usize;
+    for p in paths {
+        total = total.saturating_add(p.len());
+        if total > limits::MAX_BYTES {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extracts strings (including object keys, matching `dev` `strings_of`) from
