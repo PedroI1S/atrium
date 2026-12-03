@@ -80,4 +80,4 @@
 | M1-52-gate-policy-bypasses (B1–B3, m1) | Opus 5.5 · review: Neon `xhigh` | — | 📝 brief written (D-200); B3's reading confirmed (D-201); dispatched 2026-12-02 | `agent/opus/M1-52-…` | — |
 | M1-53-gate-daemon (M1, m4, m5, m7, m8) | Opus 5.5 · review: Sonnet 5.5 | — | 🔨 dispatched 2026-12-02 (D-201) | `agent/opus/M1-53-…` | — |
 | M1-54-gate-adapters (M2, M3, m2, m3, m9) | Opus 5.5 · review: Sonnet 5.5 | — | 🔨 dispatched 2026-12-02 (D-201) | `agent/opus/M1-54-…` | — |
-| M1-55-gate-app-scripts (m6, m13, macOS pop-out) | Sonnet 5.5 · review: Opus 5.5 | — | 🔁 rework round 1: verification passed (vitest 383, demo 27/27); Opus round 1 request changes, 6 findings (`reviews/M1-55-gate-app-scripts-round1.md`) | `agent/sonnet/M1-55-…` | — |
+| M1-55-gate-app-scripts (m6, m13, macOS pop-out) | Sonnet 5.5 · review: Opus 5.5 | — | ✅ review round 2 approve, no findings (`reviews/M1-55-gate-app-scripts-round2.md`); verification passed on `83abb749`; macOS bench runs pending, then merge on the driver's go | `agent/sonnet/M1-55-…` | — |
