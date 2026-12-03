@@ -348,6 +348,47 @@ async fn an_answer_goes_through_the_ledger_too() {
     script.no_command().await;
 }
 
+/// Gate review N10 (m4): `AnswerQuestion` with an open approval's request id
+/// is refused as unknown, reaches no session, and the approval stays pending
+/// and resolvable.
+#[tokio::test]
+async fn an_approval_cannot_be_answered_as_a_question() {
+    let mut rig = Rig::start().await;
+    let mut wire = rig.dev().await;
+    let (thread, mut script) = running(&mut rig, &mut wire).await;
+    let request = script.ask(1, "notes.txt").await;
+    wire.thread_when(&thread, |summary| summary.pending_approvals == 1)
+        .await;
+    assert_eq!(
+        wire.refused(DaemonCommand::AnswerQuestion {
+            thread_id: thread.clone(),
+            incarnation: 1,
+            request_id: request.clone(),
+            answers: vec![QuestionAnswer {
+                question_id: "q1".into(),
+                selected: Vec::new(),
+                text: Some("yes".into()),
+            }],
+        })
+        .await,
+        ErrorCode::Expired
+    );
+    script.no_command().await;
+    let summary = wire.thread(&thread).await;
+    assert_eq!(summary.pending_approvals, 1);
+    assert_eq!(summary.state, ThreadState::NeedsApproval);
+    // Still pending in the ledger: it resolves as an approval.
+    wire.ok(resolve(&thread, 1, &request, ApprovalDecision::Allow))
+        .await;
+    assert_eq!(
+        script.command().await,
+        SessionCommand::ResolveApproval {
+            request_id: request,
+            decision: ApprovalDecision::Allow
+        }
+    );
+}
+
 #[tokio::test]
 async fn a_session_that_dies_is_closed_in_order() {
     let mut rig = Rig::start().await;

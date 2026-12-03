@@ -233,6 +233,18 @@ impl ApprovalLedger for Ledger {
         let key = key.clone();
         Box::pin(async move {
             self.check_incarnation(&key.thread, key.incarnation).await?;
+            // Only questions are answered. An approval has a binding; marking
+            // it answered would end it while its provider still waits on it
+            // (the mirror of `resolve`'s check, and of `DeclineQuestion`'s).
+            if self
+                .store
+                .binding(&key)
+                .await
+                .map_err(|_| LedgerError::Store)?
+                .is_some()
+            {
+                return Err(LedgerError::Unknown);
+            }
             let found = self
                 .store
                 .transition(&key, &["pending"], "answered")
