@@ -1341,3 +1341,17 @@ Both review the same snapshot, `dev` @ `c65f6d9a` (code identical to `d3864400`;
 **Checked by Pedro (driver), by hand:** "everything okay". On `dev` (code of `d3864400`), `pnpm tauri dev` with a throwaway `ATRIUM_HOME`, a synthetic thread exported as Markdown: the panel opened in home, not the repo; Cancel did nothing and showed no error; Save wrote the file and the toast named it; picking the existing file didn't replace it, the panel reopened in the same folder with a `(2)` name, and the toast named the taken file. This closes M1-48's macOS check (D-193) and the last manual check owed for the M1 gate. What is left is the gate review (M1-51, reviewers chosen in D-198, not launched) and Pedro's sign-off.
 
 **Launched 2026-12-02** on Pedro's go: "Yes, launch it".
+
+## D-200 — 2026-12-02 — Pedro: the M1 gate rework
+**Decided by Pedro (driver),** answering the orchestrator's four questions on the combined findings (`reviews/M1-gate-findings.md`); he chose to go straight to rework without reproducing the blockers first.
+1. **Four tasks, written by Opus 5.5** (Claude Code subagents, write-only under D-123; the orchestrator verifies each; reviews cross-provider):
+   - **M1-52-gate-policy-bypasses:** B1–B3 and m1. Reviewed by Gemini 4 Neon `xhigh`, which found them.
+   - **M1-53-gate-daemon:** M1 (protected service files and app), m4, m5, m7, m8, and the release-identity comment. Reviewed by Sonnet 5.5.
+   - **M1-54-gate-adapters:** M2, M3, m2, m3, m9. Reviewed by Sonnet 5.5.
+   - **M1-55-gate-app-scripts** (Sonnet 5.5 writes, Opus reviews): m6 and m13, plus a macOS pop-out mode for `startup_bench.py`.
+   - The docs-only findings (m10's contradiction, m14, m15, m16, n1, n2, n3) the orchestrator fixes itself.
+2. **Release app identity (M4): deferred to M8 packaging.** Release builds wait for signing; daily use stays on perf or debug builds until then. The misleading comment in `app/src-tauri/src/bridge.rs` is corrected in M1-53.
+3. **The live run (M5): Pedro runs it on macOS, guided by the orchestrator,** after the rework merges: `docs/demos/M1-demo.md`'s live section with the real Claude Code and Codex. It also covers what it can of X1/X3's leftovers (m10).
+4. **Linux reruns waived for M1 (exception to D-120):** M6's Linux §14 rows, m11's Linux runs and m12 (the KDE tray). The older Linux numbers stand for M1; they are rerun at M2 stage 1's gate. The macOS parts still run: `live_check.py` and `chat_check.py` on macOS, and the macOS pop-out number once M1-55 adds it.
+
+**Still open, for the driver later:** §14's "reported, not gated" rows (keystroke-to-paint p95, first launch after reboot) have no harness; and `spikes/` is deleted in the gate commit (contract §2, m17). **Dispatching the four tasks needs Pedro's go.**
