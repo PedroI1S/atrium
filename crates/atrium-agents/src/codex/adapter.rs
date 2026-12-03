@@ -230,7 +230,9 @@ pub fn process_env(
                 return Err(AdapterError::Unsupported(format!(
                     "MCP server '{}' sets the variable {name}, which would change how Codex \
                      itself runs or what configuration it reads; Codex forwards MCP variables \
-                     from its own environment, so Atrium can't set it for the server alone",
+                     from its own environment, so Atrium can't set it for the server alone. \
+                     Give the server this value under another variable name (for example \
+                     MY_SERVER_API_KEY) and have the server read that one",
                     server.name
                 )));
             }

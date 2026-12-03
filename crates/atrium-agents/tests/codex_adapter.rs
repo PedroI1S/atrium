@@ -1180,6 +1180,27 @@ async fn node_env_is_accepted_but_node_variables_that_load_code_are_refused() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Round 2, finding 2: the reserved-name refusal says how to get the value
+/// to the server anyway (another variable name the server reads), and
+/// still names no value.
+#[test]
+fn a_reserved_name_refusal_offers_another_variable_name() {
+    let dir = scratch("mcp-env-way-out");
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![mcp("srv", &[("OPENAI_API_KEY", "sk-server-key")])];
+    let Err(AdapterError::Unsupported(msg)) = process_env(&cfg, &opts(&dir)) else {
+        panic!("OPENAI_API_KEY was not refused");
+    };
+    assert!(msg.contains("OPENAI_API_KEY"), "{msg}");
+    assert!(msg.contains("another variable name"), "{msg}");
+    assert!(msg.contains("MY_SERVER_API_KEY"), "{msg}");
+    assert!(
+        !msg.contains("sk-server-key"),
+        "a value in the error: {msg}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Round 1, finding 2: a name Codex already inherits from Atrium with a
 /// different value is refused; with the same value it's fine. The inherited
 /// environment comes through `CodexOptions::inherited_env`, never by

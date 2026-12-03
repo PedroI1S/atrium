@@ -205,7 +205,8 @@ pub enum PermissionPolicy {
 ///   Node variables that load code or change TLS trust such as
 ///   `NODE_OPTIONS`, and more: see `codex::adapter::RESERVED_ENV_NAMES` and
 ///   `RESERVED_ENV_PREFIXES`). Other `NODE_*` names, such as `NODE_ENV`, are
-///   fine.
+///   fine. For a refused name, give the server its value under another name
+///   (for example `MY_SERVER_API_KEY`) and have the server read that.
 /// - `args` must **not** hold secrets: Codex reads per-session MCP servers
 ///   only from `-c` overrides, so `args` are on its command line, which other
 ///   local users can read (`ps`). Put a credential in `env` instead.
