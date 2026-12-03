@@ -733,19 +733,26 @@ fn app_path(daemon_executable: &Path) -> Option<PathBuf> {
 /// folder `atriumd.service.d` on Linux (a tree, like every protected path).
 ///
 /// The service files are protected whether they exist yet or not: an agent
-/// creating the plist, the unit or a drop-in is what must be blocked. The app is
-/// protected when it is there (its bundle always is, holding the daemon):
-/// an app missing beside the daemon is nothing anyone starts, so there is
-/// nothing to replace. Naming a missing file in a very large folder (a
-/// build's `target/debug/deps`, past the gate's listing caps) would also
-/// leave the gate unable to establish it, which makes every call in every
-/// thread Unread and never rememberable (M1-53 verification).
+/// creating the plist, the unit or a drop-in is what must be blocked.
+///
+/// The app is protected when it is there (its bundle always is, holding the
+/// daemon), and also when it is missing beside a daemon whose folder holds at
+/// most [`APP_FOLDER_MAX_ENTRIES`] entries: an agent must not plant an
+/// `atrium` there for the user to start later (it would then become the
+/// trusted dev app). In a larger folder (a build's `target/debug/deps`)
+/// a missing app is left out: past the gate's listing budget the gate could
+/// not establish that name, which makes every call in every thread Unread
+/// and never rememberable (M1-53 verification). Nothing there starts an
+/// `atrium`.
 fn protected_paths(paths: &Paths, home: &Path, daemon_executable: Option<&Path>) -> Vec<PathBuf> {
     let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
     if let Some(daemon) = daemon_executable {
         let daemon = resolved(daemon);
         if let Some(app) = app_path(&daemon)
-            && std::fs::symlink_metadata(&app).is_ok()
+            && (std::fs::symlink_metadata(&app).is_ok()
+                || app
+                    .parent()
+                    .is_some_and(|folder| has_at_most_entries(folder, APP_FOLDER_MAX_ENTRIES)))
         {
             found.extend(entry_and_target(&app));
         }
@@ -766,6 +773,22 @@ fn protected_paths(paths: &Paths, home: &Path, daemon_executable: Option<&Path>)
     let mut seen = HashSet::new();
     found.retain(|path| seen.insert(path.clone()));
     found
+}
+
+/// The most entries the daemon's folder may hold for a missing app beside
+/// it to be protected (review round 1, finding 2). Well under the gate's
+/// listing budget (`FS_MAX_ENTRIES_READ`, 16,384 entries per protected-set
+/// build), so the gate can establish that the name is missing.
+pub const APP_FOLDER_MAX_ENTRIES: usize = 4096;
+
+/// Whether `folder` holds at most `limit` entries. The read stops after
+/// `limit + 1` entries, so it costs at most that many directory entries
+/// (once, at daemon start). A folder that can't be read counts as large.
+fn has_at_most_entries(folder: &Path, limit: usize) -> bool {
+    match std::fs::read_dir(folder) {
+        Ok(entries) => entries.take(limit.saturating_add(1)).count() <= limit,
+        Err(_) => false,
+    }
 }
 
 /// Both spellings of a protected file that may be a link: the entry itself
@@ -1240,6 +1263,23 @@ mod tests {
     // Protected paths (gate review N4 / O1.1: D-050, contract §9)
     // -----------------------------------------------------------------------
 
+    /// The bounded count behind the missing-app rule (review round 1,
+    /// finding 2): at most `limit` entries, counted up to `limit + 1`.
+    #[test]
+    fn a_folder_is_small_up_to_the_limit_and_unreadable_counts_as_large() {
+        use super::has_at_most_entries;
+        let folder = tempfile::tempdir().expect("tempdir");
+        assert!(has_at_most_entries(folder.path(), 0), "empty");
+        for name in ["a", "b", "c"] {
+            std::fs::write(folder.path().join(name), "").expect("a file");
+        }
+        assert!(has_at_most_entries(folder.path(), 3));
+        assert!(has_at_most_entries(folder.path(), 4));
+        assert!(!has_at_most_entries(folder.path(), 2));
+        assert!(!has_at_most_entries(folder.path(), 0));
+        assert!(!has_at_most_entries(&folder.path().join("missing"), 10));
+    }
+
     #[test]
     fn the_app_is_its_bundle_or_the_executable_beside_the_daemon() {
         use super::app_path;
@@ -1293,8 +1333,9 @@ mod tests {
     }
 
     #[test]
-    fn protected_paths_name_the_service_files_before_they_exist_and_the_app_when_present() {
-        use super::protected_paths;
+    fn protected_paths_name_the_service_files_before_they_exist_and_the_app_unless_missing_in_a_large_folder()
+     {
+        use super::{APP_FOLDER_MAX_ENTRIES, protected_paths};
         let folder = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(folder.path()).expect("canonical");
         let home = root.join("home");
@@ -1313,11 +1354,28 @@ mod tests {
         std::fs::create_dir(&bin).expect("bin");
         let daemon = bin.join("atriumd");
         std::fs::write(&daemon, "").expect("daemon");
-        // No app beside the daemon: nothing to protect there (a missing name
-        // in a huge folder would leave the gate unable to read any call).
+        // No app beside the daemon in a small folder: the missing app is
+        // protected, so an agent can't plant one there.
         let protected = protected_paths(&paths, &home, Some(&daemon));
-        assert!(!protected.contains(&bin.join("atrium")), "{protected:?}");
+        assert!(protected.contains(&bin.join("atrium")), "{protected:?}");
         assert!(protected.contains(&daemon), "{protected:?}");
+        // No app beside a daemon in a folder past the count: left out (the
+        // gate could not establish the missing name, and every call would be
+        // Unread).
+        let big = root.join("big");
+        std::fs::create_dir(&big).expect("big");
+        for k in 0..APP_FOLDER_MAX_ENTRIES {
+            std::fs::File::create(big.join(format!("f{k:05}"))).expect("a file");
+        }
+        let big_daemon = big.join("atriumd");
+        std::fs::write(&big_daemon, "").expect("daemon");
+        let protected = protected_paths(&paths, &home, Some(&big_daemon));
+        assert!(!protected.contains(&big.join("atrium")), "{protected:?}");
+        assert!(protected.contains(&big_daemon), "{protected:?}");
+        // The same large folder once the app is there: protected.
+        std::fs::write(big.join("atrium"), "").expect("app");
+        let protected = protected_paths(&paths, &home, Some(&big_daemon));
+        assert!(protected.contains(&big.join("atrium")), "{protected:?}");
         // With the app there.
         std::fs::write(bin.join("atrium"), "").expect("app");
         // Through the unresolved spelling of the temp folder (`/tmp` and

@@ -281,11 +281,36 @@ async fn assert_rememberable(script: &Script, home: &Path, what: &str) {
     }
 }
 
+/// Review round 1, finding 2: beside a daemon in a small folder (a dev tree
+/// where the app isn't built yet), a missing `atrium` is protected, so an
+/// agent can't plant one for the user to start; ordinary approvals stay
+/// rememberable.
+#[tokio::test]
+async fn a_missing_app_beside_a_daemon_in_a_small_folder_is_hard_denied() {
+    for preset in [Preset::FullAccess, Preset::Home] {
+        let mut rig = Rig::in_folder(common::folder());
+        let home = rig.home.clone();
+        std::fs::create_dir_all(home.join("proj")).expect("proj");
+        std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+        let daemon = daemon_folder(&rig, 0, false);
+        let app = text(&daemon.with_file_name("atrium"));
+        rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+            .await;
+        let script = session(&mut rig, preset).await;
+        assert_self_denied(&script, &writes(&app, &app), "missing app").await;
+        if preset == Preset::Home {
+            assert_rememberable(&script, &home, "missing app, small folder").await;
+        }
+        rig.stop(true).await;
+    }
+}
+
 /// M1-53 verification regression: protecting the service files and the app
 /// must not make ordinary approvals non-rememberable. The daemon here sits in
 /// a folder larger than one check's listing budget (as a build's
-/// `target/debug/deps` is), first with no app beside it, then with one; the
-/// service files are first missing, then installed.
+/// `target/debug/deps` is), first with no app beside it (left out: past
+/// `APP_FOLDER_MAX_ENTRIES`), then with one; the service files are first
+/// missing, then installed.
 #[tokio::test]
 async fn an_ordinary_approval_stays_rememberable_with_the_new_protected_paths() {
     let mut rig = Rig::in_folder(common::folder());
