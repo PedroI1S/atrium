@@ -289,7 +289,8 @@ pub fn process_env(
 ///   2, finding 1):
 ///   - `NODE_OPTIONS` (`--require`/`--import` preload code), `NODE_PATH`
 ///     (where modules load from), `NODE_REPL_EXTERNAL_MODULE` (a module
-///     loaded in place of the REPL);
+///     loaded in place of the REPL), `NODE_COMPILE_CACHE` (a folder Node
+///     loads previously compiled module code from; round 3);
 ///   - `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
 ///     `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF` (an OpenSSL configuration file
 ///     Node loads at startup): which TLS roots Node trusts and how;
@@ -319,6 +320,7 @@ pub const RESERVED_ENV_NAMES: &[&str] = &[
     "NODE_OPTIONS",
     "NODE_PATH",
     "NODE_REPL_EXTERNAL_MODULE",
+    "NODE_COMPILE_CACHE",
     "NODE_EXTRA_CA_CERTS",
     "NODE_TLS_REJECT_UNAUTHORIZED",
     "NODE_USE_SYSTEM_CA",

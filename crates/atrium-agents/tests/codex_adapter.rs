@@ -1150,7 +1150,8 @@ async fn mcp_env_names_that_reconfigure_codex_refuse_the_start() {
 
 /// Round 2, finding 1: Node variables are reserved by exact name, not by a
 /// `NODE_` prefix. The ones Node's CLI documentation lists as loading code
-/// (`NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`), changing TLS
+/// (`NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, and
+/// `NODE_COMPILE_CACHE` from round 3), changing TLS
 /// trust (`NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
 /// `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF`) or rerouting traffic
 /// (`NODE_USE_ENV_PROXY`) are refused; `NODE_ENV`, an ordinary setting for
@@ -1169,6 +1170,7 @@ async fn node_env_is_accepted_but_node_variables_that_load_code_are_refused() {
         "node_options",
         "NODE_PATH",
         "NODE_REPL_EXTERNAL_MODULE",
+        "NODE_COMPILE_CACHE",
         "NODE_EXTRA_CA_CERTS",
         "NODE_TLS_REJECT_UNAUTHORIZED",
         "NODE_USE_SYSTEM_CA",

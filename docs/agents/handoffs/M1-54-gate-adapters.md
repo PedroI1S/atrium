@@ -174,7 +174,7 @@ The reserved names, each with the reason it is reserved:
 | `OPENAI_*` | The API key and the base URL. |
 | `LD_*` | The Linux `ld.so` loader: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`. |
 | `DYLD_*` | The macOS `dyld` loader. |
-| `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE` (exact names; round 2) | The npm `codex` is a Node launcher. These load code: preloads, the module search path, and a module in place of the REPL. |
+| `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE` (exact names; round 2), `NODE_COMPILE_CACHE` (round 3) | The npm `codex` is a Node launcher. These load code: preloads, the module search path, a module in place of the REPL, and a folder of previously compiled module code. |
 | `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF` (exact names; round 2) | Which TLS roots Node trusts, and whether it checks them. `OPENSSL_CONF` is the OpenSSL configuration file Node loads at startup. |
 | `NODE_USE_ENV_PROXY` (exact name; round 2) | Node routes its requests through the proxy variables. |
 | `XDG_*` | Configuration and cache folders. |
@@ -258,7 +258,8 @@ Sonnet's round 2 review (`docs/agents/reviews/M1-54-gate-adapters-round2.md`) fo
 - **Load code:**
   - `NODE_OPTIONS`: `--require` and `--import` preload modules;
   - `NODE_PATH`: where modules load from;
-  - `NODE_REPL_EXTERNAL_MODULE`: a module loaded in place of the REPL.
+  - `NODE_REPL_EXTERNAL_MODULE`: a module loaded in place of the REPL;
+  - `NODE_COMPILE_CACHE` (added in round 3): a folder Node loads previously compiled module code from.
 - **Change TLS trust:**
   - `NODE_EXTRA_CA_CERTS`;
   - `NODE_TLS_REJECT_UNAUTHORIZED`;
@@ -267,7 +268,6 @@ Sonnet's round 2 review (`docs/agents/reviews/M1-54-gate-adapters-round2.md`) fo
 - **Reroute traffic:** `NODE_USE_ENV_PROXY`. Node then routes requests through `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, which are already reserved.
 
 Matching is still case-insensitive. I considered and did not reserve:
-- `NODE_COMPILE_CACHE`: a folder for V8's cache of modules Node loads anyway. I didn't confirm how Node validates the cache, so the reviewer may want it added;
 - `NODE_ICU_DATA`: `Intl` data;
 - `NODE_PRESERVE_SYMLINKS`;
 - `NODE_DEBUG` and `NODE_REDIRECT_WARNINGS`;
@@ -277,7 +277,7 @@ The `McpServer` doc comment in `lib.rs` now names the Node variables and says ot
 
 **Test.** `codex_adapter::node_env_is_accepted_but_node_variables_that_load_code_are_refused`:
 - `process_env` accepts `NODE_ENV=production` and passes it through;
-- the start is refused before the spawn, with no value in the error, for each of: `NODE_OPTIONS`, `node_options`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF`, `NODE_USE_ENV_PROXY`.
+- the start is refused before the spawn, with no value in the error, for each of: `NODE_OPTIONS`, `node_options`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `NODE_COMPILE_CACHE` (round 3), `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF`, `NODE_USE_ENV_PROXY`.
 
 `NODE_OPTIONS` is also still in `mcp_env_names_that_reconfigure_codex_refuse_the_start`.
 
@@ -297,3 +297,9 @@ cargo test -p atrium-agents --test codex_adapter
 ```
 
 The same three commands as before were run and were clean. No tests were run.
+
+## Round 3 rework
+
+The round 3 review (`docs/agents/reviews/M1-54-gate-adapters-round3.md`) had one nit: reserve `NODE_COMPILE_CACHE`, the open call from round 2. It is now in `RESERVED_ENV_NAMES` and in the doc comment's "load code" bullet. It is also added to `node_env_is_accepted_but_node_variables_that_load_code_are_refused` and to the lists above.
+
+To run: `cargo test -p atrium-agents --test codex_adapter node_env_is_accepted_but_node_variables_that_load_code_are_refused`. Only fmt, check and clippy were run, all clean.
