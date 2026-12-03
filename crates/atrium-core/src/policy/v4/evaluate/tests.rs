@@ -946,3 +946,135 @@ fn round3_finding8_deny_kept_when_the_reserve_exhausts() {
     let d = super::deny_past_exhaustion(&ctx, &mixed[..3], &mut reserve, &mut second);
     assert_eq!(d.map(|(_, id)| id.0), Some("global-deny".to_string()));
 }
+
+// M1-52 round 1, finding 8: the structural byte cap on a file tool's paths
+// and on a command's directory, through `evaluate_call` and
+// `evaluate_call_with_budget` directly (§1 step 1, §8, D-150).
+
+fn m1_52_paths_check(paths: Vec<String>) -> ToolCheck {
+    ToolCheck {
+        call_id: None,
+        kind: ToolKind::Read,
+        name: "Read".into(),
+        title: None,
+        input: json!({ "paths": paths }),
+        subject: ToolSubject::Paths {
+            paths,
+            glob: None,
+            recursive: false,
+        },
+        turn: 1,
+    }
+}
+
+fn m1_52_cmd_check_in(line: &str, cwd: &str) -> ToolCheck {
+    ToolCheck {
+        call_id: None,
+        kind: ToolKind::Execute,
+        name: "Bash".into(),
+        title: None,
+        input: json!({ "command": line, "cwd": cwd }),
+        subject: ToolSubject::Command {
+            line: line.into(),
+            cwd: Some(cwd.into()),
+        },
+        turn: 1,
+    }
+}
+
+/// Evaluates `check` under FullAccess, with the default budget or with a
+/// zero one (D-150: the cap is checked before any charge).
+fn m1_52_eval(check: &ToolCheck, zero_budget: bool) -> crate::policy::model::CallEvaluation {
+    let data = vec![Path::new("/h/u/.local/share/atrium").to_path_buf()];
+    let prot_paths = vec![Path::new("/h/u/.config/atrium").to_path_buf()];
+    let thread = ThreadId("t1".into());
+    let input = PolicyInput {
+        check,
+        thread: &thread,
+        provider: Provider::Claude,
+        preset: Preset::FullAccess,
+        cwd: Path::new("/h/u"),
+        home: Path::new("/h/u"),
+        atrium_data_paths: &data,
+        atrium_protected_paths: &prot_paths,
+        resolved_paths: &[],
+    };
+    let protected = default_protected();
+    if zero_budget {
+        let mut budget = ComputeBudget::new(0, 0);
+        evaluate_call_with_budget(&input, &[], &protected, &VirtualTestResolver, &mut budget)
+    } else {
+        evaluate_call(&input, &[], &protected, &VirtualTestResolver)
+    }
+}
+
+fn m1_52_is_too_large(ev: &crate::policy::model::CallEvaluation) -> bool {
+    let denied = matches!(
+        &ev.verdict,
+        PolicyVerdict::Deny { reason, rule: None } if reason == "too large to check"
+    );
+    let part = ev
+        .outcome
+        .parts
+        .iter()
+        .any(|p| matches!(p.outcome, PartOutcome::TooLarge(Cap::Bytes)));
+    denied && part
+}
+
+fn m1_52_has_too_large_part(ev: &crate::policy::model::CallEvaluation) -> bool {
+    ev.outcome
+        .parts
+        .iter()
+        .any(|p| matches!(p.outcome, PartOutcome::TooLarge(_)))
+}
+
+#[test]
+fn m1_52_r1_paths_over_max_bytes_in_total_are_too_large() {
+    // 20 paths of 25 KiB: each under the cap, 500 KiB together
+    let paths: Vec<String> = (0..20)
+        .map(|i| format!("{i:02}{}", "a".repeat(25 * 1024 - 2)))
+        .collect();
+    let check = m1_52_paths_check(paths);
+    assert!(m1_52_is_too_large(&m1_52_eval(&check, false)));
+    assert!(m1_52_is_too_large(&m1_52_eval(&check, true)));
+}
+
+#[test]
+fn m1_52_r1_paths_of_exactly_max_bytes_are_not_too_large() {
+    // four paths of a quarter of the cap each: exactly `MAX_BYTES`
+    let quarter = limits::MAX_BYTES / 4;
+    let paths: Vec<String> = (0..4)
+        .map(|i| format!("{i}{}", "b".repeat(quarter - 1)))
+        .collect();
+    assert_eq!(
+        paths.iter().map(String::len).sum::<usize>(),
+        limits::MAX_BYTES
+    );
+    let ev = m1_52_eval(&m1_52_paths_check(paths), false);
+    assert!(!m1_52_has_too_large_part(&ev));
+    assert!(!matches!(
+        &ev.verdict,
+        PolicyVerdict::Deny { reason, .. } if reason == "too large to check"
+    ));
+}
+
+#[test]
+fn m1_52_r1_command_cwd_over_max_bytes_is_too_large() {
+    let cwd = format!("/{}", "c".repeat(limits::MAX_BYTES));
+    assert_eq!(cwd.len(), limits::MAX_BYTES + 1);
+    let check = m1_52_cmd_check_in("ls", &cwd);
+    assert!(m1_52_is_too_large(&m1_52_eval(&check, false)));
+    assert!(m1_52_is_too_large(&m1_52_eval(&check, true)));
+}
+
+#[test]
+fn m1_52_r1_command_cwd_of_exactly_max_bytes_is_not_too_large() {
+    let cwd = format!("/{}", "c".repeat(limits::MAX_BYTES - 1));
+    assert_eq!(cwd.len(), limits::MAX_BYTES);
+    let ev = m1_52_eval(&m1_52_cmd_check_in("ls", &cwd), false);
+    assert!(!m1_52_has_too_large_part(&ev));
+    assert!(!matches!(
+        &ev.verdict,
+        PolicyVerdict::Deny { reason, .. } if reason == "too large to check"
+    ));
+}
