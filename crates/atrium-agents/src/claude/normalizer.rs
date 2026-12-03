@@ -1331,7 +1331,16 @@ impl ClaudeNormalizer {
         self.ended = true;
         let after_interrupt = self.interrupt_requested;
         let reason = if self.pre_session_failed || self.pre_error.is_some() {
-            Some("provider error".to_owned())
+            // What Claude Code said (an expired login, an unknown model),
+            // cleaned and bounded like any diagnostic line (gate finding
+            // O2.4). No text matching: the provider's words are the reason.
+            Some(
+                self.pre_error
+                    .as_deref()
+                    .map(diag_line)
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "provider error".to_owned()),
+            )
         } else if let Some(r) = &self.end_reason {
             Some(r.clone())
         } else if self.shutdown_requested {
