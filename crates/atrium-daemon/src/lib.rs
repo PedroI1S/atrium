@@ -505,6 +505,11 @@ pub struct Options {
     /// from (it and its app). A test seam; production uses
     /// [`Options::new`]'s `None`, meaning `std::env::current_exe()`.
     pub daemon_executable: Option<PathBuf>,
+    /// The `XDG_CONFIG_HOME` that places the Linux service files the daemon
+    /// protects ([`atrium_host::lifecycle::keep_running_files`]).
+    /// [`Options::new`] reads it from the environment, as the install does;
+    /// a test seam, so tests don't depend on the runner's environment.
+    pub xdg_config_home: Option<OsString>,
 }
 
 /// Connections without a place (all `MAX_CONNECTIONS` taken) that are
@@ -528,6 +533,7 @@ impl Options {
             store_wrapper: None,
             max_refusals: MAX_REFUSALS,
             daemon_executable: None,
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
         }
     }
 }
@@ -744,7 +750,15 @@ fn app_path(daemon_executable: &Path) -> Option<PathBuf> {
 /// not establish that name, which makes every call in every thread Unread
 /// and never rememberable (M1-53 verification). Nothing there starts an
 /// `atrium`.
-fn protected_paths(paths: &Paths, home: &Path, daemon_executable: Option<&Path>) -> Vec<PathBuf> {
+///
+/// `xdg_config_home` is the `XDG_CONFIG_HOME` the service files are placed
+/// by ([`Options::xdg_config_home`]).
+fn protected_paths(
+    paths: &Paths,
+    home: &Path,
+    daemon_executable: Option<&Path>,
+    xdg_config_home: Option<&OsStr>,
+) -> Vec<PathBuf> {
     let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
     if let Some(daemon) = daemon_executable {
         let daemon = resolved(daemon);
@@ -761,9 +775,8 @@ fn protected_paths(paths: &Paths, home: &Path, daemon_executable: Option<&Path>)
     // Where this environment's install puts the service files, and on Linux
     // also the default `~/.config` place, which systemd's user manager reads
     // when its own environment has no `XDG_CONFIG_HOME`.
-    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
     for files in [
-        keep_running_files(home, xdg_config_home.as_deref()),
+        keep_running_files(home, xdg_config_home),
         keep_running_files(home, None),
     ] {
         for path in files.paths() {
@@ -845,7 +858,12 @@ impl Daemon {
             Some(path) => Some(path.clone()),
             None => std::env::current_exe().ok(),
         };
-        let protected_paths = protected_paths(&paths, &home, daemon_executable.as_deref());
+        let protected_paths = protected_paths(
+            &paths,
+            &home,
+            daemon_executable.as_deref(),
+            options.xdg_config_home.as_deref(),
+        );
 
         let adapters = options
             .adapters
@@ -1356,7 +1374,7 @@ mod tests {
         std::fs::write(&daemon, "").expect("daemon");
         // No app beside the daemon in a small folder: the missing app is
         // protected, so an agent can't plant one there.
-        let protected = protected_paths(&paths, &home, Some(&daemon));
+        let protected = protected_paths(&paths, &home, Some(&daemon), None);
         assert!(protected.contains(&bin.join("atrium")), "{protected:?}");
         assert!(protected.contains(&daemon), "{protected:?}");
         // No app beside a daemon in a folder past the count: left out (the
@@ -1369,18 +1387,18 @@ mod tests {
         }
         let big_daemon = big.join("atriumd");
         std::fs::write(&big_daemon, "").expect("daemon");
-        let protected = protected_paths(&paths, &home, Some(&big_daemon));
+        let protected = protected_paths(&paths, &home, Some(&big_daemon), None);
         assert!(!protected.contains(&big.join("atrium")), "{protected:?}");
         assert!(protected.contains(&big_daemon), "{protected:?}");
         // The same large folder once the app is there: protected.
         std::fs::write(big.join("atrium"), "").expect("app");
-        let protected = protected_paths(&paths, &home, Some(&big_daemon));
+        let protected = protected_paths(&paths, &home, Some(&big_daemon), None);
         assert!(protected.contains(&big.join("atrium")), "{protected:?}");
         // With the app there.
         std::fs::write(bin.join("atrium"), "").expect("app");
         // Through the unresolved spelling of the temp folder (`/tmp` and
         // `/var` are links on macOS).
-        let protected = protected_paths(&paths, &folder.path().join("home"), Some(&daemon));
+        let protected = protected_paths(&paths, &folder.path().join("home"), Some(&daemon), None);
         let has = |path: PathBuf| {
             assert!(protected.contains(&path), "{path:?} in {protected:?}");
         };
@@ -1397,12 +1415,42 @@ mod tests {
             has(home.join(".config/systemd/user/atriumd.service.d"));
         }
 
+        // An `XDG_CONFIG_HOME` given through the options (not read from this
+        // process's environment here): its place and the default
+        // `~/.config` place are both protected on Linux; macOS ignores it.
+        let xdg = root.join("xdg");
+        let protected = protected_paths(&paths, &home, Some(&daemon), Some(xdg.as_os_str()));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                protected.contains(&home.join("Library/LaunchAgents/dev.atrium.daemon.plist")),
+                "{protected:?}"
+            );
+            assert!(
+                !protected.iter().any(|path| path.starts_with(&xdg)),
+                "{protected:?}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        for config in [xdg.clone(), home.join(".config")] {
+            for rel in [
+                "systemd/user/atriumd.service",
+                "systemd/user/default.target.wants/atriumd.service",
+                "systemd/user/atriumd.service.d",
+            ] {
+                assert!(
+                    protected.contains(&config.join(rel)),
+                    "{rel} under {config:?} in {protected:?}"
+                );
+            }
+        }
+
         // In a bundle, the whole bundle.
         let macos = root.join("Atrium.app/Contents/MacOS");
         std::fs::create_dir_all(&macos).expect("bundle");
         let bundled = macos.join("atriumd");
         std::fs::write(&bundled, "").expect("daemon");
-        let protected = protected_paths(&paths, &home, Some(&bundled));
+        let protected = protected_paths(&paths, &home, Some(&bundled), None);
         assert!(
             protected.contains(&root.join("Atrium.app")),
             "{protected:?}"

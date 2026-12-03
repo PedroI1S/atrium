@@ -389,6 +389,9 @@ impl Rig {
 
     pub fn options(&self) -> Options {
         let mut options = Options::new(self.paths.clone(), self.home.clone());
+        // The service files are placed by the test's home alone, never by
+        // the runner's `XDG_CONFIG_HOME` (review round 1, finding 3).
+        options.xdg_config_home = None;
         options.dev_socket = true;
         options.adapters = vec![self.adapter.clone()];
         options.notifier = self.notes.clone();

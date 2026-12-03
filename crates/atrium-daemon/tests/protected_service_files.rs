@@ -203,6 +203,40 @@ async fn the_unit_drop_in_folder_is_hard_denied_under_home() {
     the_drop_in_folder_is_self_denied(Preset::Home).await;
 }
 
+/// Review round 1, finding 3: the test rig never takes the runner's
+/// `XDG_CONFIG_HOME`; the service files are placed by the test's home.
+#[test]
+fn the_rig_leaves_xdg_config_home_unset() {
+    let rig = Rig::in_folder(common::folder());
+    assert_eq!(rig.options().xdg_config_home, None);
+}
+
+/// Linux: an `XDG_CONFIG_HOME` given through the options places the
+/// protected unit, its link and its drop-in folder there, and the default
+/// `~/.config` place stays protected too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_service_files_follow_the_xdg_config_home_option() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let xdg = rig.folder.path().join("xdg");
+    let given = xdg.clone().into_os_string();
+    rig.boot(|options| options.xdg_config_home = Some(given))
+        .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for config in [xdg, home.join(".config")] {
+        for rel in [
+            "systemd/user/atriumd.service",
+            "systemd/user/default.target.wants/atriumd.service",
+            "systemd/user/atriumd.service.d/override.conf",
+        ] {
+            let path = text(&config.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), rel).await;
+        }
+    }
+    rig.stop(true).await;
+}
+
 /// Another program's file beside Atrium's is no business of `atrium-self`:
 /// FullAccess allows the write, Home asks, as before the fix.
 #[tokio::test]

@@ -28,6 +28,8 @@ fn crash_child() {
         let (adapter, mut scripts) = Scripted::new();
         *adapter.start.lock().expect("lock") = Start::Process;
         let mut options = Options::new(common::paths(&root), home);
+        // Not the runner's `XDG_CONFIG_HOME` (review round 1, finding 3).
+        options.xdg_config_home = None;
         options.dev_socket = true;
         options.adapters = vec![adapter.clone() as Arc<dyn atrium_agents::AgentAdapter>];
         let _daemon = Daemon::start(options).await.expect("the daemon starts");
