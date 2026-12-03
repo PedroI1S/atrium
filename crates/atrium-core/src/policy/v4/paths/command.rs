@@ -1399,7 +1399,44 @@ fn next_cwd_after_cd(
             )?;
             match resolved.resolution {
                 TargetResolution::Resolved { canonical, .. } => {
+                    // §5, D-201 (round 1, finding 3): a logical `cd` (the
+                    // default, `-L`) removes `..` against the written path
+                    // (`$PWD`), not the real one, so `cd dir/link/..` enters
+                    // `dir` where the physical reading enters the link
+                    // target's parent. The model follows it only when both
+                    // readings name the same folder; it doesn't track a
+                    // logical `$PWD` of its own.
+                    let physical = cd_is_physical(unit, idx, budget)?;
+                    if !physical && has_dot_dot(word.literal_bytes(), budget)? {
+                        let logical = resolve_literal_impl(
+                            &written,
+                            cur,
+                            &protected.home,
+                            TargetOrigin::Operand {
+                                unit: unit.index,
+                                argv_index: idx,
+                            },
+                            AccessMode::Read,
+                            resolver,
+                            caps,
+                            budget,
+                        )?;
+                        let same = matches!(
+                            &logical.resolution,
+                            TargetResolution::Resolved { canonical: c, .. } if *c == canonical
+                        );
+                        if !same {
+                            return Ok(CwdState::Unknown);
+                        }
+                    }
                     if dir_enterable(&canonical, resolver, caps, budget)? {
+                        // a physical `cd` sets `$PWD` to the real path
+                        let written = if physical {
+                            budget.charge_alloc(canonical.len())?;
+                            canonical.clone()
+                        } else {
+                            written
+                        };
                         Ok(CwdState::Known(canonical, written))
                     } else {
                         Ok(CwdState::Unknown)
@@ -1425,6 +1462,40 @@ fn next_cwd_after_cd(
             }
         }
     }
+}
+
+/// Whether the `cd` in `unit`, whose target is argv word `target`, is
+/// physical: the last of its `-L` / `-P` flags is `-P` (`-LP` counts its
+/// letters in order). Without one it is logical, the shells' default.
+fn cd_is_physical(
+    unit: &CommandUnit,
+    target: usize,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let mut physical = false;
+    for w in unit.argv.get(1..target).unwrap_or(&[]) {
+        let b = w.literal_bytes();
+        budget.charge(b.len().max(1) as u64)?;
+        if b == b"--" {
+            break;
+        }
+        if let Some(flags) = b.strip_prefix(b"-") {
+            for &c in flags {
+                match c {
+                    b'P' => physical = true,
+                    b'L' => physical = false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(physical)
+}
+
+/// Whether `path` has a `..` component.
+fn has_dot_dot(path: &[u8], budget: &mut ComputeBudget) -> Result<bool, Exhausted> {
+    budget.charge(path.len().max(1) as u64)?;
+    Ok(path.split(|&b| b == b'/').any(|c| c == b".."))
 }
 
 /// Whether a `cd` into `dir` (a real path) succeeds: it is an existing

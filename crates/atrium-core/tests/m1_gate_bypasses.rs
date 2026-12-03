@@ -631,3 +631,56 @@ fn r1_f2_cd_with_dev_null_redirects_still_moves_resolution() {
     }
     r.finish();
 }
+
+/// `proj/dir` holds `link -> proj/a/b`, `x` (to the key) and `victim` (to
+/// `home/outside`, which holds `dir`); `proj/a` holds `w` (to the key) and
+/// no `x` or `victim`; `proj/sub` is an empty folder.
+fn r1_logical_world() -> (Tmp, PathBuf) {
+    let (t, p) = b3_world();
+    std::fs::create_dir_all(p.join("dir")).unwrap();
+    std::fs::create_dir_all(p.join("a/b")).unwrap();
+    symlink(p.join("a/b"), p.join("dir/link")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("dir/x")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("a/w")).unwrap();
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    symlink(t.home.join("outside"), p.join("dir/victim")).unwrap();
+    (t, p)
+}
+
+/// Round 1, finding 3 (§5, D-201): a logical `cd` (the default) removes
+/// `..` against the written path, so `cd dir/link/..` and `cd dir/link &&
+/// cd ..` enter `proj/dir`, while the physical reading enters `proj/a`.
+/// The model doesn't track a logical `$PWD`: when the two readings differ
+/// it can't be sure where the shell is, so the cwd is unknown and §2 gives
+/// the Unread rows (`dev` reads `x` and `victim/dir` lexically: no hit).
+#[test]
+fn r1_f3_logical_cd_dot_dot_across_a_link_makes_cwd_unknown() {
+    let (t, p) = r1_logical_world();
+    let mut r = Report::default();
+    for line in ["cd dir/link && cd .. && cat x", "cd dir/link/..; cat x"] {
+        b3_unread_rows(&mut r, &t, &p, line);
+    }
+    r1_unread_delete_rows(&mut r, &t, &p, "cd dir/link && cd .. && rm -rf victim/dir");
+    r.finish();
+}
+
+/// Where both readings agree the `cd` still moves resolution (§5): `-P`
+/// (physical) through the link enters `proj/a`, which holds `w`; and `..`
+/// with no link in the way (`cd sub/..`, `cd sub && cd ..`) is the project
+/// again, which holds `x`. HardDeny credential-read in every setting.
+#[test]
+fn r1_f3_physical_cd_and_dot_dot_without_links_still_move_resolution() {
+    let (t, p) = r1_logical_world();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        for line in [
+            "cd -P dir/link/..; cat w",
+            "cd dir/link && cd -P .. && cat w",
+            "cd sub/..; cat x",
+            "cd sub && cd .. && cat x",
+        ] {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+    }
+    r.finish();
+}
