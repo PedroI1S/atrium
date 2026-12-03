@@ -179,6 +179,9 @@ describe("Settings → Security (contract rev 4 §2, §9, §11 item 3; CR-12, CR
     expect(limitIds).toEqual(["git-config", "same-user", "no-isolation", "export-redaction", "agent-own-hooks"]);
     const limitsText = host.querySelector('[data-atrium-part="known-limits"]')?.textContent ?? "";
     expect(limitsText).toContain("best-effort basis");
+    expect(limitsText).toContain("When you export a chat");
+    expect(limitsText).toContain("(base64 or percent-encoding)");
+    expect(limitsText).toContain("A Codex rule can also let a command run without Atrium being asked.");
     expect(limitsText).toContain("hooks, plugins and Codex .rules");
   });
 });

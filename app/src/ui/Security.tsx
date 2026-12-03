@@ -192,12 +192,12 @@ const LIMITS: { id: string; title: string; text: string }[] = [
   {
     id: "export-redaction",
     title: "Exports hide secrets on a best-effort basis",
-    text: "When you export a session, Atrium hides the secrets it recognises: known token shapes (such as GitHub, OpenAI, Anthropic, AWS and Slack keys), credentials in headers and URLs, and values written next to a key name like TOKEN, SECRET or PASSWORD. It doesn't catch every secret. A password written in a sentence, or one that has been encoded, can stay in the export, so read an export before you share it.",
+    text: "When you export a chat, Atrium hides the secrets it recognises: tokens with a known shape (GitHub, OpenAI, Anthropic, Slack and others), Authorization and Cookie headers, the password in a user:password@host address, and values next to a name like TOKEN, SECRET or PASSWORD. It doesn't catch every secret. A password written in a sentence, or one that is encoded (base64 or percent-encoding), can stay in the export. Read an export before you share it.",
   },
   {
     id: "agent-own-hooks",
     title: "The agent's own hooks, plugins and rules run outside Atrium's checks",
-    text: "Atrium leaves a CLI's own hooks, plugins and Codex .rules turned on. They can run before a call or change it, and Atrium doesn't check what they do. A session's enforcement details name the ones Atrium found.",
+    text: "Atrium leaves a CLI's own hooks, plugins and Codex .rules turned on. They can run before a call or change it, and Atrium doesn't check what they do. A Codex rule can also let a command run without Atrium being asked. A session's enforcement details name the ones Atrium found.",
   },
 ];
 
