@@ -33,7 +33,9 @@ packaging gives it the app's identity ("no app identity is known"). Then:
      thread moves to its own window, sampled 5–35 s after it is ready. The cost of one pop-out
      is the difference of the two medians, per launch, reported and not gated (D-028). Linux
      measures private PSS; macOS measures `phys_footprint` of the app and its WebKit processes
-     (the new window's processes are found again for each sampling window).
+     (the new window's processes are found again at every sample). Each window is bounded by
+     time (30 s); a launch whose before window ended after the pop-out was asked for is
+     marked INVALID and left out of the median.
   4. breakdown (Linux, diagnostic): one idle launch, and at 30 s after TTI the private PSS of
      each process split by kind and by its largest mappings.
 
@@ -233,15 +235,28 @@ def mem_sample(app_pid: int, mac_pids: list[int]) -> dict:
     return row
 
 
-def sample_window(app_pid: int, mac_pids, seconds: int) -> list[dict]:
-    """`mac_pids` is a list of WebKit pids, or a function returning them (looked up at every
-    sample, for a window that starts new processes while it is sampled)."""
+def sample_window(app_pid: int, mac_pids, seconds: float) -> list[dict]:
+    """Samples at 1 Hz for `seconds` of wall-clock time (a slow sample gives fewer samples, not
+    a longer window). `mac_pids` is a list of WebKit pids, or a function returning them (looked
+    up at every sample, for a window that starts new processes while it is sampled)."""
     samples = []
-    for _ in range(seconds):
+    end = time.monotonic() + seconds
+    while True:
         tick = time.monotonic()
         samples.append(mem_sample(app_pid, mac_pids() if callable(mac_pids) else mac_pids))
-        time.sleep(max(0.0, 1.0 - (time.monotonic() - tick)))
-    return samples
+        pause = max(0.0, 1.0 - (time.monotonic() - tick))
+        if time.monotonic() + pause >= end:
+            return samples
+        time.sleep(pause)
+
+
+def window_overran(window_end_ms: float, opened: dict) -> str | None:
+    """Why a "before" window that ended at `window_end_ms` (epoch ms) isn't a baseline: the pop-out
+    was asked for (the `open` report's `at` minus its `readyMs`) before the window ended."""
+    asked = opened["at"] - opened["readyMs"]
+    if window_end_ms > asked:
+        return f"the before window ran {(window_end_ms - asked) / 1000:.1f} s into the pop-out request"
+    return None
 
 
 def summarize(samples: list[dict]) -> dict:
@@ -303,12 +318,23 @@ def popout_launches(app_path, home, logs, n, extra_env) -> list[dict]:
             wait_report(app, log, "startup")
             wait_report(app, log, "popout-stage", lambda r: r["stage"] == "baseline")
             time.sleep(5)
-            before = summarize(sample_window(app.pid, webkit, 31))
+            started = time.time() * 1000
+            before = summarize(sample_window(app.pid, webkit, 30))
+            before_end = time.time() * 1000
             opened = wait_report(app, log, "popout-stage", lambda r: r["stage"] == "open", timeout=90)
+            overran = window_overran(before_end, opened)
             time.sleep(5)
-            after = summarize(sample_window(app.pid, webkit, 31))
+            started_after = time.time() * 1000
+            after = summarize(sample_window(app.pid, webkit, 30))
+            after_end = time.time() * 1000
         finally:
             stop_app(app)
+        durations = f"windows: before {(before_end - started) / 1000:.1f} s, after {(after_end - started_after) / 1000:.1f} s"
+        if overran:
+            # The pop-out had begun while the baseline was sampled: the launch says nothing.
+            out.append({"invalid": overran, "before": before, "after": after})
+            print(f"  launch {run + 1}: INVALID, left out of the median: {overran}; {durations}")
+            continue
         # A role present on one side only (GTK's SVG loader exits while the baseline is sampled)
         # counts as 0 on the other, so the per-role deltas add up to the total.
         keys = [k for k in after if k in before] + sorted(
@@ -316,7 +342,7 @@ def popout_launches(app_path, home, logs, n, extra_env) -> list[dict]:
         delta = {k: after.get(k, 0.0) - before.get(k, 0.0) for k in keys
                  if isinstance(after.get(k, before.get(k)), (int, float)) and k != "longestOverGateS"}
         out.append({"before": before, "after": after, "delta": delta, "readyMs": opened.get("readyMs")})
-        ready = f"pop-out ready {opened.get('readyMs', 0):.0f} ms after it was asked for"
+        ready = f"pop-out ready {opened.get('readyMs', 0):.0f} ms after it was asked for; {durations}"
         if not LINUX:
             print(f"  launch {run + 1}: one window {before['budgeted']:.1f} MiB → with a pop-out {after['budgeted']:.1f} MiB: "
                   f"phys_footprint {delta['budgeted']:+.1f} MiB; {ready}")
@@ -483,9 +509,15 @@ def main() -> int:
         if "popout" in parts:
             print(f"One pop-out, {args.popout_launches} launches (medians of 1 Hz samples, 5–35 s, before and after):")
             pops = popout_launches(app_path, home, logs, args.popout_launches, extra_env)
+            invalid_pops = [p for p in pops if "invalid" in p]
+            pops_all, pops = pops, [p for p in pops if "invalid" not in p]
+            if invalid_pops:
+                print(f"{len(invalid_pops)} of {len(pops_all)} pop-out launches were INVALID and are out of the median")
             costs = [p["delta"]["budgeted"] for p in pops]
             # Reported, not gated (D-028).
-            if LINUX:
+            if not costs:
+                print("Cost of one pop-out: INVALID, no launch had a clean baseline window")
+            elif LINUX:
                 print(f"Cost of one pop-out (private PSS, not gated): median {median(costs):.1f} MiB (min {min(costs):.1f} MiB, max {max(costs):.1f} MiB); "
                       f"PSS {median([p['delta']['pss'] for p in pops]):.1f} MiB, RSS {median([p['delta']['rss'] for p in pops]):.1f} MiB"
                       + (f", GPU resident {median([p['delta']['gpuResident'] for p in pops]):.1f} MiB" if all('gpuResident' in p['delta'] for p in pops) else "")
@@ -493,7 +525,8 @@ def main() -> int:
             else:
                 print(f"Cost of one pop-out (phys_footprint of the app and its WebKit processes, not gated, D-028): "
                       f"median {median(costs):.1f} MiB (min {min(costs):.1f} MiB, max {max(costs):.1f} MiB) over {len(costs)} launches")
-            result.update(popout=pops, popoutCostMiB=median(costs))
+            result.update(popout=pops_all, popoutInvalidLaunches=len(invalid_pops),
+                          popoutCostMiB=median(costs) if costs else None)
 
         if "breakdown" in parts and LINUX:
             print("Breakdown of one idle launch at 30 s after TTI (MiB; `top` is each mapping's counted PSS):")
