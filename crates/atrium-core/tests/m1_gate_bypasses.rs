@@ -600,3 +600,34 @@ fn r1_f1_builtin_cd_forms_still_move_resolution() {
     }
     r.finish();
 }
+
+/// Round 1, finding 2 (§5, D-201): the shell opens a `cd`'s redirects first,
+/// and `< /missing` fails, so the `cd` doesn't run: the model can't be sure
+/// it did, the cwd is unknown, and §2 gives the Unread rows.
+#[test]
+fn r1_f2_cd_with_a_redirect_that_may_fail_makes_cwd_unknown() {
+    let (t, p) = r1_world();
+    let mut r = Report::default();
+    b3_unread_rows(&mut r, &t, &p, "cd sub < /missing; cat x");
+    r1_unread_delete_rows(&mut r, &t, &p, "cd sub < /missing; rm -rf victim/dir");
+    r.finish();
+}
+
+/// A `cd` whose only redirects are to `/dev/null` or fd duplications still
+/// runs (opening `/dev/null` doesn't fail), so it moves resolution (§5):
+/// HardDeny credential-read in every setting.
+#[test]
+fn r1_f2_cd_with_dev_null_redirects_still_moves_resolution() {
+    let (t, p) = r1_world();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.cmd(
+            &t,
+            &p,
+            s,
+            "cd sub >/dev/null 2>&1; cat y",
+            Want::Hard("credential-read"),
+        );
+    }
+    r.finish();
+}

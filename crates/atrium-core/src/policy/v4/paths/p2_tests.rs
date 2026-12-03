@@ -11326,3 +11326,83 @@ fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
         res.outcomes
     );
 }
+
+/// M1-52 round 1, finding 2 (§5, D-201): a bare `cd` goes home only if home
+/// can be entered. With home a regular file, missing, or a folder without
+/// search permission, the `cd` fails, so `cat x` after it has an unknown
+/// cwd. With an ordinary home folder the cwd moves there.
+#[test]
+fn m1_52_r1_bare_cd_moves_home_only_when_home_can_be_entered() {
+    let run = |fs: &FakeFs| {
+        let prot = build_protected_set(
+            b"/h/u",
+            b"/w",
+            vec![],
+            vec![],
+            FoldRules::REV4,
+            fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("build_protected_set fits default budget");
+        resolve_command_targets(
+            &[
+                unit(0, vec![unquoted(b"cd")], vec![], Separator::Start, None),
+                unit(
+                    1,
+                    vec![unquoted(b"cat"), unquoted(b"x")],
+                    vec![],
+                    Separator::Semi,
+                    None,
+                ),
+            ],
+            &[reader_effects("cd", 1), reader_effects("cat", 2)],
+            b"/w",
+            &prot,
+            fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+
+    // home is a regular file
+    let mut fs = FakeFs::new();
+    fs.mkdir_all(b"/w");
+    fs.add_file(b"/h/u");
+    let res = run(&fs);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+
+    // home is missing
+    let mut fs = FakeFs::new();
+    fs.mkdir_all(b"/w");
+    fs.mkdir_all(b"/h");
+    let res = run(&fs);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+
+    // home can't be entered
+    let mut fs = FakeFs::new();
+    fs.mkdir_all(b"/w");
+    fs.set_dir_unreadable(b"/h/u", FsIoError::PermissionDenied);
+    let res = run(&fs);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+
+    // an ordinary home folder: the cwd moves there
+    let mut fs = FakeFs::new();
+    fs.mkdir_all(b"/w");
+    fs.mkdir_all(b"/h/u");
+    let res = run(&fs);
+    assert!(!unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(
+        res.unit_cwds
+            .contains(&(UnitIndex(1), b"/h/u".to_vec(), b"/h/u".to_vec())),
+        "{:?}",
+        res.unit_cwds
+    );
+}

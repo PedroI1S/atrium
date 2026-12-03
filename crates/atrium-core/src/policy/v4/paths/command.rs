@@ -1359,6 +1359,17 @@ fn next_cwd_after_cd(
     {
         return Ok(CwdState::Unknown);
     }
+    // §5, D-201 (round 1, finding 2): the shell opens a `cd`'s redirects
+    // before running it, and if one fails (`cd sub < /missing`) the `cd`
+    // doesn't run. Only fd duplications and closes, and `/dev/null`, which
+    // always opens, leave the model sure the `cd` ran.
+    budget.charge(unit.redirects.len() as u64 + 1)?;
+    if unit.redirects.iter().any(|r| {
+        r.target()
+            .is_some_and(|t| t.literal_bytes() != b"/dev/null")
+    }) {
+        return Ok(CwdState::Unknown);
+    }
     let CwdState::Known(cur, cur_written) = current else {
         return Ok(CwdState::Unknown);
     };
@@ -1388,42 +1399,22 @@ fn next_cwd_after_cd(
             )?;
             match resolved.resolution {
                 TargetResolution::Resolved { canonical, .. } => {
-                    // Only move cwd when the destination is an existing directory
-                    // the user can enter; otherwise `cd` fails at runtime and later
-                    // units run in the prior directory, so treat cwd as Unknown
-                    // (fail closed). `stat` of `dir/.` needs search permission on
-                    // `dir`, as `chdir` does, so a folder that can't be entered
-                    // fails here too (§5, D-201; M1-52 B3).
-                    let sep = usize::from(canonical.last() != Some(&b'/'));
-                    budget.charge_alloc(canonical.len() + sep + 1)?;
-                    let mut enter = Vec::with_capacity(canonical.len() + sep + 1);
-                    enter.extend_from_slice(&canonical);
-                    if sep == 1 {
-                        enter.push(b'/');
-                    }
-                    enter.push(b'.');
-                    match resolver.stat(&enter, caps, budget) {
-                        Ok(md) if md.file_type == FileType::Dir => {
-                            Ok(CwdState::Known(canonical, written))
-                        }
-                        Ok(_)
-                        | Err(
-                            ResolveError::NotFound
-                            | ResolveError::Io(_)
-                            | ResolveError::CapReached(_),
-                        ) => Ok(CwdState::Unknown),
-                        Err(ResolveError::Exhausted(e)) => Err(e),
+                    if dir_enterable(&canonical, resolver, caps, budget)? {
+                        Ok(CwdState::Known(canonical, written))
+                    } else {
+                        Ok(CwdState::Unknown)
                     }
                 }
                 TargetResolution::Unread(_) => Ok(CwdState::Unknown),
             }
         }
         None => {
-            // Bare `cd` (or `cd -L` / `cd -P` / `cd --` with no positional operand) moves to `home`.
+            // Bare `cd` (or `cd -L` / `cd -P` / `cd --` with no positional operand)
+            // moves to `home`, if home can be entered (round 1, finding 2).
             let only_flags = unit.argv.len() == 1
                 || (eff.roles.len() == unit.argv.len()
                     && eff.roles[1..].iter().all(|r| *r == OperandRole::Flag));
-            if only_flags {
+            if only_flags && dir_enterable(&protected.home, resolver, caps, budget)? {
                 budget.charge_alloc(2 * protected.home.len())?;
                 Ok(CwdState::Known(
                     protected.home.clone(),
@@ -1433,6 +1424,35 @@ fn next_cwd_after_cd(
                 Ok(CwdState::Unknown)
             }
         }
+    }
+}
+
+/// Whether a `cd` into `dir` (a real path) succeeds: it is an existing
+/// directory the user can enter. Otherwise `cd` fails at runtime and later
+/// units run in the prior directory, so the caller makes the cwd unknown
+/// (fail closed). `stat` of `dir/.` needs search permission on `dir`, as
+/// `chdir` does, so a folder that can't be entered fails here too (§5,
+/// D-201; M1-52 B3 and round 1, finding 2).
+fn dir_enterable(
+    dir: &[u8],
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let sep = usize::from(dir.last() != Some(&b'/'));
+    budget.charge_alloc(dir.len() + sep + 1)?;
+    let mut enter = Vec::with_capacity(dir.len() + sep + 1);
+    enter.extend_from_slice(dir);
+    if sep == 1 {
+        enter.push(b'/');
+    }
+    enter.push(b'.');
+    match resolver.stat(&enter, caps, budget) {
+        Ok(md) => Ok(md.file_type == FileType::Dir),
+        Err(ResolveError::NotFound | ResolveError::Io(_) | ResolveError::CapReached(_)) => {
+            Ok(false)
+        }
+        Err(ResolveError::Exhausted(e)) => Err(e),
     }
 }
 
