@@ -6,9 +6,13 @@
 //! - [`peer`]: who is on the other end of a daemon socket connection (G2).
 //! - [`lifecycle`]: single instance, private runtime directory, detached
 //!   start, launchd/systemd "keep agents running".
+//! - [`process`]: process-wide state that needs `unsafe` (the daemon's
+//!   `PATH` at startup; with the `test-support` feature, a child's signal
+//!   dispositions for other crates' tests).
 
 pub mod lifecycle;
 pub mod peer;
+pub mod process;
 pub mod supervise;
 
 pub(crate) fn current_euid() -> u32 {

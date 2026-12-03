@@ -52,6 +52,9 @@ tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
 tempfile = "3"
+# `upgrade.rs`'s tests spawn children with default stop signals through
+# atrium-host's test helper (contract §2, D-061).
+atrium-host = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

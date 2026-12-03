@@ -15,6 +15,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
+[features]
+# Helpers for other crates' tests (`process::test_support`). Turned on only
+# as a dev-dependency feature (app/src-tauri), never in a shipped build.
+test-support = []
+
 # The one crate allowed to use `unsafe` (contract §2): every block has a
 # `// SAFETY:` comment and is reviewed by Claude and Argon.
 [lints.rust]
