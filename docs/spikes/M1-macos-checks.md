@@ -62,7 +62,7 @@ Run by the orchestrator on Pedro's MacBook Air (Apple M4, 16 GB) on `dev` @ `d38
 Gate: median < 400 ms and p90 < 450 ms (`ttiPass: true`). Load average 6.1 at the start, 9.9 at the end (the bench's own `perf` build ran first): read it as an upper bound. 16 Nov: 330.9 / 341.8.
 
 ## Idle memory (one window, 9 launches; first run) — pass
-Per-launch medians 83.5–89.7 MiB; the worst sample 149.6 MiB (launch 6, one 2 s spike; no run over 150 MB). Gate: < 150 MB.
+Per-launch medians 83.5–89.7 MiB (87.6–94.1 MB); the worst sample 149.6 MiB (156.9 MB, launch 6, one 2 s spike). Gate: every launch's median < 150 MB (10⁶ bytes; `startup_bench.py` converts MiB to MB before comparing). The script prints MiB; MB is given here beside it.
 
 ## Streaming (`stream_bench.py --runs 3`; 10 threads × 1000 tokens/s, 30 s)
 | Run | tokens/s | fps | frame p50 / p95 / p99 / max (ms) | over 16.7 ms (beyond 1 ms resolution) | long frames (> 1.5 intervals) | web content peak |

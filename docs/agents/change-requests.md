@@ -281,3 +281,15 @@ Non-blocking; a gap in the wire.
 **Why:** users carry skills and commands over from the CLIs they already use (`/design`, `/code-review`, their own). PLAN 3.2 already keeps each agent's skills working, but without a menu nobody knows what's available in a thread, and terminal-only commands typed into Atrium do nothing. This is part of the smooth move from the user's own tools that 3.22's welcome flow aims at.
 
 **Affected:** `atrium-agents` (the event enum, the Claude `init` reader, the Claude recorder's scrub and its fixtures, the Codex normalizer, later the `agy` and ACP adapters), `atrium-protocol` (the new event and its TS types), the composer and the model picker in the frontend. An M2 stage 2 item (D-195), alongside 3.22; Atrium's own commands in M5. Nothing in M1.
+
+## CR-23 — M1-47-codex-live-fixes (the worker's CR-1) — 2026-12-02
+
+**Logged, not decided** (the M1 gate review found it unlogged, D-200 m16). **MCP rule matching across providers.** Rules match `ToolCheck::name`. Claude names MCP tools `mcp__server__tool`; Codex is now `mcp:server/tool`, so one rule can't cover both, and the names are ambiguous when a server or tool name contains `/` or `__`. Proposal: a `RuleMatcher::Mcp { server, tool }` on `ToolSubject::Mcp`. **Affected:** `atrium-protocol`, `atrium-core` policy, the rules editor. Not needed for M1.
+
+## CR-24 — M1-47-codex-live-fixes (the worker's CR-2) — 2026-12-02
+
+**Logged, not decided** (D-200 m16). **Real MCP elicitations.** To answer form elicitations, `Question`/`QuestionAnswer` need typed fields (string, number, boolean, enum, required) or a raw-JSON answer; URL mode needs an "open URL and confirm" question. Until then Atrium declines them. **Affected:** `atrium-protocol`, both adapters, the question form. Not needed for M1.
+
+## CR-25 — M1-47-codex-live-fixes (the worker's CR-3) — 2026-12-02
+
+**Logged, not decided** (D-200 m16). **Async questions.** To show Codex's `delivery: "async"` questions as cards, the contract needs a question that isn't tied to a provider request and survives the turn's end, answered by a user message, plus live evidence of how Codex takes the answer (a next turn or `turn/steer`). Today they stay as text. **Affected:** `atrium-protocol`, the Codex adapter, the app. Not needed for M1.

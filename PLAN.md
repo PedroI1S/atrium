@@ -159,7 +159,7 @@ trait AgentAdapter {
 
 - **Home**: a built-in pseudo-workspace with cwd `~`. Threads here use the *read freely, approve changes* policy:
   - Claude: auto-allow Read/Grep/Glob plus an allowlist of read-only Bash commands; everything else → approval.
-  - Codex: `sandbox=read-only`, `approval_policy=on-request`.
+  - Codex: `sandbox=read-only`, `approval_policy=untrusted` (D-050, contract `m1.md` §9; the handshake check fails closed if Codex doesn't apply it).
 - **Workspace**: one or more root folders (multi-repo, like MonoCode), plus an `atrium.toml` (see 3.6–3.7) holding checks, worktree setup, preview, review and schedule settings.
 - **Thread**: a provider/model plus a location, either `Local{checkout|worktree}` or `Sandbox{vm}`. It also has a browser context, a port lease, an attention state, a parent thread (if delegated), a group (fan-out), a handoff note and links (branch, PR, backlog task).
 - **Turn**: one user→agent cycle. Before and after each turn a checkpoint is written to hidden refs at `refs/atrium/cp/<thread>/<turn>`. Revert restores both the files and the agent session (resume from the matching session point). Check results and evidence attach to the turn.

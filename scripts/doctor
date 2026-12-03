@@ -100,7 +100,8 @@ else
   echo "  ✗ policy   self-test failed (scripts/agy-policy.py)"
   failed=1
 fi
-if [[ -e .agents/hooks.json ]]; then
+# Worker worktrees carry the hook on purpose (scripts/agent-run installs it); only the main checkout must not.
+if [[ "$(git rev-parse --git-dir)" == "$(git rev-parse --git-common-dir)" && -e .agents/hooks.json ]]; then
   echo "  ✗ .agents/hooks.json exists in the main checkout: the worker policy would apply to your own agy sessions (D-006)"
   failed=1
 fi
