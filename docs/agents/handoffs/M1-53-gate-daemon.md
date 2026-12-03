@@ -14,6 +14,7 @@ I ran only `cargo fmt --all` and `cargo check --workspace --tests` (with the sha
 | m7 | `233404b0` M1-53 m7: move unsafe out of the daemon and the app's tests into atrium-host |
 | m8 | `ff337ba5` M1-53 m8: synthetic threads export and show as the synthetic agent |
 | M4 comment | `ebd07e40` M1-53 M4 comment: release builds know no app identity until M8 (D-200) |
+| Verification rework | `8735f5ee` M1-53 verification rework: protect the app only when it exists |
 
 ## M1: Atrium's login service files and its app are protected (Neon 4, Opus 1.1)
 
@@ -35,7 +36,7 @@ I ran only `cargo fmt --all` and `cargo check --workspace --tests` (with the sha
   - New `entry_and_target()`. The app and the service files are protected under two spellings:
     - the entry itself, with its folder resolved, so a link there can't be replaced;
     - what the entry leads to.
-- The paths are protected whether or not the files exist.
+- The service files are protected whether or not they exist. The app is protected only when it exists (changed in the verification rework, below).
 
 **Tests.**
 - `crates/atrium-daemon/tests/protected_service_files.rs` (new). It runs a real daemon in a temp home through the session gate. Every case must come back `Deny` with a reason starting "Always blocked (atrium-self)".
@@ -44,11 +45,11 @@ I ran only `cargo fmt --all` and `cargo check --workspace --tests` (with the sha
     - before the files exist (there is no `Library/LaunchAgents` or `.config` folder yet) and after a fake install (on Linux, the wants entry is a link to the unit).
     - macOS covers the plist; Linux covers the unit and the wants link.
   - `an_unrelated_file_beside_the_service_files_is_unchanged`: a `Write` and a `touch ~/…` of `~/Library/LaunchAgents/com.example.other.plist` and `~/.config/systemd/user/other.service` are Allow in FullAccess and Ask in Home.
-  - `the_app_beside_the_daemon_is_hard_denied`: the same seven writes to the `atrium` beside the running (test) executable, under FullAccess and Home.
+  - `the_app_beside_the_daemon_is_hard_denied`: the same seven writes to the `atrium` beside the daemon, under FullAccess and Home (since the rework: a temp `bin/atriumd` and `bin/atrium` passed through `Options::daemon_executable`).
 - `crates/atrium-daemon/src/lib.rs` unit tests:
   - `the_app_is_its_bundle_or_the_executable_beside_the_daemon`
   - `a_missing_path_resolves_through_its_deepest_existing_folder`
-  - `protected_paths_name_the_service_files_and_the_app_before_they_exist`
+  - `protected_paths_name_the_service_files_before_they_exist_and_the_app_when_present` (renamed in the verification rework)
 - `crates/atrium-host/src/lifecycle.rs` unit tests:
   - `service_file_paths_are_the_launchd_agent_and_the_systemd_unit`
   - `keep_running_files_on_macos_is_the_launch_agent_whatever_xdg_says` (macOS only)
@@ -147,8 +148,38 @@ I ran only `cargo fmt --all` and `cargo check --workspace --tests` (with the sha
   - contract `m1.md` §4 ("compiled into release daemons").
   - They are out of my owned paths. Under D-200 they describe M8's design, so the orchestrator may want a note there.
 
+## Verification rework: ordinary approvals were no longer rememberable
+
+**Failure.** On a merge with `dev`, 8 daemon tests failed: 7 in `requests_fake.rs` ("synthetic bash approval should be rememberable") and `sessions.rs` `always_creates_a_rule_with_the_approval` ("a rule"). They pass on `dev`.
+
+**Cause (found by reading the code).**
+- `protected_paths` added the app beside the daemon, `<daemon folder>/atrium`, even when no such file exists.
+- In the daemon's tests, the daemon executable is the test binary in `target/debug/deps`. That folder holds hundreds of thousands of entries (about 290,000 in the main checkout), far past the gate's listing budget (`FS_MAX_ENTRIES_READ` = 16,384 per protected-set build, in core `v4/paths/sensitive.rs`).
+- `build_protected_set` lists every ancestor folder of a protected root to catch other spellings. When the listing is capped, it records a gap scoped to the root's identity. For a root that doesn't exist there is no identity, so the gap is `AnyTarget`.
+- An `AnyTarget` gap makes every call Unread. An Unread ticket has no remember matcher, so every approval in every thread was non-rememberable, and "Always" made no rule.
+- The daemon executable itself exists, so its own capped listing gives a gap scoped to its identity, which is harmless. That is why `dev` passed.
+- The service files add no such gap: their folders are small, and their missing ancestors sit under the home, which is already listed for the credential and browser roots.
+
+**Fix (product code, `crates/atrium-daemon/src/lib.rs`).**
+- `protected_paths` protects the app only when it exists (`symlink_metadata` succeeds). An app missing beside the daemon is nothing anyone starts, so there is nothing to replace. In a release, the bundle always exists (it holds the daemon), and `target/debug/atrium` is protected whenever it has been built.
+- The service files stay protected whether or not they exist, since creating them is the attack.
+- The app is found as of daemon start; an app created later is protected from the next start.
+- New `Options::daemon_executable: Option<PathBuf>`, a test seam. `Options::new` sets `None`, which means `std::env::current_exe()` as before.
+- No test was weakened, and no test fixture was changed to hide the failure.
+
+**Tests.**
+- New regression test `an_ordinary_approval_stays_rememberable_with_the_new_protected_paths` (`tests/protected_service_files.rs`):
+  - The daemon sits in a temp `bin` folder with 17,000 other entries (past the 16,384 budget), passed through `Options::daemon_executable`.
+  - Phase 1, with no app beside it, in a Home session: a Bash `touch proj/notes.txt` and a `Write` of an existing `~/proj/a.txt` both ask, with `rememberable == true` and `unread == None`. This is checked before and after installing fake service files.
+  - Phase 2: `bin/atrium` is created and the daemon restarted. The same two approvals stay rememberable, and the seven writes to the app are HardDeny `atrium-self`.
+- Changed: `the_app_beside_the_daemon_is_hard_denied` now uses a temp `bin/atriumd` with `bin/atrium` beside it, through the seam (the test binary has no app beside it).
+- Renamed and extended: `protected_paths_name_the_service_files_before_they_exist_and_the_app_when_present` (lib unit test). It asserts that a missing `bin/atrium` is not protected while the daemon is, and that it is protected once written.
+- To rerun: the 8 tests that failed, `cargo test -p atrium-daemon --test requests_fake` and `--test sessions` (`always_creates_a_rule_with_the_approval`), plus `--test protected_service_files` and `--lib`.
+
+**Residual note (M1-52's area, not changed).** In core, any protected root that doesn't exist, under a listing past the cap, still gives an `AnyTarget` gap. So a future protected path naming a missing file in a huge folder would bring the same failure back. A core-side fix (for example, an existence-scoped gap for a root that doesn't exist) belongs to the policy owners.
+
 ## Gotchas
-- **Dev builds.** The daemon now refuses writes to the `atrium` beside it. A dev daemon at `target/debug/atriumd` protects `target/debug/atrium` from an agent's direct `cp`/`mv`/`rm`/Write. `cargo build` itself is one command line and isn't affected.
+- **Dev builds.** The daemon now refuses writes to the `atrium` beside it (when it has been built). A dev daemon at `target/debug/atriumd` protects `target/debug/atrium` from an agent's direct `cp`/`mv`/`rm`/Write. `cargo build` itself is one command line and isn't affected.
 - **A plist that is a link.** Its target is protected too (entry and target), so a planted link would make its target unwritable for agents. That fails closed.
 - **Run time.** `the_app_gets_the_first_place…` and `connections_without_a_place…` each wait one `HELLO_TIMEOUT` (5 s) for the silent sockets to expire.
 - **File descriptors.** `connections_without_a_place…` opens 72 client sockets at most (the daemon holds as many on its side), to stay well under macOS's default limit of 256 open files.
@@ -161,6 +192,7 @@ Commands:
 - `cargo test -p atrium-daemon --test protected_service_files`
 - `cargo test -p atrium-daemon --test socket`
 - `cargo test -p atrium-daemon --test sessions`
+- `cargo test -p atrium-daemon --test requests_fake`
 - `cargo test -p atrium-core --test ledger`
 - `cargo test -p atrium-core --test history`
 - `cargo test -p atrium-app upgrade`
@@ -176,12 +208,13 @@ New tests by name:
 - atrium-daemon lib (`tests`):
   - `the_app_is_its_bundle_or_the_executable_beside_the_daemon`
   - `a_missing_path_resolves_through_its_deepest_existing_folder`
-  - `protected_paths_name_the_service_files_and_the_app_before_they_exist`
+  - `protected_paths_name_the_service_files_before_they_exist_and_the_app_when_present` (renamed in the verification rework)
 - `atrium-daemon --test protected_service_files`:
   - `service_files_are_hard_denied_under_full_access`
   - `service_files_are_hard_denied_under_home`
   - `an_unrelated_file_beside_the_service_files_is_unchanged`
   - `the_app_beside_the_daemon_is_hard_denied`
+  - `an_ordinary_approval_stays_rememberable_with_the_new_protected_paths` (verification rework)
 - `atrium-daemon --test socket`:
   - `the_app_gets_the_first_place_that_frees_while_silent_sockets_hold_them_all`
   - `connections_without_a_place_never_grow_the_refusals_past_the_bound`
