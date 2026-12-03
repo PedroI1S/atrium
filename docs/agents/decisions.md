@@ -1355,3 +1355,8 @@ Both review the same snapshot, `dev` @ `c65f6d9a` (code identical to `d3864400`;
 4. **Linux reruns waived for M1 (exception to D-120):** M6's Linux §14 rows, m11's Linux runs and m12 (the KDE tray). The older Linux numbers stand for M1; they are rerun at M2 stage 1's gate. The macOS parts still run: `live_check.py` and `chat_check.py` on macOS, and the macOS pop-out number once M1-55 adds it.
 
 **Still open, for the driver later:** §14's "reported, not gated" rows (keystroke-to-paint p95, first launch after reboot) have no harness; and `spikes/` is deleted in the gate commit (contract §2, m17). **Dispatching the four tasks needs Pedro's go.**
+
+## D-201 — 2026-12-02 — Pedro: B3's `cd` reading; dispatch M1-52 to M1-55
+**Decided by Pedro (driver):** "Yes, confirm and dispatch".
+- **Rev 4 §5, "`cd`":** a `cd` only moves resolution when the model knows it runs and succeeds. A `cd` that may not run (after `&&` or `||`, in a pipeline, in the background) or may fail (its target is missing, isn't a folder, or can't be entered) is "any other `cd`": the cwd becomes unknown and later relative operands are Unread. No union of possible cwds in P2; §2's best-effort pass covers Unread parts. This is a reading of the existing text, not an amendment.
+- **Dispatch:** the four tasks of D-200 start now, each from `dev` @ `c4d15c3f` in its own worktree. They only write (D-123). To save disk, their `cargo check` runs share one build folder outside the worktrees (`../atrium-wt/.target-workers`), and M1-55's worktree links `app/node_modules` to the main checkout's. The orchestrator verifies each branch alone, then sends it to its reviewer.
