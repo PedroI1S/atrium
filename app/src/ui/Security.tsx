@@ -189,6 +189,16 @@ const LIMITS: { id: string; title: string; text: string }[] = [
     title: "Allowed code isn't contained",
     text: "Atrium checks the calls it sees before they run. What an allowed command then does (a build script started by an approved cargo test) runs with your access and isn't checked again. Only a sandbox limits that; Atrium's arrives in a later version.",
   },
+  {
+    id: "export-redaction",
+    title: "Exports hide secrets on a best-effort basis",
+    text: "When you export a session, Atrium hides the secrets it recognises: known token shapes (such as GitHub, OpenAI, Anthropic, AWS and Slack keys), credentials in headers and URLs, and values written next to a key name like TOKEN, SECRET or PASSWORD. It doesn't catch every secret. A password written in a sentence, or one that has been encoded, can stay in the export, so read an export before you share it.",
+  },
+  {
+    id: "agent-own-hooks",
+    title: "The agent's own hooks, plugins and rules run outside Atrium's checks",
+    text: "Atrium leaves a CLI's own hooks, plugins and Codex .rules turned on. They can run before a call or change it, and Atrium doesn't check what they do. A session's enforcement details name the ones Atrium found.",
+  },
 ];
 
 function KnownLimits() {

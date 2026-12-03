@@ -12,8 +12,11 @@ ATRIUM_BENCH=stream (app/src/stream-bench.ts), which starts 10 synthetic threads
 1,000 tokens/s each for 30 s, one token per event, shows one and holds the models of all ten.
 
 Per run it prints the app's frame statistics (requestAnimationFrame deltas: WebKitGTK gives a
-page no presentation timestamps) against the gate (at most 1 % of frames over 16.7 ms, p99 at
-most 33 ms), and the peak memory while it ran, sampled at 1 Hz: the web content process, and
+page no presentation timestamps) against the gate (at most 1 % of frames late, p99 at most
+33 ms). rAF timestamps are whole milliseconds, so on both platforms (D-111, D-196) "late" means
+over 1.5 refresh intervals, not over 16.7 ms; the raw share over 16.7 ms is printed beside it,
+labelled, and isn't the verdict. A run that isn't valid (window hidden, no frames) prints
+INVALID with the reason and no verdict. It also prints the peak memory while it ran, sampled at 1 Hz: the web content process, and
 the app with all its webview processes (D-040's private PSS on Linux, from `linuxmem.py`, with
 the GPU memory peak beside it; `phys_footprint` on macOS).
 
@@ -35,6 +38,24 @@ import startup_bench
 from startup_bench import LINUX, ROOT, footprint_mib, reports, stop_daemon, webkit_pids
 
 TIMEOUT_S = 180
+# Contract §14 as amended (D-111, D-196): rAF timestamps are whole milliseconds on both platforms,
+# so "over 16.7 ms" counts frames over 1.5 refresh intervals (the app's `longFramesPct`).
+GATE_LATE_PCT = 1.0
+GATE_P99_MS = 33
+
+
+def invalid_reason(report: dict) -> str | None:
+    """Why a run measured nothing usable (None if it is valid). Checked before any verdict."""
+    if report.get("hidden"):
+        return "the window was hidden"
+    if report.get("hiddenDuring"):
+        return "the window was hidden during the run"
+    if not report.get("frames"):
+        return "no animation frames were recorded"
+    frame = report.get("frameMs") or {}
+    if frame.get("p99") is None or report.get("longFramesPct") is None:
+        return "the frame statistics are missing"
+    return None
 
 
 def command_of(pid: int) -> str:
@@ -106,26 +127,37 @@ def main() -> int:
     app_path = ROOT / "target" / profile / "atrium"
     kind = "phys_footprint" if not LINUX else "private PSS, D-040"
     reports = []
+    invalid_runs = 0
     for run in range(1, args.runs + 1):
         report = one_run(app_path, run, args.mode)
         reports.append(report)
-        frame = report["frameMs"]
-        valid = not report["hidden"] and report["hiddenDuring"] == 0 and report["frames"] > 0
-        within = report["overGateFramePct"] <= 1.0 and frame["p99"] <= 33
+        frame = report.get("frameMs") or {}
+        invalid = invalid_reason(report)
         gpu = f", GPU resident peak {report['peakGpuResidentMiB']} MiB" if LINUX else ""
-        print(f"run {run}: {report['tokensPerSecond']} tokens/s over {report['seconds']} s, {report['fps']} fps, "
-              f"frame p50 {frame['p50']} / p95 {frame['p95']} / p99 {frame['p99']} / max {frame['max']} ms, "
-              f"{report['overGateFramePct']} % of {report['frames']} frames over 16.7 ms ({report.get('overGateBeyondResolutionPct')} % over it by more than the 1 ms timestamp resolution), "
-              f"{report['longFrames']} long frames ({report['longFramesPct']} %, over 1.5 refresh intervals; {report['droppedFrames']} updates dropped), "
-              f"web content peak {report['peakWebContentMiB']} MiB, app and webviews peak {report['peakAppAndWebviewsMiB']} MiB ({kind})"
-              f"{gpu}"
-              f"{'' if valid else '  INVALID: the window was hidden'}"
-              f"  -> {'within' if within else 'OVER'} the gate")
+        memory = (f"web content peak {report['peakWebContentMiB']} MiB, app and webviews peak "
+                  f"{report['peakAppAndWebviewsMiB']} MiB ({kind}){gpu}")
+        if invalid:
+            # No verdict from a run that didn't measure a visible window (and nothing here may crash).
+            print(f"run {run}: INVALID: {invalid}; no verdict. {memory}")
+            invalid_runs += 1
+        else:
+            late_pct = report["longFramesPct"]
+            within = late_pct <= GATE_LATE_PCT and frame["p99"] <= GATE_P99_MS
+            print(f"run {run}: {report['tokensPerSecond']} tokens/s over {report['seconds']} s, {report['fps']} fps, "
+                  f"frame p50 {frame['p50']} / p95 {frame['p95']} / p99 {frame['p99']} / max {frame['max']} ms, "
+                  f"verdict share: {late_pct} % of {report['frames']} frames over 1.5 refresh intervals "
+                  f"({report['longFrames']} frames; {report['droppedFrames']} updates dropped; gate {GATE_LATE_PCT} % and p99 {GATE_P99_MS} ms), "
+                  f"raw share, not the verdict: {report['overGateFramePct']} % over 16.7 ms "
+                  f"({report.get('overGateBeyondResolutionPct')} % over it by more than the 1 ms timestamp resolution), "
+                  f"{memory}"
+                  f"  -> {'within' if within else 'OVER'} the gate")
         print(f"        main-thread work while streaming: {json.dumps(report.get('work', {}))}")
         print(f"        frames: {json.dumps(report.get('frameWork', {}))}")
         print(f"        the same window idle, before the run: {json.dumps(report.get('idleFrames', {}))}")
         time.sleep(2)
-    print(json.dumps({"kind": "stream-bench", "profile": profile, "memory": kind, "runs": reports}))
+    if invalid_runs:
+        print(f"{invalid_runs} of {args.runs} runs were INVALID; run again with the window visible and uncovered")
+    print(json.dumps({"kind": "stream-bench", "profile": profile, "memory": kind, "invalidRuns": invalid_runs, "runs": reports}))
     return 0
 
 

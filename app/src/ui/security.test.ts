@@ -176,6 +176,9 @@ describe("Settings → Security (contract rev 4 §2, §9, §11 item 3; CR-12, CR
     const limitIds = Array.from(host.querySelectorAll<HTMLElement>('[data-atrium-part="known-limits"] .s-item')).map(
       (el) => el.dataset.id,
     );
-    expect(limitIds).toEqual(["git-config", "same-user", "no-isolation"]);
+    expect(limitIds).toEqual(["git-config", "same-user", "no-isolation", "export-redaction", "agent-own-hooks"]);
+    const limitsText = host.querySelector('[data-atrium-part="known-limits"]')?.textContent ?? "";
+    expect(limitsText).toContain("best-effort basis");
+    expect(limitsText).toContain("hooks, plugins and Codex .rules");
   });
 });
