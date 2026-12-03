@@ -711,9 +711,10 @@ fn evaluate_command(
 
     // 3b. Resolve `key=value` / `--flag=value` RHS path operands on modeled
     //     units (e.g. `dd if=link`, `cat --file=link`) at the unit's cwd so
-    //     symlinks to hard-deny targets behind `=` are caught on disk; only
-    //     `HardDenyHit` is promoted so ordinary non-path flag values
-    //     (`--color=auto`) never emit Unread. The values' canonical paths go
+    //     symlinks to hard-deny targets behind `=` are caught on disk; hits,
+    //     multiply-linked files and path-resolution doubts are kept, and
+    //     ordinary non-path flag values (`--color=auto`) name nothing, so
+    //     they never emit Unread. The values' canonical paths go
     //     on to `dev`'s checks that need them (`dd of=link` to a device;
     //     M1-52 B2).
     let mut value_paths: Vec<(UnitIndex, usize, Vec<u8>)> = Vec::new();
@@ -729,6 +730,7 @@ fn evaluate_command(
             fs_caps,
             budget,
             &mut outcome.parts,
+            &mut outcome.multiply_linked_file,
             &mut value_paths,
         )
     {
@@ -1181,6 +1183,7 @@ fn resolve_kv_hard_deny_aliases(
     fs_caps: &mut FsCaps,
     budget: &mut ComputeBudget,
     outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
     value_paths: &mut Vec<(UnitIndex, usize, Vec<u8>)>,
 ) -> Result<(), Exhausted> {
     use crate::policy::model::ByteProvenance;
@@ -1260,7 +1263,15 @@ fn resolve_kv_hard_deny_aliases(
                 fs_caps,
                 budget,
             )?;
-            if let TargetResolution::Resolved { canonical, .. } = &target.resolution {
+            if let TargetResolution::Resolved {
+                canonical,
+                multiply_linked,
+                ..
+            } = &target.resolution
+            {
+                // §1 step 4: a multiply-linked regular file named directly
+                // (round 1, finding 5)
+                *multiply_linked_file |= *multiply_linked;
                 budget.charge_alloc(canonical.len() + 48)?;
                 value_paths.push((u.index, argv_index, canonical.clone()));
             }
@@ -1275,8 +1286,21 @@ fn resolve_kv_hard_deny_aliases(
                 &mut found,
                 true,
             )?;
+            // Hits and the path-resolution doubts are kept (§1, §2, §3
+            // "Process-dependent paths", §5; round 1, finding 5): a value
+            // like `auto` in `--color=auto` names nothing, so it is Clear
+            // and none of these fires on it.
             for pr in found {
-                if matches!(pr.outcome, PartOutcome::HardDenyHit(_)) {
+                if matches!(
+                    pr.outcome,
+                    PartOutcome::HardDenyHit(_)
+                        | PartOutcome::StoreHit(_)
+                        | PartOutcome::Unread(
+                            UnreadReason::ProcessDependentPath { .. }
+                                | UnreadReason::UnresolvablePath { .. }
+                                | UnreadReason::WalkCapReached(_)
+                        )
+                ) {
                     push_charged(
                         outcomes,
                         PartResult {

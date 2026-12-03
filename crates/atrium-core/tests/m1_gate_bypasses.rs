@@ -721,3 +721,64 @@ fn r1_f4_writer_flag_value_to_ordinary_file_is_unchanged() {
     r.cmd(&t, &p, &full_access(), line, Want::Allow);
     r.finish();
 }
+
+/// `home/.pgpass` (a store that asks, CR-12) with `proj/sub/pglink` to it,
+/// `proj/data.txt` hard-linked as `proj/sub/hlink`, and an ordinary
+/// `proj/list.txt`.
+fn r1_store_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    t.write(".pgpass", "db:5432:*:me:secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    symlink(t.home.join(".pgpass"), p.join("sub/pglink")).unwrap();
+    std::fs::write(p.join("data.txt"), "data").unwrap();
+    std::fs::hard_link(p.join("data.txt"), p.join("sub/hlink")).unwrap();
+    std::fs::write(p.join("list.txt"), "a\0").unwrap();
+    (t, p)
+}
+
+/// Round 1, finding 5: a value's Store hit and doubts count like the
+/// operand's own.
+/// - `--files0-from=sub/./pglink` reads `~/.pgpass`, a Store hit (§1, §5):
+///   §2 gives Ask in Home, Allow under a covering `wc` rule (D-082), and
+///   Allow under FullAccess.
+/// - `--files0-from=/proc/self/environ` is a process-dependent path (§3),
+///   Unread: Ask in Home and under a `wc` rule, Allow\* under FullAccess
+///   (`dev` has no hit on it).
+/// - `--files0-from=sub/./hlink` names a multiply-linked regular file
+///   directly: Ask in every setting (§1 step 4).
+#[test]
+fn r1_f5_value_store_hits_and_doubts_are_kept() {
+    let (t, p) = r1_store_world();
+    let mut r = Report::default();
+    for line in [
+        "wc --files0-from=sub/./pglink",
+        "du --files0-from=sub/./pglink",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::Ask);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    let line = "wc --files0-from=sub/./pglink";
+    r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::Allow);
+    let line = "wc --files0-from=/proc/self/environ";
+    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::Ask);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, "wc --files0-from=sub/./hlink", Want::Ask);
+    }
+    r.finish();
+}
+
+/// Plain values stay Clear: `wc --files0-from=list.txt` (an ordinary file)
+/// and `ls --color=auto` (a value that names nothing) are read-only Home
+/// commands, so Home allows them (§2: "the preset").
+#[test]
+fn r1_f5_plain_values_stay_clear() {
+    let (t, p) = r1_store_world();
+    let mut r = Report::default();
+    for line in ["wc --files0-from=list.txt", "ls --color=auto"] {
+        r.cmd(&t, &p, &home(), line, Want::Allow);
+    }
+    r.finish();
+}
