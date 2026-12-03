@@ -120,3 +120,125 @@ cargo test -p atrium-agents --test consistency
 ```
 
 `an_unreadable_hooks_file_downgrades` and `managed_settings_folders_are_read_and_an_unreadable_one_is_not_inspected` skip their `0000`-permission part when run as root (root can read the file anyway); the rest of each test still runs.
+
+## Round 1 rework
+
+Sonnet's round 1 review (`docs/agents/reviews/M1-54-gate-adapters-round1.md`, at `9ceed9e5`) asked for changes. Findings 1–5 are fixed on this branch, one commit each; finding 6 (a live confirmation of `env_vars`) is the orchestrator's.
+
+### Finding 1 (major): broken requirements and project configs fail closed (`500cc47f`)
+
+**Cause.** In `codex/settings.rs` `inspect`, only `FileRole::Hooks` added `ExternalHooks` when a file was unreadable or invalid. A `requirements.toml` or project-layer `.codex/config.toml` that didn't parse, or that couldn't be read, was only `inspected: false`. `coverage_for` reads only the reasons, so the gated classes stayed ProviderGated although the file might declare `[hooks]` or `features.hooks`.
+
+**Fix.** Every role now adds `ExternalHooks` along with `inspected: false`:
+- a `config.toml` (any layer) or `requirements.toml` that doesn't parse ("… config doesn't parse (…): treated as hooks outside Atrium");
+- any inspected file that exists but can't be read (any error other than NotFound).
+
+The same holds for a plugins folder that exists but can't be listed (an extra, because a plugin can carry hooks).
+
+**Test.** `codex::settings::tests::broken_requirements_and_project_configs_fail_closed`. Each case asserts `external_hooks()` and `gated_classes_are_unknown`:
+- a malformed `system/requirements.toml` (source not inspected, no sha);
+- a folder at the `requirements.toml` path (unreadable);
+- a `0000` `requirements.toml` (skipped as root);
+- a malformed ancestor `proj/.codex/config.toml` with the cwd at `proj/sub` (a ProjectSettings source, not inspected);
+- a file where `.codex/plugins` should be.
+
+### Finding 2 (major): MCP env names that would reconfigure Codex are refused (`d88765b0`)
+
+**Cause.** `process_env` set the MCP servers' variables on the Codex child itself. So `HOME`, `PATH`, `CODEX_HOME`, `LD_PRELOAD` and the like changed Codex, while `build_descriptor` inspected the configuration of Atrium's own environment.
+
+**Fix.** `process_env(config, opts)` now takes the `CodexOptions`, and `start_session` calls it before the spawn (as before). It returns `AdapterError::Unsupported` for:
+- a name in `RESERVED_ENV_NAMES` or starting with one of `RESERVED_ENV_PREFIXES` (both public in `codex/adapter.rs`). Names are compared without case, because proxy variables are read in both cases;
+- a name the child already has with a different value:
+  - from `config.env`, which wins;
+  - otherwise inherited from Atrium's environment.
+
+  The same value is fine;
+- the existing refusals: a bad name, or two servers giving one name different values.
+
+The inherited environment comes through a new seam, `CodexOptions::inherited_env: Option<Vec<(String, String)>>`:
+- `None` (the default) reads this process's environment with `std::env::var`;
+- tests pass `Some(...)` and never touch the test process's environment;
+- its `Debug` prints names only.
+
+The `McpServer` doc comment in `lib.rs` says this.
+
+The reserved names, each with the reason it is reserved:
+
+| Name or prefix | Why |
+|---|---|
+| `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TMP`, `TEMP` | Where Codex finds programs, its home (`~/.codex`), who it runs as, the shell it runs commands with, and where it writes temporary files. |
+| `BASH_ENV`, `ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `IFS` | Shell startup files and parsing for the commands Codex runs, which inherit its environment. |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR` | Where Codex's model traffic goes, and which TLS roots it trusts. |
+| `RUST_LOG` | What Codex, a Rust binary, logs. |
+| `CODEX_*` | Codex's own settings. `CODEX_HOME` picks the folder the inspector reads. |
+| `OPENAI_*` | The API key and the base URL. |
+| `LD_*` | The Linux `ld.so` loader: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`. |
+| `DYLD_*` | The macOS `dyld` loader. |
+| `NODE_*` | The npm `codex` is a Node launcher, and `NODE_OPTIONS` can preload code. |
+| `XDG_*` | Configuration and cache folders. |
+| `GIT_*` | Codex runs `git` for the project root and status, and `GIT_DIR` or `GIT_CONFIG_*` would change what it runs. |
+
+**Tests** (`tests/codex_adapter.rs`; `opts()` now sets `inherited_env: Some(Vec::new())`):
+- `mcp_env_names_that_reconfigure_codex_refuse_the_start`. Each of these is refused with `Unsupported` before the spawn (`on_spawn` never fires, and the message carries no value): `HOME`, `CODEX_HOME`, `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `SHELL`, `BASH_ENV`, `TMPDIR`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `HTTPS_PROXY`, `https_proxy`, `SSL_CERT_FILE`, `NODE_OPTIONS`, `GIT_CONFIG_GLOBAL`, `XDG_CONFIG_HOME`, `RUST_LOG`, `Codex_Sandbox`.
+- `an_mcp_env_name_inherited_with_another_value_refuses_the_start`:
+  - an inherited `MCP_TOKEN=sk-parent` refuses an MCP value `sk-child`;
+  - the same value is accepted;
+  - a session `config.env` value wins over the inherited one.
+- Updated for the new signature: `conflicting_mcp_env_values_or_bad_names_refuse_the_start` and `mcp_env_values_never_reach_the_codex_argv`.
+
+### Finding 3 (minor): an unresolvable linked worktree fails closed (`9fb66a01`)
+
+**Cause.** `linked_worktree` returned `None` both for "not a worktree" and for "a `.git` file that can't be resolved". So the main checkout's `.codex/hooks.json` was skipped silently.
+
+**Fix.** `linked_worktree` now returns `Worktree::{NotLinked, Linked { root, main }, Unresolved(.git path)}`:
+
+- **NotLinked:**
+  - no `.git` above the cwd;
+  - a `.git` folder;
+  - a `.git` file whose git folder has no `commondir`: a submodule (`.git/modules/<name>`, `gitrepository-layout`);
+  - a worktree of a bare repository.
+- **Unresolved:**
+  - `.git` can't be stat'ed (other than NotFound), or is neither a file nor a folder;
+  - the `.git` file can't be read, or has no `gitdir:` line;
+  - the git folder isn't a folder;
+  - `commondir` can't be read (other than NotFound) or is empty;
+  - `commondir` doesn't canonicalize to a folder.
+
+`.git` is now followed through symlinks. For Unresolved, `inspect` records an `Other` source at the `.git` path (`inspected: false`, no sha) and `ExternalHooks`.
+
+**Test.** `codex::settings::tests::a_linked_worktree_that_cannot_be_resolved_downgrades`. There are five layouts, each with the cwd at `wt/src`: `no-gitdir-line`, `missing-gitdir`, `commondir-nowhere`, `commondir-unreadable` (a folder at `commondir`) and `commondir-empty`. Each asserts:
+- the `wt/.git` source is not inspected;
+- `ExternalHooks` is present;
+- the gated classes are Unknown.
+
+A submodule layout reports no sources and no reasons. `a_linked_worktree_reads_the_main_checkouts_hooks` still covers the resolved case.
+
+### Finding 4 (nit): no `EnforcementChanged` on unchanged turns (`3e5b2d73`)
+
+**Fix.** `a_hooks_file_added_between_turns_is_reported_before_the_next_turn` now asserts:
+- turn 1 has no `EnforcementChanged` at all (new helper `enforcement_changed`);
+- turn 2 has exactly one, and it comes before `TurnStarted`;
+- a third turn with nothing changed has a `TurnStarted` and no `EnforcementChanged`.
+
+The fake's `--version` and the handshake's `userAgent` both give 0.163.0, so the descriptor doesn't change at the handshake either.
+
+### Finding 5 (nit): `examples/codex-fake.rs` is outside the owned paths
+
+The brief's owned paths are `src/claude/`, `src/codex/`, the `McpServer` doc in `lib.rs`, and `tests/`. `crates/atrium-agents/examples/codex-fake.rs` is not among them. I changed it for the original M3 work (commit `94c0a183`): `FAKE_AUDIT_ENV=A,B` records those variables in `audit.json`, so `mcp_env_values_never_reach_the_codex_argv` can see what the child received. The coordinator accepted keeping it there for this task, so it stays. It is test-only: it changes nothing unless `FAKE_AUDIT_ENV` is set. Round 1 didn't touch it.
+
+### Round 1 tests to run
+
+```fish
+cargo test -p atrium-agents --lib codex::settings::tests::broken_requirements_and_project_configs_fail_closed
+cargo test -p atrium-agents --lib codex::settings::tests::a_linked_worktree_that_cannot_be_resolved_downgrades
+cargo test -p atrium-agents --lib codex::settings::tests
+cargo test -p atrium-agents --test codex_adapter mcp_env_names_that_reconfigure_codex_refuse_the_start
+cargo test -p atrium-agents --test codex_adapter an_mcp_env_name_inherited_with_another_value_refuses_the_start
+cargo test -p atrium-agents --test codex_adapter conflicting_mcp_env_values_or_bad_names_refuse_the_start
+cargo test -p atrium-agents --test codex_adapter mcp_env_values_never_reach_the_codex_argv
+cargo test -p atrium-agents --test codex_adapter a_hooks_file_added_between_turns_is_reported_before_the_next_turn
+```
+
+The full Definition of Done above still applies. The `0000` part of `broken_requirements_and_project_configs_fail_closed` is skipped when run as root.
+
+As before, I ran only `cargo fmt --all`, `cargo check --workspace --tests` and `cargo clippy -p atrium-agents --tests --examples -- -D warnings`, all clean, with `CARGO_TARGET_DIR=/Users/pedro/atrium-wt/.target-workers` and the changed sources touched first. None of the tests were run.
