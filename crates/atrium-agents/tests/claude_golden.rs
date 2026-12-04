@@ -582,7 +582,31 @@ fn startup_error_is_a_pre_session_failure() {
         &evs[0],
         AgentEvent::Error { fatal: true, message, .. } if message.contains("nonexistent-model-xyz")
     ));
-    assert!(matches!(&evs[1], AgentEvent::SessionEnded { .. }));
+    // Gate finding O2.4: the session ends with what Claude Code said (the
+    // recorded error `result` text), not a generic "provider error".
+    let recorded = lines("startup-error")
+        .iter()
+        .find_map(|l| match &l.input {
+            atrium_agents::AdapterInput::Stdout { line } => {
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                if v["type"] == "result" && v["is_error"] == true {
+                    v["result"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .expect("the recorded error result");
+    assert!(recorded.contains("nonexistent-model-xyz"), "{recorded}");
+    assert!(
+        matches!(
+            &evs[1],
+            AgentEvent::SessionEnded { exit_code: Some(1), reason: Some(r) } if *r == recorded
+        ),
+        "{:?}",
+        evs[1]
+    );
 }
 
 #[test]

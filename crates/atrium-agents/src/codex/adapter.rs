@@ -67,6 +67,13 @@ pub struct CodexOptions {
     pub withdraw_timeout: Option<Duration>,
     /// Override for the user config directory inspected for enforcement reporting.
     pub user_dir: Option<PathBuf>,
+    /// Override for the system Codex folder inspected for enforcement
+    /// reporting (`None` = `/etc/codex`). Tests point it at a temp folder.
+    pub system_dir: Option<PathBuf>,
+    /// The environment the Codex child inherits from Atrium, as
+    /// [`process_env`] checks it (`None` = this process's own). Tests set it
+    /// instead of changing their own environment.
+    pub inherited_env: Option<Vec<(String, String)>>,
     /// Optional fixture / telemetry tap receiving every raw [`AdapterInput`].
     pub tap: Option<InputTap>,
     /// Live probes only (`codex-record`): replaces the `approvalPolicy` that
@@ -89,6 +96,15 @@ impl std::fmt::Debug for CodexOptions {
             .field("startup_timeout", &self.startup_timeout)
             .field("withdraw_timeout", &self.withdraw_timeout)
             .field("user_dir", &self.user_dir)
+            .field("system_dir", &self.system_dir)
+            // Values can be credentials: names only.
+            .field(
+                "inherited_env",
+                &self
+                    .inherited_env
+                    .as_ref()
+                    .map(|env| env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()),
+            )
             .field("tap", &self.tap.as_ref().map(|_| ".."))
             .field("approval_policy", &self.approval_policy)
             .field("collaboration_mode", &self.collaboration_mode)
@@ -167,6 +183,186 @@ pub fn process_args(
     args.push("--listen".to_owned());
     args.push("stdio://".to_owned());
     Ok(args)
+}
+
+/// The variables the Codex child gets on top of `config.env`: every MCP
+/// server's `env`, by name and value (gate finding N7).
+///
+/// MCP `env` values can be credentials, and a process's argv is readable by
+/// other local users (`ps`, `/proc/<pid>/cmdline`), so they never go on
+/// Codex's command line. [`process_args`] names them in
+/// `mcp_servers.<name>.env_vars` instead, which Codex documents as
+/// "additional environment variables to whitelist for an MCP stdio server"
+/// (Codex configuration reference), and Codex forwards each one from its
+/// own environment to the server. A child's environment is readable only by
+/// its own user.
+///
+/// The values are set on Codex itself, so the start is refused
+/// (`AdapterError::Unsupported`, before anything is spawned) when a name
+/// would change how Codex, its loader or the commands it runs behave, or
+/// would make Codex read other configuration than the inspected one
+/// ([`RESERVED_ENV_NAMES`], [`RESERVED_ENV_PREFIXES`]; round 1, finding 2).
+///
+/// A variable reaches the server under its own name, so the start is also
+/// refused when two servers (or one server twice) give the same name
+/// different values, or when the child would already have the name with a
+/// different value: from `config.env`, or else inherited from Atrium's own
+/// environment (`opts.inherited_env`, `None` = this process's).
+pub fn process_env(
+    config: &SessionConfig,
+    opts: &CodexOptions,
+) -> Result<Vec<(String, String)>, AdapterError> {
+    let inherited = |name: &str| -> Option<String> {
+        match &opts.inherited_env {
+            Some(env) => env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone()),
+            None => std::env::var(name).ok(),
+        }
+    };
+    let mut out: BTreeMap<&str, &str> = BTreeMap::new();
+    for server in &config.mcp_servers {
+        for (name, value) in &server.env {
+            validate_env_name(&server.name, name)?;
+            if is_reserved_env_name(name) {
+                return Err(AdapterError::Unsupported(format!(
+                    "MCP server '{}' sets the variable {name}, which would change how Codex \
+                     itself runs or what configuration it reads; Codex forwards MCP variables \
+                     from its own environment, so Atrium can't set it for the server alone. \
+                     Give the server this value under another variable name (for example \
+                     MY_SERVER_API_KEY) and have the server read that one",
+                    server.name
+                )));
+            }
+            if let Some(earlier) = out.get(name.as_str())
+                && earlier != value
+            {
+                return Err(AdapterError::Unsupported(format!(
+                    "MCP server '{}' sets the variable {name}, which another MCP server sets \
+                     to a different value; Codex forwards a variable to MCP servers under its \
+                     own name",
+                    server.name
+                )));
+            }
+            let session = config
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone());
+            let child = session.or_else(|| inherited(name));
+            if child.is_some_and(|v| v != *value) {
+                return Err(AdapterError::Unsupported(format!(
+                    "MCP server '{}' sets the variable {name}, which Codex already gets with a \
+                     different value from the session's or Atrium's environment",
+                    server.name
+                )));
+            }
+            out.insert(name.as_str(), value.as_str());
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect())
+}
+
+/// Names an MCP server may not set through Codex's environment (compared
+/// without case: proxy variables are read in both cases).
+///
+/// - `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TMP`, `TEMP`:
+///   where Codex finds programs, its home (`~/.codex`), who it runs as, the
+///   shell it runs commands with, where it writes temporary files.
+/// - `BASH_ENV`, `ENV`, `ZDOTDIR`, `PROMPT_COMMAND`, `IFS`: shell startup
+///   files and parsing for the commands Codex runs, which inherit its
+///   environment.
+/// - `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`,
+///   `SSL_CERT_DIR`: where Codex's model traffic goes and which TLS roots it
+///   trusts.
+/// - `RUST_LOG`: what Codex (a Rust binary) logs, and where secrets could end up.
+/// - The npm-installed `codex` is a Node launcher, so the Node variables
+///   that load code, change TLS trust or reroute traffic (Node's CLI
+///   documentation, "Environment variables"), by exact name, as other
+///   `NODE_*` names such as `NODE_ENV` are ordinary server settings (round
+///   2, finding 1):
+///   - `NODE_OPTIONS` (`--require`/`--import` preload code), `NODE_PATH`
+///     (where modules load from), `NODE_REPL_EXTERNAL_MODULE` (a module
+///     loaded in place of the REPL), `NODE_COMPILE_CACHE` (a folder Node
+///     loads previously compiled module code from; round 3);
+///   - `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
+///     `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF` (an OpenSSL configuration file
+///     Node loads at startup): which TLS roots Node trusts and how;
+///   - `NODE_USE_ENV_PROXY`: Node routes its requests through the proxy
+///     variables.
+pub const RESERVED_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "IFS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "RUST_LOG",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_REPL_EXTERNAL_MODULE",
+    "NODE_COMPILE_CACHE",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_USE_SYSTEM_CA",
+    "OPENSSL_CONF",
+    "NODE_USE_ENV_PROXY",
+];
+
+/// Prefixes an MCP server's variable names may not start with:
+/// - `CODEX_`: Codex's own settings (`CODEX_HOME` picks the configuration
+///   folder the inspector reads);
+/// - `OPENAI_`: Codex's API key and base URL;
+/// - `LD_` (Linux `ld.so`: `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`) and
+///   `DYLD_` (macOS `dyld`): code the loader injects into Codex;
+/// - `XDG_`: configuration and cache folders;
+/// - `GIT_`: Codex runs `git` for the project root and status, and
+///   `GIT_CONFIG_*`, `GIT_DIR` and the like change what it runs.
+///
+/// The Node variables are exact names in [`RESERVED_ENV_NAMES`], not a
+/// `NODE_` prefix (round 2, finding 1).
+pub const RESERVED_ENV_PREFIXES: &[&str] = &["CODEX_", "OPENAI_", "LD_", "DYLD_", "XDG_", "GIT_"];
+
+fn is_reserved_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    RESERVED_ENV_NAMES.contains(&upper.as_str())
+        || RESERVED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
+}
+
+/// An MCP `env` name Codex can forward: a portable shell variable name.
+fn validate_env_name(server: &str, name: &str) -> Result<(), AdapterError> {
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(AdapterError::Unsupported(format!(
+            "MCP server '{server}' has an environment variable name Codex can't forward \
+             ('{name}'): only ASCII letters, digits and '_', not starting with a digit"
+        )))
+    }
 }
 
 fn expected_thread_policy(permissions: PermissionPolicy) -> (&'static str, &'static str) {
@@ -292,22 +488,25 @@ fn append_mcp_overrides(args: &mut Vec<String>, server: &McpServer) -> Result<()
         "{prefix}.command={}",
         toml_literal(&command.as_ref())?
     ));
+    // `args` stay on the command line: Codex reads per-session MCP servers
+    // only from `-c` overrides (no per-session config file), so `McpServer`
+    // documents that `args` must not hold secrets.
     if !server.args.is_empty() {
         args.push("-c".into());
         args.push(format!("{prefix}.args={}", toml_literal(&server.args)?));
     }
+    // `env`: names only. The values go into the child's environment
+    // (`process_env`), never into argv (gate finding N7).
     if !server.env.is_empty() {
-        let env_map: BTreeMap<&str, &str> = server
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let mut pairs = Vec::with_capacity(env_map.len());
-        for (k, v) in env_map {
-            pairs.push(format!("{} = {}", toml_literal(&k)?, toml_literal(&v)?));
+        let mut names: Vec<&str> = Vec::with_capacity(server.env.len());
+        for (k, _) in &server.env {
+            validate_env_name(&server.name, k)?;
+            names.push(k.as_str());
         }
+        names.sort_unstable();
+        names.dedup();
         args.push("-c".into());
-        args.push(format!("{prefix}.env={{ {} }}", pairs.join(", ")));
+        args.push(format!("{prefix}.env_vars={}", toml_literal(&names)?));
     }
     Ok(())
 }
@@ -371,6 +570,7 @@ fn build_descriptor(
         profile: opts.profile.as_deref(),
         args: &opts.extra_args,
         user_dir: user_dir_str.as_deref(),
+        system_dir: opts.system_dir.as_deref(),
     });
     let facts = launch_facts(config, opts, &inspect);
     let mut reasons = inspect.reasons;
@@ -594,6 +794,7 @@ async fn start_session(
 
     let program = resolve_program(&config);
     let args = process_args(&config, &options)?;
+    let mcp_env = process_env(&config, &options)?;
     let initial_version = probe_version(&program, &config.env).await;
     let initial_descriptor = build_descriptor(&config, &options, initial_version.clone(), false);
 
@@ -604,6 +805,10 @@ async fn start_session(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in &config.env {
+        cmd.env(k, v);
+    }
+    // MCP `env` values, forwarded by name through `env_vars` (never argv).
+    for (k, v) in &mcp_env {
         cmd.env(k, v);
     }
 
@@ -2016,6 +2221,9 @@ impl Driver {
         let Some(thread_id) = self.norm.native_session_id().map(str::to_owned) else {
             return;
         };
+        // A config, `hooks.json`, `.rules` file or plugin may have changed
+        // since the last turn (gate finding N6).
+        self.refresh_enforcement();
         self.turn_seq += 1;
         let model = self
             .config
@@ -2282,7 +2490,18 @@ impl Driver {
             return;
         }
         self.gate_failed = true;
-        let updated = build_descriptor(&self.config, &self.options, self.cli_version.clone(), true);
+        self.refresh_enforcement();
+    }
+
+    /// Re-inspects the configuration sources and emits `EnforcementChanged`
+    /// when the descriptor differs from the last one sent.
+    fn refresh_enforcement(&mut self) {
+        let updated = build_descriptor(
+            &self.config,
+            &self.options,
+            self.cli_version.clone(),
+            self.gate_failed,
+        );
         if updated != self.descriptor {
             self.descriptor = updated.clone();
             self.feed(AdapterInput::Enforcement {

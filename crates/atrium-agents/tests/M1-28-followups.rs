@@ -581,6 +581,7 @@ for line in sys.stdin:
         on_spawn: None,
     };
     let opts = CodexOptions {
+        system_dir: Some(user_dir.join("no-system")),
         user_dir: Some(user_dir),
         ..CodexOptions::default()
     };
@@ -972,6 +973,7 @@ for line in sys.stdin:
         on_spawn: None,
     };
     let opts = CodexOptions {
+        system_dir: Some(user_dir.join("no-system")),
         user_dir: Some(user_dir),
         ..CodexOptions::default()
     };
@@ -1405,6 +1407,7 @@ for line in sys.stdin:
         on_spawn: None,
     };
     let opts = CodexOptions {
+        system_dir: Some(user_dir.join("no-system")),
         user_dir: Some(user_dir),
         ..CodexOptions::default()
     };
@@ -1948,6 +1951,7 @@ for line in sys.stdin:
         on_spawn: None,
     };
     let opts = CodexOptions {
+        system_dir: Some(user_dir.join("no-system")),
         user_dir: Some(user_dir),
         ..CodexOptions::default()
     };
@@ -2506,6 +2510,7 @@ for line in sys.stdin:
         on_spawn: None,
     };
     let opts = CodexOptions {
+        system_dir: Some(user_dir.join("no-system")),
         user_dir: Some(user_dir),
         withdraw_timeout: Some(Duration::from_millis(20)),
         ..CodexOptions::default()

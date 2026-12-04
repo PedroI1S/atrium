@@ -385,6 +385,7 @@ fn codex_config(dir: &Path, mode: &str, gate: Arc<dyn ToolGate>) -> SessionConfi
 fn codex_opts(dir: &Path) -> CodexOptions {
     CodexOptions {
         user_dir: Some(dir.join("empty-codex-home")),
+        system_dir: Some(dir.join("empty-codex-system")),
         ..CodexOptions::default()
     }
 }

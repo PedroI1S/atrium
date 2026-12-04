@@ -6,7 +6,9 @@ pub mod recording;
 pub mod settings;
 pub mod tools;
 
-pub use adapter::{CodexAdapter, CodexOptions, TESTED_VERSIONS, process_args, thread_params};
+pub use adapter::{
+    CodexAdapter, CodexOptions, TESTED_VERSIONS, process_args, process_env, thread_params,
+};
 pub use normalizer::CodexNormalizer;
 pub use tools::{
     approval_request, extract_command_line, file_change_kind, file_change_paths, find_mcp_call,

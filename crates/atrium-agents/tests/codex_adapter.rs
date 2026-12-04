@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use atrium_agents::codex::{CodexAdapter, CodexOptions};
+use atrium_agents::codex::{CodexAdapter, CodexOptions, process_args, process_env};
 use atrium_agents::{
     AdapterError, AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, GateDecision,
     MAX_QUEUED_MESSAGES, McpServer, PermissionPolicy, SHUTDOWN_GRACE, Session, SessionConfig,
@@ -149,6 +149,10 @@ fn config(dir: &Path, mode: &str, gate: Arc<dyn ToolGate>) -> SessionConfig {
 fn opts(dir: &Path) -> CodexOptions {
     CodexOptions {
         user_dir: Some(dir.join("empty-codex-home")),
+        system_dir: Some(dir.join("empty-codex-system")),
+        // `process_env` checks MCP variables against this, not the test
+        // runner's own environment.
+        inherited_env: Some(Vec::new()),
         ..CodexOptions::default()
     }
 }
@@ -497,6 +501,7 @@ async fn config_becomes_cli_arguments_and_thread_params() {
             args: vec!["--stdio".into()],
             env: vec![("API_KEY".into(), "secret".into())],
         });
+        cfg.env.push(("FAKE_AUDIT_ENV".into(), "API_KEY".into()));
         let mut options = opts(&dir);
         options.profile = Some("work".into());
 
@@ -521,6 +526,15 @@ async fn config_becomes_cli_arguments_and_thread_params() {
             .collect();
         assert!(args.windows(2).any(|w| w == ["-p", "work"]));
         assert!(args.iter().any(|a| a.contains("mcp_servers.docs.command=")));
+        // Gate finding N7: the MCP env value never reaches argv; Codex is
+        // told the name and reads the value from its own environment.
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-c", r#"mcp_servers.docs.env_vars=["API_KEY"]"#]),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a.contains("secret")), "{args:?}");
+        assert_eq!(audit["env"]["API_KEY"], "secret");
         assert!(
             args.windows(3)
                 .any(|w| w == ["app-server", "--listen", "stdio://"])
@@ -992,6 +1006,324 @@ async fn enforcement_inspects_user_dir_and_untested_version() {
             .iter()
             .any(|s| s.kind == ConfigSourceKind::UserSettings && s.inspected)
     );
+
+    let _ = shutdown(session).await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn mcp(name: &str, env: &[(&str, &str)]) -> McpServer {
+    McpServer {
+        name: name.into(),
+        command: PathBuf::from("/bin/mcp"),
+        args: Vec::new(),
+        env: env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    }
+}
+
+/// Gate finding N7: `McpServer { env: [("API_KEY", "sk-secret")] }` used to
+/// put `mcp_servers.svc.env={ "API_KEY" = "sk-secret" }` in Codex's argv.
+#[test]
+fn mcp_env_values_never_reach_the_codex_argv() {
+    let dir = scratch("mcp-env-argv");
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![
+        mcp("svc", &[("API_KEY", "sk-secret"), ("OTHER", "sk-other")]),
+        mcp("two", &[("API_KEY", "sk-secret")]),
+    ];
+    let args = process_args(&cfg, &opts(&dir)).unwrap();
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains("sk-secret") || a.contains("sk-other")),
+        "{args:?}"
+    );
+    assert!(!args.iter().any(|a| a.contains(".env=")), "{args:?}");
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-c", r#"mcp_servers.svc.env_vars=["API_KEY", "OTHER"]"#]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-c", r#"mcp_servers.two.env_vars=["API_KEY"]"#]),
+        "{args:?}"
+    );
+    assert_eq!(
+        process_env(&cfg, &opts(&dir)).unwrap(),
+        vec![
+            ("API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("OTHER".to_owned(), "sk-other".to_owned()),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Codex forwards a variable under its own name, so two values for one name
+/// can't both reach their servers: the start is refused before anything is
+/// spawned, rather than one server getting the other's credential.
+#[tokio::test]
+async fn conflicting_mcp_env_values_or_bad_names_refuse_the_start() {
+    let dir = scratch("mcp-env-conflict");
+    let cases: Vec<Vec<McpServer>> = vec![
+        vec![
+            mcp("a", &[("TOKEN", "sk-one")]),
+            mcp("b", &[("TOKEN", "sk-two")]),
+        ],
+        vec![mcp("a", &[("TOKEN", "sk-one"), ("TOKEN", "sk-two")])],
+        // Already in the session's environment with another value.
+        vec![mcp("a", &[("FAKE_MODE", "sk-other")])],
+        vec![mcp("a", &[("BAD=NAME", "sk-x")])],
+        vec![mcp("a", &[("1ABC", "sk-x")])],
+        vec![mcp("a", &[("", "sk-x")])],
+    ];
+    for servers in cases {
+        assert_start_refused(&dir, servers, opts(&dir)).await;
+    }
+    // The same value twice is one variable, and is fine.
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![
+        mcp("a", &[("TOKEN", "sk-one")]),
+        mcp("b", &[("TOKEN", "sk-one")]),
+    ];
+    assert_eq!(
+        process_env(&cfg, &opts(&dir)).unwrap(),
+        vec![("TOKEN".to_owned(), "sk-one".to_owned())]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Starting with `servers` fails with `Unsupported`, names no value, and
+/// spawns nothing.
+async fn assert_start_refused(dir: &Path, servers: Vec<McpServer>, options: CodexOptions) {
+    let mut cfg = config(dir, "simple", allow());
+    cfg.mcp_servers = servers.clone();
+    let spawned = Arc::new(AtomicBool::new(false));
+    let sp = spawned.clone();
+    cfg.on_spawn = Some(Arc::new(move |_| sp.store(true, Ordering::Release)));
+    match CodexAdapter::with_options(options)
+        .start(cfg, Transport::Local)
+        .await
+    {
+        Err(AdapterError::Unsupported(msg)) => {
+            assert!(!msg.contains("sk-"), "a value in the error: {msg}");
+        }
+        Err(other) => panic!("{servers:?}: {other:?}"),
+        Ok(_) => panic!("{servers:?}: started"),
+    }
+    assert!(!spawned.load(Ordering::Acquire), "{servers:?}");
+}
+
+/// Round 1, finding 2: MCP values are set on the Codex process, so a name
+/// that would reconfigure Codex itself (its home, `CODEX_HOME`, `PATH`, the
+/// loader, its API endpoint, proxies, git) is refused before the spawn.
+#[tokio::test]
+async fn mcp_env_names_that_reconfigure_codex_refuse_the_start() {
+    let dir = scratch("mcp-env-reserved");
+    for name in [
+        "HOME",
+        "CODEX_HOME",
+        "PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "SHELL",
+        "BASH_ENV",
+        "TMPDIR",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_KEY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "SSL_CERT_FILE",
+        "NODE_OPTIONS",
+        "GIT_CONFIG_GLOBAL",
+        "XDG_CONFIG_HOME",
+        "RUST_LOG",
+        "Codex_Sandbox",
+    ] {
+        assert_start_refused(&dir, vec![mcp("a", &[(name, "sk-reserved")])], opts(&dir)).await;
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Round 2, finding 1: Node variables are reserved by exact name, not by a
+/// `NODE_` prefix. The ones Node's CLI documentation lists as loading code
+/// (`NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, and
+/// `NODE_COMPILE_CACHE` from round 3), changing TLS
+/// trust (`NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`,
+/// `NODE_USE_SYSTEM_CA`, `OPENSSL_CONF`) or rerouting traffic
+/// (`NODE_USE_ENV_PROXY`) are refused; `NODE_ENV`, an ordinary setting for
+/// Node MCP servers, is accepted.
+#[tokio::test]
+async fn node_env_is_accepted_but_node_variables_that_load_code_are_refused() {
+    let dir = scratch("mcp-env-node");
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![mcp("a", &[("NODE_ENV", "production")])];
+    assert_eq!(
+        process_env(&cfg, &opts(&dir)).unwrap(),
+        vec![("NODE_ENV".to_owned(), "production".to_owned())]
+    );
+    for name in [
+        "NODE_OPTIONS",
+        "node_options",
+        "NODE_PATH",
+        "NODE_REPL_EXTERNAL_MODULE",
+        "NODE_COMPILE_CACHE",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "NODE_USE_SYSTEM_CA",
+        "OPENSSL_CONF",
+        "NODE_USE_ENV_PROXY",
+    ] {
+        assert_start_refused(&dir, vec![mcp("a", &[(name, "sk-reserved")])], opts(&dir)).await;
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Round 2, finding 2: the reserved-name refusal says how to get the value
+/// to the server anyway (another variable name the server reads), and
+/// still names no value.
+#[test]
+fn a_reserved_name_refusal_offers_another_variable_name() {
+    let dir = scratch("mcp-env-way-out");
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![mcp("srv", &[("OPENAI_API_KEY", "sk-server-key")])];
+    let Err(AdapterError::Unsupported(msg)) = process_env(&cfg, &opts(&dir)) else {
+        panic!("OPENAI_API_KEY was not refused");
+    };
+    assert!(msg.contains("OPENAI_API_KEY"), "{msg}");
+    assert!(msg.contains("another variable name"), "{msg}");
+    assert!(msg.contains("MY_SERVER_API_KEY"), "{msg}");
+    assert!(
+        !msg.contains("sk-server-key"),
+        "a value in the error: {msg}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Round 1, finding 2: a name Codex already inherits from Atrium with a
+/// different value is refused; with the same value it's fine. The inherited
+/// environment comes through `CodexOptions::inherited_env`, never by
+/// changing the test process's own.
+#[tokio::test]
+async fn an_mcp_env_name_inherited_with_another_value_refuses_the_start() {
+    let dir = scratch("mcp-env-inherited");
+    let mut options = opts(&dir);
+    options.inherited_env = Some(vec![("MCP_TOKEN".into(), "sk-parent".into())]);
+    assert_start_refused(
+        &dir,
+        vec![mcp("a", &[("MCP_TOKEN", "sk-child")])],
+        options.clone(),
+    )
+    .await;
+
+    let mut cfg = config(&dir, "simple", allow());
+    cfg.mcp_servers = vec![mcp("a", &[("MCP_TOKEN", "sk-parent")])];
+    assert_eq!(
+        process_env(&cfg, &options).unwrap(),
+        vec![("MCP_TOKEN".to_owned(), "sk-parent".to_owned())]
+    );
+    // The session's own value wins over the inherited one, as in the child.
+    cfg.env.push(("MCP_TOKEN".into(), "sk-session".into()));
+    cfg.mcp_servers = vec![mcp("a", &[("MCP_TOKEN", "sk-session")])];
+    assert!(process_env(&cfg, &options).is_ok());
+    cfg.mcp_servers = vec![mcp("a", &[("MCP_TOKEN", "sk-parent")])];
+    assert!(matches!(
+        process_env(&cfg, &options),
+        Err(AdapterError::Unsupported(_))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn enforcement_changed(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::EnforcementChanged { .. })
+}
+
+fn hooks_change(e: &AgentEvent) -> bool {
+    matches!(
+        e,
+        AgentEvent::EnforcementChanged { enforcement }
+            if enforcement.reasons.iter().any(|r| r.code == ReasonCode::ExternalHooks)
+    )
+}
+
+/// Gate finding N6: Codex re-reads its hooks for each turn, so a hooks file
+/// added between two turns is reported before the second turn starts.
+#[tokio::test]
+async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
+    let dir = scratch("hooks-between-turns");
+    let mut session = CodexAdapter::with_options(opts(&dir))
+        .start(config(&dir, "simple", allow()), Transport::Local)
+        .await
+        .unwrap();
+    assert!(
+        !session
+            .descriptor
+            .reasons
+            .iter()
+            .any(|r| r.code == ReasonCode::ExternalHooks)
+    );
+    session.commands.send(say("hello")).await.unwrap();
+    let first = next_matching(&mut session, 5, |e| {
+        matches!(e, AgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    // Nothing changed since the start: no EnforcementChanged at all
+    // (round 1, finding 4).
+    assert!(!first.iter().any(enforcement_changed), "{first:#?}");
+
+    // The shape the x3-hooks probe wrote to `$CODEX_HOME/hooks.json`.
+    fs::write(
+        dir.join("empty-codex-home").join("hooks.json"),
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
+    )
+    .unwrap();
+    session.commands.send(say("again")).await.unwrap();
+    let second = next_matching(&mut session, 5, |e| {
+        matches!(e, AgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    let changed = second
+        .iter()
+        .position(hooks_change)
+        .unwrap_or_else(|| panic!("no EnforcementChanged: {second:#?}"));
+    let started = second
+        .iter()
+        .position(|e| matches!(e, AgentEvent::TurnStarted { .. }))
+        .unwrap_or_else(|| panic!("no TurnStarted: {second:#?}"));
+    assert!(changed < started, "{second:#?}");
+    let AgentEvent::EnforcementChanged { enforcement } = &second[changed] else {
+        unreachable!()
+    };
+    assert_eq!(enforcement.level, EnforcementLevel::Partial);
+    assert!(
+        enforcement
+            .config_sources
+            .iter()
+            .any(|s| s.kind == ConfigSourceKind::Hooks && s.inspected)
+    );
+    assert_eq!(
+        second.iter().filter(|e| enforcement_changed(e)).count(),
+        1,
+        "{second:#?}"
+    );
+
+    // A third turn with nothing changed since the second reports nothing
+    // new (round 1, finding 4).
+    session.commands.send(say("once more")).await.unwrap();
+    let third = next_matching(&mut session, 5, |e| {
+        matches!(e, AgentEvent::TurnCompleted { .. })
+    })
+    .await;
+    assert!(
+        third
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnStarted { .. })),
+        "{third:#?}"
+    );
+    assert!(!third.iter().any(enforcement_changed), "{third:#?}");
 
     let _ = shutdown(session).await;
     let _ = fs::remove_dir_all(&dir);

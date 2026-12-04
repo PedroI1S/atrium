@@ -47,9 +47,18 @@ fn main() {
     let dir_path = dir_str.as_deref().map(Path::new);
 
     if let Ok(audit_path) = env::var("FAKE_AUDIT_FILE") {
+        // `FAKE_AUDIT_ENV=A,B`: also records the values of those variables
+        // as this process received them (null when unset).
+        let audited_env: serde_json::Map<String, Value> = env::var("FAKE_AUDIT_ENV")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(|n| (n.to_owned(), env::var(n).map_or(Value::Null, Value::String)))
+            .collect();
         let payload = json!({
             "args": &args[1..],
             "cwd": env::current_dir().ok().map(|p| p.display().to_string()),
+            "env": audited_env,
         });
         let _ = fs::write(audit_path, payload.to_string());
     }

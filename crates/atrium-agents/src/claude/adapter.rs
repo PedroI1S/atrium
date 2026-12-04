@@ -634,16 +634,20 @@ impl Actor {
         events_tx: mpsc::Sender<AgentEventEnvelope>,
         commands_rx: mpsc::Receiver<SessionCommand>,
     ) -> Result<Self, AdapterError> {
-        let dir = std::env::temp_dir().join(format!(
-            "atrium-claude-{}-{}-{}",
-            std::process::id(),
-            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        private_dir(&dir)?;
+        // A fresh name each try: a folder someone else made at a name is
+        // never reused (gate finding N9).
+        let names = (0..PRIVATE_DIR_TRIES).map(|_| {
+            format!(
+                "atrium-claude-{}-{}-{}",
+                std::process::id(),
+                SESSION_COUNTER.fetch_add(1, Ordering::Relaxed),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            )
+        });
+        let dir = create_private_dir(&std::env::temp_dir(), names)?;
         let mcp_dir = TempDir(dir.clone());
         let mcp_path = dir.join("mcp.json");
         write_private(&mcp_path, mcp_config(&config).to_string().as_bytes())?;
@@ -2085,22 +2089,81 @@ fn mcp_config(config: &SessionConfig) -> Value {
     json!({ "mcpServers": servers })
 }
 
-/// A directory only this user can enter (the MCP config can hold credentials).
-fn private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
+/// How many names [`create_private_dir`] tries before giving up.
+const PRIVATE_DIR_TRIES: usize = 16;
+
+/// Creates a folder only this user can enter (the MCP config can hold
+/// credentials) in `base`, the shared temp folder, under the first of
+/// `names` that is free.
+///
+/// Each folder is created on its own (not recursively), so a name that
+/// already exists, whoever made it and whatever it is (a folder, a file, a
+/// symlink), fails with `AlreadyExists` and the next name is tried: an
+/// existing folder is never reused (gate finding N9). The new folder must
+/// then be a real folder with mode `0700`; its owner is checked against the
+/// first file written in it ([`write_private`]).
+fn create_private_dir(
+    base: &Path,
+    names: impl IntoIterator<Item = String>,
+) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    for name in names {
+        let path = base.join(name);
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "{} is not the folder just created",
+                path.display()
+            )));
+        }
+        // The umask can only take bits away; make it exactly 0700.
+        if meta.permissions().mode() & 0o7777 != 0o700 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            let mode = fs::symlink_metadata(&path)?.permissions().mode() & 0o7777;
+            if mode != 0o700 {
+                return Err(std::io::Error::other(format!(
+                    "{} has mode {mode:04o}, expected 0700",
+                    path.display()
+                )));
+            }
+        }
+        return Ok(path);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "no free name for the session's private folder in {}",
+            base.display()
+        ),
+    ))
 }
 
+/// Writes a new `0600` file. The folder it is in must be owned by the user
+/// that owns the file just created, this process's user, and closed to
+/// everyone else; otherwise nothing is written.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
+    let mine = f.metadata()?.uid();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = fs::symlink_metadata(parent)?;
+    if dir.uid() != mine || dir.mode() & 0o077 != 0 || !dir.is_dir() {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(std::io::Error::other(format!(
+            "{} is not a private folder of this user",
+            parent.display()
+        )));
+    }
     f.write_all(bytes)
 }
 
@@ -2972,5 +3035,54 @@ for line in sys.stdin:
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Gate finding N9: the session's MCP folder in the shared temp folder
+    /// was created with `recursive(true)`, which accepts a folder someone
+    /// else already made at that path. A taken name is now skipped.
+    #[test]
+    fn a_folder_already_at_the_chosen_path_is_never_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("atrium-claude-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Someone else's folder, open to all, with a planted config.
+        let taken = base.join("taken");
+        fs::create_dir_all(&taken).unwrap();
+        fs::write(taken.join("mcp.json"), "planted").unwrap();
+        fs::set_permissions(&taken, fs::Permissions::from_mode(0o777)).unwrap();
+        // A symlink to a folder, and a plain file, at the next names.
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, base.join("link")).unwrap();
+        fs::write(base.join("file"), "x").unwrap();
+
+        let names = ["taken", "link", "file", "fresh"].map(str::to_owned);
+        let dir = create_private_dir(&base, names).unwrap();
+        assert_eq!(dir, base.join("fresh"));
+        let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+        write_private(&dir.join("mcp.json"), b"{}").unwrap();
+        // Nothing of the taken names was touched.
+        assert_eq!(
+            fs::read_to_string(taken.join("mcp.json")).unwrap(),
+            "planted"
+        );
+        let taken_mode = fs::metadata(&taken).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(taken_mode, 0o777);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        // Only taken names: refused, nothing created.
+        let err = create_private_dir(&base, ["taken".to_owned()]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // A config is never written into a folder others can enter.
+        let err = write_private(&taken.join("other.json"), b"{}").unwrap_err();
+        assert!(err.to_string().contains("not a private folder"), "{err}");
+        assert!(!taken.join("other.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

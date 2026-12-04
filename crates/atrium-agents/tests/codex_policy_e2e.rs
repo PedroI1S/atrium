@@ -363,6 +363,7 @@ async fn full_adapter_roundtrip_with_real_session_gate() {
         on_spawn: None,
     };
     let opts = CodexOptions {
+        system_dir: Some(empty_user_dir.join("no-system")),
         user_dir: Some(empty_user_dir),
         ..CodexOptions::default()
     };
@@ -449,6 +450,7 @@ async fn hard_deny_command_is_blocked_end_to_end_without_asking() {
         on_spawn: None,
     };
     let opts = CodexOptions {
+        system_dir: Some(empty_user_dir.join("no-system")),
         user_dir: Some(empty_user_dir),
         ..CodexOptions::default()
     };

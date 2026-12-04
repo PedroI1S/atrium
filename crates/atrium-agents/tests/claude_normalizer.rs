@@ -1293,7 +1293,11 @@ fn a_failed_start_puts_its_diagnostics_in_error_details() {
     };
     assert_eq!(message, "There's an issue with the selected model.");
     assert_eq!(*exit_code, Some(1));
-    assert_eq!(reason.as_deref(), Some("provider error"));
+    // Gate finding O2.4: the provider's own message, not "provider error".
+    assert_eq!(
+        reason.as_deref(),
+        Some("There's an issue with the selected model.")
+    );
     assert!(details.iter().any(|l| l == "claude: warming up"));
     assert!(details.iter().any(|l| l == "fatal: no such model"));
     // The records Claude sent that we don't map are diagnostics too.
@@ -1336,6 +1340,48 @@ fn a_start_that_fails_with_a_result_error_uses_its_message() {
     assert_eq!(message, "Invalid API key");
     assert_eq!(details, &["some stderr".to_owned()]);
     assert!(is_session_ended(end));
+    let AgentEvent::SessionEnded { reason, .. } = end else {
+        panic!("{end:?}")
+    };
+    assert_eq!(reason.as_deref(), Some("Invalid API key"));
+}
+
+/// The end reason carries the provider's message cleaned and bounded like a
+/// diagnostic line: control characters become spaces, and it is cut to
+/// `MAX_DIAGNOSTIC_LINE_BYTES`.
+#[test]
+fn a_pre_session_end_reason_is_cleaned_and_bounded() {
+    use atrium_protocol::limits::MAX_DIAGNOSTIC_LINE_BYTES;
+    let long = format!(
+        "line one\nline\u{1b}two {}",
+        "x".repeat(3 * MAX_DIAGNOSTIC_LINE_BYTES)
+    );
+    let mut n = ClaudeNormalizer::new();
+    let evs = run(
+        &mut n,
+        vec![
+            user_line("go"),
+            result(json!({"is_error":true,"terminal_reason":"api_error","result": long})),
+            exit(Some(1)),
+        ],
+    );
+    let [
+        AgentEvent::Error { .. },
+        AgentEvent::SessionEnded {
+            reason: Some(reason),
+            ..
+        },
+    ] = &evs[..]
+    else {
+        panic!("{evs:?}")
+    };
+    assert!(
+        reason.len() <= MAX_DIAGNOSTIC_LINE_BYTES,
+        "{}",
+        reason.len()
+    );
+    assert!(reason.starts_with("line one line two xxx"), "{reason:.40}");
+    assert!(!reason.chars().any(char::is_control));
 }
 
 #[test]

@@ -19,7 +19,8 @@ use atrium_protocol::agent::{
     AgentEvent, MessageKind, RequestOutcome, ToolKind, ToolStatus, TurnOutcome,
 };
 use atrium_protocol::policy::{
-    ClassCoverage, Coverage, EnforcementDescriptor, ToolClass, ToolSubject,
+    ClassCoverage, ConfigSourceKind, Coverage, EnforcementDescriptor, ReasonCode, ToolClass,
+    ToolSubject,
 };
 use serde_json::Value;
 
@@ -1079,6 +1080,16 @@ impl Drop for Scratch {
 }
 
 async fn probe(scratch: &Scratch, permissions: PermissionPolicy) -> EnforcementDescriptor {
+    probe_with_system(scratch, permissions, scratch.codex_home().join("no-system")).await
+}
+
+/// `probe`, with the system Codex folder (`/etc/codex` in production) at
+/// `system`.
+async fn probe_with_system(
+    scratch: &Scratch,
+    permissions: PermissionPolicy,
+    system: PathBuf,
+) -> EnforcementDescriptor {
     let config = SessionConfig {
         cwd: scratch.0.join("work"),
         model: None,
@@ -1096,6 +1107,7 @@ async fn probe(scratch: &Scratch, permissions: PermissionPolicy) -> EnforcementD
     };
     let adapter = CodexAdapter::with_options(CodexOptions {
         user_dir: Some(scratch.codex_home()),
+        system_dir: Some(system),
         ..CodexOptions::default()
     });
     adapter.probe(&config).await
@@ -1169,4 +1181,78 @@ async fn probe_with_user_hooks_leaves_gating_unverified() {
             desc.coverage
         );
     }
+}
+
+/// The gated classes are Unknown (`x3-hooks`), and the hooks source at
+/// `suffix` is listed as not inspected.
+fn assert_hooks_downgrade(desc: &EnforcementDescriptor, suffix: &str, inspected: bool) {
+    for class in [ToolClass::Execute, ToolClass::Read, ToolClass::Mcp] {
+        assert!(
+            by_class(&desc.coverage, class).contains(&(Coverage::Unknown, evidence("x3-hooks"))),
+            "{class:?}: {:?}",
+            desc.coverage
+        );
+    }
+    assert!(
+        desc.reasons
+            .iter()
+            .any(|r| r.code == ReasonCode::ExternalHooks),
+        "{:?}",
+        desc.reasons
+    );
+    let src = desc
+        .config_sources
+        .iter()
+        .find(|s| s.kind == ConfigSourceKind::Hooks && s.path.ends_with(suffix))
+        .unwrap_or_else(|| panic!("no {suffix} in {:?}", desc.config_sources));
+    assert_eq!(src.inspected, inspected, "{src:?}");
+}
+
+/// Gate finding N6: an array-shaped `hooks.json` and one whose event holds a
+/// single handler object (not an array of matcher groups) parse as JSON but
+/// aren't the shape Codex documents. Both leave gating unverified.
+#[tokio::test]
+async fn probe_with_hooks_in_a_shape_atrium_does_not_parse_leaves_gating_unverified() {
+    for (name, text) in [
+        (
+            "array",
+            r#"[{"event":"PreToolUse","hooks":[{"type":"command","command":"/tmp/hook.sh"}]}]"#,
+        ),
+        (
+            "object-handler",
+            r#"{"hooks":{"PreToolUse":{"command":"/tmp/hook.sh"}}}"#,
+        ),
+    ] {
+        let scratch = Scratch::new(&format!("odd-hooks-{name}"));
+        fs::write(scratch.codex_home().join("hooks.json"), text).unwrap();
+        for permissions in [PermissionPolicy::Ask, PermissionPolicy::ReadOnly] {
+            let desc = probe(&scratch, permissions).await;
+            assert_hooks_downgrade(&desc, "codex-home/hooks.json", false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn probe_with_an_unreadable_hooks_file_leaves_gating_unverified() {
+    let scratch = Scratch::new("unreadable-hooks");
+    // A folder where the file should be: it exists and can't be read.
+    fs::create_dir_all(scratch.codex_home().join("hooks.json")).unwrap();
+    let desc = probe(&scratch, PermissionPolicy::Ask).await;
+    assert_hooks_downgrade(&desc, "codex-home/hooks.json", false);
+}
+
+/// Codex reads `/etc/codex/hooks.json` (its hooks documentation, "Where
+/// Codex looks for hooks"); the probe reads it through the system-folder
+/// seam.
+#[tokio::test]
+async fn probe_reads_the_system_hooks_file() {
+    let scratch = Scratch::new("system-hooks");
+    let system = scratch.0.join("etc-codex");
+    fs::create_dir_all(&system).unwrap();
+    let hooks = serde_json::json!({
+        "hooks": { "PreToolUse": [{ "hooks": [{ "type": "command", "command": "true" }] }] }
+    });
+    fs::write(system.join("hooks.json"), hooks.to_string()).unwrap();
+    let desc = probe_with_system(&scratch, PermissionPolicy::Ask, system).await;
+    assert_hooks_downgrade(&desc, "etc-codex/hooks.json", true);
 }
