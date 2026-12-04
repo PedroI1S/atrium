@@ -11442,6 +11442,7 @@ fn m1_52_r2_cd_allowlist_follows_only_plain_cds() {
             ],
             &[reader_effects(name, argv.len()), reader_effects("cat", 2)],
             p1_unread,
+            false,
             CWD,
             &prot,
             &fs,
@@ -11575,4 +11576,202 @@ fn m1_52_r2_cd_allowlist_follows_only_plain_cds() {
         let res = run(&[b"cd", b"sub"], vec![], redirects.clone(), false);
         assert!(not_followed(&res), "{redirects:?}: {:?}", res.outcomes);
     }
+}
+
+/// M1-52 round 3 (§5, D-201), unit by unit, in `first; cat y`. `sub/y`
+/// links to the key and there is no `/h/u/y`: after a followed `cd` into
+/// `sub`, `cat y` is a HardDeny hit; after a unit that may move the cwd it
+/// is `UnknownCwd` with no hit; after a plain command the cwd stays known
+/// (no `UnknownCwd`, and `/h/u/y` doesn't exist: no hit).
+#[test]
+fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
+    fs.add_file(b"/h/u/sub/afile");
+    fs.add_symlink(b"/h/u/sub/dangling", b"/h/u/sub/nope");
+    fs.set_dir_unreadable(b"/h/u/sub/locked", FsIoError::PermissionDenied);
+    fs.add_symlink(b"/h/u/link_missing", b"sub/nonexistent/..");
+    fs.add_symlink(b"/h/u/link_file", b"sub/afile/..");
+    fs.add_symlink(b"/h/u/link_dangling", b"sub/dangling/..");
+    fs.add_symlink(b"/h/u/link_locked", b"sub/locked/..");
+    fs.add_symlink(b"/h/u/link_ok", b"sub");
+    fs.mkdir_all(b"/h/u/+0");
+    fs.mkdir_all(b"/h/u/+1");
+    fs.add_symlink(b"/h/u/+0/y", b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/+1/y", b"/h/u/.ssh/id_rsa");
+    let prot = default_protected(&fs);
+    let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
+    // `first; cat y`, with whether P1 saw parentheses in the line
+    let run = |argv: &[&[u8]], p1_parens: bool| {
+        let first = unit(0, words(argv), vec![], Separator::Start, None);
+        let name = if argv[0] == b"cd" { "cd" } else { "other" };
+        resolve_command_targets_with_unread(
+            &[
+                first,
+                unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+            ],
+            &[reader_effects(name, argv.len()), reader_effects("cat", 2)],
+            false,
+            p1_parens,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+    let followed = |res: &crate::policy::model::ResolvedCallPaths| {
+        !unknown_cwd(res) && has_hard_deny(&res.outcomes, "credential-read")
+    };
+    let not_followed = |res: &crate::policy::model::ResolvedCallPaths| {
+        unknown_cwd(res) && !has_any_hard_deny(&res.outcomes)
+    };
+    let kept = |res: &crate::policy::model::ResolvedCallPaths| {
+        !unknown_cwd(res) && !has_any_hard_deny(&res.outcomes)
+    };
+
+    // followed: a link to a folder, as a plain operand
+    let res = run(&[b"cd", b"link_ok"], false);
+    assert!(followed(&res), "cd link_ok: {:?}", res.outcomes);
+
+    // finding 1: a link whose target holds `..` after a missing component,
+    // a file, a dangling link or a folder that can't be entered
+    for link in [
+        b"link_missing".as_slice(),
+        b"link_file",
+        b"link_dangling",
+        b"link_locked",
+    ] {
+        let res = run(&[b"cd", link], false);
+        assert!(not_followed(&res), "cd {link:?}: {:?}", res.outcomes);
+    }
+    // finding 2: the operand ends the options
+    for argv in [
+        &[b"cd".as_slice(), b"sub", b"-L"][..],
+        &[b"cd", b"sub", b"-P"],
+        &[b"cd", b"sub", b"--"],
+        &[b"cd", b"-P", b"sub", b"-L"],
+    ] {
+        let res = run(argv, false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // finding 3: an operand that starts with `+` or `-`, after `--` too
+    for argv in [
+        &[b"cd".as_slice(), b"+0"][..],
+        &[b"cd", b"+1"],
+        &[b"cd", b"--", b"+0"],
+        &[b"cd", b"--", b"-1"],
+    ] {
+        let res = run(argv, false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // finding 4: assignments, compound prefixes, `time` options, zsh's
+    // modifiers, words with live expansion, function definitions,
+    // `alias`, `trap`, `case`
+    for argv in [
+        &[b"FOO=1".as_slice(), b"cd", b"sub"][..],
+        &[b"CDPATH=/tmp", b"cd", b"sub"],
+        &[b"A+=1", b"cd", b"sub"],
+        &[b"!", b"cd", b"sub"],
+        &[b"{", b"cd", b"sub"],
+        &[b"if", b"cd", b"sub"],
+        &[b"then", b"cd", b"sub"],
+        &[b"else", b"cd", b"sub"],
+        &[b"elif", b"cd", b"sub"],
+        &[b"while", b"cd", b"sub"],
+        &[b"until", b"cd", b"sub"],
+        &[b"do", b"cd", b"sub"],
+        &[b"time", b"cd", b"sub"],
+        &[b"time", b"-p", b"cd", b"sub"],
+        &[b"time", b"--", b"cd", b"sub"],
+        &[b"noglob", b"cd", b"sub"],
+        &[b"nocorrect", b"cd", b"sub"],
+        &[b"-", b"cd", b"sub"],
+        &[b"!", b"time", b"-p", b"builtin", b"cd", b"sub"],
+        &[b"cd${IFS}sub"],
+        &[b"$X", b"sub"],
+        &[b"$", b"sub"],
+        &[b"`echo", b"cd`", b"sub"],
+        &[b"c?", b"sub"],
+        &[b"*", b"sub"],
+        &[b"[c]d", b"sub"],
+        &[b"f", b"{", b"cd", b"sub"],
+        &[b"function", b"f"],
+        &[b"alias", b"f=cd sub"],
+        &[b"trap", b"cd sub", b"DEBUG"],
+    ] {
+        let res = run(argv, false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // with parentheses in the line, a function definition's body or a
+    // `case` arm counts (`f() cd sub`, `f ( ) if cd sub…`, `f() $X`,
+    // `case a in a) cd sub;; esac`, `b) $(echo cd) sub`)
+    for argv in [
+        &[b"f".as_slice(), b"cd", b"sub"][..],
+        &[b"f", b"if", b"true"],
+        &[b"f", b"while", b"true"],
+        &[b"f", b"$X"],
+        &[b"f", b"builtin", b"cd", b"sub"],
+        &[b"case", b"a", b"in", b"a", b"cd", b"sub"],
+        &[b"b", b"$", b"echo", b"cd", b"sub"],
+    ] {
+        let res = run(argv, true);
+        assert!(
+            not_followed(&res),
+            "{argv:?} with parens: {:?}",
+            res.outcomes
+        );
+    }
+    // kept: a plain literal command outside the `cd` family, an external
+    // wrapper P1 doesn't remove (`nohup eval …` runs a child), assignments
+    // alone, globs that can't name the `cd` family, zsh's `=cmd` (an
+    // external program), `select` (its body is in later units), the lone
+    // `$` of `cat $(echo f)`, and a quoted `$`
+    for (argv, parens) in [
+        (&[b"echo".as_slice(), b"hi"][..], false),
+        (&[b"echo", b"hi"], true),
+        (&[b"nohup", b"eval", b"cd sub"], false),
+        (&[b"X=cd"], false),
+        (&[b"FOO=1", b"ls"], false),
+        (&[b"!", b"ls"], false),
+        (&[b"{", b"ls"], false),
+        (&[b"time", b"-p", b"ls"], false),
+        (&[b"f", b"cd", b"sub"], false),
+        (&[b"c?t", b"f"], false),
+        (&[b"/bin/ca*", b"f"], false),
+        (&[b"[c]at", b"f"], false),
+        (&[b"=cd", b"sub"], false),
+        (&[b"select", b"x", b"in", b"a"], false),
+        (&[b"cat", b"$", b"echo", b"f"], true),
+    ] {
+        let res = run(argv, parens);
+        assert!(kept(&res), "{argv:?} (parens {parens}): {:?}", res.outcomes);
+    }
+    let mut quoted = unquoted(b"echo");
+    quoted.extend_with_provenance(b"$X", ByteProvenance::SingleQuoted);
+    let res = resolve_command_targets_with_unread(
+        &[
+            unit(0, vec![quoted], vec![], Separator::Start, None),
+            unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+        ],
+        &[reader_effects("other", 1), reader_effects("cat", 2)],
+        false,
+        false,
+        CWD,
+        &prot,
+        &fs,
+        &mut FsCaps::with_default_limits(),
+        &mut ComputeBudget::with_default_limits(),
+    )
+    .expect("fits default budget");
+    assert!(kept(&res), "echo'$X': {:?}", res.outcomes);
 }

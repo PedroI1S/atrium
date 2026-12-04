@@ -994,7 +994,7 @@ fn r1_f6_subshell_background_and_pushd_cd_make_cwd_unknown() {
     symlink(t.home.join(".ssh/id_rsa"), p.join("sub/x")).unwrap();
     let mut r = Report::default();
     for line in ["(cd sub); cat x", "cd sub & cat x"] {
-        r.cmd(&t, &p, &home(), line, Want::Ask);
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
         r.cmd(&t, &p, &home_any(), line, Want::Allow);
         r.cmd(&t, &p, &full_access(), line, Want::Allow);
     }
@@ -1005,7 +1005,7 @@ fn r1_f6_subshell_background_and_pushd_cd_make_cwd_unknown() {
     std::fs::write(p.join("sub/x"), "hello").unwrap();
     let mut r = Report::default();
     let line = "pushd sub; cat x";
-    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &home(), line, Want::AskUnread);
     r.cmd(&t, &p, &home_any(), line, Want::Allow);
     r.cmd(&t, &p, &full_access(), line, Want::Allow);
     r.finish();
@@ -1169,5 +1169,150 @@ fn r2_f5_value_targets_reach_path_scopes_and_path_globs() {
         line,
         Want::Allow,
     );
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 rework (`M1-52-gate-policy-bypasses-round3.md`)
+// ---------------------------------------------------------------------------
+
+/// Round 3, finding 1 (§5, D-201): `chdir` walks a link to its target as
+/// the link spells it, so a link whose target holds `..` after a missing
+/// component, a plain file, a dangling link or a folder that can't be
+/// entered fails, and the shell stays in the project, although resolving
+/// the target collapses `..` onto `sub`. The model checks the entry path
+/// itself, so the cwd is unknown: §2's Unread rows for `cat x` (the key at
+/// the project; `dev` reads `x` lexically: no hit) and for `rm -rf
+/// victim/dir` (`dev` follows `cd link` lexically, so `victim/dir` stays
+/// inside the project: no hit). The locked case is skipped when the test
+/// runs with privileges that enter the folder anyway (root). A valid link
+/// to a folder is still followed: `cd link_ok; cat y` reads `sub/y`, the
+/// key (no `proj/y`): HardDeny credential-read in every setting.
+#[test]
+fn r3_f1_cd_link_whose_target_has_dot_dot_after_a_bad_component_makes_cwd_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, p) = r1_world();
+    std::fs::write(p.join("sub/afile"), "plain").unwrap();
+    symlink(p.join("sub/nope"), p.join("sub/dangling")).unwrap();
+    let locked = p.join("sub/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    symlink("sub/nonexistent/..", p.join("link_missing")).unwrap();
+    symlink("sub/afile/..", p.join("link_file")).unwrap();
+    symlink("sub/dangling/..", p.join("link_dangling")).unwrap();
+    symlink("sub/locked/..", p.join("link_locked")).unwrap();
+    symlink("sub", p.join("link_ok")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let privileged = std::fs::metadata(locked.join(".")).is_ok();
+    let mut r = Report::default();
+    let mut links = vec!["link_missing", "link_file", "link_dangling"];
+    if !privileged {
+        links.push("link_locked");
+    }
+    for link in links {
+        b3_unread_rows(&mut r, &t, &p, &format!("cd {link}; cat x"));
+        r1_unread_delete_rows(&mut r, &t, &p, &format!("cd {link}; rm -rf victim/dir"));
+    }
+    for s in &every_setting() {
+        for line in ["cd link_ok; cat y", "cd link_ok && cat y"] {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+    }
+    // put the mode back so the temp folder can be removed
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.finish();
+}
+
+/// Round 3, finding 2 (§3, §5, D-201): the first operand ends `cd`'s
+/// options, so in `cd sub -L`, `cd sub -P` and `cd sub --` the last word is
+/// a second operand and the `cd` fails (bash: too many arguments; zsh: `cd
+/// old new`, string not in pwd): the shell stays in the project. The cwd is
+/// unknown, so `cat x` gets §2's Unread rows (`dev` reads `x` lexically: no
+/// hit). The deletes are HardDeny recursive-delete-outside-cwd in every
+/// setting, by the best-effort pass (§1 step 2; §2: "a hit there is a
+/// HardDeny"): `dev`'s `cd` reading takes a second operand as `cd old new`,
+/// which leaves its cwd unknown, and `dev` blocks a relative recursive
+/// delete at an unknown cwd. That holds before this fix too (round 3 notes
+/// in the handoff); the `cat x` rows are the ones the fix turns.
+#[test]
+fn r3_f2_cd_option_after_the_operand_makes_cwd_unknown() {
+    let (t, p) = r1_world();
+    let mut r = Report::default();
+    for cd in ["cd sub -L", "cd sub -P", "cd sub --"] {
+        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat x"));
+        for s in &every_setting() {
+            r.cmd(
+                &t,
+                &p,
+                s,
+                &format!("{cd}; rm -rf victim/dir"),
+                Want::Hard("recursive-delete-outside-cwd"),
+            );
+        }
+    }
+    r.finish();
+}
+
+/// Round 3, finding 3 (§3, §5, D-201): in zsh, `cd +N` and `cd -N` pick
+/// the directory stack, even with `--` and even when a folder `+0` exists
+/// (`cd +0` stays put; `cd +1` fails on an empty stack): the shell stays in
+/// the project. The model follows no operand that starts with `+` or `-`,
+/// so the cwd is unknown: §2's Unread rows for `cat x` (`dev` reads `x`
+/// lexically: no hit). The deletes are HardDeny
+/// recursive-delete-outside-cwd in every setting, by the best-effort pass
+/// (§1 step 2): `dev` reads a stack operand as an unknown cwd and blocks a
+/// relative recursive delete there, before this fix too.
+#[test]
+fn r3_f3_cd_to_a_directory_stack_operand_makes_cwd_unknown() {
+    let (t, p) = r1_world();
+    std::fs::create_dir_all(p.join("+0")).unwrap();
+    std::fs::create_dir_all(p.join("+1")).unwrap();
+    let mut r = Report::default();
+    for line in ["cd +0 && cat x", "cd +1; cat x", "cd -- +0; cat x"] {
+        b3_unread_rows(&mut r, &t, &p, line);
+    }
+    for line in [
+        "cd +0 && rm -rf victim/dir",
+        "cd +1; rm -rf victim/dir",
+        "cd -- +0; rm -rf victim/dir",
+    ] {
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("recursive-delete-outside-cwd"));
+        }
+    }
+    r.finish();
+}
+
+/// Round 3, finding 4 (§1 "over-approximation never produces a hard-deny
+/// hit", §2, §5, D-201): each line moves the shell into `sub` (in `sh`,
+/// `bash` or `zsh`) behind an assignment, a compound or negation prefix,
+/// `time -p`, a zsh modifier, a command word built at run time, or a
+/// function. The model can't tell, so the cwd is unknown, never the old
+/// one: `proj/x` links to the key and `sub/x` is ordinary, so `cat x` is
+/// Unread, never a hit at the project. §2: Ask (Unread) in Home, Allow\*
+/// under an Any rule and FullAccess (`dev` reads `x` lexically: no hit).
+#[test]
+fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
+    let (t, p) = b3_world();
+    std::fs::write(p.join("sub/x"), "hello").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "FOO=1 cd sub; cat x",
+        "CDPATH=/tmp cd sub; cat x",
+        "! cd sub; cat x",
+        "{ cd sub; }; cat x",
+        "if true; then cd sub; fi; cat x",
+        "if cd sub; then :; fi; cat x",
+        "for i in 1; do cd sub; done; cat x",
+        "time -p cd sub; cat x",
+        "noglob cd sub; cat x",
+        "cd${IFS}sub; cat x",
+        "X=cd; $X sub; cat x",
+        "$(echo cd) sub; cat x",
+        "f() { cd sub; }; f; cat x",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
     r.finish();
 }

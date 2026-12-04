@@ -545,14 +545,25 @@ fn evaluate_command(
     // whether P1 left any part of the line Unread (the whole call, a unit or
     // a parent unit): then no `cd` in it is followed (§5, D-201; M1-52 round
     // 2). One flag, no collection; the scan is charged first (§8), and a
-    // spent budget is sticky and recorded below.
+    // spent budget is sticky and recorded below. `p1_parens`: P1 saw
+    // parentheses (`(`, `)`, `()`, `((`, `))`), where a function definition
+    // (`f()`, `f ( )`) may hide, so P2 reads every word of a unit before it
+    // calls it a plain command that can't move the cwd (M1-52 round 3,
+    // finding 4). Two units per outcome: the kind and the construct's first
+    // byte.
     let mut p1_unread = false;
-    let _ = budget.charge(parsed.outcomes.len() as u64 + 1);
+    let mut p1_parens = false;
+    let _ = budget.charge((parsed.outcomes.len() as u64).saturating_mul(2) + 1);
     for pr in &parsed.outcomes {
         if matches!(pr.outcome, PartOutcome::Exhausted(_)) {
             p1_exhausted = true;
         }
         p1_unread |= matches!(pr.outcome, PartOutcome::Unread(_));
+        p1_parens |= matches!(
+            &pr.outcome,
+            PartOutcome::Unread(UnreadReason::ReservedWordOrConstruct { construct })
+                if construct.starts_with(['(', ')'])
+        );
         if let PartId::Unit(uid) = pr.part
             && matches!(
                 pr.outcome,
@@ -699,6 +710,7 @@ fn evaluate_command(
             &parsed.units,
             &effects,
             p1_unread,
+            p1_parens,
             &effective_start_cwd,
             protected,
             resolver,
@@ -777,17 +789,27 @@ fn evaluate_command(
 
     // The rules see the values' resolved targets after P2's own (§7; round
     // 2, finding 5), charged before the storage grows (§8). Home's
-    // read-only check below keeps P2's targets only (`p2_targets`).
+    // read-only check below keeps P2's targets only (`p2_targets`). When
+    // the spare capacity is short, the storage is reallocated to the exact
+    // size (`reserve_exact`, so `append` doesn't double it), which is
+    // charged first: the new buffer, and one unit per target copied, those
+    // already there included. Otherwise only the moved targets are charged
+    // (round 3, finding 5).
     let p2_targets = targets.len();
     if !value_targets.is_empty() {
-        let grown = targets
-            .len()
-            .saturating_add(value_targets.len())
-            .saturating_mul(std::mem::size_of::<Target>());
-        match budget
-            .charge(value_targets.len() as u64)
-            .and_then(|()| budget.charge_alloc(grown))
-        {
+        let n = value_targets.len();
+        let charged = if targets.capacity() - targets.len() < n {
+            let total = targets.len().saturating_add(n);
+            budget
+                .charge(total as u64)
+                .and_then(|()| {
+                    budget.charge_alloc(total.saturating_mul(std::mem::size_of::<Target>()))
+                })
+                .map(|()| targets.reserve_exact(n))
+        } else {
+            budget.charge(n as u64)
+        };
+        match charged {
             Ok(()) => targets.append(&mut value_targets),
             Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
         }

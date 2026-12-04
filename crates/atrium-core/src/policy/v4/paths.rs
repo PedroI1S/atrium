@@ -211,7 +211,7 @@ pub(crate) fn resolve_command_targets(
     budget: &mut ComputeBudget,
 ) -> Result<ResolvedCallPaths, Exhausted> {
     command::resolve_command_targets_impl(
-        units, effects, false, start_cwd, protected, resolver, caps, budget,
+        units, effects, false, false, start_cwd, protected, resolver, caps, budget,
     )
 }
 
@@ -219,7 +219,9 @@ pub(crate) fn resolve_command_targets(
 /// (`p1_unread`: a subshell, a background job, a function body, a
 /// substitution…): a `cd` anywhere in it may not run in this shell as
 /// written, so none is followed and each makes the cwd unknown (§5, D-201;
-/// M1-52 round 2).
+/// M1-52 round 2). `p1_parens`: P1 saw parentheses, where a function
+/// definition (`f()`, `f ( )`) may hide, so every word of a unit counts
+/// when deciding whether it may move the cwd (M1-52 round 3, finding 4).
 ///
 /// **Owned by:** P2 · **Contract:** §5, §8.
 #[allow(clippy::too_many_arguments)]
@@ -227,6 +229,7 @@ pub(crate) fn resolve_command_targets_with_unread(
     units: &[CommandUnit],
     effects: &[ToolEffects],
     p1_unread: bool,
+    p1_parens: bool,
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -234,7 +237,7 @@ pub(crate) fn resolve_command_targets_with_unread(
     budget: &mut ComputeBudget,
 ) -> Result<ResolvedCallPaths, Exhausted> {
     command::resolve_command_targets_impl(
-        units, effects, p1_unread, start_cwd, protected, resolver, caps, budget,
+        units, effects, p1_unread, p1_parens, start_cwd, protected, resolver, caps, budget,
     )
 }
 

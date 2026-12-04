@@ -202,6 +202,10 @@ struct ExecCtx<'a> {
     /// function body, a substitution…): a `cd` anywhere in it may not run
     /// in this shell, so none is followed (§5, D-201; M1-52 round 2).
     p1_unread: bool,
+    /// P1 saw parentheses in the call (`(`, `)`, `()`): a function
+    /// definition (`f()`, `f ( )`) may hide there, so `may_change_cwd`
+    /// reads every word of a unit (M1-52 round 3, finding 4).
+    p1_parens: bool,
     start_cwd: &'a [u8],
     protected: &'a ProtectedSet,
     resolver: &'a dyn PathResolver,
@@ -1037,17 +1041,18 @@ fn exec_unit_sequence(
         // other `cd` makes the cwd unknown") and D-201 (a `cd` moves
         // resolution only when the model knows it runs and succeeds), as an
         // allowlist (M1-52 round 2): a unit whose command may move this
-        // shell's cwd (`may_change_cwd`: `cd`, `chdir`, `pushd`, `popd`,
-        // `eval`, `source`, `.`, also behind `builtin`, `command` or `exec`)
+        // shell's cwd (`may_change_cwd`, which fails closed: every unit but
+        // a plain literal command outside the `cd` family, round 3)
         // makes the cwd unknown, unless it is a plain `cd` the model follows
         // (`next_cwd_after_cd`) in a line P1 read whole, after no possible
         // writer, and certain to run: at the start, after `;` or a newline,
         // or after `&&` behind a `cd` the model followed (`cd a && cd b`).
         // After `||` it may run or not. Every other command, nested shells
-        // included, runs in a child or can't move this shell's cwd.
+        // included, runs in a child or can't move this shell's cwd. An
+        // unknown cwd stays unknown for the rest of the scope.
         let after_followed_cd = prev_cd_succeeded;
         prev_cd_succeeded = false;
-        match may_change_cwd(unit, &ctx.protected.folds, ctx.budget) {
+        match may_change_cwd(unit, &ctx.protected.folds, ctx.p1_parens, ctx.budget) {
             Err(err) => {
                 ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
                 return;
@@ -1108,6 +1113,7 @@ pub(crate) fn resolve_command_targets_impl(
     units: &[CommandUnit],
     effects: &[ToolEffects],
     p1_unread: bool,
+    p1_parens: bool,
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -1223,6 +1229,7 @@ pub(crate) fn resolve_command_targets_impl(
         units,
         effects,
         p1_unread,
+        p1_parens,
         start_cwd,
         protected,
         resolver,
@@ -1322,43 +1329,228 @@ fn source_is_dir_or_unknown(
     }
 }
 
-/// Whether `unit` runs a command that may move this shell's cwd (§5: `cd`
-/// and "any other `cd`"): its command word, after any `builtin`, `command`
-/// or `exec` with their options and `--`, folds (CR-19) to `cd`, `chdir`,
-/// `pushd`, `popd`, `eval`, `source` or `.` (these run their code in this
-/// shell). §4 wrappers were already removed by P1; a `cd` behind one is
-/// caught here and then not followed by `next_cwd_after_cd`. Every word
-/// read is charged first (§8; M1-52 round 2).
+/// Command words that may move this shell's cwd, now or through a later
+/// word (folded, CR-19): the `cd` family and the builtins that run code in
+/// this shell (M1-52 round 2), and those that define what a later word runs
+/// or run code at a later point (`function`, `alias`, `trap`) (round 3,
+/// finding 4).
+const MAY_MOVE_CWD: &[&str] = &[
+    "cd", "chdir", "pushd", "popd", "eval", "source", ".", "function", "alias", "trap",
+];
+
+/// Words that come before a unit's command word without being it (folded):
+/// reserved words and `!` that open or continue a compound, zsh's `-`,
+/// `noglob` and `nocorrect`, which run the next word as the command (round
+/// 3, finding 4).
+const BEFORE_COMMAND: &[&str] = &[
+    "{",
+    "!",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "while",
+    "until",
+    "do",
+    "-",
+    "noglob",
+    "nocorrect",
+];
+
+/// Words that open a compound command or a function body: after a command
+/// word, in a line where P1 saw parentheses, they make the unit a function
+/// definition (`f() if cd sub; then :; fi`, `f ( ) { cd sub; }`).
+const OPENS_BODY: &[&str] = &["{", "if", "while", "until", "for", "case", "select"];
+
+/// Whether `unit` may move this shell's cwd (§5: `cd` and "any other `cd`";
+/// D-201). Fail closed (M1-52 round 3, finding 4): false only when the
+/// unit's command word is a plain literal outside `MAY_MOVE_CWD`, and the
+/// unit defines no function.
+/// - The command word comes after leading `NAME=value` assignments, the
+///   words in `BEFORE_COMMAND`, and `time`, `builtin`, `command` or `exec`
+///   with their options up to `--`. §4 wrappers were already removed by P1;
+///   a `cd` behind one is caught here and then not followed by
+///   `next_cwd_after_cd`.
+/// - A command word with live expansion (an unquoted or double-quoted `$`
+///   or backquote: `$X`, `cd${IFS}sub`, `$(echo cd)`): true. One with an
+///   unquoted glob: true when the glob may name a word of `MAY_MOVE_CWD`
+///   (`c?` may be `cd`; `c?t` and `/bin/ca*` can't be).
+/// - A command word in `MAY_MOVE_CWD`: true.
+/// - A function definition: an unquoted `{` after the command word
+///   (`f() { cd sub; }`), or, in a line where P1 saw parentheses
+///   (`p1_parens`, where `f()`, `f ( )` and a `case` arm's `a)` hide, each
+///   followed by a command), any later word that opens a body or is in
+///   `MAY_MOVE_CWD`, or that has live expansion other than a lone `$`
+///   (zsh's `f() cd sub`, `f() $X`). A lone `$` is the `$` of `$(…)`,
+///   whose own words are read here too (`$(echo cd)`). The definition makes
+///   the cwd unknown for the rest of the scope, so a later call (`f`) is
+///   covered too.
+///
+/// zsh's `=cmd` runs the external program, in a child: false. A unit of
+/// nothing but assignments and prefixes runs no command: false. Every word
+/// read is charged first (§8).
 fn may_change_cwd(
     unit: &CommandUnit,
     folds: &FoldRules,
+    p1_parens: bool,
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
-    let mut words = unit.argv.iter().peekable();
-    while let Some(w) = words.next() {
-        budget.charge(1)?;
+    let argv = &unit.argv;
+    let mut i = 0;
+    let command = loop {
+        let Some(w) = argv.get(i) else {
+            return Ok(false);
+        };
+        budget.charge(w.len() as u64 + 1)?;
+        if is_assignment(w.literal_bytes()) {
+            i += 1;
+            continue;
+        }
+        if has_live_expansion(w) || glob_may_name(w, MAY_MOVE_CWD, budget)? {
+            return Ok(true);
+        }
         let folded = fold_command_word(w, folds, budget)?;
-        match folded.as_str() {
-            "builtin" | "command" | "exec" => {
-                while let Some(opt) = words.peek() {
-                    let b = opt.literal_bytes();
-                    budget.charge(1)?;
-                    if b.len() > 1 && b[0] == b'-' {
-                        words.next();
-                        if b == b"--" {
-                            break;
-                        }
-                    } else {
+        if BEFORE_COMMAND.contains(&folded.as_str()) {
+            i += 1;
+            continue;
+        }
+        if matches!(folded.as_str(), "time" | "builtin" | "command" | "exec") {
+            i += 1;
+            while let Some(opt) = argv.get(i) {
+                let b = opt.literal_bytes();
+                budget.charge(1)?;
+                if b.len() > 1 && b[0] == b'-' {
+                    i += 1;
+                    if b == b"--" {
                         break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        break folded;
+    };
+    if MAY_MOVE_CWD.contains(&command.as_str()) {
+        return Ok(true);
+    }
+    for w in &argv[i + 1..] {
+        budget.charge(w.len() as u64 + 1)?;
+        let b = w.literal_bytes();
+        if b == b"{" && w.is_all_unquoted() {
+            return Ok(true);
+        }
+        if p1_parens {
+            if b != b"$" && has_live_expansion(w) {
+                return Ok(true);
+            }
+            let folded = fold_command_word(w, folds, budget)?;
+            if OPENS_BODY.contains(&folded.as_str()) || MAY_MOVE_CWD.contains(&folded.as_str()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `NAME=value` or `NAME+=value` with a shell name (`[A-Za-z_][A-Za-z0-9_]*`):
+/// an assignment before the command word. The caller charged the bytes.
+fn is_assignment(b: &[u8]) -> bool {
+    let Some(eq) = b.iter().position(|&c| c == b'=') else {
+        return false;
+    };
+    let name = b[..eq].strip_suffix(b"+").unwrap_or(&b[..eq]);
+    matches!(name.first(), Some(c) if c.is_ascii_alphabetic() || *c == b'_')
+        && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// The word has live expansion: an unquoted or double-quoted `$` or
+/// backquote, so the shell doesn't run its literal bytes. The caller
+/// charged the bytes.
+fn has_live_expansion(w: &Word) -> bool {
+    w.literal_bytes()
+        .iter()
+        .zip(w.provenance())
+        .any(|(&b, &p)| {
+            matches!(b, b'$' | b'`')
+                && matches!(p, ByteProvenance::Unquoted | ByteProvenance::DoubleQuoted)
+        })
+}
+
+/// Whether `w`, a command word with an unquoted glob, may expand to one of
+/// `names`: its unquoted `*` matches any bytes, `?` and a `[…]` class any
+/// one byte (a superset of what the class matches), and every other byte
+/// itself, ASCII case ignored (a superset again). False for a word without
+/// an unquoted glob. Charged before the match (§8).
+fn glob_may_name(w: &Word, names: &[&str], budget: &mut ComputeBudget) -> Result<bool, Exhausted> {
+    #[derive(Clone, Copy)]
+    enum Atom {
+        Any,
+        One,
+        Byte(u8),
+    }
+    if !w.has_unquoted_glob() {
+        return Ok(false);
+    }
+    let bytes = w.literal_bytes();
+    let prov = w.provenance();
+    budget.charge(bytes.len() as u64 + 1)?;
+    budget.charge_alloc(bytes.len() * std::mem::size_of::<Atom>())?;
+    let mut atoms = Vec::with_capacity(bytes.len());
+    let mut k = 0;
+    while k < bytes.len() {
+        let unquoted = prov[k] == ByteProvenance::Unquoted;
+        match bytes[k] {
+            b'*' if unquoted => atoms.push(Atom::Any),
+            b'?' if unquoted => atoms.push(Atom::One),
+            b'[' if unquoted => {
+                let close = (k + 1..bytes.len())
+                    .find(|&j| bytes[j] == b']' && prov[j] == ByteProvenance::Unquoted);
+                if let Some(j) = close {
+                    atoms.push(Atom::One);
+                    k = j;
+                } else {
+                    atoms.push(Atom::Byte(b'['));
+                }
+            }
+            b => atoms.push(Atom::Byte(b.to_ascii_lowercase())),
+        }
+        k += 1;
+    }
+    for name in names {
+        let name = name.as_bytes();
+        let steps = (atoms.len() as u64 + 1).saturating_mul(name.len() as u64 + 1);
+        budget.charge(steps)?;
+        budget.charge_alloc((name.len() + 1) * 2)?;
+        let mut prev = vec![false; name.len() + 1];
+        let mut next = vec![false; name.len() + 1];
+        prev[0] = true;
+        for atom in &atoms {
+            next.fill(false);
+            match *atom {
+                Atom::Any => {
+                    let mut seen = false;
+                    for (n, &p) in next.iter_mut().zip(&prev) {
+                        seen |= p;
+                        *n = seen;
+                    }
+                }
+                Atom::One => {
+                    for (n, &p) in next[1..].iter_mut().zip(&prev) {
+                        *n = p;
+                    }
+                }
+                Atom::Byte(c) => {
+                    for ((n, &p), &b) in next[1..].iter_mut().zip(&prev).zip(name) {
+                        *n = p && b == c;
                     }
                 }
             }
-            f => {
-                return Ok(matches!(
-                    f,
-                    "cd" | "chdir" | "pushd" | "popd" | "eval" | "source" | "."
-                ));
-            }
+            std::mem::swap(&mut prev, &mut next);
+        }
+        if prev[name.len()] {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -1380,13 +1572,17 @@ fn may_change_cwd(
 ///   duplications. A redirect to anything else may fail, and then the `cd`
 ///   doesn't run (`cd sub < /missing`); a close may make a later
 ///   duplication fail (`cd sub >&- 2>&1`).
-/// - Its flags are only `-L` and `-P` (and `--`), with exactly one operand:
-///   a literal word, no glob, not `-`, with no `..` component. Logical and
-///   physical `cd` read `..` differently, and `..` after a missing, plain
-///   or locked component fails in some shells; the model doesn't follow
-///   either. A bare `cd` (home) is not followed either.
-/// - The operand resolves (in the current cwd, which must be known) to a
-///   folder the user can enter (`dir_enterable`).
+/// - Its flags are only `-L` and `-P` (and `--`), before exactly one
+///   operand (the operand ends the options: round 3, finding 2): a literal
+///   word, no glob, not starting with `-` or `+` (`$OLDPWD`, zsh's
+///   directory stack: round 3, finding 3), with no `..` component. Logical
+///   and physical `cd` read `..` differently, and `..` after a missing,
+///   plain or locked component fails in some shells; the model doesn't
+///   follow either. A bare `cd` (home) is not followed either.
+/// - The operand, as written, is a folder the user can enter
+///   (`dir_enterable` on the entry path, so a link whose target holds `..`
+///   after a bad component fails as `chdir` does: round 3, finding 1), and
+///   it resolves (in the current cwd, which must be known) to one.
 fn next_cwd_after_cd(
     unit: &CommandUnit,
     current: &CwdState,
@@ -1436,8 +1632,14 @@ fn next_cwd_after_cd(
             if !b[1..].iter().all(|&c| c == b'L' || c == b'P') {
                 return Ok(CwdState::Unknown);
             }
-        } else if operand.replace(i).is_some() {
-            return Ok(CwdState::Unknown);
+        } else {
+            // the first operand ends the options: a later `-L`, `-P` or
+            // `--` is a second operand, and `cd sub -L` fails (bash: too
+            // many arguments; zsh: `cd old new`) (M1-52 round 3, finding 2)
+            options_ended = true;
+            if operand.replace(i).is_some() {
+                return Ok(CwdState::Unknown);
+            }
         }
     }
     let Some(idx) = operand else {
@@ -1445,7 +1647,12 @@ fn next_cwd_after_cd(
     };
     let word = &unit.argv[idx];
     let bytes = word.literal_bytes();
-    if word.has_unquoted_glob() || bytes == b"-" || bytes.split(|&b| b == b'/').any(|c| c == b"..")
+    // An operand that starts with `-` or `+` is not followed, after `--`
+    // too: `-` is `$OLDPWD`, and `+N` / `-N` pick zsh's directory stack
+    // (`cd +0` stays put even when `./+0` exists) (M1-52 round 3, finding 3)
+    if word.has_unquoted_glob()
+        || matches!(bytes.first(), Some(b'-' | b'+'))
+        || bytes.split(|&b| b == b'/').any(|c| c == b"..")
     {
         return Ok(CwdState::Unknown);
     }
@@ -1471,7 +1678,17 @@ fn next_cwd_after_cd(
     let TargetResolution::Resolved { canonical, .. } = resolved.resolution else {
         return Ok(CwdState::Unknown);
     };
-    if dir_enterable(&canonical, resolver, caps, budget)? {
+    // The kernel's `chdir` walks the operand as written, through each link
+    // to its target as the link spells it: `link -> sub/nonexistent/..`
+    // fails although the resolution collapses `..` onto `sub`. So the entry
+    // path itself (not collapsed, links not resolved) must be enterable, and
+    // the folder the resolution names too (M1-52 round 3, finding 1).
+    let Some(entry) = word_entry_path(word, cur, &protected.home, budget)? else {
+        return Ok(CwdState::Unknown);
+    };
+    if dir_enterable(&entry, resolver, caps, budget)?
+        && dir_enterable(&canonical, resolver, caps, budget)?
+    {
         Ok(CwdState::Known(canonical, written))
     } else {
         Ok(CwdState::Unknown)
