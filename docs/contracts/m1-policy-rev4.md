@@ -46,6 +46,8 @@ Each part of a call (a unit, a path, a filter) gets one outcome. The call's outc
 
 **Over-approximation never produces a hard-deny hit.** Where the model checks more than the real call can reach (dialect variants, dot-matching, a filter it can't apply), a protected path found only that way makes the part Unread, never a hit. One exception: a filter that matches `dev`'s probe names for a family of stores that ask counts as a **Store hit**, as on `dev` (§5). Hits from the model come only from the precise reading. This is the old rule "never a hard deny on doubt", stated precisely. The best-effort pass is different: it keeps `dev`'s raw-text matching, which can block text that isn't an accessed path (§10, row 17), as `dev` does today.
 
+**State changed by a part outside the model (D-204).** A part that is Unread because it is outside §3 and §4 (a glob or brace command word, a dropped parenthesis, a parameter or command substitution, a glob qualifier, a compound assignment, and the like) is assumed **not** to change the shell's cwd or its state for the rest of the line. A hit that the precise reading finds after such a part stays a hard-deny hit, as §13's property 2 requires. The rule above covers what the model reads precisely; it does not promise the absence of a hit when an outside-the-model part really changed the cwd (zsh `${options[autocd]::=on}`, `sub(e:'cd sub':)`, `options+=(autocd on)`, `command ?- cd sub` with a `--` file). Such a line errs toward blocking, never toward Allow. Cwd changes made by parts **within** the model stay inside the promise (§5, "`cd`", D-201).
+
 ## 2. Settings, and what is outside the promise
 
 | Outcome | Home, Careful, Normal | Prefix or exact rules | Any rule | FullAccess |
