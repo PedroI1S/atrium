@@ -548,7 +548,7 @@ New tests:
   - From an option, it finds a plain word: an option word with live expansion or a `{` already answers "may move" (finding 3), and no name starts with `-`.
   - `set`'s reading stops before a marked word, so it never reads past one.
 - **Tests:**
-  - `r4_f1_f2_…`: the 18 KiB line is Ask (Unread) in Home, and Allow under an Any rule and FullAccess.
+  - `r4_f1_f2_…`: the marked line is Ask (Unread) in Home, and Allow under an Any rule and FullAccess. (Round 4 verification resized it, see below: the 2,000-mark line was §1 step 1 `TooLarge`.)
   - `m1_52_r4_linear_marks_…`: the 2,000-mark unit, and 1,000 × `) set -e`, fit the default budget with the cwd known.
 
 ### Finding 3 (minor, a false HardDeny under §1): more forms that move the cwd
@@ -620,6 +620,46 @@ While reading finding 3 I found that a plain `cd sub` was followed even when an 
 - `[ -d nope ] && cd nope; …` keeps `[` plain, and its `cd` after `&&` wasn't followed anyway.
 - The `units/tests.rs` `HOME` rows are P1 tests and unaffected.
 - Property 2, section10 and fuzz_disk have no state setters as command words. Property 2's globs stay "can't move".
+
+### Round 4 verification: three failing tests
+
+The verification task (merged with `dev` at `59a5b799`) found 3 failing tests. All three are fixed on this branch. As before, I ran only `cargo fmt --all` and `cargo check --workspace --tests` (clean, no warnings) and no tests.
+
+**1. `r4_plain_lines_still_follow_cd` (a code bug).**
+- **Symptom:** `set -e; cd sub; cat x` and `set -euo pipefail; cd sub && cat x` gave the Unread rows instead of HardDeny credential-read.
+- **Cause:** the "earlier writer" check, not the state rule. §6's table has no `set`, so P3 gives the unit no tool name, and `unit_is_possible_writer` counts a unit with no tool name as a possible writer. So the `cd` after it wasn't followed. The p2 row passed because its helper gives every unit a tool name.
+- **Fix** (`command.rs`):
+  - The new `harmless_set_units` marks each unit that is a harmless `set`:
+    - its first word is literally `set`;
+    - P1 removed no wrapper from it;
+    - no word comes right after a dropped parenthesis;
+    - `set_may_move` reads all its options as harmless (the same reading that decides `state_set`).
+  - `unit_is_possible_writer` then counts such a unit as a writer only if one of its redirects writes outside `/dev/null`. The builtin itself writes no file.
+  - Charged before it runs (§8). It costs nothing when no unit starts with `set`.
+  - Every other unit with no tool name is still a possible writer.
+- **Tests:**
+  - `m1_52_r4_state_set_…` now also runs the `set` rows the way the gate's own path does, with no tool name:
+    - `set -e`, `set -euo pipefail`, `set -o errexit`, `set +x` and `set -- a` keep the `cd` followed (the hit at `sub/y`);
+    - `set -J` and `set -o autocd` don't.
+  - `r4_plain_lines_…` and `r4_f3_harmless_set_…` are unchanged.
+
+**2. `r4_f1_f2_long_lines_stay_within_the_budget` (the line was too large).**
+- **Cause:** `echo` plus 2,000 × `) noglob` is §1 step 1 `TooLarge`, so it is Deny in every setting. The cap it exceeds is `MAX_UNITS` (512): P1's best-effort reading (`lex/best_effort.rs`, `lex_one_text`) starts a new unit at each `(` or `)`, so the line has 2,001 best-effort units. The exact reading doesn't split there (one unit), and its 2,000 uses are under `MAX_USES`.
+- **Fix:** the line is now `echo`, then 500 groups of `) noglob` followed by six more `noglob` (25 KiB):
+  - 501 best-effort units, under `MAX_UNITS`;
+  - 3,500 uses, under `MAX_USES` (4,096).
+- **It still shows the fix.** Each `noglob` visit in `command_at` costs 25 units: 7 for the word, 18 to fold it.
+  - **Before:** the per-mark rescan read from each of the 500 marks to the end of the unit, since `noglob` comes before a command. That is 3,500 + 3,493 + … + 7 = 876,750 visits, about 21.9M units. The default budget is 16.78M (`MAX_BYTES` × 128), so the check would run out.
+  - **After:** 3,500 visits from the first mark (about 87,500 units), plus 87,500 for the word loop. That is about 1% of the budget.
+  - The test comment states this.
+- The 25,000-`[` row is unchanged.
+
+**3. `m1_52_r4_state_set_…`, row `printf -v X y` with no `cd` (a test bug).**
+- **Cause:** the row asserted "unknown and no hit". But unit 0's own operand `y` resolves at the cwd it starts in, which is still known, and `/h/u/y` links to the key. So the hit is right.
+- **Fix:** the operand is now `z`, which names nothing in the fixture. The loop's comment says why.
+- I checked the other rows in that loop: `options[autocd]=on`, `functions[ls]=cd sub`, `export X=1` and `read functions[ls]`. None names a protected path, and neither do the rows of the other loops.
+
+**Expectations outside M1-52, checked by reading (none changed):** I searched every suite for a `set` with options followed by a `cd` in the same line. There are none outside `m1_gate_bypasses.rs`, so no other row depends on `set` being a writer.
 
 ### For the verification task (round 4)
 
