@@ -85,3 +85,18 @@ Per-launch medians 83.5–89.7 MiB (87.6–94.1 MB); the worst sample 149.6 MiB 
 ## Tool defects found
 - `stream_bench.py` crashes with a `TypeError` on a run with no frames (the first run's run 3, when the screen dimmed): it compares `p99` (None) against the gate before it checks that the run is valid, so it never prints "INVALID".
 - `stream_bench.py` applies §14's whole-millisecond reading only on Linux, though macOS's timestamps are whole milliseconds too.
+
+## M1-55's bench scripts on macOS (2026-12-03) — pass, with the pop-out number
+Run by the orchestrator on `dev` @ `06720cdc` (M1-53 and M1-54 merged) plus `agent/sonnet/M1-55-gate-app-scripts` @ `83abb749`, perf build, on AC power, Low Power Mode off, under `/usr/bin/lockf -k /tmp/atrium-gui-measure.lock` and `caffeinate -d`. Both scripts now print verdicts by the amended reading (D-111, D-196) and state units; the tool defects above are fixed (M1-55).
+
+**Streaming** (`stream_bench.py --runs 3`): all three runs valid and within the gate.
+| Run | tokens/s | fps | frame p50 / p95 / p99 / max (ms) | verdict share: over 1.5 intervals | raw share over 16.7 ms (not the verdict) | app + webviews peak |
+|---|---|---|---|---|---|---|
+| 1 | 9993 | 60 | 17 / 18 / 18 / 21 | 0.000 % of 1797 | 61.4 % | 649.9 MiB |
+| 2 | 9995 | 60 | 17 / 18 / 18 / 28 | 0.056 % of 1796 (1 frame) | 60.7 % | 646.0 MiB |
+| 3 | 9997 | 60 | 17 / 18 / 18 / 19 | 0.000 % of 1797 | 60.2 % | 712.6 MiB |
+
+**Startup** (`startup_bench.py --app target/perf/atrium`; 1-minute load 2.25 at start, limit 2.5; the M1-52 writer resumed during the run, load 2.93 at the end):
+- **TTI**, 30 warm launches: median **363 ms**, p90 **387 ms** (min 337, max 395). Gate: median < 400 ms and p90 < 450 ms (D-111): pass. Spawn → TTI median 371 ms.
+- **Idle memory**, 9 launches: per-launch medians 88.5–92.7 MiB (97.2 MB at worst), worst sample 179.7 MiB (188.4 MB; one 2 s spike). Gate: every launch < 150 MB: pass.
+- **One pop-out**, 5 launches (before and after windows 29.3–29.4 s each, none overran): **+36.7 MiB** median (35.8–37.6 MiB) of `phys_footprint` for the app and its WebKit processes; the pop-out is ready 176–183 ms after it's asked for. Reported, not gated (D-028).
