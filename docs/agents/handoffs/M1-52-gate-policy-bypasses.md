@@ -677,3 +677,70 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_fuzz_
 ```
 
 Then the whole `cargo test -p atrium-core`.
+
+## Round 5 rework
+
+Review: `docs/agents/reviews/M1-52-gate-policy-bypasses-round5.md`. Neon confirmed all three round 4 findings fixed and found 5 minors, none a bypass to Allow.
+
+**Scope, from the coordinator:**
+- **Part 1 (this section):** finding 2's modeled part and finding 5.
+- **Part 2 (waits for the driver's decision on scope; not started):**
+  - finding 1;
+  - finding 2's brace form (`printf {-v,…}`) and its compound assignments (`options+=(…)`, `functions=(…)`);
+  - findings 3 and 4.
+
+  Each is a shell form that P1 already reads as outside the model, which then moves the cwd. The outside-model part is a glob or brace command word, a dropped parenthesis, or a `${…}`.
+
+As before, I ran only `cargo fmt --all` and `cargo check --workspace --tests` (clean, no warnings) and no tests. Every expected verdict comes from the contract.
+
+### Finding 2, the modeled part: zsh `print -v`, and `printf ?v`
+
+- **Cause:**
+  - zsh's `print -v NAME …` assigns like `printf -v`, and the names it can assign include `options[autocd]` and `functions[ls]`. `print` wasn't in `SETS_STATE`.
+  - `printf`'s first word counted as an option only when it started with `-` or had live expansion. A glob such as `?v` becomes `-v` when a file `-v` exists. An operand glob is within the model (§5, "Shell globs … in a unit within the model"), so this half is reachable without an outside-model construct.
+- **Fix** (`command.rs`):
+  - `print` is in `SETS_STATE`. A glob that may name it (`[p]rint`) is covered through `read_glob`'s name list.
+  - In `command_at`, `printf`'s first word also counts when it has an unquoted glob character. Both passes over the word are charged first.
+- **Tests:**
+  - `r5_print_v_and_a_globbed_printf_option_make_the_cwd_unknown`. Fixture: b3, plus an ordinary `proj/sub/x` and an empty `proj/-v`. Lines:
+    - `print -v 'options[autocd]' on; sub; cat x`
+    - `print -v 'functions[ls]' 'cd sub'; ls; cat x`
+    - `printf ?v 'options[autocd]' on; sub; cat x`
+
+    Each is Ask (Unread) in Home and Allow under an Any rule and FullAccess.
+  - `m1_52_r4_state_set_earlier_blocks_a_later_cd` gains rows:
+    - blocking a later `cd`: `print -v CDPATH /tmp`, `print -r -v CDPATH /tmp`, `[p]rint -v CDPATH /tmp`, `printf ?v CDPATH /tmp`;
+    - making the cwd unknown with no `cd`: `print -v options[autocd] on`, `print -v functions[ls] 'cd sub'`, `printf ?v X z`.
+- **Outside M1-52 (checked by reading, none changed):** no suite runs `print` as a command word. The only `printf` with a glob character in its first word is `adversarial_regression.rs`'s `printf '%*s%s' …`, which is quoted. Property 2's globs (`c?t`, `/bin/ca*`, `[c]at`) can't name `print`.
+
+### Finding 5 (§8): scans charged before they run, no uncharged allocation
+
+- **`read_glob`:** it charges `len + 1` before `has_unquoted_glob`'s scan. Before, a word with no glob character was scanned for free.
+- **`command_at`:** a command word is charged `6 × len + 1` before its scans. That covers:
+  - `is_assignment` and `is_element_assignment`, up to two passes each;
+  - `has_live_expansion` and `has_unquoted_brace`, one pass each.
+
+  `read_glob` and `fold_command_word` charge their own passes. In the same function:
+  - an option of `time`, `builtin`, `command` or `exec` is charged `2 × len + 1` (live expansion, brace);
+  - `printf`'s first word is charged `2 × len + 1` (live expansion, glob).
+- **`set_may_move`:** an `-o` name is now folded into a fixed `[u8; 8]` buffer (`SET_NAME_MAX`). The longest safe name, `pipefail`, has 8 bytes, so a folded name longer than that is "may move" at once. There is no heap allocation, so the old `collect()` and its uncharged growth are gone. A compile-time assertion keeps every `SET_SAFE_NAMES` entry within the buffer. The word's four passes stay charged at `4 × len + 1`, as before.
+- **Tests:**
+  - **New `m1_52_r5_glob_reading_charges_before_its_scan`:** on a 128 KiB word with no glob character:
+    - a zero budget, and a budget of `len` units, are Exhausted;
+    - `len + 1` units is exactly enough, and returns "no glob" with nothing left.
+  - **Long `set -o` names** (`m1_52_r4_state_set_…`, `set`'s operands as text, no tool name):
+    - 100 KiB of `_` then `errexit` folds to `errexit`, so the `cd` is followed;
+    - 100 KiB of `a`, and `pipefailx`, aren't safe names, so the `cd` isn't followed.
+  - **Changed bound:** `m1_52_r4_glob_reading_is_linear_…`'s charge bound rises from `4 × len + 64` to `5 × len + 64`, for the `len + 1` now charged first. This is the only expectation I changed. It is M1-52's own test, and it follows from §8.
+- **Outside M1-52:** the budget tests in `evaluate/tests.rs` and properties 3 and 4 hold for any cutoff (no hit from exhaustion, Ask when Exhausted). None pins the charge of a command word.
+
+### For the verification task (round 5, part 1)
+
+The same commands as round 4, plus the new tests:
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+```
+
+Then the whole `cargo test -p atrium-core`.
