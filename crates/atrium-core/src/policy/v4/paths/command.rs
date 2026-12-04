@@ -1434,6 +1434,18 @@ const SET_SAFE_LETTERS: &[u8] = b"euxv";
 /// lowercase, `_` and `-` dropped, so zsh's `ERR_EXIT` is `errexit`).
 const SET_SAFE_NAMES: &[&str] = &["errexit", "nounset", "pipefail", "xtrace", "verbose"];
 
+/// The longest `SET_SAFE_NAMES` entry's length (`pipefail`): `set_may_move`
+/// folds a name into a buffer this long.
+const SET_NAME_MAX: usize = 8;
+
+const _: () = {
+    let mut k = 0;
+    while k < SET_SAFE_NAMES.len() {
+        assert!(SET_SAFE_NAMES[k].len() <= SET_NAME_MAX);
+        k += 1;
+    }
+};
+
 /// Words that come before a unit's command word without being it (folded):
 /// reserved words and `!` that open or continue a compound, zsh's `-`,
 /// `noglob` and `nocorrect`, which run the next word as the command (round
@@ -1573,6 +1585,9 @@ const SETS_STATE: &[&str] = &[
     "hash",
     "unhash",
     "zmodload",
+    // zsh's `print -v NAME …` assigns, `options[autocd]` and
+    // `functions[ls]` among the names (round 5, finding 2)
+    "print",
 ];
 
 /// `MAY_MOVE_CWD` words that change no state but the cwd and the directory
@@ -1638,7 +1653,11 @@ fn command_at(
         let Some(w) = argv.get(i) else {
             return Ok(CommandAt::NoCommand);
         };
-        budget.charge(w.len() as u64 + 1)?;
+        // every pass over `w` below, charged before any runs (§8; round 5,
+        // finding 5): `is_assignment` and `is_element_assignment` take up
+        // to two each, `has_live_expansion` and `has_unquoted_brace` one
+        // each. `read_glob` and `fold_command_word` charge their own.
+        budget.charge((w.len() as u64).saturating_mul(6) + 1)?;
         if is_assignment(w.literal_bytes()) {
             *sets_state = true;
             i += 1;
@@ -1669,7 +1688,8 @@ fn command_at(
         if matches!(folded.as_str(), "time" | "builtin" | "command" | "exec") {
             i += 1;
             while let Some(opt) = argv.get(i) {
-                budget.charge(opt.len() as u64 + 1)?;
+                // two passes: `has_live_expansion`, `has_unquoted_brace`
+                budget.charge((opt.len() as u64).saturating_mul(2) + 1)?;
                 let b = opt.literal_bytes();
                 if b.len() > 1 && b[0] == b'-' {
                     if has_live_expansion(opt) || has_unquoted_brace(opt) {
@@ -1707,10 +1727,15 @@ fn command_at(
             && let Some(first) = argv.get(i + 1)
         {
             // `printf -v NAME …` assigns; any option, or a first word that
-            // may become one, counts
-            budget.charge(first.len() as u64 + 1)?;
+            // may become one, counts: live expansion, or an unquoted glob
+            // (`?v` matches a file `-v`; round 5, finding 2). Two passes,
+            // charged first.
+            budget.charge((first.len() as u64).saturating_mul(2) + 1)?;
             let b = first.literal_bytes();
-            if (b.first() == Some(&b'-') && b != b"--") || has_live_expansion(first) {
+            if (b.first() == Some(&b'-') && b != b"--")
+                || has_live_expansion(first)
+                || first.has_unquoted_glob()
+            {
                 *sets_state = true;
                 return Ok(CommandAt::MayMove);
             }
@@ -1768,16 +1793,22 @@ fn set_may_move(
         let b = a.literal_bytes();
         if names_due > 0 {
             names_due -= 1;
-            budget.charge_alloc(b.len())?;
-            let name: Vec<u8> = b
-                .iter()
-                .filter(|&&c| c != b'_' && c != b'-')
-                .map(u8::to_ascii_lowercase)
-                .collect();
-            if !SET_SAFE_NAMES
-                .iter()
-                .any(|n| n.as_bytes() == name.as_slice())
-            {
+            // folded into a fixed buffer, no allocation (round 5, finding
+            // 5): the longest safe name, `pipefail`, has 8 bytes, so a
+            // longer folded name is no safe one
+            let mut name = [0u8; SET_NAME_MAX];
+            let mut len = 0usize;
+            for &c in b {
+                if c == b'_' || c == b'-' {
+                    continue;
+                }
+                if len == SET_NAME_MAX {
+                    return Ok(CommandAt::MayMove);
+                }
+                name[len] = c.to_ascii_lowercase();
+                len += 1;
+            }
+            if !SET_SAFE_NAMES.iter().any(|n| n.as_bytes() == &name[..len]) {
                 return Ok(CommandAt::MayMove);
             }
             continue;
@@ -1940,6 +1971,9 @@ pub(super) fn glob_may_name(w: &Word, budget: &mut ComputeBudget) -> Result<bool
 /// (no unquoted glob character, or only `[`s with no `]`, as the `test`
 /// builtin `[` and bash's `[[`), else whether it may name such a word.
 fn read_glob(w: &Word, budget: &mut ComputeBudget) -> Result<Option<bool>, Exhausted> {
+    // the look for a glob character scans the word: charged before it
+    // runs (§8; round 5, finding 5)
+    budget.charge(w.len() as u64 + 1)?;
     if !w.has_unquoted_glob() {
         return Ok(None);
     }

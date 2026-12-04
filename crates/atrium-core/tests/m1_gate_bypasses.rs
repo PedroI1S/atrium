@@ -1546,3 +1546,30 @@ fn r4_element_assignments_make_the_cwd_unknown() {
     }
     r.finish();
 }
+
+/// Round 5, finding 2 (the modeled part): zsh's `print -v NAME …` assigns
+/// like `printf -v`, `options[autocd]` and `functions[ls]` among the names,
+/// and a `printf` whose first word is the glob `?v` runs as `printf -v`
+/// when a file `-v` exists (an operand glob is within the model, §5). So
+/// the bare `sub`, or `ls`, moves the cwd to `proj/sub`, and `cat x` reads
+/// the ordinary `proj/sub/x`, not the key at `proj/x`: the cwd is unknown
+/// after the first unit, and `cat x` is Unread (§1, §2, §5, D-201). Ask
+/// (Unread) in Home, Allow\* under an Any rule and FullAccess (`dev` reads
+/// `x` lexically: no hit).
+#[test]
+fn r5_print_v_and_a_globbed_printf_option_make_the_cwd_unknown() {
+    let (t, p) = b3_world();
+    std::fs::write(p.join("sub/x"), "hello").unwrap();
+    std::fs::write(p.join("-v"), "").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "print -v 'options[autocd]' on; sub; cat x",
+        "print -v 'functions[ls]' 'cd sub'; ls; cat x",
+        "printf ?v 'options[autocd]' on; sub; cat x",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}

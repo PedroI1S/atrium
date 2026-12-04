@@ -11857,11 +11857,12 @@ fn m1_52_r4_glob_reading_is_linear_and_a_superset() {
         assert_eq!(atoms.len(), len, "an unclosed `[` is one literal byte");
         assert!(!atoms.contains(&GlobAtom::One));
         assert!(!atoms.contains(&GlobAtom::Any));
-        // charged first (`3 × len + 1` for the reading, one unit per atom
-        // for the count, one per name), well within a small budget
+        // charged first (`len + 1` for the look for a glob character,
+        // round 5; `3 × len + 1` for the reading, one unit per atom for the
+        // count, one per name), well within a small budget
         let mut budget = ComputeBudget::new(200_000, 1_000_000);
         assert_eq!(glob_may_name(&w, &mut budget), Ok(false));
-        assert!(budget.remaining_units() >= 200_000 - (4 * len as u64 + 64));
+        assert!(budget.remaining_units() >= 200_000 - (5 * len as u64 + 64));
     }
     // a run of closed classes: each `]` ends the search it was found by
     let w = unquoted_word("[ab]".repeat(6_250).as_bytes());
@@ -12076,11 +12077,17 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
     let prot = default_protected(&fs);
     let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
     // `first; cd sub; cat y`, or `first; cat y` without the `cd`; P3 gives
-    // `first` the tool name `tool` (none for a tool outside §6's table)
-    let run_as = |argv: &[&[u8]], with_cd: bool, tool: Option<&'static str>| {
+    // `first` the tool name `tool` (none for a tool outside §6's table);
+    // with `text_args`, `first`'s operands are text, not paths
+    let run_full = |argv: &[&[u8]], with_cd: bool, tool: Option<&'static str>, text_args: bool| {
         let mut units = vec![unit(0, words(argv), vec![], Separator::Start, None)];
         let mut first = reader_effects("other", argv.len());
         first.tool_name = tool;
+        if text_args {
+            for role in first.roles.iter_mut().skip(1) {
+                *role = OperandRole::Text;
+            }
+        }
         let mut effects = vec![first];
         if with_cd {
             units.push(unit(
@@ -12123,6 +12130,9 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
             res,
         )
     };
+    let run_as = |argv: &[&[u8]], with_cd: bool, tool: Option<&'static str>| {
+        run_full(argv, with_cd, tool, false)
+    };
     let run = |argv: &[&[u8]], with_cd: bool| run_as(argv, with_cd, Some("other"));
 
     // the `cd` isn't followed
@@ -12151,6 +12161,12 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         &[b"set", b"-J"],
         &[b"setopt", b"autocd"],
         &[b"alias", b"cd=:"],
+        // round 5, finding 2: zsh's `print -v`, and a `printf` whose first
+        // word is a glob that may match a file `-v`
+        &[b"print", b"-v", b"CDPATH", b"/tmp"],
+        &[b"print", b"-r", b"-v", b"CDPATH", b"/tmp"],
+        &[b"[p]rint", b"-v", b"CDPATH", b"/tmp"],
+        &[b"printf", b"?v", b"CDPATH", b"/tmp"],
     ] {
         let (unknown, hit, res) = run(argv, true);
         assert!(unknown && !hit, "{argv:?}; cd sub: {:?}", res.outcomes);
@@ -12198,6 +12214,34 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
             res.outcomes
         );
     }
+    // round 5, finding 5: a long `set -o` name is folded into a fixed
+    // 8-byte buffer, with no allocation. 100 KiB of `_` then `errexit`
+    // folds to `errexit` (harmless: followed); 100 KiB of `a`, and
+    // `pipefailx` (9 bytes), are longer than any safe name (not followed).
+    // `set`'s operands are text here, so only the reading of `set` is
+    // tested, within the default budget.
+    let long_safe = [vec![b'_'; 100 * 1024], b"errexit".to_vec()].concat();
+    let long_unsafe = vec![b'a'; 100 * 1024];
+    let (unknown, hit, res) = run_full(
+        &[b"set".as_slice(), b"-o", long_safe.as_slice()],
+        true,
+        None,
+        true,
+    );
+    assert!(
+        !unknown && hit,
+        "set -o <long errexit>; cd sub: {:?}",
+        res.outcomes
+    );
+    for name in [long_unsafe.as_slice(), b"pipefailx"] {
+        let (unknown, hit, res) = run_full(&[b"set".as_slice(), b"-o", name], true, None, true);
+        assert!(
+            unknown && !hit,
+            "set -o <{} bytes>; cd sub: {:?}",
+            name.len(),
+            res.outcomes
+        );
+    }
 
     // without a `cd`: the cwd is unknown at once after an element assignment
     // or a state-setting builtin, which may make a later word move it. The
@@ -12209,6 +12253,11 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         &[b"export", b"X=1"],
         &[b"read", b"functions[ls]"],
         &[b"printf", b"-v", b"X", b"z"],
+        // round 5, finding 2: zsh's `print -v 'options[autocd]' on` and
+        // `print -v 'functions[ls]' 'cd sub'`; `printf ?v …`
+        &[b"print", b"-v", b"options[autocd]", b"on"],
+        &[b"print", b"-v", b"functions[ls]", b"cd sub"],
+        &[b"printf", b"?v", b"X", b"z"],
     ] {
         let (unknown, hit, res) = run(argv, false);
         assert!(unknown && !hit, "{argv:?}: {:?}", res.outcomes);
@@ -12224,4 +12273,28 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         let (unknown, hit, res) = run(argv, false);
         assert!(!unknown && hit, "{argv:?}: {:?}", res.outcomes);
     }
+}
+
+/// M1-52 round 5 (`docs/agents/reviews/M1-52-gate-policy-bypasses-round5.md`),
+/// finding 5 (§8: "Every stage charges it before doing the work"): the
+/// command-word glob reading charges its look for a glob character before
+/// that scan. On a 128 KiB word with no glob character, a zero budget, or
+/// one unit short of `len + 1`, is Exhausted, not "no glob" after an
+/// uncharged scan; `len + 1` units is exactly enough.
+#[test]
+fn m1_52_r5_glob_reading_charges_before_its_scan() {
+    use crate::policy::v4::paths::command::glob_may_name;
+
+    let len = 128 * 1024;
+    let w = unquoted(&vec![b'a'; len]);
+    for units in [0, len as u64] {
+        let mut budget = ComputeBudget::new(units, 0);
+        assert!(
+            glob_may_name(&w, &mut budget).is_err(),
+            "{units} units: the scan ran uncharged"
+        );
+    }
+    let mut budget = ComputeBudget::new(len as u64 + 1, 0);
+    assert_eq!(glob_may_name(&w, &mut budget), Ok(false));
+    assert_eq!(budget.remaining_units(), 0);
 }
