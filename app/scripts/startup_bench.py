@@ -4,6 +4,11 @@ contract §14's statistics.
 
     python3 app/scripts/startup_bench.py [--runs 30] [--memory-launches 9] [--popout-launches 5]
         [--only tti,memory,popout,breakdown] [--app PATH] [--env NAME=VALUE]… [--out FILE]
+        [--ignore-load]
+
+Before measuring it reads the 1-minute load average and refuses to start above 2.5 (a busy
+machine invalidates the numbers) unless `--ignore-load` is given; the load is printed and
+stored in the result either way.
 
 Builds the app and the daemon with the workspace's `perf` profile (optimized like `release`,
 with debug assertions on), then works in a throwaway ATRIUM_HOME. Not `--release`: a release
@@ -14,18 +19,23 @@ packaging gives it the app's identity ("no app identity is known"). Then:
   1. tti: cold start (warm launches): one warm-up launch, then `--runs` launches with
      `ATRIUM_BENCH=startup-exit`. Each reports `tti` (from `main` to the later of first paint and
      first input) and the startup profile: the script's spawn time, Rust's marks, the webview's
-     navigation timing, boot.js, the bundle's start and each boot stage. Gate (macOS): median
-     < 400 ms and p90 < 450 ms; Linux is a goal (D-041). Median and p90 per phase are printed.
+     navigation timing, boot.js, the bundle's start and each boot stage. Gate (both platforms,
+     D-111): median < 400 ms and p90 < 450 ms. Median and p90 per phase are printed (ms).
   2. memory: idle, one window: `--memory-launches` launches with `ATRIUM_BENCH=startup`, each
-     sampled at 1 Hz from 5 s to 65 s after TTI; per launch, the median of its samples. Gate:
-     every launch < 150 MB. macOS: `phys_footprint` of the app and its WebKit processes. Linux
-     (D-040): **private PSS** (PSS without shared-library pages, `linuxmem.py`) summed over the
-     app and its WebKit processes, with full PSS, RSS, USS and GPU memory (DRM fdinfo) beside it,
-     and private PSS per process (UI, web, network, helpers).
-  3. popout (Linux): `--popout-launches` launches with `ATRIUM_BENCH=startup-popout`
+     sampled at 1 Hz from 5 s to 65 s after TTI; per launch, the median of its samples. Gate
+     (D-111): every launch < 150 MB on macOS, < 165 MB on Linux (MB = 1,000,000 bytes; the
+     numbers are computed in MiB and both are printed). macOS: `phys_footprint` of the app and
+     its WebKit processes. Linux (D-040): **private PSS** (PSS without shared-library pages,
+     `linuxmem.py`) summed over the app and its WebKit processes, with full PSS, RSS, USS and
+     GPU memory (DRM fdinfo) beside it, and private PSS per process (UI, web, network, helpers).
+  3. popout: `--popout-launches` launches with `ATRIUM_BENCH=startup-popout`
      (`app/src/popout-bench.ts`): the main window shows an idle thread, sampled 5–35 s; the
      thread moves to its own window, sampled 5–35 s after it is ready. The cost of one pop-out
-     is the difference of the two medians, per launch (D-028: measured, not capped).
+     is the difference of the two medians, per launch, reported and not gated (D-028). Linux
+     measures private PSS; macOS measures `phys_footprint` of the app and its WebKit processes
+     (the new window's processes are found again at every sample). Each window is bounded by
+     time (30 s); a launch whose before window ended after the pop-out was asked for is
+     marked INVALID and left out of the median.
   4. breakdown (Linux, diagnostic): one idle launch, and at 30 s after TTI the private PSS of
      each process split by kind and by its largest mappings.
 
@@ -57,7 +67,9 @@ APP = ROOT / "target" / "perf" / "atrium"
 TIMEOUT_S = 60
 WEBKIT = re.compile(r"WebKit\.(WebContent|GPU|Networking)|WebKitWebProcess|WebKitNetworkProcess")
 LINUX = sys.platform.startswith("linux")
-GATE_MB = 150
+# D-111: idle memory < 150 MB (phys_footprint) on macOS, < 165 MB (private PSS) on Linux.
+GATE_MB = 165 if LINUX else 150
+LOAD_LIMIT = 2.5  # 1-minute load average above which a run is refused (without --ignore-load)
 MIB_PER_MB = 1_000_000 / 1_048_576  # the budgets are in MB; the numbers are in MiB
 
 
@@ -175,14 +187,14 @@ def phases(report: dict, spawned: float) -> dict[str, float]:
 def print_phase_table(rows: list[dict[str, float]]) -> dict:
     names = list(rows[0].keys())
     summary = {}
-    print(f"  {'phase':44s} {'median':>8s} {'p90':>8s} {'min':>8s} {'max':>8s}")
+    print(f"  {'phase':44s} {'median ms':>9s} {'p90 ms':>8s} {'min ms':>8s} {'max ms':>8s}")
     for name in names:
         values = [r[name] for r in rows if r.get(name) is not None]
         if not values:
             continue
         summary[name] = {"median": median(values), "p90": p90(values), "min": min(values), "max": max(values)}
         s = summary[name]
-        print(f"  {name:44s} {s['median']:8.1f} {s['p90']:8.1f} {s['min']:8.1f} {s['max']:8.1f}")
+        print(f"  {name:44s} {s['median']:9.1f} {s['p90']:8.1f} {s['min']:8.1f} {s['max']:8.1f}")
     return summary
 
 
@@ -223,13 +235,28 @@ def mem_sample(app_pid: int, mac_pids: list[int]) -> dict:
     return row
 
 
-def sample_window(app_pid: int, mac_pids: list[int], seconds: int) -> list[dict]:
+def sample_window(app_pid: int, mac_pids, seconds: float) -> list[dict]:
+    """Samples at 1 Hz for `seconds` of wall-clock time (a slow sample gives fewer samples, not
+    a longer window). `mac_pids` is a list of WebKit pids, or a function returning them (looked
+    up at every sample, for a window that starts new processes while it is sampled)."""
     samples = []
-    for _ in range(seconds):
+    end = time.monotonic() + seconds
+    while True:
         tick = time.monotonic()
-        samples.append(mem_sample(app_pid, mac_pids))
-        time.sleep(max(0.0, 1.0 - (time.monotonic() - tick)))
-    return samples
+        samples.append(mem_sample(app_pid, mac_pids() if callable(mac_pids) else mac_pids))
+        pause = max(0.0, 1.0 - (time.monotonic() - tick))
+        if time.monotonic() + pause >= end:
+            return samples
+        time.sleep(pause)
+
+
+def window_overran(window_end_ms: float, opened: dict) -> str | None:
+    """Why a "before" window that ended at `window_end_ms` (epoch ms) isn't a baseline: the pop-out
+    was asked for (the `open` report's `at` minus its `readyMs`) before the window ended."""
+    asked = opened["at"] - opened["readyMs"]
+    if window_end_ms > asked:
+        return f"the before window ran {(window_end_ms - asked) / 1000:.1f} s into the pop-out request"
+    return None
 
 
 def summarize(samples: list[dict]) -> dict:
@@ -248,11 +275,12 @@ def summarize(samples: list[dict]) -> dict:
 
 def mem_line(m: dict) -> str:
     if not LINUX:
-        return f"footprint {m['budgeted']:.1f} MiB"
-    gpu = f"GPU resident {m['gpuResident']:.1f} / total {m['gpuTotal']:.1f}" if m.get("gpuResident") is not None else "GPU none"
-    roles = ", ".join(f"{k[5:]} {v:.1f}" for k, v in m.items() if k.startswith("role:"))
+        return f"footprint {m['budgeted']:.1f} MiB ({mb(m['budgeted']):.1f} MB)"
+    gpu = (f"GPU resident {m['gpuResident']:.1f} MiB / total {m['gpuTotal']:.1f} MiB"
+           if m.get("gpuResident") is not None else "GPU none")
+    roles = ", ".join(f"{k[5:]} {v:.1f} MiB" for k, v in m.items() if k.startswith("role:"))
     return (f"private PSS {m['budgeted']:.1f} MiB ({mb(m['budgeted']):.1f} MB) [{roles}]; "
-            f"PSS {m['pss']:.1f}, RSS {m['rss']:.1f}, USS {m['uss']:.1f}, {gpu}")
+            f"PSS {m['pss']:.1f} MiB, RSS {m['rss']:.1f} MiB, USS {m['uss']:.1f} MiB, {gpu}")
 
 
 def idle_launches(app_path, home, logs, n, extra_env) -> list[dict]:
@@ -281,17 +309,32 @@ def popout_launches(app_path, home, logs, n, extra_env) -> list[dict]:
     out = []
     for run in range(n):
         log = logs / f"popout-{run}.log"
+        # macOS: the WebKit processes this launch started (the pop-out may add some, so they are
+        # looked up at every sample); Linux walks the app's process tree itself.
+        base = webkit_pids() if not LINUX else set()
+        webkit = (lambda base=base: sorted(webkit_pids() - base)) if not LINUX else []
         app, _ = launch(app_path, home, "startup-popout", log, extra_env)
         try:
             wait_report(app, log, "startup")
             wait_report(app, log, "popout-stage", lambda r: r["stage"] == "baseline")
             time.sleep(5)
-            before = summarize(sample_window(app.pid, [], 31))
+            started = time.time() * 1000
+            before = summarize(sample_window(app.pid, webkit, 30))
+            before_end = time.time() * 1000
             opened = wait_report(app, log, "popout-stage", lambda r: r["stage"] == "open", timeout=90)
+            overran = window_overran(before_end, opened)
             time.sleep(5)
-            after = summarize(sample_window(app.pid, [], 31))
+            started_after = time.time() * 1000
+            after = summarize(sample_window(app.pid, webkit, 30))
+            after_end = time.time() * 1000
         finally:
             stop_app(app)
+        durations = f"windows: before {(before_end - started) / 1000:.1f} s, after {(after_end - started_after) / 1000:.1f} s"
+        if overran:
+            # The pop-out had begun while the baseline was sampled: the launch says nothing.
+            out.append({"invalid": overran, "before": before, "after": after})
+            print(f"  launch {run + 1}: INVALID, left out of the median: {overran}; {durations}")
+            continue
         # A role present on one side only (GTK's SVG loader exits while the baseline is sampled)
         # counts as 0 on the other, so the per-role deltas add up to the total.
         keys = [k for k in after if k in before] + sorted(
@@ -299,11 +342,16 @@ def popout_launches(app_path, home, logs, n, extra_env) -> list[dict]:
         delta = {k: after.get(k, 0.0) - before.get(k, 0.0) for k in keys
                  if isinstance(after.get(k, before.get(k)), (int, float)) and k != "longestOverGateS"}
         out.append({"before": before, "after": after, "delta": delta, "readyMs": opened.get("readyMs")})
-        roles = ", ".join(f"{k[5:]} {v:+.1f}" for k, v in delta.items() if k.startswith("role:"))
-        gpu = f", GPU resident {delta['gpuResident']:+.1f}" if "gpuResident" in delta else ""
-        print(f"  launch {run + 1}: one window {before['budgeted']:.1f} → with a pop-out {after['budgeted']:.1f} MiB: "
-              f"private PSS {delta['budgeted']:+.1f} MiB [{roles}], PSS {delta.get('pss', 0):+.1f}, RSS {delta.get('rss', 0):+.1f}{gpu}; "
-              f"pop-out ready {opened.get('readyMs', 0):.0f} ms after it was asked for")
+        ready = f"pop-out ready {opened.get('readyMs', 0):.0f} ms after it was asked for; {durations}"
+        if not LINUX:
+            print(f"  launch {run + 1}: one window {before['budgeted']:.1f} MiB → with a pop-out {after['budgeted']:.1f} MiB: "
+                  f"phys_footprint {delta['budgeted']:+.1f} MiB; {ready}")
+            continue
+        roles = ", ".join(f"{k[5:]} {v:+.1f} MiB" for k, v in delta.items() if k.startswith("role:"))
+        gpu = f", GPU resident {delta['gpuResident']:+.1f} MiB" if "gpuResident" in delta else ""
+        print(f"  launch {run + 1}: one window {before['budgeted']:.1f} MiB → with a pop-out {after['budgeted']:.1f} MiB: "
+              f"private PSS {delta['budgeted']:+.1f} MiB [{roles}], PSS {delta.get('pss', 0):+.1f} MiB, RSS {delta.get('rss', 0):+.1f} MiB{gpu}; "
+              f"{ready}")
     return out
 
 
@@ -323,12 +371,12 @@ def breakdown(app_path, home, logs, extra_env, top=12) -> dict:
             biggest = sorted(names.items(), key=lambda kv: -kv[1])[:top]
             result[f"{role} {pid}"] = {"kinds": {k: linuxmem.mib(v) for k, v in mem.items()},
                                        "top": [(n, linuxmem.mib(v)) for n, v in biggest]}
-            kinds = ", ".join(f"{k} {linuxmem.mib(v):.1f}" for k, v in mem.items())
+            kinds = ", ".join(f"{k} {linuxmem.mib(v):.1f} MiB" for k, v in mem.items())
             print(f"  {role} ({linuxmem.exe_name(pid)}, pid {pid}): {kinds}")
             for name, kb in biggest:
                 print(f"      {linuxmem.mib(kb):7.1f} MiB  {name}")
         gpu = linuxmem.gpu_kb(linuxmem.app_tree(app.pid))
-        print(f"  GPU (DRM fdinfo): {({k: round(linuxmem.mib(v), 1) for k, v in gpu.items()}) if gpu else 'none'}")
+        print(f"  GPU (DRM fdinfo, MiB): {({k: round(linuxmem.mib(v), 1) for k, v in gpu.items()}) if gpu else 'none'}")
         result["gpu"] = gpu
     finally:
         stop_app(app)
@@ -382,8 +430,9 @@ def stop_daemon(home: pathlib.Path) -> None:
 
 def conditions() -> str:
     load = " ".join(f"{v:.2f}" for v in os.getloadavg())
-    busiest = subprocess.run(["ps", "-eo", "pcpu=,comm=", "--sort=-pcpu"], capture_output=True, text=True).stdout.splitlines()[:5]
-    return f"load average {load}; busiest: " + "; ".join(" ".join(line.split()) for line in busiest)
+    ps = ["ps", "-eo", "pcpu=,comm=", "--sort=-pcpu"] if LINUX else ["ps", "-Ao", "pcpu=,comm=", "-r"]
+    busiest = subprocess.run(ps, capture_output=True, text=True).stdout.splitlines()[:5]
+    return f"load average (1, 5, 15 min) {load}; busiest (% CPU): " + "; ".join(" ".join(line.split()) for line in busiest)
 
 
 def main() -> int:
@@ -391,7 +440,8 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--memory-launches", type=int, default=9)
     parser.add_argument("--popout-launches", type=int, default=5)
-    parser.add_argument("--only", default="tti,memory,popout" if LINUX else "tti,memory")
+    parser.add_argument("--only", default="tti,memory,popout")
+    parser.add_argument("--ignore-load", action="store_true", help=f"measure even if the 1-minute load average is above {LOAD_LIMIT}")
     parser.add_argument("--app", type=pathlib.Path, help="measure this binary instead of building")
     parser.add_argument("--env", action="append", default=[], help="NAME=VALUE for every launch")
     parser.add_argument("--out", type=pathlib.Path, help="write every number as JSON here")
@@ -402,6 +452,14 @@ def main() -> int:
     if args.app is None:
         build()
     print(f"binary {app_path}; extra env {extra_env or 'none'}")
+    load_1m = os.getloadavg()[0]  # read after the build, which is itself a load
+    if load_1m > LOAD_LIMIT and not args.ignore_load:
+        print(f"refusing to measure: the 1-minute load average is {load_1m:.2f}, above {LOAD_LIMIT} "
+              f"(a busy machine invalidates the numbers). Wait for it to settle and run again, "
+              f"or pass --ignore-load to measure anyway. {conditions()}", file=sys.stderr)
+        return 2
+    print(f"1-minute load average at start: {load_1m:.2f} (limit {LOAD_LIMIT}"
+          f"{'; ignored, --ignore-load' if load_1m > LOAD_LIMIT else ''})")
     print(f"at start: {conditions()}")
     # The bench's own logs stay out of ATRIUM_HOME: a `logs` folder made there with the default
     # mode (0755) is the daemon's log folder, and the daemon then doesn't start at all (silently),
@@ -411,7 +469,8 @@ def main() -> int:
     home.mkdir(mode=0o700)
     logs = work / "bench-logs"
     logs.mkdir()
-    result: dict = {"kind": "startup-bench", "binary": str(app_path), "env": extra_env, "startConditions": conditions()}
+    result: dict = {"kind": "startup-bench", "binary": str(app_path), "env": extra_env, "startConditions": conditions(),
+                    "loadAvg1m": load_1m, "loadIgnored": load_1m > LOAD_LIMIT}
     try:
         if "tti" in parts:
             ttis, rows, raw = [], [], []
@@ -429,8 +488,8 @@ def main() -> int:
                     raw.append(report | {"spawnEpochMs": spawned})
             tti_pass = median(ttis) < 400 and p90(ttis) < 450
             print(f"TTI over {len(ttis)} warm launches: median {median(ttis):.0f} ms, p90 {p90(ttis):.0f} ms, "
-                  f"min {min(ttis):.0f}, max {max(ttis):.0f} ({'within' if tti_pass else 'OVER'} the macOS gate"
-                  f"{'; a goal on Linux, D-041' if LINUX else ''})")
+                  f"min {min(ttis):.0f} ms, max {max(ttis):.0f} ms "
+                  f"({'within' if tti_pass else 'OVER'} the gate: median < 400 ms and p90 < 450 ms, D-111)")
             print("Startup profile (ms):")
             result.update(ttiMs=ttis, ttiPass=tti_pass, phases=print_phase_table(rows), phaseRows=rows, reports=raw)
 
@@ -440,21 +499,34 @@ def main() -> int:
             launches = idle_launches(app_path, home, logs, args.memory_launches, extra_env)
             memory_pass = all(mb(m["budgeted"]) < GATE_MB for m in launches)
             worst = max(m["budgeted"] for m in launches)
-            print(f"Idle memory ({kind}): per-launch medians {min(m['budgeted'] for m in launches):.1f}–{worst:.1f} MiB "
-                  f"({mb(worst):.1f} MB at worst), worst sample {max(m['max'] for m in launches):.1f} MiB, "
+            worst_sample = max(m["max"] for m in launches)
+            print(f"Idle memory ({kind}): per-launch medians {min(m['budgeted'] for m in launches):.1f} MiB–{worst:.1f} MiB "
+                  f"({mb(worst):.1f} MB at worst), worst sample {worst_sample:.1f} MiB ({mb(worst_sample):.1f} MB), "
                   f"longest run over {GATE_MB} MB {max(m['longestOverGateS'] for m in launches)} s "
-                  f"({'within' if memory_pass else 'OVER'} the gate of {GATE_MB} MB)")
+                  f"({'within' if memory_pass else 'OVER'} the gate: every launch < {GATE_MB} MB, D-111)")
             result.update(memory=launches, memoryPass=memory_pass)
 
-        if "popout" in parts and LINUX:
+        if "popout" in parts:
             print(f"One pop-out, {args.popout_launches} launches (medians of 1 Hz samples, 5–35 s, before and after):")
             pops = popout_launches(app_path, home, logs, args.popout_launches, extra_env)
+            invalid_pops = [p for p in pops if "invalid" in p]
+            pops_all, pops = pops, [p for p in pops if "invalid" not in p]
+            if invalid_pops:
+                print(f"{len(invalid_pops)} of {len(pops_all)} pop-out launches were INVALID and are out of the median")
             costs = [p["delta"]["budgeted"] for p in pops]
-            print(f"Cost of one pop-out (private PSS): median {median(costs):.1f} MiB (min {min(costs):.1f}, max {max(costs):.1f}); "
-                  f"PSS {median([p['delta']['pss'] for p in pops]):.1f}, RSS {median([p['delta']['rss'] for p in pops]):.1f}"
-                  + (f", GPU resident {median([p['delta']['gpuResident'] for p in pops]):.1f}" if all('gpuResident' in p['delta'] for p in pops) else "")
-                  + " MiB (medians)")
-            result.update(popout=pops)
+            # Reported, not gated (D-028).
+            if not costs:
+                print("Cost of one pop-out: INVALID, no launch had a clean baseline window")
+            elif LINUX:
+                print(f"Cost of one pop-out (private PSS, not gated): median {median(costs):.1f} MiB (min {min(costs):.1f} MiB, max {max(costs):.1f} MiB); "
+                      f"PSS {median([p['delta']['pss'] for p in pops]):.1f} MiB, RSS {median([p['delta']['rss'] for p in pops]):.1f} MiB"
+                      + (f", GPU resident {median([p['delta']['gpuResident'] for p in pops]):.1f} MiB" if all('gpuResident' in p['delta'] for p in pops) else "")
+                      + " (medians)")
+            else:
+                print(f"Cost of one pop-out (phys_footprint of the app and its WebKit processes, not gated, D-028): "
+                      f"median {median(costs):.1f} MiB (min {min(costs):.1f} MiB, max {max(costs):.1f} MiB) over {len(costs)} launches")
+            result.update(popout=pops_all, popoutInvalidLaunches=len(invalid_pops),
+                          popoutCostMiB=median(costs) if costs else None)
 
         if "breakdown" in parts and LINUX:
             print("Breakdown of one idle launch at 30 s after TTI (MiB; `top` is each mapping's counted PSS):")
