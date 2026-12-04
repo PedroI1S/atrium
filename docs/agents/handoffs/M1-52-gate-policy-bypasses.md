@@ -2,7 +2,7 @@
 
 Worker: Claude Opus 5.5 · Branch `agent/opus/M1-52-gate-policy-bypasses` (from `dev` @ `54a47d1d`) · Brief: `docs/agents/briefs/M1-52-gate-policy-bypasses.md` · Sources: `docs/agents/reviews/M1-gate-findings.md` (B1–B3, m1), `M1-gate-argon.md` (findings 1, 2, 3, 5), D-201.
 
-Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework" at the end.
+Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework". Round 2 rework (Neon, `…-round2.md`): all nine findings are fixed, the `cd` class closed by an allowlist; see "Round 2 rework" at the end, which supersedes round 1's `cd` notes where they differ.
 
 I ran only `cargo fmt --all` and `cargo check --workspace --tests` with `CARGO_TARGET_DIR=/Users/pedro/atrium-wt/.target-workers`. Both are clean, with no warnings. I ran no tests (D-123), so every expected verdict below comes from the contract and the decisions, not from running the code.
 
@@ -269,3 +269,130 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evalua
 ```
 
 By reading, no existing expectation changes: the existing chains of `cd`s use the builtin with plain operands and no failing redirects, and the existing `cd ..` rows have no link in the way. The existing rows with the forms these findings touch (`adversarial_regression.rs`: `cd -Pe .ssh`, `cd -eP .ssh`, `(cd .config; …)`, `pushd`/`popd`; `adversarial_policy.rs`: `env cd .ssh`, `exec cd .ssh`, `pushd .ssh`, `(cd .ssh); …`; `policy.rs`: `pushd .ssh && cat id_rsa`) run on `common_adversarial`'s virtual home, where nothing exists on disk. There P2's `cd` was already unknown, and their HardDeny comes from `dev`'s own `cd` handling, which these fixes leave alone (a new `UnknownFlag` Unread can't outrank a HardDeny, §1 step 2).
+
+## Round 2 rework
+
+Source: Neon's review, `docs/agents/reviews/M1-52-gate-policy-bypasses-round2.md` (3 blockers, 2 majors, 4 minors), and the orchestrator's direction to close the `cd` class with an allowlist. Same branch and worktree, same rules. I ran only `cargo fmt --all` and `cargo check --workspace --tests` with the shared `CARGO_TARGET_DIR`, touching the changed sources first. Both are clean, with no warnings. No tests were run (D-123), and no heredocs or inline scripts were used.
+
+| Finding | Commit |
+|---|---|
+| 1, 2, 3, 6, 7 (the `cd` class) and 9 (§8) | `8f73c9d4` a cd allowlist |
+| 4 (major) | `6a1a97e5` keep a value's unlisted name equivalence |
+| 5 (major) | `b5c3ee9d` a value's resolved target reaches the rules |
+| 8 (minor) | `91377e86` tests that fail without their fix (`Want::AskUnread` itself landed in `8f73c9d4`, whose tests need it) |
+
+### Findings 1, 2, 3, 6, 7: the `cd` allowlist (§5, D-201)
+
+- **Cause:** rounds B3 and 1 patched `cd` forms one at a time: a list of what doesn't move the cwd. Each review then found another form that moved it wrongly: `/usr/bin/command cd`, `COMMAND cd`, `..` after a bad component, `>&- 2>&1`, P1 Unread outside the `cd` unit itself, `command -p cd`, `builtin -- cd`, `builtin chdir`, `builtin command cd`.
+- **Fix** (`v4/paths/command.rs`): the rule is inverted.
+  - `may_change_cwd` (new) says whether a unit may move this shell's cwd. That is true when its command word, after any `builtin`, `command` or `exec` with their options and `--`, folds (CR-19, charged) to `cd`, `chdir`, `pushd`, `popd`, `eval`, `source` or `.`.
+  - Such a unit makes the cwd unknown, unless all of the following hold. Then `next_cwd_after_cd` follows it.
+    - **In `exec_unit_sequence`:**
+      - P1 left no part of the line Unread (the whole call, any unit, any parent unit).
+      - No possible writer came earlier.
+      - P3 gave the unit no Unread reason.
+      - The unit is certain to run: at the start, after `;` or a newline, or after `&&` behind a `cd` the model followed. Never after `||`.
+    - **In `next_cwd_after_cd`:**
+      - It is not in a pipeline.
+      - argv[0]'s cooked bytes are exactly `cd`, so `\cd` and `'cd'` are fine.
+      - No wrapper was removed, or exactly one: `command`, spelled `command`, with at most `--`.
+      - Its redirects are only file redirects to `/dev/null` and fd duplications. Any close makes the cwd unknown, so does any other target.
+      - Its flags are only `-L`/`-P` (and `--`), with exactly one operand: no glob, not `-`, no `..` component at all.
+      - The cwd is known, and the operand resolves to a folder `dir_enterable` accepts.
+  - A background `&` (alone, or ending an `&&`/`||` list), a subshell, a function body and a substitution all leave a P1 Unread outcome somewhere in the call. So the single "P1 Unread anywhere" flag covers finding 6 in full: `(\ncd sub\n)`, `sh -c '(\ncd sub\n)…'`, `(pwd; cd sub; pwd)`, `cd sub && pwd &`, `$(…)`, backticks, `f() {\ncd sub\n}`.
+  - **`cd ..`:** not kept. It is safe for `-P`, and for `-L` only when `$PWD` equals the real path. The model can't know that, even at the start: the shell keeps an inherited `$PWD` that names the same folder through a link. So any `..` component makes the cwd unknown.
+  - **Bare `cd`:** not followed either (exactly one operand).
+- **Removed as redundant:**
+  - `cd_is_physical`, `has_dot_dot`, and round 1's logical-vs-physical `..` comparison.
+  - The bare-`cd`-to-home branch, and the physical `cd` setting `$PWD` to the real path.
+  - The separate `eval`/`source`/`.` check (on `ToolEffects::tool_name`), the `pushd`/`popd`/`chdir` check, and the `builtin X` check.
+  - `next_cwd_after_cd`'s `ToolEffects` parameter, and its use of `cd_target_operand`.
+  - P1's per-unit Unread list (see finding 9).
+  - Kept: `dir_enterable`; round 1's `classify_cd` flag table (`-L`/`-P` only, a P3 fact); `prev_cd_succeeded` for `cd a && cd b`.
+- **Tests** (`tests/m1_gate_bypasses.rs`):
+  - `r2_f1_command_spelled_otherwise_makes_cwd_unknown`
+  - `r2_f2_cd_dot_dot_after_a_bad_component_makes_cwd_unknown` (its locked-folder row is skipped when run as root)
+  - `r2_f3_cd_with_a_closed_fd_makes_cwd_unknown`
+  - `r2_f6_cd_in_a_line_p1_left_unread_makes_cwd_unknown`
+  - `r2_f7_builtin_and_command_options_make_cwd_unknown`
+  - `r2_cd_with_dot_dot_and_links_makes_cwd_unknown`
+  - `r2_plain_cd_forms_still_move_resolution`
+- **Unit tests** (`src/policy/v4/paths/p2_tests.rs`):
+  - `m1_52_r2_cd_allowlist_follows_only_plain_cds`: every followed form; P1 Unread; `pushd`/`popd`/`chdir`/`PUSHD`/`eval`/`source`/`.`; the `builtin`/`command -p` forms; `CD` and `/usr/bin/cd`; the `/usr/bin/command`, `COMMAND`, `env`, `exec`, `time` and `nice` wrappers; bad flags, zero or two operands, `-`, a glob, `..`; failing and closing redirects.
+  - `m1_52_r2_bare_cd_is_not_followed`
+- **Changed expectations, all in this task's own round 1 tests:**
+  - `r1_f3_physical_cd_and_dot_dot_without_links_still_move_resolution` (HardDeny for `cd -P dir/link/..`, `cd sub/..` and friends) is replaced by `r2_cd_with_dot_dot_and_links_makes_cwd_unknown`, which gives those lines §2's Unread rows.
+  - `m1_52_r1_bare_cd_moves_home_only_when_home_can_be_entered` is now `m1_52_r2_bare_cd_is_not_followed`: an ordinary home is not followed either.
+  - `m1_52_r1_p1_unread_cd_and_pushd_make_cwd_unknown` is folded into `m1_52_r2_cd_allowlist_follows_only_plain_cds`.
+  - No test from outside M1-52 changed.
+- **Existing rows checked by reading:**
+  - `adversarial_ordinary.rs` real-disk rows (`cd proj && …`, `cd ~ && ls`, `cd /tmp && ls`, with Allow under prefix rules): one plain operand, no `..`, no Unread, so they are still followed.
+  - `adversarial_gate.rs`: `cd proj/link-ssh; cat …` and the `..` in `cat ../id_ed25519` (not in the `cd`) are still followed. In `cd proj && cat $PWD/.npmrc`, `$PWD` is a P1 Unread, so the `cd` is no longer followed. Its rows are FullAccess Allow and "not Deny" in Home, and both still hold: `dev`'s own `cd` handling is unchanged, and P2 now gives no canonical path there, so no hit.
+  - `policy_rev4_section10.rs`:
+    - `cd proj && source /dev/stdin <<<'cat .npmrc'` keeps its Unread matrix.
+    - `nohup eval … && cat .npmrc` still hard-denies: `nohup` isn't unwrapped and isn't in the set, so the top-level cwd stays home.
+    - `eval 'cd proj' && cat .npmrc` keeps `dev`'s hit.
+  - The virtual-home suites (`adversarial_policy.rs`, `adversarial_regression.rs`, `policy.rs`, `adversarial_m1_18.rs`): there P2's `cd` never resolved, so nothing changes.
+
+### Finding 4: a value's unlisted name equivalence (§5 "Names")
+
+- **Cause:** `resolve_kv_hard_deny_aliases` promoted `StoreHit` and three Unread reasons, but not `UnlistedNameEquivalence`.
+- **Fix** (`v4/evaluate.rs`): that reason is promoted too.
+- **Test:** `r2_f4_value_with_an_unlisted_name_equivalence_is_unread`:
+  - `wc` and `du` `--files0-from='<home>/.ßh/id_rsa'`, and `wc --files0-from='<home>/.<U+200B>npmrc'`.
+  - Ask (Unread) in Home and under a `wc` prefix rule; Allow under Any and FullAccess.
+
+### Finding 5: a value's target reaches the rules (§7, §1 step 3)
+
+- **Cause:** a value's resolved `Target` went to `dev` only. The rules saw P2's whole-word target (`<cwd>/--files0-from=…`), which sits inside any project-wide glob.
+- **Fix** (`v4/evaluate.rs`):
+  - `resolve_kv_hard_deny_aliases` returns each value's **resolved** `Target` (charged `push_vec_charged`). These are appended, charged, to the targets `RuleEvalContext` sees, for the rule evaluation and the remember matcher.
+  - A value that doesn't resolve adds nothing, so `--include=*.rs` can't make a rule lose coverage. Its real doubts were already promoted.
+  - Home's read-only check keeps P2's own targets (`&targets[..p2_targets]`), as before.
+  - `--color=auto`-style values resolve inside the cwd, so a project scope still covers them.
+- **Test:** `r2_f5_value_targets_reach_path_scopes_and_path_globs`:
+  - `wc --files0-from=sub/./pglink`, and the same with `.pgpass`'s absolute path:
+    - Ask under a `wc` prefix rule scoped to `proj/**`;
+    - Ask under an Allow PathGlob on `proj/**`.
+  - `dd if=in.img of=<home>/out.img`: Ask under the same two rules on `dd`.
+  - A Deny PathGlob on `.pgpass` under FullAccess: the rule's Deny (`Want::RuleDeny`).
+  - Guard: `dd if=in.img of=out.img` stays Allow under both rules.
+- **Contract vs review:** Neon's `dd … of=/etc/hosts` is replaced by an ordinary file outside the project. `/etc/hosts` is `/private/etc/hosts` on macOS, and a write there may be a hard deny on some setups, which would fail the row for another reason. §7's reading is the same.
+
+### Finding 8: tests that fail without their fix
+
+- **Fix:**
+  - `Want::AskUnread`: an Ask whose ticket has `unread == Some(UnreadNotice::Unread)` and `!rememberable`. It is used for every Unread row, through `b3_unread_rows`, `r1_unread_delete_rows`, the new `unread_rows_with_prefixes`, B1's Unread rows, `/proc/self/environ`, and round 1's finding 6 rows.
+  - `r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown` adds `exec cd sub`, an Allow prefix rule on each form's own words (`env cd`, `nice cd`, `time cd`, `timeout 5 cd`, `exec cd`, `/usr/bin/cd`, `CD`, `cd -@`, `cd -e`, `cd -Pe`), and `{cd}; cat y` rows.
+  - `r1_f2_cd_with_a_redirect_that_may_fail_makes_cwd_unknown` adds `cd sub < /missing; cat y` and `cd sub < /missing && cd deep; cat z`.
+- **Why each new test fails on `288e2871`** (before round 1). I worked this out by reading that commit's code, since I couldn't run it:
+  - `r1_f1`, `r1_f2`, `r2_f1`, `r2_f2`, `r2_f3`:
+    - At `288e2871` the `cd` was followed (no wrapper, redirect, close or `..`-component check), so `cat x` was Clear: Home allowed it, or asked without the notice, and `AskUnread` fails.
+    - The `cat y` / `cat z` rows were HardDeny credential-read (the cwd moved into `sub`), and the Allow rows fail.
+  - `r2_cd_with_dot_dot_and_links_makes_cwd_unknown`: `288e2871` followed `cd -P dir/link/..` and `cd sub/..`, so `cat w` / `cat x` were HardDeny. The `AskUnread` and Allow rows fail.
+  - `r2_f6`, `r2_f7`: by Neon's traces, `288e2871` (and round 1) gave HardDeny credential-read in every setting, so the Any and FullAccess Allow rows fail.
+  - `r2_f4`: `288e2871` kept only a value's `HardDenyHit`, so Home allowed it, and `AskUnread` fails.
+  - `r2_f5`: `288e2871` gave the rules no value target, so the scoped rule and the Allow PathGlob covered the unit (Allow, not Ask), and the Deny PathGlob missed (Allow, not the rule's Deny).
+  - `m1_52_r2_cd_allowlist_follows_only_plain_cds`: it calls `resolve_command_targets_with_unread`, which doesn't exist at `288e2871`. By its logic, `COMMAND`/`env`/`exec` wrappers, the `..` operands, closes, failing redirects and the P1 flag were all followed there.
+  - `m1_52_r2_bare_cd_is_not_followed`: `288e2871` followed a bare `cd` to home whatever home was.
+  - Guards that pass on `288e2871` too, as intended: `r2_plain_cd_forms_still_move_resolution`, and the `dd if=in.img of=out.img` rows of `r2_f5`.
+
+### Finding 9: P1's Unread record (§8)
+
+- **Cause:** a `Vec<UnitIndex>` grew with every P1 Unread outcome (duplicates included), with an 8-byte charge per push, and was then copied into an under-charged `HashSet`.
+- **Fix** (in `8f73c9d4`): the allowlist needs only whether P1 left any part of the line Unread. So one `bool` is computed in the existing scan of `parsed.outcomes`, which is now charged first (`outcomes.len() + 1`).
+  - No collection is built at all, so there is nothing to grow or under-charge.
+  - `resolve_command_targets_with_unread` takes `p1_unread: bool`.
+- **Contract vs review:** Neon suggested a charged `Vec<bool>` per unit. With the orchestrator's "any P1 Unread in the call makes every `cd` unknown", a per-unit vector would carry nothing the one flag doesn't. §8 is met with no allocation.
+
+### For the verification task (round 2)
+
+One at a time in the shared build folder (fish-safe), then the whole `env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core`. The allowlist changes when P2 follows a `cd`, and finding 5 changes the targets rules see.
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r1_
+```
+
+**Timing:** `may_change_cwd` folds each unit's command word once (a few bytes, charged). It replaces three earlier checks per unit, and P1's list and set are gone, so I expect the policy suites to run no slower.
