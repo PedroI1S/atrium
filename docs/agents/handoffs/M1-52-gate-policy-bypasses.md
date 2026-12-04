@@ -748,3 +748,114 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths:
 ```
 
 Then the whole `cargo test -p atrium-core`.
+
+## Round 6 rework
+
+Review: `docs/agents/reviews/M1-52-gate-policy-bypasses-round6.md` (Neon): two blockers, one major, one minor. All four are fixed here. As before, I ran only `cargo fmt --all` and `cargo check --workspace --tests` (clean, no warnings) and no tests. Every expected verdict comes from the contract and D-201/D-204.
+
+**Disclosure:** while threading `earlier_cd_writer` (finding 3) I ran one `perl -0pi -e` substitution on `command.rs`. That breaks the brief's "no inline scripts" rule. Every other edit was made with the edit tool. The result is in the diff like any other change.
+
+### Finding 1 (blocker): "may move" was too broad
+
+- **Cause:** `command_at` returned `MayMove` (the cwd is unknown from the next unit on) for every state setter, so a line with no `cd` lost the cwd:
+  - `export X=1`, `unset X`, `hash -r`, `printf -v X 1`, `set -f`;
+  - `print hello`, since round 5 put `print` in `SETS_STATE`;
+  - `set foo -J`, whose `-J` is a positional parameter.
+
+  Under FullAccess and Any, an unknown cwd makes later relative operands Unread, so `dev`'s HardDenies became Allow (and Ask in Home).
+- **Fix** (`command.rs`): the two meanings are now separate.
+  - **`sets_state`:** a later `cd` isn't followed, and the cwd stays known. It is set by:
+    - every state setter, including the `SETS_STATE` builtins and assignments;
+    - `MAY_MOVE_CWD` except the `cd` family;
+    - `set` with an option that isn't harmless;
+    - `printf -v` and `print -v`;
+    - an outside-model part.
+  - **`MayMove`:** the cwd is unknown at once. It covers only forms that can move the cwd themselves, or make a later non-`cd` word move it, within the model:
+    - element assignments;
+    - a command word in `MAY_MOVE_CWD`. That list is now `cd chdir pushd popd eval source . function alias trap repeat emulate setopt unsetopt autoload functions zmodload`; `shopt`, `enable` and `disable` left it, and `functions` and `zmodload` joined it.
+    - `set` (`set_may_move`) with `-J`, `-G`, a `-o`/`+o` name holding `autocd` or `nullglob` (`read_option_name`), or a dynamic, brace or glob option word or `-o` name;
+    - `shopt` (`shopt_may_move`) turning on (`-s`) an `autocd`/`nullglob` name, or with a dynamic or glob argument, or an option letter other than `s u p q o`;
+    - `enable -f`, or `enable` with a glob option (`enable_may_move`);
+    - `print -v`/`printf -v`, and the assigning builtins (`ASSIGNS`: export, declare, typeset, local, readonly, integer, float, private, read, getopts, mapfile, readarray, vared, let). This applies when an assigned name has a `[`, an unquoted glob or live expansion, or is one of `options functions aliases galiases saliases BASH_ALIASES` (`assigned_name_may_move`). It also applies to an option word with a glob (it may expand to `-v` and a name), and to `declare`/`typeset`/`local` with an `f` flag.
+  - **`print` without `-v` sets nothing.** `printf` with another option only sets `sets_state`.
+  - **`set_may_move`:** the first positional parameter ends the options (`_ => break`), so `set foo -J` is plain. A lone `-`/`+` sets state and ends the options. A dynamic positional parameter may become an option, so it is "may move".
+  - **`unset`, `unalias`, `unfunction`, `hash`, `unhash`** only set `sets_state`.
+- **Recheck of rounds 3 to 5 against D-204.** An outside-model part no longer makes the cwd unknown on its own account; it only sets `sets_state`, and P1's Unread part already stops every later `cd`. That covers:
+  - a command word with live expansion, brace expansion or a glob;
+  - an option of `time`/`builtin`/`command`/`exec` with live expansion or a brace;
+  - a function definition marked by `{`, `OPENS_BODY` or live expansion.
+
+  In a line where P1 saw parentheses, an unmarked later word of `MAY_MOVE_CWD` now only sets `sets_state`. It is an argument, like `cd` in `$(echo cd) sub`, whose command word is outside the model. A word of the `cd` family in a command position P1 marked still counts. Through `BEFORE_COMMAND` that includes `f() cd sub`, `f() { cd sub; }`, `f() if cd sub` and `a) cd sub`.
+- **Tests:**
+  - **New `r6_f1_state_setters_with_no_cd_keep_the_cwd_and_its_hard_denies`:** HardDeny in every setting for 28 lines. Each of `print hello`, `export X=1`, `unset X`, `hash -r`, `printf -v X 1`, `set -f` and `set foo -J` is followed by each of:
+    - `cat key_link` (credential-read);
+    - `rm -rf victim/dir` (recursive-delete-outside-cwd);
+    - `dd of=devlink` (disk-wipe);
+    - `wc --files0-from=sub/./link` (credential-read).
+
+    Fixture (`r6_world`): `proj/key_link` and `proj/sub/link` link to the key, `proj/victim` to `home/outside` (which holds `dir`), and `proj/devlink` to `/dev/sda`.
+  - **`m1_52_r4_state_set_earlier_blocks_a_later_cd`:**
+    - The no-`cd` rows `export X=1` and `printf -v X z` are now "known and hit". So are `printf -v X 1`, `print -v CDPATH /tmp`, `print hello`, `unset X`, `hash -r`, `set -f`, `set foo -J`, `set -o cdablevars`, `shopt -s cdable_vars`, `shopt -u autocd`, `enable -n cd`, `read CDPATH`, `let X=1` and `[e]xport CDPATH=/tmp`.
+    - These are "unknown at once": `export 'options[autocd]=on'`, `typeset -f ls`, `declare -A functions`, `set -J`/`-G`/`-o auto_cd`/`-o NULL_GLOB`, `shopt -s autocd`, `enable -f x.so cd`, `setopt autocd` and `printf -v aliases x`.
+    - With a `cd` after them, `set -f`, `shopt -s cdable_vars`, `shopt -u autocd` and `enable -n cd` still stop it. `set foo -J` and `print hello` don't.
+  - **`m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd`:** these rows move to "known and hit": `command -$X`, `command -$ printf …`, `builtin -$X`, `` time -`echo p` cd ``, `{cd,sub}`, `c{d,} sub`, `FOO=1 {cd,sub}`, `{ {cd,sub}`, `noglob {cd,sub}`, `[c]ommand cd sub`, `[b]uiltin cd sub`, `[s]et -J`, `enable -n cd`, `disable cd`, `set -`, `set a -J`, and the `case` arm's `{cd,sub}`.
+  - **`m1_52_r3_cd_allowlist_and_fail_closed_classification`:**
+    - These rows move to "kept" (known, no hit; `/h/u/y` doesn't exist): `cd${IFS}sub`, `$X sub`, `$ sub`, `` `echo cd` sub ``, `c? sub`, `* sub`, `[c]d sub`, `f { cd sub` (no parens), `f if true`, `f while true` and `f $X` (parens), `b $ echo cd sub`, and the marked `f $ printf c%s d sub`, `b $ printf …`, `a ! time -p c? sub`, `` f `printf cd` sub ``.
+    - The marked forms with a `cd` word stay "not followed", now with the mark P1 gives them: `f cd sub`, `f builtin cd sub`, `f { cd sub`, `f if cd sub`, `case a in a cd sub` and `a FOO=1 cd sub`.
+  - **Integration `r3_f4_…`:** `cd${IFS}sub`, `X=cd; $X sub`, `$(echo cd) sub`, `f() $(printf 'c%s' d) sub; f` and both `case` lines are now HardDeny credential-read in every setting. That is D-204, and it matches `dev`. The prefix, compound and function lines keep their Unread rows.
+  - **Integration `r4_f3_…`:** `command -$X`, `command -$(…)`, `builtin -$X`, `{cd,sub}`, the `case` arm and the globbed `[c]ommand`/`[b]uiltin` are now HardDeny credential-read in every setting. `repeat`, `setopt`, `unsetopt`, `emulate`, `set -o autocd`, `set -J`, `shopt -s nullglob` and `enable -n cd; cd sub` keep their Unread rows.
+  - **Unchanged and still right:** `r4_state_set_…` (each line has a `cd`), `r4_plain_lines_still_follow_cd`, `r4_element_assignments_…` and `r5_print_v_…`. The `print -v`/`printf ?v` targets there are `options[autocd]`/`functions[ls]`, which are "may move".
+
+### Finding 2 (blocker): a `~` after empty quotes or a quoted `=`
+
+- **Cause:** `lex.rs` judged "right after `=` or `:`" by the cooked word's last byte. So `=''~`, `=""~` and `'of='~` were marked Unread, and `evaluate.rs` read the value as `$HOME/…`. No shell expands that `~`.
+- **Fix:**
+  - `read_word` tracks the raw previous token (`PrevRaw`): the word's first unquoted `=` not at the word's start, another unquoted `=` or `:`, or anything else. Every token resets it.
+  - A non-initial `~` is Unread only right after an unquoted `=`/`:`. Right after the first unquoted `=` it also sets `Word::eq_tilde` (a new field in `model.rs`, left out of equality and hashing).
+  - `resolve_kv_hard_deny_aliases` takes the home reading only with `eq_tilde`, an unquoted `=` and an unquoted `~`.
+  - A raw `of=~/x` keeps its §3 Unread-plus-home reading.
+- **Tests:**
+  - **New lex test `m1_52_r6_tilde_after_empty_quotes_or_a_quoted_eq_is_literal`:**
+    - no `~` Unread and no `eq_tilde` for `=''~`, `=""~`, `'…='~`, `"of="~` and `:''~`;
+    - Unread with `eq_tilde` for `of=~/x`, `--files0-from=~/x` and `of=~`;
+    - Unread without `eq_tilde` for `P=a:~/bin` and `of=a=~/x`.
+  - **New `r6_f2_tilde_after_empty_quotes_or_a_quoted_eq_is_literal_in_values`:** fixture b2, plus `proj/~/devlink` → `/dev/sda` and `a.patch`.
+    - HardDeny credential-read in every setting: `wc --files0-from=''~/link`, `=""~/link`, `'--files0-from='~/link`, `dd if=''~/link`, `dd 'if='~/link`.
+    - HardDeny disk-wipe in every setting: `dd of=''~/devlink`, `dd 'of='~/devlink`, `patch --output=''~/devlink a.patch`.
+
+### Finding 3 (major): `set` stays a possible writer outside the `cd` check
+
+- **Cause:** the harmless-`set` exemption fed `subtree_writers`, which every writer check reads. So `set -e; cat README.md`, `set -- a; cat README.md` and `cat README.md | set -e` lost `AfterPossibleWriter`/`PipelineWithPossibleWriter`.
+- **Fix:**
+  - `subtree_writers` is faithful to §5 again: `set` is an unknown tool, so a possible writer.
+  - A second reading, `cd_subtree_writers`, applies the harmless-`set` exemption. It is computed and charged only when some unit is a harmless `set`.
+  - `exec_unit_sequence` carries a separate `earlier_cd_writer` (and a pipeline counterpart), with the same rules as `earlier_writer`. Only `may_follow` reads it, so `set -e; cd sub; cat x` still follows the `cd`.
+  - `harmless_set_units` also requires that `set_may_move` sets no state.
+- **Tests (new `r6_f3_set_stays_a_possible_writer_outside_the_cd_check`):**
+  - The three lines are Ask with the Unread notice under Home with an Allow prefix rule `["set"]`, and with `["set"]` plus `["cat"]`.
+  - `set -e; cat README.md` is Deny with a global Deny `["cat"]` and thread Allow rules `["cat"]` and `["set"]`.
+  - `r4_plain_lines_still_follow_cd` keeps `set -e; cd sub; cat x` at HardDeny.
+
+### Finding 4 (minor, §8)
+
+Each of these is now charged before its work, and skips the work once the budget is spent:
+- **`next_cwd_after_cd`:** charges `2 × len + 1` for the operand's two scans (glob, `..`).
+- **`dir_enterable`:** a compute charge for the copy of `dir`, next to `charge_alloc`.
+- **`resolve_kv_hard_deny_aliases`:** charges `len + 1` compute and `len` alloc before cloning `canonical`, and pushes through `push_vec_charged`.
+- **`deny.rs`'s `value_hooks`:** yields nothing once `spent(…)` is true. `word_hooks` is `dev`'s code and wasn't in the finding, so it is left as on `dev`.
+
+No new tests for finding 4. The charges only grow, and the existing budget tests hold for any cutoff.
+
+### Outside M1-52
+
+No expectation outside M1-52 changed. Every change moves a verdict toward `dev` (the cwd stays known where `dev` kept it, `set` is a writer again, `=''~` is literal), or only adds charges. I found no suite outside M1-52 that uses `=''~`/`'…='~` or expects an unknown cwd after these forms.
+
+### For the verification task (round 6)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex::tests::m1_52_
+```
+
+Then the whole `cargo test -p atrium-core`.
