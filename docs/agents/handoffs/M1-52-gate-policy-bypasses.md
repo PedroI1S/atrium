@@ -2,7 +2,7 @@
 
 Worker: Claude Opus 5.5 · Branch `agent/opus/M1-52-gate-policy-bypasses` (from `dev` @ `54a47d1d`) · Brief: `docs/agents/briefs/M1-52-gate-policy-bypasses.md` · Sources: `docs/agents/reviews/M1-gate-findings.md` (B1–B3, m1), `M1-gate-argon.md` (findings 1, 2, 3, 5), D-201.
 
-Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework". Round 2 rework (Neon, `…-round2.md`): all nine findings are fixed, the `cd` class closed by an allowlist; see "Round 2 rework", which supersedes round 1's `cd` notes where they differ. Round 3 rework (Neon, `…-round3.md`): all six findings are fixed in one grouped commit; see "Round 3 rework" at the end, including two places where the contract gives a different verdict than the review, and the residual forms it names for the driver.
+Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework". Round 2 rework (Neon, `…-round2.md`): all nine findings are fixed, the `cd` class closed by an allowlist; see "Round 2 rework", which supersedes round 1's `cd` notes where they differ. Round 3 rework (Neon, `…-round3.md`): all six findings are fixed in one grouped commit; see "Round 3 rework" at the end, including two places where the contract gives a different verdict than the review. The residual form (a command substitution right after a parenthesis P1 drops) is closed in a follow-up commit, so no question is open.
 
 I ran only `cargo fmt --all` and `cargo check --workspace --tests` with `CARGO_TARGET_DIR=/Users/pedro/atrium-wt/.target-workers`. Both are clean, with no warnings. I ran no tests (D-123), so every expected verdict below comes from the contract and the decisions, not from running the code.
 
@@ -411,7 +411,8 @@ New tests:
   - `r3_f2_cd_option_after_the_operand_makes_cwd_unknown`
   - `r3_f3_cd_to_a_directory_stack_operand_makes_cwd_unknown`
   - `r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown`
-- `p2_tests.rs`: `m1_52_r3_cd_allowlist_and_fail_closed_classification`. It covers every form below unit by unit, the ones that must stay followed or known included.
+- `p2_tests.rs`: `m1_52_r3_cd_allowlist_and_fail_closed_classification`. It covers every form below unit by unit, the ones that must stay followed or known included, and has rows with a word marked as coming right after a dropped parenthesis.
+- `lex/tests.rs`: `m1_52_r3_word_after_a_dropped_paren_is_marked`.
 
 ### Finding 1: a link whose target holds `..` after a bad component
 
@@ -453,7 +454,7 @@ It now returns false only when it can classify the unit's command word as a plai
   - In a line where P1 saw parentheses (`p1_parens`, a new flag set in `evaluate.rs` from P1's `(`, `)`, `()`, `((`, `))` constructs, which is where `f()`, `f ( )` and a `case` arm's `a)` hide), any later word that opens a body (`{ if while until for case select`) or is in the set, or has live expansion other than a lone `$`.
   - A definition makes the cwd unknown, which stays unknown for the rest of the scope, so a later call (`f`) is covered too.
 - **Charging:** every word read is charged (`len + 1`) before it is inspected or folded.
-- **Tests:** `r3_f4` has all 13 of the review's lines (fixture: `proj/x` is the key, `sub/x` is ordinary), each AskUnread in Home and Allow under an Any rule and FullAccess.
+- **Tests:** `r3_f4` has all 13 of the review's lines plus 3 lines with a command substitution right after a dropped parenthesis (fixture: `proj/x` is the key, `sub/x` is ordinary), each AskUnread in Home and Allow under an Any rule and FullAccess, never HardDeny.
   - Before the fix each was HardDeny credential-read everywhere, the false hit at the old cwd.
   - The p2 test adds `time -- cd`, `else`/`elif`/`until` prefixes, `-` and the glob, `alias`, `trap` and parentheses cases. It also has the "kept" cases (`nohup eval …`, `X=cd`, `{ ls`, `time -p ls`, `c?t`, `=cd`, `select x in a`, `cat $ echo f` with parentheses, a single-quoted `$`).
 
@@ -467,7 +468,18 @@ It now returns false only when it can classify the unit's command word as a plai
   - A lone `$` (from `cat $(echo f)`) doesn't count as a later word.
   - With these, every sample generator (`c?t f`, `=cat README.md`, `case a in a) cat f;; esac`, `select x in f; do cat f; done`, `cat $(echo f)`, `(cat f)`, `cat <(cat f)`, …) still classifies as "can't move the cwd". Had they been made fail-closed, property 2 would have changed, and I would have had to stop and report it.
 
-**Residual for the driver (not a bypass):** P1 drops parentheses, so a command substitution whose *output* is the command word right after a hidden `)` or `()` (zsh `f() $(printf 'c%s' d) sub`, or a `case` arm `b) $(printf 'c%s' d) sub`) isn't recognised when its words name nothing in the set. Every such line is P1-Unread (it has parentheses), so Home and prefix rules ask and Any and FullAccess allow anyway. The only possible effect is a false HardDeny at the old cwd (§1's over-approximation rule), never an Allow the contract forbids. Closing it needs P1 to record where a dropped parenthesis was. That would change `CommandUnit`, which I didn't do without a decision.
+**The residual, closed (follow-up commit):** P1 drops parentheses, so a command substitution whose *output* is the command word right after a hidden `)` or `()` (zsh `f() $(printf 'c%s' d) sub`, or a `case` arm `b) $(printf 'c%s' d) sub`) wasn't recognised when its words named nothing in the set. The line was P1-Unread anyway, but the model kept the old cwd and could give a false HardDeny at it.
+- **Fix:** P1 now records where it dropped a parenthesis.
+  - `PendingUnit` has a flag `after_paren`, set where P1 drops a `(`, `)`, `()`, `((` or `))` construct. The construct is already charged, and setting the flag is O(1).
+  - The flag goes to the next word P1 reads (after the fd-digits redirect check, so `2>/dev/null` isn't the word), as `Word::after_paren`. A new unit starts with the flag clear.
+  - `Word` is `pub(crate)` in `policy/model.rs`, inside my owned paths, so no public type changed. `after_paren` is left out of `Word`'s equality and hashing: it says where the lexer read the word, not what the word is. Existing equality-based tests see no difference.
+  - `may_change_cwd` reads each marked later word as a command position with the same `command_at` used for the unit's first word: assignments and prefixes are skipped, and live expansion, a glob that may name the set, or a word in the set means "may move". Every word read is charged.
+- **Why not the simpler option** (in a line with `p1_parens`, any live expansion in any word makes the cwd unknown): it isn't airtight against property 2. Its sample `cat $(echo f)` sits in lines with parentheses, and the `$` would make the cwd unknown, hiding the P2-only hit the property wants as HardDeny. So I took the marked-position option.
+- **Expectations outside M1-52, re-checked by reading with the marks (none changed):** in property 2's samples the marked words are `echo`, `cat` and the other readers, all plain literals outside the set. In fuzz_disk the marked words are the readers. section10's `nohup eval` line has no parentheses.
+- **Tests:**
+  - `r3_f4` adds `f() $(printf 'c%s' d) sub; f; cat x`, `case b in a) :;; b) $(printf 'c%s' d) sub;; esac; cat x` and the bash form `case a in (a) $(printf 'c%s' d) sub;; esac; cat x`. Each is AskUnread in Home and Allow under an Any rule and FullAccess, never HardDeny.
+  - The p2 test checks that marked units `f $ printf c%s d sub`, `b $ printf …`, `a FOO=1 cd sub`, `a ! time -p c? sub` and ``f `printf cd` sub`` are not followed, with and without `p1_parens`. It also checks that `cat $ echo f`, `case a in a cat f` and `echo hi` with a mark still stay "can't move".
+  - `m1_52_r3_word_after_a_dropped_paren_is_marked` (lex) checks which words P1 marks. In `f() $(printf 'c%s' d) sub; f` and the `case` arm it marks `$`, `printf` and `sub`. In `case a in a) 2>/dev/null cd sub;; esac` it marks `cd`. In `(cat x); ls` it marks `cat`. In `cat x; ls -l` it marks nothing.
 
 ### Finding 5: the `key=value` targets' append (§8)
 
@@ -483,6 +495,7 @@ It now returns false only when it can classify the unit's command word as a plai
 ```
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex::tests::m1_52_r3
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test policy_rev4_properties
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test policy_rev4_section10
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_fuzz_disk
