@@ -341,6 +341,10 @@ Source: Neon's review, `docs/agents/reviews/M1-52-gate-policy-bypasses-round2.md
 - **Test:** `r2_f4_value_with_an_unlisted_name_equivalence_is_unread`:
   - `wc` and `du` `--files0-from='<home>/.ßh/id_rsa'`, and `wc --files0-from='<home>/.<U+200B>npmrc'`.
   - Ask (Unread) in Home and under a `wc` prefix rule; Allow under Any and FullAccess.
+- **Verification fix (case-insensitive filesystems):** round 2's verification ran on a Mac's default APFS, which is case-insensitive. There `.ßh` opens `.ssh`, so `<home>/.ßh/id_rsa` really reads the key, and the gate gave HardDeny credential-read in every setting. That is the contract's verdict: an exact hit through the filesystem's own name equivalence (§1 step 2, §5). Neon's expected Ask (Unread) holds only on a case-sensitive filesystem (Linux ext4, case-sensitive APFS), where `.ßh` names nothing.
+  - The test now asks the filesystem at run time, per line, with no `cfg` on the OS. It checks whether the alias path and the real file have the same device and inode (`same_file`).
+  - If they do: HardDeny credential-read in all four settings. If not: the Unread rows above.
+  - The zero-width `.npmrc` line gets the same check for symmetry. It passed as Unread on APFS, which keeps U+200B distinct.
 
 ### Finding 5: a value's target reaches the rules (§7, §1 step 3)
 

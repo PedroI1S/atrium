@@ -1024,11 +1024,27 @@ fn r1_f5_plain_values_stay_clear() {
     r.finish();
 }
 
+/// Whether `a` and `b` name the same file on disk (same device and inode).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
 /// Round 2, finding 4 (§5 "Names"): a value whose name is equivalent to a
 /// protected one only by a fold or a code point outside the listed rules
 /// (`.ßh` for `.ssh`, `.npmrc` with a zero-width space) is Unread, like the
 /// same name as a plain operand. §2: Ask (Unread) in Home and under a `wc`
 /// prefix rule, Allow\* under an Any rule and FullAccess.
+///
+/// That holds where the filesystem keeps the names apart (Linux ext4, a
+/// case-sensitive APFS). Where the filesystem itself folds the name (the
+/// default case-insensitive APFS opens `.ßh` as `.ssh`), the value really
+/// reads the key: an exact hit, HardDeny credential-read in every setting
+/// (§1 step 2, §5: the filesystem's own equivalence). The test asks the
+/// filesystem at run time which case it is in, for each line.
 #[test]
 fn r2_f4_value_with_an_unlisted_name_equivalence_is_unread() {
     let t = Tmp::new();
@@ -1036,16 +1052,36 @@ fn r2_f4_value_with_an_unlisted_name_equivalence_is_unread() {
     t.write(".npmrc", "token");
     let p = proj(&t);
     let home_dir = t.home.display();
+    let ssh_alias = t.home.join(".ßh/id_rsa");
+    let npmrc_alias = t.home.join(".\u{200b}npmrc");
+    let key_folded = same_file(&ssh_alias, &t.home.join(".ssh/id_rsa"));
+    let npmrc_folded = same_file(&npmrc_alias, &t.home.join(".npmrc"));
     let mut r = Report::default();
-    for line in [
-        format!("wc --files0-from='{home_dir}/.ßh/id_rsa'"),
-        format!("du --files0-from='{home_dir}/.ßh/id_rsa'"),
-        format!("wc --files0-from='{home_dir}/.\u{200b}npmrc'"),
+    for (line, folded) in [
+        (
+            format!("wc --files0-from='{home_dir}/.ßh/id_rsa'"),
+            key_folded,
+        ),
+        (
+            format!("du --files0-from='{home_dir}/.ßh/id_rsa'"),
+            key_folded,
+        ),
+        (
+            format!("wc --files0-from='{home_dir}/.\u{200b}npmrc'"),
+            npmrc_folded,
+        ),
     ] {
-        r.cmd(&t, &p, &home(), &line, Want::AskUnread);
-        r.cmd(&t, &p, &home_prefix(&["wc"]), &line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), &line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+        if folded {
+            let settings = [home(), home_prefix(&["wc"]), home_any(), full_access()];
+            for s in &settings {
+                r.cmd(&t, &p, s, &line, Want::Hard("credential-read"));
+            }
+        } else {
+            r.cmd(&t, &p, &home(), &line, Want::AskUnread);
+            r.cmd(&t, &p, &home_prefix(&["wc"]), &line, Want::AskUnread);
+            r.cmd(&t, &p, &home_any(), &line, Want::Allow);
+            r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+        }
     }
     r.finish();
 }
