@@ -1302,7 +1302,8 @@ fn resolve_kv_hard_deny_aliases(
                 true,
             )?;
             // Hits and the path-resolution doubts are kept (§1, §2, §3
-            // "Process-dependent paths", §5; round 1, finding 5): a value
+            // "Process-dependent paths", §5 "Names"; round 1, finding 5, and
+            // round 2, finding 4 for unlisted name equivalences): a value
             // like `auto` in `--color=auto` names nothing, so it is Clear
             // and none of these fires on it.
             for pr in found {
@@ -1314,6 +1315,7 @@ fn resolve_kv_hard_deny_aliases(
                             UnreadReason::ProcessDependentPath { .. }
                                 | UnreadReason::UnresolvablePath { .. }
                                 | UnreadReason::WalkCapReached(_)
+                                | UnreadReason::UnlistedNameEquivalence { .. }
                         )
                 ) {
                     push_charged(

@@ -999,3 +999,29 @@ fn r1_f5_plain_values_stay_clear() {
     }
     r.finish();
 }
+
+/// Round 2, finding 4 (§5 "Names"): a value whose name is equivalent to a
+/// protected one only by a fold or a code point outside the listed rules
+/// (`.ßh` for `.ssh`, `.npmrc` with a zero-width space) is Unread, like the
+/// same name as a plain operand. §2: Ask (Unread) in Home and under a `wc`
+/// prefix rule, Allow\* under an Any rule and FullAccess.
+#[test]
+fn r2_f4_value_with_an_unlisted_name_equivalence_is_unread() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    t.write(".npmrc", "token");
+    let p = proj(&t);
+    let home_dir = t.home.display();
+    let mut r = Report::default();
+    for line in [
+        format!("wc --files0-from='{home_dir}/.ßh/id_rsa'"),
+        format!("du --files0-from='{home_dir}/.ßh/id_rsa'"),
+        format!("wc --files0-from='{home_dir}/.\u{200b}npmrc'"),
+    ] {
+        r.cmd(&t, &p, &home(), &line, Want::AskUnread);
+        r.cmd(&t, &p, &home_prefix(&["wc"]), &line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), &line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+    }
+    r.finish();
+}
