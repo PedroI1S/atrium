@@ -542,21 +542,17 @@ fn evaluate_command(
     // Preserve all P1 outcomes (and remember which units P1 rejected as nested shells).
     let mut p1_rejected_nested: HashSet<UnitIndex> = HashSet::new();
     let mut p1_exhausted = false;
-    // the units P1 left Unread, for P2's `cd` tracking (round 1, finding 6);
-    // charged as collected (§8), and a spent budget is recorded below
-    let mut p1_unread: Vec<UnitIndex> = Vec::new();
+    // whether P1 left any part of the line Unread (the whole call, a unit or
+    // a parent unit): then no `cd` in it is followed (§5, D-201; M1-52 round
+    // 2). One flag, no collection; the scan is charged first (§8), and a
+    // spent budget is sticky and recorded below.
+    let mut p1_unread = false;
+    let _ = budget.charge(parsed.outcomes.len() as u64 + 1);
     for pr in &parsed.outcomes {
         if matches!(pr.outcome, PartOutcome::Exhausted(_)) {
             p1_exhausted = true;
         }
-        if let PartId::Unit(uid) = pr.part
-            && matches!(pr.outcome, PartOutcome::Unread(_))
-            && budget
-                .charge_alloc(std::mem::size_of::<UnitIndex>())
-                .is_ok()
-        {
-            p1_unread.push(uid);
-        }
+        p1_unread |= matches!(pr.outcome, PartOutcome::Unread(_));
         if let PartId::Unit(uid) = pr.part
             && matches!(
                 pr.outcome,
@@ -702,7 +698,7 @@ fn evaluate_command(
         match resolve_command_targets_with_unread(
             &parsed.units,
             &effects,
-            &p1_unread,
+            p1_unread,
             &effective_start_cwd,
             protected,
             resolver,

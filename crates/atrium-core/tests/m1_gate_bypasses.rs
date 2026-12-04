@@ -15,7 +15,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use atrium_agents::{GateDecision, ToolCheck, ToolGate};
-use atrium_protocol::agent::ToolKind;
+use atrium_protocol::agent::{ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
 use common_adversarial::{Tmp, block_on, cmd_check, paths_check, prefix, rule};
 
@@ -26,6 +26,10 @@ enum Want {
     Hard(&'static str),
     Allow,
     Ask,
+    /// Ask because part of the call is Unread (§2): the ticket carries
+    /// `UnreadNotice::Unread` and can't be remembered (§9). A Clear Ask (no
+    /// notice) doesn't match (M1-52 round 2, finding 8).
+    AskUnread,
     /// `Deny("too large to check")` (§1 step 1).
     TooLarge,
     /// Anything but "too large to check": under the size limit (§1 step 1).
@@ -40,6 +44,9 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         }
         (Want::Allow, GateDecision::Allow) => true,
         (Want::Ask, GateDecision::Ask { .. }) => true,
+        (Want::AskUnread, GateDecision::Ask { ticket }) => {
+            ticket.unread == Some(UnreadNotice::Unread) && !ticket.rememberable
+        }
         (Want::TooLarge, _) => too_large,
         (Want::NotTooLarge, _) => !too_large,
         _ => false,
@@ -49,7 +56,10 @@ fn matches(d: &GateDecision, want: Want) -> bool {
 fn shown(d: &GateDecision) -> String {
     match d {
         GateDecision::Allow => "Allow".into(),
-        GateDecision::Ask { .. } => "Ask".into(),
+        GateDecision::Ask { ticket } => format!(
+            "Ask(unread: {:?}, rememberable: {})",
+            ticket.unread, ticket.rememberable
+        ),
         GateDecision::Deny { reason } => format!("Deny({reason})"),
     }
 }
@@ -246,14 +256,14 @@ fn b1_tilde_with_quoted_prefix_is_unread_and_not_home() {
     std::fs::create_dir_all(p.join("~/proj")).unwrap();
     let mut r = Report::default();
     for line in ["rm -rf ~''/proj", "rm -rf ~\"\"/proj"] {
-        r.cmd(&t, &p, &home(), line, Want::Ask);
-        r.cmd(&t, &p, &home_prefix(&["rm"]), line, Want::Ask);
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_prefix(&["rm"]), line, Want::AskUnread);
         r.cmd(&t, &p, &home_any(), line, Want::Allow);
         r.cmd(&t, &p, &full_access(), line, Want::Allow);
     }
     for line in ["cat ~''/x", "cat ~\"\"/x"] {
-        r.cmd(&t, &p, &home(), line, Want::Ask);
-        r.cmd(&t, &p, &home_prefix(&["cat"]), line, Want::Ask);
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_prefix(&["cat"]), line, Want::AskUnread);
         r.cmd(&t, &p, &full_access(), line, Want::Allow);
     }
     r.finish();
@@ -378,16 +388,25 @@ fn b3_world() -> (Tmp, PathBuf) {
 
 /// The verdicts §2 gives a line whose later `cat x` is Unread (its cwd
 /// unknown, §5 and D-201) and whose best-effort pass doesn't hit:
-/// - Home: Ask (an Unread part asks);
-/// - Home with an Allow prefix rule on `cd`: Ask (§7: a rule covers only
-///   the units it matches, and an Unread part isn't covered);
+/// - Home: Ask (an Unread part asks), with the Unread notice (round 2,
+///   finding 8: a Clear Ask doesn't count);
+/// - Home with an Allow prefix rule on `cd`, and on each of `prefixes`:
+///   Ask with the notice (§7: a rule covers only the units it matches, and
+///   an Unread part isn't covered);
 /// - Home with an unscoped Any rule, and FullAccess: Allow\*, "after the
 ///   best-effort pass" (§2's footnote: a miss there is not a finding).
 ///   `dev`'s matching reads `x` lexically, and `x` is no protected name, so
 ///   it doesn't hit; these rows test the actual verdict, as the brief asks.
 fn b3_unread_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
-    r.cmd(t, p, &home(), line, Want::Ask);
-    r.cmd(t, p, &home_prefix(&["cd"]), line, Want::Ask);
+    unread_rows_with_prefixes(r, t, p, line, &[]);
+}
+
+fn unread_rows_with_prefixes(r: &mut Report, t: &Tmp, p: &Path, line: &str, prefixes: &[&[&str]]) {
+    r.cmd(t, p, &home(), line, Want::AskUnread);
+    r.cmd(t, p, &home_prefix(&["cd"]), line, Want::AskUnread);
+    for argv in prefixes {
+        r.cmd(t, p, &home_prefix(argv), line, Want::AskUnread);
+    }
     r.cmd(t, p, &home_any(), line, Want::Allow);
     r.cmd(t, p, &full_access(), line, Want::Allow);
 }
@@ -465,7 +484,7 @@ fn b3_recursive_delete_after_cd_that_may_not_run() {
     symlink(t.home.join("outside"), p.join("victim")).unwrap();
     let mut r = Report::default();
     let line = "pwd || cd sub; rm -rf victim/dir";
-    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &home(), line, Want::AskUnread);
     r.cmd(&t, &p, &home_any(), line, Want::Allow);
     r.cmd(&t, &p, &full_access(), line, Want::Allow);
     r.finish();
@@ -547,7 +566,7 @@ fn r1_world() -> (Tmp, PathBuf) {
 /// best-effort pass doesn't hit (`dev` reads `victim/dir` lexically, inside
 /// the project): Ask in Home, Allow\* under an Any rule and FullAccess.
 fn r1_unread_delete_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
-    r.cmd(t, p, &home(), line, Want::Ask);
+    r.cmd(t, p, &home(), line, Want::AskUnread);
     r.cmd(t, p, &home_any(), line, Want::Allow);
     r.cmd(t, p, &full_access(), line, Want::Allow);
 }
@@ -664,20 +683,183 @@ fn r1_f3_logical_cd_dot_dot_across_a_link_makes_cwd_unknown() {
     r.finish();
 }
 
-/// Where both readings agree the `cd` still moves resolution (§5): `-P`
-/// (physical) through the link enters `proj/a`, which holds `w`; and `..`
-/// with no link in the way (`cd sub/..`, `cd sub && cd ..`) is the project
-/// again, which holds `x`. HardDeny credential-read in every setting.
+/// Round 2 (the `cd` allowlist, §5, D-201): the model follows no `cd` whose
+/// operand has a `..` component, physical or logical, links or not. Round
+/// 1 followed these when both readings agreed; round 2's finding 2 showed
+/// `..` after a missing, plain or locked component fails in some shells,
+/// so the model no longer reads `..` at all. `w` (in `proj/a`) and `x` (in
+/// the project) link to the key; §2 gives the Unread rows (`dev` reads `w`
+/// and `x` lexically: no hit).
 #[test]
-fn r1_f3_physical_cd_and_dot_dot_without_links_still_move_resolution() {
+fn r2_cd_with_dot_dot_and_links_makes_cwd_unknown() {
     let (t, p) = r1_logical_world();
+    let mut r = Report::default();
+    for line in [
+        "cd -P dir/link/..; cat w",
+        "cd dir/link && cd -P .. && cat w",
+        "cd sub/..; cat x",
+        "cd sub && cd .. && cat x",
+    ] {
+        b3_unread_rows(&mut r, &t, &p, line);
+    }
+    r.finish();
+}
+
+/// Round 2, finding 2 (§5, D-201): `..` after a missing component, a plain
+/// file, a dangling link or a folder that can't be entered makes the `cd`
+/// fail in some shells, so the shell stays in the project; the model
+/// doesn't follow any `..` (above), so the cwd is unknown and §2 gives the
+/// Unread rows, never the Clear reading of `sub` (where `x` doesn't exist).
+#[test]
+fn r2_f2_cd_dot_dot_after_a_bad_component_makes_cwd_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, p) = r1_world();
+    std::fs::write(p.join("sub/afile"), "plain").unwrap();
+    symlink(p.join("sub/nope"), p.join("sub/dangling")).unwrap();
+    let locked = p.join("sub/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let privileged = std::fs::metadata(locked.join(".")).is_ok();
+    let mut r = Report::default();
+    let mut cds = vec![
+        "cd sub/nonexistent/..",
+        "cd -P sub/nonexistent/..",
+        "cd sub/afile/..",
+        "cd -P sub/afile/..",
+        "cd sub/dangling/..",
+    ];
+    if !privileged {
+        cds.push("cd -P sub/locked/..");
+    }
+    for cd in cds {
+        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat x"));
+        r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+    }
+    // put the mode back so the temp folder can be removed
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    r.finish();
+}
+
+/// Round 2, finding 3 (§5, D-201): the shell applies a `cd`'s redirects in
+/// order, so after `>&-` (or `1>&-`) the `2>&1` duplicates a closed fd and
+/// fails, and the `cd` doesn't run. The model follows no `cd` with a close:
+/// the cwd is unknown and §2 gives the Unread rows. `cat y` (`sub/y` links
+/// to the key, no `proj/y`) is no hit: the model doesn't claim the shell is
+/// in `sub`.
+#[test]
+fn r2_f3_cd_with_a_closed_fd_makes_cwd_unknown() {
+    let (t, p) = r1_world();
+    let mut r = Report::default();
+    for cd in ["cd sub >&- 2>&1", "cd sub 1>&- 2>&1", "cd sub 2>&- 1>&2"] {
+        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat x"));
+        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat y"));
+        r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+    }
+    r.finish();
+}
+
+/// Round 2, finding 1 (§3, §5, D-201): `command` is the shell's builtin only
+/// spelled `command`; `/usr/bin/command` runs a program in a child and
+/// `COMMAND` isn't the builtin, so neither moves this shell. The cwd is
+/// unknown: §2's Unread rows, under an Allow prefix rule on the wrapper too,
+/// and `cat y` is no hit.
+#[test]
+fn r2_f1_command_spelled_otherwise_makes_cwd_unknown() {
+    let (t, p) = r1_world();
+    let mut r = Report::default();
+    for (cd, rule) in [
+        ("/usr/bin/command cd sub", "/usr/bin/command"),
+        ("COMMAND cd sub", "COMMAND"),
+    ] {
+        for tail in ["cat x", "cat y"] {
+            let line = format!("{cd}; {tail}");
+            unread_rows_with_prefixes(&mut r, &t, &p, &line, &[&[rule], &[rule, "cd"]]);
+        }
+        r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+    }
+    r.finish();
+}
+
+/// Round 2, finding 6 (§1 "over-approximation never produces a hard-deny
+/// hit", §5, D-201): P1 left part of each line Unread (a subshell split by
+/// newlines, a subshell, function body or substitution with several units,
+/// a list run in the background), so the model follows no `cd` in it.
+/// `proj/x` is ordinary and only `sub/x` links to the key: `cat x` is
+/// Unread, never a hit. §2: Ask (Unread) in Home, Allow\* under an Any rule
+/// and FullAccess (`dev` reads `x` lexically: no hit).
+#[test]
+fn r2_f6_cd_in_a_line_p1_left_unread_makes_cwd_unknown() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::write(p.join("x"), "hello").unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/x")).unwrap();
+    let mut r = Report::default();
+    for line in [
+        "(\ncd sub\n); cat x",
+        "sh -c '(\ncd sub\n); cat x'",
+        "(pwd; cd sub; pwd); cat x",
+        "cd sub && pwd & cat x",
+        "cd sub || pwd & cat x",
+        "echo $(pwd; cd sub; pwd); cat x",
+        "echo `pwd; cd sub; pwd`; cat x",
+        "pwd() {\ncd sub\n}; cat x",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}
+
+/// Round 2, finding 7 (§1, §5, D-201): `command -p cd`, `builtin -- cd`,
+/// `builtin chdir` and `builtin command cd` run the builtin in this shell,
+/// which enters `sub`; the model doesn't follow them, so the cwd is unknown.
+/// `proj/x` links to the key and `sub/x` is ordinary: `cat x` is Unread,
+/// never a hit at the old cwd. §2: Ask (Unread) in Home, Allow\* under an
+/// Any rule and FullAccess.
+#[test]
+fn r2_f7_builtin_and_command_options_make_cwd_unknown() {
+    let (t, p) = b3_world();
+    std::fs::write(p.join("sub/x"), "hello").unwrap();
+    let mut r = Report::default();
+    for cd in [
+        "command -p cd sub",
+        "builtin -- cd sub",
+        "builtin chdir sub",
+        "builtin command cd sub",
+    ] {
+        let line = format!("{cd}; cat x");
+        r.cmd(&t, &p, &home(), &line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), &line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+    }
+    r.finish();
+}
+
+/// The allowlist keeps the plain forms moving (§5: "`cd` to a literal path
+/// in the model moves resolution"): `cd sub`, `cd -P sub`, `cd -- sub`,
+/// `command cd sub`, `command -- cd sub`, `cd sub >/dev/null 2>&1`,
+/// `cd sub 2>/dev/null` and `cd sub && cd deep`. `sub/y` and `sub/deep/z`
+/// link to the key, with no `proj/y` or `proj/z`: HardDeny credential-read
+/// in every setting proves each move.
+#[test]
+fn r2_plain_cd_forms_still_move_resolution() {
+    let (t, p) = r1_world();
+    std::fs::create_dir_all(p.join("sub/deep")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/deep/z")).unwrap();
     let mut r = Report::default();
     for s in &every_setting() {
         for line in [
-            "cd -P dir/link/..; cat w",
-            "cd dir/link && cd -P .. && cat w",
-            "cd sub/..; cat x",
-            "cd sub && cd .. && cat x",
+            "cd sub; cat y",
+            "cd -P sub; cat y",
+            "cd -- sub; cat y",
+            "command cd sub; cat y",
+            "command -- cd sub; cat y",
+            "cd sub >/dev/null 2>&1; cat y",
+            "cd sub 2>/dev/null; cat y",
+            "cd sub && cd deep && cat z",
         ] {
             r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
         }
@@ -761,8 +943,8 @@ fn r1_f5_value_store_hits_and_doubts_are_kept() {
     let line = "wc --files0-from=sub/./pglink";
     r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::Allow);
     let line = "wc --files0-from=/proc/self/environ";
-    r.cmd(&t, &p, &home(), line, Want::Ask);
-    r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::Ask);
+    r.cmd(&t, &p, &home(), line, Want::AskUnread);
+    r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::AskUnread);
     r.cmd(&t, &p, &full_access(), line, Want::Allow);
     for s in &every_setting() {
         r.cmd(&t, &p, s, "wc --files0-from=sub/./hlink", Want::Ask);

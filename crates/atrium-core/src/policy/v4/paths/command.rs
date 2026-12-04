@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ByteProvenance, Cap, CodeExecution, CommandUnit, ComputeBudget,
-    DerivedDestinations, Exhausted, FileType, FilterDialect, FsCaps, Hit, HitMatch, HitSource,
-    ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, PipelineId, ProtectedSet,
-    ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target, TargetOrigin,
+    DerivedDestinations, Exhausted, FileType, FilterDialect, FoldRules, FsCaps, Hit, HitMatch,
+    HitSource, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, PipelineId,
+    ProtectedSet, ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target, TargetOrigin,
     TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word, WrapperKind,
 };
+use crate::policy::v4::lex::fold_command_word;
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
 use crate::policy::v4::paths::recursive::{check_filter_on_root, check_recursive_root_impl};
@@ -197,9 +198,10 @@ fn compute_subtree_writer(
 struct ExecCtx<'a> {
     units: &'a [CommandUnit],
     effects: &'a [ToolEffects],
-    /// Units P1 left Unread (subshell, background, redirect outside the
-    /// model): a `cd` among them may not move this shell (round 1, finding 6).
-    p1_unread: &'a std::collections::HashSet<UnitIndex>,
+    /// P1 left part of the call Unread (a subshell, a background job, a
+    /// function body, a substitution…): a `cd` anywhere in it may not run
+    /// in this shell, so none is followed (§5, D-201; M1-52 round 2).
+    p1_unread: bool,
     start_cwd: &'a [u8],
     protected: &'a ProtectedSet,
     resolver: &'a dyn PathResolver,
@@ -1030,97 +1032,58 @@ fn exec_unit_sequence(
             }
         }
 
-        // Update `cd` state for subsequent sibling units in THIS scope only (§5).
-        // §5, D-201 (M1-52 B3): a `cd` moves resolution only when the model
-        // knows it runs and succeeds. After `&&` it runs only if the unit
-        // before succeeded, which the model knows only for a `cd` it
-        // followed (`cd a && cd b`); after `||` it may run or not (`pwd ||
-        // cd sub`), or certainly doesn't (after a followed `cd`), which the
-        // model also reads as unknown (fail closed). Pipelines are handled
-        // in `next_cwd_after_cd`; a background `&` is outside the model (§3).
-        let is_cd = eff.is_some_and(|e| e.tool_name == Some("cd"));
-        let cd_may_not_run = match unit.separator_before {
-            Separator::And => !prev_cd_succeeded,
-            Separator::Or => true,
-            Separator::Start | Separator::Semi | Separator::Newline | Separator::Pipe => false,
-        };
+        // Update the cwd for later sibling units in THIS scope only (§5).
+        // §5 ("`cd` to a literal path in the model moves resolution … Any
+        // other `cd` makes the cwd unknown") and D-201 (a `cd` moves
+        // resolution only when the model knows it runs and succeeds), as an
+        // allowlist (M1-52 round 2): a unit whose command may move this
+        // shell's cwd (`may_change_cwd`: `cd`, `chdir`, `pushd`, `popd`,
+        // `eval`, `source`, `.`, also behind `builtin`, `command` or `exec`)
+        // makes the cwd unknown, unless it is a plain `cd` the model follows
+        // (`next_cwd_after_cd`) in a line P1 read whole, after no possible
+        // writer, and certain to run: at the start, after `;` or a newline,
+        // or after `&&` behind a `cd` the model followed (`cd a && cd b`).
+        // After `||` it may run or not. Every other command, nested shells
+        // included, runs in a child or can't move this shell's cwd.
+        let after_followed_cd = prev_cd_succeeded;
         prev_cd_succeeded = false;
-        if let Some(e) = eff
-            && is_cd
-        {
-            // a `cd` P1 left Unread may run in a subshell (`(cd sub)`), in
-            // the background (`cd sub &`) or not at all (round 1, finding 6)
-            cwd_state = if earlier_writer.is_some()
-                || cd_may_not_run
-                || ctx.p1_unread.contains(&unit.index)
-            {
-                CwdState::Unknown
-            } else {
-                match next_cwd_after_cd(
-                    unit,
-                    e,
-                    &cwd_state,
-                    ctx.protected,
-                    ctx.resolver,
-                    ctx.caps,
-                    ctx.budget,
-                ) {
-                    Ok(next) => next,
-                    Err(err) => {
-                        ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
-                        return;
+        match may_change_cwd(unit, &ctx.protected.folds, ctx.budget) {
+            Err(err) => {
+                ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
+                return;
+            }
+            Ok(false) => {}
+            Ok(true) => {
+                let certain_to_run = match unit.separator_before {
+                    Separator::And => after_followed_cd,
+                    Separator::Or => false,
+                    Separator::Start | Separator::Semi | Separator::Newline | Separator::Pipe => {
+                        true
                     }
-                }
-            };
-            prev_cd_succeeded = matches!(cwd_state, CwdState::Known(..));
-        }
-
-        // `eval`, `source` and `.` run their code in this shell, so they may
-        // run a `cd` the model can't see: the cwd of the later units in this
-        // scope is unknown (§5, "any other `cd`"; P5 review 1, finding 4,
-        // changed in P5 under D-176 item 4). Every other code runner, nested
-        // shells included, runs in a child process and can't move this
-        // shell's cwd.
-        if let Some(e) = eff
-            && matches!(e.tool_name, Some("eval" | "source" | "."))
-        {
-            cwd_state = CwdState::Unknown;
-        }
-        // `pushd`, `popd` (and zsh's `chdir`) move this shell's cwd in ways
-        // the model doesn't follow: any other `cd` (§5; round 1, finding 6).
-        if let Some(w0) = unit.argv.first() {
-            let w0 = w0.literal_bytes();
-            if let Err(err) = ctx.budget.charge(w0.len().min(8) as u64 + 1) {
-                ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
-                return;
-            }
-            if w0.eq_ignore_ascii_case(b"pushd")
-                || w0.eq_ignore_ascii_case(b"popd")
-                || w0.eq_ignore_ascii_case(b"chdir")
-            {
-                cwd_state = CwdState::Unknown;
-            }
-        }
-        // `builtin` runs the builtin it names in this shell too (`builtin
-        // eval …`, `builtin cd …`), and it isn't a §4 wrapper, so the model
-        // never sees that command (P5 review 2, finding 16). `command` and
-        // `exec` are §4 wrappers and already unwrapped above; `nohup` and
-        // the other external wrappers run a child, which can't move this
-        // shell.
-        if unit.argv.len() >= 2 {
-            // the two words compared below, charged first (§8); an exhausted
-            // charge is recorded like every other one here (P5 round 4:
-            // ignoring it lost the Exhausted part at the run's last charge)
-            if let Err(err) = ctx.budget.charge(16) {
-                ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
-                return;
-            }
-            let w0 = unit.argv[0].literal_bytes();
-            let w1 = unit.argv[1].literal_bytes();
-            if w0.eq_ignore_ascii_case(b"builtin")
-                && matches!(w1, b"eval" | b"source" | b"." | b"cd" | b"pushd" | b"popd")
-            {
-                cwd_state = CwdState::Unknown;
+                };
+                let may_follow = certain_to_run
+                    && !ctx.p1_unread
+                    && earlier_writer.is_none()
+                    && eff.is_none_or(|e| e.unread.is_empty());
+                cwd_state = if may_follow {
+                    match next_cwd_after_cd(
+                        unit,
+                        &cwd_state,
+                        ctx.protected,
+                        ctx.resolver,
+                        ctx.caps,
+                        ctx.budget,
+                    ) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
+                            return;
+                        }
+                    }
+                } else {
+                    CwdState::Unknown
+                };
+                prev_cd_succeeded = matches!(cwd_state, CwdState::Known(..));
             }
         }
 
@@ -1144,7 +1107,7 @@ fn exec_unit_sequence(
 pub(crate) fn resolve_command_targets_impl(
     units: &[CommandUnit],
     effects: &[ToolEffects],
-    p1_unread: &[UnitIndex],
+    p1_unread: bool,
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -1255,21 +1218,11 @@ pub(crate) fn resolve_command_targets_impl(
 
     let top_level: Vec<usize> = children_by_parent.get(&None).cloned().unwrap_or_default();
 
-    // P1's Unread units, for the `cd` check (round 1, finding 6), charged
-    // before the set is built (§8)
-    if let Err(e) = budget
-        .charge(p1_unread.len() as u64 + 1)
-        .and_then(|()| budget.charge_alloc(p1_unread.len() * 16 + 64))
-    {
-        return finish_call_exhausted(out, PartId::WholeCall, e);
-    }
-    let p1_unread: std::collections::HashSet<UnitIndex> = p1_unread.iter().copied().collect();
-
     let mut aliases = RootAliases::default();
     let mut ctx = ExecCtx {
         units,
         effects,
-        p1_unread: &p1_unread,
+        p1_unread,
         start_cwd,
         protected,
         resolver,
@@ -1369,169 +1322,160 @@ fn source_is_dir_or_unknown(
     }
 }
 
+/// Whether `unit` runs a command that may move this shell's cwd (§5: `cd`
+/// and "any other `cd`"): its command word, after any `builtin`, `command`
+/// or `exec` with their options and `--`, folds (CR-19) to `cd`, `chdir`,
+/// `pushd`, `popd`, `eval`, `source` or `.` (these run their code in this
+/// shell). §4 wrappers were already removed by P1; a `cd` behind one is
+/// caught here and then not followed by `next_cwd_after_cd`. Every word
+/// read is charged first (§8; M1-52 round 2).
+fn may_change_cwd(
+    unit: &CommandUnit,
+    folds: &FoldRules,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let mut words = unit.argv.iter().peekable();
+    while let Some(w) = words.next() {
+        budget.charge(1)?;
+        let folded = fold_command_word(w, folds, budget)?;
+        match folded.as_str() {
+            "builtin" | "command" | "exec" => {
+                while let Some(opt) = words.peek() {
+                    let b = opt.literal_bytes();
+                    budget.charge(1)?;
+                    if b.len() > 1 && b[0] == b'-' {
+                        words.next();
+                        if b == b"--" {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            f => {
+                return Ok(matches!(
+                    f,
+                    "cd" | "chdir" | "pushd" | "popd" | "eval" | "source" | "."
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The cwd after `unit`, a command `may_change_cwd` found, that is certain
+/// to run (the caller checks the separator, P1 and earlier writers). §5 and
+/// D-201 as an allowlist (M1-52 round 2): the model follows the unit only
+/// when all of these hold, so it knows the `cd` runs in this shell and
+/// succeeds; anything else makes the cwd unknown.
+/// - The command word is literally `cd` (quotes that cook to `cd` are
+///   fine), so the shell runs its builtin: not `/usr/bin/cd`, `CD`, `pushd`,
+///   `eval`…
+/// - No §4 wrapper was removed, or only `command` itself, spelled `command`,
+///   with nothing but `--`: every other wrapper runs a child (`env`,
+///   `nice`, `timeout`, `time` in `dash`) or replaces the shell (`exec`).
+/// - It is not in a pipeline (a stage may run in a subshell).
+/// - Its only redirects are to `/dev/null`, which always opens, and fd
+///   duplications. A redirect to anything else may fail, and then the `cd`
+///   doesn't run (`cd sub < /missing`); a close may make a later
+///   duplication fail (`cd sub >&- 2>&1`).
+/// - Its flags are only `-L` and `-P` (and `--`), with exactly one operand:
+///   a literal word, no glob, not `-`, with no `..` component. Logical and
+///   physical `cd` read `..` differently, and `..` after a missing, plain
+///   or locked component fails in some shells; the model doesn't follow
+///   either. A bare `cd` (home) is not followed either.
+/// - The operand resolves (in the current cwd, which must be known) to a
+///   folder the user can enter (`dir_enterable`).
 fn next_cwd_after_cd(
     unit: &CommandUnit,
-    eff: &ToolEffects,
     current: &CwdState,
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
     caps: &mut FsCaps,
     budget: &mut ComputeBudget,
 ) -> Result<CwdState, Exhausted> {
-    // `cd` inside a pipeline differs across shells (subshell vs zsh last-stage).
-    if unit.pipeline_id.is_some() || !eff.unread.is_empty() {
-        return Ok(CwdState::Unknown);
-    }
-    // §5, D-201 (M1-52 round 1, finding 1): only the shell's own `cd`
-    // builtin moves its cwd. A command word spelled otherwise (`/usr/bin/cd`,
-    // `CD`) runs an external program, and so does a `cd` behind an external
-    // wrapper (`env`, `nice`, `timeout`, `time` in `dash`); `exec cd` replaces
-    // the shell. Only `command [--] cd` still runs the builtin.
-    if unit.argv.first().map(Word::literal_bytes) != Some(b"cd".as_slice())
-        || unit
-            .removed_wrappers
-            .iter()
-            .any(|w| w.kind != WrapperKind::Command)
+    if unit.pipeline_id.is_some()
+        || unit.argv.first().map(Word::literal_bytes) != Some(b"cd".as_slice())
     {
         return Ok(CwdState::Unknown);
     }
-    // §5, D-201 (round 1, finding 2): the shell opens a `cd`'s redirects
-    // before running it, and if one fails (`cd sub < /missing`) the `cd`
-    // doesn't run. Only fd duplications and closes, and `/dev/null`, which
-    // always opens, leave the model sure the `cd` ran.
-    budget.charge(unit.redirects.len() as u64 + 1)?;
-    if unit.redirects.iter().any(|r| {
-        r.target()
-            .is_some_and(|t| t.literal_bytes() != b"/dev/null")
-    }) {
+    budget.charge((unit.removed_wrappers.len() + unit.redirects.len()) as u64 + 1)?;
+    let builtin_wrappers = match unit.removed_wrappers.as_slice() {
+        [] => true,
+        [w] => {
+            w.kind == WrapperKind::Command
+                && w.words.len() <= 2
+                && w.words.first().map(Word::literal_bytes) == Some(b"command".as_slice())
+                && w.words[1..].iter().all(|x| x.literal_bytes() == b"--")
+        }
+        _ => false,
+    };
+    if !builtin_wrappers {
+        return Ok(CwdState::Unknown);
+    }
+    let redirects_certain = unit.redirects.iter().all(|r| match r {
+        ModelRedirect::Dup { .. } => true,
+        ModelRedirect::Close { .. } => false,
+        _ => r
+            .target()
+            .is_some_and(|t| t.literal_bytes() == b"/dev/null"),
+    });
+    if !redirects_certain {
+        return Ok(CwdState::Unknown);
+    }
+    // the flags and the one operand
+    let mut operand = None;
+    let mut options_ended = false;
+    for (i, w) in unit.argv.iter().enumerate().skip(1) {
+        let b = w.literal_bytes();
+        budget.charge(b.len() as u64 + 1)?;
+        if !options_ended && b == b"--" {
+            options_ended = true;
+        } else if !options_ended && b.len() > 1 && b[0] == b'-' {
+            if !b[1..].iter().all(|&c| c == b'L' || c == b'P') {
+                return Ok(CwdState::Unknown);
+            }
+        } else if operand.replace(i).is_some() {
+            return Ok(CwdState::Unknown);
+        }
+    }
+    let Some(idx) = operand else {
+        return Ok(CwdState::Unknown);
+    };
+    let word = &unit.argv[idx];
+    let bytes = word.literal_bytes();
+    if word.has_unquoted_glob() || bytes == b"-" || bytes.split(|&b| b == b'/').any(|c| c == b"..")
+    {
         return Ok(CwdState::Unknown);
     }
     let CwdState::Known(cur, cur_written) = current else {
         return Ok(CwdState::Unknown);
     };
-    match eff.cd_target_operand {
-        Some(idx) => {
-            let Some(word) = unit.argv.get(idx) else {
-                return Ok(CwdState::Unknown);
-            };
-            if word.has_unquoted_glob() || word.literal_bytes() == b"-" {
-                return Ok(CwdState::Unknown);
-            }
-            let Some(written) = word_spelling(word, cur_written, &protected.home, budget)? else {
-                return Ok(CwdState::Unknown);
-            };
-            let resolved = resolve_word_literal(
-                word,
-                cur,
-                &protected.home,
-                TargetOrigin::Operand {
-                    unit: unit.index,
-                    argv_index: idx,
-                },
-                AccessMode::Read,
-                resolver,
-                caps,
-                budget,
-            )?;
-            match resolved.resolution {
-                TargetResolution::Resolved { canonical, .. } => {
-                    // §5, D-201 (round 1, finding 3): a logical `cd` (the
-                    // default, `-L`) removes `..` against the written path
-                    // (`$PWD`), not the real one, so `cd dir/link/..` enters
-                    // `dir` where the physical reading enters the link
-                    // target's parent. The model follows it only when both
-                    // readings name the same folder; it doesn't track a
-                    // logical `$PWD` of its own.
-                    let physical = cd_is_physical(unit, idx, budget)?;
-                    if !physical && has_dot_dot(word.literal_bytes(), budget)? {
-                        let logical = resolve_literal_impl(
-                            &written,
-                            cur,
-                            &protected.home,
-                            TargetOrigin::Operand {
-                                unit: unit.index,
-                                argv_index: idx,
-                            },
-                            AccessMode::Read,
-                            resolver,
-                            caps,
-                            budget,
-                        )?;
-                        let same = matches!(
-                            &logical.resolution,
-                            TargetResolution::Resolved { canonical: c, .. } if *c == canonical
-                        );
-                        if !same {
-                            return Ok(CwdState::Unknown);
-                        }
-                    }
-                    if dir_enterable(&canonical, resolver, caps, budget)? {
-                        // a physical `cd` sets `$PWD` to the real path
-                        let written = if physical {
-                            budget.charge_alloc(canonical.len())?;
-                            canonical.clone()
-                        } else {
-                            written
-                        };
-                        Ok(CwdState::Known(canonical, written))
-                    } else {
-                        Ok(CwdState::Unknown)
-                    }
-                }
-                TargetResolution::Unread(_) => Ok(CwdState::Unknown),
-            }
-        }
-        None => {
-            // Bare `cd` (or `cd -L` / `cd -P` / `cd --` with no positional operand)
-            // moves to `home`, if home can be entered (round 1, finding 2).
-            let only_flags = unit.argv.len() == 1
-                || (eff.roles.len() == unit.argv.len()
-                    && eff.roles[1..].iter().all(|r| *r == OperandRole::Flag));
-            if only_flags && dir_enterable(&protected.home, resolver, caps, budget)? {
-                budget.charge_alloc(2 * protected.home.len())?;
-                Ok(CwdState::Known(
-                    protected.home.clone(),
-                    protected.home.clone(),
-                ))
-            } else {
-                Ok(CwdState::Unknown)
-            }
-        }
+    let Some(written) = word_spelling(word, cur_written, &protected.home, budget)? else {
+        return Ok(CwdState::Unknown);
+    };
+    let resolved = resolve_word_literal(
+        word,
+        cur,
+        &protected.home,
+        TargetOrigin::Operand {
+            unit: unit.index,
+            argv_index: idx,
+        },
+        AccessMode::Read,
+        resolver,
+        caps,
+        budget,
+    )?;
+    let TargetResolution::Resolved { canonical, .. } = resolved.resolution else {
+        return Ok(CwdState::Unknown);
+    };
+    if dir_enterable(&canonical, resolver, caps, budget)? {
+        Ok(CwdState::Known(canonical, written))
+    } else {
+        Ok(CwdState::Unknown)
     }
-}
-
-/// Whether the `cd` in `unit`, whose target is argv word `target`, is
-/// physical: the last of its `-L` / `-P` flags is `-P` (`-LP` counts its
-/// letters in order). Without one it is logical, the shells' default.
-fn cd_is_physical(
-    unit: &CommandUnit,
-    target: usize,
-    budget: &mut ComputeBudget,
-) -> Result<bool, Exhausted> {
-    let mut physical = false;
-    for w in unit.argv.get(1..target).unwrap_or(&[]) {
-        let b = w.literal_bytes();
-        budget.charge(b.len().max(1) as u64)?;
-        if b == b"--" {
-            break;
-        }
-        if let Some(flags) = b.strip_prefix(b"-") {
-            for &c in flags {
-                match c {
-                    b'P' => physical = true,
-                    b'L' => physical = false,
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(physical)
-}
-
-/// Whether `path` has a `..` component.
-fn has_dot_dot(path: &[u8], budget: &mut ComputeBudget) -> Result<bool, Exhausted> {
-    budget.charge(path.len().max(1) as u64)?;
-    Ok(path.split(|&b| b == b'/').any(|c| c == b".."))
 }
 
 /// Whether a `cd` into `dir` (a real path) succeeds: it is an existing

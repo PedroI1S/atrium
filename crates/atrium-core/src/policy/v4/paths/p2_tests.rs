@@ -11328,12 +11328,13 @@ fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
     );
 }
 
-/// M1-52 round 1, finding 2 (§5, D-201): a bare `cd` goes home only if home
-/// can be entered. With home a regular file, missing, or a folder without
-/// search permission, the `cd` fails, so `cat x` after it has an unknown
-/// cwd. With an ordinary home folder the cwd moves there.
+/// M1-52 round 2 (§5, D-201, the `cd` allowlist): the model follows a `cd`
+/// only with exactly one literal operand, so a bare `cd` (home) is never
+/// followed: `cat x` after it has an unknown cwd whether home is a regular
+/// file, missing, a folder without search permission (where the `cd`
+/// fails), or an ordinary folder.
 #[test]
-fn m1_52_r1_bare_cd_moves_home_only_when_home_can_be_entered() {
+fn m1_52_r2_bare_cd_is_not_followed() {
     let run = |fs: &FakeFs| {
         let prot = build_protected_set(
             b"/h/u",
@@ -11394,56 +11395,52 @@ fn m1_52_r1_bare_cd_moves_home_only_when_home_can_be_entered() {
     let res = run(&fs);
     assert!(unknown_cwd(&res), "{:?}", res.outcomes);
 
-    // an ordinary home folder: the cwd moves there
+    // an ordinary home folder: still not followed
     let mut fs = FakeFs::new();
     fs.mkdir_all(b"/w");
     fs.mkdir_all(b"/h/u");
     let res = run(&fs);
-    assert!(!unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
     assert!(
-        res.unit_cwds
-            .contains(&(UnitIndex(1), b"/h/u".to_vec(), b"/h/u".to_vec())),
+        !res.unit_cwds.iter().any(|(u, _, _)| *u == UnitIndex(1)),
         "{:?}",
         res.unit_cwds
     );
 }
 
-/// M1-52 round 1, finding 6 (§5, D-201): a `cd` unit P1 left Unread (a
-/// subshell, the background) may not move this shell, and `pushd` moves it
-/// in a way the model doesn't follow, so the next unit's cwd is unknown and
-/// no hit is claimed at the wrong cwd (§1). Without the P1 record the same
-/// `cd` still moves resolution.
+/// M1-52 round 2 (§5, D-201): the `cd` allowlist, unit by unit. `sub/y`
+/// links to the key and there is no `/h/u/y`, so `cat y` after a followed
+/// `cd sub` is a HardDeny hit, and after any other unit that may move the
+/// cwd it is `UnknownCwd` with no hit (§1: an over-approximation never
+/// claims a hit at the wrong cwd).
 #[test]
-fn m1_52_r1_p1_unread_cd_and_pushd_make_cwd_unknown() {
+fn m1_52_r2_cd_allowlist_follows_only_plain_cds() {
+    use crate::policy::model::{RemovedWrapper, StdFd, WrapperKind};
     let mut fs = FakeFs::new();
     fs.add_file(b"/h/u/.ssh/id_rsa");
     fs.mkdir_all(b"/h/u/sub");
     fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
     let prot = default_protected(&fs);
-    let mut cd_eff = reader_effects("cd", 2);
-    cd_eff.cd_target_operand = Some(1);
-    let units = |cmd: &[u8]| {
-        vec![
-            unit(
-                0,
-                vec![unquoted(cmd), unquoted(b"sub")],
-                vec![],
-                Separator::Start,
-                None,
-            ),
-            unit(
-                1,
-                vec![unquoted(b"cat"), unquoted(b"y")],
-                vec![],
-                Separator::Semi,
-                None,
-            ),
-        ]
+    let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
+    let wrapper = |kind: WrapperKind, ws: &[&[u8]]| RemovedWrapper {
+        kind,
+        words: words(ws),
     };
-    let run = |units: Vec<CommandUnit>, eff0: ToolEffects, p1_unread: &[UnitIndex]| {
+    // `first; cat y`, with `first`'s argv, removed wrappers and redirects,
+    // and whether P1 left part of the line Unread
+    let run = |argv: &[&[u8]],
+               wrappers: Vec<RemovedWrapper>,
+               redirects: Vec<ModelRedirect>,
+               p1_unread: bool| {
+        let mut first = unit(0, words(argv), redirects, Separator::Start, None);
+        first.removed_wrappers = wrappers;
+        let name = if argv[0] == b"cd" { "cd" } else { "other" };
         resolve_command_targets_with_unread(
-            &units,
-            &[eff0, reader_effects("cat", 2)],
+            &[
+                first,
+                unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+            ],
+            &[reader_effects(name, argv.len()), reader_effects("cat", 2)],
             p1_unread,
             CWD,
             &prot,
@@ -11459,22 +11456,123 @@ fn m1_52_r1_p1_unread_cd_and_pushd_make_cwd_unknown() {
                 && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
         })
     };
+    let followed = |res: &crate::policy::model::ResolvedCallPaths| {
+        !unknown_cwd(res) && has_hard_deny(&res.outcomes, "credential-read")
+    };
+    let not_followed = |res: &crate::policy::model::ResolvedCallPaths| {
+        unknown_cwd(res) && !has_any_hard_deny(&res.outcomes)
+    };
+    let dev_null = || unquoted(b"/dev/null");
 
-    // `(cd sub); cat y` / `cd sub & cat y`: P1 left the `cd` Unread
-    let res = run(units(b"cd"), cd_eff.clone(), &[UnitIndex(0)]);
-    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
-    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
-
-    // `cd sub; cat y`: no P1 record, the `cd` moves resolution
-    let res = run(units(b"cd"), cd_eff, &[]);
-    assert!(!unknown_cwd(&res), "{:?}", res.outcomes);
-    assert!(
-        has_hard_deny(&res.outcomes, "credential-read"),
-        "{:?}",
-        res.outcomes
+    // followed: the plain builtin `cd` with one literal operand
+    for argv in [
+        &[b"cd".as_slice(), b"sub"][..],
+        &[b"cd", b"-P", b"sub"],
+        &[b"cd", b"-L", b"-P", b"--", b"sub"],
+        &[b"cd", b"--", b"sub"],
+    ] {
+        let res = run(argv, vec![], vec![], false);
+        assert!(followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    for ws in [&[b"command".as_slice()][..], &[b"command", b"--"]] {
+        let res = run(
+            &[b"cd", b"sub"],
+            vec![wrapper(WrapperKind::Command, ws)],
+            vec![],
+            false,
+        );
+        assert!(followed(&res), "{ws:?} cd sub: {:?}", res.outcomes);
+    }
+    let res = run(
+        &[b"cd", b"sub"],
+        vec![],
+        vec![
+            ModelRedirect::Write { target: dev_null() },
+            ModelRedirect::Dup {
+                from: StdFd::Stderr,
+                to: StdFd::Stdout,
+            },
+        ],
+        false,
     );
+    assert!(followed(&res), "cd sub >/dev/null 2>&1: {:?}", res.outcomes);
 
-    // `pushd sub; cat y`
-    let res = run(units(b"pushd"), reader_effects("pushd", 2), &[]);
-    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+    // not followed: P1 left part of the line Unread (a subshell, `&`, a
+    // function body, a substitution, anywhere in the line)
+    let res = run(&[b"cd", b"sub"], vec![], vec![], true);
+    assert!(not_followed(&res), "P1 Unread: {:?}", res.outcomes);
+
+    // not followed: other commands that may move the cwd, and `cd` spelled
+    // or invoked otherwise
+    for argv in [
+        &[b"pushd".as_slice(), b"sub"][..],
+        &[b"popd"],
+        &[b"chdir", b"sub"],
+        &[b"PUSHD", b"sub"],
+        &[b"eval", b"cd sub"],
+        &[b"source", b"f"],
+        &[b".", b"f"],
+        &[b"builtin", b"cd", b"sub"],
+        &[b"builtin", b"--", b"cd", b"sub"],
+        &[b"builtin", b"chdir", b"sub"],
+        &[b"builtin", b"command", b"cd", b"sub"],
+        &[b"command", b"-p", b"cd", b"sub"],
+        &[b"CD", b"sub"],
+        &[b"/usr/bin/cd", b"sub"],
+    ] {
+        let res = run(argv, vec![], vec![], false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // not followed: a `cd` behind any other wrapper, or behind `command`
+    // spelled otherwise
+    for (kind, ws) in [
+        (WrapperKind::Command, &[b"/usr/bin/command".as_slice()][..]),
+        (WrapperKind::Command, &[b"COMMAND"]),
+        (WrapperKind::Env, &[b"env"]),
+        (WrapperKind::Exec, &[b"exec"]),
+        (WrapperKind::Time, &[b"time"]),
+        (WrapperKind::Nice, &[b"nice"]),
+    ] {
+        let res = run(&[b"cd", b"sub"], vec![wrapper(kind, ws)], vec![], false);
+        assert!(not_followed(&res), "{ws:?} cd sub: {:?}", res.outcomes);
+    }
+    // not followed: flags other than `-L`/`-P`, no operand or two, `-`,
+    // a glob, and any `..` component
+    for argv in [
+        &[b"cd".as_slice(), b"-e", b"sub"][..],
+        &[b"cd", b"-Pe", b"sub"],
+        &[b"cd", b"-@", b"sub"],
+        &[b"cd"],
+        &[b"cd", b"-P"],
+        &[b"cd", b"sub", b"sub"],
+        &[b"cd", b"-"],
+        &[b"cd", b"su*"],
+        &[b"cd", b"sub/.."],
+        &[b"cd", b"-P", b"sub/../sub"],
+        &[b"cd", b"nope/../sub"],
+    ] {
+        let res = run(argv, vec![], vec![], false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // not followed: a redirect that may fail, a close (then a duplication
+    // of the closed fd fails)
+    for redirects in [
+        vec![ModelRedirect::Read {
+            target: unquoted(b"/missing"),
+        }],
+        vec![ModelRedirect::Write {
+            target: unquoted(b"out"),
+        }],
+        vec![
+            ModelRedirect::Close { fd: StdFd::Stdout },
+            ModelRedirect::Dup {
+                from: StdFd::Stderr,
+                to: StdFd::Stdout,
+            },
+        ],
+        vec![ModelRedirect::Close { fd: StdFd::Stderr }],
+    ] {
+        let res = run(&[b"cd", b"sub"], vec![], redirects.clone(), false);
+        assert!(not_followed(&res), "{redirects:?}: {:?}", res.outcomes);
+    }
 }
