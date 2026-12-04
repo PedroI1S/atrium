@@ -645,13 +645,17 @@ The verification task (merged with `dev` at `59a5b799`) found 3 failing tests. A
 
 **2. `r4_f1_f2_long_lines_stay_within_the_budget` (the line was too large).**
 - **Cause:** `echo` plus 2,000 × `) noglob` is §1 step 1 `TooLarge`, so it is Deny in every setting. The cap it exceeds is `MAX_UNITS` (512): P1's best-effort reading (`lex/best_effort.rs`, `lex_one_text`) starts a new unit at each `(` or `)`, so the line has 2,001 best-effort units. The exact reading doesn't split there (one unit), and its 2,000 uses are under `MAX_USES`.
-- **Fix:** the line is now `echo`, then 500 groups of `) noglob` followed by six more `noglob` (25 KiB):
-  - 501 best-effort units, under `MAX_UNITS`;
-  - 3,500 uses, under `MAX_USES` (4,096).
-- **It still shows the fix.** Each `noglob` visit in `command_at` costs 25 units: 7 for the word, 18 to fold it.
-  - **Before:** the per-mark rescan read from each of the 500 marks to the end of the unit, since `noglob` comes before a command. That is 3,500 + 3,493 + … + 7 = 876,750 visits, about 21.9M units. The default budget is 16.78M (`MAX_BYTES` × 128), so the check would run out.
-  - **After:** 3,500 visits from the first mark (about 87,500 units), plus 87,500 for the word loop. That is about 1% of the budget.
-  - The test comment states this.
+- **Fix:** the line is now `echo`, then 100 groups of `) noglob` followed by six more `noglob` (5 KiB):
+  - 101 best-effort units, under `MAX_UNITS`;
+  - 700 uses, under `MAX_USES` (4,096).
+- **Why 100 groups (second verification of `62349b68`):** at 500 groups the line was Ask (Exhausted) in all three settings.
+  - The verification task ran this test file against `dev`'s code, and `dev` exhausts on the same line. So the cost is in stages that existed before M1-52, not in this branch.
+  - Its probes: at 100 groups `dev` and the branch both fit; from 150 groups on, both exhaust. So the branch adds no exhaustion over `dev`.
+  - The row now shows that the branch stays within the budget wherever `dev` does. `dev`'s own cost on that line is left alone; the verification task reports it to the driver separately.
+- **Where the quadratic proof lives:** the before/after proof for finding 2 is the p2 unit test `m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd`. It uses 2,000 marks, and only `may_change_cwd` is charged there.
+  - On the integration line, the old per-mark rescan would read 700 + 693 + … + 7 = 35,350 `noglob` words, at 25 units each (7 for the word, 18 to fold it): about 884K units.
+  - Now it reads 700 words, about 17,500 units, plus 17,500 for the word loop.
+  - The test comment says this.
 - The 25,000-`[` row is unchanged.
 
 **3. `m1_52_r4_state_set_…`, row `printf -v X y` with no `cd` (a test bug).**

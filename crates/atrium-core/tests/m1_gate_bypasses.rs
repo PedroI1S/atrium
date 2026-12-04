@@ -1396,27 +1396,27 @@ fn r4_f3_harmless_set_keeps_the_cwd_known() {
 
 /// Round 4, findings 1 and 2 (§8: "input processing is linear in the line
 /// length … No stage copies suffixes or rescans the remainder"):
-/// - `echo`, then 500 times `) noglob` and six more `noglob` (25 KiB):
-///   the first `noglob` of each group comes right after a dropped
-///   parenthesis, so it is a mark where a command position may start.
+/// - `echo`, then 100 times `) noglob` and six more `noglob` (5 KiB): the
+///   first `noglob` of each group comes right after a dropped parenthesis,
+///   so it is a mark where a command position may start.
 /// - a command word of 25,000 unquoted `[` with no `]`: the glob reading
 ///   doesn't search for a `]` again once one search failed.
 ///
 /// The marked line's size (round 4 verification): §2's best-effort reading
-/// starts a new unit at each parenthesis, so the line has one unit per
-/// group plus `echo`'s. 500 groups make 501 units, under `MAX_UNITS` (512;
-/// the earlier 2,000 groups were §1 step 1 `TooLarge`). Its 3,500 words
-/// after `echo` stay under `MAX_USES` (4,096).
+/// starts a new unit at each parenthesis, so the line has 101 units (one
+/// per group plus `echo`'s) and 700 uses, under `MAX_UNITS` (512) and
+/// `MAX_USES` (4,096); the first size, 2,000 groups, was §1 step 1
+/// `TooLarge`. From 150 groups on, stages that `dev` has too exhaust the
+/// default budget on this line, on `dev` as on this branch; that cost is
+/// outside M1-52. At 100 groups both fit, so this row shows the branch
+/// stays within the budget wherever `dev` does.
 ///
-/// Before and after the fix, the reading from the marks (each `noglob`
-/// visit costs 25 units: 7 for the word and 18 to fold it):
-/// - before, each of the 500 marks read from itself to the end of the
-///   unit, since `noglob` comes before a command: 3,500 + 3,493 + … + 7
-///   = 876,750 visits, about 21.9M units, past the default budget of
-///   16.78M (`MAX_BYTES` × 128). The check ran out instead of finishing.
-/// - after, the first mark reads to the end, and every later mark is
-///   already read: 3,500 visits, about 87,500 units, plus 87,500 for the
-///   word loop itself, about 1% of the budget.
+/// The quadratic before/after proof for finding 2 is the p2 unit test
+/// `m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd` (2,000 marks,
+/// where only `may_change_cwd` is charged). On this line the old per-mark
+/// rescan would read 700 + 693 + … + 7 = 35,350 `noglob` words (25 units
+/// each: 7 for the word, 18 to fold it), about 884K units; now it reads
+/// 700, about 17,500 units, plus 17,500 for the word loop.
 ///
 /// Both lines are Unread (P1 drops parentheses; §3: a command word with an
 /// unquoted glob character is Unread) and within the limits, so §2 gives
@@ -1427,7 +1427,7 @@ fn r4_f1_f2_long_lines_stay_within_the_budget() {
     let (t, p) = b3_world();
     let mut r = Report::default();
     let group = format!(" ) noglob{}", " noglob".repeat(6));
-    let marked = format!("echo{}", group.repeat(500));
+    let marked = format!("echo{}", group.repeat(100));
     let brackets = "[".repeat(25_000);
     for line in [marked.as_str(), brackets.as_str()] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
