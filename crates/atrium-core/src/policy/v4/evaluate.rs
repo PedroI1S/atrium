@@ -726,6 +726,7 @@ fn evaluate_command(
     //     on to `dev`'s checks that need them (`dd of=link` to a device;
     //     M1-52 B2).
     let mut value_paths: Vec<(UnitIndex, usize, Vec<u8>)> = Vec::new();
+    let mut value_targets: Vec<Target> = Vec::new();
     if !budget.is_exhausted()
         && !parsed.units.is_empty()
         && let Err(e) = resolve_kv_hard_deny_aliases(
@@ -740,6 +741,7 @@ fn evaluate_command(
             &mut outcome.parts,
             &mut outcome.multiply_linked_file,
             &mut value_paths,
+            &mut value_targets,
         )
     {
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
@@ -773,6 +775,24 @@ fn evaluate_command(
         }
     }
 
+    // The rules see the values' resolved targets after P2's own (§7; round
+    // 2, finding 5), charged before the storage grows (§8). Home's
+    // read-only check below keeps P2's targets only (`p2_targets`).
+    let p2_targets = targets.len();
+    if !value_targets.is_empty() {
+        let grown = targets
+            .len()
+            .saturating_add(value_targets.len())
+            .saturating_mul(std::mem::size_of::<Target>());
+        match budget
+            .charge(value_targets.len() as u64)
+            .and_then(|()| budget.charge_alloc(grown))
+        {
+            Ok(()) => targets.append(&mut value_targets),
+            Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+        }
+    }
+
     // 5. P3: evaluate rules (a winning Deny decides even past exhaustion,
     //    §1 step 3 before step 5).
     let (rule_coverage, rules_exhausted) = {
@@ -799,7 +819,7 @@ fn evaluate_command(
         line,
         &parsed.units,
         &effects,
-        &targets,
+        &targets[..p2_targets],
         &rule_coverage,
         protected,
         budget,
@@ -1169,9 +1189,11 @@ fn attached_value_role(
 
 /// Resolves the value of each `key=value` / `--flag=value` path operand of
 /// the modeled units at the unit's working directory, as P2 recorded it
-/// (`ResolvedCallPaths::unit_cwds`; §5, M1-52 B2), keeps its `HardDenyHit`s
-/// in `outcomes`, and collects the values' canonical paths in
-/// `value_paths` as `(unit, argv index, canonical)` for `dev`'s checks.
+/// (`ResolvedCallPaths::unit_cwds`; §5, M1-52 B2), keeps its hits and
+/// path doubts in `outcomes`, collects the values' canonical paths in
+/// `value_paths` as `(unit, argv index, canonical)` for `dev`'s checks, and
+/// the resolved value targets in `value_targets` for the rules' path scopes
+/// and path globs (§7; round 2, finding 5).
 ///
 /// The value is cut from its word with its provenance (§3), so a quoted `~`
 /// right after `=` names an entry in the cwd, and `.`/`..` components are
@@ -1193,6 +1215,7 @@ fn resolve_kv_hard_deny_aliases(
     outcomes: &mut Vec<PartResult>,
     multiply_linked_file: &mut bool,
     value_paths: &mut Vec<(UnitIndex, usize, Vec<u8>)>,
+    value_targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
     use crate::policy::model::ByteProvenance;
     budget.charge(start_cwd.len().max(1) as u64)?;
@@ -1330,6 +1353,15 @@ fn resolve_kv_hard_deny_aliases(
                         budget,
                     )?;
                 }
+            }
+            // §7: "Path scopes are checked against §5's canonical targets":
+            // the value's target too, so a path scope or path glob sees
+            // where `--files0-from=link` or `of=/etc/hosts` really goes
+            // (round 2, finding 5). Only resolved ones: a value that doesn't
+            // resolve (a pattern such as `--include=*.rs`) names no target,
+            // and its real doubts were kept above.
+            if matches!(target.resolution, TargetResolution::Resolved { .. }) {
+                push_vec_charged(value_targets, target, budget)?;
             }
         }
     }

@@ -30,6 +30,8 @@ enum Want {
     /// `UnreadNotice::Unread` and can't be remembered (§9). A Clear Ask (no
     /// notice) doesn't match (M1-52 round 2, finding 8).
     AskUnread,
+    /// A Deny rule's Deny (§1 step 3): neither a hard deny nor too large.
+    RuleDeny,
     /// `Deny("too large to check")` (§1 step 1).
     TooLarge,
     /// Anything but "too large to check": under the size limit (§1 step 1).
@@ -46,6 +48,9 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::Ask, GateDecision::Ask { .. }) => true,
         (Want::AskUnread, GateDecision::Ask { ticket }) => {
             ticket.unread == Some(UnreadNotice::Unread) && !ticket.rememberable
+        }
+        (Want::RuleDeny, GateDecision::Deny { reason }) => {
+            !too_large && !reason.starts_with("Always blocked")
         }
         (Want::TooLarge, _) => too_large,
         (Want::NotTooLarge, _) => !too_large,
@@ -1023,5 +1028,91 @@ fn r2_f4_value_with_an_unlisted_name_equivalence_is_unread() {
         r.cmd(&t, &p, &home_any(), &line, Want::Allow);
         r.cmd(&t, &p, &full_access(), &line, Want::Allow);
     }
+    r.finish();
+}
+
+/// Round 2, finding 5 (§7: "Path scopes are checked against §5's canonical
+/// targets"; §1 step 3): a value's resolved target is one of the unit's
+/// targets for the rules.
+/// - `wc --files0-from=sub/./pglink` reads `~/.pgpass` (a Store hit),
+///   outside `proj/**`: a `wc` rule scoped to `proj/**`, or an Allow
+///   PathGlob on `proj/**`, doesn't cover it, so Home asks (§2).
+/// - `dd if=in.img of=<home>/out.img` writes outside `proj/**`: the same
+///   rules (on `dd`) don't cover it, so Home asks (`dd` is never Clear for
+///   Home, §4).
+/// - A Deny PathGlob on `~/.pgpass` denies the first under FullAccess.
+/// - Plain values inside the project stay covered: `dd if=in.img
+///   of=out.img` is allowed by both rules.
+#[test]
+fn r2_f5_value_targets_reach_path_scopes_and_path_globs() {
+    let (t, p) = r1_store_world();
+    std::fs::write(p.join("in.img"), "img").unwrap();
+    let proj_glob = format!("{}/**", std::fs::canonicalize(&p).unwrap().display());
+    let pgpass = std::fs::canonicalize(t.home.join(".pgpass")).unwrap();
+    let out = format!("{}/out.img", t.home.display());
+    let scoped = |argv: &[&str]| Setting {
+        label: "home+scoped-prefix",
+        preset: Preset::Home,
+        rules: vec![Rule {
+            path_scope: Some(proj_glob.clone()),
+            ..prefix_rule(argv).remove(0)
+        }],
+    };
+    let path_glob = |decision: RuleDecision, preset: Preset, glob: String| Setting {
+        label: "path-glob",
+        preset,
+        rules: vec![rule(
+            RuleScope::Global,
+            ToolKind::Execute,
+            RuleMatcher::PathGlob { glob },
+            decision,
+            "path-glob",
+        )],
+    };
+    let mut r = Report::default();
+    for line in [
+        "wc --files0-from=sub/./pglink".to_string(),
+        format!("wc --files0-from={}", pgpass.display()),
+    ] {
+        r.cmd(&t, &p, &scoped(&["wc"]), &line, Want::Ask);
+        r.cmd(
+            &t,
+            &p,
+            &path_glob(RuleDecision::Allow, Preset::Home, proj_glob.clone()),
+            &line,
+            Want::Ask,
+        );
+    }
+    let line = format!("dd if=in.img of={out}");
+    r.cmd(&t, &p, &scoped(&["dd"]), &line, Want::Ask);
+    r.cmd(
+        &t,
+        &p,
+        &path_glob(RuleDecision::Allow, Preset::Home, proj_glob.clone()),
+        &line,
+        Want::Ask,
+    );
+    r.cmd(
+        &t,
+        &p,
+        &path_glob(
+            RuleDecision::Deny,
+            Preset::FullAccess,
+            pgpass.display().to_string(),
+        ),
+        "wc --files0-from=sub/./pglink",
+        Want::RuleDeny,
+    );
+    // plain values inside the project stay covered (`dd` is never Clear
+    // for Home, so only the rule allows it)
+    let line = "dd if=in.img of=out.img";
+    r.cmd(&t, &p, &scoped(&["dd"]), line, Want::Allow);
+    r.cmd(
+        &t,
+        &p,
+        &path_glob(RuleDecision::Allow, Preset::Home, proj_glob.clone()),
+        line,
+        Want::Allow,
+    );
     r.finish();
 }
