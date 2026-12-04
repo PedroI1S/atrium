@@ -2,7 +2,7 @@
 
 Worker: Claude Opus 5.5 · Branch `agent/opus/M1-52-gate-policy-bypasses` (from `dev` @ `54a47d1d`) · Brief: `docs/agents/briefs/M1-52-gate-policy-bypasses.md` · Sources: `docs/agents/reviews/M1-gate-findings.md` (B1–B3, m1), `M1-gate-argon.md` (findings 1, 2, 3, 5), D-201.
 
-Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework". Round 2 rework (Neon, `…-round2.md`): all nine findings are fixed, the `cd` class closed by an allowlist; see "Round 2 rework" at the end, which supersedes round 1's `cd` notes where they differ.
+Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework". Round 2 rework (Neon, `…-round2.md`): all nine findings are fixed, the `cd` class closed by an allowlist; see "Round 2 rework", which supersedes round 1's `cd` notes where they differ. Round 3 rework (Neon, `…-round3.md`): all six findings are fixed in one grouped commit; see "Round 3 rework" at the end, including two places where the contract gives a different verdict than the review, and the residual forms it names for the driver.
 
 I ran only `cargo fmt --all` and `cargo check --workspace --tests` with `CARGO_TARGET_DIR=/Users/pedro/atrium-wt/.target-workers`. Both are clean, with no warnings. I ran no tests (D-123), so every expected verdict below comes from the contract and the decisions, not from running the code.
 
@@ -400,3 +400,94 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evalua
 ```
 
 **Timing:** `may_change_cwd` folds each unit's command word once (a few bytes, charged). It replaces three earlier checks per unit, and P1's list and set are gone, so I expect the policy suites to run no slower.
+
+## Round 3 rework
+
+Review: `docs/agents/reviews/M1-52-gate-policy-bypasses-round3.md` (Neon, 3 blockers, 3 minors). All six are fixed in one grouped commit, `5829abeb`, code and tests together. As before, I ran only `cargo fmt --all` and `cargo check --workspace --tests` (clean, no warnings) and no tests. Every expected verdict comes from the contract and the decisions.
+
+New tests:
+- `crates/atrium-core/tests/m1_gate_bypasses.rs`:
+  - `r3_f1_cd_link_whose_target_has_dot_dot_after_a_bad_component_makes_cwd_unknown`
+  - `r3_f2_cd_option_after_the_operand_makes_cwd_unknown`
+  - `r3_f3_cd_to_a_directory_stack_operand_makes_cwd_unknown`
+  - `r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown`
+- `p2_tests.rs`: `m1_52_r3_cd_allowlist_and_fail_closed_classification`. It covers every form below unit by unit, the ones that must stay followed or known included.
+
+### Finding 1: a link whose target holds `..` after a bad component
+
+- **Cause:** `next_cwd_after_cd` checked `dir_enterable` on the resolved canonical path. Resolution collapses `link -> sub/nonexistent/..` onto `sub`, but the kernel's `chdir` walks the link's target as written and fails.
+- **Fix:** `dir_enterable` is now checked on the entry path. That path comes from `word_entry_path`: not collapsed, with links not resolved, so `stat("<cwd>/link/.")` walks the link as `chdir` does. The resolved folder is checked too, and both must pass.
+- **Tests:** `r3_f1` covers `link_missing`, `link_file` and `link_dangling`, plus `link_locked` when the run isn't privileged (the mode is restored afterwards).
+  - Each has a `; cat x` line (§2's Unread rows: Home, Home with a `cd` prefix rule, an Any rule, FullAccess) and a `; rm -rf victim/dir` line (Unread delete rows).
+  - Before the fix the model followed into `sub`: Clear, so a plain Ask in Home and Allow under Any.
+  - `cd link_ok; cat y` and `cd link_ok && cat y` (`link_ok -> sub`, where `sub/y` is the key) are HardDeny credential-read in every setting, so a valid link is still followed.
+  - `r2_plain_cd_forms_still_move_resolution` is unchanged.
+
+### Finding 2: an option after the operand
+
+- **Fix:** the first operand ends the options. A later `-L`, `-P` or `--` is a second operand, so the `cd` is not followed.
+- **Tests:** in `r3_f2`, `cd sub -L`, `cd sub -P` and `cd sub --` followed by `; cat x` get the Unread rows. Before the fix they gave Clear `sub/x`.
+
+### Finding 3: zsh directory-stack operands
+
+- **Fix:** an operand that starts with `+` or `-` is not followed, after `--` too. This covers `+N`, `-N`, `-` and also `+foo`.
+- **Tests:** in `r3_f3` (folders `proj/+0` and `proj/+1` exist), `cd +0 && cat x`, `cd +1; cat x` and `cd -- +0; cat x` get the Unread rows.
+
+**Contract over the review (findings 2 and 3, the `rm -rf victim/dir` lines):** the review lists these deletes as Allow today, and the brief asked for Unread rows. The contract gives **HardDeny recursive-delete-outside-cwd in every setting**, before and after this fix:
+- §1 step 2 and §2's footnote: a hit in the best-effort pass is a HardDeny.
+- `dev`'s `cd` reading (`evaluate/dev/words.rs` `cd_effect`) treats a second operand as `cd old new` and a stack operand as unreadable. Both give `Cd::Lost`, so `dev`'s cwd is unknown.
+- `dev`'s `delete_blocked` blocks any relative recursive delete at an unknown cwd (`unknown && relative`). That is the same path as the existing `cd proj || exit 1 & rm -rf *` row in `adversarial_regression.rs`.
+- So `r3_f2` and `r3_f3` assert `Hard("recursive-delete-outside-cwd")` in every setting for those lines. Only the `cat x` rows fail without the fix.
+- Finding 1's deletes do keep the Unread rows: there `dev` follows `cd link` lexically and `victim/dir` stays inside the project.
+
+### Finding 4: `may_change_cwd` fails closed
+
+It now returns false only when it can classify the unit's command word as a plain literal outside the `cd` set, and the unit defines no function:
+- **Skipped before the command word:** leading `NAME=value` / `NAME+=value` assignments; `{ ! if then else elif while until do`; zsh's `-`, `noglob` and `nocorrect`; and `time`, `builtin`, `command` and `exec` with their `-…` options up to `--`.
+- **True for the command word when:**
+  - it has live expansion (an unquoted or double-quoted `$` or backquote: `$X`, `cd${IFS}sub`, the lone `$` of `$(echo cd) sub`);
+  - it is a glob that may name a word of the set. `c?`, `*` and `[c]d` may; `c?t`, `/bin/ca*` and `[c]at` can't. The class is matched as any one byte, a superset.
+  - it is in the set: `cd chdir pushd popd eval source . function alias trap`. `alias` and `trap` were added because they can make a later word run `cd`.
+- **Function definitions:**
+  - Any later unquoted `{` (`f() { cd sub; }`).
+  - In a line where P1 saw parentheses (`p1_parens`, a new flag set in `evaluate.rs` from P1's `(`, `)`, `()`, `((`, `))` constructs, which is where `f()`, `f ( )` and a `case` arm's `a)` hide), any later word that opens a body (`{ if while until for case select`) or is in the set, or has live expansion other than a lone `$`.
+  - A definition makes the cwd unknown, which stays unknown for the rest of the scope, so a later call (`f`) is covered too.
+- **Charging:** every word read is charged (`len + 1`) before it is inspected or folded.
+- **Tests:** `r3_f4` has all 13 of the review's lines (fixture: `proj/x` is the key, `sub/x` is ordinary), each AskUnread in Home and Allow under an Any rule and FullAccess.
+  - Before the fix each was HardDeny credential-read everywhere, the false hit at the old cwd.
+  - The p2 test adds `time -- cd`, `else`/`elif`/`until` prefixes, `-` and the glob, `alias`, `trap` and parentheses cases. It also has the "kept" cases (`nohup eval …`, `X=cd`, `{ ls`, `time -p ls`, `c?t`, `=cd`, `select x in a`, `cat $ echo f` with parentheses, a single-quoted `$`).
+
+**Expectations outside M1-52, checked by reading (none changed):**
+- `policy_rev4_section10.rs` `nohup eval 'cd proj && echo hi' && cat .npmrc`: `nohup` is no §4 wrapper, so it is the command word, a plain literal. The line has no parentheses, so the later `eval` isn't read. Still HardDeny.
+- `adversarial_fuzz_disk.rs` noise `{ `, `! `, `FOO=1 `: these are skipped, and the command word is the reader (`cat`…), so the result is false as before. In `echo $(…)` cores, the lone `$` and the reader's words are no body words, and the core is the last unit anyway.
+- `policy_rev4_properties.rs` property 2 pairs every outside-§3 sample with a P2-only hit (`cat proj/key_link`, `key_hl`, `key_l*`) after it, and wants HardDeny. For that reason:
+  - `=cmd` is not treated as dynamic: zsh runs the external program, in a child.
+  - A glob counts only when it may name the set.
+  - `case` and `select` are not in the set: `select`'s body is in later `do …` units, and a `case` arm's body is read through `p1_parens`.
+  - A lone `$` (from `cat $(echo f)`) doesn't count as a later word.
+  - With these, every sample generator (`c?t f`, `=cat README.md`, `case a in a) cat f;; esac`, `select x in f; do cat f; done`, `cat $(echo f)`, `(cat f)`, `cat <(cat f)`, …) still classifies as "can't move the cwd". Had they been made fail-closed, property 2 would have changed, and I would have had to stop and report it.
+
+**Residual for the driver (not a bypass):** P1 drops parentheses, so a command substitution whose *output* is the command word right after a hidden `)` or `()` (zsh `f() $(printf 'c%s' d) sub`, or a `case` arm `b) $(printf 'c%s' d) sub`) isn't recognised when its words name nothing in the set. Every such line is P1-Unread (it has parentheses), so Home and prefix rules ask and Any and FullAccess allow anyway. The only possible effect is a false HardDeny at the old cwd (§1's over-approximation rule), never an Allow the contract forbids. Closing it needs P1 to record where a dropped parenthesis was. That would change `CommandUnit`, which I didn't do without a decision.
+
+### Finding 5: the `key=value` targets' append (§8)
+
+- **Fix:** if the spare capacity is short of `n` new targets, it charges `(len + n)` compute (the copy of every target) and `(len + n) × size_of::<Target>()` allocation, then calls `reserve_exact(n)`, so `append` doesn't double the buffer. Otherwise it charges `n` compute and allocates nothing.
+- **Tests:** none new. The existing `r2_f5` and `r1_f5` rows exercise the path, and the budget behaviour matches the other `reserve_exact` sites.
+
+### Finding 6: `r1_f6`'s Home rows
+
+`(cd sub); cat x`, `cd sub & cat x` and `pushd sub; cat x` now assert `Want::AskUnread` in Home.
+
+### For the verification task (round 3)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test policy_rev4_properties
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test policy_rev4_section10
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_fuzz_disk
+```
+
+Then the whole `cargo test -p atrium-core`: the classification runs on every unit of every line.
+
+`r3_f1` relies on the platform's `stat` walking a relative link target with `..` as `chdir` does. That holds on macOS and Linux, and the test file is `#![cfg(unix)]`.
