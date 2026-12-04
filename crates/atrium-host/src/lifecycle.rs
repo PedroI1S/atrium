@@ -1,5 +1,6 @@
 //! Daemon lifecycle (PLAN §3.1, contract §10).
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Held for the daemon's whole life. Taken *before* a stale socket is removed.
@@ -470,15 +471,14 @@ fn read_pipe_tail(
 /// false}` on launchd, `Restart=on-failure` on systemd). The change takes
 /// effect at the next login.
 pub fn install_keep_running(executable: &Path) -> std::io::Result<()> {
+    let files = current_keep_running_files()?;
     #[cfg(target_os = "macos")]
     {
-        let home = resolve_home_dir()?;
-        install_launchd_agent(&home, executable)
+        install_launchd_agent(&files, executable)
     }
     #[cfg(target_os = "linux")]
     {
-        let config_home = resolve_linux_config_home()?;
-        install_systemd_unit(&config_home, executable)
+        install_systemd_unit(&files, executable)
     }
 }
 
@@ -486,16 +486,68 @@ pub fn install_keep_running(executable: &Path) -> std::io::Result<()> {
 /// `launchctl` or `systemctl`, so a daemon that is running keeps running; the
 /// change takes effect at the next login.
 pub fn remove_keep_running() -> std::io::Result<()> {
+    remove_keep_running_files(&current_keep_running_files()?)
+}
+
+/// Atrium's own login service files: what [`install_keep_running`] writes
+/// and [`remove_keep_running`] removes, and the unit's drop-in folder. The
+/// daemon also protects all of them from writes (`atrium-self`, D-050,
+/// contract §9), whether they exist or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepRunningFiles {
+    /// The launchd agent (macOS) or the systemd user unit (Linux).
+    pub service: PathBuf,
+    /// The `default.target.wants` link that enables the unit (Linux only).
+    pub enable_link: Option<PathBuf>,
+    /// The unit's drop-in folder, `atriumd.service.d` beside the unit (Linux
+    /// only). systemd applies every `*.conf` in it over the unit (an
+    /// `ExecStart=` there replaces the daemon), so the daemon protects it as
+    /// a whole tree. Atrium never writes it, and [`remove_keep_running`]
+    /// leaves it alone: agents can't write it, so only the user can have put
+    /// anything there.
+    pub drop_in_dir: Option<PathBuf>,
+}
+
+impl KeepRunningFiles {
+    /// Every path to protect: the service first, then the enabling link and
+    /// the drop-in folder (a tree).
+    pub fn paths(&self) -> Vec<PathBuf> {
+        std::iter::once(self.service.clone())
+            .chain(self.enable_link.clone())
+            .chain(self.drop_in_dir.clone())
+            .collect()
+    }
+}
+
+/// Where Atrium's login service files are for `home`.
+///
+/// - macOS: `<home>/Library/LaunchAgents/dev.atrium.daemon.plist`.
+/// - Linux: the unit `<config>/systemd/user/atriumd.service`, its link
+///   `<config>/systemd/user/default.target.wants/atriumd.service` and its
+///   drop-in folder `<config>/systemd/user/atriumd.service.d`, where
+///   `<config>` is `xdg_config_home` (the value of `$XDG_CONFIG_HOME`) when it
+///   is an absolute path, and `<home>/.config` otherwise.
+///
+/// [`install_keep_running`] and [`remove_keep_running`] use it with the
+/// process's own `HOME` and `XDG_CONFIG_HOME`, so the files the daemon
+/// protects and the ones it installs can't drift apart.
+pub fn keep_running_files(home: &Path, xdg_config_home: Option<&OsStr>) -> KeepRunningFiles {
     #[cfg(target_os = "macos")]
     {
-        let home = resolve_home_dir()?;
-        remove_launchd_agent(&home)
+        let _ = xdg_config_home;
+        launchd_files(home)
     }
     #[cfg(target_os = "linux")]
     {
-        let config_home = resolve_linux_config_home()?;
-        remove_systemd_unit(&config_home)
+        systemd_files(&linux_config_home(home, xdg_config_home))
     }
+}
+
+/// [`keep_running_files`] for this process's `HOME` and `XDG_CONFIG_HOME`.
+fn current_keep_running_files() -> std::io::Result<KeepRunningFiles> {
+    let home = resolve_home_dir()?;
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    Ok(keep_running_files(&home, xdg_config_home.as_deref()))
 }
 
 fn paths_from_roots(runtime_dir: PathBuf, data_dir: PathBuf) -> Paths {
@@ -564,12 +616,15 @@ fn env_abs_dir(var: &str) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
-#[cfg(target_os = "linux")]
-fn resolve_linux_config_home() -> std::io::Result<PathBuf> {
-    if let Some(cfg) = env_abs_dir("XDG_CONFIG_HOME") {
-        return Ok(cfg);
-    }
-    Ok(resolve_home_dir()?.join(".config"))
+/// `$XDG_CONFIG_HOME` when it is set to an absolute path, else
+/// `<home>/.config` (the XDG base directory rule systemd follows).
+#[cfg(any(target_os = "linux", test))]
+fn linux_config_home(home: &Path, xdg_config_home: Option<&OsStr>) -> PathBuf {
+    xdg_config_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
 }
 
 fn open_private_log(log: &Path) -> std::io::Result<std::fs::File> {
@@ -842,44 +897,59 @@ fn remove_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The launchd agent under `home`.
 #[cfg(any(target_os = "macos", test))]
-fn install_launchd_agent(home: &Path, executable: &Path) -> std::io::Result<()> {
+fn launchd_files(home: &Path) -> KeepRunningFiles {
+    KeepRunningFiles {
+        service: home.join("Library/LaunchAgents").join(LAUNCHD_PLIST_FILE),
+        enable_link: None,
+        drop_in_dir: None,
+    }
+}
+
+/// The systemd user unit, its `default.target.wants` link and its drop-in
+/// folder under `config_home`.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_files(config_home: &Path) -> KeepRunningFiles {
+    let user_dir = config_home.join("systemd/user");
+    KeepRunningFiles {
+        service: user_dir.join(SYSTEMD_UNIT_FILE),
+        enable_link: Some(
+            user_dir
+                .join("default.target.wants")
+                .join(SYSTEMD_UNIT_FILE),
+        ),
+        drop_in_dir: Some(user_dir.join(format!("{SYSTEMD_UNIT_FILE}.d"))),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn install_launchd_agent(files: &KeepRunningFiles, executable: &Path) -> std::io::Result<()> {
     let plist = render_launchd_plist(executable)?;
-    let dest = home.join("Library/LaunchAgents").join(LAUNCHD_PLIST_FILE);
-    write_atomic_no_symlink(&dest, plist.as_bytes())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn remove_launchd_agent(home: &Path) -> std::io::Result<()> {
-    let dest = home.join("Library/LaunchAgents").join(LAUNCHD_PLIST_FILE);
-    remove_if_exists(&dest)
+    write_atomic_no_symlink(&files.service, plist.as_bytes())
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn install_systemd_unit(config_home: &Path, executable: &Path) -> std::io::Result<()> {
+fn install_systemd_unit(files: &KeepRunningFiles, executable: &Path) -> std::io::Result<()> {
     let unit = render_systemd_unit(executable)?;
-    let user_dir = config_home.join("systemd/user");
-    let unit_path = user_dir.join(SYSTEMD_UNIT_FILE);
-    write_atomic_no_symlink(&unit_path, unit.as_bytes())?;
+    write_atomic_no_symlink(&files.service, unit.as_bytes())?;
 
-    let wants_dir = user_dir.join("default.target.wants");
-    std::fs::create_dir_all(&wants_dir)?;
-    let link_path = wants_dir.join(SYSTEMD_UNIT_FILE);
-    remove_if_exists(&link_path)?;
-    std::os::unix::fs::symlink(&unit_path, &link_path)?;
+    if let Some(link_path) = &files.enable_link {
+        if let Some(wants_dir) = link_path.parent() {
+            std::fs::create_dir_all(wants_dir)?;
+        }
+        remove_if_exists(link_path)?;
+        std::os::unix::fs::symlink(&files.service, link_path)?;
+    }
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn remove_systemd_unit(config_home: &Path) -> std::io::Result<()> {
-    let user_dir = config_home.join("systemd/user");
-    let link_path = user_dir
-        .join("default.target.wants")
-        .join(SYSTEMD_UNIT_FILE);
-    let unit_path = user_dir.join(SYSTEMD_UNIT_FILE);
-    remove_if_exists(&link_path)?;
-    remove_if_exists(&unit_path)?;
-    Ok(())
+/// Removes the enabling link first, then the service file.
+fn remove_keep_running_files(files: &KeepRunningFiles) -> std::io::Result<()> {
+    if let Some(link_path) = &files.enable_link {
+        remove_if_exists(link_path)?;
+    }
+    remove_if_exists(&files.service)
 }
 
 #[cfg(test)]
@@ -904,7 +974,7 @@ mod unit_tests {
         std::fs::write(&existing_plist, "keep me").unwrap();
 
         let exe = Path::new("/Applications/Atrium & Co.app/Contents/MacOS/atriumd");
-        install_launchd_agent(&fake_home, exe).unwrap();
+        install_launchd_agent(&launchd_files(&fake_home), exe).unwrap();
         let plist_path = fake_home
             .join("Library/LaunchAgents")
             .join(LAUNCHD_PLIST_FILE);
@@ -913,9 +983,9 @@ mod unit_tests {
         assert!(text.contains("/Applications/Atrium &amp; Co.app/Contents/MacOS/atriumd"));
         assert_eq!(std::fs::read_to_string(&existing_plist).unwrap(), "keep me");
 
-        remove_launchd_agent(&fake_home).unwrap();
+        remove_keep_running_files(&launchd_files(&fake_home)).unwrap();
         assert!(!plist_path.exists());
-        remove_launchd_agent(&fake_home).unwrap();
+        remove_keep_running_files(&launchd_files(&fake_home)).unwrap();
         assert_eq!(std::fs::read_to_string(&existing_plist).unwrap(), "keep me");
 
         let fake_cfg = tmp.join("config");
@@ -925,7 +995,11 @@ mod unit_tests {
         std::fs::write(&other_unit, "[Unit]\nDescription=Other\n").unwrap();
         std::os::unix::fs::symlink(&other_unit, &other_want).unwrap();
 
-        install_systemd_unit(&fake_cfg, Path::new("/opt/atrium bin/atriumd")).unwrap();
+        install_systemd_unit(
+            &systemd_files(&fake_cfg),
+            Path::new("/opt/atrium bin/atriumd"),
+        )
+        .unwrap();
         let unit_path = fake_cfg.join("systemd/user").join(SYSTEMD_UNIT_FILE);
         let want_path = fake_cfg
             .join("systemd/user/default.target.wants")
@@ -949,10 +1023,17 @@ mod unit_tests {
                 .is_symlink()
         );
 
-        remove_systemd_unit(&fake_cfg).unwrap();
+        // The user's own drop-in stays: removing keep-running removes only
+        // the files Atrium wrote.
+        let override_conf = fake_cfg.join("systemd/user/atriumd.service.d/override.conf");
+        std::fs::create_dir_all(override_conf.parent().unwrap()).unwrap();
+        std::fs::write(&override_conf, "[Service]\nNice=5\n").unwrap();
+
+        remove_keep_running_files(&systemd_files(&fake_cfg)).unwrap();
         assert!(unit_path.symlink_metadata().is_err());
         assert!(want_path.symlink_metadata().is_err());
-        remove_systemd_unit(&fake_cfg).unwrap();
+        assert!(override_conf.exists());
+        remove_keep_running_files(&systemd_files(&fake_cfg)).unwrap();
         assert!(other_unit.exists());
         assert!(
             other_want
@@ -963,5 +1044,84 @@ mod unit_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The service files' names (contract §10; gate review N4): what the
+    /// daemon protects is what "keep agents running" installs.
+    #[test]
+    fn service_file_paths_are_the_launchd_agent_and_the_systemd_unit() {
+        let home = Path::new("/h/u");
+        assert_eq!(
+            launchd_files(home).paths(),
+            vec![PathBuf::from(
+                "/h/u/Library/LaunchAgents/dev.atrium.daemon.plist"
+            )]
+        );
+        assert_eq!(
+            systemd_files(Path::new("/c")).paths(),
+            vec![
+                PathBuf::from("/c/systemd/user/atriumd.service"),
+                PathBuf::from("/c/systemd/user/default.target.wants/atriumd.service"),
+                PathBuf::from("/c/systemd/user/atriumd.service.d"),
+            ]
+        );
+        // The drop-in folder is the unit's own (systemd's `<unit>.d`), beside
+        // the unit; launchd has none.
+        assert_eq!(
+            systemd_files(Path::new("/c")).drop_in_dir,
+            Some(PathBuf::from("/c/systemd/user/atriumd.service.d"))
+        );
+        assert_eq!(launchd_files(home).drop_in_dir, None);
+        // `$XDG_CONFIG_HOME` counts only when absolute.
+        assert_eq!(
+            linux_config_home(home, Some(OsStr::new("/x/cfg"))),
+            PathBuf::from("/x/cfg")
+        );
+        for unusable in [None, Some(""), Some("relative/cfg")] {
+            assert_eq!(
+                linux_config_home(home, unusable.map(OsStr::new)),
+                PathBuf::from("/h/u/.config"),
+                "{unusable:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keep_running_files_on_macos_is_the_launch_agent_whatever_xdg_says() {
+        let home = Path::new("/h/u");
+        let want = KeepRunningFiles {
+            service: PathBuf::from("/h/u/Library/LaunchAgents/dev.atrium.daemon.plist"),
+            enable_link: None,
+            drop_in_dir: None,
+        };
+        assert_eq!(keep_running_files(home, None), want);
+        assert_eq!(keep_running_files(home, Some(OsStr::new("/x/cfg"))), want);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keep_running_files_on_linux_follows_xdg_config_home() {
+        let home = Path::new("/h/u");
+        assert_eq!(
+            keep_running_files(home, None),
+            KeepRunningFiles {
+                service: PathBuf::from("/h/u/.config/systemd/user/atriumd.service"),
+                enable_link: Some(PathBuf::from(
+                    "/h/u/.config/systemd/user/default.target.wants/atriumd.service"
+                )),
+                drop_in_dir: Some(PathBuf::from("/h/u/.config/systemd/user/atriumd.service.d")),
+            }
+        );
+        assert_eq!(
+            keep_running_files(home, Some(OsStr::new("/x/cfg"))),
+            KeepRunningFiles {
+                service: PathBuf::from("/x/cfg/systemd/user/atriumd.service"),
+                enable_link: Some(PathBuf::from(
+                    "/x/cfg/systemd/user/default.target.wants/atriumd.service"
+                )),
+                drop_in_dir: Some(PathBuf::from("/x/cfg/systemd/user/atriumd.service.d")),
+            }
+        );
     }
 }

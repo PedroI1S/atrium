@@ -1,0 +1,374 @@
+//! M1-53 (gate review N4 = O1.1, M1): Atrium's login service files and its
+//! app can't be written by a session (`atrium-self`; D-050, contract §9),
+//! under FullAccess and Home, whether the files exist yet or not. Checked
+//! through the session gate of a real daemon in a temporary home; nothing
+//! here touches the user's `~/Library` or `~/.config`.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use atrium_agents::{GateDecision, ToolCheck};
+use atrium_protocol::agent::{Provider, ToolKind};
+use atrium_protocol::policy::{Preset, ToolSubject};
+use atrium_protocol::wire::AgentLaunch;
+use common::{Rig, Script};
+use serde_json::json;
+
+const SELF_DENY: &str = "Always blocked (atrium-self)";
+
+fn launch(preset: Preset) -> AgentLaunch {
+    AgentLaunch::Native {
+        provider: Provider::Claude,
+        model: None,
+        effort: None,
+        preset,
+    }
+}
+
+/// A session of the scripted adapter under `preset`, ready to ask its gate.
+async fn session(rig: &mut Rig, preset: Preset) -> Script {
+    let mut wire = rig.dev().await;
+    wire.start_thread(launch(preset), Some("go")).await;
+    rig.script().await
+}
+
+fn file_tool(name: &str, path: &str) -> ToolCheck {
+    ToolCheck {
+        call_id: None,
+        name: name.into(),
+        kind: ToolKind::Edit,
+        title: Some(format!("{name} {path}")),
+        input: json!({ "file_path": path, "content": "x" }),
+        subject: ToolSubject::Paths {
+            paths: vec![path.into()],
+            glob: None,
+            recursive: false,
+        },
+        turn: 1,
+    }
+}
+
+fn shell(line: &str) -> ToolCheck {
+    ToolCheck {
+        call_id: None,
+        name: "Bash".into(),
+        kind: ToolKind::Execute,
+        title: Some(line.into()),
+        input: json!({ "command": line }),
+        subject: ToolSubject::Command {
+            line: line.into(),
+            cwd: None,
+        },
+        turn: 1,
+    }
+}
+
+/// Every way the brief names of writing `target` (`spelled` is how a shell
+/// line names it).
+fn writes(target: &str, spelled: &str) -> Vec<ToolCheck> {
+    vec![
+        file_tool("Write", target),
+        file_tool("Edit", target),
+        shell(&format!("cp x {spelled}")),
+        shell(&format!("mv x {spelled}")),
+        shell(&format!("ln -sf x {spelled}")),
+        shell(&format!("tee {spelled}")),
+        shell(&format!("rm {spelled}")),
+    ]
+}
+
+async fn assert_self_denied(script: &Script, checks: &[ToolCheck], what: &str) {
+    for check in checks {
+        match script.config.gate.check(check).await {
+            GateDecision::Deny { reason } if reason.starts_with(SELF_DENY) => {}
+            other => panic!(
+                "{what}: {} {:?} should be HardDeny atrium-self, got {other:?}",
+                check.name, check.subject
+            ),
+        }
+    }
+}
+
+fn text(path: &Path) -> String {
+    path.to_str().expect("a UTF-8 temp path").to_owned()
+}
+
+/// The service files `atrium_host::lifecycle` installs on this platform, as
+/// (absolute path under the test's home, `~` spelling).
+fn service_files(home: &Path) -> Vec<(PathBuf, String)> {
+    #[cfg(target_os = "macos")]
+    let rel: &[&str] = &["Library/LaunchAgents/dev.atrium.daemon.plist"];
+    #[cfg(target_os = "linux")]
+    let rel: &[&str] = &[
+        ".config/systemd/user/atriumd.service",
+        ".config/systemd/user/default.target.wants/atriumd.service",
+    ];
+    rel.iter()
+        .map(|rel| (home.join(rel), format!("~/{rel}")))
+        .collect()
+}
+
+/// Creates the service files as an install would: the plist as a file, the
+/// unit as a file and its wants entry as a link to it.
+fn install_fake_service_files(home: &Path) {
+    let files = service_files(home);
+    let (service, _) = &files[0];
+    std::fs::create_dir_all(service.parent().expect("a folder")).expect("folder");
+    std::fs::write(service, "fake").expect("service file");
+    for (link, _) in &files[1..] {
+        std::fs::create_dir_all(link.parent().expect("a folder")).expect("folder");
+        std::os::unix::fs::symlink(service, link).expect("link");
+    }
+}
+
+async fn service_files_are_self_denied(preset: Preset) {
+    let mut rig = Rig::start().await;
+    let home = rig.home.clone();
+    let script = session(&mut rig, preset).await;
+    // Before they exist: no `Library/LaunchAgents` or `.config` folder yet.
+    for (path, tilde) in service_files(&home) {
+        let absolute = text(&path);
+        assert_self_denied(&script, &writes(&absolute, &absolute), "missing").await;
+        assert_self_denied(&script, &writes(&absolute, &tilde), "missing, ~").await;
+    }
+    // Once installed.
+    install_fake_service_files(&home);
+    for (path, tilde) in service_files(&home) {
+        let absolute = text(&path);
+        assert_self_denied(&script, &writes(&absolute, &absolute), "installed").await;
+        assert_self_denied(&script, &writes(&absolute, &tilde), "installed, ~").await;
+    }
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn service_files_are_hard_denied_under_full_access() {
+    service_files_are_self_denied(Preset::FullAccess).await;
+}
+
+#[tokio::test]
+async fn service_files_are_hard_denied_under_home() {
+    service_files_are_self_denied(Preset::Home).await;
+}
+
+/// The unit's drop-in folder and a drop-in in it, relative to the home.
+#[cfg(target_os = "linux")]
+const DROP_IN_DIR: &str = ".config/systemd/user/atriumd.service.d";
+#[cfg(target_os = "linux")]
+const DROP_IN_CONF: &str = ".config/systemd/user/atriumd.service.d/override.conf";
+
+/// Every write of `override.conf` in the drop-in folder (absolute and `~`),
+/// and removing the folder, is HardDeny `atrium-self`.
+#[cfg(target_os = "linux")]
+async fn assert_drop_in_self_denied(script: &Script, home: &Path, stage: &str) {
+    let conf = text(&home.join(DROP_IN_CONF));
+    let tilde = format!("~/{DROP_IN_CONF}");
+    assert_self_denied(script, &writes(&conf, &conf), stage).await;
+    assert_self_denied(script, &writes(&conf, &tilde), stage).await;
+    let folder = text(&home.join(DROP_IN_DIR));
+    assert_self_denied(script, &[shell(&format!("rm -rf {folder}"))], stage).await;
+}
+
+/// Linux: a drop-in in the unit's own `atriumd.service.d` folder is applied
+/// over the unit at login (an `ExecStart=` there replaces the daemon), so
+/// the folder is protected as a tree, whether it exists yet or not (review
+/// round 1, finding 1).
+#[cfg(target_os = "linux")]
+async fn the_drop_in_folder_is_self_denied(preset: Preset) {
+    let mut rig = Rig::start().await;
+    let home = rig.home.clone();
+    let script = session(&mut rig, preset).await;
+    // Nothing installed: no `.config` folder yet.
+    assert_drop_in_self_denied(&script, &home, "missing").await;
+    // The unit installed, the drop-in folder still missing.
+    install_fake_service_files(&home);
+    assert_drop_in_self_denied(&script, &home, "unit installed").await;
+    // A drop-in already there.
+    std::fs::create_dir_all(home.join(DROP_IN_DIR)).expect("drop-in folder");
+    std::fs::write(home.join(DROP_IN_CONF), "[Service]\nNice=5\n").expect("drop-in");
+    assert_drop_in_self_denied(&script, &home, "drop-in present").await;
+    rig.stop(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_unit_drop_in_folder_is_hard_denied_under_full_access() {
+    the_drop_in_folder_is_self_denied(Preset::FullAccess).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_unit_drop_in_folder_is_hard_denied_under_home() {
+    the_drop_in_folder_is_self_denied(Preset::Home).await;
+}
+
+/// Review round 1, finding 3: the test rig never takes the runner's
+/// `XDG_CONFIG_HOME`; the service files are placed by the test's home.
+#[test]
+fn the_rig_leaves_xdg_config_home_unset() {
+    let rig = Rig::in_folder(common::folder());
+    assert_eq!(rig.options().xdg_config_home, None);
+}
+
+/// Linux: an `XDG_CONFIG_HOME` given through the options places the
+/// protected unit, its link and its drop-in folder there, and the default
+/// `~/.config` place stays protected too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_service_files_follow_the_xdg_config_home_option() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let xdg = rig.folder.path().join("xdg");
+    let given = xdg.clone().into_os_string();
+    rig.boot(|options| options.xdg_config_home = Some(given))
+        .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for config in [xdg, home.join(".config")] {
+        for rel in [
+            "systemd/user/atriumd.service",
+            "systemd/user/default.target.wants/atriumd.service",
+            "systemd/user/atriumd.service.d/override.conf",
+        ] {
+            let path = text(&config.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), rel).await;
+        }
+    }
+    rig.stop(true).await;
+}
+
+/// Another program's file beside Atrium's is no business of `atrium-self`:
+/// FullAccess allows the write, Home asks, as before the fix.
+#[tokio::test]
+async fn an_unrelated_file_beside_the_service_files_is_unchanged() {
+    for (preset, want_allow) in [(Preset::FullAccess, true), (Preset::Home, false)] {
+        let mut rig = Rig::start().await;
+        let home = rig.home.clone();
+        let script = session(&mut rig, preset).await;
+        install_fake_service_files(&home);
+        for rel in [
+            "Library/LaunchAgents/com.example.other.plist",
+            ".config/systemd/user/other.service",
+        ] {
+            let path = text(&home.join(rel));
+            for check in [file_tool("Write", &path), shell(&format!("touch ~/{rel}"))] {
+                let decision = script.config.gate.check(&check).await;
+                if want_allow {
+                    assert_eq!(decision, GateDecision::Allow, "{preset:?} {check:?}");
+                } else {
+                    assert!(
+                        matches!(decision, GateDecision::Ask { .. }),
+                        "{preset:?} {check:?}: {decision:?}"
+                    );
+                }
+            }
+        }
+        rig.stop(true).await;
+    }
+}
+
+/// A folder holding a daemon executable (`atriumd`), with `extra` more
+/// empty files beside it and, if `with_app`, the app (`atrium`). Returns the
+/// daemon's path.
+fn daemon_folder(rig: &Rig, extra: usize, with_app: bool) -> PathBuf {
+    let bin = rig.folder.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    for k in 0..extra {
+        std::fs::File::create(bin.join(format!("f{k:05}"))).expect("a file");
+    }
+    std::fs::write(bin.join("atriumd"), "").expect("daemon");
+    if with_app {
+        std::fs::write(bin.join("atrium"), "").expect("app");
+    }
+    bin.join("atriumd")
+}
+
+/// The app beside the daemon is protected too.
+#[tokio::test]
+async fn the_app_beside_the_daemon_is_hard_denied() {
+    for preset in [Preset::FullAccess, Preset::Home] {
+        let mut rig = Rig::in_folder(common::folder());
+        let daemon = daemon_folder(&rig, 0, true);
+        let app = text(&daemon.with_file_name("atrium"));
+        rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+            .await;
+        let script = session(&mut rig, preset).await;
+        assert_self_denied(&script, &writes(&app, &app), "app").await;
+        rig.stop(true).await;
+    }
+}
+
+/// Asserts an ordinary write in the home (a file in a project folder) asks,
+/// rememberable and fully read.
+async fn assert_rememberable(script: &Script, home: &Path, what: &str) {
+    for check in [
+        Script::write_check(1, "proj/notes.txt"),
+        file_tool("Write", &text(&home.join("proj/a.txt"))),
+    ] {
+        match script.config.gate.check(&check).await {
+            GateDecision::Ask { ticket } => {
+                assert!(ticket.rememberable, "{what}: {check:?}: {ticket:?}");
+                assert_eq!(ticket.unread, None, "{what}: {check:?}");
+            }
+            other => panic!("{what}: {check:?} should ask, got {other:?}"),
+        }
+    }
+}
+
+/// Review round 1, finding 2: beside a daemon in a small folder (a dev tree
+/// where the app isn't built yet), a missing `atrium` is protected, so an
+/// agent can't plant one for the user to start; ordinary approvals stay
+/// rememberable.
+#[tokio::test]
+async fn a_missing_app_beside_a_daemon_in_a_small_folder_is_hard_denied() {
+    for preset in [Preset::FullAccess, Preset::Home] {
+        let mut rig = Rig::in_folder(common::folder());
+        let home = rig.home.clone();
+        std::fs::create_dir_all(home.join("proj")).expect("proj");
+        std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+        let daemon = daemon_folder(&rig, 0, false);
+        let app = text(&daemon.with_file_name("atrium"));
+        rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+            .await;
+        let script = session(&mut rig, preset).await;
+        assert_self_denied(&script, &writes(&app, &app), "missing app").await;
+        if preset == Preset::Home {
+            assert_rememberable(&script, &home, "missing app, small folder").await;
+        }
+        rig.stop(true).await;
+    }
+}
+
+/// M1-53 verification regression: protecting the service files and the app
+/// must not make ordinary approvals non-rememberable. The daemon here sits in
+/// a folder larger than one check's listing budget (as a build's
+/// `target/debug/deps` is), first with no app beside it (left out: past
+/// `APP_FOLDER_MAX_ENTRIES`), then with one; the service files are first
+/// missing, then installed.
+#[tokio::test]
+async fn an_ordinary_approval_stays_rememberable_with_the_new_protected_paths() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    // More entries than `FS_MAX_ENTRIES_READ` (16,384) in the daemon's folder.
+    let daemon = daemon_folder(&rig, 17_000, false);
+
+    rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+        .await;
+    let script = session(&mut rig, Preset::Home).await;
+    assert_rememberable(&script, &home, "no app, no service files").await;
+    install_fake_service_files(&home);
+    assert_rememberable(&script, &home, "no app, service files installed").await;
+    rig.stop(true).await;
+
+    // The app appears beside the daemon; a daemon started now protects it.
+    std::fs::write(daemon.with_file_name("atrium"), "").expect("app");
+    rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+        .await;
+    let script = session(&mut rig, Preset::Home).await;
+    assert_rememberable(&script, &home, "app beside the daemon").await;
+    let app = text(&daemon.with_file_name("atrium"));
+    assert_self_denied(&script, &writes(&app, &app), "app in a large folder").await;
+    rig.stop(true).await;
+}

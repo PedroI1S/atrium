@@ -30,10 +30,14 @@ use tokio::time::Instant;
 use crate::now_ms;
 
 /// Native session ids of synthetic sessions start with this; they can't be
-/// resumed.
+/// resumed. It is also how the export (`atrium_core::history`'s
+/// `SYNTHETIC_NATIVE_ID_PREFIX`) and the app (`ThreadCard.tsx`) tell a
+/// synthetic thread from one of its listed provider: keep the three equal.
 pub(crate) const NATIVE_ID_PREFIX: &str = "atrium-fake:";
 
-/// The provider a synthetic thread is listed under (a thread needs one).
+/// The provider a synthetic thread is listed under (a thread needs one, and
+/// `Provider` is wire). Exports and the app name the agent "Synthetic agent
+/// (test)" from [`NATIVE_ID_PREFIX`] instead (gate review O2.3).
 pub(crate) const PROVIDER: Provider = Provider::Claude;
 
 #[derive(Debug, Clone, Copy)]

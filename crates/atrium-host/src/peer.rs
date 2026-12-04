@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 /// What the daemon accepts as "the app".
 ///
-/// - Release builds compile it in: `MacSigned` with the designated
+/// - Release builds will compile it in once M8 packaging does (D-200; until
+///   then a release daemon knows no app identity): `MacSigned` with the designated
 ///   requirement, or `Linux` with the packaged app path and `dev_ino: None`
 ///   (the daemon checks at runtime that the file and its folders are owned
 ///   by root and not writable by the user, so a same-user process can't

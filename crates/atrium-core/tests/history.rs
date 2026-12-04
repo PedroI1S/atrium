@@ -1630,3 +1630,67 @@ fn export_never_writes_any_fragment_of_a_damaged_message() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The agent a session ran (gate review O2.3, m8)
+// ---------------------------------------------------------------------------
+
+/// A thread whose one session started with `native_session_id`, listed under
+/// `Provider::Claude` as the daemon lists synthetic threads.
+fn session_thread(native_session_id: &str) -> Thread {
+    let mut thread = Thread::new();
+    thread.push(AgentEvent::SessionStarted {
+        provider: Provider::Claude,
+        native_session_id: native_session_id.into(),
+        model: None,
+        tools: Vec::new(),
+        enforcement: enforcement(Vec::new()),
+    });
+    thread.inline("m1", MessageKind::Assistant, "Hello.").end();
+    thread
+}
+
+/// The `agent` of the JSONL export's `session_started` line; every line is
+/// still a `StoredEvent`.
+fn jsonl_agent(thread: &Thread) -> Value {
+    let lines: Vec<Value> = thread
+        .export(ExportFormat::Jsonl)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid JSON line"))
+        .collect();
+    assert_eq!(thread.jsonl(), thread.events, "lines are stored events");
+    let started: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["envelope"]["event"]["type"] == "session_started")
+        .collect();
+    assert_eq!(started.len(), 1, "{lines:?}");
+    started[0]["agent"].clone()
+}
+
+#[test]
+fn a_synthetic_thread_exports_as_the_synthetic_agent() {
+    let thread = session_thread("atrium-fake:0123abcd");
+    let md = thread.export(ExportFormat::Markdown);
+    assert!(
+        md.contains("## Session 1: Synthetic agent (test)\n"),
+        "{md}"
+    );
+    assert!(!md.contains("Claude Code"), "{md}");
+    assert_eq!(jsonl_agent(&thread), json!("Synthetic agent (test)"));
+    assert!(
+        !thread.export(ExportFormat::Jsonl).contains("Claude Code"),
+        "the JSONL never calls it Claude Code"
+    );
+}
+
+#[test]
+fn a_claude_thread_still_exports_as_claude_code() {
+    // Only the prefix makes a session synthetic, not a mention of it.
+    for native in ["abc-123", "session-atrium-fake:1"] {
+        let thread = session_thread(native);
+        let md = thread.export(ExportFormat::Markdown);
+        assert!(md.contains("## Session 1: Claude Code\n"), "{md}");
+        assert!(!md.contains("Synthetic agent"), "{md}");
+        assert_eq!(jsonl_agent(&thread), json!("Claude Code"), "{native}");
+    }
+}

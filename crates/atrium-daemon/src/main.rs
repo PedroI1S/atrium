@@ -22,6 +22,7 @@ use atrium_daemon::{
     provider_path_with_shell,
 };
 use atrium_host::lifecycle::default_paths;
+use atrium_host::process::set_path_before_threads;
 use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "usage: atriumd [--dev-socket] [--version]";
@@ -73,7 +74,10 @@ fn main() -> ExitCode {
     }
 }
 
-#[allow(unsafe_code)]
+/// Adds the provider folders to `PATH`. Runs at the top of `main`, before the
+/// Tokio runtime or any other thread exists, as
+/// `atrium_host::process::set_path_before_threads` requires (only
+/// atrium-host may change the environment; contract §2, D-061).
 fn extend_provider_path() {
     if std::env::var_os(NO_PATH_EXTRAS_ENV).as_deref() == Some(OsStr::new("1")) {
         return;
@@ -95,12 +99,9 @@ fn extend_provider_path() {
         return;
     }
     if existing.as_deref() != Some(merged.as_os_str()) {
-        // SAFETY: called in `main()` before building the Tokio runtime or
-        // spawning any threads, so no other thread can concurrently read or
-        // mutate the process environment.
-        unsafe {
-            std::env::set_var("PATH", &merged);
-        }
+        // Still single-threaded: the login shell's discovery above waits on
+        // its child from this thread.
+        set_path_before_threads(&merged);
     }
 }
 
@@ -112,9 +113,9 @@ async fn run(dev_socket: bool) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("HOME is not set")?;
     let mut options = Options::new(paths.clone(), home);
     options.dev_socket = dev_socket;
-    // Release daemons get the app's identity compiled in when the app is
-    // packaged; until then only development builds know one, from the file
-    // the dev app writes.
+    // Only development builds know the app's identity, from the file the
+    // dev app writes. Release builds know none until M8 packaging compiles
+    // one in (D-200), so a release daemon refuses the app until then.
     options.app_identity = if cfg!(debug_assertions) {
         AppIdentitySource::File(paths.app_identity)
     } else {

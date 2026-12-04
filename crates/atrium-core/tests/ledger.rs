@@ -913,6 +913,26 @@ async fn resolving_a_question_as_an_approval_is_refused_and_it_stays_answerable(
     assert_eq!(l.answer(&q).await, Ok(()));
 }
 
+/// The mirror of the test above (gate review N10): an approval's request id
+/// is unknown to `answer`, and the approval stays pending and resolvable.
+#[tokio::test]
+async fn answering_an_approval_as_a_question_is_refused_and_it_stays_pending() {
+    let (store, l) = setup();
+    let c = check(1, "touch x");
+    let k = open(&l, &c).await;
+    assert_eq!(l.answer(&k).await, Err(LedgerError::Unknown));
+    assert_eq!(store.status(&k).as_deref(), Some("pending"));
+    // Still an approval: it resolves and redeems as one.
+    assert_eq!(
+        l.resolve(&k, &ApprovalDecision::Allow, None).await,
+        Ok(None)
+    );
+    assert_eq!(l.redeem(&k, &c).await, Ok(()));
+    // Once final, it is still not a question.
+    assert_eq!(l.answer(&k).await, Err(LedgerError::Unknown));
+    assert_eq!(store.status(&k).as_deref(), Some("redeemed"));
+}
+
 fn exact(argv: &[&str]) -> RuleMatcher {
     RuleMatcher::CommandExact {
         argv: argv.iter().map(|s| s.to_string()).collect(),

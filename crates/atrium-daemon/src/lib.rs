@@ -46,7 +46,7 @@ use atrium_agents::AgentAdapter;
 use atrium_core::policy::Ledger;
 use atrium_core::store::{SqliteStore, StoreOptions};
 use atrium_core::{Store, StoreError};
-use atrium_host::lifecycle::{InstanceLock, LifecycleError, Paths, secure_dir};
+use atrium_host::lifecycle::{InstanceLock, LifecycleError, Paths, keep_running_files, secure_dir};
 use atrium_host::peer::AppIdentity;
 use atrium_protocol::agent::Provider;
 use atrium_protocol::limits::MAX_CONNECTION_QUEUE_BYTES;
@@ -465,7 +465,9 @@ impl Notifier for NoNotifier {
 pub enum AppIdentitySource {
     /// No identity is known: every `App` connection is refused.
     None,
-    /// Compiled into release daemons.
+    /// A fixed identity. Release builds will use it once M8 packaging
+    /// compiles the identity in (D-200); today it is a test seam, and
+    /// release daemons know no app identity.
     Fixed(AppIdentity),
     /// Development builds: `Paths::app_identity`, read at each `Hello` (the
     /// dev app rewrites it when it is rebuilt). The file must be the user's
@@ -497,7 +499,25 @@ pub struct Options {
     /// production uses [`Options::new`]'s `None`.
     #[allow(clippy::type_complexity)]
     pub store_wrapper: Option<Arc<dyn Fn(Arc<dyn Store>) -> Arc<dyn Store> + Send + Sync>>,
+    /// How many connections the daemon has no place for may be answered at
+    /// once; past it, one is closed at once, unanswered. A test seam;
+    /// production uses [`Options::new`]'s [`MAX_REFUSALS`].
+    pub max_refusals: usize,
+    /// The daemon's own executable, which the protected paths are found
+    /// from (it and its app). A test seam; production uses
+    /// [`Options::new`]'s `None`, meaning `std::env::current_exe()`.
+    pub daemon_executable: Option<PathBuf>,
+    /// The `XDG_CONFIG_HOME` that places the Linux service files the daemon
+    /// protects ([`atrium_host::lifecycle::keep_running_files`]).
+    /// [`Options::new`] reads it from the environment, as the install does;
+    /// a test seam, so tests don't depend on the runner's environment.
+    pub xdg_config_home: Option<OsString>,
 }
+
+/// Connections without a place (all `MAX_CONNECTIONS` taken) that are
+/// handled at once: told "too many clients", or, for the app, kept until a
+/// place frees (gate review N11). Past it, a connection is closed at once.
+pub const MAX_REFUSALS: usize = 8;
 
 impl Options {
     pub fn new(paths: Paths, home: PathBuf) -> Self {
@@ -513,6 +533,9 @@ impl Options {
             connection_queue_bytes: MAX_CONNECTION_QUEUE_BYTES,
             snapshot_check_every: std::time::Duration::from_secs(10 * 60),
             store_wrapper: None,
+            max_refusals: MAX_REFUSALS,
+            daemon_executable: None,
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
         }
     }
 }
@@ -574,6 +597,9 @@ pub(crate) struct Inner {
     /// Slow commands (`commands::is_slow`) running beside their
     /// connections' readers, across the daemon.
     pub(crate) slow: Arc<tokio::sync::Semaphore>,
+    /// Bounds the tasks that handle connections without a place
+    /// (`Options::max_refusals` permits).
+    pub(crate) refusals: Arc<tokio::sync::Semaphore>,
     /// Held while the keep-running setting and the login service change.
     pub(crate) service: tokio::sync::Mutex<()>,
     pub(crate) conn_ids: AtomicU64,
@@ -659,8 +685,143 @@ pub struct Daemon {
     serving: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// `path` with its links followed. A path that doesn't exist (yet) is its
+/// deepest existing ancestor, canonicalized, with the missing rest joined as
+/// written: the spelling the session gate resolves a not-yet-created target
+/// to (contract §9, "deepest existing ancestor canonicalized"). A path with
+/// no readable ancestor stays as given.
 fn resolved(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(found) = std::fs::canonicalize(path) {
+        return found;
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
+        missing.push(name);
+        if let Ok(mut found) = std::fs::canonicalize(parent) {
+            found.extend(missing.iter().rev());
+            return found;
+        }
+        current = parent;
+    }
+    path.to_path_buf()
+}
+
+/// What the daemon's app is (D-050, contract §9): the whole `X.app` when the
+/// daemon runs from a macOS bundle (`X.app/Contents/MacOS/atriumd`), and
+/// otherwise the `atrium` executable beside the daemon, the pair the app's
+/// `bridge::daemon_executable()` starts.
+fn app_path(daemon_executable: &Path) -> Option<PathBuf> {
+    let folder = daemon_executable.parent()?;
+    let named = |path: &Path, name: &str| {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+    };
+    let bundle = Some(folder)
+        .filter(|macos| named(macos, "MacOS"))
+        .and_then(Path::parent)
+        .filter(|contents| named(contents, "Contents"))
+        .and_then(Path::parent)
+        .filter(|bundle| {
+            bundle
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        });
+    Some(match bundle {
+        Some(bundle) => bundle.to_path_buf(),
+        None => folder.join("atrium"),
+    })
+}
+
+/// Everything sessions may never write (`atrium-self`; D-050, contract §9):
+/// the runtime and data folders, the daemon, its app, and the login service
+/// files "keep agents running" installs, with the systemd unit's drop-in
+/// folder `atriumd.service.d` on Linux (a tree, like every protected path).
+///
+/// The service files are protected whether they exist yet or not: an agent
+/// creating the plist, the unit or a drop-in is what must be blocked.
+///
+/// The app is protected when it is there (its bundle always is, holding the
+/// daemon), and also when it is missing beside a daemon whose folder holds at
+/// most [`APP_FOLDER_MAX_ENTRIES`] entries: an agent must not plant an
+/// `atrium` there for the user to start later (it would then become the
+/// trusted dev app). In a larger folder (a build's `target/debug/deps`)
+/// a missing app is left out: past the gate's listing budget the gate could
+/// not establish that name, which makes every call in every thread Unread
+/// and never rememberable (M1-53 verification). Nothing there starts an
+/// `atrium`.
+///
+/// `xdg_config_home` is the `XDG_CONFIG_HOME` the service files are placed
+/// by ([`Options::xdg_config_home`]).
+fn protected_paths(
+    paths: &Paths,
+    home: &Path,
+    daemon_executable: Option<&Path>,
+    xdg_config_home: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
+    if let Some(daemon) = daemon_executable {
+        let daemon = resolved(daemon);
+        if let Some(app) = app_path(&daemon)
+            && (std::fs::symlink_metadata(&app).is_ok()
+                || app
+                    .parent()
+                    .is_some_and(|folder| has_at_most_entries(folder, APP_FOLDER_MAX_ENTRIES)))
+        {
+            found.extend(entry_and_target(&app));
+        }
+        found.push(daemon);
+    }
+    // Where this environment's install puts the service files, and on Linux
+    // also the default `~/.config` place, which systemd's user manager reads
+    // when its own environment has no `XDG_CONFIG_HOME`.
+    for files in [
+        keep_running_files(home, xdg_config_home),
+        keep_running_files(home, None),
+    ] {
+        for path in files.paths() {
+            found.extend(entry_and_target(&path));
+        }
+    }
+    let mut seen = HashSet::new();
+    found.retain(|path| seen.insert(path.clone()));
+    found
+}
+
+/// The most entries the daemon's folder may hold for a missing app beside
+/// it to be protected (review round 1, finding 2). Well under the gate's
+/// listing budget (`FS_MAX_ENTRIES_READ`, 16,384 entries per protected-set
+/// build), so the gate can establish that the name is missing.
+pub const APP_FOLDER_MAX_ENTRIES: usize = 4096;
+
+/// Whether `folder` holds at most `limit` entries. The read stops after
+/// `limit + 1` entries, so it costs at most that many directory entries
+/// (once, at daemon start). A folder that can't be read counts as large.
+fn has_at_most_entries(folder: &Path, limit: usize) -> bool {
+    match std::fs::read_dir(folder) {
+        Ok(entries) => entries.take(limit.saturating_add(1)).count() <= limit,
+        Err(_) => false,
+    }
+}
+
+/// Both spellings of a protected file that may be a link: the entry itself
+/// (its folder resolved), so the link can't be replaced, and what it leads
+/// to. One path when they are the same.
+fn entry_and_target(path: &Path) -> Vec<PathBuf> {
+    let target = resolved(path);
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => {
+            let entry = resolved(folder).join(name);
+            if entry == target {
+                vec![target]
+            } else {
+                vec![entry, target]
+            }
+        }
+        _ => vec![target],
+    }
 }
 
 impl Daemon {
@@ -695,10 +856,16 @@ impl Daemon {
             resolved(&paths.snapshots_dir),
             resolved(&paths.logs_dir),
         ];
-        let mut protected_paths = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
-        if let Ok(exe) = std::env::current_exe() {
-            protected_paths.push(resolved(&exe));
-        }
+        let daemon_executable = match &options.daemon_executable {
+            Some(path) => Some(path.clone()),
+            None => std::env::current_exe().ok(),
+        };
+        let protected_paths = protected_paths(
+            &paths,
+            &home,
+            daemon_executable.as_deref(),
+            options.xdg_config_home.as_deref(),
+        );
 
         let adapters = options
             .adapters
@@ -706,6 +873,7 @@ impl Daemon {
             .map(|adapter| (adapter.provider(), adapter.clone()))
             .collect();
         let (phase, _) = watch::channel(Phase::Running);
+        let refusals = Arc::new(tokio::sync::Semaphore::new(options.max_refusals));
         let inner = Arc::new(Inner {
             options,
             store,
@@ -716,6 +884,7 @@ impl Daemon {
             refresh: tokio::sync::Mutex::new(()),
             sessions: Mutex::new(HashMap::new()),
             slow: Arc::new(tokio::sync::Semaphore::new(MAX_SLOW_COMMANDS)),
+            refusals,
             service: tokio::sync::Mutex::new(()),
             conn_ids: AtomicU64::new(1),
             rule_ids: AtomicU64::new(1),
@@ -758,6 +927,15 @@ impl Daemon {
 
     pub fn socket(&self) -> &Path {
         &self.inner.options.paths.socket
+    }
+
+    /// Connections without a place being handled now: never more than
+    /// `Options::max_refusals` (gate review N11).
+    pub fn refusals_in_flight(&self) -> usize {
+        self.inner
+            .options
+            .max_refusals
+            .saturating_sub(self.inner.refusals.available_permits())
     }
 
     /// `force: false` stops once no turn is running (`SIGTERM`); `true`
@@ -1099,5 +1277,186 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(attempts, 1);
         assert!(sleeps.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Protected paths (gate review N4 / O1.1: D-050, contract §9)
+    // -----------------------------------------------------------------------
+
+    /// The bounded count behind the missing-app rule (review round 1,
+    /// finding 2): at most `limit` entries, counted up to `limit + 1`.
+    #[test]
+    fn a_folder_is_small_up_to_the_limit_and_unreadable_counts_as_large() {
+        use super::has_at_most_entries;
+        let folder = tempfile::tempdir().expect("tempdir");
+        assert!(has_at_most_entries(folder.path(), 0), "empty");
+        for name in ["a", "b", "c"] {
+            std::fs::write(folder.path().join(name), "").expect("a file");
+        }
+        assert!(has_at_most_entries(folder.path(), 3));
+        assert!(has_at_most_entries(folder.path(), 4));
+        assert!(!has_at_most_entries(folder.path(), 2));
+        assert!(!has_at_most_entries(folder.path(), 0));
+        assert!(!has_at_most_entries(&folder.path().join("missing"), 10));
+    }
+
+    #[test]
+    fn the_app_is_its_bundle_or_the_executable_beside_the_daemon() {
+        use super::app_path;
+        assert_eq!(
+            app_path(Path::new("/Applications/Atrium.app/Contents/MacOS/atriumd")),
+            Some(PathBuf::from("/Applications/Atrium.app"))
+        );
+        // Any case of the bundle's parts, as on a case-insensitive volume.
+        assert_eq!(
+            app_path(Path::new("/Apps/Atrium Dev.APP/contents/macos/atriumd")),
+            Some(PathBuf::from("/Apps/Atrium Dev.APP"))
+        );
+        // Not a bundle: the `atrium` beside the daemon.
+        for (daemon, app) in [
+            ("/opt/atrium/bin/atriumd", "/opt/atrium/bin/atrium"),
+            ("/x/Contents/MacOS/atriumd", "/x/Contents/MacOS/atrium"),
+            ("/x/Atrium.app/MacOS/atriumd", "/x/Atrium.app/MacOS/atrium"),
+            (
+                "/x/Atrium.app/Contents/bin/atriumd",
+                "/x/Atrium.app/Contents/bin/atrium",
+            ),
+        ] {
+            assert_eq!(
+                app_path(Path::new(daemon)),
+                Some(PathBuf::from(app)),
+                "{daemon}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_path_resolves_through_its_deepest_existing_folder() {
+        use super::resolved;
+        let folder = tempfile::tempdir().expect("tempdir");
+        let real = std::fs::canonicalize(folder.path()).expect("canonical");
+        std::fs::create_dir(real.join("real")).expect("dir");
+        std::os::unix::fs::symlink(real.join("real"), real.join("link")).expect("link");
+        // Written through the link and not created yet.
+        assert_eq!(
+            resolved(&folder.path().join("link/a/b.plist")),
+            real.join("real/a/b.plist")
+        );
+        // An existing path is canonical as before.
+        assert_eq!(resolved(&folder.path().join("link")), real.join("real"));
+        // A dangling link names itself, its folder resolved.
+        std::os::unix::fs::symlink(real.join("nowhere"), real.join("real/dangling")).expect("link");
+        assert_eq!(
+            resolved(&folder.path().join("link/dangling")),
+            real.join("real/dangling")
+        );
+    }
+
+    #[test]
+    fn protected_paths_name_the_service_files_before_they_exist_and_the_app_unless_missing_in_a_large_folder()
+     {
+        use super::{APP_FOLDER_MAX_ENTRIES, protected_paths};
+        let folder = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(folder.path()).expect("canonical");
+        let home = root.join("home");
+        std::fs::create_dir(&home).expect("home");
+        let paths = atrium_host::lifecycle::Paths {
+            runtime_dir: root.join("run"),
+            data_dir: root.join("data"),
+            socket: root.join("run/daemon.sock"),
+            lock: root.join("run/daemon.lock"),
+            store: root.join("data/atrium.db"),
+            snapshots_dir: root.join("data/snapshots"),
+            logs_dir: root.join("data/logs"),
+            app_identity: root.join("data/app-identity.json"),
+        };
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        let daemon = bin.join("atriumd");
+        std::fs::write(&daemon, "").expect("daemon");
+        // No app beside the daemon in a small folder: the missing app is
+        // protected, so an agent can't plant one there.
+        let protected = protected_paths(&paths, &home, Some(&daemon), None);
+        assert!(protected.contains(&bin.join("atrium")), "{protected:?}");
+        assert!(protected.contains(&daemon), "{protected:?}");
+        // No app beside a daemon in a folder past the count: left out (the
+        // gate could not establish the missing name, and every call would be
+        // Unread).
+        let big = root.join("big");
+        std::fs::create_dir(&big).expect("big");
+        for k in 0..APP_FOLDER_MAX_ENTRIES {
+            std::fs::File::create(big.join(format!("f{k:05}"))).expect("a file");
+        }
+        let big_daemon = big.join("atriumd");
+        std::fs::write(&big_daemon, "").expect("daemon");
+        let protected = protected_paths(&paths, &home, Some(&big_daemon), None);
+        assert!(!protected.contains(&big.join("atrium")), "{protected:?}");
+        assert!(protected.contains(&big_daemon), "{protected:?}");
+        // The same large folder once the app is there: protected.
+        std::fs::write(big.join("atrium"), "").expect("app");
+        let protected = protected_paths(&paths, &home, Some(&big_daemon), None);
+        assert!(protected.contains(&big.join("atrium")), "{protected:?}");
+        // With the app there.
+        std::fs::write(bin.join("atrium"), "").expect("app");
+        // Through the unresolved spelling of the temp folder (`/tmp` and
+        // `/var` are links on macOS).
+        let protected = protected_paths(&paths, &folder.path().join("home"), Some(&daemon), None);
+        let has = |path: PathBuf| {
+            assert!(protected.contains(&path), "{path:?} in {protected:?}");
+        };
+        has(root.join("run"));
+        has(root.join("data"));
+        has(daemon.clone());
+        has(bin.join("atrium"));
+        #[cfg(target_os = "macos")]
+        has(home.join("Library/LaunchAgents/dev.atrium.daemon.plist"));
+        #[cfg(target_os = "linux")]
+        {
+            has(home.join(".config/systemd/user/atriumd.service"));
+            has(home.join(".config/systemd/user/default.target.wants/atriumd.service"));
+            has(home.join(".config/systemd/user/atriumd.service.d"));
+        }
+
+        // An `XDG_CONFIG_HOME` given through the options (not read from this
+        // process's environment here): its place and the default
+        // `~/.config` place are both protected on Linux; macOS ignores it.
+        let xdg = root.join("xdg");
+        let protected = protected_paths(&paths, &home, Some(&daemon), Some(xdg.as_os_str()));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                protected.contains(&home.join("Library/LaunchAgents/dev.atrium.daemon.plist")),
+                "{protected:?}"
+            );
+            assert!(
+                !protected.iter().any(|path| path.starts_with(&xdg)),
+                "{protected:?}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        for config in [xdg.clone(), home.join(".config")] {
+            for rel in [
+                "systemd/user/atriumd.service",
+                "systemd/user/default.target.wants/atriumd.service",
+                "systemd/user/atriumd.service.d",
+            ] {
+                assert!(
+                    protected.contains(&config.join(rel)),
+                    "{rel} under {config:?} in {protected:?}"
+                );
+            }
+        }
+
+        // In a bundle, the whole bundle.
+        let macos = root.join("Atrium.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).expect("bundle");
+        let bundled = macos.join("atriumd");
+        std::fs::write(&bundled, "").expect("daemon");
+        let protected = protected_paths(&paths, &home, Some(&bundled), None);
+        assert!(
+            protected.contains(&root.join("Atrium.app")),
+            "{protected:?}"
+        );
+        assert!(protected.contains(&bundled), "{protected:?}");
     }
 }

@@ -308,7 +308,9 @@ pub fn start_daemon_hook(paths: &Paths) -> StartDaemon {
 
 /// A development build tells the daemon which executable is the app
 /// (contract §4): its own identity, in a file only the user can read. A
-/// release daemon has the identity compiled in and ignores the file.
+/// release daemon ignores the file, and release builds know no app identity
+/// until M8 packaging compiles one in (D-200), so for now a release daemon
+/// refuses the app: daily use runs on debug or perf builds.
 pub fn write_dev_identity(paths: &Paths) -> io::Result<()> {
     lifecycle::secure_dir(&paths.data_dir).map_err(io::Error::other)?;
     let identity = peer::current_app_identity()?;

@@ -128,6 +128,21 @@ fn write_jsonl(
 ) -> Result<(), HistoryError> {
     let mut value = serde_json::to_value(event).map_err(io::Error::from)?;
     redactor.value(&mut value);
+    // A session's first line also names its agent as the Markdown does, so
+    // a synthetic session isn't read as its listed provider (gate review
+    // O2.3). The line is still a `StoredEvent`, with one more key.
+    if let AgentEvent::SessionStarted {
+        provider,
+        native_session_id,
+        ..
+    } = &event.envelope.event
+        && let Value::Object(fields) = &mut value
+    {
+        fields.insert(
+            "agent".into(),
+            Value::String(agent_name(*provider, native_session_id).into()),
+        );
+    }
     let mut line = serde_json::to_vec(&value).map_err(io::Error::from)?;
     line.push(b'\n');
     Ok(out.write(&line)?)
@@ -549,7 +564,7 @@ impl<'a> Markdown<'a> {
                 md.raw("## Session ")
                     .uint(incarnation.into())
                     .raw(": ")
-                    .raw(provider_name(*provider));
+                    .raw(agent_name(*provider, native_session_id));
                 if let Some(model) = model {
                     md.raw(", ").line(model);
                 }
@@ -963,6 +978,25 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
         shifted_month - 9
     };
     (year_of_era + era * 400 + u64::from(month <= 2), month, day)
+}
+
+/// Native session ids of the daemon's synthetic agent (`AgentLaunch::Fake`)
+/// start with this; it is `NATIVE_ID_PREFIX` in `atrium-daemon`'s
+/// `fake.rs`. Synthetic threads are listed under a real provider (a thread
+/// needs one, and `Provider` is wire), so the id is what tells them apart.
+const SYNTHETIC_NATIVE_ID_PREFIX: &str = "atrium-fake:";
+
+/// What an export calls the synthetic agent (gate review O2.3).
+const SYNTHETIC_AGENT: &str = "Synthetic agent (test)";
+
+/// The agent a session ran: the synthetic agent for a synthetic session,
+/// else its provider's name.
+fn agent_name(provider: Provider, native_session_id: &str) -> &'static str {
+    if native_session_id.starts_with(SYNTHETIC_NATIVE_ID_PREFIX) {
+        SYNTHETIC_AGENT
+    } else {
+        provider_name(provider)
+    }
 }
 
 fn provider_name(provider: Provider) -> &'static str {
