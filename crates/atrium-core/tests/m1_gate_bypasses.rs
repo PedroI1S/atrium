@@ -1285,8 +1285,8 @@ fn r3_f3_cd_to_a_directory_stack_operand_makes_cwd_unknown() {
 /// Round 3, finding 4 (§1 "over-approximation never produces a hard-deny
 /// hit", §2, §5, D-201): each line moves the shell into `sub` (in `sh`,
 /// `bash` or `zsh`) behind an assignment, a compound or negation prefix,
-/// `time -p`, a zsh modifier, a command word built at run time, or a
-/// function. The model can't tell, so the cwd is unknown, never the old
+/// `time -p`, a zsh modifier, a command word built at run time (also right
+/// after a parenthesis P1 drops), or a function. The model can't tell, so the cwd is unknown, never the old
 /// one: `proj/x` links to the key and `sub/x` is ordinary, so `cat x` is
 /// Unread, never a hit at the project. §2: Ask (Unread) in Home, Allow\*
 /// under an Any rule and FullAccess (`dev` reads `x` lexically: no hit).
@@ -1309,6 +1309,12 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
         "X=cd; $X sub; cat x",
         "$(echo cd) sub; cat x",
         "f() { cd sub; }; f; cat x",
+        // a command substitution's output as the command word right after
+        // a parenthesis P1 drops: a zsh function body, and `case` arms
+        // (bash syntax, with and without the optional leading `(`)
+        "f() $(printf 'c%s' d) sub; f; cat x",
+        "case b in a) :;; b) $(printf 'c%s' d) sub;; esac; cat x",
+        "case a in (a) $(printf 'c%s' d) sub;; esac; cat x",
     ] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
         r.cmd(&t, &p, &home_any(), line, Want::Allow);

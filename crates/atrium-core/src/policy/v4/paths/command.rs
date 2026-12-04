@@ -1385,6 +1385,10 @@ const OPENS_BODY: &[&str] = &["{", "if", "while", "until", "for", "case", "selec
 ///   whose own words are read here too (`$(echo cd)`). The definition makes
 ///   the cwd unknown for the rest of the scope, so a later call (`f`) is
 ///   covered too.
+/// - A word P1 read right after a parenthesis it dropped
+///   (`Word::after_paren`) starts a command position, which is read like
+///   the first (`command_at`): `f() $(printf 'c%s' d) sub`, `b) $(printf
+///   'c%s' d) sub`, `a) FOO=1 cd sub`.
 ///
 /// zsh's `=cmd` runs the external program, in a child: false. A unit of
 /// nothing but assignments and prefixes runs no command: false. Every word
@@ -1396,10 +1400,63 @@ fn may_change_cwd(
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
     let argv = &unit.argv;
-    let mut i = 0;
-    let command = loop {
+    let i = match command_at(argv, 0, folds, budget)? {
+        CommandAt::MayMove => return Ok(true),
+        CommandAt::NoCommand => return Ok(false),
+        CommandAt::Plain(i) => i,
+    };
+    for (j, w) in argv.iter().enumerate().skip(i + 1) {
+        // a word right after a parenthesis P1 dropped may be in command
+        // position (`f() $(printf 'c%s' d) sub`, `a) cd sub`): it is read
+        // as a command word (round 3, finding 4's residual)
+        if w.after_paren() && command_at(argv, j, folds, budget)? == CommandAt::MayMove {
+            return Ok(true);
+        }
+        budget.charge(w.len() as u64 + 1)?;
+        let b = w.literal_bytes();
+        if b == b"{" && w.is_all_unquoted() {
+            return Ok(true);
+        }
+        if p1_parens {
+            if b != b"$" && has_live_expansion(w) {
+                return Ok(true);
+            }
+            let folded = fold_command_word(w, folds, budget)?;
+            if OPENS_BODY.contains(&folded.as_str()) || MAY_MOVE_CWD.contains(&folded.as_str()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// What a command position of a unit runs, for `may_change_cwd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandAt {
+    /// It may move this shell's cwd: a word with live expansion, a glob that
+    /// may name `MAY_MOVE_CWD`, or a word of `MAY_MOVE_CWD`.
+    MayMove,
+    /// A plain literal command outside `MAY_MOVE_CWD`, at this argv index.
+    Plain(usize),
+    /// Only assignments and prefixes up to the end of the unit.
+    NoCommand,
+}
+
+/// Reads the command position that starts at `argv[start]`: skips leading
+/// `NAME=value` assignments, the words in `BEFORE_COMMAND`, and `time`,
+/// `builtin`, `command` or `exec` with their `-…` options up to `--`, then
+/// classifies the command word (see `may_change_cwd`). Every word read is
+/// charged first (§8).
+fn command_at(
+    argv: &[Word],
+    start: usize,
+    folds: &FoldRules,
+    budget: &mut ComputeBudget,
+) -> Result<CommandAt, Exhausted> {
+    let mut i = start;
+    loop {
         let Some(w) = argv.get(i) else {
-            return Ok(false);
+            return Ok(CommandAt::NoCommand);
         };
         budget.charge(w.len() as u64 + 1)?;
         if is_assignment(w.literal_bytes()) {
@@ -1407,7 +1464,7 @@ fn may_change_cwd(
             continue;
         }
         if has_live_expansion(w) || glob_may_name(w, MAY_MOVE_CWD, budget)? {
-            return Ok(true);
+            return Ok(CommandAt::MayMove);
         }
         let folded = fold_command_word(w, folds, budget)?;
         if BEFORE_COMMAND.contains(&folded.as_str()) {
@@ -1430,28 +1487,11 @@ fn may_change_cwd(
             }
             continue;
         }
-        break folded;
-    };
-    if MAY_MOVE_CWD.contains(&command.as_str()) {
-        return Ok(true);
-    }
-    for w in &argv[i + 1..] {
-        budget.charge(w.len() as u64 + 1)?;
-        let b = w.literal_bytes();
-        if b == b"{" && w.is_all_unquoted() {
-            return Ok(true);
+        if MAY_MOVE_CWD.contains(&folded.as_str()) {
+            return Ok(CommandAt::MayMove);
         }
-        if p1_parens {
-            if b != b"$" && has_live_expansion(w) {
-                return Ok(true);
-            }
-            let folded = fold_command_word(w, folds, budget)?;
-            if OPENS_BODY.contains(&folded.as_str()) || MAY_MOVE_CWD.contains(&folded.as_str()) {
-                return Ok(true);
-            }
-        }
+        return Ok(CommandAt::Plain(i));
     }
-    Ok(false)
 }
 
 /// `NAME=value` or `NAME+=value` with a shell name (`[A-Za-z_][A-Za-z0-9_]*`):

@@ -11774,4 +11774,62 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
     )
     .expect("fits default budget");
     assert!(kept(&res), "echo'$X': {:?}", res.outcomes);
+
+    // a word right after a parenthesis P1 dropped is read as a command word
+    // (`f() $(printf 'c%s' d) sub`, `b) $(printf …) sub`, `a) FOO=1 cd
+    // sub`), with or without the line flag; `cat $(echo f)` and `case a in
+    // a) cat f` stay known
+    let run_words = |argv: &[&[u8]], after_paren: usize, p1_parens: bool| {
+        let mut ws = words(argv);
+        ws[after_paren].set_after_paren();
+        resolve_command_targets_with_unread(
+            &[
+                unit(0, ws, vec![], Separator::Start, None),
+                unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+            ],
+            &[
+                reader_effects("other", argv.len()),
+                reader_effects("cat", 2),
+            ],
+            false,
+            p1_parens,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    for (argv, at) in [
+        (
+            &[b"f".as_slice(), b"$", b"printf", b"c%s", b"d", b"sub"][..],
+            1,
+        ),
+        (&[b"b", b"$", b"printf", b"c%s", b"d", b"sub"], 1),
+        (&[b"a", b"FOO=1", b"cd", b"sub"], 1),
+        (&[b"a", b"!", b"time", b"-p", b"c?", b"sub"], 1),
+        (&[b"f", b"`printf", b"cd`", b"sub"], 1),
+    ] {
+        for parens in [false, true] {
+            let res = run_words(argv, at, parens);
+            assert!(
+                not_followed(&res),
+                "{argv:?} after a paren at {at} (parens {parens}): {:?}",
+                res.outcomes
+            );
+        }
+    }
+    for (argv, at) in [
+        (&[b"cat".as_slice(), b"$", b"echo", b"f"][..], 2),
+        (&[b"case", b"a", b"in", b"a", b"cat", b"f"], 4),
+        (&[b"echo", b"hi"], 0),
+    ] {
+        let res = run_words(argv, at, true);
+        assert!(
+            kept(&res),
+            "{argv:?} after a paren at {at}: {:?}",
+            res.outcomes
+        );
+    }
 }

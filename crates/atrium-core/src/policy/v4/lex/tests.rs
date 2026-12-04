@@ -2830,3 +2830,36 @@ fn r9_max_bytes_beats_exhaustion_at_every_entry_point() {
         Err(PartOutcome::Exhausted(_))
     ));
 }
+
+/// M1-52 round 3 (finding 4's residual): the first word after a dropped
+/// parenthesis is marked `after_paren`, so P2 reads it as a command word;
+/// no other word is, a redirect in between doesn't take the mark, and a
+/// new unit starts unmarked.
+#[test]
+fn m1_52_r3_word_after_a_dropped_paren_is_marked() {
+    let marked = |line: &str| -> Vec<Vec<u8>> {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        out.units
+            .iter()
+            .flat_map(|u| u.argv.iter())
+            .filter(|w| w.after_paren())
+            .map(|w| w.literal_bytes().to_vec())
+            .collect()
+    };
+    let bytes = |ws: &[&str]| ws.iter().map(|w| w.as_bytes().to_vec()).collect::<Vec<_>>();
+    assert_eq!(
+        marked("f() $(printf 'c%s' d) sub; f"),
+        bytes(&["$", "printf", "sub"])
+    );
+    assert_eq!(
+        marked("case a in b) $(printf 'c%s' d) sub;; esac"),
+        bytes(&["$", "printf", "sub"])
+    );
+    assert_eq!(
+        marked("case a in a) 2>/dev/null cd sub;; esac"),
+        bytes(&["cd"])
+    );
+    assert_eq!(marked("(cat x); ls"), bytes(&["cat"]));
+    assert_eq!(marked("cat x; ls -l"), Vec::<Vec<u8>>::new());
+}

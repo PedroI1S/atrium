@@ -39,7 +39,11 @@ pub(crate) enum ByteProvenance {
 /// A shell word carrying its bytes and per-byte [`ByteProvenance`] (contract §3).
 ///
 /// Invariant: `bytes.len() == provenance.len()`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+///
+/// Equality and hashing cover the bytes, their provenance and
+/// `tilde_literal`, which say what the word is; `after_paren` says only
+/// where the lexer read it, so it is left out of both.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Word {
     bytes: Vec<u8>,
     provenance: Vec<ByteProvenance>,
@@ -51,6 +55,31 @@ pub(crate) struct Word {
     /// (`~''/x`, `~"/x"`): the cooked bytes and their provenance can't tell
     /// those from `~/x`, so the word carries the lexer's reading.
     tilde_literal: bool,
+    /// The lexer read this word right after a parenthesis it dropped from
+    /// the unit (`(`, `)`, `()`, `((`, `))`; §3 leaves them outside the
+    /// model). Such a word may be in command position although it isn't the
+    /// unit's first word: a function body (`f() $(…) sub`), a `case` arm
+    /// (`a) cd sub`). P2 reads it as a command word when it decides whether
+    /// the unit may move the cwd (M1-52 round 3, finding 4's residual).
+    after_paren: bool,
+}
+
+impl PartialEq for Word {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && self.provenance == other.provenance
+            && self.tilde_literal == other.tilde_literal
+    }
+}
+
+impl Eq for Word {}
+
+impl std::hash::Hash for Word {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+        self.provenance.hash(state);
+        self.tilde_literal.hash(state);
+    }
 }
 
 impl Word {
@@ -60,6 +89,7 @@ impl Word {
             bytes: Vec::new(),
             provenance: Vec::new(),
             tilde_literal: false,
+            after_paren: false,
         }
     }
 
@@ -70,6 +100,7 @@ impl Word {
             bytes,
             provenance,
             tilde_literal: false,
+            after_paren: false,
         })
     }
 
@@ -80,6 +111,7 @@ impl Word {
             bytes,
             provenance,
             tilde_literal: false,
+            after_paren: false,
         }
     }
 
@@ -87,6 +119,18 @@ impl Word {
     /// rather than a tilde expansion (see the field; M1-52 B1).
     pub(crate) fn set_tilde_literal(&mut self, literal: bool) {
         self.tilde_literal = literal;
+    }
+
+    /// Records that the lexer read this word right after a parenthesis it
+    /// dropped (see the field; M1-52 round 3).
+    pub(crate) fn set_after_paren(&mut self) {
+        self.after_paren = true;
+    }
+
+    /// The lexer read this word right after a parenthesis it dropped, so it
+    /// may be in command position (see the field; M1-52 round 3).
+    pub(crate) fn after_paren(&self) -> bool {
+        self.after_paren
     }
 
     /// The word starts with an unquoted `~` that the shell takes literally

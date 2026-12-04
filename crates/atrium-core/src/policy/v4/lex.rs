@@ -839,6 +839,9 @@ struct PendingUnit {
     seen_command_word: bool,
     leading_assignment_count: usize,
     leading_sets_home: bool,
+    /// A parenthesis was dropped from this unit since its last word: the
+    /// next word is marked `Word::after_paren` (M1-52 round 3).
+    after_paren: bool,
 }
 
 impl PendingUnit {
@@ -851,6 +854,7 @@ impl PendingUnit {
             seen_command_word: false,
             leading_assignment_count: 0,
             leading_sets_home: false,
+            after_paren: false,
         }
     }
 
@@ -2164,6 +2168,9 @@ pub(super) fn lex_exact_core(
                         if b == b'(' { "(" } else { ")" }
                     };
                     push_unread_construct(&mut scanner, &mut sink, construct).map_err(Err)?;
+                    // the next word may be in command position (a function
+                    // body, a `case` arm): it is marked (M1-52 round 3)
+                    cur.after_paren = true;
                 }
                 b'<' | b'>' => {
                     expecting_after_op = None;
@@ -2175,7 +2182,7 @@ pub(super) fn lex_exact_core(
                     let in_cmd_pos = !cur.seen_command_word;
                     reserve_word_storage(&mut scanner, &mut cur, &mut sink, in_cmd_pos)
                         .map_err(Err)?;
-                    let rw = read_word(&mut scanner, &mut sink, in_cmd_pos).map_err(Err)?;
+                    let mut rw = read_word(&mut scanner, &mut sink, in_cmd_pos).map_err(Err)?;
 
                     // Unquoted digits directly followed by `<` or `>` (not
                     // process substitution `<(` / `>(`) form an explicit fd.
@@ -2193,6 +2200,12 @@ pub(super) fn lex_exact_core(
                         )
                         .map_err(Err)?;
                         continue;
+                    }
+
+                    // the first word after a dropped parenthesis (a
+                    // redirect between them doesn't count as a word)
+                    if std::mem::take(&mut cur.after_paren) {
+                        rw.word.set_after_paren();
                     }
 
                     // From here on the finished word goes into its reserved
