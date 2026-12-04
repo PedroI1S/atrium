@@ -682,14 +682,18 @@ Then the whole `cargo test -p atrium-core`.
 
 Review: `docs/agents/reviews/M1-52-gate-policy-bypasses-round5.md`. Neon confirmed all three round 4 findings fixed and found 5 minors, none a bypass to Allow.
 
-**Scope, from the coordinator:**
-- **Part 1 (this section):** finding 2's modeled part and finding 5.
-- **Part 2 (waits for the driver's decision on scope; not started):**
-  - finding 1;
+**Scope:**
+- **Part 1 is the round's whole rework:** finding 2's modeled part and finding 5, in commits `8aa525ea` (code and tests) and `f3ffa5f5` (this section).
+- **Part 2 is settled by D-204 (Pedro), with no code change.** It covered:
+  - finding 1 (a globbed option of `command` or `builtin`);
   - finding 2's brace form (`printf {-v,…}`) and its compound assignments (`options+=(…)`, `functions=(…)`);
-  - findings 3 and 4.
+  - finding 3 (assigning `${…}` expansions);
+  - finding 4 (zsh glob qualifiers).
 
-  Each is a shell form that P1 already reads as outside the model, which then moves the cwd. The outside-model part is a glob or brace command word, a dropped parenthesis, or a `${…}`.
+  Each is a shell form that P1 already reads as outside the model, which then moves the cwd.
+  - **D-204:** a part outside the model (Unread under §3 or §4) is assumed not to change the cwd or shell state for the rest of the line. That covers a glob or brace command word, a dropped parenthesis, a `${…}` or `$(…)`, a glob qualifier and a compound assignment. A hit after such a part stays HardDeny, as property 2 requires.
+  - §1's "over-approximation never produces a hard-deny hit" covers the precise reading. The contract `m1-policy-rev4.md` §1 has that note on `dev` (commit `ac8dacc0`). This worktree's copy predates it and is left unchanged.
+  - So these forms are not findings. Everything already closed in those classes in rounds 3 to 5 stays as it is; nothing was removed.
 
 As before, I ran only `cargo fmt --all` and `cargo check --workspace --tests` (clean, no warnings) and no tests. Every expected verdict comes from the contract.
 
