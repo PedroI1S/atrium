@@ -586,18 +586,26 @@ fn r1_unread_delete_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
 fn r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown() {
     let (t, p) = r1_world();
     let mut r = Report::default();
-    for cd in [
-        "env cd sub",
-        "nice cd sub",
-        "time cd sub",
-        "timeout 5 cd sub",
-        "/usr/bin/cd sub",
-        "CD sub",
-        "cd -@ sub",
-        "cd -e sub",
-        "cd -Pe sub",
+    // each with an Allow prefix rule on its own words (round 2, finding 8:
+    // a `cd` rule never matched these, so it proved nothing)
+    for (cd, rule) in [
+        ("env cd sub", &["env", "cd"][..]),
+        ("nice cd sub", &["nice", "cd"]),
+        ("time cd sub", &["time", "cd"]),
+        ("timeout 5 cd sub", &["timeout", "5", "cd"]),
+        ("exec cd sub", &["exec", "cd"]),
+        ("/usr/bin/cd sub", &["/usr/bin/cd"]),
+        ("CD sub", &["CD"]),
+        ("cd -@ sub", &["cd", "-@"]),
+        ("cd -e sub", &["cd", "-e"]),
+        ("cd -Pe sub", &["cd", "-Pe"]),
     ] {
-        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat x"));
+        // `cat x` reads the key where the shell is (the project), `cat y`
+        // only where the model would wrongly put it (`sub`): Unread both
+        // times, and no hit
+        for tail in ["cat x", "cat y"] {
+            unread_rows_with_prefixes(&mut r, &t, &p, &format!("{cd}; {tail}"), &[rule]);
+        }
         r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     r.finish();
@@ -631,8 +639,19 @@ fn r1_f1_builtin_cd_forms_still_move_resolution() {
 #[test]
 fn r1_f2_cd_with_a_redirect_that_may_fail_makes_cwd_unknown() {
     let (t, p) = r1_world();
+    std::fs::create_dir_all(p.join("sub/deep")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/deep/z")).unwrap();
     let mut r = Report::default();
-    b3_unread_rows(&mut r, &t, &p, "cd sub < /missing; cat x");
+    // round 2, finding 8: `cat y` (only `sub/y` links to the key) is no
+    // hit, and after the failed `cd` the `&& cd deep` isn't followed either
+    // (`cat z`: only `sub/deep/z` links to the key)
+    for line in [
+        "cd sub < /missing; cat x",
+        "cd sub < /missing; cat y",
+        "cd sub < /missing && cd deep; cat z",
+    ] {
+        b3_unread_rows(&mut r, &t, &p, line);
+    }
     r1_unread_delete_rows(&mut r, &t, &p, "cd sub < /missing; rm -rf victim/dir");
     r.finish();
 }
