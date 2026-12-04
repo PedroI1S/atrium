@@ -2,7 +2,7 @@
 
 Worker: Claude Opus 5.5 · Branch `agent/opus/M1-52-gate-policy-bypasses` (from `dev` @ `54a47d1d`) · Brief: `docs/agents/briefs/M1-52-gate-policy-bypasses.md` · Sources: `docs/agents/reviews/M1-gate-findings.md` (B1–B3, m1), `M1-gate-argon.md` (findings 1, 2, 3, 5), D-201.
 
-Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework". Round 2 rework (Neon, `…-round2.md`): all nine findings are fixed, the `cd` class closed by an allowlist; see "Round 2 rework", which supersedes round 1's `cd` notes where they differ. Round 3 rework (Neon, `…-round3.md`): all six findings are fixed in one grouped commit; see "Round 3 rework" at the end, including two places where the contract gives a different verdict than the review. The residual form (a command substitution right after a parenthesis P1 drops) is closed in a follow-up commit, so no question is open.
+Status: **done**. All four items are fixed, with tests, one commit each. Round 1 rework (Neon, `docs/agents/reviews/M1-52-gate-policy-bypasses-round1.md`): all eight findings are fixed, one commit each; see "Round 1 rework". Round 2 rework (Neon, `…-round2.md`): all nine findings are fixed, the `cd` class closed by an allowlist; see "Round 2 rework", which supersedes round 1's `cd` notes where they differ. Round 3 rework (Neon, `…-round3.md`): all six findings are fixed in one grouped commit; see "Round 3 rework" at the end, including two places where the contract gives a different verdict than the review. The residual form (a command substitution right after a parenthesis P1 drops) is closed in a follow-up commit. Round 4 rework (Neon, `…-round4.md`): all three findings are fixed; see "Round 4 rework" at the end.
 
 I ran only `cargo fmt --all` and `cargo check --workspace --tests` with `CARGO_TARGET_DIR=/Users/pedro/atrium-wt/.target-workers`. Both are clean, with no warnings. I ran no tests (D-123), so every expected verdict below comes from the contract and the decisions, not from running the code.
 
@@ -504,3 +504,84 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_fuzz_
 Then the whole `cargo test -p atrium-core`: the classification runs on every unit of every line.
 
 `r3_f1` relies on the platform's `stat` walking a relative link target with `..` as `chdir` does. That holds on macOS and Linux, and the test file is `#![cfg(unix)]`.
+
+## Round 4 rework
+
+Review: `docs/agents/reviews/M1-52-gate-policy-bypasses-round4.md` (Neon: 1 major, 2 minors; all three round 3 blockers confirmed closed, and the F2/F3 delete rows' HardDeny confirmed against the contract). All three findings are fixed in `crates/atrium-core/src/policy/v4/paths/command.rs`, with tests. As before, I ran only `cargo fmt --all` and `cargo check --workspace --tests` (clean, no warnings) and no tests. Every expected verdict comes from the contract and the decisions.
+
+New tests:
+- `crates/atrium-core/tests/m1_gate_bypasses.rs`:
+  - `r4_f1_f2_long_lines_stay_within_the_budget`
+  - `r4_f3_more_forms_that_move_the_cwd_make_it_unknown`
+  - `r4_f3_harmless_set_keeps_the_cwd_known`
+- `p2_tests.rs`:
+  - `m1_52_r4_glob_reading_is_linear_and_a_superset`
+  - `m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd`
+
+### Finding 1 (major, §8): the glob reading's search for `]`
+
+- **Cause:** every unquoted `[` without a later unquoted `]` searched the rest of the word again, uncharged: quadratic on `[[[[…`.
+- **Fix:** the reading is now `glob_atoms`, which is linear.
+  - Once a search for a `]` fails, no later `[` searches again, since none remains.
+  - Each byte is visited at most three times: by the main pass, by at most one search, and as the peek after a `[` inside a search.
+  - `glob_may_name` charges `3 × len + 1` before the reading, one unit per atom for a count, and one per name. A word with more one-byte atoms than a name has bytes can't match that name, so a long word costs no matcher steps.
+- **Superset fixes, found while rewriting:** the old reading could miss two forms that do expand to `cd`.
+  - A `]` right after `[`, `[!` or `[^` is a member of the class, not its end: `[]c]d` expands to `cd`.
+  - A `[:class:]`, `[=e=]` or `[.c.]` inside a bracket expression would end the search at its own `]` (`[[:alpha:]]d` expands to `cd`). On an unquoted `[:`, `[=` or `[.` inside a search, the rest of the word now reads as `Any`.
+  - A plain `[` inside a search is a member, so `[[` (the bash keyword) stays two literal bytes.
+- **Tests:** `m1_52_r4_glob_reading_is_linear_and_a_superset`.
+  - It runs `glob_atoms` on 25,000-byte words (`[` repeated, `[a` repeated, `x[` repeated, `[` then letters) and checks: at most `3 × len` visits, every atom literal, and `glob_may_name` false within a 200,000-unit budget with the charge bounded.
+  - A run of `[ab]` gives one `One` atom per class.
+  - `[]c]d`, `[!]x]d`, `[^]x]d` and `[[:alpha:]]d` may name `cd`, and the new names are covered; `c?t`, `[c]at`, `/bin/ca*`, `[c]d/x` and an 11-byte `?` run can't.
+  - The `[` × 25,000 line is in `r4_f1_f2_…`: Unread by §3 (a command word with an unquoted glob character), so Ask (Unread) in Home and Allow under an Any rule and FullAccess.
+
+### Finding 2 (minor, §8): marked words re-read the rest of the unit
+
+- **Cause:** each word P1 marked as coming right after a dropped parenthesis started a new `command_at`, which re-read the prefixes after it. On `echo` plus 2,000 × `) noglob` that is quadratic and exhausts the default budget.
+- **Fix:** `command_at` now reports how far it read (`CommandAt::Plain { at, read_to }`), and `may_change_cwd` starts a new command position only at a marked word past that point.
+  - Why the skip is safe: a marked word that an earlier command position read past is an assignment, a prefix, a wrapper, a wrapper option or a `set` argument.
+  - From an assignment, a prefix or a wrapper, `command_at` reaches the same command word.
+  - From an option, it finds a plain word: an option word with live expansion or a `{` already answers "may move" (finding 3), and no name starts with `-`.
+  - `set`'s reading stops before a marked word, so it never reads past one.
+- **Tests:**
+  - `r4_f1_f2_…`: the 18 KiB line is Ask (Unread) in Home, and Allow under an Any rule and FullAccess.
+  - `m1_52_r4_linear_marks_…`: the 2,000-mark unit, and 1,000 × `) set -e`, fit the default budget with the cwd known.
+
+### Finding 3 (minor, a false HardDeny under §1): more forms that move the cwd
+
+`command_at` now fails closed on each class Neon listed:
+- **Options of `time`, `builtin`, `command` and `exec`:** each is charged `len + 1` before it is read. One with live expansion or an unquoted `{` may split into more words, a command among them, so it means "may move" (`command -$X`, `command -$(…)`, `builtin -$X`).
+- **Brace expansion in command position:** a command word with an unquoted `{` means "may move" (`{cd,sub}`, `c{d,}`). The exception is the reserved word `{` itself, which is skipped as before, so `{ cat f; }` (property 2) and the `{ ` noise (fuzz_disk) keep working. Braces in operands are untouched (`cat proj/{a,b}.txt`).
+- **Globbed `command`/`builtin`:** a glob that may name `command`, `builtin`, `exec`, `set`, `noglob` or `nocorrect` counts too (`GLOB_MAY_NAME_TOO`). None of property 2's globs (`c?t`, `/bin/ca*`, `[c]at`) can name them.
+- **zsh builtins:** `MAY_MOVE_CWD` gains `repeat`, `emulate`, `setopt` and `unsetopt`.
+  - I also added `shopt`: bash's `nullglob` drops a glob command word that matches nothing, so `zz* cd sub` runs `cd`; zsh's `NULL_GLOB` through `setopt` does the same.
+  - I also added `enable`, `disable` and `autoload`: `enable -n cd` and zsh's `disable cd` leave a `cd` that doesn't move this shell, which the model would otherwise follow, and `autoload` can define a `cd` function. The cwd then stays unknown for the rest of the scope, so a later `cd` isn't followed.
+- **`set` (`set_may_move`):** fail closed. It means "may move" unless every option word before `--` is a cluster of `e u x v` (with `-` or `+`), and each `o` names one of `errexit nounset pipefail xtrace verbose`.
+  - Names are folded: ASCII lowercase, `_` and `-` dropped, so zsh's `ERR_EXIT` is `errexit`.
+  - A word that doesn't start with `-` or `+` is a positional parameter, and everything after `--` isn't read.
+  - A word with live expansion, an unquoted `{` or an unquoted glob before `--` means "may move", and so does a lone `-` or `+`.
+  - So `set -e`, `set -euo pipefail`, `set -o errexit`, `set +x` and `set -- -J` keep the cwd known. `set -o autocd`, `set -J`, `set -G` and `set -eJ` don't.
+- **Tests:**
+  - `r4_f3_more_forms_…` has Neon's 13 lines, plus `shopt -s nullglob; zz* cd sub; cat x` and `enable -n cd; cd sub; cat x`. The fixture adds the ordinary files `proj/command` and `proj/builtin`. Each line is Ask (Unread) in Home and Allow under an Any rule and FullAccess, never HardDeny. Before the fix each was HardDeny credential-read, except the `enable` line, which was a Clear Ask in Home.
+  - `r4_f3_harmless_set_…`: the five harmless `set` lines followed by `cat x` stay HardDeny credential-read in every setting (§1 step 2).
+  - `m1_52_r4_linear_marks_…` checks each form unit by unit, plus the "kept" ones (`set`, `set a b`, `cat {a,b}`, `{ ls`, `command -p ls`, `[c]at f`). This includes a `case` arm `a) {cd,sub}`, which is caught through the mark.
+
+**Expectations outside M1-52, checked by reading (none changed):**
+- Property 2: its command words are readers, `echo`, `case`, `select` and `=cmd`. Its braces are in operands, and its globs can't name the new names.
+- section10: the `nohup eval` line is unchanged (no parentheses, `nohup` is the command word).
+- fuzz_disk: the noise `{ `, `! `, `FOO=1 `, `command `, `time ` and `env ` is followed by a reader, with no option that holds `$` or `{`.
+- I also searched the other suites for the new names and for options of `command`, `exec` and `time` holding `$` or `{` in command position. The rows found (`exec -a foo make`, `command -v …`, `command -Z X …`, `time -f %e …`) are unchanged.
+- The random-token fuzz can only lose a relative hit to Unread. Unread asks in Home and is never an Allow there, and its HardDeny-implies-HardDeny check compares two runs of the same model.
+
+### For the verification task (round 4)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex::tests::m1_52_r3
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test policy_rev4_properties
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test policy_rev4_section10
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_fuzz_disk
+```
+
+Then the whole `cargo test -p atrium-core`.
