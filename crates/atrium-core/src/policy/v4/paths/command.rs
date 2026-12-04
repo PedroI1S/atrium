@@ -105,7 +105,17 @@ fn ensure_exhausted_recorded(out: &mut ResolvedCallPaths, part: PartId, budget: 
     }
 }
 
-fn unit_is_possible_writer(unit: &CommandUnit, eff: Option<&ToolEffects>) -> bool {
+/// `harmless_set`: the unit is the shell's own `set` with only the options
+/// `set_may_move` reads as harmless (`set -e`, `set -euo pipefail`, `set --
+/// …`; `harmless_set_units`). It is no tool of §6's table, so P3 gives it
+/// no tool name, but the builtin writes no file: only a redirect can make
+/// it a writer (M1-52 round 4 verification: `set -e; cd sub` follows the
+/// `cd`).
+fn unit_is_possible_writer(
+    unit: &CommandUnit,
+    eff: Option<&ToolEffects>,
+    harmless_set: bool,
+) -> bool {
     if unit
         .redirects
         .iter()
@@ -113,10 +123,44 @@ fn unit_is_possible_writer(unit: &CommandUnit, eff: Option<&ToolEffects>) -> boo
     {
         return true;
     }
+    if harmless_set {
+        return false;
+    }
     match eff {
         None => true,
         Some(e) => e.writes || e.tool_name.is_none() || !matches!(e.code, CodeExecution::None),
     }
+}
+
+/// For each unit, whether it is a harmless `set`: its first word is
+/// literally `set`, P1 removed no wrapper, no word comes right after a
+/// dropped parenthesis, and `set_may_move` reads every option as harmless.
+/// Empty (no unit is) when no unit starts with `set`: that O(1) look at
+/// each unit's first word is covered by the caller's per-unit charge, and
+/// the rest is charged first (§8).
+fn harmless_set_units(
+    units: &[CommandUnit],
+    budget: &mut ComputeBudget,
+) -> Result<Vec<bool>, Exhausted> {
+    let starts_with_set =
+        |u: &CommandUnit| u.argv.first().map(Word::literal_bytes) == Some(b"set".as_slice());
+    if !units.iter().any(starts_with_set) {
+        return Ok(Vec::new());
+    }
+    budget.charge(units.len() as u64 + 1)?;
+    budget.charge_alloc(units.len())?;
+    let mut out = Vec::with_capacity(units.len());
+    for u in units {
+        let harmless = starts_with_set(u)
+            && u.removed_wrappers.is_empty()
+            && {
+                budget.charge(u.argv.len() as u64)?;
+                !u.argv.iter().any(Word::after_paren)
+            }
+            && matches!(set_may_move(&u.argv, 0, budget)?, CommandAt::Plain { .. });
+        out.push(harmless);
+    }
+    Ok(out)
 }
 
 fn is_path_role(role: OperandRole) -> bool {
@@ -159,6 +203,7 @@ fn compute_subtree_writer(
     children_by_parent: &HashMap<Option<UnitIndex>, Vec<usize>>,
     memo: &mut [Option<Option<UnitIndex>>],
     visiting: &mut [bool],
+    harmless_set: &[bool],
 ) -> Option<UnitIndex> {
     if let Some(cached) = memo[pos] {
         return cached;
@@ -168,7 +213,8 @@ fn compute_subtree_writer(
     }
     visiting[pos] = true;
     let unit = &units[pos];
-    let mut writer = if unit_is_possible_writer(unit, effects.get(pos)) {
+    let quiet = harmless_set.get(pos).copied().unwrap_or(false);
+    let mut writer = if unit_is_possible_writer(unit, effects.get(pos), quiet) {
         Some(unit.index)
     } else {
         None
@@ -184,6 +230,7 @@ fn compute_subtree_writer(
                 children_by_parent,
                 memo,
                 visiting,
+                harmless_set,
             ) {
                 writer = Some(w);
                 break;
@@ -1216,6 +1263,7 @@ pub(crate) fn resolve_command_targets_impl(
     let mut memo: Vec<Option<Option<UnitIndex>>> = vec![None; units.len()];
     let mut visiting: Vec<bool> = vec![false; units.len()];
     let mut subtree_writers: Vec<Option<UnitIndex>> = Vec::with_capacity(units.len());
+    let harmless_set = harmless_set_units(units, budget)?;
     for pos in 0..units.len() {
         let w = compute_subtree_writer(
             pos,
@@ -1224,6 +1272,7 @@ pub(crate) fn resolve_command_targets_impl(
             &children_by_parent,
             &mut memo,
             &mut visiting,
+            &harmless_set,
         );
         subtree_writers.push(w);
     }

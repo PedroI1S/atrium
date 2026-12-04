@@ -12075,10 +12075,13 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
     fs.add_symlink(b"/h/u/y", b"/h/u/.ssh/id_rsa");
     let prot = default_protected(&fs);
     let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
-    // `first; cd sub; cat y`, or `first; cat y` without the `cd`
-    let run = |argv: &[&[u8]], with_cd: bool| {
+    // `first; cd sub; cat y`, or `first; cat y` without the `cd`; P3 gives
+    // `first` the tool name `tool` (none for a tool outside §6's table)
+    let run_as = |argv: &[&[u8]], with_cd: bool, tool: Option<&'static str>| {
         let mut units = vec![unit(0, words(argv), vec![], Separator::Start, None)];
-        let mut effects = vec![reader_effects("other", argv.len())];
+        let mut first = reader_effects("other", argv.len());
+        first.tool_name = tool;
+        let mut effects = vec![first];
         if with_cd {
             units.push(unit(
                 1,
@@ -12120,6 +12123,7 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
             res,
         )
     };
+    let run = |argv: &[&[u8]], with_cd: bool| run_as(argv, with_cd, Some("other"));
 
     // the `cd` isn't followed
     for argv in [
@@ -12168,15 +12172,43 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         let (unknown, hit, res) = run(argv, true);
         assert!(!unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
     }
+    // the shell's `set` is no tool of §6's table, so P3 gives it no tool
+    // name, as in the gate's own path (round 4 verification): a harmless
+    // `set` still writes no file, so it is no earlier writer and the `cd`
+    // is followed. With an option that may move the cwd, it isn't.
+    for argv in [
+        &[b"set".as_slice(), b"-e"][..],
+        &[b"set", b"-euo", b"pipefail"],
+        &[b"set", b"-o", b"errexit"],
+        &[b"set", b"+x"],
+        &[b"set", b"--", b"a"],
+    ] {
+        let (unknown, hit, res) = run_as(argv, true, None);
+        assert!(
+            !unknown && hit,
+            "{argv:?} (no tool name); cd sub: {:?}",
+            res.outcomes
+        );
+    }
+    for argv in [&[b"set".as_slice(), b"-J"][..], &[b"set", b"-o", b"autocd"]] {
+        let (unknown, hit, res) = run_as(argv, true, None);
+        assert!(
+            unknown && !hit,
+            "{argv:?} (no tool name); cd sub: {:?}",
+            res.outcomes
+        );
+    }
 
     // without a `cd`: the cwd is unknown at once after an element assignment
-    // or a state-setting builtin, which may make a later word move it
+    // or a state-setting builtin, which may make a later word move it. The
+    // first unit's own words name nothing protected (its operands resolve
+    // at the cwd it starts in, which is still known: `y` would be the key)
     for argv in [
         &[b"options[autocd]=on".as_slice()][..],
         &[b"functions[ls]=cd sub"],
         &[b"export", b"X=1"],
         &[b"read", b"functions[ls]"],
-        &[b"printf", b"-v", b"X", b"y"],
+        &[b"printf", b"-v", b"X", b"z"],
     ] {
         let (unknown, hit, res) = run(argv, false);
         assert!(unknown && !hit, "{argv:?}: {:?}", res.outcomes);
