@@ -2541,9 +2541,13 @@ impl Ctx<'_> {
         m: &mut ComputeBudget,
     ) -> impl Iterator<Item = &'s WordHook> + 's {
         let unit = self.a.units.get(i);
-        let hooks = self.units.get(i).and_then(|f| f.hooks);
-        if let Some(x) = unit {
-            let _ = spent(m, strings_bytes(&x.seg.argv));
+        let mut hooks = self.units.get(i).and_then(|f| f.hooks);
+        // the scan of the argv below, charged first; once the budget is
+        // spent nothing is scanned (§8; M1-52 round 6, finding 4)
+        if let Some(x) = unit
+            && spent(m, strings_bytes(&x.seg.argv))
+        {
+            hooks = None;
         }
         hooks.into_iter().flat_map(move |(k0, ws)| {
             unit.into_iter().flat_map(move |x| {

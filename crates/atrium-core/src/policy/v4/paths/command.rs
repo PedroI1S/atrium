@@ -105,12 +105,17 @@ fn ensure_exhausted_recorded(out: &mut ResolvedCallPaths, part: PartId, budget: 
     }
 }
 
-/// `harmless_set`: the unit is the shell's own `set` with only the options
-/// `set_may_move` reads as harmless (`set -e`, `set -euo pipefail`, `set --
-/// …`; `harmless_set_units`). It is no tool of §6's table, so P3 gives it
-/// no tool name, but the builtin writes no file: only a redirect can make
-/// it a writer (M1-52 round 4 verification: `set -e; cd sub` follows the
-/// `cd`).
+/// §5's possible writer: a unit with a redirect that writes, a tool §6
+/// marks as writing or running code, or an unknown tool.
+///
+/// `harmless_set` is true only in the second reading, the one the `cd`
+/// follow check uses (`ExecCtx::cd_subtree_writers`; M1-52 round 6,
+/// finding 3): the unit is the shell's own `set` with only options that
+/// set nothing (`set -e`, `set -euo pipefail`, `set -- …`;
+/// `harmless_set_units`). The builtin writes no file, so only a redirect
+/// can make it one there, and `set -e; cd sub` follows the `cd`. For every
+/// other purpose (`AfterPossibleWriter`, `PipelineWithPossibleWriter`) it
+/// stays an unknown tool, so a possible writer (§5).
 fn unit_is_possible_writer(
     unit: &CommandUnit,
     eff: Option<&ToolEffects>,
@@ -134,10 +139,11 @@ fn unit_is_possible_writer(
 
 /// For each unit, whether it is a harmless `set`: its first word is
 /// literally `set`, P1 removed no wrapper, no word comes right after a
-/// dropped parenthesis, and `set_may_move` reads every option as harmless.
+/// dropped parenthesis, and `set_may_move` reads it as setting nothing.
 /// Empty (no unit is) when no unit starts with `set`: that O(1) look at
 /// each unit's first word is covered by the caller's per-unit charge, and
-/// the rest is charged first (§8).
+/// the rest is charged first (§8). Used only for the `cd` follow check
+/// (round 6, finding 3).
 fn harmless_set_units(
     units: &[CommandUnit],
     budget: &mut ComputeBudget,
@@ -157,7 +163,11 @@ fn harmless_set_units(
                 budget.charge(u.argv.len() as u64)?;
                 !u.argv.iter().any(Word::after_paren)
             }
-            && matches!(set_may_move(&u.argv, 0, budget)?, CommandAt::Plain { .. });
+            && {
+                let mut sets = false;
+                let read = set_may_move(&u.argv, 0, &mut sets, budget)?;
+                matches!(read, CommandAt::Plain { .. }) && !sets
+            };
         out.push(harmless);
     }
     Ok(out)
@@ -269,6 +279,10 @@ struct ExecCtx<'a> {
     children_by_parent: &'a HashMap<Option<UnitIndex>, Vec<usize>>,
     pipeline_writers: &'a HashMap<PipelineId, UnitIndex>,
     subtree_writers: &'a [Option<UnitIndex>],
+    /// The same, read for the `cd` follow check only: a harmless `set` is
+    /// no writer there (round 6, finding 3). `subtree_writers` when no unit
+    /// is a harmless `set`.
+    cd_subtree_writers: &'a [Option<UnitIndex>],
     visited: &'a mut [bool],
     out: &'a mut ResolvedCallPaths,
     stopped_too_large: bool,
@@ -279,16 +293,20 @@ struct ExecCtx<'a> {
 /// `cwd_state` (so nested-shell `cd` never leaks back into the parent scope,
 /// while child units inherit the exact cwd their parent unit had when it ran,
 /// and child writers still propagate into `earlier_writer`; §5).
+/// `earlier_cd_writer` follows the same rules over `cd_subtree_writers`,
+/// and only the `cd` follow check reads it (round 6, finding 3).
 fn exec_unit_sequence(
     indices: &[usize],
     initial_cwd: CwdState,
     inherited_pipeline_taint: Option<UnitIndex>,
     earlier_writer: &mut Option<UnitIndex>,
+    earlier_cd_writer: &mut Option<UnitIndex>,
     ctx: &mut ExecCtx<'_>,
 ) {
     let mut cwd_state = initial_cwd;
     let mut active_pipeline: Option<PipelineId> = None;
     let mut active_pipeline_writer: Option<UnitIndex> = None;
+    let mut active_pipeline_cd_writer: Option<UnitIndex> = None;
     // The unit just before is a `cd` the model followed: it knows that `cd`
     // ran and succeeded (§5, D-201; M1-52 B3).
     let mut prev_cd_succeeded = false;
@@ -309,6 +327,9 @@ fn exec_unit_sequence(
         if unit.pipeline_id != active_pipeline {
             if let Some(pw) = active_pipeline_writer.take() {
                 earlier_writer.get_or_insert(pw);
+            }
+            if let Some(pw) = active_pipeline_cd_writer.take() {
+                earlier_cd_writer.get_or_insert(pw);
             }
             active_pipeline = unit.pipeline_id;
         }
@@ -1067,15 +1088,26 @@ fn exec_unit_sequence(
             }
             let child_entry_cwd = cwd_state.clone();
             let mut child_earlier_writer = *earlier_writer;
+            let mut child_earlier_cd_writer = *earlier_cd_writer;
             exec_unit_sequence(
                 children,
                 child_entry_cwd,
                 pipeline_taint,
                 &mut child_earlier_writer,
+                &mut child_earlier_cd_writer,
                 ctx,
             );
             if ctx.stopped_too_large || ctx.exhausted_err.is_some() || ctx.budget.is_exhausted() {
                 return;
+            }
+            if let Some(cw) = child_earlier_cd_writer
+                && earlier_cd_writer.is_none()
+            {
+                if unit.pipeline_id.is_some() {
+                    active_pipeline_cd_writer.get_or_insert(cw);
+                } else {
+                    *earlier_cd_writer = Some(cw);
+                }
             }
             // If a child inside a non-pipelined `-c` script wrote to disk, later
             // outer units run after that writer.
@@ -1135,7 +1167,7 @@ fn exec_unit_sequence(
                 let may_follow = certain_to_run
                     && !ctx.p1_unread
                     && !state_set_before
-                    && earlier_writer.is_none()
+                    && earlier_cd_writer.is_none()
                     && eff.is_none_or(|e| e.unread.is_empty());
                 cwd_state = if may_follow {
                     match next_cwd_after_cd(
@@ -1167,10 +1199,20 @@ fn exec_unit_sequence(
                 earlier_writer.get_or_insert(w);
             }
         }
+        if let Some(w) = ctx.cd_subtree_writers[idx] {
+            if unit.pipeline_id.is_some() {
+                active_pipeline_cd_writer.get_or_insert(w);
+            } else {
+                earlier_cd_writer.get_or_insert(w);
+            }
+        }
     }
 
     if let Some(pw) = active_pipeline_writer.take() {
         earlier_writer.get_or_insert(pw);
+    }
+    if let Some(pw) = active_pipeline_cd_writer.take() {
+        earlier_cd_writer.get_or_insert(pw);
     }
 }
 
@@ -1263,7 +1305,6 @@ pub(crate) fn resolve_command_targets_impl(
     let mut memo: Vec<Option<Option<UnitIndex>>> = vec![None; units.len()];
     let mut visiting: Vec<bool> = vec![false; units.len()];
     let mut subtree_writers: Vec<Option<UnitIndex>> = Vec::with_capacity(units.len());
-    let harmless_set = harmless_set_units(units, budget)?;
     for pos in 0..units.len() {
         let w = compute_subtree_writer(
             pos,
@@ -1272,10 +1313,41 @@ pub(crate) fn resolve_command_targets_impl(
             &children_by_parent,
             &mut memo,
             &mut visiting,
-            &harmless_set,
+            &[],
         );
         subtree_writers.push(w);
     }
+    // The second reading, for the `cd` follow check only: a harmless `set`
+    // is no writer there (round 6, finding 3). Without one it is the same
+    // as the first, so it is only computed (and charged) when a unit is.
+    let harmless_set = harmless_set_units(units, budget)?;
+    let cd_subtree_writers: Option<Vec<Option<UnitIndex>>> = if harmless_set.iter().any(|&h| h) {
+        budget.charge(units.len() as u64 + 1)?;
+        budget.charge_alloc(
+            units
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<Option<UnitIndex>>>() + 1),
+        )?;
+        let mut memo: Vec<Option<Option<UnitIndex>>> = vec![None; units.len()];
+        let mut visiting: Vec<bool> = vec![false; units.len()];
+        Some(
+            (0..units.len())
+                .map(|pos| {
+                    compute_subtree_writer(
+                        pos,
+                        units,
+                        effects,
+                        &children_by_parent,
+                        &mut memo,
+                        &mut visiting,
+                        &harmless_set,
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
 
     // Pre-scan pipelines so every stage of a pipeline containing a possible
     // writer — including stages BEFORE the writer — is tainted (§5, §10 row 21).
@@ -1290,6 +1362,7 @@ pub(crate) fn resolve_command_targets_impl(
 
     let mut visited = vec![false; units.len()];
     let mut earlier_writer: Option<UnitIndex> = None;
+    let mut earlier_cd_writer: Option<UnitIndex> = None;
 
     let top_level: Vec<usize> = children_by_parent.get(&None).cloned().unwrap_or_default();
 
@@ -1309,6 +1382,7 @@ pub(crate) fn resolve_command_targets_impl(
         children_by_parent: &children_by_parent,
         pipeline_writers: &pipeline_writers,
         subtree_writers: &subtree_writers,
+        cd_subtree_writers: cd_subtree_writers.as_deref().unwrap_or(&subtree_writers),
         visited: &mut visited,
         out: &mut out,
         stopped_too_large: false,
@@ -1320,6 +1394,7 @@ pub(crate) fn resolve_command_targets_impl(
         CwdState::Known(start_cwd.to_vec(), start_cwd.to_vec()),
         None,
         &mut earlier_writer,
+        &mut earlier_cd_writer,
         &mut ctx,
     );
 
@@ -1335,6 +1410,7 @@ pub(crate) fn resolve_command_targets_impl(
                 CwdState::Unknown,
                 None,
                 &mut earlier_writer,
+                &mut earlier_cd_writer,
                 &mut ctx,
             );
         }
@@ -1399,21 +1475,38 @@ fn source_is_dir_or_unknown(
     }
 }
 
-/// Command words that may move this shell's cwd, now or through a later
-/// word (folded, CR-19): the `cd` family and the builtins that run code in
-/// this shell (M1-52 round 2), and those that define what a later word runs
-/// or run code at a later point (`function`, `alias`, `trap`) (round 3,
-/// finding 4). Round 4, finding 3: zsh's `repeat` (`repeat 1 cd sub`) and
-/// `emulate` (`emulate zsh -c 'cd sub'`) run a later word in this shell;
-/// `setopt` and `unsetopt` may turn on `AUTO_CD` (a bare folder name then
-/// moves the cwd) or `NULL_GLOB` (a glob command word that matches nothing
-/// drops out, and the next word runs), as bash's `shopt` may turn on
-/// `nullglob`; `enable`, `disable` and `autoload` change what a later `cd`
-/// runs (`enable -n cd` and zsh's `disable cd` leave a `cd` that doesn't
-/// move this shell, which the model would otherwise follow).
+/// Command words that may move this shell's cwd themselves, or make a later
+/// word other than `cd` move it, within the model (folded, CR-19): the
+/// `cd` family and the builtins that run code in this shell (M1-52 round
+/// 2), and those that define what a later word runs or run code at a later
+/// point (`function`, `alias`, `trap`) (round 3, finding 4). Round 4,
+/// finding 3: zsh's `repeat` (`repeat 1 cd sub`) and `emulate` (`emulate
+/// zsh -c 'cd sub'`) run a later word in this shell; `setopt` and
+/// `unsetopt` may turn on `AUTO_CD` (a bare folder name then moves the cwd)
+/// or `NULL_GLOB`; `autoload` and zsh's `functions` can define a function
+/// `ls`, and `zmodload` can load a module that does. Round 6, finding 1:
+/// only these make the cwd unknown at once. `shopt`, `enable` and
+/// `disable` do only in the forms their readers name (`shopt_may_move`,
+/// `enable_may_move`); otherwise they, like the other state setters, only
+/// keep a later `cd` from being followed (`sets_state`).
 const MAY_MOVE_CWD: &[&str] = &[
-    "cd", "chdir", "pushd", "popd", "eval", "source", ".", "function", "alias", "trap", "repeat",
-    "emulate", "setopt", "unsetopt", "shopt", "enable", "disable", "autoload",
+    "cd",
+    "chdir",
+    "pushd",
+    "popd",
+    "eval",
+    "source",
+    ".",
+    "function",
+    "alias",
+    "trap",
+    "repeat",
+    "emulate",
+    "setopt",
+    "unsetopt",
+    "autoload",
+    "functions",
+    "zmodload",
 ];
 
 /// Command words that are resolved after expansion and run a later word as
@@ -1423,12 +1516,16 @@ const MAY_MOVE_CWD: &[&str] = &[
 /// -J`; round 4, finding 3).
 const GLOB_MAY_NAME_TOO: &[&str] = &["command", "builtin", "exec", "set", "noglob", "nocorrect"];
 
-/// `set` option letters that can't move the cwd or change what a later word
-/// runs, in bash and zsh alike (`-e` errexit, `-u` nounset, `-x` xtrace,
-/// `-v` verbose); `o` takes the next word as an option name. Any other
-/// letter (zsh's `-J` is `AUTO_CD`, `-G` is `NULL_GLOB`) is read as "may
-/// move" (round 4, finding 3).
+/// `set` option letters that set nothing that can redirect a `cd` or move
+/// the cwd, in bash and zsh alike (`-e` errexit, `-u` nounset, `-x` xtrace,
+/// `-v` verbose); `o` takes the next word as an option name (round 4,
+/// finding 3).
 const SET_SAFE_LETTERS: &[u8] = b"euxv";
+
+/// `set` option letters that can make a later word other than `cd` move
+/// the cwd: zsh's `-J` (`AUTO_CD`) and `-G` (`NULL_GLOB`). Every other
+/// letter only sets state (round 6, finding 1).
+const SET_MOVING_LETTERS: &[u8] = b"JG";
 
 /// `set -o` names that are safe for the same reason, folded (ASCII
 /// lowercase, `_` and `-` dropped, so zsh's `ERR_EXIT` is `errexit`).
@@ -1445,6 +1542,61 @@ const _: () = {
         k += 1;
     }
 };
+
+/// How an option name (`set -o`, `shopt`) reads, folded (ASCII lowercase,
+/// `_` and `-` dropped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionName {
+    /// One of `SET_SAFE_NAMES`: it sets nothing that matters here.
+    Safe,
+    /// It holds `autocd` or `nullglob` (`AUTO_CD`, `NULL_GLOB`,
+    /// `CSH_NULL_GLOB`, `noautocd`…): it may make a later word other than
+    /// `cd` move the cwd.
+    Moves,
+    /// Any other option: it sets state.
+    Other,
+}
+
+/// Reads an option name in one pass with no allocation (round 5 and 6,
+/// finding 5 and 1): the safe-name comparison folds into a fixed buffer, and
+/// each moving name is matched by a one-state matcher (neither `autocd` nor
+/// `nullglob` has a proper prefix that is also its suffix, so on a mismatch
+/// only the pattern's first byte can restart a match). The caller charged
+/// the bytes.
+fn read_option_name(b: &[u8]) -> OptionName {
+    const MOVING: [&[u8]; 2] = [b"autocd", b"nullglob"];
+    let mut buf = [0u8; SET_NAME_MAX];
+    let mut len = 0usize;
+    let mut fits = true;
+    let mut states = [0usize; 2];
+    for &raw in b {
+        if raw == b'_' || raw == b'-' {
+            continue;
+        }
+        let c = raw.to_ascii_lowercase();
+        if len < SET_NAME_MAX {
+            buf[len] = c;
+            len += 1;
+        } else {
+            fits = false;
+        }
+        for (state, pat) in states.iter_mut().zip(MOVING) {
+            if c == pat[*state] {
+                *state += 1;
+                if *state == pat.len() {
+                    return OptionName::Moves;
+                }
+            } else {
+                *state = usize::from(c == pat[0]);
+            }
+        }
+    }
+    if fits && SET_SAFE_NAMES.iter().any(|n| n.as_bytes() == &buf[..len]) {
+        OptionName::Safe
+    } else {
+        OptionName::Other
+    }
+}
 
 /// Words that come before a unit's command word without being it (folded):
 /// reserved words and `!` that open or continue a compound, zsh's `-`,
@@ -1471,32 +1623,32 @@ const BEFORE_COMMAND: &[&str] = &[
 const OPENS_BODY: &[&str] = &["{", "if", "while", "until", "for", "case", "select"];
 
 /// Whether `unit` may move this shell's cwd (§5: `cd` and "any other `cd`";
-/// D-201). Fail closed (M1-52 round 3, finding 4): false only when the
-/// unit's command word is a plain literal outside `MAY_MOVE_CWD`, and the
-/// unit defines no function.
+/// D-201), so the cwd is unknown after it unless it is a `cd` the model
+/// follows. Round 6, finding 1: true only for a form that can move the cwd
+/// itself, or make a later word other than `cd` move it, within the model.
+/// An unknown cwd drops every later relative hit, so it is no safe default
+/// for hard denies. A part outside the model is assumed to move nothing
+/// (D-204; contract §1's note), and a state setter that can't move the cwd
+/// only sets `sets_state`.
 /// - The command word comes after leading `NAME=value` assignments, the
 ///   words in `BEFORE_COMMAND`, and `time`, `builtin`, `command` or `exec`
 ///   with their options up to `--`. §4 wrappers were already removed by P1;
 ///   a `cd` behind one is caught here and then not followed by
 ///   `next_cwd_after_cd`.
-/// - A command word with live expansion (an unquoted or double-quoted `$`
-///   or backquote: `$X`, `cd${IFS}sub`, `$(echo cd)`): true. One with an
-///   unquoted glob: true when the glob may name a word of `MAY_MOVE_CWD`
-///   (`c?` may be `cd`; `c?t` and `/bin/ca*` can't be).
-/// - A command word in `MAY_MOVE_CWD`: true.
-/// - A function definition: an unquoted `{` after the command word
-///   (`f() { cd sub; }`), or, in a line where P1 saw parentheses
-///   (`p1_parens`, where `f()`, `f ( )` and a `case` arm's `a)` hide, each
-///   followed by a command), any later word that opens a body or is in
-///   `MAY_MOVE_CWD`, or that has live expansion other than a lone `$`
-///   (zsh's `f() cd sub`, `f() $X`). A lone `$` is the `$` of `$(…)`,
-///   whose own words are read here too (`$(echo cd)`). The definition makes
-///   the cwd unknown for the rest of the scope, so a later call (`f`) is
-///   covered too.
+/// - A command word in `MAY_MOVE_CWD`, an element assignment, and the
+///   forms of `set`, `shopt`, `enable`, `print`, `printf` and the assigning
+///   builtins that `command_at` names: true.
+/// - A command word with live expansion, an unquoted `{` or an unquoted
+///   glob is outside the model (§3): false, with `sets_state`.
+/// - A function definition (an unquoted `{` after the command word, or, in
+///   a line where P1 saw parentheses, a later word that opens a body or has
+///   live expansion) is outside the model too: false, with `sets_state`. A
+///   later word of `MAY_MOVE_CWD` in such a line counts only in a command
+///   position P1 marked (next item): `f() cd sub`, `f() { cd sub; }`; an
+///   unmarked one (`$(echo cd) sub`) only sets `sets_state`.
 /// - A word P1 read right after a parenthesis it dropped
 ///   (`Word::after_paren`) starts a command position, which is read like
-///   the first (`command_at`): `f() $(printf 'c%s' d) sub`, `b) $(printf
-///   'c%s' d) sub`, `a) FOO=1 cd sub`.
+///   the first (`command_at`): `a) FOO=1 cd sub`.
 ///
 /// zsh's `=cmd` runs the external program, in a child: false. A unit of
 /// nothing but assignments and prefixes runs no command: false. Every word
@@ -1537,19 +1689,29 @@ fn may_change_cwd(
         }
         budget.charge(w.len() as u64 + 1)?;
         let b = w.literal_bytes();
+        // a function definition (round 3, finding 4) is outside the model
+        // (§3: the dropped parentheses), so it is assumed to move nothing
+        // (D-204): it keeps a later `cd` from being followed, and leaves the
+        // cwd known (round 6, finding 1)
         if b == b"{" && w.is_all_unquoted() {
             *sets_state = true;
-            return Ok(true);
         }
         if p1_parens {
             if b != b"$" && has_live_expansion(w) {
                 *sets_state = true;
-                return Ok(true);
             }
             let folded = fold_command_word(w, folds, budget)?;
-            if OPENS_BODY.contains(&folded.as_str()) || MAY_MOVE_CWD.contains(&folded.as_str()) {
+            if OPENS_BODY.contains(&folded.as_str()) {
                 *sets_state = true;
-                return Ok(true);
+            }
+            // a word of `MAY_MOVE_CWD` here counts only where a dropped
+            // parenthesis put it in command position, which P1 marks (the
+            // `command_at` above, through `BEFORE_COMMAND`: `f() cd sub`,
+            // `f() { cd sub; }`, `f() if cd sub`, `a) cd sub`). An unmarked
+            // one is an argument, such as `cd` in `$(echo cd) sub`, whose
+            // command word is outside the model (D-204; round 6, finding 1)
+            if MAY_MOVE_CWD.contains(&folded.as_str()) {
+                *sets_state = true;
             }
         }
     }
@@ -1560,9 +1722,9 @@ fn may_change_cwd(
 /// functions, aliases, the command hash table, modules), any of which can
 /// redirect a later `cd`: `CDPATH`, zsh's `cdpath`, `options[autocd]`,
 /// `functions[cd]`, `aliases[cd]`, bash's `BASH_ALIASES[cd]` (round 4).
-/// Folded (CR-19). `MAY_MOVE_CWD` (`eval`, `source`, `alias`, `setopt`,
-/// `shopt`, `enable`…) counts too, `set` is read by `set_may_move`, and
-/// `printf` counts with an option (`printf -v CDPATH …`).
+/// Folded (CR-19). The names a command-word glob is matched against
+/// (`read_glob`) include them. Round 6, finding 1: how each is read is in
+/// `command_at`; most only set `sets_state`.
 const SETS_STATE: &[&str] = &[
     "export",
     "declare",
@@ -1588,6 +1750,46 @@ const SETS_STATE: &[&str] = &[
     // zsh's `print -v NAME …` assigns, `options[autocd]` and
     // `functions[ls]` among the names (round 5, finding 2)
     "print",
+    "shopt",
+    "enable",
+    "disable",
+];
+
+/// The builtins of `SETS_STATE` that assign to the names they are given
+/// (`export X=1`, `read X`, `getopts ab X`, `let X=1`): `assigns_may_move`
+/// reads their names (round 6, finding 1).
+const ASSIGNS: &[&str] = &[
+    "export",
+    "declare",
+    "typeset",
+    "local",
+    "readonly",
+    "integer",
+    "float",
+    "private",
+    "read",
+    "getopts",
+    "mapfile",
+    "readarray",
+    "vared",
+    "let",
+];
+
+/// The builtins of `ASSIGNS` whose `-f` flag reaches functions (`typeset
+/// -fu ls` autoloads a function `ls`): with it they may move the cwd.
+const ASSIGNS_FUNCTIONS: &[&str] = &["declare", "typeset", "local"];
+
+/// The names of the special hashes whose elements define what a later word
+/// runs or which options are on (zsh's `options`, `functions`, `aliases`,
+/// `galiases`, `saliases`; bash's `BASH_ALIASES`). Assigning one, or an
+/// element of any array or hash, may move the cwd (round 6, finding 1).
+const SPECIAL_HASHES: &[&str] = &[
+    "options",
+    "functions",
+    "aliases",
+    "galiases",
+    "saliases",
+    "BASH_ALIASES",
 ];
 
 /// `MAY_MOVE_CWD` words that change no state but the cwd and the directory
@@ -1598,11 +1800,10 @@ const MOVES_CWD_ONLY: &[&str] = &["cd", "chdir", "pushd", "popd"];
 /// What a command position of a unit runs, for `may_change_cwd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandAt {
-    /// It may move this shell's cwd: a word with live expansion, a glob that
-    /// may name `MAY_MOVE_CWD`, or a word of `MAY_MOVE_CWD`.
+    /// It may move this shell's cwd within the model (see `command_at`).
     MayMove,
-    /// A plain literal command outside `MAY_MOVE_CWD`, at argv index `at`.
-    /// `read_to` is the last index read (`at`, or past `set`'s arguments).
+    /// A command that can't, at argv index `at`. `read_to` is the last
+    /// index read (`at`, or past the arguments a reader looked at).
     Plain { at: usize, read_to: usize },
     /// Only assignments and prefixes up to the end of the unit.
     NoCommand,
@@ -1612,35 +1813,30 @@ enum CommandAt {
 /// `NAME=value` assignments, the words in `BEFORE_COMMAND`, and `time`,
 /// `builtin`, `command` or `exec` with their `-…` options up to `--`, then
 /// classifies the command word (see `may_change_cwd`). Every word read is
-/// charged first (§8). Round 4, finding 3:
-/// - An unquoted `{` in the command word (other than the reserved word `{`
-///   itself) is brace expansion, which may build `cd sub` (`{cd,sub}`):
-///   "may move".
-/// - An option word of `time`, `builtin`, `command` or `exec` with live
-///   expansion or an unquoted `{` may split into more words, a command among
-///   them (`command -$X` with `X='p cd sub'`): "may move".
-/// - A glob that may name `GLOB_MAY_NAME_TOO` counts as well as one that may
-///   name `MAY_MOVE_CWD`.
-/// - `set` is read with its arguments (`set_may_move`).
+/// charged first (§8).
 ///
-/// It also sets `sets_state` when this command position may set shell state
-/// that can redirect a later `cd` (round 4, after §3's rule for `HOME`: an
-/// earlier unit of the line that may set it makes the later use Unread).
-/// Fail closed: anything but a plain literal command outside `SETS_STATE`
-/// and `MAY_MOVE_CWD` (a followed `cd`, `pushd` and `popd` excepted, which
-/// change only what the model tracks) and outside `set`'s and `printf`'s
-/// setting forms. So an assignment (prefix or standalone, to any name), a
-/// command word with live expansion, an unquoted `{` or an unquoted glob,
-/// and the builtins of `SETS_STATE` all set it.
-///
-/// State that can make a later word other than `cd` move the cwd also makes
-/// this position "may move", so the cwd is unknown from the next unit on:
-/// zsh's `options[autocd]=on` (a bare folder name then moves the cwd),
-/// `functions[ls]='cd sub'` and `aliases[ls]=…` (`is_element_assignment`),
-/// and the builtins of `SETS_STATE` and `printf -v`, which may assign those
-/// elements (`read 'functions[ls]'`). A plain `NAME=value` sets only a
-/// variable (`CDPATH` among them), which can redirect a `cd` but runs no
-/// code: it sets `sets_state` and leaves the cwd known (`X=1; cat f`).
+/// Two answers, kept apart (round 6, finding 1):
+/// - `sets_state`: this position may set shell state that can redirect a
+///   later `cd` (round 4, after §3's rule for `HOME`), so no later `cd` is
+///   followed; the cwd stays known. Every state setter sets it: an
+///   assignment (prefix or standalone, to any name), the builtins of
+///   `SETS_STATE`, `MAY_MOVE_CWD` (but `cd`, `chdir`, `pushd` and `popd`,
+///   which change only what the model tracks), `set` with an option that
+///   isn't harmless, `printf -v` and `print -v`. A part outside the model
+///   (a command word with live expansion, an unquoted `{` or an unquoted
+///   glob; an option of `command` with live expansion) sets it too, which
+///   changes nothing, as P1's Unread part already stops every `cd`.
+/// - `MayMove`: this position may move the cwd itself, or make a later
+///   word other than `cd` move it, within the model, so the cwd is unknown
+///   from the next unit on. Only these: an element assignment (zsh's
+///   `options[autocd]=on`, `functions[ls]='cd sub'`); a word of
+///   `MAY_MOVE_CWD`; `set` with `-J`, `-G` or an `autocd`/`nullglob` name
+///   (`set_may_move`); `shopt -s` of one (`shopt_may_move`); `enable -f`
+///   (`enable_may_move`); and `print -v`, `printf -v` or an assigning
+///   builtin whose name has a `[`, a glob or an expansion, or is a special
+///   hash (`assigns_may_move`, `print_may_move`). A part outside the model
+///   is assumed to move nothing (D-204), so it never makes the cwd unknown
+///   on its own account.
 fn command_at(
     argv: &[Word],
     start: usize,
@@ -1667,18 +1863,17 @@ fn command_at(
             *sets_state = true;
             return Ok(CommandAt::MayMove);
         }
+        // a command word with live expansion, brace expansion or a glob
+        // pattern (not a lone `[` such as the `test` builtin) is outside
+        // the model (§3), so it is assumed to move nothing (D-204; round 6)
         let reserved_brace = w.literal_bytes() == b"{";
         if has_live_expansion(w) || (!reserved_brace && has_unquoted_brace(w)) {
             *sets_state = true;
-            return Ok(CommandAt::MayMove);
+            return Ok(CommandAt::Plain { at: i, read_to: i });
         }
-        // a glob pattern (not a lone `[` such as the `test` builtin) may
-        // expand to any command, a state-setting one among them
-        if let Some(may_name) = read_glob(w, budget)? {
+        if read_glob(w, budget)?.is_some() {
             *sets_state = true;
-            if may_name {
-                return Ok(CommandAt::MayMove);
-            }
+            return Ok(CommandAt::Plain { at: i, read_to: i });
         }
         let folded = fold_command_word(w, folds, budget)?;
         if BEFORE_COMMAND.contains(&folded.as_str()) {
@@ -1692,9 +1887,10 @@ fn command_at(
                 budget.charge((opt.len() as u64).saturating_mul(2) + 1)?;
                 let b = opt.literal_bytes();
                 if b.len() > 1 && b[0] == b'-' {
+                    // an option with live expansion or a brace is outside
+                    // the model: assumed to move nothing (D-204; round 6)
                     if has_live_expansion(opt) || has_unquoted_brace(opt) {
                         *sets_state = true;
-                        return Ok(CommandAt::MayMove);
                     }
                     i += 1;
                     if b == b"--" {
@@ -1706,42 +1902,262 @@ fn command_at(
             }
             continue;
         }
-        if MAY_MOVE_CWD.contains(&folded.as_str()) {
-            if !MOVES_CWD_ONLY.contains(&folded.as_str()) {
+        let name = folded.as_str();
+        if MAY_MOVE_CWD.contains(&name) {
+            if !MOVES_CWD_ONLY.contains(&name) {
                 *sets_state = true;
             }
             return Ok(CommandAt::MayMove);
         }
-        if folded == "set" {
-            let read = set_may_move(argv, i, budget)?;
-            if read == CommandAt::MayMove {
+        let read = match name {
+            "set" => set_may_move(argv, i, sets_state, budget)?,
+            "shopt" => shopt_may_move(argv, i, sets_state, budget)?,
+            "enable" | "disable" => enable_may_move(argv, i, name == "enable", sets_state, budget)?,
+            "print" | "printf" => print_may_move(argv, i, name == "print", sets_state, budget)?,
+            _ if ASSIGNS.contains(&name) => assigns_may_move(
+                argv,
+                i,
+                ASSIGNS_FUNCTIONS.contains(&name),
+                sets_state,
+                budget,
+            )?,
+            _ if SETS_STATE.contains(&name) => {
+                // `unset`, `unalias`, `unfunction`, `hash`, `unhash`: they
+                // remove or reset, which can redirect a later `cd` but
+                // can't make another word move the cwd
                 *sets_state = true;
+                CommandAt::Plain { at: i, read_to: i }
             }
-            return Ok(read);
-        }
-        if SETS_STATE.contains(&folded.as_str()) {
+            _ => CommandAt::Plain { at: i, read_to: i },
+        };
+        if read == CommandAt::MayMove {
             *sets_state = true;
-            return Ok(CommandAt::MayMove);
         }
-        if folded == "printf"
-            && let Some(first) = argv.get(i + 1)
-        {
-            // `printf -v NAME …` assigns; any option, or a first word that
-            // may become one, counts: live expansion, or an unquoted glob
-            // (`?v` matches a file `-v`; round 5, finding 2). Two passes,
-            // charged first.
-            budget.charge((first.len() as u64).saturating_mul(2) + 1)?;
-            let b = first.literal_bytes();
-            if (b.first() == Some(&b'-') && b != b"--")
-                || has_live_expansion(first)
-                || first.has_unquoted_glob()
-            {
-                *sets_state = true;
+        return Ok(read);
+    }
+}
+
+/// Whether an assigned name (the bytes and provenance of a word up to its
+/// first `=`, or the whole word) may make a later word other than `cd` move
+/// the cwd (round 6, finding 1): it has a `[` (an element of an array or
+/// hash: `functions[ls]`, `options[autocd]`), an unquoted glob character
+/// (it may expand to such a name), or live expansion, or it is one of
+/// `SPECIAL_HASHES`. The caller charged four passes over the bytes.
+fn assigned_name_may_move(bytes: &[u8], prov: &[ByteProvenance]) -> bool {
+    let end = bytes.iter().position(|&c| c == b'=').unwrap_or(bytes.len());
+    let (name, prov) = (&bytes[..end], &prov[..end.min(prov.len())]);
+    name.iter().zip(prov).any(|(&c, &p)| {
+        c == b'['
+            || (p == ByteProvenance::Unquoted && matches!(c, b'*' | b'?'))
+            || (matches!(c, b'$' | b'`')
+                && matches!(p, ByteProvenance::Unquoted | ByteProvenance::DoubleQuoted))
+    }) || SPECIAL_HASHES.iter().any(|h| h.as_bytes() == name)
+}
+
+/// Reads the arguments of an assigning builtin of `ASSIGNS` at `argv[at]`
+/// (round 6, finding 1). It always sets `sets_state`. "May move" when a
+/// name it may assign may make another word move the cwd
+/// (`assigned_name_may_move`: `read 'functions[ls]'`, `export
+/// 'options[autocd]=on'`), when an option word has an unquoted glob (its
+/// matches may hold such a name), or, for `declare`, `typeset` and
+/// `local`, when an option holds `f` (`typeset -fu ls`). Every word that
+/// isn't an option counts as a name, option arguments included (`read -p
+/// prompt`), which only over-reads. An option with live expansion is
+/// outside the model and assumed to change nothing (D-204). Stops before a
+/// word P1 marked as coming right after a parenthesis. Each word is charged
+/// before it is read (§8).
+fn assigns_may_move(
+    argv: &[Word],
+    at: usize,
+    function_flags: bool,
+    sets_state: &mut bool,
+    budget: &mut ComputeBudget,
+) -> Result<CommandAt, Exhausted> {
+    *sets_state = true;
+    let mut read_to = at;
+    let mut options_done = false;
+    for (k, a) in argv.iter().enumerate().skip(at + 1) {
+        if a.after_paren() {
+            break;
+        }
+        // up to five passes: glob, the option's letters, and the name's
+        // `=`, characters and comparison
+        budget.charge((a.len() as u64).saturating_mul(5) + 1)?;
+        read_to = k;
+        let b = a.literal_bytes();
+        if !options_done && b.len() > 1 && matches!(b[0], b'-' | b'+') {
+            if b == b"--" {
+                options_done = true;
+                continue;
+            }
+            if a.has_unquoted_glob() || (function_flags && b[1..].contains(&b'f')) {
                 return Ok(CommandAt::MayMove);
             }
+            continue;
         }
-        return Ok(CommandAt::Plain { at: i, read_to: i });
+        if assigned_name_may_move(b, a.provenance()) {
+            return Ok(CommandAt::MayMove);
+        }
     }
+    Ok(CommandAt::Plain { at, read_to })
+}
+
+/// Reads `print` (zsh) or `printf` at `argv[at]` (round 5, finding 2; round
+/// 6, finding 1). `printf -v NAME …` and zsh's `print -v NAME …` (also in a
+/// cluster, `print -rv NAME`, or attached, `-vNAME`) assign NAME: that sets
+/// `sets_state`, and "may move" when NAME may make another word move the
+/// cwd (`assigned_name_may_move`). An option word with an unquoted glob
+/// may expand to `-v` and its name both (`printf ?v …`, `print * on`): "may
+/// move". One with live expansion is outside the model and assumed to
+/// assign nothing (D-204); it sets `sets_state` only. `print` without `-v`
+/// sets nothing. Options end at `--`, `-` or the first word that isn't one
+/// (`printf` reads only its first word). Stops before a word P1 marked as
+/// coming right after a parenthesis; each word is charged before it is read
+/// (§8).
+fn print_may_move(
+    argv: &[Word],
+    at: usize,
+    is_print: bool,
+    sets_state: &mut bool,
+    budget: &mut ComputeBudget,
+) -> Result<CommandAt, Exhausted> {
+    let mut read_to = at;
+    let mut k = at + 1;
+    while let Some(a) = argv.get(k) {
+        if a.after_paren() {
+            break;
+        }
+        // three passes: glob, expansion, the letters
+        budget.charge((a.len() as u64).saturating_mul(3) + 1)?;
+        read_to = k;
+        if a.has_unquoted_glob() {
+            return Ok(CommandAt::MayMove);
+        }
+        if has_live_expansion(a) {
+            *sets_state = true;
+            break;
+        }
+        let b = a.literal_bytes();
+        if b.len() < 2 || b[0] != b'-' || b == b"--" {
+            break;
+        }
+        let v = if is_print {
+            b[1..].iter().position(|&c| c == b'v').map(|p| p + 1)
+        } else {
+            (b[1] == b'v').then_some(1)
+        };
+        let Some(v) = v else {
+            if !is_print {
+                // another `printf` option: an error, but set state anyway
+                *sets_state = true;
+                break;
+            }
+            k += 1;
+            continue;
+        };
+        *sets_state = true;
+        // the name: the rest of this word, or the next word
+        let named = if v + 1 < b.len() {
+            assigned_name_may_move(&b[v + 1..], &a.provenance()[v + 1..])
+        } else if let Some(n) = argv.get(k + 1).filter(|n| !n.after_paren()) {
+            budget.charge((n.len() as u64).saturating_mul(4) + 1)?;
+            read_to = k + 1;
+            assigned_name_may_move(n.literal_bytes(), n.provenance())
+        } else {
+            false
+        };
+        return Ok(if named {
+            CommandAt::MayMove
+        } else {
+            CommandAt::Plain { at, read_to }
+        });
+    }
+    Ok(CommandAt::Plain { at, read_to })
+}
+
+/// Reads bash's `shopt` at `argv[at]` (round 6, finding 1). It sets
+/// `sets_state` (`shopt -s cdable_vars` redirects a later `cd`). "May move"
+/// when it turns on (`-s`) an option whose name holds `autocd` or
+/// `nullglob` (`read_option_name`), and when an argument is dynamic, a glob,
+/// or an option letter other than `s`, `u`, `p`, `q` and `o`, whose effect
+/// the reading doesn't know. Stops before a word P1 marked as coming right
+/// after a parenthesis; each word is charged before it is read (§8).
+fn shopt_may_move(
+    argv: &[Word],
+    at: usize,
+    sets_state: &mut bool,
+    budget: &mut ComputeBudget,
+) -> Result<CommandAt, Exhausted> {
+    *sets_state = true;
+    let mut read_to = at;
+    let mut turns_on = false;
+    let mut moving_name = false;
+    for (k, a) in argv.iter().enumerate().skip(at + 1) {
+        if a.after_paren() {
+            break;
+        }
+        // four passes: expansion, brace, glob, the letters or the name
+        budget.charge((a.len() as u64).saturating_mul(4) + 1)?;
+        read_to = k;
+        if has_live_expansion(a) || has_unquoted_brace(a) || a.has_unquoted_glob() {
+            return Ok(CommandAt::MayMove);
+        }
+        let b = a.literal_bytes();
+        if b.len() > 1 && b[0] == b'-' {
+            for &c in &b[1..] {
+                match c {
+                    b's' => turns_on = true,
+                    b'u' | b'p' | b'q' | b'o' => {}
+                    _ => return Ok(CommandAt::MayMove),
+                }
+            }
+        } else if read_option_name(b) == OptionName::Moves {
+            moving_name = true;
+        }
+    }
+    Ok(if turns_on && moving_name {
+        CommandAt::MayMove
+    } else {
+        CommandAt::Plain { at, read_to }
+    })
+}
+
+/// Reads `enable` or `disable` at `argv[at]` (round 6, finding 1). Both set
+/// `sets_state`: `enable -n cd` and zsh's `disable cd` leave a `cd` that
+/// doesn't move this shell, so a later `cd` isn't followed. "May move" for
+/// `enable` with an option holding `f` (bash loads a builtin from a shared
+/// object; zsh re-enables functions) or with an unquoted glob in an option
+/// word. Options end at the first word that isn't one. Stops before a word
+/// P1 marked as coming right after a parenthesis; each word is charged
+/// before it is read (§8).
+fn enable_may_move(
+    argv: &[Word],
+    at: usize,
+    is_enable: bool,
+    sets_state: &mut bool,
+    budget: &mut ComputeBudget,
+) -> Result<CommandAt, Exhausted> {
+    *sets_state = true;
+    let mut read_to = at;
+    for (k, a) in argv.iter().enumerate().skip(at + 1) {
+        if a.after_paren() {
+            break;
+        }
+        // two passes: glob, the letters
+        budget.charge((a.len() as u64).saturating_mul(2) + 1)?;
+        read_to = k;
+        let b = a.literal_bytes();
+        if is_enable && a.has_unquoted_glob() {
+            return Ok(CommandAt::MayMove);
+        }
+        if b.len() < 2 || b[0] != b'-' || b == b"--" {
+            break;
+        }
+        if is_enable && b[1..].contains(&b'f') {
+            return Ok(CommandAt::MayMove);
+        }
+    }
+    Ok(CommandAt::Plain { at, read_to })
 }
 
 /// `NAME[subscript]=value` or `NAME[subscript]+=value`: an assignment to an
@@ -1761,21 +2177,28 @@ fn is_element_assignment(b: &[u8]) -> bool {
     b[name_len..].windows(2).any(|p| p == b"]=" || p == b"]+")
 }
 
-/// Reads the arguments of `set` at `argv[at]` (round 4, finding 3): zsh's
-/// `set -J` and `set -o autocd` turn on `AUTO_CD` (a bare folder name then
-/// moves the cwd), `set -G` turns on `NULL_GLOB`. Fail closed: "may move"
-/// unless every option before `--` is a cluster of `SET_SAFE_LETTERS`
-/// (`-e`, `-euo pipefail`, `+x`) whose `o` names are in `SET_SAFE_NAMES`.
-/// A word that doesn't start with `-` or `+` is a positional parameter,
-/// harmless; so is everything after `--`, which isn't read. A word with
-/// live expansion, an unquoted `{` or an unquoted glob before `--` may
-/// become any option: "may move". A lone `-` or `+` is read as "may move"
-/// too. The reading stops before a word P1 marked as coming right after a
-/// parenthesis, which `may_change_cwd` reads as a command position. Every
-/// word is charged before it is read (§8).
+/// Reads the arguments of `set` at `argv[at]` (round 4, finding 3; round 6,
+/// finding 1). Two answers:
+/// - "May move" when an option may make a later word other than `cd` move
+///   the cwd: zsh's `-J` (`AUTO_CD`: a bare folder name then moves the cwd)
+///   or `-G` (`NULL_GLOB`), or a `-o` name holding `autocd` or `nullglob`
+///   (`read_option_name`). An option word, or a `-o` name, with live
+///   expansion, an unquoted `{` or an unquoted glob may become any of
+///   them: "may move" too.
+/// - Otherwise `sets_state` when any option isn't harmless: a letter
+///   outside `SET_SAFE_LETTERS`, a `-o` name outside `SET_SAFE_NAMES`, or a
+///   lone `-` or `+`. `set -e`, `set -euo pipefail` and `set +x` set
+///   nothing.
+///
+/// Options end at `--`, at a lone `-` or `+`, and at the first positional
+/// parameter (`set foo -J` sets `$1` and `$2`, no option); positional
+/// parameters are harmless. The reading stops before a word P1 marked as
+/// coming right after a parenthesis, which `may_change_cwd` reads as a
+/// command position. Every word is charged before it is read (§8).
 fn set_may_move(
     argv: &[Word],
     at: usize,
+    sets_state: &mut bool,
     budget: &mut ComputeBudget,
 ) -> Result<CommandAt, Exhausted> {
     let mut read_to = at;
@@ -1787,47 +2210,53 @@ fn set_may_move(
         // up to four passes over the word: expansion, brace, glob, name
         budget.charge((a.len() as u64).saturating_mul(4) + 1)?;
         read_to = k;
-        if has_live_expansion(a) || has_unquoted_brace(a) || a.has_unquoted_glob() {
-            return Ok(CommandAt::MayMove);
-        }
         let b = a.literal_bytes();
+        let dynamic = has_live_expansion(a) || has_unquoted_brace(a) || a.has_unquoted_glob();
         if names_due > 0 {
             names_due -= 1;
-            // folded into a fixed buffer, no allocation (round 5, finding
-            // 5): the longest safe name, `pipefail`, has 8 bytes, so a
-            // longer folded name is no safe one
-            let mut name = [0u8; SET_NAME_MAX];
-            let mut len = 0usize;
-            for &c in b {
-                if c == b'_' || c == b'-' {
-                    continue;
-                }
-                if len == SET_NAME_MAX {
+            if dynamic {
+                *sets_state = true;
+                return Ok(CommandAt::MayMove);
+            }
+            match read_option_name(b) {
+                OptionName::Safe => {}
+                OptionName::Moves => {
+                    *sets_state = true;
                     return Ok(CommandAt::MayMove);
                 }
-                name[len] = c.to_ascii_lowercase();
-                len += 1;
-            }
-            if !SET_SAFE_NAMES.iter().any(|n| n.as_bytes() == &name[..len]) {
-                return Ok(CommandAt::MayMove);
+                OptionName::Other => *sets_state = true,
             }
             continue;
         }
         match b.first() {
+            Some(b'-' | b'+') if dynamic => {
+                *sets_state = true;
+                return Ok(CommandAt::MayMove);
+            }
             Some(b'-') if b == b"--" => break,
+            Some(b'-' | b'+') if b.len() == 1 => {
+                *sets_state = true;
+                break;
+            }
             Some(b'-' | b'+') => {
-                if b.len() == 1 {
-                    return Ok(CommandAt::MayMove);
-                }
                 for &c in &b[1..] {
                     if c == b'o' {
                         names_due += 1;
-                    } else if !SET_SAFE_LETTERS.contains(&c) {
+                    } else if SET_MOVING_LETTERS.contains(&c) {
+                        *sets_state = true;
                         return Ok(CommandAt::MayMove);
+                    } else if !SET_SAFE_LETTERS.contains(&c) {
+                        *sets_state = true;
                     }
                 }
             }
-            _ => {}
+            // a positional parameter ends the options; one with live
+            // expansion may become an option: "may move"
+            _ if dynamic => {
+                *sets_state = true;
+                return Ok(CommandAt::MayMove);
+            }
+            _ => break,
         }
     }
     Ok(CommandAt::Plain { at, read_to })
@@ -2131,6 +2560,9 @@ fn next_cwd_after_cd(
     };
     let word = &unit.argv[idx];
     let bytes = word.literal_bytes();
+    // the two scans below (glob, `..` components), charged before they
+    // run; the loop above charged one (§8; round 6, finding 4)
+    budget.charge((bytes.len() as u64).saturating_mul(2) + 1)?;
     // An operand that starts with `-` or `+` is not followed, after `--`
     // too: `-` is `$OLDPWD`, and `+N` / `-N` pick zsh's directory stack
     // (`cd +0` stays put even when `./+0` exists) (M1-52 round 3, finding 3)
@@ -2192,6 +2624,9 @@ fn dir_enterable(
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
     let sep = usize::from(dir.last() != Some(&b'/'));
+    // the copy below, compute and allocation, charged first (§8; round 6,
+    // finding 4)
+    budget.charge((dir.len() + sep + 1) as u64)?;
     budget.charge_alloc(dir.len() + sep + 1)?;
     let mut enter = Vec::with_capacity(dir.len() + sep + 1);
     enter.extend_from_slice(dir);

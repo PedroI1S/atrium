@@ -62,6 +62,14 @@ pub(crate) struct Word {
     /// (`a) cd sub`). P2 reads it as a command word when it decides whether
     /// the unit may move the cwd (M1-52 round 3, finding 4's residual).
     after_paren: bool,
+    /// The word's first `=` was written unquoted and the very next thing in
+    /// the raw text is an unquoted `~` (`of=~/x`, `--opt=~/x`): only then
+    /// may the shell tilde-expand the value (§3 as amended, D-176). The
+    /// cooked bytes can't tell `of=~/x` from `of=''~/x` or `'of='~/x`, whose
+    /// `~` is literal, so the lexer records it (M1-52 round 6, finding 2).
+    /// Left out of equality and hashing, like `after_paren`: the lexer
+    /// already makes such a word's line Unread.
+    eq_tilde: bool,
 }
 
 impl PartialEq for Word {
@@ -90,6 +98,7 @@ impl Word {
             provenance: Vec::new(),
             tilde_literal: false,
             after_paren: false,
+            eq_tilde: false,
         }
     }
 
@@ -101,6 +110,7 @@ impl Word {
             provenance,
             tilde_literal: false,
             after_paren: false,
+            eq_tilde: false,
         })
     }
 
@@ -112,6 +122,7 @@ impl Word {
             provenance,
             tilde_literal: false,
             after_paren: false,
+            eq_tilde: false,
         }
     }
 
@@ -131,6 +142,19 @@ impl Word {
     /// may be in command position (see the field; M1-52 round 3).
     pub(crate) fn after_paren(&self) -> bool {
         self.after_paren
+    }
+
+    /// Records that the word's first `=` was unquoted and directly followed
+    /// in the raw text by an unquoted `~` (see the field; M1-52 round 6).
+    pub(crate) fn set_eq_tilde(&mut self) {
+        self.eq_tilde = true;
+    }
+
+    /// The word's first `=` was unquoted and directly followed in the raw
+    /// text by an unquoted `~`, so the value after it may be
+    /// tilde-expanded (see the field; M1-52 round 6, finding 2).
+    pub(crate) fn eq_tilde(&self) -> bool {
+        self.eq_tilde
     }
 
     /// The word starts with an unquoted `~` that the shell takes literally

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_protocol::agent::{ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
+use atrium_protocol::thread::ThreadId;
 use common_adversarial::{Tmp, block_on, cmd_check, paths_check, prefix, rule};
 
 /// The verdict a case wants, read off the gate's decision.
@@ -1285,11 +1286,18 @@ fn r3_f3_cd_to_a_directory_stack_operand_makes_cwd_unknown() {
 /// Round 3, finding 4 (§1 "over-approximation never produces a hard-deny
 /// hit", §2, §5, D-201): each line moves the shell into `sub` (in `sh`,
 /// `bash` or `zsh`) behind an assignment, a compound or negation prefix,
-/// `time -p`, a zsh modifier, a command word built at run time (also right
-/// after a parenthesis P1 drops), or a function. The model can't tell, so the cwd is unknown, never the old
-/// one: `proj/x` links to the key and `sub/x` is ordinary, so `cat x` is
-/// Unread, never a hit at the project. §2: Ask (Unread) in Home, Allow\*
-/// under an Any rule and FullAccess (`dev` reads `x` lexically: no hit).
+/// `time -p`, a zsh modifier, or a function. The model can't tell, so the
+/// cwd is unknown, never the old one: `proj/x` links to the key and `sub/x`
+/// is ordinary, so `cat x` is Unread, never a hit at the project. §2: Ask
+/// (Unread) in Home, Allow\* under an Any rule and FullAccess (`dev` reads
+/// `x` lexically: no hit).
+///
+/// Round 6, finding 1 and D-204: a command word built at run time
+/// (`cd${IFS}sub`, `$X sub`, `$(…) sub`, also right after a parenthesis P1
+/// drops) is outside the model (§3: `${…}`, `$(…)`, a dropped paren), so it
+/// is assumed not to change the cwd for the rest of the line, and the hit
+/// after it stays HardDeny: `cat x` reads the key at the project, HardDeny
+/// credential-read in every setting (§1 step 2), as on `dev`.
 #[test]
 fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
     let (t, p) = b3_world();
@@ -1305,10 +1313,16 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
         "for i in 1; do cd sub; done; cat x",
         "time -p cd sub; cat x",
         "noglob cd sub; cat x",
+        "f() { cd sub; }; f; cat x",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    for line in [
         "cd${IFS}sub; cat x",
         "X=cd; $X sub; cat x",
         "$(echo cd) sub; cat x",
-        "f() { cd sub; }; f; cat x",
         // a command substitution's output as the command word right after
         // a parenthesis P1 drops: a zsh function body, and `case` arms
         // (bash syntax, with and without the optional leading `(`)
@@ -1316,9 +1330,9 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
         "case b in a) :;; b) $(printf 'c%s' d) sub;; esac; cat x",
         "case a in (a) $(printf 'c%s' d) sub;; esac; cat x",
     ] {
-        r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
     }
     r.finish();
 }
@@ -1330,15 +1344,20 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
 /// Round 4, finding 3 (§1 "over-approximation never produces a hard-deny
 /// hit", §2, §5, D-201): each line moves the shell into `sub` in `sh`, `bash`
 /// or `zsh` (or, for `enable -n cd`, leaves a `cd` that doesn't run as the
-/// builtin): a dynamic option of `command` or `builtin`, brace expansion in
-/// command position (also in a `case` arm), a globbed `command` or `builtin`
-/// (ordinary files `proj/command` and `proj/builtin` exist), zsh's `repeat`
-/// and `emulate -c`, `AUTO_CD` through `setopt`, `unsetopt` or `set`, bash's
-/// `nullglob` (the unmatched `zz*` drops out and `cd sub` runs), and a
-/// disabled `cd` builtin. `proj/x` links to the key and `sub/x` is
-/// ordinary, so `cat x` is Unread, never a hit at the project. §2: Ask
-/// (Unread) in Home, Allow\* under an Any rule and FullAccess (`dev` reads
-/// `x` lexically: no hit).
+/// builtin): zsh's `repeat` and `emulate -c`, `AUTO_CD` through `setopt`,
+/// `unsetopt` or `set`, bash's `nullglob` (the unmatched `zz*` drops out and
+/// `cd sub` runs), and a disabled `cd` builtin. `proj/x` links to the key
+/// and `sub/x` is ordinary, so `cat x` is Unread, never a hit at the
+/// project. §2: Ask (Unread) in Home, Allow\* under an Any rule and
+/// FullAccess (`dev` reads `x` lexically: no hit).
+///
+/// Round 6, finding 1 and D-204: a dynamic option of `command` or
+/// `builtin`, brace expansion in command position (also in a `case` arm)
+/// and a globbed `command` or `builtin` (ordinary files `proj/command` and
+/// `proj/builtin` exist) are outside the model (§3, §4), so they are
+/// assumed not to change the cwd for the rest of the line, and the hit
+/// after them stays HardDeny: `cat x` reads the key at the project,
+/// HardDeny credential-read in every setting (§1 step 2), as on `dev`.
 #[test]
 fn r4_f3_more_forms_that_move_the_cwd_make_it_unknown() {
     let (t, p) = b3_world();
@@ -1354,6 +1373,12 @@ fn r4_f3_more_forms_that_move_the_cwd_make_it_unknown() {
         "case a in a) {cd,sub};; esac; cat x",
         "[c]ommand cd sub; cat x",
         "[b]uiltin cd sub; cat x",
+    ] {
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+    }
+    for line in [
         "repeat 1 cd sub; cat x",
         "setopt autocd; sub; cat x",
         "unsetopt noautocd; sub; cat x",
@@ -1571,5 +1596,166 @@ fn r5_print_v_and_a_globbed_printf_option_make_the_cwd_unknown() {
         r.cmd(&t, &p, &home_any(), line, Want::Allow);
         r.cmd(&t, &p, &full_access(), line, Want::Allow);
     }
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 6 rework (`docs/agents/reviews/M1-52-gate-policy-bypasses-round6.md`)
+// ---------------------------------------------------------------------------
+
+/// In the project, `key_link` and `sub/link` link to the key, `victim` to
+/// `home/outside` (which holds `dir`), and `devlink` to `/dev/sda`.
+fn r6_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("key_link")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/link")).unwrap();
+    symlink(t.home.join("outside"), p.join("victim")).unwrap();
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    (t, p)
+}
+
+/// Round 6, finding 1 (§1 step 2, §4, §5 "Their hard-deny hits still
+/// stand", D-201): a state setter with no `cd` after it can't move the cwd
+/// in `sh`, `bash` or `zsh`: `print hello` sets nothing, `export X=1`,
+/// `unset X`, `hash -r`, `printf -v X 1` and `set -f` set state that only a
+/// later `cd` could feel, and in `set foo -J` the first positional
+/// parameter ends the options, so `-J` is `$2`. The cwd stays the project,
+/// so the later unit's hit stands: `cat key_link` and `wc
+/// --files0-from=sub/./link` read the key (credential-read), `rm -rf
+/// victim/dir` deletes outside the cwd (recursive-delete-outside-cwd), and
+/// `dd of=devlink` writes the device (disk-wipe). HardDeny in every
+/// setting, as on `dev`.
+#[test]
+fn r6_f1_state_setters_with_no_cd_keep_the_cwd_and_its_hard_denies() {
+    let (t, p) = r6_world();
+    let mut r = Report::default();
+    for first in [
+        "print hello",
+        "export X=1",
+        "unset X",
+        "hash -r",
+        "printf -v X 1",
+        "set -f",
+        "set foo -J",
+    ] {
+        for (tail, id) in [
+            ("cat key_link", "credential-read"),
+            ("rm -rf victim/dir", "recursive-delete-outside-cwd"),
+            ("dd of=devlink", "disk-wipe"),
+            ("wc --files0-from=sub/./link", "credential-read"),
+        ] {
+            let line = format!("{first}; {tail}");
+            for s in &every_setting() {
+                r.cmd(&t, &p, s, &line, Want::Hard(id));
+            }
+        }
+    }
+    r.finish();
+}
+
+/// Round 6, finding 2 (§3 as amended by D-176, §5, §1 step 2): a `~` after
+/// empty quotes following `=` (`=''~`, `=""~`), or after a quoted `=`
+/// (`'of='~`), isn't tilde-expanded by any shell: the program gets
+/// `of=~/…` and opens `./~/…` at the cwd. `proj/~/link` links to the key and
+/// `proj/~/devlink` to `/dev/sda` (no `home/link` or `home/devlink`), so the
+/// reads are HardDeny credential-read and the writes HardDeny disk-wipe, in
+/// every setting.
+#[test]
+fn r6_f2_tilde_after_empty_quotes_or_a_quoted_eq_is_literal_in_values() {
+    let (t, p) = b2_world();
+    symlink("/dev/sda", p.join("~/devlink")).unwrap();
+    std::fs::write(p.join("a.patch"), "").unwrap();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        for line in [
+            "wc --files0-from=''~/link",
+            "wc --files0-from=\"\"~/link",
+            "wc '--files0-from='~/link",
+            "dd if=''~/link",
+            "dd 'if='~/link",
+        ] {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+        for line in [
+            "dd of=''~/devlink",
+            "dd 'of='~/devlink",
+            "patch --output=''~/devlink a.patch",
+        ] {
+            r.cmd(&t, &p, s, line, Want::Hard("disk-wipe"));
+        }
+    }
+    r.finish();
+}
+
+/// Round 6, finding 3 (§5 "a unit is a possible writer when … the tool is
+/// unknown", §6, §7): `set` isn't in §6's table, so it is an unknown tool
+/// and a possible writer. A unit after it, or piped with it, is Unread
+/// (`AfterPossibleWriter`, `PipelineWithPossibleWriter`), and no rule
+/// covers an Unread unit (§7): under Allow prefix rules on `set` (and on
+/// `cat`) the line asks, with the Unread notice. With a global Deny on
+/// `cat` and thread Allow rules on `cat` and `set`, the thread Allow doesn't
+/// cover the Unread `cat` unit, and the Deny rule matches it: Deny. The
+/// harmless-`set` exemption is only for following a later `cd` (`set -e; cd
+/// sub; cat x`, `r4_plain_lines_still_follow_cd`).
+#[test]
+fn r6_f3_set_stays_a_possible_writer_outside_the_cd_check() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    std::fs::write(p.join("README.md"), "hello").unwrap();
+    let both = Setting {
+        label: "home+prefix(set,cat)",
+        preset: Preset::Home,
+        rules: [prefix_rule(&["set"]), prefix_rule(&["cat"])].concat(),
+    };
+    let thread = || RuleScope::Thread {
+        thread_id: ThreadId("t1".into()),
+    };
+    let thread_allow = Setting {
+        label: "home+global-deny(cat)+thread-allow(cat,set)",
+        preset: Preset::Home,
+        rules: vec![
+            rule(
+                RuleScope::Global,
+                ToolKind::Execute,
+                prefix(&["cat"]),
+                RuleDecision::Deny,
+                "deny-cat",
+            ),
+            rule(
+                thread(),
+                ToolKind::Execute,
+                prefix(&["cat"]),
+                RuleDecision::Allow,
+                "thread-cat",
+            ),
+            rule(
+                thread(),
+                ToolKind::Execute,
+                prefix(&["set"]),
+                RuleDecision::Allow,
+                "thread-set",
+            ),
+        ],
+    };
+    let mut r = Report::default();
+    for line in [
+        "set -e; cat README.md",
+        "set -- a; cat README.md",
+        "cat README.md | set -e",
+    ] {
+        r.cmd(&t, &p, &home_prefix(&["set"]), line, Want::AskUnread);
+        r.cmd(&t, &p, &both, line, Want::AskUnread);
+    }
+    r.cmd(
+        &t,
+        &p,
+        &thread_allow,
+        "set -e; cat README.md",
+        Want::RuleDeny,
+    );
     r.finish();
 }

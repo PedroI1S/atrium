@@ -1293,8 +1293,15 @@ fn resolve_kv_hard_deny_aliases(
             // is literal unless it was written unquoted (then the home
             // reading, see above): never test the raw bytes.
             let mut value = crate::policy::v4::tools::slice_word_budgeted(w, eq + 1, budget)?;
+            // The raw text decides (round 6, finding 2): the `=` written
+            // unquoted and the `~` right after it in the raw text, not after
+            // empty quotes (`of=''~/x`) or a quoted `=` (`'of='~/x`). The
+            // first `=` being unquoted makes it the first unquoted one, the
+            // one `Word::eq_tilde` speaks of.
             let home_tilde = val.first() == Some(&b'~')
-                && w.provenance().get(eq + 1) == Some(&ByteProvenance::Unquoted);
+                && w.provenance().get(eq) == Some(&ByteProvenance::Unquoted)
+                && w.provenance().get(eq + 1) == Some(&ByteProvenance::Unquoted)
+                && w.eq_tilde();
             value.set_tilde_literal(!home_tilde);
             // The working directory is P2's, recorded where it resolved
             // the unit (P5 round 4; review 3, finding 8; M1-52 B2). A unit
@@ -1332,8 +1339,12 @@ fn resolve_kv_hard_deny_aliases(
                 // §1 step 4: a multiply-linked regular file named directly
                 // (round 1, finding 5)
                 *multiply_linked_file |= *multiply_linked;
-                budget.charge_alloc(canonical.len() + 48)?;
-                value_paths.push((u.index, argv_index, canonical.clone()));
+                // the clone's copy and allocation, then the vector's growth,
+                // each charged first (§8; M1-52 round 6, finding 4)
+                budget.charge(canonical.len() as u64 + 1)?;
+                budget.charge_alloc(canonical.len())?;
+                let copy = canonical.clone();
+                push_vec_charged(value_paths, (u.index, argv_index, copy), budget)?;
             }
             let mut found: Vec<PartResult> = Vec::new();
             push_target_records(

@@ -863,6 +863,20 @@ impl PendingUnit {
     }
 }
 
+/// The raw token just before the one `read_word` reads next (M1-52 round 6,
+/// finding 2): an unquoted `=` or `:` lets a `~` after it be
+/// tilde-expanded, and the word's first unquoted `=` also tells whether
+/// its value may be (`Word::eq_tilde`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevRaw {
+    /// Any other token, quotes and escapes included (even empty ones).
+    Other,
+    /// The word's first unquoted `=` (not its first byte).
+    FirstEq,
+    /// An unquoted `:`, or another unquoted `=`.
+    EqOrColon,
+}
+
 struct ReadWordOutcome {
     word: Word,
     /// True iff the token consisted purely of unquoted ASCII digits (no
@@ -1180,11 +1194,19 @@ fn read_word(
     // the reading is recorded on the word.
     let mut tilde_prefix_open = false;
     let mut tilde_literal = false;
+    // M1-52 round 6, finding 2: what the raw token just before the current
+    // one was. A `~` may be tilde-expanded only right after an unquoted `=`
+    // or `:` in the raw text; quotes that produce no bytes (`=''~`) or a
+    // quoted `=` (`'of='~`) leave the cooked word's last byte an `=`, but the
+    // shell reads that `~` literally. Reset by every other token.
+    let mut prev_raw = PrevRaw::Other;
+    let mut eq_tilde = false;
 
     while let Some(b) = scanner.peek() {
         if is_word_boundary(b) {
             break;
         }
+        let prev = std::mem::replace(&mut prev_raw, PrevRaw::Other);
         if tilde_prefix_open && b == b'/' {
             tilde_prefix_open = false;
             tilde_literal = contained_quoting;
@@ -1239,12 +1261,18 @@ fn read_word(
                             push_unread(scanner, sink, UnreadReason::UnsupportedTildeForm)?;
                         }
                     }
-                } else if matches!(word.bytes.last(), Some(b'=' | b':')) {
+                } else if prev != PrevRaw::Other {
                     // §3 as amended (§11 item 16, D-176): a `~` right after
                     // `=` or `:` may be tilde-expanded (`a=~/x`,
                     // `--opt=~/x`, `PATH=x:~/bin`), so the line is outside
                     // the model. Elsewhere in a word `~` is a literal byte,
-                    // as bash and zsh read it (`HEAD~1`, `a~b`).
+                    // as bash and zsh read it (`HEAD~1`, `a~b`), and so is
+                    // a `~` after empty quotes or a quoted `=` (`of=''~/x`,
+                    // `'of='~/x`): "right after" is in the raw text (round
+                    // 6, finding 2).
+                    if prev == PrevRaw::FirstEq {
+                        eq_tilde = true;
+                    }
                     push_unread(
                         scanner,
                         sink,
@@ -1269,6 +1297,8 @@ fn read_word(
                     )?;
                 } else if !seen_first_unquoted_eq {
                     seen_first_unquoted_eq = true;
+                    // the word's first unquoted `=` (round 6, finding 2)
+                    prev_raw = PrevRaw::FirstEq;
                     if assign_prefix.is_valid_before_eq() {
                         let name_end = if assign_prefix == AssignPrefix::ValidNamePlus {
                             word.bytes.len() - 1
@@ -1278,6 +1308,10 @@ fn read_word(
                         assignment_name_end = Some(name_end);
                     }
                     assign_prefix = AssignPrefix::Invalid;
+                }
+                if prev_raw == PrevRaw::Other {
+                    // a word-initial or later unquoted `=`
+                    prev_raw = PrevRaw::EqOrColon;
                 }
                 scanner.push_word_byte(&mut word, b'=', ByteProvenance::Unquoted)?;
             }
@@ -1425,6 +1459,9 @@ fn read_word(
                     all_unquoted_digits = false;
                 }
                 assign_prefix.advance_unquoted_byte(c);
+                if c == b':' {
+                    prev_raw = PrevRaw::EqOrColon;
+                }
                 scanner.next_byte()?;
                 scanner.push_word_byte(&mut word, c, ByteProvenance::Unquoted)?;
             }
@@ -1467,6 +1504,9 @@ fn read_word(
     let is_digits = started && all_unquoted_digits && !word.is_empty();
     let mut rw = ReadWordOutcome::from_builder(word);
     rw.word.set_tilde_literal(tilde_literal);
+    if eq_tilde {
+        rw.word.set_eq_tilde();
+    }
     rw.all_unquoted_digits = is_digits;
     rw.digits_value = digits_value;
     rw.contained_quoting = contained_quoting;

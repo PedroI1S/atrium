@@ -345,6 +345,57 @@ fn m1_52_b1_tilde_after_or_in_quotes_is_literal() {
     assert!(target.has_literal_unquoted_tilde());
 }
 
+/// M1-52 round 6, finding 2 (§3 as amended by D-176): a `~` may be
+/// tilde-expanded only right after an unquoted `=` or `:` in the raw text.
+/// After empty quotes (`=''~`, `=""~`, `:''~`) or a quoted `=` (`'of='~`,
+/// `"of="~`) no shell expands it: it is a literal byte inside the model (no
+/// Unread), and the word doesn't carry `eq_tilde`, so the value isn't read
+/// as `$HOME`. A raw `of=~/x` keeps its reading: Unread, with `eq_tilde`
+/// (the first unquoted `=` right before an unquoted `~`); a raw `:~` after
+/// a later `=` is Unread without `eq_tilde`.
+#[test]
+fn m1_52_r6_tilde_after_empty_quotes_or_a_quoted_eq_is_literal() {
+    let tilde_unread = |out: &LexExactOutput| {
+        unread_reasons(out)
+            .iter()
+            .any(|r| matches!(r, UnreadReason::UnquotedByteOutsideModel { byte: b'~' }))
+    };
+    for (line, value) in [
+        (
+            "wc --files0-from=''~/link",
+            b"--files0-from=~/link".as_slice(),
+        ),
+        ("wc --files0-from=\"\"~/link", b"--files0-from=~/link"),
+        ("wc '--files0-from='~/link", b"--files0-from=~/link"),
+        ("dd if=''~/link", b"if=~/link"),
+        ("dd 'if='~/link", b"if=~/link"),
+        ("dd of=''~/devlink", b"of=~/devlink"),
+        ("dd 'of='~/devlink", b"of=~/devlink"),
+        ("dd \"of=\"~/devlink", b"of=~/devlink"),
+        ("patch --output=''~/devlink", b"--output=~/devlink"),
+        ("echo P=a:''~/bin", b"P=a:~/bin"),
+    ] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(!tilde_unread(&out), "{line}: {:?}", out.outcomes);
+        let w = &out.units[0].argv[1];
+        assert_eq!(w.literal_bytes(), value, "{line}");
+        assert!(!w.eq_tilde(), "{line}");
+    }
+    for line in ["dd of=~/x", "wc --files0-from=~/x", "dd of=~"] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(tilde_unread(&out), "{line}: {:?}", out.outcomes);
+        assert!(out.units[0].argv[1].eq_tilde(), "{line}");
+    }
+    for line in ["echo P=a:~/bin", "dd of=a=~/x"] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(tilde_unread(&out), "{line}: {:?}", out.outcomes);
+        assert!(!out.units[0].argv[1].eq_tilde(), "{line}");
+    }
+}
+
 #[test]
 fn lex_exact_quotes_escapes_and_provenance() {
     // Brief provenance check: `cat 'proj/key*'` vs `cat proj/key*`.
