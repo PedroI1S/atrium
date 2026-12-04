@@ -1322,3 +1322,100 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 4 rework (`docs/agents/reviews/M1-52-gate-policy-bypasses-round4.md`)
+// ---------------------------------------------------------------------------
+
+/// Round 4, finding 3 (§1 "over-approximation never produces a hard-deny
+/// hit", §2, §5, D-201): each line moves the shell into `sub` in `sh`, `bash`
+/// or `zsh` (or, for `enable -n cd`, leaves a `cd` that doesn't run as the
+/// builtin): a dynamic option of `command` or `builtin`, brace expansion in
+/// command position (also in a `case` arm), a globbed `command` or `builtin`
+/// (ordinary files `proj/command` and `proj/builtin` exist), zsh's `repeat`
+/// and `emulate -c`, `AUTO_CD` through `setopt`, `unsetopt` or `set`, bash's
+/// `nullglob` (the unmatched `zz*` drops out and `cd sub` runs), and a
+/// disabled `cd` builtin. `proj/x` links to the key and `sub/x` is
+/// ordinary, so `cat x` is Unread, never a hit at the project. §2: Ask
+/// (Unread) in Home, Allow\* under an Any rule and FullAccess (`dev` reads
+/// `x` lexically: no hit).
+#[test]
+fn r4_f3_more_forms_that_move_the_cwd_make_it_unknown() {
+    let (t, p) = b3_world();
+    std::fs::write(p.join("sub/x"), "hello").unwrap();
+    std::fs::write(p.join("command"), "").unwrap();
+    std::fs::write(p.join("builtin"), "").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "X='p cd sub'; command -$X; cat x",
+        "command -$(printf 'p c%s sub' d); cat x",
+        "X='- cd sub'; builtin -$X; cat x",
+        "{cd,sub}; cat x",
+        "case a in a) {cd,sub};; esac; cat x",
+        "[c]ommand cd sub; cat x",
+        "[b]uiltin cd sub; cat x",
+        "repeat 1 cd sub; cat x",
+        "setopt autocd; sub; cat x",
+        "unsetopt noautocd; sub; cat x",
+        "emulate zsh -c 'cd sub'; cat x",
+        "set -o autocd; sub; cat x",
+        "set -J; sub; cat x",
+        "shopt -s nullglob; zz* cd sub; cat x",
+        "enable -n cd; cd sub; cat x",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}
+
+/// Round 4, finding 3, what must stay: `set` with only `-e`, `-u`, `-x`,
+/// `-v` and `-o` names among `errexit nounset pipefail xtrace verbose`, or
+/// with words after `--` (positional parameters), can't move the cwd. So
+/// `cat x` still resolves at the project, where `proj/x` links to the key:
+/// the model's hit is HardDeny credential-read in every setting (§1 step 2).
+#[test]
+fn r4_f3_harmless_set_keeps_the_cwd_known() {
+    let (t, p) = b3_world();
+    std::fs::write(p.join("sub/x"), "hello").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "set -e; cat x",
+        "set -euo pipefail; cat x",
+        "set -o errexit; cat x",
+        "set +x; cat x",
+        "set -- -J; cat x",
+    ] {
+        for s in every_setting() {
+            r.cmd(&t, &p, &s, line, Want::Hard("credential-read"));
+        }
+    }
+    r.finish();
+}
+
+/// Round 4, findings 1 and 2 (§8: "input processing is linear in the line
+/// length … No stage copies suffixes or rescans the remainder"):
+/// - `echo` and 2,000 times `) noglob` (18 KiB): each `noglob` comes right
+///   after a dropped parenthesis, and each command position is read once,
+///   so the default budget holds.
+/// - a command word of 25,000 unquoted `[` with no `]`: the glob reading
+///   doesn't search for a `]` again once one search failed.
+///
+/// Both lines are Unread (P1 drops parentheses; §3: a command word with an
+/// unquoted glob character is Unread) and well within the limits, so §2
+/// gives Ask (Unread) in Home and Allow under an Any rule and FullAccess,
+/// not the Ask of an exhausted budget.
+#[test]
+fn r4_f1_f2_long_lines_stay_within_the_budget() {
+    let (t, p) = b3_world();
+    let mut r = Report::default();
+    let marked = format!("echo{}", " ) noglob".repeat(2_000));
+    let brackets = "[".repeat(25_000);
+    for line in [marked.as_str(), brackets.as_str()] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}

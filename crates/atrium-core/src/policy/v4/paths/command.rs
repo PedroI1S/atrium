@@ -1333,10 +1333,36 @@ fn source_is_dir_or_unknown(
 /// word (folded, CR-19): the `cd` family and the builtins that run code in
 /// this shell (M1-52 round 2), and those that define what a later word runs
 /// or run code at a later point (`function`, `alias`, `trap`) (round 3,
-/// finding 4).
+/// finding 4). Round 4, finding 3: zsh's `repeat` (`repeat 1 cd sub`) and
+/// `emulate` (`emulate zsh -c 'cd sub'`) run a later word in this shell;
+/// `setopt` and `unsetopt` may turn on `AUTO_CD` (a bare folder name then
+/// moves the cwd) or `NULL_GLOB` (a glob command word that matches nothing
+/// drops out, and the next word runs), as bash's `shopt` may turn on
+/// `nullglob`; `enable`, `disable` and `autoload` change what a later `cd`
+/// runs (`enable -n cd` and zsh's `disable cd` leave a `cd` that doesn't
+/// move this shell, which the model would otherwise follow).
 const MAY_MOVE_CWD: &[&str] = &[
-    "cd", "chdir", "pushd", "popd", "eval", "source", ".", "function", "alias", "trap",
+    "cd", "chdir", "pushd", "popd", "eval", "source", ".", "function", "alias", "trap", "repeat",
+    "emulate", "setopt", "unsetopt", "shopt", "enable", "disable", "autoload",
 ];
+
+/// Command words that are resolved after expansion and run a later word as
+/// the command (`command`, `builtin`, `exec`, zsh's `noglob` and
+/// `nocorrect`), or whose arguments `command_at` reads (`set`): a glob that
+/// may name one of them may move the cwd too (`[c]ommand cd sub`, `[s]et
+/// -J`; round 4, finding 3).
+const GLOB_MAY_NAME_TOO: &[&str] = &["command", "builtin", "exec", "set", "noglob", "nocorrect"];
+
+/// `set` option letters that can't move the cwd or change what a later word
+/// runs, in bash and zsh alike (`-e` errexit, `-u` nounset, `-x` xtrace,
+/// `-v` verbose); `o` takes the next word as an option name. Any other
+/// letter (zsh's `-J` is `AUTO_CD`, `-G` is `NULL_GLOB`) is read as "may
+/// move" (round 4, finding 3).
+const SET_SAFE_LETTERS: &[u8] = b"euxv";
+
+/// `set -o` names that are safe for the same reason, folded (ASCII
+/// lowercase, `_` and `-` dropped, so zsh's `ERR_EXIT` is `errexit`).
+const SET_SAFE_NAMES: &[&str] = &["errexit", "nounset", "pipefail", "xtrace", "verbose"];
 
 /// Words that come before a unit's command word without being it (folded):
 /// reserved words and `!` that open or continue a compound, zsh's `-`,
@@ -1392,7 +1418,11 @@ const OPENS_BODY: &[&str] = &["{", "if", "while", "until", "for", "case", "selec
 ///
 /// zsh's `=cmd` runs the external program, in a child: false. A unit of
 /// nothing but assignments and prefixes runs no command: false. Every word
-/// read is charged first (§8).
+/// read is charged first (§8), and each is read once (round 4, finding 2):
+/// a marked word that an earlier command position already read past (as an
+/// assignment, a prefix, an option or a `set` argument) isn't read again.
+/// From there `command_at` would find a plain word (an option) or reach
+/// the same command word, so the skip changes no answer.
 fn may_change_cwd(
     unit: &CommandUnit,
     folds: &FoldRules,
@@ -1400,17 +1430,22 @@ fn may_change_cwd(
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
     let argv = &unit.argv;
-    let i = match command_at(argv, 0, folds, budget)? {
+    let (i, mut read_to) = match command_at(argv, 0, folds, budget)? {
         CommandAt::MayMove => return Ok(true),
         CommandAt::NoCommand => return Ok(false),
-        CommandAt::Plain(i) => i,
+        CommandAt::Plain { at, read_to } => (at, read_to),
     };
     for (j, w) in argv.iter().enumerate().skip(i + 1) {
         // a word right after a parenthesis P1 dropped may be in command
         // position (`f() $(printf 'c%s' d) sub`, `a) cd sub`): it is read
-        // as a command word (round 3, finding 4's residual)
-        if w.after_paren() && command_at(argv, j, folds, budget)? == CommandAt::MayMove {
-            return Ok(true);
+        // as a command word (round 3, finding 4's residual), unless an
+        // earlier command position read past it
+        if w.after_paren() && j > read_to {
+            match command_at(argv, j, folds, budget)? {
+                CommandAt::MayMove => return Ok(true),
+                CommandAt::NoCommand => read_to = argv.len(),
+                CommandAt::Plain { read_to: end, .. } => read_to = end,
+            }
         }
         budget.charge(w.len() as u64 + 1)?;
         let b = w.literal_bytes();
@@ -1436,8 +1471,9 @@ enum CommandAt {
     /// It may move this shell's cwd: a word with live expansion, a glob that
     /// may name `MAY_MOVE_CWD`, or a word of `MAY_MOVE_CWD`.
     MayMove,
-    /// A plain literal command outside `MAY_MOVE_CWD`, at this argv index.
-    Plain(usize),
+    /// A plain literal command outside `MAY_MOVE_CWD`, at argv index `at`.
+    /// `read_to` is the last index read (`at`, or past `set`'s arguments).
+    Plain { at: usize, read_to: usize },
     /// Only assignments and prefixes up to the end of the unit.
     NoCommand,
 }
@@ -1446,7 +1482,16 @@ enum CommandAt {
 /// `NAME=value` assignments, the words in `BEFORE_COMMAND`, and `time`,
 /// `builtin`, `command` or `exec` with their `-…` options up to `--`, then
 /// classifies the command word (see `may_change_cwd`). Every word read is
-/// charged first (§8).
+/// charged first (§8). Round 4, finding 3:
+/// - An unquoted `{` in the command word (other than the reserved word `{`
+///   itself) is brace expansion, which may build `cd sub` (`{cd,sub}`):
+///   "may move".
+/// - An option word of `time`, `builtin`, `command` or `exec` with live
+///   expansion or an unquoted `{` may split into more words, a command among
+///   them (`command -$X` with `X='p cd sub'`): "may move".
+/// - A glob that may name `GLOB_MAY_NAME_TOO` counts as well as one that may
+///   name `MAY_MOVE_CWD`.
+/// - `set` is read with its arguments (`set_may_move`).
 fn command_at(
     argv: &[Word],
     start: usize,
@@ -1463,7 +1508,11 @@ fn command_at(
             i += 1;
             continue;
         }
-        if has_live_expansion(w) || glob_may_name(w, MAY_MOVE_CWD, budget)? {
+        let reserved_brace = w.literal_bytes() == b"{";
+        if has_live_expansion(w)
+            || (!reserved_brace && has_unquoted_brace(w))
+            || glob_may_name(w, budget)?
+        {
             return Ok(CommandAt::MayMove);
         }
         let folded = fold_command_word(w, folds, budget)?;
@@ -1474,9 +1523,12 @@ fn command_at(
         if matches!(folded.as_str(), "time" | "builtin" | "command" | "exec") {
             i += 1;
             while let Some(opt) = argv.get(i) {
+                budget.charge(opt.len() as u64 + 1)?;
                 let b = opt.literal_bytes();
-                budget.charge(1)?;
                 if b.len() > 1 && b[0] == b'-' {
+                    if has_live_expansion(opt) || has_unquoted_brace(opt) {
+                        return Ok(CommandAt::MayMove);
+                    }
                     i += 1;
                     if b == b"--" {
                         break;
@@ -1490,8 +1542,77 @@ fn command_at(
         if MAY_MOVE_CWD.contains(&folded.as_str()) {
             return Ok(CommandAt::MayMove);
         }
-        return Ok(CommandAt::Plain(i));
+        if folded == "set" {
+            return set_may_move(argv, i, budget);
+        }
+        return Ok(CommandAt::Plain { at: i, read_to: i });
     }
+}
+
+/// Reads the arguments of `set` at `argv[at]` (round 4, finding 3): zsh's
+/// `set -J` and `set -o autocd` turn on `AUTO_CD` (a bare folder name then
+/// moves the cwd), `set -G` turns on `NULL_GLOB`. Fail closed: "may move"
+/// unless every option before `--` is a cluster of `SET_SAFE_LETTERS`
+/// (`-e`, `-euo pipefail`, `+x`) whose `o` names are in `SET_SAFE_NAMES`.
+/// A word that doesn't start with `-` or `+` is a positional parameter,
+/// harmless; so is everything after `--`, which isn't read. A word with
+/// live expansion, an unquoted `{` or an unquoted glob before `--` may
+/// become any option: "may move". A lone `-` or `+` is read as "may move"
+/// too. The reading stops before a word P1 marked as coming right after a
+/// parenthesis, which `may_change_cwd` reads as a command position. Every
+/// word is charged before it is read (§8).
+fn set_may_move(
+    argv: &[Word],
+    at: usize,
+    budget: &mut ComputeBudget,
+) -> Result<CommandAt, Exhausted> {
+    let mut read_to = at;
+    let mut names_due = 0usize;
+    for (k, a) in argv.iter().enumerate().skip(at + 1) {
+        if a.after_paren() {
+            break;
+        }
+        // up to four passes over the word: expansion, brace, glob, name
+        budget.charge((a.len() as u64).saturating_mul(4) + 1)?;
+        read_to = k;
+        if has_live_expansion(a) || has_unquoted_brace(a) || a.has_unquoted_glob() {
+            return Ok(CommandAt::MayMove);
+        }
+        let b = a.literal_bytes();
+        if names_due > 0 {
+            names_due -= 1;
+            budget.charge_alloc(b.len())?;
+            let name: Vec<u8> = b
+                .iter()
+                .filter(|&&c| c != b'_' && c != b'-')
+                .map(u8::to_ascii_lowercase)
+                .collect();
+            if !SET_SAFE_NAMES
+                .iter()
+                .any(|n| n.as_bytes() == name.as_slice())
+            {
+                return Ok(CommandAt::MayMove);
+            }
+            continue;
+        }
+        match b.first() {
+            Some(b'-') if b == b"--" => break,
+            Some(b'-' | b'+') => {
+                if b.len() == 1 {
+                    return Ok(CommandAt::MayMove);
+                }
+                for &c in &b[1..] {
+                    if c == b'o' {
+                        names_due += 1;
+                    } else if !SET_SAFE_LETTERS.contains(&c) {
+                        return Ok(CommandAt::MayMove);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(CommandAt::Plain { at, read_to })
 }
 
 /// `NAME=value` or `NAME+=value` with a shell name (`[A-Za-z_][A-Za-z0-9_]*`):
@@ -1518,48 +1639,130 @@ fn has_live_expansion(w: &Word) -> bool {
         })
 }
 
-/// Whether `w`, a command word with an unquoted glob, may expand to one of
-/// `names`: its unquoted `*` matches any bytes, `?` and a `[…]` class any
-/// one byte (a superset of what the class matches), and every other byte
-/// itself, ASCII case ignored (a superset again). False for a word without
-/// an unquoted glob. Charged before the match (§8).
-fn glob_may_name(w: &Word, names: &[&str], budget: &mut ComputeBudget) -> Result<bool, Exhausted> {
-    #[derive(Clone, Copy)]
-    enum Atom {
-        Any,
-        One,
-        Byte(u8),
+/// The word has an unquoted `{`, which bash and zsh may brace-expand into
+/// several words (`{cd,sub}`, `c{d,}`). The caller charged the bytes.
+fn has_unquoted_brace(w: &Word) -> bool {
+    w.literal_bytes()
+        .iter()
+        .zip(w.provenance())
+        .any(|(&b, &p)| b == b'{' && p == ByteProvenance::Unquoted)
+}
+
+/// One element of a command-word glob, for `glob_may_name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GlobAtom {
+    /// Any bytes: an unquoted `*`, or the rest of a word whose bracket
+    /// expression holds another `[` (`[[:alpha:]]`), read as anything.
+    Any,
+    /// One byte: an unquoted `?` or a `[…]` bracket expression. A class
+    /// matches one character; the names are ASCII, so one byte suffices.
+    One,
+    /// The byte itself, ASCII lowercase.
+    Byte(u8),
+}
+
+/// Reads a word as glob atoms, a superset of what the shell may match, in
+/// linear time (round 4, finding 1): every byte is visited at most three
+/// times (once by the main pass, once by at most one search for a `]`, and
+/// once more as the peek after a `[` in that search), so the caller charges
+/// `3 × len + 1` before calling. Returns the atoms and the number of byte
+/// visits.
+/// - A bracket expression is an unquoted `[`, then an optional unquoted `!`
+///   or `^`, then an optional `]` that is a member, up to the first
+///   unquoted `]`: one byte. If an unquoted `[:`, `[=` or `[.` comes first
+///   (a character class, an equivalence class or a collating symbol, whose
+///   own `]` would end the search too early), the rest of the word is read
+///   as `Any`, a superset.
+/// - An unquoted `[` with no unquoted `]` after it is a literal `[`. Once a
+///   search for a `]` fails, no later `[` searches again: none remains.
+pub(super) fn glob_atoms(bytes: &[u8], prov: &[ByteProvenance]) -> (Vec<GlobAtom>, usize) {
+    let unquoted = |j: usize| prov[j] == ByteProvenance::Unquoted;
+    let mut atoms = Vec::with_capacity(bytes.len());
+    let mut visits = 0usize;
+    let mut no_close = false;
+    let mut k = 0;
+    while k < bytes.len() {
+        visits += 1;
+        let b = bytes[k];
+        if !unquoted(k) {
+            atoms.push(GlobAtom::Byte(b.to_ascii_lowercase()));
+            k += 1;
+            continue;
+        }
+        match b {
+            b'*' => atoms.push(GlobAtom::Any),
+            b'?' => atoms.push(GlobAtom::One),
+            b'[' if !no_close => {
+                let mut s = k + 1;
+                if s < bytes.len() && unquoted(s) && matches!(bytes[s], b'!' | b'^') {
+                    visits += 1;
+                    s += 1;
+                }
+                if s < bytes.len() && bytes[s] == b']' {
+                    visits += 1;
+                    s += 1;
+                }
+                let mut end = None;
+                for j in s..bytes.len() {
+                    visits += 1;
+                    if unquoted(j) && bytes[j] == b']' {
+                        end = Some((j, false));
+                        break;
+                    }
+                    if unquoted(j) && bytes[j] == b'[' && j + 1 < bytes.len() {
+                        visits += 1;
+                        if matches!(bytes[j + 1], b':' | b'=' | b'.') {
+                            end = Some((j, true));
+                            break;
+                        }
+                    }
+                }
+                match end {
+                    Some((_, true)) => {
+                        atoms.push(GlobAtom::Any);
+                        return (atoms, visits);
+                    }
+                    Some((j, false)) => {
+                        atoms.push(GlobAtom::One);
+                        k = j + 1;
+                        continue;
+                    }
+                    None => {
+                        no_close = true;
+                        atoms.push(GlobAtom::Byte(b'['));
+                    }
+                }
+            }
+            b => atoms.push(GlobAtom::Byte(b.to_ascii_lowercase())),
+        }
+        k += 1;
     }
+    (atoms, visits)
+}
+
+/// Whether `w`, a command word with an unquoted glob, may expand to a word
+/// of `MAY_MOVE_CWD` or `GLOB_MAY_NAME_TOO`: its atoms (`glob_atoms`) are
+/// matched against each name, ASCII case ignored (a superset). False for a
+/// word without an unquoted glob. Every step is charged before it runs
+/// (§8).
+pub(super) fn glob_may_name(w: &Word, budget: &mut ComputeBudget) -> Result<bool, Exhausted> {
     if !w.has_unquoted_glob() {
         return Ok(false);
     }
     let bytes = w.literal_bytes();
-    let prov = w.provenance();
-    budget.charge(bytes.len() as u64 + 1)?;
-    budget.charge_alloc(bytes.len() * std::mem::size_of::<Atom>())?;
-    let mut atoms = Vec::with_capacity(bytes.len());
-    let mut k = 0;
-    while k < bytes.len() {
-        let unquoted = prov[k] == ByteProvenance::Unquoted;
-        match bytes[k] {
-            b'*' if unquoted => atoms.push(Atom::Any),
-            b'?' if unquoted => atoms.push(Atom::One),
-            b'[' if unquoted => {
-                let close = (k + 1..bytes.len())
-                    .find(|&j| bytes[j] == b']' && prov[j] == ByteProvenance::Unquoted);
-                if let Some(j) = close {
-                    atoms.push(Atom::One);
-                    k = j;
-                } else {
-                    atoms.push(Atom::Byte(b'['));
-                }
-            }
-            b => atoms.push(Atom::Byte(b.to_ascii_lowercase())),
-        }
-        k += 1;
-    }
-    for name in names {
+    budget.charge((bytes.len() as u64).saturating_mul(3) + 1)?;
+    budget.charge_alloc(bytes.len() * std::mem::size_of::<GlobAtom>())?;
+    let (atoms, _) = glob_atoms(bytes, w.provenance());
+    // each atom but `Any` takes one byte: a word with more of them than a
+    // name has bytes can't match it, so a long word costs no matcher steps
+    budget.charge(atoms.len() as u64 + 1)?;
+    let fixed = atoms.iter().filter(|a| **a != GlobAtom::Any).count();
+    for name in MAY_MOVE_CWD.iter().chain(GLOB_MAY_NAME_TOO) {
         let name = name.as_bytes();
+        budget.charge(1)?;
+        if fixed > name.len() {
+            continue;
+        }
         let steps = (atoms.len() as u64 + 1).saturating_mul(name.len() as u64 + 1);
         budget.charge(steps)?;
         budget.charge_alloc((name.len() + 1) * 2)?;
@@ -1569,19 +1772,19 @@ fn glob_may_name(w: &Word, names: &[&str], budget: &mut ComputeBudget) -> Result
         for atom in &atoms {
             next.fill(false);
             match *atom {
-                Atom::Any => {
+                GlobAtom::Any => {
                     let mut seen = false;
                     for (n, &p) in next.iter_mut().zip(&prev) {
                         seen |= p;
                         *n = seen;
                     }
                 }
-                Atom::One => {
+                GlobAtom::One => {
                     for (n, &p) in next[1..].iter_mut().zip(&prev) {
                         *n = p;
                     }
                 }
-                Atom::Byte(c) => {
+                GlobAtom::Byte(c) => {
                     for ((n, &p), &b) in next[1..].iter_mut().zip(&prev).zip(name) {
                         *n = p && b == c;
                     }

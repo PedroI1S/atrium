@@ -11833,3 +11833,227 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
         );
     }
 }
+
+/// M1-52 round 4 (`docs/agents/reviews/M1-52-gate-policy-bypasses-round4.md`).
+/// Finding 1 (§8): the command-word glob reading visits each byte at most
+/// twice, however many unclosed `[` it holds, and the call is charged for
+/// it first. Its atoms stay a superset of what the shell matches: a `]`
+/// right after `[` or `[!` is a member, and a bracket expression holding
+/// another `[` (`[[:alpha:]]`) reads as anything.
+#[test]
+fn m1_52_r4_glob_reading_is_linear_and_a_superset() {
+    use crate::policy::v4::paths::command::{GlobAtom, glob_atoms, glob_may_name};
+
+    let unquoted_word = |s: &[u8]| unquoted(s);
+    for (word, len) in [
+        ("[".repeat(25_000), 25_000),
+        ("[a".repeat(12_500), 25_000),
+        ("x[".repeat(12_500), 25_000),
+        (format!("[{}", "a".repeat(24_999)), 25_000),
+    ] {
+        let w = unquoted_word(word.as_bytes());
+        let (atoms, visits) = glob_atoms(w.literal_bytes(), w.provenance());
+        assert!(visits <= 3 * len, "{} bytes: {visits} visits", word.len());
+        assert_eq!(atoms.len(), len, "an unclosed `[` is one literal byte");
+        assert!(!atoms.contains(&GlobAtom::One));
+        assert!(!atoms.contains(&GlobAtom::Any));
+        // charged first (`3 × len + 1` for the reading, one unit per atom
+        // for the count, one per name), well within a small budget
+        let mut budget = ComputeBudget::new(200_000, 1_000_000);
+        assert_eq!(glob_may_name(&w, &mut budget), Ok(false));
+        assert!(budget.remaining_units() >= 200_000 - (4 * len as u64 + 64));
+    }
+    // a run of closed classes: each `]` ends the search it was found by
+    let w = unquoted_word("[ab]".repeat(6_250).as_bytes());
+    let (atoms, visits) = glob_atoms(w.literal_bytes(), w.provenance());
+    assert!(visits <= 3 * 25_000, "{visits} visits");
+    assert_eq!(atoms, vec![GlobAtom::One; 6_250]);
+
+    let may_name = |s: &[u8]| {
+        let mut budget = ComputeBudget::with_default_limits();
+        glob_may_name(&unquoted_word(s), &mut budget).expect("fits default budget")
+    };
+    for word in [
+        b"[]c]d".as_slice(),
+        b"[!]x]d",
+        b"[^]x]d",
+        b"[[:alpha:]]d",
+        b"[c]ommand",
+        b"[b]uiltin",
+        b"[e]xec",
+        b"[s]et",
+        b"s?t",
+        b"[n]oglob",
+        b"[r]epeat",
+        b"[s]etopt",
+        b"[e]nable",
+        b"c?",
+        b"*",
+    ] {
+        assert!(
+            may_name(word),
+            "{word:?} may name a word that moves the cwd"
+        );
+    }
+    for word in [
+        b"c?t".as_slice(),
+        b"[c]at",
+        b"/bin/ca*",
+        b"[c]d/x",
+        b"???????????",
+    ] {
+        assert!(!may_name(word), "{word:?} can't name such a word");
+    }
+}
+
+/// M1-52 round 4, findings 2 and 3, unit by unit.
+/// - Finding 2 (§8): with 2,000 words each right after a dropped
+///   parenthesis, every command position is read once, within the default
+///   budget.
+/// - Finding 3: a dynamic option of `command`, `builtin`, `exec` or `time`,
+///   brace expansion in command position, a globbed `command` or `builtin`,
+///   zsh's `repeat`, `emulate`, `setopt` and `unsetopt`, `shopt`, `enable`,
+///   `disable` and `autoload`, and `set` with anything but `-e -u -x -v` and
+///   `-o errexit|nounset|pipefail|xtrace|verbose` before `--` make the cwd
+///   unknown; harmless `set` lines, braces in operands and the reserved
+///   word `{` keep it.
+#[test]
+fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    fs.add_symlink(b"/h/u/y", b"/h/u/.ssh/id_rsa");
+    let prot = default_protected(&fs);
+    let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
+    // `first; cat y`, with the words at `marks` coming right after a
+    // parenthesis P1 dropped
+    let run = |first: Vec<Word>, marks: &[usize], p1_parens: bool| {
+        let n = first.len();
+        let mut first = first;
+        for &m in marks {
+            first[m].set_after_paren();
+        }
+        resolve_command_targets_with_unread(
+            &[
+                unit(0, first, vec![], Separator::Start, None),
+                unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+            ],
+            &[reader_effects("other", n), reader_effects("cat", 2)],
+            false,
+            p1_parens,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+
+    // finding 2: `echo ) noglob ) noglob …`
+    let mut argv = vec![unquoted(b"echo")];
+    argv.extend((0..2_000).map(|_| unquoted(b"noglob")));
+    let marks: Vec<usize> = (1..=2_000).collect();
+    let res = run(argv, &marks, true).expect("each command position is read once");
+    assert!(
+        !unknown_cwd(&res) && has_hard_deny(&res.outcomes, "credential-read"),
+        "echo ) noglob …: {:?}",
+        res.outcomes
+    );
+    // and with a `set` whose harmless options are read up to a marked word
+    let mut argv = vec![unquoted(b"set"), unquoted(b"-e")];
+    for _ in 0..1_000 {
+        argv.push(unquoted(b"set"));
+        argv.push(unquoted(b"-e"));
+    }
+    let marks: Vec<usize> = (2..argv.len()).step_by(2).collect();
+    let res = run(argv, &marks, true).expect("each command position is read once");
+    assert!(!unknown_cwd(&res), "set -e ) set -e …: {:?}", res.outcomes);
+
+    // finding 3: not followed
+    for argv in [
+        &[b"command".as_slice(), b"-$X"][..],
+        &[b"command", b"-$", b"printf", b"p c%s sub", b"d"],
+        &[b"builtin", b"-$X"],
+        &[b"exec", b"-{a,}", b"cd", b"sub"],
+        &[b"time", b"-`echo", b"p`", b"cd"],
+        &[b"{cd,sub}"],
+        &[b"c{d,}", b"sub"],
+        &[b"FOO=1", b"{cd,sub}"],
+        &[b"{", b"{cd,sub}"],
+        &[b"noglob", b"{cd,sub}"],
+        &[b"[c]ommand", b"cd", b"sub"],
+        &[b"[b]uiltin", b"cd", b"sub"],
+        &[b"[s]et", b"-J"],
+        &[b"repeat", b"1", b"cd", b"sub"],
+        &[b"setopt", b"autocd"],
+        &[b"unsetopt", b"noautocd"],
+        &[b"emulate", b"zsh", b"-c", b"cd sub"],
+        &[b"shopt", b"-s", b"nullglob"],
+        &[b"enable", b"-n", b"cd"],
+        &[b"disable", b"cd"],
+        &[b"autoload", b"-Uz", b"cd"],
+        &[b"set", b"-o", b"autocd"],
+        &[b"set", b"-o", b"AUTO_CD"],
+        &[b"set", b"+o", b"noautocd"],
+        &[b"set", b"-J"],
+        &[b"set", b"-eJ"],
+        &[b"set", b"-G"],
+        &[b"set", b"-euo", b"pipefail", b"-J"],
+        &[b"set", b"-"],
+        &[b"set", b"$X"],
+        &[b"set", b"-o", b"$X"],
+        &[b"set", b"-o", b"auto*"],
+        &[b"set", b"a", b"-J"],
+        &[b"command", b"set", b"-J"],
+    ] {
+        let res = run(words(argv), &[], false).expect("fits default budget");
+        assert!(
+            unknown_cwd(&res) && !has_any_hard_deny(&res.outcomes),
+            "{argv:?}: {:?}",
+            res.outcomes
+        );
+    }
+    // a `case` arm's brace expansion, right after the dropped `)`
+    let res = run(
+        words(&[b"case", b"a", b"in", b"a", b"{cd,sub}"]),
+        &[4],
+        true,
+    )
+    .expect("fits default budget");
+    assert!(
+        unknown_cwd(&res) && !has_any_hard_deny(&res.outcomes),
+        "case a in a) {{cd,sub}}: {:?}",
+        res.outcomes
+    );
+
+    // kept: the cwd stays known, so `cat y` reaches the key
+    for argv in [
+        &[b"set".as_slice(), b"-e"][..],
+        &[b"set", b"-euo", b"pipefail"],
+        &[b"set", b"+x"],
+        &[b"set", b"-v"],
+        &[b"set", b"-o", b"errexit"],
+        &[b"set", b"-o", b"ERR_EXIT"],
+        &[b"set", b"+o", b"nounset"],
+        &[b"set"],
+        &[b"set", b"--", b"-J", b"$X", b"*"],
+        &[b"set", b"a", b"b"],
+        &[b"cat", b"{a,b}"],
+        &[b"{", b"ls"],
+        &[b"command", b"-p", b"ls"],
+        &[b"[c]at", b"f"],
+    ] {
+        let res = run(words(argv), &[], false).expect("fits default budget");
+        assert!(
+            !unknown_cwd(&res) && has_hard_deny(&res.outcomes, "credential-read"),
+            "{argv:?}: {:?}",
+            res.outcomes
+        );
+    }
+}
