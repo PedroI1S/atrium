@@ -1419,3 +1419,113 @@ fn r4_f1_f2_long_lines_stay_within_the_budget() {
     }
     r.finish();
 }
+
+/// `proj/sub/x` and `proj/sub/deep/x` link to the key, while `home/sub/x`
+/// is ordinary: a folder named `sub` in both the project and home, so a
+/// `cd sub` that `CDPATH` sends to `home/sub` leaves the model's cwd (the
+/// project's `sub`) and the real one apart. `proj/cdpath` holds the home
+/// folder's path.
+fn r4_cdpath_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    t.write("sub/x", "hello");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub/deep")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/x")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/deep/x")).unwrap();
+    std::fs::write(p.join("cdpath"), format!("{}\n", t.home.display())).unwrap();
+    (t, p)
+}
+
+/// Round 4, the in-line half of the forms found while reading finding 3
+/// (§1 "over-approximation never produces a hard-deny hit", §2, §5,
+/// D-201, and §3's pattern for `HOME`: a use after an earlier unit of the
+/// line that may set it is Unread). An earlier unit sets `CDPATH` to the
+/// home folder (by assignment, `export`, `declare`, `typeset`, `readonly`,
+/// `read` or `printf -v`), or zsh's `options[autocd]`, `functions[cd]`, or
+/// bash's `BASH_ALIASES[cd]`, so the later `cd sub` may go to `home/sub`
+/// (or not run as the builtin): the model doesn't follow it. `cat x` is
+/// Unread, never the hit at `proj/sub/x`. §2: Ask (Unread) in Home, Allow\*
+/// under an Any rule and FullAccess (`dev` doesn't read `CDPATH` and reads
+/// `x` lexically: no hit).
+///
+/// The inherited half (a `CDPATH`, an option, a function or an alias from
+/// the user's environment or rc files) is outside the promise: §2,
+/// "Assumptions", "the user's shell configuration (aliases, functions,
+/// options) … [is] the user's own".
+#[test]
+fn r4_state_set_earlier_in_the_line_makes_a_later_cd_unknown() {
+    let (t, p) = r4_cdpath_world();
+    let h = t.home.display().to_string();
+    let mut r = Report::default();
+    let lines = [
+        format!("CDPATH='{h}' cd sub && cat x"),
+        format!("CDPATH='{h}'; cd sub; cat x"),
+        format!("export CDPATH='{h}'; cd sub; cat x"),
+        format!("declare CDPATH='{h}'; cd sub; cat x"),
+        format!("typeset CDPATH='{h}'; cd sub; cat x"),
+        format!("readonly CDPATH='{h}'; cd sub; cat x"),
+        format!("read CDPATH <<< '{h}'; cd sub; cat x"),
+        "read CDPATH < cdpath; cd sub; cat x".to_string(),
+        format!("printf -v CDPATH '{h}'; cd sub; cat x"),
+        "options[autocd]=on; cd sub; cat x".to_string(),
+        "functions[cd]=:; cd sub; cat x".to_string(),
+        "BASH_ALIASES[cd]=:; cd sub; cat x".to_string(),
+    ];
+    for line in &lines {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}
+
+/// Round 4, what must stay: with nothing earlier in the line that may set
+/// shell state (a plain command, `set -e` and `set -euo pipefail`, which
+/// change only how errors end the shell), the model follows `cd sub` (and
+/// `cd sub && cd deep`) and finds the key at `proj/sub/x`: HardDeny
+/// credential-read in every setting (§1 step 2, §5). A prefix assignment
+/// with no `cd` after it leaves the cwd known too (`FOO=1 cat sub/x`), and so
+/// does a standalone one (`X=1; cat sub/x`): a variable runs no code.
+#[test]
+fn r4_plain_lines_still_follow_cd() {
+    let (t, p) = r4_cdpath_world();
+    let mut r = Report::default();
+    for line in [
+        "cd sub; cat x",
+        "cd sub && cat x",
+        "ls; cd sub; cat x",
+        "set -e; cd sub; cat x",
+        "set -euo pipefail; cd sub && cat x",
+        "cd sub && cd deep && cat x",
+        "FOO=1 cat sub/x",
+        "X=1; cat sub/x",
+    ] {
+        for s in every_setting() {
+            r.cmd(&t, &p, &s, line, Want::Hard("credential-read"));
+        }
+    }
+    r.finish();
+}
+
+/// Round 4: state that makes a later word other than `cd` move the cwd.
+/// zsh's `options[autocd]=on` makes the bare folder name `sub` a `cd sub`,
+/// and `functions[ls]='cd sub'` makes `ls` one, so `cat x` reads the
+/// ordinary `proj/sub/x`, not the key at `proj/x`: the cwd is unknown after
+/// the element assignment, and `cat x` is Unread (§1, §2, §5). Ask (Unread)
+/// in Home, Allow\* under an Any rule and FullAccess.
+#[test]
+fn r4_element_assignments_make_the_cwd_unknown() {
+    let (t, p) = b3_world();
+    std::fs::write(p.join("sub/x"), "hello").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "options[autocd]=on; sub; cat x",
+        "functions[ls]='cd sub'; ls; cat x",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}

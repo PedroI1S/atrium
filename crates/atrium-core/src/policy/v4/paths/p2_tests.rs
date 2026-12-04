@@ -12057,3 +12057,139 @@ fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
         );
     }
 }
+
+/// M1-52 round 4, the in-line half of the forms found while reading
+/// finding 3: after a unit that may set shell state that can redirect a
+/// `cd` (§3's pattern for `HOME`), a later `cd sub` isn't followed, so `cat
+/// y` (`sub/y` links to the key) is Unread at an unknown cwd. A plain
+/// command or a harmless `set` before it keeps the `cd` followed. Element
+/// assignments and the state-setting builtins also make the cwd unknown at
+/// once (`options[autocd]=on`, `functions[ls]=…`); a plain `NAME=value` and
+/// a glob command word don't (property 2's `c?t f` keeps the cwd known).
+#[test]
+fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/y", b"/h/u/.ssh/id_rsa");
+    let prot = default_protected(&fs);
+    let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
+    // `first; cd sub; cat y`, or `first; cat y` without the `cd`
+    let run = |argv: &[&[u8]], with_cd: bool| {
+        let mut units = vec![unit(0, words(argv), vec![], Separator::Start, None)];
+        let mut effects = vec![reader_effects("other", argv.len())];
+        if with_cd {
+            units.push(unit(
+                1,
+                words(&[b"cd", b"sub"]),
+                vec![],
+                Separator::Semi,
+                None,
+            ));
+            effects.push(reader_effects("cd", 2));
+        }
+        let last = units.len();
+        units.push(unit(
+            last,
+            words(&[b"cat", b"y"]),
+            vec![],
+            Separator::Semi,
+            None,
+        ));
+        effects.push(reader_effects("cat", 2));
+        let res = resolve_command_targets_with_unread(
+            &units,
+            &effects,
+            false,
+            false,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget");
+        let unknown = res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(last))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        });
+        (
+            unknown,
+            has_hard_deny(&res.outcomes, "credential-read"),
+            res,
+        )
+    };
+
+    // the `cd` isn't followed
+    for argv in [
+        &[b"CDPATH=/tmp".as_slice()][..],
+        &[b"FOO=1", b"true"],
+        &[b"export", b"CDPATH=/tmp"],
+        &[b"declare", b"CDPATH=/tmp"],
+        &[b"typeset", b"CDPATH=/tmp"],
+        &[b"local", b"CDPATH=/tmp"],
+        &[b"readonly", b"CDPATH=/tmp"],
+        &[b"read", b"CDPATH"],
+        &[b"printf", b"-v", b"CDPATH", b"/tmp"],
+        &[b"let", b"X=1"],
+        &[b"unset", b"CDPATH"],
+        &[b"unalias", b"cd"],
+        &[b"hash", b"-r"],
+        &[b"zmodload", b"zsh/parameter"],
+        &[b"builtin", b"export", b"CDPATH=/tmp"],
+        &[b"options[autocd]=on"],
+        &[b"functions[cd]=:"],
+        &[b"BASH_ALIASES[cd]=:"],
+        &[b"cdpath+=(/tmp)"],
+        &[b"c?t", b"f"],
+        &[b"[e]xport", b"CDPATH=/tmp"],
+        &[b"set", b"-J"],
+        &[b"setopt", b"autocd"],
+        &[b"alias", b"cd=:"],
+    ] {
+        let (unknown, hit, res) = run(argv, true);
+        assert!(unknown && !hit, "{argv:?}; cd sub: {:?}", res.outcomes);
+    }
+    // followed: nothing before the `cd` may set such state
+    for argv in [
+        &[b"ls".as_slice()][..],
+        &[b"true"],
+        &[b"echo", b"CDPATH=/tmp"],
+        &[b"printf", b"%s", b"x"],
+        &[b"printf", b"--", b"-v"],
+        &[b"set", b"-e"],
+        &[b"set", b"-euo", b"pipefail"],
+        &[b"set", b"--", b"a"],
+        &[b"command", b"-p", b"ls"],
+        // the `test` builtin `[`: a `[` with no `]` is no pattern
+        &[b"[", b"-d", b"sub", b"]"],
+    ] {
+        let (unknown, hit, res) = run(argv, true);
+        assert!(!unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
+    }
+
+    // without a `cd`: the cwd is unknown at once after an element assignment
+    // or a state-setting builtin, which may make a later word move it
+    for argv in [
+        &[b"options[autocd]=on".as_slice()][..],
+        &[b"functions[ls]=cd sub"],
+        &[b"export", b"X=1"],
+        &[b"read", b"functions[ls]"],
+        &[b"printf", b"-v", b"X", b"y"],
+    ] {
+        let (unknown, hit, res) = run(argv, false);
+        assert!(unknown && !hit, "{argv:?}: {:?}", res.outcomes);
+    }
+    // and stays known after a plain assignment, a prefix assignment or a
+    // glob command word that can't name such a builtin
+    for argv in [
+        &[b"X=1".as_slice()][..],
+        &[b"FOO=1", b"true"],
+        &[b"c?t", b"f"],
+        &[b"[c]at", b"f"],
+    ] {
+        let (unknown, hit, res) = run(argv, false);
+        assert!(!unknown && hit, "{argv:?}: {:?}", res.outcomes);
+    }
+}

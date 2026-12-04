@@ -206,6 +206,13 @@ struct ExecCtx<'a> {
     /// definition (`f()`, `f ( )`) may hide there, so `may_change_cwd`
     /// reads every word of a unit (M1-52 round 3, finding 4).
     p1_parens: bool,
+    /// An earlier unit of the line, in any scope, may have set shell state
+    /// that can redirect a `cd` (`CDPATH`, zsh's `options[autocd]` or
+    /// `functions[cd]`…): from then on no `cd` is followed, as §3 makes a
+    /// `~` Unread after an earlier unit that may set `HOME` (M1-52 round 4).
+    /// Once set it stays set; a child scope's setting reaching its parent
+    /// only fails closed.
+    state_set: bool,
     start_cwd: &'a [u8],
     protected: &'a ProtectedSet,
     resolver: &'a dyn PathResolver,
@@ -1049,10 +1056,22 @@ fn exec_unit_sequence(
         // or after `&&` behind a `cd` the model followed (`cd a && cd b`).
         // After `||` it may run or not. Every other command, nested shells
         // included, runs in a child or can't move this shell's cwd. An
-        // unknown cwd stays unknown for the rest of the scope.
+        // unknown cwd stays unknown for the rest of the scope. No `cd` is
+        // followed after an earlier unit of the line that may have set
+        // shell state that can redirect it (`ctx.state_set`, round 4).
         let after_followed_cd = prev_cd_succeeded;
         prev_cd_succeeded = false;
-        match may_change_cwd(unit, &ctx.protected.folds, ctx.p1_parens, ctx.budget) {
+        let mut sets_state = false;
+        let moves = may_change_cwd(
+            unit,
+            &ctx.protected.folds,
+            ctx.p1_parens,
+            &mut sets_state,
+            ctx.budget,
+        );
+        let state_set_before = ctx.state_set;
+        ctx.state_set |= sets_state;
+        match moves {
             Err(err) => {
                 ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
                 return;
@@ -1068,6 +1087,7 @@ fn exec_unit_sequence(
                 };
                 let may_follow = certain_to_run
                     && !ctx.p1_unread
+                    && !state_set_before
                     && earlier_writer.is_none()
                     && eff.is_none_or(|e| e.unread.is_empty());
                 cwd_state = if may_follow {
@@ -1230,6 +1250,7 @@ pub(crate) fn resolve_command_targets_impl(
         effects,
         p1_unread,
         p1_parens,
+        state_set: false,
         start_cwd,
         protected,
         resolver,
@@ -1423,14 +1444,20 @@ const OPENS_BODY: &[&str] = &["{", "if", "while", "until", "for", "case", "selec
 /// assignment, a prefix, an option or a `set` argument) isn't read again.
 /// From there `command_at` would find a plain word (an option) or reach
 /// the same command word, so the skip changes no answer.
+///
+/// `sets_state` is set when the unit may also set shell state that can
+/// redirect a later `cd` (round 4, the in-line half of the forms found
+/// while reading finding 3; see `command_at`). A function definition sets
+/// it too: the function may be named `cd`.
 fn may_change_cwd(
     unit: &CommandUnit,
     folds: &FoldRules,
     p1_parens: bool,
+    sets_state: &mut bool,
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
     let argv = &unit.argv;
-    let (i, mut read_to) = match command_at(argv, 0, folds, budget)? {
+    let (i, mut read_to) = match command_at(argv, 0, folds, sets_state, budget)? {
         CommandAt::MayMove => return Ok(true),
         CommandAt::NoCommand => return Ok(false),
         CommandAt::Plain { at, read_to } => (at, read_to),
@@ -1441,7 +1468,7 @@ fn may_change_cwd(
         // as a command word (round 3, finding 4's residual), unless an
         // earlier command position read past it
         if w.after_paren() && j > read_to {
-            match command_at(argv, j, folds, budget)? {
+            match command_at(argv, j, folds, sets_state, budget)? {
                 CommandAt::MayMove => return Ok(true),
                 CommandAt::NoCommand => read_to = argv.len(),
                 CommandAt::Plain { read_to: end, .. } => read_to = end,
@@ -1450,20 +1477,59 @@ fn may_change_cwd(
         budget.charge(w.len() as u64 + 1)?;
         let b = w.literal_bytes();
         if b == b"{" && w.is_all_unquoted() {
+            *sets_state = true;
             return Ok(true);
         }
         if p1_parens {
             if b != b"$" && has_live_expansion(w) {
+                *sets_state = true;
                 return Ok(true);
             }
             let folded = fold_command_word(w, folds, budget)?;
             if OPENS_BODY.contains(&folded.as_str()) || MAY_MOVE_CWD.contains(&folded.as_str()) {
+                *sets_state = true;
                 return Ok(true);
             }
         }
     }
     Ok(false)
 }
+
+/// Builtins that set shell state in this shell (variables, options,
+/// functions, aliases, the command hash table, modules), any of which can
+/// redirect a later `cd`: `CDPATH`, zsh's `cdpath`, `options[autocd]`,
+/// `functions[cd]`, `aliases[cd]`, bash's `BASH_ALIASES[cd]` (round 4).
+/// Folded (CR-19). `MAY_MOVE_CWD` (`eval`, `source`, `alias`, `setopt`,
+/// `shopt`, `enable`…) counts too, `set` is read by `set_may_move`, and
+/// `printf` counts with an option (`printf -v CDPATH …`).
+const SETS_STATE: &[&str] = &[
+    "export",
+    "declare",
+    "typeset",
+    "local",
+    "readonly",
+    "integer",
+    "float",
+    "private",
+    "read",
+    "getopts",
+    "mapfile",
+    "readarray",
+    "vared",
+    "let",
+    "unset",
+    "unalias",
+    "unfunction",
+    "functions",
+    "hash",
+    "unhash",
+    "zmodload",
+];
+
+/// `MAY_MOVE_CWD` words that change no state but the cwd and the directory
+/// stack, which the model tracks itself (§5): a followed `cd` keeps a later
+/// `cd` followable (`cd sub && cd deep`).
+const MOVES_CWD_ONLY: &[&str] = &["cd", "chdir", "pushd", "popd"];
 
 /// What a command position of a unit runs, for `may_change_cwd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1492,10 +1558,30 @@ enum CommandAt {
 /// - A glob that may name `GLOB_MAY_NAME_TOO` counts as well as one that may
 ///   name `MAY_MOVE_CWD`.
 /// - `set` is read with its arguments (`set_may_move`).
+///
+/// It also sets `sets_state` when this command position may set shell state
+/// that can redirect a later `cd` (round 4, after §3's rule for `HOME`: an
+/// earlier unit of the line that may set it makes the later use Unread).
+/// Fail closed: anything but a plain literal command outside `SETS_STATE`
+/// and `MAY_MOVE_CWD` (a followed `cd`, `pushd` and `popd` excepted, which
+/// change only what the model tracks) and outside `set`'s and `printf`'s
+/// setting forms. So an assignment (prefix or standalone, to any name), a
+/// command word with live expansion, an unquoted `{` or an unquoted glob,
+/// and the builtins of `SETS_STATE` all set it.
+///
+/// State that can make a later word other than `cd` move the cwd also makes
+/// this position "may move", so the cwd is unknown from the next unit on:
+/// zsh's `options[autocd]=on` (a bare folder name then moves the cwd),
+/// `functions[ls]='cd sub'` and `aliases[ls]=…` (`is_element_assignment`),
+/// and the builtins of `SETS_STATE` and `printf -v`, which may assign those
+/// elements (`read 'functions[ls]'`). A plain `NAME=value` sets only a
+/// variable (`CDPATH` among them), which can redirect a `cd` but runs no
+/// code: it sets `sets_state` and leaves the cwd known (`X=1; cat f`).
 fn command_at(
     argv: &[Word],
     start: usize,
     folds: &FoldRules,
+    sets_state: &mut bool,
     budget: &mut ComputeBudget,
 ) -> Result<CommandAt, Exhausted> {
     let mut i = start;
@@ -1505,15 +1591,26 @@ fn command_at(
         };
         budget.charge(w.len() as u64 + 1)?;
         if is_assignment(w.literal_bytes()) {
+            *sets_state = true;
             i += 1;
             continue;
         }
-        let reserved_brace = w.literal_bytes() == b"{";
-        if has_live_expansion(w)
-            || (!reserved_brace && has_unquoted_brace(w))
-            || glob_may_name(w, budget)?
-        {
+        if is_element_assignment(w.literal_bytes()) {
+            *sets_state = true;
             return Ok(CommandAt::MayMove);
+        }
+        let reserved_brace = w.literal_bytes() == b"{";
+        if has_live_expansion(w) || (!reserved_brace && has_unquoted_brace(w)) {
+            *sets_state = true;
+            return Ok(CommandAt::MayMove);
+        }
+        // a glob pattern (not a lone `[` such as the `test` builtin) may
+        // expand to any command, a state-setting one among them
+        if let Some(may_name) = read_glob(w, budget)? {
+            *sets_state = true;
+            if may_name {
+                return Ok(CommandAt::MayMove);
+            }
         }
         let folded = fold_command_word(w, folds, budget)?;
         if BEFORE_COMMAND.contains(&folded.as_str()) {
@@ -1527,6 +1624,7 @@ fn command_at(
                 let b = opt.literal_bytes();
                 if b.len() > 1 && b[0] == b'-' {
                     if has_live_expansion(opt) || has_unquoted_brace(opt) {
+                        *sets_state = true;
                         return Ok(CommandAt::MayMove);
                     }
                     i += 1;
@@ -1540,13 +1638,53 @@ fn command_at(
             continue;
         }
         if MAY_MOVE_CWD.contains(&folded.as_str()) {
+            if !MOVES_CWD_ONLY.contains(&folded.as_str()) {
+                *sets_state = true;
+            }
             return Ok(CommandAt::MayMove);
         }
         if folded == "set" {
-            return set_may_move(argv, i, budget);
+            let read = set_may_move(argv, i, budget)?;
+            if read == CommandAt::MayMove {
+                *sets_state = true;
+            }
+            return Ok(read);
+        }
+        if SETS_STATE.contains(&folded.as_str()) {
+            *sets_state = true;
+            return Ok(CommandAt::MayMove);
+        }
+        if folded == "printf"
+            && let Some(first) = argv.get(i + 1)
+        {
+            // `printf -v NAME …` assigns; any option, or a first word that
+            // may become one, counts
+            budget.charge(first.len() as u64 + 1)?;
+            let b = first.literal_bytes();
+            if (b.first() == Some(&b'-') && b != b"--") || has_live_expansion(first) {
+                *sets_state = true;
+                return Ok(CommandAt::MayMove);
+            }
         }
         return Ok(CommandAt::Plain { at: i, read_to: i });
     }
+}
+
+/// `NAME[subscript]=value` or `NAME[subscript]+=value`: an assignment to an
+/// array or hash element, which bash and zsh read as an assignment before
+/// any glob (zsh's `options[autocd]=on`, `functions[cd]=…`, `aliases[ls]=…`;
+/// bash's `BASH_ALIASES[cd]=…`). Over-approximated: a shell name, a `[`,
+/// and a later `]=` or `]+=`, quotes in the subscript not looked at. The
+/// caller charged the bytes.
+fn is_element_assignment(b: &[u8]) -> bool {
+    let name_len = b
+        .iter()
+        .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+        .unwrap_or(b.len());
+    if name_len == 0 || b[0].is_ascii_digit() || b.get(name_len) != Some(&b'[') {
+        return false;
+    }
+    b[name_len..].windows(2).any(|p| p == b"]=" || p == b"]+")
 }
 
 /// Reads the arguments of `set` at `argv[at]` (round 4, finding 3): zsh's
@@ -1741,13 +1879,20 @@ pub(super) fn glob_atoms(bytes: &[u8], prov: &[ByteProvenance]) -> (Vec<GlobAtom
 }
 
 /// Whether `w`, a command word with an unquoted glob, may expand to a word
-/// of `MAY_MOVE_CWD` or `GLOB_MAY_NAME_TOO`: its atoms (`glob_atoms`) are
-/// matched against each name, ASCII case ignored (a superset). False for a
-/// word without an unquoted glob. Every step is charged before it runs
-/// (§8).
+/// of `MAY_MOVE_CWD`, `GLOB_MAY_NAME_TOO`, `SETS_STATE` or `printf`: its
+/// atoms (`glob_atoms`) are matched against each name, ASCII case ignored
+/// (a superset). False for a word without an unquoted glob. Every step is
+/// charged before it runs (§8).
 pub(super) fn glob_may_name(w: &Word, budget: &mut ComputeBudget) -> Result<bool, Exhausted> {
+    Ok(read_glob(w, budget)? == Some(true))
+}
+
+/// `glob_may_name`'s reading: `None` when the word is no pattern at all
+/// (no unquoted glob character, or only `[`s with no `]`, as the `test`
+/// builtin `[` and bash's `[[`), else whether it may name such a word.
+fn read_glob(w: &Word, budget: &mut ComputeBudget) -> Result<Option<bool>, Exhausted> {
     if !w.has_unquoted_glob() {
-        return Ok(false);
+        return Ok(None);
     }
     let bytes = w.literal_bytes();
     budget.charge((bytes.len() as u64).saturating_mul(3) + 1)?;
@@ -1756,8 +1901,21 @@ pub(super) fn glob_may_name(w: &Word, budget: &mut ComputeBudget) -> Result<bool
     // each atom but `Any` takes one byte: a word with more of them than a
     // name has bytes can't match it, so a long word costs no matcher steps
     budget.charge(atoms.len() as u64 + 1)?;
-    let fixed = atoms.iter().filter(|a| **a != GlobAtom::Any).count();
-    for name in MAY_MOVE_CWD.iter().chain(GLOB_MAY_NAME_TOO) {
+    // one pass: the one-byte atoms, and whether any atom is a pattern
+    let (mut fixed, mut pattern) = (0usize, false);
+    for a in &atoms {
+        fixed += usize::from(*a != GlobAtom::Any);
+        pattern |= !matches!(a, GlobAtom::Byte(_));
+    }
+    if !pattern {
+        return Ok(None);
+    }
+    for name in MAY_MOVE_CWD
+        .iter()
+        .chain(GLOB_MAY_NAME_TOO)
+        .chain(SETS_STATE)
+        .chain(&["printf"])
+    {
         let name = name.as_bytes();
         budget.charge(1)?;
         if fixed > name.len() {
@@ -1793,10 +1951,10 @@ pub(super) fn glob_may_name(w: &Word, budget: &mut ComputeBudget) -> Result<bool
             std::mem::swap(&mut prev, &mut next);
         }
         if prev[name.len()] {
-            return Ok(true);
+            return Ok(Some(true));
         }
     }
-    Ok(false)
+    Ok(Some(false))
 }
 
 /// The cwd after `unit`, a command `may_change_cwd` found, that is certain
