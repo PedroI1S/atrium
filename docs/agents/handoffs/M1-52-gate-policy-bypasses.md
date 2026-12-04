@@ -514,9 +514,13 @@ New tests:
   - `r4_f1_f2_long_lines_stay_within_the_budget`
   - `r4_f3_more_forms_that_move_the_cwd_make_it_unknown`
   - `r4_f3_harmless_set_keeps_the_cwd_known`
+  - `r4_state_set_earlier_in_the_line_makes_a_later_cd_unknown`
+  - `r4_plain_lines_still_follow_cd`
+  - `r4_element_assignments_make_the_cwd_unknown`
 - `p2_tests.rs`:
   - `m1_52_r4_glob_reading_is_linear_and_a_superset`
   - `m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd`
+  - `m1_52_r4_state_set_earlier_blocks_a_later_cd`
 
 ### Finding 1 (major, §8): the glob reading's search for `]`
 
@@ -572,6 +576,50 @@ New tests:
 - fuzz_disk: the noise `{ `, `! `, `FOO=1 `, `command `, `time ` and `env ` is followed by a reader, with no option that holds `$` or `{`.
 - I also searched the other suites for the new names and for options of `command`, `exec` and `time` holding `$` or `{` in command position. The rows found (`exec -a foo make`, `command -v …`, `command -Z X …`, `time -f %e …`) are unchanged.
 - The random-token fuzz can only lose a relative hit to Unread. Unread asks in Home and is never an Allow there, and its HardDeny-implies-HardDeny check compares two runs of the same model.
+
+### Shell state set earlier in the line (found while reading finding 3; driver's split)
+
+While reading finding 3 I found that a plain `cd sub` was followed even when an earlier unit of the same line could redirect it: `CDPATH` (`cd sub` then goes to `$CDPATH/sub`), zsh's `options[autocd]`, `functions[cd]`, `aliases[cd]`, bash's `BASH_ALIASES[cd]`. The driver split the class:
+- **Inherited state is outside the promise:** a `CDPATH`, an option, a function or an alias from the user's environment or rc files. §2, "Assumptions": "the user's shell configuration (aliases, functions, options) … [is] the user's own." Nothing is changed for it.
+- **State set earlier in the same line is inside the promise.** It is closed after §3's pattern for `HOME`: `~` is resolved only if no earlier unit of the line sets `HOME`, otherwise the unit is Unread.
+
+**Fix** (`command.rs`):
+- `command_at` sets a `sets_state` flag. `ExecCtx` has a new field, `state_set`, which is set once any unit of the line (in any scope, monotone) sets that flag.
+- From then on no `cd` is followed (`may_follow` requires `!state_set` as it was before the unit), so the cwd becomes unknown at the `cd`.
+- **Fail closed:** `sets_state` stays false only for a plain literal command outside these.
+  - Any assignment (prefix or standalone, to any name, `+=` too).
+  - An element assignment `NAME[…]=` or `NAME[…]+=` (`is_element_assignment`).
+  - A command word with live expansion or an unquoted `{`.
+  - A glob pattern. A lone `[` with no `]`, as the `test` builtin `[` and bash's `[[`, is no pattern and stays plain.
+  - `MAY_MOVE_CWD` except `cd`, `chdir`, `pushd` and `popd`, which change only what the model tracks (so `cd sub && cd deep` is still followed).
+  - `set` with anything but the harmless options above.
+  - `printf` with an option (`printf -v`).
+  - The builtins of the new `SETS_STATE` list: `export declare typeset local readonly integer float private read getopts mapfile readarray vared let unset unalias unfunction functions hash unhash zmodload`.
+  - The `MAY_MOVE_CWD` additions already cover `set`/`setopt`/`unsetopt`, `shopt`, `alias`, `enable`/`disable`, `autoload` and `emulate`.
+- **Harmless `set` stays allowed before a `cd`:** `-e`, `-u`, `-x`, `-v` and `-o errexit|nounset|pipefail|xtrace|verbose` change only error handling and tracing, and `set -- …` sets only positional parameters. None of them changes where a `cd` goes or what runs as `cd`.
+- **State that can make a word other than `cd` move the cwd also makes the cwd unknown at once.** zsh's `options[autocd]=on` turns the bare folder name `sub` into a `cd sub`, and `functions[ls]='cd sub'` does the same to `ls`. So element assignments, the `SETS_STATE` builtins and `printf -v` (which may assign those elements: `read 'functions[ls]'`) are "may move". A glob that may name a `SETS_STATE` builtin or `printf` is "may move" too (`[e]xport`).
+  - A plain `NAME=value` only sets a variable (`CDPATH` among them), which can redirect a `cd` but runs no code. It sets `state_set` and leaves the cwd known (`X=1; cat f`).
+  - A glob command word that can't name such a word sets `state_set` only, so property 2's `c?t f` and `[c]at f` keep the cwd known for their P2-only hits.
+- **Expansions that assign** (`${X:=…}`, `$((X=…))`, `${(P)…}`) are covered by `p1_unread`. P1 makes every unquoted or double-quoted `$` or backquote Unread (`lex.rs`: the catch-all `UnquotedByteOutsideModel` for unquoted `$` and `` ` ``, and `UnsupportedQuoteOrEscape` inside double quotes). A line with any Unread P1 part follows no `cd` (round 2). Leading assignments are Unread in P1 too (`UnreadReason::Assignment`).
+- **Tests:**
+  - `r4_state_set_…`: fixture `r4_cdpath_world` has a folder `sub` in both the project and home. `proj/sub/x` and `proj/sub/deep/x` link to the key, `home/sub/x` is ordinary, and `proj/cdpath` holds the home path. The model's cwd (`proj/sub`) and the real one (`home/sub`) differ, so before the fix the model gave a false HardDeny at `proj/sub/x`.
+    - The lines: `CDPATH='<home>' cd sub && cat x`, `CDPATH='<home>'; cd sub; cat x`, and `export`, `declare`, `typeset` and `readonly CDPATH='<home>'` each followed by `; cd sub; cat x`; also `read CDPATH <<< '<home>'`, `read CDPATH < cdpath`, `printf -v CDPATH '<home>'`, `options[autocd]=on`, `functions[cd]=:` and `BASH_ALIASES[cd]=:`, each followed by a plain `cd sub; cat x`.
+    - Each is Ask (Unread) in Home, and Allow under an Any rule and FullAccess. `dev` doesn't read `CDPATH` (`evaluate/dev/words.rs` `cd_effect`) and reads `x` lexically, so the best-effort pass has no hit.
+  - `r4_plain_lines_…`: `cd sub; cat x`, `cd sub && cat x`, `ls; cd sub; cat x`, `set -e; cd sub; cat x`, `set -euo pipefail; cd sub && cat x`, `cd sub && cd deep && cat x`, `FOO=1 cat sub/x` and `X=1; cat sub/x` stay HardDeny credential-read in every setting.
+  - `r4_element_assignments_…` (b3 fixture): `options[autocd]=on; sub; cat x` and `functions[ls]='cd sub'; ls; cat x` are Unread rows, not the false HardDeny at `proj/x`.
+  - `m1_52_r4_state_set_…` checks unit by unit:
+    - 24 forms that block a later `cd` (among them `builtin export …`, `cdpath+=(/tmp)`, `c?t f` and `[e]xport`);
+    - 10 that keep it followed (`ls`, `true`, `echo CDPATH=/tmp`, `printf %s x`, `printf -- -v`, the harmless `set`s, `command -p ls`, `[ -d sub ]`);
+    - forms that make the cwd unknown with no `cd`;
+    - forms that keep it known (`X=1`, `FOO=1 true`, `c?t f`, `[c]at f`).
+
+**Expectations outside M1-52, checked by reading (none changed):**
+- I searched every suite for a state-setting builtin, a standalone assignment or a glob command word before more units of the line. Only `adversarial_policy.rs` has one: `export CDPATH=/h/u; cd /tmp; cd .ssh; cat id_rsa`, HardDeny everywhere.
+  - Its `cat id_rsa` was already Unread in the model: `cd .ssh` from `/tmp` can't be entered, so the cwd was unknown. Now the cwd is unknown from `export` on.
+  - The HardDeny comes from the best-effort pass, which this change doesn't touch.
+- `[ -d nope ] && cd nope; …` keeps `[` plain, and its `cd` after `&&` wasn't followed anyway.
+- The `units/tests.rs` `HOME` rows are P1 tests and unaffected.
+- Property 2, section10 and fuzz_disk have no state setters as command words. Property 2's globs stay "can't move".
 
 ### For the verification task (round 4)
 
