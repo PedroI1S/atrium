@@ -1404,11 +1404,10 @@ fn r4_f3_more_forms_that_move_the_cwd_make_it_unknown() {
     }
     // a `cd` the model doesn't follow after `enable -n cd` (it sets state):
     // the `cd` is on D-205's list, so the cwd is unknown
-    for line in ["enable -n cd; cd sub; cat x"] {
-        r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
-    }
+    let line = "enable -n cd; cd sub; cat x";
+    r.cmd(&t, &p, &home(), line, Want::AskUnread);
+    r.cmd(&t, &p, &home_any(), line, Want::Allow);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
     r.finish();
 }
 
