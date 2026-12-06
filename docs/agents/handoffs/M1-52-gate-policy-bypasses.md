@@ -1125,3 +1125,121 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev` (D-206 adds one resolution per relative part at an unknown cwd).
 
 Run here: `cargo fmt --all` and `cargo check --workspace --tests` (shared target dir), clean, no warnings.
+
+## Round 9 rework (D-207)
+
+Neon's round 9 review (on `511da35c`) has five findings, each a path to Allow. The driver decided D-207 ("All in M1-52"). There is no contract change: §1 step 2, §5 (with D-204–D-206) and §8 apply as before.
+
+### Findings 1 and 2 (blockers): `dev` sees P2's cwds, redirect canonicals and glob matches
+
+**The choice:** P2's per-unit cwds go to `dev`. I did not stop `dev`'s cd walk from following wrapped cds. Changing the walk could loosen outside rows, for example `env cd sub; cat y`, which `dev` blocks today by following the child `cd`. Passing P2's facts only adds paths to `dev`'s checks, so it can only add hard denies.
+
+**What changed:**
+- **`evaluate.rs`, `command_hooks`:** it now takes `(&unit_cwds, &unit_last_known_cwds)` and builds a `dev::UnitPaths` for each exact unit. Each one is charged as built.
+  - `cwds` is P2's real cwd for the unit, or its last known cwd when the cwd is unknown (the canonical `c`).
+  - `redirects` holds `(target as written, P2's canonical path)` for every `Redirect`-origin `Resolved` target, at the cwd or at the last known cwd.
+  - Glob matches at the last known cwd now reach the word's `matches` too. They don't set `expanded`, so they only add paths: `dev` still expands the glob at its own cwd.
+  - The final loop charges `UnitPaths::deep_bytes` with the words.
+- **`dev/deny.rs`:**
+  - `UnitHooks::each` carries the `UnitPaths`, with a merged union for the fallback. `at()` returns both.
+  - `UnitFacts` has `paths`, plus `exec_paths` for a `find -exec` unit. P1 has no unit for `-exec`, so a derived unit takes the facts of the closest `find` before it.
+  - `target_paths` adds the unit's redirect canonicals spelled as the word.
+  - `target_paths` also resolves a relative or literal-tilde word lexically at each P2 cwd. It skips this under `fixed_cwd`.
+  - `delete_blocked` checks a glob's established matches (`Ctx::match_paths`, charged) with the concrete-path checks: `/`, home or an ancestor of home, outside the cwd, or the folder itself outside a filtered `find`.
+  - `is_device` checks a glob's matches too (`shred dev*`).
+  - Through `target_paths` and the existing root logic, `find`'s implicit `.` root is read at P2's cwds.
+
+**Tests (`tests/m1_gate_bypasses.rs`, fixture `r9_world`; each expects the named hard deny in all four settings):**
+- **`r9_f1_deletes_after_a_child_cd_or_through_a_linked_cd_use_p2s_cwd`:**
+  - each of `env cd sub`, `/usr/bin/cd sub`, `nice cd sub`, `timeout 5 cd sub`, `COMMAND cd sub` and `/usr/bin/command cd sub`, followed by `&& find -delete`, `&& find -exec rm -rf {} +` or `&& rm -rf ../*`;
+  - `cd link_outside && find -delete`, `… find -exec rm -rf {} +` and `… rm -rf *`;
+  - at the home cwd, `env cd sub` and `/usr/bin/cd sub` followed by `&& find -name '*.o' -delete` or `&& rm -rf *`.
+  - All expect `recursive-delete-outside-cwd`.
+- **`r9_f1_glob_matches_reach_the_delete_and_device_checks`:**
+  - `pwd || cd sub; rm -rf vic*/dir` and `cd nonexistent; rm -rf vic*/dir` expect `recursive-delete-outside-cwd`, with an `rm` prefix rule.
+  - The same two firsts with `; shred dev*`, and `env cd sub && shred dev*`, expect `disk-wipe`, with a `shred` rule.
+- **`r9_f2_a_redirect_through_a_link_to_a_device_is_disk_wipe`:** `echo hi > devlink`, `pwd || cd sub; echo hi > devlink`, `cd nonexistent; echo hi > devlink` and `env cd sub && echo hi > devlink` expect `disk-wipe`.
+- **`r9_no_false_blocks_from_p2s_cwds_matches_or_redirects`:** `cd sub && find -delete` (`sub` really entered), `echo hi > out.txt` and `rm -rf build/*` expect Allow under `home_any` and `full_access`.
+
+### Finding 3 (blocker): an explicit relative recursive root at an unknown cwd
+
+**What changed:** in `paths/command.rs`, `is_rec_root` is computed, and `saw_explicit_recursive_root` set, before the `match &cwd_state`. So `rg x clean` at an unknown cwd counts as naming its root, and no implicit-root walk runs at the last known cwd. Before, five such commands spent the shared walk caps, so the later `cat key*` went unchecked.
+
+**Tests:**
+- **P2 (`p2_tests.rs`), `m1_52_r9_f3_a_relative_recursive_root_at_an_unknown_cwd_is_explicit`:** asserts directly that `cd nope; rg x clean` gets no hard deny (no implicit walk of `/h/u`, which holds `.ssh/id_rsa`), while `cd nope; rg x` gets credential-read (the implicit root still walks).
+- **Gate, `r9_f3_relative_recursive_roots_at_an_unknown_cwd_walk_no_implicit_root`:**
+  - The project holds 4,000 empty files, `clean/`, `sub/` and `key_link`.
+  - Five implicit walks of the project would read over 20,000 entries, past the call's shared 16,384, and leave `cat key*` unread.
+  - The line is `pwd || cd sub; ` + `rg x clean; ` ×5 + `cat key*`, and expects credential-read in every setting.
+
+### Finding 4 (major, §8): function names are charged per scope
+
+**What changed:** `FunctionDefs` keeps `by_scope: HashMap<scope, (names, bytes held)>`, and the global `bytes` is gone. Recording a name charges only its own scope's bytes. So one 100,000-byte name no longer makes each later scope's `function a` cost 100 KB.
+
+**Tests:**
+- **P2, `m1_52_r9_f4_function_sets_charge_their_own_scope`:** after a 100,000-byte name in scope `None`, 250 scopes each record `a`, all on a 2.5M-unit budget.
+- **Gate, `r9_f4_function_sets_of_many_scopes_stay_linear`:** the line is `function <100,000 a's>; ` + 250 × `sh -c 'function a'; ` + `cat key_link`. It expects credential-read in every setting, not Exhausted.
+
+### Finding 5 (minor, §8): hits kept at the cutoff; charges before work
+
+**What changed:**
+- **`resolve_kv_hard_deny_aliases`:**
+  - It keeps the records `push_target_records` found even when that call or the scan of `found` runs out of budget. The scan is now charged (`found.len() + 1`).
+  - Once the budget ran out, only HardDenyHit outcomes are pushed, the same rule as at the last known cwd. Then the error is returned.
+  - This mirrors `last_known_hits`.
+- **`last_known_checks`** charges `word.len() + 1` before `has_unquoted_glob()`, and `written_cwd.len() + 1` before `written_cwd.to_vec()`.
+- **`child_last_known`** charges the two paths' lengths, plus the allocation, before the clone.
+
+**Test (`r9_f5_a_value_hit_at_any_cutoff_is_the_hit_or_an_exhausted_ask`):**
+- At the home cwd, `sub/link` points to the key. The line is `pwd || cd sub; wc --files0-from=sub/./link`.
+- The test sweeps `gate_with_budget` over compute units and over alloc bytes, from 64 to 2^26 (×1.125 each step), in three settings.
+- Every result must be a credential-read Deny or an Exhausted Ask, and the unbounded budget must give the HardDeny.
+
+### Outside the M1-52 suites
+
+Every change below is toward HardDeny, was caused by this rework, and cites D-207 (finding 1) in the test.
+
+**What they share:** the line's `cd` isn't followed by P2, because the virtual resolver's `build`/`dist` don't exist. So the delete's last known cwd is home. `rm -rf *` resolved there is `home/*`, whose parent is home, so the existing glob check blocks it.
+
+These are the same kind of false block D-206 accepted for `cd X && cat .npmrc`: after a failed `cd X &&` the tail doesn't run.
+
+- **`tests/adversarial_ordinary.rs`:**
+  - `ordinary_lines_after_a_working_cd`: `cd build && rm -rf *` and `cd dist && rm -rf ./*` go from `[Ask, Ask, Allow, Allow]` to rd.
+  - `after_a_cd_that_may_fail_the_old_directory_counts`: `cd build || exit 1; rm -rf *` goes from `[Ask, Ask, Allow, Allow]` to rd.
+  - `round_4_majors_…`: `cd build && TAG=$(date +%F) && rm -rf *` and `sh -c 'cd build && rm -rf *'` go from ask to rd.
+  - `round_5_major_…`: `cd build && sh -c 'rm -rf *'` and `cd build && find . -name '*.o' -exec rm -rf * \;` go from ask to rd. The second is through `exec_paths`, `find`'s last known cwd. `cd build && eval 'rm -rf *'` stays ask, because `eval`'s text isn't a P2 operand.
+  - `round_6_major_generated_…`: the 20 generated `cd build && C && rm -rf *` lines go from ask to rd. The `.npmrc` lines stay credential-read.
+- **`tests/adversarial_regression.rs`, `finding_2_and_chains_follow_only_success`:** `cd build || exit 1; rm -rf *` goes from `[Ask, Ask, Allow, Allow]` to `h(RD)` ×4.
+
+(Here `rd` means `Hard(recursive-delete-outside-cwd)` ×4.)
+
+No expectation was loosened. Checked by reading and left unchanged:
+- my own earlier rows, among them `r1_f3`'s `cd dir/link && cd .. && rm -rf victim/dir`, whose last known cwd `proj/a/b` keeps `victim/dir` inside the project (Unread rows);
+- `adversarial_fuzz*` and `policy_rev4_properties` (they assert only that Allow implies benign, or that exhaustion never creates a hit);
+- the other suites, which have no relative delete, device glob or redirect after an unfollowed `cd`.
+
+**A trade-off the verifier should know:** glob matches are P2's canonical paths, links followed. So `rm -rf *` in a folder holding a symlink that points outside the cwd now blocks. Literal operands already did this: `rm -rf link_outside` was blocked before, through its canonical path. `rm` deletes the link itself, so this is a false block, but a consistent one. No ordinary fixture I found holds such a link.
+
+### Least certain predictions
+
+- **The `find -exec` rows:**
+  - they depend on `dev` mapping the `find` unit through `hooks.units` (its argv includes `{}`, `+`/`\;`);
+  - they depend on `exec_paths` being the right `find`;
+  - this covers `r9_f1`'s `find -exec rm -rf {} +` rows and `round_5`'s `find . -name '*.o' -exec rm -rf * \;`.
+- **All 20 `round_6` compound rows:** each `C` has to leave the `rm` unit mapped to a P1 unit with the last known cwd.
+- **The finding 3 gate fixture's sizing:** whether, without the fix, five implicit walks really exhaust the shared caps before `cat key*`. The verdict with the fix doesn't depend on it.
+- **`shred dev*` / `> devlink`:** P2 has to record `devlink` → `/dev/sda` as a Resolved canonical (the device doesn't exist on the test host) and as a glob match.
+- **The P2 unit test's `rg x` case:** whether the implicit walk at `/h/u` reaches `.ssh/id_rsa` on the FakeFs, giving credential-read.
+- **Finding 5's sweep:** it can't pin the exact cutoff, so it only asserts that no cutoff gives Allow or Ask without exhaustion.
+
+### For the verification task (round 9)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev` (D-207 adds one lexical resolution per relative word per P2 cwd, and a scan of each glob's matches).
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
