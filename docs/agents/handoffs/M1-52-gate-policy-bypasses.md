@@ -979,3 +979,144 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex::t
 ```
 
 Then the whole `cargo test -p atrium-core`, and `adversarial_ordinary`/`adversarial_regression` in particular (they hold lines with `function`, subshells and substitutions).
+
+## Round 8 rework (D-206)
+
+Review: `docs/agents/reviews/M1-52-gate-policy-bypasses-round8.md` (Neon, 7 blockers of one class plus 1 minor). The driver decided **D-206** (amends D-201, contract §5 "`cd`" note on `dev` @ `f8f4b0e4`): when the cwd becomes unknown the shell may still be in the last folder the model knew, so a later relative operand is **also** resolved there. A hard-deny hit there stays HardDeny in every setting; otherwise the part is `Unread(UnknownCwd)` as before; a store hit or an Unread reason found only there changes nothing. This errs toward blocking (a line whose `cd` really moved is blocked when the old folder has a protected target of the same name), which D-206 accepts.
+
+### D-206 in P2 (`paths/command.rs`, `model.rs`, `evaluate.rs`)
+
+- **The last known cwd.** `exec_unit_sequence` keeps it beside `CwdState::Unknown`: in each scope, the cwd before the first unit that made it unknown (set only on a Known → Unknown change). A child scope (`-c`, `eval` text) started while the parent's cwd is unknown inherits the parent's last known cwd. The top-level call starts Known (no last known); orphan units start Unknown with none ("no last known cwd means the call had no cwd: nothing changes").
+- **`ResolvedCallPaths`** has two new fields: `unit_last_known_cwds` (unit, canonical, written), one entry per unit resolved at an unknown cwd that has a last known one, and `last_known_targets`, the operand targets resolved there.
+- **`last_known_hits`** (with `last_known_checks`) runs for each relative part resolved at an unknown cwd: operands (a glob through `expand_shell_glob_written`'s established matches, a literal through `resolve_word_literal`), the implicit root of a recursive reader, and redirect targets. It runs the same checks as at a known cwd (`push_checked`, or `check_recursive_root_impl` for a recursive root) into a scratch list and keeps **only `HardDenyHit`** outcomes; the part keeps its `Unread(UnknownCwd)`. An operand's Resolved target is also kept in `last_known_targets`.
+- **`command_hooks`** feeds `targets` chained with `last_known_targets` to `dev`'s matching, so the best-effort pass sees the canonical path at the last known cwd: `rm -rf victim/dir` (outside the cwd from there) is recursive-delete-outside-cwd and `find . -delete` at home hits home. Those hooks only add paths, so they only add hits.
+- **`resolve_kv_hard_deny_aliases`** takes `unit_last_known_cwds`: a `key=value` / `--flag=value` value of a unit at an unknown cwd is resolved at the last known cwd. Only `HardDenyHit`s are kept, no multiply-linked doubt and no value targets are recorded there, but its canonical path still goes to `value_paths` for `dev`'s `disk-wipe` (`dd of=devlink`).
+- **§8:** every extra resolution and every kept slot is charged before it runs (the scan, `found.len() + 1`, the copies, the clone of the last known cwd for a child scope, the `unit_last_known_cwds` entries, both lengths in the alias pass). A hit found before the budget runs out is kept (`push_charged`).
+
+### Finding 8 (§8): linear function lookup
+
+- `FunctionDefs` is a `HashMap<scope, HashSet<name>>` with the bytes held. The lookup in `command_word_moves` runs only when a function is recorded and charges `len + 1` (one hash and one comparison).
+- `record_function` charges its lookup, a new scope entry (`cap + 1` and the table's allocation on growth), the set's growth (`bytes held + capacity + 1`, the rehash, and its allocation) and the name's copy (`len + 1`, `len` bytes), all before they happen. A name already recorded isn't stored again.
+- Test `r8_f8_many_function_definitions_and_a_long_word_stay_linear`: 256 × `function a; `, a 120,000-byte word, then `; cat key_link`, about 123 KB (under `MAX_BYTES`). It must be HardDeny credential-read in every setting, not Exhausted.
+
+### Cheap precision fixes
+
+- **Finding 1** (`lex.rs`): `((` adds 2 to `nest` and `))` takes 2 away, one level per parenthesis byte.
+- **Finding 2** (`lex.rs`): a backquote toggles `in_backquote` inside `[…]` (`read_word`'s bracket loop), and in redirect targets (`&>`, `<<<` and the ordinary target, through a new `in_backquote` parameter of `lex_exact_redirect`).
+- **Finding 5.1** (`may_change_cwd`): a unit whose removed wrappers include `env`, `nice` or `timeout`, or `command`/`exec` spelled other than `command`/`exec`, or `time` other than an unquoted `time`, is no mover: the cwd stays known.
+- **Finding 7.3** (`exec_unit_sequence`): a pipeline stage that isn't the last (the next unit of the scope has the same `pipeline_id`) doesn't update the cwd.
+
+### Skipped findings (D-206)
+
+Findings 3 (`case` arm `)` inside a substitution), 4 (quotes inside `"$(…)"`), 5.2–5.3 (quoted or folded assignments, reserved words, wrappers and movers), 6 (`time -v`, unknown `command`/`builtin`/`exec` options) and 7.1–7.2 (uncalled function bodies, background lists) were not changed. Each makes the cwd unknown where the shell stayed put, and under D-206 the tail is also resolved at the last known cwd, which is the folder the shell is in. So they are false blocks at most. The `r8_…` rows test a representative of each.
+
+### Tests
+
+- **New integration tests (`tests/m1_gate_bypasses.rs`, `r6_world`)**, each with Neon's four tails (`cat key_link`, `rm -rf victim/dir`, `dd of=devlink`, `wc --files0-from=sub/./link`), HardDeny in every setting:
+  - `r8_lines_whose_shell_stays_in_the_project_keep_their_hard_denies`: `((pwd); cd sub)`, `` true > `echo /dev/null; cd sub` ``, `` echo [`echo a; cd sub`] ``, `echo $(case a in a) :;; esac; cd sub)`, `echo "$(echo '"' \'; cd sub)" '"' \'`, `env cd sub`, `nice cd sub`, `timeout 5 cd sub`, `/usr/bin/cd sub`, `'FOO=1' cd sub`, `'!' cd sub`, `time -v cd sub`, `function f { :; cd sub; }`, `cd nonexistent` (joined by `; `), and `cd sub && pwd &` and `cd sub |` (joined by a space).
+  - `r8_known_moves_and_harmless_last_known_cwds_are_unchanged`: `cd sub; cat link` is HardDeny (the read at the new cwd). `cd sub; cat key_link` is Ask in Home and Allow under Any and FullAccess (no false block when the move is known). `pwd || cd sub; cat link` keeps the Unread rows (nothing protected at the last known cwd).
+  - `r8_f8_…` (above).
+- **New P2 test** `m1_52_r8_d206_last_known_cwd_keeps_hard_deny_hits`: `cd nope; cat x` hits and records `(1, /h/u, /h/u)`; `cd nope; echo hi > .ssh/id_rsa` hits through the redirect; `cd nope; cat q` stays Unread with no hit; a followed `cd sub; cat x` has no hit and records nothing.
+- **New lex test** `m1_52_r8_double_parens_and_backquoted_redirect_targets`: marked words for `((pwd); cd sub)`, `$(echo $(date)); cd sub`, `(true && (true)); cd sub` and `` true > `echo /dev/null; true`; cd sub ``.
+
+### M1-52's own rows changed (D-206 or finding 5.1, each cited in the test)
+
+- **`m1_gate_bypasses.rs`:**
+  - D-206, Unread rows → HardDeny credential-read in every setting (`x`/`proj/x` is the key at the last known cwd):
+    - `b3_cd_that_may_not_run_…` (both lines; a `cat q` Unread row added);
+    - `b3_cd_into_folder_that_cannot_be_entered_…`;
+    - `r1_f1` (`time`, `exec`, `/usr/bin/cd`, `CD`, `cd -@`, `-e`, `-Pe` with `cat x`);
+    - `r1_f2` (`cat x`);
+    - `r1_f3` (`cd dir/link/..; cat x` only);
+    - `r2_cd_with_dot_dot_…` (`cd sub/..; cat x` only);
+    - `r2_f2` and `r2_f3` (`cat x`);
+    - `r2_f7` (all four);
+    - `r1_f6` (`pushd sub; cat x`);
+    - `r3_f1`, `r3_f2`, `r3_f3` (`cat x`);
+    - `r3_f4`'s first block (all nine);
+    - `r4_f3` (`enable -n cd; cd sub; cat x`);
+    - `r7_function_calls_…`'s first block (all five).
+  - D-206, delete rows → HardDeny recursive-delete-outside-cwd in every setting (new helper `d206_delete_rows`): `b3_recursive_delete_…`, `r1_f1` (time/exec/… forms), `r1_f2`, `r2_f2`, `r2_f3`, `r3_f1`.
+  - Finding 5.1 (the cwd stays known):
+    - `r1_f1`'s `env`/`nice`/`timeout 5` and `r2_f1`'s `/usr/bin/command`/`COMMAND` rows: `cat x` and the delete are HardDeny in every setting;
+    - `cat y` is Ask in Home and Allow under Any and FullAccess (Clear: no false block at `sub/y`).
+  - Unchanged, because the last known cwd holds nothing protected:
+    - the `cat y`/`cat z`/`cat w` rows;
+    - `cd dir/link && cd .. && …` (last known `proj/a/b`);
+    - `cd sub && cd .. && cat x` (last known `proj/sub`);
+    - `r2_f6` and `r1_f6`'s first part (`proj/x` ordinary);
+    - `r4_state_set_…` (no `proj/x`).
+- **`p2_tests.rs`:**
+  - `m1_52_b3`: the `pwd || cd sub` and `cat /missing && cd sub` rows go from "no hit" to a credential-read hit. Hit asserts were added for `cd locked` and `cd sub || cd other` (last known `/h/u/sub`, also recorded in `unit_last_known_cwds`), and a `cat q` no-hit row was added.
+  - `m1_52_r2_cd_allowlist`: the `env`, `nice`, `timeout`, `/usr/bin/command` and `COMMAND` wrapper rows go from "not followed" to "known, no hit" (finding 5.1); `exec` and `time` stay "not followed".
+  - `m1_52_r4_linear`: `exec -{a,} cd sub` goes from "unknown, no hit" to "unknown and hit".
+  - `m1_52_r4_state_set`: every "unknown && !hit" row becomes "unknown && hit" (`/h/u/y` is the key).
+
+### Outside M1-52: rows changed (all Unread/Ask/Allow → HardDeny, by D-206's last-known-cwd hit, each cited)
+
+- **`tests/adversarial_ordinary.rs`:** these tables use `Env::home()`, whose virtual resolver holds no folder, so every `cd` there really fails and the last known cwd is home. On a real disk these lines follow the `cd` and are unchanged (that half of the test is unchanged).
+  - **`ordinary_lines_after_a_working_cd`**, `ask` → `Hard(credential-read)` ×4:
+    - `cd proj && cat .npmrc`, `cd ~/proj && cat .npmrc`, `cd /tmp && cat .npmrc`;
+    - `cd proj && cat .netrc`;
+    - `cd infra && cat .kube/config`;
+    - `cd app && cat .docker/config.json`;
+    - `cd proj && cat .claude.json`;
+    - `cd proj && grep registry .npmrc`;
+    - `cd proj && ls -la .gnupg`.
+  - **`ordinary_lines_after_a_working_cd`**, `ask` → `Hard(recursive-delete-outside-cwd)` ×4:
+    - `cd proj && rm -rf ../proj-old`;
+    - `cd build && find . -delete`;
+    - `cd proj && find . -name '*.o' -delete`;
+    - `cd proj && find . -name '*.tmp' -delete`.
+  - **`round_4_majors_…`**, → `Hard(credential-read)` ×4:
+    - `cd proj && echo $(date) && cat .npmrc`;
+    - `cd proj && find . -name '*.o' -exec true {} + && cat .npmrc`;
+    - `cd proj && sh -c 'true' && cat .npmrc`;
+    - `sh -c 'cd proj && cat .npmrc'`;
+    - `eval 'cd proj && cat .npmrc'`.
+  - **`round_4_majors_…`**, → `Hard(recursive-delete-outside-cwd)` ×4: `sh -c "cd proj && find . -name '*.o' -delete"`.
+  - **`round_5_major_…`**, → `Hard(credential-read)` ×4:
+    - `cd proj && sh -c 'cat .npmrc'`;
+    - `cd proj && eval 'cat .npmrc'`;
+    - `cd proj && find . -name '*.o' -exec cat .npmrc \;`;
+    - `eval 'cd proj && echo hi' && cat .npmrc`;
+    - `cd proj && bash -c 'cat .npmrc'`;
+    - `cd proj && make && sh -c 'cat .npmrc'`;
+    - `cd a && cd b && sh -c 'cat .npmrc'`;
+    - `cd proj && time sh -c 'cat .npmrc'`;
+    - `eval 'cd proj && true' && eval 'cat .npmrc'`.
+  - **`round_6_major_generated_…`:** the 60 lines of the three `.npmrc` tails → `Hard(credential-read)` ×4; the `cd build && C && rm -rf *` lines stay `ask`.
+  - **`round_7_major_generated_…`:** every line (all hold `cd proj && … cat .npmrc`) → `Hard(credential-read)` in all four settings. The predicate changed from Ask / Ask-or-Allow / Allow / Allow.
+- **`tests/adversarial_regression.rs`**, `finding_2_and_chains_follow_only_success`: `cd build || exit; cat .npmrc` goes from `[Ask, Ask, Allow, Allow]` to `h(CR)` ×4.
+- **`tests/adversarial_m1_18.rs`**, `round2_finding4_cwd_unknown_after_eval_source_and_dot` (real disk; `proj` exists, but `eval`/`source`/`.` are never followed, last known home, `~/.npmrc` planted): these go from `[Ask, Allow, Allow]` to Deny everywhere:
+  - `eval 'cd proj && echo hi' && cat .npmrc`;
+  - `eval 'cd proj && true' && cat .npmrc`;
+  - `source /dev/stdin <<< 'cd proj && true' && cat .npmrc`;
+  - `. /dev/stdin <<< 'cd proj && true' && cat .npmrc`.
+- **`tests/policy_rev4_section10.rs`:**
+  - `section10_extra_eval_behind_wrappers`: `eval …`, `command eval …` and `builtin eval 'cd proj && echo hi' && cat .npmrc` go from the Unread matrix to `assert_hard_deny_everywhere` credential-read (a `cat` rule included).
+  - `round4_key_value_operands_after_eval_use_p2s_cwd`: `eval 'cd proj && true' && dd if=.npmrc of=out` goes from the Unread matrix to HardDeny credential-read everywhere (a `dd` rule included), through the alias pass at the last known cwd.
+
+No other kind of change was made outside M1-52. Checked by reading and left unchanged:
+- `policy.rs`, `adversarial_policy.rs` and `adversarial_gate.rs` (their lines are already hard, or name nothing protected at the last known cwd, or follow a `cd` into an existing folder);
+- `adversarial_fuzz*` and `policy_rev4_properties` (they only assert hard denies, or exhaustion never creating a hit; D-206 adds hits only from a completed check);
+- `rules/tests.rs` and `dev/tests.rs` (they build outcomes or hooks by hand).
+- The `&&` rows above (`cd X && cat .npmrc` with no `X`) are the false blocks D-206 accepts. After a failed `cd X &&`, the tail doesn't run.
+
+**Caveat:** every expectation above, inside and outside M1-52, was derived from D-206 and the contract by reading the code; no test was run. The rows I am least sure of:
+- `sh -c "cd proj && find . -name '*.o' -delete"`: `dev`'s `find -delete` check has to take the `-c` child's hook for `.`;
+- the `round_7` generated lines ending in `&& { cat .npmrc; }`;
+- `echo [`echo a; cd sub`]` (its lexing; the verdict is HardDeny either way).
+
+### For the verification task (round 8)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex::tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_m1_18 --test policy_rev4_section10
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev` (D-206 adds one resolution per relative part at an unknown cwd).
+
+Run here: `cargo fmt --all` and `cargo check --workspace --tests` (shared target dir), clean, no warnings.
