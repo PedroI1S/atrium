@@ -189,6 +189,8 @@ Each is resolved as on `dev`: the deepest existing ancestor is canonicalized, sy
 
 **`cd`:** `cd` to a literal path in the model moves resolution, as on `dev`. Any other `cd` makes the cwd unknown, so later units are Unread.
 
+**The last known cwd stays checked (D-206, amending D-201).** When the cwd becomes unknown, the shell may still be in the last folder the model knew (the `cd` failed, ran in a child process or a subshell, or never ran). So a later relative operand is also resolved at that **last known cwd**: a hard-deny hit there stays a hard-deny hit, in every setting. Otherwise the part is Unread, as before. This can block a line whose `cd` really moved, when the old folder holds a protected target under the same name: such a line errs toward blocking, never toward Allow. A store hit or an Unread reason found only at the last known cwd doesn't change the part's outcome.
+
 **Effects within one call:**
 - **Writers:** a unit is a possible writer when:
   - §6 marks the tool as writing;
