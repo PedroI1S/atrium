@@ -859,3 +859,123 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex::t
 ```
 
 Then the whole `cargo test -p atrium-core`.
+
+## Round 7 rework (D-205)
+
+Review: `docs/agents/reviews/M1-52-gate-policy-bypasses-round7.md` (Neon): three blockers (findings 1–3), two minors (4, 5). The driver's D-205 (a closed list of units that make the cwd unknown; contract §1 note on `dev`, commit `f98ac3ba`) settles them: findings 1–3 and 5 are reworked under it, finding 4 needs no change. As before, I ran only `cargo fmt --all` and `cargo check --workspace --tests` (clean, no warnings) and no tests. Every edit was made with the edit tool. Every expected verdict comes from the contract, D-201, D-204 and D-205.
+
+### The closed list (`command.rs`)
+
+- **`may_change_cwd`** is true only when the unit's command word is on D-205's list:
+  - `cd`, `chdir`, `pushd` or `popd` (`MOVERS`, `CD_FAMILY`). The cwd is unknown after one unless it is a `cd` the model follows (`next_cwd_after_cd`, unchanged);
+  - `eval`, `source` or `.`;
+  - a call to a function the line defined earlier in the same `-c` scope (`FunctionDefs`, see below).
+- **`command_word_moves`** (new; replaces `command_at`) reads the command word past:
+  - leading assignments, element assignments included (`options[autocd]=on` only sets state now);
+  - `BEFORE_COMMAND` (`{ ! if then else elif while until do - noglob nocorrect`);
+  - `time`, `builtin`, `command` and `exec` with their `-…` options up to `--`.
+
+  `builtin`, `command` or `exec` with an option holding `v` or `V` is a query: plain (`command -v cd`, `-V`, `-pv`).
+- **The command word is the one §4 leaves** once P1 removed its wrappers, so `env cd sub`, `nice cd sub`, `timeout 5 cd sub`, `/usr/bin/cd`, `CD` and `COMMAND cd` are still a `cd` the model doesn't follow. Their Unread rows (`r1_f1`, `r2_f1`, the p2 `r2` test) don't change.
+- **Every other unit keeps the cwd known.** A state command only sets `sets_state`, which stops a later `cd` from being followed (that `cd` then makes the cwd unknown):
+  - the builtins of `SETS_STATE`: export, declare, typeset, local, readonly, integer, float, private, read, getopts, mapfile, readarray, vared, let, zparseopts, unset, unalias, unfunction, functions, autoload, hash, unhash, rehash, zmodload, shopt, enable, disable, alias, trap, repeat, emulate, setopt, unsetopt, fc. New since round 6: `alias`, `trap`, `repeat`, `emulate`, `setopt`, `unsetopt`, `autoload` (from the old `MAY_MOVE_CWD`), and `zparseopts`, `rehash`, `fc`;
+  - `set` with any option that isn't positively harmless (`set_sets_state`: a letter outside `euxv`, a `-o` name outside the five safe names, a lone `-`/`+`, or a dynamic, brace or pattern option word, `-o` name or first positional parameter);
+  - `print -v` / `printf -v`, any option of `printf`, or a dynamic, brace or pattern option word (`print_sets_state`);
+  - `function`, which also records its name.
+  
+  `sets_state` stays broad and fail-closed: each reader returns "sets state" unless every word it reads is positively harmless.
+- **Outside the model (D-204)** never makes the cwd unknown:
+  - a command word with live expansion, an unquoted `{` (but the reserved word) or a glob pattern;
+  - a word P1 marked `after_paren`, which also covers `arr=(cd)` (the word after `arr=` is marked);
+  - a word inside parentheses or backquotes (`Word::in_subshell`, below).
+
+  Each of these only sets `sets_state`.
+- **A function call** moves the cwd only when the line defines the function with the `function` keyword (`record_function`). The name is the next word as written, recorded only when it is a plain word inside the model, and stored with the definition's `-c` scope. `f() { … }` is seen only through the dropped `()`, outside the model, so it defines nothing and its call keeps the cwd known. A line with no `function` definition has no function-call mover. zsh's `function a b { … }` records only `a`, and the anonymous `function { … }` records nothing; a call of an unrecorded name keeps the cwd known (D-205: the line errs toward blocking).
+- **Deleted machinery** (it no longer decides anything):
+  - `MAY_MOVE_CWD`, `GLOB_MAY_NAME_TOO`, `SET_MOVING_LETTERS`, `OptionName`, `read_option_name`, `OPENS_BODY`;
+  - `ASSIGNS`, `ASSIGNS_FUNCTIONS`, `SPECIAL_HASHES`, `MOVES_CWD_ONLY`, `CommandAt`, `command_at`;
+  - `assigned_name_may_move`, `assigns_may_move`, `print_may_move`, `shopt_may_move`, `enable_may_move`, `set_may_move`;
+  - the glob matcher: `GlobAtom`, `glob_atoms`, `glob_may_name`, `read_glob`.
+
+  A pattern is never read as a word it may match any more, so `is_pattern` only tells a pattern (an unquoted `*` or `?`, or an unquoted `[` with an unquoted `]` after it) from a literal word, in one pass. A lone `[` (the `test` builtin) and `[[` are no pattern.
+
+### Words inside parentheses or backquotes (`lex.rs`, `model.rs`)
+
+D-205: "a unit inside a subshell, a command or process substitution, or arithmetic can't move this shell".
+- **`model.rs`:** `Word` has a new flag, `in_subshell` (left out of equality and hashing, like `after_paren`).
+- **`lex.rs`:** `lex_exact_core` counts the dropped parentheses that are open:
+  - `(`, `((` and the `(` of `<(`/`>(` open one; `)` and `))` close one; `()` does neither;
+  - a `)` with none open, as in a `case` arm, counts as nothing (the count saturates at zero);
+  - an unquoted backquote toggles a flag (`read_word` reports `toggles_backquote` for a word with an odd number of them).
+
+  Every word read while either is open is marked `in_subshell`, whichever unit it lands in (units still split on `;` inside parentheses). The `$` or first backquoted word that opens a substitution and every word after the closing one are not marked.
+- **P2:** never reads a marked word as a mover. `may_change_cwd` and the readers stop at one and set `sets_state`, as for `after_paren`; `harmless_set_units` also rejects a `set` holding one.
+
+### Finding 4 (minor)
+
+Settled by D-205, no change. `print -v X -v 'options[autocd]' on; sub; cat x` keeps the cwd known (`print` only sets state; `sub` isn't on the list), so it stays HardDeny.
+
+### Finding 5 (minor, §8)
+
+- **`cd_subtree_writers`:** the per-unit `charge_alloc` now covers all three vectors. The new term is `size_of::<Option<UnitIndex>>()` for the collected writers, on top of `memo` and `visiting`. The `harmless_set.iter().any` scan is charged first (`len + 1`).
+- **`print`'s attached `-v<name>`:** that pass is gone; the name isn't read any more. What survives is charged before it runs:
+  - `command_word_moves`: `7 × len + 1` per word, for two assignment forms of two passes each, plus expansion, brace and pattern; then `3 × len + 1` per prefix option, and `functions × (len + 1)` for the call lookup;
+  - `set_sets_state` and `print_sets_state`: `4 × len + 1` per word;
+  - `record_function`: `3 × len + 1`, then the record's growth and the name's bytes as allocations;
+  - `may_change_cwd`: `argv + 1` for its look at each word's flags.
+
+### Tests changed (M1-52's own, each citing D-205)
+
+- **Integration (`tests/m1_gate_bypasses.rs`):**
+  - **`r3_f4_…`:** `f() { cd sub; }; f; cat x` moves to HardDeny credential-read in every setting. The other prefix and compound lines (`FOO=1 cd`, `CDPATH=/tmp cd`, `!`, `{ cd sub; }`, `if`, `for … do`, `time -p`, `noglob`) keep their Unread rows.
+  - **`r4_f3_…`:** `repeat 1 cd sub`, `setopt autocd; sub`, `unsetopt noautocd; sub`, `emulate zsh -c 'cd sub'`, `set -o autocd; sub`, `set -J; sub` and `shopt -s nullglob; zz* cd sub` (each `; cat x`) move to HardDeny credential-read in every setting. `enable -n cd; cd sub; cat x` keeps its Unread rows.
+  - **`r4_element_assignments_make_the_cwd_unknown`** (`options[autocd]=on; sub; cat x`, `functions[ls]='cd sub'; ls; cat x`) and **`r5_print_v_and_a_globbed_printf_option_make_the_cwd_unknown`** (its three lines) move to HardDeny credential-read in every setting. I kept the test names so the earlier rounds' references still find them; their doc comments say what they check now.
+  - **Unchanged:**
+    - `r1_f1`, `r2_f1`, `r2_f7`: wrapped or spelled-otherwise `cd`s, and `command -p`/`builtin` `cd`s;
+    - `r1_f6`, `r2_f6`: their fixture can't tell a known cwd from an unknown one, and P1's Unread part keeps the Home Ask;
+    - `r4_state_set_…`: every line has a `cd`;
+    - `r4_plain_lines_still_follow_cd`, `set -e; cd sub` and the B1/B2/B3 rows.
+- **New integration tests:**
+  - **`r7_f1_f2_f3_units_off_the_closed_list_keep_the_cwd_and_its_hard_denies`** (`r6_world`): every line of Neon's findings 1–3 (56 lines), each before the four tails `cat key_link`, `rm -rf victim/dir`, `dd of=devlink` and `wc --files0-from=sub/./link`. Each is HardDeny with the tail's id in every setting.
+  - **`r7_function_calls_eval_and_subshells_under_the_closed_list`** (`b3_world`, ordinary `sub/x`, `proj/f.sh`):
+    - Unread rows (Home Ask with the notice, Allow under Any and FullAccess): `function f { cd sub; }; f; cat x`, the same with `f && cat x`, `eval 'cd sub'; cat x`, `source f.sh; cat x` and `. ./f.sh; cat x`;
+    - HardDeny credential-read in every setting: `function f { cd sub; }; g; cat x`, `(cd sub); cat x`, `echo $(cd sub; pwd); cat x` and ``echo `cd sub`; cat x``.
+- **p2 unit tests (`paths/p2_tests.rs`):**
+  - **`m1_52_r3_cd_allowlist_and_fail_closed_classification`:**
+    - `function f`, `alias f=cd sub` and `trap 'cd sub' DEBUG` move from "not followed" to "kept";
+    - the marked forms `f() cd sub`, `f() builtin cd sub`, `f() { cd sub`, `f() if cd sub`, `case a in a) cd sub` and `a) FOO=1 cd sub` move to "kept", since a word after a dropped parenthesis never moves (D-204, D-205).
+  - **`m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd`:** only `exec -{a,} cd sub` (a visible `cd`) stays unknown. These move to "known and hit": `repeat`, `setopt`, `unsetopt`, `emulate -c`, `shopt -s nullglob`, `autoload -Uz cd`, the `set -o autocd/AUTO_CD`, `+o noautocd`, `-J`, `-eJ`, `-G`, `-euo pipefail -J`, `$X`, `-o $X` and `-o auto*` rows, and `command set -J`.
+  - **`m1_52_r4_state_set_earlier_blocks_a_later_cd`:** the "unknown at once" list without a `cd` (element assignments, `read functions[ls]`, `export options[autocd]=on`, `typeset -f ls`, `declare -A functions`, `set -J`/`-G`/`-o auto_cd`/`-o NULL_GLOB`, `shopt -s autocd`, `enable -f x.so cd`, `setopt autocd`, the `print -v`/`printf -v`/`printf ?v` rows) joins the "known and hit" list. The "a later `cd` isn't followed" lists are unchanged.
+  - **`m1_52_r4_glob_reading_is_linear_and_a_superset`** (same name) now tests `is_pattern`. No pattern in 25,000 `[`, `[a`×12,500, `x[`×12,500, `[` plus 24,999 `a`, 25,000 `]`, `[`, `[[`, `]]`, `a]b[` or a quoted `*?[a]`. A pattern in 25,000 `[` plus `]`, `[ab]`×6,250, `[]c]d`, `[[:alpha:]]d`, `[c]ommand`, `s?t`, `c?`, `*`, `zz*` and `/bin/ca*`.
+  - **`m1_52_r5_glob_reading_charges_before_its_scan`** (same name) now tests `command_word_moves` (made `pub(super)`) on a 128 KiB command word ending in `*`. A zero budget, or `7 × len` units, is Exhausted; `7 × len + 1` units answers "keeps the cwd known, sets state" with nothing left.
+- **New lex test `m1_52_r7_words_inside_parens_or_backquotes_are_marked`.** The words marked `in_subshell` are:
+  - `(cd sub)`: `cd`, `sub`;
+  - `$(pwd; cd sub; pwd)`: all four;
+  - `` `pwd; cd sub; pwd` ``: `cd`, `sub`, ``pwd` ``;
+  - `$(date) .`: `date`;
+  - `<(echo a) .`: `echo`, `a`;
+  - `$((cd + 1))`: `cd`, `+`, `1`;
+  - `arr=(cd)`: `cd`;
+  - `((x + 1)); cd sub`: `x`, `+`, `1`.
+
+  None is marked in a `case` arm, `f() { cd sub; }`, `function f { cd sub; }` or `cd sub; cat x`.
+
+### Interpretation choices for the driver
+
+- **`env`/`nice`/`timeout` before `cd`:** I read D-205's "command word" after §4's unwrapping, so `env cd sub` is a `cd` the model doesn't follow (Unread, as before), not a plain `env`. That keeps the `r1_f1` rows unchanged. The other reading would make them HardDeny.
+- **Function names** are matched exactly as written (the shell looks functions up by exact name), not through CR-19's folding.
+- **`time`** reads past its options like the other prefixes, but `time -v` is not a query (only `builtin`, `command` and `exec` have that rule).
+
+### Outside M1-52
+
+No expectation outside M1-52 changed. Every verdict that moves goes from an unknown cwd to a known one, which only adds P2 hits at the cwd the shell is in, or turns an Unread part Clear where no other Unread part or unknown tool remains. The suites outside M1-52 that test cwd tracking (`policy.rs`'s `unknown_cwd_after_cd_…`, `adversarial_ordinary.rs`, `adversarial_regression.rs`'s chain-state and function-definition tables) test `cd`/`popd` lines, whose unknown cwd is unchanged, or read `.ssh/id_rsa`, which `dev`'s lexical pass hits at any cwd. I checked them by reading; they weren't run.
+
+### For the verification task (round 7)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex::tests::m1_52_
+```
+
+Then the whole `cargo test -p atrium-core`, and `adversarial_ordinary`/`adversarial_regression` in particular (they hold lines with `function`, subshells and substitutions).
