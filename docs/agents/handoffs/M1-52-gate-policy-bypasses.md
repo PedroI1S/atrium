@@ -1171,6 +1171,12 @@ Neon's round 9 review (on `511da35c`) has five findings, each a path to Allow. T
   - The project holds 4,000 empty files, `clean/`, `sub/` and `key_link`.
   - Five implicit walks of the project would read over 20,000 entries, past the call's shared 16,384, and leave `cat key*` unread.
   - The line is `pwd || cd sub; ` + `rg x clean; ` ×5 + `cat key*`, and expects credential-read in every setting.
+- **Correction after verification:** the P2 test's second half was wrong. It expected `cd nope; rg x` at the last known cwd `/h/u` to give credential-read.
+  - P2 does walk the implicit root there, but `/h/u` is home.
+  - Home is S8-exempt (§11 item 12), so the walk gives a store hit, and D-206 drops it at the last known cwd.
+  - Plain `rg` doesn't follow links below its root (§5, D-139).
+  - No code change. The test now uses a last known cwd that isn't exempt, `/h/u/proj`, holding `key_link` to the key: `cd nope; rg -L x` expects credential-read, and `cd nope; rg -L x clean` expects no hard deny.
+  - At gate level, the new `r9_f3_an_implicit_root_at_an_unknown_cwd_is_walked_at_the_last_known_one` covers `pwd || cd sub; rg -L x` (HardDeny credential-read in every setting), and `pwd || cd sub; rg -L x clean` and `pwd || cd sub; rg x` (no hard deny; the new `Want::NotHard`).
 
 ### Finding 4 (major, §8): function names are charged per scope
 

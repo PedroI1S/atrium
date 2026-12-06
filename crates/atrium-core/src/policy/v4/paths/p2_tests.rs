@@ -12580,9 +12580,16 @@ fn m1_52_r5_glob_reading_charges_before_its_scan() {
 /// root at an unknown cwd is still an explicit root. `cd nope; rg x clean`
 /// walks `clean` (also at the last known cwd, `/h/u`), never the last known
 /// cwd itself as an implicit root: that walk would reach `/h/u/.ssh` (a
-/// false credential-read) and spend the file-system caps. `cd nope; rg x`
-/// has no root, so the implicit root is the cwd, also walked at the last
-/// known one, where `.ssh` is: a hard-deny hit (D-206).
+/// false credential-read) and spend the file-system caps.
+///
+/// The implicit root is still walked at the last known cwd when there is no
+/// explicit one (D-206), and keeps its hard-deny hits. That is shown at a
+/// last known cwd that isn't S8-exempt (§11 item 12 exempts home, so a walk
+/// of `/h/u` gives a store hit, which D-206 drops): `/h/u/proj`, holding
+/// `key_link` to the key. `cd nope; rg -L x` follows the link (§5 followed
+/// links, no filter): HardDeny credential-read. `cd nope; rg -L x clean`
+/// walks only `clean`: no hard deny. (Plain `rg` follows no link below its
+/// root: §5, D-139.)
 #[test]
 fn m1_52_r9_f3_a_relative_recursive_root_at_an_unknown_cwd_is_explicit() {
     let mut fs = FakeFs::new();
@@ -12621,12 +12628,71 @@ fn m1_52_r9_f3_a_relative_recursive_root_at_an_unknown_cwd_is_explicit() {
     };
     let res = run(vec![unquoted(b"rg"), unquoted(b"x"), unquoted(b"clean")]);
     assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
-    let res = run(vec![unquoted(b"rg"), unquoted(b"x")]);
+
+    // the implicit root at a last known cwd that isn't S8-exempt
+    let proj: &[u8] = b"/h/u/proj";
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/proj/clean");
+    fs.add_symlink(b"/h/u/proj/key_link", b"/h/u/.ssh/id_rsa");
+    let prot = build_protected_set(
+        HOME,
+        proj,
+        vec![b"/h/u/.local/share/atrium".to_vec()],
+        vec![b"/h/u/.config/atrium".to_vec()],
+        FoldRules::REV4,
+        &fs,
+        &mut FsCaps::with_default_limits(),
+        &mut ComputeBudget::with_default_limits(),
+    )
+    .expect("build_protected_set fits default budget");
+    // `rg -L <pattern> [root]`
+    let rg_follow = |argv_len: usize| {
+        let mut e = reader_effects("rg", argv_len);
+        e.roles[1] = OperandRole::Flag;
+        e.roles[2] = OperandRole::Pattern;
+        e.reads_recursively = true;
+        e.links = LinkPolicy {
+            at_root: true,
+            below_root: true,
+        };
+        e
+    };
+    let run = |argv: Vec<Word>| {
+        let n = argv.len();
+        resolve_command_targets(
+            &[
+                unit(
+                    0,
+                    vec![unquoted(b"cd"), unquoted(b"nope")],
+                    vec![],
+                    Separator::Start,
+                    None,
+                ),
+                unit(1, argv, vec![], Separator::Semi, None),
+            ],
+            &[cd_eff.clone(), rg_follow(n)],
+            proj,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let res = run(vec![unquoted(b"rg"), unquoted(b"-L"), unquoted(b"x")]);
     assert!(
         has_hard_deny(&res.outcomes, "credential-read"),
         "{:?}",
         res.outcomes
     );
+    let res = run(vec![
+        unquoted(b"rg"),
+        unquoted(b"-L"),
+        unquoted(b"x"),
+        unquoted(b"clean"),
+    ]);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
 }
 
 /// M1-52 round 9, finding 4 (§8: linear in the line): each `-c` scope's

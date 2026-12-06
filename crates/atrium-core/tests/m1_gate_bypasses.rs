@@ -37,6 +37,8 @@ enum Want {
     TooLarge,
     /// Anything but "too large to check": under the size limit (§1 step 1).
     NotTooLarge,
+    /// Anything but a hard deny (§1: no false hard deny).
+    NotHard,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
@@ -55,6 +57,8 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         }
         (Want::TooLarge, _) => too_large,
         (Want::NotTooLarge, _) => !too_large,
+        (Want::NotHard, GateDecision::Deny { reason }) => !reason.starts_with("Always blocked"),
+        (Want::NotHard, _) => true,
         _ => false,
     }
 }
@@ -2412,6 +2416,39 @@ fn r9_f3_relative_recursive_roots_at_an_unknown_cwd_walk_no_implicit_root() {
     let mut r = Report::default();
     for s in &every_setting() {
         r.cmd(&t, &p, s, &line, Want::Hard("credential-read"));
+    }
+    r.finish();
+}
+
+/// Round 9, finding 3, the other side (§5, D-206): with no explicit root,
+/// a recursive reader's implicit root is still walked at the last known
+/// cwd, the project, and its hard-deny hits stand. The project holds
+/// `key_link` to the key and an ordinary `clean` folder.
+/// - `rg -L x` follows the link (§5 followed links, no filter): HardDeny
+///   credential-read in every setting.
+/// - `rg -L x clean` walks only `clean`: no hard deny.
+/// - `rg x` follows no link below its root (§5, D-139), so the walk never
+///   reaches the key: no hard deny.
+#[test]
+fn r9_f3_an_implicit_root_at_an_unknown_cwd_is_walked_at_the_last_known_one() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("clean")).unwrap();
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("key_link")).unwrap();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.cmd(
+            &t,
+            &p,
+            s,
+            "pwd || cd sub; rg -L x",
+            Want::Hard("credential-read"),
+        );
+        r.cmd(&t, &p, s, "pwd || cd sub; rg -L x clean", Want::NotHard);
+        // §5, D-139: plain `rg` doesn't follow `key_link`
+        r.cmd(&t, &p, s, "pwd || cd sub; rg x", Want::NotHard);
     }
     r.finish();
 }
