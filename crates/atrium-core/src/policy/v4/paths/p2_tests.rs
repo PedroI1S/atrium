@@ -12575,3 +12575,99 @@ fn m1_52_r5_glob_reading_charges_before_its_scan() {
     assert!(sets_state);
     assert_eq!(budget.remaining_units(), 0);
 }
+
+/// M1-52 round 9, finding 3 (§5, D-206): a recursive reader's relative
+/// root at an unknown cwd is still an explicit root. `cd nope; rg x clean`
+/// walks `clean` (also at the last known cwd, `/h/u`), never the last known
+/// cwd itself as an implicit root: that walk would reach `/h/u/.ssh` (a
+/// false credential-read) and spend the file-system caps. `cd nope; rg x`
+/// has no root, so the implicit root is the cwd, also walked at the last
+/// known one, where `.ssh` is: a hard-deny hit (D-206).
+#[test]
+fn m1_52_r9_f3_a_relative_recursive_root_at_an_unknown_cwd_is_explicit() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/clean");
+    let prot = default_protected(&fs);
+    let mut cd_eff = reader_effects("cd", 2);
+    cd_eff.cd_target_operand = Some(1);
+    let rg = |argv_len: usize| {
+        let mut e = reader_effects("rg", argv_len);
+        e.roles[1] = OperandRole::Pattern;
+        e.reads_recursively = true;
+        e
+    };
+    let run = |argv: Vec<Word>| {
+        let n = argv.len();
+        resolve_command_targets(
+            &[
+                unit(
+                    0,
+                    vec![unquoted(b"cd"), unquoted(b"nope")],
+                    vec![],
+                    Separator::Start,
+                    None,
+                ),
+                unit(1, argv, vec![], Separator::Semi, None),
+            ],
+            &[cd_eff.clone(), rg(n)],
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let res = run(vec![unquoted(b"rg"), unquoted(b"x"), unquoted(b"clean")]);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+    let res = run(vec![unquoted(b"rg"), unquoted(b"x")]);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+}
+
+/// M1-52 round 9, finding 4 (§8: linear in the line): each `-c` scope's
+/// function set charges a growth by its own names only. After a function
+/// with a 100,000-byte name in the line's scope, recording `function a` in
+/// another scope costs a few units, not the other scope's 100,000 bytes;
+/// 250 such scopes fit a budget far below 250 × 100,000.
+#[test]
+fn m1_52_r9_f4_function_sets_charge_their_own_scope() {
+    use crate::policy::v4::paths::command::{FunctionDefs, command_word_moves};
+
+    let fs = FakeFs::new();
+    let prot = default_protected(&fs);
+    let mut functions = FunctionDefs::default();
+    let long = vec![b'a'; 100_000];
+    let mut sets_state = false;
+    assert_eq!(
+        command_word_moves(
+            &[unquoted(b"function"), unquoted(&long)],
+            &prot.folds,
+            None,
+            &mut functions,
+            &mut sets_state,
+            &mut ComputeBudget::with_default_limits(),
+        ),
+        Ok(false)
+    );
+    let mut budget = ComputeBudget::new(250 * 10_000, 1 << 24);
+    for k in 1..=250 {
+        let mut sets_state = false;
+        assert_eq!(
+            command_word_moves(
+                &[unquoted(b"function"), unquoted(b"a")],
+                &prot.folds,
+                Some(UnitIndex(k)),
+                &mut functions,
+                &mut sets_state,
+                &mut budget,
+            ),
+            Ok(false),
+            "scope {k}: a growth charged another scope's names"
+        );
+    }
+}

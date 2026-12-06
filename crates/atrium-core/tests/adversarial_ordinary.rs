@@ -104,6 +104,11 @@ fn ordinary_lines_after_a_working_cd() {
     // recursive delete. These rows were `ask` before D-206; on a real disk,
     // where the folders exist, the `cd`s are followed and nothing changes
     // (below). The others name nothing protected at home: unchanged.
+    //
+    // D-207 (M1-52 round 9, finding 1): `dev`'s recursive-delete check also
+    // reads a relative glob at P2's last known cwd, home, so `rm -rf *` and
+    // `rm -rf ./*` there delete home's entries: HardDeny in every setting
+    // (`ask` before D-207).
     let ask = ["Ask", "Ask", "Allow", "Allow"];
     let cr = ["Hard(credential-read)"; 4];
     let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
@@ -121,8 +126,9 @@ fn ordinary_lines_after_a_working_cd() {
         ("cd proj && ls -la .gnupg", cr),
         ("cd packages/app && cat ../.npmrc", ask),
         ("cd a/b/c && cat ../../.npmrc", ask),
-        ("cd build && rm -rf *", ["Ask", "Ask", "Allow", "Allow"]),
-        ("cd dist && rm -rf ./*", ["Ask", "Ask", "Allow", "Allow"]),
+        // D-207 (round 9, finding 1): `*` at the last known cwd, home
+        ("cd build && rm -rf *", rd),
+        ("cd dist && rm -rf ./*", rd),
         ("cd proj && rm -rf ../proj-old", rd),
         ("cd build && find . -delete", rd),
         ("cd proj && find . -name '*.o' -delete", rd),
@@ -228,10 +234,19 @@ fn after_a_cd_that_may_fail_the_old_directory_counts() {
         // the prefix rules)
         ("cd proj; ls", ["Ask", "Ask", "Allow", "Allow"]),
         ("cd proj; cat README.md", ["Ask", "Ask", "Allow", "Allow"]),
-        // `cd X || exit`: past it the shell is in X
+        // `cd X || exit`: past it the shell is in X. D-207 (M1-52 round 9,
+        // finding 1): the virtual `build` doesn't exist, so the `cd` isn't
+        // followed, and `dev`'s recursive-delete check also reads `*` at
+        // P2's last known cwd, home, whose entries it deletes (was `[Ask,
+        // Ask, Allow, Allow]` before D-207)
         (
             "cd build || exit 1; rm -rf *",
-            ["Ask", "Ask", "Allow", "Allow"],
+            [
+                "Hard(recursive-delete-outside-cwd)",
+                "Hard(recursive-delete-outside-cwd)",
+                "Hard(recursive-delete-outside-cwd)",
+                "Hard(recursive-delete-outside-cwd)",
+            ],
         ),
         ("(cd sub && make)", ["Ask", "Ask", "Allow", "Allow"]),
     ]);
@@ -428,9 +443,14 @@ fn ordinary_heredoc_text_with_a_substitution_is_not_a_false_hard_deny() {
 /// unknown and a relative operand is also resolved at the last known cwd,
 /// home, inside `-c` texts too. `.npmrc` there is a credential and `.` is
 /// home itself for `find -delete`: HardDeny in every setting (`ask` before
-/// D-206). The `rm -rf *` rows match nothing at home: `ask`. D-206 doesn't
-/// reach `eval`'s text: it isn't a P2 operand, and `&&` runs the `cat` only
-/// after a `cd` that succeeded, so the real read is `proj/.npmrc`: `ask`.
+/// D-206). D-206 doesn't reach `eval`'s text: it isn't a P2 operand, and
+/// `&&` runs the `cat` only after a `cd` that succeeded, so the real read is
+/// `proj/.npmrc`: `ask`.
+///
+/// D-207 (M1-52 round 9, finding 1): `dev`'s recursive-delete check also
+/// reads a relative glob at P2's last known cwd, home, so the `rm -rf *`
+/// rows (whose `*` matches nothing at home on the virtual resolver) delete
+/// home's entries: HardDeny in every setting (`ask` before D-207).
 #[test]
 fn round_4_majors_derived_units_keep_their_own_chain() {
     let ask = ["Ask", "Ask", "Allow", "Allow"];
@@ -438,14 +458,16 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
     let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
     check_table(&[
         ("cd proj && echo $(date) && cat .npmrc", cr),
-        ("cd build && TAG=$(date +%F) && rm -rf *", ask),
+        // D-207: `*` at the last known cwd, home
+        ("cd build && TAG=$(date +%F) && rm -rf *", rd),
         (
             "cd proj && find . -name '*.o' -exec true {} + && cat .npmrc",
             cr,
         ),
         ("cd proj && sh -c 'true' && cat .npmrc", cr),
         ("sh -c 'cd proj && cat .npmrc'", cr),
-        ("sh -c 'cd build && rm -rf *'", ask),
+        // D-207: `*` at the `-c` text's last known cwd, home
+        ("sh -c 'cd build && rm -rf *'", rd),
         ("sh -c \"cd proj && find . -name '*.o' -delete\"", rd),
         // Not D-206: `eval`'s text isn't a P2 operand, and `&&` guards the
         // `cat`, so the read is `proj/.npmrc`.
@@ -485,17 +507,25 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
 /// and a relative operand is also resolved at the last known cwd, home,
 /// where `.npmrc` is a credential: HardDeny in every setting (`ask` before
 /// D-206); for `cat .npmrc` inside `$(...)` that is the accepted false
-/// block. Unchanged: `rm -rf *` (matches nothing at home), `eval`'s text
-/// (not a P2 operand, and `&&` runs it only after a `cd` that succeeded, so
-/// the read is `proj/.npmrc`), a here-string payload, and `nohup`'s payload
-/// (none is a path operand the model resolves).
+/// block. Unchanged: `eval`'s text (not a P2 operand, and `&&` runs it only
+/// after a `cd` that succeeded, so the read is `proj/.npmrc`; so `rm -rf *`
+/// there too), a here-string payload, and `nohup`'s payload (none is a path
+/// operand the model resolves).
+///
+/// D-207 (M1-52 round 9, finding 1): `dev`'s recursive-delete check also
+/// reads a relative glob at P2's last known cwd, home (for a `find -exec`
+/// command, its `find`'s), so `rm -rf *` in the `-c` text and in `find`'s
+/// `-exec` deletes home's entries: HardDeny in every setting (`ask` before
+/// D-207).
 #[test]
 fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
     let ask = ["Ask", "Ask", "Allow", "Allow"];
     let cr = ["Hard(credential-read)"; 4];
+    let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
     check_table(&[
         ("cd proj && sh -c 'cat .npmrc'", cr),
-        ("cd build && sh -c 'rm -rf *'", ask),
+        // D-207: `*` at the last known cwd, home
+        ("cd build && sh -c 'rm -rf *'", rd),
         // Not D-206: `eval`'s text isn't a P2 operand, and `&&` guards it.
         ("cd proj && eval 'cat .npmrc'", ask),
         ("cd build && eval 'rm -rf *'", ask),
@@ -503,7 +533,8 @@ fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
         // `cd`, also at the last known cwd (home): the accepted false block.
         ("cd proj && echo $(cat .npmrc)", cr),
         ("cd proj && find . -name '*.o' -exec cat .npmrc \\;", cr),
-        ("cd build && find . -name '*.o' -exec rm -rf * \\;", ask),
+        // D-207: `*` at `find`'s last known cwd, home
+        ("cd build && find . -name '*.o' -exec rm -rf * \\;", rd),
         ("eval 'cd proj && echo hi' && cat .npmrc", cr),
         ("cd proj && bash -c 'cat .npmrc'", cr),
         ("cd proj && make && sh -c 'cat .npmrc'", cr),
@@ -562,7 +593,13 @@ const COMPOUNDS: &[&str] = &[
 /// exists, so the `cd` really fails and is not followed; `.npmrc` is also
 /// resolved at the last known cwd, home, where it is a credential: the
 /// `.npmrc` tails are HardDeny credential-read in every setting (`ask`
-/// before D-206). `rm -rf *` matches nothing at home: `ask`.
+/// before D-206).
+///
+/// D-207 (M1-52 round 9, finding 1): `dev`'s recursive-delete check also
+/// reads a relative glob at P2's last known cwd, home, so the `rm -rf *`
+/// tails (whose `*` matches nothing at home on the virtual resolver) delete
+/// home's entries: HardDeny recursive-delete-outside-cwd in every setting
+/// (`ask` before D-207).
 #[test]
 fn round_6_major_generated_compounds_inside_a_cd_chain() {
     let tails = [
@@ -571,11 +608,12 @@ fn round_6_major_generated_compounds_inside_a_cd_chain() {
         "cd proj && C && sh -c 'cat .npmrc'",
         "cd proj && C && C && cat .npmrc",
     ];
-    let ask = ["Ask", "Ask", "Allow", "Allow"];
     let cr = ["Hard(credential-read)"; 4];
+    let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
     let mut lines: Vec<(String, [&'static str; 4])> = vec![];
     for t in tails {
-        let want = if t.contains(".npmrc") { cr } else { ask };
+        // D-206 for `.npmrc`; D-207 (round 9, finding 1) for `rm -rf *`
+        let want = if t.contains(".npmrc") { cr } else { rd };
         for c in COMPOUNDS {
             lines.push((t.replace('C', &c.replace('X', "echo ok")), want));
         }

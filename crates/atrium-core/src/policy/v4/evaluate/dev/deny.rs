@@ -158,52 +158,102 @@ pub(crate) struct WordHook {
     pub(crate) value_canonical: Vec<PathBuf>,
 }
 
+/// The exact model's facts for one unit as a whole (M1-52 round 9, D-207):
+/// what P2 resolved for it that is no argv word, for `dev`'s `disk-wipe` and
+/// `recursive-delete-outside-cwd` checks, which only add hard denies.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct UnitPaths {
+    /// P2's cwd for the unit (§5: the real folder, links followed) when it
+    /// knows it, and the last cwd it knew when it doesn't (D-206): a
+    /// relative word of the unit, and the implicit root `.` of a `find`
+    /// that names none, are also resolved there (`cd link_outside && find
+    /// -delete`; `env cd sub && find -delete`, whose `cd` runs in a child).
+    pub(crate) cwds: Vec<PathBuf>,
+    /// P2's canonical paths for the unit's redirect targets, by the target
+    /// as written (§3 redirects, §5 links followed): `> devlink` with
+    /// `devlink -> /dev/sda` writes the device.
+    pub(crate) redirects: Vec<(String, PathBuf)>,
+}
+
+impl UnitPaths {
+    /// Heap bytes a deep copy of the facts takes.
+    pub(crate) fn deep_bytes(&self) -> usize {
+        let path = |p: &PathBuf| p.as_os_str().len() + std::mem::size_of::<PathBuf>();
+        std::mem::size_of::<Self>()
+            + self.cwds.iter().map(path).sum::<usize>()
+            + self
+                .redirects
+                .iter()
+                .map(|(s, p)| s.len() + std::mem::size_of::<String>() + path(p))
+                .sum::<usize>()
+    }
+
+    /// The union of two units' facts (`UnitHooks::merged_paths`).
+    fn merge(&mut self, other: &UnitPaths) {
+        self.cwds.extend(other.cwds.iter().cloned());
+        self.redirects.extend(other.redirects.iter().cloned());
+    }
+}
+
 /// The exact units that read one argv (P5 round 6; review 5, finding 1).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UnitHooks {
     /// Each exact unit's nesting depth (P1's `depth`: 0 for the line, 1 for
-    /// a `-c` script in it, …) and words, in source order. A `dev` unit
-    /// takes the k-th of those at its own nesting level (`Unit::level`)
-    /// when the counts at that level agree (review 6, finding 1): P1 lists
-    /// a nested script's units after the line's, `dev` right after their
-    /// shell, so the order is only comparable within one level.
-    pub(crate) each: Vec<(u8, Vec<WordHook>)>,
+    /// a `-c` script in it, …), words and unit facts, in source order. A
+    /// `dev` unit takes the k-th of those at its own nesting level
+    /// (`Unit::level`) when the counts at that level agree (review 6,
+    /// finding 1): P1 lists a nested script's units after the line's, `dev`
+    /// right after their shell, so the order is only comparable within one
+    /// level.
+    pub(crate) each: Vec<(u8, Vec<WordHook>, UnitPaths)>,
     /// All of them merged (`WordHook::merge`), for when the counts differ
     /// and an occurrence can't be told apart.
     pub(crate) merged: Vec<WordHook>,
+    /// The unit facts of all of them, merged the same way (the union).
+    pub(crate) merged_paths: UnitPaths,
     /// `each`'s positions by nesting depth, in order, so finding the k-th
     /// unit at a depth is one lookup (review 7, finding 3).
     by_depth: HashMap<u8, Vec<usize>>,
 }
 
 impl UnitHooks {
-    /// Adds one exact unit's words. The caller charges
-    /// [`WordHook::deep_bytes`] twice for each word first: one copy into
-    /// `merged`, and its growth when later units merge in.
+    /// Adds one exact unit's words, with no unit facts.
     pub(crate) fn push(&mut self, depth: u8, words: Vec<WordHook>) {
+        self.push_with(depth, words, UnitPaths::default());
+    }
+
+    /// Adds one exact unit's words and unit facts. The caller charges
+    /// [`WordHook::deep_bytes`] twice for each word, and
+    /// [`UnitPaths::deep_bytes`] twice, first: one copy into `merged`, and
+    /// its growth when later units merge in.
+    pub(crate) fn push_with(&mut self, depth: u8, words: Vec<WordHook>, paths: UnitPaths) {
         if self.each.is_empty() {
             self.merged = words.clone();
+            self.merged_paths = paths.clone();
         } else {
             for (h, w) in self.merged.iter_mut().zip(&words) {
                 h.merge(w.clone());
             }
+            self.merged_paths.merge(&paths);
         }
         self.by_depth
             .entry(depth)
             .or_default()
             .push(self.each.len());
-        self.each.push((depth, words));
+        self.each.push((depth, words, paths));
     }
 
-    /// The words of the k-th unit at nesting `depth`, when `count` (how
-    /// many `dev` units at that level read this argv) matches. Constant
-    /// work: two lookups in the index.
-    fn at(&self, depth: u8, k: usize, count: usize) -> Option<&[WordHook]> {
+    /// The words and unit facts of the k-th unit at nesting `depth`, when
+    /// `count` (how many `dev` units at that level read this argv) matches.
+    /// Constant work: two lookups in the index.
+    fn at(&self, depth: u8, k: usize, count: usize) -> Option<(&[WordHook], &UnitPaths)> {
         let at_depth = self.by_depth.get(&depth)?;
         if at_depth.len() != count {
             return None;
         }
-        self.each.get(*at_depth.get(k)?).map(|(_, w)| w.as_slice())
+        self.each
+            .get(*at_depth.get(k)?)
+            .map(|(_, w, p)| (w.as_slice(), p))
     }
 }
 
@@ -2395,6 +2445,13 @@ struct UnitFacts<'a> {
     /// `(k0, words)`: the exact model's facts for `seg.argv[k0..]`, which
     /// reads as the unit's effective argv (review 4, finding 3).
     hooks: Option<(usize, &'a [WordHook])>,
+    /// The exact model's facts for the unit as a whole, with `hooks`
+    /// (M1-52 round 9, D-207).
+    paths: Option<&'a UnitPaths>,
+    /// For a `find -exec` unit (`Unit::exec_roots`), which the exact model
+    /// has no unit for: the facts of the `find` it came from, the closest
+    /// `find` before it, whose cwds its `{}` roots are read at (D-207).
+    exec_paths: Option<&'a UnitPaths>,
 }
 
 fn unit_facts<'a>(
@@ -2425,15 +2482,19 @@ fn unit_facts<'a>(
     }
     let mut seen: HashMap<(&[String], u8), usize> = HashMap::new();
     let mut out = Vec::with_capacity(units.len());
+    // the facts of the closest `find` so far, for the `-exec` units `dev`
+    // lists right after it (D-207)
+    let mut last_find: Option<&UnitPaths> = None;
     for x in units {
+        let first = x.eff.first().map(|f| base(f, m));
         let walks = recursive_reader(&x.eff, m) || tree_walker(&x.eff, m);
-        let lister = !walks && x.eff.first().is_some_and(|f| base(f, m) == "ls");
+        let lister = !walks && first.as_deref() == Some("ls");
         // hashing and comparing the argv reads each word a bounded number
         // of times
         if spent(m, strings_bytes(&x.eff).saturating_mul(3)) {
             return None;
         }
-        let hooks = if hooks.units.is_empty() {
+        let found = if hooks.units.is_empty() {
             None
         } else {
             hooks.units.get(x.eff.as_slice()).and_then(|u| {
@@ -2450,14 +2511,27 @@ fn unit_facts<'a>(
                     return None;
                 }
                 let count = total.get(&key).copied().unwrap_or(0);
-                let words = u.at(x.level, k, count).unwrap_or(&u.merged);
-                Some((k0, words))
+                let (words, paths) = u
+                    .at(x.level, k, count)
+                    .unwrap_or((&u.merged, &u.merged_paths));
+                Some((k0, words, paths))
             })
+        };
+        let paths = found.map(|(_, _, p)| p);
+        let exec_paths = if x.exec_roots.is_some() {
+            last_find
+        } else {
+            if first.as_deref() == Some("find") {
+                last_find = paths;
+            }
+            None
         };
         out.push(UnitFacts {
             walks,
             lister,
-            hooks,
+            hooks: found.map(|(k0, w, _)| (k0, w)),
+            paths,
+            exec_paths,
         });
     }
     Some(out)
@@ -2658,6 +2732,35 @@ impl Ctx<'_> {
         }
     }
 
+    /// The exact model's facts for unit `i` as a whole: its own, and for a
+    /// `find -exec` unit those of its `find` (D-207).
+    fn unit_paths(&self, i: usize) -> impl Iterator<Item = &UnitPaths> {
+        self.units
+            .get(i)
+            .into_iter()
+            .flat_map(|f| f.paths.into_iter().chain(f.exec_paths))
+    }
+
+    /// P2's established glob matches for the argv words of unit `i` that
+    /// read `word`, at its cwd or its last known one (§5, D-206; round 9,
+    /// finding 1): concrete paths, links followed, never the literal
+    /// no-match fallback. Charged as copied.
+    fn match_paths(&self, i: usize, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
+        let mut out = vec![];
+        let hooks: Vec<&WordHook> = self.word_hooks(i, word, m).collect();
+        for h in hooks {
+            for p in &h.matches {
+                if spent(m, 1)
+                    || spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>())
+                {
+                    return out;
+                }
+                out.push(p.clone());
+            }
+        }
+        out
+    }
+
     /// Resolutions of `word` as used by unit `i`.
     fn target_paths(&self, i: usize, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
         let mut out = vec![];
@@ -2687,6 +2790,15 @@ impl Ctx<'_> {
         if !in_unit && let Some(c) = self.facts.hooks.by_word.get(word) {
             canonical.extend(c);
         }
+        // P2's canonical path for a redirect target of the unit spelled
+        // `word` (D-207, round 9 finding 2: `> devlink` to a device)
+        for (_, p) in self
+            .unit_paths(i)
+            .flat_map(|u| u.redirects.iter())
+            .filter(|(s, _)| s == word)
+        {
+            canonical.push(p);
+        }
         for p in canonical {
             if spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
                 return out;
@@ -2696,6 +2808,33 @@ impl Ctx<'_> {
         // §3 (M1-52 B1): a leading `~` the exact model reads as a literal
         // byte names `./~…` at the unit's working directory, not home
         let (literal, home_reading) = self.tilde_readings(i, word, m);
+        // D-207 (round 9, finding 1): a relative word also names a path in
+        // each cwd P2 has for the unit (its real cwd, or the last known one
+        // at an unknown cwd; D-206), as `dev` resolves it in its own: `dev`'s
+        // walk follows a `cd` P2 doesn't (`env cd sub &&`, `/usr/bin/cd sub
+        // &&`) and reads `cd link_outside` lexically. Only adds paths, so
+        // only adds hard denies. Not under `fixed_cwd`, which leaves a
+        // cwd-dependent word to the raw text's analysis.
+        if !self.a.fixed_cwd {
+            let relative = home_reading && {
+                let e = words::expand_home(word, self.home(), &self.a.start, m);
+                !Path::new(&e).is_absolute() && !e.starts_with('~')
+            };
+            if literal || relative {
+                let cwds: Vec<&PathBuf> = self.unit_paths(i).flat_map(|u| u.cwds.iter()).collect();
+                if !cwds.is_empty() && spent_alloc(m, word.len() + 2) {
+                    return out;
+                }
+                for c in cwds {
+                    if literal {
+                        out.push(lexical_resolve(&format!("./{word}"), c, self.home(), m));
+                    }
+                    if relative {
+                        out.push(lexical_resolve(word, c, self.home(), m));
+                    }
+                }
+            }
+        }
         if literal && !self.a.fixed_cwd {
             for p in self.literal_tilde_paths(i, word, m) {
                 out.push(p);
@@ -2794,6 +2933,24 @@ impl Ctx<'_> {
                         }
                     }
                     Some(_) => {}
+                }
+            }
+            // P2's established matches of a glob target (D-207, round 9
+            // finding 1: `rm -rf vic*/dir` through a link outside the
+            // folder): concrete paths, so the checks for a concrete path
+            // only (not the glob's parent test above)
+            if globby {
+                let cwd_l = lower(cwd, m);
+                for p in self.match_paths(i, t, m) {
+                    let pl = lower(&p, m);
+                    if pl == "/" || self.is_home_or_ancestor(&p, m) {
+                        return true;
+                    }
+                    match under(&pl, &cwd_l) {
+                        None => return true,
+                        Some("") if filtered_find != Some(true) => return true,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -3144,8 +3301,15 @@ impl Ctx<'_> {
             .is_some_and(|(k, v)| k.len() > 1 && !v.is_empty() && self.is_device(i, v, m))
     }
 
+    /// `word` of unit `i` names a device: one of its resolutions, or one of
+    /// P2's established matches of it as a glob (D-207, round 9 finding 1:
+    /// `shred dev*` with `devlink -> /dev/sda`).
     fn is_device(&self, i: usize, word: &str, m: &mut ComputeBudget) -> bool {
-        self.target_paths(i, word, m).iter().any(|p| {
+        let mut paths = self.target_paths(i, word, m);
+        if word.contains(['*', '?', '[']) {
+            paths.extend(self.match_paths(i, word, m));
+        }
+        paths.iter().any(|p| {
             let s = lower(p, m);
             s.starts_with("/dev/")
                 && !matches!(

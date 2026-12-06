@@ -782,6 +782,7 @@ fn evaluate_command(
             &targets,
             &last_known_targets,
             &value_paths,
+            (&unit_cwds, &unit_last_known_cwds),
             budget,
         );
         hooks.expand = Some(&expander);
@@ -893,12 +894,24 @@ fn evaluate_command(
 /// units, P3's operand roles and P2's targets, per unit and per argv word
 /// (`dev::Hooks`). Charged as built (§8); on exhaustion what was built so
 /// far is returned (the pass then stops on the spent budget).
+///
+/// D-207 (M1-52 round 9, findings 1 and 2): also per unit, P2's cwds (its
+/// real cwd, or the last known one at an unknown cwd: `cwds`) and its
+/// redirect targets' canonical paths (`dev::UnitPaths`), and each glob
+/// operand's established matches at the last known cwd, so `dev`'s
+/// `disk-wipe` and `recursive-delete-outside-cwd` checks see what P2
+/// resolved.
+#[allow(clippy::type_complexity)]
 fn command_hooks(
     units: &[CommandUnit],
     effects: &[ToolEffects],
     targets: &[Target],
     last_known_targets: &[Target],
     value_paths: &[(UnitIndex, usize, Vec<u8>)],
+    cwds: (
+        &[(UnitIndex, Vec<u8>, Vec<u8>)],
+        &[(UnitIndex, Vec<u8>, Vec<u8>)],
+    ),
     budget: &mut ComputeBudget,
 ) -> dev::Hooks<'static> {
     use crate::policy::model::ValueRole;
@@ -1013,12 +1026,71 @@ fn command_hooks(
         plain.push(word_plain);
         depths.push(u.depth);
     }
+    // per unit, in `built`'s order: P2's facts for the unit as a whole
+    // (D-207), charged before they are made
+    if budget
+        .charge_alloc(built.len() * std::mem::size_of::<dev::UnitPaths>() + 16)
+        .is_err()
+    {
+        return hooks;
+    }
+    let mut unit_paths: Vec<dev::UnitPaths> = vec![dev::UnitPaths::default(); built.len()];
+    // P2's cwd for each unit when it knows it, and its last known cwd when
+    // it doesn't (D-206), the real folder (`c`)
+    for (unit, c, _) in cwds.0.iter().chain(cwds.1) {
+        if budget.charge(c.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        let Some(u) = at.get(unit).and_then(|&i| unit_paths.get_mut(i)) else {
+            continue;
+        };
+        let Some(p) = path_of(c, budget) else {
+            return hooks;
+        };
+        u.cwds.push(p);
+    }
     // §5: P2's canonical paths for operand words, and its established glob
     // matches (not the literal no-match fallback, which still spells the
-    // glob characters). Then a word's canonical paths at its unit's last
-    // known cwd (D-206; literal operands only): `dev`'s checks only add hard
-    // denies, so another path for the word can only add a hit found there.
-    for t in targets.iter().chain(last_known_targets) {
+    // glob characters). Then a word's canonical paths and glob matches at
+    // its unit's last known cwd (D-206; D-207 for the matches): `dev`'s
+    // checks only add hard denies, so another path for the word can only
+    // add a hit found there. A redirect target's canonical path goes to its
+    // unit's facts (D-207), here or at the last known cwd.
+    let n_known = targets.len();
+    for (n, t) in targets.iter().chain(last_known_targets).enumerate() {
+        let at_last_known = n >= n_known;
+        if let TargetOrigin::Redirect {
+            unit,
+            redirect_index,
+        } = &t.origin
+        {
+            let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
+                continue;
+            };
+            let Some(&i) = at.get(unit) else {
+                continue;
+            };
+            let Some(word) = units
+                .get(i)
+                .and_then(|u| u.redirects.get(*redirect_index))
+                .and_then(|r| r.target())
+            else {
+                continue;
+            };
+            let Some(s) = word_string(word, budget) else {
+                return hooks;
+            };
+            if budget.charge(canonical.len() as u64 + 1).is_err() {
+                return hooks;
+            }
+            let Some(p) = path_of(canonical, budget) else {
+                return hooks;
+            };
+            if let Some(u) = unit_paths.get_mut(i) {
+                u.redirects.push((s, p));
+            }
+            continue;
+        }
         let (unit, k, is_match, variant_only) = match &t.origin {
             TargetOrigin::Operand { unit, argv_index } => (*unit, *argv_index, false, false),
             TargetOrigin::ExpandedFrom {
@@ -1029,8 +1101,11 @@ fn command_hooks(
         };
         // P2 expanded this word as a glob and read it as the shell does (no
         // unquoted `$` or backtick, which it takes literally; `plain`): its
-        // matches are P2's answer
+        // matches are P2's answer. Not for matches at the last known cwd,
+        // which only add to the word's matches (`dev` still expands it at
+        // its own cwd).
         if is_match
+            && !at_last_known
             && let Some(&i) = at.get(&unit)
             && plain.get(i).and_then(|p| p.get(k)).copied() == Some(true)
             && let Some(h) = built.get_mut(i).and_then(|(_, words)| words.get_mut(k))
@@ -1093,8 +1168,9 @@ fn command_hooks(
     // finding 1; review 6, finding 1); the merge a `dev` unit falls back to
     // is charged as two deep copies of the words (the copy, and its growth
     // as later units merge in), paths included (review 6, finding 7)
-    for ((argv, words), depth) in built.into_iter().zip(depths) {
-        let bytes: usize = words.iter().map(dev::WordHook::deep_bytes).sum();
+    for (((argv, words), depth), paths) in built.into_iter().zip(depths).zip(unit_paths) {
+        let bytes: usize =
+            words.iter().map(dev::WordHook::deep_bytes).sum::<usize>() + paths.deep_bytes();
         if budget.charge(bytes as u64).is_err()
             // (and the unit's slot in the by-depth index)
             || budget
@@ -1103,7 +1179,11 @@ fn command_hooks(
         {
             return hooks;
         }
-        hooks.units.entry(argv).or_default().push(depth, words);
+        hooks
+            .units
+            .entry(argv)
+            .or_default()
+            .push_with(depth, words, paths);
     }
     hooks
 }
@@ -1384,7 +1464,10 @@ fn resolve_kv_hard_deny_aliases(
                 push_vec_charged(value_paths, (u.index, argv_index, copy), budget)?;
             }
             let mut found: Vec<PartResult> = Vec::new();
-            push_target_records(
+            // A hit found before the budget ran out still stands (§8): the
+            // records are kept even when the check or the scan below runs it
+            // out, as `last_known_hits` keeps them (round 9, finding 5).
+            let checked = push_target_records(
                 &target,
                 protected,
                 resolver,
@@ -1393,15 +1476,20 @@ fn resolve_kv_hard_deny_aliases(
                 &mut aliases,
                 &mut found,
                 true,
-            )?;
+            );
+            // the scan of `found`, charged first
+            let scan = budget.charge(found.len() as u64 + 1);
+            let complete = checked.is_ok() && scan.is_ok();
+            let mut pushed = Ok(());
             // Hits and the path-resolution doubts are kept (§1, §2, §3
             // "Process-dependent paths", §5 "Names"; round 1, finding 5, and
             // round 2, finding 4 for unlisted name equivalences): a value
             // like `auto` in `--color=auto` names nothing, so it is Clear
-            // and none of these fires on it.
+            // and none of these fires on it. Once the budget ran out, the
+            // hard-deny hits only.
             for pr in found {
                 // at the last known cwd, the hard-deny hits only (D-206)
-                let kept = if at_last_known {
+                let kept = if at_last_known || !complete {
                     matches!(pr.outcome, PartOutcome::HardDenyHit(_))
                 } else {
                     matches!(
@@ -1416,8 +1504,8 @@ fn resolve_kv_hard_deny_aliases(
                             )
                     )
                 };
-                if kept {
-                    push_charged(
+                if kept
+                    && let Err(err) = push_charged(
                         outcomes,
                         PartResult {
                             part: PartId::Operand {
@@ -1427,9 +1515,12 @@ fn resolve_kv_hard_deny_aliases(
                             outcome: pr.outcome,
                         },
                         budget,
-                    )?;
+                    )
+                {
+                    pushed = Err(err);
                 }
             }
+            checked.and(scan).and(pushed)?;
             // §7: "Path scopes are checked against §5's canonical targets":
             // the value's target too, so a path scope or path glob sees
             // where `--files0-from=link` or `of=/etc/hosts` really goes

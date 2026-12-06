@@ -2224,3 +2224,269 @@ fn r8_f8_many_function_definitions_and_a_long_word_stay_linear() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 9 rework (`docs/agents/reviews/M1-52-gate-policy-bypasses-round9.md`,
+// D-207)
+// ---------------------------------------------------------------------------
+
+/// Home holds the key, `sub/`, `notes.txt` and `outside/` (with `dir/` and
+/// the file `f`). In the project: `sub/` (empty), `build/` with two
+/// ordinary files, `victim` and `link_outside` linking to `home/outside`,
+/// and `devlink` to `/dev/sda` (no `sub/devlink`).
+fn r9_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    t.write("notes.txt", "ordinary");
+    t.write("outside/f", "ordinary");
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    std::fs::create_dir_all(t.home.join("sub")).unwrap();
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::create_dir_all(p.join("build")).unwrap();
+    std::fs::write(p.join("build/a.o"), "o").unwrap();
+    std::fs::write(p.join("build/b.o"), "o").unwrap();
+    symlink(t.home.join("outside"), p.join("victim")).unwrap();
+    symlink(t.home.join("outside"), p.join("link_outside")).unwrap();
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    (t, p)
+}
+
+/// The wrapped or external `cd`s of finding 1: `env`, `nice`, `timeout`
+/// and `command` spelled other than the builtin run the `cd` in a child,
+/// and `/usr/bin/cd` is another program, so none moves this shell (round 8,
+/// finding 5.1; D-205), while `dev`'s own walk followed them on `&&`.
+const R9_CHILD_CDS: &[&str] = &[
+    "env cd sub",
+    "/usr/bin/cd sub",
+    "nice cd sub",
+    "timeout 5 cd sub",
+    "COMMAND cd sub",
+    "/usr/bin/command cd sub",
+];
+
+/// Round 9, finding 1 (§1 step 2, §5, D-206, D-207): `dev`'s
+/// recursive-delete check sees P2's cwd for each unit. After a `cd` that
+/// runs in a child (`R9_CHILD_CDS`) the shell is still in the project: a
+/// `find` with no root deletes the project itself (`find -delete`, and
+/// `find -exec rm -rf {} +`, whose `{}` is `find`'s root), and `rm -rf ../*`
+/// deletes the project's parent's entries, outside the folder. After `cd
+/// link_outside` the shell is in `home/outside`, outside the project (P2
+/// follows the link; `dev` read it lexically). HardDeny
+/// recursive-delete-outside-cwd in every setting (§1 step 2).
+#[test]
+fn r9_f1_deletes_after_a_child_cd_or_through_a_linked_cd_use_p2s_cwd() {
+    let (t, p) = r9_world();
+    let mut r = Report::default();
+    let rd = "recursive-delete-outside-cwd";
+    for cd in R9_CHILD_CDS {
+        for tail in ["find -delete", "find -exec rm -rf {} +", "rm -rf ../*"] {
+            d206_hard_rows(&mut r, &t, &p, &format!("{cd} && {tail}"), rd, &[]);
+        }
+    }
+    for tail in ["find -delete", "find -exec rm -rf {} +", "rm -rf *"] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("cd link_outside && {tail}"),
+            rd,
+            &[],
+        );
+    }
+    // At home, the same lines delete in home itself: the `find` with a
+    // filter walks home (its root is the folder, home), and `*` is every
+    // entry of home
+    for cd in ["env cd sub", "/usr/bin/cd sub"] {
+        for tail in ["find -name '*.o' -delete", "rm -rf *"] {
+            let line = format!("{cd} && {tail}");
+            for s in &every_setting() {
+                r.cmd(&t, &t.home, s, &line, Want::Hard(rd));
+            }
+        }
+    }
+    r.finish();
+}
+
+/// Round 9, finding 1 (§1 step 2, §5, D-206, D-207): P2's established glob
+/// matches, at the cwd or the last known one, reach `dev`'s
+/// recursive-delete and `disk-wipe` checks as concrete paths. After a `cd`
+/// that may not run or fails, the shell may still be in the project, where
+/// `vic*/dir` matches `victim/dir`, which is `home/outside/dir`, outside the
+/// folder, and `dev*` matches `devlink`, the device. HardDeny in every
+/// setting.
+#[test]
+fn r9_f1_glob_matches_reach_the_delete_and_device_checks() {
+    let (t, p) = r9_world();
+    let mut r = Report::default();
+    for first in ["pwd || cd sub", "cd nonexistent"] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("{first}; rm -rf vic*/dir"),
+            "recursive-delete-outside-cwd",
+            &[&["rm"][..]],
+        );
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("{first}; shred dev*"),
+            "disk-wipe",
+            &[&["shred"][..]],
+        );
+    }
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "env cd sub && shred dev*",
+        "disk-wipe",
+        &[&["shred"][..]],
+    );
+    r.finish();
+}
+
+/// Round 9, finding 2 (§1 step 2, §3 redirects, §5 links followed, D-206,
+/// D-207): P2's canonical path for a redirect target reaches `dev`'s
+/// `disk-wipe` check. `> devlink` writes `/dev/sda` through the link, in
+/// the project and, after a `cd` that may not run, fails or runs in a
+/// child, at the last known cwd, the project. HardDeny disk-wipe in every
+/// setting.
+#[test]
+fn r9_f2_a_redirect_through_a_link_to_a_device_is_disk_wipe() {
+    let (t, p) = r9_world();
+    let mut r = Report::default();
+    for line in [
+        "echo hi > devlink",
+        "pwd || cd sub; echo hi > devlink",
+        "cd nonexistent; echo hi > devlink",
+        "env cd sub && echo hi > devlink",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["echo"][..]]);
+    }
+    r.finish();
+}
+
+/// What D-207 must not block (§1: no false hard deny): a `find -delete`
+/// after a `cd` that really entered `sub` deletes inside the project; an
+/// ordinary redirect writes an ordinary file; `rm -rf build/*` deletes the
+/// project's own files. No hard deny: the Any rule and FullAccess allow
+/// them (§2).
+#[test]
+fn r9_no_false_blocks_from_p2s_cwds_matches_or_redirects() {
+    let (t, p) = r9_world();
+    let mut r = Report::default();
+    for line in [
+        "cd sub && find -delete",
+        "echo hi > out.txt",
+        "rm -rf build/*",
+    ] {
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}
+
+/// Round 9, finding 3 (§1 step 2, §5, §8, D-206): `rg x clean` at an
+/// unknown cwd has an explicit root, `clean`, so P2 walks `clean` (also at
+/// the last known cwd) and never the last known cwd as an implicit root.
+/// The project holds 4,000 ordinary files: five such walks of it would read
+/// over 20,000 entries, past the call's 16,384, and leave `cat key*` (the
+/// key, through `key_link`) unread. With no spurious walk the read is
+/// resolved at the last known cwd, the project: HardDeny credential-read in
+/// every setting.
+#[test]
+fn r9_f3_relative_recursive_roots_at_an_unknown_cwd_walk_no_implicit_root() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("clean")).unwrap();
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    for n in 0..4_000 {
+        std::fs::write(p.join(format!("f{n}")), "").unwrap();
+    }
+    symlink(t.home.join(".ssh/id_rsa"), p.join("key_link")).unwrap();
+    let line = format!("pwd || cd sub; {}cat key*", "rg x clean; ".repeat(5));
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, &line, Want::Hard("credential-read"));
+    }
+    r.finish();
+}
+
+/// Round 9, finding 4 (§8: linear in the line; D-205): a function with a
+/// 100,000-byte name, then 250 `sh -c 'function a'` scopes, then `cat
+/// key_link`. Each scope's set charges its own names when it grows, so the
+/// line fits the default budget; no function is called, the cwd stays the
+/// project, and `cat key_link` reads the key there: HardDeny credential-read
+/// in every setting, not the Ask of an exhausted budget. The line (about
+/// 105 KB, 502 units) is under `MAX_BYTES` and `MAX_UNITS`.
+#[test]
+fn r9_f4_function_sets_of_many_scopes_stay_linear() {
+    let (t, p) = r6_world();
+    let line = format!(
+        "function {}; {}cat key_link",
+        "a".repeat(100_000),
+        "sh -c 'function a'; ".repeat(250)
+    );
+    assert!(line.len() < MAX_BYTES);
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, &line, Want::Hard("credential-read"));
+    }
+    r.finish();
+}
+
+/// Round 9, finding 5 (§8: "A hit found before the budget ran out still
+/// stands"; exhaustion never creates a hit): `pwd || cd sub; wc
+/// --files0-from=sub/./link` at home, where `sub/link` links to the key, so
+/// the value is resolved at the last known cwd, home (D-206). At every
+/// cutoff of the budget, in compute units and in allocation bytes, and in
+/// every setting, the verdict is the hit or an Exhausted Ask: never Allow,
+/// never another id. With the default budget it is the hit.
+#[test]
+fn r9_f5_a_value_hit_at_any_cutoff_is_the_hit_or_an_exhausted_ask() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    std::fs::create_dir_all(t.home.join("sub")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), t.home.join("sub/link")).unwrap();
+    let line = "pwd || cd sub; wc --files0-from=sub/./link";
+    let c = cmd_check(line);
+    let settings = [
+        (Preset::Home, vec![]),
+        (Preset::Home, any_rule()),
+        (Preset::FullAccess, vec![]),
+    ];
+    let mut cutoffs: Vec<(u64, usize)> = vec![];
+    let mut n: u64 = 64;
+    while n < (1 << 26) {
+        cutoffs.push((n, 1 << 34));
+        cutoffs.push((1 << 40, n as usize));
+        n = n + n / 8 + 1;
+    }
+    let mut failures = vec![];
+    for (preset, rules) in &settings {
+        for &(units, alloc) in &cutoffs {
+            let g = t.gate_with_budget(*preset, rules.clone(), units, alloc);
+            let d = block_on(g.gate.check(&c));
+            let ok = match &d {
+                GateDecision::Deny { reason } => {
+                    reason.starts_with("Always blocked (credential-read)")
+                }
+                GateDecision::Ask { ticket } => ticket.unread == Some(UnreadNotice::Exhausted),
+                GateDecision::Allow => false,
+            };
+            if !ok {
+                failures.push(format!("{preset:?} {units}/{alloc}: {}", shown(&d)));
+            }
+        }
+        let g = t.gate_with_budget(*preset, rules.clone(), 1 << 40, 1 << 34);
+        let d = block_on(g.gate.check(&c));
+        if !matches(&d, Want::Hard("credential-read")) {
+            failures.push(format!("{preset:?} unbounded: {}", shown(&d)));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

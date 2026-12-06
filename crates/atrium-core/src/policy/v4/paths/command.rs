@@ -297,9 +297,11 @@ struct ExecCtx<'a> {
 /// recursive reader's implicit root when `None`) is also resolved there:
 /// a hard-deny hit found there stands in every setting, and nothing else
 /// found there changes the outcome (a store hit, an Unread reason), so the
-/// part stays `Unread(UnknownCwd)` as before. A literal operand's target
-/// resolved there goes to `last_known_targets`, for `dev`'s hard-deny
-/// checks only (`rm -rf victim/dir` behind a link; `command_hooks`). This
+/// part stays `Unread(UnknownCwd)` as before. A literal operand's or a
+/// redirect's target resolved there, and a glob operand's established
+/// matches there (D-207, round 9), go to `last_known_targets`, for `dev`'s
+/// hard-deny checks only (`rm -rf victim/dir` behind a link, `rm -rf
+/// vic*/dir`, `> devlink`; `command_hooks`). This
 /// can block a line whose `cd` really moved, when the old folder holds a
 /// protected target of the same name: that errs toward blocking, which
 /// D-206 accepts. Every step is charged before it runs (§8); a hit found
@@ -346,11 +348,18 @@ fn last_known_checks(
     ctx: &mut ExecCtx<'_>,
 ) -> Result<(), Exhausted> {
     let (cwd, written_cwd) = last;
-    // a glob's matches are `dev`'s to expand at its own cwd: they don't go
-    // to `last_known_targets`
+    // What goes to `last_known_targets`, for `dev`'s hard-deny checks: an
+    // operand's target, a glob operand's established matches, and a
+    // redirect target (D-207, round 9 findings 1 and 2: `rm -rf vic*/dir`,
+    // `shred dev*`, `> devlink`).
     let mut for_dev = false;
+    // the glob test reads the word: charged first (round 9, finding 5)
+    if let Some(word) = subject {
+        ctx.budget.charge(word.len() as u64 + 1)?;
+    }
     let checked: Vec<Target> = match subject {
         Some(word) if word.has_unquoted_glob() => {
+            for_dev = matches!(origin, TargetOrigin::Operand { .. });
             expand_shell_glob_written(
                 word,
                 cwd,
@@ -366,7 +375,10 @@ fn last_known_checks(
             .exact_matches
         }
         Some(word) => {
-            for_dev = matches!(origin, TargetOrigin::Operand { .. });
+            for_dev = matches!(
+                origin,
+                TargetOrigin::Operand { .. } | TargetOrigin::Redirect { .. }
+            );
             let written = word_spelling(word, written_cwd, &ctx.protected.home, ctx.budget)?;
             let mut t = resolve_word_literal(
                 word,
@@ -383,6 +395,9 @@ fn last_known_checks(
             vec![t]
         }
         None => {
+            // the copy of the written cwd below: its bytes and its
+            // allocation (round 9, finding 5)
+            ctx.budget.charge(written_cwd.len() as u64 + 1)?;
             ctx.budget
                 .charge_alloc(written_cwd.len() + std::mem::size_of::<Target>())?;
             let mut t = resolve_literal_impl(
@@ -620,14 +635,22 @@ fn exec_unit_sequence(
                 return;
             }
 
+            // Set before the cwd match: a relative recursive root at an
+            // unknown cwd is still an explicit root, so no implicit-root walk
+            // of the last known cwd runs for this unit (round 9, finding 3).
+            let is_rec_root =
+                eff.is_some_and(|e| e.reads_recursively) && is_recursive_root_role(role);
+            if is_rec_root {
+                saw_explicit_recursive_root = true;
+            }
+
             let (cur_cwd, cur_written): (&[u8], &[u8]) = match &cwd_state {
                 CwdState::Known(c, w) => (c.as_slice(), w.as_slice()),
                 CwdState::Unknown => {
                     if !is_absolute_or_tilde(word) {
                         // D-206: a hard-deny hit at the last known cwd
                         if let Some((lc, lw)) = &last_known {
-                            let rec_root =
-                                eff.filter(|e| e.reads_recursively && is_recursive_root_role(role));
+                            let rec_root = eff.filter(|_| is_rec_root);
                             if let Err(err) = last_known_hits(
                                 Some(word),
                                 (lc, lw),
@@ -667,12 +690,6 @@ fn exec_unit_sequence(
                     (ctx.start_cwd, ctx.start_cwd)
                 }
             };
-
-            let is_rec_root =
-                eff.is_some_and(|e| e.reads_recursively) && is_recursive_root_role(role);
-            if is_rec_root {
-                saw_explicit_recursive_root = true;
-            }
 
             if word.has_unquoted_glob() {
                 let (exp, exact_entries) = match expand_shell_glob_written(
@@ -1314,7 +1331,13 @@ fn exec_unit_sequence(
             // the children inherit the last known cwd too (D-206), charged
             let child_last_known = match (&cwd_state, &last_known) {
                 (CwdState::Unknown, Some((c, w))) => {
-                    if let Err(err) = ctx.budget.charge_alloc(c.len() + w.len()) {
+                    // the copy: its bytes and its allocation (round 9,
+                    // finding 5)
+                    if let Err(err) = ctx
+                        .budget
+                        .charge((c.len() + w.len()) as u64 + 1)
+                        .and_then(|()| ctx.budget.charge_alloc(c.len() + w.len()))
+                    {
                         ctx.exhausted_err = Some((PartId::WholeCall, err));
                         return;
                     }
@@ -1820,11 +1843,13 @@ const BEFORE_COMMAND: &[&str] = &[
 ///
 /// A set per scope, so a lookup costs one hash of the word, not one
 /// comparison per recorded function (§8: linear in the line; M1-52 round 8,
-/// finding 8). `bytes` counts the names held, for the rehash a growth runs.
+/// finding 8). Each scope's set carries the bytes of the names it holds, for
+/// the rehash its own growth runs: a growth rehashes that scope's names
+/// only, so a new scope's first name costs nothing for the names of other
+/// scopes (round 9, finding 4).
 #[derive(Debug, Default)]
 pub(super) struct FunctionDefs {
-    by_scope: HashMap<Option<UnitIndex>, std::collections::HashSet<Vec<u8>>>,
-    bytes: usize,
+    by_scope: HashMap<Option<UnitIndex>, (std::collections::HashSet<Vec<u8>>, usize)>,
 }
 
 impl FunctionDefs {
@@ -1833,7 +1858,7 @@ impl FunctionDefs {
     fn contains(&self, scope: Option<UnitIndex>, name: &[u8]) -> bool {
         self.by_scope
             .get(&scope)
-            .is_some_and(|set| set.contains(name))
+            .is_some_and(|(set, _)| set.contains(name))
     }
 }
 
@@ -2113,8 +2138,12 @@ fn record_function(
         return Ok(());
     }
     // A new scope's set, and a full table's growth: it doubles and rehashes
-    // every name it holds. Both charged before they happen (§8).
-    let entry = std::mem::size_of::<(Option<UnitIndex>, std::collections::HashSet<Vec<u8>>)>();
+    // every name it holds, that scope's only (round 9, finding 4). Both
+    // charged before they happen (§8).
+    let entry = std::mem::size_of::<(
+        Option<UnitIndex>,
+        (std::collections::HashSet<Vec<u8>>, usize),
+    )>();
     let slot = std::mem::size_of::<Vec<u8>>() + 8;
     if !functions.by_scope.contains_key(&scope) {
         let cap = functions.by_scope.capacity();
@@ -2124,10 +2153,9 @@ fn record_function(
         }
         functions.by_scope.reserve(1);
     }
-    let held = functions.bytes;
-    let set = functions.by_scope.entry(scope).or_default();
+    let (set, held) = functions.by_scope.entry(scope).or_default();
     if set.len() == set.capacity() {
-        budget.charge((held as u64).saturating_add(set.capacity() as u64) + 1)?;
+        budget.charge((*held as u64).saturating_add(set.capacity() as u64) + 1)?;
         budget.charge_alloc(set.capacity().saturating_mul(2).max(4).saturating_mul(slot))?;
         set.reserve(1);
     }
@@ -2135,7 +2163,7 @@ fn record_function(
     budget.charge(b.len() as u64 + 1)?;
     budget.charge_alloc(b.len())?;
     set.insert(b.to_vec());
-    functions.bytes = held.saturating_add(b.len());
+    *held = held.saturating_add(b.len());
     Ok(())
 }
 

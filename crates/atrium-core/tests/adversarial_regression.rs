@@ -170,8 +170,12 @@ fn finding_2_and_chains_follow_only_success() {
         // the end of an `&&` chain brings back where the shell was
         ("cd proj && ls; cat .npmrc", [h(CR), h(CR), h(CR), h(CR)]),
         ("false && cd proj; cat .npmrc", [h(CR), h(CR), h(CR), h(CR)]),
-        // `cd X || exit`: past it the shell is in X
-        ("cd build || exit 1; rm -rf *", [Ask, Ask, Allow, Allow]),
+        // `cd X || exit`: past it the shell is in X. D-207 (M1-52 round 9,
+        // finding 1): the virtual `build` doesn't exist, so the `cd` isn't
+        // followed, and `dev`'s recursive-delete check also reads `*` at
+        // P2's last known cwd, home, whose entries it deletes (was `[Ask,
+        // Ask, Allow, Allow]` before D-207)
+        ("cd build || exit 1; rm -rf *", [h(RD), h(RD), h(RD), h(RD)]),
         // D-206 (M1-52 round 8, amends D-201): the virtual `build` doesn't
         // exist, so the `cd` isn't followed and `.npmrc` is also resolved at
         // the last known cwd, home, where it is a credential (was `[Ask,
