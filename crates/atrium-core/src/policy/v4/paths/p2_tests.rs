@@ -11194,9 +11194,11 @@ fn round15_attach_applicable_gap_edge_cases() {
 /// model knows it runs and succeeds. One that may not run (after `||`, or
 /// after `&&` behind a unit that isn't a followed `cd`) or may fail (its
 /// folder can't be entered) leaves the later units' cwd unknown, so they are
-/// `Unread(UnknownCwd)` and no hit is claimed at either cwd. A chain of
-/// followed `cd`s still moves it, and P2 records the cwd each unit ran in
-/// (M1-52 B2).
+/// `Unread(UnknownCwd)`. D-206 (M1-52 round 8, amends D-201): the shell may
+/// still be in the last folder the model knew, so a relative operand is
+/// also resolved there and a hard-deny hit there stands (`x` links to the
+/// key at `/h/u`; `sub/y` at `/h/u/sub`). A chain of followed `cd`s still
+/// moves it, and P2 records the cwd each unit ran in (M1-52 B2).
 #[test]
 fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
     let mut fs = FakeFs::new();
@@ -11249,7 +11251,12 @@ fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
         ],
     );
     assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
-    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+    // D-206: `x` at the last known cwd `/h/u` links to the key
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
 
     // `cat /missing && cd sub; cat x`: the `cd` runs only if `cat` worked
     let res = run(
@@ -11265,7 +11272,12 @@ fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
         ],
     );
     assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
-    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+    // D-206: `x` at the last known cwd `/h/u`
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
 
     // `cd locked; cat x`: the folder can't be entered, so the `cd` fails
     let res = run(
@@ -11276,6 +11288,12 @@ fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
         vec![cd_eff.clone(), reader_effects("cat", 2)],
     );
     assert!(unknown_cwd(&res, 1), "{:?}", res.outcomes);
+    // D-206: the shell stayed in `/h/u`, where `x` links to the key
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
 
     // `cd sub || cd other; cat y`: after a followed `cd`, a `||` `cd` is
     // read as unknown too (fail closed)
@@ -11288,6 +11306,40 @@ fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
         vec![cd_eff.clone(), cd_eff.clone(), reader_effects("cat", 2)],
     );
     assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    // D-206: the last known cwd is `/h/u/sub` (the followed `cd`), where
+    // `y` links to the key
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+    // the last known cwd is recorded for the unit resolved at an unknown cwd
+    assert!(
+        res.unit_last_known_cwds.contains(&(
+            UnitIndex(2),
+            b"/h/u/sub".to_vec(),
+            b"/h/u/sub".to_vec()
+        )),
+        "{:?}",
+        res.unit_last_known_cwds
+    );
+
+    // `pwd || cd sub; cat q`: nothing protected named `q` at the last known
+    // cwd: Unread, no hit (D-206 changes nothing there)
+    let res = run(
+        vec![
+            unit(0, vec![unquoted(b"pwd")], vec![], Separator::Start, None),
+            cd(1, b"sub", Separator::Or),
+            cat(2, b"q", Separator::Semi),
+        ],
+        vec![
+            reader_effects("pwd", 1),
+            cd_eff.clone(),
+            reader_effects("cat", 2),
+        ],
+    );
+    assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
 
     // `cd sub; cat y`: an ordinary `cd` moves resolution, as on `dev`
     let res = run(
@@ -11524,18 +11576,31 @@ fn m1_52_r2_cd_allowlist_follows_only_plain_cds() {
         let res = run(argv, vec![], vec![], false);
         assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
     }
-    // not followed: a `cd` behind any other wrapper, or behind `command`
-    // spelled otherwise
+    // not followed: a `cd` behind the shell's own `exec` or `time`
+    for (kind, ws) in [
+        (WrapperKind::Exec, &[b"exec".as_slice()][..]),
+        (WrapperKind::Time, &[b"time"]),
+    ] {
+        let res = run(&[b"cd", b"sub"], vec![wrapper(kind, ws)], vec![], false);
+        assert!(not_followed(&res), "{ws:?} cd sub: {:?}", res.outcomes);
+    }
+    // M1-52 round 8, finding 5.1: behind `env`, `nice` (external programs
+    // that run `cd` in a child) or `command` spelled otherwise (not the
+    // builtin), the `cd` can't move this shell: no mover, the cwd stays
+    // known, and `/h/u/y` doesn't exist (no hit)
     for (kind, ws) in [
         (WrapperKind::Command, &[b"/usr/bin/command".as_slice()][..]),
         (WrapperKind::Command, &[b"COMMAND"]),
         (WrapperKind::Env, &[b"env"]),
-        (WrapperKind::Exec, &[b"exec"]),
-        (WrapperKind::Time, &[b"time"]),
         (WrapperKind::Nice, &[b"nice"]),
+        (WrapperKind::Timeout, &[b"timeout", b"5"]),
     ] {
         let res = run(&[b"cd", b"sub"], vec![wrapper(kind, ws)], vec![], false);
-        assert!(not_followed(&res), "{ws:?} cd sub: {:?}", res.outcomes);
+        assert!(
+            !unknown_cwd(&res) && !has_any_hard_deny(&res.outcomes),
+            "{ws:?} cd sub: {:?}",
+            res.outcomes
+        );
     }
     // not followed: flags other than `-L`/`-P`, no operand or two, `-`,
     // a glob, and any `..` component
@@ -11972,11 +12037,12 @@ fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
 
     // finding 3: the cwd is unknown after a visible `cd` behind a prefix
     // option outside the model (the `cd` is on D-205's list, and isn't
-    // followed)
+    // followed). D-206 (M1-52 round 8): `y` is still resolved at the last
+    // known cwd `/h/u`, where it links to the key: HardDeny
     let argv: &[&[u8]] = &[b"exec", b"-{a,}", b"cd", b"sub"];
     let res = run(words(argv), &[], false).expect("fits default budget");
     assert!(
-        unknown_cwd(&res) && !has_any_hard_deny(&res.outcomes),
+        unknown_cwd(&res) && has_hard_deny(&res.outcomes, "credential-read"),
         "{argv:?}: {:?}",
         res.outcomes
     );
@@ -12074,7 +12140,10 @@ fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
 /// M1-52 round 4, the in-line half of the forms found while reading
 /// finding 3: after a unit that may set shell state that can redirect a
 /// `cd` (§3's pattern for `HOME`), a later `cd sub` isn't followed, so `cat
-/// y` (`sub/y` links to the key) is Unread at an unknown cwd. A plain
+/// y` (`sub/y` links to the key) is Unread at an unknown cwd. D-206 (M1-52
+/// round 8): `y` is also resolved at the last known cwd `/h/u`, where it
+/// links to the key too, so those rows are HardDeny as well; `unknown` still
+/// tells them from the followed ones. A plain
 /// command or a harmless `set` before it keeps the `cd` followed. With no
 /// `cd`, the cwd stays known after every state setter: D-205 (M1-52 round
 /// 7) keeps element assignments and the forms that may assign one or turn
@@ -12184,7 +12253,8 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         &[b"printf", b"?v", b"CDPATH", b"/tmp"],
     ] {
         let (unknown, hit, res) = run(argv, true);
-        assert!(unknown && !hit, "{argv:?}; cd sub: {:?}", res.outcomes);
+        // D-206: the hit at the last known cwd `/h/u` stands
+        assert!(unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
     }
     // followed: nothing before the `cd` may set such state
     for argv in [
@@ -12224,8 +12294,9 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
     }
     for argv in [&[b"set".as_slice(), b"-J"][..], &[b"set", b"-o", b"autocd"]] {
         let (unknown, hit, res) = run_as(argv, true, None);
+        // D-206: the hit at the last known cwd `/h/u` stands
         assert!(
-            unknown && !hit,
+            unknown && hit,
             "{argv:?} (no tool name); cd sub: {:?}",
             res.outcomes
         );
@@ -12251,8 +12322,9 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
     );
     for name in [long_unsafe.as_slice(), b"pipefailx"] {
         let (unknown, hit, res) = run_full(&[b"set".as_slice(), b"-o", name], true, None, true);
+        // D-206: the hit at the last known cwd `/h/u` stands
         assert!(
-            unknown && !hit,
+            unknown && hit,
             "set -o <{} bytes>; cd sub: {:?}",
             name.len(),
             res.outcomes
@@ -12323,7 +12395,8 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         &[b"enable", b"-n", b"cd"],
     ] {
         let (unknown, hit, res) = run(argv, true);
-        assert!(unknown && !hit, "{argv:?}; cd sub: {:?}", res.outcomes);
+        // D-206: the hit at the last known cwd `/h/u` stands
+        assert!(unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
     }
     for argv in [
         &[b"set".as_slice(), b"foo", b"-J"][..],
@@ -12332,6 +12405,122 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         let (unknown, hit, res) = run(argv, true);
         assert!(!unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
     }
+}
+
+/// M1-52 round 8, D-206 (amends D-201): when the cwd becomes unknown the
+/// shell may still be in the last folder the model knew, so a later
+/// relative operand or redirect target is also resolved there. A hard-deny
+/// hit there stays (`x` links to the key at `/h/u`; a write to
+/// `.ssh/id_rsa`); otherwise the part is only `Unread(UnknownCwd)` (`q`
+/// names nothing protected). The last known cwd is recorded for each unit
+/// resolved at an unknown cwd. A `cd` the model follows moves resolution
+/// and records nothing (`sub/x` doesn't exist: no hit, no false block).
+#[test]
+fn m1_52_r8_d206_last_known_cwd_keeps_hard_deny_hits() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/x", b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    let prot = default_protected(&fs);
+    let mut cd_eff = reader_effects("cd", 2);
+    cd_eff.cd_target_operand = Some(1);
+    let run = |units: Vec<CommandUnit>, effs: Vec<ToolEffects>| {
+        resolve_command_targets(
+            &units,
+            &effs,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+    let cd = |dir: &[u8]| {
+        unit(
+            0,
+            vec![unquoted(b"cd"), unquoted(dir)],
+            vec![],
+            Separator::Start,
+            None,
+        )
+    };
+    let cat = |file: &[u8]| {
+        unit(
+            1,
+            vec![unquoted(b"cat"), unquoted(file)],
+            vec![],
+            Separator::Semi,
+            None,
+        )
+    };
+
+    // `cd nope; cat x`: the `cd` fails, the shell stays in `/h/u`
+    let res = run(
+        vec![cd(b"nope"), cat(b"x")],
+        vec![cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+    assert!(
+        res.unit_last_known_cwds
+            .contains(&(UnitIndex(1), b"/h/u".to_vec(), b"/h/u".to_vec())),
+        "{:?}",
+        res.unit_last_known_cwds
+    );
+
+    // `cd nope; echo hi > .ssh/id_rsa`: a redirect target, written
+    let res = run(
+        vec![
+            cd(b"nope"),
+            unit(
+                1,
+                vec![unquoted(b"echo"), unquoted(b"hi")],
+                vec![ModelRedirect::Write {
+                    target: unquoted(b".ssh/id_rsa"),
+                }],
+                Separator::Semi,
+                None,
+            ),
+        ],
+        vec![cd_eff.clone(), reader_effects("echo", 2)],
+    );
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+
+    // `cd nope; cat q`: nothing protected at the last known cwd
+    let res = run(
+        vec![cd(b"nope"), cat(b"q")],
+        vec![cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+
+    // `cd sub; cat x`: followed, read at `/h/u/sub`, nothing recorded
+    let res = run(
+        vec![cd(b"sub"), cat(b"x")],
+        vec![cd_eff, reader_effects("cat", 2)],
+    );
+    assert!(!unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+    assert!(
+        res.unit_last_known_cwds.is_empty(),
+        "{:?}",
+        res.unit_last_known_cwds
+    );
 }
 
 /// M1-52 round 5, finding 5, as round 7 reworked the reading under D-205
@@ -12345,7 +12534,7 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
 /// the cwd known, sets state".
 #[test]
 fn m1_52_r5_glob_reading_charges_before_its_scan() {
-    use crate::policy::v4::paths::command::command_word_moves;
+    use crate::policy::v4::paths::command::{FunctionDefs, command_word_moves};
 
     let fs = FakeFs::new();
     let prot = default_protected(&fs);
@@ -12362,7 +12551,7 @@ fn m1_52_r5_glob_reading_charges_before_its_scan() {
                 &argv,
                 &prot.folds,
                 None,
-                &mut Vec::new(),
+                &mut FunctionDefs::default(),
                 &mut sets_state,
                 &mut budget
             )
@@ -12377,7 +12566,7 @@ fn m1_52_r5_glob_reading_charges_before_its_scan() {
             &argv,
             &prot.folds,
             None,
-            &mut Vec::new(),
+            &mut FunctionDefs::default(),
             &mut sets_state,
             &mut budget
         ),

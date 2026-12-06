@@ -705,6 +705,11 @@ fn evaluate_command(
     // 3. P2: resolve command targets, globs, recursive roots, filters, writers, cd.
     let mut targets: Vec<Target> = Vec::new();
     let mut unit_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)> = Vec::new();
+    // D-206 (M1-52 round 8): the last cwd P2 knew for each unit at an
+    // unknown one, and the operand targets resolved there (for `dev`'s
+    // hard-deny checks only)
+    let mut unit_last_known_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut last_known_targets: Vec<Target> = Vec::new();
     if !budget.is_exhausted() && !parsed.units.is_empty() {
         match resolve_command_targets_with_unread(
             &parsed.units,
@@ -722,6 +727,8 @@ fn evaluate_command(
                 outcome.parts.extend(resolved.outcomes);
                 targets = resolved.targets;
                 unit_cwds = resolved.unit_cwds;
+                unit_last_known_cwds = resolved.unit_last_known_cwds;
+                last_known_targets = resolved.last_known_targets;
             }
             Err(e) => {
                 record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
@@ -745,6 +752,7 @@ fn evaluate_command(
             &parsed.units,
             &effects,
             &unit_cwds,
+            &unit_last_known_cwds,
             &effective_start_cwd,
             protected,
             resolver,
@@ -768,8 +776,14 @@ fn evaluate_command(
             caps: std::cell::RefCell::new(&mut *fs_caps),
             home: &protected.home,
         };
-        let mut hooks: dev::Hooks<'_> =
-            command_hooks(&parsed.units, &effects, &targets, &value_paths, budget);
+        let mut hooks: dev::Hooks<'_> = command_hooks(
+            &parsed.units,
+            &effects,
+            &targets,
+            &last_known_targets,
+            &value_paths,
+            budget,
+        );
         hooks.expand = Some(&expander);
         if !budget.is_exhausted()
             && let Err(e) = dev::check_command(
@@ -883,6 +897,7 @@ fn command_hooks(
     units: &[CommandUnit],
     effects: &[ToolEffects],
     targets: &[Target],
+    last_known_targets: &[Target],
     value_paths: &[(UnitIndex, usize, Vec<u8>)],
     budget: &mut ComputeBudget,
 ) -> dev::Hooks<'static> {
@@ -1000,8 +1015,10 @@ fn command_hooks(
     }
     // §5: P2's canonical paths for operand words, and its established glob
     // matches (not the literal no-match fallback, which still spells the
-    // glob characters)
-    for t in targets {
+    // glob characters). Then a word's canonical paths at its unit's last
+    // known cwd (D-206; literal operands only): `dev`'s checks only add hard
+    // denies, so another path for the word can only add a hit found there.
+    for t in targets.iter().chain(last_known_targets) {
         let (unit, k, is_match, variant_only) = match &t.origin {
             TargetOrigin::Operand { unit, argv_index } => (*unit, *argv_index, false, false),
             TargetOrigin::ExpandedFrom {
@@ -1229,6 +1246,7 @@ fn resolve_kv_hard_deny_aliases(
     units: &[CommandUnit],
     effects: &[ToolEffects],
     unit_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
+    unit_last_known_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -1241,15 +1259,23 @@ fn resolve_kv_hard_deny_aliases(
 ) -> Result<(), Exhausted> {
     use crate::policy::model::ByteProvenance;
     budget.charge(start_cwd.len().max(1) as u64)?;
-    budget.charge(unit_cwds.len() as u64 + 1)?;
+    budget.charge((unit_cwds.len() + unit_last_known_cwds.len()) as u64 + 1)?;
     // One charged index of P2's cwds, built once, and one alias table for
     // the call (§8; M1-52 round 1, finding 7): no scan per operand. The
-    // first record of a unit wins, as a linear `find` would.
-    budget.charge_alloc(unit_cwds.len() * 48 + 64)?;
+    // first record of a unit wins, as a linear `find` would. The same for
+    // the last known cwds of units at an unknown one (D-206).
+    budget.charge_alloc((unit_cwds.len() + unit_last_known_cwds.len()) * 48 + 128)?;
     let mut cwd_of: std::collections::HashMap<UnitIndex, (&[u8], &[u8])> =
         std::collections::HashMap::with_capacity(unit_cwds.len());
     for (unit, c, w) in unit_cwds {
         cwd_of.entry(*unit).or_insert((c.as_slice(), w.as_slice()));
+    }
+    let mut last_known_of: std::collections::HashMap<UnitIndex, (&[u8], &[u8])> =
+        std::collections::HashMap::with_capacity(unit_last_known_cwds.len());
+    for (unit, c, w) in unit_last_known_cwds {
+        last_known_of
+            .entry(*unit)
+            .or_insert((c.as_slice(), w.as_slice()));
     }
     let mut aliases = RootAliases::default();
     for (idx, u) in units.iter().enumerate() {
@@ -1307,14 +1333,24 @@ fn resolve_kv_hard_deny_aliases(
             // the unit (P5 round 4; review 3, finding 8; M1-52 B2). A unit
             // whose cwd P2 doesn't know (after `eval`, `source`, `.`, a `cd`
             // it can't follow) has none, and a relative value is then left
-            // alone, as P2 leaves the unit Unread.
+            // alone, as P2 leaves the unit Unread; but the shell may still
+            // be in the last cwd P2 knew, so the value is also resolved
+            // there, and only a hard-deny hit found there counts (D-206,
+            // M1-52 round 8).
             let cwd = cwd_of.get(&u.index).copied();
+            let mut at_last_known = false;
             let (cwd, written_cwd) = match cwd {
                 Some(c) => c,
                 None if val.starts_with(b"/") || value.starts_with_unquoted_tilde() => {
                     (start_cwd, start_cwd)
                 }
-                None => continue,
+                None => match last_known_of.get(&u.index) {
+                    Some(&c) => {
+                        at_last_known = true;
+                        c
+                    }
+                    None => continue,
+                },
             };
             let target = resolve_word_target(
                 &value,
@@ -1337,8 +1373,9 @@ fn resolve_kv_hard_deny_aliases(
             } = &target.resolution
             {
                 // §1 step 4: a multiply-linked regular file named directly
-                // (round 1, finding 5)
-                *multiply_linked_file |= *multiply_linked;
+                // (round 1, finding 5); not one found only at the last known
+                // cwd (D-206)
+                *multiply_linked_file |= *multiply_linked && !at_last_known;
                 // the clone's copy and allocation, then the vector's growth,
                 // each charged first (§8; M1-52 round 6, finding 4)
                 budget.charge(canonical.len() as u64 + 1)?;
@@ -1363,17 +1400,23 @@ fn resolve_kv_hard_deny_aliases(
             // like `auto` in `--color=auto` names nothing, so it is Clear
             // and none of these fires on it.
             for pr in found {
-                if matches!(
-                    pr.outcome,
-                    PartOutcome::HardDenyHit(_)
-                        | PartOutcome::StoreHit(_)
-                        | PartOutcome::Unread(
-                            UnreadReason::ProcessDependentPath { .. }
-                                | UnreadReason::UnresolvablePath { .. }
-                                | UnreadReason::WalkCapReached(_)
-                                | UnreadReason::UnlistedNameEquivalence { .. }
-                        )
-                ) {
+                // at the last known cwd, the hard-deny hits only (D-206)
+                let kept = if at_last_known {
+                    matches!(pr.outcome, PartOutcome::HardDenyHit(_))
+                } else {
+                    matches!(
+                        pr.outcome,
+                        PartOutcome::HardDenyHit(_)
+                            | PartOutcome::StoreHit(_)
+                            | PartOutcome::Unread(
+                                UnreadReason::ProcessDependentPath { .. }
+                                    | UnreadReason::UnresolvablePath { .. }
+                                    | UnreadReason::WalkCapReached(_)
+                                    | UnreadReason::UnlistedNameEquivalence { .. }
+                            )
+                    )
+                };
+                if kept {
                     push_charged(
                         outcomes,
                         PartResult {
@@ -1392,8 +1435,10 @@ fn resolve_kv_hard_deny_aliases(
             // where `--files0-from=link` or `of=/etc/hosts` really goes
             // (round 2, finding 5). Only resolved ones: a value that doesn't
             // resolve (a pattern such as `--include=*.rs`) names no target,
-            // and its real doubts were kept above.
-            if matches!(target.resolution, TargetResolution::Resolved { .. }) {
+            // and its real doubts were kept above. One resolved only at the
+            // last known cwd goes to `dev`'s hard-deny checks above
+            // (`value_paths`), never to the rules (D-206).
+            if !at_last_known && matches!(target.resolution, TargetResolution::Resolved { .. }) {
                 push_vec_charged(value_targets, target, budget)?;
             }
         }

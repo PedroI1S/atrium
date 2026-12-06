@@ -874,6 +874,13 @@ fn section10_extra_cd_chains_before_payloads() {
 /// home stays a candidate: `dev`'s cwd union, §2). `nohup` runs a child,
 /// which can't move this shell (review 2's ruling on finding 4), so the
 /// model's `cat .npmrc` reads `~/.npmrc`: HardDeny everywhere.
+///
+/// D-206 (M1-52 round 8, amends D-201): after the `eval` the shell may still
+/// be in the last folder the model knew, home, so `.npmrc` is also resolved
+/// there and `~/.npmrc` is a hard-deny hit: the first three lines are
+/// HardDeny credential-read everywhere too, a `cat` rule included (the
+/// Unread matrix before D-206; the false block D-206 accepts where the `cd`
+/// really moved the shell).
 #[test]
 fn section10_extra_eval_behind_wrappers() {
     let t = Tmp::new();
@@ -885,7 +892,13 @@ fn section10_extra_eval_behind_wrappers() {
         "builtin eval 'cd proj && echo hi' && cat .npmrc",
     ] {
         let c = cmd_check(line);
-        assert_unread_matrix(&t, &c, allow_prefix(&["cat"], "p"), line);
+        assert_hard_deny_everywhere(
+            &t,
+            &c,
+            Some(allow_prefix(&["cat"], "p")),
+            "credential-read",
+            line,
+        );
     }
     let c = cmd_check("nohup eval 'cd proj && echo hi' && cat .npmrc");
     assert_hard_deny_everywhere(&t, &c, None, "credential-read", "nohup eval");
@@ -979,13 +992,23 @@ fn round4_recursive_delete_through_a_link_outside_the_folder() {
 }
 
 /// Review 3, finding 8: after `eval` the model's cwd is unknown (§5), and
-/// the `key=value` pass takes its directory from P2, so `.npmrc` is not
-/// resolved in home: `Ask / Ask / Allow / Allow`.
+/// the `key=value` pass takes its directory from P2. D-206 (M1-52 round 8,
+/// amends D-201): P2 also resolves the value at the last known cwd, home,
+/// where `.npmrc` is a credential, and keeps that hard-deny hit: HardDeny
+/// credential-read everywhere, a `dd` rule included (`Ask / Ask / Allow /
+/// Allow` before D-206; the false block D-206 accepts where the `cd` really
+/// moved the shell).
 #[test]
 fn round4_key_value_operands_after_eval_use_p2s_cwd() {
     let t = Tmp::new();
     t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
     t.write("proj/a.txt", "a\n");
     let c = cmd_check("eval 'cd proj && true' && dd if=.npmrc of=out");
-    assert_unread_matrix(&t, &c, allow_prefix(&["dd"], "p"), "eval then dd");
+    assert_hard_deny_everywhere(
+        &t,
+        &c,
+        Some(allow_prefix(&["dd"], "p")),
+        "credential-read",
+        "eval then dd",
+    );
 }

@@ -2956,3 +2956,38 @@ fn m1_52_r7_words_inside_parens_or_backquotes_are_marked() {
     assert_eq!(inside("function f { cd sub; }; f; cat x"), none);
     assert_eq!(inside("cd sub; cat x"), none);
 }
+
+/// M1-52 round 8, findings 1 and 2: `((` opens two levels and `))` closes
+/// two, so `((pwd); cd sub)` keeps its `cd` inside and `$(echo $(date))`
+/// leaves the later `cd sub` outside; a backquote in a redirect target
+/// toggles the backquote state like one in an argument.
+#[test]
+fn m1_52_r8_double_parens_and_backquoted_redirect_targets() {
+    let inside = |line: &str| -> Vec<Vec<u8>> {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        out.units
+            .iter()
+            .flat_map(|u| u.argv.iter())
+            .filter(|w| w.in_subshell())
+            .map(|w| w.literal_bytes().to_vec())
+            .collect()
+    };
+    let bytes = |ws: &[&str]| ws.iter().map(|w| w.as_bytes().to_vec()).collect::<Vec<_>>();
+    assert_eq!(
+        inside("((pwd); cd sub); cat x"),
+        bytes(&["pwd", "cd", "sub"])
+    );
+    assert_eq!(
+        inside("echo $(echo $(date)); cd sub; cat x"),
+        bytes(&["echo", "$", "date"])
+    );
+    assert_eq!(
+        inside("(true && (true)); cd sub; cat x"),
+        bytes(&["true", "true"])
+    );
+    assert_eq!(
+        inside("true > `echo /dev/null; true`; cd sub; cat x"),
+        bytes(&["/dev/null", "true`"])
+    );
+}

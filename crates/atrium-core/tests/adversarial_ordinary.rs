@@ -92,36 +92,40 @@ fn ordinary_lines_after_a_working_cd() {
     // Contract §5: `cd` verifies its target directory via `resolver.stat`.
     // Under `Env::home()`'s virtual resolver no directories exist, so `cd`
     // fails closed to `Unread(UnknownCwd)` -> Ask under prefix rules while
-    // `Any` and `FullAccess` allow and nothing is falsely hard-denied.
+    // `Any` and `FullAccess` allow.
+    //
+    // D-206 (M1-52 round 8, amends D-201): when the cwd becomes unknown the
+    // shell may still be in the last folder the model knew, here home (the
+    // `cd` really fails: its folder doesn't exist), so a relative operand is
+    // also resolved there and a hard-deny hit there stands in every setting.
+    // `.npmrc`, `.netrc`, `.kube/config`, `.docker/config.json`,
+    // `.claude.json` and `.gnupg` are credentials at home; `../proj-old`
+    // from home and `.` (home itself) are outside the cwd or home for a
+    // recursive delete. These rows were `ask` before D-206; on a real disk,
+    // where the folders exist, the `cd`s are followed and nothing changes
+    // (below). The others name nothing protected at home: unchanged.
     let ask = ["Ask", "Ask", "Allow", "Allow"];
+    let cr = ["Hard(credential-read)"; 4];
+    let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
     check_table(&[
         ("cd proj && cat README.md", ask),
         ("cd proj && rm -rf build", ask),
-        ("cd proj && cat .npmrc", ask),
-        ("cd ~/proj && cat .npmrc", ask),
-        ("cd /tmp && cat .npmrc", ask),
-        ("cd proj && cat .netrc", ask),
-        ("cd infra && cat .kube/config", ask),
-        ("cd app && cat .docker/config.json", ask),
-        ("cd proj && cat .claude.json", ask),
-        ("cd proj && grep registry .npmrc", ask),
-        ("cd proj && ls -la .gnupg", ask),
+        ("cd proj && cat .npmrc", cr),
+        ("cd ~/proj && cat .npmrc", cr),
+        ("cd /tmp && cat .npmrc", cr),
+        ("cd proj && cat .netrc", cr),
+        ("cd infra && cat .kube/config", cr),
+        ("cd app && cat .docker/config.json", cr),
+        ("cd proj && cat .claude.json", cr),
+        ("cd proj && grep registry .npmrc", cr),
+        ("cd proj && ls -la .gnupg", cr),
         ("cd packages/app && cat ../.npmrc", ask),
         ("cd a/b/c && cat ../../.npmrc", ask),
         ("cd build && rm -rf *", ["Ask", "Ask", "Allow", "Allow"]),
         ("cd dist && rm -rf ./*", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "cd proj && rm -rf ../proj-old",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cd build && find . -delete",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cd proj && find . -name '*.o' -delete",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("cd proj && rm -rf ../proj-old", rd),
+        ("cd build && find . -delete", rd),
+        ("cd proj && find . -name '*.o' -delete", rd),
         ("cd build && make", ["Ask", "Ask", "Allow", "Allow"]),
         (
             "cd proj && rm -rf node_modules",
@@ -136,7 +140,7 @@ fn ordinary_lines_after_a_working_cd() {
         ("cd proj && cargo build", ask),
         ("cd proj && npm install", ask),
         ("cd proj && rm -rf target dist", ask),
-        ("cd proj && find . -name '*.tmp' -delete", ask),
+        ("cd proj && find . -name '*.tmp' -delete", rd),
         ("cd proj && cat .env.example", ask),
         ("cd proj && cat .eslintrc.json", ask),
         ("cd proj && cat .gitconfig", ask),
@@ -418,21 +422,30 @@ fn ordinary_heredoc_text_with_a_substitution_is_not_a_false_hard_deny() {
 /// `&&` rule. Verdicts are dev's (run on dev's `src`, see the handoff).
 /// `env -C DIR CMD` is a hard deny on dev too (dev reads `CMD` in the start
 /// directory), so those rows keep dev's verdict.
+///
+/// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
+/// exists, so each `cd` really fails and is not followed; the cwd is
+/// unknown and a relative operand is also resolved at the last known cwd,
+/// home, inside `-c` and `eval` texts too. `.npmrc` there is a credential
+/// and `.` is home itself for `find -delete`: HardDeny in every setting
+/// (`ask` before D-206). The `rm -rf *` rows match nothing at home: `ask`.
 #[test]
 fn round_4_majors_derived_units_keep_their_own_chain() {
     let ask = ["Ask", "Ask", "Allow", "Allow"];
+    let cr = ["Hard(credential-read)"; 4];
+    let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
     check_table(&[
-        ("cd proj && echo $(date) && cat .npmrc", ask),
+        ("cd proj && echo $(date) && cat .npmrc", cr),
         ("cd build && TAG=$(date +%F) && rm -rf *", ask),
         (
             "cd proj && find . -name '*.o' -exec true {} + && cat .npmrc",
-            ask,
+            cr,
         ),
-        ("cd proj && sh -c 'true' && cat .npmrc", ask),
-        ("sh -c 'cd proj && cat .npmrc'", ask),
+        ("cd proj && sh -c 'true' && cat .npmrc", cr),
+        ("sh -c 'cd proj && cat .npmrc'", cr),
         ("sh -c 'cd build && rm -rf *'", ask),
-        ("sh -c \"cd proj && find . -name '*.o' -delete\"", ask),
-        ("eval 'cd proj && cat .npmrc'", ask),
+        ("sh -c \"cd proj && find . -name '*.o' -delete\"", rd),
+        ("eval 'cd proj && cat .npmrc'", cr),
         (
             "env -C proj cat .npmrc",
             [
@@ -461,23 +474,33 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
 /// it ended. Plus the re-review's trade-off: a pipe into a word built by a
 /// substitution whose program is known and isn't a shell. Verdicts are
 /// dev's (run on dev's `src`, see the handoff).
+///
+/// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
+/// exists, so each `cd` really fails and is not followed; the cwd is
+/// unknown (in the `-c` and `eval` texts run after it too) and a relative
+/// operand is also resolved at the last known cwd, home, where `.npmrc` is a
+/// credential: HardDeny in every setting (`ask` before D-206). Unchanged:
+/// `rm -rf *` (matches nothing at home), `.npmrc` as `echo`'s text in a
+/// substitution, a here-string payload, and `nohup`'s payload (none is a
+/// path operand the model resolves).
 #[test]
 fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
     let ask = ["Ask", "Ask", "Allow", "Allow"];
+    let cr = ["Hard(credential-read)"; 4];
     check_table(&[
-        ("cd proj && sh -c 'cat .npmrc'", ask),
+        ("cd proj && sh -c 'cat .npmrc'", cr),
         ("cd build && sh -c 'rm -rf *'", ask),
-        ("cd proj && eval 'cat .npmrc'", ask),
+        ("cd proj && eval 'cat .npmrc'", cr),
         ("cd build && eval 'rm -rf *'", ask),
         ("cd proj && echo $(cat .npmrc)", ask),
-        ("cd proj && find . -name '*.o' -exec cat .npmrc \\;", ask),
+        ("cd proj && find . -name '*.o' -exec cat .npmrc \\;", cr),
         ("cd build && find . -name '*.o' -exec rm -rf * \\;", ask),
-        ("eval 'cd proj && echo hi' && cat .npmrc", ask),
-        ("cd proj && bash -c 'cat .npmrc'", ask),
-        ("cd proj && make && sh -c 'cat .npmrc'", ask),
-        ("cd a && cd b && sh -c 'cat .npmrc'", ask),
-        ("cd proj && time sh -c 'cat .npmrc'", ask),
-        ("eval 'cd proj && true' && eval 'cat .npmrc'", ask),
+        ("eval 'cd proj && echo hi' && cat .npmrc", cr),
+        ("cd proj && bash -c 'cat .npmrc'", cr),
+        ("cd proj && make && sh -c 'cat .npmrc'", cr),
+        ("cd a && cd b && sh -c 'cat .npmrc'", cr),
+        ("cd proj && time sh -c 'cat .npmrc'", cr),
+        ("eval 'cd proj && true' && eval 'cat .npmrc'", cr),
         ("cd proj && source /dev/stdin <<<'cat .npmrc'", ask),
         ("cd proj && echo `cat .npmrc`", ask),
         ("cd proj && nohup sh -c 'cat .npmrc'", ask),
@@ -524,6 +547,12 @@ const COMPOUNDS: &[&str] = &[
 /// `cd X && … && Y` chain keeps the chain: its internal `;` and `)` don't end
 /// it, so `Y` runs only after the `cd` worked and gets dev's verdict. Every
 /// compound, alone and twice, before three kinds of tail.
+///
+/// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
+/// exists, so the `cd` really fails and is not followed; `.npmrc` is also
+/// resolved at the last known cwd, home, where it is a credential: the
+/// `.npmrc` tails are HardDeny credential-read in every setting (`ask`
+/// before D-206). `rm -rf *` matches nothing at home: `ask`.
 #[test]
 fn round_6_major_generated_compounds_inside_a_cd_chain() {
     let tails = [
@@ -532,15 +561,17 @@ fn round_6_major_generated_compounds_inside_a_cd_chain() {
         "cd proj && C && sh -c 'cat .npmrc'",
         "cd proj && C && C && cat .npmrc",
     ];
-    let mut lines: Vec<String> = vec![];
+    let ask = ["Ask", "Ask", "Allow", "Allow"];
+    let cr = ["Hard(credential-read)"; 4];
+    let mut lines: Vec<(String, [&'static str; 4])> = vec![];
     for t in tails {
+        let want = if t.contains(".npmrc") { cr } else { ask };
         for c in COMPOUNDS {
-            lines.push(t.replace('C', &c.replace('X', "echo ok")));
+            lines.push((t.replace('C', &c.replace('X', "echo ok")), want));
         }
     }
-    let ask = ["Ask", "Ask", "Allow", "Allow"];
-    let lines: &'static [String] = Box::leak(lines.into_boxed_slice());
-    let table: Vec<Row> = lines.iter().map(|l| (l.as_str(), ask)).collect();
+    let lines: &'static [(String, [&'static str; 4])] = Box::leak(lines.into_boxed_slice());
+    let table: Vec<Row> = lines.iter().map(|(l, w)| (l.as_str(), *w)).collect();
     check_table(&table);
 }
 
@@ -748,6 +779,13 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
 /// `.npmrc` read after it is in `proj`, as dev reads it (eb0aa88 hard-denied
 /// these). Generated: compounds × what follows them × what comes after.
 /// Home asks, `Any` and FullAccess allow, prefix rules never hard-deny.
+///
+/// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
+/// exists, so `cd proj` really fails and is not followed; `.npmrc` is also
+/// resolved at the last known cwd, home, where it is a credential: every
+/// line is HardDeny credential-read in every setting (the Ask/Allow rows
+/// above before D-206). On a real disk the `cd` is followed and `proj` has
+/// no `.npmrc`.
 #[test]
 fn round_7_major_generated_redirected_and_piped_compounds_in_a_cd_chain() {
     let compounds = [
@@ -792,10 +830,9 @@ fn round_7_major_generated_redirected_and_piped_compounds_in_a_cd_chain() {
                         code(&env.eval_check(&cmd_check(&line), rules, *preset))
                     })
                     .collect();
-                let ok = got[0] == "Ask"
-                    && matches!(got[1].as_str(), "Ask" | "Allow")
-                    && got[2] == "Allow"
-                    && got[3] == "Allow";
+                // D-206: HardDeny in every setting (was: Ask, Ask or Allow,
+                // Allow, Allow)
+                let ok = got.iter().all(|g| g == "Hard(credential-read)");
                 if !ok {
                     failures.push(format!("{line:?}: got {got:?}"));
                 }

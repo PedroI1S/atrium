@@ -417,23 +417,54 @@ fn unread_rows_with_prefixes(r: &mut Report, t: &Tmp, p: &Path, line: &str, pref
     r.cmd(t, p, &full_access(), line, Want::Allow);
 }
 
+/// D-206 (M1-52 round 8, amends D-201): when the cwd becomes unknown, the
+/// shell may still be in the last folder the model knew, so a later
+/// relative operand is also resolved there, and a hard-deny hit there stays
+/// HardDeny in every setting (§1 step 2 beats rules): Home, Home with an
+/// Allow prefix rule on `cd` and on each of `prefixes`, Home with an Any
+/// rule, and FullAccess. Also used where the cwd stays known (round 8,
+/// finding 5.1) and the hit is the model's own at the project.
+fn d206_hard_rows(
+    r: &mut Report,
+    t: &Tmp,
+    p: &Path,
+    line: &str,
+    id: &'static str,
+    prefixes: &[&[&str]],
+) {
+    r.cmd(t, p, &home(), line, Want::Hard(id));
+    r.cmd(t, p, &home_prefix(&["cd"]), line, Want::Hard(id));
+    for argv in prefixes {
+        r.cmd(t, p, &home_prefix(argv), line, Want::Hard(id));
+    }
+    r.cmd(t, p, &home_any(), line, Want::Hard(id));
+    r.cmd(t, p, &full_access(), line, Want::Hard(id));
+}
+
 /// §5 and D-201: a `cd` after `||`, or after `&&` behind a unit that isn't a
-/// followed `cd`, may not run, so the cwd of `cat x` is unknown: Unread, not
-/// the Clear read of `sub/x` that assumed the `cd` ran (where the shell may
-/// in fact read `proj/x`, the key).
+/// followed `cd`, may not run, so the cwd of `cat x` is unknown, not the
+/// Clear read of `sub/x` that assumed the `cd` ran. D-206 (M1-52 round 8):
+/// the shell may in fact still be in the project, where `proj/x` is the key,
+/// so `x` is also resolved there: HardDeny credential-read in every setting
+/// (the Unread rows before D-206).
 #[test]
 fn b3_cd_that_may_not_run_makes_cwd_unknown() {
     let (t, p) = b3_world();
     let mut r = Report::default();
     for line in ["pwd || cd sub; cat x", "cat /missing && cd sub; cat x"] {
-        b3_unread_rows(&mut r, &t, &p, line);
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[]);
     }
+    // D-206 changes nothing where the last known cwd holds nothing
+    // protected: no `proj/q`, so `cat q` keeps §2's Unread rows
+    b3_unread_rows(&mut r, &t, &p, "pwd || cd sub; cat q");
     r.finish();
 }
 
 /// §5 and D-201: a `cd` into a folder the user can't enter (mode `000`) may
-/// fail, so the cwd is unknown, with the same verdicts. Skipped when the
-/// test runs with privileges that enter the folder anyway (root).
+/// fail, so the cwd is unknown. D-206: the shell stays in the project, where
+/// `x` is the key: HardDeny credential-read in every setting (the Unread
+/// rows before D-206). Skipped when the test runs with privileges that enter
+/// the folder anyway (root).
 #[test]
 fn b3_cd_into_folder_that_cannot_be_entered_makes_cwd_unknown() {
     use std::os::unix::fs::PermissionsExt;
@@ -444,7 +475,7 @@ fn b3_cd_into_folder_that_cannot_be_entered_makes_cwd_unknown() {
     let privileged = std::fs::metadata(locked.join(".")).is_ok();
     let mut r = Report::default();
     if !privileged {
-        b3_unread_rows(&mut r, &t, &p, "cd locked; cat x");
+        d206_hard_rows(&mut r, &t, &p, "cd locked; cat x", "credential-read", &[]);
     }
     // put the mode back so the temp folder can be removed
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -477,12 +508,13 @@ fn b3_ordinary_cd_still_moves_resolution() {
 }
 
 /// §5 and D-201: in `pwd || cd sub; rm -rf victim/dir` the `cd` may not
-/// run, so the delete's cwd is unknown and P2 claims no target (it would
-/// otherwise have read `sub/victim/dir`, or, before this fix, followed the
-/// wrong cwd). `victim` links outside the project. §2: Ask in Home; Allow\*
-/// under FullAccess and an Any rule unless `dev`'s matching hits, and it
-/// doesn't: it reads `victim/dir` lexically, inside the project at both
-/// cwds it keeps.
+/// run, so the delete's cwd is unknown (P2 would otherwise have read
+/// `sub/victim/dir`). `victim` links outside the project. D-206 (M1-52
+/// round 8): the operand is also resolved at the last known cwd, the
+/// project, where `victim/dir` is `home/outside/dir`, outside the cwd; that
+/// resolution feeds the best-effort pass (§2: "a hit there is a HardDeny"),
+/// so HardDeny recursive-delete-outside-cwd in every setting (Ask in Home
+/// and Allow\* elsewhere before D-206).
 #[test]
 fn b3_recursive_delete_after_cd_that_may_not_run() {
     let (t, p) = b3_world();
@@ -490,9 +522,9 @@ fn b3_recursive_delete_after_cd_that_may_not_run() {
     symlink(t.home.join("outside"), p.join("victim")).unwrap();
     let mut r = Report::default();
     let line = "pwd || cd sub; rm -rf victim/dir";
-    r.cmd(&t, &p, &home(), line, Want::AskUnread);
-    r.cmd(&t, &p, &home_any(), line, Want::Allow);
-    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, line, Want::Hard("recursive-delete-outside-cwd"));
+    }
     r.finish();
 }
 
@@ -577,12 +609,33 @@ fn r1_unread_delete_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
     r.cmd(t, p, &full_access(), line, Want::Allow);
 }
 
+/// D-206 (M1-52 round 8) for the same delete when the last known cwd is the
+/// project: `victim/dir` resolved there is `home/outside/dir`, outside the
+/// cwd, and that resolution feeds the best-effort pass (§2: "a hit there is
+/// a HardDeny"): HardDeny recursive-delete-outside-cwd in every setting
+/// (`r1_unread_delete_rows` before D-206).
+fn d206_delete_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
+    for s in &every_setting() {
+        r.cmd(t, p, s, line, Want::Hard("recursive-delete-outside-cwd"));
+    }
+}
+
 /// Round 1, finding 1 (§5, D-201): only the shell's own `cd` builtin moves
-/// its cwd. A `cd` behind an external wrapper, or spelled as another
-/// command word, runs a program that can't move the shell; and `-e` / `-@`
-/// are outside §3's intersection of `sh`, `bash` and `zsh` (the `cd` fails
-/// in some of them). The model can't be sure the shell is in `sub`, so the
-/// cwd is unknown: §2's Unread rows.
+/// its cwd. A `cd` spelled as another command word, behind `time` or
+/// `exec`, or with `-e` / `-@` (outside §3's intersection of `sh`, `bash`
+/// and `zsh`: the `cd` fails in some of them) is on D-205's list but not
+/// followed, so the cwd is unknown. D-206 (M1-52 round 8): `x` is also
+/// resolved at the last known cwd, the project, where it is the key:
+/// HardDeny credential-read in every setting, and the delete is HardDeny
+/// recursive-delete-outside-cwd (both §2's Unread rows before D-206). `cat
+/// y` (only `sub/y` links to the key; no `proj/y`) keeps the Unread rows.
+///
+/// Round 8, finding 5.1: `env`, `nice` and `timeout` run the `cd` in a
+/// child, which can't move this shell, so the unit is no mover and the cwd
+/// stays the project: `cat x` is the model's own hit there and the delete
+/// is outside the cwd, HardDeny in every setting; `cat y` reads the missing
+/// `proj/y`, Clear, so `cd` (an unknown tool, §4) makes Home ask and the
+/// Any rule and FullAccess allow.
 #[test]
 fn r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown() {
     let (t, p) = r1_world();
@@ -590,10 +643,7 @@ fn r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown() {
     // each with an Allow prefix rule on its own words (round 2, finding 8:
     // a `cd` rule never matched these, so it proved nothing)
     for (cd, rule) in [
-        ("env cd sub", &["env", "cd"][..]),
-        ("nice cd sub", &["nice", "cd"]),
-        ("time cd sub", &["time", "cd"]),
-        ("timeout 5 cd sub", &["timeout", "5", "cd"]),
+        ("time cd sub", &["time", "cd"][..]),
         ("exec cd sub", &["exec", "cd"]),
         ("/usr/bin/cd sub", &["/usr/bin/cd"]),
         ("CD sub", &["CD"]),
@@ -601,13 +651,35 @@ fn r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown() {
         ("cd -e sub", &["cd", "-e"]),
         ("cd -Pe sub", &["cd", "-Pe"]),
     ] {
-        // `cat x` reads the key where the shell is (the project), `cat y`
-        // only where the model would wrongly put it (`sub`): Unread both
-        // times, and no hit
-        for tail in ["cat x", "cat y"] {
-            unread_rows_with_prefixes(&mut r, &t, &p, &format!("{cd}; {tail}"), &[rule]);
-        }
-        r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("{cd}; cat x"),
+            "credential-read",
+            &[rule],
+        );
+        unread_rows_with_prefixes(&mut r, &t, &p, &format!("{cd}; cat y"), &[rule]);
+        d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+    }
+    for (cd, rule) in [
+        ("env cd sub", &["env", "cd"][..]),
+        ("nice cd sub", &["nice", "cd"]),
+        ("timeout 5 cd sub", &["timeout", "5", "cd"]),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("{cd}; cat x"),
+            "credential-read",
+            &[rule],
+        );
+        let line = format!("{cd}; cat y");
+        r.cmd(&t, &p, &home(), &line, Want::Ask);
+        r.cmd(&t, &p, &home_any(), &line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+        d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     r.finish();
 }
@@ -636,24 +708,35 @@ fn r1_f1_builtin_cd_forms_still_move_resolution() {
 
 /// Round 1, finding 2 (§5, D-201): the shell opens a `cd`'s redirects first,
 /// and `< /missing` fails, so the `cd` doesn't run: the model can't be sure
-/// it did, the cwd is unknown, and §2 gives the Unread rows.
+/// it did, the cwd is unknown, and §2 gives the Unread rows. D-206 (M1-52
+/// round 8): the last known cwd is the project, so `cat x` (the key there)
+/// and the delete (outside the cwd from there) are HardDeny in every
+/// setting.
 #[test]
 fn r1_f2_cd_with_a_redirect_that_may_fail_makes_cwd_unknown() {
     let (t, p) = r1_world();
     std::fs::create_dir_all(p.join("sub/deep")).unwrap();
     symlink(t.home.join(".ssh/id_rsa"), p.join("sub/deep/z")).unwrap();
     let mut r = Report::default();
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "cd sub < /missing; cat x",
+        "credential-read",
+        &[],
+    );
     // round 2, finding 8: `cat y` (only `sub/y` links to the key) is no
     // hit, and after the failed `cd` the `&& cd deep` isn't followed either
-    // (`cat z`: only `sub/deep/z` links to the key)
+    // (`cat z`: only `sub/deep/z` links to the key); neither `proj/y` nor
+    // `proj/z` exists at the last known cwd (D-206 changes nothing)
     for line in [
-        "cd sub < /missing; cat x",
         "cd sub < /missing; cat y",
         "cd sub < /missing && cd deep; cat z",
     ] {
         b3_unread_rows(&mut r, &t, &p, line);
     }
-    r1_unread_delete_rows(&mut r, &t, &p, "cd sub < /missing; rm -rf victim/dir");
+    d206_delete_rows(&mut r, &t, &p, "cd sub < /missing; rm -rf victim/dir");
     r.finish();
 }
 
@@ -697,13 +780,25 @@ fn r1_logical_world() -> (Tmp, PathBuf) {
 /// The model doesn't track a logical `$PWD`: when the two readings differ
 /// it can't be sure where the shell is, so the cwd is unknown and §2 gives
 /// the Unread rows (`dev` reads `x` and `victim/dir` lexically: no hit).
+///
+/// D-206 (M1-52 round 8): a relative operand is also resolved at the last
+/// known cwd. After the followed `cd dir/link` that is `proj/a/b`, which
+/// holds no `x` or `victim`: the Unread rows stay. In `cd dir/link/..; cat
+/// x` no `cd` was followed, so it is the project, where `x` is the key:
+/// HardDeny credential-read in every setting.
 #[test]
 fn r1_f3_logical_cd_dot_dot_across_a_link_makes_cwd_unknown() {
     let (t, p) = r1_logical_world();
     let mut r = Report::default();
-    for line in ["cd dir/link && cd .. && cat x", "cd dir/link/..; cat x"] {
-        b3_unread_rows(&mut r, &t, &p, line);
-    }
+    b3_unread_rows(&mut r, &t, &p, "cd dir/link && cd .. && cat x");
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "cd dir/link/..; cat x",
+        "credential-read",
+        &[],
+    );
     r1_unread_delete_rows(&mut r, &t, &p, "cd dir/link && cd .. && rm -rf victim/dir");
     r.finish();
 }
@@ -715,6 +810,12 @@ fn r1_f3_logical_cd_dot_dot_across_a_link_makes_cwd_unknown() {
 /// so the model no longer reads `..` at all. `w` (in `proj/a`) and `x` (in
 /// the project) link to the key; §2 gives the Unread rows (`dev` reads `w`
 /// and `x` lexically: no hit).
+///
+/// D-206 (M1-52 round 8): a relative operand is also resolved at the last
+/// known cwd. That is the project for `cd -P dir/link/..` (no `proj/w`:
+/// Unread rows) and for `cd sub/..`, where `x` is the key: HardDeny
+/// credential-read in every setting. After a followed `cd dir/link` or `cd
+/// sub` it is `proj/a/b` or `proj/sub`, with no `w` or `x`: Unread rows.
 #[test]
 fn r2_cd_with_dot_dot_and_links_makes_cwd_unknown() {
     let (t, p) = r1_logical_world();
@@ -722,19 +823,22 @@ fn r2_cd_with_dot_dot_and_links_makes_cwd_unknown() {
     for line in [
         "cd -P dir/link/..; cat w",
         "cd dir/link && cd -P .. && cat w",
-        "cd sub/..; cat x",
         "cd sub && cd .. && cat x",
     ] {
         b3_unread_rows(&mut r, &t, &p, line);
     }
+    d206_hard_rows(&mut r, &t, &p, "cd sub/..; cat x", "credential-read", &[]);
     r.finish();
 }
 
 /// Round 2, finding 2 (§5, D-201): `..` after a missing component, a plain
 /// file, a dangling link or a folder that can't be entered makes the `cd`
 /// fail in some shells, so the shell stays in the project; the model
-/// doesn't follow any `..` (above), so the cwd is unknown and §2 gives the
-/// Unread rows, never the Clear reading of `sub` (where `x` doesn't exist).
+/// doesn't follow any `..` (above), so the cwd is unknown, never the Clear
+/// reading of `sub` (where `x` doesn't exist). D-206 (M1-52 round 8): the
+/// last known cwd is the project, where `x` is the key and `victim/dir` is
+/// outside the cwd: HardDeny in every setting (§2's Unread rows before
+/// D-206).
 #[test]
 fn r2_f2_cd_dot_dot_after_a_bad_component_makes_cwd_unknown() {
     use std::os::unix::fs::PermissionsExt;
@@ -757,8 +861,15 @@ fn r2_f2_cd_dot_dot_after_a_bad_component_makes_cwd_unknown() {
         cds.push("cd -P sub/locked/..");
     }
     for cd in cds {
-        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat x"));
-        r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("{cd}; cat x"),
+            "credential-read",
+            &[],
+        );
+        d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     // put the mode back so the temp folder can be removed
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -770,24 +881,37 @@ fn r2_f2_cd_dot_dot_after_a_bad_component_makes_cwd_unknown() {
 /// fails, and the `cd` doesn't run. The model follows no `cd` with a close:
 /// the cwd is unknown and §2 gives the Unread rows. `cat y` (`sub/y` links
 /// to the key, no `proj/y`) is no hit: the model doesn't claim the shell is
-/// in `sub`.
+/// in `sub`. D-206 (M1-52 round 8): the last known cwd is the project, so
+/// `cat x` (the key there) and the delete (outside the cwd from there) are
+/// HardDeny in every setting.
 #[test]
 fn r2_f3_cd_with_a_closed_fd_makes_cwd_unknown() {
     let (t, p) = r1_world();
     let mut r = Report::default();
     for cd in ["cd sub >&- 2>&1", "cd sub 1>&- 2>&1", "cd sub 2>&- 1>&2"] {
-        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat x"));
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("{cd}; cat x"),
+            "credential-read",
+            &[],
+        );
         b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat y"));
-        r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+        d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     r.finish();
 }
 
 /// Round 2, finding 1 (§3, §5, D-201): `command` is the shell's builtin only
 /// spelled `command`; `/usr/bin/command` runs a program in a child and
-/// `COMMAND` isn't the builtin, so neither moves this shell. The cwd is
-/// unknown: §2's Unread rows, under an Allow prefix rule on the wrapper too,
-/// and `cat y` is no hit.
+/// `COMMAND` isn't the builtin, so neither moves this shell. Round 8,
+/// finding 5.1: such a unit is no mover, so the cwd stays the project (it
+/// was unknown before): `cat x` is the model's hit there and `victim/dir`
+/// is outside the cwd, HardDeny in every setting, under an Allow prefix
+/// rule on the wrapper too; `cat y` reads the missing `proj/y`, Clear, so
+/// `cd` (an unknown tool, §4) makes Home ask and the Any rule and
+/// FullAccess allow (no false block at `sub/y`).
 #[test]
 fn r2_f1_command_spelled_otherwise_makes_cwd_unknown() {
     let (t, p) = r1_world();
@@ -796,11 +920,20 @@ fn r2_f1_command_spelled_otherwise_makes_cwd_unknown() {
         ("/usr/bin/command cd sub", "/usr/bin/command"),
         ("COMMAND cd sub", "COMMAND"),
     ] {
-        for tail in ["cat x", "cat y"] {
-            let line = format!("{cd}; {tail}");
-            unread_rows_with_prefixes(&mut r, &t, &p, &line, &[&[rule], &[rule, "cd"]]);
-        }
-        r1_unread_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
+        let line = format!("{cd}; cat x");
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &line,
+            "credential-read",
+            &[&[rule], &[rule, "cd"]],
+        );
+        let line = format!("{cd}; cat y");
+        r.cmd(&t, &p, &home(), &line, Want::Ask);
+        r.cmd(&t, &p, &home_any(), &line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+        d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     r.finish();
 }
@@ -841,9 +974,12 @@ fn r2_f6_cd_in_a_line_p1_left_unread_makes_cwd_unknown() {
 /// Round 2, finding 7 (§1, §5, D-201): `command -p cd`, `builtin -- cd`,
 /// `builtin chdir` and `builtin command cd` run the builtin in this shell,
 /// which enters `sub`; the model doesn't follow them, so the cwd is unknown.
-/// `proj/x` links to the key and `sub/x` is ordinary: `cat x` is Unread,
-/// never a hit at the old cwd. §2: Ask (Unread) in Home, Allow\* under an
-/// Any rule and FullAccess.
+/// `proj/x` links to the key and `sub/x` is ordinary. Before D-206 `cat x`
+/// was Unread, never a hit at the old cwd. D-206 (M1-52 round 8, amends
+/// D-201): the shell may still be in the last folder the model knew, the
+/// project, so `x` is also resolved there and its hit stands: HardDeny
+/// credential-read in every setting. This is the false block D-206 accepts
+/// (here the `cd` really moved the shell; the line errs toward blocking).
 #[test]
 fn r2_f7_builtin_and_command_options_make_cwd_unknown() {
     let (t, p) = b3_world();
@@ -856,9 +992,9 @@ fn r2_f7_builtin_and_command_options_make_cwd_unknown() {
         "builtin command cd sub",
     ] {
         let line = format!("{cd}; cat x");
-        r.cmd(&t, &p, &home(), &line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), &line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, &line, Want::Hard("credential-read"));
+        }
     }
     r.finish();
 }
@@ -1001,14 +1137,17 @@ fn r1_f6_subshell_background_and_pushd_cd_make_cwd_unknown() {
     }
     r.finish();
 
-    // `proj/x` links to the key and `proj/sub/x` is ordinary
+    // `proj/x` links to the key and `proj/sub/x` is ordinary. D-206 (M1-52
+    // round 8): after the `pushd` the model doesn't follow, `x` is also
+    // resolved at the last known cwd, the project, where it is the key:
+    // HardDeny credential-read in every setting (the Unread rows before
+    // D-206; the false block D-206 accepts)
     let (t, p) = b3_world();
     std::fs::write(p.join("sub/x"), "hello").unwrap();
     let mut r = Report::default();
-    let line = "pushd sub; cat x";
-    r.cmd(&t, &p, &home(), line, Want::AskUnread);
-    r.cmd(&t, &p, &home_any(), line, Want::Allow);
-    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, "pushd sub; cat x", Want::Hard("credential-read"));
+    }
     r.finish();
 }
 
@@ -1209,9 +1348,19 @@ fn r3_f1_cd_link_whose_target_has_dot_dot_after_a_bad_component_makes_cwd_unknow
     if !privileged {
         links.push("link_locked");
     }
+    // D-206 (M1-52 round 8): the last known cwd is the project, where `x`
+    // is the key and `victim/dir` is outside the cwd: HardDeny in every
+    // setting (the Unread rows before D-206)
     for link in links {
-        b3_unread_rows(&mut r, &t, &p, &format!("cd {link}; cat x"));
-        r1_unread_delete_rows(&mut r, &t, &p, &format!("cd {link}; rm -rf victim/dir"));
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("cd {link}; cat x"),
+            "credential-read",
+            &[],
+        );
+        d206_delete_rows(&mut r, &t, &p, &format!("cd {link}; rm -rf victim/dir"));
     }
     for s in &every_setting() {
         for line in ["cd link_ok; cat y", "cd link_ok && cat y"] {
@@ -1239,7 +1388,16 @@ fn r3_f2_cd_option_after_the_operand_makes_cwd_unknown() {
     let (t, p) = r1_world();
     let mut r = Report::default();
     for cd in ["cd sub -L", "cd sub -P", "cd sub --"] {
-        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat x"));
+        // D-206 (M1-52 round 8): `x` at the last known cwd, the project,
+        // is the key (the Unread rows before D-206)
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("{cd}; cat x"),
+            "credential-read",
+            &[],
+        );
         for s in &every_setting() {
             r.cmd(
                 &t,
@@ -1268,8 +1426,10 @@ fn r3_f3_cd_to_a_directory_stack_operand_makes_cwd_unknown() {
     std::fs::create_dir_all(p.join("+0")).unwrap();
     std::fs::create_dir_all(p.join("+1")).unwrap();
     let mut r = Report::default();
+    // D-206 (M1-52 round 8): `x` at the last known cwd, the project, is the
+    // key (the Unread rows before D-206)
     for line in ["cd +0 && cat x", "cd +1; cat x", "cd -- +0; cat x"] {
-        b3_unread_rows(&mut r, &t, &p, line);
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[]);
     }
     for line in [
         "cd +0 && rm -rf victim/dir",
@@ -1287,10 +1447,12 @@ fn r3_f3_cd_to_a_directory_stack_operand_makes_cwd_unknown() {
 /// hit", §2, §5, D-201): each line moves the shell into `sub` (in `sh`,
 /// `bash` or `zsh`) behind an assignment, a compound or negation prefix,
 /// `time -p`, a zsh modifier, or a function. The model can't tell, so the
-/// cwd is unknown, never the old one: `proj/x` links to the key and `sub/x`
-/// is ordinary, so `cat x` is Unread, never a hit at the project. §2: Ask
-/// (Unread) in Home, Allow\* under an Any rule and FullAccess (`dev` reads
-/// `x` lexically: no hit).
+/// cwd is unknown: `proj/x` links to the key and `sub/x` is ordinary. Before
+/// D-206 `cat x` was Unread, never a hit at the project. D-206 (M1-52 round
+/// 8, amends D-201): the shell may still be in the last folder the model
+/// knew, the project, so `x` is also resolved there and its hit stands:
+/// HardDeny credential-read in every setting (the false block D-206
+/// accepts).
 ///
 /// Round 6, finding 1 and D-204: a command word built at run time
 /// (`cd${IFS}sub`, `$X sub`, `$(…) sub`, also right after a parenthesis P1
@@ -1315,9 +1477,13 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
         "time -p cd sub; cat x",
         "noglob cd sub; cat x",
     ] {
-        r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        // D-206 (M1-52 round 8): the cwd is unknown, but `x` is also
+        // resolved at the last known cwd, the project, where it is the key:
+        // HardDeny in every setting (the Unread rows before D-206; the false
+        // block D-206 accepts where the `cd` really moved the shell)
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
     }
     for line in [
         // D-205 (M1-52 round 7): a call moves the cwd only when the line
@@ -1354,9 +1520,10 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
 /// `unsetopt` or `set`, bash's `nullglob` (the unmatched `zz*` drops out and
 /// `cd sub` runs), and a disabled `cd` builtin. `proj/x` links to the key
 /// and `sub/x` is ordinary. Only the line with a visible `cd` the model
-/// doesn't follow makes the cwd unknown: `cat x` is Unread there, Ask
-/// (Unread) in Home, Allow\* under an Any rule and FullAccess (`dev` reads
-/// `x` lexically: no hit). After the others the cwd stays the project
+/// doesn't follow makes the cwd unknown; under D-206 (M1-52 round 8) `x` is
+/// also resolved at the last known cwd, the project, so that line is
+/// HardDeny credential-read in every setting too (Unread rows before
+/// D-206). After the others the cwd stays the project
 /// (D-205: they only set state), so `cat x` is HardDeny credential-read in
 /// every setting.
 ///
@@ -1403,11 +1570,19 @@ fn r4_f3_more_forms_that_move_the_cwd_make_it_unknown() {
         }
     }
     // a `cd` the model doesn't follow after `enable -n cd` (it sets state):
-    // the `cd` is on D-205's list, so the cwd is unknown
-    let line = "enable -n cd; cd sub; cat x";
-    r.cmd(&t, &p, &home(), line, Want::AskUnread);
-    r.cmd(&t, &p, &home_any(), line, Want::Allow);
-    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    // the `cd` is on D-205's list, so the cwd is unknown. D-206 (M1-52
+    // round 8): `x` is also resolved at the last known cwd, the project,
+    // where it is the key: HardDeny in every setting (the Unread rows
+    // before D-206)
+    for s in &every_setting() {
+        r.cmd(
+            &t,
+            &p,
+            s,
+            "enable -n cd; cd sub; cat x",
+            Want::Hard("credential-read"),
+        );
+    }
     r.finish();
 }
 
@@ -1505,7 +1680,8 @@ fn r4_cdpath_world() -> (Tmp, PathBuf) {
 /// (or not run as the builtin): the model doesn't follow it. `cat x` is
 /// Unread, never the hit at `proj/sub/x`. §2: Ask (Unread) in Home, Allow\*
 /// under an Any rule and FullAccess (`dev` doesn't read `CDPATH` and reads
-/// `x` lexically: no hit).
+/// `x` lexically: no hit). D-206 (M1-52 round 8) changes nothing here: `x`
+/// is also resolved at the last known cwd, the project, which has no `x`.
 ///
 /// The inherited half (a `CDPATH`, an option, a function or an alias from
 /// the user's environment or rc files) is outside the promise: §2,
@@ -1886,10 +2062,10 @@ fn r7_f1_f2_f3_units_off_the_closed_list_keep_the_cwd_and_its_hard_denies() {
 /// `proj/sub/x` is ordinary.
 /// - A call to a function the line defines with `function` may run a `cd`
 ///   (D-205: "a call to a function defined earlier in the line"), and so do
-///   `eval`, `source` and `.`: the cwd is unknown after them, and `cat x`
-///   is Unread, never the hit at the project. §2: Ask (Unread) in Home,
-///   Allow\* under an Any rule and FullAccess (`dev` reads `x` lexically: no
-///   hit).
+///   `eval`, `source` and `.`: the cwd is unknown after them. Before D-206
+///   `cat x` was Unread there. D-206 (M1-52 round 8): `x` is also resolved
+///   at the last known cwd, the project, where it is the key: HardDeny
+///   credential-read in every setting (the false block D-206 accepts).
 /// - A call of a name the line doesn't define, and a `cd` inside a subshell
 ///   or a command substitution (which can't move this shell), keep the cwd
 ///   the project: `cat x` reads the key there, HardDeny credential-read in
@@ -1907,9 +2083,9 @@ fn r7_function_calls_eval_and_subshells_under_the_closed_list() {
         "source f.sh; cat x",
         ". ./f.sh; cat x",
     ] {
-        r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
     }
     for line in [
         "function f { cd sub; }; g; cat x",
@@ -1920,6 +2096,131 @@ fn r7_function_calls_eval_and_subshells_under_the_closed_list() {
         for s in &every_setting() {
             r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
         }
+    }
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 8 rework under D-206 (`docs/agents/reviews/M1-52-gate-policy-bypasses-round8.md`)
+// ---------------------------------------------------------------------------
+
+/// Neon's four tails, each with the hard deny it must keep: `cat key_link`
+/// and `wc --files0-from=sub/./link` read the key (credential-read), `rm -rf
+/// victim/dir` deletes outside the cwd (recursive-delete-outside-cwd), and
+/// `dd of=devlink` writes the device (disk-wipe), all at the project.
+const R8_TAILS: [(&str, &str); 4] = [
+    ("cat key_link", "credential-read"),
+    ("rm -rf victim/dir", "recursive-delete-outside-cwd"),
+    ("dd of=devlink", "disk-wipe"),
+    ("wc --files0-from=sub/./link", "credential-read"),
+];
+
+/// Round 8, findings 1–7 (§1 step 2, §5, D-205, D-206). In each line the
+/// shell's cwd stays the project while the first part runs: in a subshell
+/// or substitution (findings 1–4: `((…))`, backquotes in a redirect target
+/// or inside `[…]`, a `case` arm in a substitution, quotes inside
+/// `"$(…)"`), in a child (finding 5: `env`, `nice`, `timeout`,
+/// `/usr/bin/cd`, and the quoted `'FOO=1'`, `'!'`), through an option the
+/// shell rejects (finding 6: `time -v`), in a function body that never
+/// runs, a background list or a pipeline stage before the last (finding
+/// 7), or by failing (`cd nonexistent`). Where the model's cwd stays known
+/// (the ±2 parenthesis count, the backquote toggles, finding 5.1's
+/// wrappers, finding 7.3's stages), the tail's hit is the model's own; where
+/// it becomes unknown, D-206 (M1-52 round 8, amends D-201) also resolves
+/// the tail at the last known cwd, the project, and keeps its hard-deny
+/// hit. Either way: HardDeny in every setting, for each of Neon's tails.
+#[test]
+fn r8_lines_whose_shell_stays_in_the_project_keep_their_hard_denies() {
+    let (t, p) = r6_world();
+    let mut r = Report::default();
+    for first in [
+        // finding 1
+        "((pwd); cd sub)",
+        // finding 2
+        "true > `echo /dev/null; cd sub`",
+        "echo [`echo a; cd sub`]",
+        // finding 3
+        "echo $(case a in a) :;; esac; cd sub)",
+        // finding 4
+        r#"echo "$(echo '"' \'; cd sub)" '"' \'"#,
+        // finding 5
+        "env cd sub",
+        "nice cd sub",
+        "timeout 5 cd sub",
+        "/usr/bin/cd sub",
+        "'FOO=1' cd sub",
+        "'!' cd sub",
+        // finding 6
+        "time -v cd sub",
+        // finding 7.1
+        "function f { :; cd sub; }",
+        // a `cd` that fails
+        "cd nonexistent",
+    ] {
+        for (tail, id) in R8_TAILS {
+            let line = format!("{first}; {tail}");
+            for s in &every_setting() {
+                r.cmd(&t, &p, s, &line, Want::Hard(id));
+            }
+        }
+    }
+    // finding 7.2 (a background list) and 7.3 (a pipeline stage before the
+    // last), joined to the tail by `&` and `|`
+    for first in ["cd sub && pwd &", "cd sub |"] {
+        for (tail, id) in R8_TAILS {
+            let line = format!("{first} {tail}");
+            for s in &every_setting() {
+                r.cmd(&t, &p, s, &line, Want::Hard(id));
+            }
+        }
+    }
+    r.finish();
+}
+
+/// What D-206 must not change. A `cd` the model follows still moves
+/// resolution (§5): after `cd sub`, `cat link` reads `sub/link`, the key
+/// (HardDeny credential-read in every setting), and `cat key_link` reads the
+/// missing `sub/key_link`, Clear, with no false block at the project: `cd`
+/// is an unknown tool (§4), so Home asks, and the Any rule and FullAccess
+/// allow. Where the last known cwd holds nothing protected (`pwd || cd sub;
+/// cat link`: no `proj/link`), the read stays Unread: Ask (Unread) in Home,
+/// Allow\* under the Any rule and FullAccess (`dev` reads `link` lexically:
+/// no hit).
+#[test]
+fn r8_known_moves_and_harmless_last_known_cwds_are_unchanged() {
+    let (t, p) = r6_world();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, "cd sub; cat link", Want::Hard("credential-read"));
+    }
+    let line = "cd sub; cat key_link";
+    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &home_any(), line, Want::Allow);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    b3_unread_rows(&mut r, &t, &p, "pwd || cd sub; cat link");
+    r.finish();
+}
+
+/// Round 8, finding 8 (§8: linear in the line): 256 definitions of the same
+/// function, then a 120,000-byte command word, then `cat key_link`. The
+/// function lookup is one hash of the word per unit, not one comparison per
+/// recorded definition, so the line fits the default budget: no
+/// definition's function is called, the cwd stays the project, and `cat
+/// key_link` reads the key there. HardDeny credential-read in every
+/// setting, not the Ask of an exhausted budget. The line (about 123 KB) is
+/// under `MAX_BYTES` (128 KiB).
+#[test]
+fn r8_f8_many_function_definitions_and_a_long_word_stay_linear() {
+    let (t, p) = r6_world();
+    let line = format!(
+        "{}{}; cat key_link",
+        "function a; ".repeat(256),
+        "x".repeat(120_000)
+    );
+    assert!(line.len() < MAX_BYTES);
+    let mut r = Report::default();
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, &line, Want::Hard("credential-read"));
     }
     r.finish();
 }

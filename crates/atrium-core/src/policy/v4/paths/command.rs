@@ -291,21 +291,176 @@ struct ExecCtx<'a> {
     exhausted_err: Option<(PartId, Exhausted)>,
 }
 
+/// D-206 (Pedro, amending D-201; M1-52 round 8): when the cwd is unknown,
+/// the shell may still be in the last folder the model knew (`last`, real
+/// and written). A relative part (`subject`, or the cwd itself for a
+/// recursive reader's implicit root when `None`) is also resolved there:
+/// a hard-deny hit found there stands in every setting, and nothing else
+/// found there changes the outcome (a store hit, an Unread reason), so the
+/// part stays `Unread(UnknownCwd)` as before. A literal operand's target
+/// resolved there goes to `last_known_targets`, for `dev`'s hard-deny
+/// checks only (`rm -rf victim/dir` behind a link; `command_hooks`). This
+/// can block a line whose `cd` really moved, when the old folder holds a
+/// protected target of the same name: that errs toward blocking, which
+/// D-206 accepts. Every step is charged before it runs (§8); a hit found
+/// before the budget runs out is kept.
+#[allow(clippy::too_many_arguments)]
+fn last_known_hits(
+    subject: Option<&Word>,
+    last: (&[u8], &[u8]),
+    part: &PartId,
+    origin: TargetOrigin,
+    access: AccessMode,
+    recursive: Option<&ToolEffects>,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<(), Exhausted> {
+    let mut found: Vec<PartResult> = Vec::new();
+    let checked = last_known_checks(
+        subject, last, part, origin, access, recursive, &mut found, ctx,
+    );
+    // only the hard-deny hits found there count; the scan is charged first,
+    // and a hit is kept even when its slot runs the budget out
+    let scan = ctx.budget.charge(found.len() as u64 + 1);
+    let mut kept = Ok(());
+    for pr in found {
+        if matches!(pr.outcome, PartOutcome::HardDenyHit(_))
+            && let Err(err) = push_charged(&mut ctx.out.outcomes, pr, ctx.budget)
+        {
+            kept = Err(err);
+        }
+    }
+    checked.and(scan).and(kept)
+}
+
+/// The resolution and checks of `last_known_hits`, every record into
+/// `found`.
+#[allow(clippy::too_many_arguments)]
+fn last_known_checks(
+    subject: Option<&Word>,
+    last: (&[u8], &[u8]),
+    part: &PartId,
+    origin: TargetOrigin,
+    access: AccessMode,
+    recursive: Option<&ToolEffects>,
+    found: &mut Vec<PartResult>,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<(), Exhausted> {
+    let (cwd, written_cwd) = last;
+    // a glob's matches are `dev`'s to expand at its own cwd: they don't go
+    // to `last_known_targets`
+    let mut for_dev = false;
+    let checked: Vec<Target> = match subject {
+        Some(word) if word.has_unquoted_glob() => {
+            expand_shell_glob_written(
+                word,
+                cwd,
+                written_cwd,
+                &ctx.protected.home,
+                part.clone(),
+                access,
+                ctx.resolver,
+                ctx.caps,
+                ctx.budget,
+            )?
+            .0
+            .exact_matches
+        }
+        Some(word) => {
+            for_dev = matches!(origin, TargetOrigin::Operand { .. });
+            let written = word_spelling(word, written_cwd, &ctx.protected.home, ctx.budget)?;
+            let mut t = resolve_word_literal(
+                word,
+                cwd,
+                &ctx.protected.home,
+                origin,
+                access,
+                ctx.resolver,
+                ctx.caps,
+                ctx.budget,
+            )?;
+            t.written = written;
+            ctx.budget.charge_alloc(std::mem::size_of::<Target>())?;
+            vec![t]
+        }
+        None => {
+            ctx.budget
+                .charge_alloc(written_cwd.len() + std::mem::size_of::<Target>())?;
+            let mut t = resolve_literal_impl(
+                cwd,
+                cwd,
+                &ctx.protected.home,
+                origin,
+                AccessMode::Read,
+                ctx.resolver,
+                ctx.caps,
+                ctx.budget,
+            )?;
+            t.written = Some(written_cwd.to_vec());
+            vec![t]
+        }
+    };
+    for t in checked {
+        match recursive {
+            Some(e) => {
+                let rec = check_recursive_root_impl(
+                    &t,
+                    e.links,
+                    &e.filters,
+                    ctx.protected,
+                    ctx.resolver,
+                    ctx.caps,
+                    ctx.budget,
+                    ctx.aliases,
+                )?;
+                extend_charged(found, rec.outcomes, ctx.budget)?;
+            }
+            None => push_checked(
+                &t,
+                ctx.protected,
+                ctx.resolver,
+                ctx.caps,
+                ctx.budget,
+                ctx.aliases,
+                found,
+            )?,
+        }
+        // a walk that ran the budget out returns what it found: stop here
+        ctx.budget.charge(0)?;
+        if for_dev && matches!(t.resolution, TargetResolution::Resolved { .. }) {
+            push_charged(&mut ctx.out.last_known_targets, t, ctx.budget)?;
+        }
+    }
+    Ok(())
+}
+
 /// Executes a sibling sequence of command units with its own lexically-scoped
 /// `cwd_state` (so nested-shell `cd` never leaks back into the parent scope,
 /// while child units inherit the exact cwd their parent unit had when it ran,
 /// and child writers still propagate into `earlier_writer`; §5).
 /// `earlier_cd_writer` follows the same rules over `cd_subtree_writers`,
 /// and only the `cd` follow check reads it (round 6, finding 3).
+///
+/// `initial_last_known` is, when `initial_cwd` is unknown, the last cwd the
+/// model knew (D-206): a child scope inherits its parent's. In this scope it
+/// becomes the cwd before the first unit that made the cwd unknown. `None`
+/// when the call had no cwd: then nothing is resolved there.
 fn exec_unit_sequence(
     indices: &[usize],
     initial_cwd: CwdState,
+    initial_last_known: Option<(Vec<u8>, Vec<u8>)>,
     inherited_pipeline_taint: Option<UnitIndex>,
     earlier_writer: &mut Option<UnitIndex>,
     earlier_cd_writer: &mut Option<UnitIndex>,
     ctx: &mut ExecCtx<'_>,
 ) {
     let mut cwd_state = initial_cwd;
+    // D-206 (amending D-201; M1-52 round 8): the shell may still be in the
+    // last folder the model knew, so a relative part of a unit at an
+    // unknown cwd is also resolved there (`last_known_hits`).
+    let mut last_known = match cwd_state {
+        CwdState::Known(..) => None,
+        CwdState::Unknown => initial_last_known,
+    };
     let mut active_pipeline: Option<PipelineId> = None;
     let mut active_pipeline_writer: Option<UnitIndex> = None;
     let mut active_pipeline_cd_writer: Option<UnitIndex> = None;
@@ -313,7 +468,7 @@ fn exec_unit_sequence(
     // ran and succeeded (§5, D-201; M1-52 B3).
     let mut prev_cd_succeeded = false;
 
-    for &idx in indices {
+    for (pos, &idx) in indices.iter().enumerate() {
         if ctx.stopped_too_large || ctx.exhausted_err.is_some() {
             return;
         }
@@ -376,6 +531,24 @@ fn exec_unit_sequence(
                 return;
             }
             ctx.out.unit_cwds.push((unit.index, c.clone(), w.clone()));
+        }
+        // At an unknown cwd, the last one the model knew, for the same later
+        // checks (D-206). Charged first.
+        if matches!(cwd_state, CwdState::Unknown)
+            && let Some((c, w)) = &last_known
+        {
+            let bytes = c.len() + w.len() + std::mem::size_of::<(UnitIndex, Vec<u8>, Vec<u8>)>();
+            if let Err(err) = ctx
+                .budget
+                .charge(bytes as u64)
+                .and_then(|()| ctx.budget.charge_alloc(bytes))
+            {
+                ctx.exhausted_err = Some((PartId::WholeCall, err));
+                return;
+            }
+            ctx.out
+                .unit_last_known_cwds
+                .push((unit.index, c.clone(), w.clone()));
         }
 
         // `mv`'s trigger is a directory SOURCE (annex: `WhenSourceIsDir`). With
@@ -451,6 +624,23 @@ fn exec_unit_sequence(
                 CwdState::Known(c, w) => (c.as_slice(), w.as_slice()),
                 CwdState::Unknown => {
                     if !is_absolute_or_tilde(word) {
+                        // D-206: a hard-deny hit at the last known cwd
+                        if let Some((lc, lw)) = &last_known {
+                            let rec_root =
+                                eff.filter(|e| e.reads_recursively && is_recursive_root_role(role));
+                            if let Err(err) = last_known_hits(
+                                Some(word),
+                                (lc, lw),
+                                &part,
+                                origin.clone(),
+                                access,
+                                rec_root,
+                                ctx,
+                            ) {
+                                ctx.exhausted_err = Some((part, err));
+                                return;
+                            }
+                        }
                         let unread_t = Target {
                             origin,
                             access,
@@ -833,6 +1023,23 @@ fn exec_unit_sequence(
                     }
                 }
                 CwdState::Unknown => {
+                    // D-206: a hard-deny hit under the last known cwd
+                    if let Some((lc, lw)) = &last_known
+                        && let Err(err) = last_known_hits(
+                            None,
+                            (lc, lw),
+                            &implicit_part,
+                            TargetOrigin::ImplicitCwd {
+                                unit: Some(unit.index),
+                            },
+                            AccessMode::Read,
+                            Some(e),
+                            ctx,
+                        )
+                    {
+                        ctx.exhausted_err = Some((implicit_part, err));
+                        return;
+                    }
                     if let Err(err) = push_charged(
                         &mut ctx.out.targets,
                         Target {
@@ -897,6 +1104,21 @@ fn exec_unit_sequence(
                 CwdState::Known(c, w) => (c.as_slice(), w.as_slice()),
                 CwdState::Unknown => {
                     if !is_absolute_or_tilde(target_word) {
+                        // D-206: a hard-deny hit at the last known cwd
+                        if let Some((lc, lw)) = &last_known
+                            && let Err(err) = last_known_hits(
+                                Some(target_word),
+                                (lc, lw),
+                                &part,
+                                origin.clone(),
+                                access,
+                                None,
+                                ctx,
+                            )
+                        {
+                            ctx.exhausted_err = Some((part, err));
+                            return;
+                        }
                         if let Err(err) = push_charged(
                             &mut ctx.out.outcomes,
                             PartResult {
@@ -1089,11 +1311,23 @@ fn exec_unit_sequence(
                 return;
             }
             let child_entry_cwd = cwd_state.clone();
+            // the children inherit the last known cwd too (D-206), charged
+            let child_last_known = match (&cwd_state, &last_known) {
+                (CwdState::Unknown, Some((c, w))) => {
+                    if let Err(err) = ctx.budget.charge_alloc(c.len() + w.len()) {
+                        ctx.exhausted_err = Some((PartId::WholeCall, err));
+                        return;
+                    }
+                    Some((c.clone(), w.clone()))
+                }
+                _ => None,
+            };
             let mut child_earlier_writer = *earlier_writer;
             let mut child_earlier_cd_writer = *earlier_cd_writer;
             exec_unit_sequence(
                 children,
                 child_entry_cwd,
+                child_last_known,
                 pipeline_taint,
                 &mut child_earlier_writer,
                 &mut child_earlier_cd_writer,
@@ -1152,12 +1386,21 @@ fn exec_unit_sequence(
         );
         let state_set_before = ctx.state_set;
         ctx.state_set |= sets_state;
+        // A stage of a pipeline but the last runs in a subshell in `sh`,
+        // `bash` (`lastpipe` too) and `zsh`: it can't move this shell's cwd,
+        // which stays as it was (M1-52 round 8, finding 7.3). The last stage
+        // may run in this shell (zsh).
+        let non_last_stage = unit.pipeline_id.is_some()
+            && indices
+                .get(pos + 1)
+                .is_some_and(|&n| ctx.units[n].pipeline_id == unit.pipeline_id);
         match moves {
             Err(err) => {
                 ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
                 return;
             }
             Ok(false) => {}
+            Ok(true) if non_last_stage => {}
             Ok(true) => {
                 let certain_to_run = match unit.separator_before {
                     Separator::And => after_followed_cd,
@@ -1171,7 +1414,7 @@ fn exec_unit_sequence(
                     && !state_set_before
                     && earlier_cd_writer.is_none()
                     && eff.is_none_or(|e| e.unread.is_empty());
-                cwd_state = if may_follow {
+                let next = if may_follow {
                     match next_cwd_after_cd(
                         unit,
                         &cwd_state,
@@ -1189,6 +1432,14 @@ fn exec_unit_sequence(
                 } else {
                     CwdState::Unknown
                 };
+                // The first unit that makes the cwd unknown: the cwd before
+                // it is the last known one for the rest of the scope (D-206)
+                let prev = std::mem::replace(&mut cwd_state, next);
+                if let CwdState::Known(c, w) = prev
+                    && matches!(cwd_state, CwdState::Unknown)
+                {
+                    last_known = Some((c, w));
+                }
                 prev_cd_succeeded = matches!(cwd_state, CwdState::Known(..));
             }
         }
@@ -1380,7 +1631,7 @@ pub(crate) fn resolve_command_targets_impl(
         p1_unread,
         p1_parens,
         state_set: false,
-        functions: Vec::new(),
+        functions: FunctionDefs::default(),
         start_cwd,
         protected,
         resolver,
@@ -1401,6 +1652,7 @@ pub(crate) fn resolve_command_targets_impl(
         &top_level,
         CwdState::Known(start_cwd.to_vec(), start_cwd.to_vec()),
         None,
+        None,
         &mut earlier_writer,
         &mut earlier_cd_writer,
         &mut ctx,
@@ -1416,6 +1668,8 @@ pub(crate) fn resolve_command_targets_impl(
             exec_unit_sequence(
                 &remaining,
                 CwdState::Unknown,
+                // detached units: no cwd the model knew for them
+                None,
                 None,
                 &mut earlier_writer,
                 &mut earlier_cd_writer,
@@ -1563,7 +1817,25 @@ const BEFORE_COMMAND: &[&str] = &[
 /// definition seen only through dropped parentheses (`f() { cd sub; }`) is
 /// outside the model (D-204), so it defines nothing here and its call keeps
 /// the cwd known. Empty when the line defines none: then no call moves.
-pub(super) type FunctionDefs = Vec<(Option<UnitIndex>, Vec<u8>)>;
+///
+/// A set per scope, so a lookup costs one hash of the word, not one
+/// comparison per recorded function (§8: linear in the line; M1-52 round 8,
+/// finding 8). `bytes` counts the names held, for the rehash a growth runs.
+#[derive(Debug, Default)]
+pub(super) struct FunctionDefs {
+    by_scope: HashMap<Option<UnitIndex>, std::collections::HashSet<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl FunctionDefs {
+    /// Whether `name` is a function recorded in `scope`. The caller charged
+    /// the hash of `name` and its comparison (`name.len() + 1`).
+    fn contains(&self, scope: Option<UnitIndex>, name: &[u8]) -> bool {
+        self.by_scope
+            .get(&scope)
+            .is_some_and(|set| set.contains(name))
+    }
+}
 
 /// Whether `unit` may move this shell's cwd (§5: `cd` and "any other `cd`";
 /// D-201), so the cwd is unknown after it unless it is a `cd` the model
@@ -1573,10 +1845,13 @@ pub(super) type FunctionDefs = Vec<(Option<UnitIndex>, Vec<u8>)>;
 /// unknown cwd drops every later relative hit, so it is no safe default for
 /// hard denies, and a hit after a state command stays HardDeny even where
 /// the zsh state it set moved the cwd (the line errs toward blocking).
-/// - The command word is the one §4 leaves once P1 removed its wrappers:
-///   `env cd sub` is a `cd` the model doesn't follow (`next_cwd_after_cd`
-///   follows no wrapper but a plain `command`), so the cwd is unknown after
-///   it, as before round 7.
+/// - The command word is the one §4 leaves once P1 removed its wrappers.
+///   A wrapper that runs a child (`env`, `nice`, `timeout`, and `command`,
+///   `exec` or `time` spelled other than the builtin or reserved word)
+///   makes the unit no mover: `env cd sub` keeps the cwd known (round 8,
+///   finding 5.1). Behind `command`, `exec` or `time` as written, a `cd`
+///   the model doesn't follow (`next_cwd_after_cd` follows no wrapper but
+///   a plain `command`) makes the cwd unknown.
 /// - A word P1 read right after a parenthesis it dropped
 ///   (`Word::after_paren`), or inside parentheses or backquotes
 ///   (`Word::in_subshell`), is outside the model (D-204), or runs in a
@@ -1609,6 +1884,26 @@ fn may_change_cwd(
         {
             *sets_state = true;
         }
+    }
+    // §4's wrappers P1 removed (M1-52 round 8, finding 5.1): `env`, `nice`
+    // and `timeout` run the command in a child, and `command`, `exec` or
+    // `time` spelled other than the builtin or the reserved word
+    // (`/usr/bin/command`, `COMMAND`, `'time'`) is a program, which does
+    // too. Nothing behind one can move this shell's cwd: no mover. One look
+    // per wrapper, charged first (§8).
+    budget.charge(unit.removed_wrappers.len() as u64 + 1)?;
+    let spelled = |w: &crate::policy::model::RemovedWrapper, name: &[u8]| {
+        w.words.first().map(Word::literal_bytes) == Some(name)
+    };
+    if unit.removed_wrappers.iter().any(|w| match w.kind {
+        WrapperKind::Env | WrapperKind::Nice | WrapperKind::Timeout => true,
+        WrapperKind::Command => !spelled(w, b"command"),
+        WrapperKind::Exec => !spelled(w, b"exec"),
+        WrapperKind::Time => {
+            !(spelled(w, b"time") && w.words.first().is_some_and(Word::is_all_unquoted))
+        }
+    }) {
+        return Ok(false);
     }
     command_word_moves(argv, folds, unit.parent_unit, functions, sets_state, budget)
 }
@@ -1762,13 +2057,11 @@ pub(super) fn command_word_moves(
             }
             return Ok(true);
         }
-        if !functions.is_empty() {
-            // one comparison per recorded function, each up to the word
-            budget.charge((functions.len() as u64).saturating_mul(b.len() as u64 + 1))?;
-            if functions
-                .iter()
-                .any(|(s, f)| *s == scope && f.as_slice() == b)
-            {
+        if !functions.by_scope.is_empty() {
+            // one hash of the word and its comparison with an entry of the
+            // same hash (round 8, finding 8)
+            budget.charge(b.len() as u64 + 1)?;
+            if functions.contains(scope, b) {
                 *sets_state = true;
                 return Ok(true);
             }
@@ -1812,16 +2105,37 @@ fn record_function(
     if n.is_empty() || has_live_expansion(n) || has_unquoted_brace(n) || is_pattern(n) {
         return Ok(());
     }
-    if functions.len() == functions.capacity() {
-        let grow = functions.capacity().max(4);
-        budget.charge_alloc(
-            (functions.capacity() + grow)
-                .saturating_mul(std::mem::size_of::<(Option<UnitIndex>, Vec<u8>)>()),
-        )?;
-        functions.reserve_exact(grow);
+    let b = n.literal_bytes();
+    // the lookup: one hash of the name and a comparison (round 8, finding 8).
+    // A name already recorded in the scope is not stored again.
+    budget.charge(b.len() as u64 + 1)?;
+    if functions.contains(scope, b) {
+        return Ok(());
     }
-    budget.charge_alloc(n.len())?;
-    functions.push((scope, n.literal_bytes().to_vec()));
+    // A new scope's set, and a full table's growth: it doubles and rehashes
+    // every name it holds. Both charged before they happen (§8).
+    let entry = std::mem::size_of::<(Option<UnitIndex>, std::collections::HashSet<Vec<u8>>)>();
+    let slot = std::mem::size_of::<Vec<u8>>() + 8;
+    if !functions.by_scope.contains_key(&scope) {
+        let cap = functions.by_scope.capacity();
+        if functions.by_scope.len() == cap {
+            budget.charge(cap as u64 + 1)?;
+            budget.charge_alloc(cap.saturating_mul(2).max(4).saturating_mul(entry + 8))?;
+        }
+        functions.by_scope.reserve(1);
+    }
+    let held = functions.bytes;
+    let set = functions.by_scope.entry(scope).or_default();
+    if set.len() == set.capacity() {
+        budget.charge((held as u64).saturating_add(set.capacity() as u64) + 1)?;
+        budget.charge_alloc(set.capacity().saturating_mul(2).max(4).saturating_mul(slot))?;
+        set.reserve(1);
+    }
+    // the copy: its bytes and its allocation (round 8, finding 8)
+    budget.charge(b.len() as u64 + 1)?;
+    budget.charge_alloc(b.len())?;
+    set.insert(b.to_vec());
+    functions.bytes = held.saturating_add(b.len());
     Ok(())
 }
 

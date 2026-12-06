@@ -1146,6 +1146,16 @@ pub(crate) struct ResolvedCallPaths {
     /// whose cwd is unknown has no entry. Later checks that resolve a part of
     /// a unit's word (a `key=value` value) take the cwd from here.
     pub(crate) unit_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)>,
+    /// For each unit whose cwd is unknown, the last cwd the model knew in
+    /// its scope (the cwd before the first unit that made it unknown), as
+    /// `(unit, real cwd, written cwd)`. The shell may still be there, so a
+    /// relative part is also resolved at it, and only a hard-deny hit found
+    /// there counts (D-206, amending D-201; M1-52 round 8).
+    pub(crate) unit_last_known_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)>,
+    /// The operand targets resolved at a unit's last known cwd (D-206).
+    /// They feed only `dev`'s hard-deny checks (`command_hooks`), never the
+    /// rules: a store hit or an Unread reason found there changes nothing.
+    pub(crate) last_known_targets: Vec<Target>,
 }
 
 // ---------------------------------------------------------------------------

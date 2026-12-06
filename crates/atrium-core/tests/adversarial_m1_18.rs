@@ -2872,9 +2872,13 @@ fn round4_finding5_huge_ancestor_of_home_is_unread_by_d145() {
 
 /// Round 2, finding 4: `eval`, `source` and `.` run code in this shell and
 /// may `cd`, so the exact model's cwd is unknown after them and a later
-/// relative path is Unread (§5, §1): Ask in Home, Allow under an Any rule
-/// and FullAccess (D-176). The best-effort pass follows the `cd` it can see,
-/// so the planted `~/.npmrc` is not reached.
+/// relative path is Unread (§5, §1). The best-effort pass follows the `cd`
+/// it can see, so it doesn't reach the planted `~/.npmrc`. D-206 (M1-52
+/// round 8, amends D-201): the shell may still be in the last folder the
+/// model knew, home, so the relative path is also resolved there, and
+/// `~/.npmrc` is a hard-deny hit: Deny everywhere (Ask in Home, Allow under
+/// an Any rule and FullAccess before D-206; the false block D-206 accepts
+/// where the `cd` really moved the shell).
 #[test]
 fn round2_finding4_cwd_unknown_after_eval_source_and_dot() {
     let t = Tmp::new();
@@ -2883,8 +2887,7 @@ fn round2_finding4_cwd_unknown_after_eval_source_and_dot() {
     let mut failures = vec![];
     // Review 2, finding 9: with `&&` inside the text and after it, `dev`'s
     // walk follows the `cd` into `proj`, so the best-effort pass has no hit
-    // and the model's cwd is unknown (§5): Ask in Home, Allow under Any and
-    // FullAccess.
+    // and the model's cwd is unknown (§5); D-206 keeps the hit at home.
     for line in [
         "eval 'cd proj && echo hi' && cat .npmrc",
         "eval 'cd proj && true' && cat .npmrc",
@@ -2892,8 +2895,10 @@ fn round2_finding4_cwd_unknown_after_eval_source_and_dot() {
         ". /dev/stdin <<< 'cd proj && true' && cat .npmrc",
     ] {
         let got = gate_run(&t, line);
-        if got != ["Ask", "Allow", "Allow"] {
-            failures.push(format!("{line:?}: wanted [Ask, Allow, Allow], got {got:?}"));
+        if got.iter().any(|g| !g.starts_with("Deny")) {
+            failures.push(format!(
+                "{line:?}: wanted Deny everywhere (D-206), got {got:?}"
+            ));
         }
     }
     // After `;` (or a `cd` that ends its text) the `cd` may have failed, so

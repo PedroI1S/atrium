@@ -172,7 +172,11 @@ fn finding_2_and_chains_follow_only_success() {
         ("false && cd proj; cat .npmrc", [h(CR), h(CR), h(CR), h(CR)]),
         // `cd X || exit`: past it the shell is in X
         ("cd build || exit 1; rm -rf *", [Ask, Ask, Allow, Allow]),
-        ("cd build || exit; cat .npmrc", [Ask, Ask, Allow, Allow]),
+        // D-206 (M1-52 round 8, amends D-201): the virtual `build` doesn't
+        // exist, so the `cd` isn't followed and `.npmrc` is also resolved at
+        // the last known cwd, home, where it is a credential (was `[Ask,
+        // Ask, Allow, Allow]` before D-206)
+        ("cd build || exit; cat .npmrc", [h(CR), h(CR), h(CR), h(CR)]),
     ]);
 }
 

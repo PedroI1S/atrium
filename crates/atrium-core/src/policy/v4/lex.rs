@@ -1435,7 +1435,10 @@ fn read_word(
                         }
                         c => {
                             // `[` (named classes too), `*`, `?`, `/` and every
-                            // other byte outside the allowed set.
+                            // other byte outside the allowed set. A
+                            // backquote opens or closes a substitution there
+                            // too (M1-52 round 8, finding 2).
+                            toggles_backquote ^= c == b'`';
                             scanner.next_byte()?;
                             push_unread(
                                 scanner,
@@ -1627,13 +1630,16 @@ fn read_heredoc_delimiter(
 }
 
 /// Parses a redirect starting at `<` or `>` (with optional preceding explicit
-/// fd digits, or `&>` / `&>>`).
+/// fd digits, or `&>` / `&>>`). A backquote in the target word opens or
+/// closes a substitution for the caller's `in_backquote` (M1-52 round 8,
+/// finding 2).
 fn lex_exact_redirect(
     scanner: &mut ExactScanner<'_, '_>,
     explicit_fd: Option<(u32, usize)>,
     cur: &mut PendingUnit,
     sink: &mut ReasonSink<'_>,
     heredocs: &mut Vec<(Option<Vec<u8>>, bool)>,
+    in_backquote: &mut bool,
 ) -> Result<(), Exhausted> {
     let c0 = scanner.peek().unwrap_or(0);
     let c1 = scanner.peek_at(1);
@@ -1646,7 +1652,8 @@ fn lex_exact_redirect(
         push_unread(scanner, sink, UnreadReason::CombinedRedirect)?;
         scanner.skip_horiz_ws()?;
         if scanner.peek().is_some_and(|b| !is_word_boundary(b)) {
-            let _ = read_word(scanner, sink, false)?;
+            let rw = read_word(scanner, sink, false)?;
+            *in_backquote ^= rw.toggles_backquote;
         } else {
             let op = if len == 3 { "&>>" } else { "&>" };
             push_unread_redirect_op(scanner, sink, op)?;
@@ -1665,7 +1672,8 @@ fn lex_exact_redirect(
         }
         scanner.skip_horiz_ws()?;
         if scanner.peek().is_some_and(|b| !is_word_boundary(b)) {
-            let _ = read_word(scanner, sink, false)?;
+            let rw = read_word(scanner, sink, false)?;
+            *in_backquote ^= rw.toggles_backquote;
         }
         return Ok(());
     }
@@ -1744,6 +1752,9 @@ fn lex_exact_redirect(
     } else {
         None
     };
+    if let Some(t) = &target_opt {
+        *in_backquote ^= t.toggles_backquote;
+    }
     let target_fd_over_std = |t: &ReadWordOutcome| -> Option<u32> {
         (t.all_unquoted_digits && t.digits_value > 2).then_some(t.digits_value)
     };
@@ -2124,8 +2135,15 @@ pub(super) fn lex_exact_core(
                     }
                     Some(b'>') => {
                         expecting_after_op = None;
-                        lex_exact_redirect(&mut scanner, None, &mut cur, &mut sink, &mut heredocs)
-                            .map_err(Err)?;
+                        lex_exact_redirect(
+                            &mut scanner,
+                            None,
+                            &mut cur,
+                            &mut sink,
+                            &mut heredocs,
+                            &mut in_backquote,
+                        )
+                        .map_err(Err)?;
                     }
                     _ => {
                         scanner.next_byte().map_err(Err)?;
@@ -2226,9 +2244,13 @@ pub(super) fn lex_exact_core(
                     // the next word may be in command position (a function
                     // body, a `case` arm): it is marked (M1-52 round 3)
                     cur.after_paren = true;
+                    // one level per parenthesis byte: `((` opens two and
+                    // `))` closes two (M1-52 round 8, finding 1)
                     match construct {
-                        "(" | "((" => nest = nest.saturating_add(1),
-                        ")" | "))" => nest = nest.saturating_sub(1),
+                        "(" => nest = nest.saturating_add(1),
+                        "((" => nest = nest.saturating_add(2),
+                        ")" => nest = nest.saturating_sub(1),
+                        "))" => nest = nest.saturating_sub(2),
                         _ => {}
                     }
                 }
@@ -2239,8 +2261,15 @@ pub(super) fn lex_exact_core(
                     if scanner.peek_at(1) == Some(b'(') {
                         nest = nest.saturating_add(1);
                     }
-                    lex_exact_redirect(&mut scanner, None, &mut cur, &mut sink, &mut heredocs)
-                        .map_err(Err)?;
+                    lex_exact_redirect(
+                        &mut scanner,
+                        None,
+                        &mut cur,
+                        &mut sink,
+                        &mut heredocs,
+                        &mut in_backquote,
+                    )
+                    .map_err(Err)?;
                 }
                 _ => {
                     expecting_after_op = None;
@@ -2262,6 +2291,7 @@ pub(super) fn lex_exact_core(
                             &mut cur,
                             &mut sink,
                             &mut heredocs,
+                            &mut in_backquote,
                         )
                         .map_err(Err)?;
                         continue;
