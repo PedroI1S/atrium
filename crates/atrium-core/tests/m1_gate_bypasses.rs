@@ -1297,7 +1297,8 @@ fn r3_f3_cd_to_a_directory_stack_operand_makes_cwd_unknown() {
 /// drops) is outside the model (§3: `${…}`, `$(…)`, a dropped paren), so it
 /// is assumed not to change the cwd for the rest of the line, and the hit
 /// after it stays HardDeny: `cat x` reads the key at the project, HardDeny
-/// credential-read in every setting (§1 step 2), as on `dev`.
+/// credential-read in every setting (§1 step 2), as on `dev`. D-205 (round
+/// 7): so does a call of a function defined only with `f() { … }`.
 #[test]
 fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
     let (t, p) = b3_world();
@@ -1313,13 +1314,18 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
         "for i in 1; do cd sub; done; cat x",
         "time -p cd sub; cat x",
         "noglob cd sub; cat x",
-        "f() { cd sub; }; f; cat x",
     ] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
         r.cmd(&t, &p, &home_any(), line, Want::Allow);
         r.cmd(&t, &p, &full_access(), line, Want::Allow);
     }
     for line in [
+        // D-205 (M1-52 round 7): a call moves the cwd only when the line
+        // defines the function in the model (`function f …`); `f() { … }`
+        // is seen only through the parentheses P1 drops, which are outside
+        // the model (D-204), so the call `f` keeps the cwd known and `cat
+        // x` reads the key at the project (rounds 3 to 6 made it unknown)
+        "f() { cd sub; }; f; cat x",
         "cd${IFS}sub; cat x",
         "X=cd; $X sub; cat x",
         "$(echo cd) sub; cat x",
@@ -1341,15 +1347,18 @@ fn r3_f4_cd_behind_prefixes_or_built_at_run_time_makes_cwd_unknown() {
 // Round 4 rework (`docs/agents/reviews/M1-52-gate-policy-bypasses-round4.md`)
 // ---------------------------------------------------------------------------
 
-/// Round 4, finding 3 (§1 "over-approximation never produces a hard-deny
-/// hit", §2, §5, D-201): each line moves the shell into `sub` in `sh`, `bash`
-/// or `zsh` (or, for `enable -n cd`, leaves a `cd` that doesn't run as the
+/// Round 4, finding 3 (§1, §2, §5, D-201), as D-205 settles it (M1-52
+/// round 7): each line moves the shell into `sub` in `sh`, `bash` or `zsh`
+/// (or, for `enable -n cd`, leaves a `cd` that doesn't run as the
 /// builtin): zsh's `repeat` and `emulate -c`, `AUTO_CD` through `setopt`,
 /// `unsetopt` or `set`, bash's `nullglob` (the unmatched `zz*` drops out and
 /// `cd sub` runs), and a disabled `cd` builtin. `proj/x` links to the key
-/// and `sub/x` is ordinary, so `cat x` is Unread, never a hit at the
-/// project. §2: Ask (Unread) in Home, Allow\* under an Any rule and
-/// FullAccess (`dev` reads `x` lexically: no hit).
+/// and `sub/x` is ordinary. Only the line with a visible `cd` the model
+/// doesn't follow makes the cwd unknown: `cat x` is Unread there, Ask
+/// (Unread) in Home, Allow\* under an Any rule and FullAccess (`dev` reads
+/// `x` lexically: no hit). After the others the cwd stays the project
+/// (D-205: they only set state), so `cat x` is HardDeny credential-read in
+/// every setting.
 ///
 /// Round 6, finding 1 and D-204: a dynamic option of `command` or
 /// `builtin`, brace expansion in command position (also in a `case` arm)
@@ -1373,12 +1382,14 @@ fn r4_f3_more_forms_that_move_the_cwd_make_it_unknown() {
         "case a in a) {cd,sub};; esac; cat x",
         "[c]ommand cd sub; cat x",
         "[b]uiltin cd sub; cat x",
-    ] {
-        for s in &every_setting() {
-            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
-        }
-    }
-    for line in [
+        // D-205 (M1-52 round 7): `repeat`, `setopt`, `unsetopt`, `emulate`,
+        // `set` and `shopt` aren't on the closed list of units that make
+        // the cwd unknown, and neither are the bare `sub` and the pattern
+        // `zz*` (outside the model, D-204); the state they set only stops a
+        // later `cd` from being followed. So the cwd stays the project and
+        // `cat x` reads the key there, HardDeny in every setting, even
+        // where zsh or bash state really moved the shell (the line errs
+        // toward blocking). Rounds 4 to 6 made the cwd unknown.
         "repeat 1 cd sub; cat x",
         "setopt autocd; sub; cat x",
         "unsetopt noautocd; sub; cat x",
@@ -1386,8 +1397,14 @@ fn r4_f3_more_forms_that_move_the_cwd_make_it_unknown() {
         "set -o autocd; sub; cat x",
         "set -J; sub; cat x",
         "shopt -s nullglob; zz* cd sub; cat x",
-        "enable -n cd; cd sub; cat x",
     ] {
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+    }
+    // a `cd` the model doesn't follow after `enable -n cd` (it sets state):
+    // the `cd` is on D-205's list, so the cwd is unknown
+    for line in ["enable -n cd; cd sub; cat x"] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
         r.cmd(&t, &p, &home_any(), line, Want::Allow);
         r.cmd(&t, &p, &full_access(), line, Want::Allow);
@@ -1550,12 +1567,14 @@ fn r4_plain_lines_still_follow_cd() {
     r.finish();
 }
 
-/// Round 4: state that makes a later word other than `cd` move the cwd.
-/// zsh's `options[autocd]=on` makes the bare folder name `sub` a `cd sub`,
-/// and `functions[ls]='cd sub'` makes `ls` one, so `cat x` reads the
-/// ordinary `proj/sub/x`, not the key at `proj/x`: the cwd is unknown after
-/// the element assignment, and `cat x` is Unread (§1, §2, §5). Ask (Unread)
-/// in Home, Allow\* under an Any rule and FullAccess.
+/// Round 4, as D-205 settles it (M1-52 round 7): zsh's `options[autocd]=on`
+/// makes the bare folder name `sub` a `cd sub`, and `functions[ls]='cd sub'`
+/// makes `ls` one, so the shell reads the ordinary `proj/sub/x`. But an
+/// element assignment, the bare `sub` and `ls` aren't on D-205's closed
+/// list of units that make the cwd unknown: the assignment only sets state,
+/// the cwd stays the project, and `cat x` reads the key at `proj/x`.
+/// HardDeny credential-read in every setting (§1 step 2; D-205: the line
+/// errs toward blocking). Rounds 4 to 6 made the cwd unknown.
 #[test]
 fn r4_element_assignments_make_the_cwd_unknown() {
     let (t, p) = b3_world();
@@ -1565,22 +1584,22 @@ fn r4_element_assignments_make_the_cwd_unknown() {
         "options[autocd]=on; sub; cat x",
         "functions[ls]='cd sub'; ls; cat x",
     ] {
-        r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
     }
     r.finish();
 }
 
-/// Round 5, finding 2 (the modeled part): zsh's `print -v NAME …` assigns
-/// like `printf -v`, `options[autocd]` and `functions[ls]` among the names,
-/// and a `printf` whose first word is the glob `?v` runs as `printf -v`
-/// when a file `-v` exists (an operand glob is within the model, §5). So
-/// the bare `sub`, or `ls`, moves the cwd to `proj/sub`, and `cat x` reads
-/// the ordinary `proj/sub/x`, not the key at `proj/x`: the cwd is unknown
-/// after the first unit, and `cat x` is Unread (§1, §2, §5, D-201). Ask
-/// (Unread) in Home, Allow\* under an Any rule and FullAccess (`dev` reads
-/// `x` lexically: no hit).
+/// Round 5, finding 2 (the modeled part), as D-205 settles it (M1-52 round
+/// 7): zsh's `print -v NAME …` assigns like `printf -v`, `options[autocd]`
+/// and `functions[ls]` among the names, and a `printf` whose first word is
+/// the glob `?v` runs as `printf -v` when a file `-v` exists. Then the bare
+/// `sub`, or `ls`, moves the shell to `proj/sub`. Under D-205 `print` and
+/// `printf` only set state, and neither `sub` nor `ls` is on the closed
+/// list, so the cwd stays the project and `cat x` reads the key at
+/// `proj/x`: HardDeny credential-read in every setting (§1 step 2; the line
+/// errs toward blocking). Rounds 5 and 6 made the cwd unknown.
 #[test]
 fn r5_print_v_and_a_globbed_printf_option_make_the_cwd_unknown() {
     let (t, p) = b3_world();
@@ -1592,9 +1611,9 @@ fn r5_print_v_and_a_globbed_printf_option_make_the_cwd_unknown() {
         "print -v 'functions[ls]' 'cd sub'; ls; cat x",
         "printf ?v 'options[autocd]' on; sub; cat x",
     ] {
-        r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
     }
     r.finish();
 }
@@ -1757,5 +1776,151 @@ fn r6_f3_set_stays_a_possible_writer_outside_the_cd_check() {
         "set -e; cat README.md",
         Want::RuleDeny,
     );
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 7 rework under D-205 (`docs/agents/reviews/M1-52-gate-policy-bypasses-round7.md`)
+// ---------------------------------------------------------------------------
+
+/// Round 7, findings 1–3 (§1 step 2, §5, D-204, D-205): none of these
+/// units is on D-205's closed list of units that make the cwd unknown (a
+/// `cd`, `chdir`, `pushd` or `popd` the model doesn't follow, `eval`,
+/// `source`, `.`, a call to a function the line defines):
+/// - finding 1: a substitution, a process substitution or arithmetic,
+///   which can't move this shell, and a compound assignment `arr=(…)`,
+///   outside the model (D-204);
+/// - finding 2: `command -v`/`-V` (a query), and state commands, which only
+///   set state (`print`, `printf`, `set`, `shopt`, `enable`, `let`, `read`,
+///   element assignments, `export`, `declare`, `alias`, `trap`, `setopt`,
+///   `unsetopt`, `functions`, `autoload`, `zmodload`, `emulate`), globs and
+///   option polarity included;
+/// - finding 3: the same with `$…` or `{…}` arguments (outside the model,
+///   D-204).
+///
+/// So the cwd stays the project and the later unit's hit stands, as on
+/// `dev`: `cat key_link` and `wc --files0-from=sub/./link` read the key
+/// (credential-read), `rm -rf victim/dir` deletes outside the cwd
+/// (recursive-delete-outside-cwd), and `dd of=devlink` writes the device
+/// (disk-wipe). HardDeny in every setting.
+#[test]
+fn r7_f1_f2_f3_units_off_the_closed_list_keep_the_cwd_and_its_hard_denies() {
+    let (t, p) = r6_world();
+    let mut r = Report::default();
+    for first in [
+        // finding 1
+        "echo $(date) .",
+        "diff <(echo a) .",
+        "echo $(cd sub)",
+        "echo $((cd + 1))",
+        "arr=(.)",
+        "arr=(cd)",
+        // finding 2
+        "command -v cd",
+        "command -V cd",
+        "command -pv cd",
+        "command -v eval",
+        "print foo*",
+        "print -r foo*",
+        "printf foo*",
+        "printf [ok]",
+        "set foo*",
+        "set -e foo*",
+        "set +J",
+        "set +G",
+        "set +o autocd",
+        "set -o noautocd",
+        "shopt -- cdable_vars",
+        "shopt -u foo*",
+        "shopt -z",
+        "enable foo*",
+        "enable -n foo*",
+        "let 2*3",
+        "read -p '[y/n] ' ans",
+        "a[0]=1",
+        "export 'a[0]=1'",
+        "declare -f",
+        "declare -f foo",
+        "export foo*",
+        "alias",
+        "alias -p",
+        "alias ll",
+        "trap",
+        "trap -p",
+        "trap -l",
+        "setopt",
+        "setopt pipefail",
+        "unsetopt nomatch",
+        "unsetopt autocd",
+        "functions",
+        "autoload",
+        "zmodload",
+        "emulate",
+        "emulate sh",
+        // finding 3
+        "set \"$X\"",
+        "set -o \"$OPT\"",
+        "set {a,b}",
+        "shopt -u \"$OPT\"",
+        "shopt -u {autocd,nullglob}",
+        "export \"$VAR\"",
+        "read \"$VAR\"",
+        "printf -v \"$VAR\" 1",
+        "print -v \"$VAR\" 1",
+    ] {
+        for (tail, id) in [
+            ("cat key_link", "credential-read"),
+            ("rm -rf victim/dir", "recursive-delete-outside-cwd"),
+            ("dd of=devlink", "disk-wipe"),
+            ("wc --files0-from=sub/./link", "credential-read"),
+        ] {
+            let line = format!("{first}; {tail}");
+            for s in &every_setting() {
+                r.cmd(&t, &p, s, &line, Want::Hard(id));
+            }
+        }
+    }
+    r.finish();
+}
+
+/// D-205's list, both ways (M1-52 round 7). `proj/x` links to the key and
+/// `proj/sub/x` is ordinary.
+/// - A call to a function the line defines with `function` may run a `cd`
+///   (D-205: "a call to a function defined earlier in the line"), and so do
+///   `eval`, `source` and `.`: the cwd is unknown after them, and `cat x`
+///   is Unread, never the hit at the project. §2: Ask (Unread) in Home,
+///   Allow\* under an Any rule and FullAccess (`dev` reads `x` lexically: no
+///   hit).
+/// - A call of a name the line doesn't define, and a `cd` inside a subshell
+///   or a command substitution (which can't move this shell), keep the cwd
+///   the project: `cat x` reads the key there, HardDeny credential-read in
+///   every setting (§1 step 2).
+#[test]
+fn r7_function_calls_eval_and_subshells_under_the_closed_list() {
+    let (t, p) = b3_world();
+    std::fs::write(p.join("sub/x"), "hello").unwrap();
+    std::fs::write(p.join("f.sh"), "cd sub\n").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "function f { cd sub; }; f; cat x",
+        "function f { cd sub; }; f && cat x",
+        "eval 'cd sub'; cat x",
+        "source f.sh; cat x",
+        ". ./f.sh; cat x",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    for line in [
+        "function f { cd sub; }; g; cat x",
+        "(cd sub); cat x",
+        "echo $(cd sub; pwd); cat x",
+        "echo `cd sub`; cat x",
+    ] {
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard("credential-read"));
+        }
+    }
     r.finish();
 }

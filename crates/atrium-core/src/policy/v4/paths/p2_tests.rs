@@ -11675,8 +11675,8 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
         assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
     }
     // finding 4: assignments, compound prefixes, `time` options, zsh's
-    // modifiers, words with live expansion, function definitions,
-    // `alias`, `trap`, `case`
+    // modifiers before a visible `cd` (D-205 reads the command word past
+    // them)
     for argv in [
         &[b"FOO=1".as_slice(), b"cd", b"sub"][..],
         &[b"CDPATH=/tmp", b"cd", b"sub"],
@@ -11697,9 +11697,6 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
         &[b"nocorrect", b"cd", b"sub"],
         &[b"-", b"cd", b"sub"],
         &[b"!", b"time", b"-p", b"builtin", b"cd", b"sub"],
-        &[b"function", b"f"],
-        &[b"alias", b"f=cd sub"],
-        &[b"trap", b"cd sub", b"DEBUG"],
     ] {
         let res = run(argv, false);
         assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
@@ -11707,8 +11704,13 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
     // round 6, finding 1: a command word with live expansion or a glob, and
     // a function definition marked only by `{`, are outside the model (§3),
     // so they are assumed to move nothing (D-204): the cwd stays known (and
-    // `/h/u/y` doesn't exist: no hit)
+    // `/h/u/y` doesn't exist: no hit). D-205 (M1-52 round 7): `function f`,
+    // `alias` and `trap` aren't on the closed list either, so they only set
+    // state and keep the cwd known
     for argv in [
+        &[b"function".as_slice(), b"f"][..],
+        &[b"alias", b"f=cd sub"],
+        &[b"trap", b"cd sub", b"DEBUG"],
         &[b"cd${IFS}sub".as_slice()][..],
         &[b"$X", b"sub"],
         &[b"$", b"sub"],
@@ -11780,10 +11782,11 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
     .expect("fits default budget");
     assert!(kept(&res), "echo'$X': {:?}", res.outcomes);
 
-    // a word right after a parenthesis P1 dropped is read as a command word
-    // (`f() $(printf 'c%s' d) sub`, `b) $(printf …) sub`, `a) FOO=1 cd
-    // sub`), with or without the line flag; `cat $(echo f)` and `case a in
-    // a) cat f` stay known
+    // a word right after a parenthesis P1 dropped is outside the model
+    // (D-204), so under D-205 it never makes the cwd unknown (M1-52 round
+    // 7): `f() $(printf 'c%s' d) sub`, `b) $(printf …) sub`, `a) FOO=1 cd
+    // sub`, `cat $(echo f)` and `case a in a) cat f` all keep it known, with
+    // or without the line flag
     let run_words = |argv: &[&[u8]], after_paren: usize, p1_parens: bool| {
         let mut ws = words(argv);
         ws[after_paren].set_after_paren();
@@ -11806,9 +11809,11 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
         )
         .expect("fits default budget")
     };
-    // a function body or a `case` arm whose marked command position holds
-    // the `cd` family (`f() cd sub`, `f() builtin cd sub`, `f() { cd sub;
-    // }`, `f() if cd sub`, `case a in a) cd sub`)
+    // a function body or a `case` arm whose marked word starts the `cd`
+    // family (`f() cd sub`, `f() builtin cd sub`, `f() { cd sub; }`, `f() if
+    // cd sub`, `case a in a) cd sub`): kept under D-205 (round 7; the round
+    // 3 reading made them unknown); and a command word there with live
+    // expansion or a glob (round 6, finding 1)
     for (argv, at) in [
         (&[b"a".as_slice(), b"FOO=1", b"cd", b"sub"][..], 1),
         (&[b"f", b"cd", b"sub"], 1),
@@ -11816,23 +11821,7 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
         (&[b"f", b"{", b"cd", b"sub"], 1),
         (&[b"f", b"if", b"cd", b"sub"], 1),
         (&[b"case", b"a", b"in", b"a", b"cd", b"sub"], 4),
-    ] {
-        for parens in [false, true] {
-            let res = run_words(argv, at, parens);
-            assert!(
-                not_followed(&res),
-                "{argv:?} after a paren at {at} (parens {parens}): {:?}",
-                res.outcomes
-            );
-        }
-    }
-    // a command word there with live expansion or a glob is outside the
-    // model: kept (round 6, finding 1; D-204)
-    for (argv, at) in [
-        (
-            &[b"f".as_slice(), b"$", b"printf", b"c%s", b"d", b"sub"][..],
-            1,
-        ),
+        (&[b"f", b"$", b"printf", b"c%s", b"d", b"sub"], 1),
         (&[b"b", b"$", b"printf", b"c%s", b"d", b"sub"], 1),
         (&[b"a", b"!", b"time", b"-p", b"c?", b"sub"], 1),
         (&[b"f", b"`printf", b"cd`", b"sub"], 1),
@@ -11860,91 +11849,69 @@ fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
     }
 }
 
-/// M1-52 round 4 (`docs/agents/reviews/M1-52-gate-policy-bypasses-round4.md`).
-/// Finding 1 (§8): the command-word glob reading visits each byte at most
-/// twice, however many unclosed `[` it holds, and the call is charged for
-/// it first. Its atoms stay a superset of what the shell matches: a `]`
-/// right after `[` or `[!` is a member, and a bracket expression holding
-/// another `[` (`[[:alpha:]]`) reads as anything.
+/// M1-52 round 4, finding 1 (§8), as round 7 reworked it under D-205: a
+/// command word that is a glob pattern is outside the model (D-204), never
+/// read as a word it may match, so the matcher is gone and `is_pattern`
+/// only tells a pattern from a literal word, in one pass however many
+/// unclosed `[` it holds. A pattern is an unquoted `*` or `?`, or an
+/// unquoted `[` with an unquoted `]` after it; a lone `[` (the `test`
+/// builtin), `[[`, a quoted glob character and a `]` before any `[` are no
+/// pattern.
 #[test]
 fn m1_52_r4_glob_reading_is_linear_and_a_superset() {
-    use crate::policy::v4::paths::command::{GlobAtom, glob_atoms, glob_may_name};
+    use crate::policy::v4::paths::command::is_pattern;
 
-    let unquoted_word = |s: &[u8]| unquoted(s);
-    for (word, len) in [
-        ("[".repeat(25_000), 25_000),
-        ("[a".repeat(12_500), 25_000),
-        ("x[".repeat(12_500), 25_000),
-        (format!("[{}", "a".repeat(24_999)), 25_000),
-    ] {
-        let w = unquoted_word(word.as_bytes());
-        let (atoms, visits) = glob_atoms(w.literal_bytes(), w.provenance());
-        assert!(visits <= 3 * len, "{} bytes: {visits} visits", word.len());
-        assert_eq!(atoms.len(), len, "an unclosed `[` is one literal byte");
-        assert!(!atoms.contains(&GlobAtom::One));
-        assert!(!atoms.contains(&GlobAtom::Any));
-        // charged first (`len + 1` for the look for a glob character,
-        // round 5; `3 × len + 1` for the reading, one unit per atom for the
-        // count, one per name), well within a small budget
-        let mut budget = ComputeBudget::new(200_000, 1_000_000);
-        assert_eq!(glob_may_name(&w, &mut budget), Ok(false));
-        assert!(budget.remaining_units() >= 200_000 - (5 * len as u64 + 64));
-    }
-    // a run of closed classes: each `]` ends the search it was found by
-    let w = unquoted_word("[ab]".repeat(6_250).as_bytes());
-    let (atoms, visits) = glob_atoms(w.literal_bytes(), w.provenance());
-    assert!(visits <= 3 * 25_000, "{visits} visits");
-    assert_eq!(atoms, vec![GlobAtom::One; 6_250]);
-
-    let may_name = |s: &[u8]| {
-        let mut budget = ComputeBudget::with_default_limits();
-        glob_may_name(&unquoted_word(s), &mut budget).expect("fits default budget")
-    };
     for word in [
-        b"[]c]d".as_slice(),
-        b"[!]x]d",
-        b"[^]x]d",
-        b"[[:alpha:]]d",
-        b"[c]ommand",
-        b"[b]uiltin",
-        b"[e]xec",
-        b"[s]et",
-        b"s?t",
-        b"[n]oglob",
-        b"[r]epeat",
-        b"[s]etopt",
-        b"[e]nable",
-        b"c?",
-        b"*",
+        "[".repeat(25_000),
+        "[a".repeat(12_500),
+        "x[".repeat(12_500),
+        format!("[{}", "a".repeat(24_999)),
+        "]".repeat(25_000),
     ] {
         assert!(
-            may_name(word),
-            "{word:?} may name a word that moves the cwd"
+            !is_pattern(&unquoted(word.as_bytes())),
+            "{} bytes",
+            word.len()
         );
     }
+    let mut closed = "[".repeat(25_000);
+    closed.push(']');
     for word in [
-        b"c?t".as_slice(),
-        b"[c]at",
-        b"/bin/ca*",
-        b"[c]d/x",
-        b"???????????",
+        closed,
+        "[ab]".repeat(6_250),
+        "[]c]d".to_owned(),
+        "[[:alpha:]]d".to_owned(),
+        "[c]ommand".to_owned(),
+        "s?t".to_owned(),
+        "c?".to_owned(),
+        "*".to_owned(),
+        "zz*".to_owned(),
+        "/bin/ca*".to_owned(),
     ] {
-        assert!(!may_name(word), "{word:?} can't name such a word");
+        assert!(is_pattern(&unquoted(word.as_bytes())), "{word:?}");
     }
+    for word in [b"[".as_slice(), b"[[", b"]]", b"cd", b"a]b[", b""] {
+        assert!(!is_pattern(&unquoted(word)), "{word:?}");
+    }
+    let mut quoted = unquoted(b"c");
+    quoted.extend_with_provenance(b"*?[a]", ByteProvenance::SingleQuoted);
+    assert!(!is_pattern(&quoted), "a quoted glob is literal");
 }
 
 /// M1-52 round 4, findings 2 and 3, unit by unit.
 /// - Finding 2 (§8): with 2,000 words each right after a dropped
 ///   parenthesis, every command position is read once, within the default
 ///   budget.
-/// - Finding 3, as narrowed by round 6, finding 1 and D-204: zsh's
-///   `repeat`, `emulate`, `setopt`, `unsetopt` and `autoload`, `shopt -s
-///   nullglob`, and `set` with `-J`, `-G`, an `autocd`/`nullglob` name or a
-///   dynamic option make the cwd unknown. A dynamic option of `command`,
-///   `builtin` or `time`, brace expansion or a glob in command position
-///   (outside the model), `enable -n`, `disable`, `set -`, `set a -J`,
-///   harmless `set` lines, braces in operands and the reserved word `{` keep
-///   it.
+/// - Finding 3, as narrowed by round 6, finding 1, D-204 and D-205 (round
+///   7): only a visible `cd` after a prefix (`exec -{a,} cd sub`) makes the
+///   cwd unknown. zsh's `repeat`, `emulate`, `setopt`, `unsetopt` and
+///   `autoload`, `shopt -s nullglob`, and `set` with `-J`, `-G`, an
+///   `autocd`/`nullglob` name or a dynamic option are not on D-205's closed
+///   list: they only set state, the cwd stays known and the hit stands. So
+///   do a dynamic option of `command`, `builtin` or `time`, brace expansion
+///   or a glob in command position (outside the model), `enable -n`,
+///   `disable`, `set -`, `set a -J`, harmless `set` lines, braces in
+///   operands and the reserved word `{`.
 #[test]
 fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
     let mut fs = FakeFs::new();
@@ -12003,13 +11970,27 @@ fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
     let res = run(argv, &marks, true).expect("each command position is read once");
     assert!(!unknown_cwd(&res), "set -e ) set -e …: {:?}", res.outcomes);
 
-    // finding 3: the cwd is unknown, for a form that may move it within the
-    // model (round 6, finding 1: a visible word of `MAY_MOVE_CWD`, `set`
-    // options that may turn on `AUTO_CD` or `NULL_GLOB`, `shopt -s
-    // nullglob`, or a dynamic `set` option)
+    // finding 3: the cwd is unknown after a visible `cd` behind a prefix
+    // option outside the model (the `cd` is on D-205's list, and isn't
+    // followed)
+    let argv: &[&[u8]] = &[b"exec", b"-{a,}", b"cd", b"sub"];
+    let res = run(words(argv), &[], false).expect("fits default budget");
+    assert!(
+        unknown_cwd(&res) && !has_any_hard_deny(&res.outcomes),
+        "{argv:?}: {:?}",
+        res.outcomes
+    );
+    // D-205 (M1-52 round 7): the forms rounds 4 and 6 read as moving the cwd
+    // through zsh or bash state (`AUTO_CD`, `NULL_GLOB`, `repeat`,
+    // `emulate -c`, `autoload`) aren't on the closed list, so they only set
+    // state: the cwd stays known and the hit stands HardDeny, even where the
+    // state they set would move the cwd (the line errs toward blocking).
+    // Round 6, finding 1: a dynamic option of a prefix, brace expansion or a
+    // glob in command position is outside the model (§3), so it is assumed
+    // to move nothing (D-204). `enable -n` and `disable` only set state, a
+    // lone `set -` ends the options, and `set a -J` sets `$1` and `$2`
     for argv in [
-        &[b"exec".as_slice(), b"-{a,}", b"cd", b"sub"][..],
-        &[b"repeat", b"1", b"cd", b"sub"],
+        &[b"repeat".as_slice(), b"1", b"cd", b"sub"][..],
         &[b"setopt", b"autocd"],
         &[b"unsetopt", b"noautocd"],
         &[b"emulate", b"zsh", b"-c", b"cd sub"],
@@ -12026,21 +12007,7 @@ fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
         &[b"set", b"-o", b"$X"],
         &[b"set", b"-o", b"auto*"],
         &[b"command", b"set", b"-J"],
-    ] {
-        let res = run(words(argv), &[], false).expect("fits default budget");
-        assert!(
-            unknown_cwd(&res) && !has_any_hard_deny(&res.outcomes),
-            "{argv:?}: {:?}",
-            res.outcomes
-        );
-    }
-    // round 6, finding 1: a dynamic option of a prefix, brace expansion or a
-    // glob in command position is outside the model (§3), so it is assumed
-    // to move nothing (D-204): the cwd stays known and the hit stands.
-    // `enable -n` and `disable` only set state, a lone `set -` ends the
-    // options, and `set a -J` sets `$1` and `$2`
-    for argv in [
-        &[b"command".as_slice(), b"-$X"][..],
+        &[b"command", b"-$X"],
         &[b"command", b"-$", b"printf", b"p c%s sub", b"d"],
         &[b"builtin", b"-$X"],
         &[b"time", b"-`echo", b"p`", b"cd"],
@@ -12108,12 +12075,13 @@ fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
 /// finding 3: after a unit that may set shell state that can redirect a
 /// `cd` (§3's pattern for `HOME`), a later `cd sub` isn't followed, so `cat
 /// y` (`sub/y` links to the key) is Unread at an unknown cwd. A plain
-/// command or a harmless `set` before it keeps the `cd` followed. Element
-/// assignments, and the forms that may assign one or turn on `AUTO_CD` or
-/// `NULL_GLOB`, also make the cwd unknown at once (`options[autocd]=on`,
-/// `functions[ls]=…`, `set -J`); a plain `NAME=value`, a glob command word
-/// and a state setter that can't make another word move the cwd (`export
-/// X=1`, `printf -v X z`, `hash -r`) don't (round 6, finding 1).
+/// command or a harmless `set` before it keeps the `cd` followed. With no
+/// `cd`, the cwd stays known after every state setter: D-205 (M1-52 round
+/// 7) keeps element assignments and the forms that may assign one or turn
+/// on `AUTO_CD` or `NULL_GLOB` (`options[autocd]=on`, `functions[ls]=…`,
+/// `set -J`) off the closed list of movers, as round 6, finding 1 did a
+/// plain `NAME=value`, a glob command word and `export X=1`, `printf -v X
+/// z`, `hash -r`.
 #[test]
 fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
     let mut fs = FakeFs::new();
@@ -12238,7 +12206,8 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
     // the shell's `set` is no tool of §6's table, so P3 gives it no tool
     // name, as in the gate's own path (round 4 verification): a harmless
     // `set` still writes no file, so it is no earlier writer and the `cd`
-    // is followed. With an option that may move the cwd, it isn't.
+    // is followed. With an option that sets state, it isn't (that `cd`, on
+    // D-205's list, then makes the cwd unknown).
     for argv in [
         &[b"set".as_slice(), b"-e"][..],
         &[b"set", b"-euo", b"pipefail"],
@@ -12290,13 +12259,18 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         );
     }
 
-    // without a `cd`: the cwd is unknown at once only after a form that may
-    // make a later word other than `cd` move it within the model (round 6,
-    // finding 1): an element assignment, or a builtin assigning a name with
-    // a `[`, a glob or a special hash, `set -J`/`-G`/`-o autocd`, `shopt -s
-    // autocd`. The first unit's own words name nothing protected (its
-    // operands resolve at the cwd it starts in, which is still known: `y`
-    // would be the key)
+    // without a `cd`, the cwd stays known and the hit stands after every
+    // one of them. D-205 (M1-52 round 7): an element assignment, a builtin
+    // assigning a name with a `[`, a glob or a special hash, `set
+    // -J`/`-G`/`-o autocd`, `shopt -s autocd`, `enable -f`, `setopt autocd`,
+    // `print -v 'options[autocd]'`, `printf ?v …` aren't on the closed list
+    // of movers, so they only set state; rounds 4 to 6 made the cwd unknown
+    // after them. Likewise a plain assignment, a prefix assignment, a glob
+    // command word (outside the model: assumed to move nothing, D-204), and
+    // the other state setters (round 6, finding 1: these set state, so a
+    // later `cd` isn't followed, but with no `cd` the cwd stays known). The
+    // first unit's own words name nothing protected (its operands resolve
+    // at the cwd it starts in: `y` would be the key)
     for argv in [
         &[b"options[autocd]=on".as_slice()][..],
         &[b"functions[ls]=cd sub"],
@@ -12311,23 +12285,11 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
         &[b"shopt", b"-s", b"autocd"],
         &[b"enable", b"-f", b"x.so", b"cd"],
         &[b"setopt", b"autocd"],
-        // round 5, finding 2: zsh's `print -v 'options[autocd]' on` and
-        // `print -v 'functions[ls]' 'cd sub'`; `printf ?v …`
         &[b"print", b"-v", b"options[autocd]", b"on"],
         &[b"print", b"-v", b"functions[ls]", b"cd sub"],
         &[b"printf", b"-v", b"aliases", b"x"],
         &[b"printf", b"?v", b"X", b"z"],
-    ] {
-        let (unknown, hit, res) = run(argv, false);
-        assert!(unknown && !hit, "{argv:?}: {:?}", res.outcomes);
-    }
-    // and stays known after a plain assignment, a prefix assignment, a glob
-    // command word (outside the model: assumed to move nothing, D-204), and
-    // a state setter that can't make another word move the cwd (round 6,
-    // finding 1: these set state, so a later `cd` isn't followed, but with
-    // no `cd` the cwd stays known and the hit stands)
-    for argv in [
-        &[b"X=1".as_slice()][..],
+        &[b"X=1"],
         &[b"FOO=1", b"true"],
         &[b"c?t", b"f"],
         &[b"[c]at", b"f"],
@@ -12372,26 +12334,55 @@ fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
     }
 }
 
-/// M1-52 round 5 (`docs/agents/reviews/M1-52-gate-policy-bypasses-round5.md`),
-/// finding 5 (§8: "Every stage charges it before doing the work"): the
-/// command-word glob reading charges its look for a glob character before
-/// that scan. On a 128 KiB word with no glob character, a zero budget, or
-/// one unit short of `len + 1`, is Exhausted, not "no glob" after an
-/// uncharged scan; `len + 1` units is exactly enough.
+/// M1-52 round 5, finding 5, as round 7 reworked the reading under D-205
+/// (§8: "Every stage charges it before doing the work"): the command-word
+/// reading charges its seven passes over a word (two assignment forms, two
+/// each; expansion, brace and pattern, one each) before any runs. On a 128
+/// KiB command word that ends in `*` (a pattern: outside the model, so the
+/// reading stops there with no other charge), a zero budget, or one unit
+/// short of `7 × len + 1`, is Exhausted, not an answer after an uncharged
+/// scan; `7 × len + 1` units is exactly enough, and the answer is "keeps
+/// the cwd known, sets state".
 #[test]
 fn m1_52_r5_glob_reading_charges_before_its_scan() {
-    use crate::policy::v4::paths::command::glob_may_name;
+    use crate::policy::v4::paths::command::command_word_moves;
 
+    let fs = FakeFs::new();
+    let prot = default_protected(&fs);
     let len = 128 * 1024;
-    let w = unquoted(&vec![b'a'; len]);
-    for units in [0, len as u64] {
+    let mut bytes = vec![b'a'; len - 1];
+    bytes.push(b'*');
+    let argv = vec![unquoted(&bytes)];
+    let need = 7 * len as u64 + 1;
+    for units in [0, need - 1] {
         let mut budget = ComputeBudget::new(units, 0);
+        let mut sets_state = false;
         assert!(
-            glob_may_name(&w, &mut budget).is_err(),
-            "{units} units: the scan ran uncharged"
+            command_word_moves(
+                &argv,
+                &prot.folds,
+                None,
+                &mut Vec::new(),
+                &mut sets_state,
+                &mut budget
+            )
+            .is_err(),
+            "{units} units: a scan ran uncharged"
         );
     }
-    let mut budget = ComputeBudget::new(len as u64 + 1, 0);
-    assert_eq!(glob_may_name(&w, &mut budget), Ok(false));
+    let mut budget = ComputeBudget::new(need, 0);
+    let mut sets_state = false;
+    assert_eq!(
+        command_word_moves(
+            &argv,
+            &prot.folds,
+            None,
+            &mut Vec::new(),
+            &mut sets_state,
+            &mut budget
+        ),
+        Ok(false)
+    );
+    assert!(sets_state);
     assert_eq!(budget.remaining_units(), 0);
 }

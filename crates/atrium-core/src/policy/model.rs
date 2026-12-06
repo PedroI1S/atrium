@@ -59,9 +59,16 @@ pub(crate) struct Word {
     /// the unit (`(`, `)`, `()`, `((`, `))`; §3 leaves them outside the
     /// model). Such a word may be in command position although it isn't the
     /// unit's first word: a function body (`f() $(…) sub`), a `case` arm
-    /// (`a) cd sub`). P2 reads it as a command word when it decides whether
-    /// the unit may move the cwd (M1-52 round 3, finding 4's residual).
+    /// (`a) cd sub`). Outside the model (D-204): P2 never reads it as a
+    /// command that moves the cwd (D-205; M1-52 round 7).
     after_paren: bool,
+    /// The lexer read this word inside parentheses it dropped (`(…)`,
+    /// `$(…)`, `<(…)`, `$((…))`) or inside unquoted backquotes: a unit whose
+    /// command word it is runs in a subshell, a substitution or arithmetic,
+    /// so it can't move this shell's cwd (D-205; M1-52 round 7). Left out of
+    /// equality and hashing, like `after_paren`: the lexer already makes
+    /// such a word's line Unread.
+    in_subshell: bool,
     /// The word's first `=` was written unquoted and the very next thing in
     /// the raw text is an unquoted `~` (`of=~/x`, `--opt=~/x`): only then
     /// may the shell tilde-expand the value (§3 as amended, D-176). The
@@ -98,6 +105,7 @@ impl Word {
             provenance: Vec::new(),
             tilde_literal: false,
             after_paren: false,
+            in_subshell: false,
             eq_tilde: false,
         }
     }
@@ -110,6 +118,7 @@ impl Word {
             provenance,
             tilde_literal: false,
             after_paren: false,
+            in_subshell: false,
             eq_tilde: false,
         })
     }
@@ -122,6 +131,7 @@ impl Word {
             provenance,
             tilde_literal: false,
             after_paren: false,
+            in_subshell: false,
             eq_tilde: false,
         }
     }
@@ -138,10 +148,22 @@ impl Word {
         self.after_paren = true;
     }
 
-    /// The lexer read this word right after a parenthesis it dropped, so it
-    /// may be in command position (see the field; M1-52 round 3).
+    /// The lexer read this word right after a parenthesis it dropped (see
+    /// the field; M1-52 round 3).
     pub(crate) fn after_paren(&self) -> bool {
         self.after_paren
+    }
+
+    /// Records that the lexer read this word inside dropped parentheses or
+    /// unquoted backquotes (see the field; M1-52 round 7).
+    pub(crate) fn set_in_subshell(&mut self) {
+        self.in_subshell = true;
+    }
+
+    /// The lexer read this word inside dropped parentheses or unquoted
+    /// backquotes (see the field; M1-52 round 7).
+    pub(crate) fn in_subshell(&self) -> bool {
+        self.in_subshell
     }
 
     /// Records that the word's first `=` was unquoted and directly followed

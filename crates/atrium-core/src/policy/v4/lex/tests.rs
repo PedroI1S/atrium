@@ -2914,3 +2914,45 @@ fn m1_52_r3_word_after_a_dropped_paren_is_marked() {
     assert_eq!(marked("(cat x); ls"), bytes(&["cat"]));
     assert_eq!(marked("cat x; ls -l"), Vec::<Vec<u8>>::new());
 }
+
+/// M1-52 round 7 (D-205: "a unit inside a subshell, a command or process
+/// substitution, or arithmetic can't move this shell"): every word read
+/// inside dropped parentheses (`(…)`, `$(…)`, `<(…)`, `$((…))`) or unquoted
+/// backquotes is marked `in_subshell`, whatever unit it lands in, so P2
+/// never reads it as a unit that moves the cwd. The word that opens the
+/// substitution (`$`, the first backquoted word) and every word after the
+/// closing one aren't; nor is a word after a `case` arm's `)`, which opens
+/// nothing (the count never goes below zero), and `()` opens nothing.
+#[test]
+fn m1_52_r7_words_inside_parens_or_backquotes_are_marked() {
+    let inside = |line: &str| -> Vec<Vec<u8>> {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        out.units
+            .iter()
+            .flat_map(|u| u.argv.iter())
+            .filter(|w| w.in_subshell())
+            .map(|w| w.literal_bytes().to_vec())
+            .collect()
+    };
+    let bytes = |ws: &[&str]| ws.iter().map(|w| w.as_bytes().to_vec()).collect::<Vec<_>>();
+    let none = Vec::<Vec<u8>>::new();
+    assert_eq!(inside("(cd sub); cat x"), bytes(&["cd", "sub"]));
+    assert_eq!(
+        inside("echo $(pwd; cd sub; pwd); cat x"),
+        bytes(&["pwd", "cd", "sub", "pwd"])
+    );
+    assert_eq!(
+        inside("echo `pwd; cd sub; pwd`; cat x"),
+        bytes(&["cd", "sub", "pwd`"])
+    );
+    assert_eq!(inside("echo $(date) .; cat x"), bytes(&["date"]));
+    assert_eq!(inside("diff <(echo a) .; cat x"), bytes(&["echo", "a"]));
+    assert_eq!(inside("echo $((cd + 1)); cat x"), bytes(&["cd", "+", "1"]));
+    assert_eq!(inside("arr=(cd); cat x"), bytes(&["cd"]));
+    assert_eq!(inside("((x + 1)); cd sub"), bytes(&["x", "+", "1"]));
+    assert_eq!(inside("case a in a) cd sub;; esac; cat x"), none);
+    assert_eq!(inside("f() { cd sub; }; f; cat x"), none);
+    assert_eq!(inside("function f { cd sub; }; f; cat x"), none);
+    assert_eq!(inside("cd sub; cat x"), none);
+}

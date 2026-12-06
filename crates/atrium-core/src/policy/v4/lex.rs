@@ -902,6 +902,10 @@ struct ReadWordOutcome {
     /// `[[` (reserved words that contain bytes outside the allowed set). The
     /// reason's string was charged before the token was consumed.
     standalone_reserved: Option<&'static str>,
+    /// Whether the token held an odd number of unquoted backquotes, so it
+    /// opens or closes a command substitution (M1-52 round 7: the words
+    /// between are marked `Word::in_subshell`).
+    toggles_backquote: bool,
 }
 
 impl ReadWordOutcome {
@@ -915,6 +919,7 @@ impl ReadWordOutcome {
             contained_quoting: false,
             assignment_name_end: None,
             standalone_reserved: None,
+            toggles_backquote: false,
         }
     }
 }
@@ -1201,6 +1206,8 @@ fn read_word(
     // shell reads that `~` literally. Reset by every other token.
     let mut prev_raw = PrevRaw::Other;
     let mut eq_tilde = false;
+    // M1-52 round 7: unquoted backquotes, counted as they are read
+    let mut toggles_backquote = false;
 
     while let Some(b) = scanner.peek() {
         if is_word_boundary(b) {
@@ -1482,6 +1489,7 @@ fn read_word(
                 started = true;
                 all_unquoted_digits = false;
                 assign_prefix = AssignPrefix::Invalid;
+                toggles_backquote ^= c == b'`';
                 scanner.next_byte()?;
                 push_unread(
                     scanner,
@@ -1507,6 +1515,7 @@ fn read_word(
     if eq_tilde {
         rw.word.set_eq_tilde();
     }
+    rw.toggles_backquote = toggles_backquote;
     rw.all_unquoted_digits = is_digits;
     rw.digits_value = digits_value;
     rw.contained_quoting = contained_quoting;
@@ -2027,6 +2036,12 @@ pub(super) fn lex_exact_core(
     let mut next_pipe_id = 0u32;
     let mut expecting_after_op: Option<&'static str> = None;
     let mut heredocs: Vec<(Option<Vec<u8>>, bool)> = Vec::new();
+    // M1-52 round 7 (D-205): how many dropped parentheses are open (`(`,
+    // `$(`, `<(`, `((`; a `)` with none open, as in a `case` arm, counts as
+    // nothing), and whether an unquoted backquote is open. A word read
+    // inside either is marked `Word::in_subshell`.
+    let mut nest = 0u32;
+    let mut in_backquote = false;
 
     let run = (|| -> Result<(), Stop> {
         while let Some(b) = scanner.peek() {
@@ -2211,9 +2226,19 @@ pub(super) fn lex_exact_core(
                     // the next word may be in command position (a function
                     // body, a `case` arm): it is marked (M1-52 round 3)
                     cur.after_paren = true;
+                    match construct {
+                        "(" | "((" => nest = nest.saturating_add(1),
+                        ")" | "))" => nest = nest.saturating_sub(1),
+                        _ => {}
+                    }
                 }
                 b'<' | b'>' => {
                     expecting_after_op = None;
+                    // process substitution `<(` / `>(`: its `(` opens a
+                    // subshell too (M1-52 round 7)
+                    if scanner.peek_at(1) == Some(b'(') {
+                        nest = nest.saturating_add(1);
+                    }
                     lex_exact_redirect(&mut scanner, None, &mut cur, &mut sink, &mut heredocs)
                         .map_err(Err)?;
                 }
@@ -2247,6 +2272,12 @@ pub(super) fn lex_exact_core(
                     if std::mem::take(&mut cur.after_paren) {
                         rw.word.set_after_paren();
                     }
+                    // inside dropped parentheses or backquotes: a subshell,
+                    // a substitution or arithmetic (M1-52 round 7, D-205)
+                    if nest > 0 || in_backquote {
+                        rw.word.set_in_subshell();
+                    }
+                    in_backquote ^= rw.toggles_backquote;
 
                     // From here on the finished word goes into its reserved
                     // argv slot before any further charge, so it is never lost.
