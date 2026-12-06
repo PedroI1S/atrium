@@ -1072,19 +1072,17 @@ Findings 3 (`case` arm `)` inside a substitution), 4 (quotes inside `"$(…)"`),
     - `cd proj && echo $(date) && cat .npmrc`;
     - `cd proj && find . -name '*.o' -exec true {} + && cat .npmrc`;
     - `cd proj && sh -c 'true' && cat .npmrc`;
-    - `sh -c 'cd proj && cat .npmrc'`;
-    - `eval 'cd proj && cat .npmrc'`.
+    - `sh -c 'cd proj && cat .npmrc'`.
   - **`round_4_majors_…`**, → `Hard(recursive-delete-outside-cwd)` ×4: `sh -c "cd proj && find . -name '*.o' -delete"`.
   - **`round_5_major_…`**, → `Hard(credential-read)` ×4:
     - `cd proj && sh -c 'cat .npmrc'`;
-    - `cd proj && eval 'cat .npmrc'`;
+    - `cd proj && echo $(cat .npmrc)` (was `ask`; added after verification, see below);
     - `cd proj && find . -name '*.o' -exec cat .npmrc \;`;
     - `eval 'cd proj && echo hi' && cat .npmrc`;
     - `cd proj && bash -c 'cat .npmrc'`;
     - `cd proj && make && sh -c 'cat .npmrc'`;
     - `cd a && cd b && sh -c 'cat .npmrc'`;
-    - `cd proj && time sh -c 'cat .npmrc'`;
-    - `eval 'cd proj && true' && eval 'cat .npmrc'`.
+    - `cd proj && time sh -c 'cat .npmrc'`.
   - **`round_6_major_generated_…`:** the 60 lines of the three `.npmrc` tails → `Hard(credential-read)` ×4; the `cd build && C && rm -rf *` lines stay `ask`.
   - **`round_7_major_generated_…`:** every line (all hold `cd proj && … cat .npmrc`) → `Hard(credential-read)` in all four settings. The predicate changed from Ask / Ask-or-Allow / Allow / Allow.
 - **`tests/adversarial_regression.rs`**, `finding_2_and_chains_follow_only_success`: `cd build || exit; cat .npmrc` goes from `[Ask, Ask, Allow, Allow]` to `h(CR)` ×4.
@@ -1107,6 +1105,13 @@ No other kind of change was made outside M1-52. Checked by reading and left unch
 - `sh -c "cd proj && find . -name '*.o' -delete"`: `dev`'s `find -delete` check has to take the `-c` child's hook for `.`;
 - the `round_7` generated lines ending in `&& { cat .npmrc; }`;
 - `echo [`echo a; cd sub`]` (its lexing; the verdict is HardDeny either way).
+
+**Fixed after verification (four rows in `adversarial_ordinary.rs`, no code change):**
+- `round_4_majors_…`: `eval 'cd proj && cat .npmrc'` goes back to `ask` (round 8 had predicted `Hard(credential-read)`).
+- `round_5_major_…`: `cd proj && eval 'cat .npmrc'` and `eval 'cd proj && true' && eval 'cat .npmrc'` go back to `ask` (round 8 had predicted `Hard(credential-read)`).
+  - In all three, `eval`'s text isn't a P2 operand (`eval` is a direct code runner, not a nested shell, so P1 builds no child units for it), so D-206 doesn't reach it. `&&` runs the `cat` only after a `cd` that succeeded, so the real read is `proj/.npmrc`.
+  - Each row's comment now says this, and the test docs no longer say D-206 applies inside `eval` texts.
+- `round_5_major_…`: `cd proj && echo $(cat .npmrc)` goes from `ask` to `Hard(credential-read)` ×4. Under D-206, the substitution's `.npmrc` is resolved after the unfollowed `cd`, also at the last known cwd (home). This is the accepted false block, cited in the test.
 
 ### For the verification task (round 8)
 

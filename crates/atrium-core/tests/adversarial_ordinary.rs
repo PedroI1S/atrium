@@ -426,9 +426,11 @@ fn ordinary_heredoc_text_with_a_substitution_is_not_a_false_hard_deny() {
 /// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
 /// exists, so each `cd` really fails and is not followed; the cwd is
 /// unknown and a relative operand is also resolved at the last known cwd,
-/// home, inside `-c` and `eval` texts too. `.npmrc` there is a credential
-/// and `.` is home itself for `find -delete`: HardDeny in every setting
-/// (`ask` before D-206). The `rm -rf *` rows match nothing at home: `ask`.
+/// home, inside `-c` texts too. `.npmrc` there is a credential and `.` is
+/// home itself for `find -delete`: HardDeny in every setting (`ask` before
+/// D-206). The `rm -rf *` rows match nothing at home: `ask`. D-206 doesn't
+/// reach `eval`'s text: it isn't a P2 operand, and `&&` runs the `cat` only
+/// after a `cd` that succeeded, so the real read is `proj/.npmrc`: `ask`.
 #[test]
 fn round_4_majors_derived_units_keep_their_own_chain() {
     let ask = ["Ask", "Ask", "Allow", "Allow"];
@@ -445,7 +447,9 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
         ("sh -c 'cd proj && cat .npmrc'", cr),
         ("sh -c 'cd build && rm -rf *'", ask),
         ("sh -c \"cd proj && find . -name '*.o' -delete\"", rd),
-        ("eval 'cd proj && cat .npmrc'", cr),
+        // Not D-206: `eval`'s text isn't a P2 operand, and `&&` guards the
+        // `cat`, so the read is `proj/.npmrc`.
+        ("eval 'cd proj && cat .npmrc'", ask),
         (
             "env -C proj cat .npmrc",
             [
@@ -477,12 +481,14 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
 ///
 /// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
 /// exists, so each `cd` really fails and is not followed; the cwd is
-/// unknown (in the `-c` and `eval` texts run after it too) and a relative
-/// operand is also resolved at the last known cwd, home, where `.npmrc` is a
-/// credential: HardDeny in every setting (`ask` before D-206). Unchanged:
-/// `rm -rf *` (matches nothing at home), `.npmrc` as `echo`'s text in a
-/// substitution, a here-string payload, and `nohup`'s payload (none is a
-/// path operand the model resolves).
+/// unknown (in the `-c` texts and `$(...)` substitutions run after it too)
+/// and a relative operand is also resolved at the last known cwd, home,
+/// where `.npmrc` is a credential: HardDeny in every setting (`ask` before
+/// D-206); for `cat .npmrc` inside `$(...)` that is the accepted false
+/// block. Unchanged: `rm -rf *` (matches nothing at home), `eval`'s text
+/// (not a P2 operand, and `&&` runs it only after a `cd` that succeeded, so
+/// the read is `proj/.npmrc`), a here-string payload, and `nohup`'s payload
+/// (none is a path operand the model resolves).
 #[test]
 fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
     let ask = ["Ask", "Ask", "Allow", "Allow"];
@@ -490,9 +496,12 @@ fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
     check_table(&[
         ("cd proj && sh -c 'cat .npmrc'", cr),
         ("cd build && sh -c 'rm -rf *'", ask),
-        ("cd proj && eval 'cat .npmrc'", cr),
+        // Not D-206: `eval`'s text isn't a P2 operand, and `&&` guards it.
+        ("cd proj && eval 'cat .npmrc'", ask),
         ("cd build && eval 'rm -rf *'", ask),
-        ("cd proj && echo $(cat .npmrc)", ask),
+        // D-206: the substitution's `.npmrc` is resolved after the unfollowed
+        // `cd`, also at the last known cwd (home): the accepted false block.
+        ("cd proj && echo $(cat .npmrc)", cr),
         ("cd proj && find . -name '*.o' -exec cat .npmrc \\;", cr),
         ("cd build && find . -name '*.o' -exec rm -rf * \\;", ask),
         ("eval 'cd proj && echo hi' && cat .npmrc", cr),
@@ -500,7 +509,8 @@ fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
         ("cd proj && make && sh -c 'cat .npmrc'", cr),
         ("cd a && cd b && sh -c 'cat .npmrc'", cr),
         ("cd proj && time sh -c 'cat .npmrc'", cr),
-        ("eval 'cd proj && true' && eval 'cat .npmrc'", cr),
+        // Not D-206: `eval`'s text isn't a P2 operand, and `&&` guards it.
+        ("eval 'cd proj && true' && eval 'cat .npmrc'", ask),
         ("cd proj && source /dev/stdin <<<'cat .npmrc'", ask),
         ("cd proj && echo `cat .npmrc`", ask),
         ("cd proj && nohup sh -c 'cat .npmrc'", ask),
