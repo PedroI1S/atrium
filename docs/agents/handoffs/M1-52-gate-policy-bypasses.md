@@ -1842,3 +1842,63 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 17 rework
+
+Neon's review on `96a9cd58`: finding 1 (blocker, `UnitHooks::at` paired a `dev` unit with a different P1 unit because the per-level counts agreed), finding 2 (blocker, cwds dropped from every fallback), finding 3 (blocker, the `spelled_otherwise` gate missed unquoted `${…}` and backquotes), finding 4 (major, `dev` read `'2'<` as a descriptor) and finding 5 (minor, §8 decode charge).
+
+### Mechanism: units are matched by where they were written
+
+- **Origins.** P1 (`lex.rs` → `units.rs`), `dev/shell.rs` and `lex/best_effort.rs` each record, per unit, the byte offset of its first word (assignments included, redirects not, before wrapper removal) in the text it was lexed from, with that text's length. A unit of a modeled `sh -c '…'` script gets its shell unit's chain plus its own offset in the script. `UnitOrigin` (`model.rs`) is a fixed-size `Copy` value (`MAX_DEPTH + 1` levels of `(u32, u32)`), no heap.
+  - P1: `ParsedCommandUnits::origins`, indexed like `units`, filled in `UnitsSink::push_unit`, its slot charged in `reserve_unit`.
+  - `dev`: `Unit::origin`. Offsets are bytes: on a non-ASCII line a char-to-byte table is built (charged).
+  - `None` for every unit not from top-level lexing or a modeled `-c` script: `eval` and `source` text, `| sh`, `find -exec`, `$(…)` and backquote bodies, here-doc and here-string bodies, `env -S`, `other_readings`, crontab, and a payload that is not a word of a shell unit's effective argv.
+  - `RawUnits::covers` (pass 2 skipping a unit pass 1 already read) also requires equal origins.
+- **The exact match (`deny::exact_view`).** `command_hooks` puts each P1 unit with an origin into `Hooks::by_origin` as an `ExactUnit`: its argv as written (stripped wrapper words first), `pre` (how many), one `WordHook` per word, and its `UnitPaths`. Two P1 units at one origin (not expected) are both dropped. A `dev` unit takes the exact unit at its origin only when the words agree as text, one of:
+  - (a) its whole `seg.argv` is the end of the exact argv, after exactly as many words as `dev` set apart as assignments (`X=1 rm`: P1 keeps `X=1`; `env dd`: both keep the wrapper);
+  - (b) P1's effective argv (`argv[pre..]`) equals `dev`'s `eff`, and `seg.argv` ends with it (`"/usr/\<newline>bin/env"`, `/usr/bin/${x:-''}/env`: the wrapper word spelled otherwise).
+
+  Only this match hands out the facts that remove a hit (`quoted`, `tilde_literal`, `non_path`, `expanded`), and only its cwds resolve a redirect target.
+- **The fallback is additive.** `Hooks::by_eff` merges every P1 unit by its effective argv (`UnitHooks::push_with(&words, &paths, m)`): `WordHook::additive` copies and the union of their cwds (`merged_paths`, `UnitPaths::merge` restored; finding 2). A `dev` unit with no exact match reads that merge (`k0 = seg.len - eff.len`, `skip = 0`).
+- **Redirect targets (finding 2).** `UnitFacts::exact` marks the origin match. `target_paths_in` without `call_wide` (the redirect check) reads a word's canonical paths and the unit's cwds only when `exact`; `unit_paths(i, exact_only)` then also leaves out a `find`'s cwds lent to its `-exec` units. P2's own write redirects stay in the call-wide `write_redirect_paths`.
+- **Removed.** `Hooks::units`, `Hooks::wrapped_by_eff`, the `spelled_otherwise` gate and its scan, `UnitHooks::at` / `by_depth` / per-level counts, `lookup_argv`, and `command_hooks`' `depths`. Finding 3 closes by construction: a wrapper word spelled otherwise matches by rule (b), and any other unit reads only additive facts.
+- **`HookView`.** `{k0, skip, words}`: word `k` of `seg.argv` reads `words[skip + k - k0]`; `same_as` indexes `words` (absolute in an `ExactUnit`, eff-relative in the merge). `word_hooks`, `eff_hook` and `use_hook` go through it.
+- **Finding 4.** In `dev/shell.rs`, digits glued to `<` or `>` are a descriptor only when unquoted (`quoted_prefix_empty`), as in P1 and the tolerant lexer. The here-doc delimiter quote stripping was not changed (optional; origin matching already keeps the two readings apart).
+- **Finding 5.** On a non-UTF-8 write-redirect path, `command_hooks` charges compute `3N + 1` and allocation `3N` first, then decodes in one pass with `utf8_chunks()` into `String::with_capacity(3N)`. The `spelled_otherwise` scan is gone.
+- **§8.** `exact_view` charges `16 + 2 × argv bytes` per unit; the `by_eff` lookup charges its key's bytes. `command_hooks` charges each `by_eff` key's hash, and on a new key its copy; each `by_origin` entry and the clash set are charged.
+
+### Not by construction
+
+- **Same text, same reading.** An origin match proves P1 and `dev` placed a command at the same byte; the text check (rules a/b) proves they agree on its words as strings, not on how each byte was quoted. The `quoted` flags are P1's for its own word. I know of no line where both lexers produce the same text from differently quoted source at the same origin.
+- **Offsets must agree.** If one lexer starts a unit at a different byte (a leading `\<newline>`, a reserved word one side skips, digits before a redirect read as a word by one side), there is no match and the unit reads only additive facts: never a missed deny, but possibly a false HardDeny where a subtractive reading was needed.
+- **`-c` script text.** A nested origin includes the script's length, so P1's and `dev`'s decoded script must be the same string. A script decoded differently gets no match (additive only).
+- **The here-doc delimiter** divergence (`<<"\a"`, `<<'a"b'`) remains; it now only decides which units exist, not who lends what.
+
+### Tests
+
+- **`r17_f1_a_unit_dev_doesnt_read_lends_nothing`**: the six F1 lines (`<<"\a"` with `cat "~/.npmr?"`; `"${x:-"…"}"` with `cat ~/.npmr\?`; the three `rm -rf` lines; `<<"\a"` with `cat secret*` and `eval 'cd sub && cat secret*'`, `proj/sub/secret_link -> $HOME/.npmrc`). `d206_hard_rows` with a `cat` or `rm` prefix rule too: HardDeny credential-read / recursive-delete-outside-cwd.
+- **`r17_f2_find_reads_p2s_cwds_however_it_is_matched`**: the five F2 lines (`proj/link_outside -> $HOME/outside`), HardDeny recursive-delete-outside-cwd, with a `find` prefix rule too.
+- **`r17_f3_a_wrapper_with_a_substitution_keeps_p2s_facts`**: `r14_f1`'s world and its four commands behind `/usr/bin/${x:-''}/env`, `/usr/bin/${x:-""}/env` and ``/usr/bin/`''`/env``: HardDeny disk-wipe / recursive-delete-outside-cwd.
+- **`r17_f4_a_quoted_digit_before_a_redirect_is_a_word`**: the two read lines Allow in Home, Home+Any and FullAccess; the `rm -rf ''~/dir` line Ask / Allow / Allow (`r11_clear_rows`).
+- **dev unit tests.** `origins_keep_subtractive_facts_apart` (new): one `cat '~/.npmr?'` reading at origin 0 reaches neither the same argv at byte 16 nor the same offset in a text of another length, and the merge strips it. The hook-building tests now build `by_origin` entries per line (`exact_at` / `exact_with`). `m1_52_r16_the_merge_holds_only_additive_facts` also checks that the cwds are merged.
+- **Docs only:** the `r14_f1` and `r15_f2` comments are updated (match by origin; `dev` now reads `'2'` as a word). No expectation changed outside the r17 rows.
+
+### Least certain rows
+
+1. **`r17_f3` with backquotes** (``/usr/bin/`''`/env``): this relies on both P1 and `dev` unwrapping the word as `env` (Neon says they do), so rule (b) applies. If `dev` doesn't unwrap it, the unit reads no P2 facts and `dev`'s own reading must find the device.
+2. **`r17_f2`'s `"/usr/\<newline>bin/env"` rows**: the unit's first word starts at the `"` in both lexers. If P1's `\<newline>` handling moved its start, the unit would fall back to the merge, which still carries the cwds (it should still deny).
+3. **`r17_f1`'s `cat secret*` row**: relies on `dev` expanding `secret*` itself in `proj/sub` (the `eval` unit has no exact match, so `expanded` is false and the pass expands through `Hooks::expand` at `dev`'s cwd).
+4. **Ordinary suites**: any row whose units P1 and `dev` start at different bytes now loses subtractive readings (a possible false HardDeny, never a missed one).
+
+### For the verification task (round 17)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r11
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

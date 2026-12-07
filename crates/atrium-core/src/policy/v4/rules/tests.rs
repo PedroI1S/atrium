@@ -129,6 +129,7 @@ fn be_unit(idx: usize, words: &[&str]) -> BestEffortUnit {
         piped: false,
         depth: 0,
         derived: false,
+        origin: None,
     }
 }
 
@@ -1519,6 +1520,7 @@ fn wrapped_be_unit(idx: usize, raw: &[&str], effective: &[&str]) -> BestEffortUn
         piped: false,
         depth: 0,
         derived: false,
+        origin: None,
     }
 }
 

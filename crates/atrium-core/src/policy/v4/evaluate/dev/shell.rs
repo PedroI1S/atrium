@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::policy::model::{ComputeBudget, FoldRules};
+use crate::policy::model::{ComputeBudget, FoldRules, UnitOrigin};
 use crate::policy::v4::paths::sensitive::fold_listed_component;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
@@ -84,6 +84,15 @@ pub(super) struct Unit {
     /// The other readings of its wrappers (`eff` is the first): every check
     /// of what the command runs looks at all of them (M1-18, K1).
     pub(super) alt: Vec<Vec<String>>,
+    /// Where it was written (M1-52 round 17): the byte offset of its first
+    /// word that is not part of a redirect in the text it was lexed from,
+    /// nested in the origin of the shell unit whose `-c` script that text
+    /// is. `None` for a unit of any other text (`eval`, `| sh`, `find
+    /// -exec`, a substitution, a here-doc or here-string body, `env -S`, a
+    /// wrapper's other reading, `ambiguous_tail`, `crontab`): the exact
+    /// model has no unit for it, and it takes only facts that add hard
+    /// denies (`deny::unit_facts`).
+    pub(super) origin: Option<UnitOrigin>,
 }
 
 impl Unit {
@@ -225,6 +234,9 @@ struct Builder {
     background: bool,
     compound: Vec<(Compound, u32)>,
     close_join: Option<Join>,
+    /// Char index of its first word that is not part of a redirect
+    /// (`Unit::origin`, M1-52 round 17).
+    start: Option<usize>,
 }
 
 static PIPE_IDS: AtomicU32 = AtomicU32::new(1);
@@ -246,6 +258,7 @@ impl Builder {
             background: false,
             compound: vec![],
             close_join: None,
+            start: None,
         }
     }
     fn is_empty(&self) -> bool {
@@ -670,6 +683,23 @@ fn lex_depth_uncached(
         return out;
     }
     let chars: Vec<char> = line.chars().collect();
+    // each char's byte offset, for `Unit::origin` (M1-52 round 17), when a
+    // char is wider than a byte; charged first
+    let byte_at: Vec<usize> = if line.is_ascii() {
+        vec![]
+    } else {
+        if spent_alloc(m, chars.len().saturating_mul(std::mem::size_of::<usize>())) {
+            return out;
+        }
+        line.char_indices().map(|(b, _)| b).collect()
+    };
+    let byte_of = |c: usize| {
+        if byte_at.is_empty() {
+            c
+        } else {
+            byte_at.get(c).copied().unwrap_or(line.len())
+        }
+    };
     // Shells treat `\r` as a word character; any other control character is
     // something this lexer can't vouch for.
     if chars.iter().any(|c| {
@@ -1284,11 +1314,14 @@ fn lex_depth_uncached(
         if expansion {
             reason(&mut out, "expansion", m);
         }
-        // `2>file` / `3<file`: a number glued to a redirect is its fd.
+        // `2>file` / `3<file`: a number glued to a redirect is its fd, when
+        // written unquoted (M1-52 round 17, finding 4: `'2'<in` is a word
+        // and a redirect, as POSIX, P1 and P1's tolerant lexer read it)
         if let Some(op_c) = chars.get(i)
             && (*op_c == '<' || *op_c == '>')
             && chars.get(i + 1) != Some(&'(')
             && !word.is_empty()
+            && quoted_prefix_empty
             && word.chars().all(|c| c.is_ascii_digit())
             && pending.is_none()
         {
@@ -1335,6 +1368,11 @@ fn lex_depth_uncached(
                 bodies.push((raw_units.len(), word));
             }
             None => {
+                // the unit's first word that is not part of a redirect
+                // (`Unit::origin`, M1-52 round 17)
+                if cur.start.is_none() {
+                    cur.start = Some(start_i);
+                }
                 // `{ …; }` groups, for a pipe into one
                 // command position: nothing yet, or only words that start
                 // a body (`then {`, `do if …`, `else (…)`) — round 5
@@ -1431,7 +1469,11 @@ fn lex_depth_uncached(
             background,
             compound,
             close_join,
+            start,
         } = b;
+        // this text's own place for the unit; the caller nests it in the
+        // origin of the shell unit whose `-c` script the text is
+        let origin = start.and_then(|s| UnitOrigin::ROOT.nest(byte_of(s), line.len()));
         let seg = Segment {
             assignments,
             argv,
@@ -1530,6 +1572,13 @@ fn lex_depth_uncached(
             &mut out.unbounded_unknown_words,
             m,
         );
+        // M1-52 round 17: only a shell's own `-c` script (a payload that is
+        // a word of its effective argv, for a unit whose command word is a
+        // shell) nests its units' origins in this unit's; the units of any
+        // other payload (`eval`, `env -S`, a substitution's output, …) have
+        // none. The shell test and each comparison are charged first.
+        let shell_unit = origin.is_some() && eff.first().is_some_and(|f| is_shell(f, m));
+        let eff_bytes = strings_bytes(&eff);
         for p in &payloads {
             let l = lex_depth_fresh(p, depth + 1, cache, m);
             out.overflow |= l.overflow;
@@ -1538,12 +1587,15 @@ fn lex_depth_uncached(
                 &l.unbounded_unknown_words,
                 m,
             );
+            let script = shell_unit && !spent(m, eff_bytes) && eff.contains(p);
+            let base = if script { origin } else { None };
             let ctx = l.ctx;
             payload_units.extend(l.units.into_iter().map(|mut u| {
                 if u.ctx == ctx {
                     u.same_shell = same_shell_owner;
                     u.shell_union = same_shell_owner && owner_maybe_child;
                 }
+                u.origin = base.zip(u.origin).and_then(|(b, o)| b.join(o));
                 u
             }));
             // reasons of a payload don't matter: the call is `sh -c …`, which
@@ -1569,6 +1621,7 @@ fn lex_depth_uncached(
             close_join,
             shell_union: false,
             alt: other_readings.iter().map(|r| own_vec(r, m)).collect(),
+            origin,
         };
         let mut readings: Vec<Unit> = vec![];
         for e in other_readings {
@@ -1587,6 +1640,7 @@ fn lex_depth_uncached(
                 compound: vec![],
                 close_join: None,
                 alt: vec![],
+                origin: None,
                 ..unit.clone()
             });
         }
@@ -1616,6 +1670,7 @@ fn lex_depth_uncached(
                 }
                 u.grouped = true;
                 u.derived = true;
+                u.origin = None;
                 out.units.push(u);
             }
         }
@@ -1771,6 +1826,7 @@ fn lex_depth_uncached(
                 return out;
             }
             u.derived = true;
+            u.origin = None;
             if u.ctx == l.ctx {
                 u.same_shell = owner.is_some();
                 u.shell_union = owner.is_some() && *union;
@@ -4692,6 +4748,7 @@ fn find_exec_units(
                     close_join: None,
                     shell_union: false,
                     alt: vec![],
+                    origin: None,
                 });
                 if level < MAX_DEPTH && e.first().is_some_and(|f| base(f, m) == "find") {
                     find_exec_units(e, out, level + 1, cache, m);
@@ -4711,6 +4768,7 @@ fn find_exec_units(
                         return;
                     }
                     u.derived = true;
+                    u.origin = None;
                     out.units.push(u);
                 }
             }

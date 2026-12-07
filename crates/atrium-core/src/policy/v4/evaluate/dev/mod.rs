@@ -41,7 +41,7 @@ use crate::policy::model::{
 use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
-pub(crate) use deny::{GlobExpand, Hooks, UnitPaths, ValueKey, WordHook};
+pub(crate) use deny::{ExactUnit, GlobExpand, Hooks, UnitHooks, UnitPaths, ValueKey, WordHook};
 
 /// Charges `n` units of work before it runs (§8). `true` once the budget is
 /// spent: the caller stops.
@@ -210,18 +210,19 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
         close_join: None,
         shell_union: false,
         alt: u.alt_argv.clone(),
+        origin: u.origin,
     })
 }
 
 /// The units of the raw texts' finished analyses, by argv (P5 round 5,
-/// timing). A P1 unit that reads exactly as one of them (same assignments,
-/// argv, redirects, effective argv and other readings) and is not in a
-/// pipeline adds nothing to the P1 pass: P1's units are read with
+/// timing). A P1 unit that reads exactly as one of them (same origin,
+/// assignments, argv, redirects, effective argv and other readings) and is
+/// not in a pipeline adds nothing to the P1 pass: P1's units are read with
 /// `WalkOpts::fixed_cwd`, which checks the subset of that unit's checks that
 /// doesn't depend on the working directory (its absolute and `~` words, the
 /// same paths from every directory), and the raw analysis already ran all of
 /// them on the same words, roles and hooks (the hooks are looked up by the
-/// effective argv), and more (its relative words, its delete targets from
+/// unit's origin, M1-52 round 17), and more (its relative words, its delete targets from
 /// every directory). Units in a pipeline stay, since the pipe-to-shell check
 /// reads the units around them, which P1 may have grouped differently.
 struct RawUnits<'a> {
@@ -257,8 +258,14 @@ impl<'a> RawUnits<'a> {
             return false;
         };
         raw.iter().any(|r| {
-            // each comparison reads both units once
-            !spent(m, shell::unit_bytes(c)) && r.seg == c.seg && r.eff == c.eff && r.alt == c.alt
+            // each comparison reads both units once; the same origin too
+            // (M1-52 round 17): a raw unit read with an exact unit's facts
+            // never stands for a P1 unit that has none
+            !spent(m, shell::unit_bytes(c))
+                && r.origin == c.origin
+                && r.seg == c.seg
+                && r.eff == c.eff
+                && r.alt == c.alt
         })
     }
 }

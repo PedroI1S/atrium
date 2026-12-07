@@ -440,6 +440,58 @@ impl CommandUnit {
     }
 }
 
+/// Levels a [`UnitOrigin`] holds: the line, and one per nested `-c` script
+/// up to `MAX_DEPTH`.
+const ORIGIN_LEVELS: usize = crate::policy::limits::MAX_DEPTH as usize + 1;
+
+/// Where a command unit was written (M1-52 round 17): for each text on the
+/// way to it (the line, then each modeled `-c` script it is nested in), the
+/// byte offset of the first word of the unit that holds the next text, or,
+/// last, of the unit itself, with that text's length. The first word is the
+/// first word that is not part of a redirect, before any wrapper or
+/// assignment is removed. Two commands of one text can't start at the same
+/// byte, so equal origins name one command, whichever lexer read it. A
+/// fixed-size `Copy` value: making and comparing one allocates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) struct UnitOrigin {
+    len: u8,
+    at: [(u32, u32); ORIGIN_LEVELS],
+}
+
+impl UnitOrigin {
+    /// No text yet: a unit of the line itself is `ROOT.nest(offset, len)`.
+    pub(crate) const ROOT: Self = Self {
+        len: 0,
+        at: [(0, 0); ORIGIN_LEVELS],
+    };
+
+    /// The origin of a unit at byte `offset` of a text of `text_len` bytes
+    /// held by the unit `self` names (`ROOT` for the line). `None` past
+    /// `MAX_DEPTH` or past `u32`.
+    pub(crate) fn nest(self, offset: usize, text_len: usize) -> Option<Self> {
+        let i = usize::from(self.len);
+        let (Ok(o), Ok(l)) = (u32::try_from(offset), u32::try_from(text_len)) else {
+            return None;
+        };
+        let mut out = self;
+        *out.at.get_mut(i)? = (o, l);
+        out.len += 1;
+        Some(out)
+    }
+
+    /// `inner`, read in the text of the unit `self` names: `self`'s levels,
+    /// then `inner`'s. `None` past `MAX_DEPTH`.
+    pub(crate) fn join(self, inner: Self) -> Option<Self> {
+        let mut out = self;
+        for &(o, l) in &inner.at[..usize::from(inner.len)] {
+            let i = usize::from(out.len);
+            *out.at.get_mut(i)? = (o, l);
+            out.len += 1;
+        }
+        Some(out)
+    }
+}
+
 /// Result of exact lexing of one command text (contract §3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LexExactOutput {
@@ -467,6 +519,9 @@ pub(crate) struct ParsedCommandUnits {
     pub(crate) outcomes: Vec<PartResult>,
     /// Separate best-effort record for §2 hard-deny and §7 Deny-rule matching.
     pub(crate) best_effort: BestEffortRecord,
+    /// Per unit of `units`, by index: where it was written (M1-52 round
+    /// 17), `None` when the lexer can't say (no word, too deep).
+    pub(crate) origins: Vec<Option<UnitOrigin>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -497,6 +552,11 @@ pub(crate) struct BestEffortUnit {
     pub(crate) piped: bool,
     pub(crate) depth: u8,
     pub(crate) derived: bool,
+    /// Where it was written (M1-52 round 17): `Some` only for a unit of the
+    /// line itself or of a `-c` script a shell unit of it runs, nested the
+    /// same way; `None` for every other derived unit (`eval`, `| sh`,
+    /// substitutions, here-doc bodies, `env -S`, `find -exec`, …).
+    pub(crate) origin: Option<UnitOrigin>,
 }
 
 /// Raw text and tolerant-lexer units for the best-effort pass (contract §2).

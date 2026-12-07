@@ -27,7 +27,7 @@ use atrium_protocol::policy::HARD_DENY_DEFAULTS;
 use globset::GlobBuilder;
 
 use crate::policy::RedirectOp;
-use crate::policy::model::{ComputeBudget, FoldRules, ProtectedSet};
+use crate::policy::model::{ComputeBudget, FoldRules, ProtectedSet, UnitOrigin};
 use crate::policy::v4::paths::sensitive::{
     ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_FILES, BROWSER_ROOTS, CRED_FILES, CRED_TREES,
     SSH_PROBES, fold_path_listed,
@@ -90,28 +90,29 @@ pub(super) struct CallFacts<'a> {
 /// Rev 4 facts the restored `dev` matching is run with (P5 rounds 4 and 5;
 /// review 3, findings 2–4; review 4, findings 3–6). Each comes from the
 /// exact model and is tied to one unit and one argv word of it (review 4,
-/// finding 3): a `dev` unit takes the facts of the exact units whose
-/// effective argv reads the same, and a use takes those of the argv word it
-/// came from. A unit or word the exact model has no facts for keeps `dev`'s
-/// own reading.
+/// finding 3), and a use takes those of the argv word it came from. A unit
+/// or word the exact model has no facts for keeps `dev`'s own reading.
+///
+/// M1-52 round 17: a `dev` unit is matched to an exact unit by where both
+/// were written (`UnitOrigin`), never by argv text and occurrence counts,
+/// which P1 and `dev` may read differently (a here-doc delimiter, quotes in
+/// `"${x:-"…"}"`, `'2'<in`, an assignment). Only the unit at the same
+/// origin, whose words agree, lends the facts that may remove a hit
+/// (`quoted`, `tilde_literal`, `non_path`, `expanded`) and its cwds, which
+/// also resolve its redirect targets. Any other `dev` unit takes only the
+/// facts that add hard denies, merged over the exact units with its
+/// effective argv (`by_eff`).
 #[derive(Default)]
 pub(crate) struct Hooks<'f> {
+    /// The exact model's units by origin, each with its argv as written
+    /// (wrapper words first) and one entry per word of it.
+    pub(crate) by_origin: HashMap<UnitOrigin, ExactUnit>,
     /// The exact model's units by their effective argv as text
-    /// (`CommandUnit::argv`), or, for a unit P1 stripped §4 wrappers from,
-    /// by its argv as written (round 13, finding 2), each with one entry
-    /// per argv word.
-    pub(crate) units: HashMap<Vec<String>, UnitHooks>,
-    /// The units P1 stripped §4 wrappers from, again, by their effective
-    /// argv, each with one entry per effective argv word (round 14, finding
-    /// 1): only a unit `dev` unwraps reads it, and only when `units` has no
-    /// unit for its whole argv (P1 and `dev` spelled a wrapper word
-    /// differently: `lookup_argv`). Its own occurrence counts. Round 15:
-    /// only units with a wrapper word `dev` may spell otherwise (a `\`,
-    /// `` ` `` or `$` inside double quotes, which P1 reads as Unread; empty
-    /// on a modeled line), and only facts that add hard denies (P2's paths
-    /// per word and `same_as`; no quoting, `~` reading, role, `expanded` or
-    /// cwds), so a borrowed fact never removes a hit.
-    pub(crate) wrapped_by_eff: HashMap<Vec<String>, UnitHooks>,
+    /// (`CommandUnit::argv`), merged: only the facts that add hard denies
+    /// per effective argv word (`WordHook::additive`) and the union of their
+    /// cwds (round 17, finding 2: `find -delete`'s implicit `.`), for a
+    /// `dev` unit no exact unit is matched to.
+    pub(crate) by_eff: HashMap<Vec<String>, UnitHooks>,
     /// P2's canonical paths for each operand word, over the whole call, each
     /// once (round 11, finding 5): used only for a target that is not a
     /// word of its own unit (`find … -exec rm -rf {} +`, whose `{}` stands
@@ -230,8 +231,9 @@ pub(crate) struct UnitPaths {
     /// relative word of the unit, and the implicit root `.` of a `find`
     /// that names none, are also resolved there (`cd link_outside && find
     /// -delete`; `env cd sub && find -delete`, whose `cd` runs in a child).
-    /// Each once. Only a `dev` unit matched to this exact unit one to one
-    /// reads them (round 16: `UnitHooks::at`); no fallback merges them.
+    /// Each once. Additive: a fallback merges them (`UnitHooks`), but only
+    /// the exact unit's own resolve its redirect targets (round 17, finding
+    /// 2; `Ctx::target_paths_in`).
     pub(crate) cwds: BTreeSet<PathBuf>,
 }
 
@@ -241,104 +243,107 @@ impl UnitPaths {
         let path = |p: &PathBuf| p.as_os_str().len() + std::mem::size_of::<PathBuf>();
         std::mem::size_of::<Self>() + self.cwds.iter().map(path).sum::<usize>()
     }
+
+    /// The union of two units' facts (`UnitHooks::merged_paths`), each cwd
+    /// once (round 10, finding 3). Each lookup is charged, and only what is
+    /// new is copied, charged first (round 10 verification). `true` once the
+    /// budget is spent.
+    fn merge(&mut self, other: &UnitPaths, m: &mut ComputeBudget) -> bool {
+        let path = |p: &PathBuf| p.as_os_str().len() + std::mem::size_of::<PathBuf>() + 32;
+        for c in &other.cwds {
+            if spent(m, c.as_os_str().len() + 1) {
+                return true;
+            }
+            if !self.cwds.contains(c) {
+                if spent_alloc(m, path(c)) {
+                    return true;
+                }
+                self.cwds.insert(c.clone());
+            }
+        }
+        false
+    }
 }
 
-/// The exact units that read one argv (P5 round 6; review 5, finding 1).
+/// One exact unit, found by its origin (M1-52 round 17).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ExactUnit {
+    /// Its argv as written, as text: the §4 wrapper words P1 stripped, then
+    /// `CommandUnit::argv`.
+    pub(crate) argv: Vec<String>,
+    /// How many of `argv`'s words are those wrapper words.
+    pub(crate) pre: usize,
+    /// One per word of `argv` (a wrapper word's: its quoting and `~`
+    /// reading only); `same_as` indexes this list.
+    pub(crate) words: Vec<WordHook>,
+    /// Its facts as a whole.
+    pub(crate) paths: UnitPaths,
+}
+
+/// The exact units with one effective argv, merged (P5 round 6; round 17):
+/// for a `dev` unit no exact unit is matched to by origin.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UnitHooks {
-    /// Each exact unit's nesting depth (P1's `depth`: 0 for the line, 1 for
-    /// a `-c` script in it, …), words and unit facts, in source order. A
-    /// `dev` unit takes the k-th of those at its own nesting level
-    /// (`Unit::level`) when the counts at that level agree (review 6,
-    /// finding 1): P1 lists a nested script's units after the line's, `dev`
-    /// right after their shell, so the order is only comparable within one
-    /// level.
-    pub(crate) each: Vec<(u8, Vec<WordHook>, UnitPaths)>,
-    /// All of them merged (`WordHook::merge`), for a `dev` unit that can't
-    /// be matched to one of them one to one (same nesting level, same
-    /// occurrence, equal counts: `at`). Only the facts that add hard denies
-    /// (`WordHook::additive`), and no unit facts (no cwds): such a unit may
-    /// be one the exact model never produced (P1 leaves `eval` and `| sh`
-    /// text Unread), and another unit's reading must never remove its hit
-    /// (round 16: `rm -rf ''~/outside; eval 'rm -rf ~/outside'`).
+    /// Per effective argv word, the facts of all of them merged
+    /// (`WordHook::merge`), only those that add hard denies
+    /// (`WordHook::additive`): such a `dev` unit may be one the exact model
+    /// never produced (P1 leaves `eval` and `| sh` text Unread) or one it
+    /// read otherwise, and another unit's reading must never remove its hit
+    /// (rounds 16 and 17). `same_as` indexes this list.
     pub(crate) merged: Vec<WordHook>,
+    /// The union of their cwds: additive too (round 17, finding 2: the
+    /// implicit `.` of `find -delete` read at P2's cwd).
+    pub(crate) merged_paths: UnitPaths,
     /// Per word of `merged`, the paths of its four lists, so a merge adds
     /// each path once (round 10 verification).
     merged_seen: Vec<[HashSet<PathBuf>; 4]>,
-    /// `each`'s positions by nesting depth, in order, so finding the k-th
-    /// unit at a depth is one lookup (review 7, finding 3).
-    by_depth: HashMap<u8, Vec<usize>>,
+    /// How many exact units were merged.
+    count: usize,
 }
 
 impl UnitHooks {
-    /// Adds one exact unit's words, with no unit facts (tests).
-    pub(crate) fn push(&mut self, depth: u8, words: Vec<WordHook>) {
-        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
-        self.push_with(depth, words, UnitPaths::default(), &mut m);
-    }
-
-    /// Adds one exact unit's words and unit facts, which the caller made
-    /// and charged; they move in. What is copied here is charged first
-    /// (round 10 verification): the additive facts of the first unit of an
-    /// argv are copied into `merged` (with its path sets), and a later one
-    /// adds only the paths that are new to the merge, so 240 units with one
-    /// argv cost their own words, not 240 copies of the merge. The unit
-    /// facts are not merged (round 16). `false` once the budget is spent:
-    /// nothing more is added.
+    /// Merges one exact unit's effective argv words (`same_as` indexing
+    /// them) and unit facts, which the caller made and charged. What is
+    /// copied here is charged first (round 10 verification): the additive
+    /// facts and the cwds of the first unit of an argv are copied (with the
+    /// word path sets), and a later one adds only the paths that are new to
+    /// the merge, so 240 units with one argv cost their own words, not 240
+    /// copies of the merge. `false` once the budget is spent: nothing more
+    /// is added.
     pub(crate) fn push_with(
         &mut self,
-        depth: u8,
-        words: Vec<WordHook>,
-        paths: UnitPaths,
+        words: &[WordHook],
+        paths: &UnitPaths,
         m: &mut ComputeBudget,
     ) -> bool {
-        // the slots in `each` and the by-depth index
-        if spent_alloc(
-            m,
-            std::mem::size_of::<(u8, Vec<WordHook>, UnitPaths)>() + 16,
-        ) {
-            return false;
-        }
-        if self.each.is_empty() {
-            // the additive copy into `merged` (at most `deep_bytes`), and
-            // its path sets (hashed: a second read)
+        if self.count == 0 {
+            // the additive copy into `merged` (at most `deep_bytes`), its
+            // path sets (hashed: a second read), and the cwds
             let bytes = words.iter().map(WordHook::deep_bytes).sum::<usize>();
-            if spent(m, bytes) || spent_alloc(m, bytes.saturating_mul(2)) {
+            let cwds = paths.deep_bytes();
+            if spent(m, bytes + cwds) || spent_alloc(m, bytes.saturating_mul(2) + cwds) {
                 return false;
             }
             self.merged_seen = words.iter().map(WordHook::path_sets).collect();
             self.merged = words.iter().map(WordHook::additive).collect();
+            self.merged_paths = paths.clone();
         } else {
             for ((h, seen), w) in self
                 .merged
                 .iter_mut()
                 .zip(self.merged_seen.iter_mut())
-                .zip(&words)
+                .zip(words)
             {
                 if h.merge(w, seen, m) {
                     return false;
                 }
             }
+            if self.merged_paths.merge(paths, m) {
+                return false;
+            }
         }
-        self.by_depth
-            .entry(depth)
-            .or_default()
-            .push(self.each.len());
-        self.each.push((depth, words, paths));
+        self.count += 1;
         true
-    }
-
-    /// The words and unit facts of the k-th unit at nesting `depth`, when
-    /// `count` (how many `dev` units at that level read this argv) matches.
-    /// Constant work: two lookups in the index.
-    fn at(&self, depth: u8, k: usize, count: usize) -> Option<(&[WordHook], &UnitPaths)> {
-        let at_depth = self.by_depth.get(&depth)?;
-        if at_depth.len() != count {
-            return None;
-        }
-        self.each
-            .get(*at_depth.get(k)?)
-            .map(|(_, w, p)| (w.as_slice(), p))
     }
 }
 
@@ -710,9 +715,9 @@ impl WordHook {
     /// `tilde_literal`, `non_path`, `expanded`) stay at their defaults,
     /// which are `dev`'s own reading: the text test, the home reading of a
     /// leading `~`, a path, and the pass's own expansion. This is what a
-    /// `dev` unit borrows from an exact unit it isn't matched to one to one
-    /// (`UnitHooks::merged`, `Hooks::wrapped_by_eff`). The caller charges
-    /// the copy (at most `deep_bytes`).
+    /// `dev` unit borrows from an exact unit it isn't matched to by origin
+    /// (`UnitHooks::merged`, round 17). The caller charges the copy (at most
+    /// `deep_bytes`).
     pub(crate) fn additive(&self) -> WordHook {
         WordHook {
             canonical: self.canonical.clone(),
@@ -2594,12 +2599,16 @@ struct UnitFacts<'a> {
     /// Plain `ls` (not walking): `dev`'s gate skipped its globs in
     /// `in_trees` ("`ls proj/*` only names what it lists").
     lister: bool,
-    /// `(k0, words)`: the exact model's facts for `seg.argv[k0..]`, which
-    /// reads as the unit's effective argv (review 4, finding 3).
-    hooks: Option<(usize, &'a [WordHook])>,
+    /// The exact model's facts for the unit's argv words (review 4, finding
+    /// 3): its own exact unit's, or the additive merge (round 17).
+    hooks: Option<HookView<'a>>,
     /// The exact model's facts for the unit as a whole, with `hooks`
     /// (M1-52 round 9, D-207).
     paths: Option<&'a UnitPaths>,
+    /// `hooks` and `paths` are those of the exact unit at the unit's origin
+    /// (round 17): only then do they hold readings that remove a hit, and
+    /// only then do `paths` resolve the unit's redirect targets.
+    exact: bool,
     /// For a `find -exec` unit (`Unit::exec_roots`), which the exact model
     /// has no unit for: the facts of the `find` it came from, the closest
     /// `find` before it, whose cwds its `{}` roots are read at (D-207).
@@ -2610,50 +2619,93 @@ struct UnitFacts<'a> {
     exec_find: Option<usize>,
 }
 
-/// The argv unit `x` is looked up by in `hooks.units`: for a unit `dev`
-/// unwraps (its effective argv is not its whole argv), its whole argv first,
-/// when the exact model has a unit for it, and otherwise its effective argv
-/// (round 11, finding 3; round 12, finding 2). So a unit reads its own
-/// word facts, whether `dev` unwraps it to no command word (`exec`,
-/// `command exec`) or further than the exact model did (`command -p dd
-/// of=devlink`, `nohup dd of=devlink`), not those of another unit with the
-/// same effective argv. The exact model keys a unit it unwrapped only by its
-/// whole argv (`command_hooks`; round 13, finding 2). Redirect targets are
-/// not matched by argv (round 13, finding 1).
-///
-/// Round 14, finding 1: a unit `dev` unwraps whose whole argv the exact
-/// model has no unit for (P1 spelled a wrapper word otherwise: `"/usr/\
-/// bin/env" dd of=devlink`, a backslash-newline P1 keeps) falls back to the
-/// facts of the units P1 unwrapped, by their effective argv
-/// (`Hooks::wrapped_by_eff`), before `hooks.units` by its effective argv. A
-/// unit `dev` doesn't unwrap never reads that map. The `bool` is `true` for
-/// that map. The comparison and the lookups are charged; `None` once the
-/// budget is spent.
-fn lookup_argv<'u>(
-    hooks: &Hooks<'_>,
-    x: &'u Unit,
-    m: &mut ComputeBudget,
-) -> Option<(bool, &'u [String])> {
-    if !x.seg.argv.is_empty() {
-        // the comparison with `eff` and the lookup's hashing each read the
-        // argv once
-        if spent(m, strings_bytes(&x.seg.argv).saturating_mul(2)) {
-            return None;
-        }
-        if x.seg.argv != x.eff {
-            if hooks.units.contains_key(x.seg.argv.as_slice()) {
-                return Some((false, &x.seg.argv));
-            }
-            // the fallback's hashing, charged first
-            if spent(m, strings_bytes(&x.eff) + 1) {
-                return None;
-            }
-            if hooks.wrapped_by_eff.contains_key(x.eff.as_slice()) {
-                return Some((true, &x.eff));
-            }
-        }
+/// The exact model's word facts a `dev` unit reads (round 17): word `k` of
+/// its `seg.argv`, for `k >= k0`, reads `words[skip + k - k0]`; `same_as`
+/// indexes `words`.
+#[derive(Clone, Copy)]
+struct HookView<'a> {
+    k0: usize,
+    skip: usize,
+    words: &'a [WordHook],
+}
+
+impl<'a> HookView<'a> {
+    /// The facts for word `k` of the unit's `seg.argv`, as recorded.
+    fn get(&self, k: usize) -> Option<&'a WordHook> {
+        self.words
+            .get(self.skip.checked_add(k.checked_sub(self.k0)?)?)
     }
-    Some((false, &x.eff))
+
+    /// `get`, following a repeat to the word it repeats (`same_as`; round
+    /// 11, findings 1, 2 and 4).
+    fn resolved(&self, k: usize) -> Option<&'a WordHook> {
+        let h = self.get(k)?;
+        Some(h.same_as.and_then(|s| self.words.get(s)).unwrap_or(h))
+    }
+
+    /// The facts from word `start` (`>= k0`) of `seg.argv` on.
+    fn from_word(&self, start: usize) -> &'a [WordHook] {
+        start
+            .checked_sub(self.k0)
+            .and_then(|d| self.words.get(self.skip.checked_add(d)?..))
+            .unwrap_or_default()
+    }
+}
+
+/// The exact unit `x` is matched to (M1-52 round 17): the one at its origin
+/// (`Unit::origin`), whose words agree with `x`'s as text, either `x`'s
+/// whole argv being the end of the exact unit's argv as written (`X=1 rm`:
+/// P1 keeps the assignment, `dev` doesn't; `env dd`: both keep the wrapper),
+/// or both reading one effective argv after wrapper words they may spell
+/// otherwise (`"/usr/\<newline>bin/env" dd`, whose `\<newline>` P1 keeps
+/// and `dev` cooks). Two commands never start at one byte of one text, so
+/// the origin names one command, whichever lexer read it; the text check
+/// keeps a unit both lexers place there but read otherwise from lending
+/// readings to it (a here-doc delimiter, `"${x:-"…"}"`). Charged; `None`
+/// when there is no such unit or the budget is spent.
+fn exact_view<'a>(hooks: &'a Hooks<'_>, x: &Unit, m: &mut ComputeBudget) -> Option<ExactMatch<'a>> {
+    let o = x.origin?;
+    // the lookup's hashing (a fixed-size key) and the comparisons below,
+    // each reading the argvs once
+    if spent(m, 16 + strings_bytes(&x.seg.argv).saturating_mul(2)) {
+        return None;
+    }
+    let e = hooks.by_origin.get(&o)?;
+    let n = x.seg.argv.len();
+    // the whole argv is the end of the exact unit's, after exactly the
+    // leading assignments `dev` set apart (P1 keeps them in the argv)
+    if let Some(skip) = e.argv.len().checked_sub(n)
+        && skip == x.seg.assignments.len()
+        && e.argv[skip..] == x.seg.argv[..]
+    {
+        return Some(ExactMatch {
+            view: HookView {
+                k0: 0,
+                skip,
+                words: &e.words,
+            },
+            paths: &e.paths,
+        });
+    }
+    // one effective argv after the wrapper words
+    let eff = e.argv.get(e.pre..)?;
+    let k0 = n.checked_sub(x.eff.len())?;
+    if eff == x.eff.as_slice() && x.seg.argv[k0..] == x.eff[..] {
+        return Some(ExactMatch {
+            view: HookView {
+                k0,
+                skip: e.pre,
+                words: &e.words,
+            },
+            paths: &e.paths,
+        });
+    }
+    None
+}
+
+struct ExactMatch<'a> {
+    view: HookView<'a>,
+    paths: &'a UnitPaths,
 }
 
 fn unit_facts<'a>(
@@ -2664,34 +2716,6 @@ fn unit_facts<'a>(
     if spent_alloc(m, units.len() * std::mem::size_of::<UnitFacts<'_>>()) {
         return None;
     }
-    // per occurrence (review 5, finding 1): how many of these units read
-    // each argv, so the k-th of them takes the k-th exact unit when the
-    // counts agree
-    // (counted per nesting level: review 6, finding 1; and per map, the
-    // wrapped units' fallback apart: round 14, finding 1)
-    let map = move |fallback: bool| -> &'a HashMap<Vec<String>, UnitHooks> {
-        if fallback {
-            &hooks.wrapped_by_eff
-        } else {
-            &hooks.units
-        }
-    };
-    let mut total: HashMap<(bool, &[String], u8), usize> = HashMap::new();
-    if !hooks.units.is_empty() {
-        if spent_alloc(m, units.len() * 48) {
-            return None;
-        }
-        for x in units {
-            if spent(m, strings_bytes(&x.eff)) {
-                return None;
-            }
-            let (fallback, key) = lookup_argv(hooks, x, m)?;
-            if map(fallback).contains_key(key) {
-                *total.entry((fallback, key, x.level)).or_default() += 1;
-            }
-        }
-    }
-    let mut seen: HashMap<(bool, &[String], u8), usize> = HashMap::new();
     let mut out = Vec::with_capacity(units.len());
     // the facts of the closest `find` so far, for the `-exec` units `dev`
     // lists right after it (D-207)
@@ -2706,40 +2730,43 @@ fn unit_facts<'a>(
         if spent(m, strings_bytes(&x.eff).saturating_mul(3)) {
             return None;
         }
-        let found = if hooks.units.is_empty() {
-            None
-        } else {
-            let (fallback, argv) = lookup_argv(hooks, x, m)?;
-            map(fallback).get(argv).and_then(|u| {
-                let key = (fallback, argv, x.level);
-                let n = seen.entry(key).or_default();
-                let k = *n;
-                *n += 1;
-                let k0 = x.seg.argv.len().checked_sub(argv.len())?;
-                if x.seg.argv[k0..] != argv[..] {
+        // Round 17: every fact that removes a hit (`quoted`, `tilde_literal`,
+        // `non_path`, `expanded`) comes only from the exact unit at the
+        // unit's origin whose words agree (`exact_view`), never from argv
+        // text and occurrence counts (round 16, finding 1: a here-doc
+        // delimiter or `"${x:-"…"}"` P1 and `dev` split otherwise). Any other
+        // unit (one P1 never produced: `eval`, `| sh`, `find -exec`, or one
+        // read otherwise) takes only the additive merge of the exact units
+        // with its effective argv, and their cwds (finding 2), which never
+        // resolve its redirect targets (`target_paths_in`).
+        let (found, paths, exact) = match exact_view(hooks, x, m) {
+            Some(e) => (Some(e.view), Some(e.paths), true),
+            None if m.is_exhausted() => return None,
+            None => {
+                // the lookup's hashing, charged first
+                if spent(m, strings_bytes(&x.eff) + 1) {
                     return None;
                 }
-                // two lookups in the by-depth index (review 7, finding 3)
-                if spent(m, 2) {
-                    return None;
+                match hooks.by_eff.get(x.eff.as_slice()) {
+                    Some(u) => {
+                        let k0 = x.seg.argv.len().checked_sub(x.eff.len());
+                        match k0.filter(|&k0| x.seg.argv[k0..] == x.eff[..]) {
+                            Some(k0) => (
+                                Some(HookView {
+                                    k0,
+                                    skip: 0,
+                                    words: &u.merged,
+                                }),
+                                Some(&u.merged_paths),
+                                false,
+                            ),
+                            None => (None, None, false),
+                        }
+                    }
+                    None => (None, None, false),
                 }
-                let count = total.get(&key).copied().unwrap_or(0);
-                // Round 16: every fact that removes a hit (`quoted`,
-                // `tilde_literal`, `non_path`, `expanded`, the unit's cwds)
-                // comes only from the exact unit this one is matched to one
-                // to one (`at`: same nesting level, same occurrence, equal
-                // counts). Otherwise the unit takes the additive merge and
-                // no unit facts: it may be one P1 never produced (`eval`, `|
-                // sh` text P1 leaves Unread), which must not take another
-                // unit's reading (`cat '~/.npmr?'; eval 'cat ~/.npmr?'`).
-                let (words, paths) = match u.at(x.level, k, count) {
-                    Some((w, p)) => (w, Some(p)),
-                    None => (u.merged.as_slice(), None),
-                };
-                Some((k0, words, paths))
-            })
+            }
         };
-        let paths = found.and_then(|(_, _, p)| p);
         let (exec_paths, exec_find) = if x.exec_roots.is_some() {
             (last_find, last_find_idx)
         } else {
@@ -2752,8 +2779,9 @@ fn unit_facts<'a>(
         out.push(UnitFacts {
             walks,
             lister,
-            hooks: found.map(|(k0, w, _)| (k0, w)),
+            hooks: found,
             paths,
+            exact,
             exec_paths,
             exec_find,
         });
@@ -2821,12 +2849,13 @@ impl Ctx<'_> {
         if let Some(x) = unit {
             let _ = spent(m, strings_bytes(&x.seg.argv));
         }
-        hooks.into_iter().flat_map(move |(k0, ws)| {
+        hooks.into_iter().flat_map(move |v| {
             unit.into_iter().flat_map(move |x| {
-                let start = k0.max(x.seg.argv.len().saturating_sub(x.eff.len()));
+                let n = x.seg.argv.len();
+                let start = v.k0.max(n.saturating_sub(x.eff.len())).min(n);
                 x.seg.argv[start..]
                     .iter()
-                    .zip(ws.get(start - k0..).unwrap_or_default())
+                    .zip(v.from_word(start))
                     .filter(move |(w, _)| w.as_str() == word)
                     .map(|(_, h)| h)
             })
@@ -2838,11 +2867,10 @@ impl Ctx<'_> {
     /// by position, not by spelling (round 11, findings 1 and 4). Constant
     /// work.
     fn eff_hook(&self, i: usize, j: usize) -> Option<&WordHook> {
-        let (k0, ws) = self.units.get(i)?.hooks?;
+        let v = self.units.get(i)?.hooks?;
         let x = self.a.units.get(i)?;
         let k = x.seg.argv.len().checked_sub(x.eff.len())? + j;
-        let h = ws.get(k.checked_sub(k0)?)?;
-        Some(h.same_as.and_then(|s| ws.get(s)).unwrap_or(h))
+        v.resolved(k)
     }
 
     /// Whether one of `paths` names a device (`is_device`'s test).
@@ -2875,16 +2903,15 @@ impl Ctx<'_> {
             words::Src::FromArgv(k) => (k, false),
             words::Src::Other => return None,
         };
-        let (k0, ws) = self.units.get(u.unit)?.hooks?;
+        let v = self.units.get(u.unit)?.hooks?;
         let argv = &self.a.units.get(u.unit)?.seg.argv;
         let written = argv.get(k)?;
         if written.contains('{') {
             return None;
         }
-        let hook = ws.get(k.checked_sub(k0)?)?;
         // a repeat P2 recorded nothing for reads the facts of the word it
         // repeats (round 11, finding 2), so it is one use with it
-        let hook = hook.same_as.and_then(|s| ws.get(s)).unwrap_or(hook);
+        let hook = v.resolved(k)?;
         let off = written
             .ends_with(u.word.as_str())
             .then(|| written.len() - u.word.len());
@@ -2962,12 +2989,19 @@ impl Ctx<'_> {
     }
 
     /// The exact model's facts for unit `i` as a whole: its own, and for a
-    /// `find -exec` unit those of its `find` (D-207).
-    fn unit_paths(&self, i: usize) -> impl Iterator<Item = &UnitPaths> {
+    /// `find -exec` unit those of its `find` (D-207). With `exact_only`, only
+    /// those of the exact unit at its origin (round 17, finding 2: a
+    /// redirect target's).
+    fn unit_paths(&self, i: usize, exact_only: bool) -> impl Iterator<Item = &UnitPaths> {
         self.units
             .get(i)
+            .filter(move |f| !exact_only || f.exact)
             .into_iter()
-            .flat_map(|f| f.paths.into_iter().chain(f.exec_paths))
+            .flat_map(move |f| {
+                f.paths
+                    .into_iter()
+                    .chain(f.exec_paths.filter(|_| !exact_only))
+            })
     }
 
     /// P2's established glob matches for the argv words of unit `i` that
@@ -3015,7 +3049,12 @@ impl Ctx<'_> {
 
     /// `target_paths`, with the word's canonical paths over the whole call
     /// (`Hooks::by_word`) only when `call_wide`: a redirect target is the
-    /// unit's own, never another unit's word (round 11, finding 3).
+    /// unit's own, never another unit's word (round 11, finding 3). Round
+    /// 17, finding 2: without `call_wide`, the exact model's facts (a word's
+    /// canonical paths, the unit's cwds) are read only when they are the
+    /// exact unit's at the unit's origin, never the additive merge, so a
+    /// redirect target is never resolved in another unit's folder (`'2'>sda`
+    /// read at `/dev`).
     fn target_paths_in(
         &self,
         i: usize,
@@ -3028,6 +3067,7 @@ impl Ctx<'_> {
         if spent(m, word.len()) || spent_alloc(m, word.len()) {
             return out;
         }
+        let own = call_wide || self.units.get(i).is_some_and(|f| f.exact);
         // P2's established canonical paths for the word in this unit
         // (review 3, finding 4; review 4, finding 3), as `dev`'s gate added
         // its resolutions (`all_paths`); a target that is not a word of the
@@ -3038,7 +3078,7 @@ impl Ctx<'_> {
             spent_alloc(m, n.saturating_mul(std::mem::size_of::<&PathBuf>()))
         };
         let mut canonical: Vec<&PathBuf> = vec![];
-        for h in self.word_hooks(i, word, m) {
+        for h in self.word_hooks(i, word, m).filter(|_| own) {
             if grow(m, h.canonical.len()) {
                 return out;
             }
@@ -3098,7 +3138,7 @@ impl Ctx<'_> {
                 } else {
                     None
                 };
-                for c in self.unit_paths(i).flat_map(|u| u.cwds.iter()) {
+                for c in self.unit_paths(i, !call_wide).flat_map(|u| u.cwds.iter()) {
                     let each =
                         c.as_os_str().len() + word.len() + 2 + std::mem::size_of::<PathBuf>();
                     if let Some(rel) = &rel {

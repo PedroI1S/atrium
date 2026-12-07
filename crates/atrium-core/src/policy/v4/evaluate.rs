@@ -778,7 +778,7 @@ fn evaluate_command(
             home: &protected.home,
         };
         let mut hooks: dev::Hooks<'_> = command_hooks(
-            &parsed.units,
+            (&parsed.units, &parsed.origins),
             &effects,
             &targets,
             &last_known_targets,
@@ -902,9 +902,13 @@ fn evaluate_command(
 /// operand's established matches at the last known cwd, so `dev`'s
 /// `disk-wipe` and `recursive-delete-outside-cwd` checks see what P2
 /// resolved.
+///
+/// M1-52 round 17: each unit with an origin (`ParsedCommandUnits::origins`,
+/// indexed like `units`) goes to `Hooks::by_origin`, whole; every unit's
+/// additive facts merge into `Hooks::by_eff` by its effective argv.
 #[allow(clippy::type_complexity)]
 fn command_hooks(
-    units: &[CommandUnit],
+    (units, origins): (&[CommandUnit], &[Option<crate::policy::model::UnitOrigin>]),
     effects: &[ToolEffects],
     targets: &[Target],
     last_known_targets: &[Target],
@@ -933,12 +937,11 @@ fn command_hooks(
     };
     // each unit's argv as text and its words' facts, in `units` order
     let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
-    // per unit: its nesting depth (P1's `depth`)
-    let mut depths: Vec<u8> = Vec::new();
+    // per unit: its origin (round 17)
+    let mut unit_origins: Vec<Option<crate::policy::model::UnitOrigin>> = Vec::new();
     // per unit: the §4 wrapper words P1 stripped from its front, as text,
-    // and their hooks (quoting and `~` reading only), and whether `dev` may
-    // spell one of them otherwise (round 15, finding 2)
-    let mut wrapped: Vec<(Vec<String>, Vec<dev::WordHook>, bool)> = Vec::new();
+    // and their hooks (quoting and `~` reading only)
+    let mut wrapped: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
     // per unit and word: no unquoted `$` or backtick (P2 reads it as written)
     let mut plain: Vec<Vec<bool>> = Vec::new();
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
@@ -1043,13 +1046,6 @@ fn command_hooks(
         }
         let mut pre = Vec::with_capacity(n_pre);
         let mut pre_hooks = Vec::with_capacity(n_pre);
-        // Round 15, finding 2: a wrapper word `dev` may spell otherwise
-        // than P1: a `\`, `` ` `` or `$` P1 kept inside double quotes
-        // (`scan_double_quoted` marks each Unread; `dev` cooks `\$`, `` \` ``
-        // and `\<newline>` and reads substitutions). Only then does the
-        // unit's fallback copy exist (`Hooks::wrapped_by_eff`): on a modeled
-        // line no wrapper word has such a byte.
-        let mut spelled_otherwise = false;
         for w in u.removed_wrappers.iter().flat_map(|r| r.words.iter()) {
             let Some(s) = word_string(w, budget) else {
                 return hooks;
@@ -1064,14 +1060,6 @@ fn command_hooks(
                 .iter()
                 .map(|&p| p != crate::policy::model::ByteProvenance::Unquoted)
                 .collect();
-            spelled_otherwise |= w
-                .literal_bytes()
-                .iter()
-                .zip(w.provenance())
-                .any(|(&b, &p)| {
-                    matches!(b, b'\\' | b'`' | b'$')
-                        && p == crate::policy::model::ByteProvenance::DoubleQuoted
-                });
             pre.push(s);
             pre_hooks.push(dev::WordHook {
                 quoted,
@@ -1082,8 +1070,8 @@ fn command_hooks(
         at.insert(u.index, built.len());
         built.push((argv, words));
         plain.push(word_plain);
-        depths.push(u.depth);
-        wrapped.push((pre, pre_hooks, spelled_otherwise));
+        unit_origins.push(origins.get(u.index.0).copied().flatten());
+        wrapped.push((pre, pre_hooks));
     }
     // per unit, in `built`'s order: P2's facts for the unit as a whole
     // (D-207), charged before they are made
@@ -1142,16 +1130,25 @@ fn command_hooks(
             if budget.charge(canonical.len() as u64 + 1).is_err() {
                 return hooks;
             }
+            // Round 17, finding 5: the decode of text that isn't UTF-8 is
+            // charged in full first, compute and allocation (up to 3 bytes
+            // per byte each), and done in one pass into a string of that
+            // capacity, with no other scan of the text.
             let s: std::borrow::Cow<'_, str> = match std::str::from_utf8(canonical) {
                 Ok(s) => std::borrow::Cow::Borrowed(s),
                 Err(_) => {
-                    if budget
-                        .charge_alloc(canonical.len().saturating_mul(3))
-                        .is_err()
-                    {
+                    let n = canonical.len().saturating_mul(3);
+                    if budget.charge(n as u64 + 1).is_err() || budget.charge_alloc(n).is_err() {
                         return hooks;
                     }
-                    String::from_utf8_lossy(canonical)
+                    let mut d = String::with_capacity(n);
+                    for chunk in canonical.utf8_chunks() {
+                        d.push_str(chunk.valid());
+                        if !chunk.invalid().is_empty() {
+                            d.push(char::REPLACEMENT_CHARACTER);
+                        }
+                    }
+                    std::borrow::Cow::Owned(d)
                 }
             };
             if budget.charge(s.len() as u64 + 1).is_err() {
@@ -1297,67 +1294,73 @@ fn command_hooks(
             }
         }
     }
-    // per occurrence, in source order at each nesting depth (review 5,
-    // finding 1; review 6, finding 1). The words and facts move in; the
-    // merge a `dev` unit falls back to (additive facts only, no cwds: round
-    // 16) is charged by `push_with` as it is made: the first unit of an
-    // argv is copied, a later one adds only its
-    // new paths (review 6, finding 7; round 10 verification: 240 units of
-    // one argv no longer pay for 240 copies). The argv's key, hashed, is
-    // charged here.
+    // M1-52 round 17: a `dev` unit takes the facts that may remove a hit
+    // only from the exact unit at its origin (`Hooks::by_origin`), never by
+    // argv text and occurrence counts (round 16, finding 1). Each unit:
     //
-    // Round 12, finding 2, and round 13, finding 2: a unit P1 stripped §4
-    // wrappers from is keyed only by its argv as written, the wrapper words
-    // first, with hooks for those words (their quoting and `~` reading, no
-    // paths) so positions line up (`same_as` moved with them). `dev` looks a
-    // unit it unwraps up by that argv first (`lookup_argv`). One key per
-    // unit keeps the per-occurrence counts one to one (`command echo hi <
-    // f; cd sub && echo hi > f`). The words move; the longer lists are
-    // charged first, and reserved exactly (round 14, finding 3).
+    // - merges into `Hooks::by_eff`, by its effective argv (`same_as` as P1
+    //   made it), only the facts that add hard denies (`WordHook::additive`:
+    //   P2's paths for each word and `same_as`) and its cwds (finding 2:
+    //   `find -delete`'s implicit `.`), for a `dev` unit no exact unit is
+    //   matched to. `push_with` charges what it copies: the first unit of an
+    //   argv is copied, a later one adds only its new paths (review 6,
+    //   finding 7; round 10 verification). The key is hashed (charged) at
+    //   each lookup and copied (charged) only when new.
+    // - with an origin, moves in whole to `Hooks::by_origin`: its argv as
+    //   written, the §4 wrapper words P1 stripped first (round 12, finding
+    //   2), with hooks for those (their quoting and `~` reading, no paths)
+    //   so positions line up (`same_as` moved with them). The longer lists
+    //   are charged first and reserved exactly (round 14, finding 3).
     //
-    // Round 14, finding 1: such a unit's facts by its effective argv also go
-    // to a separate map (`Hooks::wrapped_by_eff`, `same_as` as P1 made it),
-    // a charged copy, for a unit `dev` unwraps whose whole argv `dev` spells
-    // otherwise (`"/usr/\<newline>bin/env" dd of=devlink`). `Hooks::units`
-    // keeps one key per unit. Round 15: only for a unit with a wrapper word
-    // `dev` may spell otherwise (finding 2), and only the facts that add
-    // hard denies (finding 1): P2's paths for each word (`canonical`,
-    // `matches`, `value_of`, `value_flag`) and `same_as`, never a reading
-    // that removes one (`quoted`, `tilde_literal`, `non_path`, `expanded`
-    // stay at their defaults), and no cwds: a borrowed cwd would resolve
-    // the borrowing unit's own words and redirects in another unit's
-    // folder (`'2'>sda` read at `/dev`), a hit no fact of it supports.
-    for ((((argv, words), depth), paths), (pre, pre_hooks, spelled_otherwise)) in
-        built.into_iter().zip(depths).zip(unit_paths).zip(wrapped)
+    // `Hooks::wrapped_by_eff` and its `spelled_otherwise` gate (rounds 14
+    // and 15) are gone: a unit whose wrapper words `dev` spells otherwise
+    // is matched by origin and effective argv (`deny::exact_view`), and any
+    // other borrows only additive facts.
+    let mut clashed: HashSet<crate::policy::model::UnitOrigin> = HashSet::new();
+    for ((((argv, words), paths), origin), (pre, pre_hooks)) in built
+        .into_iter()
+        .zip(unit_paths)
+        .zip(unit_origins)
+        .zip(wrapped)
     {
-        let (argv, words) = if pre.is_empty() {
+        let key: usize = argv.iter().map(|s| s.len() + 1).sum();
+        if budget.charge(key as u64 + 1).is_err() {
+            return hooks;
+        }
+        if !hooks.by_eff.contains_key(argv.as_slice()) {
+            // the insert's hashing and the key's copy
+            if budget
+                .charge(key as u64 + 1)
+                .and_then(|()| {
+                    budget.charge_alloc(key + argv.len() * std::mem::size_of::<String>() + 96)
+                })
+                .is_err()
+            {
+                return hooks;
+            }
+            hooks.by_eff.insert(argv.clone(), dev::UnitHooks::default());
+        }
+        let Some(merge) = hooks.by_eff.get_mut(argv.as_slice()) else {
+            return hooks;
+        };
+        if !merge.push_with(&words, &paths, budget) {
+            return hooks;
+        }
+        let Some(origin) = origin else {
+            continue;
+        };
+        let n = pre.len();
+        // the entry, and its key's hashing (a fixed-size key)
+        if budget
+            .charge(16)
+            .and_then(|()| budget.charge_alloc(std::mem::size_of::<dev::ExactUnit>() + 48))
+            .is_err()
+        {
+            return hooks;
+        }
+        let (full, full_words) = if n == 0 {
             (argv, words)
         } else {
-            if spelled_otherwise {
-                let key: usize = argv.iter().map(|s| s.len() + 1).sum();
-                let copy = key
-                    + argv.len() * std::mem::size_of::<String>()
-                    + words.len() * std::mem::size_of::<dev::WordHook>()
-                    + words.iter().map(dev::WordHook::deep_bytes).sum::<usize>();
-                if budget
-                    .charge((key + copy) as u64 + 1)
-                    .and_then(|()| budget.charge_alloc(copy + 64))
-                    .is_err()
-                {
-                    return hooks;
-                }
-                let additive: Vec<dev::WordHook> =
-                    words.iter().map(dev::WordHook::additive).collect();
-                if !hooks
-                    .wrapped_by_eff
-                    .entry(argv.clone())
-                    .or_default()
-                    .push_with(depth, additive, dev::UnitPaths::default(), budget)
-                {
-                    return hooks;
-                }
-            }
-            let n = pre.len();
             if budget
                 .charge((n + argv.len()) as u64 + 1)
                 .and_then(|()| {
@@ -1382,19 +1385,27 @@ fn command_hooks(
             }));
             (full, full_words)
         };
-        let key: usize = argv.iter().map(|s| s.len() + 1).sum();
-        if budget
-            .charge(key as u64 + 1)
-            .and_then(|()| budget.charge_alloc(64))
-            .is_err()
-            || !hooks
-                .units
-                .entry(argv)
-                .or_default()
-                .push_with(depth, words, paths, budget)
-        {
-            return hooks;
+        // two units at one origin can't be told apart: neither is matched
+        // (none is expected: two commands never start at one byte)
+        if clashed.contains(&origin) {
+            continue;
         }
+        if hooks.by_origin.remove(&origin).is_some() {
+            if budget.charge_alloc(48).is_err() {
+                return hooks;
+            }
+            clashed.insert(origin);
+            continue;
+        }
+        hooks.by_origin.insert(
+            origin,
+            dev::ExactUnit {
+                argv: full,
+                pre: n,
+                words: full_words,
+                paths,
+            },
+        );
     }
     hooks
 }

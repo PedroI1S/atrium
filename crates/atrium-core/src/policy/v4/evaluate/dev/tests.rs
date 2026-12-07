@@ -5,7 +5,35 @@
 use atrium_protocol::agent::ToolKind;
 
 use super::*;
-use crate::policy::model::{ComputeBudget, FoldRules, PartOutcome, ProtectedSet};
+use crate::policy::model::{ComputeBudget, FoldRules, PartOutcome, ProtectedSet, UnitOrigin};
+
+/// The exact model's facts for the unit of the top-level `line` whose first
+/// word starts at byte `at` (round 17: matched by origin), its argv as text,
+/// one hook per word.
+fn exact_at(h: &mut Hooks, line: &str, at: usize, argv: &[&str], words: Vec<WordHook>) {
+    exact_with(h, line, at, argv, words, deny::UnitPaths::default());
+}
+
+/// `exact_at`, with the unit's facts as a whole.
+fn exact_with(
+    h: &mut Hooks,
+    line: &str,
+    at: usize,
+    argv: &[&str],
+    words: Vec<WordHook>,
+    paths: deny::UnitPaths,
+) {
+    let origin = UnitOrigin::ROOT.nest(at, line.len()).expect("origin");
+    h.by_origin.insert(
+        origin,
+        deny::ExactUnit {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            pre: 0,
+            words,
+            paths,
+        },
+    );
+}
 
 fn protected() -> ProtectedSet {
     ProtectedSet {
@@ -213,13 +241,11 @@ fn hooks_drop_non_path_operands_and_quoted_globs() {
         );
         out.len()
     };
-    // the exact model's facts for one unit: its argv as text, one per word
-    let unit = |argv: &[&str], words: Vec<WordHook>| {
+    // the exact model's facts for the first unit of `line`: its argv as
+    // text, one per word (round 17: by origin, so per line)
+    let unit = |line: &str, argv: &[&str], words: Vec<WordHook>| {
         let mut h = Hooks::default();
-        h.units
-            .entry(argv.iter().map(|s| s.to_string()).collect())
-            .or_default()
-            .push(0, words);
+        exact_at(&mut h, line, 0, argv, words);
         h
     };
     // per byte: `1` written quoted or escaped, `0` unquoted
@@ -234,68 +260,187 @@ fn hooks_drop_non_path_operands_and_quoted_globs() {
     };
     let hooks = Hooks::default();
     assert_eq!(run("grep .npmrc README.md", &hooks), 1, "dev's reading");
+    let line = "grep .npmrc README.md";
     let hooks = unit(
+        line,
         &["grep", ".npmrc", "README.md"],
         vec![plain(), pattern(), plain()],
     );
-    assert_eq!(run("grep .npmrc README.md", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
     assert_eq!(run("cat .npmrc", &hooks), 1, "only grep's pattern");
     // per unit (review 4, finding 3): `cat`'s `.npmrc` in `proj` is not
     // `grep`'s pattern, and neither reads `~/.npmrc`
-    assert_eq!(
-        run("grep .npmrc README.md; cd proj && cat .npmrc", &hooks),
-        0
-    );
-    // a value attached to a flag P3 knows (review 4, finding 4)
+    let line = "grep .npmrc README.md; cd proj && cat .npmrc";
     let hooks = unit(
+        line,
+        &["grep", ".npmrc", "README.md"],
+        vec![plain(), pattern(), plain()],
+    );
+    assert_eq!(run(line, &hooks), 0);
+    // a value attached to a flag P3 knows (review 4, finding 4)
+    let line = "grep -e.npmrc README.md";
+    let hooks = unit(
+        line,
         &["grep", "-e.npmrc", "README.md"],
         vec![plain(), pattern(), plain()],
     );
-    assert_eq!(run("grep -e.npmrc README.md", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
+    let line = "grep --regexp=.npmrc README.md";
     let hooks = unit(
+        line,
         &["grep", "--regexp=.npmrc", "README.md"],
         vec![plain(), pattern(), plain()],
     );
-    assert_eq!(run("grep --regexp=.npmrc README.md", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
     let hooks = Hooks::default();
     assert_eq!(run("grep -e.npmrc README.md", &hooks), 1, "dev's reading");
     // §3 provenance per byte (review 4, finding 5)
     assert_eq!(run("cat '.npmr?'", &hooks), 1, "dev read the glob");
-    let hooks = unit(&["cat", ".npmr?"], vec![plain(), quoted("111111")]);
-    assert_eq!(run("cat '.npmr?'", &hooks), 0);
+    let line = "cat '.npmr?'";
+    let hooks = unit(line, &["cat", ".npmr?"], vec![plain(), quoted("111111")]);
+    assert_eq!(run(line, &hooks), 0);
     let hooks = Hooks::default();
     assert_eq!(run("cat '.npmr?'*", &hooks), 1, "dev read the glob");
-    let hooks = unit(&["cat", ".npmr?*"], vec![plain(), quoted("1111110")]);
-    assert_eq!(run("cat '.npmr?'*", &hooks), 0);
+    let line = "cat '.npmr?'*";
+    let hooks = unit(line, &["cat", ".npmr?*"], vec![plain(), quoted("1111110")]);
+    assert_eq!(run(line, &hooks), 0);
     // the other way round: the `?` matches, the `*` must be there
-    let hooks = unit(&["cat", ".npm?c*"], vec![plain(), quoted("0000001")]);
-    assert_eq!(run("cat .npm?c'*'", &hooks), 0, "names `.npmXc*` only");
+    let line = "cat .npm?c'*'";
+    let hooks = unit(line, &["cat", ".npm?c*"], vec![plain(), quoted("0000001")]);
+    assert_eq!(run(line, &hooks), 0, "names `.npmXc*` only");
     // review 5, finding 2: an escaped `-` in a class is a member, not a
     // range (`[a\-z]` is `a`, `-` or `z`)
     let hooks = Hooks::default();
     assert_eq!(run("cat .npmr[a-z]", &hooks), 1, "a range");
-    let hooks = unit(&["cat", ".npmr[a-z]"], vec![plain(), quoted("0000000100")]);
-    assert_eq!(run("cat .npmr[a\\-z]", &hooks), 0);
-    let hooks = unit(&["cat", ".npmr[a-z]"], vec![plain(), quoted("0000000000")]);
-    assert_eq!(run("cat .npmr[a-z]", &hooks), 1, "unquoted: still a range");
+    let line = "cat .npmr[a\\-z]";
+    let hooks = unit(
+        line,
+        &["cat", ".npmr[a-z]"],
+        vec![plain(), quoted("0000000100")],
+    );
+    assert_eq!(run(line, &hooks), 0);
+    let line = "cat .npmr[a-z]";
+    let hooks = unit(
+        line,
+        &["cat", ".npmr[a-z]"],
+        vec![plain(), quoted("0000000000")],
+    );
+    assert_eq!(run(line, &hooks), 1, "unquoted: still a range");
     // review 5, finding 3: a value read out of `key=value` keeps the
     // quoting of its bytes
+    let line = "dd if='.npmr?' of=/dev/null";
     let hooks = unit(
+        line,
         &["dd", "if=.npmr?", "of=/dev/null"],
         vec![plain(), quoted("000111111"), plain()],
     );
-    assert_eq!(run("dd if='.npmr?' of=/dev/null", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
+    let line = "dd if=.npmr? of=/dev/null";
     let hooks = unit(
+        line,
         &["dd", "if=.npmr?", "of=/dev/null"],
         vec![plain(), quoted("000000000"), plain()],
     );
-    assert_eq!(run("dd if=.npmr? of=/dev/null", &hooks), 1, "unquoted");
+    assert_eq!(run(line, &hooks), 1, "unquoted");
     // and so does an attached path-option value
+    let line = "grep -f'.npmr?' x";
     let hooks = unit(
+        line,
         &["grep", "-f.npmr?", "x"],
         vec![plain(), quoted("00111111"), plain()],
     );
-    assert_eq!(run("grep -f'.npmr?' x", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
+}
+
+/// Round 17 (Neon round 16, finding 1): two `dev` units with the same argv
+/// but different origins never share the facts that remove a hit. The
+/// exact model's reading of the first `cat` (its `?` quoted) doesn't reach
+/// the second, nor one no exact unit is at (`eval`'s text).
+#[test]
+fn origins_keep_subtractive_facts_apart() {
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.len()
+    };
+    // the `?` of `~/.npmr?` written quoted: a literal name, no `.npmrc`
+    let quoted = || WordHook {
+        quoted: vec![true; 8],
+        ..WordHook::default()
+    };
+    let argv = ["cat", "~/.npmr?"];
+    let one = "cat '~/.npmr?'";
+    let mut hooks = Hooks::default();
+    exact_at(
+        &mut hooks,
+        one,
+        0,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    assert_eq!(run(one, &hooks), 0, "its own exact unit");
+    // a second `cat` with the same argv, at byte 16, has no exact unit: it
+    // keeps dev's reading (a glob in home)
+    let two = "cat '~/.npmr?'; cat ~/.npmr?";
+    let mut hooks = Hooks::default();
+    exact_at(
+        &mut hooks,
+        two,
+        0,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    assert_ne!(run(two, &hooks), 0, "the first's reading isn't lent");
+    // each at its own origin reads its own
+    exact_at(
+        &mut hooks,
+        two,
+        16,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    assert_eq!(run(two, &hooks), 0, "the second's own exact unit");
+    // the same origin in another text (another length) is another unit
+    let mut hooks = Hooks::default();
+    exact_at(
+        &mut hooks,
+        one,
+        0,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    exact_at(
+        &mut hooks,
+        one,
+        16,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    assert_ne!(run(two, &hooks), 0);
+    // the reading lent by text alone (the additive merge) removes nothing
+    let mut hooks = Hooks::default();
+    let mut m = budget();
+    let merged = hooks
+        .by_eff
+        .entry(argv.iter().map(|s| s.to_string()).collect())
+        .or_default();
+    assert!(merged.push_with(
+        &[WordHook::default(), quoted()],
+        &deny::UnitPaths::default(),
+        &mut m,
+    ));
+    assert!(merged.merged.iter().all(|h| h.quoted.is_empty()));
+    assert_ne!(run(one, &hooks), 0, "dev's reading");
 }
 
 /// Review 5, finding 1: two units with the same cooked argv keep their own
@@ -321,20 +466,43 @@ fn hooks_are_per_occurrence() {
         quoted: flags.bytes().map(|b| b == b'1').collect(),
         ..WordHook::default()
     };
-    let argv: Vec<String> = vec!["cat".into(), ".npmr?".into()];
+    let argv = ["cat", ".npmr?"];
     let line = "cat '.npmr?'; cd proj && cat .npmr?";
-    // first `cat` quoted (a literal name), second unquoted (a glob, in proj)
+    // first `cat` quoted (a literal name), second unquoted (a glob, in
+    // proj), each by its origin (round 17)
     let mut hooks = Hooks::default();
-    let u = hooks.units.entry(argv.clone()).or_default();
-    u.push(0, vec![WordHook::default(), word("111111")]);
-    u.push(0, vec![WordHook::default(), word("000000")]);
+    exact_at(
+        &mut hooks,
+        line,
+        0,
+        &argv,
+        vec![WordHook::default(), word("111111")],
+    );
+    exact_at(
+        &mut hooks,
+        line,
+        25,
+        &argv,
+        vec![WordHook::default(), word("000000")],
+    );
     assert_eq!(run(line, &hooks), 0);
     // home's `.npmrc` through the unquoted one, from home
     let line = "cat .npmr?; cd proj && cat '.npmr?'";
     let mut hooks = Hooks::default();
-    let u = hooks.units.entry(argv).or_default();
-    u.push(0, vec![WordHook::default(), word("000000")]);
-    u.push(0, vec![WordHook::default(), word("111111")]);
+    exact_at(
+        &mut hooks,
+        line,
+        0,
+        &argv,
+        vec![WordHook::default(), word("000000")],
+    );
+    exact_at(
+        &mut hooks,
+        line,
+        23,
+        &argv,
+        vec![WordHook::default(), word("111111")],
+    );
     assert_eq!(run(line, &hooks), 1);
 }
 
@@ -360,24 +528,20 @@ fn glob_tree_hits_need_established_matches() {
     let line = "cat ~/.local/sh?re/atrium/missing";
     assert_eq!(run(line, &Hooks::default()), 0);
     let mut hooks = Hooks::default();
-    hooks
-        .units
-        .entry(vec![
-            "cat".to_string(),
-            "~/.local/sh?re/atrium/missing".to_string(),
-        ])
-        .or_default()
-        .push(
-            0,
-            vec![
-                WordHook::default(),
-                WordHook {
-                    matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
-                    expanded: true,
-                    ..WordHook::default()
-                },
-            ],
-        );
+    exact_at(
+        &mut hooks,
+        line,
+        0,
+        &["cat", "~/.local/sh?re/atrium/missing"],
+        vec![
+            WordHook::default(),
+            WordHook {
+                matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
+                expanded: true,
+                ..WordHook::default()
+            },
+        ],
+    );
     assert_eq!(run(line, &hooks), 1);
 }
 
@@ -643,22 +807,22 @@ fn a_quoted_bracket_class_does_not_reach_a_protected_path_with_brackets() {
             })
             .collect::<Vec<_>>()
     };
+    let line = "cat /h/u/vault[a']'']']";
     let mut hooks = Hooks::default();
-    hooks
-        .units
-        .entry(vec!["cat".into(), "/h/u/vault[a]]]".into()])
-        .or_default()
-        .push(
-            0,
-            vec![
-                WordHook::default(),
-                WordHook {
-                    quoted: "000000000000110".bytes().map(|b| b == b'1').collect(),
-                    ..WordHook::default()
-                },
-            ],
-        );
-    assert!(run("cat /h/u/vault[a']'']']", &hooks).is_empty());
+    exact_at(
+        &mut hooks,
+        line,
+        0,
+        &["cat", "/h/u/vault[a]]]"],
+        vec![
+            WordHook::default(),
+            WordHook {
+                quoted: "000000000000110".bytes().map(|b| b == b'1').collect(),
+                ..WordHook::default()
+            },
+        ],
+    );
+    assert!(run(line, &hooks).is_empty());
     // the folder itself, written plainly, is still a hit
     assert_eq!(
         run("cat /h/u/vault]a]", &Hooks::default()),
@@ -666,18 +830,23 @@ fn a_quoted_bracket_class_does_not_reach_a_protected_path_with_brackets() {
     );
 }
 
-/// Review 7, finding 3: finding the k-th of many identical units at one
-/// level is constant work, so the charge grows linearly with the units.
+/// Review 7, finding 3: finding the exact unit of each of many identical
+/// units is constant work (round 17: by origin), so the charge grows
+/// linearly with the units.
 #[test]
 fn occurrence_lookup_is_indexed() {
     let used = |n: usize| {
-        let argv: Vec<String> = vec!["cat".into(), "x".into()];
-        let mut hooks = Hooks::default();
-        let u = hooks.units.entry(argv).or_default();
-        for _ in 0..n {
-            u.push(0, vec![WordHook::default(), WordHook::default()]);
-        }
         let line = vec!["cat x"; n].join("; ");
+        let mut hooks = Hooks::default();
+        for k in 0..n {
+            exact_at(
+                &mut hooks,
+                &line,
+                7 * k,
+                &["cat", "x"],
+                vec![WordHook::default(), WordHook::default()],
+            );
+        }
         let mut m = budget();
         let before = m.remaining_units();
         let mut out = vec![];
@@ -803,7 +972,7 @@ fn m1_52_r10_merging_identical_units_is_linear() {
         let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
         for _ in 0..n {
             let (words, paths) = unit();
-            assert!(hooks.push_with(0, words, paths, &mut m));
+            assert!(hooks.push_with(&words, &paths, &mut m));
         }
         (
             units - m.remaining_units(),
@@ -847,8 +1016,14 @@ fn m1_52_r16_the_merge_holds_only_additive_facts() {
         for _ in 0..n {
             let mut paths = UnitPaths::default();
             paths.cwds.insert(p("/"));
-            assert!(hooks.push_with(0, vec![word()], paths, &mut m));
+            assert!(hooks.push_with(&[word()], &paths, &mut m));
         }
+        // round 17, finding 2: the cwds are additive, and merged
+        assert_eq!(
+            hooks.merged_paths.cwds.iter().collect::<Vec<_>>(),
+            vec![&p("/")],
+            "{n}"
+        );
         let h = &hooks.merged[0];
         assert!(!h.non_path && !h.expanded && !h.tilde_literal, "{n}: {h:?}");
         assert!(h.quoted.is_empty(), "{n}: {h:?}");

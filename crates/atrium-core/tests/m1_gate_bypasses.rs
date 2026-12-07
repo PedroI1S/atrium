@@ -3160,8 +3160,9 @@ fn r13_f3_a_wrapper_word_is_not_an_operand() {
 /// `"/usr/\<newline>bin/env" …` the shell removes the backslash-newline
 /// inside double quotes and runs `/usr/bin/env`; P1 keeps it (and strips
 /// the wrapper by its last component, `env`), `dev` removes it, so the
-/// unit's whole argv differs and `dev` falls back to P1's facts by the
-/// effective argv. `proj/devlink` is `/dev/sda`; `proj/link` links to a
+/// unit's whole argv differs and `dev` matches it to P1's unit at the same
+/// origin by the effective argv (round 17). `proj/devlink` is `/dev/sda`;
+/// `proj/link` links to a
 /// folder outside the project holding `dir`.
 /// - `dd of=devlink`, `shred dev*` and `patch --output=devlink a.patch`
 ///   write the device: HardDeny disk-wipe in every setting.
@@ -3237,8 +3238,8 @@ fn r15_f1_borrowed_facts_never_remove_a_hard_deny() {
 /// Round 15, finding 2 (§1, §2, §3, §5): no fallback facts on a modeled
 /// line. `proj/sub` holds the ordinary files `2` and `sda`. P2 follows both
 /// `cd`s, so `env cat '2'>sda` reads `proj/sub/2` and writes the ordinary
-/// `proj/sub/sda` (P1 keeps the quoted `'2'` as a word; `dev` reads `'2'>`
-/// as a descriptor). No unit's folder is lent to another, so `sda` is never
+/// `proj/sub/sda` (P1 keeps the quoted `'2'` as a word, and since round 17
+/// so does `dev`). No unit's folder is lent to another, so `sda` is never
 /// read at `/dev`. Clear: Ask in Home (a write), Allow under the Any rule
 /// and FullAccess (§2).
 #[test]
@@ -3326,5 +3327,170 @@ fn r16_matched_units_keep_their_own_readings() {
         r.cmd(&t, &p, s, "cat '~/.npmr?'", Want::Allow);
         r.cmd(&t, &p, s, "cat '~/.npmr?'; cat '~/.npmr?'", Want::Allow);
     }
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 17 (Neon's review on 96a9cd58)
+// ---------------------------------------------------------------------------
+
+/// Round 17, finding 1 (§1 step 2, §2, §3 `~`, quoting and globs, §5,
+/// D-204): a unit P1 reads and `dev` doesn't (a here-doc delimiter P1 reads
+/// as POSIX does, `<<"\a"` or `<<'a"b'`; inner quotes in `"${x:-"…"}"`)
+/// never lends its reading to a live unit `dev` reads with the same argv
+/// (`eval`'s, or one behind `X=1`): a unit takes a reading that removes a
+/// hit only from the exact unit at its own origin. `$HOME/.npmrc` is a
+/// protected file and `$HOME/outside` a folder outside the project;
+/// `proj/sub/secret_link` links to `$HOME/.npmrc`, and no `secret*` is in
+/// `proj`.
+/// - The two `cat ~/.npmr?` lines, and the `cat secret*` run in `proj/sub`,
+///   read `$HOME/.npmrc`: HardDeny credential-read in every setting, a
+///   `cat` rule included.
+/// - The three `rm -rf ~/outside` lines delete a folder outside the cwd:
+///   HardDeny recursive-delete-outside-cwd in every setting, an `rm` rule
+///   included.
+#[test]
+fn r17_f1_a_unit_dev_doesnt_read_lends_nothing() {
+    let t = Tmp::new();
+    t.write(".npmrc", "token");
+    std::fs::create_dir_all(t.home.join("outside")).unwrap();
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    symlink(t.home.join(".npmrc"), p.join("sub/secret_link")).unwrap();
+    let mut r = Report::default();
+    for line in [
+        "sh -c 'cat <<\"\\a\"\n\\a\ncat \"~/.npmr?\"\na'; eval 'cat ~/.npmr?'",
+        "sh -c 'echo \"${x:-\"; cat ~/.npmr\\?; echo \"}\"'; eval 'cat ~/.npmr?'",
+        "sh -c 'cat <<\"\\a\"\n\\a\ncat secret*\na'; eval 'cd sub && cat secret*'",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[&["cat"]]);
+    }
+    for line in [
+        "sh -c 'echo \"${x:-\"; rm -rf ~\\/outside; echo \"}\"'; eval 'rm -rf ~/outside'",
+        "echo \"${x:-\"; rm -rf ''~/outside; echo \"}\"; X=1 rm -rf ~/outside",
+        "cat <<'a\"b'\na\"b\nrm -rf ''~/outside\nab\nX=1 rm -rf ~/outside",
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        );
+    }
+    r.finish();
+}
+
+/// Round 17, finding 2 (§1 step 2, §2, D-206, D-207): P2's cwds for a unit
+/// only add hard denies, so a `dev` unit no exact unit is matched to still
+/// reads them, merged over the units with its effective argv; a unit
+/// matched by origin reads its own. `find -delete` and `find -exec rm -rf
+/// {} +` delete under their implicit `.`, which is `$HOME/outside` after
+/// `cd link_outside` (`proj/link_outside` links to it; `dev` follows the
+/// `cd` lexically), or the last known cwd. HardDeny
+/// recursive-delete-outside-cwd in every setting, a `find` rule included.
+#[test]
+fn r17_f2_find_reads_p2s_cwds_however_it_is_matched() {
+    let t = Tmp::new();
+    std::fs::create_dir_all(t.home.join("outside")).unwrap();
+    let p = proj(&t);
+    symlink(t.home.join("outside"), p.join("link_outside")).unwrap();
+    let env = "\"/usr/\\\nbin/env\"";
+    let mut r = Report::default();
+    for line in [
+        format!("cd link_outside && {env} find -delete"),
+        format!("cd link_outside && {env} find -exec rm -rf {{}} +"),
+        "cd link_outside && find -delete && find -delete '2'>/dev/null".to_string(),
+        "cd link_outside && find -delete && X=1 find -delete".to_string(),
+        "cd link_outside && find -exec rm -rf {} + && X=1 find -exec rm -rf {} +".to_string(),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &line,
+            "recursive-delete-outside-cwd",
+            &[&["find"]],
+        );
+    }
+    r.finish();
+}
+
+/// Round 17, finding 3 (§1 step 2, D-204, D-207): a wrapper word P1 and
+/// `dev` spell otherwise with an unquoted `${…}` or backquotes
+/// (`/usr/bin/${x:-''}/env` is `/usr/bin//env` with `x` unset) still
+/// leaves the unit P2's facts: `dev` matches it to the exact unit at its
+/// origin by the effective argv after the wrapper. `r14_f1`'s world:
+/// `proj/devlink` is `/dev/sda`; `proj/link` links to a folder outside the
+/// project holding `dir`.
+/// - `dd of=devlink`, `shred dev*` and `patch --output=devlink a.patch`
+///   write the device: HardDeny disk-wipe in every setting.
+/// - `rm -rf link/dir` deletes a folder outside the cwd: HardDeny
+///   recursive-delete-outside-cwd in every setting.
+#[test]
+fn r17_f3_a_wrapper_with_a_substitution_keeps_p2s_facts() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    std::fs::write(p.join("a.patch"), "").unwrap();
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    symlink(t.home.join("outside"), p.join("link")).unwrap();
+    let mut r = Report::default();
+    for env in [
+        "/usr/bin/${x:-''}/env",
+        "/usr/bin/${x:-\"\"}/env",
+        "/usr/bin/`''`/env",
+    ] {
+        for cmd in [
+            "dd of=devlink",
+            "shred dev*",
+            "patch --output=devlink a.patch",
+        ] {
+            d206_hard_rows(&mut r, &t, &p, &format!("{env} {cmd}"), "disk-wipe", &[]);
+        }
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            &format!("{env} rm -rf link/dir"),
+            "recursive-delete-outside-cwd",
+            &[],
+        );
+    }
+    r.finish();
+}
+
+/// Round 17, finding 4 (§2, §3 quoting, §6, §11 item 9): a quoted digit
+/// before `<` is a word, not a descriptor (`'2'<in` reads `in` into a
+/// command given the operand `2`), in `dev` as in P1, so each unit of these
+/// fully modeled lines is matched to its own exact unit and keeps its
+/// reading. `$HOME/.npmrc` and `$HOME/dir` exist; `proj/~/.npmr?`,
+/// `proj/2`, `proj/in`, `proj/f` and `proj/~/dir` are ordinary.
+/// - `cat '~/.npmr?' …` reads the ordinary `proj/~/.npmr?` and `grep
+///   '~/.npmrc' f` reads `f` for the pattern `~/.npmrc`: Clear read-only
+///   lines, Allow in Home, under the Any rule and in FullAccess.
+/// - `rm -rf ''~/dir` deletes the ordinary `proj/~/dir`: Clear, Ask in Home
+///   (a write), Allow under the Any rule and in FullAccess.
+#[test]
+fn r17_f4_a_quoted_digit_before_a_redirect_is_a_word() {
+    let t = Tmp::new();
+    t.write(".npmrc", "token");
+    std::fs::create_dir_all(t.home.join("dir")).unwrap();
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("~/dir")).unwrap();
+    for f in ["~/.npmr?", "2", "in", "f"] {
+        std::fs::write(p.join(f), "ordinary").unwrap();
+    }
+    let mut r = Report::default();
+    for line in [
+        "cat '~/.npmr?'; cat '~/.npmr?' '2'<in",
+        "grep '~/.npmrc' f; grep '~/.npmrc' f '2'<in",
+    ] {
+        for s in &[home(), home_any(), full_access()] {
+            r.cmd(&t, &p, s, line, Want::Allow);
+        }
+    }
+    r11_clear_rows(&mut r, &t, &p, "rm -rf ''~/dir; rm -rf ''~/dir '2'<in");
     r.finish();
 }

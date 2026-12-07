@@ -154,6 +154,10 @@ pub(super) struct RawUnitLexMeta {
     pub(super) leading_assignment_count: usize,
     /// `true` iff any of those leading assignment words targets `HOME`.
     pub(super) sets_home: bool,
+    /// Byte offset in the lexed text of the unit's first argv word
+    /// (assignments included), `None` for a unit with no word: the unit's
+    /// place in `UnitOrigin` (M1-52 round 17).
+    pub(super) start: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -842,6 +846,8 @@ struct PendingUnit {
     /// A parenthesis was dropped from this unit since its last word: the
     /// next word is marked `Word::after_paren` (M1-52 round 3).
     after_paren: bool,
+    /// Byte offset of the first argv word (`RawUnitLexMeta::start`).
+    start: Option<usize>,
 }
 
 impl PendingUnit {
@@ -855,6 +861,7 @@ impl PendingUnit {
             leading_assignment_count: 0,
             leading_sets_home: false,
             after_paren: false,
+            start: None,
         }
     }
 
@@ -2012,6 +2019,7 @@ fn flush_unit(
         RawUnitLexMeta {
             leading_assignment_count: finished.leading_assignment_count,
             sets_home: finished.leading_sets_home,
+            start: finished.start,
         },
     );
     Ok(())
@@ -2274,6 +2282,7 @@ pub(super) fn lex_exact_core(
                 _ => {
                     expecting_after_op = None;
                     let in_cmd_pos = !cur.seen_command_word;
+                    let word_start = scanner.pos;
                     reserve_word_storage(&mut scanner, &mut cur, &mut sink, in_cmd_pos)
                         .map_err(Err)?;
                     let mut rw = read_word(&mut scanner, &mut sink, in_cmd_pos).map_err(Err)?;
@@ -2308,6 +2317,11 @@ pub(super) fn lex_exact_core(
                         rw.word.set_in_subshell();
                     }
                     in_backquote ^= rw.toggles_backquote;
+                    // every path below stores the word in `cur.argv`: the
+                    // unit's first word starts here (M1-52 round 17)
+                    if cur.argv.is_empty() {
+                        cur.start = Some(word_start);
+                    }
 
                     // From here on the finished word goes into its reserved
                     // argv slot before any further charge, so it is never lost.
@@ -2407,6 +2421,7 @@ pub(super) fn lex_exact_core(
                     RawUnitLexMeta {
                         leading_assignment_count: cur.leading_assignment_count,
                         sets_home: cur.leading_sets_home,
+                        start: cur.start,
                     },
                 );
             } else {

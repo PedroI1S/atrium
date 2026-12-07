@@ -23,7 +23,7 @@ use std::rc::Rc;
 use crate::policy::limits;
 use crate::policy::model::{
     BestEffortRecord, BestEffortRedirectKind, BestEffortUnit, Cap, ComputeBudget, Exhausted,
-    FoldRules, PartOutcome, PipelineId,
+    FoldRules, PartOutcome, PipelineId, UnitOrigin,
 };
 use crate::policy::tools::{ToolRowKind, ToolSpec};
 
@@ -178,7 +178,15 @@ pub(crate) fn lex_best_effort_into(
         let start_alloc_rem = budget.remaining_alloc_bytes();
         let start_rec_len = record.units.len();
         let start_pipe_id = state.next_pipe_id;
-        lex_one_text(text, 0, false, record, &mut state, budget)?;
+        lex_one_text(
+            text,
+            0,
+            false,
+            Some(UnitOrigin::ROOT),
+            record,
+            &mut state,
+            budget,
+        )?;
         let pipe_count = state.next_pipe_id.saturating_sub(start_pipe_id);
 
         // Optional memo insertion: charge sizing, the complete clone, the key,
@@ -277,6 +285,9 @@ struct BeBuilder {
     subs: Vec<String>,
     pipeline_id: Option<PipelineId>,
     piped: bool,
+    /// Byte offset in the text of the first word that is not part of a
+    /// redirect, assignments included (`UnitOrigin`, M1-52 round 17).
+    start: Option<usize>,
 }
 
 impl BeBuilder {
@@ -288,6 +299,7 @@ impl BeBuilder {
             subs: Vec::new(),
             pipeline_id,
             piped,
+            start: None,
         }
     }
 
@@ -679,16 +691,22 @@ fn push_converted(
             piped: b.piped,
             depth,
             derived,
+            // (recovery after exhaustion: no exact facts are needed)
+            origin: None,
         },
     );
     Ok(())
 }
 
+/// `origin_base` is the origin of the shell unit whose `-c` script `text`
+/// is (`UnitOrigin::ROOT` for the line), or `None` for any other text: its
+/// units' `BestEffortUnit::origin` (M1-52 round 17).
 #[allow(clippy::too_many_lines)]
 fn lex_one_text(
     text: &str,
     depth: u8,
     derived: bool,
+    origin_base: Option<UnitOrigin>,
     record: &mut BestEffortRecord,
     state: &mut BeState,
     budget: &mut ComputeBudget,
@@ -1192,6 +1210,9 @@ fn lex_one_text(
                             push_reserved(&mut bodies, (raw_units.len(), word.s));
                         }
                         None => {
+                            if cur.start.is_none() {
+                                cur.start = Some(start_i);
+                            }
                             if assignment_candidate && let Some(eq) = assign_eq {
                                 // The split's copy of the value was pre-paid
                                 // byte by byte while the word was scanned.
@@ -1240,7 +1261,8 @@ fn lex_one_text(
                 return Err(PartOutcome::Exhausted(e.reason));
             }
         };
-    let mut deferred_payloads: Vec<(u8, String)> = Vec::new();
+    // (depth, text, the origin its units nest in: `lex_one_text`)
+    let mut deferred_payloads: Vec<(u8, String, Option<UnitOrigin>)> = Vec::new();
     let mut pipeline_units: Vec<(PipelineId, usize)> = Vec::new();
     let mut raw_iter = raw_units.into_iter();
 
@@ -1336,7 +1358,11 @@ fn lex_one_text(
             subs,
             pipeline_id,
             piped,
+            start,
         } = b;
+        let origin = origin_base
+            .zip(start)
+            .and_then(|(o, s)| o.nest(s, text.len()));
         push_reserved(&mut raw_to_record_idx, unit_idx);
         push_reserved(
             &mut record.units,
@@ -1351,6 +1377,7 @@ fn lex_one_text(
                 piped,
                 depth,
                 derived,
+                origin,
             },
         );
         if let Some(pid) = pipeline_id
@@ -1382,9 +1409,39 @@ fn lex_one_text(
         }
 
         // Recurse on substitutions and extracted code payloads within `MAX_DEPTH`.
+        //
+        // M1-52 round 17: only a shell's own `-c` script (a payload that is
+        // a word of its effective argv, for a unit whose first word is a
+        // shell) nests its units in this unit's origin; a substitution and
+        // any other payload (`eval`, `env -S`, a substitution's output, …)
+        // gives its units none. The shell test and each comparison are
+        // charged first.
         if depth < limits::MAX_DEPTH {
-            for p in subs.into_iter().chain(payloads.into_vec()) {
-                if let Err(e) = vec_push_budgeted(&mut deferred_payloads, (depth + 1, p), budget) {
+            let (shell, eff_bytes) = {
+                let eff = &record.units[unit_idx].effective_argv;
+                let shell = match (origin, eff.first()) {
+                    (Some(_), Some(first)) => is_be_shell(first, budget),
+                    _ => Ok(false),
+                };
+                (shell, eff.iter().map(|w| w.len() + 1).sum::<usize>() as u64)
+            };
+            let shell = match shell {
+                Ok(s) => s,
+                Err(e) => {
+                    flush_builders_raw(raw_iter, depth, derived, record)?;
+                    return Err(PartOutcome::Exhausted(e.reason));
+                }
+            };
+            let subs = subs.into_iter().map(|p| (p, false));
+            for (p, payload) in subs.chain(payloads.into_vec().into_iter().map(|p| (p, true))) {
+                let script = payload && shell && {
+                    let eff = &record.units[unit_idx].effective_argv;
+                    budget.charge(eff_bytes + 1).is_ok() && eff.contains(&p)
+                };
+                let base = if script { origin } else { None };
+                if let Err(e) =
+                    vec_push_budgeted(&mut deferred_payloads, (depth + 1, p, base), budget)
+                {
                     flush_builders_raw(raw_iter, depth, derived, record)?;
                     return Err(PartOutcome::Exhausted(e.reason));
                 }
@@ -1409,7 +1466,8 @@ fn lex_one_text(
         if is_crontab && depth < limits::MAX_DEPTH {
             let cmds = crontab_commands_budgeted(&body, budget).map_err(ex)?;
             if !cmds.is_empty() {
-                vec_push_budgeted(&mut deferred_payloads, (depth + 1, cmds), budget).map_err(ex)?;
+                vec_push_budgeted(&mut deferred_payloads, (depth + 1, cmds, None), budget)
+                    .map_err(ex)?;
             }
         }
         let feeds_code = match owner_unit {
@@ -1429,7 +1487,8 @@ fn lex_one_text(
             }
         };
         if feeds_code && depth < limits::MAX_DEPTH {
-            vec_push_budgeted(&mut deferred_payloads, (depth + 1, body), budget).map_err(ex)?;
+            vec_push_budgeted(&mut deferred_payloads, (depth + 1, body, None), budget)
+                .map_err(ex)?;
         }
     }
 
@@ -1475,12 +1534,16 @@ fn lex_one_text(
                     if is_crontab && depth < limits::MAX_DEPTH {
                         let cmds = crontab_commands_budgeted(&t, budget).map_err(ex)?;
                         if !cmds.is_empty() {
-                            vec_push_budgeted(&mut deferred_payloads, (depth + 1, cmds), budget)
-                                .map_err(ex)?;
+                            vec_push_budgeted(
+                                &mut deferred_payloads,
+                                (depth + 1, cmds, None),
+                                budget,
+                            )
+                            .map_err(ex)?;
                         }
                     }
                     if depth < limits::MAX_DEPTH {
-                        vec_push_budgeted(&mut deferred_payloads, (depth + 1, t), budget)
+                        vec_push_budgeted(&mut deferred_payloads, (depth + 1, t, None), budget)
                             .map_err(ex)?;
                     }
                 }
@@ -1490,9 +1553,9 @@ fn lex_one_text(
     }
 
     // Recursively lex deferred payloads within `MAX_DEPTH`.
-    for (payload_depth, payload) in deferred_payloads {
+    for (payload_depth, payload, base) in deferred_payloads {
         if payload_depth <= limits::MAX_DEPTH {
-            lex_one_text(&payload, payload_depth, true, record, state, budget)?;
+            lex_one_text(&payload, payload_depth, true, base, record, state, budget)?;
         }
     }
 
@@ -1743,7 +1806,7 @@ fn process_find_exec_cmds(
     exec_depth: u8,
     keep: usize,
     record: &mut BestEffortRecord,
-    deferred_payloads: &mut Vec<(u8, String)>,
+    deferred_payloads: &mut Vec<(u8, String, Option<UnitOrigin>)>,
     budget: &mut ComputeBudget,
 ) -> Result<(), PartOutcome> {
     let ex = |e: Exhausted| PartOutcome::Exhausted(e.reason);
@@ -1829,6 +1892,7 @@ fn process_find_exec_cmds(
                 piped: false,
                 depth: exec_depth,
                 derived: true,
+                origin: None,
             },
         );
         if let Err(e) = derivation {
@@ -1839,7 +1903,9 @@ fn process_find_exec_cmds(
 
         if exec_depth < limits::MAX_DEPTH {
             for p in exec_payloads.into_vec() {
-                if let Err(e) = vec_push_budgeted(deferred_payloads, (exec_depth + 1, p), budget) {
+                if let Err(e) =
+                    vec_push_budgeted(deferred_payloads, (exec_depth + 1, p, None), budget)
+                {
                     flush_find_execs_raw(nested_find_execs, exec_depth + 1, record)?;
                     flush_find_execs_raw(cmds, exec_depth, record)?;
                     return Err(ex(e));
@@ -1892,6 +1958,7 @@ fn flush_find_execs_raw(
                 piped: false,
                 depth,
                 derived: true,
+                origin: None,
             },
         );
     }
