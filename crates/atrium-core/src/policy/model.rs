@@ -536,6 +536,32 @@ pub(crate) enum BestEffortRedirectKind {
     Dup,
 }
 
+/// Where a word with a literal `~` sits in its unit (M1-52 round 19): an
+/// argv word or a redirect target, by index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TildeAt {
+    Argv(usize),
+    Redirect(usize),
+}
+
+/// How the best-effort pass reads a word whose cooked text starts with a
+/// `~` the shell doesn't expand (M1-52 round 19, D-209). The cooked text
+/// stays `~…`, as quote removal leaves it (an inner shell that reads it
+/// again expands it); only the word's own path reading takes this mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TildeLit {
+    /// A word-initial unquoted `~` whose tilde prefix holds a quote or an
+    /// escape (`~''/x`, `~""/x`, `~\/x`): only `./~…` at the unit's cwd.
+    Literal,
+    /// A `~` after quoting, or quoted itself (`''~/x`, `""~/x`, `\~/x`):
+    /// `./~…` at the unit's cwd as well as the home reading (only adds).
+    Both,
+}
+
+/// The marks of one unit's words, in the order they were read (argv and
+/// redirect indices ascending). Empty when no word has one.
+pub(crate) type TildeMarks = Vec<(TildeAt, TildeLit)>;
+
 /// One unit produced by the tolerant best-effort lexer (contract §2).
 ///
 /// Kept separate from [`CommandUnit`] so the exact model never reads a
@@ -557,6 +583,9 @@ pub(crate) struct BestEffortUnit {
     /// same way; `None` for every other derived unit (`eval`, `| sh`,
     /// substitutions, here-doc bodies, `env -S`, `find -exec`, …).
     pub(crate) origin: Option<UnitOrigin>,
+    /// The words of `raw_argv` and `redirects` with a literal `~` (M1-52
+    /// round 19), by index; empty when none has one.
+    pub(crate) tilde: TildeMarks,
 }
 
 /// Raw text and tolerant-lexer units for the best-effort pass (contract §2).

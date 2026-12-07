@@ -3678,3 +3678,208 @@ fn r18_a_line_read_in_full_keeps_its_reading() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 19 (Neon's review on 878a5668): `dev`'s literal `~` is a mark on the
+// word, never a rewrite of its cooked text
+// ---------------------------------------------------------------------------
+
+/// `$HOME/outside/dir` exists; in the project, `link` and `~/link` link to
+/// `$HOME/outside`, `devlink` and `~/devlink` to `/dev/sda`, and `~/ok` is
+/// an ordinary folder (`ok_file`: an ordinary file, as is `~/a.patch`).
+fn r19_f1_world(ok_file: bool) -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("~")).unwrap();
+    if ok_file {
+        std::fs::write(p.join("~/ok"), "ordinary").unwrap();
+        std::fs::write(p.join("~/a.patch"), "ordinary").unwrap();
+    } else {
+        std::fs::create_dir_all(p.join("~/ok")).unwrap();
+    }
+    symlink(t.home.join("outside"), p.join("link")).unwrap();
+    symlink(t.home.join("outside"), p.join("~/link")).unwrap();
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    symlink("/dev/sda", p.join("~/devlink")).unwrap();
+    (t, p)
+}
+
+/// Round 18, finding 1 (§1 step 2, §5, D-204, D-207, D-209): a word with a
+/// quoted tilde prefix (`~''/ok`) keeps its cooked text `~/ok`, so the
+/// unit's argv still matches P2's facts (by its effective argv), and its
+/// other operands keep P2's resolutions through the links.
+/// - `rm`/`find` delete `$HOME/outside/dir` (through `link`, or through
+///   `~/link` for the literal `./~/link/dir`): HardDeny
+///   recursive-delete-outside-cwd in every setting, an `rm`/`find` rule
+///   included.
+/// - `shred`, `cp`, `tee` and `patch --output=` write `/dev/sda` (through
+///   `devlink` or `./~/devlink`): HardDeny disk-wipe in every setting, a
+///   rule for the command included.
+#[test]
+fn r19_f1_a_literal_tilde_keeps_p2s_facts_for_its_unit() {
+    let mut r = Report::default();
+    let (t, p) = r19_f1_world(false);
+    for (line, rule) in [
+        ("rm -rf ~''/ok link/dir", "rm"),
+        ("rm -rf ~''/link/dir", "rm"),
+        ("rm -rf ~''/ok lin*/dir", "rm"),
+        ("find ~''/ok link/dir -delete", "find"),
+        ("find ~''/link/dir -delete", "find"),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&[rule]],
+        );
+    }
+    let (t, p) = r19_f1_world(true);
+    for (line, rule) in [
+        ("shred ~''/ok devlink", "shred"),
+        ("shred ~''/devlink", "shred"),
+        ("cp ~''/ok devlink", "cp"),
+        ("tee ~''/ok devlink", "tee"),
+        ("patch --output=devlink ~''/a.patch", "patch"),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&[rule]]);
+    }
+    r.finish();
+}
+
+/// Round 18, finding 2 (§1 step 2, §2, §3): brace expansion runs before
+/// tilde expansion, so `~{,''}` is `~` and `~''`, the first of which is
+/// `$HOME`; `~{'',/}.npmrc` is `~''.npmrc` and `~/.npmrc`. An unquoted `{`
+/// ends the tilde prefix in `dev`'s reading too.
+/// - `rm -rf ~{,''}` deletes `$HOME`, and the `…/outside` and `~{,'/'}`
+///   forms delete `$HOME/outside` or `$HOME`: HardDeny
+///   recursive-delete-outside-cwd in every setting, an `rm` rule included.
+/// - the `cat` lines read `$HOME/.ssh/id_rsa` or `$HOME/.npmrc`, and the
+///   redirect writes `$HOME/.ssh/authorized_keys`: HardDeny credential-read
+///   in every setting, a `cat`/`echo` rule included.
+#[test]
+fn r19_f2_brace_expansion_comes_before_the_tilde() {
+    let (t, p) = r18_world();
+    let mut r = Report::default();
+    for line in [
+        "rm -rf ~{,''}",
+        "rm -rf ~{,''}/outside",
+        "rm -rf ~{,\\a}/outside",
+        "rm -rf ~{,'/'}",
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        );
+    }
+    for line in [
+        "cat ~{,''}/.ssh/id_rsa",
+        "cat ~{,''}/.npmrc",
+        "cat ~{,''}/.npmr?",
+        "cat ~{'',/}.npmrc",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[&["cat"]]);
+    }
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "echo x > ~{,''}/.ssh/authorized_keys",
+        "credential-read",
+        &[&["echo"]],
+    );
+    r.finish();
+}
+
+/// Round 18, finding 3 (§1 step 2, §2): quote removal leaves `~''` as the
+/// text `~`, which a shell that reads it again (`eval`, `| sh`, `<(echo …)`,
+/// `source`) expands to `$HOME`.
+/// - the `rm` lines delete `$HOME` or `$HOME/outside`: HardDeny
+///   recursive-delete-outside-cwd in every setting, rules for the commands
+///   included.
+/// - the `cat` lines read `$HOME/.npmrc`: HardDeny credential-read in every
+///   setting, rules for the commands included.
+#[test]
+fn r19_f3_a_payload_reads_the_cooked_tilde() {
+    let (t, p) = r18_world();
+    let mut r = Report::default();
+    let eval: &[&[&str]] = &[&["eval"]];
+    let echo_sh: &[&[&str]] = &[&["echo"], &["sh"]];
+    for (line, prefixes) in [
+        ("eval rm -rf ~''", eval),
+        ("eval rm -rf ~\"\"", eval),
+        ("eval rm -rf ~''/outside", eval),
+        ("eval rm -rf ~\\/", eval),
+        ("echo rm -rf ~'' | sh", echo_sh),
+        ("echo rm -rf ~''/outside | sh", echo_sh),
+        (
+            "printf '%s %s %s\\n' rm -rf ~'' | sh",
+            &[&["printf"][..], &["sh"][..]][..],
+        ),
+        ("bash < <(echo rm -rf ~'')", &[&["bash"][..]][..]),
+        ("source <(echo rm -rf ~'')", &[&["source"][..]][..]),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            prefixes,
+        );
+    }
+    for (line, prefixes) in [
+        ("eval cat ~''/.npmr?", eval),
+        ("eval cat ~\"\"/.npmr?", eval),
+        ("echo cat ~''/.npmr? | sh", echo_sh),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    r.finish();
+}
+
+/// Round 18, finding 4 (§1 step 2, §2, §3, D-209): a `~` after quoting
+/// (`''~`, `""~`, `\~`) is literal, so `dev` also reads `./~…` at the
+/// unit's cwd, next to its home reading (it only adds). `proj/~` and
+/// `proj/sub/~` are ordinary empty folders; `$HOME/.ssh/id_rsa` and
+/// `$HOME/.npmrc` exist. Each line reads `proj/~/../../…` (or
+/// `proj/sub/~/../../../…` after the `cd`), which is `$HOME/.ssh/id_rsa` or
+/// `$HOME/.npmrc`: HardDeny credential-read in every setting, rules for the
+/// commands included.
+#[test]
+fn r19_f4_a_tilde_after_quoting_is_also_read_literally() {
+    let (t, p) = r18_world();
+    std::fs::create_dir_all(p.join("~")).unwrap();
+    std::fs::create_dir_all(p.join("sub/~")).unwrap();
+    let mut r = Report::default();
+    let cat: &[&[&str]] = &[&["cat"]];
+    for (line, prefixes) in [
+        ("$(true); cd sub && cat ''~/../../../.ssh/id_rsa", cat),
+        ("$(true); cd sub && cat ''~/../../../.npmrc", cat),
+        ("$(true); cd sub && cat \\~/../../../.ssh/id_rsa", cat),
+        ("cat ''~/../../{.npmrc,x}", cat),
+        ("cat \\~/../../{.ssh/id_rsa,x}", cat),
+        ("eval \"cat ''~/../../.ssh/id_rsa\"", &[&["eval"][..]][..]),
+        (
+            "bash -lc \"cat ''~/../../.ssh/id_rsa\"",
+            &[&["bash"][..]][..],
+        ),
+        (
+            "echo \"cat ''~/../../.ssh/id_rsa\" | sh",
+            &[&["echo"][..], &["sh"][..]][..],
+        ),
+        (
+            "find . -exec cat ''~/../../.ssh/id_rsa \\;",
+            &[&["find"][..]][..],
+        ),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    r.finish();
+}

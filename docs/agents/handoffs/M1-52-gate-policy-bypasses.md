@@ -1960,3 +1960,88 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 19 rework
+
+Neon's review on `878a5668` (`reviews/M1-52-gate-policy-bypasses-round18.md`) found the D-209 line rule sound. Every finding was in `dev`'s own quoted-tilde reading, which round 18 built by rewriting the cooked word to `./~…`:
+- findings 1, 3 and 5: the rewrite broke the match to P2's facts and corrupted re-parsed payloads, and its growth was not fully charged;
+- finding 2: `{` didn't end the tilde prefix;
+- finding 4 (major): `''~/…`, `""~/…` and `\~/…` were read as home only.
+
+### Mechanism
+
+- **No rewrite.** `dev/shell.rs` and `lex/best_effort.rs` keep the cooked word exactly as quote removal leaves it (`~…`). So `x.eff` matches `Hooks::by_eff`, `by_word` and `eff_hook` again (finding 1). `eval`, `echo|printf … | sh`, `<(echo …)`, `source <(…)`, `at` and `crontab` pass `~…` to the inner lexer, which reads it as home (finding 3). The `insert_str(0, "./")` is gone (finding 5).
+- **A mark per word.** The literal reading is a mark: `model::TildeMarks = Vec<(TildeAt, TildeLit)>`, where `TildeAt` is `Argv(k)` or `Redirect(k)`.
+  - It sits on `shell::Unit::tilde` and `BestEffortUnit::tilde`. It is empty (no allocation) when no word has one.
+  - Each push is charged first: `grow` in `dev`, `vec_push_budgeted` in best_effort, after the word's reserved push, so the word is never lost.
+  - It is copied by `convert`, charged in `unit_bytes`, `convert` and `estimate_unit_bytes`, and compared in `RawUnits::covers`.
+  - Its values:
+    - `TildeLit::Literal`: a word-initial unquoted `~` whose tilde prefix holds a quote or an escape (`~''/x`, `~""/x`, `~\/x`). Only `./~…`.
+    - `TildeLit::Both`: a cooked word starting with a `~` that didn't come through the unquoted word-initial arm (`''~/x`, `""~/x`, `\~/x`, and also `'~'/x`, `"~/x"` and `\<newline>~`). Home plus `./~…`; it only adds.
+  - Here-strings and assignments get no mark.
+- **Where the mark is read**, never for code payloads:
+  - `words::raw_words_of`/`words_of`: each path word carries its argv word's or redirect target's mark (`MarkCursor`, linear), and every brace expansion of it keeps it.
+  - `words::walk`: `resolutions` gives `./word` per cwd (alone for `Literal`, after the home paths for `Both`). Under `fixed_cwd`, a `Literal` word is skipped as cwd-dependent; a `Both` word keeps its home reading.
+  - `words::cd_effect`: a marked `cd` target also moves to `./~…` (alone for `Literal`).
+  - `deny::tilde_readings`: the exact unit's hooks still decide on a line P1 read in full (`UnitFacts::exact` and a hook for the text). Otherwise, and for a text no hook has, it uses `dev`'s own reading (`own_tilde_readings`). That reading comes from a per-unit table built once in `unit_facts` (`own_tilde_map`, charged, only for a unit with marks): `literal` if any word with that text is marked, `home` unless every word with that text is `Literal`.
+  - Through `tilde_readings`, the mark reaches `target_paths_in`, `delete_blocked`, `is_device_in` and the redirect targets. `check` reads it through each use's paths.
+- **`find -exec`** keeps its words' marks. In `dev`, `Unit::eff_marks` maps the marks onto `eff`, and `find_exec_units` slices them for each command, nested finds included. In best_effort, `reading_marks` does the same mapping, and `extract_find_exec_cmds`, `process_find_exec_cmds` and `flush_find_execs_raw` carry `(argv, marks)` (`FindExec`).
+- **Finding 2.** In both lexers an unquoted `{` sets `tilde_open = false`, as an unquoted `/` does. So `~{,''}…` and `~{'',/}.npmrc` keep no mark, and their cooked text is `~{,}…` / `~{,/}.npmrc`.
+  - `words_of` brace-expands them to `~`, `~/.ssh/id_rsa`, `~/.npmrc` and `~/.npmr?`, all home.
+  - `delete_blocked` blocks `~{,}` / `~{,a}/outside` / `~{,/}` as an unknown `~name`.
+  - A quote before the `{` (`~''{a,b}`) still makes every branch literal, as in bash.
+
+### Not by construction
+
+- **The mark is per argv word, by position.** Words that only exist after splitting have no mark: a `key=value` value, a `--flag=value` value, a cluster suffix, a `sed`/`awk` token, an assignment value. None of them can start with a word-initial `~`.
+- **Lookups by text use the union over the unit's words with that text.** In `rm -rf ~ ~''` the text `~` reads both ways, and only adds.
+- **A `find -exec` `{}` replaced by find's roots** reads each root as text in the exec unit, which has no word with that text, so the home reading applies (as before). The `find` unit reads its roots with their marks.
+- **`raw_hit`** (raw text) is unchanged: it still strips quotes. Hits that relied on it in round 18 (`cat ~"/.ssh/id_rsa"`) still do.
+- `dev`'s other `expand_home` users don't read the mark: `cd` targets in `env -C`, `search_glob_hit`, glob escape. They read home, as before round 18.
+- The `grep '~/.npmrc' f` false block is untouched (D-210).
+
+### Tests
+
+- `dev/tests.rs`, **`m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark`**:
+  - `rm -rf ~''/x`, `~""/x` and `~\/x` give argv and eff `["rm","-rf","~/x"]` with `[(Argv(2), Literal)]`.
+  - `echo hi > ~''/x` gives target `~/x` with `[(Redirect(0), Literal)]`.
+  - `cat ''~/x`, `""~/x` and `\~/x` are `Both`.
+  - `~{,''}`, `~{,''}/.npmrc` and `~{'',/}.npmrc` get no mark.
+  - `eval rm -rf ~''` gives a payload unit `rm -rf ~` with no mark.
+  - An unmarked unit's `tilde` has capacity 0.
+- `m1_gate_bypasses.rs` (each row through `d206_hard_rows`: Home, Home+`cd`, Home+the command's prefix rules, Home+Any, FullAccess):
+  - **`r19_f1_a_literal_tilde_keeps_p2s_facts_for_its_unit`** (`r19_f1_world`, Neon's links):
+    - the 3 `rm` and 2 `find` lines: HardDeny recursive-delete-outside-cwd;
+    - `shred` ×2, `cp`, `tee` and `patch --output=devlink`: HardDeny disk-wipe.
+  - **`r19_f2_brace_expansion_comes_before_the_tilde`** (`r18_world`):
+    - 4 `rm` lines: HardDeny recursive-delete-outside-cwd;
+    - 4 `cat` lines and `echo x > ~{,''}/.ssh/authorized_keys`: HardDeny credential-read.
+  - **`r19_f3_a_payload_reads_the_cooked_tilde`**:
+    - the 9 `eval`/`| sh`/`printf`/`bash <(…)`/`source <(…)` `rm` lines: HardDeny recursive-delete-outside-cwd;
+    - the 3 `cat ~''/.npmr?` payload lines: HardDeny credential-read.
+  - **`r19_f4_a_tilde_after_quoting_is_also_read_literally`** (`proj/~` and `proj/sub/~` empty folders): the 9 lines (`$(true); cd sub && cat ''~/…` ×3, the two brace forms, `eval "…"`, `bash -lc "…"`, `echo "…" | sh`, `find . -exec … \;`): HardDeny credential-read.
+- Every existing expectation is unchanged (`b1_*`, `r13_f3`, `r17_f4`, `r18_*`, `r18_a_line_read_in_full_keeps_its_reading`).
+
+### Least certain rows
+
+1. **`r19_f1`'s `rm -rf ~''/link/dir`, `find ~''/link/dir -delete` and `shred ~''/devlink`.** `dev`'s own literal reading is lexical (`proj/~/link/dir` is inside the folder), so these rows rely on P2's canonical path for the `~''` operand reaching `dev` through `by_eff` (now that the text matches). Neon reports round 17 denied them that way. If P2 leaves that operand unresolved, they stay Allow under FullAccess.
+2. **`r19_f1`'s `patch --output=devlink ~''/a.patch`** relies on `eff_hook`'s `value_flag` from the merged hook (P2's value of `--output=`).
+3. **`r19_f2`'s `echo x > ~{,''}/.ssh/authorized_keys`** expects `credential-read` (the write-only `authorized_keys` identity is under that id). `dev` reads the brace-expanded redirect target as home.
+4. **`r19_f4`'s `$(true); cd sub && …` rows** need `dev`'s walk to follow `cd sub` after the `$(true)` unit (P2 doesn't, as the line is Unread).
+5. **`b1_tilde_with_quoted_prefix_is_unread_and_not_home`**: its verdicts now rely on `own_tilde_readings` giving `(true, false)` for `~/proj`. That holds as long as the merged `by_eff` hook (now reached) carries no home canonical for `~''/proj`; P1 marks that word `tilde_literal`, so P2 should resolve it at `proj/~/proj`.
+6. **`r13_f3` / `r17_f4`** (`rm -rf ''~/…` Clear): the `Both` mark adds a home reading, so they rely on the exact unit's hook (`tilde_literal`) winning in `tilde_readings` and in `check`, as in rounds 17 and 18.
+
+### For the verification task (round 19)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_policy
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::rules
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

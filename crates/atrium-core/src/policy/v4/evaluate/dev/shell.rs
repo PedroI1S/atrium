@@ -15,11 +15,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::policy::model::{ComputeBudget, FoldRules, UnitOrigin};
+use crate::policy::model::{ComputeBudget, FoldRules, TildeAt, TildeLit, TildeMarks, UnitOrigin};
 use crate::policy::v4::paths::sensitive::fold_listed_component;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
-use super::{spent, spent_alloc, strings_bytes};
+use super::{grow, spent, spent_alloc, strings_bytes};
 
 pub(super) const MAX_DEPTH: u8 = 6;
 
@@ -93,6 +93,13 @@ pub(super) struct Unit {
     /// model has no unit for it, and it takes only facts that add hard
     /// denies (`deny::unit_facts`).
     pub(super) origin: Option<UnitOrigin>,
+    /// `dev`'s own reading of a leading `~` the shell doesn't expand (M1-52
+    /// round 19), per argv word and redirect target of `seg`, in the order
+    /// they were read; empty when no word has one. The cooked words keep
+    /// their `~…` text (code payloads read them as text); only the unit's
+    /// own path words (`words::walk`) and targets (`deny`'s
+    /// `tilde_readings`) consult it.
+    pub(super) tilde: TildeMarks,
 }
 
 impl Unit {
@@ -100,6 +107,45 @@ impl Unit {
     pub(super) fn readings(&self) -> impl Iterator<Item = &[String]> {
         std::iter::once(self.eff.as_slice()).chain(self.alt.iter().map(Vec::as_slice))
     }
+
+    /// The marks of `tilde` on the argv words that `eff` reads, by their
+    /// index in `eff` (when `eff` is the end of `seg.argv`, as a reading
+    /// without substituted words is), ascending. Empty when the unit has
+    /// none or the budget is spent; charged first (§8).
+    pub(super) fn eff_marks(
+        &self,
+        eff: &[String],
+        m: &mut ComputeBudget,
+    ) -> Vec<(usize, TildeLit)> {
+        if self.tilde.is_empty() {
+            return vec![];
+        }
+        let n = self.seg.argv.len();
+        let Some(k0) = n.checked_sub(eff.len()) else {
+            return vec![];
+        };
+        if spent(m, strings_bytes(eff) + self.tilde.len())
+            || spent_alloc(
+                m,
+                self.tilde.len() * std::mem::size_of::<(usize, TildeLit)>(),
+            )
+            || self.seg.argv[k0..] != *eff
+        {
+            return vec![];
+        }
+        self.tilde
+            .iter()
+            .filter_map(|&(at, lit)| match at {
+                TildeAt::Argv(k) if k >= k0 => Some((k - k0, lit)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Heap bytes of a unit's tilde marks (charged with a copy, §8).
+pub(super) fn tilde_bytes(t: &TildeMarks) -> usize {
+    t.len() * std::mem::size_of::<(TildeAt, TildeLit)>()
 }
 
 /// Heap bytes a copy of `u` allocates (charged before a copy, §8).
@@ -120,6 +166,7 @@ pub(super) fn unit_bytes(u: &Unit) -> usize {
         + strings_bytes(&u.eff)
         + strings_bytes(&u.subs)
         + u.exec_roots.as_deref().map_or(0, strings_bytes)
+        + tilde_bytes(&u.tilde)
         + u.compound.len() * std::mem::size_of::<(Compound, u32)>()
         + u.alt.iter().map(|a| strings_bytes(a)).sum::<usize>()
 }
@@ -237,6 +284,8 @@ struct Builder {
     /// Char index of its first word that is not part of a redirect
     /// (`Unit::origin`, M1-52 round 17).
     start: Option<usize>,
+    /// `Unit::tilde` (M1-52 round 19).
+    tilde: TildeMarks,
 }
 
 static PIPE_IDS: AtomicU32 = AtomicU32::new(1);
@@ -259,6 +308,7 @@ impl Builder {
             compound: vec![],
             close_join: None,
             start: None,
+            tilde: vec![],
         }
     }
     fn is_empty(&self) -> bool {
@@ -1024,9 +1074,13 @@ fn lex_depth_uncached(
         // prefix (up to the first unquoted `/` or the end of the word) holds
         // a quoted or escaped byte is a literal `~`, as in bash, zsh and P1
         // (`~''/x`, `~""/x`, `~\/x`). A `\<newline>` is a line continuation,
-        // not quoting (`~\<newline>/x` is home).
+        // not quoting (`~\<newline>/x` is home). Round 19 (Neon round 18,
+        // finding 2): an unquoted `{` ends the prefix too, as brace
+        // expansion runs first (`~{,''}/x` is `~/x` and `~''/x`).
         let mut tilde_open = false;
         let mut tilde_quoted = false;
+        // the word's first byte is that unquoted `~` (round 19)
+        let mut tilde_home = false;
         let start_i = i;
         while i < chars.len() {
             // one step, and at most one char (4 bytes) copied into the word
@@ -1279,6 +1333,7 @@ fn lex_depth_uncached(
                     }
                     word.push(c);
                     i += 1;
+                    tilde_open = false;
                 }
                 '~' if word.is_empty() && quoted_prefix_empty => {
                     // `~` and `~/x` are the user's home; `~name` is someone else's.
@@ -1289,6 +1344,7 @@ fn lex_depth_uncached(
                     }
                     word.push('~');
                     tilde_open = true;
+                    tilde_home = true;
                     i += 1;
                 }
                 '=' if assign_name_end.is_none() && is_name(&word) && quoted_prefix_empty => {
@@ -1313,15 +1369,23 @@ fn lex_depth_uncached(
             i += 1;
             continue;
         }
-        // the literal `~` (round 18): named as a relative path, `./~…`,
-        // which every check resolves in the folder (not for a here-string,
-        // whose text is a body)
-        if tilde_quoted && !matches!(pending, Some(Pending::HereString)) {
-            if spent(m, word.len() + 2) || spent_alloc(m, 2) {
-                return out;
-            }
-            word.insert_str(0, "./");
-        }
+        // `dev`'s own reading of a `~` the shell doesn't expand (round 19,
+        // Neon round 18, findings 1, 3–5): the cooked text stays `~…`, as
+        // quote removal leaves it (so it still matches P2's facts by text,
+        // and an inner shell reading it again expands it), and the word
+        // takes a mark its unit's path checks read. Only literal: a quoted
+        // or escaped tilde prefix. Literal as well as home: a `~` after
+        // quoting or quoted itself (`''~/x`, `\~/x`; finding 4), which only
+        // adds a reading. Not for a here-string, whose text is a body.
+        let lit = if matches!(pending, Some(Pending::HereString)) {
+            None
+        } else if tilde_home && tilde_quoted {
+            Some(TildeLit::Literal)
+        } else if !tilde_home && word.starts_with('~') {
+            Some(TildeLit::Both)
+        } else {
+            None
+        };
         if spent(m, word.len()) {
             return out;
         }
@@ -1380,6 +1444,14 @@ fn lex_depth_uncached(
         match pending.take() {
             Some(Pending::Redirect(fd, op)) => {
                 let op = fix_dup(op, &word);
+                if let Some(lit) = lit {
+                    // the mark's slot, charged before it grows (§8)
+                    if grow(&mut cur.tilde, m) {
+                        return out;
+                    }
+                    cur.tilde
+                        .push((TildeAt::Redirect(cur.redirects.len()), lit));
+                }
                 cur.redirects.push(Redirect {
                     fd,
                     op,
@@ -1452,6 +1524,13 @@ fn lex_depth_uncached(
                     cur.assignments
                         .push((word[..n].to_string(), word[n + 1..].to_string()));
                 } else {
+                    if let Some(lit) = lit {
+                        // the mark's slot, charged before it grows (§8)
+                        if grow(&mut cur.tilde, m) {
+                            return out;
+                        }
+                        cur.tilde.push((TildeAt::Argv(cur.argv.len()), lit));
+                    }
                     cur.argv.push(word);
                 }
             }
@@ -1493,6 +1572,7 @@ fn lex_depth_uncached(
             compound,
             close_join,
             start,
+            tilde,
         } = b;
         // this text's own place for the unit; the caller nests it in the
         // origin of the shell unit whose `-c` script the text is
@@ -1654,6 +1734,7 @@ fn lex_depth_uncached(
             shell_union: false,
             alt: other_readings.iter().map(|r| own_vec(r, m)).collect(),
             origin,
+            tilde,
         };
         let mut readings: Vec<Unit> = vec![];
         for e in other_readings {
@@ -1679,9 +1760,16 @@ fn lex_depth_uncached(
         if spent_alloc(m, std::mem::size_of::<Unit>()) {
             return out;
         }
+        // the `-exec` words' tilde marks (round 19), by index in `eff`
+        let find = eff.first().is_some_and(|s| base(s, m) == "find");
+        let marks = if find {
+            unit.eff_marks(&eff, m)
+        } else {
+            vec![]
+        };
         out.units.push(unit);
-        if eff.first().is_some_and(|s| base(s, m) == "find") {
-            find_exec_units(&eff, &mut out, depth + 1, cache, m);
+        if find {
+            find_exec_units(&eff, &marks, &mut out, depth + 1, cache, m);
         }
         for u in readings {
             if spent_alloc(m, std::mem::size_of::<Unit>()) {
@@ -1689,8 +1777,9 @@ fn lex_depth_uncached(
             }
             if u.eff.first().is_some_and(|s| base(s, m) == "find") {
                 let e = own_vec(&u.eff, m);
+                let marks = u.eff_marks(&e, m);
                 out.units.push(u);
-                find_exec_units(&e, &mut out, depth + 1, cache, m);
+                find_exec_units(&e, &marks, &mut out, depth + 1, cache, m);
             } else {
                 out.units.push(u);
             }
@@ -4695,9 +4784,11 @@ pub(super) fn find_roots_explicit(
 /// every reading of its wrappers; what `CMD` runs as code (`sh -c …`,
 /// `env -C DIR …`, `eval`, a substitution) becomes units too, read the same
 /// way as for a command written on the line (M1-18, K4), and a `find` it
-/// runs is read again.
+/// runs is read again. `marks`: the tilde marks of `eff`'s words, by index
+/// in `eff` (round 19), which the command's words keep.
 fn find_exec_units(
     eff: &[String],
+    marks: &[(usize, TildeLit)],
     out: &mut Lexed,
     level: u8,
     cache: &mut LexCache,
@@ -4716,9 +4807,26 @@ fn find_exec_units(
                 argv.push(own(&eff[mi], m));
                 mi += 1;
             }
+            let first = k + 1;
             k = mi + 1;
             if argv.is_empty() {
                 continue;
+            }
+            // the command's words' marks, by index in its argv (each mark
+            // read once per command; the copy charged first)
+            let mut tilde: TildeMarks = vec![];
+            if !marks.is_empty() {
+                if spent(m, marks.len()) {
+                    return;
+                }
+                for &(idx, lit) in marks {
+                    if (first..mi).contains(&idx) {
+                        if grow(&mut tilde, m) {
+                            return;
+                        }
+                        tilde.push((TildeAt::Argv(idx - first), lit));
+                    }
+                }
             }
             // every reading of its wrappers and substituted words (`-exec
             // $(which sudo) id`: round 8 blocker 4)
@@ -4752,12 +4860,13 @@ fn find_exec_units(
                         std::mem::size_of::<Unit>()
                             + strings_bytes(&argv)
                             + strings_bytes(e)
-                            + strings_bytes(&roots),
+                            + strings_bytes(&roots)
+                            + tilde_bytes(&tilde),
                     )
                 {
                     return;
                 }
-                out.units.push(Unit {
+                let unit = Unit {
                     seg: Segment {
                         assignments: vec![],
                         argv: argv.clone(),
@@ -4781,9 +4890,13 @@ fn find_exec_units(
                     shell_union: false,
                     alt: vec![],
                     origin: None,
-                });
-                if level < MAX_DEPTH && e.first().is_some_and(|f| base(f, m) == "find") {
-                    find_exec_units(e, out, level + 1, cache, m);
+                    tilde: tilde.clone(),
+                };
+                let nested = level < MAX_DEPTH && e.first().is_some_and(|f| base(f, m) == "find");
+                let inner = if nested { unit.eff_marks(e, m) } else { vec![] };
+                out.units.push(unit);
+                if nested {
+                    find_exec_units(e, &inner, out, level + 1, cache, m);
                 }
             }
             // `find` runs it in a child: nothing it runs moves this shell

@@ -10,7 +10,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::policy::RedirectOp;
-use crate::policy::model::ComputeBudget;
+use crate::policy::model::{ComputeBudget, TildeAt, TildeLit};
 
 use super::shell::{Compound, Join, Unit, base, own};
 use super::{spent, spent_alloc};
@@ -597,17 +597,22 @@ fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// A word that names a path, its role, where it came from in its unit, and
+/// `dev`'s own reading of a literal `~` in it (`Unit::tilde`, M1-52 round
+/// 19), which every word brace expansion makes of it keeps.
+type PathWord = (String, Role, Src, Option<TildeLit>);
+
 /// Words that name paths, in the order the gate and the engine both use.
-fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> {
+fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<PathWord> {
     let mut out = vec![];
-    for (w, role, src) in raw_words_of(unit, m) {
+    for (w, role, src, tilde) in raw_words_of(unit, m) {
         match brace_expand(&w, m) {
             Some(v) => {
                 for e in v {
                     if super::grow(&mut out, m) {
                         return out;
                     }
-                    out.push((e, role, src));
+                    out.push((e, role, src, tilde));
                 }
             }
             None => {
@@ -625,13 +630,42 @@ fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<(Str
     out
 }
 
-/// Words inside a `sed`/`awk` script (`w /path`, `print > \"/path\"`).
-fn push_script_tokens(
-    script: &str,
-    role: Role,
-    out: &mut Vec<(String, Role, Src)>,
+/// One resolution of `word` per directory of `cands`, as written (a leading
+/// `~` read as home); for a word with a literal `~` (M1-52 round 19), also
+/// `./word` in each, which a `Literal` word has alone. Either way path
+/// `n < cands.len()` is `cands[n]`'s (a `Both` word's literal paths come
+/// after). The literal name and the list's growth are charged first.
+fn resolutions(
+    word: &str,
+    tilde: Option<TildeLit>,
+    cands: &[PathBuf],
+    home: &Path,
+    resolve: Resolver<'_>,
     m: &mut ComputeBudget,
-) {
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = if tilde == Some(TildeLit::Literal) {
+        vec![]
+    } else {
+        cands.iter().map(|c| resolve(word, c, home, m)).collect()
+    };
+    if tilde.is_some() {
+        if spent_alloc(
+            m,
+            word.len() + 2 + cands.len() * std::mem::size_of::<PathBuf>(),
+        ) {
+            return paths;
+        }
+        let rel = format!("./{word}");
+        paths.reserve_exact(cands.len());
+        for c in cands {
+            paths.push(resolve(&rel, c, home, m));
+        }
+    }
+    paths
+}
+
+/// Words inside a `sed`/`awk` script (`w /path`, `print > \"/path\"`).
+fn push_script_tokens(script: &str, role: Role, out: &mut Vec<PathWord>, m: &mut ComputeBudget) {
     for tok in script.split_whitespace().take(64) {
         if spent(m, tok.len()) {
             return;
@@ -641,18 +675,63 @@ fn push_script_tokens(
             if super::grow(out, m) {
                 return;
             }
-            out.push((own(t, m), role, Src::Other));
+            out.push((own(t, m), role, Src::Other, None));
         }
     }
 }
 
-fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> {
+/// The marks of a unit (`Unit::tilde`, ascending) at its argv words or at
+/// its redirect targets, read in order: `at(idx)` for ascending `idx` gives
+/// the mark there, each mark passed once (round 19).
+pub(super) struct MarkCursor<'t> {
+    marks: &'t [(TildeAt, TildeLit)],
+    pos: usize,
+    redirects: bool,
+}
+
+impl<'t> MarkCursor<'t> {
+    pub(super) fn new(marks: &'t [(TildeAt, TildeLit)], redirects: bool) -> Self {
+        Self {
+            marks,
+            pos: 0,
+            redirects,
+        }
+    }
+
+    pub(super) fn at(&mut self, idx: usize) -> Option<TildeLit> {
+        while let Some(&(at, lit)) = self.marks.get(self.pos) {
+            let k = match (at, self.redirects) {
+                (TildeAt::Argv(k), false) | (TildeAt::Redirect(k), true) => k,
+                _ => {
+                    self.pos += 1;
+                    continue;
+                }
+            };
+            if k > idx {
+                return None;
+            }
+            self.pos += 1;
+            if k == idx {
+                return Some(lit);
+            }
+        }
+        None
+    }
+}
+
+fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
     let mut out = vec![];
+    // each mark is passed once by each cursor below (round 19)
+    if spent(m, unit.tilde.len().saturating_mul(2)) {
+        return out;
+    }
+    let mut argv_marks = MarkCursor::new(&unit.tilde, false);
+    let mut redirect_marks = MarkCursor::new(&unit.tilde, true);
     for (_, v) in &unit.seg.assignments {
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(v, m), Role::Read, Src::Other));
+        out.push((own(v, m), Role::Read, Src::Other, None));
     }
     let role = if is_known_writer(&unit.eff, m) {
         Role::Write
@@ -669,13 +748,16 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> 
         if spent(m, w.len()) {
             return out;
         }
+        // the whole word's mark (round 19); a value read out of it starts
+        // after its first byte, so it has none
+        let tilde = argv_marks.at(idx);
         if idx == 0 {
             // running a binary isn't writing it
             if w.contains('/') {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(w, m), Role::Read, Src::Argv(0)));
+                out.push((own(w, m), Role::Read, Src::Argv(0), tilde));
             }
             continue;
         }
@@ -684,7 +766,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> 
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), role, Src::FromArgv(idx)));
+                out.push((own(v, m), role, Src::FromArgv(idx), None));
                 if script_cmd {
                     push_script_tokens(v, role, &mut out, m);
                 }
@@ -710,7 +792,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> 
                     if super::grow(&mut out, m) {
                         return out;
                     }
-                    out.push((rest.to_string(), role, Src::FromArgv(idx)));
+                    out.push((rest.to_string(), role, Src::FromArgv(idx), None));
                     if script_cmd {
                         push_script_tokens(rest, role, &mut out, m);
                     }
@@ -720,7 +802,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> 
             if super::grow(&mut out, m) {
                 return out;
             }
-            out.push((own(w, m), role, Src::Argv(idx)));
+            out.push((own(w, m), role, Src::Argv(idx), tilde));
             if script_cmd {
                 push_script_tokens(w, role, &mut out, m);
             }
@@ -732,11 +814,12 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> 
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), r, Src::FromArgv(idx)));
+                out.push((own(v, m), r, Src::FromArgv(idx), None));
             }
         }
     }
-    for r in &unit.seg.redirects {
+    for (ri, r) in unit.seg.redirects.iter().enumerate() {
+        let tilde = redirect_marks.at(ri);
         if r.op == RedirectOp::Dup {
             continue;
         }
@@ -747,7 +830,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<(String, Role, Src)> 
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(&r.target, m), role, Src::Other));
+        out.push((own(&r.target, m), role, Src::Other, tilde));
     }
     out
 }
@@ -790,9 +873,28 @@ fn cd_effect(
     // Options: `-L`, `-P`, `-e`, `-@` alone or in a cluster (`-LP`, `-Pe`),
     // then `--`. Any other option leaves the `cd` unread: its targets stay
     // candidates but the directory becomes unknown (re-review blocker 4).
-    let mut args: Vec<&String> = unit.eff.iter().skip(1).collect();
+    // each word with the tilde mark of its argv word (round 19)
+    let marks = unit.eff_marks(&unit.eff, m);
+    let mut pos = 0;
+    if spent_alloc(
+        m,
+        unit.eff.len() * std::mem::size_of::<(&String, Option<TildeLit>)>(),
+    ) {
+        return Some(Cd::Lost(vec![]));
+    }
+    let mut args: Vec<(&String, Option<TildeLit>)> = Vec::with_capacity(unit.eff.len());
+    for (j, a) in unit.eff.iter().enumerate().skip(1) {
+        if spent(m, 1) {
+            return Some(Cd::Lost(vec![]));
+        }
+        while marks.get(pos).is_some_and(|&(k, _)| k < j) {
+            pos += 1;
+        }
+        let lit = marks.get(pos).filter(|&&(k, _)| k == j).map(|&(_, l)| l);
+        args.push((a, lit));
+    }
     let mut readable = true;
-    while let Some(a) = args.first() {
+    while let Some((a, _)) = args.first() {
         if spent(m, a.len() + args.len()) {
             return Some(Cd::Lost(vec![]));
         }
@@ -811,7 +913,7 @@ fn cd_effect(
             break;
         }
     }
-    let resolve_all = |a: &str, m: &mut ComputeBudget| -> Option<Vec<PathBuf>> {
+    let resolve_all = |a: &str, lit: Option<TildeLit>, m: &mut ComputeBudget| {
         // `~-` ($OLDPWD), `~+` ($PWD), `~+N`/`~-N`, `-N`, `+N` (the
         // directory stack): not a directory the line names (round 5
         // blocker 6)
@@ -824,31 +926,45 @@ fn cd_effect(
         }
         let expanded = expand_home(a, home, start, m);
         if has_unknown_var(&expanded) || expanded.contains(['*', '?', '[']) {
-            None
-        } else if Path::new(&expanded).is_absolute() {
-            Some(vec![resolve(&expanded, start, home, m)])
-        } else {
-            Some(
-                cands
-                    .iter()
-                    .map(|c| resolve(&expanded, c, home, m))
-                    .collect(),
-            )
+            return None;
         }
+        // a literal `~` (round 19) is `./~…` in each directory: alone for
+        // a `Literal` word, after the home reading for a `Both` one
+        let mut out: Vec<PathBuf> = if lit == Some(TildeLit::Literal) {
+            vec![]
+        } else if Path::new(&expanded).is_absolute() {
+            vec![resolve(&expanded, start, home, m)]
+        } else {
+            cands
+                .iter()
+                .map(|c| resolve(&expanded, c, home, m))
+                .collect()
+        };
+        if lit.is_some() {
+            if spent_alloc(
+                m,
+                a.len() + 2 + cands.len() * std::mem::size_of::<PathBuf>(),
+            ) {
+                return None;
+            }
+            let rel = format!("./{a}");
+            out.extend(cands.iter().map(|c| resolve(&rel, c, home, m)));
+        }
+        Some(out)
     };
     let targets: Option<Vec<PathBuf>> = match args.as_slice() {
         [] if name == "pushd" => None,
         [] => Some(vec![home.to_path_buf()]),
         // `$OLDPWD`: not something the line names
-        [a] if a.as_str() == "-" => None,
-        [a] => resolve_all(a, m),
+        [(a, _)] if a.as_str() == "-" => None,
+        [(a, lit)] => resolve_all(a, *lit, m),
         // `cd OLD NEW` (zsh) and other forms: every word may be the target
         more => {
             readable = false;
             Some(
                 more.iter()
-                    .filter(|a| a.as_str() != "-")
-                    .filter_map(|a| resolve_all(a, m))
+                    .filter(|(a, _)| a.as_str() != "-")
+                    .filter_map(|(a, lit)| resolve_all(a, *lit, m))
                     .flatten()
                     .collect(),
             )
@@ -1086,8 +1202,10 @@ pub(super) fn walk(
                 return w;
             }
             w.unit_cwd.push(CwdState::Known(vec![start.to_path_buf()]));
-            for (word, role, src) in words_of(unit, &mut w.overflow, m) {
-                if !fixed_cwd_word(&word, home, start, m) {
+            for (word, role, src, tilde) in words_of(unit, &mut w.overflow, m) {
+                // a literal `~` names `./~…`, which depends on the folder
+                // (round 19); a `Both` word keeps its home reading here
+                if tilde == Some(TildeLit::Literal) || !fixed_cwd_word(&word, home, start, m) {
                     continue;
                 }
                 let paths = vec![resolve(&word, start, home, m)];
@@ -1255,12 +1373,8 @@ pub(super) fn walk(
         } else {
             CwdState::Known(c)
         });
-        for (word, role, src) in words_of(unit, &mut w.overflow, m) {
-            let paths: Vec<PathBuf> = lv
-                .cands
-                .iter()
-                .map(|c| resolve(&word, c, home, m))
-                .collect();
+        for (word, role, src, tilde) in words_of(unit, &mut w.overflow, m) {
+            let paths = resolutions(&word, tilde, &lv.cands, home, resolve, m);
             w.total += paths.len();
             if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
                 w.overflow = true;

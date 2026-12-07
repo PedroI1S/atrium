@@ -1032,3 +1032,66 @@ fn m1_52_r16_the_merge_holds_only_additive_facts() {
         assert_eq!(h.value_flag, vec![p("/dev/sdb")], "{n}");
     }
 }
+
+#[test]
+fn m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark() {
+    use crate::policy::model::{TildeAt, TildeLit};
+    // Neon round 18, findings 1, 3 and 5: the cooked word stays as quote
+    // removal leaves it (`~/x`, not `./~/x`), and the literal reading is a
+    // mark on the word
+    let mut m = budget();
+    let l = shell::lex("rm -rf ~''/x", &mut m);
+    let u = &l.units[0];
+    assert_eq!(u.seg.argv, ["rm", "-rf", "~/x"]);
+    assert_eq!(u.eff, ["rm", "-rf", "~/x"]);
+    assert_eq!(u.tilde, vec![(TildeAt::Argv(2), TildeLit::Literal)]);
+    for line in ["rm -rf ~\"\"/x", "rm -rf ~\\/x"] {
+        let l = shell::lex(line, &mut m);
+        assert_eq!(l.units[0].seg.argv, ["rm", "-rf", "~/x"], "{line}");
+        assert_eq!(
+            l.units[0].tilde,
+            vec![(TildeAt::Argv(2), TildeLit::Literal)],
+            "{line}"
+        );
+    }
+    // a redirect target's mark
+    let l = shell::lex("echo hi > ~''/x", &mut m);
+    assert_eq!(l.units[0].seg.redirects[0].target, "~/x");
+    assert_eq!(
+        l.units[0].tilde,
+        vec![(TildeAt::Redirect(0), TildeLit::Literal)]
+    );
+    // finding 4: quoting before the `~` adds the literal reading
+    for line in ["cat ''~/x", "cat \"\"~/x", "cat \\~/x"] {
+        let l = shell::lex(line, &mut m);
+        assert_eq!(l.units[0].seg.argv, ["cat", "~/x"], "{line}");
+        assert_eq!(
+            l.units[0].tilde,
+            vec![(TildeAt::Argv(1), TildeLit::Both)],
+            "{line}"
+        );
+    }
+    // finding 2: an unquoted `{` ends the tilde prefix, so no mark
+    for (line, word) in [
+        ("rm -rf ~{,''}", "~{,}"),
+        ("cat ~{,''}/.npmrc", "~{,}/.npmrc"),
+        ("cat ~{'',/}.npmrc", "~{,/}.npmrc"),
+    ] {
+        let l = shell::lex(line, &mut m);
+        assert_eq!(l.units[0].seg.argv[1..].last().unwrap(), word, "{line}");
+        assert!(l.units[0].tilde.is_empty(), "{line}");
+    }
+    // finding 3: a payload reads the cooked text, which its shell expands
+    let l = shell::lex("eval rm -rf ~''", &mut m);
+    assert!(
+        l.units
+            .iter()
+            .any(|u| u.seg.argv == ["rm", "-rf", "~"] && u.tilde.is_empty()),
+        "{:?}",
+        l.units.iter().map(|u| &u.seg.argv).collect::<Vec<_>>()
+    );
+    // no mark: no allocation for one
+    let l = shell::lex("rm -rf ~/x", &mut m);
+    assert!(l.units[0].tilde.is_empty());
+    assert_eq!(l.units[0].tilde.capacity(), 0);
+}

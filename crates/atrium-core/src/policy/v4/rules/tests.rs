@@ -130,6 +130,7 @@ fn be_unit(idx: usize, words: &[&str]) -> BestEffortUnit {
         depth: 0,
         derived: false,
         origin: None,
+        tilde: Vec::new(),
     }
 }
 
@@ -1521,6 +1522,7 @@ fn wrapped_be_unit(idx: usize, raw: &[&str], effective: &[&str]) -> BestEffortUn
         depth: 0,
         derived: false,
         origin: None,
+        tilde: Vec::new(),
     }
 }
 

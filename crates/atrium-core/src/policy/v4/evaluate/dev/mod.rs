@@ -166,6 +166,7 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
             .map(|(k, v)| k.len() + v.len() + 48)
             .sum::<usize>()
         + u.redirects.iter().map(|(_, t)| t.len() + 48).sum::<usize>()
+        + shell::tilde_bytes(&u.tilde)
         + std::mem::size_of::<shell::Unit>();
     if spent_alloc(m, bytes) {
         return None;
@@ -211,6 +212,7 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
         shell_union: false,
         alt: u.alt_argv.clone(),
         origin: u.origin,
+        tilde: u.tilde.clone(),
     })
 }
 
@@ -266,6 +268,7 @@ impl<'a> RawUnits<'a> {
                 && r.seg == c.seg
                 && r.eff == c.eff
                 && r.alt == c.alt
+                && r.tilde == c.tilde
         })
     }
 }

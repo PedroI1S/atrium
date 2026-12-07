@@ -23,7 +23,7 @@ use std::rc::Rc;
 use crate::policy::limits;
 use crate::policy::model::{
     BestEffortRecord, BestEffortRedirectKind, BestEffortUnit, Cap, ComputeBudget, Exhausted,
-    FoldRules, PartOutcome, PipelineId, UnitOrigin,
+    FoldRules, PartOutcome, PipelineId, TildeAt, TildeLit, TildeMarks, UnitOrigin,
 };
 use crate::policy::tools::{ToolRowKind, ToolSpec};
 
@@ -288,6 +288,8 @@ struct BeBuilder {
     /// Byte offset in the text of the first word that is not part of a
     /// redirect, assignments included (`UnitOrigin`, M1-52 round 17).
     start: Option<usize>,
+    /// `BestEffortUnit::tilde` (M1-52 round 19).
+    tilde: TildeMarks,
 }
 
 impl BeBuilder {
@@ -300,6 +302,7 @@ impl BeBuilder {
             pipeline_id,
             piped,
             start: None,
+            tilde: Vec::new(),
         }
     }
 
@@ -693,6 +696,7 @@ fn push_converted(
             derived,
             // (recovery after exhaustion: no exact facts are needed)
             origin: None,
+            tilde: b.tilde,
         },
     );
     Ok(())
@@ -927,9 +931,13 @@ fn lex_one_text(
                     // the end of the word) holds a quoted or escaped byte is
                     // a literal `~`, as in bash, zsh and P1 (`~''/x`,
                     // `~""/x`, `~\/x`); a `\<newline>` is a line
-                    // continuation, not quoting.
+                    // continuation, not quoting. Round 19 (Neon round 18,
+                    // finding 2): an unquoted `{` ends the prefix too, as
+                    // brace expansion runs first (`~{,''}/x`).
                     let mut tilde_open = false;
                     let mut tilde_quoted = false;
+                    // the word's first byte is that unquoted `~` (round 19)
+                    let mut tilde_home = false;
                     let start_i = i;
 
                     while i < bytes.len() {
@@ -1174,7 +1182,8 @@ fn lex_one_text(
                                 let ch = text[i..].chars().next().unwrap_or(' ');
                                 if ch == '~' && word.is_empty() && quoted_prefix_empty {
                                     tilde_open = true;
-                                } else if ch == '/' {
+                                    tilde_home = true;
+                                } else if ch == '/' || ch == '{' {
                                     tilde_open = false;
                                 }
                                 assign_prefix.advance_unquoted_char(ch);
@@ -1192,18 +1201,24 @@ fn lex_one_text(
                         continue;
                     }
 
-                    // the literal `~` (round 18): named as a relative path,
-                    // `./~…`, rebuilt through the word's charged pushes (not
-                    // for a here-string, whose text is a body)
-                    if tilde_quoted
-                        && assign_eq.is_none()
-                        && !matches!(pending, Some(BePending::HereString))
-                    {
-                        let rest = std::mem::take(&mut word.s);
-                        word.push_str("./", budget)
-                            .and_then(|()| word.push_str(&rest, budget))
-                            .map_err(ex)?;
-                    }
+                    // `dev`'s own reading of a `~` the shell doesn't expand
+                    // (round 19, Neon round 18, findings 1, 3 and 4): the
+                    // cooked text stays `~…`, and the word takes a mark
+                    // (`BestEffortUnit::tilde`) that only its unit's path
+                    // checks read. Only literal: a quoted or escaped tilde
+                    // prefix; literal as well as home: a `~` after quoting
+                    // or quoted itself (`''~/x`, `\~/x`). Not for an
+                    // assignment or a here-string, whose text is a body.
+                    let lit =
+                        if assign_eq.is_some() || matches!(pending, Some(BePending::HereString)) {
+                            None
+                        } else if tilde_home && tilde_quoted {
+                            Some(TildeLit::Literal)
+                        } else if !tilde_home && word.s.starts_with('~') {
+                            Some(TildeLit::Both)
+                        } else {
+                            None
+                        };
 
                     // Unquoted digits directly before `<` or `>` are the redirect fd.
                     if pending.is_none()
@@ -1235,6 +1250,12 @@ fn lex_one_text(
                                 kind
                             };
                             push_reserved(&mut cur.redirects, (fixed, word.s));
+                            if let Some(lit) = lit {
+                                // after the word, which is never lost; the
+                                // mark's slot charged before it grows (§8)
+                                let at = TildeAt::Redirect(cur.redirects.len() - 1);
+                                vec_push_budgeted(&mut cur.tilde, (at, lit), budget).map_err(ex)?;
+                            }
                         }
                         Some(BePending::HereString) => {
                             push_reserved(&mut bodies, (raw_units.len(), word.s));
@@ -1255,6 +1276,13 @@ fn lex_one_text(
                                 push_reserved(&mut cur.assignments, (name, value));
                             } else {
                                 push_reserved(&mut cur.raw_argv, word.s);
+                                if let Some(lit) = lit {
+                                    // after the word, which is never lost;
+                                    // the mark's slot charged first (§8)
+                                    let at = TildeAt::Argv(cur.raw_argv.len() - 1);
+                                    vec_push_budgeted(&mut cur.tilde, (at, lit), budget)
+                                        .map_err(ex)?;
+                                }
                             }
                         }
                     }
@@ -1320,7 +1348,7 @@ fn lex_one_text(
         // `find -exec` commands found in this unit's readings. Each one's
         // record slot (after this unit's and those of the builders still to
         // convert) is reserved, and its argv copies paid, as it is extracted.
-        let mut find_execs: Vec<Vec<String>> = Vec::new();
+        let mut find_execs: Vec<FindExec> = Vec::new();
         let find_keep = raw_iter.len() + 1;
 
         // Collect everything derived from this unit's readings.
@@ -1358,8 +1386,10 @@ fn lex_one_text(
                     if let Some(f) = reading.first()
                         && fold_str_cr19(f, budget)? == "find"
                     {
+                        let marks = reading_marks(&b.raw_argv, &b.tilde, reading, budget)?;
                         extract_find_exec_cmds(
                             reading,
+                            &marks,
                             find_keep,
                             &mut find_execs,
                             record,
@@ -1400,6 +1430,7 @@ fn lex_one_text(
             pipeline_id,
             piped,
             start,
+            tilde,
         } = b;
         let origin = origin_base
             .zip(start)
@@ -1419,6 +1450,7 @@ fn lex_one_text(
                 depth,
                 derived,
                 origin,
+                tilde,
             },
         );
         if let Some(pid) = pipeline_id
@@ -1845,7 +1877,7 @@ fn collect_shell_proc_sub_payloads(
 /// every command not yet derived (nested ones included) is recorded with
 /// its argv as its reading; nothing allocates.
 fn process_find_exec_cmds(
-    find_execs: Vec<Vec<String>>,
+    find_execs: Vec<FindExec>,
     exec_depth: u8,
     keep: usize,
     record: &mut BestEffortRecord,
@@ -1857,7 +1889,7 @@ fn process_find_exec_cmds(
         return Ok(());
     }
     let mut cmds = find_execs.into_iter();
-    while let Some(cmd_argv) = cmds.next() {
+    while let Some((cmd_argv, cmd_tilde)) = cmds.next() {
         if record.units.len() >= limits::MAX_UNITS {
             return Err(PartOutcome::TooLarge(Cap::Units));
         }
@@ -1868,7 +1900,7 @@ fn process_find_exec_cmds(
         let mut f_eff: Vec<String> = Vec::new();
         let mut f_alt: Vec<Vec<String>> = Vec::new();
         let mut exec_payloads = PayloadSet::default();
-        let mut nested_find_execs: Vec<Vec<String>> = Vec::new();
+        let mut nested_find_execs: Vec<FindExec> = Vec::new();
 
         let derivation = (|| -> Result<(), Exhausted> {
             let BestEffortUnwrap {
@@ -1907,9 +1939,11 @@ fn process_find_exec_cmds(
                     if let Some(f) = reading.first()
                         && fold_str_cr19(f, budget)? == "find"
                     {
+                        let marks = reading_marks(&cmd_argv, &cmd_tilde, reading, budget)?;
                         // This unit's slot is still free: count it.
                         extract_find_exec_cmds(
                             reading,
+                            &marks,
                             keep_here + 1,
                             &mut nested_find_execs,
                             record,
@@ -1936,6 +1970,7 @@ fn process_find_exec_cmds(
                 depth: exec_depth,
                 derived: true,
                 origin: None,
+                tilde: cmd_tilde,
             },
         );
         if let Err(e) = derivation {
@@ -1978,11 +2013,11 @@ fn process_find_exec_cmds(
 /// record slots reserved when they were extracted. Their effective reading
 /// is a copy of their argv, paid for at extraction.
 fn flush_find_execs_raw(
-    cmds: impl IntoIterator<Item = Vec<String>>,
+    cmds: impl IntoIterator<Item = FindExec>,
     depth: u8,
     record: &mut BestEffortRecord,
 ) -> Result<(), PartOutcome> {
-    for cmd_argv in cmds {
+    for (cmd_argv, tilde) in cmds {
         if record.units.len() >= limits::MAX_UNITS {
             return Err(PartOutcome::TooLarge(Cap::Units));
         }
@@ -2002,10 +2037,47 @@ fn flush_find_execs_raw(
                 depth,
                 derived: true,
                 origin: None,
+                tilde,
             },
         );
     }
     Ok(())
+}
+
+/// A `find -exec` command (its argv) and the tilde marks of its words, by
+/// index in it (M1-52 round 19).
+type FindExec = (Vec<String>, TildeMarks);
+
+/// The tilde marks (`BestEffortUnit::tilde`) of `argv`'s words that
+/// `reading` reads, by index in `reading`, when `reading` is the end of
+/// `argv` (a reading without substituted words); empty otherwise (M1-52
+/// round 19). The comparison and the copy are charged first (§8).
+fn reading_marks(
+    argv: &[String],
+    tilde: &[(TildeAt, TildeLit)],
+    reading: &[String],
+    budget: &mut ComputeBudget,
+) -> Result<Vec<(usize, TildeLit)>, Exhausted> {
+    if tilde.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(k0) = argv.len().checked_sub(reading.len()) else {
+        return Ok(Vec::new());
+    };
+    budget.charge(reading.len() as u64 + tilde.len() as u64 + 1)?;
+    let bytes: usize = reading.iter().map(|w| w.len() + 1).sum();
+    budget.charge(bytes as u64)?;
+    if argv[k0..] != *reading {
+        return Ok(Vec::new());
+    }
+    budget.charge_alloc(tilde.len() * std::mem::size_of::<(usize, TildeLit)>())?;
+    Ok(tilde
+        .iter()
+        .filter_map(|&(at, lit)| match at {
+            TildeAt::Argv(k) if k >= k0 => Some((k - k0, lit)),
+            _ => None,
+        })
+        .collect())
 }
 
 /// Stores builders not yet converted, after exhaustion, into record slots
@@ -2115,7 +2187,7 @@ fn estimate_unit_bytes(u: &BestEffortUnit) -> usize {
     for (_, t) in &u.redirects {
         n += t.len() + std::mem::size_of::<(BestEffortRedirectKind, String)>();
     }
-    n
+    n + u.tilde.len() * std::mem::size_of::<(TildeAt, TildeLit)>()
 }
 
 /// Sizes a copy of `units` for the optional memo, charging the sizing before
@@ -2856,8 +2928,9 @@ fn extract_script_flock_payloads(
 /// found command is then infallible.
 fn extract_find_exec_cmds(
     eff: &[String],
+    marks: &[(usize, TildeLit)],
     keep: usize,
-    out: &mut Vec<Vec<String>>,
+    out: &mut Vec<FindExec>,
     record: &mut BestEffortRecord,
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
@@ -2876,7 +2949,23 @@ fn extract_find_exec_cmds(
                 j += 1;
             }
             if j > start {
-                push_reserved(out, eff[start..j].to_vec());
+                // the command's words' tilde marks (round 19), by index in
+                // it: the marks read twice, the copy charged first
+                let mut tilde: TildeMarks = Vec::new();
+                if !marks.is_empty() {
+                    budget.charge(2 * marks.len() as u64)?;
+                    let n = marks.iter().filter(|(k, _)| (start..j).contains(k)).count();
+                    budget.charge_alloc(n * std::mem::size_of::<(TildeAt, TildeLit)>())?;
+                    tilde.reserve_exact(n);
+                    tilde.extend(marks.iter().filter_map(|&(k, lit)| {
+                        if (start..j).contains(&k) {
+                            Some((TildeAt::Argv(k - start), lit))
+                        } else {
+                            None
+                        }
+                    }));
+                }
+                push_reserved(out, (eff[start..j].to_vec(), tilde));
             }
         }
         j += 1;

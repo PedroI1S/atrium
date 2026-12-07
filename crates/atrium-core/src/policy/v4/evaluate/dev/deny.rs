@@ -27,7 +27,7 @@ use atrium_protocol::policy::HARD_DENY_DEFAULTS;
 use globset::GlobBuilder;
 
 use crate::policy::RedirectOp;
-use crate::policy::model::{ComputeBudget, FoldRules, ProtectedSet, UnitOrigin};
+use crate::policy::model::{ComputeBudget, FoldRules, ProtectedSet, TildeLit, UnitOrigin};
 use crate::policy::v4::paths::sensitive::{
     ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_FILES, BROWSER_ROOTS, CRED_FILES, CRED_TREES,
     SSH_PROBES, fold_path_listed,
@@ -2618,6 +2618,57 @@ struct UnitFacts<'a> {
     /// words' established matches it also reads (round 10, finding 4:
     /// `find vic*/dir -exec rm -rf {} +`, `find . -exec shred dev* \;`).
     exec_find: Option<usize>,
+    /// `dev`'s own reading of a leading `~` (M1-52 round 19), by the text
+    /// of the unit's argv words and redirect targets: `(literal, home)`
+    /// (`own_tilde_readings`). Built once, only for a unit with a marked
+    /// word (`Unit::tilde`); `None` otherwise.
+    tilde: Option<HashMap<String, (bool, bool)>>,
+}
+
+/// `UnitFacts::tilde` for unit `x`: each text of its argv words and
+/// redirect targets, `literal` when one word with it is marked, `home` when
+/// one is unmarked or marked `Both`. `None` when no word is marked, or when
+/// the budget is spent (the caller stops); the scan, the copies and the
+/// table are charged first (§8).
+fn own_tilde_map(
+    x: &Unit,
+    m: &mut ComputeBudget,
+) -> Result<Option<HashMap<String, (bool, bool)>>, ()> {
+    if x.tilde.is_empty() {
+        return Ok(None);
+    }
+    let n = x.seg.argv.len() + x.seg.redirects.len();
+    if spent(m, n + 2 * x.tilde.len() + 1) {
+        return Err(());
+    }
+    let bytes = strings_bytes(&x.seg.argv)
+        + x.seg
+            .redirects
+            .iter()
+            .map(|r| r.target.len() + std::mem::size_of::<String>())
+            .sum::<usize>();
+    let slot = std::mem::size_of::<(String, (bool, bool))>() + 16;
+    if spent(m, bytes.saturating_mul(2)) || spent_alloc(m, bytes + n.saturating_mul(2 * slot)) {
+        return Err(());
+    }
+    let mut map: HashMap<String, (bool, bool)> = HashMap::with_capacity(n);
+    let mut read = |w: &str, lit: Option<TildeLit>| {
+        let e = map.entry(w.to_string()).or_insert((false, false));
+        match lit {
+            Some(TildeLit::Literal) => e.0 = true,
+            Some(TildeLit::Both) => *e = (true, true),
+            None => e.1 = true,
+        }
+    };
+    let mut argv_marks = words::MarkCursor::new(&x.tilde, false);
+    for (k, w) in x.seg.argv.iter().enumerate() {
+        read(w, argv_marks.at(k));
+    }
+    let mut redirect_marks = words::MarkCursor::new(&x.tilde, true);
+    for (k, r) in x.seg.redirects.iter().enumerate() {
+        read(&r.target, redirect_marks.at(k));
+    }
+    Ok(Some(map))
 }
 
 /// The exact model's word facts a `dev` unit reads (round 17): word `k` of
@@ -2766,6 +2817,9 @@ fn unit_facts<'a>(
             }
             (None, None)
         };
+        let Ok(tilde) = own_tilde_map(x, m) else {
+            return None;
+        };
         out.push(UnitFacts {
             walks,
             lister,
@@ -2774,6 +2828,7 @@ fn unit_facts<'a>(
             exact,
             exec_paths,
             exec_find,
+            tilde,
         });
     }
     Some(out)
@@ -2944,6 +2999,12 @@ impl Ctx<'_> {
     /// (`''~/x`, `~''/x`), so it names `./~…`. `home`: `dev`'s reading of
     /// the text still applies, because no exact word has this text, or one
     /// does and expands its `~` (or has none).
+    ///
+    /// D-209 (round 19): the exact model's reading, which can remove the
+    /// home one, holds only for the exact unit at the unit's origin (a line
+    /// P1 read in full). Elsewhere, and for a text no exact word has, it is
+    /// `dev`'s own reading (`own_tilde_readings`), plus any literal reading
+    /// a hook adds.
     fn tilde_readings(&self, i: usize, word: &str, m: &mut ComputeBudget) -> (bool, bool) {
         if !word.starts_with('~') {
             return (false, true);
@@ -2957,7 +3018,29 @@ impl Ctx<'_> {
                 home = true;
             }
         }
-        (literal, home || !any)
+        if any && self.units.get(i).is_some_and(|f| f.exact) {
+            return (literal, home);
+        }
+        let (own_literal, own_home) = self.own_tilde_readings(i, word, m);
+        (literal || own_literal, own_home)
+    }
+
+    /// `dev`'s own reading of a leading `~` of `word` in unit `i` (M1-52
+    /// round 19, `Unit::tilde`): `(literal, home)`, over the unit's argv
+    /// words and redirect targets with this text. `literal`: one is marked
+    /// (`~''/x`, or `''~/x`), so it names `./~…`. `home`: one is unmarked or
+    /// marked `Both` (`''~/x`), or none has this text (a word brace
+    /// expansion made, a `find` root); only a text all of whose words are
+    /// marked `Literal` loses it. A lookup in the unit's table built once
+    /// (`UnitFacts::tilde`), its hashing charged first.
+    fn own_tilde_readings(&self, i: usize, word: &str, m: &mut ComputeBudget) -> (bool, bool) {
+        let Some(map) = self.units.get(i).and_then(|f| f.tilde.as_ref()) else {
+            return (false, true);
+        };
+        if spent(m, word.len() + 1) {
+            return (false, true);
+        }
+        map.get(word).copied().unwrap_or((false, true))
     }
 
     /// `word` (whose leading `~` is a literal byte) as a name in each of unit
