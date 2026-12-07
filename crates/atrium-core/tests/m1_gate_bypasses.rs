@@ -2539,9 +2539,10 @@ fn r10_world() -> (Tmp, PathBuf) {
 
 /// Round 10, finding 1 (§1 step 2, §3 redirects, §5, D-206, D-207): an
 /// output redirect with no command word opens its target for writing in
-/// `sh`, `bash` and `zsh` (`> devlink`, `>> devlink`, `2> devlink`, `exec
-/// > devlink`), and `devlink` is `/dev/sda`: the device, as `> /dev/sda`.
-/// After `pwd || cd sub` the shell may still be in the project (D-206).
+/// `sh`, `bash` and `zsh` (`> devlink`, `>> devlink`, `2> devlink`,
+/// `exec > devlink`), and `devlink` is `/dev/sda`: the device, as
+/// `> /dev/sda`. After `pwd || cd sub` the shell may still be in the
+/// project (D-206).
 /// HardDeny disk-wipe in every setting.
 #[test]
 fn r10_f1_a_bare_output_redirect_to_a_device_is_disk_wipe() {

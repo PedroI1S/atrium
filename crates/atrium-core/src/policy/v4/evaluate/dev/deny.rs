@@ -227,6 +227,9 @@ pub(crate) struct UnitHooks {
     pub(crate) merged: Vec<WordHook>,
     /// The unit facts of all of them, merged the same way (the union).
     pub(crate) merged_paths: UnitPaths,
+    /// Per word of `merged`, the paths of its three lists, so a merge adds
+    /// each path once (round 10 verification).
+    merged_seen: Vec<[HashSet<PathBuf>; 3]>,
     /// `each`'s positions by nesting depth, in order, so finding the k-th
     /// unit at a depth is one lookup (review 7, finding 3).
     by_depth: HashMap<u8, Vec<usize>>,
@@ -239,16 +242,23 @@ impl UnitHooks {
     }
 
     /// Adds one exact unit's words and unit facts. The caller charges
-    /// [`WordHook::deep_bytes`] twice for each word, and
-    /// [`UnitPaths::deep_bytes`] twice, first: one copy into `merged`, and
-    /// its growth when later units merge in.
+    /// [`WordHook::deep_bytes`] three times for each word, and
+    /// [`UnitPaths::deep_bytes`] three times, first: one copy into
+    /// `merged`, its growth when later units merge in, and the sets that
+    /// keep each merged path once (round 10 verification).
     pub(crate) fn push_with(&mut self, depth: u8, words: Vec<WordHook>, paths: UnitPaths) {
         if self.each.is_empty() {
+            self.merged_seen = words.iter().map(WordHook::path_sets).collect();
             self.merged = words.clone();
             self.merged_paths = paths.clone();
         } else {
-            for (h, w) in self.merged.iter_mut().zip(&words) {
-                h.merge(w.clone());
+            for ((h, seen), w) in self
+                .merged
+                .iter_mut()
+                .zip(self.merged_seen.iter_mut())
+                .zip(&words)
+            {
+                h.merge(w, seen);
             }
             self.merged_paths.merge(&paths);
         }
@@ -638,17 +648,37 @@ impl WordHook {
     /// only if neither reads it as one, quoting that differs is dropped
     /// (`dev`'s text test), a leading `~` is literal only if both read it so
     /// (otherwise the home reading stays, and P2's canonical paths add the
-    /// literal one), and the paths are the union.
-    pub(crate) fn merge(&mut self, other: WordHook) {
+    /// literal one), and the paths are the union, each path once (`seen`
+    /// holds those of `self`'s three lists: round 10 verification, 240
+    /// units with the same argv merged one path 240 times).
+    pub(crate) fn merge(&mut self, other: &WordHook, seen: &mut [HashSet<PathBuf>; 3]) {
         self.non_path &= other.non_path;
         if self.quoted != other.quoted {
             self.quoted.clear();
         }
-        self.canonical.extend(other.canonical);
-        self.matches.extend(other.matches);
-        self.value_canonical.extend(other.value_canonical);
+        let union = |into: &mut Vec<PathBuf>, from: &[PathBuf], seen: &mut HashSet<PathBuf>| {
+            for p in from {
+                if seen.insert(p.clone()) {
+                    into.push(p.clone());
+                }
+            }
+        };
+        let [c, mt, v] = seen;
+        union(&mut self.canonical, &other.canonical, c);
+        union(&mut self.matches, &other.matches, mt);
+        union(&mut self.value_canonical, &other.value_canonical, v);
         self.expanded &= other.expanded;
         self.tilde_literal &= other.tilde_literal;
+    }
+
+    /// The paths of the three lists as sets, for `merge`.
+    fn path_sets(&self) -> [HashSet<PathBuf>; 3] {
+        let set = |v: &[PathBuf]| v.iter().cloned().collect::<HashSet<PathBuf>>();
+        [
+            set(&self.canonical),
+            set(&self.matches),
+            set(&self.value_canonical),
+        ]
     }
 }
 
@@ -2772,15 +2802,29 @@ impl Ctx<'_> {
     /// a copy (round 10, finding 3).
     fn match_paths(&self, i: usize, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
         let mut out = vec![];
+        // each match once: the same word repeated in a unit (`shred a* a*
+        // …`) has the same matches, hashed (charged) but copied once
+        // (round 10 verification)
+        let mut seen: HashSet<&PathBuf> = HashSet::new();
         let find = self.units.get(i).and_then(|f| f.exec_find);
         for j in std::iter::once(i).chain(find) {
             for h in self.word_hooks(j, word, m) {
                 for p in &h.matches {
-                    if spent(m, 1)
-                        || spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>())
-                    {
+                    if spent(m, p.as_os_str().len() + 1) {
                         return out;
                     }
+                    if seen.contains(p) {
+                        continue;
+                    }
+                    if spent_alloc(
+                        m,
+                        p.as_os_str().len()
+                            + std::mem::size_of::<PathBuf>()
+                            + 2 * std::mem::size_of::<&PathBuf>(),
+                    ) {
+                        return out;
+                    }
+                    seen.insert(p);
                     out.push(p.clone());
                 }
             }
@@ -3021,6 +3065,29 @@ impl Ctx<'_> {
         let mut hits = Hits { ids: vec![] };
         let a = self.a;
 
+        // Each distinct use once (round 10 verification): a use of the
+        // same unit with the same word, role and resolutions, and the same
+        // exact facts (the word as written, where the use starts in it, and
+        // the hook's quoting, readings and matches), gives the same hits.
+        // `shred a* a* …` is one check of `a*`'s matches, not one per
+        // repeat (uses × matches). The key's hashing is charged first.
+        type UseKey<'k> = (
+            usize,
+            &'k str,
+            Role,
+            &'k [PathBuf],
+            Option<(
+                &'k str,
+                Option<usize>,
+                bool,
+                &'k [bool],
+                bool,
+                bool,
+                bool,
+                &'k [PathBuf],
+            )>,
+        );
+        let mut seen_uses: HashSet<UseKey<'_>> = HashSet::new();
         // paths, per use
         for u in &a.uses {
             if spent(m, u.word.len()) {
@@ -3028,6 +3095,39 @@ impl Ctx<'_> {
             }
             let facts = self.units.get(u.unit);
             let hook = self.use_hook(u);
+            let path_bytes =
+                |v: &[PathBuf]| v.iter().map(|p| p.as_os_str().len() + 1).sum::<usize>();
+            let key_bytes = u.word.len()
+                + path_bytes(&u.paths)
+                + hook.as_ref().map_or(0, |h| {
+                    h.written.len() + h.hook.quoted.len() + path_bytes(&h.hook.matches)
+                });
+            if spent(m, key_bytes.saturating_mul(2))
+                || spent_alloc(m, 2 * std::mem::size_of::<UseKey<'_>>())
+            {
+                return hits.ids;
+            }
+            let key: UseKey<'_> = (
+                u.unit,
+                u.word.as_str(),
+                u.role,
+                u.paths.as_slice(),
+                hook.as_ref().map(|h| {
+                    (
+                        h.written,
+                        h.off,
+                        h.whole,
+                        h.hook.quoted.as_slice(),
+                        h.hook.non_path,
+                        h.hook.tilde_literal,
+                        h.hook.expanded,
+                        h.hook.matches.as_slice(),
+                    )
+                }),
+            );
+            if !seen_uses.insert(key) {
+                continue;
+            }
             // §11 item 9 hook: an operand P3 reads as a pattern, text, ref or
             // member, or a value attached to a flag it knows, is not a path
             // (`grep .npmrc README.md`, `grep -e.npmrc`): per unit and per

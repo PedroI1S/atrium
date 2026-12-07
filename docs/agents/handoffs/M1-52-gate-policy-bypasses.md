@@ -1322,6 +1322,17 @@ Neon's round 10 review (on `2dbdfcbd`) has 5 findings: 3 blockers, 1 major, 1 mi
   - `cd nope; rg -L x clean` → no hard deny, which shows the project wasn't walked.
 - **`r9_f3_an_implicit_root_*` (gate):** `pwd || cd sub; rg -L x clean` and `pwd || cd sub; rg x` now use `b3_unread_rows`, the exact §2 rows: AskUnread in Home and under a `cd` rule, Allow under `home_any` and `full_access`. `Want::NotHard` is removed.
 
+### Fixed after verification (round 10)
+
+- **Clippy `doc_lazy_continuation`:** the `r10_f1` doc no longer starts a line with `> devlink`.
+- **`r10_f3`'s `shred`/`tee` lines exhausted the budget.** The cause is pre-existing `dev` code, and it was (uses × matches): the per-use loop in `Ctx::check` ran once for each of the 350 identical `a*` uses. For each one it ran `tree_match_hit` over the hook's 10 matches. That costs about path length × (2 × trees + 1) per match, so roughly 3,500 × 3k units, most of the 16.7M budget, before the per-unit checks.
+  - Fix: the loop now checks each distinct use once. The key is unit, word, role, resolutions and the exact hook facts: written word, offset, quoting, readings and matches. The key's hashing is charged first.
+  - `match_paths` also copies each match once (a charged set). The 350 identical hooks share one copy instead of 3,500 clones.
+- **`r10_f3`'s 241-unit `sh -c` line exhausted the budget.** This was (units × merged entries). The 240 P1 `rm` units merged into `UnitHooks::merged`, and `WordHook::merge` appended every unit's canonical path, so the merged word held the same path 240 times. Each of the 241 `dev` `rm` units then cloned all 240 copies in `target_paths`: about 58k clones, more than 8 MiB.
+  - Fix: `merge` now adds each path once, through per-word sets (`UnitHooks::merged_seen`).
+  - `command_hooks` now charges each unit's words three times for allocation (the copy, the growth, and the sets) and twice for compute (the copy and the hashing).
+- I found nothing quadratic in P2 or `command_hooks` for these lines by reading. P2 resolves each `a*` operand on its own (3,500 targets, linear), and `command_hooks` is linear in targets.
+
 ### Outside the M1-52 suites
 
 No expectation changed. I searched by reading for:

@@ -1187,14 +1187,16 @@ fn command_hooks(
     // per occurrence, in source order at each nesting depth (review 5,
     // finding 1; review 6, finding 1); the merge a `dev` unit falls back to
     // is charged as two deep copies of the words (the copy, and its growth
-    // as later units merge in), paths included (review 6, finding 7)
+    // as later units merge in), paths included (review 6, finding 7), and a
+    // third for the sets that keep each merged path once, whose hashing is
+    // charged as a second read (round 10 verification)
     for (((argv, words), depth), paths) in built.into_iter().zip(depths).zip(unit_paths) {
         let bytes: usize =
             words.iter().map(dev::WordHook::deep_bytes).sum::<usize>() + paths.deep_bytes();
-        if budget.charge(bytes as u64).is_err()
+        if budget.charge(bytes.saturating_mul(2) as u64).is_err()
             // (and the unit's slot in the by-depth index)
             || budget
-                .charge_alloc(bytes.saturating_mul(2).saturating_add(64))
+                .charge_alloc(bytes.saturating_mul(3).saturating_add(64))
                 .is_err()
         {
             return hooks;
