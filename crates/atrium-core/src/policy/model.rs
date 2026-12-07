@@ -1120,6 +1120,14 @@ pub(crate) struct Target {
     /// D-149). `None` when the target has no written form (for example a
     /// filesystem entry found by a walk).
     pub(crate) written: Option<Vec<u8>>,
+    /// For an established match of a shell glob: the word the shell puts in
+    /// the argv, as it spells it, not normalised (`.` and `..` kept): the
+    /// match relative to the cwd it was expanded at for a relative pattern,
+    /// the absolute match otherwise. A tool that splits the word at its
+    /// first `=` reads its value from this spelling (`dd of=sub/../*` gives
+    /// `of=sub/../devlink`; M1-52 round 11, finding 1). `None` for every
+    /// other target, the no-match fallback included.
+    pub(crate) spelled: Option<Vec<u8>>,
 }
 
 /// Result of expanding one shell glob against the filesystem (contract §5).
@@ -1804,6 +1812,7 @@ mod tests {
                 multiply_linked: false,
             },
             written: Some(b"/Users/alice/.config/google-chrome/Cookies".to_vec()),
+            spelled: None,
         };
 
         let without_written = Target {
@@ -1818,6 +1827,7 @@ mod tests {
                 multiply_linked: false,
             },
             written: None,
+            spelled: None,
         };
 
         assert_eq!(

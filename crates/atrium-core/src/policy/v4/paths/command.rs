@@ -655,8 +655,15 @@ fn exec_unit_sequence(
             // adds nothing (round 10 verification: `shred a* a* …` made
             // 350 × 10 match targets, about 7 MB). The first's records
             // stand for both, so no hit is lost. The word's hashing and the
-            // set's growth are charged first.
-            if word.has_unquoted_glob() {
+            // set's growth are charged first. The glob test scans the word
+            // once, charged before it runs, and its answer is reused below
+            // (round 11, finding 5).
+            if let Err(err) = ctx.budget.charge(word.len() as u64 + 1) {
+                ctx.exhausted_err = Some((PartId::WholeCall, err));
+                return;
+            }
+            let globbed = word.has_unquoted_glob();
+            if globbed {
                 if let Err(err) = ctx
                     .budget
                     .charge(2 * word.len() as u64 + 1)
@@ -696,6 +703,7 @@ fn exec_unit_sequence(
                             access,
                             resolution: TargetResolution::Unread(UnreadReason::UnknownCwd),
                             written: None,
+                            spelled: None,
                         };
                         if let Err(err) = push_charged(
                             &mut ctx.out.outcomes,
@@ -718,7 +726,7 @@ fn exec_unit_sequence(
                 }
             };
 
-            if word.has_unquoted_glob() {
+            if globbed {
                 let (exp, exact_entries) = match expand_shell_glob_written(
                     word,
                     cur_cwd,
@@ -1093,6 +1101,7 @@ fn exec_unit_sequence(
                             access: AccessMode::Read,
                             resolution: TargetResolution::Unread(UnreadReason::UnknownCwd),
                             written: None,
+                            spelled: None,
                         },
                         ctx.budget,
                     ) {
@@ -1181,6 +1190,7 @@ fn exec_unit_sequence(
                                 access,
                                 resolution: TargetResolution::Unread(UnreadReason::UnknownCwd),
                                 written: None,
+                                spelled: None,
                             },
                             ctx.budget,
                         ) {

@@ -900,11 +900,13 @@ pub(crate) fn expand_shell_glob_written(
             budget,
         )?;
         let mut target = target;
-        target.written = if relative {
-            // The relative spelling is copied without an intermediate list,
-            // charged before it is built (§8; review 7, finding 4).
-            budget.charge(matched.len() as u64 + 1)?;
-            budget.charge_alloc(matched.len())?;
+        // The match as the shell spells it in the argv, not normalised (`.`
+        // and `..` kept: M1-52 round 11, finding 1), copied without an
+        // intermediate list and charged before it is built (§8; review 7,
+        // finding 4); then the written spelling, normalised from it.
+        budget.charge(matched.len() as u64 + 1)?;
+        budget.charge_alloc(matched.len())?;
+        let spelled = if relative {
             let mut rel = Vec::with_capacity(matched.len());
             for c in matched
                 .split(|&b| b == b'/')
@@ -916,10 +918,16 @@ pub(crate) fn expand_shell_glob_written(
                 }
                 rel.extend_from_slice(c);
             }
-            lexical_spelling(&rel, written_cwd, home, budget)?
+            rel
+        } else {
+            matched.clone()
+        };
+        target.written = if relative {
+            lexical_spelling(&spelled, written_cwd, home, budget)?
         } else {
             lexical_spelling(&matched, b"/", home, budget)?
         };
+        target.spelled = Some(spelled);
         push_charged(&mut expansion.exact_matches, target, budget)?;
         budget.charge_alloc(matched.len())?;
         push_charged(&mut entries, Some(matched), budget)?;

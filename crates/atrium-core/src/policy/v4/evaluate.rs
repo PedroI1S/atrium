@@ -744,7 +744,7 @@ fn evaluate_command(
     //     they never emit Unread. The values' canonical paths go
     //     on to `dev`'s checks that need them (`dd of=link` to a device;
     //     M1-52 B2).
-    let mut value_paths: Vec<(UnitIndex, usize, Vec<u8>)> = Vec::new();
+    let mut value_paths: Vec<(UnitIndex, usize, dev::ValueKey, Vec<u8>)> = Vec::new();
     let mut value_targets: Vec<Target> = Vec::new();
     if !budget.is_exhausted()
         && !parsed.units.is_empty()
@@ -908,7 +908,7 @@ fn command_hooks(
     effects: &[ToolEffects],
     targets: &[Target],
     last_known_targets: &[Target],
-    value_paths: &[(UnitIndex, usize, Vec<u8>)],
+    value_paths: &[(UnitIndex, usize, dev::ValueKey, Vec<u8>)],
     cwds: (
         &[(UnitIndex, Vec<u8>, Vec<u8>)],
         &[(UnitIndex, Vec<u8>, Vec<u8>)],
@@ -1088,25 +1088,24 @@ fn command_hooks(
             let Some(p) = path_of(canonical, budget) else {
                 return hooks;
             };
-            // Also by spelling for the call, as for an operand, so a unit
-            // `dev` reads with no command word (`exec > devlink`, which `dev`
-            // unwraps to an empty argv while P1 keeps `exec`) still finds it
-            // (round 10, finding 1). Each path once per spelling: the scan
-            // is charged first (round 10, finding 3).
-            let seen = hooks.by_word.get(&s).map_or(0, Vec::len);
-            if budget.charge(seen as u64 + 1).is_err()
-                || budget
-                    .charge_alloc(s.len() + p.as_os_str().len() + 64)
-                    .is_err()
+            // the unit's own, never the call's by spelling (round 11,
+            // finding 3: a unit `dev` reads with no command word, `exec >
+            // devlink`, finds its own facts by its whole argv); each
+            // spelling and path once (round 10, finding 3), the lookups
+            // charged first
+            if budget
+                .charge((s.len() + p.as_os_str().len()) as u64 + 1)
+                .is_err()
             {
                 return hooks;
             }
-            let call = hooks.by_word.entry(s.clone()).or_default();
-            if !call.contains(&p) {
-                call.push(p.clone());
-            }
             if let Some(u) = unit_paths.get_mut(i) {
-                // each spelling and path once (round 10, finding 3)
+                // the map's and the set's nodes, when new (the spelling and
+                // the path themselves were charged as they were made)
+                let fresh = !u.redirects.get(&s).is_some_and(|ps| ps.contains(&p));
+                if fresh && budget.charge_alloc(128).is_err() {
+                    return hooks;
+                }
                 u.add_redirect(s, p);
             }
             continue;
@@ -1157,28 +1156,48 @@ fn command_hooks(
             h.matches.push(p);
         } else {
             // by spelling for the call, each path once (round 10
-            // verification: 240 units of one argv made 240 copies); the
-            // scan is charged first, and a copy only when it is new
-            let seen = hooks.by_word.get(s).map_or(0, Vec::len);
-            if budget.charge(seen as u64 + 1).is_err() {
+            // verification: 240 units of one argv made 240 copies), in a
+            // set: the key's and the path's hashing charged before the
+            // lookup, and a copy only when it is new (round 11, finding 5)
+            if budget
+                .charge((s.len() + p.as_os_str().len()) as u64 + 1)
+                .is_err()
+            {
                 return hooks;
             }
-            let fresh = !hooks.by_word.get(s).is_some_and(|v| v.contains(&p));
-            if fresh {
-                if budget
-                    .charge_alloc(s.len() + p.as_os_str().len() + 64)
-                    .is_err()
-                {
-                    return hooks;
+            match hooks.by_word.get_mut(s.as_str()) {
+                Some(set) => {
+                    if !set.contains(&p) {
+                        if budget.charge_alloc(p.as_os_str().len() + 64).is_err() {
+                            return hooks;
+                        }
+                        set.insert(p.clone());
+                    }
                 }
-                hooks.by_word.entry(s.clone()).or_default().push(p.clone());
+                None => {
+                    if budget
+                        .charge_alloc(s.len() + p.as_os_str().len() + 128)
+                        .is_err()
+                    {
+                        return hooks;
+                    }
+                    hooks
+                        .by_word
+                        .insert(s.clone(), std::iter::once(p.clone()).collect());
+                }
             }
             h.canonical.push(p);
         }
     }
     // §5 (M1-52 B2): P2's canonical paths for the value of a `key=value`
-    // word, resolved at the unit's cwd (`resolve_kv_hard_deny_aliases`)
-    for (unit, k, canonical) in value_paths {
+    // word, resolved at the unit's cwd (`resolve_kv_hard_deny_aliases`), by
+    // argv position and by the key it was read under (round 11, findings 1
+    // and 4). `dev` reads `of` values (`dd`) and flag values (a writer's
+    // `--output=`); any other key's value is checked by P2's records only.
+    for (unit, k, key, canonical) in value_paths {
+        if *key == dev::ValueKey::Other {
+            continue;
+        }
         if budget.charge(canonical.len() as u64 + 1).is_err() {
             return hooks;
         }
@@ -1192,7 +1211,53 @@ fn command_hooks(
         let Some(p) = path_of(canonical, budget) else {
             return hooks;
         };
-        h.value_canonical.push(p);
+        match key {
+            dev::ValueKey::Of => h.value_of.push(p),
+            _ => h.value_flag.push(p),
+        }
+    }
+    // Round 11, finding 2: a word identical to an earlier one of its unit
+    // (same text, quoting, `~` reading and role) that P2 recorded nothing
+    // for (it expands a repeated glob operand once) stands for that one:
+    // `dev` reads the first's facts, `expanded` and matches included, by
+    // index, not a copy. Each word's hashing is charged first.
+    for ((argv, words), word_plain) in built.iter_mut().zip(&plain) {
+        let mut first: HashMap<(&str, &[bool], bool, bool, bool), usize> = HashMap::new();
+        let mut repeats: Vec<(usize, usize)> = Vec::new();
+        for (k, (s, h)) in argv.iter().zip(words.iter()).enumerate() {
+            if budget
+                .charge((s.len() + h.quoted.len()) as u64 + 1)
+                .and_then(|()| budget.charge_alloc(96))
+                .is_err()
+            {
+                return hooks;
+            }
+            let key = (
+                s.as_str(),
+                h.quoted.as_slice(),
+                h.tilde_literal,
+                h.non_path,
+                word_plain.get(k).copied().unwrap_or(false),
+            );
+            let recorded = h.expanded
+                || !h.canonical.is_empty()
+                || !h.matches.is_empty()
+                || !h.value_of.is_empty()
+                || !h.value_flag.is_empty();
+            match first.get(&key) {
+                Some(&j) if !recorded => repeats.push((k, j)),
+                Some(_) => {}
+                None => {
+                    first.insert(key, k);
+                }
+            }
+        }
+        drop(first);
+        for (k, j) in repeats {
+            if let Some(h) = words.get_mut(k) {
+                h.same_as = Some(j);
+            }
+        }
     }
     // per occurrence, in source order at each nesting depth (review 5,
     // finding 1; review 6, finding 1). The words and facts move in; the
@@ -1341,9 +1406,11 @@ fn attached_value_role(
 /// the modeled units at the unit's working directory, as P2 recorded it
 /// (`ResolvedCallPaths::unit_cwds`; §5, M1-52 B2), keeps its hits and
 /// path doubts in `outcomes`, collects the values' canonical paths in
-/// `value_paths` as `(unit, argv index, canonical)` for `dev`'s checks, and
-/// the resolved value targets in `value_targets` for the rules' path scopes
-/// and path globs (§7; round 2, finding 5).
+/// `value_paths` as `(unit, argv index, key kind, canonical)` for `dev`'s
+/// checks, and the resolved value targets in `value_targets` for the rules'
+/// path scopes and path globs (§7; round 2, finding 5). An unquoted glob
+/// operand also gives the value of each of P2's established matches, split
+/// at the match's first `=` as the shell spells it (round 11, finding 1).
 ///
 /// The value is cut from its word with its provenance (§3), so a quoted `~`
 /// right after `=` names an entry in the cwd, and `.`/`..` components are
@@ -1366,10 +1433,9 @@ fn resolve_kv_hard_deny_aliases(
     budget: &mut ComputeBudget,
     outcomes: &mut Vec<PartResult>,
     multiply_linked_file: &mut bool,
-    value_paths: &mut Vec<(UnitIndex, usize, Vec<u8>)>,
+    value_paths: &mut Vec<(UnitIndex, usize, dev::ValueKey, Vec<u8>)>,
     value_targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
-    use crate::policy::model::ByteProvenance;
     budget.charge(start_cwd.len().max(1) as u64)?;
     budget.charge((unit_cwds.len() + unit_last_known_cwds.len()) as u64 + 1)?;
     // One charged index of P2's cwds, built once, and one alias table for
@@ -1405,7 +1471,9 @@ fn resolve_kv_hard_deny_aliases(
         else {
             continue;
         };
-        if t.written.is_none() {
+        // an established match only (the no-match fallback has no
+        // spelling: it is the word itself, read below as written)
+        if t.spelled.is_none() {
             continue;
         }
         budget.charge_alloc(std::mem::size_of::<(&Target, bool)>() + 64)?;
@@ -1436,93 +1504,59 @@ fn resolve_kv_hard_deny_aliases(
                 continue;
             }
             let bytes = w.literal_bytes();
-            budget.charge(bytes.len().max(1) as u64)?;
-            let Some(eq) = bytes.iter().position(|&b| b == b'=') else {
-                continue;
-            };
-            let key = &bytes[..eq];
-            let val = &bytes[eq + 1..];
-            if key.is_empty() || val.is_empty() {
-                continue;
-            }
-            let access = if key == b"of" {
-                AccessMode::Write
-            } else {
-                eff.and_then(|e| e.operand_access.get(argv_index))
-                    .copied()
-                    .unwrap_or(AccessMode::ReadWrite)
-            };
-            // §3: the value with its own provenance. A `~` right after `=`
-            // is literal unless it was written unquoted (then the home
-            // reading, see above): never test the raw bytes.
-            let mut value = crate::policy::v4::tools::slice_word_budgeted(w, eq + 1, budget)?;
-            // The raw text decides (round 6, finding 2): the `=` written
-            // unquoted and the `~` right after it in the raw text, not after
-            // empty quotes (`of=''~/x`) or a quoted `=` (`'of='~/x`). The
-            // first `=` being unquoted makes it the first unquoted one, the
-            // one `Word::eq_tilde` speaks of.
-            let home_tilde = val.first() == Some(&b'~')
-                && w.provenance().get(eq) == Some(&ByteProvenance::Unquoted)
-                && w.provenance().get(eq + 1) == Some(&ByteProvenance::Unquoted)
-                && w.eq_tilde();
-            value.set_tilde_literal(!home_tilde);
-            // The working directory is P2's, recorded where it resolved
-            // the unit (P5 round 4; review 3, finding 8; M1-52 B2). A unit
-            // whose cwd P2 doesn't know (after `eval`, `source`, `.`, a `cd`
-            // it can't follow) has none, and a relative value is then left
-            // alone, as P2 leaves the unit Unread; but the shell may still
-            // be in the last cwd P2 knew, so the value is also resolved
-            // there, and only a hard-deny hit found there counts (D-206,
-            // M1-52 round 8).
-            let cwd = cwd_of.get(&u.index).copied();
-            let mut at_last_known = false;
-            let (cwd, written_cwd) = match cwd {
-                Some(c) => c,
-                None if val.starts_with(b"/") || value.starts_with_unquoted_tilde() => {
-                    (start_cwd, start_cwd)
+            // the `=` scan and the glob test each read the word once, charged
+            // first (round 11, finding 5)
+            budget.charge(2 * bytes.len() as u64 + 1)?;
+            let globbed = w.has_unquoted_glob();
+            let operand_access = eff
+                .and_then(|e| e.operand_access.get(argv_index))
+                .copied()
+                .unwrap_or(AccessMode::ReadWrite);
+            // `of` opens for writing; any other key keeps the operand's access
+            let access_of = |key: &[u8]| {
+                if key == b"of" {
+                    AccessMode::Write
+                } else {
+                    operand_access
                 }
-                None => match last_known_of.get(&u.index) {
-                    Some(&c) => {
-                        at_last_known = true;
-                        c
-                    }
-                    None => continue,
-                },
             };
-            let target = resolve_word_target(
-                &value,
-                cwd,
-                written_cwd,
-                &protected.home,
-                TargetOrigin::Operand {
-                    unit: u.index,
+            if let Some(eq) = bytes.iter().position(|&b| b == b'=')
+                && eq > 0
+                && eq + 1 < bytes.len()
+            {
+                literal_kv(
+                    u,
+                    w,
                     argv_index,
-                },
-                access,
-                resolver,
-                fs_caps,
-                budget,
-            )?;
-            let mut sink = KvSink {
-                protected,
-                resolver,
-                fs_caps: &mut *fs_caps,
-                aliases: &mut aliases,
-                outcomes: &mut *outcomes,
-                multiply_linked_file: &mut *multiply_linked_file,
-                value_paths: &mut *value_paths,
-                value_targets: &mut *value_targets,
-            };
-            sink.record(target, at_last_known, u.index, argv_index, budget)?;
-            // Round 10, finding 2 (§5 "Shell globs"): the shell expands a
-            // globbed word whole (`of=dev*` to `of=devlink`), and the tool
-            // then splits the expanded word at its first `=`. So each of
-            // P2's established matches of the word, spelled from the cwd it
-            // was expanded at, gives a value too, resolved literally there
-            // and kept as above (`dd of=dev*`, `patch --output=dev*`, `dd
-            // if=l*`). The no-match fallback is the word itself, already
-            // done above.
-            if !w.has_unquoted_glob() {
+                    eq,
+                    access_of(&bytes[..eq]),
+                    (&cwd_of, &last_known_of),
+                    start_cwd,
+                    &mut KvSink {
+                        protected,
+                        resolver,
+                        fs_caps: &mut *fs_caps,
+                        aliases: &mut aliases,
+                        outcomes: &mut *outcomes,
+                        multiply_linked_file: &mut *multiply_linked_file,
+                        value_paths: &mut *value_paths,
+                        value_targets: &mut *value_targets,
+                    },
+                    budget,
+                )?;
+            }
+            // Round 10, finding 2, and round 11, findings 1 and 4 (§5 "Shell
+            // globs"): the shell expands a globbed word whole, and the tool
+            // then splits the expanded word at its first `=`, whatever the
+            // pattern spelled: `dd of=dev*`, `dd of*`, `dd [o]f=devlink`, `dd
+            // of=sub/../*` and `patch --output* a.patch` all can give a
+            // value. So each of P2's established matches of an unquoted glob
+            // operand, as the shell spells it in the argv (`Target::spelled`:
+            // relative to the cwd it was expanded at, `.` and `..` kept),
+            // is split at its first `=`; the key is the match's, and the
+            // value is resolved literally at that cwd and kept as a literal
+            // value is. The no-match fallback is the word itself, read above.
+            if !globbed {
                 continue;
             }
             let Some(ms) = matches_of.get(&(u.index, argv_index)) else {
@@ -1534,26 +1568,21 @@ fn resolve_kv_hard_deny_aliases(
                 } else {
                     cwd_of.get(&u.index)
                 };
-                let (Some(&(c, wc)), Some(written)) = (at, t.written.as_deref()) else {
+                let (Some(&(c, wc)), Some(spelled)) = (at, t.spelled.as_deref()) else {
                     continue;
                 };
-                budget.charge(written.len() as u64 + 1)?;
-                let Some(rest) = written.strip_prefix(wc) else {
+                budget.charge(spelled.len() as u64 + 1)?;
+                let Some(eq) = spelled.iter().position(|&b| b == b'=') else {
                     continue;
                 };
-                let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-                if rest == bytes {
-                    continue;
-                }
-                let Some(eq) = rest.iter().position(|&b| b == b'=') else {
-                    continue;
-                };
-                let (key, val) = (&rest[..eq], &rest[eq + 1..]);
+                let (key, val) = (&spelled[..eq], &spelled[eq + 1..]);
                 if key.is_empty() || val.is_empty() {
                     continue;
                 }
-                // the value's bytes and provenance, charged first: a name
-                // the shell produced, literal (no `~`, no glob)
+                // the value's bytes and provenance, copied and filled, and
+                // their allocation, charged first: a name the shell
+                // produced, literal (no `~`, no glob)
+                budget.charge(2 * val.len() as u64 + 1)?;
                 budget.charge_alloc(val.len() * 2 + 64)?;
                 let mut value = crate::policy::model::Word::derived(val.to_vec());
                 value.set_tilde_literal(true);
@@ -1566,7 +1595,7 @@ fn resolve_kv_hard_deny_aliases(
                         unit: u.index,
                         argv_index,
                     },
-                    access,
+                    access_of(key),
                     resolver,
                     fs_caps,
                     budget,
@@ -1581,11 +1610,102 @@ fn resolve_kv_hard_deny_aliases(
                     value_paths: &mut *value_paths,
                     value_targets: &mut *value_targets,
                 };
-                sink.record(target, last, u.index, argv_index, budget)?;
+                sink.record(
+                    target,
+                    last,
+                    u.index,
+                    argv_index,
+                    dev::ValueKey::of_key(key),
+                    budget,
+                )?;
             }
         }
     }
     Ok(())
+}
+
+/// The value of the literal `key=value` operand `w` (argv word `argv_index`
+/// of unit `u`, its first `=` at `eq`), resolved at the unit's cwd and kept
+/// in `sink` (`resolve_kv_hard_deny_aliases`).
+#[allow(clippy::too_many_arguments)]
+fn literal_kv(
+    u: &CommandUnit,
+    w: &crate::policy::model::Word,
+    argv_index: usize,
+    eq: usize,
+    access: AccessMode,
+    cwds: (
+        &std::collections::HashMap<UnitIndex, (&[u8], &[u8])>,
+        &std::collections::HashMap<UnitIndex, (&[u8], &[u8])>,
+    ),
+    start_cwd: &[u8],
+    sink: &mut KvSink<'_>,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    use crate::policy::model::ByteProvenance;
+    let (cwd_of, last_known_of) = cwds;
+    let bytes = w.literal_bytes();
+    let key = &bytes[..eq];
+    let val = &bytes[eq + 1..];
+    // §3: the value with its own provenance. A `~` right after `=`
+    // is literal unless it was written unquoted (then the home
+    // reading, see above): never test the raw bytes.
+    let mut value = crate::policy::v4::tools::slice_word_budgeted(w, eq + 1, budget)?;
+    // The raw text decides (round 6, finding 2): the `=` written
+    // unquoted and the `~` right after it in the raw text, not after
+    // empty quotes (`of=''~/x`) or a quoted `=` (`'of='~/x`). The
+    // first `=` being unquoted makes it the first unquoted one, the
+    // one `Word::eq_tilde` speaks of.
+    let home_tilde = val.first() == Some(&b'~')
+        && w.provenance().get(eq) == Some(&ByteProvenance::Unquoted)
+        && w.provenance().get(eq + 1) == Some(&ByteProvenance::Unquoted)
+        && w.eq_tilde();
+    value.set_tilde_literal(!home_tilde);
+    // The working directory is P2's, recorded where it resolved
+    // the unit (P5 round 4; review 3, finding 8; M1-52 B2). A unit
+    // whose cwd P2 doesn't know (after `eval`, `source`, `.`, a `cd`
+    // it can't follow) has none, and a relative value is then left
+    // alone, as P2 leaves the unit Unread; but the shell may still
+    // be in the last cwd P2 knew, so the value is also resolved
+    // there, and only a hard-deny hit found there counts (D-206,
+    // M1-52 round 8).
+    let cwd = cwd_of.get(&u.index).copied();
+    let mut at_last_known = false;
+    let (cwd, written_cwd) = match cwd {
+        Some(c) => c,
+        None if val.starts_with(b"/") || value.starts_with_unquoted_tilde() => {
+            (start_cwd, start_cwd)
+        }
+        None => match last_known_of.get(&u.index) {
+            Some(&c) => {
+                at_last_known = true;
+                c
+            }
+            None => return Ok(()),
+        },
+    };
+    let target = resolve_word_target(
+        &value,
+        cwd,
+        written_cwd,
+        &sink.protected.home,
+        TargetOrigin::Operand {
+            unit: u.index,
+            argv_index,
+        },
+        access,
+        sink.resolver,
+        sink.fs_caps,
+        budget,
+    )?;
+    sink.record(
+        target,
+        at_last_known,
+        u.index,
+        argv_index,
+        dev::ValueKey::of_key(key),
+        budget,
+    )
 }
 
 /// Where `resolve_kv_hard_deny_aliases` keeps what one value's target gives.
@@ -1596,19 +1716,22 @@ struct KvSink<'a> {
     aliases: &'a mut RootAliases,
     outcomes: &'a mut Vec<PartResult>,
     multiply_linked_file: &'a mut bool,
-    value_paths: &'a mut Vec<(UnitIndex, usize, Vec<u8>)>,
+    value_paths: &'a mut Vec<(UnitIndex, usize, dev::ValueKey, Vec<u8>)>,
     value_targets: &'a mut Vec<Target>,
 }
 
 impl KvSink<'_> {
     /// Keeps one value's `target`, resolved at the unit's cwd or, when
-    /// `at_last_known`, at its last known one (D-206).
+    /// `at_last_known`, at its last known one (D-206), its canonical path
+    /// by argv position and by the key it was read under (`key`; round 11,
+    /// findings 1 and 4).
     fn record(
         &mut self,
         target: Target,
         at_last_known: bool,
         unit: UnitIndex,
         argv_index: usize,
+        key: dev::ValueKey,
         budget: &mut ComputeBudget,
     ) -> Result<(), Exhausted> {
         if let TargetResolution::Resolved {
@@ -1626,7 +1749,7 @@ impl KvSink<'_> {
             budget.charge(canonical.len() as u64 + 1)?;
             budget.charge_alloc(canonical.len())?;
             let copy = canonical.clone();
-            push_vec_charged(self.value_paths, (unit, argv_index, copy), budget)?;
+            push_vec_charged(self.value_paths, (unit, argv_index, key, copy), budget)?;
         }
         let mut found: Vec<PartResult> = Vec::new();
         // A hit found before the budget ran out still stands (§8): the

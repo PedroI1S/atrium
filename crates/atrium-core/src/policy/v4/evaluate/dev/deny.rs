@@ -99,10 +99,12 @@ pub(crate) struct Hooks<'f> {
     /// The exact model's units by their effective argv as text
     /// (`CommandUnit::argv`), each with one entry per argv word.
     pub(crate) units: HashMap<Vec<String>, UnitHooks>,
-    /// P2's canonical paths for each operand word, over the whole call: used
-    /// only for a delete target that is not a word of its own unit (`find …
-    /// -exec rm -rf {} +`, whose `{}` stands for `find`'s roots).
-    pub(crate) by_word: HashMap<String, Vec<PathBuf>>,
+    /// P2's canonical paths for each operand word, over the whole call, each
+    /// once (round 11, finding 5): used only for a target that is not a
+    /// word of its own unit (`find … -exec rm -rf {} +`, whose `{}` stands
+    /// for `find`'s roots). Never redirect targets, which are per unit
+    /// (`UnitPaths::redirects`; round 11, finding 3).
+    pub(crate) by_word: HashMap<String, HashSet<PathBuf>>,
     /// P2's glob expansion on the call's resolver, for a glob the exact
     /// model has no reading of (a word with braces or a variable, a value
     /// read out of a flag): `dev`'s gate expanded those on disk too
@@ -152,10 +154,49 @@ pub(crate) struct WordHook {
     /// byte (§3; M1-52 B1): `''~/x`, `""~/x`, `~''/x` name `./~/x`, while
     /// `dev`'s cooked text `~/x` would read as the home folder.
     pub(crate) tilde_literal: bool,
-    /// P2's canonical paths for the value of a `key=value` / `--flag=value`
-    /// word, resolved at the unit's cwd (§5; M1-52 B2): `dd of=link` with
-    /// `link -> /dev/sda` writes the device.
-    pub(crate) value_canonical: Vec<PathBuf>,
+    /// P2's canonical paths for the value of this word read as `of=value`,
+    /// resolved at the unit's cwd (§5; M1-52 B2): `dd of=link` with `link
+    /// -> /dev/sda` writes the device. The key is the word's, or for a glob
+    /// the key of each match as the shell spells it (round 11, findings 1
+    /// and 4: `dd of*` matching `of=devlink`; `dd if=a* of=a*` keeps `if=`'s
+    /// value off the `of=` check).
+    pub(crate) value_of: Vec<PathBuf>,
+    /// The same for a value read as `--flag=value` / `-o=value` (a key
+    /// starting with `-`, longer than one byte): `patch --output=link`.
+    pub(crate) value_flag: Vec<PathBuf>,
+    /// The index (in the unit's words) of an earlier word identical to this
+    /// one (same text, quoting, `~` reading and role) whose facts stand for
+    /// it: P2 expands a repeated glob operand once (round 10 verification)
+    /// and records nothing for the repeat, so the repeat reads the first's
+    /// facts, `expanded` and matches included (round 11, finding 2: `cat
+    /// ../secret* ../secret*` after `cd dir/link`). Shared, not copied.
+    pub(crate) same_as: Option<usize>,
+}
+
+/// The key a value was read under, from the word or from a glob match's
+/// spelling (round 11, findings 1 and 4): `dd`'s `of=` check reads only `Of`
+/// values, a writer's flag check only `Flag` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValueKey {
+    /// `of`.
+    Of,
+    /// Starts with `-` and is longer than one byte (`--output`, `-o`).
+    Flag,
+    /// Any other key (`if`, `x`): its value is checked by P2's records only.
+    Other,
+}
+
+impl ValueKey {
+    /// The kind of `key`, the bytes before the first `=`.
+    pub(crate) fn of_key(key: &[u8]) -> Self {
+        if key == b"of" {
+            Self::Of
+        } else if key.len() > 1 && key.starts_with(b"-") {
+            Self::Flag
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// The exact model's facts for one unit as a whole (M1-52 round 9, D-207):
@@ -260,9 +301,9 @@ pub(crate) struct UnitHooks {
     pub(crate) merged: Vec<WordHook>,
     /// The unit facts of all of them, merged the same way (the union).
     pub(crate) merged_paths: UnitPaths,
-    /// Per word of `merged`, the paths of its three lists, so a merge adds
+    /// Per word of `merged`, the paths of its four lists, so a merge adds
     /// each path once (round 10 verification).
-    merged_seen: Vec<[HashSet<PathBuf>; 3]>,
+    merged_seen: Vec<[HashSet<PathBuf>; 4]>,
     /// `each`'s positions by nesting depth, in order, so finding the k-th
     /// unit at a depth is one lookup (review 7, finding 3).
     by_depth: HashMap<u8, Vec<usize>>,
@@ -701,7 +742,8 @@ impl WordHook {
             + self.quoted.len()
             + paths(&self.canonical)
             + paths(&self.matches)
-            + paths(&self.value_canonical)
+            + paths(&self.value_of)
+            + paths(&self.value_flag)
     }
 
     /// Facts for the same argv read by two exact units: a word is not a path
@@ -709,14 +751,15 @@ impl WordHook {
     /// (`dev`'s text test), a leading `~` is literal only if both read it so
     /// (otherwise the home reading stays, and P2's canonical paths add the
     /// literal one), and the paths are the union, each path once (`seen`
-    /// holds those of `self`'s three lists: round 10 verification, 240
-    /// units with the same argv merged one path 240 times).
+    /// holds those of `self`'s four lists: round 10 verification, 240
+    /// units with the same argv merged one path 240 times). A word stands
+    /// for an earlier one (`same_as`) only if both units say so.
     /// Each lookup is charged, and a new path's two copies (list and set)
     /// before they are made. `true` once the budget is spent.
     pub(crate) fn merge(
         &mut self,
         other: &WordHook,
-        seen: &mut [HashSet<PathBuf>; 3],
+        seen: &mut [HashSet<PathBuf>; 4],
         m: &mut ComputeBudget,
     ) -> bool {
         if spent(m, self.quoted.len() + 1) {
@@ -745,25 +788,30 @@ impl WordHook {
             }
             false
         };
-        let [c, mt, v] = seen;
+        let [c, mt, vo, vf] = seen;
         if union(&mut self.canonical, &other.canonical, c, m)
             || union(&mut self.matches, &other.matches, mt, m)
-            || union(&mut self.value_canonical, &other.value_canonical, v, m)
+            || union(&mut self.value_of, &other.value_of, vo, m)
+            || union(&mut self.value_flag, &other.value_flag, vf, m)
         {
             return true;
         }
         self.expanded &= other.expanded;
         self.tilde_literal &= other.tilde_literal;
+        if self.same_as != other.same_as {
+            self.same_as = None;
+        }
         false
     }
 
-    /// The paths of the three lists as sets, for `merge`.
-    fn path_sets(&self) -> [HashSet<PathBuf>; 3] {
+    /// The paths of the four lists as sets, for `merge`.
+    fn path_sets(&self) -> [HashSet<PathBuf>; 4] {
         let set = |v: &[PathBuf]| v.iter().cloned().collect::<HashSet<PathBuf>>();
         [
             set(&self.canonical),
             set(&self.matches),
-            set(&self.value_canonical),
+            set(&self.value_of),
+            set(&self.value_flag),
         ]
     }
 }
@@ -2590,6 +2638,24 @@ struct UnitFacts<'a> {
     exec_find: Option<usize>,
 }
 
+/// The argv unit `x` is looked up by in `hooks.units`: its effective argv,
+/// or, for a unit `dev` unwraps to no command word while it has one (`exec >
+/// devlink`, `command > devlink`), its whole argv when the exact model has a
+/// unit for it (round 11, finding 3). So such a unit reads its own facts,
+/// its redirects included, not those of another unit with no command word.
+/// The lookup is charged; `None` once the budget is spent.
+fn lookup_argv<'u>(hooks: &Hooks<'_>, x: &'u Unit, m: &mut ComputeBudget) -> Option<&'u [String]> {
+    if x.eff.is_empty() && !x.seg.argv.is_empty() {
+        if spent(m, strings_bytes(&x.seg.argv)) {
+            return None;
+        }
+        if hooks.units.contains_key(x.seg.argv.as_slice()) {
+            return Some(&x.seg.argv);
+        }
+    }
+    Some(&x.eff)
+}
+
 fn unit_facts<'a>(
     hooks: &'a Hooks<'_>,
     units: &[Unit],
@@ -2611,8 +2677,9 @@ fn unit_facts<'a>(
             if spent(m, strings_bytes(&x.eff)) {
                 return None;
             }
-            if hooks.units.contains_key(x.eff.as_slice()) {
-                *total.entry((x.eff.as_slice(), x.level)).or_default() += 1;
+            let key = lookup_argv(hooks, x, m)?;
+            if hooks.units.contains_key(key) {
+                *total.entry((key, x.level)).or_default() += 1;
             }
         }
     }
@@ -2634,13 +2701,14 @@ fn unit_facts<'a>(
         let found = if hooks.units.is_empty() {
             None
         } else {
-            hooks.units.get(x.eff.as_slice()).and_then(|u| {
-                let key = (x.eff.as_slice(), x.level);
+            let argv = lookup_argv(hooks, x, m)?;
+            hooks.units.get(argv).and_then(|u| {
+                let key = (argv, x.level);
                 let n = seen.entry(key).or_default();
                 let k = *n;
                 *n += 1;
-                let k0 = x.seg.argv.len().checked_sub(x.eff.len())?;
-                if x.seg.argv[k0..] != x.eff[..] {
+                let k0 = x.seg.argv.len().checked_sub(argv.len())?;
+                if x.seg.argv[k0..] != argv[..] {
                     return None;
                 }
                 // two lookups in the by-depth index (review 7, finding 3)
@@ -2744,35 +2812,33 @@ impl Ctx<'_> {
         })
     }
 
-    /// The exact model's facts for the argv words of unit `i` whose value
-    /// after their first `=` is `value` (`of=value`, `--flag=value`; M1-52
-    /// B2).
-    fn value_hooks<'s>(
-        &'s self,
-        i: usize,
-        value: &'s str,
-        m: &mut ComputeBudget,
-    ) -> impl Iterator<Item = &'s WordHook> + use<'s> {
-        let unit = self.a.units.get(i);
-        let mut hooks = self.units.get(i).and_then(|f| f.hooks);
-        // the scan of the argv below, charged first; once the budget is
-        // spent nothing is scanned (§8; M1-52 round 6, finding 4)
-        if let Some(x) = unit
-            && spent(m, strings_bytes(&x.seg.argv))
-        {
-            hooks = None;
-        }
-        hooks.into_iter().flat_map(move |(k0, ws)| {
-            unit.into_iter().flat_map(move |x| {
-                x.seg.argv[k0..]
-                    .iter()
-                    .zip(ws)
-                    .filter(move |(w, _)| {
-                        w.split_once('=')
-                            .is_some_and(|(k, v)| !k.is_empty() && v == value)
-                    })
-                    .map(|(_, h)| h)
-            })
+    /// The exact model's facts for word `j` of unit `i`'s effective argv
+    /// (`eff[j]`), following a repeat to the word it repeats (`same_as`):
+    /// by position, not by spelling (round 11, findings 1 and 4). Constant
+    /// work.
+    fn eff_hook(&self, i: usize, j: usize) -> Option<&WordHook> {
+        let (k0, ws) = self.units.get(i)?.hooks?;
+        let x = self.a.units.get(i)?;
+        let k = x.seg.argv.len().checked_sub(x.eff.len())? + j;
+        let h = ws.get(k.checked_sub(k0)?)?;
+        Some(h.same_as.and_then(|s| ws.get(s)).unwrap_or(h))
+    }
+
+    /// Whether one of `paths` names a device (`is_device`'s test).
+    fn any_device(paths: &[PathBuf], m: &mut ComputeBudget) -> bool {
+        paths.iter().any(|p| {
+            let s = lower(p, m);
+            s.starts_with("/dev/")
+                && !matches!(
+                    s.as_str(),
+                    "/dev/null"
+                        | "/dev/tty"
+                        | "/dev/stdout"
+                        | "/dev/stderr"
+                        | "/dev/stdin"
+                        | "/dev/zero"
+                )
+                && !s.starts_with("/dev/fd/")
         })
     }
 
@@ -2795,6 +2861,9 @@ impl Ctx<'_> {
             return None;
         }
         let hook = ws.get(k.checked_sub(k0)?)?;
+        // a repeat P2 recorded nothing for reads the facts of the word it
+        // repeats (round 11, finding 2), so it is one use with it
+        let hook = hook.same_as.and_then(|s| ws.get(s)).unwrap_or(hook);
         let off = written
             .ends_with(u.word.as_str())
             .then(|| written.len() - u.word.len());
@@ -2920,6 +2989,19 @@ impl Ctx<'_> {
 
     /// Resolutions of `word` as used by unit `i`.
     fn target_paths(&self, i: usize, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
+        self.target_paths_in(i, word, true, m)
+    }
+
+    /// `target_paths`, with the word's canonical paths over the whole call
+    /// (`Hooks::by_word`) only when `call_wide`: a redirect target is the
+    /// unit's own, never another unit's word (round 11, finding 3).
+    fn target_paths_in(
+        &self,
+        i: usize,
+        word: &str,
+        call_wide: bool,
+        m: &mut ComputeBudget,
+    ) -> Vec<PathBuf> {
         let mut out = vec![];
         let mut found = false;
         if spent(m, word.len()) || spent_alloc(m, word.len()) {
@@ -2941,19 +3023,19 @@ impl Ctx<'_> {
             }
             canonical.extend(&h.canonical);
         }
-        // the value of a `key=value` word of the unit, resolved by P2 at the
-        // unit's cwd (§5; M1-52 B2): `dd of=link`'s `link`
-        for h in self.value_hooks(i, word, m) {
-            if grow(m, h.value_canonical.len()) {
-                return out;
-            }
-            canonical.extend(&h.value_canonical);
+        // (the value of a `key=value` word is read by position, by the
+        // checks that split one: `dd`'s `of=`, a writer's flag; round 11,
+        // findings 1 and 4)
+        let in_unit = !call_wide
+            || self
+                .a
+                .units
+                .get(i)
+                .is_some_and(|x| x.seg.argv.iter().any(|w| w == word));
+        // the lookup's hashing, charged first (round 11, finding 5)
+        if !in_unit && spent(m, word.len() + 1) {
+            return out;
         }
-        let in_unit = self
-            .a
-            .units
-            .get(i)
-            .is_some_and(|x| x.seg.argv.iter().any(|w| w == word));
         if !in_unit && let Some(c) = self.facts.hooks.by_word.get(word) {
             if grow(m, c.len()) {
                 return out;
@@ -3366,7 +3448,10 @@ impl Ctx<'_> {
             let eff = &u.eff;
             // an output redirect to a device, also on a unit with no command
             // word (`> devlink`, `exec > devlink`; round 10, finding 1); each
-            // target once, by a charged set (round 10, finding 3)
+            // target once, by a charged set (round 10, finding 3). The
+            // target's paths are the unit's own (its redirects, cwds and
+            // words), never another unit's word of the same spelling (round
+            // 11, finding 3: `cat < f; cd sub && echo hi > f`).
             let mut seen_redirects: HashSet<&str> = HashSet::new();
             for r in &u.seg.redirects {
                 if r.op == RedirectOp::Read || r.op == RedirectOp::Dup {
@@ -3377,7 +3462,9 @@ impl Ctx<'_> {
                 {
                     return hits.ids;
                 }
-                if seen_redirects.insert(r.target.as_str()) && self.is_device(i, &r.target, m) {
+                if seen_redirects.insert(r.target.as_str())
+                    && self.is_device_in(i, &r.target, false, m)
+                {
                     hits.push("disk-wipe", m);
                 }
             }
@@ -3403,20 +3490,41 @@ impl Ctx<'_> {
                 hits.push("disk-wipe", m);
             }
             if b == "dd" {
+                // `dev`'s reading of an `of=value` word, and P2's values read
+                // under the key `of` of each word, by position: the word's
+                // own key or, for a glob, its matches' (round 11, findings 1
+                // and 4: `dd of*`, `dd [o]f=devlink`, `dd of=sub/../*`; `dd
+                // if=a* of=a*` reads only `of=`'s). Each word and each hook
+                // once, by charged sets (round 10, finding 3).
                 let mut seen_of: HashSet<&str> = HashSet::new();
-                for v in eff.iter().filter_map(|w| w.strip_prefix("of=")) {
-                    if spent(m, v.len() + 1) || spent_alloc(m, 2 * std::mem::size_of::<&str>() + 8)
+                let mut seen_hooks: HashSet<*const WordHook> = HashSet::new();
+                for (j, w) in eff.iter().enumerate() {
+                    if spent(m, w.len() + 1) || spent_alloc(m, 4 * std::mem::size_of::<&str>() + 16)
                     {
                         return hits.ids;
                     }
-                    if seen_of.insert(v) && self.is_device(i, v, m) {
+                    if let Some(v) = w.strip_prefix("of=")
+                        && seen_of.insert(v)
+                        && self.is_device(i, v, m)
+                    {
                         hits.push("disk-wipe", m);
                         break;
+                    }
+                    if let Some(h) = self.eff_hook(i, j)
+                        && seen_hooks.insert(std::ptr::from_ref(h))
+                    {
+                        if spent(m, h.value_of.len() + 1) {
+                            return hits.ids;
+                        }
+                        if Self::any_device(&h.value_of, m) {
+                            hits.push("disk-wipe", m);
+                            break;
+                        }
                     }
                 }
             }
             if matches!(&*b, "shred" | "wipefs" | "blkdiscard")
-                && self.any_writes_device(i, &eff[1..], &mut seen_device, m)
+                && self.any_writes_device(i, eff, &mut seen_device, m)
             {
                 hits.push("disk-wipe", m);
             }
@@ -3441,7 +3549,7 @@ impl Ctx<'_> {
             }
             if words::is_known_writer(eff, m)
                 && !matches!(&*b, "chmod" | "chown" | "chgrp")
-                && self.any_writes_device(i, &eff[1..], &mut seen_device, m)
+                && self.any_writes_device(i, eff, &mut seen_device, m)
             {
                 hits.push("disk-wipe", m);
             }
@@ -3549,34 +3657,44 @@ impl Ctx<'_> {
     }
 
     /// A writer's argv word `w` names a device: the word itself, or the value
-    /// of a `--flag=value` / `-o=value` flag word (`patch --output=link`,
-    /// with P2's resolution of the value at the unit's cwd through
-    /// `value_hooks`; §5, M1-52 round 1, finding 4). Only flag words are
-    /// split, so an operand that merely contains `=` stays one name.
-    /// `writes_device` on each of `words` not in `seen` yet, each once: the
-    /// set's growth and the word's hashing charged first (round 10,
+    /// of a `--flag=value` / `-o=value` flag word (`patch --output=link`; §5,
+    /// M1-52 round 1, finding 4). Only flag words are split, so an operand
+    /// that merely contains `=` stays one name. P2's resolutions of the value
+    /// at the unit's cwd are read by position, those under a flag key only:
+    /// the word's own key or, for a glob, its matches' (round 11, findings 1
+    /// and 4: `patch --output* a.patch`, `patch [-]-output=devlink`).
+    /// `writes_device` on each of `eff[1..]` not in `seen` yet, each once:
+    /// the set's growth and the word's hashing charged first (round 10,
     /// finding 3, as `delete_blocked` dedupes its targets).
     fn any_writes_device<'w>(
         &self,
         i: usize,
-        words: &'w [String],
+        eff: &'w [String],
         seen: &mut HashSet<&'w str>,
         m: &mut ComputeBudget,
     ) -> bool {
-        for w in words {
+        for (j, w) in eff.iter().enumerate().skip(1) {
             if spent(m, w.len() + 1) || spent_alloc(m, 2 * std::mem::size_of::<&str>() + 8) {
                 return false;
             }
-            if seen.insert(w.as_str()) && self.writes_device(i, w, m) {
+            if seen.insert(w.as_str()) && self.writes_device(i, j, w, m) {
                 return true;
             }
         }
         false
     }
 
-    fn writes_device(&self, i: usize, w: &str, m: &mut ComputeBudget) -> bool {
+    fn writes_device(&self, i: usize, j: usize, w: &str, m: &mut ComputeBudget) -> bool {
         if self.is_device(i, w, m) {
             return true;
+        }
+        if let Some(h) = self.eff_hook(i, j) {
+            if spent(m, h.value_flag.len() + 1) {
+                return false;
+            }
+            if Self::any_device(&h.value_flag, m) {
+                return true;
+            }
         }
         if spent(m, w.len()) || !w.starts_with('-') {
             return false;
@@ -3589,24 +3707,17 @@ impl Ctx<'_> {
     /// P2's established matches of it as a glob (D-207, round 9 finding 1:
     /// `shred dev*` with `devlink -> /dev/sda`).
     fn is_device(&self, i: usize, word: &str, m: &mut ComputeBudget) -> bool {
-        let mut paths = self.target_paths(i, word, m);
+        self.is_device_in(i, word, true, m)
+    }
+
+    /// `is_device`, reading the word's paths over the whole call only when
+    /// `call_wide` (`target_paths_in`).
+    fn is_device_in(&self, i: usize, word: &str, call_wide: bool, m: &mut ComputeBudget) -> bool {
+        let mut paths = self.target_paths_in(i, word, call_wide, m);
         if word.contains(['*', '?', '[']) {
             paths.extend(self.match_paths(i, word, m));
         }
-        paths.iter().any(|p| {
-            let s = lower(p, m);
-            s.starts_with("/dev/")
-                && !matches!(
-                    s.as_str(),
-                    "/dev/null"
-                        | "/dev/tty"
-                        | "/dev/stdout"
-                        | "/dev/stderr"
-                        | "/dev/stdin"
-                        | "/dev/zero"
-                )
-                && !s.starts_with("/dev/fd/")
-        })
+        Self::any_device(&paths, m)
     }
 
     fn search_glob_hit(

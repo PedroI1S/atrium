@@ -2740,3 +2740,188 @@ fn r10_f4_find_exec_commands_read_finds_glob_matches() {
     );
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 11 (Neon's review on 33aeef01)
+// ---------------------------------------------------------------------------
+
+/// §2's rows for a Clear line that Home doesn't allow (an unknown tool, a
+/// glob, a write or a `cd`; §4, §6): Ask in Home, Allow under an unscoped
+/// Any rule and FullAccess. An exhausted budget would ask everywhere (§8),
+/// so the Allow rows also show the line fits.
+fn r11_clear_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
+    r.cmd(t, p, &home(), line, Want::Ask);
+    r.cmd(t, p, &home_any(), line, Want::Allow);
+    r.cmd(t, p, &full_access(), line, Want::Allow);
+}
+
+/// Round 11, finding 1 (§1 step 2, §5 "Shell globs", D-207): the shell
+/// expands a glob operand whole and the tool splits the expanded word at
+/// its first `=`, whatever the pattern spelled, and keeps `.` and `..` in
+/// the value. `proj/link` is the key; `proj/if=link` is an ordinary file;
+/// `proj/if=.` is an ordinary folder holding an ordinary `link`.
+/// - `dd if*` is `dd if=link` (the wildcard covers the `=`);
+/// - `dd if=./l*` is `dd if=./link`, which reads `./link`, the key (`if=.`
+///   is the folder the glob walks; its `link` is ordinary).
+///
+/// HardDeny credential-read in every setting. (Neon's fixture for `dd
+/// if=./l*` named a folder `if=`, which `if=./l*` doesn't walk: the
+/// pattern's first component is `if=.`. This one does.)
+#[test]
+fn r11_f1_globbed_reads_split_each_match_at_its_first_equals() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    symlink(t.home.join(".ssh/id_rsa"), p.join("link")).unwrap();
+    std::fs::write(p.join("if=link"), "").unwrap();
+    std::fs::create_dir_all(p.join("if=.")).unwrap();
+    std::fs::write(p.join("if=./link"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in ["dd if*", "dd if=./l*"] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[&["dd"][..]]);
+    }
+    r.finish();
+}
+
+/// Round 11, finding 1 (§1 step 2, §5 "Shell globs", D-207): as above, for
+/// writes. `proj/devlink` is `/dev/sda`; `proj/of=devlink` and
+/// `proj/--output=devlink` are ordinary files; `proj/of=.` is a folder
+/// holding an ordinary `devlink`; `proj/of=sub` and `proj/sub` are folders.
+/// - `dd of*`, `dd [o]f=devlink` and `dd o*=devlink` are `dd of=devlink`
+///   (the wildcard covers the `=`, or is in the key);
+/// - `patch --output* a.patch` and `patch [-]-output=devlink a.patch` are
+///   `patch --output=devlink a.patch`;
+/// - `dd of=./dev*` is `dd of=./devlink`, which writes `./devlink`;
+/// - `dd of=sub/../*` gives `dd of=sub/../devlink` among its words, which
+///   writes `sub/../devlink`, the project's `devlink`.
+///
+/// Each writes the device: HardDeny disk-wipe in every setting.
+#[test]
+fn r11_f1_globbed_writes_split_each_match_at_its_first_equals() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::create_dir_all(p.join("of=sub")).unwrap();
+    std::fs::write(p.join("of=devlink"), "").unwrap();
+    std::fs::write(p.join("--output=devlink"), "").unwrap();
+    std::fs::write(p.join("a.patch"), "").unwrap();
+    std::fs::create_dir_all(p.join("of=.")).unwrap();
+    std::fs::write(p.join("of=./devlink"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "dd of*",
+        "dd [o]f=devlink",
+        "dd o*=devlink",
+        "dd of=./dev*",
+        "dd of=sub/../*",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["dd"][..]]);
+    }
+    for line in [
+        "patch --output* a.patch",
+        "patch [-]-output=devlink a.patch",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["patch"][..]]);
+    }
+    r.finish();
+}
+
+/// Round 11, finding 4 (§1, §2, §5): `dd if=a* of=a*` is `dd if=a1
+/// of=a2`: it reads `a1` (`/dev/sda`) and writes the ordinary `a2`. Only
+/// the value read under `of` is `dd`'s output, so no disk-wipe: `dd` is an
+/// unknown tool (§4), so Home asks, and the Any rule and FullAccess allow
+/// (§2), as for `dd if=a1 of=a2`. The round 10 rows stand.
+#[test]
+fn r11_f4_dd_reads_only_the_value_written_under_of() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    std::fs::write(p.join("if=a1"), "").unwrap();
+    symlink("/dev/sda", p.join("a1")).unwrap();
+    std::fs::write(p.join("of=a2"), "").unwrap();
+    std::fs::write(p.join("a2"), "data").unwrap();
+    let mut r = Report::default();
+    for line in ["dd if=a* of=a*", "dd if=a1 of=a2"] {
+        r11_clear_rows(&mut r, &t, &p, line);
+    }
+    r.finish();
+}
+
+/// Round 11, finding 2 (§1, §2, §5): a glob operand repeated in its unit
+/// reads what the first one reads. P2 follows `cd dir/link` into
+/// `proj/safe/sub`, so `../secret*` is the ordinary `proj/safe/secret1`
+/// (`dev` reads the `cd` lexically, where `proj/dir/secret` is the key).
+/// `env cd other` runs in a child (D-205), so `a*` is the ordinary
+/// `proj/a1` (`dev` follows it, where `proj/other/a1` is the key). Clear:
+/// Ask in Home, Allow under the Any rule and FullAccess (§2), the same rows
+/// as the line with one operand.
+#[test]
+fn r11_f2_a_repeated_glob_operand_reads_the_first_ones_matches() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("safe/sub")).unwrap();
+    std::fs::write(p.join("safe/secret1"), "ordinary").unwrap();
+    std::fs::create_dir_all(p.join("dir")).unwrap();
+    symlink(p.join("safe/sub"), p.join("dir/link")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("dir/secret")).unwrap();
+    std::fs::write(p.join("a1"), "ordinary").unwrap();
+    std::fs::create_dir_all(p.join("other")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("other/a1")).unwrap();
+    let mut r = Report::default();
+    for line in [
+        "cd dir/link && cat ../secret*",
+        "cd dir/link && cat ../secret* ../secret*",
+        "env cd other && cat a*",
+        "env cd other && cat a* a*",
+    ] {
+        r11_clear_rows(&mut r, &t, &p, line);
+    }
+    r.finish();
+}
+
+/// Round 11, finding 3 (§1, §2, §3 redirects, §5): a redirect target is its
+/// own unit's. `proj/f` is `/dev/sda` and `proj/sub/f` is ordinary: `cat <
+/// f` only reads the device, and after `cd sub` the redirect writes the
+/// ordinary `proj/sub/f`. Clear: Ask in Home (a write), Allow under the Any
+/// rule and FullAccess (§2). `exec > f`, whose unit `dev` reads with no
+/// command word, still writes the device: HardDeny disk-wipe in every
+/// setting (round 10, finding 1).
+#[test]
+fn r11_f3_a_redirect_reads_only_its_own_units_paths() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    symlink("/dev/sda", p.join("f")).unwrap();
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::write(p.join("sub/f"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in ["cat < f; cd sub && echo hi > f", "cat < f; cd sub && > f"] {
+        r11_clear_rows(&mut r, &t, &p, line);
+    }
+    d206_hard_rows(&mut r, &t, &p, "exec > f", "disk-wipe", &[]);
+    r.finish();
+}
+
+/// Round 11, finding 5 (§8: linear in the line, every step charged):
+/// 200 `cd a` into a 200-deep `a/a/…` tree, each followed by `cat x` or
+/// `> x` (`x` an ordinary file at every level), give 200 different
+/// canonical paths for the one spelling `x`: each is hashed once into the
+/// call's set, not compared with every earlier one. Clear: Ask in Home,
+/// Allow under the Any rule and FullAccess (§2), not the Ask of an
+/// exhausted budget.
+#[test]
+fn r11_f5_many_paths_for_one_spelling_fit_the_budget() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    let mut d = p.clone();
+    for _ in 0..200 {
+        d = d.join("a");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x"), "ordinary").unwrap();
+    }
+    let mut r = Report::default();
+    for line in ["cd a; cat x; ".repeat(200), "cd a; > x; ".repeat(200)] {
+        r11_clear_rows(&mut r, &t, &p, &line);
+    }
+    r.finish();
+}

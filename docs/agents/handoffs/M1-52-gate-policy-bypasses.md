@@ -1383,3 +1383,96 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 11 rework
+
+Neon's round 11 review (on `33aeef01`): 1 blocker and 4 majors, all fixed (D-120). Four came from round 10's fixes, so I chose designs that hold by construction over patches. Neon confirmed the §8 reading of the 240-unit line, and round 10 findings 4 and 5 are fixed.
+
+### Finding 3 (major): redirect targets leaked across units
+
+- **Cause:** round 10 put every redirect target's canonical path into the call-wide `Hooks::by_word`. That let `exec > devlink` find it, but every unit then read it too.
+- **Fix: removed.** Redirect canonicals now go only to their own unit's `UnitPaths::redirects`.
+- **How `exec > devlink` still finds its facts:** `dev` unwraps that unit to an empty `eff` while its `seg.argv` (`exec`, `command`, `time`) is not empty. The new `lookup_argv` looks such a unit up by its whole argv when the exact model has a unit for it, so it gets its own `UnitPaths`. It is used for both the per-level count and the lookup.
+- **The redirect device check** now calls `is_device_in(…, call_wide = false)`. It reads the unit's own words, its redirects, its cwds and `dev`'s own resolution, never `by_word`. `by_word` is still read for other targets that aren't a word of their unit (`find … -exec rm -rf {} +`).
+- **Tests:** `r11_f3_a_redirect_reads_only_its_own_units_paths` (Clear rows; `exec > f` disk-wipe). `r10_f1` is unchanged.
+
+### Finding 5 (major, §8): `by_word` dedupe and uncharged scans
+
+- **`Hooks::by_word`** is now `HashMap<String, HashSet<PathBuf>>`. Before every lookup and insert I charge the key's bytes plus the path's bytes, and I charge allocation only for a new path (or a new key).
+- **`dev`'s `by_word` lookup** in `target_paths_in` charges the word's hashing first.
+- **`paths/command.rs`:** I charge `word.len() + 1` before `has_unquoted_glob()`, and the answer (`globbed`) is reused for the expansion branch instead of a second scan.
+- **`resolve_kv_hard_deny_aliases`:** one charge covers the `=` scan and the glob test (`2 × len + 1`). The `Word::derived` copy of a match's value is charged for compute (`2 × len + 1`) as well as for allocation.
+- **Redirect facts:** the map and set nodes are charged for allocation when new. The spelling and path were already charged as they were made.
+- **Test:** `r11_f5_many_paths_for_one_spelling_fit_the_budget`, with `"cd a; cat x; ".repeat(200)` and `"cd a; > x; ".repeat(200)` in a 200-deep `a/a/…` tree with `x` at every level. Expected: Ask / Allow / Allow. An exhausted budget would ask everywhere.
+
+### Finding 2 (major): a repeated glob operand lost P2's facts
+
+- **New `WordHook::same_as: Option<usize>`.** In `command_hooks`, after all P2 facts are in, a word gets `same_as = j` when:
+  - an earlier word `j` of the same unit is identical: same text, quoting, `~` reading, `non_path`, and plain-ness;
+  - and P2 recorded nothing for this word (not expanded, no canonical paths, no matches, no values).
+
+  That is exactly P2's `seen_globs` skip. Each word's key is charged.
+- **`dev` follows `same_as` by index, with no copy:**
+  - in `use_hook`, so the repeat's use has the first one's hook (`expanded`, matches). `seen_uses` then dedupes it, and `dev` never falls back to its own lexical expansion;
+  - in the new `eff_hook`, used by the `dd` and writer checks.
+- **`WordHook::merge`** keeps `same_as` only when both units agree.
+- **Test:** `r11_f2_a_repeated_glob_operand_reads_the_first_ones_matches`. Neon's two fixtures give Clear rows for the line with one operand and for the line with two.
+
+### Findings 1 (blocker) and 4 (major): one redesign of the globbed `key=value` path
+
+- **(a) Spelling:**
+  - New `Target::spelled`: for an established glob match, the word as the shell puts it in the argv. It is not normalised, so `.` and `..` are kept. It is relative to the expansion cwd for a relative pattern, and the absolute match otherwise.
+  - Set in `glob.rs` from the same `rel` built for `written`, charged before it is built. `written` is still `lexical_spelling(rel)`.
+  - `None` everywhere else, the no-match fallback included. The other `Target` literals (`resolve.rs`, `command.rs`, `model.rs` and `rules/tests.rs`) set `spelled: None`.
+- **(b) Every glob operand is split:**
+  - `resolve_kv_hard_deny_aliases` now runs the match loop for **every** unquoted-glob path operand, whether or not its unexpanded text has an `=`.
+  - Each match's `spelled` is split at its first `=`. The key comes from the match; `of` gives write access, any other key the operand's access.
+  - The value is resolved literally at the cwd the match was expanded at (or the last known one) and kept through `KvSink::record`, as for a literal.
+  - The literal `key=value` part moved into `literal_kv`, unchanged in behaviour. It runs when the word itself has a non-empty key and value, and it no longer skips the glob part.
+- **(c) Values by position and key:**
+  - `value_paths` is now `(unit, argv index, ValueKey, canonical)`. `ValueKey` is `Of` (`of`), `Flag` (starts with `-`, longer than 1) or `Other`.
+  - `WordHook::value_canonical` is replaced by `value_of` and `value_flag`. `Other` values are not stored: no `dev` check reads them, and P2's own records already check them.
+  - `dd`'s check reads, for each `eff` word by position, `dev`'s own `of=` text reading plus that word's `value_of`. Each word and each hook is read once, by charged sets.
+  - `writes_device(i, j, w)` reads that word's `value_flag`.
+  - `value_hooks` (matching `v == word` over every key) is **deleted**, so `target_paths` no longer pulls values in by spelling. That is what mixed `if=` into `of=`.
+- **Tests:**
+  - `r11_f1_globbed_reads_split_each_match_at_its_first_equals`: `dd if*`, `dd if=./l*`; credential-read.
+  - `r11_f1_globbed_writes_split_each_match_at_its_first_equals`: `dd of*`, `dd [o]f=devlink`, `dd o*=devlink`, `dd of=./dev*`, `dd of=sub/../*`, `patch --output* a.patch`, `patch [-]-output=devlink a.patch`; disk-wipe.
+
+  Both check HardDeny through `d206_hard_rows` (Home, Home with a `cd` prefix rule, Home with a `dd` or `patch` prefix rule, Home with the Any rule, FullAccess).
+  - `r11_f4_dd_reads_only_the_value_written_under_of`: `dd if=a* of=a*` and `dd if=a1 of=a2`; Ask / Allow / Allow.
+  - The round 10 rows are unchanged.
+- **Fixture correction (`.` rows):** Neon's fixture for `dd if=./l*` and `dd of=./dev*` names a folder `if=` (or `of=`). The pattern `if=./l*` never walks that folder: its first component is `if=.`, a folder of that name. With Neon's fixture the glob has no match, and the shell passes `if=./l*` literally, which names nothing. I used a folder named `if=.` (or `of=.`) holding an ordinary `link` (or `devlink`), which is what the shell does walk. The `..` row (`of=sub/../*`) uses Neon's fixture as given.
+
+### Outside the M1-52 suites
+
+- **No expectation changed.** Outside `m1_gate_bypasses.rs`, the only edits are `spelled: None` in four `Target` literals in `rules/tests.rs`, plus `model.rs`'s own test.
+- **Behaviour that could move an outside row, by reading (not run):**
+  - `target_paths` no longer adds the value of any `k=v` word whose value equals the target's spelling, so `delete_blocked` loses that coincidental source. I found no suite row that relies on it.
+  - A redirect check no longer reads `by_word`.
+
+  Both only remove false hard denies.
+- **`dd of=…` and `patch --output=…` rows** (B2, round 1 finding 4, round 6's `of=''~/devlink`) now read their values by position (`eff_hook`), with the same key reading.
+
+### Least certain predictions
+
+- **`exec > devlink` / `exec > f`:** they need `dev`'s unit to have `eff = []` and `seg.argv = ["exec"]`, and P1's unit for it to be keyed by `["exec"]` (or by `[]`, which the `eff` lookup still finds). If `dev` also emptied `seg.argv`, the unit would find no facts and the row would fail.
+- **`patch --output* a.patch` and `patch [-]-output=devlink a.patch`:** they need P3 to give these words a `Path` role (`patch` is unknown) and P2 to expand them. They also need `dev`'s `eff` text to equal P1's argv text, so the unit's hooks are found.
+- **`dd of=sub/../*`:** it needs P2's walker to read the folder `proj/of=sub/..` on the real filesystem. Also, `sub/../devlink` resolves through the real `proj/sub` to `proj/devlink`.
+- **`r11_f5`:** 200 nested folders give paths of about 450 bytes. If FS caps (stats, canonicalizations) are reached, Home still asks and Any/FullAccess still allow. But if the compute or allocation budget runs out elsewhere (P2's per-unit resolution of deep paths, `dev`'s per-unit cwds), the Allow rows fail with Exhausted. I didn't measure.
+- **`r11_f2`'s single-operand lines:** I took Neon's word that they are Clear today (no hit from `dev`'s raw-text pass through `dev`'s lexical cwd).
+- **`r11_f3`'s `cat < f`:** reading `/dev/sda` through `< f` is not a hard deny in P2 (Neon's rows).
+
+### For the verification task (round 11)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::round9_f4
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

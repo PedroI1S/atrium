@@ -112,6 +112,7 @@ fn resolved_target(origin: TargetOrigin, path: &str) -> Target {
             multiply_linked: false,
         },
         written: Some(path.as_bytes().to_vec()),
+        spelled: None,
     }
 }
 
@@ -833,6 +834,7 @@ fn evaluate_rules_simple_command_guards_unknown_subject_and_canonical_path_scope
                 path: b"/proj/missing".to_vec(),
             }),
             written: None,
+            spelled: None,
         },
     ];
     let cov_unread = evaluate_rules(
@@ -1082,6 +1084,7 @@ fn finding_1_p1_p2_unread_and_exhausted_outcomes_block_allow_and_preserve_deny()
             path: b"/proj/a".to_vec(),
         }),
         written: Some(b"/proj/a".to_vec()),
+        spelled: None,
     }];
     let ctx_unread_target = RuleEvalContext {
         check: &check,
@@ -1355,6 +1358,7 @@ fn finding_6_deny_path_scope_requires_every_target_and_rejects_unread() {
                 path: b"/proj/unreadable".to_vec(),
             }),
             written: Some(b"/proj/unreadable".to_vec()),
+            spelled: None,
         },
     ];
     let cov_unread = evaluate_rules(

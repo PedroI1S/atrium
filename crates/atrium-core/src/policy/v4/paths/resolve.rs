@@ -144,6 +144,7 @@ fn unread_target(origin: TargetOrigin, access: AccessMode, reason: UnreadReason)
         access,
         resolution: TargetResolution::Unread(reason),
         written: None,
+        spelled: None,
     }
 }
 
@@ -598,6 +599,7 @@ fn resolve_literal_inner(
             multiply_linked,
         },
         written: None,
+        spelled: None,
     })
 }
 
