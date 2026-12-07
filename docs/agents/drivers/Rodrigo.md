@@ -64,6 +64,6 @@ The real limit is still human review bandwidth and provider usage limits, not th
 
 ### Machine-specific setup
 - **Codex sandbox** (`-s workspace-write`) cannot write `~/.cargo` or the pnpm store. Before dispatching a Codex worker, run on the host, in its worktree: `cargo fetch` (when `Cargo.lock` changed) and `cd app && pnpm install --frozen-lockfile`. With that, `cargo build`/`test` and `pnpm typecheck`/`test` work inside the sandbox (checked 2026-12-07: 383/383 vitest).
-- **`agy` is 1.5.25**, tested policy version is 1.5.15: run the hook check in `docs/agents/HANDOFF.md` before the first `agy` worker of a shift on this machine.
+- **`agy` 1.5.25**: hook check passed 2026-12-07 (cargo allowed, `.agents/` write and `git push` denied; `scripts/doctor` updated). Re-run it after any `agy` upgrade.
 - `.orchestration/` (prompts, logs, verify scripts) is git-ignored and does not travel: rebuild what the session log needs from the log and `docs/agents/reviews/`.
 - Remote access: SSH over Tailscale (key-only, user `rodrigo`). WSL shuts down when idle unless `vmIdleTimeout=-1` is set in `.wslconfig`.
