@@ -2644,7 +2644,7 @@ impl<'a> HookView<'a> {
     }
 
     /// The facts from word `start` (`>= k0`) of `seg.argv` on.
-    fn from_word(&self, start: usize) -> &'a [WordHook] {
+    fn tail_from(&self, start: usize) -> &'a [WordHook] {
         start
             .checked_sub(self.k0)
             .and_then(|d| self.words.get(self.skip.checked_add(d)?..))
@@ -2855,7 +2855,7 @@ impl Ctx<'_> {
                 let start = v.k0.max(n.saturating_sub(x.eff.len())).min(n);
                 x.seg.argv[start..]
                     .iter()
-                    .zip(v.from_word(start))
+                    .zip(v.tail_from(start))
                     .filter(move |(w, _)| w.as_str() == word)
                     .map(|(_, h)| h)
             })

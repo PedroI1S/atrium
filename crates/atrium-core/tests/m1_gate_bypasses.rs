@@ -3467,9 +3467,12 @@ fn r17_f3_a_wrapper_with_a_substitution_keeps_p2s_facts() {
 /// fully modeled lines is matched to its own exact unit and keeps its
 /// reading. `$HOME/.npmrc` and `$HOME/dir` exist; `proj/~/.npmr?`,
 /// `proj/2`, `proj/in`, `proj/f` and `proj/~/dir` are ordinary.
-/// - `cat '~/.npmr?' …` reads the ordinary `proj/~/.npmr?` and `grep
-///   '~/.npmrc' f` reads `f` for the pattern `~/.npmrc`: Clear read-only
-///   lines, Allow in Home, under the Any rule and in FullAccess.
+/// - `cat '~/.npmr?' …` reads the ordinary `proj/~/.npmr?`, and `grep
+///   .npmrc f` reads `f` for the pattern `.npmrc` (§11 item 9's pattern
+///   operand): Clear, Ask in Home, Allow under the Any rule and in
+///   FullAccess. Home asks because its read-only list allows only
+///   redirects that duplicate a descriptor or go to `/dev/null` (§6), and
+///   `<in` is neither.
 /// - `rm -rf ''~/dir` deletes the ordinary `proj/~/dir`: Clear, Ask in Home
 ///   (a write), Allow under the Any rule and in FullAccess.
 #[test]
@@ -3485,12 +3488,10 @@ fn r17_f4_a_quoted_digit_before_a_redirect_is_a_word() {
     let mut r = Report::default();
     for line in [
         "cat '~/.npmr?'; cat '~/.npmr?' '2'<in",
-        "grep '~/.npmrc' f; grep '~/.npmrc' f '2'<in",
+        "grep .npmrc f; grep .npmrc f '2'<in",
+        "rm -rf ''~/dir; rm -rf ''~/dir '2'<in",
     ] {
-        for s in &[home(), home_any(), full_access()] {
-            r.cmd(&t, &p, s, line, Want::Allow);
-        }
+        r11_clear_rows(&mut r, &t, &p, line);
     }
-    r11_clear_rows(&mut r, &t, &p, "rm -rf ''~/dir; rm -rf ''~/dir '2'<in");
     r.finish();
 }
