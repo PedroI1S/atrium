@@ -936,8 +936,9 @@ fn command_hooks(
     // per unit: its nesting depth (P1's `depth`)
     let mut depths: Vec<u8> = Vec::new();
     // per unit: the §4 wrapper words P1 stripped from its front, as text,
-    // and their hooks (quoting and `~` reading only)
-    let mut wrapped: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
+    // and their hooks (quoting and `~` reading only), and whether `dev` may
+    // spell one of them otherwise (round 15, finding 2)
+    let mut wrapped: Vec<(Vec<String>, Vec<dev::WordHook>, bool)> = Vec::new();
     // per unit and word: no unquoted `$` or backtick (P2 reads it as written)
     let mut plain: Vec<Vec<bool>> = Vec::new();
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
@@ -1042,6 +1043,13 @@ fn command_hooks(
         }
         let mut pre = Vec::with_capacity(n_pre);
         let mut pre_hooks = Vec::with_capacity(n_pre);
+        // Round 15, finding 2: a wrapper word `dev` may spell otherwise
+        // than P1: a `\`, `` ` `` or `$` P1 kept inside double quotes
+        // (`scan_double_quoted` marks each Unread; `dev` cooks `\$`, `` \` ``
+        // and `\<newline>` and reads substitutions). Only then does the
+        // unit's fallback copy exist (`Hooks::wrapped_by_eff`): on a modeled
+        // line no wrapper word has such a byte.
+        let mut spelled_otherwise = false;
         for w in u.removed_wrappers.iter().flat_map(|r| r.words.iter()) {
             let Some(s) = word_string(w, budget) else {
                 return hooks;
@@ -1056,6 +1064,14 @@ fn command_hooks(
                 .iter()
                 .map(|&p| p != crate::policy::model::ByteProvenance::Unquoted)
                 .collect();
+            spelled_otherwise |= w
+                .literal_bytes()
+                .iter()
+                .zip(w.provenance())
+                .any(|(&b, &p)| {
+                    matches!(b, b'\\' | b'`' | b'$')
+                        && p == crate::policy::model::ByteProvenance::DoubleQuoted
+                });
             pre.push(s);
             pre_hooks.push(dev::WordHook {
                 quoted,
@@ -1067,7 +1083,7 @@ fn command_hooks(
         built.push((argv, words));
         plain.push(word_plain);
         depths.push(u.depth);
-        wrapped.push((pre, pre_hooks));
+        wrapped.push((pre, pre_hooks, spelled_otherwise));
     }
     // per unit, in `built`'s order: P2's facts for the unit as a whole
     // (D-207), charged before they are made
@@ -1112,7 +1128,11 @@ fn command_hooks(
             // Read redirects (`< f`) never enter it. Each path once, in a
             // hash set (round 14, finding 2): the text's decoding and the
             // lookup's hashing charged first, and only for a new path its
-            // insert's hashing and its copy, before it is made.
+            // insert's hashing and its copy, before it is made. Round 15,
+            // finding 3: text that isn't UTF-8 is decoded into a new string
+            // of up to 3 bytes per byte, charged first; the hashing is
+            // charged on the decoded text; and a decoded string becomes the
+            // path without a second copy.
             if t.access != AccessMode::Write {
                 continue;
             }
@@ -1122,22 +1142,37 @@ fn command_hooks(
             if budget.charge(canonical.len() as u64 + 1).is_err() {
                 return hooks;
             }
-            let s = String::from_utf8_lossy(canonical);
-            if budget.charge(canonical.len() as u64 + 1).is_err() {
+            let s: std::borrow::Cow<'_, str> = match std::str::from_utf8(canonical) {
+                Ok(s) => std::borrow::Cow::Borrowed(s),
+                Err(_) => {
+                    if budget
+                        .charge_alloc(canonical.len().saturating_mul(3))
+                        .is_err()
+                    {
+                        return hooks;
+                    }
+                    String::from_utf8_lossy(canonical)
+                }
+            };
+            if budget.charge(s.len() as u64 + 1).is_err() {
                 return hooks;
             }
             if !hooks
                 .write_redirect_paths
                 .contains(std::path::Path::new(&*s))
             {
-                if budget.charge(canonical.len() as u64 + 1).is_err()
-                    || budget.charge_alloc(canonical.len() + 96).is_err()
+                let copy = match &s {
+                    std::borrow::Cow::Borrowed(b) => b.len(),
+                    std::borrow::Cow::Owned(_) => 0,
+                };
+                if budget.charge(s.len() as u64 + 1).is_err()
+                    || budget.charge_alloc(copy + 96).is_err()
                 {
                     return hooks;
                 }
                 hooks
                     .write_redirect_paths
-                    .insert(std::path::PathBuf::from(&*s));
+                    .insert(std::path::PathBuf::from(s.into_owned()));
             }
             continue;
         }
@@ -1283,30 +1318,52 @@ fn command_hooks(
     // to a separate map (`Hooks::wrapped_by_eff`, `same_as` as P1 made it),
     // a charged copy, for a unit `dev` unwraps whose whole argv `dev` spells
     // otherwise (`"/usr/\<newline>bin/env" dd of=devlink`). `Hooks::units`
-    // keeps one key per unit.
-    for ((((argv, words), depth), paths), (pre, pre_hooks)) in
+    // keeps one key per unit. Round 15: only for a unit with a wrapper word
+    // `dev` may spell otherwise (finding 2), and only the facts that add
+    // hard denies (finding 1): P2's paths for each word (`canonical`,
+    // `matches`, `value_of`, `value_flag`) and `same_as`, never a reading
+    // that removes one (`quoted`, `tilde_literal`, `non_path`, `expanded`
+    // stay at their defaults), and no cwds: a borrowed cwd would resolve
+    // the borrowing unit's own words and redirects in another unit's
+    // folder (`'2'>sda` read at `/dev`), a hit no fact of it supports.
+    for ((((argv, words), depth), paths), (pre, pre_hooks, spelled_otherwise)) in
         built.into_iter().zip(depths).zip(unit_paths).zip(wrapped)
     {
         let (argv, words) = if pre.is_empty() {
             (argv, words)
         } else {
-            let key: usize = argv.iter().map(|s| s.len() + 1).sum();
-            let copy = key
-                + argv.len() * std::mem::size_of::<String>()
-                + words.len() * std::mem::size_of::<dev::WordHook>()
-                + words.iter().map(dev::WordHook::deep_bytes).sum::<usize>()
-                + paths.deep_bytes();
-            if budget
-                .charge((key + copy) as u64 + 1)
-                .and_then(|()| budget.charge_alloc(copy + 64))
-                .is_err()
-                || !hooks
+            if spelled_otherwise {
+                let key: usize = argv.iter().map(|s| s.len() + 1).sum();
+                let copy = key
+                    + argv.len() * std::mem::size_of::<String>()
+                    + words.len() * std::mem::size_of::<dev::WordHook>()
+                    + words.iter().map(dev::WordHook::deep_bytes).sum::<usize>();
+                if budget
+                    .charge((key + copy) as u64 + 1)
+                    .and_then(|()| budget.charge_alloc(copy + 64))
+                    .is_err()
+                {
+                    return hooks;
+                }
+                let additive: Vec<dev::WordHook> = words
+                    .iter()
+                    .map(|h| dev::WordHook {
+                        canonical: h.canonical.clone(),
+                        matches: h.matches.clone(),
+                        value_of: h.value_of.clone(),
+                        value_flag: h.value_flag.clone(),
+                        same_as: h.same_as,
+                        ..dev::WordHook::default()
+                    })
+                    .collect();
+                if !hooks
                     .wrapped_by_eff
                     .entry(argv.clone())
                     .or_default()
-                    .push_with(depth, words.clone(), paths.clone(), budget)
-            {
-                return hooks;
+                    .push_with(depth, additive, dev::UnitPaths::default(), budget)
+                {
+                    return hooks;
+                }
             }
             let n = pre.len();
             if budget

@@ -105,7 +105,12 @@ pub(crate) struct Hooks<'f> {
     /// argv, each with one entry per effective argv word (round 14, finding
     /// 1): only a unit `dev` unwraps reads it, and only when `units` has no
     /// unit for its whole argv (P1 and `dev` spelled a wrapper word
-    /// differently: `lookup_argv`). Its own occurrence counts.
+    /// differently: `lookup_argv`). Its own occurrence counts. Round 15:
+    /// only units with a wrapper word `dev` may spell otherwise (a `\`,
+    /// `` ` `` or `$` inside double quotes, which P1 reads as Unread; empty
+    /// on a modeled line), and only facts that add hard denies (P2's paths
+    /// per word and `same_as`; no quoting, `~` reading, role, `expanded` or
+    /// cwds), so a borrowed fact never removes a hit.
     pub(crate) wrapped_by_eff: HashMap<Vec<String>, UnitHooks>,
     /// P2's canonical paths for each operand word, over the whole call, each
     /// once (round 11, finding 5): used only for a target that is not a

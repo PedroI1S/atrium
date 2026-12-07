@@ -1706,3 +1706,71 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 15 rework
+
+Neon's round 15 review (on `56d5783a`) had 1 blocker (escalated), 1 major and 1 minor, all from round 14's `wrapped_by_eff`.
+
+The principle applied: facts borrowed from another unit through the fallback may only add hard denies.
+
+### Finding 1 (blocker): only facts that add hard denies
+
+- **What the copy holds.** `command_hooks` now copies into `wrapped_by_eff` only each word's `canonical`, `matches`, `value_of`, `value_flag` and `same_as`. Everything else stays at its default:
+  - `quoted: []`;
+  - `tilde_literal: false`;
+  - `non_path: false`;
+  - `expanded: false`.
+- **Cwds: not copied.** The entry's `UnitPaths` is empty. Neon's fix kept cwds and relied on finding 2's gate; I chose to drop them, because only that is correct by construction:
+  - A borrowed cwd makes `dev` resolve the borrowing unit's *own* words and redirects in another unit's folder (`'2'>sda` read at `/dev`). Redirect targets aren't part of the key, so nothing in the source unit backs that hit.
+  - Finding 2's gate makes this rare but not impossible: two spelled-otherwise units, or a derived unit with the same effective argv, could still collide.
+  - The word paths are P2's resolutions of the same argv words, so they add only hits those words support.
+  - `r14_f1`'s lines need no cwd: they have no `cd`.
+- **Test.** `r15_f1_borrowed_facts_never_remove_a_hard_deny` covers Neon's five lines:
+  - the three `rm -rf ~/…` lines give HardDeny recursive-delete-outside-cwd in every setting;
+  - the two `cat ~/.npmr?` lines give HardDeny credential-read in every setting.
+
+### Finding 2 (major): the fallback exists only for a wrapper spelled otherwise
+
+- **Gate.** `command_hooks` fills `wrapped_by_eff` for a unit only when one of its removed wrapper words holds a `\`, `` ` `` or `$` byte with `ByteProvenance::DoubleQuoted`.
+- **Checked in `lex.rs` (`scan_double_quoted`).** Inside double quotes, P1 marks `Escaped` only `\"` and `\\`, which match `dev`'s cooking. Every other `\X`, and every `$` and `` ` ``, is pushed as `DoubleQuoted` with `UnsupportedQuoteOrEscape`, so the line is Unread.
+- **`dev`'s side (`shell.rs`).** `dev` cooks `\$`, `` \` ``, `\"`, `\\` and `\<newline>`, and reads `$(…)`. So the bytes where the two spellings can differ are exactly DoubleQuoted `\` followed by `$`, `` ` `` or a newline, and DoubleQuoted `$` and `` ` ``.
+- **Widened by one byte.** I added `$` to Neon's `\` and `` ` ``: it is also Unread in P1 and read by `dev`, and the facts are additive anyway.
+- **Result.** On every modeled line the map stays empty.
+- **Test.** `r15_f2_a_modeled_line_borrows_no_folder`: `cd /dev && command cat; cd <proj>/sub && env cat '2'>sda`, with the absolute `proj/sub` path, gives the Clear rows. The `r14_f1` rows are unchanged (their wrapper word has a DoubleQuoted `\`).
+
+### Finding 3 (minor, §8): non-UTF-8 write-redirect paths
+
+- **Changes to the `write_redirect_paths` fill:**
+  - `std::str::from_utf8` runs first. Valid text is borrowed with no allocation. On an error, `3 × len` is charged for allocation before `from_utf8_lossy`.
+  - The lookup and the insert each charge `s.len() + 1` on the decoded text.
+  - The `PathBuf` allocation is charged only for a borrowed string. A decoded string is moved in by `into_owned()`, with no second copy.
+- **No unit test.** No existing evaluate-level test drives `command_hooks` with a `FakeResolver`, so a non-UTF-8 test isn't cheap here.
+
+### Seen, not changed (outside this round's diff)
+
+A `dev` unit nested one level down (`eval '…'`, `sh -c '…'`) whose effective argv equals a depth-0 P1 unit's still reads that unit's merged facts through `hooks.units[eff]`, because the by-depth counts don't match. The final fallback in `lookup_argv` and the plain-unit lookup are unchanged since review 6.
+
+So `cat '~/.npmr?'; eval 'cat ~/.npmr?'` (with no wrapper) may borrow `quoted` the way finding 1 describes. I haven't verified this by a run, and I didn't change it, because it is outside this round's diff. The driver may want it checked.
+
+### Outside the M1-52 suites
+
+No expectation outside the M1-52 suites was changed.
+
+### Least certain predictions
+
+1. **`r15_f2`** relies on P2 following `cd /dev` (an absolute folder outside the project) and the second `cd`, and on the path of `proj/sub` needing no quoting in a shell line, which holds for the suite's temp folders.
+2. **`r15_f1`'s `eval` and `| sh` rows** rely on the derived unit finding no P1 facts. Unit 0 is keyed only by its full argv, and the fallback map is empty, so `dev` reads the live `~` and glob itself.
+3. **`r14_f1`** now gets no `UnitPaths` cwds from the fallback. Its rows read P2's word paths only, and I expect them unchanged.
+
+### For the verification task (round 15)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r11
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

@@ -3194,3 +3194,65 @@ fn r14_f1_a_wrapper_spelled_otherwise_keeps_p2s_facts() {
     );
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 15 (Neon's review on 56d5783a)
+// ---------------------------------------------------------------------------
+
+/// Round 15, finding 1 (§1 step 2, §2, §3 `~` and quoting, D-204): facts
+/// borrowed from another unit only add hard denies. A wrapped unit whose
+/// operand is literal (`''~/outside`, `'~/.npmr?'`) never lends that
+/// reading to a later unit `dev` reads with the same effective argv and a
+/// live `~` or glob: behind a leading assignment, in `eval`, in a `find
+/// -exec`, or in a script piped to `sh`. `$HOME/outside` is a folder
+/// outside the project and `$HOME/.npmrc` a protected file.
+/// - The three `rm -rf ~/…` lines delete a folder outside the cwd (the home
+///   folder itself in the second): HardDeny recursive-delete-outside-cwd in
+///   every setting.
+/// - The two `cat ~/.npmr?` lines read `$HOME/.npmrc`: HardDeny
+///   credential-read in every setting.
+#[test]
+fn r15_f1_borrowed_facts_never_remove_a_hard_deny() {
+    let t = Tmp::new();
+    t.write(".npmrc", "token");
+    std::fs::create_dir_all(t.home.join("outside")).unwrap();
+    let p = proj(&t);
+    let mut r = Report::default();
+    for line in [
+        "command rm -rf ''~/outside; X=1 env rm -rf ~/outside",
+        "command rm -rf ''~/; eval 'env rm -rf ~/'",
+        "command rm -rf ''~/outside; find . -exec env rm -rf ~/outside \\;",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "recursive-delete-outside-cwd", &[]);
+    }
+    for line in [
+        "command cat '~/.npmr?'; eval 'env cat ~/.npmr?'",
+        "command cat '~/.npmr?'; echo 'env cat ~/.npmr?' | sh",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[]);
+    }
+    r.finish();
+}
+
+/// Round 15, finding 2 (§1, §2, §3, §5): no fallback facts on a modeled
+/// line. `proj/sub` holds the ordinary files `2` and `sda`. P2 follows both
+/// `cd`s, so `env cat '2'>sda` reads `proj/sub/2` and writes the ordinary
+/// `proj/sub/sda` (P1 keeps the quoted `'2'` as a word; `dev` reads `'2'>`
+/// as a descriptor). No unit's folder is lent to another, so `sda` is never
+/// read at `/dev`. Clear: Ask in Home (a write), Allow under the Any rule
+/// and FullAccess (§2).
+#[test]
+fn r15_f2_a_modeled_line_borrows_no_folder() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::write(p.join("sub/2"), "ordinary").unwrap();
+    std::fs::write(p.join("sub/sda"), "ordinary").unwrap();
+    let line = format!(
+        "cd /dev && command cat; cd {} && env cat '2'>sda",
+        p.join("sub").display()
+    );
+    let mut r = Report::default();
+    r11_clear_rows(&mut r, &t, &p, &line);
+    r.finish();
+}
