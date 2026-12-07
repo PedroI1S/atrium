@@ -1394,3 +1394,25 @@ Both review the same snapshot, `dev` @ `c65f6d9a` (code identical to `d3864400`;
 **Decided by Pedro (driver):** "Separate task". While verifying M1-52's round 11 rework, the orchestrator measured that `dev`'s best-effort pass (its raw-text `hard_deny`, with the cwd candidates it keeps across `;`) costs far more than linear on chains of `cd a; cat x; …` into a deep folder tree. About 9.4M of the 16.7M compute units go at 25 repetitions (~300 bytes), and the budget runs out at 50 (~600 bytes). `dev` (`54a47d1d` and the current `dev`) gives the same Ask (Exhausted) on the same lines, so this isn't from M1-52. It only ever gives Ask (instead of Allow, or instead of a later hard-deny), never Allow.
 - **M1-52:** Neon round 11's finding 5 (a quadratic dedupe in M1-52's own `hooks.by_word`) is fixed and tested at a size that fits the budget. M1-52's tests don't pin `dev`'s deep-`cd` exhaustion as correct.
 - **Follow-up:** a separate task after M1 makes `dev`'s best-effort cwd tracking linear on deep `cd` chains (contract §8). It's listed in `status.md` as pre-existing. Recorded as the driver's exception to D-120 for this one pre-existing issue.
+
+## D-209 — 2026-12-07 — Pedro: P1's hit-removing facts reach `dev` only on a line P1 read in full
+
+**Decided by Pedro (driver), on the orchestrator's recommendation ("Line rule").** Neon's round 17 review of M1-52 (`reviews/M1-52-gate-policy-bypasses-round17.md`) found four blockers. Each comes from P1 and `dev` lexing one line differently, so that `dev` matched a live unit to a different P1 unit and took its `quoted`, `tilde_literal`, `non_path` or `expanded` facts. Rounds 10 to 17 each closed one kind of mismatch and the next review found another.
+
+**Rule:**
+- The facts that remove a hit (`quoted`, `tilde_literal`, `non_path`, `expanded`, and a unit's own cwds) reach `dev` only when P1 left no part of the line Unread.
+- On any line P1 left Unread, `dev` uses its own reading plus P2's additive facts (`canonical`, `matches`, `value_of`, `value_flag`, `same_as`, cwds through the merge). These can only add hits.
+- Origin matching stays for fully read lines.
+- `dev`'s own lexer learns the quoted-tilde rule (`~''/x` and `~""/x` are a literal `~`), so `b1_tilde_with_quoted_prefix_is_unread_and_not_home` keeps its verdicts.
+
+**Evidence:** the orchestrator probed the rule on `31ebefe7`.
+- All 11 of Neon's round 17 lines went from Allow to HardDeny under FullAccess.
+- Every other atrium-core test stayed green except that one `b1` row.
+
+**No contract change:** the contract's verdicts on lines P1 reads in full are unchanged.
+
+## D-210 — 2026-12-07 — Pedro: `grep '~/.npmrc' f` false block is a separate task (D-120 exception)
+
+**Decided by Pedro (driver), "Separate task".** `grep '~/.npmrc' f` is HardDeny credential-read on `dev` before M1-52, at `56d5783a` and on M1-52's head. Under §6 and §11 item 9, a pattern operand is not a candidate path, so this is a false block. It predates M1-52 and errs toward blocking.
+
+**Follow-up:** a separate task after M1 makes pattern operands that spell `~/…` stop counting as credential paths.
