@@ -2622,18 +2622,19 @@ struct UnitFacts<'a> {
     /// of the unit's argv words and redirect targets: `(literal, home)`
     /// (`own_tilde_readings`). Built once, only for a unit with a marked
     /// word (`Unit::tilde`); `None` otherwise.
-    tilde: Option<HashMap<String, (bool, bool)>>,
+    tilde: Option<OwnTildeMap>,
 }
+
+/// `dev`'s own `(literal, home)` reading of a leading `~`, by word text
+/// (`UnitFacts::tilde`).
+type OwnTildeMap = HashMap<String, (bool, bool)>;
 
 /// `UnitFacts::tilde` for unit `x`: each text of its argv words and
 /// redirect targets, `literal` when one word with it is marked, `home` when
 /// one is unmarked or marked `Both`. `None` when no word is marked, or when
 /// the budget is spent (the caller stops); the scan, the copies and the
 /// table are charged first (§8).
-fn own_tilde_map(
-    x: &Unit,
-    m: &mut ComputeBudget,
-) -> Result<Option<HashMap<String, (bool, bool)>>, ()> {
+fn own_tilde_map(x: &Unit, m: &mut ComputeBudget) -> Result<Option<OwnTildeMap>, ()> {
     if x.tilde.is_empty() {
         return Ok(None);
     }
@@ -2651,7 +2652,7 @@ fn own_tilde_map(
     if spent(m, bytes.saturating_mul(2)) || spent_alloc(m, bytes + n.saturating_mul(2 * slot)) {
         return Err(());
     }
-    let mut map: HashMap<String, (bool, bool)> = HashMap::with_capacity(n);
+    let mut map: OwnTildeMap = HashMap::with_capacity(n);
     let mut read = |w: &str, lit: Option<TildeLit>| {
         let e = map.entry(w.to_string()).or_insert((false, false));
         match lit {

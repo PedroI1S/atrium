@@ -649,10 +649,7 @@ fn resolutions(
         cands.iter().map(|c| resolve(word, c, home, m)).collect()
     };
     if tilde.is_some() {
-        if spent_alloc(
-            m,
-            word.len() + 2 + cands.len() * std::mem::size_of::<PathBuf>(),
-        ) {
+        if spent_alloc(m, word.len() + 2 + std::mem::size_of_val(cands)) {
             return paths;
         }
         let rel = format!("./{word}");
@@ -941,10 +938,7 @@ fn cd_effect(
                 .collect()
         };
         if lit.is_some() {
-            if spent_alloc(
-                m,
-                a.len() + 2 + cands.len() * std::mem::size_of::<PathBuf>(),
-            ) {
+            if spent_alloc(m, a.len() + 2 + std::mem::size_of_val(cands)) {
                 return None;
             }
             let rel = format!("./{a}");
