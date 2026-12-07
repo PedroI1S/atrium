@@ -1568,3 +1568,66 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 13 rework
+
+Neon's round 13 review (on `4d52a4b6`) had 1 blocker and 2 majors. Round 12's findings 1 and 3 are confirmed fixed.
+
+The design rule for this round: redirects are no longer matched between P1 units and `dev` units by argv text.
+
+### Finding 1 (blocker): call-wide write redirects
+
+- **New set.** `Hooks` has a new field, `write_redirect_paths: BTreeSet<PathBuf>`.
+  - `command_hooks` fills it from every `TargetOrigin::Redirect` target in `targets` and `last_known_targets` with `access == AccessMode::Write` and a `Resolved` canonical path.
+  - P2 sets `Write` for `>`, `>>`, `2>` and `2>>`, and `Read` for `<` (`paths/command.rs`), so read redirects never enter the set.
+  - Each path's hashing is charged, and its node is charged when new.
+- **New check.** `Ctx::check` charges the set's length and runs `any_device` on it once, before the per-unit loop, recording `disk-wipe` on a hit. `any_device` now takes any iterator of `&PathBuf`; its three existing call sites are unchanged.
+  - The check runs in each `hard_deny` call, which is once per analysed text. It is a small, deduplicated repeat.
+- **Removed.**
+  - `UnitPaths::redirects`, `add_redirect`, their part of `deep_bytes` and `merge`, and the lookup of redirect spellings in `target_paths_in`.
+  - `UnitPaths` now holds only `cwds`.
+- **Kept.** `dev`'s own per-unit lexical redirect check (`is_device_in(i, target, false)`: its own reading at its cwds, with no by-spelling call-wide paths), for lines P2 doesn't resolve (`> /dev/sda` on an unmodeled line).
+- **Test.** `r13_f1_a_write_redirect_to_a_device_is_the_calls`:
+  - The six lines in the brief give HardDeny disk-wipe in every setting.
+  - `cat < f; cd sub && echo hi > f` and `command echo hi < f; cd sub && echo hi > f` give the Clear rows (Ask, Allow, Allow).
+  - The r10_f1, r11_f3 and r12_f2 rows are unchanged.
+
+### Finding 2 (major): one key per wrapped unit
+
+- **Change.** `command_hooks` keys a unit with non-empty `removed_wrappers` **only** under its full pre-unwrap argv. The wrapper words and hooks are prepended by moving, with no clone of the unit's words or paths. Only the longer lists are charged.
+- **Test.** `r13_f2_a_wrapped_and_a_plain_unit_keep_their_own_facts` covers Neon's `npmr` and `../secret*` lines, which give the Clear rows. His first line is in `r13_f1`.
+
+### Finding 3 (major): wrapper words are not operands
+
+- **(1) `Ctx::word_hooks`.** It scans from `start = max(k0, seg.len - eff.len)`, so it reads only `eff`'s words. `use_hook` and `eff_hook` keep their indices.
+- **(2) Prepended hooks.** The hooks for the wrapper words now carry each word's real `quoted` (charged as for argv words) and `tilde_literal`, instead of `WordHook::default()`.
+- **Test.** `r13_f3_a_wrapper_word_is_not_an_operand`: `''~/env rm -rf ''~/env` and `~/env rm -rf ''~/env`, with `proj/~/env` an ordinary folder, give the Clear rows.
+
+### Outside the M1-52 suites
+
+No expectation outside the M1-52 suites was changed.
+
+### Least certain predictions
+
+1. **Lines with an unmodeled part (`X=1 …`, `(…)`, `$(true)`).** These rely on P2 resolving their write redirects even when P1 reads part of the line as Unread. Neon reports that P2 did so at `33aeef01`, through `by_word`.
+2. **Hits outside the units `dev` would have checked.** The call-wide set adds `disk-wipe` wherever P2 resolved a write redirect to a device, including at a D-206 last-known cwd.
+   - That is the contract's reading: a hard-deny hit there stays HardDeny.
+   - Any existing row where such a target was not paired with a `dev` unit before, and expected something milder, would now turn HardDeny. I found none, but this is where an outside suite would move.
+3. **The `npmr` row.** It relies on P2 not expanding `~/'.npmr*'` and on `dev`'s own facts for each unit now being exact. The `../secret*` row relies on the same, with P2's `expanded` reaching the plain unit.
+4. **The two `~/env` rows.** These depend on P1 folding `~/env` and `''~/env` to the `env` wrapper and stripping it.
+   - If P1 doesn't strip it, both are plain units keyed by their argv. Then `word_hooks` starts at `k0 = 0` with `eff` shorter, and the wrapper word is still skipped.
+   - `dev`'s `base` must also read `rm` as the command, as Neon describes.
+5. **Wrapped units whose `seg.argv` text differs from P1's full argv.** These now find no P1 facts at all, because the stripped key is gone. Redirects no longer depend on the match, but word facts do.
+
+### For the verification task (round 13)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r11
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

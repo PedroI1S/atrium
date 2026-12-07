@@ -18,7 +18,7 @@
 //!   (`ask_hit`, `ask_search_glob_hit`) are not restored: they never made a
 //!   hard deny (stores are P2's §5 store probes).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -97,14 +97,23 @@ pub(super) struct CallFacts<'a> {
 #[derive(Default)]
 pub(crate) struct Hooks<'f> {
     /// The exact model's units by their effective argv as text
-    /// (`CommandUnit::argv`), each with one entry per argv word.
+    /// (`CommandUnit::argv`), or, for a unit P1 stripped §4 wrappers from,
+    /// by its argv as written (round 13, finding 2), each with one entry
+    /// per argv word.
     pub(crate) units: HashMap<Vec<String>, UnitHooks>,
     /// P2's canonical paths for each operand word, over the whole call, each
     /// once (round 11, finding 5): used only for a target that is not a
     /// word of its own unit (`find … -exec rm -rf {} +`, whose `{}` stands
-    /// for `find`'s roots). Never redirect targets, which are per unit
-    /// (`UnitPaths::redirects`; round 11, finding 3).
+    /// for `find`'s roots). Never redirect targets (round 11, finding 3).
     pub(crate) by_word: HashMap<String, HashSet<PathBuf>>,
+    /// P2's canonical paths for every write redirect target of the call
+    /// (`>`, `>>`, `2>`, `2>>`; §3 redirects, §5 links followed), at the
+    /// unit's cwd or its last known one (D-206), each once. A write to a
+    /// device is a disk-wipe whatever the command, so the set is checked
+    /// once per call, not matched to a `dev` unit by argv text (round 13,
+    /// finding 1: `X=1 echo hi > devlink`, `(echo hi) > devlink`). Read
+    /// redirects never enter it.
+    pub(crate) write_redirect_paths: BTreeSet<PathBuf>,
     /// P2's glob expansion on the call's resolver, for a glob the exact
     /// model has no reading of (a word with braces or a variable, a value
     /// read out of a flag): `dev`'s gate expanded those on disk too
@@ -212,37 +221,20 @@ pub(crate) struct UnitPaths {
     /// Each once (round 10, finding 3: a merge of many units' facts holds
     /// each cwd once, not once per unit).
     pub(crate) cwds: BTreeSet<PathBuf>,
-    /// P2's canonical paths for the unit's redirect targets, by the target
-    /// as written (§3 redirects, §5 links followed): `> devlink` with
-    /// `devlink -> /dev/sda` writes the device. Each spelling and each of
-    /// its paths once (round 10, finding 3: 500 `> a` are one lookup).
-    pub(crate) redirects: BTreeMap<String, BTreeSet<PathBuf>>,
 }
 
 impl UnitPaths {
     /// Heap bytes a deep copy of the facts takes.
     pub(crate) fn deep_bytes(&self) -> usize {
         let path = |p: &PathBuf| p.as_os_str().len() + std::mem::size_of::<PathBuf>();
-        std::mem::size_of::<Self>()
-            + self.cwds.iter().map(path).sum::<usize>()
-            + self
-                .redirects
-                .iter()
-                .map(|(s, ps)| {
-                    s.len() + std::mem::size_of::<String>() + ps.iter().map(path).sum::<usize>()
-                })
-                .sum::<usize>()
-    }
-
-    /// Adds a redirect target's path, once (round 10, finding 3).
-    pub(crate) fn add_redirect(&mut self, spelling: String, path: PathBuf) {
-        self.redirects.entry(spelling).or_default().insert(path);
+        std::mem::size_of::<Self>() + self.cwds.iter().map(path).sum::<usize>()
     }
 
     /// The union of two units' facts (`UnitHooks::merged_paths`), each cwd
-    /// and redirect path once (round 10, finding 3). Each lookup is
-    /// charged, and only what is new is copied, charged first (round 10
-    /// verification). `true` once the budget is spent.
+    /// once (round 10, finding 3). Each lookup is charged, and only what is
+    /// new is copied, charged first (round 10 verification). `true` once the
+    /// budget is spent. (Redirect targets are the call's: round 13, finding
+    /// 1, `Hooks::write_redirect_paths`.)
     fn merge(&mut self, other: &UnitPaths, m: &mut ComputeBudget) -> bool {
         let path = |p: &PathBuf| p.as_os_str().len() + std::mem::size_of::<PathBuf>() + 32;
         for c in &other.cwds {
@@ -254,31 +246,6 @@ impl UnitPaths {
                     return true;
                 }
                 self.cwds.insert(c.clone());
-            }
-        }
-        for (s, ps) in &other.redirects {
-            if spent(m, s.len() + 1) {
-                return true;
-            }
-            if !self.redirects.contains_key(s) {
-                if spent_alloc(m, s.len() + std::mem::size_of::<String>() + 64) {
-                    return true;
-                }
-                self.redirects.insert(s.clone(), BTreeSet::new());
-            }
-            let Some(into) = self.redirects.get_mut(s) else {
-                continue;
-            };
-            for p in ps {
-                if spent(m, p.as_os_str().len() + 1) {
-                    return true;
-                }
-                if !into.contains(p) {
-                    if spent_alloc(m, path(p)) {
-                        return true;
-                    }
-                    into.insert(p.clone());
-                }
             }
         }
         false
@@ -2642,12 +2609,12 @@ struct UnitFacts<'a> {
 /// unwraps (its effective argv is not its whole argv), its whole argv first,
 /// when the exact model has a unit for it, and otherwise its effective argv
 /// (round 11, finding 3; round 12, finding 2). So a unit reads its own
-/// facts, its redirects included, whether `dev` unwraps it to no command
-/// word (`exec > devlink`, `command exec > devlink`) or further than the
-/// exact model did (`command -p echo hi > devlink`, `nohup echo hi >
-/// devlink`), not those of another unit with the same effective argv (`echo
-/// hi; command -p echo hi > devlink`). The exact model keys a unit it
-/// unwrapped by its whole argv too (`command_hooks`). The comparison and the
+/// word facts, whether `dev` unwraps it to no command word (`exec`,
+/// `command exec`) or further than the exact model did (`command -p dd
+/// of=devlink`, `nohup dd of=devlink`), not those of another unit with the
+/// same effective argv. The exact model keys a unit it unwrapped only by its
+/// whole argv (`command_hooks`; round 13, finding 2). Redirect targets are
+/// not matched by argv (round 13, finding 1). The comparison and the
 /// lookup are charged; `None` once the budget is spent.
 fn lookup_argv<'u>(hooks: &Hooks<'_>, x: &'u Unit, m: &mut ComputeBudget) -> Option<&'u [String]> {
     if !x.seg.argv.is_empty() {
@@ -2795,8 +2762,11 @@ impl Ctx<'_> {
         under(&self.s.home, &pl).is_some()
     }
 
-    /// The exact model's facts for the argv words of unit `i` that read
-    /// `word` (review 4, finding 3: per unit, not per spelling).
+    /// The exact model's facts for the effective argv words of unit `i`
+    /// that read `word` (review 4, finding 3: per unit, not per spelling).
+    /// The wrapper words before `eff` are skipped, while `k0` may start the
+    /// facts at them (round 13, finding 3: `~/env rm -rf ''~/env` reads
+    /// `rm`'s operand's facts, not the wrapper's).
     fn word_hooks<'s>(
         &'s self,
         i: usize,
@@ -2810,9 +2780,10 @@ impl Ctx<'_> {
         }
         hooks.into_iter().flat_map(move |(k0, ws)| {
             unit.into_iter().flat_map(move |x| {
-                x.seg.argv[k0..]
+                let start = k0.max(x.seg.argv.len().saturating_sub(x.eff.len()));
+                x.seg.argv[start..]
                     .iter()
-                    .zip(ws)
+                    .zip(ws.get(start - k0..).unwrap_or_default())
                     .filter(move |(w, _)| w.as_str() == word)
                     .map(|(_, h)| h)
             })
@@ -2832,8 +2803,8 @@ impl Ctx<'_> {
     }
 
     /// Whether one of `paths` names a device (`is_device`'s test).
-    fn any_device(paths: &[PathBuf], m: &mut ComputeBudget) -> bool {
-        paths.iter().any(|p| {
+    fn any_device<'p>(paths: impl IntoIterator<Item = &'p PathBuf>, m: &mut ComputeBudget) -> bool {
+        paths.into_iter().any(|p| {
             let s = lower(p, m);
             s.starts_with("/dev/")
                 && !matches!(
@@ -3049,20 +3020,8 @@ impl Ctx<'_> {
             }
             canonical.extend(c);
         }
-        // P2's canonical paths for a redirect target of the unit spelled
-        // `word` (D-207, round 9 finding 2: `> devlink` to a device): one
-        // lookup per fact set, charged first (round 10, finding 3)
-        for u in self.unit_paths(i) {
-            if spent(m, word.len() + 1) {
-                return out;
-            }
-            if let Some(ps) = u.redirects.get(word) {
-                if grow(m, ps.len()) {
-                    return out;
-                }
-                canonical.extend(ps);
-            }
-        }
+        // (P2's canonical paths for write redirect targets are the call's,
+        // checked once: `Hooks::write_redirect_paths`, round 13 finding 1)
         for p in canonical {
             if spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
                 return out;
@@ -3448,17 +3407,31 @@ impl Ctx<'_> {
             }
         }
 
+        // P2's resolved write redirect targets, over the whole call, once
+        // (D-207; round 13, finding 1): a write to a device is a disk-wipe
+        // whatever the command and however P1 and `dev` split the units
+        // (`X=1 echo hi > devlink`, `(echo hi) > devlink`). Its length is
+        // charged first.
+        let wr = &self.facts.hooks.write_redirect_paths;
+        if spent(m, wr.len() + 1) {
+            return hits.ids;
+        }
+        if Self::any_device(wr, m) {
+            hits.push("disk-wipe", m);
+        }
+
         for (i, u) in a.units.iter().enumerate() {
             if m.is_exhausted() {
                 return hits.ids;
             }
             let eff = &u.eff;
-            // an output redirect to a device, also on a unit with no command
-            // word (`> devlink`, `exec > devlink`; round 10, finding 1); each
+            // `dev`'s own reading of an output redirect to a device, also on
+            // a unit with no command word and on a line P2 doesn't resolve
+            // (`> /dev/sda`, `exec > devlink`; round 10, finding 1); each
             // target once, by a charged set (round 10, finding 3). The
-            // target's paths are the unit's own (its redirects, cwds and
-            // words), never another unit's word of the same spelling (round
-            // 11, finding 3: `cat < f; cd sub && echo hi > f`).
+            // target's paths are the unit's own (its words and cwds), never
+            // another unit's word of the same spelling (round 11, finding 3:
+            // `cat < f; cd sub && echo hi > f`); P2's are checked above.
             let mut seen_redirects: HashSet<&str> = HashSet::new();
             for r in &u.seg.redirects {
                 if r.op == RedirectOp::Read || r.op == RedirectOp::Dup {

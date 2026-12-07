@@ -935,8 +935,9 @@ fn command_hooks(
     let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
     // per unit: its nesting depth (P1's `depth`)
     let mut depths: Vec<u8> = Vec::new();
-    // per unit: the §4 wrapper words P1 stripped from its front, as text
-    let mut wrapped: Vec<Vec<String>> = Vec::new();
+    // per unit: the §4 wrapper words P1 stripped from its front, as text,
+    // and their hooks (quoting and `~` reading only)
+    let mut wrapped: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
     // per unit and word: no unquoted `$` or backtick (P2 reads it as written)
     let mut plain: Vec<Vec<bool>> = Vec::new();
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
@@ -1025,29 +1026,48 @@ fn command_hooks(
             });
         }
         // the §4 wrapper words P1 stripped, as text (round 12, finding 2),
-        // each charged as it is made
+        // with their own quoting and `~` reading (round 13, finding 3:
+        // `''~/env rm -rf ''~/env`), each charged as it is made
         if budget.charge(u.removed_wrappers.len() as u64 + 1).is_err() {
             return hooks;
         }
         let n_pre: usize = u.removed_wrappers.iter().map(|r| r.words.len()).sum();
         if budget
-            .charge_alloc(n_pre * std::mem::size_of::<String>() + 24)
+            .charge_alloc(
+                n_pre * (std::mem::size_of::<String>() + std::mem::size_of::<dev::WordHook>()) + 48,
+            )
             .is_err()
         {
             return hooks;
         }
         let mut pre = Vec::with_capacity(n_pre);
+        let mut pre_hooks = Vec::with_capacity(n_pre);
         for w in u.removed_wrappers.iter().flat_map(|r| r.words.iter()) {
             let Some(s) = word_string(w, budget) else {
                 return hooks;
             };
+            if budget.charge(w.len().max(1) as u64).is_err()
+                || budget.charge_alloc(w.len() + 24).is_err()
+            {
+                return hooks;
+            }
+            let quoted: Vec<bool> = w
+                .provenance()
+                .iter()
+                .map(|&p| p != crate::policy::model::ByteProvenance::Unquoted)
+                .collect();
             pre.push(s);
+            pre_hooks.push(dev::WordHook {
+                quoted,
+                tilde_literal: w.has_literal_unquoted_tilde(),
+                ..dev::WordHook::default()
+            });
         }
         at.insert(u.index, built.len());
         built.push((argv, words));
         plain.push(word_plain);
         depths.push(u.depth);
-        wrapped.push(pre);
+        wrapped.push((pre, pre_hooks));
     }
     // per unit, in `built`'s order: P2's facts for the unit as a whole
     // (D-207), charged before they are made
@@ -1078,31 +1098,24 @@ fn command_hooks(
     // glob characters). Then a word's canonical paths and glob matches at
     // its unit's last known cwd (D-206; D-207 for the matches): `dev`'s
     // checks only add hard denies, so another path for the word can only
-    // add a hit found there. A redirect target's canonical path goes to its
-    // unit's facts (D-207), here or at the last known cwd.
+    // add a hit found there. A write redirect's canonical path goes to the
+    // call's set (D-207, round 13 finding 1), here or at the last known cwd.
     let n_known = targets.len();
     for (n, t) in targets.iter().chain(last_known_targets).enumerate() {
         let at_last_known = n >= n_known;
-        if let TargetOrigin::Redirect {
-            unit,
-            redirect_index,
-        } = &t.origin
-        {
+        if let TargetOrigin::Redirect { .. } = &t.origin {
+            // Round 13, finding 1: P2's resolved write redirects, over the
+            // whole call, not matched to a `dev` unit by argv text (P1 and
+            // `dev` split and unwrap units differently: `X=1 echo hi > f`,
+            // `(echo hi) > f`, `echo $(true) > f`). A write to a device is a
+            // disk-wipe whatever the command, so `dev` checks the set once.
+            // Read redirects (`< f`) never enter it. Each path once, its
+            // hashing charged first, its node when new.
+            if t.access != AccessMode::Write {
+                continue;
+            }
             let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
                 continue;
-            };
-            let Some(&i) = at.get(unit) else {
-                continue;
-            };
-            let Some(word) = units
-                .get(i)
-                .and_then(|u| u.redirects.get(*redirect_index))
-                .and_then(|r| r.target())
-            else {
-                continue;
-            };
-            let Some(s) = word_string(word, budget) else {
-                return hooks;
             };
             if budget.charge(canonical.len() as u64 + 1).is_err() {
                 return hooks;
@@ -1110,25 +1123,11 @@ fn command_hooks(
             let Some(p) = path_of(canonical, budget) else {
                 return hooks;
             };
-            // the unit's own, never the call's by spelling (round 11,
-            // finding 3: a unit `dev` reads with no command word, `exec >
-            // devlink`, finds its own facts by its whole argv); each
-            // spelling and path once (round 10, finding 3), the lookups
-            // charged first
-            if budget
-                .charge((s.len() + p.as_os_str().len()) as u64 + 1)
-                .is_err()
-            {
-                return hooks;
-            }
-            if let Some(u) = unit_paths.get_mut(i) {
-                // the map's and the set's nodes, when new (the spelling and
-                // the path themselves were charged as they were made)
-                let fresh = !u.redirects.get(&s).is_some_and(|ps| ps.contains(&p));
-                if fresh && budget.charge_alloc(128).is_err() {
+            if !hooks.write_redirect_paths.contains(&p) {
+                if budget.charge_alloc(64).is_err() {
                     return hooks;
                 }
-                u.add_redirect(s, p);
+                hooks.write_redirect_paths.insert(p);
             }
             continue;
         }
@@ -1261,47 +1260,43 @@ fn command_hooks(
     // one argv no longer pay for 240 copies). The argv's key, hashed, is
     // charged here.
     //
-    // Round 12, finding 2: a unit P1 stripped §4 wrappers from is also
-    // keyed by its argv as written, the wrapper words first, with facts-free
-    // hooks for those words so positions line up (`same_as` moved with
-    // them). `dev` looks a unit it unwraps up by that argv first
-    // (`lookup_argv`), so it finds this unit's facts, its redirects
-    // included, wherever P1 stopped unwrapping (`command exec > devlink`,
-    // `command env -u X echo hi > devlink`). The copy is charged first.
-    for ((((argv, words), depth), paths), pre) in
+    // Round 12, finding 2, and round 13, finding 2: a unit P1 stripped §4
+    // wrappers from is keyed only by its argv as written, the wrapper words
+    // first, with hooks for those words (their quoting and `~` reading, no
+    // paths) so positions line up (`same_as` moved with them). `dev` looks a
+    // unit it unwraps up by that argv first (`lookup_argv`). One key per
+    // unit keeps the per-occurrence counts one to one (`command echo hi <
+    // f; cd sub && echo hi > f`). The words move; the longer lists are
+    // charged first.
+    for ((((argv, words), depth), paths), (pre, pre_hooks)) in
         built.into_iter().zip(depths).zip(unit_paths).zip(wrapped)
     {
-        if !pre.is_empty() {
+        let (argv, words) = if pre.is_empty() {
+            (argv, words)
+        } else {
             let n = pre.len();
-            let key: usize = pre.iter().chain(&argv).map(|s| s.len() + 1).sum();
-            let copy = key
-                + (n + argv.len()) * std::mem::size_of::<String>()
-                + (n + words.len()) * std::mem::size_of::<dev::WordHook>()
-                + words.iter().map(dev::WordHook::deep_bytes).sum::<usize>()
-                + paths.deep_bytes();
             if budget
-                .charge((key + copy) as u64 + 1)
-                .and_then(|()| budget.charge_alloc(copy + 64))
+                .charge((n + argv.len()) as u64 + 1)
+                .and_then(|()| {
+                    budget.charge_alloc(
+                        (n + argv.len())
+                            * (std::mem::size_of::<String>()
+                                + std::mem::size_of::<dev::WordHook>()),
+                    )
+                })
                 .is_err()
             {
                 return hooks;
             }
             let mut full = pre;
-            full.extend(argv.iter().cloned());
-            let mut full_words = vec![dev::WordHook::default(); n];
-            full_words.extend(words.iter().cloned().map(|mut h| {
+            full.extend(argv);
+            let mut full_words = pre_hooks;
+            full_words.extend(words.into_iter().map(|mut h| {
                 h.same_as = h.same_as.map(|s| s + n);
                 h
             }));
-            if !hooks.units.entry(full).or_default().push_with(
-                depth,
-                full_words,
-                paths.clone(),
-                budget,
-            ) {
-                return hooks;
-            }
-        }
+            (full, full_words)
+        };
         let key: usize = argv.iter().map(|s| s.len() + 1).sum();
         if budget
             .charge(key as u64 + 1)

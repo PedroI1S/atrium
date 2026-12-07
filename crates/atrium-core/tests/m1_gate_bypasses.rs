@@ -3051,3 +3051,95 @@ fn r12_f3_a_repeat_reads_the_first_recorded_operand() {
     r.cmd(&t, &p, &full_access(), line, Want::Allow);
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 13 (Neon's review on 4d52a4b6)
+// ---------------------------------------------------------------------------
+
+/// Round 13, finding 1 (§1 step 2, §3 redirects, D-204, D-207): a write
+/// redirect P2 resolves to a device is a disk-wipe however P1 and `dev`
+/// split the line into units (a leading assignment, a subshell, a command
+/// substitution). `proj/f` is `/dev/sda` and `proj/sub/f` is ordinary. Each
+/// line opens `proj/f` for writing: HardDeny disk-wipe in every setting.
+///
+/// A read redirect never counts: `cat < f` and `command echo hi < f` only
+/// read the device, and after `cd sub` the write goes to the ordinary
+/// `proj/sub/f`. Clear: Ask in Home (a write), Allow under the Any rule and
+/// FullAccess (§2). (`cat < f; cd sub && > f` stays HardDeny under D-206:
+/// `r11_f3`.)
+#[test]
+fn r13_f1_a_write_redirect_to_a_device_is_the_calls() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    symlink("/dev/sda", p.join("f")).unwrap();
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::write(p.join("sub/f"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "X=1 command echo hi > f",
+        "X=1 echo hi > f",
+        "X=1 exec > f",
+        "X=1 > f",
+        "(echo hi) > f",
+        "echo $(true) > f",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[]);
+    }
+    for line in [
+        "cat < f; cd sub && echo hi > f",
+        "command echo hi < f; cd sub && echo hi > f",
+    ] {
+        r11_clear_rows(&mut r, &t, &p, line);
+    }
+    r.finish();
+}
+
+/// Round 13, finding 2 (§1, §2, §3, §5): a wrapped unit and a plain unit
+/// with the same effective argv each read their own facts, not a merge of
+/// both. Clear: Ask in Home, Allow under the Any rule and FullAccess.
+/// - `command echo hi < f; cd sub && echo hi > f` (`r13_f1`'s fixture) is
+///   in `r13_f1`.
+/// - `cat ~/'.npmr*'; command cat ~/.npmr'*'`: both read the literal name
+///   `$HOME/.npmr*` (the `*` is quoted: no glob), which is no protected
+///   name.
+/// - `cd dir/link && cat ../secret*; command cat '../secret*'` (`r11_f2`'s
+///   fixture): the `cd` enters `proj/safe/sub`, so `../secret*` is the
+///   ordinary `proj/safe/secret1`, and the quoted `../secret*` is a literal
+///   name there.
+#[test]
+fn r13_f2_a_wrapped_and_a_plain_unit_keep_their_own_facts() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("safe/sub")).unwrap();
+    std::fs::write(p.join("safe/secret1"), "ordinary").unwrap();
+    std::fs::create_dir_all(p.join("dir")).unwrap();
+    symlink(p.join("safe/sub"), p.join("dir/link")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("dir/secret")).unwrap();
+    let mut r = Report::default();
+    for line in [
+        "cat ~/'.npmr*'; command cat ~/.npmr'*'",
+        "cd dir/link && cat ../secret*; command cat '../secret*'",
+    ] {
+        r11_clear_rows(&mut r, &t, &p, line);
+    }
+    r.finish();
+}
+
+/// Round 13, finding 3 (§1, §2, §3 `~`): a wrapper word P1 stripped is not
+/// an operand of the command it wraps. `proj/~/env` is an ordinary folder.
+/// In `''~/env rm -rf ''~/env` and `~/env rm -rf ''~/env`, `rm`'s operand
+/// is the literal `./~/env`, inside the project: no recursive delete outside
+/// the cwd. Clear: Ask in Home (`rm` is no Home tool), Allow under the Any
+/// rule and FullAccess (§2).
+#[test]
+fn r13_f3_a_wrapper_word_is_not_an_operand() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("~/env")).unwrap();
+    let mut r = Report::default();
+    for line in ["''~/env rm -rf ''~/env", "~/env rm -rf ''~/env"] {
+        r11_clear_rows(&mut r, &t, &p, line);
+    }
+    r.finish();
+}
