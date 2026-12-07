@@ -922,6 +922,14 @@ fn lex_one_text(
                     let mut assign_prefix = AssignPrefix::Empty;
                     let mut seen_unquoted_eq = false;
                     let mut assign_eq: Option<usize> = None;
+                    // M1-52 round 18 (D-209): a word-initial unquoted `~`
+                    // whose tilde prefix (up to the first unquoted `/` or
+                    // the end of the word) holds a quoted or escaped byte is
+                    // a literal `~`, as in bash, zsh and P1 (`~''/x`,
+                    // `~""/x`, `~\/x`); a `\<newline>` is a line
+                    // continuation, not quoting.
+                    let mut tilde_open = false;
+                    let mut tilde_quoted = false;
                     let start_i = i;
 
                     while i < bytes.len() {
@@ -941,6 +949,7 @@ fn lex_one_text(
                                     let next_ch = text[i + 1..].chars().next().unwrap_or(' ');
                                     if next_ch != '\n' {
                                         word.push_char(next_ch, budget).map_err(ex)?;
+                                        tilde_quoted |= tilde_open;
                                     }
                                     i += 1 + next_ch.len_utf8();
                                 } else {
@@ -951,6 +960,7 @@ fn lex_one_text(
                                 quoted_prefix_empty = false;
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
+                                tilde_quoted |= tilde_open;
                                 i += 1;
                                 while i < bytes.len() {
                                     budget.charge(1).map_err(ex)?;
@@ -967,6 +977,7 @@ fn lex_one_text(
                                 quoted_prefix_empty = false;
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
+                                tilde_quoted |= tilde_open;
                                 i += 1;
                                 while i < bytes.len() {
                                     budget.charge(1).map_err(ex)?;
@@ -1050,6 +1061,7 @@ fn lex_one_text(
                                 quoted_prefix_empty = false;
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
+                                tilde_quoted |= tilde_open;
                                 budget.charge(1).map_err(ex)?;
                                 word.push_str("$'", budget).map_err(ex)?;
                                 i += 2;
@@ -1160,6 +1172,11 @@ fn lex_one_text(
                             }
                             _ => {
                                 let ch = text[i..].chars().next().unwrap_or(' ');
+                                if ch == '~' && word.is_empty() && quoted_prefix_empty {
+                                    tilde_open = true;
+                                } else if ch == '/' {
+                                    tilde_open = false;
+                                }
                                 assign_prefix.advance_unquoted_char(ch);
                                 if !ch.is_ascii_digit() {
                                     all_unquoted_digits = false;
@@ -1173,6 +1190,19 @@ fn lex_one_text(
                     if i == start_i {
                         i += 1;
                         continue;
+                    }
+
+                    // the literal `~` (round 18): named as a relative path,
+                    // `./~…`, rebuilt through the word's charged pushes (not
+                    // for a here-string, whose text is a body)
+                    if tilde_quoted
+                        && assign_eq.is_none()
+                        && !matches!(pending, Some(BePending::HereString))
+                    {
+                        let rest = std::mem::take(&mut word.s);
+                        word.push_str("./", budget)
+                            .and_then(|()| word.push_str(&rest, budget))
+                            .map_err(ex)?;
                     }
 
                     // Unquoted digits directly before `<` or `>` are the redirect fd.
@@ -1294,7 +1324,7 @@ fn lex_one_text(
         let find_keep = raw_iter.len() + 1;
 
         // Collect everything derived from this unit's readings.
-        let derived_work = (|| -> Result<PayloadSet, Exhausted> {
+        let derived_work = (|| -> Result<(PayloadSet, Option<usize>), Exhausted> {
             // `$(which CMD)` / `$(command -v CMD)` / `$(type -p CMD)` /
             // `$(echo CMD)` command-word substitutions (CR-19 folded).
             resolve_cmd_sub_readings(&eff, &mut all_alt, &mut extra_wrapper_payloads, budget)?;
@@ -1305,9 +1335,20 @@ fn lex_one_text(
             for p in extra_wrapper_payloads.drain(..) {
                 payloads.insert(p, budget)?;
             }
-            for reading in std::iter::once(&eff).chain(all_alt.iter()) {
-                for p in extract_code_payloads(reading, budget)? {
+            // M1-52 round 18 (Neon round 17, finding 3): the primary
+            // reading's own code payload, when it is a shell's one script
+            // and new to the set, is the only one whose units nest in this
+            // unit's origin (its index in the set)
+            let mut script_at: Option<usize> = None;
+            for (r, reading) in std::iter::once(&eff).chain(all_alt.iter()).enumerate() {
+                let before = payloads.items.len();
+                let found = extract_code_payloads(reading, budget)?;
+                let one = found.len() == 1;
+                for p in found {
                     payloads.insert(p, budget)?;
+                }
+                if r == 0 && one && payloads.items.len() == before + 1 {
+                    script_at = Some(before);
                 }
             }
 
@@ -1338,9 +1379,9 @@ fn lex_one_text(
                 budget,
             )?;
             budget.charge(1)?;
-            Ok(payloads)
+            Ok((payloads, script_at))
         })();
-        let payloads = match derived_work {
+        let (payloads, script_at) = match derived_work {
             Ok(v) => v,
             Err(e) => {
                 push_converted(record, b, eff, all_alt, depth, derived)?;
@@ -1410,20 +1451,23 @@ fn lex_one_text(
 
         // Recurse on substitutions and extracted code payloads within `MAX_DEPTH`.
         //
-        // M1-52 round 17: only a shell's own `-c` script (a payload that is
-        // a word of its effective argv, for a unit whose first word is a
-        // shell) nests its units in this unit's origin; a substitution and
-        // any other payload (`eval`, `env -S`, a substitution's output, …)
-        // gives its units none. The shell test and each comparison are
-        // charged first.
+        // M1-52 round 17: only a shell's own `-c` script nests its units in
+        // this unit's origin; a substitution and any other payload (`eval`,
+        // `env -S`, a substitution's output, `<(…)`, another reading) gives
+        // its units none. Round 18 (Neon round 17, finding 3): the script
+        // is the primary reading's one code payload (`script_at`), for a
+        // unit whose command word is a shell, never matched by text against
+        // the words of `eff`.
         if depth < limits::MAX_DEPTH {
-            let (shell, eff_bytes) = {
-                let eff = &record.units[unit_idx].effective_argv;
-                let shell = match (origin, eff.first()) {
-                    (Some(_), Some(first)) => is_be_shell(first, budget),
-                    _ => Ok(false),
-                };
-                (shell, eff.iter().map(|w| w.len() + 1).sum::<usize>() as u64)
+            let shell = match (origin, script_at) {
+                (Some(_), Some(_)) => {
+                    let eff = &record.units[unit_idx].effective_argv;
+                    match eff.first() {
+                        Some(first) => is_be_shell(first, budget),
+                        None => Ok(false),
+                    }
+                }
+                _ => Ok(false),
             };
             let shell = match shell {
                 Ok(s) => s,
@@ -1432,12 +1476,11 @@ fn lex_one_text(
                     return Err(PartOutcome::Exhausted(e.reason));
                 }
             };
-            let subs = subs.into_iter().map(|p| (p, false));
-            for (p, payload) in subs.chain(payloads.into_vec().into_iter().map(|p| (p, true))) {
-                let script = payload && shell && {
-                    let eff = &record.units[unit_idx].effective_argv;
-                    budget.charge(eff_bytes + 1).is_ok() && eff.contains(&p)
-                };
+            let script_at = script_at.filter(|_| shell);
+            let subs = subs.into_iter().map(|p| (p, None));
+            let payloads = payloads.into_vec().into_iter().enumerate();
+            for (p, at) in subs.chain(payloads.map(|(k, p)| (p, Some(k)))) {
+                let script = at.is_some() && at == script_at;
                 let base = if script { origin } else { None };
                 if let Err(e) =
                     vec_push_budgeted(&mut deferred_payloads, (depth + 1, p, base), budget)

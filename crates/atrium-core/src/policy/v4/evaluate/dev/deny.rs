@@ -102,6 +102,9 @@ pub(super) struct CallFacts<'a> {
 /// also resolve its redirect targets. Any other `dev` unit takes only the
 /// facts that add hard denies, merged over the exact units with its
 /// effective argv (`by_eff`).
+///
+/// D-209 (round 18): `by_origin` is empty on a line P1 didn't read in full
+/// (`command_hooks`), so there `dev` keeps its own reading plus `by_eff`.
 #[derive(Default)]
 pub(crate) struct Hooks<'f> {
     /// The exact model's units by origin, each with its argv as written
@@ -271,8 +274,6 @@ pub(crate) struct ExactUnit {
     /// Its argv as written, as text: the §4 wrapper words P1 stripped, then
     /// `CommandUnit::argv`.
     pub(crate) argv: Vec<String>,
-    /// How many of `argv`'s words are those wrapper words.
-    pub(crate) pre: usize,
     /// One per word of `argv` (a wrapper word's: its quoting and `~`
     /// reading only); `same_as` indexes this list.
     pub(crate) words: Vec<WordHook>,
@@ -2653,16 +2654,18 @@ impl<'a> HookView<'a> {
 }
 
 /// The exact unit `x` is matched to (M1-52 round 17): the one at its origin
-/// (`Unit::origin`), whose words agree with `x`'s as text, either `x`'s
-/// whole argv being the end of the exact unit's argv as written (`X=1 rm`:
-/// P1 keeps the assignment, `dev` doesn't; `env dd`: both keep the wrapper),
-/// or both reading one effective argv after wrapper words they may spell
-/// otherwise (`"/usr/\<newline>bin/env" dd`, whose `\<newline>` P1 keeps
-/// and `dev` cooks). Two commands never start at one byte of one text, so
-/// the origin names one command, whichever lexer read it; the text check
-/// keeps a unit both lexers place there but read otherwise from lending
-/// readings to it (a here-doc delimiter, `"${x:-"…"}"`). Charged; `None`
-/// when there is no such unit or the budget is spent.
+/// (`Unit::origin`), whose words agree with `x`'s as text: `x`'s whole argv
+/// is the end of the exact unit's argv as written (`X=1 rm`: P1 keeps the
+/// assignment, `dev` doesn't; `env dd`: both keep the wrapper). Two
+/// commands never start at one byte of one text, so the origin names one
+/// command, whichever lexer read it, and the text check keeps a unit both
+/// lexers place there but read otherwise from lending readings to it.
+///
+/// D-209 (round 18): `Hooks::by_origin` holds units only on a line P1 read
+/// in full, where both lexers read every word alike; the round 17 rule for
+/// wrapper words spelled otherwise (`"/usr/\<newline>bin/env"`) is gone, as
+/// such a line is never read in full (Neon round 17, finding 1). Charged;
+/// `None` when there is no such unit or the budget is spent.
 fn exact_view<'a>(hooks: &'a Hooks<'_>, x: &Unit, m: &mut ComputeBudget) -> Option<ExactMatch<'a>> {
     let o = x.origin?;
     // the lookup's hashing (a fixed-size key) and the comparisons below,
@@ -2682,19 +2685,6 @@ fn exact_view<'a>(hooks: &'a Hooks<'_>, x: &Unit, m: &mut ComputeBudget) -> Opti
             view: HookView {
                 k0: 0,
                 skip,
-                words: &e.words,
-            },
-            paths: &e.paths,
-        });
-    }
-    // one effective argv after the wrapper words
-    let eff = e.argv.get(e.pre..)?;
-    let k0 = n.checked_sub(x.eff.len())?;
-    if eff == x.eff.as_slice() && x.seg.argv[k0..] == x.eff[..] {
-        return Some(ExactMatch {
-            view: HookView {
-                k0,
-                skip: e.pre,
                 words: &e.words,
             },
             paths: &e.paths,

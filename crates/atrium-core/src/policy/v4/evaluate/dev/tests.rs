@@ -28,7 +28,6 @@ fn exact_with(
         origin,
         deny::ExactUnit {
             argv: argv.iter().map(|s| s.to_string()).collect(),
-            pre: 0,
             words,
             paths,
         },

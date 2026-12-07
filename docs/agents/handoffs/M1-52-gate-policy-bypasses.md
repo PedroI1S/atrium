@@ -1902,3 +1902,61 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 18 rework
+
+Neon's review on `31ebefe7`: findings 1–4 (blockers: a `"${y:+"…"}"` decoy, a `-c` script decoded otherwise at one length, a `<(…)` payload spelling the command word, and `\<newline>` next to `~`), all lending P1's subtractive facts to a `dev` unit, and finding 5 (minor, §8). The driver's decision D-209 (the line rule) replaces patching the matching.
+
+### Mechanism
+
+- **The line rule (D-209).** `evaluate_command` passes `command_hooks` the origins only when P1 read the line in full (`!p1_unread && !p1_exhausted`); otherwise `origins` is `None`, no per-unit origin is kept (nothing allocated or charged for it), and `Hooks::by_origin` stays empty. So on such a line `exact_view` never matches and every `dev` unit reads only `Hooks::by_eff` (additive facts and cwds). Pass 2 (`check_command`, `RawUnits::covers`) reads the same `Hooks`, so it can't reach subtractive facts there either.
+- **Rule (b) is gone** from `exact_view`, and with it `ExactUnit::pre`. Fully read lines need only rule (a): a wrapper word spelled otherwise (`\<newline>`, `${…}`, backquotes) makes the line Unread. `r17_f2` and `r17_f3` now deny through `by_eff` (P2's additive facts and cwds).
+- **`dev`'s own literal `~` (the `b1_tilde_with_quoted_prefix_is_unread_and_not_home` regression).** `rm -rf ~''/proj` is Unread in P1, so `dev` no longer borrows `tilde_literal`. `dev/shell.rs` and `lex/best_effort.rs` now read it themselves: a word-initial unquoted `~` whose tilde prefix (up to the first unquoted `/` or the end of the word) holds a quoted or escaped byte (`'…'`, `"…"`, `\x`, `$'…'`) is literal, and the cooked word becomes `./~…`, which every check resolves in the folder. This applies to every word except a here-string body (and, in best_effort, an assignment). `\<newline>` is not quoting, so `~\<newline>/x` stays home. Anything else (`''~`, `\~`, `"~"`, `~name`) keeps today's reading (home, when no hook says otherwise).
+- **Finding 4, P1 side.** In `lex.rs` `read_word`, an unquoted `\<newline>` has its own arm: it still records `UnsupportedQuoteOrEscape` (the line stays Unread) but neither starts the word nor marks quoting, so P1 doesn't call that `~` literal either.
+- **Finding 3.** Only the `-c` script of the primary reading nests origins.
+  - In `dev/shell.rs`, `shell_c_codes(&eff)` must return exactly one script, and a payload must equal it (charged per comparison).
+  - In `best_effort.rs`, `derived_work` returns `script_at`: the index of the primary reading's one code payload when it was new to the set.
+  - `<(…)`, `output_texts`, `env -S`, other readings and substitutions get `None`.
+  - `eff.contains(p)`, and the uncharged per-word sum in best_effort, are gone.
+- **Finding 5 (§8).**
+  - In `command_hooks`' final loop, `argv.len() + 1` is charged before the key's sum. `by_eff` has one `get_mut` on a hit and `entry` on a miss.
+  - The per-unit charge includes `size_of::<Option<UnitOrigin>>()` (only when origins are kept).
+  - A `by_origin` entry is charged `size_of::<(UnitOrigin, ExactUnit)>() + 32`, and a clash `size_of::<UnitOrigin>() + 16`.
+  - A new `by_eff` key is charged its tuple size.
+  - The literal-`~` rewrite charges its copy.
+
+### Not by construction
+
+- **Fully read lines still rely on origin plus text agreement** (rule (a)), as in round 17. D-209's premise is that on a line P1 reads in full both lexers read every word alike. A divergence there (none known) would still lend facts.
+- **`dev`'s tilde reading** covers the quoted/escaped tilde prefix only. On an Unread line, a word like `''~/x` or `\~/x` (literal to the shell) is still read as home by `dev`. That is conservative toward home targets but misses the literal `./~/x` target (a link in the project). P2's own facts for such a word, if it produced the unit, still apply through `by_eff`'s additive paths.
+
+### Tests (`m1_gate_bypasses.rs`)
+
+- **`r18_f1_a_decoy_inside_an_expansion_lends_nothing`**: Neon's six F1 lines (redirect target, leading assignment and wrapper word, each with `cat ~/.npmr?` and `rm -rf ~`). `d206_hard_rows`, with a `cat` / `rm` prefix rule: HardDeny credential-read / recursive-delete-outside-cwd.
+- **`r18_f2_a_script_decoded_otherwise_lends_nothing`**: the two `sh -c "#\$…\<newline>…"` lines, built with `format!` (17×`\$` and 10×`${x:-""}` for `cat`; 13× and 8× for `rm`). With `sh` and `cat`/`rm` prefix rules: HardDeny.
+- **`r18_f3_a_process_substitution_payload_takes_no_origin`**: the two `"… /sh" -c "…" < <(\necho '…')` lines: HardDeny recursive-delete-outside-cwd / credential-read.
+- **`r18_f4_a_line_continuation_keeps_a_home_tilde`**: `rm -rf \<nl>~`, `rm -rf \<nl>~/outside`, `rm -rf ~\<nl>/outside` (HardDeny recursive-delete-outside-cwd), and `cat \<nl>~/.npmr?`, `cat ~\<nl>/.npmrc`, `cat ~\<nl>/.ssh/id_rsa` (HardDeny credential-read), with an `rm`/`cat` prefix rule.
+- **`r18_a_line_read_in_full_keeps_its_reading`** (guard): `grep .npmrc README.md` and `cat '~/.npmr?'` (`proj/~/.npmr?` ordinary, `$HOME/.npmrc` present): Allow in Home, Home+Any and FullAccess.
+- `b1_*` unchanged. The `grep '~/.npmrc' f` false block is untouched (D-210).
+
+### Least certain rows
+
+1. **`adversarial_policy` `cat ~"/.ssh/id_rsa"`** (SENSITIVE_HARD): `dev` now reads that `~` as literal (`./~/.ssh/id_rsa`, as the shell does), so its HardDeny relies on `raw_hit`. That check strips quotes and finds the `~/.ssh/` anchor. `cat '~'/.ssh/id_rsa` relies on it the same way, as in round 17.
+2. **`r18_f2`'s byte counts**: built from Neon's description (17/10 and 13/8). The line rule closes it whether or not the lengths collide. The row needs `dev`'s own reading of the double-quoted script (`\$` → `$`, `\<newline>` removed, `#` comment) to reach the live `cat ~/.npmr?` / `rm -rf ~`.
+3. **`r18_f3`**: needs `dev` to read the `<(echo …)` output as code that `sh` runs from its stdin (`output_texts`), as Neon describes. With no origin, the payload's `rm -rf ~` / `cat ~/.npmr?` should hit on `dev`'s own reading.
+4. **`r18_f4`'s `rm -rf \<nl>~`**: in `dev`, `\<newline>` still clears `quoted_prefix_empty`, so the `~` doesn't go through the tilde arm. The word is `~` with no hook, which `tilde_readings` reads as home. I expect the HardDeny `dev` had at `54a47d1d`.
+5. **`r17_f2` / `r17_f3`** lose rule (b) and now deny through `by_eff` only. Both lines are P1-Unread (`\<newline>`, `${…}`, backquotes), so `by_origin` is empty and the additive canonical paths and cwds are what deny.
+
+### For the verification task (round 18)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_policy
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::lex
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

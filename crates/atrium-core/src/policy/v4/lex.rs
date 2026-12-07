@@ -1243,10 +1243,17 @@ fn read_word(
                 assign_prefix = AssignPrefix::Invalid;
                 scan_double_quoted(scanner, &mut word, sink, None)?;
             }
+            b'\\' if scanner.peek_at(1) == Some(b'\n') => {
+                // Backslash-newline is outside the model. The shell removes
+                // it before reading words, so it neither starts the word nor
+                // quotes anything: `\<newline>~/x` and `~\<newline>/x` keep
+                // a home `~` (M1-52 round 18, Neon round 17 finding 4).
+                prev_raw = prev;
+                scan_unquoted_escape(scanner, &mut word, sink, None)?;
+            }
             b'\\' => {
                 // Outside quotes: backslash allowed ONLY before allowed
                 // characters or glob characters (`*`, `?`, `[`, `]`).
-                // Backslash-newline is outside the model.
                 started = true;
                 all_unquoted_digits = false;
                 contained_quoting = true;

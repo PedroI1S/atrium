@@ -1020,6 +1020,13 @@ fn lex_depth_uncached(
         let mut expansion = false;
         let mut quoted_prefix_empty = true; // no quote seen before first char
         let mut assign_name_end: Option<usize> = None;
+        // M1-52 round 18 (D-209): a word-initial unquoted `~` whose tilde
+        // prefix (up to the first unquoted `/` or the end of the word) holds
+        // a quoted or escaped byte is a literal `~`, as in bash, zsh and P1
+        // (`~''/x`, `~""/x`, `~\/x`). A `\<newline>` is a line continuation,
+        // not quoting (`~\<newline>/x` is home).
+        let mut tilde_open = false;
+        let mut tilde_quoted = false;
         let start_i = i;
         while i < chars.len() {
             // one step, and at most one char (4 bytes) copied into the word
@@ -1037,6 +1044,7 @@ fn lex_depth_uncached(
                     if let Some(n) = chars.get(i + 1) {
                         if *n != '\n' {
                             word.push(*n);
+                            tilde_quoted |= tilde_open;
                         }
                         i += 2;
                     } else {
@@ -1047,6 +1055,7 @@ fn lex_depth_uncached(
                 '\'' => {
                     i += 1;
                     quoted_prefix_empty = false;
+                    tilde_quoted |= tilde_open;
                     let mut closed = false;
                     while i < chars.len() {
                         if spent(m, 1) || spent_alloc(m, 4) {
@@ -1067,6 +1076,7 @@ fn lex_depth_uncached(
                 '"' => {
                     i += 1;
                     quoted_prefix_empty = false;
+                    tilde_quoted |= tilde_open;
                     let mut closed = false;
                     while i < chars.len() {
                         if spent(m, 1) || spent_alloc(m, 4) {
@@ -1278,6 +1288,7 @@ fn lex_depth_uncached(
                         Some(_) => reason(&mut out, "tilde expansion", m),
                     }
                     word.push('~');
+                    tilde_open = true;
                     i += 1;
                 }
                 '=' if assign_name_end.is_none() && is_name(&word) && quoted_prefix_empty => {
@@ -1288,6 +1299,9 @@ fn lex_depth_uncached(
                 ch => {
                     word.push(ch);
                     i += 1;
+                    if ch == '/' {
+                        tilde_open = false;
+                    }
                     if ch != '=' {
                         // keep `quoted_prefix_empty` semantics: only quotes clear it
                     }
@@ -1298,6 +1312,15 @@ fn lex_depth_uncached(
             // A lone character the loop didn't consume (shouldn't happen).
             i += 1;
             continue;
+        }
+        // the literal `~` (round 18): named as a relative path, `./~…`,
+        // which every check resolves in the folder (not for a here-string,
+        // whose text is a body)
+        if tilde_quoted && !matches!(pending, Some(Pending::HereString)) {
+            if spent(m, word.len() + 2) || spent_alloc(m, 2) {
+                return out;
+            }
+            word.insert_str(0, "./");
         }
         if spent(m, word.len()) {
             return out;
@@ -1572,13 +1595,20 @@ fn lex_depth_uncached(
             &mut out.unbounded_unknown_words,
             m,
         );
-        // M1-52 round 17: only a shell's own `-c` script (a payload that is
-        // a word of its effective argv, for a unit whose command word is a
-        // shell) nests its units' origins in this unit's; the units of any
-        // other payload (`eval`, `env -S`, a substitution's output, …) have
-        // none. The shell test and each comparison are charged first.
-        let shell_unit = origin.is_some() && eff.first().is_some_and(|f| is_shell(f, m));
-        let eff_bytes = strings_bytes(&eff);
+        // M1-52 round 17: only a shell's own `-c` script nests its units'
+        // origins in this unit's; the units of any other payload (`eval`,
+        // `env -S`, a substitution's output, `<(…)`, another reading) have
+        // none. Round 18 (Neon round 17, finding 3): the script is the one
+        // `-c` operand of the primary reading (`shell_c_codes(&eff)`, which
+        // charges its scan), never any word of `eff` (`<(echo 'rm -rf ~;
+        // /sh')` spelling the command word); each comparison is charged.
+        let script: Option<String> =
+            if origin.is_some() && eff.first().is_some_and(|f| is_shell(f, m)) {
+                let mut codes = shell_c_codes(&eff, m);
+                if codes.len() == 1 { codes.pop() } else { None }
+            } else {
+                None
+            };
         for p in &payloads {
             let l = lex_depth_fresh(p, depth + 1, cache, m);
             out.overflow |= l.overflow;
@@ -1587,8 +1617,10 @@ fn lex_depth_uncached(
                 &l.unbounded_unknown_words,
                 m,
             );
-            let script = shell_unit && !spent(m, eff_bytes) && eff.contains(p);
-            let base = if script { origin } else { None };
+            let is_script = script
+                .as_ref()
+                .is_some_and(|s| !spent(m, s.len().min(p.len()) + 1) && s == p);
+            let base = if is_script { origin } else { None };
             let ctx = l.ctx;
             payload_units.extend(l.units.into_iter().map(|mut u| {
                 if u.ctx == ctx {

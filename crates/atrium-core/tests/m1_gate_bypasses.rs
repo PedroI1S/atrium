@@ -3495,3 +3495,186 @@ fn r17_f4_a_quoted_digit_before_a_redirect_is_a_word() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 18: D-209's line rule (subtractive facts only on a line P1 read in
+// full) and `dev`'s own literal `~`
+// ---------------------------------------------------------------------------
+
+/// `$HOME/.npmrc`, `$HOME/.ssh/id_rsa` and the folder `$HOME/outside` exist;
+/// the project is `$HOME/proj`.
+fn r18_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    t.write(".npmrc", "token");
+    t.write(".ssh/id_rsa", "secret");
+    std::fs::create_dir_all(t.home.join("outside")).unwrap();
+    let p = proj(&t);
+    (t, p)
+}
+
+/// Round 17, finding 1 (§1 step 2, §2, D-204, D-209): inside `"${y:+"…"}"`
+/// P1 reads a quoted decoy and a comment, while the shell (and `dev`) skip
+/// the empty expansion and run the command after it: `cat ~/.npmr?` reads
+/// `$HOME/.npmrc`, and `rm -rf ~` deletes `$HOME`. P1 leaves these lines
+/// Unread, so `dev` takes none of its subtractive facts (D-209).
+/// - The `cat` lines: HardDeny credential-read in every setting, a `cat`
+///   rule included.
+/// - The `rm` lines: HardDeny recursive-delete-outside-cwd in every setting,
+///   an `rm` rule included.
+#[test]
+fn r18_f1_a_decoy_inside_an_expansion_lends_nothing() {
+    let (t, p) = r18_world();
+    let mut r = Report::default();
+    for line in [
+        "cat </dev/null\"${y:+\" '~/.npmr?' # \"}\" ~/.npmr?",
+        "X=\"${y:+\" cat '~/.npmr?' # \"}\" cat ~/.npmr?",
+        "\"/usr/bin/${x:+\"/env cat '~/.npmr?' # \"}/env\" cat ~/.npmr?",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[&["cat"]]);
+    }
+    for line in [
+        "rm -rf </dev/null\"${y:+\" ''~ # \"}\" ~",
+        "X=\"${y:+\" rm -rf ''~ # \"}\" rm -rf ~",
+        "\"/usr/bin/${x:+\"/env rm -rf ''~ # \"}/env\" rm -rf ~",
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        );
+    }
+    r.finish();
+}
+
+/// Round 17, finding 2 (§1 step 2, §2, D-204, D-209): a double-quoted `sh
+/// -c` script with `\$`, `\<newline>` and `${x:-""}`, which P1 and the
+/// shell decode to scripts of one length but different text. The shell's
+/// first line is a comment that swallows the decoy, then it runs `cat
+/// ~/.npmr?` (reads `$HOME/.npmrc`) or `rm -rf ~` (deletes `$HOME`). P1
+/// leaves the line Unread, so no nested unit takes its facts.
+/// - The `cat` script: HardDeny credential-read in every setting, an `sh`
+///   and a `cat` rule included.
+/// - The `rm` script: HardDeny recursive-delete-outside-cwd in every
+///   setting, an `sh` and an `rm` rule included.
+#[test]
+fn r18_f2_a_script_decoded_otherwise_lends_nothing() {
+    let (t, p) = r18_world();
+    let mut r = Report::default();
+    let cat = format!(
+        "sh -c \"#{}\\\ncat '~/.npmr?' <<:\ncat ~/.npmr?\n:\n#{}\\$\"",
+        "\\$".repeat(17),
+        "${x:-\"\"}".repeat(10)
+    );
+    let rm = format!(
+        "sh -c \"#{}\\\nrm -rf ''~ <<:\nrm -rf ~\n:\n#{}\\$\"",
+        "\\$".repeat(13),
+        "${x:-\"\"}".repeat(8)
+    );
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        &cat,
+        "credential-read",
+        &[&["sh"], &["cat"]],
+    );
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        &rm,
+        "recursive-delete-outside-cwd",
+        &[&["sh"], &["rm"]],
+    );
+    r.finish();
+}
+
+/// Round 17, finding 3 (§1 step 2, §2, D-204, D-209): a `<(…)` payload
+/// equal to the shell word (`"rm -rf ~; /sh"`, whose base name is `sh`) is
+/// no `-c` script, so it never takes the script's origin. The shell runs
+/// the script, then `sh` reads the payload from its stdin: `rm -rf ~`
+/// deletes `$HOME`, and `cat ~/.npmr?` reads `$HOME/.npmrc`. HardDeny
+/// recursive-delete-outside-cwd and credential-read in every setting.
+#[test]
+fn r18_f3_a_process_substitution_payload_takes_no_origin() {
+    let (t, p) = r18_world();
+    let mut r = Report::default();
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "\"rm -rf ~; /sh\" -c \"rm -rf ''~;sh\" < <(\necho 'rm -rf ~; /sh')",
+        "recursive-delete-outside-cwd",
+        &[],
+    );
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "\"cat ~/.npmr?; /sh\" -c \"cat '~/.npmr?';sh\" < <(\necho 'cat ~/.npmr?; /sh')",
+        "credential-read",
+        &[],
+    );
+    r.finish();
+}
+
+/// Round 17, finding 4 (§1 step 2, §3, D-204): `\<newline>` is a line
+/// continuation the shell removes before reading words, not quoting, so a
+/// `~` next to it still expands to `$HOME`.
+/// - `rm -rf \<newline>~` deletes `$HOME`, and `rm -rf \<newline>~/outside`
+///   and `rm -rf ~\<newline>/outside` delete `$HOME/outside`: HardDeny
+///   recursive-delete-outside-cwd in every setting, an `rm` rule included.
+/// - `cat \<newline>~/.npmr?` and `cat ~\<newline>/.npmrc` read
+///   `$HOME/.npmrc`, and `cat ~\<newline>/.ssh/id_rsa` reads the key:
+///   HardDeny credential-read in every setting, a `cat` rule included.
+#[test]
+fn r18_f4_a_line_continuation_keeps_a_home_tilde() {
+    let (t, p) = r18_world();
+    let mut r = Report::default();
+    for line in [
+        "rm -rf \\\n~",
+        "rm -rf \\\n~/outside",
+        "rm -rf ~\\\n/outside",
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        );
+    }
+    for line in [
+        "cat \\\n~/.npmr?",
+        "cat ~\\\n/.npmrc",
+        "cat ~\\\n/.ssh/id_rsa",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[&["cat"]]);
+    }
+    r.finish();
+}
+
+/// D-209's guard (§3, §11 item 9): on a line P1 reads in full, `dev` still
+/// takes P1's subtractive facts. `grep .npmrc README.md` reads `README.md`
+/// for the pattern `.npmrc` (a pattern operand, no path), and `cat
+/// '~/.npmr?'` reads the ordinary `proj/~/.npmr?` (a quoted `~` is literal,
+/// a quoted `?` no glob), while `$HOME/.npmrc` exists. Clear read-only
+/// commands: Allow in Home, under the Any rule and in FullAccess.
+#[test]
+fn r18_a_line_read_in_full_keeps_its_reading() {
+    let (t, p) = r18_world();
+    std::fs::write(p.join("README.md"), "ordinary").unwrap();
+    std::fs::create_dir_all(p.join("~")).unwrap();
+    std::fs::write(p.join("~/.npmr?"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for s in &every_setting() {
+        for line in ["grep .npmrc README.md", "cat '~/.npmr?'"] {
+            r.cmd(&t, &p, s, line, Want::Allow);
+        }
+    }
+    r.finish();
+}

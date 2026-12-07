@@ -777,8 +777,16 @@ fn evaluate_command(
             caps: std::cell::RefCell::new(&mut *fs_caps),
             home: &protected.home,
         };
+        // D-209 (M1-52 round 18): the exact units by origin, which alone
+        // lend `dev` the facts that remove a hit, only on a line P1 read in
+        // full; on any other line `dev` keeps its own reading plus P2's
+        // additive facts (`Hooks::by_eff`)
+        let read_in_full = !p1_unread && !p1_exhausted;
         let mut hooks: dev::Hooks<'_> = command_hooks(
-            (&parsed.units, &parsed.origins),
+            (
+                &parsed.units,
+                read_in_full.then_some(parsed.origins.as_slice()),
+            ),
             &effects,
             &targets,
             &last_known_targets,
@@ -905,10 +913,15 @@ fn evaluate_command(
 ///
 /// M1-52 round 17: each unit with an origin (`ParsedCommandUnits::origins`,
 /// indexed like `units`) goes to `Hooks::by_origin`, whole; every unit's
-/// additive facts merge into `Hooks::by_eff` by its effective argv.
+/// additive facts merge into `Hooks::by_eff` by its effective argv. D-209
+/// (round 18): `origins` is `None` on a line P1 didn't read in full, and
+/// then `Hooks::by_origin` stays empty.
 #[allow(clippy::type_complexity)]
 fn command_hooks(
-    (units, origins): (&[CommandUnit], &[Option<crate::policy::model::UnitOrigin>]),
+    (units, origins): (
+        &[CommandUnit],
+        Option<&[Option<crate::policy::model::UnitOrigin>]>,
+    ),
     effects: &[ToolEffects],
     targets: &[Target],
     last_known_targets: &[Target],
@@ -937,8 +950,11 @@ fn command_hooks(
     };
     // each unit's argv as text and its words' facts, in `units` order
     let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
-    // per unit: its origin (round 17)
+    // per unit: its origin (round 17), only on a line read in full (D-209)
     let mut unit_origins: Vec<Option<crate::policy::model::UnitOrigin>> = Vec::new();
+    let origin_slot = origins.map_or(0, |_| {
+        std::mem::size_of::<Option<crate::policy::model::UnitOrigin>>()
+    });
     // per unit: the §4 wrapper words P1 stripped from its front, as text,
     // and their hooks (quoting and `~` reading only)
     let mut wrapped: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
@@ -947,7 +963,9 @@ fn command_hooks(
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
     for (u, e) in units.iter().zip(effects) {
         if budget
-            .charge_alloc(u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 25) + 96)
+            .charge_alloc(
+                u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 25) + 96 + origin_slot,
+            )
             .is_err()
         {
             return hooks;
@@ -1070,7 +1088,9 @@ fn command_hooks(
         at.insert(u.index, built.len());
         built.push((argv, words));
         plain.push(word_plain);
-        unit_origins.push(origins.get(u.index.0).copied().flatten());
+        if let Some(origins) = origins {
+            unit_origins.push(origins.get(u.index.0).copied().flatten());
+        }
         wrapped.push((pre, pre_hooks));
     }
     // per unit, in `built`'s order: P2's facts for the unit as a whole
@@ -1313,47 +1333,60 @@ fn command_hooks(
     //   are charged first and reserved exactly (round 14, finding 3).
     //
     // `Hooks::wrapped_by_eff` and its `spelled_otherwise` gate (rounds 14
-    // and 15) are gone: a unit whose wrapper words `dev` spells otherwise
-    // is matched by origin and effective argv (`deny::exact_view`), and any
-    // other borrows only additive facts.
+    // and 15) are gone: any unit not matched by origin borrows only
+    // additive facts. D-209 (round 18): with no origins (a line P1 didn't
+    // read in full) nothing goes to `Hooks::by_origin`.
     let mut clashed: HashSet<crate::policy::model::UnitOrigin> = HashSet::new();
-    for ((((argv, words), paths), origin), (pre, pre_hooks)) in built
-        .into_iter()
-        .zip(unit_paths)
-        .zip(unit_origins)
-        .zip(wrapped)
+    for (k, (((argv, words), paths), (pre, pre_hooks))) in
+        built.into_iter().zip(unit_paths).zip(wrapped).enumerate()
     {
+        // the key's length, then its hashing (round 17, finding 5: one
+        // lookup on a hit, the entry on a miss)
+        if budget.charge(argv.len() as u64 + 1).is_err() {
+            return hooks;
+        }
         let key: usize = argv.iter().map(|s| s.len() + 1).sum();
         if budget.charge(key as u64 + 1).is_err() {
             return hooks;
         }
-        if !hooks.by_eff.contains_key(argv.as_slice()) {
+        let merged = if let Some(merge) = hooks.by_eff.get_mut(argv.as_slice()) {
+            merge.push_with(&words, &paths, budget)
+        } else {
             // the insert's hashing and the key's copy
             if budget
                 .charge(key as u64 + 1)
                 .and_then(|()| {
-                    budget.charge_alloc(key + argv.len() * std::mem::size_of::<String>() + 96)
+                    budget.charge_alloc(
+                        key + argv.len() * std::mem::size_of::<String>()
+                            + std::mem::size_of::<(Vec<String>, dev::UnitHooks)>()
+                            + 32,
+                    )
                 })
                 .is_err()
             {
                 return hooks;
             }
-            hooks.by_eff.insert(argv.clone(), dev::UnitHooks::default());
-        }
-        let Some(merge) = hooks.by_eff.get_mut(argv.as_slice()) else {
-            return hooks;
+            hooks
+                .by_eff
+                .entry(argv.clone())
+                .or_default()
+                .push_with(&words, &paths, budget)
         };
-        if !merge.push_with(&words, &paths, budget) {
+        if !merged {
             return hooks;
         }
-        let Some(origin) = origin else {
+        let Some(origin) = unit_origins.get(k).copied().flatten() else {
             continue;
         };
         let n = pre.len();
         // the entry, and its key's hashing (a fixed-size key)
         if budget
             .charge(16)
-            .and_then(|()| budget.charge_alloc(std::mem::size_of::<dev::ExactUnit>() + 48))
+            .and_then(|()| {
+                budget.charge_alloc(
+                    std::mem::size_of::<(crate::policy::model::UnitOrigin, dev::ExactUnit)>() + 32,
+                )
+            })
             .is_err()
         {
             return hooks;
@@ -1391,7 +1424,10 @@ fn command_hooks(
             continue;
         }
         if hooks.by_origin.remove(&origin).is_some() {
-            if budget.charge_alloc(48).is_err() {
+            if budget
+                .charge_alloc(std::mem::size_of::<crate::policy::model::UnitOrigin>() + 16)
+                .is_err()
+            {
                 return hooks;
             }
             clashed.insert(origin);
@@ -1401,7 +1437,6 @@ fn command_hooks(
             origin,
             dev::ExactUnit {
                 argv: full,
-                pre: n,
                 words: full_words,
                 paths,
             },
