@@ -938,6 +938,12 @@ fn lex_one_text(
                     let mut tilde_quoted = false;
                     // the word's first byte is that unquoted `~` (round 19)
                     let mut tilde_home = false;
+                    // round 20 (Neon round 19, finding 2): a quote or an
+                    // escape anywhere in the word, and an unquoted `{`, so
+                    // a brace branch may start with a literal `~`
+                    // (`~{,''}/x`, `{~'',x}/y`, `{,''}~/x`)
+                    let mut has_quote = false;
+                    let mut saw_brace = false;
                     let start_i = i;
 
                     while i < bytes.len() {
@@ -958,6 +964,7 @@ fn lex_one_text(
                                     if next_ch != '\n' {
                                         word.push_char(next_ch, budget).map_err(ex)?;
                                         tilde_quoted |= tilde_open;
+                                        has_quote = true;
                                     }
                                     i += 1 + next_ch.len_utf8();
                                 } else {
@@ -969,6 +976,7 @@ fn lex_one_text(
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
                                 tilde_quoted |= tilde_open;
+                                has_quote = true;
                                 i += 1;
                                 while i < bytes.len() {
                                     budget.charge(1).map_err(ex)?;
@@ -986,6 +994,7 @@ fn lex_one_text(
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
                                 tilde_quoted |= tilde_open;
+                                has_quote = true;
                                 i += 1;
                                 while i < bytes.len() {
                                     budget.charge(1).map_err(ex)?;
@@ -1070,6 +1079,7 @@ fn lex_one_text(
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
                                 tilde_quoted |= tilde_open;
+                                has_quote = true;
                                 budget.charge(1).map_err(ex)?;
                                 word.push_str("$'", budget).map_err(ex)?;
                                 i += 2;
@@ -1185,6 +1195,7 @@ fn lex_one_text(
                                     tilde_home = true;
                                 } else if ch == '/' || ch == '{' {
                                     tilde_open = false;
+                                    saw_brace |= ch == '{';
                                 }
                                 assign_prefix.advance_unquoted_char(ch);
                                 if !ch.is_ascii_digit() {
@@ -1209,12 +1220,22 @@ fn lex_one_text(
                     // prefix; literal as well as home: a `~` after quoting
                     // or quoted itself (`''~/x`, `\~/x`). Not for an
                     // assignment or a here-string, whose text is a body.
+                    // (the scan for a `~` charged first)
+                    let brace_tilde = if saw_brace && has_quote {
+                        budget.charge(word.s.len() as u64).map_err(ex)?;
+                        word.s.contains('~')
+                    } else {
+                        false
+                    };
                     let lit =
                         if assign_eq.is_some() || matches!(pending, Some(BePending::HereString)) {
                             None
                         } else if tilde_home && tilde_quoted {
                             Some(TildeLit::Literal)
-                        } else if !tilde_home && word.s.starts_with('~') {
+                        } else if (!tilde_home && word.s.starts_with('~')) || brace_tilde {
+                            // (round 20: a brace word whose branches may
+                            // start with a literal `~`; never on a line P1
+                            // read in full, where an unquoted `{` is Unread)
                             Some(TildeLit::Both)
                         } else {
                             None
@@ -2052,7 +2073,7 @@ type FindExec = (Vec<String>, TildeMarks);
 /// `reading` reads, by index in `reading`, when `reading` is the end of
 /// `argv` (a reading without substituted words); empty otherwise (M1-52
 /// round 19). The comparison and the copy are charged first (§8).
-fn reading_marks(
+pub(super) fn reading_marks(
     argv: &[String],
     tilde: &[(TildeAt, TildeLit)],
     reading: &[String],
@@ -2070,14 +2091,24 @@ fn reading_marks(
     if argv[k0..] != *reading {
         return Ok(Vec::new());
     }
-    budget.charge_alloc(tilde.len() * std::mem::size_of::<(usize, TildeLit)>())?;
-    Ok(tilde
+    // §8 (round 20, Neon round 19, finding 5): the marks counted (that
+    // scan and the fill below charged above, with `tilde.len()` more), then
+    // one exact allocation, charged before it is made
+    budget.charge(tilde.len() as u64)?;
+    let n = tilde
         .iter()
-        .filter_map(|&(at, lit)| match at {
-            TildeAt::Argv(k) if k >= k0 => Some((k - k0, lit)),
-            _ => None,
-        })
-        .collect())
+        .filter(|(at, _)| matches!(at, TildeAt::Argv(k) if *k >= k0))
+        .count();
+    budget.charge_alloc(n * std::mem::size_of::<(usize, TildeLit)>())?;
+    let mut out = Vec::with_capacity(n);
+    for &(at, lit) in tilde {
+        if let TildeAt::Argv(k) = at
+            && k >= k0
+        {
+            out.push((k - k0, lit));
+        }
+    }
+    Ok(out)
 }
 
 /// Stores builders not yet converted, after exhaustion, into record slots

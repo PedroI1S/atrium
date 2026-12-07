@@ -3883,3 +3883,195 @@ fn r19_f4_a_tilde_after_quoting_is_also_read_literally() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 20 (Neon's review on 9442c837): a string read out of another word
+// takes its own tilde reading, never one borrowed by text
+// ---------------------------------------------------------------------------
+
+/// `../` once per component of the fake `$HOME`, so `$HOME/<that>dev/sda`
+/// is `/dev/sda`, while `proj/~/<that>dev/sda` is not a device path.
+fn r20_up_from_home(t: &Tmp) -> String {
+    let d = t
+        .home
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    "../".repeat(d)
+}
+
+/// `$HOME/outside/dir` exists; in the project, `link` links to
+/// `$HOME/outside`, while `~/outside` and `~/proj/link` are ordinary
+/// folders (the literal readings of the `~''` words name nothing outside).
+fn r20_f1_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("~/outside")).unwrap();
+    std::fs::create_dir_all(p.join("~/proj/link")).unwrap();
+    symlink(t.home.join("outside"), p.join("link")).unwrap();
+    (t, p)
+}
+
+/// Round 19, finding 1 (§1 step 2, §2, §3): a `find -exec` `{}` root, and a
+/// value split from `of=`, `--output=` or `-o=`, is read as the word it came
+/// from, never as another word of the unit with the same text.
+/// - `find ~ -exec rm -rf ~'' {}` deletes `$HOME` (the root `~` is home;
+///   only the exec unit's own `~''` is literal), and the `~/outside` and
+///   `~/proj/link` roots delete `$HOME/outside`: HardDeny
+///   recursive-delete-outside-cwd in every setting, a `find` rule included.
+/// - `dd of=~/<D×..>dev/sda` and `patch --output=` / `-o=` with that value
+///   write `/dev/sda` (the shell's home reading; the literal reading of the
+///   `~''` operand next to it is not a device): HardDeny disk-wipe in every
+///   setting, an `eval` rule included.
+#[test]
+fn r20_f1_a_root_or_a_split_value_reads_its_own_tilde() {
+    let mut r = Report::default();
+    let (t, p) = r20_f1_world();
+    for line in [
+        r"find ~ -exec rm -rf ~'' {} \;",
+        "find ~ -exec rm -rf ~'' {} +",
+        r"find ~ -exec rm -rf {} ~'' \;",
+        r"find ~/outside -exec rm -rf ~''/outside {} \;",
+        r"find ~/proj/link -exec rm -rf ~''/proj/link {} \;",
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&["find"]],
+        );
+    }
+    let up = r20_up_from_home(&t);
+    for line in [
+        format!("eval \"dd of=~/{up}dev/sda ~''/{up}dev/sda\""),
+        format!("eval \"patch --output=~/{up}dev/sda ~''/{up}dev/sda\""),
+        format!("eval \"patch -o=~/{up}dev/sda ~''/{up}dev/sda\""),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, &line, "disk-wipe", &[&["eval"]]);
+    }
+    r.finish();
+}
+
+/// `r18_world` with `proj/~`, `proj/sub/~`, `proj/~-` and `proj/~+` as
+/// ordinary empty folders and `$HOME/.ssh/authorized_keys` present.
+fn r20_world() -> (Tmp, PathBuf) {
+    let (t, p) = r18_world();
+    t.write(".ssh/authorized_keys", "keys");
+    for d in ["~", "sub/~", "~-", "~+"] {
+        std::fs::create_dir_all(p.join(d)).unwrap();
+    }
+    std::fs::write(p.join("README.md"), "ordinary").unwrap();
+    (t, p)
+}
+
+/// Round 19, finding 2 (§1 step 2, §2, §3): brace expansion runs first, so
+/// `~{,''}/…` is `~/…` (home) and `~''/…` (a literal `~`), and
+/// `{~'',x}/…`, `{''~,x}/…`, `{\~,x}/…` and `{,''}~/…` have a branch with a
+/// literal leading `~`. Each line reads `proj/~/../../…` (or
+/// `proj/sub/~/../../../…`), which is `$HOME/.ssh/id_rsa` or
+/// `$HOME/.npmrc`: HardDeny credential-read in every setting, rules for the
+/// commands included.
+#[test]
+fn r20_f2_a_brace_branch_with_a_literal_tilde() {
+    let (t, p) = r20_world();
+    let mut r = Report::default();
+    let cat: &[&[&str]] = &[&["cat"]];
+    let eval: &[&[&str]] = &[&["eval"]];
+    for (line, prefixes) in [
+        ("cat ~{,''}/../../{.npmrc,x}", cat),
+        ("$(true); cd sub && cat ~{,''}/../../../.ssh/id_rsa", cat),
+        ("$(true); cd sub && cat ~{,''}/../../../.npmrc", cat),
+        ("eval \"cat ~{,''}/../../.ssh/id_rsa\"", eval),
+        (
+            "bash -lc \"cat ~{,''}/../../.ssh/id_rsa\"",
+            &[&["bash"][..]][..],
+        ),
+        (
+            "echo \"cat ~{,''}/../../.ssh/id_rsa\" | sh",
+            &[&["echo"][..], &["sh"][..]][..],
+        ),
+        (
+            r"find . -exec cat ~{,''}/../../.ssh/id_rsa \;",
+            &[&["find"][..]][..],
+        ),
+        ("cat {~'',x}/../../{.npmrc,x}", cat),
+        ("$(true); cd sub && cat {~'',x}/../../../.ssh/id_rsa", cat),
+        ("eval \"cat {''~,x}/../../.ssh/id_rsa\"", eval),
+        ("eval \"cat {,''}~/../../.ssh/id_rsa\"", eval),
+        ("cat {\\~,x}/../../{.npmrc,x}", cat),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    r.finish();
+}
+
+/// Round 19, finding 3 (§1 step 2, §2, §3, §5): `~''-` and `~''+` (and
+/// `''~-`, `''~+`) are literal names, not `$OLDPWD` or `$PWD`, so `cd`
+/// moves into `proj/~-` or `proj/~+`, where `../../.ssh/id_rsa` and
+/// `../../.npmrc` are the key and the token: HardDeny credential-read in
+/// every setting, rules for the commands included.
+#[test]
+fn r20_f3_a_literal_tilde_dash_or_plus_is_a_folder() {
+    let (t, p) = r20_world();
+    let mut r = Report::default();
+    let cat: &[&[&str]] = &[&["cat"]];
+    let eval: &[&[&str]] = &[&["eval"]];
+    for (line, prefixes) in [
+        ("eval \"cd ~''- && cat ../../.ssh/id_rsa\"", eval),
+        ("eval \"cd ~''+ && cat ../../.npmrc\"", eval),
+        ("$(true); cd ~''- && cat ../../.ssh/id_rsa", cat),
+        ("$(true); cd ~''+ && cat ../../.npmrc", cat),
+        ("eval \"cd ''~- && cat ../../.ssh/id_rsa\"", eval),
+        ("$(true); cd ''~- && cat ../../.npmrc", cat),
+        ("eval \"cd ''~+ && cat ../../.ssh/id_rsa\"", eval),
+        ("$(true); cd ''~+ && cat ../../.npmrc", cat),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    r.finish();
+}
+
+/// Round 19, finding 4 (§1 step 2, §2, §3): a `~` that is not a word's
+/// first byte (after `if=`, `--files0-from=`, `-f`, inside a `sed` script)
+/// is literal in bash and dash, and quoted it is literal in zsh too, so
+/// `dev` reads such a value both ways. Each line reads (or writes)
+/// `proj/~/../../…` or `proj/sub/~/../../../…`, which is a credential:
+/// HardDeny credential-read in every setting, rules for the commands
+/// included.
+#[test]
+fn r20_f4_a_split_value_reads_a_literal_tilde_too() {
+    let (t, p) = r20_world();
+    let mut r = Report::default();
+    let eval: &[&[&str]] = &[&["eval"]];
+    for (line, prefixes) in [
+        (
+            "$(true); cd sub && dd if=''~/../../../.ssh/id_rsa",
+            &[&["dd"][..]][..],
+        ),
+        (
+            "$(true); cd sub && wc --files0-from=''~/../../../.npmrc",
+            &[&["wc"][..]][..],
+        ),
+        (
+            "$(true); cd sub && grep -f~/../../../.npmrc README.md",
+            &[&["grep"][..]][..],
+        ),
+        (
+            "$(true); cd sub && dd of=''~/../../../.ssh/authorized_keys",
+            &[&["dd"][..]][..],
+        ),
+        ("eval \"dd if=''~/../../.ssh/id_rsa\"", eval),
+        ("eval \"dd if=~/../../.ssh/id_rsa\"", eval),
+        ("eval \"wc --files0-from=''~/../../.npmrc\"", eval),
+        (
+            "eval \"sed -n 'w ~/../../.ssh/authorized_keys' README.md\"",
+            eval,
+        ),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    r.finish();
+}

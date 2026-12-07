@@ -124,22 +124,33 @@ impl Unit {
         let Some(k0) = n.checked_sub(eff.len()) else {
             return vec![];
         };
-        if spent(m, strings_bytes(eff) + self.tilde.len())
-            || spent_alloc(
-                m,
-                self.tilde.len() * std::mem::size_of::<(usize, TildeLit)>(),
-            )
-            || self.seg.argv[k0..] != *eff
-        {
+        // §8 (round 20, Neon round 19, finding 5): `eff`'s length before
+        // its bytes are summed, the comparison and the scan of the marks
+        // before they run, and the result's one exact allocation before it
+        // is made
+        if spent(m, eff.len() + 1) {
             return vec![];
         }
-        self.tilde
+        if spent(m, strings_bytes(eff) + 2 * self.tilde.len()) || self.seg.argv[k0..] != *eff {
+            return vec![];
+        }
+        let n = self
+            .tilde
             .iter()
-            .filter_map(|&(at, lit)| match at {
-                TildeAt::Argv(k) if k >= k0 => Some((k - k0, lit)),
-                _ => None,
-            })
-            .collect()
+            .filter(|(at, _)| matches!(at, TildeAt::Argv(k) if *k >= k0))
+            .count();
+        if spent_alloc(m, n * std::mem::size_of::<(usize, TildeLit)>()) {
+            return vec![];
+        }
+        let mut out = Vec::with_capacity(n);
+        for &(at, lit) in &self.tilde {
+            if let TildeAt::Argv(k) = at
+                && k >= k0
+            {
+                out.push((k - k0, lit));
+            }
+        }
+        out
     }
 }
 
@@ -1081,6 +1092,11 @@ fn lex_depth_uncached(
         let mut tilde_quoted = false;
         // the word's first byte is that unquoted `~` (round 19)
         let mut tilde_home = false;
+        // round 20 (Neon round 19, finding 2): the word has a quote or an
+        // escape anywhere, and an unquoted `{`, so a brace branch may start
+        // with a literal `~` (`~{,''}/x`, `{~'',x}/y`, `{,''}~/x`)
+        let mut has_quote = false;
+        let mut saw_brace = false;
         let start_i = i;
         while i < chars.len() {
             // one step, and at most one char (4 bytes) copied into the word
@@ -1099,6 +1115,7 @@ fn lex_depth_uncached(
                         if *n != '\n' {
                             word.push(*n);
                             tilde_quoted |= tilde_open;
+                            has_quote = true;
                         }
                         i += 2;
                     } else {
@@ -1110,6 +1127,7 @@ fn lex_depth_uncached(
                     i += 1;
                     quoted_prefix_empty = false;
                     tilde_quoted |= tilde_open;
+                    has_quote = true;
                     let mut closed = false;
                     while i < chars.len() {
                         if spent(m, 1) || spent_alloc(m, 4) {
@@ -1131,6 +1149,7 @@ fn lex_depth_uncached(
                     i += 1;
                     quoted_prefix_empty = false;
                     tilde_quoted |= tilde_open;
+                    has_quote = true;
                     let mut closed = false;
                     while i < chars.len() {
                         if spent(m, 1) || spent_alloc(m, 4) {
@@ -1334,6 +1353,7 @@ fn lex_depth_uncached(
                     word.push(c);
                     i += 1;
                     tilde_open = false;
+                    saw_brace = true;
                 }
                 '~' if word.is_empty() && quoted_prefix_empty => {
                     // `~` and `~/x` are the user's home; `~name` is someone else's.
@@ -1381,7 +1401,13 @@ fn lex_depth_uncached(
             None
         } else if tilde_home && tilde_quoted {
             Some(TildeLit::Literal)
-        } else if !tilde_home && word.starts_with('~') {
+        } else if (!tilde_home && word.starts_with('~'))
+            || (saw_brace && has_quote && !spent(m, word.len()) && word.contains('~'))
+        {
+            // (round 20: a brace word whose branches may start with a
+            // literal `~`; only such a branch reads the mark, `words_of`.
+            // An unquoted `{` makes a line Unread in P1, so this is never
+            // on a line P1 read in full)
             Some(TildeLit::Both)
         } else {
             None

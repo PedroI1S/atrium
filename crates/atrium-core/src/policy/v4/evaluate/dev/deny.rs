@@ -2868,6 +2868,52 @@ impl Hits {
     }
 }
 
+/// How a target string is read (round 20, Neon round 19, finding 1): by
+/// which unit's words, hooks and cwds, and with which reading of a leading
+/// `~`. A string that is not a word of that unit (a `find -exec` `{}` root,
+/// a value split out of a word) never takes the reading of another word
+/// with the same text.
+#[derive(Clone, Copy)]
+struct Target {
+    /// The unit whose facts read the string.
+    unit: usize,
+    /// `target_paths_in`'s `call_wide`.
+    call_wide: bool,
+    /// The `(literal, home)` reading of a leading `~` the string came with;
+    /// `None`: looked up by its text in `unit` (`tilde_readings`), as for
+    /// a word of the unit.
+    tilde: Option<(bool, bool)>,
+    /// P2's canonical paths for the text over the call
+    /// (`Hooks::by_word`) are read even when a word of `unit` has this text
+    /// (a `{}` root: the `find` unit's own words include it).
+    by_word: bool,
+}
+
+impl Target {
+    /// A word of unit `i` (an argv word, a redirect target).
+    fn word(i: usize, call_wide: bool) -> Self {
+        Self {
+            unit: i,
+            call_wide,
+            tilde: None,
+            by_word: false,
+        }
+    }
+
+    /// A value split out of a word of unit `i` (`of=`, `--flag=`, `-o=`):
+    /// a `~` that is not the word's first byte may be literal to the shell,
+    /// so it reads both ways (`Both`), whatever another word with the same
+    /// text reads.
+    fn split(i: usize) -> Self {
+        Self {
+            unit: i,
+            call_wide: true,
+            tilde: Some((true, true)),
+            by_word: false,
+        }
+    }
+}
+
 impl Ctx<'_> {
     fn home(&self) -> &Path {
         self.facts.home
@@ -3136,6 +3182,22 @@ impl Ctx<'_> {
         call_wide: bool,
         m: &mut ComputeBudget,
     ) -> Vec<PathBuf> {
+        self.target_paths_of(Target::word(i, call_wide), word, m)
+    }
+
+    /// `word`'s reading of a leading `~` as `t` reads it: the one it came
+    /// with, or its unit's by its text (round 20).
+    fn tilde_of(&self, t: Target, word: &str, m: &mut ComputeBudget) -> (bool, bool) {
+        match t.tilde {
+            Some(r) if word.starts_with('~') => r,
+            Some(_) => (false, true),
+            None => self.tilde_readings(t.unit, word, m),
+        }
+    }
+
+    /// `target_paths_in`, for a string read as `t` says (round 20).
+    fn target_paths_of(&self, t: Target, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
+        let (i, call_wide) = (t.unit, t.call_wide);
         let mut out = vec![];
         let mut found = false;
         if spent(m, word.len()) || spent_alloc(m, word.len()) {
@@ -3162,11 +3224,12 @@ impl Ctx<'_> {
         // checks that split one: `dd`'s `of=`, a writer's flag; round 11,
         // findings 1 and 4)
         let in_unit = !call_wide
-            || self
-                .a
-                .units
-                .get(i)
-                .is_some_and(|x| x.seg.argv.iter().any(|w| w == word));
+            || (!t.by_word
+                && self
+                    .a
+                    .units
+                    .get(i)
+                    .is_some_and(|x| x.seg.argv.iter().any(|w| w == word)));
         // the lookup's hashing, charged first (round 11, finding 5)
         if !in_unit && spent(m, word.len() + 1) {
             return out;
@@ -3187,7 +3250,7 @@ impl Ctx<'_> {
         }
         // §3 (M1-52 B1): a leading `~` the exact model reads as a literal
         // byte names `./~…` at the unit's working directory, not home
-        let (literal, home_reading) = self.tilde_readings(i, word, m);
+        let (literal, home_reading) = self.tilde_of(t, word, m);
         // D-207 (round 9, finding 1): a relative word also names a path in
         // each cwd P2 has for the unit (its real cwd, or the last known one
         // at an unknown cwd; D-206), as `dev` resolves it in its own: `dev`'s
@@ -3271,6 +3334,41 @@ impl Ctx<'_> {
         filtered_find: Option<bool>,
         m: &mut ComputeBudget,
     ) -> bool {
+        self.delete_blocked_as(i, Target::word(i, true), targets, filtered_find, m)
+    }
+
+    /// `delete_blocked` for unit `i`'s `find -exec` `{}` roots (round 20,
+    /// Neon round 19, finding 1): each root is a word of the `find` unit
+    /// (`UnitFacts::exec_find`), so it is read with that unit's words,
+    /// hooks and cwds (its own mark among them), and with P2's canonical
+    /// paths for its text over the call, never with the reading of an exec
+    /// unit's word that has the same text (`find ~ -exec rm -rf ~'' {}`).
+    /// With no `find` unit: both readings of a leading `~`.
+    fn exec_roots_blocked(&self, i: usize, roots: &[String], m: &mut ComputeBudget) -> bool {
+        let find = self.units.get(i).and_then(|f| f.exec_find);
+        let t = Target {
+            unit: find.unwrap_or(i),
+            call_wide: true,
+            tilde: if find.is_some() {
+                None
+            } else {
+                Some((true, true))
+            },
+            by_word: true,
+        };
+        self.delete_blocked_as(i, t, roots, None, m)
+    }
+
+    /// `delete_blocked`, each target read as `r` says (its unit for the
+    /// words, hooks and cwds; unit `i` for whether the cwd is known).
+    fn delete_blocked_as(
+        &self,
+        i: usize,
+        r: Target,
+        targets: &[String],
+        filtered_find: Option<bool>,
+        m: &mut ComputeBudget,
+    ) -> bool {
         let cwd = self.facts.cwd;
         let unknown = self.a.unit_cwd.get(i).is_some_and(CwdState::is_unknown);
         let mut seen = std::collections::HashSet::new();
@@ -3283,7 +3381,7 @@ impl Ctx<'_> {
             }
             // §3 (M1-52 B1): a leading `~` the exact model reads as a
             // literal byte makes the target relative (`./~…`)
-            let (literal, home_reading) = self.tilde_readings(i, t, m);
+            let (literal, home_reading) = self.tilde_of(r, t, m);
             let home_relative = home_reading && {
                 let e = words::expand_home(t, self.home(), cwd, m);
                 !Path::new(&e).is_absolute()
@@ -3301,8 +3399,8 @@ impl Ctx<'_> {
             if home_reading && words::expand_home(t, self.home(), cwd, m).starts_with('~') {
                 return true;
             }
-            let globby = self.globby(i, t, m);
-            for p in self.target_paths(i, t, m) {
+            let globby = self.globby(r.unit, t, m);
+            for p in self.target_paths_of(r, t, m) {
                 let pl = lower(&p, m);
                 if pl == "/" || self.is_home_or_ancestor(&p, m) {
                     return true;
@@ -3336,7 +3434,7 @@ impl Ctx<'_> {
             // only (not the glob's parent test above)
             if globby {
                 let cwd_l = lower(cwd, m);
-                for p in self.match_paths(i, t, m) {
+                for p in self.match_paths(r.unit, t, m) {
                     let pl = lower(&p, m);
                     if pl == "/" || self.is_home_or_ancestor(&p, m) {
                         return true;
@@ -3645,7 +3743,7 @@ impl Ctx<'_> {
                     }
                     if let Some(v) = w.strip_prefix("of=")
                         && seen_of.insert(v)
-                        && self.is_device(i, v, m)
+                        && self.is_device_as(Target::split(i), v, m)
                     {
                         hits.push("disk-wipe", m);
                         break;
@@ -3731,14 +3829,19 @@ impl Ctx<'_> {
             }
             // recursive delete
             if let Some(mut targets) = rm_recursive(eff, m) {
-                if let Some(roots) = &u.exec_roots {
-                    if spent_alloc(m, strings_bytes(roots).saturating_mul(targets.len().max(1))) {
-                        return hits.ids;
-                    }
-                    targets = targets
-                        .into_iter()
-                        .flat_map(|t| if t == "{}" { roots.clone() } else { vec![t] })
-                        .collect();
+                // a `{}` is each of `find`'s roots, read as the `find`
+                // unit's words, apart from the exec unit's own targets
+                // (round 20, Neon round 19, finding 1)
+                if spent(m, targets.len() + 1) {
+                    return hits.ids;
+                }
+                let n = targets.len();
+                targets.retain(|t| t != "{}");
+                if targets.len() < n
+                    && let Some(roots) = &u.exec_roots
+                    && self.exec_roots_blocked(i, roots, m)
+                {
+                    hits.push("recursive-delete-outside-cwd", m);
                 }
                 if self.delete_blocked(i, &targets, None, m) {
                     hits.push("recursive-delete-outside-cwd", m);
@@ -3847,8 +3950,11 @@ impl Ctx<'_> {
         if spent(m, w.len()) || !w.starts_with('-') {
             return false;
         }
-        w.split_once('=')
-            .is_some_and(|(k, v)| k.len() > 1 && !v.is_empty() && self.is_device(i, v, m))
+        // the value is split out of the word: its own reading of a `~`
+        // (round 20, Neon round 19, finding 1)
+        w.split_once('=').is_some_and(|(k, v)| {
+            k.len() > 1 && !v.is_empty() && self.is_device_as(Target::split(i), v, m)
+        })
     }
 
     /// `word` of unit `i` names a device: one of its resolutions, or one of
@@ -3861,9 +3967,14 @@ impl Ctx<'_> {
     /// `is_device`, reading the word's paths over the whole call only when
     /// `call_wide` (`target_paths_in`).
     fn is_device_in(&self, i: usize, word: &str, call_wide: bool, m: &mut ComputeBudget) -> bool {
-        let mut paths = self.target_paths_in(i, word, call_wide, m);
+        self.is_device_as(Target::word(i, call_wide), word, m)
+    }
+
+    /// `is_device`, `word` read as `t` says (round 20).
+    fn is_device_as(&self, t: Target, word: &str, m: &mut ComputeBudget) -> bool {
+        let mut paths = self.target_paths_of(t, word, m);
         if word.contains(['*', '?', '[']) {
-            paths.extend(self.match_paths(i, word, m));
+            paths.extend(self.match_paths(t.unit, word, m));
         }
         Self::any_device(&paths, m)
     }

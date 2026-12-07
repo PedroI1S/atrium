@@ -1071,15 +1071,22 @@ fn m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark() {
             "{line}"
         );
     }
-    // finding 2: an unquoted `{` ends the tilde prefix, so no mark
+    // finding 2: an unquoted `{` ends the tilde prefix, so the word is no
+    // `Literal` one; round 20 (Neon round 19, finding 2): with quoting in
+    // it, a branch may still start with a literal `~`, so it is `Both`
     for (line, word) in [
         ("rm -rf ~{,''}", "~{,}"),
         ("cat ~{,''}/.npmrc", "~{,}/.npmrc"),
         ("cat ~{'',/}.npmrc", "~{,/}.npmrc"),
     ] {
         let l = shell::lex(line, &mut m);
-        assert_eq!(l.units[0].seg.argv[1..].last().unwrap(), word, "{line}");
-        assert!(l.units[0].tilde.is_empty(), "{line}");
+        let argv = &l.units[0].seg.argv;
+        assert_eq!(argv[1..].last().unwrap(), word, "{line}");
+        assert_eq!(
+            l.units[0].tilde,
+            vec![(TildeAt::Argv(argv.len() - 1), TildeLit::Both)],
+            "{line}"
+        );
     }
     // finding 3: a payload reads the cooked text, which its shell expands
     let l = shell::lex("eval rm -rf ~''", &mut m);
@@ -1094,4 +1101,133 @@ fn m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark() {
     let l = shell::lex("rm -rf ~/x", &mut m);
     assert!(l.units[0].tilde.is_empty());
     assert_eq!(l.units[0].tilde.capacity(), 0);
+}
+
+/// `words::walk` over `line`, lexically, at `/h/u/proj` with home `/h/u`:
+/// each use's word and paths.
+fn r20_walk(line: &str) -> Vec<(String, Vec<std::path::PathBuf>)> {
+    let mut m = budget();
+    let l = shell::lex(line, &mut m);
+    use std::path::Path;
+    let (start, home) = (Path::new("/h/u/proj"), Path::new("/h/u"));
+    let resolve =
+        |w: &str, c: &Path, h: &Path, m: &mut ComputeBudget| words::lexical_resolve(w, c, h, m);
+    let w = words::walk(
+        &l.units,
+        start,
+        home,
+        &resolve,
+        words::WalkOpts::default(),
+        &mut m,
+    );
+    w.uses.into_iter().map(|u| (u.word, u.paths)).collect()
+}
+
+/// The paths of the use of `word` in `uses`.
+fn r20_paths<'u>(
+    uses: &'u [(String, Vec<std::path::PathBuf>)],
+    word: &str,
+) -> &'u [std::path::PathBuf] {
+    uses.iter()
+        .find(|(w, _)| w == word)
+        .map(|(_, p)| p.as_slice())
+        .unwrap_or_else(|| panic!("no use of {word}: {uses:?}"))
+}
+
+#[test]
+fn m1_52_r20_brace_words_and_split_values_read_a_literal_tilde() {
+    use crate::policy::model::{TildeAt, TildeLit};
+    fn p(s: &str) -> std::path::PathBuf {
+        s.into()
+    }
+    let mut m = budget();
+    // Neon round 19, finding 2: a brace word with quoting whose branch may
+    // start with a literal `~` is `Both`; a quoted tilde prefix before the
+    // `{` is still `Literal`; no quoting, no mark
+    for line in [
+        "cat ~{,''}/x",
+        "cat {~'',y}/x",
+        "cat {''~,y}/x",
+        "cat {\\~,y}/x",
+        "cat {,''}~/x",
+    ] {
+        let l = shell::lex(line, &mut m);
+        assert_eq!(
+            l.units[0].tilde,
+            vec![(TildeAt::Argv(1), TildeLit::Both)],
+            "{line}"
+        );
+    }
+    let l = shell::lex("cat ~''{a,b}", &mut m);
+    assert_eq!(
+        l.units[0].tilde,
+        vec![(TildeAt::Argv(1), TildeLit::Literal)]
+    );
+    for line in ["cat ~{a,b}/x", "cat {a,b}''/x"] {
+        let l = shell::lex(line, &mut m);
+        assert!(l.units[0].tilde.is_empty(), "{line}");
+    }
+    // only a branch that starts with the `~` reads it
+    let uses = r20_walk("cat {~'',/etc/y}/x");
+    assert_eq!(r20_paths(&uses, "~/x"), [p("/h/u/x"), p("/h/u/proj/~/x")]);
+    assert_eq!(r20_paths(&uses, "/etc/y/x"), [p("/etc/y/x")]);
+    // finding 4: a value split out of a word reads both ways
+    for (line, word) in [
+        ("dd if=~/x", "~/x"),
+        ("dd if=''~/x", "~/x"),
+        ("wc --files0-from=~/x", "~/x"),
+        ("grep -f~/x f", "~/x"),
+        ("sed -n 'w ~/x' f", "~/x"),
+    ] {
+        let uses = r20_walk(line);
+        assert_eq!(
+            r20_paths(&uses, word),
+            [p("/h/u/x"), p("/h/u/proj/~/x")],
+            "{line}"
+        );
+    }
+    // finding 3: the mark comes before the `$OLDPWD` / `$PWD` reading. A
+    // `Literal` `~-` / `~+` is a folder the `cd` moves into; a `Both` one
+    // leaves the cwd unknown, with `./~-` / `./~+` among its candidates
+    for (line, dir) in [("cd ~''- && cat a", "~-"), ("cd ~''+ && cat a", "~+")] {
+        let uses = r20_walk(line);
+        assert_eq!(
+            r20_paths(&uses, "a"),
+            [p(&format!("/h/u/proj/{dir}/a"))],
+            "{line}"
+        );
+    }
+    for (line, dir) in [("cd ''~- && cat a", "~-"), ("cd \\~+ && cat a", "~+")] {
+        let uses = r20_walk(line);
+        let a = r20_paths(&uses, "a");
+        assert!(
+            a.contains(&p(&format!("/h/u/proj/{dir}/a"))),
+            "{line}: {a:?}"
+        );
+        assert!(a.contains(&p("/h/u/proj/a")), "{line}: {a:?}");
+    }
+}
+
+/// Neon round 19, finding 5 (§8): `Unit::eff_marks` makes one allocation of
+/// exactly the marks it returns, charged before it is made (a `collect`
+/// from a `filter_map` grew geometrically past what was charged).
+#[test]
+fn m1_52_r20_eff_marks_allocate_exactly_what_they_charge() {
+    let mut line = String::from("find . -exec echo");
+    for _ in 0..513 {
+        line.push_str(" ~''");
+    }
+    line.push_str(" \\;");
+    let mut m = budget();
+    let l = shell::lex(&line, &mut m);
+    let u = &l.units[0];
+    assert_eq!(u.tilde.len(), 513);
+    let alloc0 = m.remaining_alloc_bytes();
+    let marks = u.eff_marks(&u.eff, &mut m);
+    assert_eq!(marks.len(), 513);
+    assert_eq!(marks.capacity(), marks.len());
+    assert!(
+        marks.capacity() * std::mem::size_of::<(usize, crate::policy::model::TildeLit)>()
+            <= alloc0 - m.remaining_alloc_bytes()
+    );
 }

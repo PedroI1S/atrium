@@ -612,6 +612,9 @@ fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<Path
                     if super::grow(&mut out, m) {
                         return out;
                     }
+                    // only a branch that starts with the `~` reads it
+                    // (round 20: `{~'',/etc/passwd}`)
+                    let tilde = tilde.filter(|_| e.starts_with('~'));
                     out.push((e, role, src, tilde));
                 }
             }
@@ -643,6 +646,8 @@ fn resolutions(
     resolve: Resolver<'_>,
     m: &mut ComputeBudget,
 ) -> Vec<PathBuf> {
+    // only a word that starts with the `~` reads it (round 20)
+    let tilde = tilde.filter(|_| word.starts_with('~'));
     let mut paths: Vec<PathBuf> = if tilde == Some(TildeLit::Literal) {
         vec![]
     } else {
@@ -672,7 +677,10 @@ fn push_script_tokens(script: &str, role: Role, out: &mut Vec<PathWord>, m: &mut
             if super::grow(out, m) {
                 return;
             }
-            out.push((own(t, m), role, Src::Other, None));
+            // a `~` inside a script is no word's first byte, so the shell
+            // reading the script may take it literally (round 20)
+            let tilde = t.starts_with('~').then_some(TildeLit::Both);
+            out.push((own(t, m), role, Src::Other, tilde));
         }
     }
 }
@@ -716,6 +724,16 @@ impl<'t> MarkCursor<'t> {
     }
 }
 
+/// `dev`'s reading of a `~` that starts a value split out of a word
+/// (`key=value`, `--flag=value`, a flag cluster's suffix, an assignment's
+/// value; round 20, Neon round 19, finding 4): it is not the word's first
+/// byte, so a shell may take it literally (bash and dash after `if=`; any
+/// shell when it was quoted), and `dev` reads it both ways (`Both`: home,
+/// and `./~…`), which only adds.
+fn split_tilde(v: &str) -> Option<TildeLit> {
+    v.starts_with('~').then_some(TildeLit::Both)
+}
+
 fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
     let mut out = vec![];
     // each mark is passed once by each cursor below (round 19)
@@ -728,7 +746,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(v, m), Role::Read, Src::Other, None));
+        out.push((own(v, m), Role::Read, Src::Other, split_tilde(v)));
     }
     let role = if is_known_writer(&unit.eff, m) {
         Role::Write
@@ -745,8 +763,8 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
         if spent(m, w.len()) {
             return out;
         }
-        // the whole word's mark (round 19); a value read out of it starts
-        // after its first byte, so it has none
+        // the whole word's mark (round 19); a value read out of it takes
+        // `split_tilde` (round 20)
         let tilde = argv_marks.at(idx);
         if idx == 0 {
             // running a binary isn't writing it
@@ -763,7 +781,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), role, Src::FromArgv(idx), None));
+                out.push((own(v, m), role, Src::FromArgv(idx), split_tilde(v)));
                 if script_cmd {
                     push_script_tokens(v, role, &mut out, m);
                 }
@@ -789,7 +807,12 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                     if super::grow(&mut out, m) {
                         return out;
                     }
-                    out.push((rest.to_string(), role, Src::FromArgv(idx), None));
+                    out.push((
+                        rest.to_string(),
+                        role,
+                        Src::FromArgv(idx),
+                        split_tilde(rest),
+                    ));
                     if script_cmd {
                         push_script_tokens(rest, role, &mut out, m);
                     }
@@ -811,7 +834,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), r, Src::FromArgv(idx), None));
+                out.push((own(v, m), r, Src::FromArgv(idx), split_tilde(v)));
             }
         }
     }
@@ -918,47 +941,85 @@ fn cd_effect(
             w.strip_prefix(['-', '+'])
                 .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
         };
-        if a.starts_with("~+") || a.starts_with("~-") || stack_form(a) {
+        // the mark first (round 20, Neon round 19, finding 3): a literal
+        // `~` (`~''-`, `''~+`) names `./~-` / `./~+`, a folder like any
+        // other; only the home reading of `~-` / `~+` is `$OLDPWD` / `$PWD`
+        let lit = lit.filter(|_| a.starts_with('~'));
+        let stack = a.starts_with("~+") || a.starts_with("~-") || stack_form(a);
+        let home_reading = lit != Some(TildeLit::Literal) && !stack;
+        if stack && lit.is_none() {
             return None;
         }
-        let expanded = expand_home(a, home, start, m);
-        if has_unknown_var(&expanded) || expanded.contains(['*', '?', '[']) {
-            return None;
-        }
+        let unreadable = |w: &str| has_unknown_var(w) || w.contains(['*', '?', '[']);
         // a literal `~` (round 19) is `./~…` in each directory: alone for
-        // a `Literal` word, after the home reading for a `Both` one
-        let mut out: Vec<PathBuf> = if lit == Some(TildeLit::Literal) {
-            vec![]
-        } else if Path::new(&expanded).is_absolute() {
-            vec![resolve(&expanded, start, home, m)]
+        // a `Literal` word, after the home reading for a `Both` one. The
+        // list is allocated once, its slots charged first (round 20,
+        // finding 5)
+        let expanded = if home_reading {
+            let e = expand_home(a, home, start, m);
+            if unreadable(&e) {
+                return None;
+            }
+            Some(e)
         } else {
-            cands
-                .iter()
-                .map(|c| resolve(&expanded, c, home, m))
-                .collect()
+            if unreadable(a) {
+                return None;
+            }
+            None
         };
+        let abs = expanded
+            .as_deref()
+            .is_some_and(|e| Path::new(e).is_absolute());
+        let slots = match (&expanded, abs) {
+            (None, _) => 0,
+            (Some(_), true) => 1,
+            (Some(_), false) => cands.len(),
+        } + if lit.is_some() { cands.len() } else { 0 };
+        if spent_alloc(m, slots.saturating_mul(std::mem::size_of::<PathBuf>())) {
+            return None;
+        }
+        let mut out: Vec<PathBuf> = Vec::with_capacity(slots);
+        if let Some(e) = &expanded {
+            if abs {
+                out.push(resolve(e, start, home, m));
+            } else {
+                for c in cands {
+                    out.push(resolve(e, c, home, m));
+                }
+            }
+        }
         if lit.is_some() {
-            if spent_alloc(m, a.len() + 2 + std::mem::size_of_val(cands)) {
+            if spent_alloc(m, a.len() + 2) {
                 return None;
             }
             let rel = format!("./{a}");
-            out.extend(cands.iter().map(|c| resolve(&rel, c, home, m)));
+            for c in cands {
+                out.push(resolve(&rel, c, home, m));
+            }
         }
-        Some(out)
+        // a `Both` `~-` / `~+`: the home reading names no folder the line
+        // does, so the `cd` can't be followed (the literal one is still a
+        // candidate)
+        Some((out, stack && lit == Some(TildeLit::Both)))
     };
     let targets: Option<Vec<PathBuf>> = match args.as_slice() {
         [] if name == "pushd" => None,
         [] => Some(vec![home.to_path_buf()]),
         // `$OLDPWD`: not something the line names
         [(a, _)] if a.as_str() == "-" => None,
-        [(a, lit)] => resolve_all(a, *lit, m),
+        [(a, lit)] => resolve_all(a, *lit, m).map(|(t, lost)| {
+            if lost {
+                readable = false;
+            }
+            t
+        }),
         // `cd OLD NEW` (zsh) and other forms: every word may be the target
         more => {
             readable = false;
             Some(
                 more.iter()
                     .filter(|(a, _)| a.as_str() != "-")
-                    .filter_map(|(a, lit)| resolve_all(a, *lit, m))
+                    .filter_map(|(a, lit)| resolve_all(a, *lit, m).map(|(t, _)| t))
                     .flatten()
                     .collect(),
             )

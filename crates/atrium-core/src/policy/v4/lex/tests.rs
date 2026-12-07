@@ -2991,3 +2991,53 @@ fn m1_52_r8_double_parens_and_backquoted_redirect_targets() {
         bytes(&["/dev/null", "true`"])
     );
 }
+
+/// M1-52 round 20 (Neon round 19, findings 2 and 5), in the best-effort
+/// lexer: a brace word with quoting whose branch may start with a literal
+/// `~` is marked `Both`, and `reading_marks` makes one exact allocation,
+/// charged before it is made.
+#[test]
+fn m1_52_r20_best_effort_brace_marks_and_exact_reading_marks() {
+    use crate::policy::model::{TildeAt, TildeLit};
+    for line in [
+        "cat ~{,''}/x",
+        "cat {~'',y}/x",
+        "cat {''~,y}/x",
+        "cat {\\~,y}/x",
+        "cat {,''}~/x",
+    ] {
+        let mut b = ComputeBudget::with_default_limits();
+        let rec = lex_best_effort(&[line], &mut b).unwrap();
+        assert_eq!(
+            rec.units[0].tilde,
+            vec![(TildeAt::Argv(1), TildeLit::Both)],
+            "{line}"
+        );
+    }
+    let mut b = ComputeBudget::with_default_limits();
+    let rec = lex_best_effort(&["cat ~''{a,b}"], &mut b).unwrap();
+    assert_eq!(
+        rec.units[0].tilde,
+        vec![(TildeAt::Argv(1), TildeLit::Literal)]
+    );
+    for line in ["cat ~{a,b}/x", "cat {a,b}''/x"] {
+        let mut b = ComputeBudget::with_default_limits();
+        let rec = lex_best_effort(&[line], &mut b).unwrap();
+        assert!(rec.units[0].tilde.is_empty(), "{line}");
+    }
+    let argv: Vec<String> = std::iter::once("echo".to_string())
+        .chain((0..513).map(|_| "~".to_string()))
+        .collect();
+    let tilde: Vec<(TildeAt, TildeLit)> = (1..=513)
+        .map(|k| (TildeAt::Argv(k), TildeLit::Literal))
+        .collect();
+    let mut b = ComputeBudget::with_default_limits();
+    let alloc0 = b.remaining_alloc_bytes();
+    let marks = best_effort::reading_marks(&argv, &tilde, &argv, &mut b).unwrap();
+    assert_eq!(marks.len(), 513);
+    assert_eq!(marks.capacity(), marks.len());
+    assert!(
+        marks.capacity() * std::mem::size_of::<(usize, TildeLit)>()
+            <= alloc0 - b.remaining_alloc_bytes()
+    );
+}
