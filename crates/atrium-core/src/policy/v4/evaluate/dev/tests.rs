@@ -775,3 +775,50 @@ fn caches_change_no_charge_cold_or_warm() {
         "some run that ran out kept a hit found before it did"
     );
 }
+
+#[test]
+fn m1_52_r10_merging_identical_units_is_linear() {
+    // Round 10, finding 3 and its verification: N units of one argv
+    // (`sh -c 'rm -rf <100 a>'` repeated) are merged at a cost linear in N,
+    // not N × the merge (§8 charges every step; the budget is fixed, so a
+    // quadratic merge turns a long line into Exhausted). The cost of 2N
+    // units is at most about twice that of N, in units and in allocation.
+    let a = "a".repeat(100);
+    let target = std::path::PathBuf::from(format!("/h/u/proj/{a}"));
+    let unit = || {
+        let word = |canonical: Vec<std::path::PathBuf>| WordHook {
+            quoted: vec![false; 100],
+            canonical,
+            expanded: true,
+            ..WordHook::default()
+        };
+        let words = vec![word(vec![]), word(vec![]), word(vec![target.clone()])];
+        let mut paths = UnitPaths::default();
+        paths.cwds.insert(std::path::PathBuf::from("/h/u/proj"));
+        (words, paths)
+    };
+    let cost = |n: usize| {
+        let mut hooks = deny::UnitHooks::default();
+        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+        let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+        for _ in 0..n {
+            let (words, paths) = unit();
+            assert!(hooks.push_with(0, words, paths, &mut m));
+        }
+        (
+            units - m.remaining_units(),
+            alloc - m.remaining_alloc_bytes(),
+        )
+    };
+    let (n_units, n_alloc) = cost(120);
+    let (two_n_units, two_n_alloc) = cost(240);
+    assert!(n_units > 0 && n_alloc > 0);
+    assert!(
+        two_n_units * 10 <= n_units * 22,
+        "units: {n_units} for 120, {two_n_units} for 240"
+    );
+    assert!(
+        two_n_alloc * 10 <= n_alloc * 22,
+        "alloc: {n_alloc} for 120, {two_n_alloc} for 240"
+    );
+}

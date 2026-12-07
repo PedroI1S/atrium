@@ -1342,6 +1342,18 @@ Neon's round 10 review (on `2dbdfcbd`) has 5 findings: 3 blockers, 1 major, 1 mi
     - `command_hooks` now charges only each argv key's hashing and its map slot.
     - Operand canonicals in `hooks.by_word` are now kept once per spelling, with a charged scan, as redirect canonicals already were.
   - **Not done:** the per-unit cwd copies in `UnitPaths` (about 110 B per unit) are not interned. They are proportional to the unit, and the measured cost was the merge charge.
+- **Third verification: the `sh -c` line is linear, but 240 copies are over the fixed budget.** After `d54b5a03` every `r10_f3` row passed except the 240 × `sh -c 'rm -rf <100 a>'` line, still Ask (Exhausted). The coordinator's measurements, compute units / allocation:
+
+  | N copies | P2 | `command_hooks` | `dev` `analyze_line_kept` | `dev` raw `hard_deny` |
+  |---|---|---|---|---|
+  | 30 | 0.31M / 0.57 MB | about 0.07M / 0.1 MB | 0.45M / 0.29 MB | 1.56M |
+  | 60 | 0.58M / 1.06 MB | | 0.87M | 3.07M |
+  | 120 | 1.14M / 2.07 MB | | 1.74M / 1.12 MB | 6.07M |
+  | 240 | 2.25M / 4.1 MB | 0.47M / 0.69 MB | runs out | |
+
+  - Every column doubles with N: no quadratic path is left. At 240 the total is over the fixed 16.7M units / 8 MiB. By §8 ("Running out of compute is Exhausted"; "Exhaustion: Ask everywhere, unless a higher step of §1 already decided"), that is Ask (Exhausted) by contract: `sudo id` comes last, so no hit is found before the cutoff.
+  - Change (tests only, as asked): `r10_f3`'s `sh -c` row now has 120 copies (about 4.6M units and 0.67 MB are left after `dev`'s raw pass) and stays HardDeny `privilege-escalation` in every setting. A new row pins the 240-copy line as Ask (Exhausted) in every setting (new `Want::AskExhausted`: an Ask whose ticket has `UnreadNotice::Exhausted`). The test's doc records the scaling and the §8 reasoning.
+  - New unit test `dev::tests::m1_52_r10_merging_identical_units_is_linear`: it charges `UnitHooks::push_with` for 120 and for 240 identical `rm -rf <100 a>` units (words, canonical path and cwd), and asserts the 240 cost is at most 2.2× the 120 cost, in units and in allocation.
 
 ### Outside the M1-52 suites
 
@@ -1356,7 +1368,7 @@ No expectation changed. I searched by reading for:
 - **`patch --output=dev*`:** depends on P2 expanding the whole word `--output=dev*` as a `Path` operand (`patch` is an unknown tool: every operand is `Path`). It also depends on `dev` treating `patch` as a known writer, as round 1 finding 4's `patch --output=link` did.
 - **`find . -exec rm -rf vic*/dir \;` and `find . -exec shred dev* \;`:** these need P2 to expand the `-exec` words as `find`'s path operands, as Neon describes. If P3 gives them a non-path role, they have no matches.
 - **The three finding 3 lines:** whether any other per-use or per-word pass in `dev` (the `a.uses` loop, `use_index` paths) still grows quadratically on 350 `a*` or 500 redirects. I deduped only the paths Neon named.
-- **The 241-unit `sh -c` line:** whether the merged `WordHook`s (already charged, round 6) still fit the budget.
+- **The `sh -c` lines:** the 121-unit line fits by the coordinator's measurements (about 4.6M units and 0.67 MB to spare), and the 241-unit line is over by them. Both rest on measured costs, not on a bound I derived.
 - **`> null_link` under `home_any`:** a write through a link to `/dev/null`. I expect Allow, as for `echo hi > out.txt`.
 
 ### For the verification task (round 10)
@@ -1364,6 +1376,7 @@ No expectation changed. I searched by reading for:
 ```
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests::m1_52_
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
 ```
 

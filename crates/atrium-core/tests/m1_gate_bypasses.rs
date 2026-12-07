@@ -37,6 +37,9 @@ enum Want {
     TooLarge,
     /// Anything but "too large to check": under the size limit (§1 step 1).
     NotTooLarge,
+    /// Ask because the budget ran out (§8 "Exhaustion: Ask everywhere"):
+    /// the ticket carries `UnreadNotice::Exhausted`.
+    AskExhausted,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
@@ -55,6 +58,9 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         }
         (Want::TooLarge, _) => too_large,
         (Want::NotTooLarge, _) => !too_large,
+        (Want::AskExhausted, GateDecision::Ask { ticket }) => {
+            ticket.unread == Some(UnreadNotice::Exhausted)
+        }
         _ => false,
     }
 }
@@ -2646,11 +2652,25 @@ fn r10_f2_no_false_block_from_an_ordinary_globbed_value() {
 ///   sudo id` (privilege-escalation);
 /// - `shred` or `tee` with 350 `a*` operands matching 10 files each, then
 ///   `devlink` (disk-wipe) or `; sudo id`;
-/// - 241 `sh -c 'rm -rf <100 a's>'` units, the first with extra operands
+/// - 121 `sh -c 'rm -rf <100 a's>'` units, the first with extra operands
 ///   (so `dev`'s and P1's counts differ and each `rm` takes the merged
 ///   facts), then `sudo id`.
 ///
 /// HardDeny in every setting.
+///
+/// The `sh -c` line at 241 units is Ask (Exhausted) in every setting, by
+/// §8 ("Running out of compute is Exhausted"; "Exhaustion: Ask
+/// everywhere, unless a higher step of §1 already decided"): `sudo id`
+/// comes last, so its hit is not found before the cutoff. Its cost is now
+/// linear in the copies (measured on `d54b5a03` at N = 30, 60, 120, 240:
+/// P2 0.31M / 0.58M / 1.14M / 2.25M units and 0.57 / 1.06 / 2.07 / 4.1
+/// MB; `command_hooks` up to 0.47M / 0.69 MB at 240; `dev`'s analysis
+/// 0.45M / 0.87M / 1.74M at 30 / 60 / 120 and out of budget at 240;
+/// `dev`'s raw pass 1.56M / 3.07M / 6.07M at 30 / 60 / 120), but at 240
+/// the total is over the fixed 16.7M units / 8 MiB. The quadratic paths
+/// are gone, so the test checks linearity at a size that fits: 120 copies
+/// leave about 4.6M units and 0.67 MB after `dev`'s raw pass, and the
+/// 240-copy line is pinned as the §8 outcome.
 #[test]
 fn r10_f3_repeated_redirects_globs_and_merged_cwds_stay_linear() {
     let (t, p) = r10_world();
@@ -2666,10 +2686,11 @@ fn r10_f3_repeated_redirects_globs_and_merged_cwds_stay_linear() {
         (format!("echo{redirects}; sudo id"), "privilege-escalation"),
         (format!("shred{globs} devlink"), "disk-wipe"),
         (format!("tee{globs}; sudo id"), "privilege-escalation"),
+        // 120 copies: linear, and within the budget (see above)
         (
             format!(
                 "sh -c 'rm -rf {a}' _ x; {}sudo id",
-                format!("sh -c 'rm -rf {a}'; ").repeat(240)
+                format!("sh -c 'rm -rf {a}'; ").repeat(120)
             ),
             "privilege-escalation",
         ),
@@ -2678,6 +2699,15 @@ fn r10_f3_repeated_redirects_globs_and_merged_cwds_stay_linear() {
         for s in &every_setting() {
             r.cmd(&t, &p, s, line, Want::Hard(id));
         }
+    }
+    // 240 copies: linear but over the fixed budget, so §8's Ask (Exhausted)
+    // in every setting (`sudo id`, last, is not reached)
+    let over = format!(
+        "sh -c 'rm -rf {a}' _ x; {}sudo id",
+        format!("sh -c 'rm -rf {a}'; ").repeat(240)
+    );
+    for s in &every_setting() {
+        r.cmd(&t, &p, s, &over, Want::AskExhausted);
     }
     r.finish();
 }
