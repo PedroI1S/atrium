@@ -2638,18 +2638,25 @@ struct UnitFacts<'a> {
     exec_find: Option<usize>,
 }
 
-/// The argv unit `x` is looked up by in `hooks.units`: its effective argv,
-/// or, for a unit `dev` unwraps to no command word while it has one (`exec >
-/// devlink`, `command > devlink`), its whole argv when the exact model has a
-/// unit for it (round 11, finding 3). So such a unit reads its own facts,
-/// its redirects included, not those of another unit with no command word.
-/// The lookup is charged; `None` once the budget is spent.
+/// The argv unit `x` is looked up by in `hooks.units`: for a unit `dev`
+/// unwraps (its effective argv is not its whole argv), its whole argv first,
+/// when the exact model has a unit for it, and otherwise its effective argv
+/// (round 11, finding 3; round 12, finding 2). So a unit reads its own
+/// facts, its redirects included, whether `dev` unwraps it to no command
+/// word (`exec > devlink`, `command exec > devlink`) or further than the
+/// exact model did (`command -p echo hi > devlink`, `nohup echo hi >
+/// devlink`), not those of another unit with the same effective argv (`echo
+/// hi; command -p echo hi > devlink`). The exact model keys a unit it
+/// unwrapped by its whole argv too (`command_hooks`). The comparison and the
+/// lookup are charged; `None` once the budget is spent.
 fn lookup_argv<'u>(hooks: &Hooks<'_>, x: &'u Unit, m: &mut ComputeBudget) -> Option<&'u [String]> {
-    if x.eff.is_empty() && !x.seg.argv.is_empty() {
-        if spent(m, strings_bytes(&x.seg.argv)) {
+    if !x.seg.argv.is_empty() {
+        // the comparison with `eff` and the lookup's hashing each read the
+        // argv once
+        if spent(m, strings_bytes(&x.seg.argv).saturating_mul(2)) {
             return None;
         }
-        if hooks.units.contains_key(x.seg.argv.as_slice()) {
+        if x.seg.argv != x.eff && hooks.units.contains_key(x.seg.argv.as_slice()) {
             return Some(&x.seg.argv);
         }
     }
@@ -3474,8 +3481,11 @@ impl Ctx<'_> {
                 return hits.ids;
             }
             // the words the device checks below read, each once (round 10,
-            // finding 3: `shred a* a* … devlink`)
+            // finding 3: `shred a* a* … devlink`), and the exact model's facts
+            // they read, each hook once, apart from the words' text (round
+            // 12, finding 1: `patch -z '--output*' --output* a.patch`)
             let mut seen_device: HashSet<&str> = HashSet::new();
+            let mut seen_device_hooks: HashSet<*const WordHook> = HashSet::new();
             // privilege escalation
             if PRIV.contains(&&*b)
                 || (b == "osascript"
@@ -3524,7 +3534,7 @@ impl Ctx<'_> {
                 }
             }
             if matches!(&*b, "shred" | "wipefs" | "blkdiscard")
-                && self.any_writes_device(i, eff, &mut seen_device, m)
+                && self.any_writes_device(i, eff, &mut seen_device, &mut seen_device_hooks, m)
             {
                 hits.push("disk-wipe", m);
             }
@@ -3549,7 +3559,7 @@ impl Ctx<'_> {
             }
             if words::is_known_writer(eff, m)
                 && !matches!(&*b, "chmod" | "chown" | "chgrp")
-                && self.any_writes_device(i, eff, &mut seen_device, m)
+                && self.any_writes_device(i, eff, &mut seen_device, &mut seen_device_hooks, m)
             {
                 hits.push("disk-wipe", m);
             }
@@ -3663,38 +3673,46 @@ impl Ctx<'_> {
     /// at the unit's cwd are read by position, those under a flag key only:
     /// the word's own key or, for a glob, its matches' (round 11, findings 1
     /// and 4: `patch --output* a.patch`, `patch [-]-output=devlink`).
-    /// `writes_device` on each of `eff[1..]` not in `seen` yet, each once:
-    /// the set's growth and the word's hashing charged first (round 10,
-    /// finding 3, as `delete_blocked` dedupes its targets).
+    /// Over `eff[1..]`: `writes_device` on each word not in `seen` yet, and
+    /// the flag values of each position's own hook (`eff_hook`) not in
+    /// `seen_hooks` yet, each once, apart: a word whose text an earlier word
+    /// had still reads its own hook (round 12, finding 1: `patch -z
+    /// '--output*' --output* a.patch`), and a repeat reads the hook it
+    /// repeats (`same_as`), once. The sets' growth and the word's hashing
+    /// are charged first (round 10, finding 3, as `delete_blocked` dedupes
+    /// its targets; `dd`'s `seen_hooks`).
     fn any_writes_device<'w>(
         &self,
         i: usize,
         eff: &'w [String],
         seen: &mut HashSet<&'w str>,
+        seen_hooks: &mut HashSet<*const WordHook>,
         m: &mut ComputeBudget,
     ) -> bool {
         for (j, w) in eff.iter().enumerate().skip(1) {
-            if spent(m, w.len() + 1) || spent_alloc(m, 2 * std::mem::size_of::<&str>() + 8) {
+            if spent(m, w.len() + 1) || spent_alloc(m, 4 * std::mem::size_of::<&str>() + 16) {
                 return false;
             }
-            if seen.insert(w.as_str()) && self.writes_device(i, j, w, m) {
+            if seen.insert(w.as_str()) && self.writes_device(i, w, m) {
                 return true;
+            }
+            if let Some(h) = self.eff_hook(i, j)
+                && seen_hooks.insert(std::ptr::from_ref(h))
+            {
+                if spent(m, h.value_flag.len() + 1) {
+                    return false;
+                }
+                if Self::any_device(&h.value_flag, m) {
+                    return true;
+                }
             }
         }
         false
     }
 
-    fn writes_device(&self, i: usize, j: usize, w: &str, m: &mut ComputeBudget) -> bool {
+    fn writes_device(&self, i: usize, w: &str, m: &mut ComputeBudget) -> bool {
         if self.is_device(i, w, m) {
             return true;
-        }
-        if let Some(h) = self.eff_hook(i, j) {
-            if spent(m, h.value_flag.len() + 1) {
-                return false;
-            }
-            if Self::any_device(&h.value_flag, m) {
-                return true;
-            }
         }
         if spent(m, w.len()) || !w.starts_with('-') {
             return false;

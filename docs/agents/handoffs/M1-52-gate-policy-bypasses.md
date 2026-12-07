@@ -1499,3 +1499,72 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 12 rework
+
+Neon's round 12 review (on `edc33d1c`) had 2 blockers and 1 major, all side effects of round 11. Each change is limited to what its finding needs.
+
+### Finding 1 (blocker): `any_writes_device` skipped a glob's flag values behind a quoted twin
+
+- **Change.** In `dev/deny.rs`, `any_writes_device` now checks each position's own `eff_hook(i, j)` `value_flag`, apart from the text dedupe. It dedupes by hook identity with a charged `HashSet<*const WordHook>`, as `dd` does.
+  - This set (`seen_device_hooks`) is shared by the `shred` call and the known-writer call, alongside `seen_device`.
+  - A repeat still reads its first word's hook once, through `same_as`.
+- **Other changes.**
+  - `writes_device` lost its `j` parameter and its hook check; it keeps the text checks.
+  - The per-word allocation charge grew to cover the second set (`4 * size_of::<&str>() + 16`, as in `dd`).
+- **Test.** `r12_f1_a_quoted_twin_doesnt_hide_a_globs_flag_value` covers Neon's three `patch -z …` lines. Each is HardDeny disk-wipe in every setting, including a `patch` prefix rule.
+
+### Finding 2 (blocker): wrapped redirects no longer reached `dev`
+
+- **(a) `lookup_argv`.** For every unit with a non-empty `seg.argv`, it charges 2× the argv bytes (the comparison and the hash). Whenever `seg.argv != eff`, it tries `seg.argv` first, then falls back to `eff`. This no longer depends on whether `eff` is empty.
+- **(b) `command_hooks`.** I chose (b) as briefed, not the source-position mapping: P1's `CommandUnit` and `dev`'s `Segment` carry no source positions.
+  - A unit with non-empty `removed_wrappers` is also keyed by its full pre-unwrap argv: the wrapper words, as text, then `u.argv`.
+  - Its hooks get facts-free `WordHook::default()` entries prepended, so `k0 = 0` lines up, and each `same_as` is shifted by the number of prepended words.
+  - Its `UnitPaths` are cloned under that key.
+  - Everything is charged before it is made: the wrapper words through `word_string`, then the key's hashing and the copy.
+  - The stripped key is kept as well, so a unit whose `seg.argv` text doesn't match falls back as before.
+- **Test.** `r12_f2_a_wrapped_units_redirect_is_its_own` covers the ten lines in the brief. Each is HardDeny disk-wipe in every setting.
+  - `cat < f; cd sub && echo hi > f` stays Clear (Ask, Allow, Allow).
+  - `echo hi; command -p echo hi > out.txt` gets §2's **Unread** rows (`b3_unread_rows`: AskUnread in Home and Home + `cd` rule; Allow under the Any rule and FullAccess), not Clear. `command -p` is no §4 form, so P1 marks that unit `UnsupportedWrapperForm` (`units.rs`, `parse_wrapper_prefix`), as in `r2_f7`'s `command -p cd sub`. The driver may want to confirm this reading of the brief's "stay Clear".
+
+### Finding 3 (major): `literal_kv` values counted as P2-recorded
+
+- **Change.** In `command_hooks`' repeat detection:
+  - Only `expanded`, `canonical` and `matches` count as recorded.
+  - Only recorded words go into `first`, with `entry().or_insert`.
+  - An unrecorded word whose key is in `first` becomes a repeat of it.
+  - `k = 0` (the command word) is skipped, per Neon's sketch.
+- **Test.** `r12_f3_a_repeat_reads_the_first_recorded_operand` covers:
+  - `env cd other && cat of=a* of=a*` and `… cat a* a* a*`, each next to its single-operand line: Clear (Ask, Allow, Allow).
+  - `env cd other && cat -* -- -* -*`: Allow under the Any rule and FullAccess. Its Home row isn't pinned, because whether it is Clear or Unread depends on P3's reading of a glob in option position, which this finding doesn't touch.
+  - The round 10 and 11 rows are unchanged.
+
+### Outside the M1-52 suites
+
+No expectation outside the M1-52 suites was changed.
+
+### Least certain predictions
+
+1. **`time exec > f`, `time -p echo hi > f`, `nohup echo hi > f`.** These rely on `dev`'s `seg.argv` keeping the wrapper words (`time` is in `dev`'s wrapper table in `shell.rs`, so it should), and on P2 resolving the redirect of a P1-Unread unit (Neon reports all were HardDeny at `33aeef01`).
+2. **The extra full-argv key changes per-occurrence counts.** A line with a plain unit and a wrapped unit that have the same stripped argv at the same depth (`cat a*; command cat a*`) now counts 2 P1 units under the stripped key but 1 `dev` unit there. The plain unit then falls back to the merged facts.
+   - This can only add paths, but `expanded` is ANDed, so `dev` may expand that word itself.
+   - No current test has such a pair (I grepped the suites).
+   - Keying wrapped units *only* by the full argv would avoid this, but would lose the fallback if `seg.argv`'s text ever differed from P1's words.
+3. **Units `dev` unwraps but P1 doesn't** (`command -p …`, `time -p …`, `env -u …`, `command -Z X eval '…'`) now get P1's word facts by position, where before they got none.
+   - These facts (`quoted`, `non_path`, P2's paths) can replace `dev`'s own text reading of those words.
+   - I expect no change to existing rows (`r2_f7`, the `command -Z X eval` and `env -Z X` lines), because their hits come from other units or payload units. This is the area most likely to move.
+4. **`cat -* -- -* -*`.** I predict no hit, assuming `dev` reads the first `-*` as an option.
+5. **Budget.** `lookup_argv` now charges 2× argv bytes per call for every unit, twice per unit. I expect this to be negligible for `r10_f3` (120 Hard, 240 Exhausted) and `r11_f5` (×25 Allow), but those are the budget-sensitive rows.
+
+### For the verification task (round 12)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r11
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

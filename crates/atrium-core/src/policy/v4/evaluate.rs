@@ -935,6 +935,8 @@ fn command_hooks(
     let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
     // per unit: its nesting depth (P1's `depth`)
     let mut depths: Vec<u8> = Vec::new();
+    // per unit: the §4 wrapper words P1 stripped from its front, as text
+    let mut wrapped: Vec<Vec<String>> = Vec::new();
     // per unit and word: no unquoted `$` or backtick (P2 reads it as written)
     let mut plain: Vec<Vec<bool>> = Vec::new();
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
@@ -1022,10 +1024,30 @@ fn command_hooks(
                 ..dev::WordHook::default()
             });
         }
+        // the §4 wrapper words P1 stripped, as text (round 12, finding 2),
+        // each charged as it is made
+        if budget.charge(u.removed_wrappers.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        let n_pre: usize = u.removed_wrappers.iter().map(|r| r.words.len()).sum();
+        if budget
+            .charge_alloc(n_pre * std::mem::size_of::<String>() + 24)
+            .is_err()
+        {
+            return hooks;
+        }
+        let mut pre = Vec::with_capacity(n_pre);
+        for w in u.removed_wrappers.iter().flat_map(|r| r.words.iter()) {
+            let Some(s) = word_string(w, budget) else {
+                return hooks;
+            };
+            pre.push(s);
+        }
         at.insert(u.index, built.len());
         built.push((argv, words));
         plain.push(word_plain);
         depths.push(u.depth);
+        wrapped.push(pre);
     }
     // per unit, in `built`'s order: P2's facts for the unit as a whole
     // (D-207), charged before they are made
@@ -1194,11 +1216,15 @@ fn command_hooks(
     // (same text, quoting, `~` reading and role) that P2 recorded nothing
     // for (it expands a repeated glob operand once) stands for that one:
     // `dev` reads the first's facts, `expanded` and matches included, by
-    // index, not a copy. Each word's hashing is charged first.
+    // index, not a copy. Each word's hashing is charged first. Round 12,
+    // finding 3: only P2's own facts count as recorded (not the values
+    // `literal_kv` adds to a repeat: `cat of=a* of=a*`), and only a recorded
+    // word is one a later word stands for, so an earlier unrecorded word
+    // never hides a later recorded one (`cat -* -- -* -*`).
     for ((argv, words), word_plain) in built.iter_mut().zip(&plain) {
         let mut first: HashMap<(&str, &[bool], bool, bool, bool), usize> = HashMap::new();
         let mut repeats: Vec<(usize, usize)> = Vec::new();
-        for (k, (s, h)) in argv.iter().zip(words.iter()).enumerate() {
+        for (k, (s, h)) in argv.iter().zip(words.iter()).enumerate().skip(1) {
             if budget
                 .charge((s.len() + h.quoted.len()) as u64 + 1)
                 .and_then(|()| budget.charge_alloc(96))
@@ -1213,17 +1239,11 @@ fn command_hooks(
                 h.non_path,
                 word_plain.get(k).copied().unwrap_or(false),
             );
-            let recorded = h.expanded
-                || !h.canonical.is_empty()
-                || !h.matches.is_empty()
-                || !h.value_of.is_empty()
-                || !h.value_flag.is_empty();
-            match first.get(&key) {
-                Some(&j) if !recorded => repeats.push((k, j)),
-                Some(_) => {}
-                None => {
-                    first.insert(key, k);
-                }
+            let p2_recorded = h.expanded || !h.canonical.is_empty() || !h.matches.is_empty();
+            if p2_recorded {
+                first.entry(key).or_insert(k);
+            } else if let Some(&j) = first.get(&key) {
+                repeats.push((k, j));
             }
         }
         drop(first);
@@ -1240,7 +1260,48 @@ fn command_hooks(
     // new paths (review 6, finding 7; round 10 verification: 240 units of
     // one argv no longer pay for 240 copies). The argv's key, hashed, is
     // charged here.
-    for (((argv, words), depth), paths) in built.into_iter().zip(depths).zip(unit_paths) {
+    //
+    // Round 12, finding 2: a unit P1 stripped §4 wrappers from is also
+    // keyed by its argv as written, the wrapper words first, with facts-free
+    // hooks for those words so positions line up (`same_as` moved with
+    // them). `dev` looks a unit it unwraps up by that argv first
+    // (`lookup_argv`), so it finds this unit's facts, its redirects
+    // included, wherever P1 stopped unwrapping (`command exec > devlink`,
+    // `command env -u X echo hi > devlink`). The copy is charged first.
+    for ((((argv, words), depth), paths), pre) in
+        built.into_iter().zip(depths).zip(unit_paths).zip(wrapped)
+    {
+        if !pre.is_empty() {
+            let n = pre.len();
+            let key: usize = pre.iter().chain(&argv).map(|s| s.len() + 1).sum();
+            let copy = key
+                + (n + argv.len()) * std::mem::size_of::<String>()
+                + (n + words.len()) * std::mem::size_of::<dev::WordHook>()
+                + words.iter().map(dev::WordHook::deep_bytes).sum::<usize>()
+                + paths.deep_bytes();
+            if budget
+                .charge((key + copy) as u64 + 1)
+                .and_then(|()| budget.charge_alloc(copy + 64))
+                .is_err()
+            {
+                return hooks;
+            }
+            let mut full = pre;
+            full.extend(argv.iter().cloned());
+            let mut full_words = vec![dev::WordHook::default(); n];
+            full_words.extend(words.iter().cloned().map(|mut h| {
+                h.same_as = h.same_as.map(|s| s + n);
+                h
+            }));
+            if !hooks.units.entry(full).or_default().push_with(
+                depth,
+                full_words,
+                paths.clone(),
+                budget,
+            ) {
+                return hooks;
+            }
+        }
         let key: usize = argv.iter().map(|s| s.len() + 1).sum();
         if budget
             .charge(key as u64 + 1)

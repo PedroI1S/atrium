@@ -2947,3 +2947,107 @@ fn r11_f5_many_paths_for_one_spelling_fit_the_budget() {
     b3_unread_rows(&mut r, &t, &p, &"cd a; > x; ".repeat(25));
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 12 (Neon's review on edc33d1c)
+// ---------------------------------------------------------------------------
+
+/// Round 12, finding 1 (§1 step 2, §5 "Shell globs", D-207): a quoted word
+/// with the text of a later unquoted glob doesn't hide the glob's own
+/// matches. `proj/devlink` is `/dev/sda`; `proj/--output=devlink` and
+/// `proj/a.patch` are ordinary. The shell passes `patch -z --output*
+/// --output=devlink a.patch` (and the like): `-z` takes the quoted word as
+/// its suffix, and `patch` writes the device. HardDeny disk-wipe in every
+/// setting.
+#[test]
+fn r12_f1_a_quoted_twin_doesnt_hide_a_globs_flag_value() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    std::fs::write(p.join("--output=devlink"), "").unwrap();
+    std::fs::write(p.join("a.patch"), "").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "patch -z '--output*' --output* a.patch",
+        "patch -z '--output=dev*' --output=dev* a.patch",
+        "patch -z '[-]-output=devlink' [-]-output=devlink a.patch",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["patch"][..]]);
+    }
+    r.finish();
+}
+
+/// Round 12, finding 2 (§1 step 2, §3 redirects, §4, D-204, D-207): a
+/// wrapped unit's redirect is its own, wherever P1 stops unwrapping and
+/// however far `dev` goes. `proj/f` is `/dev/sda` and `proj/sub/f` is
+/// ordinary. Each line opens `proj/f` for writing: HardDeny disk-wipe in
+/// every setting, as `exec > f` (round 10, finding 1).
+///
+/// Not a leak to another unit: `cat < f; cd sub && echo hi > f` stays Clear
+/// (round 11, finding 3), and `echo hi; command -p echo hi > out.txt`
+/// writes an ordinary new file: `command -p` is no §4 form, so P1 reads
+/// that unit as Unread (§4), and §2 gives its Unread rows.
+#[test]
+fn r12_f2_a_wrapped_units_redirect_is_its_own() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    symlink("/dev/sda", p.join("f")).unwrap();
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::write(p.join("sub/f"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "command exec > f",
+        "time exec > f",
+        "command -- exec > f",
+        "command -p echo hi > f",
+        "env -u X echo hi > f",
+        "env X=1 echo hi > f",
+        "nohup echo hi > f",
+        "nice -10 echo hi > f",
+        "time -p echo hi > f",
+        "echo hi; command -p echo hi > f",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[]);
+    }
+    r11_clear_rows(&mut r, &t, &p, "cat < f; cd sub && echo hi > f");
+    b3_unread_rows(&mut r, &t, &p, "echo hi; command -p echo hi > out.txt");
+    r.finish();
+}
+
+/// Round 12, finding 3 (§1, §2, §5, D-205): a repeated glob operand reads
+/// the first recorded one's matches, whatever values a `key=value` reading
+/// adds to it, and an earlier word P2 recorded nothing for doesn't stand in
+/// for it. `env cd other` runs in a child, so the shell stays in `proj`,
+/// where `of=a1`, `a1` and `-x` are ordinary; `proj/other` holds links of
+/// those names to the key, where `dev` would read them.
+/// - `cat of=a* of=a*` and `cat a* a* a*` read the ordinary files, as `cat
+///   of=a*` and `cat a*` do: Clear, Ask in Home, Allow under the Any rule
+///   and FullAccess (§2).
+/// - `cat -* -- -* -*` reads `proj/-x` twice (the first `-x` is an option
+///   to `cat`): no hit, so Allow under the Any rule and FullAccess (§2,
+///   whether Clear or Unread). Its Home row turns on how P3 reads a glob in
+///   option position, which this finding doesn't touch, so it isn't pinned.
+#[test]
+fn r12_f3_a_repeat_reads_the_first_recorded_operand() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("other")).unwrap();
+    for name in ["of=a1", "a1", "-x"] {
+        std::fs::write(p.join(name), "ordinary").unwrap();
+        symlink(t.home.join(".ssh/id_rsa"), p.join("other").join(name)).unwrap();
+    }
+    let mut r = Report::default();
+    for line in [
+        "env cd other && cat of=a*",
+        "env cd other && cat of=a* of=a*",
+        "env cd other && cat a*",
+        "env cd other && cat a* a* a*",
+    ] {
+        r11_clear_rows(&mut r, &t, &p, line);
+    }
+    let line = "env cd other && cat -* -- -* -*";
+    r.cmd(&t, &p, &home_any(), line, Want::Allow);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.finish();
+}
