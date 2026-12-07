@@ -230,8 +230,8 @@ pub(crate) struct UnitPaths {
     /// relative word of the unit, and the implicit root `.` of a `find`
     /// that names none, are also resolved there (`cd link_outside && find
     /// -delete`; `env cd sub && find -delete`, whose `cd` runs in a child).
-    /// Each once (round 10, finding 3: a merge of many units' facts holds
-    /// each cwd once, not once per unit).
+    /// Each once. Only a `dev` unit matched to this exact unit one to one
+    /// reads them (round 16: `UnitHooks::at`); no fallback merges them.
     pub(crate) cwds: BTreeSet<PathBuf>,
 }
 
@@ -240,27 +240,6 @@ impl UnitPaths {
     pub(crate) fn deep_bytes(&self) -> usize {
         let path = |p: &PathBuf| p.as_os_str().len() + std::mem::size_of::<PathBuf>();
         std::mem::size_of::<Self>() + self.cwds.iter().map(path).sum::<usize>()
-    }
-
-    /// The union of two units' facts (`UnitHooks::merged_paths`), each cwd
-    /// once (round 10, finding 3). Each lookup is charged, and only what is
-    /// new is copied, charged first (round 10 verification). `true` once the
-    /// budget is spent. (Redirect targets are the call's: round 13, finding
-    /// 1, `Hooks::write_redirect_paths`.)
-    fn merge(&mut self, other: &UnitPaths, m: &mut ComputeBudget) -> bool {
-        let path = |p: &PathBuf| p.as_os_str().len() + std::mem::size_of::<PathBuf>() + 32;
-        for c in &other.cwds {
-            if spent(m, c.as_os_str().len() + 1) {
-                return true;
-            }
-            if !self.cwds.contains(c) {
-                if spent_alloc(m, path(c)) {
-                    return true;
-                }
-                self.cwds.insert(c.clone());
-            }
-        }
-        false
     }
 }
 
@@ -275,11 +254,14 @@ pub(crate) struct UnitHooks {
     /// right after their shell, so the order is only comparable within one
     /// level.
     pub(crate) each: Vec<(u8, Vec<WordHook>, UnitPaths)>,
-    /// All of them merged (`WordHook::merge`), for when the counts differ
-    /// and an occurrence can't be told apart.
+    /// All of them merged (`WordHook::merge`), for a `dev` unit that can't
+    /// be matched to one of them one to one (same nesting level, same
+    /// occurrence, equal counts: `at`). Only the facts that add hard denies
+    /// (`WordHook::additive`), and no unit facts (no cwds): such a unit may
+    /// be one the exact model never produced (P1 leaves `eval` and `| sh`
+    /// text Unread), and another unit's reading must never remove its hit
+    /// (round 16: `rm -rf ''~/outside; eval 'rm -rf ~/outside'`).
     pub(crate) merged: Vec<WordHook>,
-    /// The unit facts of all of them, merged the same way (the union).
-    pub(crate) merged_paths: UnitPaths,
     /// Per word of `merged`, the paths of its four lists, so a merge adds
     /// each path once (round 10 verification).
     merged_seen: Vec<[HashSet<PathBuf>; 4]>,
@@ -297,11 +279,12 @@ impl UnitHooks {
 
     /// Adds one exact unit's words and unit facts, which the caller made
     /// and charged; they move in. What is copied here is charged first
-    /// (round 10 verification): the first unit of an argv is copied into
-    /// `merged` (with its path sets), and a later one adds only the paths
-    /// that are new to the merge, so 240 units with one argv cost their own
-    /// words, not 240 copies of the merge. `false` once the budget is
-    /// spent: nothing more is added.
+    /// (round 10 verification): the additive facts of the first unit of an
+    /// argv are copied into `merged` (with its path sets), and a later one
+    /// adds only the paths that are new to the merge, so 240 units with one
+    /// argv cost their own words, not 240 copies of the merge. The unit
+    /// facts are not merged (round 16). `false` once the budget is spent:
+    /// nothing more is added.
     pub(crate) fn push_with(
         &mut self,
         depth: u8,
@@ -317,15 +300,14 @@ impl UnitHooks {
             return false;
         }
         if self.each.is_empty() {
-            // the copy into `merged`, and its path sets (hashed: a second
-            // read)
-            let bytes = words.iter().map(WordHook::deep_bytes).sum::<usize>() + paths.deep_bytes();
+            // the additive copy into `merged` (at most `deep_bytes`), and
+            // its path sets (hashed: a second read)
+            let bytes = words.iter().map(WordHook::deep_bytes).sum::<usize>();
             if spent(m, bytes) || spent_alloc(m, bytes.saturating_mul(2)) {
                 return false;
             }
             self.merged_seen = words.iter().map(WordHook::path_sets).collect();
-            self.merged = words.clone();
-            self.merged_paths = paths.clone();
+            self.merged = words.iter().map(WordHook::additive).collect();
         } else {
             for ((h, seen), w) in self
                 .merged
@@ -336,9 +318,6 @@ impl UnitHooks {
                 if h.merge(w, seen, m) {
                     return false;
                 }
-            }
-            if self.merged_paths.merge(&paths, m) {
-                return false;
             }
         }
         self.by_depth
@@ -725,28 +704,44 @@ impl WordHook {
             + paths(&self.value_flag)
     }
 
-    /// Facts for the same argv read by two exact units: a word is not a path
-    /// only if neither reads it as one, quoting that differs is dropped
-    /// (`dev`'s text test), a leading `~` is literal only if both read it so
-    /// (otherwise the home reading stays, and P2's canonical paths add the
-    /// literal one), and the paths are the union, each path once (`seen`
-    /// holds those of `self`'s four lists: round 10 verification, 240
-    /// units with the same argv merged one path 240 times). A word stands
-    /// for an earlier one (`same_as`) only if both units say so.
-    /// Each lookup is charged, and a new path's two copies (list and set)
-    /// before they are made. `true` once the budget is spent.
+    /// Only the facts that add hard denies (round 15, finding 1; round 16):
+    /// P2's paths for the word (`canonical`, `matches`, `value_of`,
+    /// `value_flag`) and `same_as`. The readings that remove one (`quoted`,
+    /// `tilde_literal`, `non_path`, `expanded`) stay at their defaults,
+    /// which are `dev`'s own reading: the text test, the home reading of a
+    /// leading `~`, a path, and the pass's own expansion. This is what a
+    /// `dev` unit borrows from an exact unit it isn't matched to one to one
+    /// (`UnitHooks::merged`, `Hooks::wrapped_by_eff`). The caller charges
+    /// the copy (at most `deep_bytes`).
+    pub(crate) fn additive(&self) -> WordHook {
+        WordHook {
+            canonical: self.canonical.clone(),
+            matches: self.matches.clone(),
+            value_of: self.value_of.clone(),
+            value_flag: self.value_flag.clone(),
+            same_as: self.same_as,
+            ..WordHook::default()
+        }
+    }
+
+    /// Facts for the same argv read by two exact units, for `dev` units
+    /// that can't be matched to one of them (`UnitHooks::merged`): only
+    /// facts that add hard denies (round 16). The paths are the union, each
+    /// path once (`seen` holds those of `self`'s four lists: round 10
+    /// verification, 240 units with the same argv merged one path 240
+    /// times). A word stands for an earlier one (`same_as`) only if both
+    /// units say so. No reading that removes a hit is merged: `self` holds
+    /// none (`additive`), and `other`'s are not read. Each lookup is
+    /// charged, and a new path's two copies (list and set) before they are
+    /// made. `true` once the budget is spent.
     pub(crate) fn merge(
         &mut self,
         other: &WordHook,
         seen: &mut [HashSet<PathBuf>; 4],
         m: &mut ComputeBudget,
     ) -> bool {
-        if spent(m, self.quoted.len() + 1) {
+        if spent(m, 1) {
             return true;
-        }
-        self.non_path &= other.non_path;
-        if self.quoted != other.quoted {
-            self.quoted.clear();
         }
         let union = |into: &mut Vec<PathBuf>,
                      from: &[PathBuf],
@@ -775,8 +770,6 @@ impl WordHook {
         {
             return true;
         }
-        self.expanded &= other.expanded;
-        self.tilde_literal &= other.tilde_literal;
         if self.same_as != other.same_as {
             self.same_as = None;
         }
@@ -2731,13 +2724,22 @@ fn unit_facts<'a>(
                     return None;
                 }
                 let count = total.get(&key).copied().unwrap_or(0);
-                let (words, paths) = u
-                    .at(x.level, k, count)
-                    .unwrap_or((&u.merged, &u.merged_paths));
+                // Round 16: every fact that removes a hit (`quoted`,
+                // `tilde_literal`, `non_path`, `expanded`, the unit's cwds)
+                // comes only from the exact unit this one is matched to one
+                // to one (`at`: same nesting level, same occurrence, equal
+                // counts). Otherwise the unit takes the additive merge and
+                // no unit facts: it may be one P1 never produced (`eval`, `|
+                // sh` text P1 leaves Unread), which must not take another
+                // unit's reading (`cat '~/.npmr?'; eval 'cat ~/.npmr?'`).
+                let (words, paths) = match u.at(x.level, k, count) {
+                    Some((w, p)) => (w, Some(p)),
+                    None => (u.merged.as_slice(), None),
+                };
                 Some((k0, words, paths))
             })
         };
-        let paths = found.map(|(_, _, p)| p);
+        let paths = found.and_then(|(_, _, p)| p);
         let (exec_paths, exec_find) = if x.exec_roots.is_some() {
             (last_find, last_find_idx)
         } else {

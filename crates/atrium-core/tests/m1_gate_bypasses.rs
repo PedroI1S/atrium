@@ -3256,3 +3256,75 @@ fn r15_f2_a_modeled_line_borrows_no_folder() {
     r11_clear_rows(&mut r, &t, &p, &line);
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 16 (Neon's review on bedc8078)
+// ---------------------------------------------------------------------------
+
+/// Round 16, findings O1 and O2 (§1 step 2, §2, §3 `~` and quoting, D-207):
+/// a `dev` unit takes a reading that removes a hit (quoting, a literal `~`,
+/// a non-path role, its cwds) only from the exact unit it is matched to one
+/// to one. P1 leaves `eval` and `| sh` text Unread, so the units `dev` reads
+/// in them have no exact unit, and never take the literal reading of the
+/// unit before them. `$HOME/outside` is a folder outside the project and
+/// `$HOME/.npmrc` a protected file.
+/// - The two `rm -rf ~/outside` lines delete a folder outside the cwd:
+///   HardDeny recursive-delete-outside-cwd in every setting, an `rm` rule
+///   included (§1 step 2 beats rules).
+/// - The four `cat ~/.npmr?` lines read `$HOME/.npmrc` (in the last, the
+///   first `cat` itself does): HardDeny credential-read in every setting, a
+///   `cat` rule included.
+///
+/// The `sh -c` forms already passed (P1 reads the script, so each unit has
+/// its own exact unit); they stay as guards.
+#[test]
+fn r16_unmatched_nested_units_take_no_subtractive_facts() {
+    let t = Tmp::new();
+    t.write(".npmrc", "token");
+    std::fs::create_dir_all(t.home.join("outside")).unwrap();
+    let p = proj(&t);
+    let mut r = Report::default();
+    for line in [
+        "rm -rf ''~/outside; eval 'rm -rf ~/outside'",
+        "rm -rf ''~/outside; sh -c 'rm -rf ~/outside'",
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        );
+    }
+    for line in [
+        "cat '~/.npmr?'; eval 'cat ~/.npmr?'",
+        "cat '~/.npmr?'; sh -c 'cat ~/.npmr?'",
+        "cat '~/.npmr?'; echo 'cat ~/.npmr?' | sh",
+        "cat ~/.npmr?; eval \"cat '~/.npmr?'\"",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[&["cat"]]);
+    }
+    r.finish();
+}
+
+/// Round 16 guard (§1, §2, §3, §5): a unit matched one to one keeps its own
+/// readings. `'~/.npmr?'` is quoted whole, so it names the ordinary project
+/// file `proj/~/.npmr?`, not `$HOME/.npmrc`: Clear, so Home allows it as a
+/// read-only command, and the Any rule and FullAccess allow it (§2). Two
+/// such reads on one line are each matched to their own exact unit, and
+/// stay Clear.
+#[test]
+fn r16_matched_units_keep_their_own_readings() {
+    let t = Tmp::new();
+    t.write(".npmrc", "token");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("~")).unwrap();
+    std::fs::write(p.join("~/.npmr?"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for s in &[home(), home_any(), full_access()] {
+        r.cmd(&t, &p, s, "cat '~/.npmr?'", Want::Allow);
+        r.cmd(&t, &p, s, "cat '~/.npmr?'; cat '~/.npmr?'", Want::Allow);
+    }
+    r.finish();
+}

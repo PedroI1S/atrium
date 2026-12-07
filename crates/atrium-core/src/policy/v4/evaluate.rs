@@ -1299,8 +1299,9 @@ fn command_hooks(
     }
     // per occurrence, in source order at each nesting depth (review 5,
     // finding 1; review 6, finding 1). The words and facts move in; the
-    // merge a `dev` unit falls back to is charged by `push_with` as it is
-    // made: the first unit of an argv is copied, a later one adds only its
+    // merge a `dev` unit falls back to (additive facts only, no cwds: round
+    // 16) is charged by `push_with` as it is made: the first unit of an
+    // argv is copied, a later one adds only its
     // new paths (review 6, finding 7; round 10 verification: 240 units of
     // one argv no longer pay for 240 copies). The argv's key, hashed, is
     // charged here.
@@ -1345,17 +1346,8 @@ fn command_hooks(
                 {
                     return hooks;
                 }
-                let additive: Vec<dev::WordHook> = words
-                    .iter()
-                    .map(|h| dev::WordHook {
-                        canonical: h.canonical.clone(),
-                        matches: h.matches.clone(),
-                        value_of: h.value_of.clone(),
-                        value_flag: h.value_flag.clone(),
-                        same_as: h.same_as,
-                        ..dev::WordHook::default()
-                    })
-                    .collect();
+                let additive: Vec<dev::WordHook> =
+                    words.iter().map(dev::WordHook::additive).collect();
                 if !hooks
                     .wrapped_by_eff
                     .entry(argv.clone())

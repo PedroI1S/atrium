@@ -1774,3 +1774,71 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 16 rework
+
+Neon's review on `bedc8078`: O1 (`rm -rf ''~/outside; eval 'rm -rf ~/outside'`, a regression in M1-52) and O2 (`cat '~/.npmr?'; eval 'cat ~/.npmr?'` and `… | sh`, already on `dev`). Both go through the same leak: the per-argv merge `UnitHooks::merged` / `merged_paths`, the fallback in `unit_facts` when the per-level counts differ. It carried the subtractive readings and cwds of every exact unit with the argv, so a nested unit P1 never produced (P1 leaves `eval` and `| sh` text Unread) took the depth-0 unit's literal reading.
+
+### Mechanism: subtractive facts only through the one-to-one match
+
+Round 15's principle now holds for every fallback, by construction:
+
+- **The one-to-one match.** The only path that hands a `dev` unit the readings that remove a hit (`quoted`, `tilde_literal`, `non_path`, `expanded`) and its cwds is `UnitHooks::at(level, k, count)`. That is the k-th exact unit at the same nesting level, used only when the counts at that level agree.
+- **The fallback is additive only.**
+  - `UnitHooks::merged` is built from `WordHook::additive` copies: `canonical`, `matches`, `value_of`, `value_flag` and `same_as`, with every subtractive field at its default, which is `dev`'s own reading.
+  - `WordHook::merge` now only unions the four path lists and keeps `same_as` if both agree. It no longer reads or writes any subtractive field, so no sequence of pushes can bring one in.
+- **No unit facts on the fallback.**
+  - `merged_paths` is gone, along with `UnitPaths::merge`, which is now unused.
+  - The fallback in `unit_facts` gives `paths: None`, so the unit has no cwds. A `find` that falls back passes no cwds to its `-exec` units either.
+- **One helper for both fallbacks.** `wrapped_by_eff` (round 15) uses the same `WordHook::additive` helper, replacing its inline copy in `command_hooks`.
+- **§8 is unchanged.** The first push still charges `deep_bytes` (the additive copy is at most that) and the path sets before the copy. A later push charges 1 per word plus each path lookup and each new path, so the cost stays linear (`m1_52_r10_merging_identical_units_is_linear`).
+
+How the rows go:
+
+- **`eval` and `| sh` units.** P1 has no unit at their level, or a different count, so they take the additive merge and read the live `~` and glob themselves. That gives HardDeny.
+- **`sh -c` units.** P1 reads the script, so each unit is matched one to one at depth 1. They were already passing, and still do.
+
+Residual assumption: when the counts at a level agree, the k-th `dev` unit and the k-th P1 unit are the same unit. That has been the per-occurrence rule since review 6.
+
+A count could still agree by coincidence: one P1 unit `dev` doesn't produce, plus one `dev` unit P1 doesn't produce, both with the same argv at the same level. I don't know of a line that does this.
+
+### Tests
+
+- **`r16_unmatched_nested_units_take_no_subtractive_facts`** has the six lines from the review. Each is checked by `d206_hard_rows` in Home, Home with a `cd` prefix rule, Home with an `rm` or `cat` prefix rule, Home with the Any rule, and FullAccess:
+  - recursive-delete-outside-cwd for the two `rm` lines;
+  - credential-read for the four `cat` lines.
+
+  It uses the r15_f1 setup.
+- **`r16_matched_units_keep_their_own_readings`** is the guard. `proj/~/.npmr?` is an ordinary file and `$HOME/.npmrc` exists. `cat '~/.npmr?'` alone, and twice on one line, should be Allow in Home, Home with the Any rule, and FullAccess (§2, §3: quoted whole, so it names the project file).
+- **`m1_52_r16_the_merge_holds_only_additive_facts`** (dev unit test) pushes one or two units carrying every subtractive fact, plus cwds. `merged` keeps only the paths.
+- **Not changed:** `r15_f2` and the `b1_*` literal-`~` rows. They are matched one to one and keep their own readings.
+
+### Outside the M1-52 suites
+
+No expectation was changed.
+
+Risk: a top-level unit whose per-level count differs from P1's (for example an alternative wrapper reading `dev` lists one level down) now loses the merged subtractive readings and the merged cwds.
+
+- **Losing the readings** can only add hits, for example a false HardDeny on a `non_path` word in an ordinary-suite row.
+- **Losing the cwds** removes the D-207 extra resolution for that unit only. `dev`'s own walk is unchanged.
+
+I don't know of a row that depends on either.
+
+### Least certain predictions
+
+1. **`r16_matched_units_keep_their_own_readings`.** `'~/.npmr?'` has a quoted `~`, so `tilde_literal` is false (it counts only an unquoted literal `~`). The pass then relies on the exact `quoted` flags (glob reading `Literal`): `dev`'s home reading names `$HOME/.npmr?`, a missing literal name rather than `.npmrc`. If the credential matcher reads the home spelling `~/.npmr?` as a pattern in spite of the `Literal` reading, this row would be HardDeny. That would be a false block that predates this round.
+2. **The `| sh` row.** This relies on `dev` putting the piped script's units at a level where P1 has no unit with that argv, or on a count mismatch. Either gives the additive merge.
+3. **The `home+cat` and `home+rm` prefix rows.** O1 reported Ask (Unread) there. With the hit restored, §1 step 2 should beat the rule, as it does in `b1_literal_tilde_recursive_delete_outside_cwd`.
+
+### For the verification task (round 16)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r11
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

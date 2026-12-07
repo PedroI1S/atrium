@@ -822,3 +822,39 @@ fn m1_52_r10_merging_identical_units_is_linear() {
         "alloc: {n_alloc} for 120, {two_n_alloc} for 240"
     );
 }
+
+#[test]
+fn m1_52_r16_the_merge_holds_only_additive_facts() {
+    // Round 16: the fallback for a `dev` unit not matched one to one
+    // (`UnitHooks::merged`) carries P2's paths and `same_as`, never a
+    // reading that removes a hit, whether one exact unit read the argv or
+    // several agreed on it.
+    let p = std::path::PathBuf::from;
+    let word = || WordHook {
+        non_path: true,
+        quoted: vec![true; 3],
+        canonical: vec![p("/h/u/proj/~/x")],
+        matches: vec![p("/h/u/proj/~/x")],
+        expanded: true,
+        tilde_literal: true,
+        value_of: vec![p("/dev/sda")],
+        value_flag: vec![p("/dev/sdb")],
+        same_as: None,
+    };
+    for n in [1, 2] {
+        let mut hooks = deny::UnitHooks::default();
+        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+        for _ in 0..n {
+            let mut paths = UnitPaths::default();
+            paths.cwds.insert(p("/"));
+            assert!(hooks.push_with(0, vec![word()], paths, &mut m));
+        }
+        let h = &hooks.merged[0];
+        assert!(!h.non_path && !h.expanded && !h.tilde_literal, "{n}: {h:?}");
+        assert!(h.quoted.is_empty(), "{n}: {h:?}");
+        assert_eq!(h.canonical, vec![p("/h/u/proj/~/x")], "{n}");
+        assert_eq!(h.matches, vec![p("/h/u/proj/~/x")], "{n}");
+        assert_eq!(h.value_of, vec![p("/dev/sda")], "{n}");
+        assert_eq!(h.value_flag, vec![p("/dev/sdb")], "{n}");
+    }
+}
