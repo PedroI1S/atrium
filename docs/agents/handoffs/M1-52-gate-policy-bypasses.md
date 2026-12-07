@@ -1647,3 +1647,62 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 14 rework
+
+Neon's round 14 review (on `d439d186`) had 1 blocker and 2 minors. Round 13's findings are confirmed fixed.
+
+### Finding 1 (blocker): a fallback for wrapped units only
+
+- **New map.** `Hooks` has a separate field, `wrapped_by_eff: HashMap<Vec<String>, UnitHooks>`.
+  - For each unit with `removed_wrappers`, `command_hooks` pushes a charged copy of its stripped-argv facts into this map before building the full-argv key: its words with `same_as` as P1 made it, and its `UnitPaths`. The charge covers the key bytes, the vectors, the words' `deep_bytes` and the paths' `deep_bytes`.
+  - Depth is kept by `UnitHooks::push_with`, as for `units`.
+  - `Hooks::units` still has exactly one key per unit.
+- **`lookup_argv`** now returns `(fallback, key)`. For a unit `dev` unwraps (`seg.argv != eff`), the order is:
+  1. `units[seg.argv]`;
+  2. otherwise, `wrapped_by_eff[eff]`, its hashing charged first;
+  3. otherwise, `units[eff]`, as before.
+
+  A plain unit (`seg.argv == eff`) never reads `wrapped_by_eff`.
+- **`unit_facts`** picks the map by `fallback`, and keys `total` and `seen` by `(fallback, argv, level)`, so the fallback's occurrence counts are its own. `k0 = seg.len - eff.len` follows from the existing suffix check.
+- **Test.** `r14_f1_a_wrapper_spelled_otherwise_keeps_p2s_facts`, with the newline written as a real `\n` byte in the Rust string:
+  - `"/usr/\<newline>bin/env" dd of=devlink`, `… shred dev*` and `… patch --output=devlink a.patch` give HardDeny disk-wipe in every setting.
+  - `… rm -rf link/dir` gives HardDeny recursive-delete-outside-cwd in every setting.
+  - The r13_f2 and r13_f3 rows are unchanged.
+
+### Finding 2 (minor, §8): `write_redirect_paths` is a `HashSet`
+
+- **Type and doc.** `Hooks::write_redirect_paths` is now a `HashSet<PathBuf>`, with its doc fixed.
+- **Charges.** In `command_hooks`, each write redirect is now charged in steps:
+  - `len + 1` before `from_utf8_lossy`;
+  - `len + 1` before `contains(Path::new(..))`;
+  - only for a new path, `len + 1` and an allocation of `len + 96` before building the `PathBuf` and inserting it.
+
+  A repeated path allocates nothing.
+
+### Finding 3 (minor, §8): exact reservation
+
+- `full.reserve_exact(argv.len())` and `full_words.reserve_exact(words.len())` now run before the two `extend` calls.
+
+### Outside the M1-52 suites
+
+No expectation outside the M1-52 suites was changed.
+
+### Least certain predictions
+
+1. **`r14_f1`'s four lines** depend on P1 stripping the backslash-newline wrapper word by its last component (`env`), and on `dev` removing the backslash-newline, as Neon traced. If P1 didn't strip it, its full argv would differ from `dev`'s `seg.argv` and its stripped argv wouldn't exist. The facts would then be found under neither key, and the lines would fall back to `dev`'s own reading.
+2. **`rm -rf link/dir`** relies on P2's canonical path for `link/dir` (`$HOME/outside/dir`) reaching `delete_blocked` through `word_hooks`. With `k0` from the fallback, `word_hooks` reads the `eff` words only.
+3. **Budget.** The per-unit fallback copy adds charges for every wrapped unit, as in `4d52a4b6`. The budget-sensitive rows (`r10_f3`, `r11_f5`) have no wrappers.
+
+### For the verification task (round 14)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r11
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.

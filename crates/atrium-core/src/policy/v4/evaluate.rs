@@ -1109,8 +1109,10 @@ fn command_hooks(
             // `dev` split and unwrap units differently: `X=1 echo hi > f`,
             // `(echo hi) > f`, `echo $(true) > f`). A write to a device is a
             // disk-wipe whatever the command, so `dev` checks the set once.
-            // Read redirects (`< f`) never enter it. Each path once, its
-            // hashing charged first, its node when new.
+            // Read redirects (`< f`) never enter it. Each path once, in a
+            // hash set (round 14, finding 2): the text's decoding and the
+            // lookup's hashing charged first, and only for a new path its
+            // insert's hashing and its copy, before it is made.
             if t.access != AccessMode::Write {
                 continue;
             }
@@ -1120,14 +1122,22 @@ fn command_hooks(
             if budget.charge(canonical.len() as u64 + 1).is_err() {
                 return hooks;
             }
-            let Some(p) = path_of(canonical, budget) else {
+            let s = String::from_utf8_lossy(canonical);
+            if budget.charge(canonical.len() as u64 + 1).is_err() {
                 return hooks;
-            };
-            if !hooks.write_redirect_paths.contains(&p) {
-                if budget.charge_alloc(64).is_err() {
+            }
+            if !hooks
+                .write_redirect_paths
+                .contains(std::path::Path::new(&*s))
+            {
+                if budget.charge(canonical.len() as u64 + 1).is_err()
+                    || budget.charge_alloc(canonical.len() + 96).is_err()
+                {
                     return hooks;
                 }
-                hooks.write_redirect_paths.insert(p);
+                hooks
+                    .write_redirect_paths
+                    .insert(std::path::PathBuf::from(&*s));
             }
             continue;
         }
@@ -1267,13 +1277,37 @@ fn command_hooks(
     // unit it unwraps up by that argv first (`lookup_argv`). One key per
     // unit keeps the per-occurrence counts one to one (`command echo hi <
     // f; cd sub && echo hi > f`). The words move; the longer lists are
-    // charged first.
+    // charged first, and reserved exactly (round 14, finding 3).
+    //
+    // Round 14, finding 1: such a unit's facts by its effective argv also go
+    // to a separate map (`Hooks::wrapped_by_eff`, `same_as` as P1 made it),
+    // a charged copy, for a unit `dev` unwraps whose whole argv `dev` spells
+    // otherwise (`"/usr/\<newline>bin/env" dd of=devlink`). `Hooks::units`
+    // keeps one key per unit.
     for ((((argv, words), depth), paths), (pre, pre_hooks)) in
         built.into_iter().zip(depths).zip(unit_paths).zip(wrapped)
     {
         let (argv, words) = if pre.is_empty() {
             (argv, words)
         } else {
+            let key: usize = argv.iter().map(|s| s.len() + 1).sum();
+            let copy = key
+                + argv.len() * std::mem::size_of::<String>()
+                + words.len() * std::mem::size_of::<dev::WordHook>()
+                + words.iter().map(dev::WordHook::deep_bytes).sum::<usize>()
+                + paths.deep_bytes();
+            if budget
+                .charge((key + copy) as u64 + 1)
+                .and_then(|()| budget.charge_alloc(copy + 64))
+                .is_err()
+                || !hooks
+                    .wrapped_by_eff
+                    .entry(argv.clone())
+                    .or_default()
+                    .push_with(depth, words.clone(), paths.clone(), budget)
+            {
+                return hooks;
+            }
             let n = pre.len();
             if budget
                 .charge((n + argv.len()) as u64 + 1)
@@ -1289,8 +1323,10 @@ fn command_hooks(
                 return hooks;
             }
             let mut full = pre;
+            full.reserve_exact(argv.len());
             full.extend(argv);
             let mut full_words = pre_hooks;
+            full_words.reserve_exact(words.len());
             full_words.extend(words.into_iter().map(|mut h| {
                 h.same_as = h.same_as.map(|s| s + n);
                 h

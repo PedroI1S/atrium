@@ -101,6 +101,12 @@ pub(crate) struct Hooks<'f> {
     /// by its argv as written (round 13, finding 2), each with one entry
     /// per argv word.
     pub(crate) units: HashMap<Vec<String>, UnitHooks>,
+    /// The units P1 stripped §4 wrappers from, again, by their effective
+    /// argv, each with one entry per effective argv word (round 14, finding
+    /// 1): only a unit `dev` unwraps reads it, and only when `units` has no
+    /// unit for its whole argv (P1 and `dev` spelled a wrapper word
+    /// differently: `lookup_argv`). Its own occurrence counts.
+    pub(crate) wrapped_by_eff: HashMap<Vec<String>, UnitHooks>,
     /// P2's canonical paths for each operand word, over the whole call, each
     /// once (round 11, finding 5): used only for a target that is not a
     /// word of its own unit (`find … -exec rm -rf {} +`, whose `{}` stands
@@ -108,12 +114,13 @@ pub(crate) struct Hooks<'f> {
     pub(crate) by_word: HashMap<String, HashSet<PathBuf>>,
     /// P2's canonical paths for every write redirect target of the call
     /// (`>`, `>>`, `2>`, `2>>`; §3 redirects, §5 links followed), at the
-    /// unit's cwd or its last known one (D-206), each once. A write to a
-    /// device is a disk-wipe whatever the command, so the set is checked
-    /// once per call, not matched to a `dev` unit by argv text (round 13,
-    /// finding 1: `X=1 echo hi > devlink`, `(echo hi) > devlink`). Read
-    /// redirects never enter it.
-    pub(crate) write_redirect_paths: BTreeSet<PathBuf>,
+    /// unit's cwd or its last known one (D-206), each once, by a hash set
+    /// whose hashing is charged (round 14, finding 2). A write to a device
+    /// is a disk-wipe whatever the command, so the set is checked once per
+    /// call, not matched to a `dev` unit by argv text (round 13, finding 1:
+    /// `X=1 echo hi > devlink`, `(echo hi) > devlink`). Read redirects never
+    /// enter it.
+    pub(crate) write_redirect_paths: HashSet<PathBuf>,
     /// P2's glob expansion on the call's resolver, for a glob the exact
     /// model has no reading of (a word with braces or a variable, a value
     /// read out of a flag): `dev`'s gate expanded those on disk too
@@ -2614,20 +2621,41 @@ struct UnitFacts<'a> {
 /// of=devlink`, `nohup dd of=devlink`), not those of another unit with the
 /// same effective argv. The exact model keys a unit it unwrapped only by its
 /// whole argv (`command_hooks`; round 13, finding 2). Redirect targets are
-/// not matched by argv (round 13, finding 1). The comparison and the
-/// lookup are charged; `None` once the budget is spent.
-fn lookup_argv<'u>(hooks: &Hooks<'_>, x: &'u Unit, m: &mut ComputeBudget) -> Option<&'u [String]> {
+/// not matched by argv (round 13, finding 1).
+///
+/// Round 14, finding 1: a unit `dev` unwraps whose whole argv the exact
+/// model has no unit for (P1 spelled a wrapper word otherwise: `"/usr/\
+/// bin/env" dd of=devlink`, a backslash-newline P1 keeps) falls back to the
+/// facts of the units P1 unwrapped, by their effective argv
+/// (`Hooks::wrapped_by_eff`), before `hooks.units` by its effective argv. A
+/// unit `dev` doesn't unwrap never reads that map. The `bool` is `true` for
+/// that map. The comparison and the lookups are charged; `None` once the
+/// budget is spent.
+fn lookup_argv<'u>(
+    hooks: &Hooks<'_>,
+    x: &'u Unit,
+    m: &mut ComputeBudget,
+) -> Option<(bool, &'u [String])> {
     if !x.seg.argv.is_empty() {
         // the comparison with `eff` and the lookup's hashing each read the
         // argv once
         if spent(m, strings_bytes(&x.seg.argv).saturating_mul(2)) {
             return None;
         }
-        if x.seg.argv != x.eff && hooks.units.contains_key(x.seg.argv.as_slice()) {
-            return Some(&x.seg.argv);
+        if x.seg.argv != x.eff {
+            if hooks.units.contains_key(x.seg.argv.as_slice()) {
+                return Some((false, &x.seg.argv));
+            }
+            // the fallback's hashing, charged first
+            if spent(m, strings_bytes(&x.eff) + 1) {
+                return None;
+            }
+            if hooks.wrapped_by_eff.contains_key(x.eff.as_slice()) {
+                return Some((true, &x.eff));
+            }
         }
     }
-    Some(&x.eff)
+    Some((false, &x.eff))
 }
 
 fn unit_facts<'a>(
@@ -2641,8 +2669,16 @@ fn unit_facts<'a>(
     // per occurrence (review 5, finding 1): how many of these units read
     // each argv, so the k-th of them takes the k-th exact unit when the
     // counts agree
-    // (counted per nesting level: review 6, finding 1)
-    let mut total: HashMap<(&[String], u8), usize> = HashMap::new();
+    // (counted per nesting level: review 6, finding 1; and per map, the
+    // wrapped units' fallback apart: round 14, finding 1)
+    let map = move |fallback: bool| -> &'a HashMap<Vec<String>, UnitHooks> {
+        if fallback {
+            &hooks.wrapped_by_eff
+        } else {
+            &hooks.units
+        }
+    };
+    let mut total: HashMap<(bool, &[String], u8), usize> = HashMap::new();
     if !hooks.units.is_empty() {
         if spent_alloc(m, units.len() * 48) {
             return None;
@@ -2651,13 +2687,13 @@ fn unit_facts<'a>(
             if spent(m, strings_bytes(&x.eff)) {
                 return None;
             }
-            let key = lookup_argv(hooks, x, m)?;
-            if hooks.units.contains_key(key) {
-                *total.entry((key, x.level)).or_default() += 1;
+            let (fallback, key) = lookup_argv(hooks, x, m)?;
+            if map(fallback).contains_key(key) {
+                *total.entry((fallback, key, x.level)).or_default() += 1;
             }
         }
     }
-    let mut seen: HashMap<(&[String], u8), usize> = HashMap::new();
+    let mut seen: HashMap<(bool, &[String], u8), usize> = HashMap::new();
     let mut out = Vec::with_capacity(units.len());
     // the facts of the closest `find` so far, for the `-exec` units `dev`
     // lists right after it (D-207)
@@ -2675,9 +2711,9 @@ fn unit_facts<'a>(
         let found = if hooks.units.is_empty() {
             None
         } else {
-            let argv = lookup_argv(hooks, x, m)?;
-            hooks.units.get(argv).and_then(|u| {
-                let key = (argv, x.level);
+            let (fallback, argv) = lookup_argv(hooks, x, m)?;
+            map(fallback).get(argv).and_then(|u| {
+                let key = (fallback, argv, x.level);
                 let n = seen.entry(key).or_default();
                 let k = *n;
                 *n += 1;

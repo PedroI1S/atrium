@@ -3150,3 +3150,47 @@ fn r13_f3_a_wrapper_word_is_not_an_operand() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 14 (Neon's review on d439d186)
+// ---------------------------------------------------------------------------
+
+/// Round 14, finding 1 (§1 step 2, D-204, D-207): a wrapped unit whose
+/// wrapper word P1 and `dev` spell differently still reads P2's facts. In
+/// `"/usr/\<newline>bin/env" …` the shell removes the backslash-newline
+/// inside double quotes and runs `/usr/bin/env`; P1 keeps it (and strips
+/// the wrapper by its last component, `env`), `dev` removes it, so the
+/// unit's whole argv differs and `dev` falls back to P1's facts by the
+/// effective argv. `proj/devlink` is `/dev/sda`; `proj/link` links to a
+/// folder outside the project holding `dir`.
+/// - `dd of=devlink`, `shred dev*` and `patch --output=devlink a.patch`
+///   write the device: HardDeny disk-wipe in every setting.
+/// - `rm -rf link/dir` deletes a folder outside the cwd: HardDeny
+///   recursive-delete-outside-cwd in every setting.
+#[test]
+fn r14_f1_a_wrapper_spelled_otherwise_keeps_p2s_facts() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    std::fs::write(p.join("a.patch"), "").unwrap();
+    std::fs::create_dir_all(t.home.join("outside/dir")).unwrap();
+    symlink(t.home.join("outside"), p.join("link")).unwrap();
+    let env = "\"/usr/\\\nbin/env\"";
+    let mut r = Report::default();
+    for cmd in [
+        "dd of=devlink",
+        "shred dev*",
+        "patch --output=devlink a.patch",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, &format!("{env} {cmd}"), "disk-wipe", &[]);
+    }
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        &format!("{env} rm -rf link/dir"),
+        "recursive-delete-outside-cwd",
+        &[],
+    );
+    r.finish();
+}
