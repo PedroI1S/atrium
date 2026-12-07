@@ -1444,12 +1444,11 @@ fn resolve_kv_hard_deny_aliases(
     // first record of a unit wins, as a linear `find` would. The same for
     // the last known cwds of units at an unknown one (D-206).
     budget.charge_alloc((unit_cwds.len() + unit_last_known_cwds.len()) * 48 + 128)?;
-    let mut cwd_of: std::collections::HashMap<UnitIndex, (&[u8], &[u8])> =
-        std::collections::HashMap::with_capacity(unit_cwds.len());
+    let mut cwd_of: UnitCwdMap<'_> = std::collections::HashMap::with_capacity(unit_cwds.len());
     for (unit, c, w) in unit_cwds {
         cwd_of.entry(*unit).or_insert((c.as_slice(), w.as_slice()));
     }
-    let mut last_known_of: std::collections::HashMap<UnitIndex, (&[u8], &[u8])> =
+    let mut last_known_of: UnitCwdMap<'_> =
         std::collections::HashMap::with_capacity(unit_last_known_cwds.len());
     for (unit, c, w) in unit_last_known_cwds {
         last_known_of
@@ -1625,6 +1624,10 @@ fn resolve_kv_hard_deny_aliases(
     Ok(())
 }
 
+/// Each unit's cwd as `(real, written)`, by unit
+/// (`resolve_kv_hard_deny_aliases`).
+type UnitCwdMap<'a> = std::collections::HashMap<UnitIndex, (&'a [u8], &'a [u8])>;
+
 /// The value of the literal `key=value` operand `w` (argv word `argv_index`
 /// of unit `u`, its first `=` at `eq`), resolved at the unit's cwd and kept
 /// in `sink` (`resolve_kv_hard_deny_aliases`).
@@ -1635,10 +1638,7 @@ fn literal_kv(
     argv_index: usize,
     eq: usize,
     access: AccessMode,
-    cwds: (
-        &std::collections::HashMap<UnitIndex, (&[u8], &[u8])>,
-        &std::collections::HashMap<UnitIndex, (&[u8], &[u8])>,
-    ),
+    cwds: (&UnitCwdMap<'_>, &UnitCwdMap<'_>),
     start_cwd: &[u8],
     sink: &mut KvSink<'_>,
     budget: &mut ComputeBudget,
