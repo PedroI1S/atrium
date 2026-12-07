@@ -1249,3 +1249,103 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordin
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev` (D-207 adds one lexical resolution per relative word per P2 cwd, and a scan of each glob's matches).
 
 Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
+
+## Round 10 rework
+
+Neon's round 10 review (on `2dbdfcbd`) has 5 findings: 3 blockers, 1 major, 1 minor. All five are fixed here under D-120. Each fix is minimal, charged and tested. There is no contract change.
+
+### Finding 1 (blocker): a bare output redirect to a device
+
+**What changed:**
+- **`dev/deny.rs`, `Ctx::check`:** the output-redirect device check now runs before the early exit `let Some(first) = eff.first() else { continue }`. So a unit with no command word is checked too: `> devlink`, `>> devlink`, `2> devlink`, `exec > devlink`, `> /dev/sda`.
+  - Each redirect target is checked once, through a charged `HashSet`.
+- **`evaluate.rs`, `command_hooks`:** a redirect target's canonical path also goes to `hooks.by_word` under its spelling, deduped, with the scan charged.
+  - The reason is `exec > devlink`: `dev` unwraps it to an empty argv while P1 keeps `exec`, so that unit's facts can't be found by argv.
+  - `by_word` is read only for a word that isn't in the unit's argv, and only by the device and delete checks, so it can only add hard denies.
+
+**Tests (`m1_gate_bypasses.rs`, fixture `r10_world` = `r9_world` + `null_link` → `/dev/null`):**
+- `r10_f1_a_bare_output_redirect_to_a_device_is_disk_wipe`: the five lines above, plus `pwd || cd sub; > devlink`, expect `disk-wipe` in every setting (`d206_hard_rows`).
+- `r10_f1_no_false_blocks_from_bare_redirects`: `> out.txt`, `> /dev/null` and `> null_link` expect Allow under `home_any` and `full_access`.
+
+### Finding 2 (blocker): globbed `key=value` / `--flag=value` operands
+
+**What changed (`evaluate.rs`):**
+- `resolve_kv_hard_deny_aliases` now takes `(&targets, &last_known_targets)`. It builds one charged index of P2's established glob matches by `(unit, argv index)`: `ExpandedFrom { source: Operand, variant_only: false }` with a written spelling.
+- For an operand word with an unquoted glob, it takes each match's spelling relative to the written cwd it was expanded at: the unit's cwd, or its last known cwd. It skips the no-match fallback, which is the word itself.
+- It splits that spelling at its first `=`. When the key and the value are both non-empty, it resolves the value literally (`Word::derived`, `~` literal) at that cwd.
+- The value then goes through the same keeping as a literal value:
+  - the hard-deny and doubt records (only HardDenyHit at the last known cwd or after exhaustion);
+  - `value_paths`, which reaches `dev` through `value_hooks`, so `dd`'s `of=` check and `writes_device` see `/dev/sda`;
+  - `value_targets` (not at the last known cwd).
+- That keeping logic moved unchanged into `KvSink::record`, which both paths share.
+
+**Tests:**
+- `r10_f2_globbed_key_value_operands_read_their_matches_values` (every setting, plus a prefix rule):
+  - `dd of=dev*` and `pwd || cd sub; dd of=dev*` with `proj/of=devlink` → `disk-wipe`;
+  - `patch --output=dev* a.patch` with `proj/--output=devlink` → `disk-wipe`;
+  - `env cd other && dd if=l*` with `proj/if=link` and `proj/link` → key → `credential-read`.
+- `r10_f2_no_false_block_from_an_ordinary_globbed_value`: `dd if=a* of=out` (match `if=a1`, `a1` ordinary) → Ask in Home, Allow under `home_any` and `full_access`.
+
+### Finding 3 (blocker, §8): dedupe and charge `dev`'s new inputs
+
+**What changed (`dev/deny.rs`, `evaluate.rs`):**
+- **`UnitPaths`:**
+  - `cwds` is now a `BTreeSet<PathBuf>`, and `redirects` a `BTreeMap<String, BTreeSet<PathBuf>>` (`add_redirect`).
+  - Both are deduped on insert and in `merge`, so the merged facts of 241 units hold one cwd.
+- **`target_paths`:**
+  - Every growth of the canonical list is charged.
+  - The redirect lookup is one map lookup per fact set, with `word.len() + 1` charged first.
+  - The cwds loop iterates without collecting, and charges each cwd and each push before it.
+  - `./{word}` is built once.
+- **`match_paths`** iterates the hooks without collecting them. `word_hooks` and `value_hooks` now return `impl Iterator + use<'s>`, so the iterator doesn't hold the budget.
+- **`Ctx::check`** dedupes the device-check words with charged sets: `dd`'s `of=` values, and one set shared by `shred`/`wipefs`/`blkdiscard` and `is_known_writer` (`any_writes_device`). Redirect targets are deduped too (finding 1).
+
+**Test, `r10_f3_repeated_redirects_globs_and_merged_cwds_stay_linear`** (every setting):
+- `echo` + 500 × ` > aaaaaaaaaaaaaaaaaaaa` + ` > devlink` → `disk-wipe`;
+- the same with `; sudo id` → `privilege-escalation`;
+- `shred` + 350 × ` a*` + ` devlink` (10 files `a0`..`a9`) → `disk-wipe`;
+- `tee` + 350 × ` a*` + `; sudo id` → `privilege-escalation`;
+- `sh -c 'rm -rf <100 a>' _ x; ` + 240 × `sh -c 'rm -rf <100 a>'; ` + `sudo id` → `privilege-escalation`.
+
+### Finding 4 (major): `find -exec` commands read `find`'s glob matches
+
+**What changed:** `unit_facts` tracks the index of the closest `find` unit, and stores it as `UnitFacts::exec_find` on a derived `-exec` unit. `match_paths` also reads that `find`'s word hooks.
+
+**Test, `r10_f4_find_exec_commands_read_finds_glob_matches`** (every setting, plus a `find` prefix rule):
+- `find vic*/dir -exec rm -rf {} +`, `pwd || cd sub; find vic*/dir -exec rm -rf {} +` and `find . -exec rm -rf vic*/dir \;` → `recursive-delete-outside-cwd`;
+- `find . -exec shred dev* \;` → `disk-wipe`.
+
+### Finding 5 (minor): test cleanup
+
+- **`m1_52_r9_f3_*` (P2):** the vacuous `/h/u` half and its wrong comment are gone. The test keeps the `/h/u/proj` half:
+  - `cd nope; rg -L x` → credential-read;
+  - `cd nope; rg -L x clean` → no hard deny, which shows the project wasn't walked.
+- **`r9_f3_an_implicit_root_*` (gate):** `pwd || cd sub; rg -L x clean` and `pwd || cd sub; rg x` now use `b3_unread_rows`, the exact §2 rows: AskUnread in Home and under a `cd` rule, Allow under `home_any` and `full_access`. `Want::NotHard` is removed.
+
+### Outside the M1-52 suites
+
+No expectation changed. I searched by reading for:
+- bare redirects to devices: the only ones are `> out.txt`, `> /dev/null` and `>> out.log`, all ordinary;
+- globbed `=` operands: the ones found are quoted (`--include='*.rs'`, `--filename-pattern='*.rs'`), so P2 doesn't expand them;
+- `find -exec` lines whose `-exec` command reads a glob of the `find`.
+
+### Least certain predictions
+
+- **`exec > devlink`:** depends on P2 resolving the redirect of P1's `exec` unit to `/dev/sda`, and on `dev`'s unwrapped unit keeping the redirect in `seg.redirects`.
+- **`patch --output=dev*`:** depends on P2 expanding the whole word `--output=dev*` as a `Path` operand (`patch` is an unknown tool: every operand is `Path`). It also depends on `dev` treating `patch` as a known writer, as round 1 finding 4's `patch --output=link` did.
+- **`find . -exec rm -rf vic*/dir \;` and `find . -exec shred dev* \;`:** these need P2 to expand the `-exec` words as `find`'s path operands, as Neon describes. If P3 gives them a non-path role, they have no matches.
+- **The three finding 3 lines:** whether any other per-use or per-word pass in `dev` (the `a.uses` loop, `use_index` paths) still grows quadratically on 350 `a*` or 500 redirects. I deduped only the paths Neon named.
+- **The 241-unit `sh -c` line:** whether the merged `WordHook`s (already charged, round 6) still fit the budget.
+- **`> null_link` under `home_any`:** a write through a link to `/dev/null`. I expect Allow, as for `echo hi > out.txt`.
+
+### For the verification task (round 10)
+
+```
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+Run here: `cargo fmt --all` and `cargo check -p atrium-core --tests` (shared target dir), clean.
