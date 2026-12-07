@@ -1156,13 +1156,23 @@ fn command_hooks(
         if is_match {
             h.matches.push(p);
         } else {
-            if budget
-                .charge_alloc(s.len() + p.as_os_str().len() + 64)
-                .is_err()
-            {
+            // by spelling for the call, each path once (round 10
+            // verification: 240 units of one argv made 240 copies); the
+            // scan is charged first, and a copy only when it is new
+            let seen = hooks.by_word.get(s).map_or(0, Vec::len);
+            if budget.charge(seen as u64 + 1).is_err() {
                 return hooks;
             }
-            hooks.by_word.entry(s.clone()).or_default().push(p.clone());
+            let fresh = !hooks.by_word.get(s).is_some_and(|v| v.contains(&p));
+            if fresh {
+                if budget
+                    .charge_alloc(s.len() + p.as_os_str().len() + 64)
+                    .is_err()
+                {
+                    return hooks;
+                }
+                hooks.by_word.entry(s.clone()).or_default().push(p.clone());
+            }
             h.canonical.push(p);
         }
     }
@@ -1185,27 +1195,26 @@ fn command_hooks(
         h.value_canonical.push(p);
     }
     // per occurrence, in source order at each nesting depth (review 5,
-    // finding 1; review 6, finding 1); the merge a `dev` unit falls back to
-    // is charged as two deep copies of the words (the copy, and its growth
-    // as later units merge in), paths included (review 6, finding 7), and a
-    // third for the sets that keep each merged path once, whose hashing is
-    // charged as a second read (round 10 verification)
+    // finding 1; review 6, finding 1). The words and facts move in; the
+    // merge a `dev` unit falls back to is charged by `push_with` as it is
+    // made: the first unit of an argv is copied, a later one adds only its
+    // new paths (review 6, finding 7; round 10 verification: 240 units of
+    // one argv no longer pay for 240 copies). The argv's key, hashed, is
+    // charged here.
     for (((argv, words), depth), paths) in built.into_iter().zip(depths).zip(unit_paths) {
-        let bytes: usize =
-            words.iter().map(dev::WordHook::deep_bytes).sum::<usize>() + paths.deep_bytes();
-        if budget.charge(bytes.saturating_mul(2) as u64).is_err()
-            // (and the unit's slot in the by-depth index)
-            || budget
-                .charge_alloc(bytes.saturating_mul(3).saturating_add(64))
-                .is_err()
+        let key: usize = argv.iter().map(|s| s.len() + 1).sum();
+        if budget
+            .charge(key as u64 + 1)
+            .and_then(|()| budget.charge_alloc(64))
+            .is_err()
+            || !hooks
+                .units
+                .entry(argv)
+                .or_default()
+                .push_with(depth, words, paths, budget)
         {
             return hooks;
         }
-        hooks
-            .units
-            .entry(argv)
-            .or_default()
-            .push_with(depth, words, paths);
     }
     hooks
 }

@@ -1332,6 +1332,16 @@ Neon's round 10 review (on `2dbdfcbd`) has 5 findings: 3 blockers, 1 major, 1 mi
   - Fix: `merge` now adds each path once, through per-word sets (`UnitHooks::merged_seen`).
   - `command_hooks` now charges each unit's words three times for allocation (the copy, the growth, and the sets) and twice for compute (the copy and the hashing).
 - I found nothing quadratic in P2 or `command_hooks` for these lines by reading. P2 resolves each `a*` operand on its own (3,500 targets, linear), and `command_hooks` is linear in targets.
+- **Second verification (the coordinator measured with probes): the allocation budget runs out, not compute.**
+  - **`shred`/`tee` lines:** P2 used about 7.1 MB building 3,500 match targets for 350 identical `a*` (about 2 KB each).
+    - Fix (`paths/command.rs`): a glob operand identical to an earlier one of the same unit is expanded once. Identical means same `Word` (bytes, quoting, `tilde_literal`), role, access, and `mv` destination reading; the cwd is the unit's.
+    - The repeat adds no targets or records: the first one's records stand for both, so no hit is lost. Its part stays in `unit_target_parts`, so writer-taint Unreads still cover it. The key is charged first.
+    - In `dev`, a repeat's hook has no matches. `match_paths` and `value_hooks` take the union over every argv word with that text, so they still see the first one's.
+  - **`sh -c` line:** `command_hooks` used about 1.7 MB on 482 small units. It charged every unit three deep copies of its words for the merge, whether or not anything was copied.
+    - Fix: `UnitHooks::push_with` now takes the budget and charges what it copies. The first unit of an argv is copied into `merged` with its path sets. A later unit pays only for hashing its paths, plus the copies of paths new to the merge (`WordHook::merge`, `UnitPaths::merge`).
+    - `command_hooks` now charges only each argv key's hashing and its map slot.
+    - Operand canonicals in `hooks.by_word` are now kept once per spelling, with a charged scan, as redirect canonicals already were.
+  - **Not done:** the per-unit cwd copies in `UnitPaths` (about 110 B per unit) are not interned. They are proportional to the unit, and the measured cost was the merge charge.
 
 ### Outside the M1-52 suites
 

@@ -571,6 +571,10 @@ fn exec_unit_sequence(
         // destination, unless a `-t` / `--target-directory` form names it,
         // in which case every path operand may be a source (round-3 finding 8).
         let mv_destination = mv_destination_operand(unit, eff);
+        // the glob operands of this unit expanded so far (round 10
+        // verification)
+        let mut seen_globs: std::collections::HashSet<(&Word, OperandRole, AccessMode, bool)> =
+            std::collections::HashSet::new();
 
         // Resolve operands according to ToolEffects roles & access modes.
         for (argv_index, word) in unit.argv.iter().enumerate() {
@@ -642,6 +646,29 @@ fn exec_unit_sequence(
                 eff.is_some_and(|e| e.reads_recursively) && is_recursive_root_role(role);
             if is_rec_root {
                 saw_explicit_recursive_root = true;
+            }
+
+            // A glob operand identical to an earlier one of this unit (the
+            // same word, bytes and quoting, role, access and destination
+            // reading; the cwd is the unit's) expands to the same matches
+            // with the same records: it is expanded once, and the repeat
+            // adds nothing (round 10 verification: `shred a* a* …` made
+            // 350 × 10 match targets, about 7 MB). The first's records
+            // stand for both, so no hit is lost. The word's hashing and the
+            // set's growth are charged first.
+            if word.has_unquoted_glob() {
+                if let Err(err) = ctx
+                    .budget
+                    .charge(2 * word.len() as u64 + 1)
+                    .and_then(|()| ctx.budget.charge_alloc(64))
+                {
+                    ctx.exhausted_err = Some((PartId::WholeCall, err));
+                    return;
+                }
+                let key = (word, role, access, Some(argv_index) == mv_destination);
+                if !seen_globs.insert(key) {
+                    continue;
+                }
             }
 
             let (cur_cwd, cur_written): (&[u8], &[u8]) = match &cwd_state {

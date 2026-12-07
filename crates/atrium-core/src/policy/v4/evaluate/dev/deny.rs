@@ -199,15 +199,48 @@ impl UnitPaths {
     }
 
     /// The union of two units' facts (`UnitHooks::merged_paths`), each cwd
-    /// and redirect path once (round 10, finding 3).
-    fn merge(&mut self, other: &UnitPaths) {
-        self.cwds.extend(other.cwds.iter().cloned());
-        for (s, ps) in &other.redirects {
-            self.redirects
-                .entry(s.clone())
-                .or_default()
-                .extend(ps.iter().cloned());
+    /// and redirect path once (round 10, finding 3). Each lookup is
+    /// charged, and only what is new is copied, charged first (round 10
+    /// verification). `true` once the budget is spent.
+    fn merge(&mut self, other: &UnitPaths, m: &mut ComputeBudget) -> bool {
+        let path = |p: &PathBuf| p.as_os_str().len() + std::mem::size_of::<PathBuf>() + 32;
+        for c in &other.cwds {
+            if spent(m, c.as_os_str().len() + 1) {
+                return true;
+            }
+            if !self.cwds.contains(c) {
+                if spent_alloc(m, path(c)) {
+                    return true;
+                }
+                self.cwds.insert(c.clone());
+            }
         }
+        for (s, ps) in &other.redirects {
+            if spent(m, s.len() + 1) {
+                return true;
+            }
+            if !self.redirects.contains_key(s) {
+                if spent_alloc(m, s.len() + std::mem::size_of::<String>() + 64) {
+                    return true;
+                }
+                self.redirects.insert(s.clone(), BTreeSet::new());
+            }
+            let Some(into) = self.redirects.get_mut(s) else {
+                continue;
+            };
+            for p in ps {
+                if spent(m, p.as_os_str().len() + 1) {
+                    return true;
+                }
+                if !into.contains(p) {
+                    if spent_alloc(m, path(p)) {
+                        return true;
+                    }
+                    into.insert(p.clone());
+                }
+            }
+        }
+        false
     }
 }
 
@@ -236,18 +269,40 @@ pub(crate) struct UnitHooks {
 }
 
 impl UnitHooks {
-    /// Adds one exact unit's words, with no unit facts.
+    /// Adds one exact unit's words, with no unit facts (tests).
     pub(crate) fn push(&mut self, depth: u8, words: Vec<WordHook>) {
-        self.push_with(depth, words, UnitPaths::default());
+        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+        self.push_with(depth, words, UnitPaths::default(), &mut m);
     }
 
-    /// Adds one exact unit's words and unit facts. The caller charges
-    /// [`WordHook::deep_bytes`] three times for each word, and
-    /// [`UnitPaths::deep_bytes`] three times, first: one copy into
-    /// `merged`, its growth when later units merge in, and the sets that
-    /// keep each merged path once (round 10 verification).
-    pub(crate) fn push_with(&mut self, depth: u8, words: Vec<WordHook>, paths: UnitPaths) {
+    /// Adds one exact unit's words and unit facts, which the caller made
+    /// and charged; they move in. What is copied here is charged first
+    /// (round 10 verification): the first unit of an argv is copied into
+    /// `merged` (with its path sets), and a later one adds only the paths
+    /// that are new to the merge, so 240 units with one argv cost their own
+    /// words, not 240 copies of the merge. `false` once the budget is
+    /// spent: nothing more is added.
+    pub(crate) fn push_with(
+        &mut self,
+        depth: u8,
+        words: Vec<WordHook>,
+        paths: UnitPaths,
+        m: &mut ComputeBudget,
+    ) -> bool {
+        // the slots in `each` and the by-depth index
+        if spent_alloc(
+            m,
+            std::mem::size_of::<(u8, Vec<WordHook>, UnitPaths)>() + 16,
+        ) {
+            return false;
+        }
         if self.each.is_empty() {
+            // the copy into `merged`, and its path sets (hashed: a second
+            // read)
+            let bytes = words.iter().map(WordHook::deep_bytes).sum::<usize>() + paths.deep_bytes();
+            if spent(m, bytes) || spent_alloc(m, bytes.saturating_mul(2)) {
+                return false;
+            }
             self.merged_seen = words.iter().map(WordHook::path_sets).collect();
             self.merged = words.clone();
             self.merged_paths = paths.clone();
@@ -258,15 +313,20 @@ impl UnitHooks {
                 .zip(self.merged_seen.iter_mut())
                 .zip(&words)
             {
-                h.merge(w, seen);
+                if h.merge(w, seen, m) {
+                    return false;
+                }
             }
-            self.merged_paths.merge(&paths);
+            if self.merged_paths.merge(&paths, m) {
+                return false;
+            }
         }
         self.by_depth
             .entry(depth)
             .or_default()
             .push(self.each.len());
         self.each.push((depth, words, paths));
+        true
     }
 
     /// The words and unit facts of the k-th unit at nesting `depth`, when
@@ -651,24 +711,50 @@ impl WordHook {
     /// literal one), and the paths are the union, each path once (`seen`
     /// holds those of `self`'s three lists: round 10 verification, 240
     /// units with the same argv merged one path 240 times).
-    pub(crate) fn merge(&mut self, other: &WordHook, seen: &mut [HashSet<PathBuf>; 3]) {
+    /// Each lookup is charged, and a new path's two copies (list and set)
+    /// before they are made. `true` once the budget is spent.
+    pub(crate) fn merge(
+        &mut self,
+        other: &WordHook,
+        seen: &mut [HashSet<PathBuf>; 3],
+        m: &mut ComputeBudget,
+    ) -> bool {
+        if spent(m, self.quoted.len() + 1) {
+            return true;
+        }
         self.non_path &= other.non_path;
         if self.quoted != other.quoted {
             self.quoted.clear();
         }
-        let union = |into: &mut Vec<PathBuf>, from: &[PathBuf], seen: &mut HashSet<PathBuf>| {
+        let union = |into: &mut Vec<PathBuf>,
+                     from: &[PathBuf],
+                     seen: &mut HashSet<PathBuf>,
+                     m: &mut ComputeBudget| {
             for p in from {
-                if seen.insert(p.clone()) {
+                let n = p.as_os_str().len();
+                if spent(m, n + 1) {
+                    return true;
+                }
+                if !seen.contains(p) {
+                    if spent_alloc(m, 2 * (n + std::mem::size_of::<PathBuf>()) + 16) {
+                        return true;
+                    }
+                    seen.insert(p.clone());
                     into.push(p.clone());
                 }
             }
+            false
         };
         let [c, mt, v] = seen;
-        union(&mut self.canonical, &other.canonical, c);
-        union(&mut self.matches, &other.matches, mt);
-        union(&mut self.value_canonical, &other.value_canonical, v);
+        if union(&mut self.canonical, &other.canonical, c, m)
+            || union(&mut self.matches, &other.matches, mt, m)
+            || union(&mut self.value_canonical, &other.value_canonical, v, m)
+        {
+            return true;
+        }
         self.expanded &= other.expanded;
         self.tilde_literal &= other.tilde_literal;
+        false
     }
 
     /// The paths of the three lists as sets, for `merge`.
