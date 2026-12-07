@@ -31,7 +31,7 @@ Managed by \`scripts/handoff\`. Don't edit by hand.
 state: $1
 driver: $2
 since: $now
-machine: $(hostname -s)
+machine: $(hostname -s 2>/dev/null || uname -n)
 EOF
 }
 
@@ -64,6 +64,13 @@ case "${1:-status}" in
     git push -q origin "$branch" "shift/$stamp-$slug"
 
     echo "You're driving now ($me). Before anything else:"
+    config="docs/agents/drivers/$(printf '%s' "${me%% *}" | sed 's/./\U&/').md"
+    echo
+    if [[ -f "$config" ]]; then
+      echo "== Orchestrator: read $config in full now (your workspace config; CLAUDE.md)"
+    else
+      echo "== No driver config at $config: create it (copy docs/agents/drivers/Pedro.md) before starting work"
+    fi
     log="$(latest_log)"
     if [[ -n "$log" ]]; then
       echo

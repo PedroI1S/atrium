@@ -33,7 +33,7 @@ scripts/handoff start
    - the status board,
    - the in-flight `agent/*` branches.
 
-Then open Claude Code in the repo. `CLAUDE.md` tells the orchestrator what to read first.
+Then open Claude Code in the repo. `CLAUDE.md` tells the orchestrator what to read first: **the active driver's config, `docs/agents/drivers/<Name>.md`, read in full every time the baton is taken.** It holds that driver's orchestrator rules and workspace limits (subagents, builds).
 
 ## Ending a shift (checklist)
 

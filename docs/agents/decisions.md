@@ -1416,3 +1416,14 @@ Both review the same snapshot, `dev` @ `c65f6d9a` (code identical to `d3864400`;
 **Decided by Pedro (driver), "Separate task".** `grep '~/.npmrc' f` is HardDeny credential-read on `dev` before M1-52, at `56d5783a` and on M1-52's head. Under §6 and §11 item 9, a pattern operand is not a candidate path, so this is a false block. It predates M1-52 and errs toward blocking.
 
 **Follow-up:** a separate task after M1 makes pattern operands that spell `~/…` stop counting as credential paths.
+
+## D-211 — 2026-12-07 — rodrigo: per-driver config files; higher limits on rodrigo's workspace
+
+**Decided by rodrigo (driver).** rodrigo moved to a WSL2 machine (Ryzen 9 9900X3D, 24 threads, 72 GB for WSL). Each driver now has a config file, `docs/agents/drivers/Pedro.md` and `docs/agents/drivers/Rodrigo.md`, that the orchestrator **must read in full every time the baton is taken** (`CLAUDE.md` step 2; `scripts/handoff start` prints the path). Both start as a copy of `CLAUDE.md`'s orchestrator rules; `CLAUDE.md` now only routes to them. Pedro's file is unchanged in substance, for Pedro to fill in its *Workspace* section.
+
+**On rodrigo's workspace only** (`Rodrigo.md` → *Workspace*):
+- PLAN §8.4's concurrency table is doubled: **≤ 12 implementers at once** (Astra 2, Argon 4, Sol 6, Sonnet/Opus 6, Hydrogen/Neon 8).
+- **D-123 is relaxed:** workers may build and test their own crate; up to **3 full Definition of Done runs at once**, `CARGO_BUILD_JOBS=8` each.
+- Codex workers need `cargo fetch` and `pnpm install` run on the host first (their sandbox can't write `~/.cargo` or the pnpm store).
+
+D-120 (task gate at 100%) and every other rule stand. Also: `scripts/handoff` falls back to `uname -n` where `hostname` is missing (the machine field was empty on this WSL).
