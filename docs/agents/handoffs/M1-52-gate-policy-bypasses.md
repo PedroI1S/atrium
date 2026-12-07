@@ -1619,6 +1619,22 @@ No expectation outside the M1-52 suites was changed.
    - `dev`'s `base` must also read `rm` as the command, as Neon describes.
 5. **Wrapped units whose `seg.argv` text differs from P1's full argv.** These now find no P1 facts at all, because the stripped key is gone. Redirects no longer depend on the match, but word facts do.
 
+### Fixed after verification (round 13)
+
+Verification on the merge with `dev` (`162067c3`): 1336 passed, 1 failed. In `r13_f1`, the row `command echo hi < f; cd sub && echo hi > f` gave Deny(disk-wipe) in every setting where Ask / Allow / Allow was expected.
+
+**Cause (case (a): P2 doesn't follow the `cd`).** No code changed; only the test expectation did.
+- `echo` is an unknown tool. P0's table lists it as `unknown_tool("echo", …, "unknown-tool treatment (§4)")` in `policy/tools.rs`, so `unit_is_possible_writer` marks the unit a possible writer. §5 "Writers" says: "the tool is unknown".
+- In `exec_unit_sequence`, that sets `earlier_cd_writer`, so `may_follow` is false for `cd sub`.
+  - The contract's reading: after a possible writer, every later unit's paths are Unread (§5), the `cd` target included. The model can't know the `cd` succeeds, so it is "any other `cd`" (§5, D-201).
+- The cwd of `echo hi > f` is unknown, and D-206 resolves `> f` at the last known cwd, the project, where it is `/dev/sda`. That write enters `write_redirect_paths`, and "a hard-deny hit there stays HardDeny in every setting" (D-206).
+- `command` plays no part: P1 strips it, and the classification is on `echo`. P1 doesn't read the unit as Unread, and `sets_state` and the mover check don't apply.
+- `cat < f; cd sub && echo hi > f` stays Clear, because `cat` is a known non-writer.
+
+**Change.** The row moves to `d206_hard_rows` (HardDeny disk-wipe in every setting), with the rule cited in the test's doc. This is the false block D-206 accepts.
+- Neon named Clear for this line in round 13 because round 12's merged facts made it fail differently. Even without the D-206 hit, §5 would give its Unread rows, not Clear.
+- `r13_f2`'s doc now points to it.
+
 ### For the verification task (round 13)
 
 ```

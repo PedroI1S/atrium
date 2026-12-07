@@ -3062,11 +3062,22 @@ fn r12_f3_a_repeat_reads_the_first_recorded_operand() {
 /// substitution). `proj/f` is `/dev/sda` and `proj/sub/f` is ordinary. Each
 /// line opens `proj/f` for writing: HardDeny disk-wipe in every setting.
 ///
-/// A read redirect never counts: `cat < f` and `command echo hi < f` only
-/// read the device, and after `cd sub` the write goes to the ordinary
-/// `proj/sub/f`. Clear: Ask in Home (a write), Allow under the Any rule and
-/// FullAccess (§2). (`cat < f; cd sub && > f` stays HardDeny under D-206:
-/// `r11_f3`.)
+/// A read redirect never counts: `cat < f` only reads the device, and after
+/// `cd sub` the write goes to the ordinary `proj/sub/f`. Clear: Ask in Home
+/// (a write), Allow under the Any rule and FullAccess (§2). (`cat < f; cd
+/// sub && > f` stays HardDeny under D-206: `r11_f3`.)
+///
+/// `command echo hi < f; cd sub && echo hi > f` is not Clear: `echo` is an
+/// unknown tool (§6's table: "unknown-tool treatment (§4)"), so the unit is
+/// a possible writer (§5 "Writers": "the tool is unknown"), and the paths
+/// of every unit after it are Unread (§5), `cd sub`'s target included. The
+/// model doesn't know that `cd` succeeds, so it is "any other `cd`" (§5,
+/// D-201): the cwd of `echo hi > f` is unknown, and D-206 also resolves `f`
+/// at the last known cwd, the project, where it is `/dev/sda`; "a hard-deny
+/// hit there stays HardDeny in every setting". `command` plays no part
+/// (`echo hi < f; cd …` reads the same). HardDeny disk-wipe in every
+/// setting, the false block D-206 accepts, not the Clear rows the round 13
+/// review named (it read `echo` as a known reader).
 #[test]
 fn r13_f1_a_write_redirect_to_a_device_is_the_calls() {
     let t = Tmp::new();
@@ -3082,15 +3093,11 @@ fn r13_f1_a_write_redirect_to_a_device_is_the_calls() {
         "X=1 > f",
         "(echo hi) > f",
         "echo $(true) > f",
+        "command echo hi < f; cd sub && echo hi > f",
     ] {
         d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[]);
     }
-    for line in [
-        "cat < f; cd sub && echo hi > f",
-        "command echo hi < f; cd sub && echo hi > f",
-    ] {
-        r11_clear_rows(&mut r, &t, &p, line);
-    }
+    r11_clear_rows(&mut r, &t, &p, "cat < f; cd sub && echo hi > f");
     r.finish();
 }
 
@@ -3098,7 +3105,7 @@ fn r13_f1_a_write_redirect_to_a_device_is_the_calls() {
 /// with the same effective argv each read their own facts, not a merge of
 /// both. Clear: Ask in Home, Allow under the Any rule and FullAccess.
 /// - `command echo hi < f; cd sub && echo hi > f` (`r13_f1`'s fixture) is
-///   in `r13_f1`.
+///   in `r13_f1`: HardDeny there under §5 and D-206, not from a merge.
 /// - `cat ~/'.npmr*'; command cat ~/.npmr'*'`: both read the literal name
 ///   `$HOME/.npmr*` (the `*` is quoted: no glob), which is no protected
 ///   name.
