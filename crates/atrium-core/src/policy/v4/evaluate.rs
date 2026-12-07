@@ -1156,35 +1156,9 @@ fn command_hooks(
             h.matches.push(p);
         } else {
             // by spelling for the call, each path once (round 10
-            // verification: 240 units of one argv made 240 copies), in a
-            // set: the key's and the path's hashing charged before the
-            // lookup, and a copy only when it is new (round 11, finding 5)
-            if budget
-                .charge((s.len() + p.as_os_str().len()) as u64 + 1)
-                .is_err()
-            {
+            // verification: 240 units of one argv made 240 copies)
+            if by_word_insert(&mut hooks.by_word, s, &p, budget).is_err() {
                 return hooks;
-            }
-            match hooks.by_word.get_mut(s.as_str()) {
-                Some(set) => {
-                    if !set.contains(&p) {
-                        if budget.charge_alloc(p.as_os_str().len() + 64).is_err() {
-                            return hooks;
-                        }
-                        set.insert(p.clone());
-                    }
-                }
-                None => {
-                    if budget
-                        .charge_alloc(s.len() + p.as_os_str().len() + 128)
-                        .is_err()
-                    {
-                        return hooks;
-                    }
-                    hooks
-                        .by_word
-                        .insert(s.clone(), std::iter::once(p.clone()).collect());
-                }
             }
             h.canonical.push(p);
         }
@@ -1282,6 +1256,33 @@ fn command_hooks(
         }
     }
     hooks
+}
+
+/// Adds P2's canonical path `p` of operand spelling `s` to the call's
+/// `Hooks::by_word`, once: a set per spelling, the key's and the path's
+/// hashing charged before the lookup, and a copy (with its allocation) only
+/// when the path or the key is new (round 11, finding 5: a scan of every
+/// earlier path per insert was quadratic in the paths of one spelling).
+fn by_word_insert(
+    by_word: &mut HashMap<String, HashSet<std::path::PathBuf>>,
+    s: &str,
+    p: &std::path::Path,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    budget.charge((s.len() + p.as_os_str().len()) as u64 + 1)?;
+    match by_word.get_mut(s) {
+        Some(set) => {
+            if !set.contains(p) {
+                budget.charge_alloc(p.as_os_str().len() + 64)?;
+                set.insert(p.to_path_buf());
+            }
+        }
+        None => {
+            budget.charge_alloc(s.len() + p.as_os_str().len() + 128)?;
+            by_word.insert(s.to_string(), std::iter::once(p.to_path_buf()).collect());
+        }
+    }
+    Ok(())
 }
 
 /// P2's glob expansion on the call's resolver and caps, for the best-effort

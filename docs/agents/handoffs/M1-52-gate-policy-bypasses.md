@@ -1394,7 +1394,7 @@ Neon's round 11 review (on `33aeef01`): 1 blocker and 4 majors, all fixed (D-120
 - **Fix: removed.** Redirect canonicals now go only to their own unit's `UnitPaths::redirects`.
 - **How `exec > devlink` still finds its facts:** `dev` unwraps that unit to an empty `eff` while its `seg.argv` (`exec`, `command`, `time`) is not empty. The new `lookup_argv` looks such a unit up by its whole argv when the exact model has a unit for it, so it gets its own `UnitPaths`. It is used for both the per-level count and the lookup.
 - **The redirect device check** now calls `is_device_in(…, call_wide = false)`. It reads the unit's own words, its redirects, its cwds and `dev`'s own resolution, never `by_word`. `by_word` is still read for other targets that aren't a word of their unit (`find … -exec rm -rf {} +`).
-- **Tests:** `r11_f3_a_redirect_reads_only_its_own_units_paths` (Clear rows; `exec > f` disk-wipe). `r10_f1` is unchanged.
+- **Tests:** `r11_f3_a_redirect_reads_only_its_own_units_paths` (Clear rows; `exec > f` disk-wipe; the bare `> f` line is disk-wipe by D-206, see "Fixed after verification"). `r10_f1` is unchanged.
 
 ### Finding 5 (major, §8): `by_word` dedupe and uncharged scans
 
@@ -1403,7 +1403,7 @@ Neon's round 11 review (on `33aeef01`): 1 blocker and 4 majors, all fixed (D-120
 - **`paths/command.rs`:** I charge `word.len() + 1` before `has_unquoted_glob()`, and the answer (`globbed`) is reused for the expansion branch instead of a second scan.
 - **`resolve_kv_hard_deny_aliases`:** one charge covers the `=` scan and the glob test (`2 × len + 1`). The `Word::derived` copy of a match's value is charged for compute (`2 × len + 1`) as well as for allocation.
 - **Redirect facts:** the map and set nodes are charged for allocation when new. The spelling and path were already charged as they were made.
-- **Test:** `r11_f5_many_paths_for_one_spelling_fit_the_budget`, with `"cd a; cat x; ".repeat(200)` and `"cd a; > x; ".repeat(200)` in a 200-deep `a/a/…` tree with `x` at every level. Expected: Ask / Allow / Allow. An exhausted budget would ask everywhere.
+- **Tests:** `r11_f5_many_paths_for_one_spelling_fit_the_budget` (×25 since D-208, see "Fixed after verification") and `evaluate::tests::m1_52_r11_by_word_set_is_linear_in_its_paths`.
 
 ### Finding 2 (major): a repeated glob operand lost P2's facts
 
@@ -1459,9 +1459,31 @@ Neon's round 11 review (on `33aeef01`): 1 blocker and 4 majors, all fixed (D-120
 - **`exec > devlink` / `exec > f`:** they need `dev`'s unit to have `eff = []` and `seg.argv = ["exec"]`, and P1's unit for it to be keyed by `["exec"]` (or by `[]`, which the `eff` lookup still finds). If `dev` also emptied `seg.argv`, the unit would find no facts and the row would fail.
 - **`patch --output* a.patch` and `patch [-]-output=devlink a.patch`:** they need P3 to give these words a `Path` role (`patch` is unknown) and P2 to expand them. They also need `dev`'s `eff` text to equal P1's argv text, so the unit's hooks are found.
 - **`dd of=sub/../*`:** it needs P2's walker to read the folder `proj/of=sub/..` on the real filesystem. Also, `sub/../devlink` resolves through the real `proj/sub` to `proj/devlink`.
-- **`r11_f5`:** 200 nested folders give paths of about 450 bytes. If FS caps (stats, canonicalizations) are reached, Home still asks and Any/FullAccess still allow. But if the compute or allocation budget runs out elsewhere (P2's per-unit resolution of deep paths, `dev`'s per-unit cwds), the Allow rows fail with Exhausted. I didn't measure.
+- **`r11_f5`:** superseded by D-208 (×25; see "Fixed after verification").
+- **`cd a; > x; ` × 25 (Unread rows):** this assumes no `x` exists at the project (the last known cwd) and that P1's redirect-only Unread is the only Unread, so Home and the `cd` prefix rule ask with the notice.
 - **`r11_f2`'s single-operand lines:** I took Neon's word that they are Clear today (no hit from `dev`'s raw-text pass through `dev`'s lexical cwd).
 - **`r11_f3`'s `cat < f`:** reading `/dev/sda` through `< f` is not a hard deny in P2 (Neon's rows).
+
+### Fixed after verification (round 11)
+
+The coordinator's targeted run (on a merge with `dev`, `7aa4b5ad`): 20 passed, 2 failed.
+
+- **`r11_f3`: `cat < f; cd sub && > f` gave `Deny(disk-wipe)` everywhere.** The `echo hi > f` variant passed.
+  - **Cause: the test row, not the code.** P1 reads a redirect-only command (`> f`) as Unread (`lex.rs`, "redirect-only command": zsh runs `$NULLCMD` there). In a line P1 left any part Unread, no `cd` is followed (§5, D-201; M1-52 round 2), so P2's cwd for `> f` is unknown.
+  - **What then happens:** D-206 also resolves `f` at the last known cwd, the project, where it is `/dev/sda`. D-207 passes that redirect target to the unit's own `UnitPaths`, and `dev`'s disk-wipe check hits. `dev` finds the bare unit by its empty argv, and P1 has only that one, so the bare unit reads only its own facts; nothing leaked from `cat < f`.
+  - **Why the code is right:** this is D-206's rule ("a hard-deny hit there stays HardDeny in every setting"), as for round 10's `pwd || cd sub; > devlink`. Neon's Clear rows assumed the line was fully modeled.
+  - **Change:** that row now expects HardDeny disk-wipe in every setting (`d206_hard_rows`). The change moves toward HardDeny, derived from D-201/D-206/D-207 and cited in the test's doc.
+  - **Kept:** the `echo hi > f` variant stays Clear. I added `cat f; cd sub && echo hi > f`, also Clear: the operand spelling `f` in `by_word` must not reach the later redirect.
+  - **For the driver:** if the intent is that a redirect-only unit should not stop `cd` following, that is a contract or decision change (D-201, round 2), not this rework.
+- **`r11_f5` (D-208):** the 200-deep lines run out of budget in `dev`'s best-effort pass, on `dev` and on this branch alike.
+  - **Coordinator's measurements:** both lines give Allow at ×25 and Ask (Exhausted) at ×50, ×100 and ×200. At ×25, `dev`'s raw `hard_deny` uses about 9.4M units. At ×100, P2 uses about 6.3 MB of allocation. The cost is `dev`'s own cwd tracking across `;` on deep `cd` chains.
+  - **D-208** makes that a separate task after M1.
+  - **The test now uses ×25** (about 2.9M units left after `dev`'s raw pass):
+    - `cd a; cat x; ` × 25 has the Clear rows.
+    - `cd a; > x; ` × 25 has §2's Unread rows (`b3_unread_rows`): its redirect-only units make P1 Unread, so no `cd` is followed, and the project holds no `x`.
+
+    No test pins the ×50+ exhaustion as correct.
+  - **New unit test `evaluate::tests::m1_52_r11_by_word_set_is_linear_in_its_paths`.** The `by_word` insert moved into `by_word_insert`, with the same charges. The test inserts 200 and 400 distinct ~420-byte paths under one key, each twice. It asserts that a repeat allocates nothing, and that the 400 cost is at most 2.2× the 200 cost, in units and in allocation.
 
 ### For the verification task (round 11)
 
@@ -1470,6 +1492,7 @@ env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test m1_gate_bypasses
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::m1_52_
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::dev::tests::m1_52_
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::paths::p2_tests::round9_f4
+env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --lib policy::v4::evaluate::tests::m1_52_r11
 env CARGO_TARGET_DIR=<shared> cargo test -p atrium-core --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
 ```
 

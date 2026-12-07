@@ -1078,3 +1078,45 @@ fn m1_52_r1_command_cwd_of_exactly_max_bytes_is_not_too_large() {
         PolicyVerdict::Deny { reason, .. } if reason == "too large to check"
     ));
 }
+
+#[test]
+fn m1_52_r11_by_word_set_is_linear_in_its_paths() {
+    // Round 11, finding 5 (§8): N distinct long canonical paths of one
+    // spelling go into the call's `by_word` set at a charged cost linear in
+    // N (each insert hashes its key and path once), not N × the paths
+    // already there. Inserting each again is a charged lookup, with no new
+    // allocation. The cost of 2N paths is at most about twice that of N, in
+    // units and in allocation.
+    let prefix = format!("/h/u/proj/{}", "a/".repeat(200));
+    let cost = |n: usize| {
+        let mut by_word: std::collections::HashMap<
+            String,
+            std::collections::HashSet<std::path::PathBuf>,
+        > = std::collections::HashMap::new();
+        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+        let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+        for k in 0..n {
+            let p = std::path::PathBuf::from(format!("{prefix}x{k:06}"));
+            super::by_word_insert(&mut by_word, "x", &p, &mut m).unwrap();
+            let before = m.remaining_alloc_bytes();
+            super::by_word_insert(&mut by_word, "x", &p, &mut m).unwrap();
+            assert_eq!(m.remaining_alloc_bytes(), before, "a repeat allocates");
+        }
+        assert_eq!(by_word.get("x").map_or(0, |s| s.len()), n);
+        (
+            units - m.remaining_units(),
+            alloc - m.remaining_alloc_bytes(),
+        )
+    };
+    let (n_units, n_alloc) = cost(200);
+    let (two_n_units, two_n_alloc) = cost(400);
+    assert!(n_units > 0 && n_alloc > 0);
+    assert!(
+        two_n_units * 10 <= n_units * 22,
+        "units: {n_units} for 200, {two_n_units} for 400"
+    );
+    assert!(
+        two_n_alloc * 10 <= n_alloc * 22,
+        "alloc: {n_alloc} for 200, {two_n_alloc} for 400"
+    );
+}
