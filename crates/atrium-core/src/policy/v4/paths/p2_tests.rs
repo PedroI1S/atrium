@@ -12577,58 +12577,21 @@ fn m1_52_r5_glob_reading_charges_before_its_scan() {
 }
 
 /// M1-52 round 9, finding 3 (§5, D-206): a recursive reader's relative
-/// root at an unknown cwd is still an explicit root. `cd nope; rg x clean`
-/// walks `clean` (also at the last known cwd, `/h/u`), never the last known
-/// cwd itself as an implicit root: that walk would reach `/h/u/.ssh` (a
-/// false credential-read) and spend the file-system caps.
-///
-/// The implicit root is still walked at the last known cwd when there is no
-/// explicit one (D-206), and keeps its hard-deny hits. That is shown at a
-/// last known cwd that isn't S8-exempt (§11 item 12 exempts home, so a walk
-/// of `/h/u` gives a store hit, which D-206 drops): `/h/u/proj`, holding
-/// `key_link` to the key. `cd nope; rg -L x` follows the link (§5 followed
-/// links, no filter): HardDeny credential-read. `cd nope; rg -L x clean`
-/// walks only `clean`: no hard deny. (Plain `rg` follows no link below its
+/// root at an unknown cwd is still an explicit root, so no implicit-root
+/// walk of the last known cwd runs for it; with no explicit root the
+/// implicit root is still walked at the last known cwd, and its hard-deny
+/// hits stand. Shown at a last known cwd that isn't S8-exempt (§11 item 12
+/// exempts home): `/h/u/proj`, holding `key_link` to the key. `cd nope; rg
+/// -L x` follows the link (§5 followed links, no filter): HardDeny
+/// credential-read. `cd nope; rg -L x clean` walks only `clean`, which
+/// holds no link: no hard deny, so the project was not walked. (Round 10,
+/// finding 5: a first half at `/h/u`, home, proved nothing, since a walk of
+/// home gives no hard deny; removed. Plain `rg` follows no link below its
 /// root: §5, D-139.)
 #[test]
 fn m1_52_r9_f3_a_relative_recursive_root_at_an_unknown_cwd_is_explicit() {
-    let mut fs = FakeFs::new();
-    fs.add_file(b"/h/u/.ssh/id_rsa");
-    fs.mkdir_all(b"/h/u/clean");
-    let prot = default_protected(&fs);
     let mut cd_eff = reader_effects("cd", 2);
     cd_eff.cd_target_operand = Some(1);
-    let rg = |argv_len: usize| {
-        let mut e = reader_effects("rg", argv_len);
-        e.roles[1] = OperandRole::Pattern;
-        e.reads_recursively = true;
-        e
-    };
-    let run = |argv: Vec<Word>| {
-        let n = argv.len();
-        resolve_command_targets(
-            &[
-                unit(
-                    0,
-                    vec![unquoted(b"cd"), unquoted(b"nope")],
-                    vec![],
-                    Separator::Start,
-                    None,
-                ),
-                unit(1, argv, vec![], Separator::Semi, None),
-            ],
-            &[cd_eff.clone(), rg(n)],
-            CWD,
-            &prot,
-            &fs,
-            &mut FsCaps::with_default_limits(),
-            &mut ComputeBudget::with_default_limits(),
-        )
-        .expect("fits default budget")
-    };
-    let res = run(vec![unquoted(b"rg"), unquoted(b"x"), unquoted(b"clean")]);
-    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
-
     // the implicit root at a last known cwd that isn't S8-exempt
     let proj: &[u8] = b"/h/u/proj";
     let mut fs = FakeFs::new();

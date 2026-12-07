@@ -18,7 +18,7 @@
 //!   (`ask_hit`, `ask_search_glob_hit`) are not restored: they never made a
 //!   hard deny (stores are P2's §5 store probes).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -168,11 +168,14 @@ pub(crate) struct UnitPaths {
     /// relative word of the unit, and the implicit root `.` of a `find`
     /// that names none, are also resolved there (`cd link_outside && find
     /// -delete`; `env cd sub && find -delete`, whose `cd` runs in a child).
-    pub(crate) cwds: Vec<PathBuf>,
+    /// Each once (round 10, finding 3: a merge of many units' facts holds
+    /// each cwd once, not once per unit).
+    pub(crate) cwds: BTreeSet<PathBuf>,
     /// P2's canonical paths for the unit's redirect targets, by the target
     /// as written (§3 redirects, §5 links followed): `> devlink` with
-    /// `devlink -> /dev/sda` writes the device.
-    pub(crate) redirects: Vec<(String, PathBuf)>,
+    /// `devlink -> /dev/sda` writes the device. Each spelling and each of
+    /// its paths once (round 10, finding 3: 500 `> a` are one lookup).
+    pub(crate) redirects: BTreeMap<String, BTreeSet<PathBuf>>,
 }
 
 impl UnitPaths {
@@ -184,14 +187,27 @@ impl UnitPaths {
             + self
                 .redirects
                 .iter()
-                .map(|(s, p)| s.len() + std::mem::size_of::<String>() + path(p))
+                .map(|(s, ps)| {
+                    s.len() + std::mem::size_of::<String>() + ps.iter().map(path).sum::<usize>()
+                })
                 .sum::<usize>()
     }
 
-    /// The union of two units' facts (`UnitHooks::merged_paths`).
+    /// Adds a redirect target's path, once (round 10, finding 3).
+    pub(crate) fn add_redirect(&mut self, spelling: String, path: PathBuf) {
+        self.redirects.entry(spelling).or_default().insert(path);
+    }
+
+    /// The union of two units' facts (`UnitHooks::merged_paths`), each cwd
+    /// and redirect path once (round 10, finding 3).
     fn merge(&mut self, other: &UnitPaths) {
         self.cwds.extend(other.cwds.iter().cloned());
-        self.redirects.extend(other.redirects.iter().cloned());
+        for (s, ps) in &other.redirects {
+            self.redirects
+                .entry(s.clone())
+                .or_default()
+                .extend(ps.iter().cloned());
+        }
     }
 }
 
@@ -2452,6 +2468,10 @@ struct UnitFacts<'a> {
     /// has no unit for: the facts of the `find` it came from, the closest
     /// `find` before it, whose cwds its `{}` roots are read at (D-207).
     exec_paths: Option<&'a UnitPaths>,
+    /// For a `find -exec` unit: the index of that `find` unit, whose glob
+    /// words' established matches it also reads (round 10, finding 4:
+    /// `find vic*/dir -exec rm -rf {} +`, `find . -exec shred dev* \;`).
+    exec_find: Option<usize>,
 }
 
 fn unit_facts<'a>(
@@ -2485,7 +2505,8 @@ fn unit_facts<'a>(
     // the facts of the closest `find` so far, for the `-exec` units `dev`
     // lists right after it (D-207)
     let mut last_find: Option<&UnitPaths> = None;
-    for x in units {
+    let mut last_find_idx: Option<usize> = None;
+    for (idx, x) in units.iter().enumerate() {
         let first = x.eff.first().map(|f| base(f, m));
         let walks = recursive_reader(&x.eff, m) || tree_walker(&x.eff, m);
         let lister = !walks && first.as_deref() == Some("ls");
@@ -2518,13 +2539,14 @@ fn unit_facts<'a>(
             })
         };
         let paths = found.map(|(_, _, p)| p);
-        let exec_paths = if x.exec_roots.is_some() {
-            last_find
+        let (exec_paths, exec_find) = if x.exec_roots.is_some() {
+            (last_find, last_find_idx)
         } else {
             if first.as_deref() == Some("find") {
                 last_find = paths;
+                last_find_idx = Some(idx);
             }
-            None
+            (None, None)
         };
         out.push(UnitFacts {
             walks,
@@ -2532,6 +2554,7 @@ fn unit_facts<'a>(
             hooks: found.map(|(k0, w, _)| (k0, w)),
             paths,
             exec_paths,
+            exec_find,
         });
     }
     Some(out)
@@ -2588,7 +2611,7 @@ impl Ctx<'_> {
         i: usize,
         word: &'s str,
         m: &mut ComputeBudget,
-    ) -> impl Iterator<Item = &'s WordHook> + 's {
+    ) -> impl Iterator<Item = &'s WordHook> + use<'s> {
         let unit = self.a.units.get(i);
         let hooks = self.units.get(i).and_then(|f| f.hooks);
         if let Some(x) = unit {
@@ -2613,7 +2636,7 @@ impl Ctx<'_> {
         i: usize,
         value: &'s str,
         m: &mut ComputeBudget,
-    ) -> impl Iterator<Item = &'s WordHook> + 's {
+    ) -> impl Iterator<Item = &'s WordHook> + use<'s> {
         let unit = self.a.units.get(i);
         let mut hooks = self.units.get(i).and_then(|f| f.hooks);
         // the scan of the argv below, charged first; once the budget is
@@ -2744,18 +2767,22 @@ impl Ctx<'_> {
     /// P2's established glob matches for the argv words of unit `i` that
     /// read `word`, at its cwd or its last known one (§5, D-206; round 9,
     /// finding 1): concrete paths, links followed, never the literal
-    /// no-match fallback. Charged as copied.
+    /// no-match fallback. A `find -exec` unit also reads its `find`'s
+    /// (round 10, finding 4). Charged as copied, the hooks iterated without
+    /// a copy (round 10, finding 3).
     fn match_paths(&self, i: usize, word: &str, m: &mut ComputeBudget) -> Vec<PathBuf> {
         let mut out = vec![];
-        let hooks: Vec<&WordHook> = self.word_hooks(i, word, m).collect();
-        for h in hooks {
-            for p in &h.matches {
-                if spent(m, 1)
-                    || spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>())
-                {
-                    return out;
+        let find = self.units.get(i).and_then(|f| f.exec_find);
+        for j in std::iter::once(i).chain(find) {
+            for h in self.word_hooks(j, word, m) {
+                for p in &h.matches {
+                    if spent(m, 1)
+                        || spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>())
+                    {
+                        return out;
+                    }
+                    out.push(p.clone());
                 }
-                out.push(p.clone());
             }
         }
         out
@@ -2773,13 +2800,23 @@ impl Ctx<'_> {
         // its resolutions (`all_paths`); a target that is not a word of the
         // unit (`find … -exec rm -rf {} +`) takes the word's paths in the
         // call
+        // each growth of the list charged first (round 10, finding 3)
+        let grow = |m: &mut ComputeBudget, n: usize| {
+            spent_alloc(m, n.saturating_mul(std::mem::size_of::<&PathBuf>()))
+        };
         let mut canonical: Vec<&PathBuf> = vec![];
         for h in self.word_hooks(i, word, m) {
+            if grow(m, h.canonical.len()) {
+                return out;
+            }
             canonical.extend(&h.canonical);
         }
         // the value of a `key=value` word of the unit, resolved by P2 at the
         // unit's cwd (§5; M1-52 B2): `dd of=link`'s `link`
         for h in self.value_hooks(i, word, m) {
+            if grow(m, h.value_canonical.len()) {
+                return out;
+            }
             canonical.extend(&h.value_canonical);
         }
         let in_unit = self
@@ -2788,16 +2825,24 @@ impl Ctx<'_> {
             .get(i)
             .is_some_and(|x| x.seg.argv.iter().any(|w| w == word));
         if !in_unit && let Some(c) = self.facts.hooks.by_word.get(word) {
+            if grow(m, c.len()) {
+                return out;
+            }
             canonical.extend(c);
         }
-        // P2's canonical path for a redirect target of the unit spelled
-        // `word` (D-207, round 9 finding 2: `> devlink` to a device)
-        for (_, p) in self
-            .unit_paths(i)
-            .flat_map(|u| u.redirects.iter())
-            .filter(|(s, _)| s == word)
-        {
-            canonical.push(p);
+        // P2's canonical paths for a redirect target of the unit spelled
+        // `word` (D-207, round 9 finding 2: `> devlink` to a device): one
+        // lookup per fact set, charged first (round 10, finding 3)
+        for u in self.unit_paths(i) {
+            if spent(m, word.len() + 1) {
+                return out;
+            }
+            if let Some(ps) = u.redirects.get(word) {
+                if grow(m, ps.len()) {
+                    return out;
+                }
+                canonical.extend(ps);
+            }
         }
         for p in canonical {
             if spent_alloc(m, p.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
@@ -2821,15 +2866,30 @@ impl Ctx<'_> {
                 !Path::new(&e).is_absolute() && !e.starts_with('~')
             };
             if literal || relative {
-                let cwds: Vec<&PathBuf> = self.unit_paths(i).flat_map(|u| u.cwds.iter()).collect();
-                if !cwds.is_empty() && spent_alloc(m, word.len() + 2) {
-                    return out;
-                }
-                for c in cwds {
-                    if literal {
-                        out.push(lexical_resolve(&format!("./{word}"), c, self.home(), m));
+                // `./word` built once, charged first; each cwd (each once in
+                // its set) and each push charged before it (round 10,
+                // finding 3)
+                let rel = if literal {
+                    if spent_alloc(m, word.len() + 2) {
+                        return out;
+                    }
+                    Some(format!("./{word}"))
+                } else {
+                    None
+                };
+                for c in self.unit_paths(i).flat_map(|u| u.cwds.iter()) {
+                    let each =
+                        c.as_os_str().len() + word.len() + 2 + std::mem::size_of::<PathBuf>();
+                    if let Some(rel) = &rel {
+                        if spent_alloc(m, each) {
+                            return out;
+                        }
+                        out.push(lexical_resolve(rel, c, self.home(), m));
                     }
                     if relative {
+                        if spent_alloc(m, each) {
+                            return out;
+                        }
                         out.push(lexical_resolve(word, c, self.home(), m));
                     }
                 }
@@ -3118,11 +3178,31 @@ impl Ctx<'_> {
                 return hits.ids;
             }
             let eff = &u.eff;
+            // an output redirect to a device, also on a unit with no command
+            // word (`> devlink`, `exec > devlink`; round 10, finding 1); each
+            // target once, by a charged set (round 10, finding 3)
+            let mut seen_redirects: HashSet<&str> = HashSet::new();
+            for r in &u.seg.redirects {
+                if r.op == RedirectOp::Read || r.op == RedirectOp::Dup {
+                    continue;
+                }
+                if spent(m, r.target.len() + 1)
+                    || spent_alloc(m, 2 * std::mem::size_of::<&str>() + 8)
+                {
+                    return hits.ids;
+                }
+                if seen_redirects.insert(r.target.as_str()) && self.is_device(i, &r.target, m) {
+                    hits.push("disk-wipe", m);
+                }
+            }
             let Some(first) = eff.first() else { continue };
             let b = base(first, m);
             if spent(m, strings_bytes(eff).saturating_mul(4)) {
                 return hits.ids;
             }
+            // the words the device checks below read, each once (round 10,
+            // finding 3: `shred a* a* … devlink`)
+            let mut seen_device: HashSet<&str> = HashSet::new();
             // privilege escalation
             if PRIV.contains(&&*b)
                 || (b == "osascript"
@@ -3136,16 +3216,21 @@ impl Ctx<'_> {
             if b.starts_with("mkfs") || b == "mke2fs" {
                 hits.push("disk-wipe", m);
             }
-            if b == "dd"
-                && eff.iter().any(|w| {
-                    w.strip_prefix("of=")
-                        .is_some_and(|v| self.is_device(i, v, m))
-                })
-            {
-                hits.push("disk-wipe", m);
+            if b == "dd" {
+                let mut seen_of: HashSet<&str> = HashSet::new();
+                for v in eff.iter().filter_map(|w| w.strip_prefix("of=")) {
+                    if spent(m, v.len() + 1) || spent_alloc(m, 2 * std::mem::size_of::<&str>() + 8)
+                    {
+                        return hits.ids;
+                    }
+                    if seen_of.insert(v) && self.is_device(i, v, m) {
+                        hits.push("disk-wipe", m);
+                        break;
+                    }
+                }
             }
             if matches!(&*b, "shred" | "wipefs" | "blkdiscard")
-                && eff.iter().skip(1).any(|w| self.writes_device(i, w, m))
+                && self.any_writes_device(i, &eff[1..], &mut seen_device, m)
             {
                 hits.push("disk-wipe", m);
             }
@@ -3170,7 +3255,7 @@ impl Ctx<'_> {
             }
             if words::is_known_writer(eff, m)
                 && !matches!(&*b, "chmod" | "chown" | "chgrp")
-                && eff.iter().skip(1).any(|w| self.writes_device(i, w, m))
+                && self.any_writes_device(i, &eff[1..], &mut seen_device, m)
             {
                 hits.push("disk-wipe", m);
             }
@@ -3186,14 +3271,6 @@ impl Ctx<'_> {
                 })
             {
                 hits.push("disk-wipe", m);
-            }
-            for r in &u.seg.redirects {
-                if r.op != RedirectOp::Read
-                    && r.op != RedirectOp::Dup
-                    && self.is_device(i, &r.target, m)
-                {
-                    hits.push("disk-wipe", m);
-                }
             }
             // credential commands
             if b == "security"
@@ -3290,6 +3367,27 @@ impl Ctx<'_> {
     /// with P2's resolution of the value at the unit's cwd through
     /// `value_hooks`; §5, M1-52 round 1, finding 4). Only flag words are
     /// split, so an operand that merely contains `=` stays one name.
+    /// `writes_device` on each of `words` not in `seen` yet, each once: the
+    /// set's growth and the word's hashing charged first (round 10,
+    /// finding 3, as `delete_blocked` dedupes its targets).
+    fn any_writes_device<'w>(
+        &self,
+        i: usize,
+        words: &'w [String],
+        seen: &mut HashSet<&'w str>,
+        m: &mut ComputeBudget,
+    ) -> bool {
+        for w in words {
+            if spent(m, w.len() + 1) || spent_alloc(m, 2 * std::mem::size_of::<&str>() + 8) {
+                return false;
+            }
+            if seen.insert(w.as_str()) && self.writes_device(i, w, m) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn writes_device(&self, i: usize, w: &str, m: &mut ComputeBudget) -> bool {
         if self.is_device(i, w, m) {
             return true;

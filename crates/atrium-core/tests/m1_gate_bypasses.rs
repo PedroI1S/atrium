@@ -37,8 +37,6 @@ enum Want {
     TooLarge,
     /// Anything but "too large to check": under the size limit (§1 step 1).
     NotTooLarge,
-    /// Anything but a hard deny (§1: no false hard deny).
-    NotHard,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
@@ -57,8 +55,6 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         }
         (Want::TooLarge, _) => too_large,
         (Want::NotTooLarge, _) => !too_large,
-        (Want::NotHard, GateDecision::Deny { reason }) => !reason.starts_with("Always blocked"),
-        (Want::NotHard, _) => true,
         _ => false,
     }
 }
@@ -2426,9 +2422,11 @@ fn r9_f3_relative_recursive_roots_at_an_unknown_cwd_walk_no_implicit_root() {
 /// `key_link` to the key and an ordinary `clean` folder.
 /// - `rg -L x` follows the link (§5 followed links, no filter): HardDeny
 ///   credential-read in every setting.
-/// - `rg -L x clean` walks only `clean`: no hard deny.
+/// - `rg -L x clean` walks only `clean`: no hard deny, §2's Unread rows.
 /// - `rg x` follows no link below its root (§5, D-139), so the walk never
-///   reaches the key: no hard deny.
+///   reaches the key: no hard deny, §2's Unread rows.
+///
+/// (Round 10, finding 5: the exact §2 rows, not just "no hard deny".)
 #[test]
 fn r9_f3_an_implicit_root_at_an_unknown_cwd_is_walked_at_the_last_known_one() {
     let t = Tmp::new();
@@ -2446,10 +2444,10 @@ fn r9_f3_an_implicit_root_at_an_unknown_cwd_is_walked_at_the_last_known_one() {
             "pwd || cd sub; rg -L x",
             Want::Hard("credential-read"),
         );
-        r.cmd(&t, &p, s, "pwd || cd sub; rg -L x clean", Want::NotHard);
-        // §5, D-139: plain `rg` doesn't follow `key_link`
-        r.cmd(&t, &p, s, "pwd || cd sub; rg x", Want::NotHard);
     }
+    b3_unread_rows(&mut r, &t, &p, "pwd || cd sub; rg -L x clean");
+    // §5, D-139: plain `rg` doesn't follow `key_link`
+    b3_unread_rows(&mut r, &t, &p, "pwd || cd sub; rg x");
     r.finish();
 }
 
@@ -2526,4 +2524,188 @@ fn r9_f5_a_value_hit_at_any_cutoff_is_the_hit_or_an_exhausted_ask() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Round 10 (Neon's review on 2dbdfcbd)
+// ---------------------------------------------------------------------------
+
+/// `r9_world`, plus `proj/null_link` to `/dev/null`.
+fn r10_world() -> (Tmp, PathBuf) {
+    let (t, p) = r9_world();
+    symlink("/dev/null", p.join("null_link")).unwrap();
+    (t, p)
+}
+
+/// Round 10, finding 1 (§1 step 2, §3 redirects, §5, D-206, D-207): an
+/// output redirect with no command word opens its target for writing in
+/// `sh`, `bash` and `zsh` (`> devlink`, `>> devlink`, `2> devlink`, `exec
+/// > devlink`), and `devlink` is `/dev/sda`: the device, as `> /dev/sda`.
+/// After `pwd || cd sub` the shell may still be in the project (D-206).
+/// HardDeny disk-wipe in every setting.
+#[test]
+fn r10_f1_a_bare_output_redirect_to_a_device_is_disk_wipe() {
+    let (t, p) = r10_world();
+    let mut r = Report::default();
+    for line in [
+        "> devlink",
+        ">> devlink",
+        "2> devlink",
+        "exec > devlink",
+        "> /dev/sda",
+        "pwd || cd sub; > devlink",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[]);
+    }
+    r.finish();
+}
+
+/// Round 10, finding 1, what it must not block (§1: no false hard deny): a
+/// bare redirect to an ordinary file, to `/dev/null`, or through a link to
+/// `/dev/null`. The Any rule and FullAccess allow them (§2).
+#[test]
+fn r10_f1_no_false_blocks_from_bare_redirects() {
+    let (t, p) = r10_world();
+    let mut r = Report::default();
+    for line in ["> out.txt", "> /dev/null", "> null_link"] {
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}
+
+/// Round 10, finding 2 (§1 step 2, §5 "Shell globs", D-205, D-207): the
+/// shell expands a globbed `key=value` or `--flag=value` word whole, and
+/// the tool splits the expanded word at its first `=` and opens the value:
+/// - `dd of=dev*` with `proj/of=devlink` (an ordinary file) is `dd
+///   of=devlink`, which writes `/dev/sda` (also at the last known cwd,
+///   after `pwd || cd sub`);
+/// - `patch --output=dev* a.patch` with `proj/--output=devlink` is `patch
+///   --output=devlink a.patch`, the same device;
+/// - `env cd other && dd if=l*` with `proj/if=link` runs `dd if=link` in
+///   the project (the `cd` runs in a child, D-205), and `link` is the key.
+///
+/// HardDeny disk-wipe / credential-read in every setting.
+#[test]
+fn r10_f2_globbed_key_value_operands_read_their_matches_values() {
+    let (t, p) = r10_world();
+    std::fs::write(p.join("of=devlink"), "").unwrap();
+    std::fs::write(p.join("a.patch"), "").unwrap();
+    std::fs::write(p.join("--output=devlink"), "").unwrap();
+    let mut r = Report::default();
+    for line in ["dd of=dev*", "pwd || cd sub; dd of=dev*"] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["dd"][..]]);
+    }
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "patch --output=dev* a.patch",
+        "disk-wipe",
+        &[&["patch"][..]],
+    );
+    let t2 = Tmp::new();
+    t2.write(".ssh/id_rsa", "secret");
+    let p2 = proj(&t2);
+    std::fs::create_dir_all(p2.join("other")).unwrap();
+    std::fs::write(p2.join("if=link"), "").unwrap();
+    symlink(t2.home.join(".ssh/id_rsa"), p2.join("link")).unwrap();
+    d206_hard_rows(
+        &mut r,
+        &t2,
+        &p2,
+        "env cd other && dd if=l*",
+        "credential-read",
+        &[&["env"][..]],
+    );
+    r.finish();
+}
+
+/// Round 10, finding 2, what it must not block (§1): `dd if=a* of=out`
+/// whose match `if=a1` names the ordinary file `a1`. `dd` is an unknown
+/// tool (§4): Home asks, the Any rule and FullAccess allow (§2).
+#[test]
+fn r10_f2_no_false_block_from_an_ordinary_globbed_value() {
+    let (t, p) = r10_world();
+    std::fs::write(p.join("if=a1"), "").unwrap();
+    std::fs::write(p.join("a1"), "data").unwrap();
+    let mut r = Report::default();
+    let line = "dd if=a* of=out";
+    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &home_any(), line, Want::Allow);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.finish();
+}
+
+/// Round 10, finding 3 (§1 step 2, §8: linear in the line): `dev`'s new
+/// inputs are each read once and charged, so these short lines fit the
+/// default budget and keep their hard denies (not the Ask of an exhausted
+/// budget):
+/// - 500 redirects to the same file, then `> devlink` (disk-wipe) or `;
+///   sudo id` (privilege-escalation);
+/// - `shred` or `tee` with 350 `a*` operands matching 10 files each, then
+///   `devlink` (disk-wipe) or `; sudo id`;
+/// - 241 `sh -c 'rm -rf <100 a's>'` units, the first with extra operands
+///   (so `dev`'s and P1's counts differ and each `rm` takes the merged
+///   facts), then `sudo id`.
+///
+/// HardDeny in every setting.
+#[test]
+fn r10_f3_repeated_redirects_globs_and_merged_cwds_stay_linear() {
+    let (t, p) = r10_world();
+    for n in 0..10 {
+        std::fs::write(p.join(format!("a{n}")), "").unwrap();
+    }
+    let mut r = Report::default();
+    let redirects = " > aaaaaaaaaaaaaaaaaaaa".repeat(500);
+    let globs = " a*".repeat(350);
+    let a = "a".repeat(100);
+    let lines = [
+        (format!("echo{redirects} > devlink"), "disk-wipe"),
+        (format!("echo{redirects}; sudo id"), "privilege-escalation"),
+        (format!("shred{globs} devlink"), "disk-wipe"),
+        (format!("tee{globs}; sudo id"), "privilege-escalation"),
+        (
+            format!(
+                "sh -c 'rm -rf {a}' _ x; {}sudo id",
+                format!("sh -c 'rm -rf {a}'; ").repeat(240)
+            ),
+            "privilege-escalation",
+        ),
+    ];
+    for (line, id) in &lines {
+        for s in &every_setting() {
+            r.cmd(&t, &p, s, line, Want::Hard(id));
+        }
+    }
+    r.finish();
+}
+
+/// Round 10, finding 4 (§1 step 2, §5, D-207): a `find -exec` command also
+/// reads its `find`'s established glob matches. `vic*/dir` matches
+/// `victim/dir`, which is `home/outside/dir`, outside the folder, whether
+/// it is `find`'s root (the `{}` of `rm -rf {} +`) or `rm`'s operand; `dev*`
+/// matches `devlink`, the device. HardDeny recursive-delete-outside-cwd /
+/// disk-wipe in every setting.
+#[test]
+fn r10_f4_find_exec_commands_read_finds_glob_matches() {
+    let (t, p) = r10_world();
+    let mut r = Report::default();
+    let rd = "recursive-delete-outside-cwd";
+    for line in [
+        "find vic*/dir -exec rm -rf {} +",
+        "pwd || cd sub; find vic*/dir -exec rm -rf {} +",
+        "find . -exec rm -rf vic*/dir \\;",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, rd, &[&["find"][..]]);
+    }
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "find . -exec shred dev* \\;",
+        "disk-wipe",
+        &[&["find"][..]],
+    );
+    r.finish();
 }

@@ -753,6 +753,7 @@ fn evaluate_command(
             &effects,
             &unit_cwds,
             &unit_last_known_cwds,
+            (&targets, &last_known_targets),
             &effective_start_cwd,
             protected,
             resolver,
@@ -1047,7 +1048,8 @@ fn command_hooks(
         let Some(p) = path_of(c, budget) else {
             return hooks;
         };
-        u.cwds.push(p);
+        // each once (round 10, finding 3)
+        u.cwds.insert(p);
     }
     // §5: P2's canonical paths for operand words, and its established glob
     // matches (not the literal no-match fallback, which still spells the
@@ -1086,8 +1088,26 @@ fn command_hooks(
             let Some(p) = path_of(canonical, budget) else {
                 return hooks;
             };
+            // Also by spelling for the call, as for an operand, so a unit
+            // `dev` reads with no command word (`exec > devlink`, which `dev`
+            // unwraps to an empty argv while P1 keeps `exec`) still finds it
+            // (round 10, finding 1). Each path once per spelling: the scan
+            // is charged first (round 10, finding 3).
+            let seen = hooks.by_word.get(&s).map_or(0, Vec::len);
+            if budget.charge(seen as u64 + 1).is_err()
+                || budget
+                    .charge_alloc(s.len() + p.as_os_str().len() + 64)
+                    .is_err()
+            {
+                return hooks;
+            }
+            let call = hooks.by_word.entry(s.clone()).or_default();
+            if !call.contains(&p) {
+                call.push(p.clone());
+            }
             if let Some(u) = unit_paths.get_mut(i) {
-                u.redirects.push((s, p));
+                // each spelling and path once (round 10, finding 3)
+                u.add_redirect(s, p);
             }
             continue;
         }
@@ -1327,6 +1347,7 @@ fn resolve_kv_hard_deny_aliases(
     effects: &[ToolEffects],
     unit_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
     unit_last_known_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
+    globbed: (&[Target], &[Target]),
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -1356,6 +1377,31 @@ fn resolve_kv_hard_deny_aliases(
         last_known_of
             .entry(*unit)
             .or_insert((c.as_slice(), w.as_slice()));
+    }
+    // P2's established glob matches of each operand, by (unit, argv
+    // index), at the unit's cwd (`globbed.0`) or its last known one
+    // (`globbed.1`): one charged index, built once (round 10, finding 2)
+    let (at_cwd, at_last) = globbed;
+    budget.charge((at_cwd.len() + at_last.len()) as u64 + 1)?;
+    type Matches<'t> = Vec<(&'t Target, bool)>;
+    let mut matches_of: std::collections::HashMap<(UnitIndex, usize), Matches<'_>> =
+        std::collections::HashMap::new();
+    for (n, t) in at_cwd.iter().chain(at_last).enumerate() {
+        let TargetOrigin::ExpandedFrom {
+            source: PartId::Operand { unit, argv_index },
+            variant_only: false,
+        } = &t.origin
+        else {
+            continue;
+        };
+        if t.written.is_none() {
+            continue;
+        }
+        budget.charge_alloc(std::mem::size_of::<(&Target, bool)>() + 64)?;
+        matches_of
+            .entry((*unit, *argv_index))
+            .or_default()
+            .push((t, n >= at_cwd.len()));
     }
     let mut aliases = RootAliases::default();
     for (idx, u) in units.iter().enumerate() {
@@ -1446,95 +1492,199 @@ fn resolve_kv_hard_deny_aliases(
                 fs_caps,
                 budget,
             )?;
-            if let TargetResolution::Resolved {
-                canonical,
-                multiply_linked,
-                ..
-            } = &target.resolution
-            {
-                // §1 step 4: a multiply-linked regular file named directly
-                // (round 1, finding 5); not one found only at the last known
-                // cwd (D-206)
-                *multiply_linked_file |= *multiply_linked && !at_last_known;
-                // the clone's copy and allocation, then the vector's growth,
-                // each charged first (§8; M1-52 round 6, finding 4)
-                budget.charge(canonical.len() as u64 + 1)?;
-                budget.charge_alloc(canonical.len())?;
-                let copy = canonical.clone();
-                push_vec_charged(value_paths, (u.index, argv_index, copy), budget)?;
-            }
-            let mut found: Vec<PartResult> = Vec::new();
-            // A hit found before the budget ran out still stands (§8): the
-            // records are kept even when the check or the scan below runs it
-            // out, as `last_known_hits` keeps them (round 9, finding 5).
-            let checked = push_target_records(
-                &target,
+            let mut sink = KvSink {
                 protected,
                 resolver,
-                fs_caps,
-                budget,
-                &mut aliases,
-                &mut found,
-                true,
-            );
-            // the scan of `found`, charged first
-            let scan = budget.charge(found.len() as u64 + 1);
-            let complete = checked.is_ok() && scan.is_ok();
-            let mut pushed = Ok(());
-            // Hits and the path-resolution doubts are kept (§1, §2, §3
-            // "Process-dependent paths", §5 "Names"; round 1, finding 5, and
-            // round 2, finding 4 for unlisted name equivalences): a value
-            // like `auto` in `--color=auto` names nothing, so it is Clear
-            // and none of these fires on it. Once the budget ran out, the
-            // hard-deny hits only.
-            for pr in found {
-                // at the last known cwd, the hard-deny hits only (D-206)
-                let kept = if at_last_known || !complete {
-                    matches!(pr.outcome, PartOutcome::HardDenyHit(_))
-                } else {
-                    matches!(
-                        pr.outcome,
-                        PartOutcome::HardDenyHit(_)
-                            | PartOutcome::StoreHit(_)
-                            | PartOutcome::Unread(
-                                UnreadReason::ProcessDependentPath { .. }
-                                    | UnreadReason::UnresolvablePath { .. }
-                                    | UnreadReason::WalkCapReached(_)
-                                    | UnreadReason::UnlistedNameEquivalence { .. }
-                            )
-                    )
-                };
-                if kept
-                    && let Err(err) = push_charged(
-                        outcomes,
-                        PartResult {
-                            part: PartId::Operand {
-                                unit: u.index,
-                                argv_index,
-                            },
-                            outcome: pr.outcome,
-                        },
-                        budget,
-                    )
-                {
-                    pushed = Err(err);
-                }
+                fs_caps: &mut *fs_caps,
+                aliases: &mut aliases,
+                outcomes: &mut *outcomes,
+                multiply_linked_file: &mut *multiply_linked_file,
+                value_paths: &mut *value_paths,
+                value_targets: &mut *value_targets,
+            };
+            sink.record(target, at_last_known, u.index, argv_index, budget)?;
+            // Round 10, finding 2 (§5 "Shell globs"): the shell expands a
+            // globbed word whole (`of=dev*` to `of=devlink`), and the tool
+            // then splits the expanded word at its first `=`. So each of
+            // P2's established matches of the word, spelled from the cwd it
+            // was expanded at, gives a value too, resolved literally there
+            // and kept as above (`dd of=dev*`, `patch --output=dev*`, `dd
+            // if=l*`). The no-match fallback is the word itself, already
+            // done above.
+            if !w.has_unquoted_glob() {
+                continue;
             }
-            checked.and(scan).and(pushed)?;
-            // §7: "Path scopes are checked against §5's canonical targets":
-            // the value's target too, so a path scope or path glob sees
-            // where `--files0-from=link` or `of=/etc/hosts` really goes
-            // (round 2, finding 5). Only resolved ones: a value that doesn't
-            // resolve (a pattern such as `--include=*.rs`) names no target,
-            // and its real doubts were kept above. One resolved only at the
-            // last known cwd goes to `dev`'s hard-deny checks above
-            // (`value_paths`), never to the rules (D-206).
-            if !at_last_known && matches!(target.resolution, TargetResolution::Resolved { .. }) {
-                push_vec_charged(value_targets, target, budget)?;
+            let Some(ms) = matches_of.get(&(u.index, argv_index)) else {
+                continue;
+            };
+            for &(t, last) in ms {
+                let at = if last {
+                    last_known_of.get(&u.index)
+                } else {
+                    cwd_of.get(&u.index)
+                };
+                let (Some(&(c, wc)), Some(written)) = (at, t.written.as_deref()) else {
+                    continue;
+                };
+                budget.charge(written.len() as u64 + 1)?;
+                let Some(rest) = written.strip_prefix(wc) else {
+                    continue;
+                };
+                let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+                if rest == bytes {
+                    continue;
+                }
+                let Some(eq) = rest.iter().position(|&b| b == b'=') else {
+                    continue;
+                };
+                let (key, val) = (&rest[..eq], &rest[eq + 1..]);
+                if key.is_empty() || val.is_empty() {
+                    continue;
+                }
+                // the value's bytes and provenance, charged first: a name
+                // the shell produced, literal (no `~`, no glob)
+                budget.charge_alloc(val.len() * 2 + 64)?;
+                let mut value = crate::policy::model::Word::derived(val.to_vec());
+                value.set_tilde_literal(true);
+                let target = resolve_word_target(
+                    &value,
+                    c,
+                    wc,
+                    &protected.home,
+                    TargetOrigin::Operand {
+                        unit: u.index,
+                        argv_index,
+                    },
+                    access,
+                    resolver,
+                    fs_caps,
+                    budget,
+                )?;
+                let mut sink = KvSink {
+                    protected,
+                    resolver,
+                    fs_caps: &mut *fs_caps,
+                    aliases: &mut aliases,
+                    outcomes: &mut *outcomes,
+                    multiply_linked_file: &mut *multiply_linked_file,
+                    value_paths: &mut *value_paths,
+                    value_targets: &mut *value_targets,
+                };
+                sink.record(target, last, u.index, argv_index, budget)?;
             }
         }
     }
     Ok(())
+}
+
+/// Where `resolve_kv_hard_deny_aliases` keeps what one value's target gives.
+struct KvSink<'a> {
+    protected: &'a ProtectedSet,
+    resolver: &'a dyn PathResolver,
+    fs_caps: &'a mut FsCaps,
+    aliases: &'a mut RootAliases,
+    outcomes: &'a mut Vec<PartResult>,
+    multiply_linked_file: &'a mut bool,
+    value_paths: &'a mut Vec<(UnitIndex, usize, Vec<u8>)>,
+    value_targets: &'a mut Vec<Target>,
+}
+
+impl KvSink<'_> {
+    /// Keeps one value's `target`, resolved at the unit's cwd or, when
+    /// `at_last_known`, at its last known one (D-206).
+    fn record(
+        &mut self,
+        target: Target,
+        at_last_known: bool,
+        unit: UnitIndex,
+        argv_index: usize,
+        budget: &mut ComputeBudget,
+    ) -> Result<(), Exhausted> {
+        if let TargetResolution::Resolved {
+            canonical,
+            multiply_linked,
+            ..
+        } = &target.resolution
+        {
+            // §1 step 4: a multiply-linked regular file named directly
+            // (round 1, finding 5); not one found only at the last known
+            // cwd (D-206)
+            *self.multiply_linked_file |= *multiply_linked && !at_last_known;
+            // the clone's copy and allocation, then the vector's growth,
+            // each charged first (§8; M1-52 round 6, finding 4)
+            budget.charge(canonical.len() as u64 + 1)?;
+            budget.charge_alloc(canonical.len())?;
+            let copy = canonical.clone();
+            push_vec_charged(self.value_paths, (unit, argv_index, copy), budget)?;
+        }
+        let mut found: Vec<PartResult> = Vec::new();
+        // A hit found before the budget ran out still stands (§8): the
+        // records are kept even when the check or the scan below runs it
+        // out, as `last_known_hits` keeps them (round 9, finding 5).
+        let checked = push_target_records(
+            &target,
+            self.protected,
+            self.resolver,
+            self.fs_caps,
+            budget,
+            self.aliases,
+            &mut found,
+            true,
+        );
+        // the scan of `found`, charged first
+        let scan = budget.charge(found.len() as u64 + 1);
+        let complete = checked.is_ok() && scan.is_ok();
+        let mut pushed = Ok(());
+        // Hits and the path-resolution doubts are kept (§1, §2, §3
+        // "Process-dependent paths", §5 "Names"; round 1, finding 5, and
+        // round 2, finding 4 for unlisted name equivalences): a value like
+        // `auto` in `--color=auto` names nothing, so it is Clear and none of
+        // these fires on it. Once the budget ran out, the hard-deny hits
+        // only.
+        for pr in found {
+            // at the last known cwd, the hard-deny hits only (D-206)
+            let kept = if at_last_known || !complete {
+                matches!(pr.outcome, PartOutcome::HardDenyHit(_))
+            } else {
+                matches!(
+                    pr.outcome,
+                    PartOutcome::HardDenyHit(_)
+                        | PartOutcome::StoreHit(_)
+                        | PartOutcome::Unread(
+                            UnreadReason::ProcessDependentPath { .. }
+                                | UnreadReason::UnresolvablePath { .. }
+                                | UnreadReason::WalkCapReached(_)
+                                | UnreadReason::UnlistedNameEquivalence { .. }
+                        )
+                )
+            };
+            if kept
+                && let Err(err) = push_charged(
+                    self.outcomes,
+                    PartResult {
+                        part: PartId::Operand { unit, argv_index },
+                        outcome: pr.outcome,
+                    },
+                    budget,
+                )
+            {
+                pushed = Err(err);
+            }
+        }
+        checked.and(scan).and(pushed)?;
+        // §7: "Path scopes are checked against §5's canonical targets": the
+        // value's target too, so a path scope or path glob sees where
+        // `--files0-from=link` or `of=/etc/hosts` really goes (round 2,
+        // finding 5). Only resolved ones: a value that doesn't resolve (a
+        // pattern such as `--include=*.rs`) names no target, and its real
+        // doubts were kept above. One resolved only at the last known cwd
+        // goes to `dev`'s hard-deny checks above (`value_paths`), never to
+        // the rules (D-206).
+        if !at_last_known && matches!(target.resolution, TargetResolution::Resolved { .. }) {
+            push_vec_charged(self.value_targets, target, budget)?;
+        }
+        Ok(())
+    }
 }
 
 fn resolve_command_cwd_override(
