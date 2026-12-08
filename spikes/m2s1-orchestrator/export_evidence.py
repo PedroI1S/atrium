@@ -4,7 +4,7 @@
     python3 -I export_evidence.py SCRATCH_ROOT OUT_DIR
 
 SCRATCH_ROOT is the spike's scratch dir (`~/.t-spike01`): it reads
-`live/*/summary.json` (written by `live`) and `out/replay-r2.json` (written
+`live/*/summary.json` (written by `live`) and `out/replay-r3.json` (written
 by `replay --json`).
 
 What is kept: timings, record and event types, tool names, gate verdicts,
@@ -12,7 +12,7 @@ ledger states and the scenario's own synthetic commands (paths replaced by
 `<run>`). What is dropped: wall-clock times, message text (already reduced
 to lengths by `live`), tool-use and agent ids (replaced by short stable
 labels), the enforcement report, file paths outside the run dir.
-`replay-r2.json` already holds only counts, rates and command shapes; it is
+`replay-r3.json` already holds only counts, rates and command shapes; it is
 copied with the input file names reduced to labels (it never had paths).
 """
 
@@ -21,6 +21,7 @@ import re
 import sys
 from pathlib import Path
 
+REPLAY = "replay-r3.json"
 SCENARIOS = ["bg-full", "bg-next-full", "bg-normal-delay25", "sub-normal", "sub-trusted", "sub-full"]
 DROP_KEYS = {"wall", "start_wall_ms", "bash_done_wall", "agent_done_wall", "enforcement", "keys", "hook_keys", "request_keys"}
 ID_KEYS = {"call_id", "tool_use_id", "parent_tool_use_id", "agent_id", "task_id"}
@@ -68,22 +69,65 @@ def clean(v, ids, key=None):
 
 
 def acceptance(b):
-    """The same check `live` now makes at the end of a run."""
-    late = [l["request_id"] for l in b.get("late_answers", [])]
-    failures = []
-    for rid in late:
-        ok = any(
-            g.get("op") == "redeem" and g.get("ticket") == rid and g.get("verdict") == "allow"
-            for g in b.get("gate", [])
-        )
-        if not ok:
-            failures.append(f"late approval {rid} was not redeemed")
-    if b["scenario"].startswith("bg"):
-        if b.get("bash_done_ms") is None:
-            failures.append("bash-done.txt missing")
-        if b.get("agent_done_ms") is None:
-            failures.append("agent-done.txt missing")
-    return {"late_answers": len(late), "status": "pass" if not failures else "fail", "failures": failures}
+    """Mirror of `live.rs` `acceptance` (report §3c); the two must agree.
+
+    A `bg` run must write both completion files. The delayed-approval
+    regression (`approve_delay_s` > 0) must exercise the bug: a worker
+    approval (an `agent_id` on its hook or `can_use_tool`) asked after the
+    first parent turn completed, answered late, with a turn completing
+    while it was pending. Without one the run is "inconclusive"; with one
+    it passes only if that request was redeemed and the worker completed.
+    """
+    completed = [t["ms"] for t in b.get("turns_completed", [])]
+    scenario = b.get("scenario", "")
+    delayed = (b.get("approve_delay_s") or 0) > 0
+    agent_done = b.get("agent_done_ms") is not None
+    failures, reasons, exercised = [], [], []
+    if scenario.startswith("bg") and b.get("bash_done_ms") is None:
+        failures.append("bash-done.txt missing")
+    if scenario.startswith("bg") and not agent_done:
+        failures.append("agent-done.txt missing")
+    if delayed:
+        worker_calls = {
+            t.get("tool_use_id")
+            for t in b.get("timeline", [])
+            if t.get("agent_id") and t.get("request_subtype") in ("hook_callback", "can_use_tool")
+        }
+        late = {l["request_id"]: l["ms"] for l in b.get("late_answers", [])}
+        first_end = completed[0] if completed else None
+        for a in b.get("approvals", []):
+            rid, asked = a.get("request_id"), a.get("ms")
+            if rid not in late or asked is None:
+                continue
+            answered = late[rid]
+            if (
+                a.get("call_id") in worker_calls
+                and first_end is not None
+                and asked > first_end
+                and any(asked < c < answered for c in completed)
+            ):
+                exercised.append(rid)
+        if not exercised:
+            reasons.append(
+                "no worker approval was asked after the first parent turn and left pending "
+                "across an orchestrator turn completion"
+            )
+        for rid in exercised:
+            if not any(
+                g.get("op") == "redeem" and g.get("ticket") == rid and g.get("verdict") == "allow"
+                for g in b.get("gate", [])
+            ):
+                failures.append(f"late worker approval {rid} was not redeemed")
+        if exercised and not agent_done and not scenario.startswith("bg"):
+            failures.append("the worker did not complete")
+    status = "fail" if failures else ("inconclusive" if reasons else "pass")
+    return {
+        "delayed_approval_scenario": delayed,
+        "exercised_requests": exercised,
+        "status": status,
+        "failures": failures,
+        "reasons": reasons,
+    }
 
 
 def main():
@@ -92,13 +136,14 @@ def main():
     for sc in SCENARIOS:
         b = json.loads((root / "live" / sc / "summary.json").read_text())
         ids = Ids()
-        acc = b.get("acceptance") or acceptance(b)
+        # Recomputed from the record, so old summaries get the current check.
+        acc = acceptance(b)
         e = clean(b, ids)
         e["acceptance"] = acc
         e = {"acceptance": e.pop("acceptance"), **e}
         (out / "live" / f"{sc}.json").write_text(json.dumps(e, indent=1, ensure_ascii=False) + "\n")
-    r = json.loads((root / "out" / "replay-r2.json").read_text())
-    (out / "replay-r2.json").write_text(json.dumps(r, indent=1, ensure_ascii=False) + "\n")
+    r = json.loads((root / "out" / REPLAY).read_text())
+    (out / REPLAY).write_text(json.dumps(r, indent=1, ensure_ascii=False) + "\n")
     # A last guard: nothing that looks like a home path, an email or a token.
     bad = re.compile(r"/home/|[A-Za-z0-9._-]+@[a-z0-9-]+\.[a-z]{2,}|\b(?:sk-|ghp_|gho_|github_pat_|xox[bp]-)[A-Za-z0-9_-]{16,}")
     for f in sorted(out.rglob("*.json")):

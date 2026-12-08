@@ -1204,7 +1204,7 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L4 + CR: a rule naming the program authorizes Unread (program) under D-223": {
+   "L4 (needs a CR amending D-223) + a rule naming the program authorizes Unread (program)": {
     "asks": 729,
     "asks_orchestrator_own_calls": 157,
     "rate": {
@@ -1232,7 +1232,7 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L5 + inline scripts written to files and run as programs (needs the L4 CR)": {
+   "L5 (needs the L4 CR) + inline scripts written to files and run as programs": {
     "asks": 580,
     "asks_orchestrator_own_calls": 105,
     "rate": {
@@ -1257,7 +1257,7 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L6 bound: + every remaining `cd` line split into cd-free calls that L1-L5 allow": {
+   "L6 bound (needs the L4 CR): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
     "asks": 580,
     "asks_orchestrator_own_calls": 105,
     "rate": {
@@ -1279,6 +1279,93 @@
      "D-218 (`cd` not leading: not removed by L1)": 99,
      "Exhausted (budget): other": 3,
      "other": 52,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C1 (unchanged D-223) L3 + builds, tests, lints and verify scripts run as Atrium Checks": {
+    "asks": 898,
+    "asks_orchestrator_own_calls": 191,
+    "rate": {
+     "n_blocks": 7,
+     "median": 106.1,
+     "p90_nearest_rank": 192.3,
+     "max": 192.3,
+     "aggregate": 121.6
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 43.6,
+     "max": 43.6,
+     "aggregate": 25.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 562,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C2 bound (unchanged D-223): C1 + remaining `cd` lines split into cd-free calls that L1-L3/C1 allow": {
+    "asks": 898,
+    "asks_orchestrator_own_calls": 191,
+    "rate": {
+     "n_blocks": 7,
+     "median": 106.1,
+     "p90_nearest_rank": 192.3,
+     "max": 192.3,
+     "aggregate": 121.6
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 43.6,
+     "max": 43.6,
+     "aggregate": 25.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 562,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C3 bound (unchanged D-223): C2 + no inline scripts at all (the work done with file tools and literal commands instead)": {
+    "asks": 898,
+    "asks_orchestrator_own_calls": 191,
+    "rate": {
+     "n_blocks": 7,
+     "median": 106.1,
+     "p90_nearest_rank": 192.3,
+     "max": 192.3,
+     "aggregate": 121.6
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 43.6,
+     "max": 43.6,
+     "aggregate": 25.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 562,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
      "tool subject Unknown (Exhausted)": 1
     }
    }
@@ -1402,7 +1489,7 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L4 + CR: a rule naming the program authorizes Unread (program) under D-223": {
+   "L4 (needs a CR amending D-223) + a rule naming the program authorizes Unread (program)": {
     "asks": 304,
     "asks_orchestrator_own_calls": 107,
     "rate": {
@@ -1429,7 +1516,7 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L5 + inline scripts written to files and run as programs (needs the L4 CR)": {
+   "L5 (needs the L4 CR) + inline scripts written to files and run as programs": {
     "asks": 155,
     "asks_orchestrator_own_calls": 55,
     "rate": {
@@ -1453,26 +1540,108 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L6 bound: + every remaining `cd` line split into cd-free calls that L1-L5 allow": {
-    "asks": 56,
-    "asks_orchestrator_own_calls": 27,
+   "L6 bound (needs the L4 CR): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
+    "asks": 65,
+    "asks_orchestrator_own_calls": 33,
     "rate": {
      "n_blocks": 7,
      "median": 5.0,
-     "p90_nearest_rank": 16.6,
-     "max": 16.6,
-     "aggregate": 7.6
+     "p90_nearest_rank": 18.8,
+     "max": 18.8,
+     "aggregate": 8.8
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
      "median": 1.7,
-     "p90_nearest_rank": 8.1,
-     "max": 8.1,
-     "aggregate": 3.7
+     "p90_nearest_rank": 10.4,
+     "max": 10.4,
+     "aggregate": 4.5
     },
     "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 9,
      "Exhausted (budget): other": 3,
      "other": 52,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C1 (unchanged D-223) L3 + builds, tests, lints and verify scripts run as Atrium Checks": {
+    "asks": 336,
+    "asks_orchestrator_own_calls": 118,
+    "rate": {
+     "n_blocks": 7,
+     "median": 54.2,
+     "p90_nearest_rank": 63.1,
+     "max": 63.1,
+     "aggregate": 45.5
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 26.6,
+     "max": 26.6,
+     "aggregate": 16.0
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C2 bound (unchanged D-223): C1 + remaining `cd` lines split into cd-free calls that L1-L3/C1 allow": {
+    "asks": 271,
+    "asks_orchestrator_own_calls": 107,
+    "rate": {
+     "n_blocks": 7,
+     "median": 38.6,
+     "p90_nearest_rank": 55.3,
+     "max": 55.3,
+     "aggregate": 36.7
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 23.7,
+     "max": 23.7,
+     "aggregate": 14.5
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 34,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C3 bound (unchanged D-223): C2 + no inline scripts at all (the work done with file tools and literal commands instead)": {
+    "asks": 104,
+    "asks_orchestrator_own_calls": 45,
+    "rate": {
+     "n_blocks": 7,
+     "median": 12.1,
+     "p90_nearest_rank": 23.2,
+     "max": 23.2,
+     "aggregate": 14.1
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 1.7,
+     "p90_nearest_rank": 14.8,
+     "max": 14.8,
+     "aggregate": 6.1
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 16,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 32,
      "tool subject Unknown (Exhausted)": 1
     }
    }
@@ -1596,7 +1765,7 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L4 + CR: a rule naming the program authorizes Unread (program) under D-223": {
+   "L4 (needs a CR amending D-223) + a rule naming the program authorizes Unread (program)": {
     "asks": 304,
     "asks_orchestrator_own_calls": 107,
     "rate": {
@@ -1623,7 +1792,7 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L5 + inline scripts written to files and run as programs (needs the L4 CR)": {
+   "L5 (needs the L4 CR) + inline scripts written to files and run as programs": {
     "asks": 155,
     "asks_orchestrator_own_calls": 55,
     "rate": {
@@ -1647,29 +1816,123 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L6 bound: + every remaining `cd` line split into cd-free calls that L1-L5 allow": {
-    "asks": 56,
-    "asks_orchestrator_own_calls": 27,
+   "L6 bound (needs the L4 CR): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
+    "asks": 65,
+    "asks_orchestrator_own_calls": 33,
     "rate": {
      "n_blocks": 7,
      "median": 5.0,
-     "p90_nearest_rank": 16.6,
-     "max": 16.6,
-     "aggregate": 7.6
+     "p90_nearest_rank": 18.8,
+     "max": 18.8,
+     "aggregate": 8.8
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
      "median": 1.7,
-     "p90_nearest_rank": 8.1,
-     "max": 8.1,
-     "aggregate": 3.7
+     "p90_nearest_rank": 10.4,
+     "max": 10.4,
+     "aggregate": 4.5
     },
     "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 9,
      "Exhausted (budget): other": 3,
      "other": 52,
      "tool subject Unknown (Exhausted)": 1
     }
+   },
+   "C1 (unchanged D-223) L3 + builds, tests, lints and verify scripts run as Atrium Checks": {
+    "asks": 336,
+    "asks_orchestrator_own_calls": 118,
+    "rate": {
+     "n_blocks": 7,
+     "median": 54.2,
+     "p90_nearest_rank": 63.1,
+     "max": 63.1,
+     "aggregate": 45.5
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 26.6,
+     "max": 26.6,
+     "aggregate": 16.0
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C2 bound (unchanged D-223): C1 + remaining `cd` lines split into cd-free calls that L1-L3/C1 allow": {
+    "asks": 271,
+    "asks_orchestrator_own_calls": 107,
+    "rate": {
+     "n_blocks": 7,
+     "median": 38.6,
+     "p90_nearest_rank": 55.3,
+     "max": 55.3,
+     "aggregate": 36.7
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 23.7,
+     "max": 23.7,
+     "aggregate": 14.5
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 34,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C3 bound (unchanged D-223): C2 + no inline scripts at all (the work done with file tools and literal commands instead)": {
+    "asks": 104,
+    "asks_orchestrator_own_calls": 45,
+    "rate": {
+     "n_blocks": 7,
+     "median": 12.1,
+     "p90_nearest_rank": 23.2,
+     "max": 23.2,
+     "aggregate": 14.1
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 1.7,
+     "p90_nearest_rank": 14.8,
+     "max": 14.8,
+     "aggregate": 6.1
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 16,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
    }
+  }
+ },
+ "checks_alternative": {
+  "assumption": "C1/C2: a line whose programs are all build/test/lint tools (cargo, pnpm, npm, make, just) or repo verify scripts runs as an Atrium Check started from the App, so it never reaches the gate; each such line is one check run a person starts",
+  "lines_moved_c1": 137,
+  "lines_moved_c2": 179,
+  "check_runs_per_active_hour_c2": {
+   "n_blocks": 7,
+   "median": 21.8,
+   "p90_nearest_rank": 43.8,
+   "max": 43.8,
+   "aggregate": 24.2
   }
  },
  "acceptance": {

@@ -668,16 +668,55 @@ fn s_name(s: S) -> &'static str {
         S::Full => "FullAccess",
     }
 }
-const NL: usize = 7;
+const NL: usize = 10;
+/// L0–L3 hold under D-223 as written. L4–L6 need a CR amending D-223 (a
+/// program rule does not authorize an Unread line today). C1–C2 are the
+/// alternative under unchanged D-223: builds and tests through Atrium
+/// Checks instead of Bash.
 const LEVELS: [&str; NL] = [
     "L0 as recorded",
     "L1 no leading `cd DIR &&`",
     "L2 + reads through file tools, sed -i through Edit, orchestration tools with a subject",
     "L3 + shell syntax rewritten as literal calls",
-    "L4 + CR: a rule naming the program authorizes Unread (program) under D-223",
-    "L5 + inline scripts written to files and run as programs (needs the L4 CR)",
-    "L6 bound: + every remaining `cd` line split into cd-free calls that L1-L5 allow",
+    "L4 (needs a CR amending D-223) + a rule naming the program authorizes Unread (program)",
+    "L5 (needs the L4 CR) + inline scripts written to files and run as programs",
+    "L6 bound (needs the L4 CR): + remaining `cd` lines split into cd-free calls that L1-L5 allow",
+    "C1 (unchanged D-223) L3 + builds, tests, lints and verify scripts run as Atrium Checks",
+    "C2 bound (unchanged D-223): C1 + remaining `cd` lines split into cd-free calls that L1-L3/C1 allow",
+    "C3 bound (unchanged D-223): C2 + no inline scripts at all (the work done with file tools and literal commands instead)",
 ];
+
+/// A program line whose programs are all things an `atrium.toml` check can
+/// run (S2): build, test and lint tools, and the repo's verify scripts.
+/// Python scripts, `scripts/handoff`, other repo scripts and inline scripts
+/// are not checks.
+fn checkable(line: &str) -> bool {
+    const CHECK_TOOLS: &[&str] = &["cargo", "pnpm", "npm", "make", "just"];
+    let mut any = false;
+    for u in units(line) {
+        let c = u[0].as_str();
+        let b = base(c);
+        let verify = b.starts_with("verify") && (c.starts_with("scripts/") || b.ends_with(".sh"));
+        let program = CHECK_TOOLS.contains(&b)
+            || ["npx", "rustup", "uv", "pip", "pytest"].contains(&b)
+            || c.starts_with("scripts/")
+            || c.starts_with("./")
+            || c.ends_with(".sh")
+            || (matches!(b, "bash" | "sh" | "zsh" | "python" | "python3" | "node")
+                && u.get(1).is_some_and(|a| !a.starts_with('-')));
+        if !program {
+            continue;
+        }
+        let verify_via_shell =
+            matches!(b, "bash" | "sh") && u.get(1).is_some_and(|a| base(a).starts_with("verify"));
+        if CHECK_TOOLS.contains(&b) || verify || verify_via_shell {
+            any = true;
+        } else {
+            return false;
+        }
+    }
+    any
+}
 
 /// Per call: the verdict under D-218 + D-223 for each S1 setting at each
 /// workflow level, and the category of a still-Unread line after level 1.
@@ -690,6 +729,8 @@ struct Lv {
     l1_d218: bool,
     /// Budget-Exhausted line: the category of its text (after a leading cd).
     exh_category: Option<&'static str>,
+    /// A program line that Atrium Checks could run instead (C1).
+    checkable: bool,
 }
 
 /// D-223: a command line with an Unread part asks in every setting.
@@ -908,6 +949,7 @@ async fn main() {
             leading_cd: false,
             l1_d218: false,
             exh_category: None,
+            checkable: false,
         };
         let mut l1 = l0;
         let mut line_l1: Option<String> = None;
@@ -1039,12 +1081,72 @@ async fn main() {
         // Level 6 (an optimistic bound, not a measurement): the D-218
         // lines L1 can't fix become cd-free calls that the earlier levels
         // allow (S1 Normal keeps its Clear asks).
+        // Only what the earlier levels themselves allow, now that the
+        // `cd` is gone: a rest read in full (no category) or one of their
+        // categories.
+        const L3_FIXED: &[&str] = &[
+            "reads only (Read/Grep/Glob tools)",
+            "in-place edit (sed -i)",
+            "shell syntax ($VAR, $(…), loops, !, assignments)",
+        ];
+        const L5_FIXED: &[&str] = &[
+            "program (build, test, script file)",
+            "inline script (heredoc, -c, awk, jq)",
+        ];
+        let not_denied = l5.iter().all(|v| *v != V::Deny);
         let mut l6 = l5;
-        if l1_d218 && l5.iter().all(|v| *v != V::Deny) {
+        if l1_d218
+            && not_denied
+            && lv
+                .category
+                .is_none_or(|c| L3_FIXED.contains(&c) || L5_FIXED.contains(&c))
+        {
             l6 = [l5[0], V::Allow, V::Allow];
         }
+        // C1 (unchanged D-223): a build/test/lint/verify line runs as an
+        // Atrium Check (S2), started from the App (`RunChecks` is a client
+        // request; stage 1 gives agents no tool for it), so it never reaches
+        // the gate. S1 Normal keeps an Ask for whatever else the line did.
+        if lv.category == Some("program (build, test, script file)")
+            && let Some(l) = &line_l1
+        {
+            lv.checkable = checkable(l);
+        }
+        let mut c1 = l3;
+        if lv.checkable && !l1_d218 && l3.iter().all(|v| *v != V::Deny) {
+            c1 = [V::Ask, V::Allow, V::Allow];
+        }
+        let mut c2 = c1;
+        if l1_d218
+            && c1.iter().all(|v| *v != V::Deny)
+            && (lv.category.is_none_or(|c| L3_FIXED.contains(&c)) || lv.checkable)
+        {
+            c2 = [c1[0], V::Allow, V::Allow];
+        }
+        // C3 (speculative bound): inline scripts, including the long ones
+        // that exhaust the budget, are replaced by file tools and literal
+        // commands that C2 allows. Nothing measured supports it.
+        let mut c3 = c2;
+        if c2.iter().all(|v| *v != V::Deny)
+            && (lv.category == Some("inline script (heredoc, -c, awk, jq)")
+                || matches!(
+                    lv.exh_category,
+                    Some(
+                        "inline script (heredoc, -c, awk, jq)"
+                            | "program (build, test, script file)"
+                    )
+                ))
+            && (!l1_d218
+                || lv
+                    .category
+                    .is_none_or(|c| L3_FIXED.contains(&c) || c.starts_with("inline")))
+        {
+            c3 = [c2[0], V::Allow, V::Allow];
+        }
         for (si, _) in SETTINGS3.iter().enumerate() {
-            lv.v[si] = [l0[si], l1[si], l2[si], l3[si], l4[si], l5[si], l6[si]];
+            lv.v[si] = [
+                l0[si], l1[si], l2[si], l3[si], l4[si], l5[si], l6[si], c1[si], c2[si], c3[si],
+            ];
         }
         evals.push(e);
         levels.push(lv);
@@ -1361,6 +1463,12 @@ async fn main() {
         },
         "unread_lines_after_l1_by_category": unread_category_l1,
         "d223_levels": d223_out,
+        "checks_alternative": {
+            "assumption": "C1/C2: a line whose programs are all build/test/lint tools (cargo, pnpm, npm, make, just) or repo verify scripts runs as an Atrium Check started from the App, so it never reaches the gate; each such line is one check run a person starts",
+            "lines_moved_c1": (0..calls.len()).filter(|&i| levels[i].checkable && !levels[i].l1_d218).count(),
+            "lines_moved_c2": (0..calls.len()).filter(|&i| levels[i].checkable).count(),
+            "check_runs_per_active_hour_c2": rate_json(&thread_rate(&sample, &calls, &|i: usize| levels[i].checkable, sample_ok)),
+        },
         "acceptance": accept_result,
     });
     let text = serde_json::to_string_pretty(&out).unwrap();

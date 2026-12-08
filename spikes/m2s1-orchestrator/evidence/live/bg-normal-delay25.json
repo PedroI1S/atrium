@@ -1,11 +1,15 @@
 {
  "acceptance": {
-  "late_answers": 1,
+  "delayed_approval_scenario": true,
+  "exercised_requests": [
+   "req-3"
+  ],
   "status": "fail",
   "failures": [
-   "late approval req-3 was not redeemed",
-   "agent-done.txt missing"
-  ]
+   "agent-done.txt missing",
+   "late worker approval req-3 was not redeemed"
+  ],
+  "reasons": []
  },
  "scenario": "bg",
  "preset": "normal",

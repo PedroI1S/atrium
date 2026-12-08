@@ -1,8 +1,10 @@
 {
  "acceptance": {
-  "late_answers": 0,
+  "delayed_approval_scenario": false,
+  "exercised_requests": [],
   "status": "pass",
-  "failures": []
+  "failures": [],
+  "reasons": []
  },
  "scenario": "bg",
  "preset": "full",

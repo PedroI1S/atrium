@@ -2,7 +2,11 @@
 //! (`ClaudeAdapter`, stream-json, `PreToolUse` hook callback) and the real
 //! rev 4 `SessionGate` in-process (questions 1 and 2 of the M2S1-01 brief).
 //!
-//! `live <scenario> <preset> [--model M] [--idle SECS] [--base DIR]`
+//! `live <scenario> <preset> [--model M] [--idle SECS] [--base DIR]
+//!      [--approve-delay SECS] [--tag T]`, or `live check SUMMARY`.
+//!
+//! Exit status: 0 acceptance passed; 1 failed; 4 inconclusive (the delayed
+//! approval scenario did not exercise the bug; see `acceptance`).
 //!
 //! - `scenario`:
 //!   - `bg`: the orchestrator starts a background `Bash` and a background
@@ -293,7 +297,21 @@ fn prompt(scenario: &str, ws: &Path) -> String {
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let scenario = args.next().expect("scenario: bg | bg-next | sub");
+    let scenario = args.next().expect("scenario: bg | bg-next | sub | check");
+    if scenario == "check" {
+        // `live check SUMMARY`: re-runs the acceptance check on a recorded
+        // `summary.json` (or an exported evidence file) without a session.
+        let path = args.next().expect("check SUMMARY");
+        let b: Value = serde_json::from_str(&fs::read_to_string(&path).expect("read summary"))
+            .expect("summary is JSON");
+        let a = acceptance(&b);
+        println!("{}", serde_json::to_string_pretty(&a).unwrap());
+        std::process::exit(match a["status"].as_str() {
+            Some("pass") => 0,
+            Some("inconclusive") => 4,
+            _ => 1,
+        });
+    }
     let preset_s = args.next().expect("preset: normal | trusted | full");
     let mut model = "sonnet".to_owned();
     let mut idle = 150u64;
@@ -560,44 +578,7 @@ async fn main() {
     };
     let bash_done = read_ts("bash-done.txt");
     let agent_done = read_ts("agent-done.txt");
-    // Acceptance (report, Q3 change list): every approval answered late is
-    // redeemed by the gate, and the scenario's completion files exist.
-    let gate_rows = rows.lock().unwrap().clone();
-    let late = late_answers.lock().unwrap().clone();
-    let late_ids: Vec<String> = late
-        .iter()
-        .filter_map(|l| {
-            l.get("request_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect();
-    let redeemed = |id: &str| {
-        gate_rows.iter().any(|r| {
-            r.get("op").and_then(Value::as_str) == Some("redeem")
-                && r.get("ticket").and_then(Value::as_str) == Some(id)
-                && r.get("verdict").and_then(Value::as_str) == Some("allow")
-        })
-    };
-    let mut failures: Vec<String> = Vec::new();
-    for id in &late_ids {
-        if !redeemed(id) {
-            failures.push(format!("late approval {id} was not redeemed"));
-        }
-    }
-    if scenario.starts_with("bg") && bash_done.is_none() {
-        failures.push("bash-done.txt missing".into());
-    }
-    if scenario.starts_with("bg") && agent_done.is_none() {
-        failures.push("agent-done.txt missing".into());
-    }
-    let acceptance = json!({
-        "late_answers": late_ids.len(),
-        "status": if failures.is_empty() { "pass" } else { "fail" },
-        "failures": failures,
-    });
-    let summary = json!({
-        "acceptance": acceptance,
+    let mut summary = json!({
         "scenario": scenario, "preset": preset_s, "model": model, "cli_version": version,
         "enforcement": redact.v(&enforcement),
         "start_wall_ms": start_wall,
@@ -615,6 +596,11 @@ async fn main() {
         "expired_turns": *ledger.expired_turns.lock().unwrap(),
         "timeline": *timeline.lock().unwrap(),
     });
+    let acceptance = acceptance(&summary);
+    summary
+        .as_object_mut()
+        .unwrap()
+        .insert("acceptance".into(), acceptance);
     let summary = redact.v(&summary);
     fs::write(
         run.join("summary.json"),
@@ -622,13 +608,128 @@ async fn main() {
     )
     .unwrap();
     println!("{}", run.join("summary.json").display());
-    if summary["acceptance"]["status"] != "pass" {
-        eprintln!(
-            "live: acceptance failed: {}",
-            summary["acceptance"]["failures"]
-        );
-        std::process::exit(1);
+    match summary["acceptance"]["status"].as_str() {
+        Some("pass") => {}
+        Some("inconclusive") => {
+            eprintln!(
+                "live: acceptance inconclusive: {}",
+                summary["acceptance"]["reasons"]
+            );
+            std::process::exit(4);
+        }
+        _ => {
+            eprintln!(
+                "live: acceptance failed: {}",
+                summary["acceptance"]["failures"]
+            );
+            std::process::exit(1);
+        }
     }
+}
+
+/// The run's acceptance verdict (report §3c), from its summary. The same
+/// check is in `export_evidence.py`.
+///
+/// - Every scenario: a `bg` run must write `bash-done.txt` and
+///   `agent-done.txt`.
+/// - The delayed-approval regression (`--approve-delay` > 0) must actually
+///   exercise the bug: a **worker** approval (its hook or `can_use_tool`
+///   carried an `agent_id`) asked **after the first parent turn completed**,
+///   answered late, with **an orchestrator turn completing while it was
+///   pending**. Without such a request the run is `inconclusive` (exit 4):
+///   the model finished its calls too early, or no completion fell in the
+///   window. With one, the run passes only if that same request was
+///   redeemed (`allow`) and the worker completed (`agent-done.txt`).
+fn acceptance(b: &Value) -> Value {
+    let arr = |k: &str| {
+        b.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ms = |v: &Value| v.get("ms").and_then(Value::as_u64);
+    let st = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let scenario = st(b, "scenario").unwrap_or_default();
+    let delayed = b
+        .get("approve_delay_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0;
+    let completed: Vec<u64> = arr("turns_completed").iter().filter_map(ms).collect();
+    let mut failures: Vec<String> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+    if scenario.starts_with("bg") && b.get("bash_done_ms").is_none_or(Value::is_null) {
+        failures.push("bash-done.txt missing".into());
+    }
+    let agent_done = !b.get("agent_done_ms").is_none_or(Value::is_null);
+    if scenario.starts_with("bg") && !agent_done {
+        failures.push("agent-done.txt missing".into());
+    }
+    let mut exercised: Vec<String> = Vec::new();
+    if delayed {
+        let worker_calls: Vec<String> = arr("timeline")
+            .iter()
+            .filter(|t| {
+                t.get("agent_id").is_some_and(|a| !a.is_null())
+                    && matches!(
+                        t.get("request_subtype").and_then(Value::as_str),
+                        Some("hook_callback" | "can_use_tool")
+                    )
+            })
+            .filter_map(|t| st(t, "tool_use_id"))
+            .collect();
+        let late = arr("late_answers");
+        let first_end = completed.first().copied();
+        for a in arr("approvals") {
+            let (Some(rid), Some(asked)) = (st(&a, "request_id"), ms(&a)) else {
+                continue;
+            };
+            let is_worker = st(&a, "call_id").is_some_and(|c| worker_calls.contains(&c));
+            let after_first = first_end.is_some_and(|f| asked > f);
+            let answered = late
+                .iter()
+                .find(|l| st(l, "request_id").as_deref() == Some(rid.as_str()))
+                .and_then(ms);
+            let Some(answered) = answered else { continue };
+            let turn_between = completed.iter().any(|&c| c > asked && c < answered);
+            if is_worker && after_first && turn_between {
+                exercised.push(rid);
+            }
+        }
+        if exercised.is_empty() {
+            reasons.push(
+                "no worker approval was asked after the first parent turn and left pending across an orchestrator turn completion".into(),
+            );
+        }
+        for rid in &exercised {
+            let redeemed = arr("gate").iter().any(|r| {
+                st(r, "op").as_deref() == Some("redeem")
+                    && st(r, "ticket").as_deref() == Some(rid.as_str())
+                    && st(r, "verdict").as_deref() == Some("allow")
+            });
+            if !redeemed {
+                failures.push(format!("late worker approval {rid} was not redeemed"));
+            }
+        }
+        if !exercised.is_empty() && !agent_done && !scenario.starts_with("bg") {
+            failures.push("the worker did not complete".into());
+        }
+    }
+    failures.dedup();
+    let status = if !failures.is_empty() {
+        "fail"
+    } else if !reasons.is_empty() {
+        "inconclusive"
+    } else {
+        "pass"
+    };
+    json!({
+        "delayed_approval_scenario": delayed,
+        "exercised_requests": exercised,
+        "status": status,
+        "failures": failures,
+        "reasons": reasons,
+    })
 }
 
 /// One stream-json record, reduced to what the report needs: its type and
