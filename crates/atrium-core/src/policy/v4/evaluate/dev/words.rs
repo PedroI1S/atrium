@@ -95,10 +95,10 @@ pub(super) struct WalkOpts {
     /// did, checks the rest. Without this, a lost `&&` would resolve
     /// `cd proj && cat .npmrc`'s `.npmrc` in home (review 2, finding 2c).
     pub(super) fixed_cwd: bool,
-    /// D-212 (M1-52 round 21): the line is not one P1 read in full, so a
+    /// D-212 (M1-52 round 21): the call is not read in full (D-213), so a
     /// `~` with quoting near it (a word's mark, `Unit::tilde`) and a `~`
     /// that starts a value split out of a word also read as `./~…` at the
-    /// unit's cwd, next to the home reading. On a line P1 read in full the
+    /// unit's cwd, next to the home reading. On a call read in full the
     /// units carry no marks and this is `false`: `dev` adds no literal
     /// reading of its own there.
     pub(super) literal_tilde: bool,
@@ -610,7 +610,7 @@ fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
 type PathWord = (String, Role, Src, Option<TildeLit>);
 
 /// Words that name paths, in the order the gate and the engine both use.
-/// With `literal` (D-212: a line P1 didn't read in full), a word or value
+/// With `literal` (D-212: a call not read in full), a word or value
 /// that may hold a literal `~` keeps its mark on each brace branch that
 /// starts with a `~`; otherwise no word has one.
 fn words_of(
@@ -699,7 +699,7 @@ fn push_script_tokens(
             }
             // a `~` inside a script is no word's first byte, so the tool
             // reading the script may take it literally (round 20; read so
-            // only on a line P1 didn't read in full, `words_of`)
+            // only on a call not read in full, `words_of`)
             out.push((own(t, m), role, Src::Other, split_tilde(t, literal, m)));
         }
     }
@@ -753,7 +753,7 @@ impl<'t> MarkCursor<'t> {
 /// it: `words_of` keeps the mark only on a brace branch that starts with
 /// the `~`, after brace expansion (round 21, Neon round 20, finding 3:
 /// `--file={./README.md,~''/…}`). Only with `literal` (`words_of`, D-212),
-/// so a line P1 read in full pays no scan; the scan is charged first. Each
+/// so a call read in full pays no scan; the scan is charged first. Each
 /// value is scanned once (a flag cluster's suffixes read the word's last
 /// `~` instead, `raw_words_of`), so the cost stays linear.
 fn split_tilde(v: &str, literal: bool, m: &mut ComputeBudget) -> Option<TildeLit> {

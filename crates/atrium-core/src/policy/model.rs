@@ -548,7 +548,7 @@ pub(crate) enum TildeAt {
 /// quoting or an escape near it (M1-52 round 19, D-209, D-212). The cooked
 /// text stays `~…`, as quote removal leaves it (an inner shell that reads it
 /// again expands it); only the word's own path reading takes this mark, and
-/// only on a line P1 doesn't read in full (D-212).
+/// only on a call not read in full (D-212).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TildeLit {
     /// `~''/x`, `~""/x`, `~\/x`, `''~/x`, `""~/x`, `\~/x`, a brace word with

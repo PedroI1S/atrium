@@ -156,7 +156,7 @@ fn record(
 
 /// A P1 tolerant unit as one of `dev`'s units. P1's units carry no join,
 /// compound or text structure, so the walk reads them with
-/// `WalkOpts::fixed_cwd`. Without `literal` (a line P1 read in full,
+/// `WalkOpts::fixed_cwd`. Without `literal` (a call read in full,
 /// D-212) the unit keeps no tilde marks.
 fn convert(u: &BestEffortUnit, literal: bool, m: &mut ComputeBudget) -> Option<shell::Unit> {
     let bytes = strings_bytes(&u.raw_argv)
@@ -307,7 +307,7 @@ pub(super) fn check_command(
         hooks,
     };
     // D-212 (M1-52 round 21): `dev` reads a `~` with quoting near it both
-    // ways only on a line P1 didn't read in full
+    // ways only on a call not read in full
     let literal = !hooks.read_in_full;
     // the raw texts' analyses that ran to the end, for the P1 pass below
     let mut checked: Vec<std::rc::Rc<deny::Analysis>> = vec![];

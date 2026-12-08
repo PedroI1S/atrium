@@ -136,11 +136,12 @@ pub(crate) struct Hooks<'f> {
     /// (`expand_glob`) before `in_trees` (review 4, finding 6). `None` runs
     /// the pass without it.
     pub(crate) expand: Option<&'f dyn GlobExpand>,
-    /// P1 read the line in full (D-209). D-212 (M1-52 round 21): there
-    /// `dev` adds no literal reading of a `~` of its own (P1/P2's exact
-    /// reading decides); on any other line it reads a `~` with quoting
-    /// near it both ways, and no lookup by text removes a reading or P2's
-    /// canonical paths for the text (`Ctx::literal`).
+    /// The whole call is read in full: P1 read the line in full and no
+    /// stage left a part Unread or Exhausted (D-213; M1-52 round 22). D-212
+    /// (round 21): there `dev` adds no literal reading of a `~` of its own
+    /// (the exact model's reading decides); on any other call it reads a
+    /// `~` with quoting near it both ways, and no lookup by text removes a
+    /// reading or P2's canonical paths for the text (`Ctx::literal`).
     pub(crate) read_in_full: bool,
 }
 
@@ -953,7 +954,7 @@ fn resolve(word: &str, cwd: &Path, home: &Path, m: &mut ComputeBudget) -> PathBu
 
 /// `dev`'s `analyze_with` for a command line (`ToolSubject::Command`, and
 /// each string of `ToolSubject::Unknown`), resolved lexically. `literal`:
-/// the line is not one P1 read in full, so `dev` also reads a `~` with
+/// the call is not read in full (D-213), so `dev` also reads a `~` with
 /// quoting near it literally (D-212, `WalkOpts::literal_tilde`); otherwise
 /// its units keep no marks (`Unit::tilde`).
 pub(super) fn analyze_line(
@@ -994,7 +995,7 @@ pub(super) fn analyze_line(
     finish(a, walk, m)
 }
 
-/// D-212 (M1-52 round 21): on a line P1 read in full, `dev` adds no
+/// D-212 (M1-52 round 21): on a call read in full, `dev` adds no
 /// literal reading of a `~` of its own, so its units keep no marks (each
 /// cleared in place, one unit charged per unit).
 fn drop_marks(units: &mut [Unit], m: &mut ComputeBudget) {
@@ -1005,8 +1006,8 @@ fn drop_marks(units: &mut [Unit], m: &mut ComputeBudget) {
 }
 
 /// The same analysis over units given by the caller (P1's tolerant units,
-/// converted), with no raw text: see `WalkOpts::fixed_cwd`. (On a line P1
-/// read in full the caller dropped the units' marks, D-212.)
+/// converted), with no raw text: see `WalkOpts::fixed_cwd`. (On a call read
+/// in full the caller dropped the units' marks, D-212, D-213.)
 pub(super) fn analyze_units(
     units: Vec<Unit>,
     start: &Path,
@@ -2660,7 +2661,7 @@ struct UnitFacts<'a> {
     /// The texts of the unit's marked argv words and redirect targets
     /// (`Unit::tilde`, M1-52 round 19): a leading `~` in them also reads
     /// literally (`marked`). Built once, only for a unit with a marked word
-    /// (only on a line P1 didn't read in full, D-212); `None` otherwise.
+    /// (only on a call not read in full, D-212); `None` otherwise.
     /// A text in it only adds the literal reading (round 21).
     marked: Option<HashSet<String>>,
 }
@@ -2845,6 +2846,14 @@ fn unit_facts<'a>(
         if spent(m, finds.len() + 1) {
             return None;
         }
+        // a `find` deeper than this unit is done: `dev` lists a `find`'s
+        // own units (an `-exec`'s payload) before the next unit at its
+        // level, so a later `-exec` of the outer `find` never reads one
+        // (round 22, Neon round 21, finding 2: `find . -exec sh -c 'find .'
+        // \; -exec find lin*/dir -exec rm -rf {} + \;`)
+        while finds.last().is_some_and(|f| f.0 > x.level) {
+            finds.pop();
+        }
         let (exec_paths, exec_find) = if x.exec_roots.is_some() {
             finds
                 .iter()
@@ -2915,7 +2924,7 @@ impl Hits {
 
 /// How a target string is read (round 20, Neon round 19, finding 1): by
 /// which unit's words, hooks and cwds, and with which reading of a leading
-/// `~`. D-212 (round 21): on a line P1 didn't read in full, a lookup by
+/// `~`. D-212 (round 21): on a call not read in full, a lookup by
 /// text only adds (the home reading always stays, `tilde_readings`, and
 /// P2's canonical paths for the text are always read, `target_paths_of`).
 #[derive(Clone, Copy)]
@@ -2947,14 +2956,18 @@ impl Target {
 
     /// A value split out of a word of unit `i` (`of=`, `--flag=`, `-o=`):
     /// a `~` that is not the word's first byte may be literal to the shell,
-    /// so with `literal` (a line P1 didn't read in full, D-212) it reads
-    /// both ways; otherwise it reads home only, as on `dev`.
+    /// so with `literal` (a call not read in full, D-212) it reads
+    /// both ways; otherwise it reads home only, as on `dev`. With
+    /// `literal` it also reads P2's paths for its text over the call even
+    /// when a word of the unit has the same text (round 22, Neon round 21,
+    /// finding 3: `eval "patch --output=devlink devlink"`, whose unit has
+    /// no facts of its own): a lookup by text never removes paths.
     fn split(i: usize, literal: bool) -> Self {
         Self {
             unit: i,
             call_wide: true,
             tilde: Some((literal, true)),
-            by_word: false,
+            by_word: literal,
         }
     }
 }
@@ -2964,7 +2977,7 @@ impl Ctx<'_> {
         self.facts.home
     }
 
-    /// D-212 (M1-52 round 21): the line is not one P1 read in full, so
+    /// D-212 (M1-52 round 21): the call is not read in full (D-213), so
     /// `dev` reads a `~` with quoting near it both ways, and no lookup by
     /// text removes a reading or P2's canonical paths for the text.
     fn literal(&self) -> bool {
@@ -3102,8 +3115,8 @@ impl Ctx<'_> {
     /// D-209 (round 19): the exact model's reading, which can remove the
     /// home one, holds only for the exact unit at the unit's origin (a line
     /// P1 read in full). Elsewhere the home reading always stays, and the
-    /// literal one is added by a hook, or (D-212, round 21: only on a line
-    /// P1 didn't read in full) by a marked word of the unit with this text
+    /// literal one is added by a hook, or (D-212, round 21: only on a call
+    /// not read in full, D-213) by a marked word of the unit with this text
     /// (`marked`): readings only add.
     fn tilde_readings(&self, i: usize, word: &str, m: &mut ComputeBudget) -> (bool, bool) {
         if !word.starts_with('~') {
@@ -3128,7 +3141,7 @@ impl Ctx<'_> {
     /// `word` (M1-52 round 19, `Unit::tilde`; `~''/x`, `''~/x`), so a
     /// leading `~` of it also names `./~…`. A lookup in the unit's set
     /// built once (`UnitFacts::marked`), its hashing charged first. Never on
-    /// a line P1 read in full, whose units keep no marks (D-212).
+    /// a call read in full, whose units keep no marks (D-212).
     fn marked(&self, i: usize, word: &str, m: &mut ComputeBudget) -> bool {
         let Some(set) = self.units.get(i).and_then(|f| f.marked.as_ref()) else {
             return false;
@@ -3269,7 +3282,7 @@ impl Ctx<'_> {
         // (the value of a `key=value` word is read by position, by the
         // checks that split one: `dd`'s `of=`, a writer's flag; round 11,
         // findings 1 and 4). D-212 (round 21, Neon round 20, finding 2): on
-        // a line P1 didn't read in full, a word of the unit with this text
+        // a call not read in full, a word of the unit with this text
         // never hides P2's paths for a text with a `~` (`of=~/devlink` next
         // to `~''/devlink`). A text with none has one reading wherever it
         // is, so the lookup there could add nothing and is skipped (its
@@ -3395,7 +3408,7 @@ impl Ctx<'_> {
     /// hooks and cwds (its own mark among them), and with P2's canonical
     /// paths for its text over the call, never with the reading of an exec
     /// unit's word that has the same text (`find ~ -exec rm -rf ~'' {}`).
-    /// With no `find` unit: the home reading, and on a line P1 didn't read
+    /// With no `find` unit: the home reading, and on a call not read
     /// in full the literal one too (D-212).
     fn exec_roots_blocked(&self, i: usize, roots: &[String], m: &mut ComputeBudget) -> bool {
         let find = self.units.get(i).and_then(|f| f.exec_find);

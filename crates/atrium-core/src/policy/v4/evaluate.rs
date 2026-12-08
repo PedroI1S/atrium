@@ -795,9 +795,19 @@ fn evaluate_command(
             budget,
         );
         hooks.expand = Some(&expander);
-        // D-212 (M1-52 round 21): `dev`'s own literal readings of a `~`
-        // only on a line P1 didn't read in full
-        hooks.read_in_full = read_in_full;
+        // D-212, D-213 (M1-52 round 22): `dev` adds no literal reading of a
+        // `~` of its own only on a call read in full: P1 read the line in
+        // full, and no stage before this one left a part Unread or
+        // Exhausted (P2 not following a `cd`, `UnknownCwd`). The scan is
+        // charged first (§8); a spent budget stops `dev` below anyway.
+        hooks.read_in_full = read_in_full
+            && budget.charge(outcome.parts.len() as u64 + 1).is_ok()
+            && !outcome.parts.iter().any(|p| {
+                matches!(
+                    p.outcome,
+                    PartOutcome::Unread(_) | PartOutcome::Exhausted(_)
+                )
+            });
         if !budget.is_exhausted()
             && let Err(e) = dev::check_command(
                 &parsed.best_effort.raw_texts,

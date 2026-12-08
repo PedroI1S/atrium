@@ -1393,8 +1393,8 @@ fn lex_depth_uncached(
         // Neon round 18, findings 1, 3–5): the cooked text stays `~…`, as
         // quote removal leaves it (so it still matches P2's facts by text,
         // and an inner shell reading it again expands it), and the word
-        // takes a mark its unit's path checks read, on a line P1 doesn't
-        // read in full (D-212): literal as well as home, for a quoted or
+        // takes a mark its unit's path checks read, on a call not read
+        // in full (D-212, D-213): literal as well as home, for a quoted or
         // escaped tilde prefix (`~''/x`), and for a `~` after quoting or
         // quoted itself (`''~/x`, `\~/x`; finding 4). It only adds a
         // reading (round 21). Not for a here-string, whose text is a body.

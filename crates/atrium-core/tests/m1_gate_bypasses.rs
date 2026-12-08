@@ -4286,3 +4286,205 @@ fn r21_f4_a_line_read_in_full_takes_no_literal_tilde_from_dev() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 22 (Neon's review on ce1f8a8, D-213): `dev` adds no literal reading
+// of a `~` of its own only when the whole call is read in full (no Unread
+// part from P1, P2 or P3)
+// ---------------------------------------------------------------------------
+
+/// Round 21, finding 1 (§1 step 2, §2, §3, §5, D-212, D-213): P1 reads
+/// each of these lines in full, but P2 doesn't follow its `cd` (`true &&
+/// cd`, `pwd || cd`, `cd -e`, `cd ..`, `touch x; cd`), so the call is
+/// Unread and `dev`'s own literal readings of a quoted `~` stay. Each line
+/// reads, writes or deletes through `./~…` in the folder the `cd` reached
+/// (`r20_world`; `$HOME/~/proj/x` exists): a split value, a quoted leading
+/// `~` word, a redirect target, or a `cd` into `proj/~`, `proj/~-` or
+/// `proj/~+`. HardDeny credential-read, recursive-delete-outside-cwd or
+/// disk-wipe in every setting, rules for the commands included.
+///
+/// The disk-wipe rows go up from the project to the folder above the
+/// temp root, where `''~/` and one `..` per component of the temp root
+/// reach `/dev/sda`; the home reading stops one folder below `/`, and P2's
+/// last known cwd (the project) three below.
+#[test]
+fn r22_f1_a_call_p2_leaves_unread_keeps_devs_literal_tilde() {
+    let (t, p) = r20_world();
+    std::fs::create_dir_all(t.home.join("~/proj/x")).unwrap();
+    let mut r = Report::default();
+    let grep_f = format!(
+        "true && cd sub && grep -f~/{} README.md",
+        r21_deep("../../../.npmrc")
+    );
+    let cred: [(&str, &[&[&str]]); 21] = [
+        // split values
+        (
+            "true && cd sub && wc --files0-from=''~/../../../.npmrc",
+            &[&["wc"]],
+        ),
+        (
+            "true && cd sub && dd of=''~/../../../.ssh/authorized_keys",
+            &[&["dd"]],
+        ),
+        (
+            "true && cd sub && patch --output=''~/../../../.ssh/authorized_keys a.patch",
+            &[&["patch"]],
+        ),
+        (
+            "true && cd sub && grep --file=''~/../../../.ssh/id_rsa README.md",
+            &[&["grep"]],
+        ),
+        (grep_f.as_str(), &[&["grep"]]),
+        // quoted leading `~` words
+        (
+            "true && cd sub && cat '~'/../../../.ssh/id_rsa",
+            &[&["cat"]],
+        ),
+        (
+            "true && cd sub && cat '~/../../../.ssh/id_rsa'",
+            &[&["cat"]],
+        ),
+        (
+            "true && cd sub && cat \"~/../../../.ssh/id_rsa\"",
+            &[&["cat"]],
+        ),
+        ("true && cd sub && cat '~'/../../../.npmrc", &[&["cat"]]),
+        // redirect targets
+        (
+            "true && cd sub && echo x > ''~/../../../.ssh/authorized_keys",
+            &[&["echo"]],
+        ),
+        (
+            "true && cd sub && cat < ''~/../../../.ssh/id_rsa",
+            &[&["cat"]],
+        ),
+        (
+            "true && cd sub && cat < '~'/../../../.ssh/id_rsa",
+            &[&["cat"]],
+        ),
+        // a `cd` into a literal `~`, `~-` or `~+`
+        ("true && cd ''~ && cat ../../.ssh/id_rsa", &[&["cat"]]),
+        ("true && cd '~' && cat ../../.ssh/id_rsa", &[&["cat"]]),
+        (
+            "pwd || cd ''~; cat ../../.ssh/id_rsa",
+            &[&["pwd"], &["cat"]],
+        ),
+        ("cd -e ''~ && cat ../../.ssh/id_rsa", &[&["cat"]]),
+        (
+            "touch x; cd ''~ && cat ../../.ssh/id_rsa",
+            &[&["touch"], &["cat"]],
+        ),
+        ("true && cd ''~- && cat ../../.ssh/id_rsa", &[&["cat"]]),
+        ("true && cd ''~+ && cat ../../.npmrc", &[&["cat"]]),
+        ("true && cd ''~+ && cat ../../.ssh/id_rsa", &[&["cat"]]),
+        ("pwd || cd ''~-; cat ../../.npmrc", &[&["pwd"], &["cat"]]),
+    ];
+    for (line, prefixes) in cred {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    for (line, prefixes) in [
+        ("cd .. && rm -rf '~'/proj/x", &[&["rm"][..]][..]),
+        ("cd .. && find '~'/proj/x -delete", &[&["find"][..]][..]),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            prefixes,
+        );
+    }
+    let up = "../".repeat(
+        t.root
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count(),
+    );
+    for (line, prefixes) in [
+        (
+            format!("cd ../../.. && dd of=''~/{up}dev/sda"),
+            &[&["dd"][..]][..],
+        ),
+        (
+            format!("cd ../../.. && echo x > ''~/{up}dev/sda"),
+            &[&["echo"][..]][..],
+        ),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, &line, "disk-wipe", prefixes);
+    }
+    r.finish();
+}
+
+/// Round 21, finding 2 (§1 step 2, §2, D-207): a `find` that an earlier
+/// `-exec` runs (`-exec sh -c 'find .' \;`) is done once a later `-exec`
+/// of the outer `find` starts, so a `find` that later `-exec` runs reads
+/// the outer `find`'s facts for its own `-exec`, as without the earlier
+/// one (the controls). `lin*/dir` matches `link/dir`, which is
+/// `$HOME/outside/dir`; `dev*` matches `devlink`, the device; after `cd ..`,
+/// `~''/proj/x` is `$HOME/~/proj/x`, outside the project. HardDeny
+/// recursive-delete-outside-cwd / disk-wipe in every setting, rules for the
+/// commands included.
+#[test]
+fn r22_f2_a_finished_exec_find_lends_no_facts() {
+    let (t, p) = r20_f1_world();
+    std::fs::create_dir_all(t.home.join("~/proj/x")).unwrap();
+    let mut r = Report::default();
+    for (line, prefixes) in [
+        (
+            r"find . -exec sh -c 'find .' \; -exec find lin*/dir -exec rm -rf {} + \;",
+            &[&["find"][..]][..],
+        ),
+        (
+            r"find . -exec find lin*/dir -exec rm -rf {} + \;",
+            &[&["find"][..]][..],
+        ),
+        (
+            r#"cd .. && eval "find . -exec sh -c 'find .' \; -exec find ~''/proj/x -exec rm -rf {} \; \;""#,
+            &[&["eval"][..]][..],
+        ),
+        (
+            r#"cd .. && eval "find . -exec find ~''/proj/x -exec rm -rf {} \; \;""#,
+            &[&["eval"][..]][..],
+        ),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            prefixes,
+        );
+    }
+    let (t, p) = r10_world();
+    for line in [
+        r"find . -exec sh -c 'find .' \; -exec find . -exec shred dev* \; \;",
+        r"find . -exec find . -exec shred dev* \; \;",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["find"]]);
+    }
+    r.finish();
+}
+
+/// Round 21, finding 3 (§1 step 2, §2, D-212): on a call that is not read
+/// in full, a value split out of a word (`--output=devlink`) reads P2's
+/// paths for its text over the call (`ls devlink` resolved it to
+/// `/dev/sda`), even when an operand of a unit P1 didn't parse has the same
+/// text and the unit has no facts of its own. HardDeny disk-wipe in every
+/// setting, rules for the commands included; the control has no such
+/// operand.
+#[test]
+fn r22_f3_a_split_value_reads_p2s_paths_next_to_a_twin() {
+    let (t, p) = r10_world();
+    let mut r = Report::default();
+    for line in [
+        "ls devlink; eval \"patch --output=devlink devlink\"",
+        "ls devlink; eval \"patch --output=devlink a.patch\"",
+        "ls devlink; eval \"patch -o=devlink devlink\"",
+        "ls devlink; eval \"dd of=devlink devlink\"",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["ls"], &["eval"]]);
+    }
+    r.finish();
+}
