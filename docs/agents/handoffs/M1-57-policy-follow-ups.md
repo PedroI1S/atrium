@@ -422,3 +422,92 @@ Results:
 - **fmt:** clean.
 - **Clippy on 1.99.1:** clean.
 - **Clippy on stable:** clean, with only `atrium-agents`' `needless_bool` allowed, which is fixed on `dev`.
+
+## Round 4 rework (D-223)
+
+### D-223: an Unread line always asks
+
+**Where.** One place: `evaluate_command`'s final verdict in `evaluate.rs`, next to D-218's `changes_dir`. After `decide`, a line that has an Unread part is turned from Allow to Ask. That Ask is never rememberable, the same as for a line that changes directory. Unread parts from P1, P2, P3 and `dev`'s pass all count. HardDeny, Deny, TooLarge and Exhausted are decided earlier and stay as they are. `dev`'s pass and the D-219 scan can only add parts.
+
+**One exception, for the driver to confirm.** An **Unread (program)** part does not force an Ask when a prefix or exact Allow rule that names the program covers it (§7, `part_names_program`). Example: `python build.py` under `CommandExact ["python","build.py"]`.
+- An Any rule or FullAccess does not name a program, so these lines now ask there.
+- I read §2's prefix/exact column as staying "covered by a rule that names that program". Without the exception, §7's program rules could never allow anything.
+- To make every Unread part ask, delete the `Program` match arm. It is one line.
+
+**What users will notice.** FullAccess and unscoped Any now ask on many common lines. These include `cargo build`, `make`, `python x.py`, pipelines with a possible writer (`echo done | cat`, `git log | $PAGER`), `for` loops, `$VAR` words and bare redirects (`> out.txt`).
+
+**Contract** (`docs/contracts/m1-policy-rev4.md`):
+- §1: the Unread row and step 6 changed.
+- §2: in the table, the Unread row's Any and FullAccess cells change from Allow\* to Ask.
+- §2: a new paragraph, "An Unread line always asks (D-223, rodrigo, 2026-12-08)", follows D-218's.
+- §2: a note was added to the capped-walk bullet.
+- §10: rows 5, 6, 7, 10, 13, 14, 18, 21 and 25 changed in the Any and FullAccess columns. Row 14 is now Ask / Allow / Ask / Ask.
+
+**Rows updated.** Each cites D-223 in a comment. Each change is Allow to a non-rememberable Ask under Any and/or FullAccess.
+
+| File | What changed |
+|---|---|
+| `adversarial_ordinary.rs` | about 113 lines now use `d223` (all four columns Ask), across 7 tests. One `unread` case was added to `round_8_major_6`. |
+| `adversarial_m1_18.rs` | about 17 rows now use `D223`. |
+| `adversarial_gate.rs` | 10 lines now use the new `d223_ask` helper. It checks for an Unread notice and that the ticket is not rememberable. |
+| `policy_rev4_section10.rs` | `assert_unread_matrix` (all its rows), rows 5 and 21, and row 14's Any and FullAccess cells. The exact-rule cell stays Allow. |
+| `m1_gate_bypasses.rs` | 7 tests: `b1`, `r1_f5`, `r2_f4`, `r4_f1_f2`, `r10_f1`, `r12_f2` (through `unread_rows_with_prefixes`) and `r17_f4`. |
+| `adversarial_regression.rs` | 2 loops. |
+| `adversarial_policy.rs` | 1 test (`finding_4`). |
+| `m1_57_follow_ups.rs` | 2 control tests. Under FullAccess these now expect `AskFixed`; `rg` stays Allow. |
+
+### Regressions from M1-57 (Neon round 3)
+
+Rows were written first. All 6 new tests fail on `6e2869c`: I stashed `src` and ran them.
+
+- **Finding 1.1 (`analyze_line_kept` dropped `overflow`).**
+  - Fix: the analysis it keeps now carries `overflow: true`, so `dev/mod.rs`'s Exhausted guard is live again.
+  - Row: `r4_f1_1_a_dev_only_overflow_is_exhausted` covers 2 leads × 11 tails. Each is an Exhausted Ask in every setting.
+- **Finding 1.2 (a bounded brace expansion past `MAX_USES` was dropped).**
+  - Fix: `words_of` now always expands `Some(v)`, so the line reaches "too large", as on `937c66f`.
+  - Row: `r4_f1_2_a_brace_expansion_past_max_uses_is_too_large` has 3 lines, each TooLarge in every setting.
+- **Finding 3 (`..` past `/`).**
+  - Fix: in `delete_blocked_as`, `ancestors().nth(ups)` now clamps to `/` instead of skipping the check.
+  - Row: `r4_f3_dot_dot_past_the_root_stays_at_the_root` has 5 lines with `rlink` → `/`. Each is HardDeny `recursive-delete-outside-cwd` in every setting.
+- **Finding 5 (`raw_hit_outside` was quadratic).**
+  - Fix: the `HashMap` and the per-pattern search of the whole text are replaced by one cursor pass. It walks the pattern words in line order and charges the text once, plus each pattern's own bytes.
+  - If the text doesn't hold a pattern after the cursor, crediting stops there. The forms in the remaining patterns stay hits, so the check errs toward the hit.
+  - Row: `r4_f5_the_pattern_check_stays_linear`. `grep {1500 × -e NNNN~/.npmrc} f` followed by `sudo id`, `rm -rf /` or `mkfs.ext4 /dev/sda` is HardDeny in every setting. The `grep` alone is Allow in Home, Any and FullAccess.
+- **Finding 6 (Minor).**
+  - `through_target` now uses `grow` for `names`. It charges `p + 2t + 2` first and builds `inner` with its exact capacity.
+  - `r3_f5` gained the row `cat 'x ~/.ssh/id_rsa'; grep '~/.ssh/id_rsa'>.pub`, HardDeny in every setting. Its doc comment now explains why the `echo` row isn't read in full.
+
+### Finding 2: fixed, not closed by D-223
+
+P1 reads the `repeat 1 …` lines in full, so D-223 alone left them as a rememberable Ask in Home and Allow under the rules. `DirScan` is now an NFA:
+- Every backslash-newline is read both as a split and as a join, independently.
+- It keeps the set of tokens the readings can be in. Duplicates are merged, and there are at most 16; past that, the text counts as a directory change.
+- It runs in one pass with no allocation. A pre-pass charges the bytes, the live tokens per byte and 256 units per continuation.
+- It reads more than the old per-depth readings did, so it can only add asks.
+
+Row: `r4_f2_mixed_quote_continuations_ask` has 8 lines, each `AskFixed` in every setting. There are new `dir_scan` unit cases too.
+
+### Step 3 re-runs: closed by D-223
+
+`r4_closed_by_d223` covers 18 lines in every setting. Each is a non-rememberable Ask now. None is Allow, and none is a rememberable Ask.
+- **Finding 3, inner `link/..`:** 8 lines, including `rm -rf $PWD/link/../outside`, `cat $PWD/link/../.ssh/id_rsa`, `rm -rf $PWD/sub/link/d/../d/../..`, and their `eval` and `$(true); ~+` forms.
+- **Finding 4:** 10 lines, including `grep -R . -r sub`, `--recursive`, `zgrep`/`egrep`/`fgrep`, `grep -R -e pat sub -r` and the `--include` forms.
+
+None of these was a HardDeny on `937c66f`. I probed that tree's `src`: each line was Allow or Ask there. So no 937c66f HardDeny is lost.
+
+The exact HardDeny for these lines is a **HardDeny gap → post-M1 follow-up**:
+- un-collapsed `..` resolution through links;
+- `classify_search` ignoring `-r`/`--include` after an operand.
+
+### Process note
+
+All file changes went through Edit and Write. Old trees were checked by stashing `src` (`6e2869c`) or by `git checkout 937c66f -- crates/atrium-core/src` followed by a restore.
+
+### Verification (fish-compatible)
+
+These are the same commands as round 3.
+
+Results:
+- **Suite:** 809 passed, 0 failed. `m1_57_follow_ups` passes 29 of 29.
+- **Budget tests:** `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5` and the `r4_*` rows all pass in `/home/rodrigo/atrium/target` after `cargo clean -p atrium-core`.
+- **fmt and clippy:** clean on 1.99.1 and on stable (stable with `-A clippy::needless_bool`).

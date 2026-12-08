@@ -295,7 +295,8 @@ fn b1_tilde_with_quoted_prefix_is_unread_and_not_home() {
     for line in ["cat ~''/x", "cat ~\"\"/x"] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
         r.cmd(&t, &p, &home_prefix(&["cat"]), line, Want::AskUnread);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        // D-223 (rev 4 §2, "An Unread line always asks"): Allow before
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     }
     r.finish();
 }
@@ -438,8 +439,9 @@ fn unread_rows_with_prefixes(r: &mut Report, t: &Tmp, p: &Path, line: &str, pref
     for argv in prefixes {
         r.cmd(t, p, &home_prefix(argv), line, Want::AskUnread);
     }
-    r.cmd(t, p, &home_any(), line, Want::Allow);
-    r.cmd(t, p, &full_access(), line, Want::Allow);
+    // D-223 (rev 4 §2, "An Unread line always asks"): Allow before
+    r.cmd(t, p, &home_any(), line, Want::AskUnread);
+    r.cmd(t, p, &full_access(), line, Want::AskUnread);
 }
 
 /// D-218 (rev 4 §2, "A directory change always asks"): the rows of
@@ -1157,7 +1159,8 @@ fn r1_f5_value_store_hits_and_doubts_are_kept() {
     let line = "wc --files0-from=/proc/self/environ";
     r.cmd(&t, &p, &home(), line, Want::AskUnread);
     r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::AskUnread);
-    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    // D-223 (rev 4 §2, "An Unread line always asks"): Allow before
+    r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     for s in &every_setting() {
         r.cmd(&t, &p, s, "wc --files0-from=sub/./hlink", Want::Ask);
     }
@@ -1271,8 +1274,9 @@ fn r2_f4_value_with_an_unlisted_name_equivalence_is_unread() {
         } else {
             r.cmd(&t, &p, &home(), &line, Want::AskUnread);
             r.cmd(&t, &p, &home_prefix(&["wc"]), &line, Want::AskUnread);
-            r.cmd(&t, &p, &home_any(), &line, Want::Allow);
-            r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+            // D-223 (rev 4 §2, "An Unread line always asks"): Allow before
+            r.cmd(&t, &p, &home_any(), &line, Want::AskUnread);
+            r.cmd(&t, &p, &full_access(), &line, Want::AskUnread);
         }
     }
     r.finish();
@@ -1697,10 +1701,13 @@ fn r4_f1_f2_long_lines_stay_within_the_budget() {
     let group = format!(" ) noglob{}", " noglob".repeat(6));
     let marked = format!("echo{}", group.repeat(100));
     let brackets = "[".repeat(25_000);
+    // D-223 (rev 4 §2, "An Unread line always asks"): Ask (Unread) under an
+    // Any rule and FullAccess too (Allow before), still not the Ask of an
+    // exhausted budget
     for line in [marked.as_str(), brackets.as_str()] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     }
     r.finish();
 }
@@ -2622,9 +2629,12 @@ fn r10_f1_a_bare_output_redirect_to_a_device_is_disk_wipe() {
 fn r10_f1_no_false_blocks_from_bare_redirects() {
     let (t, p) = r10_world();
     let mut r = Report::default();
+    // D-223 (rev 4 §2, "An Unread line always asks"): a bare redirect is
+    // Unread, so it asks under the Any rule and FullAccess (Allow before);
+    // still no false hard deny
     for line in ["> out.txt", "> /dev/null", "> null_link"] {
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     }
     r.finish();
 }
@@ -3551,10 +3561,15 @@ fn r17_f4_a_quoted_digit_before_a_redirect_is_a_word() {
     for line in [
         "cat '~/.npmr?'; cat '~/.npmr?' '2'<in",
         "grep .npmrc f; grep .npmrc f '2'<in",
-        "rm -rf ''~/dir; rm -rf ''~/dir '2'<in",
     ] {
         r11_clear_rows(&mut r, &t, &p, line);
     }
+    // D-223 (rev 4 §2, "An Unread line always asks"): `''~` is Unread, so
+    // this one asks under the Any rule and FullAccess (Allow before)
+    let line = "rm -rf ''~/dir; rm -rf ''~/dir '2'<in";
+    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
+    r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     r.finish();
 }
 

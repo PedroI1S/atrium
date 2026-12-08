@@ -637,6 +637,19 @@ fn finding_11_a_glob_inside_atriums_folder_names_is_blocked() {
     finish();
 }
 
+/// D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+/// part is an Ask that can't be remembered in every setting, under an Any
+/// rule and FullAccess too (Allow there before).
+fn d223_ask(g: &common_adversarial::TestGate, line: &str) {
+    let d = block_on(g.gate.check(&cmd_check(line)));
+    if !matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable && ticket.unread.is_some())
+    {
+        fail(format!(
+            "{line}: wanted an Unread Ask that can't be remembered (D-223), got {d:?}"
+        ));
+    }
+}
+
 fn allow(g: &common_adversarial::TestGate, line: &str) {
     let d = block_on(g.gate.check(&cmd_check(line)));
     if d != GateDecision::Allow {
@@ -778,7 +791,6 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
         // finding 3: quoted values read out of `key=value` and an attached
         // path option
         "dd if='.npmr?' of=/dev/null",
-        "grep -f'.npmr?' README.md",
         // finding 5: `-r` is grep's pattern here, not an option
         "grep -- -r vault",
         "grep -e -r vault",
@@ -789,6 +801,10 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
         allow(&full, line);
         not_deny(&home, line);
     }
+    // D-223: an attached pattern-file value is Unread, so it asks under
+    // FullAccess (Allow before); still no deny
+    d223_ask(&full, "grep -f'.npmr?' README.md");
+    not_deny(&home, "grep -f'.npmr?' README.md");
     for line in cd_lines {
         d218_ask(&full, line);
         not_deny(&home, line);
@@ -839,7 +855,13 @@ fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
         // (`[]a-b-d]` would read as `a..d` and select `.npmrc`)
         "cat .npmr[a-b-d']']",
     ] {
-        allow(&full, line);
+        // D-223: the two classes with a quoted member are Unread, so they
+        // ask under FullAccess (Allow before)
+        if line.contains("'-'") {
+            d223_ask(&full, line);
+        } else {
+            allow(&full, line);
+        }
         not_deny(&home, line);
     }
     for preset in [Preset::Home, Preset::FullAccess] {
@@ -874,7 +896,8 @@ fn round11_collating_equivalence_and_character_classes_are_not_translated() {
         "cat .npmr[c[']'[==]",
         "cat .npmr[c[']'[:a:]]",
     ] {
-        allow(&full, line);
+        // D-223: Unread, so they ask under FullAccess (Allow before)
+        d223_ask(&full, line);
         not_deny(&home, line);
     }
     finish();
@@ -960,7 +983,9 @@ fn round12_command_uses_at_and_past_max_uses() {
     let t = Tmp::new();
     t.write("a", "ordinary");
     let g = t.gate_with_budget(Preset::FullAccess, vec![], 1 << 40, 1 << 34);
-    allow(&g, &format!("cat {}", "a ".repeat(4096)));
+    // D-223: checked, not too large; Unread, so it asks under FullAccess
+    // (Allow before)
+    d223_ask(&g, &format!("cat {}", "a ".repeat(4096)));
     let d = block_on(
         g.gate
             .check(&cmd_check(&format!("cat {}", "a ".repeat(4097)))),
@@ -1076,8 +1101,10 @@ fn round13_globbed_recursive_root_with_a_filter_excluded_protected_link() {
     t.write("proj/a.txt", "ordinary");
     symlink("../.gnupg/secret", t.home.join("proj/key")).unwrap();
     let g = t.gate(Preset::FullAccess, vec![]);
-    allow(&g, "rg -L -g '*.txt' x proj*");
-    allow(&g, "rg -L -g '*.txt' x proj");
+    // D-223: no hard deny; Unread, so they ask under FullAccess (Allow
+    // before)
+    d223_ask(&g, "rg -L -g '*.txt' x proj*");
+    d223_ask(&g, "rg -L -g '*.txt' x proj");
     deny(&g, "rg -L x proj*");
     deny(&g, "cat .gnupg/s*");
     finish();
@@ -1113,21 +1140,23 @@ fn round13_max_uses_with_descriptor_duplications_and_file_redirects() {
     let t = Tmp::new();
     t.write("a", "ordinary");
     let g = t.gate_with_budget(Preset::FullAccess, vec![], 1 << 40, 1 << 34);
-    // duplications alone, and on top of 4,096 operands
+    // duplications alone, and on top of 4,096 operands (D-223: the lines
+    // within the caps that are Unread ask under FullAccess, Allow before;
+    // none is too large)
     allow(&g, &format!("pwd {}", "2>&1 ".repeat(4097)));
-    allow(
+    d223_ask(
         &g,
         &format!("cat {}{}", "a ".repeat(4096), "2>&1 ".repeat(4097)),
     );
     // file redirects count
-    allow(&g, &format!("pwd {}", ">o ".repeat(4096)));
+    d223_ask(&g, &format!("pwd {}", ">o ".repeat(4096)));
     too_large(
         &g,
         "4,097 file redirects",
         &format!("pwd {}", ">o ".repeat(4097)),
     );
     // operands and file redirects together
-    allow(&g, &format!("cat {}>o", "a ".repeat(4095)));
+    d223_ask(&g, &format!("cat {}>o", "a ".repeat(4095)));
     too_large(
         &g,
         "4,096 operands and a file redirect",

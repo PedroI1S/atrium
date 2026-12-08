@@ -258,6 +258,18 @@ fn part_covers_pinned_program(part: &PartId, coverage: &RuleCoverage) -> bool {
     })
 }
 
+/// D-223: whether a prefix or exact Allow rule that names the program
+/// covers this Unread (program) part (§7), not an unscoped Any rule.
+fn part_names_program(part: &PartId, coverage: &RuleCoverage) -> bool {
+    let Some(slot) = part_slot_index(part, coverage.per_unit.len()) else {
+        return false;
+    };
+    coverage
+        .per_unit
+        .get(slot)
+        .is_some_and(|u| u.allow_rule.is_some() && u.covers_pinned_program)
+}
+
 fn all_parts_rule_authorized(outcome: &CallOutcome, coverage: &RuleCoverage) -> bool {
     outcome.parts.iter().all(|pr| match &pr.outcome {
         PartOutcome::Clear => true,
@@ -917,13 +929,29 @@ fn evaluate_command(
 
     ensure_exhausted_recorded(budget, &mut outcome.parts);
     let mut verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
-    // D-218: after the hard-deny checks, a call that changes directory is
-    // at least Ask in every setting; no rule covers it (an Allow becomes
-    // Ask; a Deny stays), and the ask is not rememberable
-    if changes_dir && matches!(verdict, PolicyVerdict::Allow { .. }) {
+    // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+    // part, wherever it came from (P1, P2, P3 or `dev`'s pass), is treated
+    // as D-218 treats a directory change. The one Unread part that doesn't
+    // count is an Unread (program) that a prefix or exact rule naming that
+    // program covers (§7): the user's own rule for that program's contents
+    // (an Any rule or FullAccess is not). Charged first (§8).
+    let unread = budget.charge(outcome.parts.len() as u64 + 1).is_err()
+        || outcome.parts.iter().any(|p| match &p.outcome {
+            PartOutcome::Unread(UnreadReason::Program { .. }) => {
+                !part_names_program(&p.part, &rule_coverage)
+            }
+            PartOutcome::Unread(_) => true,
+            _ => false,
+        });
+    // D-218, D-223: after the hard-deny checks, a call that changes
+    // directory or has an Unread part is at least Ask in every setting; no
+    // rule covers it (an Allow becomes Ask; a Deny stays), and the ask is
+    // not rememberable
+    let always_asks = changes_dir || unread;
+    if always_asks && matches!(verdict, PolicyVerdict::Allow { .. }) {
         verdict = PolicyVerdict::Ask;
     }
-    let remember = if verdict == PolicyVerdict::Ask && !changes_dir {
+    let remember = if verdict == PolicyVerdict::Ask && !always_asks {
         let rule_ctx = RuleEvalContext {
             check: input.check,
             preset: input.preset,

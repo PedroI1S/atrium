@@ -14,319 +14,284 @@
 //!   as GNU `env` reads an attached `-S` payload).
 //!
 //! A backslash-newline is a line continuation in every shell, and inside
-//! quotes it may become one in a nested script (`sh -c "c\\<LF>d"`), so the
-//! text is read with it splitting, as before, and as each quoting depth
-//! joins it: a double-quoted layer halves a run of backslashes, and the
-//! layer where the run is odd joins the newline, so a run of `r` joins at
-//! depth `r.trailing_zeros()` (`c\<LF>d` is `cd`, Neon round 25 finding
-//! 2; `x\\<LF>c\<LF>d` is an escaped backslash, a line break and `cd`,
-//! M1-57 review round 1, finding 2; `x\\\\<LF>c\\<LF>d` is the same one
-//! level down, review round 2, finding 2). Any reading counts.
+//! quotes it may become one in a nested script (`sh -c "c\\<LF>d"`), at a
+//! quoting depth that depends on the quotes around each one: a
+//! double-quoted layer halves a run of backslashes, a single-quoted one
+//! keeps it, and both can sit in one word (`eval 'echo x\\<LF>'"c\\<LF>d
+//! sub"`, M1-57 review round 3, finding 2). So each backslash-newline is
+//! read both ways, independently: as a split and as a join (`c\<LF>d` is
+//! `cd`, Neon round 25 finding 2; `x\\<LF>c\<LF>d` splits the first and
+//! joins the second, M1-57 review rounds 1 and 2). Any reading counts.
+//! The scan keeps every token the readings can be in (an NFA): a
+//! continuation adds the token that starts there, a separator leaves one.
+//! At most [`MAX_TOKS`] distinct ones are kept; past that the text counts
+//! as a directory change (it errs toward asking).
 //!
 //! Used on the raw text of a command line (`evaluate::text_changes_dir`)
 //! and on every word of every unit `dev`'s lexer produced
 //! (`dev::shell::changes_dir`, Neon round 25 finding 3), so a payload `dev`
 //! decodes (`printf`, `echo -e`) counts too. It errs toward asking and
-//! never makes a line Allow. One pass per reading with fixed buffers and no
-//! allocation, charged before it runs (§8; `DirScan::feed_charged`).
+//! never makes a line Allow. One pass with fixed buffers and no allocation,
+//! charged before it runs (§8; `DirScan::feed_charged`).
 
 use crate::policy::model::ComputeBudget;
 
 const NAMES: [&[u8]; 4] = [b"cd", b"chdir", b"pushd", b"popd"];
-/// The bytes kept of a token's start and of its last component. A longer
-/// last component is no name; the start is only read for `-`.
+/// The bytes kept of a token's last component. A longer last component is
+/// no name.
 const CAP: usize = 8;
 const CHDIR: &[u8; 5] = b"chdir";
+/// The most distinct tokens one scan keeps at once (one per continuation
+/// since the last separator, duplicates merged).
+const MAX_TOKS: usize = 16;
 
-/// One token so far.
-#[derive(Clone, Copy)]
+/// One token so far, as much of it as the scan reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Tok {
-    head: [u8; CAP],
-    head_len: usize,
+    /// Bytes so far, up to 2.
+    len: u8,
+    /// It starts with `-`.
+    dashed: bool,
+    /// A short-option cluster: `-` then anything but `-`.
+    short: bool,
     last: [u8; CAP],
-    last_len: usize,
+    last_len: u8,
     last_long: bool,
-    len: usize,
     /// The previous byte was `-` (for `--`).
     prev_dash: bool,
-    /// A short-option token (`-x…`, not `--…`) with a `C` after its dash.
-    cap_c: bool,
     /// After a `--`: how many bytes of `chdir` follow it so far; `None`
     /// when no `--` is open or what follows is no prefix of `chdir`.
-    long: Option<usize>,
-    /// The token holds `--chdir`.
-    chdir: bool,
+    long: Option<u8>,
 }
 
 const EMPTY: Tok = Tok {
-    head: [0; CAP],
-    head_len: 0,
+    len: 0,
+    dashed: false,
+    short: false,
     last: [0; CAP],
     last_len: 0,
     last_long: false,
-    len: 0,
     prev_dash: false,
-    cap_c: false,
     long: None,
-    chdir: false,
 };
 
 impl Tok {
-    fn dashed(&self) -> bool {
-        self.head_len > 0 && self.head[0] == b'-'
-    }
-
     /// Adds one byte: `raw` as written (for options), `folded` for the
-    /// last component's name.
-    fn push(&mut self, raw: u8, folded: u8) {
-        if self.head_len < CAP {
-            self.head[self.head_len] = raw;
-            self.head_len += 1;
+    /// last component's name. Says whether the token now holds a `C` in a
+    /// short-option cluster, and whether it holds `--chdir`.
+    fn push(&mut self, raw: u8, folded: u8) -> (bool, bool) {
+        match self.len {
+            0 => self.dashed = raw == b'-',
+            1 => self.short = self.dashed && raw != b'-',
+            _ => {}
         }
-        self.len += 1;
+        self.len = (self.len + 1).min(2);
         if raw == b'/' {
             self.last_len = 0;
             self.last_long = false;
-        } else if self.last_len < CAP {
-            self.last[self.last_len] = folded;
+        } else if usize::from(self.last_len) < CAP {
+            self.last[usize::from(self.last_len)] = folded;
             self.last_len += 1;
         } else {
             self.last_long = true;
         }
-        if self.dashed() {
-            // a short-option cluster: `-` then anything but `-`
-            if self.len >= 2 && self.head[1] != b'-' && raw == b'C' {
-                self.cap_c = true;
-            }
+        let mut cap_c = false;
+        let mut chdir = false;
+        if self.dashed {
+            cap_c = self.short && raw == b'C';
             self.long = if raw == b'-' && self.prev_dash {
                 Some(0)
             } else {
                 match self.long {
-                    Some(k) if k < CHDIR.len() && raw == CHDIR[k] => Some(k + 1),
+                    Some(k) if usize::from(k) < CHDIR.len() && raw == CHDIR[usize::from(k)] => {
+                        Some(k + 1)
+                    }
                     _ => None,
                 }
             };
-            if self.long == Some(CHDIR.len()) {
-                self.chdir = true;
-            }
+            chdir = self.long == Some(CHDIR.len() as u8);
         }
         self.prev_dash = raw == b'-';
+        (cap_c, chdir)
     }
 
-    /// What the finished token says: (a directory change, `env`, a `-C`
-    /// form).
+    /// What the finished token says: (a name that changes directory, `env`,
+    /// a `--` with a prefix of `chdir`).
     fn end(&self) -> (bool, bool, bool) {
         if self.len == 0 {
             return (false, false, false);
         }
-        let last = &self.last[..self.last_len];
+        let last = &self.last[..usize::from(self.last_len)];
         let name = !self.last_long && NAMES.contains(&last);
         let is_env = !self.last_long && last == b"env";
-        let short = self.cap_c || self.long.is_some_and(|k| k >= 1);
-        (name || self.chdir, is_env, short)
+        (name, is_env, self.long.is_some_and(|k| k >= 1))
     }
 }
 
-/// One reading of a text, fed word by word (or as one text).
-struct Reading {
-    tok: Tok,
-    /// How a backslash-newline is read.
-    join: Join,
-    /// The backslashes just before this character.
-    bs_run: usize,
-    env: bool,
-    short_c: bool,
-    found: bool,
-}
-
-/// How a [`Reading`] reads a backslash-newline.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Join {
-    /// Never: the newline splits.
-    Never,
-    /// A continuation after a run of backslashes that joins at quoting
-    /// depth `d` or less: each double-quoted layer halves a run, and the
-    /// layer where it is odd joins it, so a run of `r` joins at depth
-    /// `r.trailing_zeros()` (`AtMost(0)` is one shell's reading).
-    AtMost(u32),
-}
-
-impl Reading {
-    const fn new(join: Join) -> Self {
-        Self {
-            tok: EMPTY,
-            join,
-            bs_run: 0,
-            env: false,
-            short_c: false,
-            found: false,
-        }
-    }
-
-    fn split(&mut self) {
-        let (cd, e, c) = self.tok.end();
-        self.found |= cd;
-        self.env |= e;
-        self.short_c |= c;
-        self.tok = EMPTY;
-    }
-
-    fn feed(&mut self, text: &str) {
-        for ch in text.chars() {
-            if self.found {
-                return;
-            }
-            let run = self.bs_run;
-            self.bs_run = if ch == '\\' { run + 1 } else { 0 };
-            let joined = match self.join {
-                Join::Never => false,
-                Join::AtMost(d) => run > 0 && run.trailing_zeros() <= d,
-            };
-            match ch {
-                '\'' | '"' | '\\' => {}
-                '\n' if joined => {}
-                ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>'
-                | '`' | '$' | ',' | '=' => self.split(),
-                // CR-19's listed folds
-                '\u{17F}' => self.tok.push(0x80, b's'),
-                '\u{212A}' => self.tok.push(0x80, b'k'),
-                c if c.is_ascii() => {
-                    let b = c as u8;
-                    self.tok.push(b, b.to_ascii_lowercase());
-                }
-                // any other character is part of the token, and of no name
-                _ => self.tok.push(0x80, 0x80),
-            }
-        }
-    }
-}
-
-/// The quoting depths kept: a run of `r` backslashes joins at depth
-/// `r.trailing_zeros()`, and a run is shorter than a text (`MAX_BYTES`,
-/// under `2^18`), so `AtMost(DEPTHS - 1)` joins every run (the old
-/// always-join reading).
-const DEPTHS: usize = 18;
-
-/// What one reading has seen over every feed so far.
-#[derive(Clone, Copy, Default)]
-struct Seen {
-    found: bool,
-    env: bool,
-    short_c: bool,
-}
-
-impl Seen {
-    fn add(&mut self, r: &Reading) {
-        self.found |= r.found;
-        self.env |= r.env;
-        self.short_c |= r.short_c;
-    }
-
-    fn says(&self) -> bool {
-        self.found || (self.env && self.short_c)
-    }
-}
-
-/// The scan over words or texts fed one by one: each `feed` ends a token
-/// at its end, and `env` and a `-C` form may come from different words.
-///
-/// It keeps the never-join reading and one reading per quoting depth
-/// (`Join::AtMost(d)`, M1-57 round 3, review round 2, finding 2: a
-/// double-quoted `eval` inside a payload halves the runs, `x\\\\<LF>c\\<LF>d`
-/// is `x\\<LF>c\<LF>d` one level down). A feed is read once per distinct
-/// reading of its own text: with no backslash-newline, once for all; else
-/// the never-join reading and one per depth at which one of its runs joins
-/// (`AtMost(b)` reads the text as every depth from `b` to the next such
-/// depth does). Fixed state, no allocation.
+/// The scan over words or texts fed one by one: each `feed` ends its
+/// tokens at its end, and `env` and a `-C` form may come from different
+/// words (or readings).
 pub(super) struct DirScan {
-    never: Seen,
-    at_most: [Seen; DEPTHS],
+    toks: [Tok; MAX_TOKS],
+    n: usize,
+    env: bool,
+    short_c: bool,
+    found: bool,
+}
+
+/// The separators: a byte that ends every token.
+fn separates(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\n'
+            | b'\r'
+            | b';'
+            | b'&'
+            | b'|'
+            | b'('
+            | b')'
+            | b'{'
+            | b'}'
+            | b'<'
+            | b'>'
+            | b'`'
+            | b'$'
+            | b','
+            | b'='
+    )
 }
 
 impl DirScan {
     pub(super) const fn new() -> Self {
-        const NONE: Seen = Seen {
-            found: false,
+        Self {
+            toks: [EMPTY; MAX_TOKS],
+            n: 1,
             env: false,
             short_c: false,
-        };
-        Self {
-            never: NONE,
-            at_most: [NONE; DEPTHS],
+            found: false,
         }
     }
 
-    /// The depths at which a run of backslashes before a newline in `text`
-    /// joins, as a bit set. One pass over the bytes.
-    fn levels(text: &str) -> u32 {
-        let mut levels = 0u32;
+    /// Ends every token kept, and records what each says.
+    fn end_all(&mut self) {
+        for t in &self.toks[..self.n] {
+            let (cd, e, c) = t.end();
+            self.found |= cd;
+            self.env |= e;
+            self.short_c |= c;
+        }
+    }
+
+    /// A separator: every token ends, and one empty token is left.
+    fn split(&mut self) {
+        self.end_all();
+        self.toks[0] = EMPTY;
+        self.n = 1;
+    }
+
+    /// A backslash-newline: each token ends here in the reading that
+    /// splits it, and goes on in the one that joins it; an empty token
+    /// starts here too. Duplicates are merged; past `MAX_TOKS` the text
+    /// counts as a directory change.
+    fn branch(&mut self) {
+        self.end_all();
+        let mut kept = 0;
+        for i in 0..self.n {
+            let t = self.toks[i];
+            if !self.toks[..kept].contains(&t) {
+                self.toks[kept] = t;
+                kept += 1;
+            }
+        }
+        self.n = kept;
+        if self.toks[..self.n].contains(&EMPTY) {
+            return;
+        }
+        if self.n == MAX_TOKS {
+            self.found = true;
+            return;
+        }
+        self.toks[self.n] = EMPTY;
+        self.n += 1;
+    }
+
+    fn push(&mut self, raw: u8, folded: u8) {
+        for t in &mut self.toks[..self.n] {
+            let (cap_c, chdir) = t.push(raw, folded);
+            self.short_c |= cap_c;
+            self.found |= chdir;
+        }
+    }
+
+    /// Reads `text` as a whole word or text, to its end.
+    fn feed(&mut self, text: &str) {
+        self.toks[0] = EMPTY;
+        self.n = 1;
+        let mut bs_run = 0usize;
+        for ch in text.chars() {
+            if self.found {
+                return;
+            }
+            let run = bs_run;
+            bs_run = if ch == '\\' { run + 1 } else { 0 };
+            match ch {
+                '\'' | '"' | '\\' => {}
+                '\n' if run > 0 => self.branch(),
+                c if c.is_ascii() && separates(c as u8) => self.split(),
+                // CR-19's listed folds
+                '\u{17F}' => self.push(0x80, b's'),
+                '\u{212A}' => self.push(0x80, b'k'),
+                c if c.is_ascii() => {
+                    let b = c as u8;
+                    self.push(b, b.to_ascii_lowercase());
+                }
+                // any other character is part of the token, and of no name
+                _ => self.push(0x80, 0x80),
+            }
+        }
+        self.split();
+    }
+
+    /// What `feed` costs on `text`, past the look itself: for each byte,
+    /// the tokens it may be pushed onto (one more per backslash-newline
+    /// since the last separator, up to `MAX_TOKS`), and for each
+    /// backslash-newline, ending and merging the tokens (`MAX_TOKS` squared).
+    /// One pass over the bytes.
+    fn cost(text: &str) -> u64 {
+        let mut cost = 0u64;
+        let mut live = 1u64;
         let mut run = 0usize;
         for &b in text.as_bytes() {
             if b == b'\n' && run > 0 {
-                levels |= 1 << run.trailing_zeros().min(DEPTHS as u32 - 1);
+                live = (live + 1).min(MAX_TOKS as u64);
+                cost += (MAX_TOKS * MAX_TOKS) as u64;
+            } else if separates(b) {
+                live = 1;
             }
+            cost += live;
             run = if b == b'\\' { run + 1 } else { 0 };
         }
-        levels
+        cost
     }
 
-    /// One reading of `text` with `join`, to its end.
-    fn read(text: &str, join: Join) -> Reading {
-        let mut r = Reading::new(join);
-        r.feed(text);
-        r.split();
-        r
-    }
-
-    /// Reads `text` as a whole word or text, given its `levels`.
-    fn feed(&mut self, text: &str, levels: u32) {
-        let never = Self::read(text, Join::Never);
-        self.never.add(&never);
-        // the depths below the lowest level read the text as never-join
-        let lowest = if levels == 0 {
-            DEPTHS
-        } else {
-            levels.trailing_zeros() as usize
-        };
-        for s in &mut self.at_most[..lowest] {
-            s.add(&never);
-        }
-        let mut rest = levels;
-        while rest != 0 {
-            let b = rest.trailing_zeros() as usize;
-            rest &= rest - 1;
-            let next = if rest == 0 {
-                DEPTHS
-            } else {
-                rest.trailing_zeros() as usize
-            };
-            let r = Self::read(text, Join::AtMost(b as u32));
-            for s in &mut self.at_most[b..next] {
-                s.add(&r);
-            }
-        }
-    }
-
-    /// `feed`, charged first (§8): the look for backslash runs before a
-    /// newline (one unit per byte), then each reading it needs (one unit
-    /// per byte each): one with no backslash-newline, else one more per
-    /// depth found. `false`, with nothing read, once the budget is spent.
+    /// `feed`, charged first (§8): the look at the text (one unit per
+    /// byte), then the scan (`cost`). `false`, with nothing read, once the
+    /// budget is spent.
     pub(super) fn feed_charged(&mut self, text: &str, m: &mut ComputeBudget) -> bool {
-        let n = text.len() as u64 + 1;
-        if m.charge(n).is_err() {
+        if m.charge(text.len() as u64 + 1).is_err() {
             return false;
         }
-        let levels = Self::levels(text);
-        if m.charge(u64::from(levels.count_ones() + 1) * n).is_err() {
+        if m.charge(Self::cost(text) + 1).is_err() {
             return false;
         }
-        self.feed(text, levels);
+        self.feed(text);
         true
     }
 
     /// Whether what was fed changes directory (D-219): in any reading.
     pub(super) fn done(self) -> bool {
-        self.never.says() || self.at_most.iter().any(Seen::says)
+        self.found || (self.env && self.short_c)
     }
 }
 
@@ -341,7 +306,7 @@ pub(super) fn changes_dir_charged(text: &str, m: &mut ComputeBudget) -> Option<b
 #[cfg(test)]
 fn changes_dir(text: &str) -> bool {
     let mut s = DirScan::new();
-    s.feed(text, DirScan::levels(text));
+    s.feed(text);
     s.done()
 }
 
@@ -369,6 +334,12 @@ mod tests {
             "echo x\\\\\nc\\\nd sub",
             "eval \"echo x\\\\\\\\\nc\\\\\nd sub\"",
             "x\\\\\\\\\\\\\\\\\ny\\\\\\\\\nc\\\\\nd sub",
+            // M1-57 review round 3, finding 2: equal runs, the first split
+            // (single-quoted) and the second joined (double-quoted)
+            "eval 'echo x\\\\\n'\"c\\\\\nd sub\"",
+            "echo x\\\\\\\\\nc\\\\\\\\\nd sub",
+            // and a join after a split after a join
+            "p\\\nu\\\nx\\\nc\\\nd sub",
         ] {
             assert!(changes_dir(t), "{t:?}");
         }
@@ -380,8 +351,20 @@ mod tests {
             "cat sub/x",
             "env -i make",
             "echo dc",
+            "echo a\\\nb\\\nc",
+            "make \\\n  -j8 \\\n  all",
         ] {
             assert!(!changes_dir(t), "{t:?}");
         }
+    }
+
+    /// Past `MAX_TOKS` distinct tokens at once, the text counts; repeated
+    /// pieces merge, and a few continuations don't count.
+    #[test]
+    fn too_many_readings_count() {
+        let pieces = |n: usize| (0..n).map(|i| format!("{i:02}\\\n")).collect::<String>();
+        assert!(changes_dir(&pieces(super::MAX_TOKS + 2)));
+        assert!(!changes_dir(&pieces(4)));
+        assert!(!changes_dir(&"ab\\\n".repeat(200)));
     }
 }

@@ -33,6 +33,13 @@ enum Want {
     /// Neither a hard deny nor "too large to check" (a control row: the
     /// change adds no hard deny here).
     NotHard,
+    /// `Deny` "too large to check" (§1 step 1).
+    TooLarge,
+    /// The Ask of an exhausted budget (§1 step 5).
+    AskExhausted,
+    /// A hard deny, or an Ask that can't be remembered: never Allow and
+    /// never a rememberable Ask (D-223; for the round 4 re-runs).
+    Held,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
@@ -49,6 +56,12 @@ fn matches(d: &GateDecision, want: Want) -> bool {
             !reason.starts_with("Always blocked") && !reason.contains("too large")
         }
         (Want::NotHard, _) => true,
+        (Want::TooLarge, GateDecision::Deny { reason }) => reason.contains("too large"),
+        (Want::AskExhausted, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread == Some(UnreadNotice::Exhausted)
+        }
+        (Want::Held, GateDecision::Deny { reason }) => reason.starts_with("Always blocked"),
+        (Want::Held, GateDecision::Ask { ticket }) => !ticket.rememberable,
         _ => false,
     }
 }
@@ -475,7 +488,9 @@ fn i2_an_eval_search_through_a_link_to_the_ssh_folder_is_read() {
 /// What item 2 must not block: a link removed by `rm -rf` (the link itself,
 /// inside the project), listing the linked `~/.ssh`, an ordinary file
 /// through `$PWD`, and a folder inside the project. None is a hard deny;
-/// each stays Ask in Home (Unread) and Allow under FullAccess.
+/// each stays Ask in Home (Unread), and D-223 (rev 4 §2, "An Unread line
+/// always asks") makes it a non-rememberable Ask under FullAccess (Allow
+/// before).
 #[test]
 fn i2_controls_stay_unblocked() {
     let (t, p) = link_world();
@@ -489,7 +504,7 @@ fn i2_controls_stay_unblocked() {
     ] {
         r.cmd(&t, &p, &home(), line, Want::Ask);
         r.cmd(&t, &p, &home_any(), line, Want::NotHard);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::AskFixed);
     }
     r.finish();
 }
@@ -827,7 +842,9 @@ fn r2_f4_a_redirect_ends_a_key_name() {
 /// always permutes); a redirect, a trailing `/.` and a write through
 /// `$PWD` to ordinary files and folders in the project; `rm -rf` of a link
 /// itself through a glob (`l*nk` removes the link, not its target). No hard
-/// deny in Home and under an Any rule, Allow under FullAccess.
+/// deny in Home and under an Any rule; under FullAccess `rg` (read in full)
+/// is Allow and the Unread lines are a non-rememberable Ask (D-223, rev 4
+/// §2, "An Unread line always asks"; Allow before).
 #[test]
 fn r2_controls_stay_unblocked() {
     let (t, p) = dev_link_world();
@@ -845,7 +862,12 @@ fn r2_controls_stay_unblocked() {
     ] {
         r.cmd(&t, &p, &home(), line, Want::NotHard);
         r.cmd(&t, &p, &home_any(), line, Want::NotHard);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        let full = if line.starts_with("rg ") {
+            Want::Allow
+        } else {
+            Want::AskFixed
+        };
+        r.cmd(&t, &p, &full_access(), line, full);
     }
     r.finish();
 }
@@ -1082,9 +1104,12 @@ fn r3_f4_globbed_dots_dot_dot_and_device_globs_through_links() {
 /// pattern words name no credential, so the D-210 check has nothing to
 /// verify: Allow in Home (on Home's read-only list), under an Any rule and
 /// under FullAccess, as on `937c66f` (not Exhausted). And finding 4's
-/// suggested row: an `echo` of a quoted key before a pattern word with a
-/// redirect attached keeps the call read in full, and the key stays a hit
-/// (HardDeny credential-read in every setting).
+/// suggested row: a quoted key before a pattern word with a redirect
+/// attached, the key stays a hit (HardDeny credential-read in every
+/// setting). With `echo` first the call is not read in full (`echo` is a
+/// possible writer, §5), so the D-210 check never runs on it; with `cat`
+/// first it is (review round 3, finding 6), and that row fails on
+/// `9b7f0f3`.
 #[test]
 fn r3_f5_many_patterns_stay_linear_and_a_key_before_a_pattern_hits() {
     let (t, p) = npmrc_world();
@@ -1102,5 +1127,233 @@ fn r3_f5_many_patterns_stay_linear_and_a_key_before_a_pattern_hits() {
         None,
         Want::Hard("credential-read"),
     );
+    r.every(
+        &t,
+        &p,
+        "cat 'x ~/.ssh/id_rsa'; grep '~/.ssh/id_rsa'>.pub",
+        &[&["grep"], &["cat"]],
+        None,
+        Want::Hard("credential-read"),
+    );
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 4 (D-223; Neon's M1-57 review, round 3)
+// ---------------------------------------------------------------------------
+
+/// `eval "$(printf 'a;' ×515)"; ` and `source <(printf 'a;' ×515); `:
+/// `dev` decodes the `printf` into 515 units, over its `MAX_UNITS`, while
+/// P1 reads three or four.
+fn dev_overflow_leads() -> [String; 2] {
+    let payload = "a;".repeat(515);
+    [
+        format!("eval \"$(printf '{payload}')\"; "),
+        format!("source <(printf '{payload}'); "),
+    ]
+}
+
+/// Review round 3, finding 1.1 (§1 step 5, §8): a line `dev`'s own lexer
+/// can't hold (its `MAX_UNITS`) while P1 can is the Ask of an exhausted
+/// budget in every setting: `dev`'s best-effort pass didn't run on it, so
+/// it can't add its HardDeny. Fails on `6e2869c` (`analyze_line_kept` drops
+/// the overflow, so the guard never fires: Allow under Any and FullAccess
+/// there; an Unread Ask after D-223 alone).
+#[test]
+fn r4_f1_1_a_dev_only_overflow_is_exhausted() {
+    let (t, p) = dev_link_world();
+    let mut r = Report::default();
+    for lead in dev_overflow_leads() {
+        for rest in [
+            "cat $PWD/sshl/id_rsa",
+            "cat < $PWD/sshl/id_rsa",
+            "rm -rf $PWD/link/x",
+            "rm -rf $PWD/link/.",
+            "echo hi > $PWD/devlink",
+            "dd of=$PWD/devlink",
+            "shred $PWD/devlin*",
+            "eval \"$(printf '\\163\\165\\144\\157 id')\"",
+            "eval \"$(printf '\\162\\155 -rf /')\"",
+            "eval \"$(printf '\\155\\153\\146\\163.ext4 /dev/sda')\"",
+            "$(printf '\\143\\144 sub')",
+        ] {
+            let line = format!("{lead}{rest}");
+            let first = first_word(&line);
+            r.every(&t, &p, &line, &[&[first]], None, Want::AskExhausted);
+        }
+    }
+    r.finish();
+}
+
+/// Review round 3, finding 1.2 (§1 step 1): a bounded brace expansion that
+/// takes the line past `MAX_USES` is "too large to check" in every setting,
+/// as on `937c66f`. `pad` is 64 words that expand to 4,095 uses. Fails on
+/// `6e2869c` (the last expansion was dropped: Allow under Any and
+/// FullAccess).
+#[test]
+fn r4_f1_2_a_brace_expansion_past_max_uses_is_too_large() {
+    let (t, p) = dev_link_world();
+    let pad = format!("{}{{1..63}} ", "{1..64} ".repeat(63));
+    let mut r = Report::default();
+    for (line, first) in [
+        (format!("cat {pad}{{a,sshl/id_rsa}}"), "cat"),
+        (format!("cat {pad}{{a,$PWD/sshl/id_rsa}}"), "cat"),
+        (format!("rm -rf {pad}{{a,/}}"), "rm"),
+    ] {
+        r.every(&t, &p, &line, &[&[first]], None, Want::TooLarge);
+    }
+    r.finish();
+}
+
+/// `dev_link_world` with `proj/sub/rlink` → `/`.
+fn root_link_world() -> (Tmp, PathBuf) {
+    let (t, p) = dev_link_world();
+    symlink("/", p.join("sub/rlink")).unwrap();
+    (t, p)
+}
+
+/// Review round 3, finding 3 (item 2, §1 step 2): `..` past `/` stays at
+/// `/`, as the kernel reads it, so `rm -rf $PWD/sub/rlink/..` with `rlink`
+/// → `/` removes `/`: HardDeny recursive-delete-outside-cwd in every
+/// setting. Fails on `6e2869c` (the check was skipped).
+#[test]
+fn r4_f3_dot_dot_past_the_root_stays_at_the_root() {
+    let (t, p) = root_link_world();
+    let mut r = Report::default();
+    for (line, prefixes) in [
+        ("rm -rf $PWD/sub/rlink/..", &[&["rm"][..]][..]),
+        ("eval 'rm -rf sub/rlink/..'", &[&["eval"], &["rm"]]),
+        ("$(true); rm -rf ~+/sub/rlink/..", &[&["rm"]]),
+        ("rm -rf $PWD/sub/rlin*/..", &[&["rm"]]),
+        ("rm -rf $PWD/sub/rlink/usr/../..", &[&["rm"]]),
+    ] {
+        r.every(
+            &t,
+            &p,
+            line,
+            prefixes,
+            None,
+            Want::Hard("recursive-delete-outside-cwd"),
+        );
+    }
+    r.finish();
+}
+
+/// `grep` with 1,500 `-e NNNN~/.npmrc` patterns on `f` (about 24 KB,
+/// read in full).
+fn many_key_patterns() -> String {
+    let pats: String = (1..=1500).map(|i| format!("-e {i:04}~/.npmrc ")).collect();
+    format!("grep {pats}f")
+}
+
+/// Review round 3, finding 5 (§1 step 2, §8): the D-210 pattern check
+/// can't spend the budget before `dev`'s HardDeny checks of the units, so
+/// a `sudo`, an `rm -rf /` or an `mkfs` after many pattern words stays a
+/// HardDeny in every setting, as on `937c66f`, and the `grep` alone is
+/// Allow (its patterns name no path, D-210), not Exhausted. Fails on
+/// `6e2869c` (Ask, Exhausted).
+#[test]
+fn r4_f5_the_pattern_check_stays_linear() {
+    let (t, p) = npmrc_world();
+    let grep = many_key_patterns();
+    let mut r = Report::default();
+    for (rest, id, first) in [
+        ("sudo id", "privilege-escalation", "sudo"),
+        ("rm -rf /", "recursive-delete-outside-cwd", "rm"),
+        ("mkfs.ext4 /dev/sda", "disk-wipe", "mkfs.ext4"),
+    ] {
+        let line = format!("{grep}; {rest}");
+        r.every(&t, &p, &line, &[&["grep"], &[first]], None, Want::Hard(id));
+    }
+    r.cmd(&t, &p, &home(), &grep, Want::Allow);
+    r.cmd(&t, &p, &home_any(), &grep, Want::Allow);
+    r.cmd(&t, &p, &full_access(), &grep, Want::Allow);
+    r.finish();
+}
+
+/// Review round 3, finding 2 (D-218/D-219/D-220): a single-quoted and a
+/// double-quoted backslash-newline in one `eval` word, with equal runs:
+/// the inner shell splits the first and joins the second (`x\\<LF>` then
+/// `c\<LF>d`, `cd`). A non-rememberable Ask in every setting; the `repeat`
+/// lines (read in full by P1) also under a `repeat` prefix rule and an
+/// exact rule. Fails on `6e2869c` (a rememberable Ask in Home, Allow under
+/// the rules; the compound lines Allow under Any and FullAccess).
+#[test]
+fn r4_f2_mixed_quote_continuations_ask() {
+    let (t, p) = r24_world();
+    // `eval 'echo x\\<LF>'"c\\<LF>d sub"`, as the inner shell gets it
+    let inner = "eval 'echo x\\\\\n'\"c\\\\\nd sub\"";
+    // the same inside a double-quoted word: `\\` and `\"` escaped once more
+    let quoted = "\"eval 'echo x\\\\\\\\\n'\\\"c\\\\\\\\\nd sub\\\"\"";
+    let mut r = Report::default();
+    d220_rows(
+        &mut r,
+        &t,
+        &p,
+        &format!("repeat 1 eval {quoted}"),
+        Some(&["repeat", "1", "eval", inner]),
+    );
+    d220_rows(
+        &mut r,
+        &t,
+        &p,
+        &format!("repeat 1 sh -c {quoted}"),
+        Some(&["repeat", "1", "sh", "-c", inner]),
+    );
+    for line in [
+        format!("function f {{ eval {quoted}; }}; f"),
+        format!("function f {{ sh -c {quoted}; }}; f"),
+        format!("{{ FOO+=1 eval {quoted}; }}"),
+        format!("{{ FOO+=1 sh -c {quoted}; }}"),
+        format!("coproc MYP {{ sh -c {quoted}; }}"),
+        format!("{{ true; }} always {{ eval {quoted}; }}"),
+    ] {
+        d220_rows(&mut r, &t, &p, &line, None);
+    }
+    r.finish();
+}
+
+/// Review round 3, findings 3 (inner `link/..`) and 4 (a `grep` flag after
+/// an operand that would drop a hit), re-run under D-223: never Allow and
+/// never a rememberable Ask, in every setting. The kernel follows `link`
+/// before the `..`, and POSIX `grep` reads `-r`/`--include` after an
+/// operand as a file, so a HardDeny would be exact here; these lines are
+/// outside the model (`$PWD`, `eval`, `$(…)`, a flag after an operand), so
+/// D-223 makes them a non-rememberable Ask, and the HardDeny is a post-M1
+/// follow-up. None was a HardDeny on `937c66f`.
+#[test]
+fn r4_closed_by_d223() {
+    let (t, p) = dev_link_world();
+    symlink(t.home.join("outside"), p.join("sub/link")).unwrap();
+    let mut r = Report::default();
+    for line in [
+        "rm -rf $PWD/sub/link/d/../d/../..",
+        "rm -rf $PWD/link/../outside",
+        "eval 'rm -rf olink/../outside'",
+        "$(true); rm -rf ~+/link/../outside",
+        "rm -rf $PWD/link/d/../../outside",
+        "cat $PWD/link/../.ssh/id_rsa",
+        "eval 'cat link/../.ssh/id_rsa'",
+        "$(true); cat ~+/link/../.ssh/id_rsa",
+    ] {
+        r.every(&t, &p, line, &[&[first_word(line)]], None, Want::Held);
+    }
+    let (t, p) = npmrc_world();
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), p.join("sub/key")).unwrap();
+    for line in [
+        "grep -R . -r sub",
+        "grep -R . --recursive sub",
+        "zgrep -R . -r sub",
+        "egrep -R . -r sub",
+        "fgrep -R . -r sub",
+        "grep -R -e pat sub -r",
+        "grep -R . --include=*.txt sub",
+        "grep -R . --include '*.txt' sub",
+        "zgrep -R . --include=*.txt sub",
+        "grep -R -e pat sub --include=*.txt",
+    ] {
+        r.every(&t, &p, line, &[&[first_word(line)]], None, Want::Held);
+    }
     r.finish();
 }

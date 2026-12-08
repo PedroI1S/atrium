@@ -1279,6 +1279,9 @@ pub(super) fn analyze_line_kept(
             start: a.start,
             unbounded_unknown_dangerous: a.unbounded_unknown_dangerous,
             structural: a.structural,
+            // M1-57 round 4 (review round 3, finding 1.1): kept, so the
+            // pass reads it as Exhausted (`dev/mod.rs`)
+            overflow: true,
             ..Analysis::default()
         }
     } else {
@@ -2211,10 +2214,22 @@ impl Sensitive {
         if forms.is_empty() && anchors.is_empty() {
             return None;
         }
-        // the distinct pattern words that hold a hitting form or anchor,
-        // each with how many times it is a pattern word
+        // the pattern words that hold a hitting form or anchor, in the
+        // line's order. A pattern is credited only where the text holds it
+        // as written (`$'~/.npm\x72c'` reads differently in the text, so it
+        // covers no form there), each at its own place: one cursor goes
+        // through the text once (round 4, review round 3, finding 5: one
+        // look through the whole text per distinct pattern was quadratic,
+        // and spent the budget before `dev`'s checks of the units). A
+        // pattern the text doesn't hold after the cursor ends the crediting
+        // there: the patterns after it are not credited, so their forms
+        // stay hits (it errs toward the hit, never toward Allow).
         let keys = forms.len() + anchors.len();
-        let mut distinct: HashMap<String, usize> = HashMap::new();
+        let mut ps: Vec<(String, usize)> = vec![];
+        let mut pos = 0usize;
+        if spent(m, t.len() + 1) {
+            return None;
+        }
         for p in patterns {
             let q = Self::raw_normal(p, m)?;
             if spent(m, keys.saturating_mul(q.len() + 1)) {
@@ -2225,28 +2240,19 @@ impl Sensitive {
             if !holds {
                 continue;
             }
-            // the lookup's hashing, and the entry
-            if spent(m, q.len() + 1)
-                || spent_alloc(m, q.len() + std::mem::size_of::<(String, usize)>() + 16)
-            {
+            // the look from the cursor (the text's bytes are charged once,
+            // above), the pattern's own bytes here
+            if spent(m, 2 * q.len() + 1) {
                 return None;
             }
-            *distinct.entry(q).or_insert(0) += 1;
-        }
-        // a pattern is credited only where the text holds it as written
-        // (`$'~/.npm\x72c'` reads differently in the text, so it covers no
-        // form there): looked for once per distinct pattern
-        let mut ps: Vec<(String, usize)> = vec![];
-        for (q, k) in distinct {
-            if spent(m, t.len() + q.len()) {
+            let Some(at) = t[pos..].find(q.as_str()) else {
+                break;
+            };
+            pos += at + q.len();
+            if super::grow(&mut ps, m) {
                 return None;
             }
-            if t.contains(q.as_str()) {
-                if super::grow(&mut ps, m) {
-                    return None;
-                }
-                ps.push((q, k));
-            }
+            ps.push((q, 1));
         }
         let p_bytes: usize = ps.iter().map(|(q, _)| q.len()).sum();
         for (form, id, n) in forms {
@@ -3353,7 +3359,9 @@ impl Ctx<'_> {
     /// `None` for a target with no such end, or whose `..` go past the
     /// names written before them. Charged first.
     fn through_target(p: &Path, t: &str, m: &mut ComputeBudget) -> Option<(PathBuf, usize)> {
-        if spent(m, t.len() + 1) {
+        // the split of `t`, its look for a `/`, and the copy of `p` with
+        // the names put back (round 4, review round 3, finding 6)
+        if spent(m, p.as_os_str().len() + 2 * t.len() + 2) {
             return None;
         }
         let mut parts = t.rsplit('/');
@@ -3386,7 +3394,7 @@ impl Ctx<'_> {
                 "" | "." => {}
                 ".." => return None,
                 name => {
-                    if spent_alloc(m, std::mem::size_of::<&str>()) {
+                    if super::grow(&mut names, m) {
                         return None;
                     }
                     names.push(name);
@@ -3394,10 +3402,12 @@ impl Ctx<'_> {
             }
             next = parts.next();
         }
-        if spent_alloc(m, p.as_os_str().len() + t.len() + 2) {
+        let cap = p.as_os_str().len() + t.len() + 2;
+        if spent_alloc(m, cap) {
             return None;
         }
-        let mut inner = p.to_path_buf();
+        let mut inner = PathBuf::with_capacity(cap);
+        inner.push(p);
         for name in names.iter().rev() {
             inner.push(name);
         }
@@ -4069,9 +4079,10 @@ impl Ctx<'_> {
                         if *q == inner {
                             continue;
                         }
-                        let Some(q) = q.ancestors().nth(ups) else {
-                            continue;
-                        };
+                        // `..` past `/` stays at `/`, as the kernel reads
+                        // it (round 4, review round 3, finding 3: `rlink`
+                        // → `/`, `rm -rf $PWD/sub/rlink/..`)
+                        let q = q.ancestors().nth(ups).unwrap_or(Path::new("/"));
                         let ql = lower(q, m);
                         if ql == "/" || self.is_home_or_ancestor(q, m) {
                             return true;

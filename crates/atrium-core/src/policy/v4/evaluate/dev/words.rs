@@ -632,15 +632,16 @@ fn words_of(
     let mut out = vec![];
     for (w, role, src, tilde) in raw_words_of(unit, literal, m) {
         // M1-57 round 3 (review round 2, finding 3): a word whose brace
-        // expansion is over `dev`'s limit (`{1..20}{1..20}`, `{1..1000}`),
-        // or would take the unit past `MAX_USES` words, is read as written
-        // (one word) and the walk goes on: ending it here dropped every
-        // later unit of the line, and with them every hit `dev` finds on
-        // them (`echo {1..20}{1..20}; sudo id`). The raw text's checks
-        // still read the word's text. A spent budget still stops here.
+        // expansion is over `dev`'s limit (`{1..20}{1..20}`, `{1..1000}`)
+        // is read as written (one word) and the walk goes on: ending it
+        // here dropped every later unit of the line, and with them every
+        // hit `dev` finds on them (`echo {1..20}{1..20}; sudo id`). The raw
+        // text's checks still read the word's text. A spent budget still
+        // stops here. A bounded expansion is always expanded (round 4,
+        // review round 3, finding 1.2): one that takes the unit past
+        // `MAX_USES` words is "too large", as on `937c66f`, not dropped.
         let expanded = match brace_expand(&w, m) {
-            Some(v) if out.len() + v.len() <= MAX_USES => Some(v),
-            Some(_) => None,
+            Some(v) => Some(v),
             None if m.is_exhausted() => return out,
             None => None,
         };
