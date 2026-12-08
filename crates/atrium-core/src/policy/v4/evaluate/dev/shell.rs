@@ -19,6 +19,7 @@ use crate::policy::model::{ComputeBudget, FoldRules, TildeAt, TildeLit, TildeMar
 use crate::policy::v4::paths::sensitive::fold_listed_component;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
+use super::super::dir_scan::DirScan;
 use super::{grow, spent, spent_alloc, strings_bytes};
 
 pub(super) const MAX_DEPTH: u8 = 6;
@@ -3368,12 +3369,45 @@ fn is_assignment_word(w: &str) -> bool {
 /// `find -exec` command, and the `cd D && …` payload it writes for `env -C
 /// D`. Charged first (§8); a spent budget answers false, and the call
 /// asks anyway (Exhausted).
+///
+/// D-220 (Neon round 25, finding 3): D-219's token scan also reads every
+/// word of every unit, its words as written (`seg.argv`), as unwrapped
+/// (`eff`) and in its other readings (`alt`), and its assignments, with
+/// `env` and a `-C` form counted across the units. So a payload `dev`
+/// decodes (`printf`, `echo -e`) behind a prefix the reading above misses
+/// (`time -p`, `function`, `FOO+=1`) counts. Each word is charged before
+/// it is read.
 pub(super) fn changes_dir(units: &[Unit], m: &mut ComputeBudget) -> bool {
     // one look per unit, an empty one included (Neon round 24, finding 5)
     if spent(m, units.len() + 1) {
         return false;
     }
-    units.iter().any(|u| argv_changes_dir(&u.seg.argv, m))
+    if units.iter().any(|u| argv_changes_dir(&u.seg.argv, m)) {
+        return true;
+    }
+    let mut scan = DirScan::new();
+    for u in units {
+        let words = u
+            .seg
+            .argv
+            .iter()
+            .chain(&u.eff)
+            .chain(u.alt.iter().flatten())
+            .map(String::as_str)
+            .chain(
+                u.seg
+                    .assignments
+                    .iter()
+                    .flat_map(|(k, v)| [k.as_str(), v.as_str()]),
+            );
+        for w in words {
+            if m.charge(DirScan::cost(w)).is_err() {
+                return false;
+            }
+            scan.feed(w);
+        }
+    }
+    scan.done()
 }
 
 /// D-218 on a raw text `dev`'s lexer left without units (an expansion it
@@ -3399,7 +3433,14 @@ pub(super) fn raw_changes_dir(text: &str, m: &mut ComputeBudget) -> bool {
         chdir_opt |= t.starts_with("--ch")
             || (!t.starts_with("--") && t.starts_with('-') && t.contains('C'));
     }
-    env && chdir_opt
+    // and D-219's token scan (D-220: a backslash-newline joined, CR-19's
+    // folds), charged first
+    (env && chdir_opt)
+        || (m.charge(DirScan::cost(text)).is_ok() && {
+            let mut scan = DirScan::new();
+            scan.feed(text);
+            scan.done()
+        })
 }
 
 /// D-218 on one command's words: its command word, past leading

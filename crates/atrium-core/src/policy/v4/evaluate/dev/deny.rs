@@ -143,6 +143,14 @@ pub(crate) struct Hooks<'f> {
     /// `~` with quoting near it both ways, and no lookup by text removes a
     /// reading or P2's canonical paths for the text (`Ctx::literal`).
     pub(crate) read_in_full: bool,
+    /// D-210 (§6, §11 item 9): the text of every argv word P3 reads as a
+    /// pattern (a pattern operand, a flag's pattern value, or a flag word
+    /// with one attached: `-e.npmrc`), each once per word, filled only on a
+    /// line P1 read in full (as `by_origin`, D-209). On a call read in full
+    /// (`read_in_full`), the raw-text matcher doesn't count a form found
+    /// only inside these words (`grep '~/.npmrc' f`): every path operand
+    /// of such a call is checked by P2 exactly.
+    pub(crate) pattern_words: Vec<String>,
 }
 
 /// Expands an absolute shell glob, written unquoted, on the filesystem, as
@@ -2046,6 +2054,105 @@ impl Sensitive {
         }
         None
     }
+
+    /// `raw_hit`'s text as it reads it: lowercased, with no quote
+    /// characters or backslashes. Charged first; `None` once spent.
+    fn raw_normal(text: &str, m: &mut ComputeBudget) -> Option<String> {
+        if spent(m, text.len().saturating_mul(2)) || spent_alloc(m, text.len().saturating_mul(3)) {
+            return None;
+        }
+        Some(
+            text.to_lowercase()
+                .chars()
+                .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+                .collect(),
+        )
+    }
+
+    /// The `~/.ssh/` names `raw_hit` reads after `anchor` in `t` (already
+    /// normal), counted: a private key's name, not a public or readable
+    /// file. Charged as `raw_hit` charges; `None` once spent.
+    fn raw_ssh_names(t: &str, anchor: &str, m: &mut ComputeBudget) -> Option<usize> {
+        let mut n = 0;
+        let mut rest = t;
+        loop {
+            if spent(m, rest.len() + anchor.len()) {
+                return None;
+            }
+            let Some(i) = rest.find(anchor) else {
+                return Some(n);
+            };
+            rest = &rest[i + anchor.len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '|' | '&' | ')' | '`'))
+                .collect();
+            if !name.is_empty()
+                && !(name.ends_with(".pub")
+                    || name.starts_with("known_hosts")
+                    || name == "config"
+                    || name == "authorized_keys")
+            {
+                n += 1;
+            }
+        }
+    }
+
+    /// D-210 (§6, §11 item 9): `raw_hit` on a call read in full, where a
+    /// form found only inside the call's pattern words (`patterns`,
+    /// `Hooks::pattern_words`) is no hit: `grep '~/.npmrc' f`. Each form
+    /// (and each `~/.ssh/` private name) is counted in the text and in the
+    /// pattern words; the text hits when it holds more of them than the
+    /// patterns do, so a path operand with the same text as a pattern
+    /// (`grep '~/.npmrc' ~/.npmrc`) still hits here, as P2 also finds it.
+    /// Linear in the text and the patterns, for each of the fixed forms;
+    /// charged as it runs (§8).
+    fn raw_hit_outside(
+        &self,
+        text: &str,
+        patterns: &[String],
+        m: &mut ComputeBudget,
+    ) -> Option<&'static str> {
+        if patterns.is_empty() {
+            return self.raw_hit(text, m);
+        }
+        let t = Self::raw_normal(text, m)?;
+        if spent_alloc(m, patterns.len() * std::mem::size_of::<String>()) {
+            return None;
+        }
+        let mut ps: Vec<String> = Vec::with_capacity(patterns.len());
+        for p in patterns {
+            ps.push(Self::raw_normal(p, m)?);
+        }
+        let p_bytes: usize = ps.iter().map(String::len).sum();
+        for (form, id) in &self.raw_forms {
+            if spent(
+                m,
+                t.len() + p_bytes + (ps.len() + 1).saturating_mul(form.len()),
+            ) {
+                return None;
+            }
+            let n = t.matches(form.as_str()).count();
+            if n > 0 && n > ps.iter().map(|p| p.matches(form.as_str()).count()).sum() {
+                return Some(id);
+            }
+        }
+        let home_ssh = format!("{}/.ssh/", self.home);
+        for anchor in ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", home_ssh.as_str()] {
+            let n = Self::raw_ssh_names(&t, anchor, m)?;
+            if n == 0 {
+                continue;
+            }
+            let mut k = 0;
+            for p in &ps {
+                k += Self::raw_ssh_names(p, anchor, m)?;
+            }
+            if n > k {
+                return Some("credential-read");
+            }
+        }
+        None
+    }
 }
 
 /// Shell globbing: `*` and `?` don't cross `/` and don't match a leading dot.
@@ -2632,6 +2739,10 @@ struct Ctx<'a> {
     /// `real_cwds`: per unit, `dev`'s cwds as P2 resolves them on disk
     /// (empty on a call read in full).
     real: Vec<Vec<PathBuf>>,
+    /// `Ctx::through_links`'s resolutions, each path once.
+    linked: std::cell::RefCell<HashMap<PathBuf, Rc<[PathBuf]>>>,
+    /// `Ctx::at_start`: some unit of the text changes directory.
+    moves: std::cell::OnceCell<bool>,
 }
 
 /// D-217 sweep (M1-52 round 23; Neon round 22, finding 1): on a call not
@@ -3085,6 +3196,104 @@ impl Ctx<'_> {
     /// text removes a reading or P2's canonical paths for the text.
     fn literal(&self) -> bool {
         !self.facts.hooks.read_in_full
+    }
+
+    /// M1-57 item 2 (M1-52 round 24's lines without a directory change):
+    /// on a call not read in full, `dev`'s lexical path `p` as P2 resolves
+    /// it on disk, links followed (`GlobExpand` on `p` as a literal
+    /// pattern, each glob-special byte escaped, as `real_cwds` reads a
+    /// folder). `dev` expands `$PWD`, `~+` and `$HOME` lexically and reads
+    /// an `eval` payload's words with no P2 facts, so `cat $PWD/sshl/id_rsa`
+    /// with `sshl` → `~/.ssh` named only `proj/sshl/id_rsa`. Only adds
+    /// hits. Empty on a call read in full (P2's exact reading decides
+    /// there), under `fixed_cwd` and without P2's resolver. Each path is
+    /// resolved once per call: a table, its hashing and the escaped copy
+    /// charged first; P2's resolution charges itself (§8).
+    fn through_links(&self, p: &Path, m: &mut ComputeBudget) -> Rc<[PathBuf]> {
+        let none: Rc<[PathBuf]> = Rc::from(Vec::new());
+        let Some(x) = self.facts.hooks.expand else {
+            return none;
+        };
+        if !self.literal() || self.a.fixed_cwd {
+            return none;
+        }
+        let len = p.as_os_str().len();
+        if spent(m, len + 1) {
+            return none;
+        }
+        if let Some(v) = self.linked.borrow().get(p) {
+            return Rc::clone(v);
+        }
+        if spent_alloc(m, 2 * len + 2) {
+            return none;
+        }
+        let mut pat = String::with_capacity(2 * len + 2);
+        for ch in p.to_string_lossy().chars() {
+            if ch.is_ascii() && glob_special(ch as u8) {
+                pat.push('\\');
+            }
+            pat.push(ch);
+        }
+        let found: Rc<[PathBuf]> = Rc::from(x.matches(Path::new(&pat), m));
+        // the key's copy and the table's slot (and its growth)
+        if spent_alloc(
+            m,
+            len + 2 * (std::mem::size_of::<(PathBuf, Rc<[PathBuf]>)>() + 16),
+        ) {
+            return found;
+        }
+        self.linked
+            .borrow_mut()
+            .insert(p.to_path_buf(), Rc::clone(&found));
+        found
+    }
+
+    /// M1-57 item 2: whether `dev`'s walk has unit `i` only at the starting
+    /// folder, on a text with no unit that changes directory (`cd`,
+    /// `pushd`, `popd`, `chdir`): there `dev`'s cwds are guesses, and the
+    /// line asks anyway (D-218). Charged first.
+    fn at_start(&self, i: usize, m: &mut ComputeBudget) -> bool {
+        let moves = *self.moves.get_or_init(|| {
+            spent(m, self.a.units.len() + 1)
+                || self.a.units.iter().any(|u| {
+                    u.eff
+                        .first()
+                        .is_some_and(|f| matches!(&*base(f, m), "cd" | "pushd" | "popd" | "chdir"))
+                })
+        });
+        if moves {
+            return false;
+        }
+        match self.a.unit_cwd.get(i) {
+            Some(CwdState::Known(v)) => {
+                v.len() == 1
+                    && !spent(m, self.a.start.as_os_str().len() + 1)
+                    && v[0] == self.a.start
+            }
+            _ => false,
+        }
+    }
+
+    /// M1-57 item 2: whether the folded path `pl` is the call's folder or
+    /// below it (`Some(rest)`, as `under`), as written or as P2 resolves
+    /// the folder on disk (`through_links`): a resolved path is compared
+    /// with the resolved folder, so a folder reached through a link (a
+    /// temp folder under `/var` on macOS) is still the folder.
+    fn under_cwd<'p>(&self, pl: &'p str, m: &mut ComputeBudget) -> Option<&'p str> {
+        let cwd_l = lower(self.facts.cwd, m);
+        if let Some(r) = under(pl, &cwd_l) {
+            return Some(r);
+        }
+        for c in self.through_links(self.facts.cwd, m).iter() {
+            let cl = lower(c, m);
+            if spent(m, cl.len() + 1) {
+                return None;
+            }
+            if let Some(r) = under(pl, &cl) {
+                return Some(r);
+            }
+        }
+        None
     }
 
     fn is_home_or_ancestor(&self, p: &Path, m: &mut ComputeBudget) -> bool {
@@ -3610,6 +3819,39 @@ impl Ctx<'_> {
                     }
                     Some(_) => {}
                 }
+                // M1-57 item 2: on a call not read in full, the target's
+                // parent as P2 resolves it on disk, links followed, with the
+                // target's own name (`rm -rf $PWD/link/x`, `eval 'rm -rf
+                // olink/d*'`). The name itself is not followed: `rm -rf
+                // link` removes the link, not what it points to. Only adds
+                // hits; compared with the folder as written or as resolved.
+                // (only for a unit at the starting folder, as in `check`)
+                if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+                    && self.at_start(r.unit, m)
+                {
+                    for rp in self.through_links(parent, m).iter() {
+                        // no link on the way: the checks above read it
+                        if spent(m, rp.as_os_str().len() + 1) {
+                            return false;
+                        }
+                        if rp == parent {
+                            continue;
+                        }
+                        if spent_alloc(m, rp.as_os_str().len() + name.len() + 2) {
+                            return false;
+                        }
+                        let q = rp.join(name);
+                        let ql = lower(&q, m);
+                        if ql == "/" || self.is_home_or_ancestor(&q, m) {
+                            return true;
+                        }
+                        match self.under_cwd(&ql, m) {
+                            None => return true,
+                            Some("") if filtered_find != Some(true) => return true,
+                            _ => {}
+                        }
+                    }
+                }
             }
             // P2's established matches of a glob target (D-207, round 9
             // finding 1: `rm -rf vic*/dir` through a link outside the
@@ -3843,6 +4085,48 @@ impl Ctx<'_> {
                     }
                 }
             }
+            // M1-57 item 2: on a call not read in full, each of the use's
+            // concrete paths also as P2 resolves it on disk, links followed
+            // (`cat $PWD/sshl/id_rsa`, `eval 'rg secret link'`): the name
+            // and `~/.ssh` tests, and for a walking reader a folder linked
+            // from `~/.ssh`. (A glob's matches are read above.) Only adds
+            // hits. Only for an argv word (not an assignment's value,
+            // which no command reads: `VAR=link cat $VAR`) of a unit at the
+            // starting folder: `dev`'s other cwds are guesses (a `cd` in a
+            // subshell, one that may fail), and resolving a word through a
+            // link there would block a line for a folder the shell is not
+            // in (`(cd sub); cat x`). A line that changes directory asks
+            // anyway (D-218).
+            if !globby
+                && self.literal()
+                && !a.fixed_cwd
+                && matches!(u.src, words::Src::Argv(_) | words::Src::FromArgv(_))
+                && self.at_start(u.unit, m)
+            {
+                for p in paths {
+                    for f in self.through_links(p, m).iter() {
+                        if spent(m, f.as_os_str().len() + 1) {
+                            return hits.ids;
+                        }
+                        if f == p {
+                            continue;
+                        }
+                        let fl = lower(f, m);
+                        if let Some(h) = self.s.hit_folded(&fl, u.role, m) {
+                            hits.push(h, m);
+                        }
+                        if self.s.is_ssh_dir_folded(&fl, m) && self.ssh_dir_hit(u, m) {
+                            hits.push("credential-read", m);
+                        }
+                        if walks {
+                            let (inside, holds) = self.s.ssh_linked_reach(&fl, m);
+                            if inside || holds {
+                                hits.push("credential-read", m);
+                            }
+                        }
+                    }
+                }
+            }
             // D-217 sweep (round 23): on a call not read in full, the use
             // also names its word in `dev`'s cwds as P2 resolves them
             // (`real_cwds`: after `cd link`, the folder the link reaches),
@@ -3856,9 +4140,15 @@ impl Ctx<'_> {
         // (`dev` also checked the gate's flat list of filesystem
         // resolutions here when it didn't line up with its words. Those are
         // P2's now: §5's targets carry their identities.)
-        // raw text
+        // raw text; on a call read in full, a form only inside the call's
+        // pattern words is no hit (D-210)
+        let patterns: &[String] = if self.facts.hooks.read_in_full {
+            &self.facts.hooks.pattern_words
+        } else {
+            &[]
+        };
         for t in &a.raw {
-            if let Some(h) = self.s.raw_hit(t, m) {
+            if let Some(h) = self.s.raw_hit_outside(t, patterns, m) {
                 hits.push(h, m);
             }
             if raw_pipe_to_shell(t, m) {
@@ -5154,6 +5444,8 @@ pub(super) fn hard_deny(
         s,
         units,
         real,
+        linked: std::cell::RefCell::new(HashMap::new()),
+        moves: std::cell::OnceCell::new(),
     };
     let hits = ctx.check(m);
     HARD_DENY_DEFAULTS

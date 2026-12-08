@@ -2,6 +2,7 @@
 //! contract §1, §2, §8, §9).
 
 mod dev;
+mod dir_scan;
 #[cfg(test)]
 mod tests;
 
@@ -433,102 +434,18 @@ fn evaluate_call_seeded(
 // ---------------------------------------------------------------------------
 
 /// D-219 (under D-218, rev 4 §2): whether the call's raw text may change
-/// directory, by a conservative scan that knows no grammar. Quote
-/// characters and backslashes are dropped; the rest splits into tokens on
-/// whitespace, the shell's operators and punctuation (`; & | ( ) { } < > `
-/// `` ` `` `$ ,`) and `=`. The text changes directory when a token's last
-/// path component, ASCII case-folded, is `cd`, `chdir`, `pushd` or `popd`;
-/// when a token starts with `--chdir`; or, on a text that also has a token
-/// whose last component is `env`, when a token starts with `-C` (or is a
-/// short-option cluster holding `C`, or a prefix of `--chdir` of three bytes
-/// or more, as GNU `env` reads it). It errs toward asking (`grep cd
-/// notes.txt` asks) and never makes a line Allow.
+/// directory, by the conservative scan in [`dir_scan`] (Neon round 25,
+/// findings 1, 2 and 4: `env` clusters and `-S` payloads, backslash-newline
+/// joined, CR-19's `ſ` fold). It errs toward asking (`grep cd notes.txt`
+/// asks) and never makes a line Allow.
 ///
-/// One pass over the bytes with fixed buffers (no allocation), charged
-/// before it runs (§8); a budget that can't pay for it counts as a
+/// Charged before it runs (§8); a budget that can't pay for it counts as a
 /// directory change.
 fn text_changes_dir(text: &str, budget: &mut ComputeBudget) -> bool {
-    if budget.charge(text.len() as u64 + 1).is_err() {
+    if budget.charge(dir_scan::DirScan::cost(text)).is_err() {
         return true;
     }
-    const NAMES: [&[u8]; 4] = [b"cd", b"chdir", b"pushd", b"popd"];
-    // the token so far: its first bytes, its last component's bytes (both
-    // capped at `CAP`; a longer last component is no name), its length
-    const CAP: usize = 8;
-    struct Tok {
-        head: [u8; CAP],
-        head_len: usize,
-        last: [u8; CAP],
-        last_len: usize,
-        last_long: bool,
-        len: usize,
-    }
-    let empty = Tok {
-        head: [0; CAP],
-        head_len: 0,
-        last: [0; CAP],
-        last_len: 0,
-        last_long: false,
-        len: 0,
-    };
-    let mut tok = Tok { ..empty };
-    let (mut env, mut short_c) = (false, false);
-    // what one finished token says: (a directory change, `env`, a `-C` form)
-    let end = |t: &Tok| -> (bool, bool, bool) {
-        if t.len == 0 {
-            return (false, false, false);
-        }
-        let last = &t.last[..t.last_len];
-        let name = !t.last_long && NAMES.iter().any(|n| n.eq_ignore_ascii_case(last));
-        let head = &t.head[..t.head_len];
-        let chdir = head.starts_with(b"--chdir");
-        let is_env = !t.last_long && last.eq_ignore_ascii_case(b"env");
-        let short = head.len() >= 2
-            && head[0] == b'-'
-            && head[1] != b'-'
-            && (head[1] == b'C' || t.len <= CAP && head[1..].contains(&b'C'));
-        let long_prefix = t.len >= 3 && t.len <= 7 && b"--chdir".starts_with(head);
-        (name || chdir, is_env, short || long_prefix)
-    };
-    for &b in text.as_bytes() {
-        match b {
-            b'\'' | b'"' | b'\\' => {}
-            b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}'
-            | b'<' | b'>' | b'`' | b'$' | b',' | b'=' => {
-                let (cd, e, c) = end(&tok);
-                if cd {
-                    return true;
-                }
-                env |= e;
-                short_c |= c;
-                tok = Tok { ..empty };
-            }
-            b'/' => {
-                tok.len += 1;
-                if tok.head_len < CAP {
-                    tok.head[tok.head_len] = b;
-                    tok.head_len += 1;
-                }
-                tok.last_len = 0;
-                tok.last_long = false;
-            }
-            _ => {
-                tok.len += 1;
-                if tok.head_len < CAP {
-                    tok.head[tok.head_len] = b;
-                    tok.head_len += 1;
-                }
-                if tok.last_len < CAP {
-                    tok.last[tok.last_len] = b;
-                    tok.last_len += 1;
-                } else {
-                    tok.last_long = true;
-                }
-            }
-        }
-    }
-    let (cd, e, c) = end(&tok);
-    cd || ((env || e) && (short_c || c))
+    dir_scan::changes_dir(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1124,27 +1041,46 @@ fn command_hooks(
                         | ValueRole::Text
                 )
             };
+            // (D-210: whether the word is a pattern, for the raw-text
+            // matcher on a call read in full)
+            let mut pattern = false;
             let non_path = k > 0
                 && match e.roles.get(k) {
-                    Some(
-                        OperandRole::Pattern
-                        | OperandRole::ArchiveMember
-                        | OperandRole::Ref
-                        | OperandRole::Text,
-                    ) => true,
-                    Some(OperandRole::FlagValue(r)) => non_path_value(*r),
+                    Some(OperandRole::Pattern) => {
+                        pattern = true;
+                        true
+                    }
+                    Some(OperandRole::ArchiveMember | OperandRole::Ref | OperandRole::Text) => true,
+                    Some(OperandRole::FlagValue(r)) => {
+                        pattern = *r == ValueRole::Pattern;
+                        non_path_value(*r)
+                    }
                     // a flag word: only when the value attached to it has a
                     // non-path role in P3's table (`-e.npmrc`), not a
                     // destination, program file or code (`cp -t/h/u/.ssh`),
                     // and not a cluster of flags with no value
                     Some(OperandRole::Flag) => {
                         match attached_value_role(e.tool_name, w.literal_bytes(), budget) {
-                            Ok(r) => r.is_some_and(non_path_value),
+                            Ok(r) => {
+                                pattern = r == Some(ValueRole::Pattern);
+                                r.is_some_and(non_path_value)
+                            }
                             Err(()) => return hooks,
                         }
                     }
                     _ => false,
                 };
+            if pattern && origins.is_some() {
+                // charged as copied, the slot too
+                if budget.charge(s.len() as u64 + 1).is_err()
+                    || budget
+                        .charge_alloc(s.len() + 2 * std::mem::size_of::<String>())
+                        .is_err()
+                {
+                    return hooks;
+                }
+                hooks.pattern_words.push(s.clone());
+            }
             // §3 provenance per byte: anything but an unquoted byte was
             // written quoted, escaped, or produced by expansion (literal)
             if budget.charge(w.len().max(1) as u64).is_err()

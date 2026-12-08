@@ -1374,8 +1374,8 @@ fn classify_code_runner_leaf(
         InlineCodeSpec::Operand(pos_idx) => {
             let mut pos = 0usize;
             let mut dd = false;
-            for idx in args_start..unit.argv.len() {
-                let b = unit.argv[idx].literal_bytes();
+            for (idx, word) in unit.argv.iter().enumerate().skip(args_start) {
+                let b = word.literal_bytes();
                 budget.charge(b.len().max(1) as u64)?;
                 if !dd && b == b"--" {
                     dd = true;
