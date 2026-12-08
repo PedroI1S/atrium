@@ -232,14 +232,23 @@ fn convert(u: &BestEffortUnit, literal: bool, m: &mut ComputeBudget) -> Option<s
 /// unit's origin, M1-52 round 17), and more (its relative words, its delete targets from
 /// every directory). Units in a pipeline stay, since the pipe-to-shell check
 /// reads the units around them, which P1 may have grouped differently.
+///
+/// D-208: keyed by argv and origin together. A P1 unit stands for a raw
+/// unit only with the same origin, so a lookup by argv alone scanned every
+/// raw unit with that argv (the 100 `cat x` of `cd a; cat x; ` × 100) for
+/// each P1 unit: quadratic in the repeats.
 struct RawUnits<'a> {
-    by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>>,
+    by_argv: RawByArgv<'a>,
 }
+
+type RawByArgv<'a> = std::collections::HashMap<
+    (&'a [String], Option<crate::policy::model::UnitOrigin>),
+    Vec<&'a shell::Unit>,
+>;
 
 impl<'a> RawUnits<'a> {
     fn of(analyses: &'a [std::rc::Rc<deny::Analysis>], m: &mut ComputeBudget) -> Self {
-        let mut by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>> =
-            std::collections::HashMap::new();
+        let mut by_argv: RawByArgv<'a> = std::collections::HashMap::new();
         for a in analyses {
             for u in &a.units {
                 // hashing the argv reads it once; one slot per unit
@@ -248,7 +257,10 @@ impl<'a> RawUnits<'a> {
                         by_argv: std::collections::HashMap::new(),
                     };
                 }
-                by_argv.entry(u.seg.argv.as_slice()).or_default().push(u);
+                by_argv
+                    .entry((u.seg.argv.as_slice(), u.origin))
+                    .or_default()
+                    .push(u);
             }
         }
         Self { by_argv }
@@ -261,7 +273,7 @@ impl<'a> RawUnits<'a> {
         if spent(m, strings_bytes(&c.seg.argv)) {
             return false;
         }
-        let Some(raw) = self.by_argv.get(c.seg.argv.as_slice()) else {
+        let Some(raw) = self.by_argv.get(&(c.seg.argv.as_slice(), c.origin)) else {
             return false;
         };
         raw.iter().any(|r| {

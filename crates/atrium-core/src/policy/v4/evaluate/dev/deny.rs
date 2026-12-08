@@ -1590,6 +1590,47 @@ impl Sensitive {
     /// [`Sensitive::hit`] on a path already folded by `lower` (P5 round 5,
     /// timing: a use's path is folded once for every check).
     fn hit_folded(&self, pl: &str, role: Role, m: &mut ComputeBudget) -> Option<&'static str> {
+        // D-208: a path that no entry can name ends here, for a charge
+        // that doesn't multiply its length by the tables: Atrium's own
+        // folders and the folders linked from `~/.ssh` are each compared
+        // once (up to the entry's bytes), then the path's first component
+        // under home with the tables' first components. Only a path that
+        // passes gets the full reading below, charged as before. Same
+        // answers: every entry below is one of these folders, or under
+        // home with one of these first components.
+        let own: usize = self
+            .data
+            .iter()
+            .chain(&self.protected)
+            .chain(&self.ssh_linked)
+            .map(|d| d.len() + 1)
+            .sum();
+        if spent(m, own + self.home.len() + pl.len() + 1) {
+            return None;
+        }
+        let in_own = self
+            .data
+            .iter()
+            .chain(&self.protected)
+            .chain(&self.ssh_linked)
+            .any(|d| under(pl, d).is_some());
+        if !in_own {
+            let rest = under(pl, &self.home)?;
+            let first = rest.split('/').next().unwrap_or(rest);
+            let tables = CRED_FILES.len() + CRED_TREES.len() + BROWSER_ROOTS.len() + 1;
+            if spent(m, tables.saturating_mul(first.len() + 1)) {
+                return None;
+            }
+            let listed = first == ".ssh"
+                || CRED_FILES
+                    .iter()
+                    .chain(CRED_TREES)
+                    .chain(BROWSER_ROOTS)
+                    .any(|t| t.split('/').next() == Some(first));
+            if !listed {
+                return None;
+            }
+        }
         // every comparison below reads `pl` at most once per entry
         if spent(
             m,
@@ -2117,7 +2158,7 @@ impl Sensitive {
             return self.raw_hit(text, m);
         }
         let t = Self::raw_normal(text, m)?;
-        if spent_alloc(m, patterns.len() * std::mem::size_of::<String>()) {
+        if spent_alloc(m, std::mem::size_of_val(patterns)) {
             return None;
         }
         let mut ps: Vec<String> = Vec::with_capacity(patterns.len());

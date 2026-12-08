@@ -566,3 +566,36 @@ fn d210_a_grep_file_operand_is_still_read() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Item 3 (D-208): `dev`'s deep-`cd` cost is linear
+// ---------------------------------------------------------------------------
+
+/// D-208 (§8): `cd a; cat x; ` × 70 into a 100-deep `a/a/…` tree (`x` an
+/// ordinary file at every level), and the same with `> x`. On the branch
+/// point `dev`'s cwd candidates doubled (with copies) on every `cd` and
+/// the budget ran out from about 45 repetitions (Ask, Exhausted). Now the
+/// cost grows by a fixed amount per repetition (about 66K units at the
+/// gate), and both lines fit: D-218's non-rememberable Ask (the line
+/// changes directory) in Home, under an Any rule and FullAccess, not the
+/// Ask of an exhausted budget. (Linear, but not free: about 85
+/// repetitions use the whole fixed budget, and §8's Exhausted Ask holds
+/// past that.)
+#[test]
+fn d208_a_deep_cd_chain_fits_the_budget() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    let mut d = p.clone();
+    for _ in 0..100 {
+        d = d.join("a");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x"), "ordinary").unwrap();
+    }
+    let mut r = Report::default();
+    for line in ["cd a; cat x; ".repeat(70), "cd a; > x; ".repeat(70)] {
+        r.cmd(&t, &p, &home(), &line, Want::AskFixed);
+        r.cmd(&t, &p, &home_any(), &line, Want::AskFixed);
+        r.cmd(&t, &p, &full_access(), &line, Want::AskFixed);
+    }
+    r.finish();
+}

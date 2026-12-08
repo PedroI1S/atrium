@@ -1125,7 +1125,36 @@ fn lost_cands(home: &Path, start: &Path, seen: &[PathBuf], m: &mut ComputeBudget
     }
     let mut v = vec![home.to_path_buf(), start.to_path_buf()];
     v.extend(seen.iter().cloned());
+    dedup_paths(&mut v, m);
     v
+}
+
+/// D-208: drops the later copies of a directory already in `v`, keeping
+/// the order. A `cd` that may fail keeps both where it went and where the
+/// shell was, so `cd a; cat x; cd a; …` made `2^k` candidates holding only
+/// `k + 1` folders (`S`, `S/a`, `S/a/a`, …), each read again for every word
+/// of every later unit. The same folder twice resolves a word to the same
+/// path twice, so nothing is lost. Each path is hashed once, charged first
+/// with the set (§8).
+fn dedup_paths(v: &mut Vec<PathBuf>, m: &mut ComputeBudget) {
+    if v.len() < 2 {
+        return;
+    }
+    if spent(m, paths_bytes(v))
+        || spent_alloc(m, v.len() * (2 * std::mem::size_of::<&PathBuf>() + 1))
+    {
+        return;
+    }
+    let keep: Vec<bool> = {
+        let mut set: std::collections::HashSet<&PathBuf> =
+            std::collections::HashSet::with_capacity(v.len());
+        v.iter().map(|p| set.insert(p)).collect()
+    };
+    if keep.iter().all(|&k| k) {
+        return;
+    }
+    let mut it = keep.into_iter();
+    v.retain(|_| it.next().unwrap_or(true));
 }
 
 /// Whether the command after unit `i` in the same text is an `exit` that
@@ -1249,6 +1278,9 @@ fn too_many(
     w: &mut Walk,
     m: &mut ComputeBudget,
 ) {
+    // each folder once (D-208), before the count
+    dedup_paths(&mut lv.cands, m);
+    dedup_paths(&mut lv.pool, m);
     if !lv.unknown && lv.cands.len() > MAX_CANDIDATES {
         push_seen(seen, &lv.cands, m);
         push_seen(seen, &lv.pool, m);
