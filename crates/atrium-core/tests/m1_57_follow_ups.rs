@@ -849,3 +849,258 @@ fn r2_controls_stay_unblocked() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 3 (Neon's M1-57 review, round 2): every concrete line
+// ---------------------------------------------------------------------------
+
+/// Review round 2, finding 1 (D-210, §1 step 2, §6): after a `grep`-family
+/// operand every word is a file to POSIX `grep` and `zgrep`, `--` and a
+/// known flag (`-n`, `-e`, `-e.npmrc`) included. Here each of those names
+/// is a link to the key in the project: HardDeny credential-read in every
+/// setting, under a prefix rule on the first word and an exact rule on the
+/// line too.
+#[test]
+fn r3_f1_a_grep_flag_word_after_an_operand_is_a_file() {
+    let (t, p) = npmrc_world();
+    for name in ["--", "-n", "-e", "-e.npmrc"] {
+        symlink(t.home.join(".ssh/id_rsa"), p.join(name)).unwrap();
+    }
+    let mut r = Report::default();
+    for line in [
+        "grep . --",
+        "grep . -- f",
+        "zgrep . --",
+        "egrep . --",
+        "fgrep . --",
+        "grep . -n",
+        "grep . -e f",
+        "grep . -e.npmrc",
+        "zgrep . -n",
+        "zgrep . -e f",
+    ] {
+        let argv = words(line);
+        r.every(
+            &t,
+            &p,
+            line,
+            &[&[argv[0]]],
+            Some(&argv),
+            Want::Hard("credential-read"),
+        );
+    }
+    r.finish();
+}
+
+/// Review round 2, finding 2 (D-218/D-219/D-220): one double-quoted layer
+/// (`eval "…"` inside a single-quoted payload, or a double-quoted `sh -c`
+/// around it) halves each backslash run, so `x\\\\<LF>c\\<LF>d` is an
+/// escaped backslash and a line break, then `cd`, one level down. A
+/// non-rememberable Ask in every setting; the `repeat` lines also under a
+/// `repeat` prefix rule and an exact rule.
+#[test]
+fn r3_f2_nested_quotes_halve_backslash_runs() {
+    let (t, p) = r24_world();
+    // `eval "echo x\\\\<LF>c\\<LF>d sub"`, as the inner shell gets it
+    let inner = "eval \"echo x\\\\\\\\\nc\\\\\nd sub\"";
+    let mut r = Report::default();
+    d220_rows(
+        &mut r,
+        &t,
+        &p,
+        &format!("repeat 1 eval '{inner}'"),
+        Some(&["repeat", "1", "eval", inner]),
+    );
+    d220_rows(
+        &mut r,
+        &t,
+        &p,
+        &format!("repeat 1 sh -c '{inner}'"),
+        Some(&["repeat", "1", "sh", "-c", inner]),
+    );
+    d220_rows(
+        &mut r,
+        &t,
+        &p,
+        "repeat 1 sh -c \"eval \\\"echo x\\\\\\\\\\\\\\\\\nc\\\\\\\\\nd sub\\\"\"",
+        Some(&["repeat", "1", "sh", "-c", inner]),
+    );
+    for line in [
+        format!("function f {{ eval '{inner}'; }}; f"),
+        format!("function f {{ sh -c '{inner}'; }}; f"),
+        format!("{{ FOO+=1 eval '{inner}'; }}"),
+        format!("{{ FOO+=1 sh -c '{inner}'; }}"),
+        format!("coproc MYP {{ sh -c '{inner}'; }}"),
+        format!("{{ true; }} always {{ eval '{inner}'; }}"),
+    ] {
+        d220_rows(&mut r, &t, &p, &line, None);
+    }
+    r.finish();
+}
+
+/// Review round 2, finding 3 (§1 step 2, §8): a word whose brace
+/// expansion is over `dev`'s limit (`{1..20}{1..20}`, `{1..1000}`) must
+/// not end `dev`'s reading of the rest of the line. Each line here is a
+/// HardDeny in every setting with the expansion before it.
+#[test]
+fn r3_f3_a_brace_overflow_does_not_end_the_reading() {
+    let (t, p) = dev_link_world();
+    let mut r = Report::default();
+    for lead in ["echo {1..20}{1..20}; ", "echo {1..1000}; "] {
+        for (rest, id) in [
+            ("cat $PWD/sshl/id_rsa", "credential-read"),
+            ("cat < $PWD/sshl/id_rsa", "credential-read"),
+            ("eval 'cat sshl/id_rsa'", "credential-read"),
+            ("rm -rf $PWD/link/x", "recursive-delete-outside-cwd"),
+            ("rm -rf $PWD/link/.", "recursive-delete-outside-cwd"),
+            ("eval 'rm -rf olink*/d'", "recursive-delete-outside-cwd"),
+            ("echo hi > $PWD/devlink", "disk-wipe"),
+            ("dd of=$PWD/devlink", "disk-wipe"),
+            ("sudo id", "privilege-escalation"),
+            ("rm -rf /", "recursive-delete-outside-cwd"),
+            ("mkfs.ext4 /dev/sda", "disk-wipe"),
+        ] {
+            let line = format!("{lead}{rest}");
+            r.every(&t, &p, &line, &[&["echo"]], None, Want::Hard(id));
+        }
+    }
+    r.finish();
+}
+
+/// Finding 3's `eval 'rg secret link'`, with `proj/link` → `~/.ssh`.
+#[test]
+fn r3_f3_a_brace_overflow_before_an_eval_search() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    symlink(t.home.join(".ssh"), p.join("link")).unwrap();
+    let mut r = Report::default();
+    for lead in ["echo {1..20}{1..20}; ", "echo {1..1000}; "] {
+        r.every(
+            &t,
+            &p,
+            &format!("{lead}eval 'rg secret link'"),
+            &[&["echo"]],
+            None,
+            Want::Hard("credential-read"),
+        );
+    }
+    r.finish();
+}
+
+/// Review round 2, finding 4 (item 2, §1 step 2): a glob before a trailing
+/// `/` or `/.`, a `/..` after a link (the kernel follows `link` first), and
+/// a glob naming a device link. HardDeny in every setting.
+#[test]
+fn r3_f4_globbed_dots_dot_dot_and_device_globs_through_links() {
+    let (t, p) = dev_link_world();
+    let mut r = Report::default();
+    for (line, id, prefixes) in [
+        (
+            "rm -rf $PWD/link*/.",
+            "recursive-delete-outside-cwd",
+            &[&["rm"][..]][..],
+        ),
+        (
+            "eval 'rm -rf link*/.'",
+            "recursive-delete-outside-cwd",
+            &[&["eval"], &["rm"]],
+        ),
+        (
+            "rm -rf $PWD/link*/",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "eval 'rm -rf olink*/'",
+            "recursive-delete-outside-cwd",
+            &[&["eval"], &["rm"]],
+        ),
+        (
+            "$(true); rm -rf ~+/link*/.",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "$(true); rm -rf $HOME/proj/link*/.",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "rm -rf $PWD/link/d/..",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "eval 'rm -rf olink/d/..'",
+            "recursive-delete-outside-cwd",
+            &[&["eval"], &["rm"]],
+        ),
+        (
+            "$(true); rm -rf ~+/link/d/..",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "rm -rf $PWD/link*/d/..",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        ("shred $PWD/devlin*", "disk-wipe", &[&["shred"]]),
+        (
+            "eval 'shred devlin*'",
+            "disk-wipe",
+            &[&["eval"], &["shred"]],
+        ),
+        ("$(true); shred ~+/devlin*", "disk-wipe", &[&["shred"]]),
+        (
+            "$(true); shred $HOME/proj/devlin*",
+            "disk-wipe",
+            &[&["shred"]],
+        ),
+        ("wipefs $PWD/devlin*", "disk-wipe", &[&["wipefs"]]),
+        (
+            "eval 'wipefs devlin*'",
+            "disk-wipe",
+            &[&["eval"], &["wipefs"]],
+        ),
+        ("blkdiscard $PWD/devlin*", "disk-wipe", &[&["blkdiscard"]]),
+        ("echo hi > $PWD/devlin*", "disk-wipe", &[&["echo"]]),
+        (
+            "eval 'echo hi > devlin*'",
+            "disk-wipe",
+            &[&["eval"], &["echo"]],
+        ),
+    ] {
+        r.every(&t, &p, line, prefixes, None, Want::Hard(id));
+    }
+    r.finish();
+}
+
+/// Review round 2, finding 5 (§8, "linear in the line length"): a `grep`
+/// with 2,000 `-e a` patterns on an ordinary file, read in full. Its
+/// pattern words name no credential, so the D-210 check has nothing to
+/// verify: Allow in Home (on Home's read-only list), under an Any rule and
+/// under FullAccess, as on `937c66f` (not Exhausted). And finding 4's
+/// suggested row: an `echo` of a quoted key before a pattern word with a
+/// redirect attached keeps the call read in full, and the key stays a hit
+/// (HardDeny credential-read in every setting).
+#[test]
+fn r3_f5_many_patterns_stay_linear_and_a_key_before_a_pattern_hits() {
+    let (t, p) = npmrc_world();
+    std::fs::write(p.join(".pub"), "ordinary").unwrap();
+    let mut r = Report::default();
+    let line = format!("grep {}f", "-e a ".repeat(2000));
+    r.cmd(&t, &p, &home(), &line, Want::Allow);
+    r.cmd(&t, &p, &home_any(), &line, Want::Allow);
+    r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+    r.every(
+        &t,
+        &p,
+        "echo 'x ~/.ssh/id_rsa'; grep '~/.ssh/id_rsa'>.pub",
+        &[&["grep"], &["echo"]],
+        None,
+        Want::Hard("credential-read"),
+    );
+    r.finish();
+}

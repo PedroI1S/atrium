@@ -2164,8 +2164,12 @@ impl Sensitive {
     /// pattern words; the text hits when it holds more of them than the
     /// patterns do, so a path operand with the same text as a pattern
     /// (`grep '~/.npmrc' ~/.npmrc`) still hits here, as P2 also finds it.
-    /// Linear in the text and the patterns, for each of the fixed forms;
-    /// charged as it runs (§8).
+    /// Charged as it runs (§8). M1-57 round 3 (review round 2, finding 5):
+    /// the text's hits are counted first, and with none the patterns are
+    /// not read at all (`grep` with 2,000 `-e a` read each against the
+    /// whole text); otherwise only a pattern word holding a hitting form
+    /// or anchor is read further, and each distinct one is looked for in
+    /// the text once, its count kept.
     fn raw_hit_outside(
         &self,
         text: &str,
@@ -2176,49 +2180,94 @@ impl Sensitive {
             return self.raw_hit(text, m);
         }
         let t = Self::raw_normal(text, m)?;
-        if spent_alloc(m, std::mem::size_of_val(patterns)) {
-            return None;
-        }
-        // a pattern is credited only where the text holds it as written
-        // (`$'~/.npm\x72c'` reads differently in the text, so it covers no
-        // form there)
-        let mut ps: Vec<String> = Vec::with_capacity(patterns.len());
-        for p in patterns {
-            let q = Self::raw_normal(p, m)?;
-            if spent(m, t.len() + q.len()) {
-                return None;
-            }
-            if t.contains(q.as_str()) {
-                ps.push(q);
-            }
-        }
-        let p_bytes: usize = ps.iter().map(String::len).sum();
+        // the text's hits: (form, id, count), then (anchor, count)
+        let mut forms: Vec<(&str, &'static str, usize)> = vec![];
         for (form, id) in &self.raw_forms {
-            if spent(
-                m,
-                t.len() + p_bytes + (ps.len() + 1).saturating_mul(form.len()),
-            ) {
+            if spent(m, t.len() + form.len()) {
                 return None;
             }
             let n = t.matches(form.as_str()).count();
-            if n > 0 && n > ps.iter().map(|p| p.matches(form.as_str()).count()).sum() {
-                return Some(id);
+            if n > 0 {
+                if super::grow(&mut forms, m) {
+                    return None;
+                }
+                forms.push((form.as_str(), id, n));
             }
         }
         if spent_alloc(m, self.home.len() + 6) {
             return None;
         }
         let home_ssh = format!("{}/.ssh/", self.home);
+        let mut anchors: Vec<(&str, usize)> = vec![];
         for anchor in ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", home_ssh.as_str()] {
             let n = Self::raw_ssh_names(&t, anchor, m)?;
-            if n == 0 {
+            if n > 0 {
+                if super::grow(&mut anchors, m) {
+                    return None;
+                }
+                anchors.push((anchor, n));
+            }
+        }
+        if forms.is_empty() && anchors.is_empty() {
+            return None;
+        }
+        // the distinct pattern words that hold a hitting form or anchor,
+        // each with how many times it is a pattern word
+        let keys = forms.len() + anchors.len();
+        let mut distinct: HashMap<String, usize> = HashMap::new();
+        for p in patterns {
+            let q = Self::raw_normal(p, m)?;
+            if spent(m, keys.saturating_mul(q.len() + 1)) {
+                return None;
+            }
+            let holds = forms.iter().any(|(f, _, _)| q.contains(f))
+                || anchors.iter().any(|(a, _)| q.contains(a));
+            if !holds {
                 continue;
             }
-            let mut k = 0;
-            for p in &ps {
-                k += Self::raw_ssh_names(p, anchor, m)?;
+            // the lookup's hashing, and the entry
+            if spent(m, q.len() + 1)
+                || spent_alloc(m, q.len() + std::mem::size_of::<(String, usize)>() + 16)
+            {
+                return None;
             }
-            if n > k {
+            *distinct.entry(q).or_insert(0) += 1;
+        }
+        // a pattern is credited only where the text holds it as written
+        // (`$'~/.npm\x72c'` reads differently in the text, so it covers no
+        // form there): looked for once per distinct pattern
+        let mut ps: Vec<(String, usize)> = vec![];
+        for (q, k) in distinct {
+            if spent(m, t.len() + q.len()) {
+                return None;
+            }
+            if t.contains(q.as_str()) {
+                if super::grow(&mut ps, m) {
+                    return None;
+                }
+                ps.push((q, k));
+            }
+        }
+        let p_bytes: usize = ps.iter().map(|(q, _)| q.len()).sum();
+        for (form, id, n) in forms {
+            if spent(m, p_bytes + (ps.len() + 1).saturating_mul(form.len())) {
+                return None;
+            }
+            let covered: usize = ps
+                .iter()
+                .map(|(q, k)| k.saturating_mul(q.matches(form).count()))
+                .fold(0, usize::saturating_add);
+            if n > covered {
+                return Some(id);
+            }
+        }
+        for (anchor, n) in anchors {
+            let mut covered = 0usize;
+            for (q, k) in &ps {
+                covered =
+                    covered.saturating_add(k.saturating_mul(Self::raw_ssh_names(q, anchor, m)?));
+            }
+            if n > covered {
                 return Some("credential-read");
             }
         }
@@ -3296,6 +3345,65 @@ impl Ctx<'_> {
         self.resolve_links(p, true, m)
     }
 
+    /// Round 3 (review round 2, finding 4): for a delete target `t` written
+    /// with a trailing `/`, `/.` or `/..` (any run of them), resolved
+    /// lexically to `p`, the path the kernel follows before the trailing
+    /// part, and how many `..` it then takes: `link/.` → (`p`, 0),
+    /// `link/d/..` → (`p/d`, 1) (`lexical_resolve` dropped the `d/..`).
+    /// `None` for a target with no such end, or whose `..` go past the
+    /// names written before them. Charged first.
+    fn through_target(p: &Path, t: &str, m: &mut ComputeBudget) -> Option<(PathBuf, usize)> {
+        if spent(m, t.len() + 1) {
+            return None;
+        }
+        let mut parts = t.rsplit('/');
+        let mut ups = 0usize;
+        let mut tail = 0usize;
+        let mut first_name = None;
+        for c in parts.by_ref() {
+            match c {
+                "" | "." => tail += 1,
+                ".." => {
+                    tail += 1;
+                    ups += 1;
+                }
+                name => {
+                    first_name = Some(name);
+                    break;
+                }
+            }
+        }
+        // a trailing `/` (or `/.`, `/..`): the last part is one of them,
+        // and a separator is in the text
+        if tail == 0 || !t.contains('/') {
+            return None;
+        }
+        // the names the `..` take back, nearest first
+        let mut names: Vec<&str> = vec![];
+        let mut next = first_name;
+        while names.len() < ups {
+            match next? {
+                "" | "." => {}
+                ".." => return None,
+                name => {
+                    if spent_alloc(m, std::mem::size_of::<&str>()) {
+                        return None;
+                    }
+                    names.push(name);
+                }
+            }
+            next = parts.next();
+        }
+        if spent_alloc(m, p.as_os_str().len() + t.len() + 2) {
+            return None;
+        }
+        let mut inner = p.to_path_buf();
+        for name in names.iter().rev() {
+            inner.push(name);
+        }
+        Some((inner, ups))
+    }
+
     fn resolve_links(&self, p: &Path, glob: bool, m: &mut ComputeBudget) -> Rc<[PathBuf]> {
         let none = || Rc::clone(&self.no_links);
         let Some(x) = self.facts.hooks.expand else {
@@ -3930,15 +4038,40 @@ impl Ctx<'_> {
                 // olink*/d'`), and a target written with a trailing `/` or
                 // `/.` is followed itself (`rm -rf $PWD/link/.`: `rm` goes
                 // through the link; `lexical_resolve` dropped the `/.`).
-                let through_name = t.ends_with('/') || t.ends_with("/.");
-                if through_name && self.at_start(r.unit, m) {
-                    for q in self.through_links(&p, m).iter() {
+                //
+                // Round 3 (review round 2, finding 4): such a target with a
+                // glob in it is matched on disk as a glob (`rm -rf
+                // $PWD/link*/.`), and a trailing `..` is read after the
+                // names before it are followed, as the kernel reads it
+                // (`rm -rf $PWD/link/d/..` removes `outside`, where
+                // `lexical_resolve` read `proj/link`): those names are put
+                // back on the path, it is followed, and the `..` taken.
+                if self.at_start(r.unit, m)
+                    && let Some((inner, ups)) = Self::through_target(&p, t, m)
+                {
+                    let glob_inner = globby
+                        && !spent(m, inner.as_os_str().len() + 1)
+                        && inner
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .iter()
+                            .any(|&b| glob_special(b));
+                    let found = if glob_inner {
+                        self.through_links_glob(&inner, m)
+                    } else {
+                        self.through_links(&inner, m)
+                    };
+                    for q in found.iter() {
                         if spent(m, q.as_os_str().len() + 1) {
                             return false;
                         }
-                        if *q == p {
+                        // no link on the way: the checks above read it
+                        if *q == inner {
                             continue;
                         }
+                        let Some(q) = q.ancestors().nth(ups) else {
+                            continue;
+                        };
                         let ql = lower(q, m);
                         if ql == "/" || self.is_home_or_ancestor(q, m) {
                             return true;
@@ -4743,23 +4876,37 @@ impl Ctx<'_> {
         // item 2 reads a word (`echo hi > $PWD/devlink`, `eval 'echo hi >
         // devlink'` with `devlink` → `/dev/sda`). Only adds hits; only for
         // a unit at the starting folder (`at_start`).
-        // A resolution equal to the path as written was read above, and
-        // only one under `/dev/` can be a device: the prefix is compared
-        // in place first (charged), so only those are folded.
+        // Only a resolution under `/dev/` can be a device: the prefix is
+        // compared in place first (charged), so only those are folded.
+        // Round 3 (review round 2, findings 4 and 5): a glob word's path
+        // with a glob in it is matched on disk as a glob (`shred
+        // $PWD/devlin*`), and the comparison with the path as written (not
+        // charged, and needless: a path under `/dev/` is the device) is
+        // gone.
         if !self.at_start(t.unit, m) {
             return false;
         }
+        let glob = self.globby(t.unit, word, m);
         paths.iter().any(|p| {
-            let found = self.through_links(p, m);
+            let pattern = glob
+                && !spent(m, p.as_os_str().len() + 1)
+                && p.as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .any(|&b| glob_special(b));
+            let found = if pattern {
+                self.through_links_glob(p, m)
+            } else {
+                self.through_links(p, m)
+            };
             if spent(m, 6 * found.len()) {
                 return false;
             }
             let dev = found.iter().filter(|q| {
-                *q != p
-                    && q.as_os_str()
-                        .as_encoded_bytes()
-                        .get(..5)
-                        .is_some_and(|b| b.eq_ignore_ascii_case(b"/dev/"))
+                q.as_os_str()
+                    .as_encoded_bytes()
+                    .get(..5)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"/dev/"))
             });
             Self::any_device(dev, m)
         })

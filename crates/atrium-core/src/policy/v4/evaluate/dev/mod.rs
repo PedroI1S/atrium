@@ -284,7 +284,13 @@ impl<'a> RawUnits<'a> {
         if c.pipe != 0 || c.seg.piped || c.grouped {
             return false;
         }
-        if spent(m, strings_bytes(&c.seg.argv)) {
+        // the key's hashing: the argv and the origin (M1-57 round 3,
+        // review round 2, finding 5)
+        if spent(
+            m,
+            strings_bytes(&c.seg.argv)
+                + std::mem::size_of::<Option<crate::policy::model::UnitOrigin>>(),
+        ) {
             return false;
         }
         let Some(raw) = self.by_argv.get(&(c.seg.argv.as_slice(), c.origin)) else {
@@ -385,6 +391,20 @@ pub(super) fn check_command_noting_cd(
                 m,
             )?;
         }
+        // M1-57 round 3 (review round 2, finding 3; §8, fail closed): any
+        // other analysis `dev` couldn't finish (a line over `MAX_BYTES`,
+        // more units than `MAX_UNITS`, a unit with more words than
+        // `MAX_USES`) left the rest of the line unread, and with it every
+        // hit `dev` would find there: Exhausted, which asks everywhere. (A
+        // brace expansion over the limit no longer ends the reading.)
+        if a.overflow && !a.structural && !m.is_exhausted() {
+            push_part(
+                out,
+                PartId::WholeCall,
+                PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
+                m,
+            )?;
+        }
         // (an analysis bigger than `dev` takes on comes back with its raw
         // text only, `analyze_line_kept`)
         let ids = deny::hard_deny(&facts, &a, &s, m);
@@ -431,6 +451,15 @@ pub(super) fn check_command_noting_cd(
         if !a.overflow {
             let ids = deny::hard_deny(&facts, &a, &s, m);
             record(ids, out, m)?;
+        } else if !m.is_exhausted() {
+            // round 3 (fail closed, as above): P1's units `dev` couldn't
+            // read are too large when structural, Exhausted otherwise
+            let outcome = if a.structural {
+                PartOutcome::TooLarge(crate::policy::model::Cap::Uses)
+            } else {
+                PartOutcome::Exhausted(ExhaustReason::ComputeBudget)
+            };
+            push_part(out, PartId::WholeCall, outcome, m)?;
         }
     }
     finish(m)

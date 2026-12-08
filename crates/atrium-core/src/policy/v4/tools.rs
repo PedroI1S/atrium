@@ -775,14 +775,6 @@ fn classify_search(
             continue;
         }
 
-        if tok_bytes == b"--" {
-            effects.roles[i] = OperandRole::Flag;
-            effects.operand_access[i] = AccessMode::Read;
-            dd = true;
-            i += 1;
-            continue;
-        }
-
         // M1-57 round 2 (review round 1, finding 1; D-210): POSIX `grep`
         // (`POSIXLY_CORRECT`, BusyBox, BSD), `egrep`, `fgrep` and `zgrep`
         // stop reading options at the first operand, so in `grep . -e
@@ -790,7 +782,9 @@ fn classify_search(
         // GNU reads them as options. Neither reading is the model's: the
         // call is Unread, every word after the first operand is a path
         // below, and the flag's effects (recursion, links) still apply.
-        // `rg` permutes options in every build.
+        // `rg` permutes options in every build. Round 3 (review round 2,
+        // finding 1): a `--` after an operand is such a word too (`grep .
+        // --` opens a file named `--`), so this comes first.
         if !late_flag && tool_name != "rg" && !positional.is_empty() {
             late_flag = true;
             saw_unknown_flag = true;
@@ -804,6 +798,14 @@ fn classify_search(
                 UnreadReason::UnsupportedFlagEffect { tool, flag },
                 budget,
             )?;
+        }
+
+        if tok_bytes == b"--" {
+            effects.roles[i] = OperandRole::Flag;
+            effects.operand_access[i] = AccessMode::Read;
+            dd = true;
+            i += 1;
+            continue;
         }
 
         let Some(tok) = word_as_str_budgeted(tok_word, budget)? else {
@@ -1059,8 +1061,9 @@ fn classify_search(
     }
 
     // A flag after an operand (`grep` family, above): every word after the
-    // first operand may be a file, so a flag's value there is a path, never
-    // a pattern (`grep . -e ~/.ssh/id_rsa`).
+    // first operand may be a file, so a flag word or a flag's value there is
+    // a path, never a flag or a pattern (`grep . -e ~/.ssh/id_rsa`, and in
+    // round 3 `grep . --`, `grep . -n`, `grep . -e.npmrc`).
     if late_flag && let Some(&first) = positional.first() {
         budget.charge((unit.argv.len() - first) as u64)?;
         for (role, access) in effects
@@ -1069,7 +1072,7 @@ fn classify_search(
             .zip(effects.operand_access.iter_mut())
             .skip(first + 1)
         {
-            if matches!(role, OperandRole::FlagValue(_)) {
+            if matches!(role, OperandRole::Flag | OperandRole::FlagValue(_)) {
                 *role = OperandRole::Path;
                 *access = AccessMode::Read;
             }

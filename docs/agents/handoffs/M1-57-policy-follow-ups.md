@@ -289,3 +289,136 @@ Results:
 - **fmt:** clean.
 - **Clippy on 1.99.1:** clean.
 - **Clippy on stable:** clean except `atrium-agents/src/fixture.rs:228` (`needless_bool`), which is why the stable command allows that lint. My branch predates `dev`'s M1-58 merge `eea8bc1`.
+
+## Round 3 rework
+
+This round answers Neon's review round 2 (`docs/agents/reviews/M1-57-policy-follow-ups-round2.md`), under D-120: every finding is reworked.
+
+The tests came first: six new tests in `m1_57_follow_ups.rs`, `r3_f1` … `r3_f5`. Every line is a row through every setting. All six tests failed on `0e73c60`'s src, with 96 Home or FullAccess rows wrong. Then the fixes.
+
+### Finding 1 (Blocker): a `grep` flag word after an operand
+
+**Change.** In `classify_search` (`v4/tools.rs`), the late-flag check now runs before `--` is handled, so `--` after an operand is a late word too. After the loop, `Flag` words as well as `FlagValue` words after the first operand are rewritten to `Path`/`Read`.
+
+**Rows.** `r3_f1_a_grep_flag_word_after_an_operand_is_a_file` uses `npmrc_world`, plus `proj/--`, `-n`, `-e` and `-e.npmrc`, each a link to `~/.ssh/id_rsa`. Ten lines, each HardDeny credential-read in every setting, under a prefix rule on the first word and under an exact rule:
+- `grep . --`, `grep . -- f`
+- `zgrep . --`, `egrep . --`, `fgrep . --`
+- `grep . -n`, `grep . -e f`, `grep . -e.npmrc`
+- `zgrep . -n`, `zgrep . -e f`
+
+**Before.** All 10 failed on `0e73c60`, in all 7 settings.
+
+### Finding 2 (Blocker): parity at every quoting depth
+
+**Change.** `DirScan` (`v4/evaluate/dir_scan.rs`) now keeps:
+- the never-join reading;
+- one reading per quoting depth `d`, from 0 to 17: `Join::AtMost(d)` joins a run of `r` backslashes when `r.trailing_zeros() <= d`. Each double-quoted layer halves a run, and the layer where the run is odd joins it. `AtMost(17)` is the old always-join reading, because a run is shorter than `MAX_BYTES`.
+
+This follows Neon's suggestion. Each feed works like this:
+1. One pass collects the depths at which the feed's own runs join, as a bit set.
+2. The text is read once with never-join, plus once per depth found.
+3. The depths between two found depths read the text alike, so each reading's result goes to every depth up to the next found one.
+
+**Cost.** The look is charged at 1 unit per byte, then `(found depths + 1)` units per byte. The state is a fixed array with no allocation. A text with no backslash-newline still costs one reading.
+
+New unit cases:
+- `eval "echo x\\\\<LF>c\\<LF>d sub"`
+- an 8/4/2 run
+
+**Rows.** `r3_f2_nested_quotes_halve_backslash_runs` uses `r24_world`. Each line is a non-rememberable Ask in every setting:
+- `repeat 1 eval '…'`, `repeat 1 sh -c '…'`, and the double-quoted `sh -c "eval \"…8/4…\""`, each also under an exact rule;
+- `function f { eval '…'; }; f`
+- `function f { sh -c '…'; }; f`
+- `{ FOO+=1 eval '…'; }`
+- `{ FOO+=1 sh -c '…'; }`
+- `coproc MYP { sh -c '…'; }`
+- `{ true; } always { eval '…'; }`
+
+**Before.** All 9 failed on `0e73c60`: the `repeat` lines in 8 settings, the others under Any and FullAccess.
+
+### Finding 3 (Blocker): a brace overflow ended `dev`'s reading
+
+**Pre-existing: yes.** On `937c66f`, the branch point, every row of `r3_f3` with the `{1..20}{1..20}` lead was already wrong: Ask in Home, Allow under FullAccess. That includes `sudo id`, `rm -rf /` and `mkfs.ext4 /dev/sda`. The same rows with the `{1..1000}` lead were wrong for the item 2 lines.
+
+**Change.** In `words_of` (`dev/words.rs`), a word whose brace expansion is over the limit, or would take the unit past `MAX_USES` words, is kept as written (one word), and the walk goes on. A spent budget still stops the walk.
+
+Fail closed: any other analysis `dev` couldn't finish (a line over `MAX_BYTES`, more than `MAX_UNITS` units, a unit with more than `MAX_USES` raw words) is now Exhausted for the whole call. Before, `hard_deny` read what was left, or was skipped on P1's units. `dev/mod.rs` does this:
+- on the raw text: `a.overflow && !a.structural` pushes Exhausted;
+- on P1's units: an overflowing analysis pushes TooLarge when structural, Exhausted otherwise.
+
+`echo {1..1000}` stays Ask/Ask/Allow/Allow (`adversarial_ordinary.rs:944`, green).
+
+**Rows.**
+- `r3_f3_a_brace_overflow_does_not_end_the_reading` uses `dev_link_world`, with leads `echo {1..20}{1..20}; ` and `echo {1..1000}; `. The 11 tails are:
+  - `cat $PWD/sshl/id_rsa`, `cat < $PWD/sshl/id_rsa`, `eval 'cat sshl/id_rsa'`
+  - `rm -rf $PWD/link/x`, `rm -rf $PWD/link/.`, `eval 'rm -rf olink*/d'`
+  - `echo hi > $PWD/devlink`, `dd of=$PWD/devlink`
+  - `sudo id`, `rm -rf /`, `mkfs.ext4 /dev/sda`
+- `r3_f3_a_brace_overflow_before_an_eval_search` (`proj/link` → `~/.ssh`): `eval 'rg secret link'` with both leads.
+
+Each row is HardDeny with its id in every setting.
+
+**Before.** On `0e73c60`, the `{1..20}{1..20}` rows were wrong in 6 settings each. The `{1..1000}` rows already passed there, because round 2 had fixed them.
+
+### Finding 4 (Major): links in globbed and `..` targets, and globbed devices
+
+**Change in `delete_blocked_as` (`dev/deny.rs`).** A new `Ctx::through_target(p, t)` reads a target's trailing run of `/`, `/.` and `/..`. It puts back the names that `lexical_resolve` collapsed (`link/d/..` → `p/d`, one `..`). The path is followed through links, with `through_links_glob` when the word is globby and the path has a glob byte. Then the `..` are taken from each resolution, as the kernel reads them.
+
+**Change in `is_device_as`.** A glob word's path with a glob byte is matched with `through_links_glob`.
+
+**Rows.** `r3_f4_globbed_dots_dot_dot_and_device_globs_through_links` uses `dev_link_world`. Every line is HardDeny in every setting, with prefix rules.
+
+recursive-delete-outside-cwd:
+- `rm -rf $PWD/link*/.`, `eval 'rm -rf link*/.'`
+- `rm -rf $PWD/link*/`, `eval 'rm -rf olink*/'`
+- `$(true); rm -rf ~+/link*/.`, `$(true); rm -rf $HOME/proj/link*/.`
+- `rm -rf $PWD/link/d/..`, `eval 'rm -rf olink/d/..'`
+- `$(true); rm -rf ~+/link/d/..`, `rm -rf $PWD/link*/d/..`
+
+disk-wipe:
+- `shred $PWD/devlin*`, `eval 'shred devlin*'`
+- `$(true); shred ~+/devlin*`, `$(true); shred $HOME/proj/devlin*`
+- `wipefs $PWD/devlin*`, `eval 'wipefs devlin*'`
+- `blkdiscard $PWD/devlin*`
+- `echo hi > $PWD/devlin*`, `eval 'echo hi > devlin*'`
+
+**Before.** All 19 failed on `0e73c60`, in 6 or 7 settings each.
+
+### Finding 5 (Minor): §8 charges
+
+**Changes.**
+- **`is_device_as`:** the uncharged `*q != p` comparison is gone. A resolution under `/dev/` is the device whether or not it equals the path, and the prefix comparison is charged at 6 units per resolution.
+- **`raw_hit_outside`:** the text's hits are counted first, with a fixed number of forms and anchors. With no hit, the pattern words are not read at all. Otherwise only the pattern words that hold a hitting form or anchor are kept. They are deduplicated with their counts (hashing and entries charged), and each distinct one is looked for in the text once.
+- **`RawUnits::covers`:** the lookup now charges `size_of::<Option<UnitOrigin>>()` for hashing the origin.
+
+**Residual.** Many distinct pattern words that each hold a credential form still cost text × distinct patterns. That cost is charged before the work and ends in Exhausted, which asks.
+
+**Rows.** `r3_f5_many_patterns_stay_linear_and_a_key_before_a_pattern_hits`:
+- `grep -e a … (×2000) f` on an ordinary file is Allow in Home, Any and FullAccess. On `0e73c60` it was Exhausted in all three, and Allow on `937c66f`.
+- Neon's suggested row, `echo 'x ~/.ssh/id_rsa'; grep '~/.ssh/id_rsa'>.pub` (`npmrc_world` plus `proj/.pub`), is HardDeny credential-read in every setting. This row passes on `0e73c60`, as it should, since round 2 fixed it.
+  - It also passes on `9b7f0f3`, in this harness. I checked that it does not depend on the `<`/`>` stop set: with the stop set reverted, only `r2_f4`'s `<.pub` line fails.
+  - I keep the row as a regression row. Neon's "fails on `9b7f0f3`" did not reproduce here.
+
+### Process note
+
+There were no heredocs and no `python3 -c` or `sh -c` writes this round. Every source, test and doc change went through the Edit tool.
+
+For the checks on older commits, `git checkout <rev> -- crates/atrium-core/src` was run with a scratchpad copy of the tree, then restored. That covers `0e73c60` for all rows, `937c66f` for finding 3, and `9b7f0f3` for Neon's row. A one-line probe of `ssh_private_at` was made with Edit and reverted with Edit.
+
+### Verification (fish-compatible)
+
+```
+cargo fmt --all
+env CARGO_TARGET_DIR=/home/rodrigo/.t57 CARGO_BUILD_JOBS=8 cargo test -p atrium-core --no-fail-fast
+env CARGO_TARGET_DIR=/home/rodrigo/atrium/target cargo clean -p atrium-core
+env CARGO_TARGET_DIR=/home/rodrigo/atrium/target CARGO_BUILD_JOBS=8 cargo test -p atrium-core r4_f1_f2   # and r9_f4, r10_f3, r11_f5
+cargo +1.99.1 clippy -p atrium-core --all-targets -- -D warnings
+cargo +stable clippy -p atrium-core --all-targets -- -D warnings -A clippy::needless_bool
+```
+
+Results:
+- **Suite:** 802 passed, 0 failed. `m1_57_follow_ups` passes 23 of 23.
+- **Budget tests:** all 4 pass in the main target dir after the clean.
+- **fmt:** clean.
+- **Clippy on 1.99.1:** clean.
+- **Clippy on stable:** clean, with only `atrium-agents`' `needless_bool` allowed, which is fixed on `dev`.

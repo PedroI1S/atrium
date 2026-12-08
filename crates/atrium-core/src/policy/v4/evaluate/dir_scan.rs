@@ -15,11 +15,13 @@
 //!
 //! A backslash-newline is a line continuation in every shell, and inside
 //! quotes it may become one in a nested script (`sh -c "c\\<LF>d"`), so the
-//! text is read three times: with every backslash-newline joined (`c\<LF>d`
-//! is `cd`, Neon round 25 finding 2), with it splitting, as before, and
-//! joined only after an odd run of backslashes, as one shell reads it
-//! (`x\\<LF>c\<LF>d`: an escaped backslash and a line break, then `cd`;
-//! M1-57 review round 1, finding 2). Either reading counts.
+//! text is read with it splitting, as before, and as each quoting depth
+//! joins it: a double-quoted layer halves a run of backslashes, and the
+//! layer where the run is odd joins the newline, so a run of `r` joins at
+//! depth `r.trailing_zeros()` (`c\<LF>d` is `cd`, Neon round 25 finding
+//! 2; `x\\<LF>c\<LF>d` is an escaped backslash, a line break and `cd`,
+//! M1-57 review round 1, finding 2; `x\\\\<LF>c\\<LF>d` is the same one
+//! level down, review round 2, finding 2). Any reading counts.
 //!
 //! Used on the raw text of a command line (`evaluate::text_changes_dir`)
 //! and on every word of every unit `dev`'s lexer produced
@@ -140,12 +142,13 @@ struct Reading {
 /// How a [`Reading`] reads a backslash-newline.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Join {
-    /// Always a continuation.
-    Always,
     /// Never: the newline splits.
     Never,
-    /// After an odd run of backslashes only (one shell's reading).
-    Odd,
+    /// A continuation after a run of backslashes that joins at quoting
+    /// depth `d` or less: each double-quoted layer halves a run, and the
+    /// layer where it is odd joins it, so a run of `r` joins at depth
+    /// `r.trailing_zeros()` (`AtMost(0)` is one shell's reading).
+    AtMost(u32),
 }
 
 impl Reading {
@@ -176,9 +179,8 @@ impl Reading {
             let run = self.bs_run;
             self.bs_run = if ch == '\\' { run + 1 } else { 0 };
             let joined = match self.join {
-                Join::Always => run > 0,
                 Join::Never => false,
-                Join::Odd => run % 2 == 1,
+                Join::AtMost(d) => run > 0 && run.trailing_zeros() <= d,
             };
             match ch {
                 '\'' | '"' | '\\' => {}
@@ -197,74 +199,134 @@ impl Reading {
             }
         }
     }
+}
 
-    fn done(&mut self) -> bool {
-        self.split();
+/// The quoting depths kept: a run of `r` backslashes joins at depth
+/// `r.trailing_zeros()`, and a run is shorter than a text (`MAX_BYTES`,
+/// under `2^18`), so `AtMost(DEPTHS - 1)` joins every run (the old
+/// always-join reading).
+const DEPTHS: usize = 18;
+
+/// What one reading has seen over every feed so far.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    found: bool,
+    env: bool,
+    short_c: bool,
+}
+
+impl Seen {
+    fn add(&mut self, r: &Reading) {
+        self.found |= r.found;
+        self.env |= r.env;
+        self.short_c |= r.short_c;
+    }
+
+    fn says(&self) -> bool {
         self.found || (self.env && self.short_c)
     }
 }
 
 /// The scan over words or texts fed one by one: each `feed` ends a token
 /// at its end, and `env` and a `-C` form may come from different words.
+///
+/// It keeps the never-join reading and one reading per quoting depth
+/// (`Join::AtMost(d)`, M1-57 round 3, review round 2, finding 2: a
+/// double-quoted `eval` inside a payload halves the runs, `x\\\\<LF>c\\<LF>d`
+/// is `x\\<LF>c\<LF>d` one level down). A feed is read once per distinct
+/// reading of its own text: with no backslash-newline, once for all; else
+/// the never-join reading and one per depth at which one of its runs joins
+/// (`AtMost(b)` reads the text as every depth from `b` to the next such
+/// depth does). Fixed state, no allocation.
 pub(super) struct DirScan {
-    joined: Reading,
-    split: Reading,
-    odd: Reading,
+    never: Seen,
+    at_most: [Seen; DEPTHS],
 }
 
 impl DirScan {
     pub(super) const fn new() -> Self {
+        const NONE: Seen = Seen {
+            found: false,
+            env: false,
+            short_c: false,
+        };
         Self {
-            joined: Reading::new(Join::Always),
-            split: Reading::new(Join::Never),
-            odd: Reading::new(Join::Odd),
+            never: NONE,
+            at_most: [NONE; DEPTHS],
         }
     }
 
-    /// Reads `text` as a whole word or text, in the three readings.
-    fn feed(&mut self, text: &str) {
-        for r in [&mut self.joined, &mut self.split, &mut self.odd] {
-            r.feed(text);
-            r.split();
-            r.bs_run = 0;
+    /// The depths at which a run of backslashes before a newline in `text`
+    /// joins, as a bit set. One pass over the bytes.
+    fn levels(text: &str) -> u32 {
+        let mut levels = 0u32;
+        let mut run = 0usize;
+        for &b in text.as_bytes() {
+            if b == b'\n' && run > 0 {
+                levels |= 1 << run.trailing_zeros().min(DEPTHS as u32 - 1);
+            }
+            run = if b == b'\\' { run + 1 } else { 0 };
+        }
+        levels
+    }
+
+    /// One reading of `text` with `join`, to its end.
+    fn read(text: &str, join: Join) -> Reading {
+        let mut r = Reading::new(join);
+        r.feed(text);
+        r.split();
+        r
+    }
+
+    /// Reads `text` as a whole word or text, given its `levels`.
+    fn feed(&mut self, text: &str, levels: u32) {
+        let never = Self::read(text, Join::Never);
+        self.never.add(&never);
+        // the depths below the lowest level read the text as never-join
+        let lowest = if levels == 0 {
+            DEPTHS
+        } else {
+            levels.trailing_zeros() as usize
+        };
+        for s in &mut self.at_most[..lowest] {
+            s.add(&never);
+        }
+        let mut rest = levels;
+        while rest != 0 {
+            let b = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let next = if rest == 0 {
+                DEPTHS
+            } else {
+                rest.trailing_zeros() as usize
+            };
+            let r = Self::read(text, Join::AtMost(b as u32));
+            for s in &mut self.at_most[b..next] {
+                s.add(&r);
+            }
         }
     }
 
-    /// `feed`, charged first (§8): a look for a backslash-newline (one unit
-    /// per byte), then the readings, one unit per byte each. With no
-    /// backslash-newline in `text` the three readings read it alike (each
-    /// feed starts a new token), so it is read once and what it says goes
-    /// to all three. `false`, with nothing read, once the budget is spent.
+    /// `feed`, charged first (§8): the look for backslash runs before a
+    /// newline (one unit per byte), then each reading it needs (one unit
+    /// per byte each): one with no backslash-newline, else one more per
+    /// depth found. `false`, with nothing read, once the budget is spent.
     pub(super) fn feed_charged(&mut self, text: &str, m: &mut ComputeBudget) -> bool {
         let n = text.len() as u64 + 1;
         if m.charge(n).is_err() {
             return false;
         }
-        let continued = text.as_bytes().windows(2).any(|w| w == b"\\\n");
-        if m.charge(if continued { 3 * n } else { n }).is_err() {
+        let levels = Self::levels(text);
+        if m.charge(u64::from(levels.count_ones() + 1) * n).is_err() {
             return false;
         }
-        if continued {
-            self.feed(text);
-        } else {
-            let mut once = Reading::new(Join::Never);
-            once.feed(text);
-            once.split();
-            for r in [&mut self.joined, &mut self.split, &mut self.odd] {
-                r.found |= once.found;
-                r.env |= once.env;
-                r.short_c |= once.short_c;
-            }
-        }
+        self.feed(text, levels);
         true
     }
 
-    /// Whether what was fed changes directory (D-219).
-    pub(super) fn done(mut self) -> bool {
-        let a = self.joined.done();
-        let b = self.split.done();
-        let c = self.odd.done();
-        a || b || c
+    /// Whether what was fed changes directory (D-219): in any reading.
+    pub(super) fn done(self) -> bool {
+        self.never.says() || self.at_most.iter().any(Seen::says)
     }
 }
 
@@ -279,7 +341,7 @@ pub(super) fn changes_dir_charged(text: &str, m: &mut ComputeBudget) -> Option<b
 #[cfg(test)]
 fn changes_dir(text: &str) -> bool {
     let mut s = DirScan::new();
-    s.feed(text);
+    s.feed(text, DirScan::levels(text));
     s.done()
 }
 
@@ -305,6 +367,8 @@ mod tests {
             "echo x\\\\\ncd sub",
             "echo --chdir",
             "echo x\\\\\nc\\\nd sub",
+            "eval \"echo x\\\\\\\\\nc\\\\\nd sub\"",
+            "x\\\\\\\\\\\\\\\\\ny\\\\\\\\\nc\\\\\nd sub",
         ] {
             assert!(changes_dir(t), "{t:?}");
         }

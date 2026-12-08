@@ -631,7 +631,27 @@ fn words_of(
 ) -> Vec<PathWord> {
     let mut out = vec![];
     for (w, role, src, tilde) in raw_words_of(unit, literal, m) {
-        match brace_expand(&w, m) {
+        // M1-57 round 3 (review round 2, finding 3): a word whose brace
+        // expansion is over `dev`'s limit (`{1..20}{1..20}`, `{1..1000}`),
+        // or would take the unit past `MAX_USES` words, is read as written
+        // (one word) and the walk goes on: ending it here dropped every
+        // later unit of the line, and with them every hit `dev` finds on
+        // them (`echo {1..20}{1..20}; sudo id`). The raw text's checks
+        // still read the word's text. A spent budget still stops here.
+        let expanded = match brace_expand(&w, m) {
+            Some(v) if out.len() + v.len() <= MAX_USES => Some(v),
+            Some(_) => None,
+            None if m.is_exhausted() => return out,
+            None => None,
+        };
+        match expanded {
+            None => {
+                if super::grow(&mut out, m) {
+                    return out;
+                }
+                let tilde = tilde.filter(|_| literal && w.starts_with('~'));
+                out.push((w, role, src, tilde));
+            }
             Some(v) => {
                 for e in v {
                     if super::grow(&mut out, m) {
@@ -644,12 +664,6 @@ fn words_of(
                     let tilde = tilde.filter(|_| literal && e.starts_with('~'));
                     out.push((e, role, src, tilde));
                 }
-            }
-            None => {
-                if !m.is_exhausted() {
-                    *overflow = true;
-                }
-                return out;
             }
         }
         if out.len() > MAX_USES {
