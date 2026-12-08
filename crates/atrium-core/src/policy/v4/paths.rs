@@ -224,6 +224,8 @@ pub(crate) fn units_change_dir(
     folds: &FoldRules,
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
+    // one look per unit (Neon round 24, finding 5)
+    budget.charge(units.len() as u64 + 1)?;
     for u in units {
         if command::unit_changes_dir(u, folds, budget)? {
             return Ok(true);

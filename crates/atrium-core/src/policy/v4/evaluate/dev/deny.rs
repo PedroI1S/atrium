@@ -2655,7 +2655,18 @@ fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<
     // folder other than the start (Neon round 23, finding 5): one look per
     // candidate, charged first
     let n: usize = a.unit_cwd.iter().map(|c| c.as_slice().len()).sum();
-    if spent(m, n + a.unit_cwd.len() + 1)
+    if spent(m, n + a.unit_cwd.len() + 1) {
+        return vec![];
+    }
+    // each comparison with the start reads up to the candidate's bytes
+    // (Neon round 24, finding 5)
+    let bytes: usize = a
+        .unit_cwd
+        .iter()
+        .flat_map(CwdState::as_slice)
+        .map(|p| p.as_os_str().len())
+        .sum();
+    if spent(m, bytes + n + 1)
         || !a
             .unit_cwd
             .iter()
@@ -2702,9 +2713,11 @@ fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<
                 table.insert(p, found);
             }
             for r in table.get(p).into_iter().flatten() {
-                // each folder once per unit: the comparison with those kept
-                // charged first
-                if spent(m, v.len() + 1) {
+                // each folder once per unit: the comparisons with `p` and
+                // those kept, each up to `r`'s bytes, charged first (Neon
+                // round 24, finding 5)
+                let cmp = (v.len() + 1).saturating_mul(r.as_os_str().len() + 1);
+                if spent(m, cmp) {
                     return out;
                 }
                 if *r == *p || v.contains(r) {

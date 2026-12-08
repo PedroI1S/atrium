@@ -3369,6 +3369,10 @@ fn is_assignment_word(w: &str) -> bool {
 /// D`. Charged first (§8); a spent budget answers false, and the call
 /// asks anyway (Exhausted).
 pub(super) fn changes_dir(units: &[Unit], m: &mut ComputeBudget) -> bool {
+    // one look per unit, an empty one included (Neon round 24, finding 5)
+    if spent(m, units.len() + 1) {
+        return false;
+    }
     units.iter().any(|u| argv_changes_dir(&u.seg.argv, m))
 }
 

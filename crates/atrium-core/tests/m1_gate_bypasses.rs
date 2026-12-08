@@ -717,10 +717,9 @@ fn r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown() {
             "credential-read",
             &[rule],
         );
-        let line = format!("{cd}; cat y");
-        r.cmd(&t, &p, &home(), &line, Want::Ask);
-        r.cmd(&t, &p, &home_any(), &line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+        // D-219: the text scan reads the `cd` word, so the line asks in
+        // every setting (Ask, Allow, Allow before)
+        d218_clear_rows(&mut r, &t, &p, &format!("{cd}; cat y"));
         d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     r.finish();
@@ -981,10 +980,9 @@ fn r2_f1_command_spelled_otherwise_makes_cwd_unknown() {
             "credential-read",
             &[&[rule], &[rule, "cd"]],
         );
-        let line = format!("{cd}; cat y");
-        r.cmd(&t, &p, &home(), &line, Want::Ask);
-        r.cmd(&t, &p, &home_any(), &line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), &line, Want::Allow);
+        // D-219: the text scan reads the `cd` word, so the line asks in
+        // every setting (Ask, Allow, Allow before)
+        d218_clear_rows(&mut r, &t, &p, &format!("{cd}; cat y"));
         d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     r.finish();
@@ -2927,8 +2925,9 @@ fn r11_f2_a_repeated_glob_operand_reads_the_first_ones_matches() {
     ] {
         d218_clear_rows(&mut r, &t, &p, line);
     }
+    // D-219: the text scan reads the `cd` word of `env cd` too
     for line in ["env cd other && cat a*", "env cd other && cat a* a*"] {
-        r11_clear_rows(&mut r, &t, &p, line);
+        d218_clear_rows(&mut r, &t, &p, line);
     }
     r.finish();
 }
@@ -3101,11 +3100,13 @@ fn r12_f3_a_repeat_reads_the_first_recorded_operand() {
         "env cd other && cat a*",
         "env cd other && cat a* a* a*",
     ] {
-        r11_clear_rows(&mut r, &t, &p, line);
+        // D-219: the text scan reads the `cd` word of `env cd` (Ask, Allow,
+        // Allow before)
+        d218_clear_rows(&mut r, &t, &p, line);
     }
     let line = "env cd other && cat -* -- -* -*";
-    r.cmd(&t, &p, &home_any(), line, Want::Allow);
-    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.cmd(&t, &p, &home_any(), line, Want::AskFixed);
+    r.cmd(&t, &p, &full_access(), line, Want::AskFixed);
     r.finish();
 }
 
@@ -4874,10 +4875,10 @@ fn r24_world() -> (Tmp, PathBuf) {
 /// script, a `find -exec` command), is at least Ask in every setting: Home,
 /// prefix and exact rules covering every unit, an Any rule and FullAccess.
 /// The ask can't be remembered. A hard-deny hit still wins. A command word
-/// is folded as CR-19 folds it (`/usr/bin/cd` is `cd`). Lines with no
-/// directory change are unchanged: `env cd sub` and `nice cd sub` run a
-/// program in a child (D-205), `command -v cd` queries, and `cd` as an
-/// argument changes nothing.
+/// is folded as CR-19 folds it (`/usr/bin/cd` is `cd`). Since D-219 the
+/// floor is a text scan, so a `cd` word that changes nothing (`env cd sub`
+/// and `nice cd sub` run a program in a child, `command -v cd` queries, `cd`
+/// as an argument) asks too; lines with no such word are unchanged.
 #[test]
 fn r24_d218_a_directory_change_always_asks() {
     let (t, p) = r24_world();
@@ -4957,17 +4958,21 @@ fn r24_d218_a_directory_change_always_asks() {
         );
     }
     // no directory change: unchanged
+    for line in ["ls sub", "cat sub/x"] {
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    // D-219: the text scan asks for any `cd` word, also where nothing
+    // changes directory (Allow under Any and FullAccess in round 24)
     for line in [
-        "ls sub",
-        "cat sub/x",
         "echo cd sub",
         "grep cd x",
         "env cd sub",
         "nice cd sub",
         "command -v cd",
     ] {
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        r.cmd(&t, &p, &home_any(), line, Want::AskFixed);
+        r.cmd(&t, &p, &full_access(), line, Want::AskFixed);
     }
     r.finish();
 }
@@ -5149,5 +5154,164 @@ fn r24_f4_a_glob_through_a_link_to_the_ssh_folder_is_read() {
         "credential-read",
         &[&["eval"], &["rg"]],
     );
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 25: D-219, the text scan is D-218's floor
+// ---------------------------------------------------------------------------
+
+/// D-219 rows: an Ask that can't be remembered in Home, under a prefix rule
+/// on `cd` and on each of `prefixes`, under an exact rule on `exact_argv`
+/// (when given), an Any rule and FullAccess. Never Allow.
+fn d219_rows(
+    r: &mut Report,
+    t: &Tmp,
+    p: &Path,
+    line: &str,
+    prefixes: &[&[&str]],
+    exact_argv: Option<&[&str]>,
+) {
+    r.cmd(t, p, &home(), line, Want::AskFixed);
+    r.cmd(t, p, &home_prefix(&["cd"]), line, Want::AskFixed);
+    for argv in prefixes {
+        r.cmd(t, p, &home_prefix(argv), line, Want::AskFixed);
+    }
+    if exact_argv.is_some() {
+        r.cmd(
+            t,
+            p,
+            &home_rules("home+exact", &[], exact_argv),
+            line,
+            Want::AskFixed,
+        );
+    }
+    r.cmd(t, p, &home_any(), line, Want::AskFixed);
+    r.cmd(t, p, &full_access(), line, Want::AskFixed);
+}
+
+/// Neon round 24, finding 1: a directory change behind `time -p`, a
+/// `function` or `coproc` body, zsh's `repeat N` or `always`. D-219: the
+/// text scan sees the `cd`, `pushd`, `popd` or `chdir` word; Ask that can't
+/// be remembered in every setting, rules on the line's words included.
+#[test]
+fn r25_f1_a_directory_change_behind_a_reserved_word_asks() {
+    let (t, p) = r24_world();
+    let mut r = Report::default();
+    for (line, prefixes, exact_argv) in [
+        ("time -p cd sub", &[&["time"][..]][..], None),
+        ("time -p pushd sub", &[&["time"]], None),
+        ("time -p popd", &[&["time"]], None),
+        ("time -p chdir sub", &[&["time"]], None),
+        ("time -p { cd sub; }", &[&["time"]], None),
+        ("time -p cd sub && ls", &[&["time"], &["ls"]], None),
+        ("function f { cd sub; }; f", &[&["function"], &["f"]], None),
+        (
+            "function f { pushd sub; }; f",
+            &[&["function"], &["f"]],
+            None,
+        ),
+        ("function { cd sub; }", &[&["function"]], None),
+        ("coproc MYP { cd sub; }", &[&["coproc"]], None),
+        (
+            "repeat 1 cd sub",
+            &[&["repeat"]],
+            Some(&["repeat", "1", "cd", "sub"][..]),
+        ),
+        ("{ true; } always { cd sub; }", &[&["true"]], None),
+    ] {
+        d219_rows(&mut r, &t, &p, line, prefixes, exact_argv);
+    }
+    r.finish();
+}
+
+/// Neon round 24, finding 2: a command word substituted from `command -v
+/// cd` or `whence cd` runs `cd`. D-219: the text holds the `cd` word; Ask
+/// that can't be remembered in every setting.
+#[test]
+fn r25_f2_a_substituted_cd_asks() {
+    let (t, p) = r24_world();
+    let mut r = Report::default();
+    for line in [
+        "$(command -v cd) sub",
+        "`command -v cd` sub",
+        "$(command -v pushd) sub",
+        "$(command -v popd)",
+        "$(command -v chdir) sub",
+        "$(whence cd) sub",
+        "$(command -v command) cd sub",
+        "$(command -v builtin) cd sub",
+    ] {
+        d219_rows(&mut r, &t, &p, line, &[&["command"]], None);
+    }
+    r.finish();
+}
+
+/// Neon round 24, finding 3: `env -C`/`--chdir` behind assignments, value
+/// options, wrappers, a function named `env`, `exec -aa`, and escaped or
+/// abbreviated spellings on a line `dev` can't expand (`echo {1..1000}`).
+/// D-219: the text scan drops quotes and backslashes, and reads `-C…`
+/// beside an `env` word, `--chdir…` (and GNU's `--c` prefix) and `cd`; Ask
+/// that can't be remembered in every setting.
+#[test]
+fn r25_f3_env_chdir_spellings_ask() {
+    let (t, p) = r24_world();
+    let mut r = Report::default();
+    for line in [
+        "FOO+=1 BAR+=/env env -u X -C sub ls",
+        "FOO+=1 BAR+=/env env --unset X --chdir sub ls",
+        "function env { env -C sub ls; }; env",
+        "exec -aa cd sub",
+        "echo {1..1000}; nice env -\\C sub ls",
+        "echo {1..1000}; timeout 5 env -\\C sub ls",
+        "echo {1..1000}; env env -\\C sub ls",
+        "echo {1..1000}; env -u X -\\C sub ls",
+        "echo {1..1000}; e\\nv -u X -C sub ls",
+        "echo {1..1000}; env -u X --c sub ls",
+        "echo {1..1000}; e\\nv -S '--chdir sub ls'",
+        "echo {1..1000}; exec -aa env -\\C sub ls",
+    ] {
+        d219_rows(&mut r, &t, &p, line, &[&["env"], &["echo"]], None);
+    }
+    r.finish();
+}
+
+/// Neon round 24, finding 4: `NAME+=value` after a reserved word in an
+/// `eval` payload, a `-c` script or a substitution. D-219: the text holds
+/// the `cd` word; Ask that can't be remembered in every setting.
+#[test]
+fn r25_f4_an_append_assignment_before_cd_asks() {
+    let (t, p) = r24_world();
+    let mut r = Report::default();
+    for line in [
+        "eval '{ FOO+=1 cd sub; }'",
+        "bash -c '{ FOO+=1 cd sub; }' _",
+        "echo $({ FOO+=1 cd sub && pwd; })",
+        "cat <({ FOO+=1 cd sub && pwd; })",
+        "eval 'if true; then FOO+=1 cd sub; fi'",
+        "eval '! FOO+=1 cd sub'",
+    ] {
+        d219_rows(&mut r, &t, &p, line, &[&["eval"], &["bash"]], None);
+    }
+    r.finish();
+}
+
+/// D-219 accepts false asks: the text scan knows no grammar, so a `cd`,
+/// `popd` or `--chdir` word anywhere asks, even as an argument or a
+/// pattern. These rows pin that, so nobody narrows the scan back: an Ask
+/// that can't be remembered in Home, under an Any rule and FullAccess.
+#[test]
+fn r25_d219_false_asks_are_accepted() {
+    let (t, p) = r24_world();
+    std::fs::write(p.join("notes.txt"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "grep cd notes.txt",
+        "echo popd",
+        "git log --grep=cd",
+        "echo --chdir",
+    ] {
+        d218_clear_rows(&mut r, &t, &p, line);
+    }
     r.finish();
 }

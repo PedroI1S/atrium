@@ -2541,3 +2541,54 @@ These lines have no directory change, so D-218 doesn't cover them. Neon's fixes 
   - Most test edits were Python string replacements, written with the file tools.
   - One early editing script (`scoped.py`, which moved existing test lines to the new helpers) was written in a shell heredoc, contrary to README rule 6. It only rewrote source text and ran nothing.
   - Temporary probes were removed before committing.
+
+## Round 25 rework (D-219)
+
+D-219 makes a conservative text scan the floor of D-218. The precise scanners from round 24 stay, and the results are ORed. The effect is unchanged: an Allow becomes an Ask that can't be remembered, in every setting, and HardDeny, TooLarge and a Deny rule's Deny still win.
+
+### The scan
+
+- **Where:** `v4/evaluate.rs`, `text_changes_dir`. It runs on every command line's raw text right after the structural size cap, before P1. Its result seeds `changes_dir`, which P1's and `dev`'s scanners can then only set. Paths subjects don't run it, since they carry no command.
+- **How it reads the text:** it is one pass over the bytes with fixed 8-byte buffers and no allocation.
+  - Quotes (`'`, `"`) and backslashes are dropped.
+  - Tokens are split on whitespace, newline, `; & | ( ) { } < > ` `` ` `` `$ ,` and `=`.
+- **A call changes directory when:**
+  - a token's last path component (after the last `/`), ASCII case-folded, is `cd`, `chdir`, `pushd` or `popd`;
+  - a token starts with `--chdir`;
+  - or the text has a token whose last component is `env`, and another token is `-C…`.
+- **Slightly wider than D-219's wording, still toward Ask:**
+  - with an `env` token, a short-option cluster holding `C` (`-iC`) counts;
+  - so does a 3–7 byte prefix of `--chdir` (`--c`, which GNU `env` accepts).
+- **§8:** the scan is charged at `len + 1` before it runs. A budget that can't pay counts as a directory change.
+- **Accepted false asks, pinned by `r25_d219_false_asks_are_accepted`:** `grep cd notes.txt`, `echo popd`, `git log --grep=cd` and `echo --chdir` are Asks that can't be remembered under Home, Any and FullAccess.
+
+### Neon round 24 findings
+
+| # | Rows (Ask that can't be remembered in Home, under prefix rules on `cd` and the line's words, under Any and FullAccess; never Allow) | Fails on `526b12d`? |
+|---|---|---|
+| 1 (reserved-word prefixes) | `r25_f1_a_directory_change_behind_a_reserved_word_asks`: all 12 lines (`time -p …`, `function …`, `coproc MYP { cd sub; }`, `repeat 1 cd sub`, also under a `repeat` prefix and an exact rule, and `{ true; } always { cd sub; }`) | yes, every line |
+| 2 (`$(command -v cd) sub`) | `r25_f2_a_substituted_cd_asks`: all 8 lines | yes, every line |
+| 3 (`env -C`/`--chdir`/`exec -aa` spellings) | `r25_f3_env_chdir_spellings_ask`: all 12 lines | **4 of 12.** `FOO+=1 BAR+=/env env -u X -C sub ls`, the `--unset … --chdir` form, `function env { env -C sub ls; }; env` and `exec -aa cd sub` failed. The 8 `echo {1..1000}; …` lines already asked on `526b12d` in `r24_world` (Ask with the Unread notice under FullAccess). A probe showed that `echo {1..1000}; ls` alone is Allow under FullAccess, so the `env -C` part was what `dev`'s precise scan caught; Neon's overflow route doesn't reproduce here. The rows stay, as Neon's lines. |
+| 4 (`NAME+=value` after a reserved word) | `r25_f4_an_append_assignment_before_cd_asks`: all 6 lines | yes, every line |
+| 5 (§8) | Fixed as Neon says: <ul><li>`shell::changes_dir` charges `units.len() + 1` first, and `paths::units_change_dir` does the same.</li><li>`real_cwds` charges the candidates' bytes before comparing them with the start.</li><li>`real_cwds` charges `(v.len() + 1) × (r.len() + 1)` before `*r == *p \|\| v.contains(r)`.</li></ul> | budget tests |
+
+The precise scanners themselves didn't change. The text scan covers all of Neon's lines, as D-219 intends.
+
+### Existing expectations changed (D-219: the line now asks because of the text scan; each with a `D-219` comment)
+
+All in `m1_gate_bypasses.rs`, and all lines with a `cd` word that changes nothing:
+- **`r1_f1`:** `env cd sub; cat y`, `nice cd sub; cat y` and `timeout 5 cd sub; cat y`. These were Ask, Allow, Allow and are now `d218_clear_rows`.
+- **`r2_f1`:** `/usr/bin/command cd sub; cat y` and `COMMAND cd sub; cat y`. Same change.
+- **`r11_f2`:** `env cd other && cat a*` and `… a* a*`, now `d218_clear_rows`.
+- **`r12_f3`:** the four `env cd other && cat …` lines (now `d218_clear_rows`) and `env cd other && cat -* -- -* -*`. The last one goes from Allow to `AskFixed` under Any and FullAccess.
+- **`r24_d218`'s controls:** `echo cd sub`, `grep cd x`, `env cd sub`, `nice cd sub` and `command -v cd` go from Allow to `AskFixed` under Any and FullAccess. `ls sub` and `cat sub/x` stay Allow.
+
+No other test file changed. Their lines with a `cd` word already asked since round 24.
+
+### Results (`RUSTUP_TOOLCHAIN=1.99.1`)
+
+- **Full suite:** `cargo test -p atrium-core --no-fail-fast` with `/home/rodrigo/.t`: **774 passed, 0 failed**.
+- **Budget tests:** `r4_f1_f2`, `r9_f4`, `r10_f3` and `r11_f5` pass with both `/home/rodrigo/atrium/target` and `/home/rodrigo/.t`, after `cargo clean -p atrium-core` in each.
+- **New tests fail on the old code:** all five `r25_*` tests failed with `src/` at `526b12d` (finding 3's overflow lines excepted, as noted above).
+- **fmt and clippy** (`--tests -D warnings`): clean.
+- **Process:** edits were made with Python scripts written with the file tools. A temporary probe was removed before committing.

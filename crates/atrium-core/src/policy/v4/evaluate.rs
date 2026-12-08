@@ -432,6 +432,105 @@ fn evaluate_call_seeded(
 // 1. `ToolSubject::Command`
 // ---------------------------------------------------------------------------
 
+/// D-219 (under D-218, rev 4 §2): whether the call's raw text may change
+/// directory, by a conservative scan that knows no grammar. Quote
+/// characters and backslashes are dropped; the rest splits into tokens on
+/// whitespace, the shell's operators and punctuation (`; & | ( ) { } < > `
+/// `` ` `` `$ ,`) and `=`. The text changes directory when a token's last
+/// path component, ASCII case-folded, is `cd`, `chdir`, `pushd` or `popd`;
+/// when a token starts with `--chdir`; or, on a text that also has a token
+/// whose last component is `env`, when a token starts with `-C` (or is a
+/// short-option cluster holding `C`, or a prefix of `--chdir` of three bytes
+/// or more, as GNU `env` reads it). It errs toward asking (`grep cd
+/// notes.txt` asks) and never makes a line Allow.
+///
+/// One pass over the bytes with fixed buffers (no allocation), charged
+/// before it runs (§8); a budget that can't pay for it counts as a
+/// directory change.
+fn text_changes_dir(text: &str, budget: &mut ComputeBudget) -> bool {
+    if budget.charge(text.len() as u64 + 1).is_err() {
+        return true;
+    }
+    const NAMES: [&[u8]; 4] = [b"cd", b"chdir", b"pushd", b"popd"];
+    // the token so far: its first bytes, its last component's bytes (both
+    // capped at `CAP`; a longer last component is no name), its length
+    const CAP: usize = 8;
+    struct Tok {
+        head: [u8; CAP],
+        head_len: usize,
+        last: [u8; CAP],
+        last_len: usize,
+        last_long: bool,
+        len: usize,
+    }
+    let empty = Tok {
+        head: [0; CAP],
+        head_len: 0,
+        last: [0; CAP],
+        last_len: 0,
+        last_long: false,
+        len: 0,
+    };
+    let mut tok = Tok { ..empty };
+    let (mut env, mut short_c) = (false, false);
+    // what one finished token says: (a directory change, `env`, a `-C` form)
+    let end = |t: &Tok| -> (bool, bool, bool) {
+        if t.len == 0 {
+            return (false, false, false);
+        }
+        let last = &t.last[..t.last_len];
+        let name = !t.last_long && NAMES.iter().any(|n| n.eq_ignore_ascii_case(last));
+        let head = &t.head[..t.head_len];
+        let chdir = head.starts_with(b"--chdir");
+        let is_env = !t.last_long && last.eq_ignore_ascii_case(b"env");
+        let short = head.len() >= 2
+            && head[0] == b'-'
+            && head[1] != b'-'
+            && (head[1] == b'C' || t.len <= CAP && head[1..].contains(&b'C'));
+        let long_prefix = t.len >= 3 && t.len <= 7 && b"--chdir".starts_with(head);
+        (name || chdir, is_env, short || long_prefix)
+    };
+    for &b in text.as_bytes() {
+        match b {
+            b'\'' | b'"' | b'\\' => {}
+            b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}'
+            | b'<' | b'>' | b'`' | b'$' | b',' | b'=' => {
+                let (cd, e, c) = end(&tok);
+                if cd {
+                    return true;
+                }
+                env |= e;
+                short_c |= c;
+                tok = Tok { ..empty };
+            }
+            b'/' => {
+                tok.len += 1;
+                if tok.head_len < CAP {
+                    tok.head[tok.head_len] = b;
+                    tok.head_len += 1;
+                }
+                tok.last_len = 0;
+                tok.last_long = false;
+            }
+            _ => {
+                tok.len += 1;
+                if tok.head_len < CAP {
+                    tok.head[tok.head_len] = b;
+                    tok.head_len += 1;
+                }
+                if tok.last_len < CAP {
+                    tok.last[tok.last_len] = b;
+                    tok.last_len += 1;
+                } else {
+                    tok.last_long = true;
+                }
+            }
+        }
+    }
+    let (cd, e, c) = end(&tok);
+    cd || ((env || e) && (short_c || c))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_command(
     input: &PolicyInput<'_>,
@@ -454,6 +553,11 @@ fn evaluate_command(
         });
         return finalize_too_large(std::mem::take(outcome));
     }
+
+    // D-219 (under D-218, rev 4 §2): the conservative text scan of the
+    // whole line is the floor of "a directory change always asks"; the
+    // precise scanners of P1 and `dev` below add to it
+    let text_changes_dir = text_changes_dir(line, budget);
 
     // 1. P1: exact lex + unwrap + nested shells + best-effort lex, wired with
     //    P3's `CodeRunnerHook` (`build_units_with_hook` / `UnitReasonSink`) so
@@ -770,8 +874,8 @@ fn evaluate_command(
 
     // D-218 (rev 4 §2, "A directory change always asks"): a unit that
     // changes directory, wherever P1 (below) or `dev`'s lexer (in its pass)
-    // sees it
-    let mut changes_dir = false;
+    // sees it, or the text scan above (D-219)
+    let mut changes_dir = text_changes_dir;
 
     // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
     //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
