@@ -1427,3 +1427,13 @@ Both review the same snapshot, `dev` @ `c65f6d9a` (code identical to `d3864400`;
 - Codex workers need `cargo fetch` and `pnpm install` run on the host first (their sandbox can't write `~/.cargo` or the pnpm store).
 
 D-120 (task gate at 100%) and every other rule stand. Also: `scripts/handoff` falls back to `uname -n` where `hostname` is missing (the machine field was empty on this WSL).
+
+## D-212 — 2026-12-07 — rodrigo: M1-52 round 21 uses the simpler "both readings on Unread lines" rule
+
+**Decided by rodrigo (driver), "Regra simples".** Neon round 20 (`reviews/M1-52-gate-policy-bypasses-round20.md`) found 2 blockers, 2 majors, 1 minor and 1 nit, after 5 findings in round 19: each round of per-word literal-tilde marks closed the listed lines and opened new ones (text lookups that let a `Literal` reading remove the home reading; marks applied on lines P1 reads in full). Pedro's session log 2026-12-07 left this as the fallback.
+
+**Rule (round 21):**
+- On a line P1 does **not** read in full (P1-Unread or P1-Exhausted), `dev` reads every `~` that has quoting or an escape near it (in the word, the brace word or the split value that carries it, after brace expansion) **both ways**: home and the literal `./~…` at each candidate cwd. A literal reading never replaces or removes the home reading, and no lookup by text can remove a reading; readings only add.
+- On a line P1 reads in full, `dev` adds no literal-tilde readings of its own: P1/P2's exact reading decides (D-209 unchanged).
+- **Accepted cost:** false HardDeny on `rm -rf ~''/proj` (and the like) on an Unread line; the `b1_*` row that encodes it changes expectation, citing this decision.
+- Round 21 is written by a fresh Opus 5.5 worker (the rule is a simplification, not another round of the same scheme); review stays with Neon `xhigh`. D-120 is unchanged: every round 20 finding must be closed.
