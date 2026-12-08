@@ -292,6 +292,27 @@ pub(super) fn check_command(
     m: &mut ComputeBudget,
     out: &mut Vec<PartResult>,
 ) -> Result<(), Exhausted> {
+    check_command_noting_cd(
+        lines, units, start_cwd, kind, protected, hooks, m, out, None,
+    )
+}
+
+/// [`check_command`] that also notes, in `changes_dir`, whether a unit
+/// `dev`'s lexer read changes directory (D-218, rev 4 §2: the call then
+/// asks in every setting). `None`: no scan, as for a call that isn't a
+/// command line.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_command_noting_cd(
+    lines: &[String],
+    units: &[BestEffortUnit],
+    start_cwd: &[u8],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    hooks: &Hooks,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+    mut changes_dir: Option<&mut bool>,
+) -> Result<(), Exhausted> {
     if m.is_exhausted() {
         return Err(exhausted(m));
     }
@@ -342,6 +363,17 @@ pub(super) fn check_command(
         // text only, `analyze_line_kept`)
         let ids = deny::hard_deny(&facts, &a, &s, m);
         record(ids, out, m)?;
+        // D-218: a unit of the text that changes directory; a text left
+        // without units (an expansion `dev` couldn't bound) is read raw
+        if let Some(c) = changes_dir.as_deref_mut()
+            && !*c
+        {
+            *c = if a.units.is_empty() {
+                shell::raw_changes_dir(line, m)
+            } else {
+                shell::changes_dir(&a.units, m)
+            };
+        }
         // (an overflowing analysis was replaced above, with no units)
         if !m.is_exhausted() && !a.units.is_empty() {
             checked.push(a);
@@ -364,6 +396,12 @@ pub(super) fn check_command(
             return finish(m);
         }
         let a = deny::analyze_units(conv, &start, &home, m);
+        // D-218, on the tolerant lexer's units too
+        if let Some(c) = changes_dir
+            && !*c
+        {
+            *c = shell::changes_dir(&a.units, m);
+        }
         if !a.overflow {
             let ids = deny::hard_deny(&facts, &a, &s, m);
             record(ids, out, m)?;

@@ -195,6 +195,28 @@ fn assert_unread_matrix(t: &Tmp, check: &ToolCheck, prefix_rule: Rule, ctx: &str
     );
 }
 
+/// D-218 (rev 4 §2, "A directory change always asks"): an Unread line that
+/// changes directory asks with its notice in every column, an Any rule and
+/// FullAccess included.
+fn assert_d218_unread_matrix(t: &Tmp, check: &ToolCheck, prefix_rule: Rule, ctx: &str) {
+    assert_ask_unread(
+        check_gate(t, Preset::Home, vec![], check),
+        &format!("{ctx} [Home]"),
+    );
+    assert_ask_unread(
+        check_gate(t, Preset::Home, vec![prefix_rule], check),
+        &format!("{ctx} [Rule]"),
+    );
+    assert_ask_unread(
+        check_gate(t, Preset::Home, vec![allow_any(check.kind, "any")], check),
+        &format!("{ctx} [Any]"),
+    );
+    assert_ask_unread(
+        check_gate(t, Preset::FullAccess, vec![], check),
+        &format!("{ctx} [FullAccess]"),
+    );
+}
+
 // ============================================================================
 // §10 Rows 1–7
 // ============================================================================
@@ -851,16 +873,17 @@ fn section10_extra_substituted_program_word_is_not_a_shell() {
 
 /// A `cd` chain before a payload: after `&&` the payload runs in `proj`
 /// (`dev`'s walk; review 2, finding 2c), so `cat .npmrc` there is no hit
-/// and the here-string is Unread: `Ask / Ask / Allow / Allow`. After `;` the
-/// `cd` may have failed, so home stays a candidate and `~/.npmrc` is a hit
-/// (`dev`'s cwd union, §2; review 2, finding 9).
+/// and the here-string is Unread: `Ask / Ask / Allow / Allow` before D-218,
+/// Ask (Unread) in every column since (rev 4 §2, "A directory change always
+/// asks"). After `;` the `cd` may have failed, so home stays a candidate and
+/// `~/.npmrc` is a hit (`dev`'s cwd union, §2; review 2, finding 9).
 #[test]
 fn section10_extra_cd_chains_before_payloads() {
     let t = Tmp::new();
     t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
     t.write("proj/a.txt", "a\n");
     let c = cmd_check("cd proj && source /dev/stdin <<<'cat .npmrc'");
-    assert_unread_matrix(&t, &c, allow_prefix(&["cd"], "p"), "cd && payload");
+    assert_d218_unread_matrix(&t, &c, allow_prefix(&["cd"], "p"), "cd && payload");
     let c = cmd_check("cd proj; source /dev/stdin <<<'cat .npmrc'");
     assert_hard_deny_everywhere(&t, &c, None, "credential-read", "cd ; payload");
 }

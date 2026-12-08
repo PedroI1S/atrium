@@ -3361,6 +3361,119 @@ fn is_assignment_word(w: &str) -> bool {
     w.split_once('=').is_some_and(|(n, _)| is_name(n))
 }
 
+/// D-218 (rev 4 §2, "A directory change always asks"): whether any of
+/// `units` changes directory, read on each unit's words as written
+/// (`seg.argv`), so every text `dev`'s lexer read counts: the line, a
+/// subshell, a substitution, an `eval`/`source` payload, a `-c` script, a
+/// `find -exec` command, and the `cd D && …` payload it writes for `env -C
+/// D`. Charged first (§8); a spent budget answers false, and the call
+/// asks anyway (Exhausted).
+pub(super) fn changes_dir(units: &[Unit], m: &mut ComputeBudget) -> bool {
+    units.iter().any(|u| argv_changes_dir(&u.seg.argv, m))
+}
+
+/// D-218 on a raw text `dev`'s lexer left without units (an expansion it
+/// couldn't bound): it errs toward Ask, so any word of the text that names
+/// a directory change (`cd`, `chdir`, `pushd`, `popd`, as a path's last
+/// component too) or an `env` beside a `-…C…`/`--ch…` option counts.
+/// Charged first (§8).
+pub(super) fn raw_changes_dir(text: &str, m: &mut ComputeBudget) -> bool {
+    if spent(m, 2 * text.len() + 1) {
+        return false;
+    }
+    let word = |c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let mut env = false;
+    let mut chdir_opt = false;
+    for t in text.split(word).filter(|t| !t.is_empty()) {
+        if ["cd", "chdir", "pushd", "popd"]
+            .iter()
+            .any(|n| t.eq_ignore_ascii_case(n))
+        {
+            return true;
+        }
+        env |= t.eq_ignore_ascii_case("env");
+        chdir_opt |= t.starts_with("--ch")
+            || (!t.starts_with("--") && t.starts_with('-') && t.contains('C'));
+    }
+    env && chdir_opt
+}
+
+/// D-218 on one command's words: its command word, past leading
+/// assignments, reserved words (and zsh's `-`, `noglob`, `nocorrect`) and
+/// `builtin`, `command`, `exec` or `time` with their options (D-205), is
+/// `cd`, `chdir`, `pushd` or `popd` (folded as CR-19, `base`; the three
+/// wrappers only as written); or it is
+/// `env` with `-C`/`--chdir` among its options. `command -v cd` (`v`/`V`)
+/// queries, and runs nothing. Each word is charged before it is read.
+fn argv_changes_dir(argv: &[String], m: &mut ComputeBudget) -> bool {
+    let mut i = 0;
+    while let Some(w) = argv.get(i) {
+        if spent(m, 2 * w.len() + 1) {
+            return false;
+        }
+        if is_assignment_word(w) {
+            i += 1;
+            continue;
+        }
+        // `builtin`, `command` and `exec` as written: spelled otherwise
+        // (`/usr/bin/command`, `COMMAND`) it is a program, which runs what
+        // follows in a child (D-205)
+        let name = match w.as_str() {
+            "builtin" | "command" | "exec" => Cow::Borrowed(w.as_str()),
+            _ => base(w, m),
+        };
+        match &*name {
+            "cd" | "chdir" | "pushd" | "popd" => return true,
+            "{" | "!" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "-"
+            | "noglob" | "nocorrect" | "coproc" | "time" => i += 1,
+            "builtin" | "command" | "exec" if w.as_str() == &*name => {
+                let exec = name == "exec";
+                i += 1;
+                while let Some(o) = argv.get(i) {
+                    if spent(m, o.len() + 1) {
+                        return false;
+                    }
+                    if o.len() < 2 || !o.starts_with('-') {
+                        break;
+                    }
+                    i += 1;
+                    if o == "--" {
+                        break;
+                    }
+                    if !exec && o.contains(['v', 'V']) {
+                        return false;
+                    }
+                    // `exec -a NAME`: the name is no command word
+                    if exec && o.ends_with('a') {
+                        i += 1;
+                    }
+                }
+            }
+            "env" => {
+                for o in &argv[i + 1..] {
+                    if spent(m, o.len() + 1) {
+                        return false;
+                    }
+                    if o == "--" || !o.starts_with('-') {
+                        break;
+                    }
+                    if let Some(long) = o.strip_prefix("--") {
+                        let long = long.split('=').next().unwrap_or(long);
+                        if !long.is_empty() && "chdir".starts_with(long) {
+                            return true;
+                        }
+                    } else if o.contains('C') {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub(super) const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh", "mksh", "yash", "rbash",
     "posh", "elvish", "xonsh",

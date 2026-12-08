@@ -1970,6 +1970,96 @@ fn may_change_cwd(
     command_word_moves(argv, folds, unit.parent_unit, functions, sets_state, budget)
 }
 
+/// D-218 (rev 4 §2, "A directory change always asks"): whether P1's `unit`
+/// changes directory. Its command word, read as `command_word_moves` reads
+/// it (past leading assignments, `BEFORE_COMMAND`, and `time`, `builtin`,
+/// `command`, `exec` with their options; `command -v cd` queries), is one
+/// of `CD_FAMILY`; or it is `env` with `-C`/`--chdir` among its options.
+/// Unlike D-205 it counts a unit wherever P1 read it (a subshell, a `-c`
+/// script): the rule is about the call, not this shell's cwd. A unit behind
+/// a wrapper that runs a child (`env`, `nice`, `timeout`, or `command`,
+/// `exec`, `time` spelled otherwise) changes no directory. Every word is
+/// charged before it is read (§8).
+pub(crate) fn unit_changes_dir(
+    unit: &CommandUnit,
+    folds: &FoldRules,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    budget.charge(unit.removed_wrappers.len() as u64 + 1)?;
+    let spelled = |w: &crate::policy::model::RemovedWrapper, name: &[u8]| {
+        w.words.first().map(Word::literal_bytes) == Some(name)
+    };
+    if unit.removed_wrappers.iter().any(|w| match w.kind {
+        WrapperKind::Env | WrapperKind::Nice | WrapperKind::Timeout => true,
+        WrapperKind::Command => !spelled(w, b"command"),
+        WrapperKind::Exec => !spelled(w, b"exec"),
+        WrapperKind::Time => !spelled(w, b"time"),
+    }) {
+        return Ok(false);
+    }
+    let argv = &unit.argv;
+    let mut i = 0;
+    while let Some(w) = argv.get(i) {
+        // `is_assignment` and `is_element_assignment` take up to two passes
+        // each; `fold_command_word` charges its own
+        budget.charge((w.len() as u64).saturating_mul(4) + 1)?;
+        let b = w.literal_bytes();
+        if is_assignment(b) || is_element_assignment(b) {
+            i += 1;
+            continue;
+        }
+        let folded = fold_command_word(w, folds, budget)?;
+        let name = folded.as_str();
+        if BEFORE_COMMAND.contains(&name) || name == "time" {
+            i += 1;
+            continue;
+        }
+        // as written: spelled otherwise it is a program (D-205)
+        if matches!(b, b"builtin" | b"command" | b"exec") && w.is_all_unquoted() {
+            i += 1;
+            while let Some(opt) = argv.get(i) {
+                budget.charge(opt.len() as u64 + 1)?;
+                let ob = opt.literal_bytes();
+                if ob.len() < 2 || ob[0] != b'-' {
+                    break;
+                }
+                i += 1;
+                if ob == b"--" {
+                    break;
+                }
+                if name != "exec" && ob[1..].iter().any(|&c| c == b'v' || c == b'V') {
+                    return Ok(false);
+                }
+                // `exec -a NAME`: the name is no command word
+                if name == "exec" && ob.ends_with(b"a") {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if name == "env" {
+            for opt in &argv[i + 1..] {
+                budget.charge(opt.len() as u64 + 1)?;
+                let ob = opt.literal_bytes();
+                if ob == b"--" || ob.first() != Some(&b'-') {
+                    break;
+                }
+                if let Some(long) = ob.strip_prefix(b"--") {
+                    let long = long.split(|&c| c == b'=').next().unwrap_or(long);
+                    if !long.is_empty() && b"chdir".starts_with(long) {
+                        return Ok(true);
+                    }
+                } else if ob.contains(&b'C') {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        return Ok(CD_FAMILY.contains(&name));
+    }
+    Ok(false)
+}
+
 /// Builtins that set shell state in this shell (variables, options,
 /// functions, aliases, traps, the command hash table, modules), any of
 /// which can redirect a later `cd`: `CDPATH`, zsh's `cdpath`,

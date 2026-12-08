@@ -149,19 +149,21 @@ fn finding_2_failing_cds_joined_by_or() {
 /// chain the directory is unknown again and the credential is found.
 #[test]
 fn finding_2_and_chains_follow_only_success() {
-    use Want::{Allow, Ask};
+    use Want::Ask;
     // Contract §5: `cd` verifies its target directory via `resolver.stat`.
     // Under `Env::home()`'s virtual resolver no directories exist, so `cd`
     // fails closed to `Unread(UnknownCwd)` -> Ask under prefix rules while
     // `Any` and `FullAccess` allow (and nothing is falsely hard-denied).
+    // D-218 (rev 4 §2): a directory change asks in every setting, so they
+    // ask too.
     run_rows(&[
         (
             "cd .config && cd n1 && cd n2 && cd gh && cat hosts.yml",
-            [Ask, Ask, Allow, Allow],
+            [Ask, Ask, Ask, Ask],
         ),
         (
             "cd /h && cd n1 && cd n2 && cd u/.ssh && cat id_rsa",
-            [Ask, Ask, Allow, Allow],
+            [Ask, Ask, Ask, Ask],
         ),
         (
             "cd .config && cd nope && cd /tmp && cd - && cd gh && cat hosts.yml",
@@ -195,16 +197,17 @@ fn finding_2_and_chains_follow_only_success() {
 /// all four settings; the review's own fix (2(b)) only reaches rules and Home.
 #[test]
 fn finding_3_pushd_popd_and_cd_dash_leave_the_cwd_unknown() {
-    use Want::{Allow, Ask};
+    use Want::Ask;
     run_rows(&[
         (
             "pushd .config; pushd /tmp; pushd /var; popd; popd; cd gh; cat hosts.yml",
             [h(CR), h(CR), h(CR), h(CR)],
         ),
-        ("cd -; cat id_rsa", [Ask, Ask, Allow, Allow]),
+        // D-218 (rev 4 §2): a directory change asks in every setting
+        ("cd -; cat id_rsa", [Ask, Ask, Ask, Ask]),
         ("pushd .ssh; popd; cat id_rsa", [h(CR), h(CR), h(CR), h(CR)]),
         ("pushd /tmp; popd; cat .npmrc", [h(CR), h(CR), h(CR), h(CR)]),
-        ("cd /tmp; cd -; cat id_rsa", [Ask, Ask, Allow, Allow]),
+        ("cd /tmp; cd -; cat id_rsa", [Ask, Ask, Ask, Ask]),
         (
             "cd .ssh; cd /tmp; cd -; cat id_rsa",
             [h(CR), h(CR), h(CR), h(CR)],
@@ -1158,10 +1161,6 @@ fn round_5_blocker_5_crontab_user_attached() {
     ]);
 }
 
-fn ask4() -> [Want; 4] {
-    [Want::Ask, Want::Ask, Want::Allow, Want::Allow]
-}
-
 /// Round 5 blocker 6: tilde and stack forms of `cd` make the cwd unknown
 /// (every directory the line named stays a candidate), and an `exit` that
 /// runs in the background (`|| exit 1 &`) doesn't end the shell.
@@ -1183,11 +1182,14 @@ fn round_5_blocker_6_tilde_stack_cds_and_a_backgrounded_exit() {
         ("cd /nonexistent || exit 1 |& cat; cat .ssh/id_rsa", h(CR)),
         ("cd /nonexistent || ! exit; cat .ssh/id_rsa", h(CR)),
     ]);
+    // D-218 (rev 4 §2): a directory change asks in every setting (`[Ask,
+    // Ask, Allow, Allow]` before)
+    let ask = || [Want::Ask, Want::Ask, Want::Ask, Want::Ask];
     run_rows(&[
-        ("cd ~-; cat id_rsa", ask4()),
-        ("cd ~+1; cat id_rsa", ask4()),
-        ("cd -1; cat id_rsa", ask4()),
-        ("cd ~-2; cat id_rsa", ask4()),
+        ("cd ~-; cat id_rsa", ask()),
+        ("cd ~+1; cat id_rsa", ask()),
+        ("cd -1; cat id_rsa", ask()),
+        ("cd ~-2; cat id_rsa", ask()),
     ]);
 }
 

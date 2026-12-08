@@ -2651,14 +2651,26 @@ fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<
     if facts.hooks.read_in_full || a.fixed_cwd {
         return vec![];
     }
+    // nothing to read (and nothing allocated) unless some unit may be in a
+    // folder other than the start (Neon round 23, finding 5): one look per
+    // candidate, charged first
+    let n: usize = a.unit_cwd.iter().map(|c| c.as_slice().len()).sum();
+    if spent(m, n + a.unit_cwd.len() + 1)
+        || !a
+            .unit_cwd
+            .iter()
+            .any(|c| c.as_slice().iter().any(|p| *p != a.start))
+    {
+        return vec![];
+    }
     let mut out: Vec<Vec<PathBuf>> = vec![];
     let mut table: HashMap<&PathBuf, Vec<PathBuf>> = HashMap::new();
     for c in &a.unit_cwd {
         if super::grow(&mut out, m) {
             return out;
         }
-        let mut v = vec![];
-        for p in c.candidates() {
+        let mut v: Vec<PathBuf> = vec![];
+        for p in c.as_slice() {
             let len = p.as_os_str().len();
             if spent(m, len + 1) {
                 return out;
@@ -2680,16 +2692,25 @@ fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<
                     pat.push(ch);
                 }
                 let found = x.matches(Path::new(&pat), m);
-                if spent_alloc(m, std::mem::size_of::<(&PathBuf, Vec<PathBuf>)>() + 16) {
+                // the slot, and the table's growth that may copy it
+                if spent_alloc(
+                    m,
+                    2 * (std::mem::size_of::<(&PathBuf, Vec<PathBuf>)>() + 16),
+                ) {
                     return out;
                 }
                 table.insert(p, found);
             }
             for r in table.get(p).into_iter().flatten() {
-                if *r == *p {
+                // each folder once per unit: the comparison with those kept
+                // charged first
+                if spent(m, v.len() + 1) {
+                    return out;
+                }
+                if *r == *p || v.contains(r) {
                     continue;
                 }
-                if spent_alloc(m, r.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
+                if super::grow(&mut v, m) || spent_alloc(m, r.as_os_str().len()) {
                     return out;
                 }
                 v.push(r.clone());
@@ -3730,13 +3751,12 @@ impl Ctx<'_> {
                             .a
                             .unit_cwd
                             .get(u.unit)
-                            .map(CwdState::candidates)
-                            .unwrap_or_default();
+                            .map_or(&[][..], CwdState::as_slice);
                         let own_literal = !literal_tilde && !cands.is_empty() && n >= cands.len();
                         let k = if own_literal { n - cands.len() } else { n };
                         let cwd = cands
                             .get(k)
-                            .map(|c| (*c).clone())
+                            .cloned()
                             .unwrap_or_else(|| self.a.start.clone());
                         if literal_tilde || own_literal {
                             // (M1-52 B1: `./~…`, charged first; a spent
@@ -3793,6 +3813,11 @@ impl Ctx<'_> {
                                 for f in &found {
                                     let h = self.s.hit(f, u.role, m);
                                     hits.extend(h, m);
+                                    // `~/.ssh` itself (Neon round 23,
+                                    // finding 4): no store tree holds it
+                                    if self.s.is_ssh_dir(f, m) && self.ssh_dir_hit(u, m) {
+                                        hits.push("credential-read", m);
+                                    }
                                 }
                             }
                         }
@@ -4090,12 +4115,17 @@ impl Ctx<'_> {
             .a
             .unit_cwd
             .get(u.unit)
-            .map_or(1, |c| c.candidates().len());
+            .map_or(1, |c| c.as_slice().len());
         let own_literal = !literal_tilde && u.word.starts_with('~') && u.paths.len() > cwds;
         let relative = !literal_tilde && {
             let e = words::expand_home(&u.word, self.home(), &self.a.start, m);
             !Path::new(&e).is_absolute() && !e.starts_with('~')
         };
+        // no reading to resolve: no loop over `real` (Neon round 23,
+        // finding 5)
+        if !relative && !literal_tilde && !own_literal {
+            return hits.ids;
+        }
         for r in real {
             // (word, pattern) pairs: the home reading, then the `./~…` one
             let mut names: Vec<(PathBuf, Option<PathBuf>)> = vec![];
@@ -4104,7 +4134,7 @@ impl Ctx<'_> {
                     continue;
                 }
                 let n = u.word.len() + mixed.map_or(0, str::len) + 4;
-                if spent_alloc(m, 2 * n + 2 * r.as_os_str().len()) {
+                if super::grow(&mut names, m) || spent_alloc(m, 2 * n + 2 * r.as_os_str().len()) {
                     return hits.ids;
                 }
                 let at = |t: &str, m: &mut ComputeBudget| {
@@ -4134,6 +4164,10 @@ impl Ctx<'_> {
                         for f in &found {
                             let h = self.s.hit(f, u.role, m);
                             hits.extend(h, m);
+                            // `~/.ssh` itself (Neon round 23, finding 4)
+                            if self.s.is_ssh_dir(f, m) && self.ssh_dir_hit(u, m) {
+                                hits.push("credential-read", m);
+                            }
                         }
                     }
                 }

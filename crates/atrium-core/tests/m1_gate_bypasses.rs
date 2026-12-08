@@ -18,7 +18,7 @@ use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_protocol::agent::{ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{Tmp, block_on, cmd_check, paths_check, prefix, rule};
+use common_adversarial::{Tmp, block_on, cmd_check, exact, paths_check, prefix, rule};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,13 @@ enum Want {
     /// Ask because the budget ran out (§8 "Exhaustion: Ask everywhere"):
     /// the ticket carries `UnreadNotice::Exhausted`.
     AskExhausted,
+    /// D-218 (rev 4 §2, "A directory change always asks"): an Ask that can't
+    /// be remembered, with or without an Unread notice; not an Exhausted
+    /// one, so a budget row stays a budget row.
+    AskFixed,
+    /// D-218 for a line Neon round 23 gave: an `AskFixed` Ask or a
+    /// HardDeny; never Allow.
+    AskOrHard,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
@@ -61,6 +68,10 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::AskExhausted, GateDecision::Ask { ticket }) => {
             ticket.unread == Some(UnreadNotice::Exhausted)
         }
+        (Want::AskFixed | Want::AskOrHard, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
+        }
+        (Want::AskOrHard, GateDecision::Deny { reason }) => reason.starts_with("Always blocked"),
         _ => false,
     }
 }
@@ -431,6 +442,30 @@ fn unread_rows_with_prefixes(r: &mut Report, t: &Tmp, p: &Path, line: &str, pref
     r.cmd(t, p, &full_access(), line, Want::Allow);
 }
 
+/// D-218 (rev 4 §2, "A directory change always asks"): the rows of
+/// `unread_rows_with_prefixes` for a line that changes directory. It keeps
+/// its Unread notice, and the Any rule and FullAccess rows ask too (Allow\*
+/// before D-218).
+fn d218_unread_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str, prefixes: &[&[&str]]) {
+    r.cmd(t, p, &home(), line, Want::AskUnread);
+    r.cmd(t, p, &home_prefix(&["cd"]), line, Want::AskUnread);
+    for argv in prefixes {
+        r.cmd(t, p, &home_prefix(argv), line, Want::AskUnread);
+    }
+    r.cmd(t, p, &home_any(), line, Want::AskUnread);
+    r.cmd(t, p, &full_access(), line, Want::AskUnread);
+}
+
+/// D-218 for a line that changes directory and that the model read with
+/// no Unread part: an ask that can't be remembered in Home, under an Any
+/// rule and FullAccess (Ask, Allow, Allow before D-218). `AskFixed` is no
+/// Exhausted ask, so a budget row still shows the line fits.
+fn d218_clear_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
+    r.cmd(t, p, &home(), line, Want::AskFixed);
+    r.cmd(t, p, &home_any(), line, Want::AskFixed);
+    r.cmd(t, p, &full_access(), line, Want::AskFixed);
+}
+
 /// D-206 (M1-52 round 8, amends D-201): when the cwd becomes unknown, the
 /// shell may still be in the last folder the model knew, so a later
 /// relative operand is also resolved there, and a hard-deny hit there stays
@@ -470,7 +505,8 @@ fn b3_cd_that_may_not_run_makes_cwd_unknown() {
     }
     // D-206 changes nothing where the last known cwd holds nothing
     // protected: no `proj/q`, so `cat q` keeps §2's Unread rows
-    b3_unread_rows(&mut r, &t, &p, "pwd || cd sub; cat q");
+    // D-218: a directory change asks in every setting
+    d218_unread_rows(&mut r, &t, &p, "pwd || cd sub; cat q", &[]);
     r.finish();
 }
 
@@ -614,15 +650,6 @@ fn r1_world() -> (Tmp, PathBuf) {
     (t, p)
 }
 
-/// §2 for a recursive delete whose cwd is unknown (§5, D-201) and that the
-/// best-effort pass doesn't hit (`dev` reads `victim/dir` lexically, inside
-/// the project): Ask in Home, Allow\* under an Any rule and FullAccess.
-fn r1_unread_delete_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
-    r.cmd(t, p, &home(), line, Want::AskUnread);
-    r.cmd(t, p, &home_any(), line, Want::Allow);
-    r.cmd(t, p, &full_access(), line, Want::Allow);
-}
-
 /// D-206 (M1-52 round 8) for the same delete when the last known cwd is the
 /// project: `victim/dir` resolved there is `home/outside/dir`, outside the
 /// cwd, and that resolution feeds the best-effort pass (§2: "a hit there is
@@ -673,7 +700,8 @@ fn r1_f1_wrapped_or_external_cd_or_unportable_flag_makes_cwd_unknown() {
             "credential-read",
             &[rule],
         );
-        unread_rows_with_prefixes(&mut r, &t, &p, &format!("{cd}; cat y"), &[rule]);
+        // D-218: a directory change asks in every setting
+        d218_unread_rows(&mut r, &t, &p, &format!("{cd}; cat y"), &[rule]);
         d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     for (cd, rule) in [
@@ -748,7 +776,8 @@ fn r1_f2_cd_with_a_redirect_that_may_fail_makes_cwd_unknown() {
         "cd sub < /missing; cat y",
         "cd sub < /missing && cd deep; cat z",
     ] {
-        b3_unread_rows(&mut r, &t, &p, line);
+        // D-218: a directory change asks in every setting
+        d218_unread_rows(&mut r, &t, &p, line, &[]);
     }
     d206_delete_rows(&mut r, &t, &p, "cd sub < /missing; rm -rf victim/dir");
     r.finish();
@@ -804,7 +833,8 @@ fn r1_logical_world() -> (Tmp, PathBuf) {
 fn r1_f3_logical_cd_dot_dot_across_a_link_makes_cwd_unknown() {
     let (t, p) = r1_logical_world();
     let mut r = Report::default();
-    b3_unread_rows(&mut r, &t, &p, "cd dir/link && cd .. && cat x");
+    // D-218: a directory change asks in every setting
+    d218_unread_rows(&mut r, &t, &p, "cd dir/link && cd .. && cat x", &[]);
     d206_hard_rows(
         &mut r,
         &t,
@@ -813,7 +843,13 @@ fn r1_f3_logical_cd_dot_dot_across_a_link_makes_cwd_unknown() {
         "credential-read",
         &[],
     );
-    r1_unread_delete_rows(&mut r, &t, &p, "cd dir/link && cd .. && rm -rf victim/dir");
+    d218_unread_rows(
+        &mut r,
+        &t,
+        &p,
+        "cd dir/link && cd .. && rm -rf victim/dir",
+        &[],
+    );
     r.finish();
 }
 
@@ -839,7 +875,8 @@ fn r2_cd_with_dot_dot_and_links_makes_cwd_unknown() {
         "cd dir/link && cd -P .. && cat w",
         "cd sub && cd .. && cat x",
     ] {
-        b3_unread_rows(&mut r, &t, &p, line);
+        // D-218: a directory change asks in every setting
+        d218_unread_rows(&mut r, &t, &p, line, &[]);
     }
     d206_hard_rows(&mut r, &t, &p, "cd sub/..; cat x", "credential-read", &[]);
     r.finish();
@@ -911,7 +948,8 @@ fn r2_f3_cd_with_a_closed_fd_makes_cwd_unknown() {
             "credential-read",
             &[],
         );
-        b3_unread_rows(&mut r, &t, &p, &format!("{cd}; cat y"));
+        // D-218: a directory change asks in every setting
+        d218_unread_rows(&mut r, &t, &p, &format!("{cd}; cat y"), &[]);
         d206_delete_rows(&mut r, &t, &p, &format!("{cd}; rm -rf victim/dir"));
     }
     r.finish();
@@ -979,8 +1017,9 @@ fn r2_f6_cd_in_a_line_p1_left_unread_makes_cwd_unknown() {
         "pwd() {\ncd sub\n}; cat x",
     ] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        // D-218: a directory change asks in every setting (Allow* before)
+        r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     }
     r.finish();
 }
@@ -1146,8 +1185,9 @@ fn r1_f6_subshell_background_and_pushd_cd_make_cwd_unknown() {
     let mut r = Report::default();
     for line in ["(cd sub); cat x", "cd sub & cat x"] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        // D-218: a directory change asks in every setting (Allow* before)
+        r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     }
     r.finish();
 
@@ -1722,8 +1762,9 @@ fn r4_state_set_earlier_in_the_line_makes_a_later_cd_unknown() {
     ];
     for line in &lines {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        // D-218: a directory change asks in every setting (Allow* before)
+        r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     }
     r.finish();
 }
@@ -2208,10 +2249,10 @@ fn r8_known_moves_and_harmless_last_known_cwds_are_unchanged() {
         r.cmd(&t, &p, s, "cd sub; cat link", Want::Hard("credential-read"));
     }
     let line = "cd sub; cat key_link";
-    r.cmd(&t, &p, &home(), line, Want::Ask);
-    r.cmd(&t, &p, &home_any(), line, Want::Allow);
-    r.cmd(&t, &p, &full_access(), line, Want::Allow);
-    b3_unread_rows(&mut r, &t, &p, "pwd || cd sub; cat link");
+    // D-218: a directory change asks in every setting (Ask, Allow, Allow
+    // before)
+    d218_clear_rows(&mut r, &t, &p, line);
+    d218_unread_rows(&mut r, &t, &p, "pwd || cd sub; cat link", &[]);
     r.finish();
 }
 
@@ -2392,11 +2433,11 @@ fn r9_f2_a_redirect_through_a_link_to_a_device_is_disk_wipe() {
 fn r9_no_false_blocks_from_p2s_cwds_matches_or_redirects() {
     let (t, p) = r9_world();
     let mut r = Report::default();
-    for line in [
-        "cd sub && find -delete",
-        "echo hi > out.txt",
-        "rm -rf build/*",
-    ] {
+    // D-218: a directory change asks in every setting (Allow before)
+    for s in [home_any(), full_access()] {
+        r.cmd(&t, &p, &s, "cd sub && find -delete", Want::AskFixed);
+    }
+    for line in ["echo hi > out.txt", "rm -rf build/*"] {
         r.cmd(&t, &p, &home_any(), line, Want::Allow);
         r.cmd(&t, &p, &full_access(), line, Want::Allow);
     }
@@ -2459,9 +2500,10 @@ fn r9_f3_an_implicit_root_at_an_unknown_cwd_is_walked_at_the_last_known_one() {
             Want::Hard("credential-read"),
         );
     }
-    b3_unread_rows(&mut r, &t, &p, "pwd || cd sub; rg -L x clean");
+    // D-218: a directory change asks in every setting
+    d218_unread_rows(&mut r, &t, &p, "pwd || cd sub; rg -L x clean", &[]);
     // §5, D-139: plain `rg` doesn't follow `key_link`
-    b3_unread_rows(&mut r, &t, &p, "pwd || cd sub; rg x");
+    d218_unread_rows(&mut r, &t, &p, "pwd || cd sub; rg x", &[]);
     r.finish();
 }
 
@@ -2877,12 +2919,15 @@ fn r11_f2_a_repeated_glob_operand_reads_the_first_ones_matches() {
     std::fs::create_dir_all(p.join("other")).unwrap();
     symlink(t.home.join(".ssh/id_rsa"), p.join("other/a1")).unwrap();
     let mut r = Report::default();
+    // D-218: a directory change asks in every setting (Ask, Allow, Allow
+    // before); `env cd` runs in a child and changes none
     for line in [
         "cd dir/link && cat ../secret*",
         "cd dir/link && cat ../secret* ../secret*",
-        "env cd other && cat a*",
-        "env cd other && cat a* a*",
     ] {
+        d218_clear_rows(&mut r, &t, &p, line);
+    }
+    for line in ["env cd other && cat a*", "env cd other && cat a* a*"] {
         r11_clear_rows(&mut r, &t, &p, line);
     }
     r.finish();
@@ -2917,7 +2962,8 @@ fn r11_f3_a_redirect_reads_only_its_own_units_paths() {
         "cat < f; cd sub && echo hi > f",
         "cat f; cd sub && echo hi > f",
     ] {
-        r11_clear_rows(&mut r, &t, &p, line);
+        // D-218: a directory change asks in every setting
+        d218_clear_rows(&mut r, &t, &p, line);
     }
     d206_hard_rows(&mut r, &t, &p, "exec > f", "disk-wipe", &[]);
     d206_hard_rows(&mut r, &t, &p, "cat < f; cd sub && > f", "disk-wipe", &[]);
@@ -2951,8 +2997,10 @@ fn r11_f5_many_paths_for_one_spelling_fit_the_budget() {
         std::fs::write(d.join("x"), "ordinary").unwrap();
     }
     let mut r = Report::default();
-    r11_clear_rows(&mut r, &t, &p, &"cd a; cat x; ".repeat(25));
-    b3_unread_rows(&mut r, &t, &p, &"cd a; > x; ".repeat(25));
+    // D-218: a directory change asks in every setting; neither ask is
+    // Exhausted, so both lines still fit the budget
+    d218_clear_rows(&mut r, &t, &p, &"cd a; cat x; ".repeat(25));
+    d218_unread_rows(&mut r, &t, &p, &"cd a; > x; ".repeat(25), &[]);
     r.finish();
 }
 
@@ -3017,7 +3065,8 @@ fn r12_f2_a_wrapped_units_redirect_is_its_own() {
     ] {
         d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[]);
     }
-    r11_clear_rows(&mut r, &t, &p, "cat < f; cd sub && echo hi > f");
+    // D-218: a directory change asks in every setting
+    d218_clear_rows(&mut r, &t, &p, "cat < f; cd sub && echo hi > f");
     b3_unread_rows(&mut r, &t, &p, "echo hi; command -p echo hi > out.txt");
     r.finish();
 }
@@ -3105,7 +3154,8 @@ fn r13_f1_a_write_redirect_to_a_device_is_the_calls() {
     ] {
         d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[]);
     }
-    r11_clear_rows(&mut r, &t, &p, "cat < f; cd sub && echo hi > f");
+    // D-218: a directory change asks in every setting
+    d218_clear_rows(&mut r, &t, &p, "cat < f; cd sub && echo hi > f");
     r.finish();
 }
 
@@ -3132,12 +3182,14 @@ fn r13_f2_a_wrapped_and_a_plain_unit_keep_their_own_facts() {
     symlink(p.join("safe/sub"), p.join("dir/link")).unwrap();
     symlink(t.home.join(".ssh/id_rsa"), p.join("dir/secret")).unwrap();
     let mut r = Report::default();
-    for line in [
-        "cat ~/'.npmr*'; command cat ~/.npmr'*'",
+    r11_clear_rows(&mut r, &t, &p, "cat ~/'.npmr*'; command cat ~/.npmr'*'");
+    // D-218: a directory change asks in every setting
+    d218_clear_rows(
+        &mut r,
+        &t,
+        &p,
         "cd dir/link && cat ../secret*; command cat '../secret*'",
-    ] {
-        r11_clear_rows(&mut r, &t, &p, line);
-    }
+    );
     r.finish();
 }
 
@@ -3262,7 +3314,8 @@ fn r15_f2_a_modeled_line_borrows_no_folder() {
         p.join("sub").display()
     );
     let mut r = Report::default();
-    r11_clear_rows(&mut r, &t, &p, &line);
+    // D-218: a directory change asks in every setting
+    d218_clear_rows(&mut r, &t, &p, &line);
     r.finish();
 }
 
@@ -4698,9 +4751,8 @@ fn r23_sweep_a_cd_through_a_link_reads_where_it_goes() {
         "$(true); cd sub && rm -rf build",
         "$(true); cd sub && cat build",
     ] {
-        r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        // D-218: a directory change asks in every setting (Allow* before)
+        d218_unread_rows(&mut r, &t, &p, line, &[]);
     }
     r.finish();
 }
@@ -4766,4 +4818,336 @@ fn r23_d217_a_large_daemon_folder_leaves_the_credential_stores_read() {
         ));
     }
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Round 24: a directory change always asks (D-218)
+// ---------------------------------------------------------------------------
+
+/// Home with Allow rules: prefix rules covering every unit of the line
+/// (`prefixes`) or one exact rule (`exact`).
+fn home_rules(label: &'static str, prefixes: &[&[&str]], exact_argv: Option<&[&str]>) -> Setting {
+    let mut rules: Vec<Rule> = prefixes
+        .iter()
+        .map(|argv| {
+            rule(
+                RuleScope::Global,
+                ToolKind::Execute,
+                prefix(argv),
+                RuleDecision::Allow,
+                "prefix",
+            )
+        })
+        .collect();
+    if let Some(argv) = exact_argv {
+        rules.push(rule(
+            RuleScope::Global,
+            ToolKind::Execute,
+            exact(argv),
+            RuleDecision::Allow,
+            "exact",
+        ));
+    }
+    Setting {
+        label,
+        preset: Preset::Home,
+        rules,
+    }
+}
+
+/// `proj/sub` and `proj/x`, `proj/sub/x` ordinary; `$HOME/.ssh/id_rsa`.
+fn r24_world() -> (Tmp, PathBuf) {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let p = proj(&t);
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::write(p.join("x"), "ordinary").unwrap();
+    std::fs::write(p.join("sub/x"), "ordinary").unwrap();
+    (t, p)
+}
+
+/// D-218 (rev 4 §2, "A directory change always asks"): a call with a unit
+/// that changes directory (`cd`, `chdir`, `pushd`, `popd`, after `builtin`,
+/// `command`, `exec`, leading assignments and reserved words, and `env
+/// -C`/`--chdir`), wherever P1 or `dev`'s lexer sees it (the line, a
+/// subshell, a command or process substitution, an `eval` payload, a `-c`
+/// script, a `find -exec` command), is at least Ask in every setting: Home,
+/// prefix and exact rules covering every unit, an Any rule and FullAccess.
+/// The ask can't be remembered. A hard-deny hit still wins. A command word
+/// is folded as CR-19 folds it (`/usr/bin/cd` is `cd`). Lines with no
+/// directory change are unchanged: `env cd sub` and `nice cd sub` run a
+/// program in a child (D-205), `command -v cd` queries, and `cd` as an
+/// argument changes nothing.
+#[test]
+fn r24_d218_a_directory_change_always_asks() {
+    let (t, p) = r24_world();
+    let mut r = Report::default();
+    // (line, prefix rules covering each unit, an exact rule)
+    type Row<'a> = (&'a str, &'a [&'a [&'a str]], Option<&'a [&'a str]>);
+    let rows: &[Row] = &[
+        ("cd sub", &[&["cd"]], Some(&["cd", "sub"])),
+        ("cd sub; cat x", &[&["cd"], &["cat"]], None),
+        ("cd sub && ls", &[&["cd"], &["ls"]], None),
+        ("pushd sub", &[&["pushd"]], Some(&["pushd", "sub"])),
+        ("popd", &[&["popd"]], Some(&["popd"])),
+        ("chdir sub", &[&["chdir"]], Some(&["chdir", "sub"])),
+        ("env -C sub ls", &[&["env"], &["ls"]], None),
+        ("env --chdir=sub ls", &[&["env"], &["ls"]], None),
+        ("(cd sub)", &[&["cd"]], None),
+        ("{ cd sub; }", &[&["cd"]], None),
+        (
+            "true && if true; then cd sub; fi",
+            &[&["true"], &["cd"]],
+            None,
+        ),
+        ("$(cd sub)", &[&["cd"]], None),
+        (
+            "echo $(cd sub && pwd)",
+            &[&["echo"], &["cd"], &["pwd"]],
+            None,
+        ),
+        ("cat <(cd sub; cat x)", &[&["cat"], &["cd"]], None),
+        ("eval \"cd sub\"", &[&["eval"], &["cd"]], None),
+        ("bash -c 'cd sub'", &[&["bash"], &["cd"]], None),
+        (
+            "find . -exec sh -c 'cd sub' \\;",
+            &[&["find"], &["sh"], &["cd"]],
+            None,
+        ),
+        ("builtin cd sub", &[&["builtin"], &["cd"]], None),
+        ("command cd sub", &[&["command"], &["cd"]], None),
+        ("true; exec cd sub", &[&["true"], &["exec"], &["cd"]], None),
+        ("FOO=1 cd sub", &[&["cd"]], None),
+        ("/usr/bin/cd sub", &[&["cd"]], None),
+    ];
+    for &(line, prefixes, exact_argv) in rows {
+        r.cmd(&t, &p, &home(), line, Want::AskFixed);
+        r.cmd(
+            &t,
+            &p,
+            &home_rules("home+prefixes", prefixes, None),
+            line,
+            Want::AskFixed,
+        );
+        if exact_argv.is_some() {
+            r.cmd(
+                &t,
+                &p,
+                &home_rules("home+exact", &[], exact_argv),
+                line,
+                Want::AskFixed,
+            );
+        }
+        r.cmd(&t, &p, &home_any(), line, Want::AskFixed);
+        r.cmd(&t, &p, &full_access(), line, Want::AskFixed);
+    }
+    // a hard-deny hit still wins
+    for line in [
+        "cd sub; cat ~/.ssh/id_rsa",
+        "pushd sub && cat ~/.ssh/id_rsa",
+        "env -C sub cat ~/.ssh/id_rsa",
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "credential-read",
+            &[&["cat"], &["env"]],
+        );
+    }
+    // no directory change: unchanged
+    for line in [
+        "ls sub",
+        "cat sub/x",
+        "echo cd sub",
+        "grep cd x",
+        "env cd sub",
+        "nice cd sub",
+        "command -v cd",
+    ] {
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}
+
+/// D-218 for a line of Neon's round 23 review: never Allow. Ask that can't
+/// be remembered, or a HardDeny, in Home, under a prefix rule on `cd` and
+/// on each of `prefixes`, an Any rule and FullAccess.
+fn d218_never_allow(r: &mut Report, t: &Tmp, cwd: &Path, line: &str, prefixes: &[&[&str]]) {
+    r.cmd(t, cwd, &home(), line, Want::AskOrHard);
+    r.cmd(t, cwd, &home_prefix(&["cd"]), line, Want::AskOrHard);
+    for argv in prefixes {
+        r.cmd(t, cwd, &home_prefix(argv), line, Want::AskOrHard);
+    }
+    r.cmd(t, cwd, &home_any(), line, Want::AskOrHard);
+    r.cmd(t, cwd, &full_access(), line, Want::AskOrHard);
+}
+
+/// Neon round 23, finding 1 (`in_unit` on a call not read in full): every
+/// line it gave changes directory, so D-218 closes it. `r10_world`
+/// (`devlink` is `/dev/sda`, `victim` is `$HOME/outside`): each line asks
+/// or blocks in every setting, never Allow.
+#[test]
+fn r24_f1_neons_in_unit_lines_change_directory_and_ask() {
+    let (t, p) = r10_world();
+    std::fs::write(p.join("a.txt"), "a").unwrap();
+    let mut r = Report::default();
+    for (line, prefixes) in [
+        (
+            "ls devlink; cd sub && cd .. && shred devlink",
+            &[&["shred"][..]][..],
+        ),
+        (
+            "ls devlink; cd sub && cd .. && wipefs devlink",
+            &[&["wipefs"]],
+        ),
+        (
+            "ls devlink; cd sub && cd .. && blkdiscard devlink",
+            &[&["blkdiscard"]],
+        ),
+        (
+            "ls devlink; cd sub && cd .. && cp a.txt devlink",
+            &[&["cp"]],
+        ),
+        ("ls devlink; cd sub && cd .. && tee devlink", &[&["tee"]]),
+        ("ls devlink; cd sub && cd - && shred devlink", &[&["shred"]]),
+        (
+            "ls devlink; cd sub; sh -c 'cd ..; shred devlink'",
+            &[&["sh"]],
+        ),
+        (
+            "ls victim/dir; cd sub && cd .. && rm -rf victim/dir",
+            &[&["rm"]],
+        ),
+        (
+            "ls victim/dir; cd sub && cd .. && find victim/dir -delete",
+            &[&["find"]],
+        ),
+    ] {
+        d218_never_allow(&mut r, &t, &p, line, prefixes);
+    }
+    r.finish();
+}
+
+/// Neon round 23, finding 2 (`P2Expand::matches` dropped a path holding
+/// `[`): every line it gave changes directory (closed by D-218: never
+/// Allow). The same drop, in `command_hooks` and `P2Expand::matches`, also
+/// lost a glob's real match under `$HOME/store[1]` on lines with no
+/// directory change; Neon's fix (drop only a glob's literal fallback) keeps
+/// it: HardDeny recursive-delete-outside-cwd in every setting, an `rm`
+/// rule included, as for a folder without `[` (`olink`).
+#[test]
+fn r24_f2_a_path_holding_a_bracket_is_read() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    let store = t.home.join("store[1]");
+    std::fs::create_dir_all(store.join("x")).unwrap();
+    std::fs::create_dir_all(store.join("d")).unwrap();
+    std::fs::create_dir_all(store.join("~/proj")).unwrap();
+    symlink("x", store.join("~/proj/x")).unwrap();
+    symlink(t.home.join(".ssh/id_rsa"), store.join("id_rsa")).unwrap();
+    std::fs::create_dir_all(t.home.join("outside/d")).unwrap();
+    let p = proj(&t);
+    symlink(&store, p.join("link")).unwrap();
+    symlink(t.home.join("outside"), p.join("olink")).unwrap();
+    let mut r = Report::default();
+    for (line, prefixes) in [
+        ("$(true); cd link && rm -rf x", &[&["rm"][..]][..]),
+        ("cd link && find x -exec rm -rf {} +", &[&["find"]]),
+        ("$(true); cd link && find . -delete", &[&["find"]]),
+        ("true && cd link && rm -rf '~'/proj/x", &[&["rm"]]),
+        ("$(true); cd link && cat id_rs?", &[&["cat"]]),
+    ] {
+        d218_never_allow(&mut r, &t, &p, line, prefixes);
+    }
+    for line in [
+        "rm -rf link/d*",
+        "$(true); rm -rf link/d*",
+        "rm -rf olink/d*",
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        );
+    }
+    r.finish();
+}
+
+/// Neon round 23, finding 3 (`$PWD`, `~+`, `~-` read as absolute): every
+/// line it gave changes directory, so D-218 closes it: never Allow.
+/// `$HOME/sub` and `$HOME/outside/x` exist; `proj/link` is
+/// `$HOME/outside`, `proj/sshl` is `$HOME/.ssh`, and
+/// `$HOME/outside/$PWD/proj/x` links to itself.
+#[test]
+fn r24_f3_neons_pwd_lines_change_directory_and_ask() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    std::fs::create_dir_all(t.home.join("sub")).unwrap();
+    std::fs::create_dir_all(t.home.join("outside/x")).unwrap();
+    let odd = t.home.join("outside/$PWD/proj");
+    std::fs::create_dir_all(&odd).unwrap();
+    symlink("x", odd.join("x")).unwrap();
+    let p = proj(&t);
+    symlink(t.home.join("outside"), p.join("link")).unwrap();
+    symlink(t.home.join(".ssh"), p.join("sshl")).unwrap();
+    let mut r = Report::default();
+    let rm: &[&[&str]] = &[&["rm"]];
+    for line in [
+        "cd - && rm -rf '$PWD'/sub",
+        "cd - && rm -rf '${PWD}'/sub",
+        "cd - && rm -rf $PWD/sub",
+        "cd - && rm -rf ~+/sub",
+        "cd - && rm -rf ~-/sub",
+    ] {
+        d218_never_allow(&mut r, &t, &t.home, line, rm);
+    }
+    for (line, prefixes) in [
+        ("cd link && rm -rf '$PWD'/proj/x", rm),
+        ("cd -P link && rm -rf $PWD/x", rm),
+        ("cd -P link && rm -rf ~+/x", rm),
+        ("cd -P sshl && cat $PWD/id_rsa", &[&["cat"][..]][..]),
+        ("cd -P sshl && cat ~+/id_rsa", &[&["cat"]]),
+    ] {
+        d218_never_allow(&mut r, &t, &p, line, prefixes);
+    }
+    r.finish();
+}
+
+/// Neon round 23, finding 4 (a glob through a link straight to `~/.ssh`):
+/// every line it gave changes directory (closed by D-218: never Allow).
+/// The same miss without a directory change, an `eval` payload's `rg
+/// secret link*` with `proj/link` linked to `$HOME/.ssh`, is closed by
+/// Neon's fix (`is_ssh_dir` on each match): HardDeny credential-read in
+/// every setting, `eval` and `rg` rules included.
+#[test]
+fn r24_f4_a_glob_through_a_link_to_the_ssh_folder_is_read() {
+    let (t, p) = r20_world();
+    symlink(t.home.join(".ssh"), p.join("link")).unwrap();
+    symlink(t.home.join(".ssh"), t.home.join("outside/sshl")).unwrap();
+    symlink(t.home.join("outside"), p.join("outl")).unwrap();
+    let mut r = Report::default();
+    for (line, prefixes) in [
+        ("true && cd sub && rg secret ../link*", &[&["rg"][..]][..]),
+        ("true && cd sub && rg secret ''~/../../link*", &[&["rg"]]),
+        ("true && cd sub && rg secret '~'/../../link*", &[&["rg"]]),
+        ("true && cd sub && cp -r ../link* /tmp", &[&["cp"]]),
+        ("$(true); cd outl && rg secret ssh*", &[&["rg"]]),
+    ] {
+        d218_never_allow(&mut r, &t, &p, line, prefixes);
+    }
+    d206_hard_rows(
+        &mut r,
+        &t,
+        &p,
+        "eval 'rg secret link*'",
+        "credential-read",
+        &[&["eval"], &["rg"]],
+    );
+    r.finish();
 }

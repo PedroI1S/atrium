@@ -39,6 +39,13 @@ impl CwdState {
             CwdState::Known(v) | CwdState::Unknown(v) => v.iter().collect(),
         }
     }
+    /// The candidates in place, with no allocation (§8; Neon round 23,
+    /// finding 5).
+    pub(super) fn as_slice(&self) -> &[PathBuf] {
+        match self {
+            CwdState::Known(v) | CwdState::Unknown(v) => v,
+        }
+    }
     pub(super) fn is_unknown(&self) -> bool {
         matches!(self, CwdState::Unknown(_))
     }

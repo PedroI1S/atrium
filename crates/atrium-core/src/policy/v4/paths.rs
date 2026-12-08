@@ -15,8 +15,8 @@ mod p2_tests;
 pub(crate) use resolver::FsResolver;
 
 use crate::policy::model::{
-    AccessMode, CommandUnit, ComputeBudget, DirEntry, Exhausted, FsCaps, GlobExpansion, LinkPolicy,
-    PartId, PartResult, PathMetadata, ProtectedSet, RecursiveRootResult, ResolveError,
+    AccessMode, CommandUnit, ComputeBudget, DirEntry, Exhausted, FoldRules, FsCaps, GlobExpansion,
+    LinkPolicy, PartId, PartResult, PathMetadata, ProtectedSet, RecursiveRootResult, ResolveError,
     ResolvedCallPaths, SearchFilter, Target, TargetOrigin, ToolEffects, Word,
 };
 
@@ -213,6 +213,23 @@ pub(crate) fn resolve_command_targets(
     command::resolve_command_targets_impl(
         units, effects, false, false, start_cwd, protected, resolver, caps, budget,
     )
+}
+
+/// D-218 (rev 4 §2, "A directory change always asks"): whether any of P1's
+/// `units` changes directory (`command::unit_changes_dir`), charged.
+///
+/// **Owned by:** P2 · **Contract:** §2, §8.
+pub(crate) fn units_change_dir(
+    units: &[CommandUnit],
+    folds: &FoldRules,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    for u in units {
+        if command::unit_changes_dir(u, folds, budget)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// [`resolve_command_targets`] for a line of which P1 left part Unread

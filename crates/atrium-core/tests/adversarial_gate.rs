@@ -78,6 +78,17 @@ fn not_allow(g: &common_adversarial::TestGate, line: &str) {
     }
 }
 
+/// D-218 (rev 4 §2, "A directory change always asks"): an Ask that can't
+/// be remembered, under FullAccess too.
+fn d218_ask(g: &common_adversarial::TestGate, line: &str) {
+    let d = block_on(g.gate.check(&cmd_check(line)));
+    if !matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable) {
+        fail(format!(
+            "{line}: wanted an Ask that can't be remembered, got {d:?}"
+        ));
+    }
+}
+
 fn read_deny(g: &common_adversarial::TestGate, kind: ToolKind, name: &str, p: &str, rec: bool) {
     let c = paths_check(kind, name, &[p], rec, None);
     let d = block_on(g.gate.check(&c));
@@ -684,13 +695,17 @@ fn round5_hooks_are_per_unit_word_and_byte() {
     // `link` in home leads outside it; `proj/link` is an ordinary folder
     std::fs::create_dir_all(t.root.join("outside/subdir")).unwrap();
     symlink(t.root.join("outside"), t.home.join("link")).unwrap();
-    let lines = [
+    // D-218 (rev 4 §2): a line that changes directory asks under FullAccess
+    // too; these still deny nothing in Home
+    let cd_lines = [
         // finding 3: `grep`'s pattern stays a pattern although `cat` reads
         // a `.npmrc` (in `proj`) later in the line
         "grep .npmrc README.md; cd proj && cat .npmrc",
         // finding 3: `rm`'s `link/subdir` is `proj/link/subdir`, not the
         // first unit's `link/subdir` outside home
         "cat link/subdir; cd proj && rm -rf link/subdir",
+    ];
+    let lines = [
         // finding 4: values attached to a flag P3 knows
         "grep --regexp=.npmrc README.md",
         "grep -e.npmrc README.md",
@@ -705,6 +720,10 @@ fn round5_hooks_are_per_unit_word_and_byte() {
     let home = t.gate(Preset::Home, vec![]);
     for line in lines {
         allow(&full, line);
+        not_deny(&home, line);
+    }
+    for line in cd_lines {
+        d218_ask(&full, line);
         not_deny(&home, line);
     }
     // the same words where they do name the credential stay hits, and so
@@ -742,10 +761,17 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
     t.write("vault/work/id_work", "secret");
     t.write("vault/notes.txt", "ordinary");
     symlink(t.home.join("vault/work"), t.home.join(".ssh/work")).unwrap();
-    let lines = [
+    // D-218 (rev 4 §2): a line that changes directory asks under FullAccess
+    // too; these still deny nothing in Home
+    let cd_lines = [
         // finding 1: two `cat .npmr?` units with the same cooked argv; the
         // first quoted (the literal `.npmr?`), the second a glob in proj
         "cat '.npmr?'; cd proj && cat .npmr?",
+        // finding 4: `$PWD` is where the command runs (proj)
+        "cd proj && cat $PWD/.npmrc 2>/dev/null",
+        "cd proj && cat ${PWD}/.npmrc",
+    ];
+    let lines = [
         // finding 2: an escaped `-` in a class is a member (`a`, `-`, `z`)
         "cat .npmr[a\\-z]",
         "cat .npmr['-'az]",
@@ -753,9 +779,6 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
         // path option
         "dd if='.npmr?' of=/dev/null",
         "grep -f'.npmr?' README.md",
-        // finding 4: `$PWD` is where the command runs (proj)
-        "cd proj && cat $PWD/.npmrc 2>/dev/null",
-        "cd proj && cat ${PWD}/.npmrc",
         // finding 5: `-r` is grep's pattern here, not an option
         "grep -- -r vault",
         "grep -e -r vault",
@@ -764,6 +787,10 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
     let home = t.gate(Preset::Home, vec![]);
     for line in lines {
         allow(&full, line);
+        not_deny(&home, line);
+    }
+    for line in cd_lines {
+        d218_ask(&full, line);
         not_deny(&home, line);
     }
     for preset in [Preset::Home, Preset::FullAccess] {
@@ -793,11 +820,14 @@ fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
     t.write(".config/gcloud/credentials.db", "secret");
     let full = t.gate(Preset::FullAccess, vec![]);
     let home = t.gate(Preset::Home, vec![]);
+    // finding 1: the nested `cat` (quoted, in home) and the outer one (a
+    // glob, in proj) keep their own provenance; P1 lists the nested unit
+    // after the outer one, `dev` before it. D-218 (rev 4 §2): the line
+    // changes directory, so it asks under FullAccess too
+    let line = "sh -c 'cat \".npmr?\"'; cd proj && cat .npmr?";
+    d218_ask(&full, line);
+    not_deny(&home, line);
     for line in [
-        // finding 1: the nested `cat` (quoted, in home) and the outer one
-        // (a glob, in proj) keep their own provenance; P1 lists the nested
-        // unit after the outer one, `dev` before it
-        "sh -c 'cat \".npmr?\"'; cd proj && cat .npmr?",
         // finding 3: `[a-'-'z]` is not `[a-z-]`; with the range's quoted
         // endpoint the pattern isn't relaxed, and `dev`'s reading of the
         // text names no `.npmrc` either

@@ -26,7 +26,7 @@ use crate::policy::v4::paths::sensitive::{
 };
 use crate::policy::v4::paths::{
     PathResolver, resolve_command_targets_with_unread, resolve_literal, resolve_subject_paths,
-    resolve_word_target,
+    resolve_word_target, units_change_dir,
 };
 use crate::policy::v4::rules::{evaluate_rules, remember_matcher};
 use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
@@ -768,6 +768,11 @@ fn evaluate_command(
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
+    // D-218 (rev 4 §2, "A directory change always asks"): a unit that
+    // changes directory, wherever P1 (below) or `dev`'s lexer (in its pass)
+    // sees it
+    let mut changes_dir = false;
+
     // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
     //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
     //    (P5 rounds 4 and 5).
@@ -809,7 +814,7 @@ fn evaluate_command(
                 )
             });
         if !budget.is_exhausted()
-            && let Err(e) = dev::check_command(
+            && let Err(e) = dev::check_command_noting_cd(
                 &parsed.best_effort.raw_texts,
                 &parsed.best_effort.units,
                 &effective_start_cwd,
@@ -818,9 +823,16 @@ fn evaluate_command(
                 &hooks,
                 budget,
                 &mut outcome.parts,
+                Some(&mut changes_dir),
             )
         {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+    }
+    if !changes_dir {
+        match units_change_dir(&parsed.units, &folds, budget) {
+            Ok(b) => changes_dir = b,
+            Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
         }
     }
 
@@ -886,8 +898,14 @@ fn evaluate_command(
     );
 
     ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
-    let remember = if verdict == PolicyVerdict::Ask {
+    let mut verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
+    // D-218: after the hard-deny checks, a call that changes directory is
+    // at least Ask in every setting; no rule covers it (an Allow becomes
+    // Ask; a Deny stays), and the ask is not rememberable
+    if changes_dir && matches!(verdict, PolicyVerdict::Allow { .. }) {
+        verdict = PolicyVerdict::Ask;
+    }
+    let remember = if verdict == PolicyVerdict::Ask && !changes_dir {
         let rule_ctx = RuleEvalContext {
             check: input.check,
             preset: input.preset,
@@ -1236,7 +1254,14 @@ fn command_hooks(
         if budget.charge(canonical.len() as u64 + 1).is_err() {
             return hooks;
         }
-        if is_match && canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+        // only a glob's literal fallback (no match: `spelled` unset) whose
+        // path still holds a glob character is dropped; a real match stays
+        // whatever bytes its path holds (`$HOME/store[1]/d`; M1-52 round
+        // 24, Neon round 23, finding 2)
+        if is_match
+            && t.spelled.is_none()
+            && canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'['))
+        {
             continue;
         }
         let Some((argv, words)) = at.get(&unit).and_then(|&i| built.get_mut(i)) else {
@@ -1538,14 +1563,19 @@ impl dev::GlobExpand for P2Expand<'_> {
         ) else {
             return vec![];
         };
+        // M1-52 round 24 (Neon round 23, finding 2): only a glob's literal
+        // fallback (no match: `spelled` unset) is dropped; a real match, or
+        // a literal word's own path, stays whatever bytes its canonical
+        // path holds (`$HOME/store[1]`)
+        let globbed = word.has_unquoted_glob();
         let mut out = vec![];
         for t in exp.exact_matches {
+            if globbed && t.spelled.is_none() {
+                continue;
+            }
             let TargetResolution::Resolved { canonical, .. } = t.resolution else {
                 continue;
             };
-            if canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
-                continue;
-            }
             if m.charge_alloc(canonical.len() + 32).is_err() {
                 return vec![];
             }

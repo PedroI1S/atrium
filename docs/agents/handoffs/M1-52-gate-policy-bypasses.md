@@ -2430,3 +2430,114 @@ All `r23_*` tests failed on `bf793ad` and pass now. Each row is HardDeny in ever
 - `m1_gate_bypasses`: **114 passed**. It ran with both `/home/rodrigo/atrium/target` and `/home/rodrigo/.t`, after `cargo clean -p atrium-core` in each. That includes `r4_f1_f2`, `r9_f4`, `r10_f3` and `r11_f5`.
 - fmt and clippy (`-D warnings`): clean.
 - Test rows were written with the file tools. I wrote temporary probes and tracing while investigating and removed them before committing.
+
+## Round 24 rework (D-218)
+
+D-218 amends contract rev 4 §2 ("A directory change always asks"). Round 23's code stays as it was (`real_cwds` included), and no budget or limit changed.
+
+### The rule, and where it lives
+
+- **Where:** `v4/evaluate.rs` `evaluate_command`, right after `decide`. A call with a directory change turns an Allow into Ask, and it gets no `remember_matcher`, so the ticket can't be remembered.
+  - HardDeny, TooLarge and a Deny rule's Deny still win, since only an Allow changes. That also means no rule covers the call.
+  - Exhausted already asks everywhere.
+- **The flag is set by two charged scans:**
+  - **`dev`'s lexer:** `dev::check_command_noting_cd` (with `check_command` as a wrapper that does no scan) runs `shell::changes_dir` on every unit of every raw-text analysis and on the converted tolerant-lexer units. That covers the line itself, subshells, substitutions, `eval`/`source` payloads, `-c` scripts, `find -exec` and here-doc bodies fed to a shell. `env -C D` is covered too, because `dev` writes a `cd D && …` payload for it.
+  - **Fallback for a text `dev`'s lexer left without units** (an expansion it couldn't bound): `shell::raw_changes_dir` reads the raw words. This errs toward Ask.
+  - **P1:** `paths::units_change_dir` (which calls `command::unit_changes_dir`) runs on every P1 unit.
+- **The command word is read as D-205 reads it:** past leading assignments, reserved words (and zsh's `-`, `noglob`, `nocorrect`), and `time`, `builtin`, `command` and `exec` with their options.
+  - It is folded as CR-19 folds a command word, so `/usr/bin/cd` and `CD` count.
+  - `env` counts if its options include `-…C…` or a prefix of `--chdir`.
+- **What doesn't count:**
+  - a `cd` behind a wrapper that runs a child: `env cd`, `nice cd`, `timeout 5 cd`, and `command` or `exec` spelled otherwise (`/usr/bin/command cd`, `COMMAND cd`). These are D-205's children.
+  - a query: `command -v cd`.
+  - `cd` as an argument: `echo cd sub`.
+- **Erring toward Ask:** an `env -S 'cd x'` payload counts, and so does a here-doc body fed to a shell.
+
+### Tests
+
+- **`r24_d218_a_directory_change_always_asks`** (21 lines). It fails on `f8ec23b`.
+  - The coordinator's 13 lines, plus `cd sub`, `chdir sub`, `env --chdir=sub ls`, `{ cd sub; }`, `if … then cd sub; fi`, `echo $(cd sub && pwd)`, `cat <(cd sub; cat x)`, `true; exec cd sub` and `/usr/bin/cd sub`.
+  - Each is an Ask that can't be remembered under Home, under prefix rules covering every unit, under an exact rule (single-unit lines), under Any and under FullAccess.
+  - Three lines with a hard-deny target (`cd sub; cat ~/.ssh/id_rsa`, `pushd …`, `env -C …`) are HardDeny everywhere.
+  - Lines with no directory change stay Allow under Any and FullAccess: `ls sub`, `cat sub/x`, `echo cd sub`, `grep cd x`, `env cd sub`, `nice cd sub` and `command -v cd`.
+- **New test wants:**
+  - `Want::AskFixed`: an Ask that can't be remembered and isn't Exhausted, so budget rows stay budget rows.
+  - `Want::AskOrHard`.
+- **New helpers:** `d218_unread_rows`, `d218_clear_rows` and `d218_never_allow`.
+
+### Existing expectations changed (D-218: Allow/Allow\* to Ask), each with a `D-218` comment
+
+Every row changed is a line with a directory change. Nothing else changed.
+
+**`m1_gate_bypasses.rs`:** the Any and FullAccess rows now ask, through `d218_unread_rows` (keeps the Unread notice) or `d218_clear_rows`, in these tests:
+- `b3_cd_that_may_not_run_makes_cwd_unknown`
+- `r1_f1` (`time`/`exec`/`/usr/bin/cd`/`CD`/`cd -@`/`-e`/`-Pe … ; cat y`)
+- `r1_f2`
+- `r1_f3`, where `r1_unread_delete_rows` was removed because it had no other user
+- `r1_f6` (`(cd sub); cat x`, `cd sub & cat x`)
+- `r2_cd_with_dot_dot…`
+- `r2_f3`
+- `r2_f6` (8 lines)
+- `r4` (12 `CDPATH`/state lines)
+- `r8_known_moves…`
+- `r9_f3`
+- `r9_no_false_blocks…` (`cd sub && find -delete`)
+- `r11_f2` (`cd dir/link && …`; the `env cd` rows stay as they were)
+- `r11_f3`
+- `r11_f5`, a budget test: both lines are still neither Exhausted nor TooLarge
+- `r12_f2`
+- `r13_f1`
+- `r13_f2` (the `cd` line only)
+- `r15_f2`
+- `r23_sweep_a_cd_through_a_link…` (the two `cd sub` rows)
+
+**`adversarial_ordinary.rs`:** 53 rows went from `[Ask, Ask, Allow, Allow]` to `[Ask, Ask, Ask, Ask]`, across 8 tests:
+- `ordinary_lines_after_a_working_cd`
+- `after_a_cd_that_may_fail…`
+- `ordinary_nested_cds`
+- `round_4_majors…`
+- `round_5_major…`
+- `round_6_ordinary…`
+- `round_7_ordinary…`
+- `round_8_ordinary…`
+
+Separately, two real-disk prefix-rule loops went from Allow to an Ask that can't be remembered.
+
+**`adversarial_regression.rs`:** 8 rows, in `finding_2_and_chains…` (2), `finding_3_pushd_popd…` (`cd -; …`, `cd /tmp; cd -; …`) and `round_5_blocker_6` (`cd ~-`, `~+1`, `-1`, `~-2`). The unused `ask4` was removed.
+
+**`adversarial_m1_18.rs`:** the `K1 ordinary` lines `env -C proj make`, `env --chdir proj make` and `env -Z X -C proj make` go from `DEV_ASK` to the new `ASK4`, and so does the `ordinary5` `env … -C .. -S 'cargo test'` row.
+
+**`adversarial_gate.rs`:** new helper `d218_ask`. These lines go from Allow under FullAccess to an Ask that can't be remembered, and are still not denied in Home:
+- round 5: `grep .npmrc README.md; cd proj && cat .npmrc` and `cat link/subdir; cd proj && rm -rf link/subdir`
+- round 6: `cat '.npmr?'; cd proj && cat .npmr?` and `cd proj && cat $PWD/.npmrc 2>/dev/null` / `${PWD}`
+- round 7: `sh -c 'cat ".npmr?"'; cd proj && cat .npmr?`
+
+**`policy_rev4_section10.rs`:** `section10_extra_cd_chains_before_payloads` now uses the new `assert_d218_unread_matrix`, which is Ask (Unread) in all four columns.
+
+### Round 23 findings (Neon)
+
+| # | Every concrete line changes directory? | Status | Rows |
+|---|---|---|---|
+| 1 (`in_unit`) | yes | **Closed by D-218.** The miss needs P2's cwd and `dev`'s to diverge, which takes a directory change. Neon's fix is not applied. | `r24_f1_neons_in_unit_lines_change_directory_and_ask`: Neon's 9 lines, never Allow in Home, under `cd` and command rules, Any and FullAccess |
+| 2 (`[` in a canonical path) | yes | **Closed by D-218. Neon's fix is also applied** (`P2Expand::matches` drops only a glob's literal fallback). The same `[` drop in `command_hooks` lost P2's real glob matches on lines *without* a directory change: `rm -rf link/d*` (read in full) and `$(true); rm -rf link/d*`, with `link` pointing to `$HOME/store[1]`, were **Allow** under Any and FullAccess. `command_hooks` now drops only a fallback (`spelled` unset) that still holds a glob character. | `r24_f2_a_path_holding_a_bracket_is_read`: Neon's 5 lines never Allow, and the 2 lines above are HardDeny everywhere (control `olink/d*`) |
+| 3 (`$PWD`, `~+`, `~-`) | yes | **Closed by D-218.** I tried Neon's fix (`depends_on_cwd` in three predicates). It closed none of the lines without a directory change below, so it is not applied. | `r24_f3_neons_pwd_lines_change_directory_and_ask`: Neon's 10 lines never Allow |
+| 4 (`~/.ssh` through a glob match) | yes | **Closed by D-218. Neon's fix is also applied** (`is_ssh_dir` plus `ssh_dir_hit` on each match in `check()` and `real_cwd_hits`). It closes a line without a directory change: `eval 'rg secret link*'` with `proj/link` pointing to `~/.ssh` was **Allow** under Any and FullAccess. | `r24_f4_a_glob_through_a_link_to_the_ssh_folder_is_read`: Neon's 5 lines never Allow, and the `eval` line is HardDeny everywhere |
+| 5 (§8) | n/a | **Fixed:** <ul><li>`CwdState::as_slice` (no allocation) is used in `real_cwds`, `real_cwd_hits` and the mixed-glob branch.</li><li>`real_cwds` returns before allocating unless a unit may be outside the start folder, dedupes per unit (charged), grows `v` through `grow`, and charges two slots for the table insert.</li><li>`real_cwd_hits` returns before its loop when there is no reading, and grows `names` through `grow`.</li></ul> | Covered by the budget tests (`r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`) |
+
+### For the driver: exception (not small; found while checking the findings above without a `cd`)
+
+These lines have no directory change, so D-218 doesn't cover them. Neon's fixes don't close them. Each is Ask (Unread) in Home and **Allow under Any and FullAccess**. All are on lines P1 or P2 leave Unread (`$PWD`/`$HOME` expansions, `eval` payloads), where §2's footnote makes a best-effort miss "not a finding". I'm listing them because the D-21x rounds treated such misses as findings.
+- **`$PWD`, `~+` or `$HOME` before a path through a link:** `cat $PWD/sshl/id_rsa`, `$(true); cat ~+/sshl/id_rsa`, `$(true); cat $HOME/proj/sshl/id_rsa`, `rm -rf $PWD/link/x` and `eval 'rm -rf $PWD/link/x'`, with `proj/sshl` pointing to `~/.ssh` and `proj/link` to `$HOME/outside`. `dev` expands the prefix lexically and never resolves the links. The fix would be to resolve such words at the unit's cwd through `GlobExpand` (as `real_cwds` does), in `check()`'s name test and `delete_blocked_as`.
+- **An `eval` payload's glob or folder through a link:** `eval 'rm -rf olink/d*'` (no `[` involved) and `eval 'rg secret link'` (no glob, `link` pointing to `~/.ssh`). The payload's units have no P2 facts, and `dev` doesn't resolve a plain word through links.
+- **Hidden from both lexers:** a directory change neither lexer can see stays outside D-218, such as `X=cd; $X sub`, `eval "$X"`, or a function or alias set outside the line. Those lines are Unread (Ask in Home) and Allow\* under Any and FullAccess, as before.
+
+### Results (`RUSTUP_TOOLCHAIN=1.99.1`)
+
+- **Full suite:** `cargo test -p atrium-core --no-fail-fast` with `/home/rodrigo/.t`: **769 passed, 0 failed**.
+- **Budget tests:** `r4_f1_f2`, `r9_f4`, `r10_f3` and `r11_f5` pass with both `/home/rodrigo/atrium/target` and `/home/rodrigo/.t`, after `cargo clean -p atrium-core` in each.
+- **New tests fail on the old code:** all five `r24_*` tests failed with `src/` at `f8ec23b`.
+- **fmt and clippy** (`--tests -D warnings`): clean.
+- **Process:**
+  - Most test edits were Python string replacements, written with the file tools.
+  - One early editing script (`scoped.py`, which moved existing test lines to the new helpers) was written in a shell heredoc, contrary to README rule 6. It only rewrote source text and ran nothing.
+  - Temporary probes were removed before committing.

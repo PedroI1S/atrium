@@ -129,6 +129,8 @@ const H_PE: [&str; 4] = ["PE", "PE", "PE", "PE"];
 const DEV_ASK: [&str; 4] = ["Ask", "Ask", "Allow", "Allow"];
 /// Read-only in Home, allowed everywhere.
 const ALLOW4: [&str; 4] = ["Allow", "Allow", "Allow", "Allow"];
+/// D-218 (rev 4 §2, "A directory change always asks"): Ask in every setting.
+const ASK4: [&str; 4] = ["Ask", "Ask", "Ask", "Ask"];
 /// CR-12: Home asks; a remembered rule (the `cat` prefix, `Any`) and
 /// FullAccess allow.
 const ASKS_HOME: [&str; 4] = ["Ask", "Allow", "Allow", "Allow"];
@@ -437,8 +439,6 @@ pub fn engine_rows() -> Vec<Row> {
     // ordinary lines keep dev's verdict
     for l in [
         "command -v ls",
-        "env -C proj make",
-        "env --chdir proj make",
         "cwd=proj|$(which env) make test",
         "$(which env) -i PATH=/bin make",
         "xargs -l 5 echo hi",
@@ -450,9 +450,17 @@ pub fn engine_rows() -> Vec<Row> {
         "echo hi | sh",
         "env -Z X make",
         "env --zzz X make",
-        "env -Z X -C proj make",
     ] {
         v.push(row("K1 ordinary", l, DEV_ASK));
+    }
+    // D-218 (rev 4 §2): `env -C`/`--chdir` changes directory, which asks in
+    // every setting (`DEV_ASK` before)
+    for l in [
+        "env -C proj make",
+        "env --chdir proj make",
+        "env -Z X -C proj make",
+    ] {
+        v.push(row("K1 ordinary", l, ASK4));
     }
 
     // ---- K3: shell option values and short long prefixes -------------------
@@ -2776,10 +2784,12 @@ fn fix5_ordinary_lines_keep_devs_verdict() {
             allow,
         ),
     ]);
+    // D-218 (rev 4 §2): `env -C ..` changes directory, which asks in every
+    // setting (`DEV_ASK` before)
     run_rows(&[row(
         "ordinary5",
         "cwd=proj|env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 -C .. -S 'cargo test' --lib",
-        DEV_ASK,
+        ASK4,
     )]);
 }
 
