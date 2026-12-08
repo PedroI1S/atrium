@@ -3270,11 +3270,13 @@ impl Ctx<'_> {
         // checks that split one: `dd`'s `of=`, a writer's flag; round 11,
         // findings 1 and 4). D-212 (round 21, Neon round 20, finding 2): on
         // a line P1 didn't read in full, a word of the unit with this text
-        // never hides P2's paths for it (`of=~/devlink` next to
-        // `~''/devlink`)
+        // never hides P2's paths for a text with a `~` (`of=~/devlink` next
+        // to `~''/devlink`). A text with none has one reading wherever it
+        // is, so the lookup there could add nothing and is skipped (its
+        // scan is the one charged above).
         let in_unit = !call_wide
             || (!t.by_word
-                && !self.literal()
+                && !(self.literal() && word.contains('~'))
                 && self
                     .a
                     .units

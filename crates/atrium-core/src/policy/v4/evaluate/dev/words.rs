@@ -620,7 +620,7 @@ fn words_of(
     m: &mut ComputeBudget,
 ) -> Vec<PathWord> {
     let mut out = vec![];
-    for (w, role, src, tilde) in raw_words_of(unit, m) {
+    for (w, role, src, tilde) in raw_words_of(unit, literal, m) {
         match brace_expand(&w, m) {
             Some(v) => {
                 for e in v {
@@ -680,7 +680,14 @@ fn resolutions(
 }
 
 /// Words inside a `sed`/`awk` script (`w /path`, `print > \"/path\"`).
-fn push_script_tokens(script: &str, role: Role, out: &mut Vec<PathWord>, m: &mut ComputeBudget) {
+/// `literal`: `words_of`'s (a token's `~` is read only with it).
+fn push_script_tokens(
+    script: &str,
+    role: Role,
+    literal: bool,
+    out: &mut Vec<PathWord>,
+    m: &mut ComputeBudget,
+) {
     for tok in script.split_whitespace().take(64) {
         if spent(m, tok.len()) {
             return;
@@ -693,7 +700,7 @@ fn push_script_tokens(script: &str, role: Role, out: &mut Vec<PathWord>, m: &mut
             // a `~` inside a script is no word's first byte, so the tool
             // reading the script may take it literally (round 20; read so
             // only on a line P1 didn't read in full, `words_of`)
-            out.push((own(t, m), role, Src::Other, split_tilde(t, m)));
+            out.push((own(t, m), role, Src::Other, split_tilde(t, literal, m)));
         }
     }
 }
@@ -745,12 +752,17 @@ impl<'t> MarkCursor<'t> {
 /// (`Both`: home, and `./~…`), which only adds. Any `~` in the value marks
 /// it: `words_of` keeps the mark only on a brace branch that starts with
 /// the `~`, after brace expansion (round 21, Neon round 20, finding 3:
-/// `--file={./README.md,~''/…}`). The scan is charged first.
-fn split_tilde(v: &str, m: &mut ComputeBudget) -> Option<TildeLit> {
-    (!spent(m, v.len()) && v.contains('~')).then_some(TildeLit::Both)
+/// `--file={./README.md,~''/…}`). Only with `literal` (`words_of`, D-212),
+/// so a line P1 read in full pays no scan; the scan is charged first. Each
+/// value is scanned once (a flag cluster's suffixes read the word's last
+/// `~` instead, `raw_words_of`), so the cost stays linear.
+fn split_tilde(v: &str, literal: bool, m: &mut ComputeBudget) -> Option<TildeLit> {
+    (literal && !spent(m, v.len()) && v.contains('~')).then_some(TildeLit::Both)
 }
 
-fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
+/// `words_of`'s words of `unit` before brace expansion; `literal` is
+/// `words_of`'s (`split_tilde`).
+fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWord> {
     let mut out = vec![];
     // each mark is passed once by each cursor below (round 19)
     if spent(m, unit.tilde.len().saturating_mul(2)) {
@@ -762,7 +774,12 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(v, m), Role::Read, Src::Other, split_tilde(v, m)));
+        out.push((
+            own(v, m),
+            Role::Read,
+            Src::Other,
+            split_tilde(v, literal, m),
+        ));
     }
     let role = if is_known_writer(&unit.eff, m) {
         Role::Write
@@ -797,9 +814,14 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), role, Src::FromArgv(idx), split_tilde(v, m)));
+                out.push((
+                    own(v, m),
+                    role,
+                    Src::FromArgv(idx),
+                    split_tilde(v, literal, m),
+                ));
                 if script_cmd {
-                    push_script_tokens(v, role, &mut out, m);
+                    push_script_tokens(v, role, literal, &mut out, m);
                 }
             }
         } else if w.starts_with('-') && w.len() > 1 {
@@ -810,6 +832,17 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                 return out;
             }
             let cs: Vec<char> = w.chars().skip(1).collect();
+            // the cluster's last `~`, found once (one scan, charged first,
+            // only with `literal`): suffix `k` holds a `~` when it starts at
+            // or before it, so no suffix is scanned again (round 21)
+            let last_tilde = if literal {
+                if spent(m, cs.len()) {
+                    return out;
+                }
+                cs.iter().rposition(|&c| c == '~')
+            } else {
+                None
+            };
             for k in 1..=cs.len().min(64) {
                 if k >= cs.len() {
                     break;
@@ -823,14 +856,10 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                     if super::grow(&mut out, m) {
                         return out;
                     }
-                    out.push((
-                        rest.to_string(),
-                        role,
-                        Src::FromArgv(idx),
-                        split_tilde(rest, m),
-                    ));
+                    let tilde = last_tilde.is_some_and(|t| t >= k).then_some(TildeLit::Both);
+                    out.push((rest.to_string(), role, Src::FromArgv(idx), tilde));
                     if script_cmd {
-                        push_script_tokens(rest, role, &mut out, m);
+                        push_script_tokens(rest, role, literal, &mut out, m);
                     }
                 }
             }
@@ -840,7 +869,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
             }
             out.push((own(w, m), role, Src::Argv(idx), tilde));
             if script_cmd {
-                push_script_tokens(w, role, &mut out, m);
+                push_script_tokens(w, role, literal, &mut out, m);
             }
             if idx > 0
                 && let Some((k, v)) = w.split_once('=')
@@ -850,7 +879,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), r, Src::FromArgv(idx), split_tilde(v, m)));
+                out.push((own(v, m), r, Src::FromArgv(idx), split_tilde(v, literal, m)));
             }
         }
     }
