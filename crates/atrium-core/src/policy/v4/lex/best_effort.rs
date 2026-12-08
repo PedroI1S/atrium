@@ -23,7 +23,7 @@ use std::rc::Rc;
 use crate::policy::limits;
 use crate::policy::model::{
     BestEffortRecord, BestEffortRedirectKind, BestEffortUnit, Cap, ComputeBudget, Exhausted,
-    FoldRules, PartOutcome, PipelineId,
+    FoldRules, PartOutcome, PipelineId, TildeAt, TildeLit, TildeMarks, UnitOrigin,
 };
 use crate::policy::tools::{ToolRowKind, ToolSpec};
 
@@ -178,7 +178,15 @@ pub(crate) fn lex_best_effort_into(
         let start_alloc_rem = budget.remaining_alloc_bytes();
         let start_rec_len = record.units.len();
         let start_pipe_id = state.next_pipe_id;
-        lex_one_text(text, 0, false, record, &mut state, budget)?;
+        lex_one_text(
+            text,
+            0,
+            false,
+            Some(UnitOrigin::ROOT),
+            record,
+            &mut state,
+            budget,
+        )?;
         let pipe_count = state.next_pipe_id.saturating_sub(start_pipe_id);
 
         // Optional memo insertion: charge sizing, the complete clone, the key,
@@ -277,6 +285,11 @@ struct BeBuilder {
     subs: Vec<String>,
     pipeline_id: Option<PipelineId>,
     piped: bool,
+    /// Byte offset in the text of the first word that is not part of a
+    /// redirect, assignments included (`UnitOrigin`, M1-52 round 17).
+    start: Option<usize>,
+    /// `BestEffortUnit::tilde` (M1-52 round 19).
+    tilde: TildeMarks,
 }
 
 impl BeBuilder {
@@ -288,6 +301,8 @@ impl BeBuilder {
             subs: Vec::new(),
             pipeline_id,
             piped,
+            start: None,
+            tilde: Vec::new(),
         }
     }
 
@@ -679,16 +694,23 @@ fn push_converted(
             piped: b.piped,
             depth,
             derived,
+            // (recovery after exhaustion: no exact facts are needed)
+            origin: None,
+            tilde: b.tilde,
         },
     );
     Ok(())
 }
 
+/// `origin_base` is the origin of the shell unit whose `-c` script `text`
+/// is (`UnitOrigin::ROOT` for the line), or `None` for any other text: its
+/// units' `BestEffortUnit::origin` (M1-52 round 17).
 #[allow(clippy::too_many_lines)]
 fn lex_one_text(
     text: &str,
     depth: u8,
     derived: bool,
+    origin_base: Option<UnitOrigin>,
     record: &mut BestEffortRecord,
     state: &mut BeState,
     budget: &mut ComputeBudget,
@@ -904,6 +926,24 @@ fn lex_one_text(
                     let mut assign_prefix = AssignPrefix::Empty;
                     let mut seen_unquoted_eq = false;
                     let mut assign_eq: Option<usize> = None;
+                    // M1-52 round 18 (D-209): a word-initial unquoted `~`
+                    // whose tilde prefix (up to the first unquoted `/` or
+                    // the end of the word) holds a quoted or escaped byte is
+                    // a literal `~`, as in bash, zsh and P1 (`~''/x`,
+                    // `~""/x`, `~\/x`); a `\<newline>` is a line
+                    // continuation, not quoting. Round 19 (Neon round 18,
+                    // finding 2): an unquoted `{` ends the prefix too, as
+                    // brace expansion runs first (`~{,''}/x`).
+                    let mut tilde_open = false;
+                    let mut tilde_quoted = false;
+                    // the word's first byte is that unquoted `~` (round 19)
+                    let mut tilde_home = false;
+                    // round 20 (Neon round 19, finding 2): a quote or an
+                    // escape anywhere in the word, and an unquoted `{`, so
+                    // a brace branch may start with a literal `~`
+                    // (`~{,''}/x`, `{~'',x}/y`, `{,''}~/x`)
+                    let mut has_quote = false;
+                    let mut saw_brace = false;
                     let start_i = i;
 
                     while i < bytes.len() {
@@ -923,6 +963,8 @@ fn lex_one_text(
                                     let next_ch = text[i + 1..].chars().next().unwrap_or(' ');
                                     if next_ch != '\n' {
                                         word.push_char(next_ch, budget).map_err(ex)?;
+                                        tilde_quoted |= tilde_open;
+                                        has_quote = true;
                                     }
                                     i += 1 + next_ch.len_utf8();
                                 } else {
@@ -933,6 +975,8 @@ fn lex_one_text(
                                 quoted_prefix_empty = false;
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
+                                tilde_quoted |= tilde_open;
+                                has_quote = true;
                                 i += 1;
                                 while i < bytes.len() {
                                     budget.charge(1).map_err(ex)?;
@@ -949,6 +993,8 @@ fn lex_one_text(
                                 quoted_prefix_empty = false;
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
+                                tilde_quoted |= tilde_open;
+                                has_quote = true;
                                 i += 1;
                                 while i < bytes.len() {
                                     budget.charge(1).map_err(ex)?;
@@ -1032,6 +1078,8 @@ fn lex_one_text(
                                 quoted_prefix_empty = false;
                                 all_unquoted_digits = false;
                                 assign_prefix = AssignPrefix::Invalid;
+                                tilde_quoted |= tilde_open;
+                                has_quote = true;
                                 budget.charge(1).map_err(ex)?;
                                 word.push_str("$'", budget).map_err(ex)?;
                                 i += 2;
@@ -1142,6 +1190,13 @@ fn lex_one_text(
                             }
                             _ => {
                                 let ch = text[i..].chars().next().unwrap_or(' ');
+                                if ch == '~' && word.is_empty() && quoted_prefix_empty {
+                                    tilde_open = true;
+                                    tilde_home = true;
+                                } else if ch == '/' || ch == '{' {
+                                    tilde_open = false;
+                                    saw_brace |= ch == '{';
+                                }
                                 assign_prefix.advance_unquoted_char(ch);
                                 if !ch.is_ascii_digit() {
                                     all_unquoted_digits = false;
@@ -1156,6 +1211,38 @@ fn lex_one_text(
                         i += 1;
                         continue;
                     }
+
+                    // `dev`'s own reading of a `~` the shell doesn't expand
+                    // (round 19, Neon round 18, findings 1, 3 and 4): the
+                    // cooked text stays `~…`, and the word takes a mark
+                    // (`BestEffortUnit::tilde`) that only its unit's path
+                    // checks read, on a line P1 doesn't read in full
+                    // (D-212): literal as well as home, for a quoted or
+                    // escaped tilde prefix (`~''/x`) and for a `~` after
+                    // quoting or quoted itself (`''~/x`, `\~/x`); it only
+                    // adds a reading (round 21). Not for an assignment or a
+                    // here-string, whose text is a body. (the scan for a
+                    // `~` charged first)
+                    let brace_tilde = if saw_brace && has_quote {
+                        budget.charge(word.s.len() as u64).map_err(ex)?;
+                        word.s.contains('~')
+                    } else {
+                        false
+                    };
+                    let lit =
+                        if assign_eq.is_some() || matches!(pending, Some(BePending::HereString)) {
+                            None
+                        } else if (tilde_home && tilde_quoted)
+                            || (!tilde_home && word.s.starts_with('~'))
+                            || brace_tilde
+                        {
+                            // (round 20: a brace word whose branches may
+                            // start with a literal `~`; never on a line P1
+                            // read in full, where an unquoted `{` is Unread)
+                            Some(TildeLit::Both)
+                        } else {
+                            None
+                        };
 
                     // Unquoted digits directly before `<` or `>` are the redirect fd.
                     if pending.is_none()
@@ -1187,11 +1274,20 @@ fn lex_one_text(
                                 kind
                             };
                             push_reserved(&mut cur.redirects, (fixed, word.s));
+                            if let Some(lit) = lit {
+                                // after the word, which is never lost; the
+                                // mark's slot charged before it grows (§8)
+                                let at = TildeAt::Redirect(cur.redirects.len() - 1);
+                                vec_push_budgeted(&mut cur.tilde, (at, lit), budget).map_err(ex)?;
+                            }
                         }
                         Some(BePending::HereString) => {
                             push_reserved(&mut bodies, (raw_units.len(), word.s));
                         }
                         None => {
+                            if cur.start.is_none() {
+                                cur.start = Some(start_i);
+                            }
                             if assignment_candidate && let Some(eq) = assign_eq {
                                 // The split's copy of the value was pre-paid
                                 // byte by byte while the word was scanned.
@@ -1204,6 +1300,13 @@ fn lex_one_text(
                                 push_reserved(&mut cur.assignments, (name, value));
                             } else {
                                 push_reserved(&mut cur.raw_argv, word.s);
+                                if let Some(lit) = lit {
+                                    // after the word, which is never lost;
+                                    // the mark's slot charged first (§8)
+                                    let at = TildeAt::Argv(cur.raw_argv.len() - 1);
+                                    vec_push_budgeted(&mut cur.tilde, (at, lit), budget)
+                                        .map_err(ex)?;
+                                }
                             }
                         }
                     }
@@ -1240,7 +1343,8 @@ fn lex_one_text(
                 return Err(PartOutcome::Exhausted(e.reason));
             }
         };
-    let mut deferred_payloads: Vec<(u8, String)> = Vec::new();
+    // (depth, text, the origin its units nest in: `lex_one_text`)
+    let mut deferred_payloads: Vec<(u8, String, Option<UnitOrigin>)> = Vec::new();
     let mut pipeline_units: Vec<(PipelineId, usize)> = Vec::new();
     let mut raw_iter = raw_units.into_iter();
 
@@ -1268,11 +1372,11 @@ fn lex_one_text(
         // `find -exec` commands found in this unit's readings. Each one's
         // record slot (after this unit's and those of the builders still to
         // convert) is reserved, and its argv copies paid, as it is extracted.
-        let mut find_execs: Vec<Vec<String>> = Vec::new();
+        let mut find_execs: Vec<FindExec> = Vec::new();
         let find_keep = raw_iter.len() + 1;
 
         // Collect everything derived from this unit's readings.
-        let derived_work = (|| -> Result<PayloadSet, Exhausted> {
+        let derived_work = (|| -> Result<(PayloadSet, Option<usize>), Exhausted> {
             // `$(which CMD)` / `$(command -v CMD)` / `$(type -p CMD)` /
             // `$(echo CMD)` command-word substitutions (CR-19 folded).
             resolve_cmd_sub_readings(&eff, &mut all_alt, &mut extra_wrapper_payloads, budget)?;
@@ -1283,9 +1387,20 @@ fn lex_one_text(
             for p in extra_wrapper_payloads.drain(..) {
                 payloads.insert(p, budget)?;
             }
-            for reading in std::iter::once(&eff).chain(all_alt.iter()) {
-                for p in extract_code_payloads(reading, budget)? {
+            // M1-52 round 18 (Neon round 17, finding 3): the primary
+            // reading's own code payload, when it is a shell's one script
+            // and new to the set, is the only one whose units nest in this
+            // unit's origin (its index in the set)
+            let mut script_at: Option<usize> = None;
+            for (r, reading) in std::iter::once(&eff).chain(all_alt.iter()).enumerate() {
+                let before = payloads.items.len();
+                let found = extract_code_payloads(reading, budget)?;
+                let one = found.len() == 1;
+                for p in found {
                     payloads.insert(p, budget)?;
+                }
+                if r == 0 && one && payloads.items.len() == before + 1 {
+                    script_at = Some(before);
                 }
             }
 
@@ -1295,8 +1410,10 @@ fn lex_one_text(
                     if let Some(f) = reading.first()
                         && fold_str_cr19(f, budget)? == "find"
                     {
+                        let marks = reading_marks(&b.raw_argv, &b.tilde, reading, budget)?;
                         extract_find_exec_cmds(
                             reading,
+                            &marks,
                             find_keep,
                             &mut find_execs,
                             record,
@@ -1316,9 +1433,9 @@ fn lex_one_text(
                 budget,
             )?;
             budget.charge(1)?;
-            Ok(payloads)
+            Ok((payloads, script_at))
         })();
-        let payloads = match derived_work {
+        let (payloads, script_at) = match derived_work {
             Ok(v) => v,
             Err(e) => {
                 push_converted(record, b, eff, all_alt, depth, derived)?;
@@ -1336,7 +1453,12 @@ fn lex_one_text(
             subs,
             pipeline_id,
             piped,
+            start,
+            tilde,
         } = b;
+        let origin = origin_base
+            .zip(start)
+            .and_then(|(o, s)| o.nest(s, text.len()));
         push_reserved(&mut raw_to_record_idx, unit_idx);
         push_reserved(
             &mut record.units,
@@ -1351,6 +1473,8 @@ fn lex_one_text(
                 piped,
                 depth,
                 derived,
+                origin,
+                tilde,
             },
         );
         if let Some(pid) = pipeline_id
@@ -1382,9 +1506,41 @@ fn lex_one_text(
         }
 
         // Recurse on substitutions and extracted code payloads within `MAX_DEPTH`.
+        //
+        // M1-52 round 17: only a shell's own `-c` script nests its units in
+        // this unit's origin; a substitution and any other payload (`eval`,
+        // `env -S`, a substitution's output, `<(…)`, another reading) gives
+        // its units none. Round 18 (Neon round 17, finding 3): the script
+        // is the primary reading's one code payload (`script_at`), for a
+        // unit whose command word is a shell, never matched by text against
+        // the words of `eff`.
         if depth < limits::MAX_DEPTH {
-            for p in subs.into_iter().chain(payloads.into_vec()) {
-                if let Err(e) = vec_push_budgeted(&mut deferred_payloads, (depth + 1, p), budget) {
+            let shell = match (origin, script_at) {
+                (Some(_), Some(_)) => {
+                    let eff = &record.units[unit_idx].effective_argv;
+                    match eff.first() {
+                        Some(first) => is_be_shell(first, budget),
+                        None => Ok(false),
+                    }
+                }
+                _ => Ok(false),
+            };
+            let shell = match shell {
+                Ok(s) => s,
+                Err(e) => {
+                    flush_builders_raw(raw_iter, depth, derived, record)?;
+                    return Err(PartOutcome::Exhausted(e.reason));
+                }
+            };
+            let script_at = script_at.filter(|_| shell);
+            let subs = subs.into_iter().map(|p| (p, None));
+            let payloads = payloads.into_vec().into_iter().enumerate();
+            for (p, at) in subs.chain(payloads.map(|(k, p)| (p, Some(k)))) {
+                let script = at.is_some() && at == script_at;
+                let base = if script { origin } else { None };
+                if let Err(e) =
+                    vec_push_budgeted(&mut deferred_payloads, (depth + 1, p, base), budget)
+                {
                     flush_builders_raw(raw_iter, depth, derived, record)?;
                     return Err(PartOutcome::Exhausted(e.reason));
                 }
@@ -1409,7 +1565,8 @@ fn lex_one_text(
         if is_crontab && depth < limits::MAX_DEPTH {
             let cmds = crontab_commands_budgeted(&body, budget).map_err(ex)?;
             if !cmds.is_empty() {
-                vec_push_budgeted(&mut deferred_payloads, (depth + 1, cmds), budget).map_err(ex)?;
+                vec_push_budgeted(&mut deferred_payloads, (depth + 1, cmds, None), budget)
+                    .map_err(ex)?;
             }
         }
         let feeds_code = match owner_unit {
@@ -1429,7 +1586,8 @@ fn lex_one_text(
             }
         };
         if feeds_code && depth < limits::MAX_DEPTH {
-            vec_push_budgeted(&mut deferred_payloads, (depth + 1, body), budget).map_err(ex)?;
+            vec_push_budgeted(&mut deferred_payloads, (depth + 1, body, None), budget)
+                .map_err(ex)?;
         }
     }
 
@@ -1475,12 +1633,16 @@ fn lex_one_text(
                     if is_crontab && depth < limits::MAX_DEPTH {
                         let cmds = crontab_commands_budgeted(&t, budget).map_err(ex)?;
                         if !cmds.is_empty() {
-                            vec_push_budgeted(&mut deferred_payloads, (depth + 1, cmds), budget)
-                                .map_err(ex)?;
+                            vec_push_budgeted(
+                                &mut deferred_payloads,
+                                (depth + 1, cmds, None),
+                                budget,
+                            )
+                            .map_err(ex)?;
                         }
                     }
                     if depth < limits::MAX_DEPTH {
-                        vec_push_budgeted(&mut deferred_payloads, (depth + 1, t), budget)
+                        vec_push_budgeted(&mut deferred_payloads, (depth + 1, t, None), budget)
                             .map_err(ex)?;
                     }
                 }
@@ -1490,9 +1652,9 @@ fn lex_one_text(
     }
 
     // Recursively lex deferred payloads within `MAX_DEPTH`.
-    for (payload_depth, payload) in deferred_payloads {
+    for (payload_depth, payload, base) in deferred_payloads {
         if payload_depth <= limits::MAX_DEPTH {
-            lex_one_text(&payload, payload_depth, true, record, state, budget)?;
+            lex_one_text(&payload, payload_depth, true, base, record, state, budget)?;
         }
     }
 
@@ -1739,11 +1901,11 @@ fn collect_shell_proc_sub_payloads(
 /// every command not yet derived (nested ones included) is recorded with
 /// its argv as its reading; nothing allocates.
 fn process_find_exec_cmds(
-    find_execs: Vec<Vec<String>>,
+    find_execs: Vec<FindExec>,
     exec_depth: u8,
     keep: usize,
     record: &mut BestEffortRecord,
-    deferred_payloads: &mut Vec<(u8, String)>,
+    deferred_payloads: &mut Vec<(u8, String, Option<UnitOrigin>)>,
     budget: &mut ComputeBudget,
 ) -> Result<(), PartOutcome> {
     let ex = |e: Exhausted| PartOutcome::Exhausted(e.reason);
@@ -1751,7 +1913,7 @@ fn process_find_exec_cmds(
         return Ok(());
     }
     let mut cmds = find_execs.into_iter();
-    while let Some(cmd_argv) = cmds.next() {
+    while let Some((cmd_argv, cmd_tilde)) = cmds.next() {
         if record.units.len() >= limits::MAX_UNITS {
             return Err(PartOutcome::TooLarge(Cap::Units));
         }
@@ -1762,7 +1924,7 @@ fn process_find_exec_cmds(
         let mut f_eff: Vec<String> = Vec::new();
         let mut f_alt: Vec<Vec<String>> = Vec::new();
         let mut exec_payloads = PayloadSet::default();
-        let mut nested_find_execs: Vec<Vec<String>> = Vec::new();
+        let mut nested_find_execs: Vec<FindExec> = Vec::new();
 
         let derivation = (|| -> Result<(), Exhausted> {
             let BestEffortUnwrap {
@@ -1801,9 +1963,11 @@ fn process_find_exec_cmds(
                     if let Some(f) = reading.first()
                         && fold_str_cr19(f, budget)? == "find"
                     {
+                        let marks = reading_marks(&cmd_argv, &cmd_tilde, reading, budget)?;
                         // This unit's slot is still free: count it.
                         extract_find_exec_cmds(
                             reading,
+                            &marks,
                             keep_here + 1,
                             &mut nested_find_execs,
                             record,
@@ -1829,6 +1993,8 @@ fn process_find_exec_cmds(
                 piped: false,
                 depth: exec_depth,
                 derived: true,
+                origin: None,
+                tilde: cmd_tilde,
             },
         );
         if let Err(e) = derivation {
@@ -1839,7 +2005,9 @@ fn process_find_exec_cmds(
 
         if exec_depth < limits::MAX_DEPTH {
             for p in exec_payloads.into_vec() {
-                if let Err(e) = vec_push_budgeted(deferred_payloads, (exec_depth + 1, p), budget) {
+                if let Err(e) =
+                    vec_push_budgeted(deferred_payloads, (exec_depth + 1, p, None), budget)
+                {
                     flush_find_execs_raw(nested_find_execs, exec_depth + 1, record)?;
                     flush_find_execs_raw(cmds, exec_depth, record)?;
                     return Err(ex(e));
@@ -1869,11 +2037,11 @@ fn process_find_exec_cmds(
 /// record slots reserved when they were extracted. Their effective reading
 /// is a copy of their argv, paid for at extraction.
 fn flush_find_execs_raw(
-    cmds: impl IntoIterator<Item = Vec<String>>,
+    cmds: impl IntoIterator<Item = FindExec>,
     depth: u8,
     record: &mut BestEffortRecord,
 ) -> Result<(), PartOutcome> {
-    for cmd_argv in cmds {
+    for (cmd_argv, tilde) in cmds {
         if record.units.len() >= limits::MAX_UNITS {
             return Err(PartOutcome::TooLarge(Cap::Units));
         }
@@ -1892,10 +2060,58 @@ fn flush_find_execs_raw(
                 piped: false,
                 depth,
                 derived: true,
+                origin: None,
+                tilde,
             },
         );
     }
     Ok(())
+}
+
+/// A `find -exec` command (its argv) and the tilde marks of its words, by
+/// index in it (M1-52 round 19).
+type FindExec = (Vec<String>, TildeMarks);
+
+/// The tilde marks (`BestEffortUnit::tilde`) of `argv`'s words that
+/// `reading` reads, by index in `reading`, when `reading` is the end of
+/// `argv` (a reading without substituted words); empty otherwise (M1-52
+/// round 19). The comparison and the copy are charged first (§8).
+pub(super) fn reading_marks(
+    argv: &[String],
+    tilde: &[(TildeAt, TildeLit)],
+    reading: &[String],
+    budget: &mut ComputeBudget,
+) -> Result<Vec<(usize, TildeLit)>, Exhausted> {
+    if tilde.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(k0) = argv.len().checked_sub(reading.len()) else {
+        return Ok(Vec::new());
+    };
+    budget.charge(reading.len() as u64 + tilde.len() as u64 + 1)?;
+    let bytes: usize = reading.iter().map(|w| w.len() + 1).sum();
+    budget.charge(bytes as u64)?;
+    if argv[k0..] != *reading {
+        return Ok(Vec::new());
+    }
+    // §8 (round 20, Neon round 19, finding 5): the marks counted (that
+    // scan and the fill below charged above, with `tilde.len()` more), then
+    // one exact allocation, charged before it is made
+    budget.charge(tilde.len() as u64)?;
+    let n = tilde
+        .iter()
+        .filter(|(at, _)| matches!(at, TildeAt::Argv(k) if *k >= k0))
+        .count();
+    budget.charge_alloc(n * std::mem::size_of::<(usize, TildeLit)>())?;
+    let mut out = Vec::with_capacity(n);
+    for &(at, lit) in tilde {
+        if let TildeAt::Argv(k) = at
+            && k >= k0
+        {
+            out.push((k - k0, lit));
+        }
+    }
+    Ok(out)
 }
 
 /// Stores builders not yet converted, after exhaustion, into record slots
@@ -2005,7 +2221,7 @@ fn estimate_unit_bytes(u: &BestEffortUnit) -> usize {
     for (_, t) in &u.redirects {
         n += t.len() + std::mem::size_of::<(BestEffortRedirectKind, String)>();
     }
-    n
+    n + u.tilde.len() * std::mem::size_of::<(TildeAt, TildeLit)>()
 }
 
 /// Sizes a copy of `units` for the optional memo, charging the sizing before
@@ -2746,8 +2962,9 @@ fn extract_script_flock_payloads(
 /// found command is then infallible.
 fn extract_find_exec_cmds(
     eff: &[String],
+    marks: &[(usize, TildeLit)],
     keep: usize,
-    out: &mut Vec<Vec<String>>,
+    out: &mut Vec<FindExec>,
     record: &mut BestEffortRecord,
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
@@ -2766,7 +2983,23 @@ fn extract_find_exec_cmds(
                 j += 1;
             }
             if j > start {
-                push_reserved(out, eff[start..j].to_vec());
+                // the command's words' tilde marks (round 19), by index in
+                // it: the marks read twice, the copy charged first
+                let mut tilde: TildeMarks = Vec::new();
+                if !marks.is_empty() {
+                    budget.charge(2 * marks.len() as u64)?;
+                    let n = marks.iter().filter(|(k, _)| (start..j).contains(k)).count();
+                    budget.charge_alloc(n * std::mem::size_of::<(TildeAt, TildeLit)>())?;
+                    tilde.reserve_exact(n);
+                    tilde.extend(marks.iter().filter_map(|&(k, lit)| {
+                        if (start..j).contains(&k) {
+                            Some((TildeAt::Argv(k - start), lit))
+                        } else {
+                            None
+                        }
+                    }));
+                }
+                push_reserved(out, (eff[start..j].to_vec(), tilde));
             }
         }
         j += 1;

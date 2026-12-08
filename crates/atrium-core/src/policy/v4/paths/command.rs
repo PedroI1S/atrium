@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ByteProvenance, Cap, CodeExecution, CommandUnit, ComputeBudget,
-    DerivedDestinations, Exhausted, FileType, FilterDialect, FsCaps, Hit, HitMatch, HitSource,
-    ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, PipelineId, ProtectedSet,
-    ResolveError, ResolvedCallPaths, SearchFilter, Target, TargetOrigin, TargetResolution,
-    ToolEffects, UnitIndex, UnreadReason, ValueRole, Word,
+    DerivedDestinations, Exhausted, FileType, FilterDialect, FoldRules, FsCaps, Hit, HitMatch,
+    HitSource, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, PipelineId,
+    ProtectedSet, ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target, TargetOrigin,
+    TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word, WrapperKind,
 };
+use crate::policy::v4::lex::fold_command_word;
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
 use crate::policy::v4::paths::recursive::{check_filter_on_root, check_recursive_root_impl};
@@ -104,7 +105,22 @@ fn ensure_exhausted_recorded(out: &mut ResolvedCallPaths, part: PartId, budget: 
     }
 }
 
-fn unit_is_possible_writer(unit: &CommandUnit, eff: Option<&ToolEffects>) -> bool {
+/// §5's possible writer: a unit with a redirect that writes, a tool §6
+/// marks as writing or running code, or an unknown tool.
+///
+/// `harmless_set` is true only in the second reading, the one the `cd`
+/// follow check uses (`ExecCtx::cd_subtree_writers`; M1-52 round 6,
+/// finding 3): the unit is the shell's own `set` with only options that
+/// set nothing (`set -e`, `set -euo pipefail`, `set -- …`;
+/// `harmless_set_units`). The builtin writes no file, so only a redirect
+/// can make it one there, and `set -e; cd sub` follows the `cd`. For every
+/// other purpose (`AfterPossibleWriter`, `PipelineWithPossibleWriter`) it
+/// stays an unknown tool, so a possible writer (§5).
+fn unit_is_possible_writer(
+    unit: &CommandUnit,
+    eff: Option<&ToolEffects>,
+    harmless_set: bool,
+) -> bool {
     if unit
         .redirects
         .iter()
@@ -112,10 +128,46 @@ fn unit_is_possible_writer(unit: &CommandUnit, eff: Option<&ToolEffects>) -> boo
     {
         return true;
     }
+    if harmless_set {
+        return false;
+    }
     match eff {
         None => true,
         Some(e) => e.writes || e.tool_name.is_none() || !matches!(e.code, CodeExecution::None),
     }
+}
+
+/// For each unit, whether it is a harmless `set`: its first word is
+/// literally `set`, P1 removed no wrapper, no word comes right after or
+/// inside a dropped parenthesis, and `set_sets_state` reads it as setting
+/// nothing.
+/// Empty (no unit is) when no unit starts with `set`: that O(1) look at
+/// each unit's first word is covered by the caller's per-unit charge, and
+/// the rest is charged first (§8). Used only for the `cd` follow check
+/// (round 6, finding 3).
+fn harmless_set_units(
+    units: &[CommandUnit],
+    budget: &mut ComputeBudget,
+) -> Result<Vec<bool>, Exhausted> {
+    let starts_with_set =
+        |u: &CommandUnit| u.argv.first().map(Word::literal_bytes) == Some(b"set".as_slice());
+    if !units.iter().any(starts_with_set) {
+        return Ok(Vec::new());
+    }
+    budget.charge(units.len() as u64 + 1)?;
+    budget.charge_alloc(units.len())?;
+    let mut out = Vec::with_capacity(units.len());
+    for u in units {
+        let harmless = starts_with_set(u)
+            && u.removed_wrappers.is_empty()
+            && {
+                budget.charge(u.argv.len() as u64)?;
+                !u.argv.iter().any(|w| w.after_paren() || w.in_subshell())
+            }
+            && !set_sets_state(&u.argv, 0, budget)?;
+        out.push(harmless);
+    }
+    Ok(out)
 }
 
 fn is_path_role(role: OperandRole) -> bool {
@@ -158,6 +210,7 @@ fn compute_subtree_writer(
     children_by_parent: &HashMap<Option<UnitIndex>, Vec<usize>>,
     memo: &mut [Option<Option<UnitIndex>>],
     visiting: &mut [bool],
+    harmless_set: &[bool],
 ) -> Option<UnitIndex> {
     if let Some(cached) = memo[pos] {
         return cached;
@@ -167,7 +220,8 @@ fn compute_subtree_writer(
     }
     visiting[pos] = true;
     let unit = &units[pos];
-    let mut writer = if unit_is_possible_writer(unit, effects.get(pos)) {
+    let quiet = harmless_set.get(pos).copied().unwrap_or(false);
+    let mut writer = if unit_is_possible_writer(unit, effects.get(pos), quiet) {
         Some(unit.index)
     } else {
         None
@@ -183,6 +237,7 @@ fn compute_subtree_writer(
                 children_by_parent,
                 memo,
                 visiting,
+                harmless_set,
             ) {
                 writer = Some(w);
                 break;
@@ -197,6 +252,26 @@ fn compute_subtree_writer(
 struct ExecCtx<'a> {
     units: &'a [CommandUnit],
     effects: &'a [ToolEffects],
+    /// P1 left part of the call Unread (a subshell, a background job, a
+    /// function body, a substitution…): a `cd` anywhere in it may not run
+    /// in this shell, so none is followed (§5, D-201; M1-52 round 2).
+    p1_unread: bool,
+    /// P1 saw parentheses in the call (`(`, `)`, `()`): a function
+    /// definition (`f()`, `f ( )`) may hide there, so every unit sets
+    /// state in `may_change_cwd` and no `cd` is followed (M1-52 round 3,
+    /// finding 4); under D-204 nothing there makes the cwd unknown (round
+    /// 7).
+    p1_parens: bool,
+    /// An earlier unit of the line, in any scope, may have set shell state
+    /// that can redirect a `cd` (`CDPATH`, zsh's `options[autocd]` or
+    /// `functions[cd]`…): from then on no `cd` is followed, as §3 makes a
+    /// `~` Unread after an earlier unit that may set `HOME` (M1-52 round 4).
+    /// Once set it stays set; a child scope's setting reaching its parent
+    /// only fails closed.
+    state_set: bool,
+    /// The functions the line defined so far with the `function` keyword,
+    /// for D-205's function-call mover (`FunctionDefs`; M1-52 round 7).
+    functions: FunctionDefs,
     start_cwd: &'a [u8],
     protected: &'a ProtectedSet,
     resolver: &'a dyn PathResolver,
@@ -206,28 +281,209 @@ struct ExecCtx<'a> {
     children_by_parent: &'a HashMap<Option<UnitIndex>, Vec<usize>>,
     pipeline_writers: &'a HashMap<PipelineId, UnitIndex>,
     subtree_writers: &'a [Option<UnitIndex>],
+    /// The same, read for the `cd` follow check only: a harmless `set` is
+    /// no writer there (round 6, finding 3). `subtree_writers` when no unit
+    /// is a harmless `set`.
+    cd_subtree_writers: &'a [Option<UnitIndex>],
     visited: &'a mut [bool],
     out: &'a mut ResolvedCallPaths,
     stopped_too_large: bool,
     exhausted_err: Option<(PartId, Exhausted)>,
 }
 
+/// D-206 (Pedro, amending D-201; M1-52 round 8): when the cwd is unknown,
+/// the shell may still be in the last folder the model knew (`last`, real
+/// and written). A relative part (`subject`, or the cwd itself for a
+/// recursive reader's implicit root when `None`) is also resolved there:
+/// a hard-deny hit found there stands in every setting, and nothing else
+/// found there changes the outcome (a store hit, an Unread reason), so the
+/// part stays `Unread(UnknownCwd)` as before. A literal operand's or a
+/// redirect's target resolved there, and a glob operand's established
+/// matches there (D-207, round 9), go to `last_known_targets`, for `dev`'s
+/// hard-deny checks only (`rm -rf victim/dir` behind a link, `rm -rf
+/// vic*/dir`, `> devlink`; `command_hooks`). This
+/// can block a line whose `cd` really moved, when the old folder holds a
+/// protected target of the same name: that errs toward blocking, which
+/// D-206 accepts. Every step is charged before it runs (§8); a hit found
+/// before the budget runs out is kept.
+#[allow(clippy::too_many_arguments)]
+fn last_known_hits(
+    subject: Option<&Word>,
+    last: (&[u8], &[u8]),
+    part: &PartId,
+    origin: TargetOrigin,
+    access: AccessMode,
+    recursive: Option<&ToolEffects>,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<(), Exhausted> {
+    let mut found: Vec<PartResult> = Vec::new();
+    let checked = last_known_checks(
+        subject, last, part, origin, access, recursive, &mut found, ctx,
+    );
+    // only the hard-deny hits found there count; the scan is charged first,
+    // and a hit is kept even when its slot runs the budget out
+    let scan = ctx.budget.charge(found.len() as u64 + 1);
+    let mut kept = Ok(());
+    for pr in found {
+        if matches!(pr.outcome, PartOutcome::HardDenyHit(_))
+            && let Err(err) = push_charged(&mut ctx.out.outcomes, pr, ctx.budget)
+        {
+            kept = Err(err);
+        }
+    }
+    checked.and(scan).and(kept)
+}
+
+/// The resolution and checks of `last_known_hits`, every record into
+/// `found`.
+#[allow(clippy::too_many_arguments)]
+fn last_known_checks(
+    subject: Option<&Word>,
+    last: (&[u8], &[u8]),
+    part: &PartId,
+    origin: TargetOrigin,
+    access: AccessMode,
+    recursive: Option<&ToolEffects>,
+    found: &mut Vec<PartResult>,
+    ctx: &mut ExecCtx<'_>,
+) -> Result<(), Exhausted> {
+    let (cwd, written_cwd) = last;
+    // What goes to `last_known_targets`, for `dev`'s hard-deny checks: an
+    // operand's target, a glob operand's established matches, and a
+    // redirect target (D-207, round 9 findings 1 and 2: `rm -rf vic*/dir`,
+    // `shred dev*`, `> devlink`).
+    let mut for_dev = false;
+    // the glob test reads the word: charged first (round 9, finding 5)
+    if let Some(word) = subject {
+        ctx.budget.charge(word.len() as u64 + 1)?;
+    }
+    let checked: Vec<Target> = match subject {
+        Some(word) if word.has_unquoted_glob() => {
+            for_dev = matches!(origin, TargetOrigin::Operand { .. });
+            expand_shell_glob_written(
+                word,
+                cwd,
+                written_cwd,
+                &ctx.protected.home,
+                part.clone(),
+                access,
+                ctx.resolver,
+                ctx.caps,
+                ctx.budget,
+            )?
+            .0
+            .exact_matches
+        }
+        Some(word) => {
+            for_dev = matches!(
+                origin,
+                TargetOrigin::Operand { .. } | TargetOrigin::Redirect { .. }
+            );
+            let written = word_spelling(word, written_cwd, &ctx.protected.home, ctx.budget)?;
+            let mut t = resolve_word_literal(
+                word,
+                cwd,
+                &ctx.protected.home,
+                origin,
+                access,
+                ctx.resolver,
+                ctx.caps,
+                ctx.budget,
+            )?;
+            t.written = written;
+            ctx.budget.charge_alloc(std::mem::size_of::<Target>())?;
+            vec![t]
+        }
+        None => {
+            // the copy of the written cwd below: its bytes and its
+            // allocation (round 9, finding 5)
+            ctx.budget.charge(written_cwd.len() as u64 + 1)?;
+            ctx.budget
+                .charge_alloc(written_cwd.len() + std::mem::size_of::<Target>())?;
+            let mut t = resolve_literal_impl(
+                cwd,
+                cwd,
+                &ctx.protected.home,
+                origin,
+                AccessMode::Read,
+                ctx.resolver,
+                ctx.caps,
+                ctx.budget,
+            )?;
+            t.written = Some(written_cwd.to_vec());
+            vec![t]
+        }
+    };
+    for t in checked {
+        match recursive {
+            Some(e) => {
+                let rec = check_recursive_root_impl(
+                    &t,
+                    e.links,
+                    &e.filters,
+                    ctx.protected,
+                    ctx.resolver,
+                    ctx.caps,
+                    ctx.budget,
+                    ctx.aliases,
+                )?;
+                extend_charged(found, rec.outcomes, ctx.budget)?;
+            }
+            None => push_checked(
+                &t,
+                ctx.protected,
+                ctx.resolver,
+                ctx.caps,
+                ctx.budget,
+                ctx.aliases,
+                found,
+            )?,
+        }
+        // a walk that ran the budget out returns what it found: stop here
+        ctx.budget.charge(0)?;
+        if for_dev && matches!(t.resolution, TargetResolution::Resolved { .. }) {
+            push_charged(&mut ctx.out.last_known_targets, t, ctx.budget)?;
+        }
+    }
+    Ok(())
+}
+
 /// Executes a sibling sequence of command units with its own lexically-scoped
 /// `cwd_state` (so nested-shell `cd` never leaks back into the parent scope,
 /// while child units inherit the exact cwd their parent unit had when it ran,
 /// and child writers still propagate into `earlier_writer`; §5).
+/// `earlier_cd_writer` follows the same rules over `cd_subtree_writers`,
+/// and only the `cd` follow check reads it (round 6, finding 3).
+///
+/// `initial_last_known` is, when `initial_cwd` is unknown, the last cwd the
+/// model knew (D-206): a child scope inherits its parent's. In this scope it
+/// becomes the cwd before the first unit that made the cwd unknown. `None`
+/// when the call had no cwd: then nothing is resolved there.
 fn exec_unit_sequence(
     indices: &[usize],
     initial_cwd: CwdState,
+    initial_last_known: Option<(Vec<u8>, Vec<u8>)>,
     inherited_pipeline_taint: Option<UnitIndex>,
     earlier_writer: &mut Option<UnitIndex>,
+    earlier_cd_writer: &mut Option<UnitIndex>,
     ctx: &mut ExecCtx<'_>,
 ) {
     let mut cwd_state = initial_cwd;
+    // D-206 (amending D-201; M1-52 round 8): the shell may still be in the
+    // last folder the model knew, so a relative part of a unit at an
+    // unknown cwd is also resolved there (`last_known_hits`).
+    let mut last_known = match cwd_state {
+        CwdState::Known(..) => None,
+        CwdState::Unknown => initial_last_known,
+    };
     let mut active_pipeline: Option<PipelineId> = None;
     let mut active_pipeline_writer: Option<UnitIndex> = None;
+    let mut active_pipeline_cd_writer: Option<UnitIndex> = None;
+    // The unit just before is a `cd` the model followed: it knows that `cd`
+    // ran and succeeded (§5, D-201; M1-52 B3).
+    let mut prev_cd_succeeded = false;
 
-    for &idx in indices {
+    for (pos, &idx) in indices.iter().enumerate() {
         if ctx.stopped_too_large || ctx.exhausted_err.is_some() {
             return;
         }
@@ -243,6 +499,9 @@ fn exec_unit_sequence(
         if unit.pipeline_id != active_pipeline {
             if let Some(pw) = active_pipeline_writer.take() {
                 earlier_writer.get_or_insert(pw);
+            }
+            if let Some(pw) = active_pipeline_cd_writer.take() {
+                earlier_cd_writer.get_or_insert(pw);
             }
             active_pipeline = unit.pipeline_id;
         }
@@ -274,12 +533,48 @@ fn exec_unit_sequence(
             ctx.exhausted_err = Some((PartId::WholeCall, err));
             return;
         }
+        // The cwd this unit runs in, for checks that resolve part of one of
+        // its words later (`key=value` values; §5, M1-52 B2). Charged first.
+        if let CwdState::Known(c, w) = &cwd_state {
+            let bytes = c.len() + w.len() + std::mem::size_of::<(UnitIndex, Vec<u8>, Vec<u8>)>();
+            if let Err(err) = ctx
+                .budget
+                .charge(bytes as u64)
+                .and_then(|()| ctx.budget.charge_alloc(bytes))
+            {
+                ctx.exhausted_err = Some((PartId::WholeCall, err));
+                return;
+            }
+            ctx.out.unit_cwds.push((unit.index, c.clone(), w.clone()));
+        }
+        // At an unknown cwd, the last one the model knew, for the same later
+        // checks (D-206). Charged first.
+        if matches!(cwd_state, CwdState::Unknown)
+            && let Some((c, w)) = &last_known
+        {
+            let bytes = c.len() + w.len() + std::mem::size_of::<(UnitIndex, Vec<u8>, Vec<u8>)>();
+            if let Err(err) = ctx
+                .budget
+                .charge(bytes as u64)
+                .and_then(|()| ctx.budget.charge_alloc(bytes))
+            {
+                ctx.exhausted_err = Some((PartId::WholeCall, err));
+                return;
+            }
+            ctx.out
+                .unit_last_known_cwds
+                .push((unit.index, c.clone(), w.clone()));
+        }
 
         // `mv`'s trigger is a directory SOURCE (annex: `WhenSourceIsDir`). With
         // the table's all-`Path` operands, the last path operand is the
         // destination, unless a `-t` / `--target-directory` form names it,
         // in which case every path operand may be a source (round-3 finding 8).
         let mv_destination = mv_destination_operand(unit, eff);
+        // the glob operands of this unit expanded so far (round 10
+        // verification)
+        let mut seen_globs: std::collections::HashSet<(&Word, OperandRole, AccessMode, bool)> =
+            std::collections::HashSet::new();
 
         // Resolve operands according to ToolEffects roles & access modes.
         for (argv_index, word) in unit.argv.iter().enumerate() {
@@ -344,15 +639,71 @@ fn exec_unit_sequence(
                 return;
             }
 
+            // Set before the cwd match: a relative recursive root at an
+            // unknown cwd is still an explicit root, so no implicit-root walk
+            // of the last known cwd runs for this unit (round 9, finding 3).
+            let is_rec_root =
+                eff.is_some_and(|e| e.reads_recursively) && is_recursive_root_role(role);
+            if is_rec_root {
+                saw_explicit_recursive_root = true;
+            }
+
+            // A glob operand identical to an earlier one of this unit (the
+            // same word, bytes and quoting, role, access and destination
+            // reading; the cwd is the unit's) expands to the same matches
+            // with the same records: it is expanded once, and the repeat
+            // adds nothing (round 10 verification: `shred a* a* …` made
+            // 350 × 10 match targets, about 7 MB). The first's records
+            // stand for both, so no hit is lost. The word's hashing and the
+            // set's growth are charged first. The glob test scans the word
+            // once, charged before it runs, and its answer is reused below
+            // (round 11, finding 5).
+            if let Err(err) = ctx.budget.charge(word.len() as u64 + 1) {
+                ctx.exhausted_err = Some((PartId::WholeCall, err));
+                return;
+            }
+            let globbed = word.has_unquoted_glob();
+            if globbed {
+                if let Err(err) = ctx
+                    .budget
+                    .charge(2 * word.len() as u64 + 1)
+                    .and_then(|()| ctx.budget.charge_alloc(64))
+                {
+                    ctx.exhausted_err = Some((PartId::WholeCall, err));
+                    return;
+                }
+                let key = (word, role, access, Some(argv_index) == mv_destination);
+                if !seen_globs.insert(key) {
+                    continue;
+                }
+            }
+
             let (cur_cwd, cur_written): (&[u8], &[u8]) = match &cwd_state {
                 CwdState::Known(c, w) => (c.as_slice(), w.as_slice()),
                 CwdState::Unknown => {
                     if !is_absolute_or_tilde(word) {
+                        // D-206: a hard-deny hit at the last known cwd
+                        if let Some((lc, lw)) = &last_known {
+                            let rec_root = eff.filter(|_| is_rec_root);
+                            if let Err(err) = last_known_hits(
+                                Some(word),
+                                (lc, lw),
+                                &part,
+                                origin.clone(),
+                                access,
+                                rec_root,
+                                ctx,
+                            ) {
+                                ctx.exhausted_err = Some((part, err));
+                                return;
+                            }
+                        }
                         let unread_t = Target {
                             origin,
                             access,
                             resolution: TargetResolution::Unread(UnreadReason::UnknownCwd),
                             written: None,
+                            spelled: None,
                         };
                         if let Err(err) = push_charged(
                             &mut ctx.out.outcomes,
@@ -375,13 +726,7 @@ fn exec_unit_sequence(
                 }
             };
 
-            let is_rec_root =
-                eff.is_some_and(|e| e.reads_recursively) && is_recursive_root_role(role);
-            if is_rec_root {
-                saw_explicit_recursive_root = true;
-            }
-
-            if word.has_unquoted_glob() {
+            if globbed {
                 let (exp, exact_entries) = match expand_shell_glob_written(
                     word,
                     cur_cwd,
@@ -730,6 +1075,23 @@ fn exec_unit_sequence(
                     }
                 }
                 CwdState::Unknown => {
+                    // D-206: a hard-deny hit under the last known cwd
+                    if let Some((lc, lw)) = &last_known
+                        && let Err(err) = last_known_hits(
+                            None,
+                            (lc, lw),
+                            &implicit_part,
+                            TargetOrigin::ImplicitCwd {
+                                unit: Some(unit.index),
+                            },
+                            AccessMode::Read,
+                            Some(e),
+                            ctx,
+                        )
+                    {
+                        ctx.exhausted_err = Some((implicit_part, err));
+                        return;
+                    }
                     if let Err(err) = push_charged(
                         &mut ctx.out.targets,
                         Target {
@@ -739,6 +1101,7 @@ fn exec_unit_sequence(
                             access: AccessMode::Read,
                             resolution: TargetResolution::Unread(UnreadReason::UnknownCwd),
                             written: None,
+                            spelled: None,
                         },
                         ctx.budget,
                     ) {
@@ -794,6 +1157,21 @@ fn exec_unit_sequence(
                 CwdState::Known(c, w) => (c.as_slice(), w.as_slice()),
                 CwdState::Unknown => {
                     if !is_absolute_or_tilde(target_word) {
+                        // D-206: a hard-deny hit at the last known cwd
+                        if let Some((lc, lw)) = &last_known
+                            && let Err(err) = last_known_hits(
+                                Some(target_word),
+                                (lc, lw),
+                                &part,
+                                origin.clone(),
+                                access,
+                                None,
+                                ctx,
+                            )
+                        {
+                            ctx.exhausted_err = Some((part, err));
+                            return;
+                        }
                         if let Err(err) = push_charged(
                             &mut ctx.out.outcomes,
                             PartResult {
@@ -812,6 +1190,7 @@ fn exec_unit_sequence(
                                 access,
                                 resolution: TargetResolution::Unread(UnreadReason::UnknownCwd),
                                 written: None,
+                                spelled: None,
                             },
                             ctx.budget,
                         ) {
@@ -986,16 +1365,45 @@ fn exec_unit_sequence(
                 return;
             }
             let child_entry_cwd = cwd_state.clone();
+            // the children inherit the last known cwd too (D-206), charged
+            let child_last_known = match (&cwd_state, &last_known) {
+                (CwdState::Unknown, Some((c, w))) => {
+                    // the copy: its bytes and its allocation (round 9,
+                    // finding 5)
+                    if let Err(err) = ctx
+                        .budget
+                        .charge((c.len() + w.len()) as u64 + 1)
+                        .and_then(|()| ctx.budget.charge_alloc(c.len() + w.len()))
+                    {
+                        ctx.exhausted_err = Some((PartId::WholeCall, err));
+                        return;
+                    }
+                    Some((c.clone(), w.clone()))
+                }
+                _ => None,
+            };
             let mut child_earlier_writer = *earlier_writer;
+            let mut child_earlier_cd_writer = *earlier_cd_writer;
             exec_unit_sequence(
                 children,
                 child_entry_cwd,
+                child_last_known,
                 pipeline_taint,
                 &mut child_earlier_writer,
+                &mut child_earlier_cd_writer,
                 ctx,
             );
             if ctx.stopped_too_large || ctx.exhausted_err.is_some() || ctx.budget.is_exhausted() {
                 return;
+            }
+            if let Some(cw) = child_earlier_cd_writer
+                && earlier_cd_writer.is_none()
+            {
+                if unit.pipeline_id.is_some() {
+                    active_pipeline_cd_writer.get_or_insert(cw);
+                } else {
+                    *earlier_cd_writer = Some(cw);
+                }
             }
             // If a child inside a non-pipelined `-c` script wrote to disk, later
             // outer units run after that writer.
@@ -1010,62 +1418,89 @@ fn exec_unit_sequence(
             }
         }
 
-        // Update `cd` state for subsequent sibling units in THIS scope only (§5).
-        if let Some(e) = eff
-            && e.tool_name == Some("cd")
-        {
-            cwd_state = if earlier_writer.is_some() {
-                CwdState::Unknown
-            } else {
-                match next_cwd_after_cd(
-                    unit,
-                    e,
-                    &cwd_state,
-                    ctx.protected,
-                    ctx.resolver,
-                    ctx.caps,
-                    ctx.budget,
-                ) {
-                    Ok(next) => next,
-                    Err(err) => {
-                        ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
-                        return;
-                    }
-                }
-            };
-        }
-
-        // `eval`, `source` and `.` run their code in this shell, so they may
-        // run a `cd` the model can't see: the cwd of the later units in this
-        // scope is unknown (§5, "any other `cd`"; P5 review 1, finding 4,
-        // changed in P5 under D-176 item 4). Every other code runner, nested
-        // shells included, runs in a child process and can't move this
-        // shell's cwd.
-        if let Some(e) = eff
-            && matches!(e.tool_name, Some("eval" | "source" | "."))
-        {
-            cwd_state = CwdState::Unknown;
-        }
-        // `builtin` runs the builtin it names in this shell too (`builtin
-        // eval …`, `builtin cd …`), and it isn't a §4 wrapper, so the model
-        // never sees that command (P5 review 2, finding 16). `command` and
-        // `exec` are §4 wrappers and already unwrapped above; `nohup` and
-        // the other external wrappers run a child, which can't move this
-        // shell.
-        if unit.argv.len() >= 2 {
-            // the two words compared below, charged first (§8); an exhausted
-            // charge is recorded like every other one here (P5 round 4:
-            // ignoring it lost the Exhausted part at the run's last charge)
-            if let Err(err) = ctx.budget.charge(16) {
+        // Update the cwd for later sibling units in THIS scope only (§5).
+        // §5 ("`cd` to a literal path in the model moves resolution … Any
+        // other `cd` makes the cwd unknown") and D-201 (a `cd` moves
+        // resolution only when the model knows it runs and succeeds), as an
+        // allowlist (M1-52 round 2): a unit whose command may move this
+        // shell's cwd (`may_change_cwd`: D-205's closed list, round 7)
+        // makes the cwd unknown, unless it is a plain `cd` the model follows
+        // (`next_cwd_after_cd`) in a line P1 read whole, after no possible
+        // writer, and certain to run: at the start, after `;` or a newline,
+        // or after `&&` behind a `cd` the model followed (`cd a && cd b`).
+        // After `||` it may run or not. Every other command, nested shells
+        // included, runs in a child or can't move this shell's cwd. An
+        // unknown cwd stays unknown for the rest of the scope. No `cd` is
+        // followed after an earlier unit of the line that may have set
+        // shell state that can redirect it (`ctx.state_set`, round 4).
+        let after_followed_cd = prev_cd_succeeded;
+        prev_cd_succeeded = false;
+        let mut sets_state = false;
+        let moves = may_change_cwd(
+            unit,
+            &ctx.protected.folds,
+            ctx.p1_parens,
+            &mut ctx.functions,
+            &mut sets_state,
+            ctx.budget,
+        );
+        let state_set_before = ctx.state_set;
+        ctx.state_set |= sets_state;
+        // A stage of a pipeline but the last runs in a subshell in `sh`,
+        // `bash` (`lastpipe` too) and `zsh`: it can't move this shell's cwd,
+        // which stays as it was (M1-52 round 8, finding 7.3). The last stage
+        // may run in this shell (zsh).
+        let non_last_stage = unit.pipeline_id.is_some()
+            && indices
+                .get(pos + 1)
+                .is_some_and(|&n| ctx.units[n].pipeline_id == unit.pipeline_id);
+        match moves {
+            Err(err) => {
                 ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
                 return;
             }
-            let w0 = unit.argv[0].literal_bytes();
-            let w1 = unit.argv[1].literal_bytes();
-            if w0.eq_ignore_ascii_case(b"builtin")
-                && matches!(w1, b"eval" | b"source" | b"." | b"cd" | b"pushd" | b"popd")
-            {
-                cwd_state = CwdState::Unknown;
+            Ok(false) => {}
+            Ok(true) if non_last_stage => {}
+            Ok(true) => {
+                let certain_to_run = match unit.separator_before {
+                    Separator::And => after_followed_cd,
+                    Separator::Or => false,
+                    Separator::Start | Separator::Semi | Separator::Newline | Separator::Pipe => {
+                        true
+                    }
+                };
+                let may_follow = certain_to_run
+                    && !ctx.p1_unread
+                    && !state_set_before
+                    && earlier_cd_writer.is_none()
+                    && eff.is_none_or(|e| e.unread.is_empty());
+                let next = if may_follow {
+                    match next_cwd_after_cd(
+                        unit,
+                        &cwd_state,
+                        ctx.protected,
+                        ctx.resolver,
+                        ctx.caps,
+                        ctx.budget,
+                    ) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
+                            return;
+                        }
+                    }
+                } else {
+                    CwdState::Unknown
+                };
+                // The first unit that makes the cwd unknown: the cwd before
+                // it is the last known one for the rest of the scope (D-206)
+                let prev = std::mem::replace(&mut cwd_state, next);
+                if let CwdState::Known(c, w) = prev
+                    && matches!(cwd_state, CwdState::Unknown)
+                {
+                    last_known = Some((c, w));
+                }
+                prev_cd_succeeded = matches!(cwd_state, CwdState::Known(..));
             }
         }
 
@@ -1077,17 +1512,30 @@ fn exec_unit_sequence(
                 earlier_writer.get_or_insert(w);
             }
         }
+        if let Some(w) = ctx.cd_subtree_writers[idx] {
+            if unit.pipeline_id.is_some() {
+                active_pipeline_cd_writer.get_or_insert(w);
+            } else {
+                earlier_cd_writer.get_or_insert(w);
+            }
+        }
     }
 
     if let Some(pw) = active_pipeline_writer.take() {
         earlier_writer.get_or_insert(pw);
     }
+    if let Some(pw) = active_pipeline_cd_writer.take() {
+        earlier_cd_writer.get_or_insert(pw);
+    }
 }
 
 /// Implementation of `v4::paths::resolve_command_targets` (contract §5, §8).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_command_targets_impl(
     units: &[CommandUnit],
     effects: &[ToolEffects],
+    p1_unread: bool,
+    p1_parens: bool,
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -1178,9 +1626,46 @@ pub(crate) fn resolve_command_targets_impl(
             &children_by_parent,
             &mut memo,
             &mut visiting,
+            &[],
         );
         subtree_writers.push(w);
     }
+    // The second reading, for the `cd` follow check only: a harmless `set`
+    // is no writer there (round 6, finding 3). Without one it is the same
+    // as the first, so it is only computed (and charged) when a unit is.
+    let harmless_set = harmless_set_units(units, budget)?;
+    // the look for a harmless `set` scans `harmless_set`: charged first (§8;
+    // M1-52 round 7, finding 5)
+    budget.charge(harmless_set.len() as u64 + 1)?;
+    let cd_subtree_writers: Option<Vec<Option<UnitIndex>>> = if harmless_set.iter().any(|&h| h) {
+        budget.charge(units.len() as u64 + 1)?;
+        // three vectors of one entry per unit: `memo`, `visiting` and the
+        // collected writers (round 7, finding 5)
+        budget.charge_alloc(units.len().saturating_mul(
+            std::mem::size_of::<Option<Option<UnitIndex>>>()
+                + 1
+                + std::mem::size_of::<Option<UnitIndex>>(),
+        ))?;
+        let mut memo: Vec<Option<Option<UnitIndex>>> = vec![None; units.len()];
+        let mut visiting: Vec<bool> = vec![false; units.len()];
+        Some(
+            (0..units.len())
+                .map(|pos| {
+                    compute_subtree_writer(
+                        pos,
+                        units,
+                        effects,
+                        &children_by_parent,
+                        &mut memo,
+                        &mut visiting,
+                        &harmless_set,
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
 
     // Pre-scan pipelines so every stage of a pipeline containing a possible
     // writer — including stages BEFORE the writer — is tainted (§5, §10 row 21).
@@ -1195,6 +1680,7 @@ pub(crate) fn resolve_command_targets_impl(
 
     let mut visited = vec![false; units.len()];
     let mut earlier_writer: Option<UnitIndex> = None;
+    let mut earlier_cd_writer: Option<UnitIndex> = None;
 
     let top_level: Vec<usize> = children_by_parent.get(&None).cloned().unwrap_or_default();
 
@@ -1202,6 +1688,10 @@ pub(crate) fn resolve_command_targets_impl(
     let mut ctx = ExecCtx {
         units,
         effects,
+        p1_unread,
+        p1_parens,
+        state_set: false,
+        functions: FunctionDefs::default(),
         start_cwd,
         protected,
         resolver,
@@ -1211,6 +1701,7 @@ pub(crate) fn resolve_command_targets_impl(
         children_by_parent: &children_by_parent,
         pipeline_writers: &pipeline_writers,
         subtree_writers: &subtree_writers,
+        cd_subtree_writers: cd_subtree_writers.as_deref().unwrap_or(&subtree_writers),
         visited: &mut visited,
         out: &mut out,
         stopped_too_large: false,
@@ -1221,7 +1712,9 @@ pub(crate) fn resolve_command_targets_impl(
         &top_level,
         CwdState::Known(start_cwd.to_vec(), start_cwd.to_vec()),
         None,
+        None,
         &mut earlier_writer,
+        &mut earlier_cd_writer,
         &mut ctx,
     );
 
@@ -1235,8 +1728,11 @@ pub(crate) fn resolve_command_targets_impl(
             exec_unit_sequence(
                 &remaining,
                 CwdState::Unknown,
+                // detached units: no cwd the model knew for them
+                None,
                 None,
                 &mut earlier_writer,
+                &mut earlier_cd_writer,
                 &mut ctx,
             );
         }
@@ -1301,82 +1797,836 @@ fn source_is_dir_or_unknown(
     }
 }
 
+/// D-205's closed list (folded, CR-19): within the model, the cwd becomes
+/// unknown only after a unit whose command word is one of these (a `cd`
+/// the model doesn't follow; `eval`, `source`, `.`), or a call to a
+/// function defined earlier in the line (`FunctionDefs`). Every other
+/// command keeps the cwd known; a state command only sets `sets_state`
+/// (M1-52 round 7).
+const MOVERS: &[&str] = &["cd", "chdir", "pushd", "popd", "eval", "source", "."];
+
+/// The words of `MOVERS` that change no state but the cwd and the
+/// directory stack, which the model tracks itself (§5): a followed `cd`
+/// keeps a later `cd` followable (`cd sub && cd deep`).
+const CD_FAMILY: &[&str] = &["cd", "chdir", "pushd", "popd"];
+
+/// `set` option letters that set nothing that can redirect a `cd`, in bash
+/// and zsh alike (`-e` errexit, `-u` nounset, `-x` xtrace, `-v` verbose);
+/// `o` takes the next word as an option name (round 4, finding 3).
+const SET_SAFE_LETTERS: &[u8] = b"euxv";
+
+/// `set -o` names that are safe for the same reason, folded (ASCII
+/// lowercase, `_` and `-` dropped, so zsh's `ERR_EXIT` is `errexit`).
+const SET_SAFE_NAMES: &[&str] = &["errexit", "nounset", "pipefail", "xtrace", "verbose"];
+
+/// The longest `SET_SAFE_NAMES` entry's length (`pipefail`):
+/// `set_name_is_safe` folds a name into a buffer this long.
+const SET_NAME_MAX: usize = 8;
+
+const _: () = {
+    let mut k = 0;
+    while k < SET_SAFE_NAMES.len() {
+        assert!(SET_SAFE_NAMES[k].len() <= SET_NAME_MAX);
+        k += 1;
+    }
+};
+
+/// Whether a `set -o` name is one of `SET_SAFE_NAMES`, folded in one pass
+/// into a fixed buffer with no allocation (round 5, finding 5): a folded
+/// name longer than the longest safe one is no safe one. The caller charged
+/// the bytes.
+fn set_name_is_safe(b: &[u8]) -> bool {
+    let mut buf = [0u8; SET_NAME_MAX];
+    let mut len = 0usize;
+    for &raw in b {
+        if raw == b'_' || raw == b'-' {
+            continue;
+        }
+        if len == SET_NAME_MAX {
+            return false;
+        }
+        buf[len] = raw.to_ascii_lowercase();
+        len += 1;
+    }
+    SET_SAFE_NAMES.iter().any(|n| n.as_bytes() == &buf[..len])
+}
+
+/// Words that come before a unit's command word without being it (folded):
+/// reserved words and `!` that open or continue a compound, zsh's `-`,
+/// `noglob` and `nocorrect`, which run the next word as the command (round
+/// 3, finding 4).
+const BEFORE_COMMAND: &[&str] = &[
+    "{",
+    "!",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "while",
+    "until",
+    "do",
+    "-",
+    "noglob",
+    "nocorrect",
+];
+
+/// The functions a line defines with the `function` keyword, by name as
+/// written, with the `-c` scope (`CommandUnit::parent_unit`) that defines
+/// them (`record_function`): a later unit of the same scope whose command
+/// word is one calls it, and the call may move the cwd (D-205). A
+/// definition seen only through dropped parentheses (`f() { cd sub; }`) is
+/// outside the model (D-204), so it defines nothing here and its call keeps
+/// the cwd known. Empty when the line defines none: then no call moves.
+///
+/// A set per scope, so a lookup costs one hash of the word, not one
+/// comparison per recorded function (§8: linear in the line; M1-52 round 8,
+/// finding 8). Each scope's set carries the bytes of the names it holds, for
+/// the rehash its own growth runs: a growth rehashes that scope's names
+/// only, so a new scope's first name costs nothing for the names of other
+/// scopes (round 9, finding 4).
+#[derive(Debug, Default)]
+pub(super) struct FunctionDefs {
+    by_scope: HashMap<Option<UnitIndex>, (std::collections::HashSet<Vec<u8>>, usize)>,
+}
+
+impl FunctionDefs {
+    /// Whether `name` is a function recorded in `scope`. The caller charged
+    /// the hash of `name` and its comparison (`name.len() + 1`).
+    fn contains(&self, scope: Option<UnitIndex>, name: &[u8]) -> bool {
+        self.by_scope
+            .get(&scope)
+            .is_some_and(|(set, _)| set.contains(name))
+    }
+}
+
+/// Whether `unit` may move this shell's cwd (§5: `cd` and "any other `cd`";
+/// D-201), so the cwd is unknown after it unless it is a `cd` the model
+/// follows. D-205 (M1-52 round 7) closes the list: true only when the
+/// command word (`command_word_moves`) is a word of `MOVERS` or calls a
+/// function of `functions`. Every other unit keeps the cwd known: an
+/// unknown cwd drops every later relative hit, so it is no safe default for
+/// hard denies, and a hit after a state command stays HardDeny even where
+/// the zsh state it set moved the cwd (the line errs toward blocking).
+/// - The command word is the one §4 leaves once P1 removed its wrappers.
+///   A wrapper that runs a child (`env`, `nice`, `timeout`, and `command`,
+///   `exec` or `time` spelled other than the builtin or reserved word)
+///   makes the unit no mover: `env cd sub` keeps the cwd known (round 8,
+///   finding 5.1). Behind `command`, `exec` or `time` as written, a `cd`
+///   the model doesn't follow (`next_cwd_after_cd` follows no wrapper but
+///   a plain `command`) makes the cwd unknown.
+/// - A word P1 read right after a parenthesis it dropped
+///   (`Word::after_paren`), or inside parentheses or backquotes
+///   (`Word::in_subshell`), is outside the model (D-204), or runs in a
+///   subshell, a substitution or arithmetic, which can't move this shell:
+///   it never makes the unit a mover. It sets `sets_state`, as does an
+///   unquoted `{` after the command word (a function definition, whose name
+///   may be `cd`). In a line where P1 saw parentheses every unit sets it:
+///   P1's Unread part already stops every `cd` there.
+///
+/// `sets_state` is set when the unit may set shell state that can redirect
+/// a later `cd` (round 4; see `command_word_moves`), so no later `cd` is
+/// followed (and that `cd`, on the list, makes the cwd unknown). Every word
+/// read is charged first (§8).
+fn may_change_cwd(
+    unit: &CommandUnit,
+    folds: &FoldRules,
+    p1_parens: bool,
+    functions: &mut FunctionDefs,
+    sets_state: &mut bool,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    if p1_parens {
+        *sets_state = true;
+    }
+    // one look at each word's flags and first bytes below
+    budget.charge(unit.argv.len() as u64 + 1)?;
+    let argv = &unit.argv;
+    for w in argv.iter().skip(1) {
+        if w.after_paren() || w.in_subshell() || (w.literal_bytes() == b"{" && w.is_all_unquoted())
+        {
+            *sets_state = true;
+        }
+    }
+    // §4's wrappers P1 removed (M1-52 round 8, finding 5.1): `env`, `nice`
+    // and `timeout` run the command in a child, and `command`, `exec` or
+    // `time` spelled other than the builtin or the reserved word
+    // (`/usr/bin/command`, `COMMAND`, `'time'`) is a program, which does
+    // too. Nothing behind one can move this shell's cwd: no mover. One look
+    // per wrapper, charged first (§8).
+    budget.charge(unit.removed_wrappers.len() as u64 + 1)?;
+    let spelled = |w: &crate::policy::model::RemovedWrapper, name: &[u8]| {
+        w.words.first().map(Word::literal_bytes) == Some(name)
+    };
+    if unit.removed_wrappers.iter().any(|w| match w.kind {
+        WrapperKind::Env | WrapperKind::Nice | WrapperKind::Timeout => true,
+        WrapperKind::Command => !spelled(w, b"command"),
+        WrapperKind::Exec => !spelled(w, b"exec"),
+        WrapperKind::Time => {
+            !(spelled(w, b"time") && w.words.first().is_some_and(Word::is_all_unquoted))
+        }
+    }) {
+        return Ok(false);
+    }
+    command_word_moves(argv, folds, unit.parent_unit, functions, sets_state, budget)
+}
+
+/// D-218 (rev 4 §2, "A directory change always asks"): whether P1's `unit`
+/// changes directory. Its command word, read as `command_word_moves` reads
+/// it (past leading assignments, `BEFORE_COMMAND`, and `time`, `builtin`,
+/// `command`, `exec` with their options; `command -v cd` queries), is one
+/// of `CD_FAMILY`; or it is `env` with `-C`/`--chdir` among its options.
+/// Unlike D-205 it counts a unit wherever P1 read it (a subshell, a `-c`
+/// script): the rule is about the call, not this shell's cwd. A unit behind
+/// a wrapper that runs a child (`env`, `nice`, `timeout`, or `command`,
+/// `exec`, `time` spelled otherwise) changes no directory. Every word is
+/// charged before it is read (§8).
+pub(crate) fn unit_changes_dir(
+    unit: &CommandUnit,
+    folds: &FoldRules,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    budget.charge(unit.removed_wrappers.len() as u64 + 1)?;
+    let spelled = |w: &crate::policy::model::RemovedWrapper, name: &[u8]| {
+        w.words.first().map(Word::literal_bytes) == Some(name)
+    };
+    if unit.removed_wrappers.iter().any(|w| match w.kind {
+        WrapperKind::Env | WrapperKind::Nice | WrapperKind::Timeout => true,
+        WrapperKind::Command => !spelled(w, b"command"),
+        WrapperKind::Exec => !spelled(w, b"exec"),
+        WrapperKind::Time => !spelled(w, b"time"),
+    }) {
+        return Ok(false);
+    }
+    let argv = &unit.argv;
+    let mut i = 0;
+    while let Some(w) = argv.get(i) {
+        // `is_assignment` and `is_element_assignment` take up to two passes
+        // each; `fold_command_word` charges its own
+        budget.charge((w.len() as u64).saturating_mul(4) + 1)?;
+        let b = w.literal_bytes();
+        if is_assignment(b) || is_element_assignment(b) {
+            i += 1;
+            continue;
+        }
+        let folded = fold_command_word(w, folds, budget)?;
+        let name = folded.as_str();
+        if BEFORE_COMMAND.contains(&name) || name == "time" {
+            i += 1;
+            continue;
+        }
+        // as written: spelled otherwise it is a program (D-205)
+        if matches!(b, b"builtin" | b"command" | b"exec") && w.is_all_unquoted() {
+            i += 1;
+            while let Some(opt) = argv.get(i) {
+                budget.charge(opt.len() as u64 + 1)?;
+                let ob = opt.literal_bytes();
+                if ob.len() < 2 || ob[0] != b'-' {
+                    break;
+                }
+                i += 1;
+                if ob == b"--" {
+                    break;
+                }
+                if name != "exec" && ob[1..].iter().any(|&c| c == b'v' || c == b'V') {
+                    return Ok(false);
+                }
+                // `exec -a NAME`: the name is no command word
+                if name == "exec" && ob.ends_with(b"a") {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if name == "env" {
+            for opt in &argv[i + 1..] {
+                budget.charge(opt.len() as u64 + 1)?;
+                let ob = opt.literal_bytes();
+                if ob == b"--" || ob.first() != Some(&b'-') {
+                    break;
+                }
+                if let Some(long) = ob.strip_prefix(b"--") {
+                    let long = long.split(|&c| c == b'=').next().unwrap_or(long);
+                    if !long.is_empty() && b"chdir".starts_with(long) {
+                        return Ok(true);
+                    }
+                } else if ob.contains(&b'C') {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        return Ok(CD_FAMILY.contains(&name));
+    }
+    Ok(false)
+}
+
+/// Builtins that set shell state in this shell (variables, options,
+/// functions, aliases, traps, the command hash table, modules), any of
+/// which can redirect a later `cd`: `CDPATH`, zsh's `cdpath`,
+/// `options[autocd]`, `functions[cd]`, `aliases[cd]`, bash's
+/// `BASH_ALIASES[cd]` (round 4). Folded (CR-19). None is on D-205's list,
+/// so none makes the cwd unknown, whatever it is given (`setopt autocd`,
+/// `enable -f`, `typeset -fu ls`): each only sets `sets_state`, which stops
+/// a later `cd` from being followed (M1-52 round 7). `set`, `print` and
+/// `printf` are read apart (`set_sets_state`, `print_sets_state`), and
+/// `function` in `command_word_moves`.
+const SETS_STATE: &[&str] = &[
+    "export",
+    "declare",
+    "typeset",
+    "local",
+    "readonly",
+    "integer",
+    "float",
+    "private",
+    "read",
+    "getopts",
+    "mapfile",
+    "readarray",
+    "vared",
+    "let",
+    "zparseopts",
+    "unset",
+    "unalias",
+    "unfunction",
+    "functions",
+    "autoload",
+    "hash",
+    "unhash",
+    "rehash",
+    "zmodload",
+    "shopt",
+    "enable",
+    "disable",
+    "alias",
+    "trap",
+    "repeat",
+    "emulate",
+    "setopt",
+    "unsetopt",
+    "fc",
+];
+
+/// Reads a unit's command word for D-205 (M1-52 round 7): whether it is on
+/// the closed list of words that may move this shell's cwd (a word of
+/// `MOVERS`, or a call to a function of `functions` defined in the same
+/// `-c` scope), and whether the unit may set shell state that can redirect
+/// a later `cd` (`sets_state`, round 4).
+///
+/// The command word is read past leading assignments (`NAME=value`, and
+/// element assignments such as `options[autocd]=on`, which only set
+/// state), the words of `BEFORE_COMMAND`, and `time`, `builtin`, `command`
+/// or `exec` with their `-…` options up to `--`. `builtin`, `command` or
+/// `exec` with an option holding `v` or `V` is a query (`command -v cd`):
+/// plain.
+///
+/// These keep the cwd known (false):
+/// - a word P1 read right after a parenthesis it dropped, or inside
+///   parentheses or backquotes (`arr=(cd)`, `(cd sub)`, `$(cd sub)`): it is
+///   outside the model (D-204) or runs in a subshell, a substitution or
+///   arithmetic, which can't move this shell; it sets `sets_state`;
+/// - a command word with live expansion, an unquoted `{` (but the reserved
+///   word `{`) or a glob pattern (`is_pattern`): outside the model (§3,
+///   D-204); it sets `sets_state`;
+/// - every other command. A state command sets `sets_state` only: a
+///   builtin of `SETS_STATE`, `set` with an option that isn't positively
+///   harmless (`set_sets_state`), `print -v` and `printf -v`
+///   (`print_sets_state`), and `function`, which also records the function
+///   it names (`record_function`). The rest set nothing.
+///
+/// `cd`, `chdir`, `pushd` and `popd` change only the cwd and the directory
+/// stack, which the model tracks itself (§5), so they don't set
+/// `sets_state`; `eval`, `source`, `.` and a function call do. Every word
+/// read is charged before it is read (§8).
+pub(super) fn command_word_moves(
+    argv: &[Word],
+    folds: &FoldRules,
+    scope: Option<UnitIndex>,
+    functions: &mut FunctionDefs,
+    sets_state: &mut bool,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let mut i = 0;
+    loop {
+        let Some(w) = argv.get(i) else {
+            return Ok(false);
+        };
+        if w.after_paren() || w.in_subshell() {
+            *sets_state = true;
+            return Ok(false);
+        }
+        // every pass over `w` below, charged before any runs (§8):
+        // `is_assignment` and `is_element_assignment` take up to two each,
+        // `has_live_expansion`, `has_unquoted_brace` and `is_pattern` one
+        // each. `fold_command_word` charges its own.
+        budget.charge((w.len() as u64).saturating_mul(7) + 1)?;
+        let b = w.literal_bytes();
+        if is_assignment(b) || is_element_assignment(b) {
+            *sets_state = true;
+            i += 1;
+            continue;
+        }
+        if has_live_expansion(w) || (b != b"{" && has_unquoted_brace(w)) || is_pattern(w) {
+            *sets_state = true;
+            return Ok(false);
+        }
+        let folded = fold_command_word(w, folds, budget)?;
+        let name = folded.as_str();
+        if BEFORE_COMMAND.contains(&name) {
+            i += 1;
+            continue;
+        }
+        if matches!(name, "time" | "builtin" | "command" | "exec") {
+            let queries = name != "time";
+            i += 1;
+            while let Some(opt) = argv.get(i) {
+                if opt.after_paren() || opt.in_subshell() {
+                    break;
+                }
+                // three passes: expansion, brace, the letters
+                budget.charge((opt.len() as u64).saturating_mul(3) + 1)?;
+                let ob = opt.literal_bytes();
+                if ob.len() < 2 || ob[0] != b'-' {
+                    break;
+                }
+                i += 1;
+                if ob == b"--" {
+                    break;
+                }
+                if has_live_expansion(opt) || has_unquoted_brace(opt) {
+                    // outside the model: assumed to move nothing (D-204)
+                    *sets_state = true;
+                } else if queries && ob[1..].iter().any(|&c| c == b'v' || c == b'V') {
+                    // `command -v cd`: a query, which runs nothing (D-205)
+                    return Ok(false);
+                }
+            }
+            continue;
+        }
+        if MOVERS.contains(&name) {
+            if !CD_FAMILY.contains(&name) {
+                *sets_state = true;
+            }
+            return Ok(true);
+        }
+        if !functions.by_scope.is_empty() {
+            // one hash of the word and its comparison with an entry of the
+            // same hash (round 8, finding 8)
+            budget.charge(b.len() as u64 + 1)?;
+            if functions.contains(scope, b) {
+                *sets_state = true;
+                return Ok(true);
+            }
+        }
+        match name {
+            "set" => *sets_state |= set_sets_state(argv, i, budget)?,
+            "print" | "printf" => {
+                *sets_state |= print_sets_state(argv, i, name == "print", budget)?
+            }
+            "function" => {
+                *sets_state = true;
+                record_function(argv.get(i + 1), scope, functions, budget)?;
+            }
+            _ if SETS_STATE.contains(&name) => *sets_state = true,
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+
+/// Records the function that `function NAME …` defines, for D-205's
+/// function-call mover: NAME as written (the shell looks functions up by
+/// their exact name), with the `-c` scope of the definition. Only a plain
+/// NAME inside the model is recorded: not after or inside a parenthesis P1
+/// dropped, with no live expansion, unquoted brace or glob pattern (zsh's
+/// anonymous `function { … }` names none). zsh's `function a b { … }`
+/// defines `b` too; only `a` is recorded, so a call of `b` keeps the cwd
+/// known and its later hits stay HardDeny (the line errs toward blocking).
+/// Charged before the word is read and before the record grows (§8).
+fn record_function(
+    name: Option<&Word>,
+    scope: Option<UnitIndex>,
+    functions: &mut FunctionDefs,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    let Some(n) = name.filter(|n| !n.after_paren() && !n.in_subshell()) else {
+        return Ok(());
+    };
+    // three passes: expansion, brace, pattern
+    budget.charge((n.len() as u64).saturating_mul(3) + 1)?;
+    if n.is_empty() || has_live_expansion(n) || has_unquoted_brace(n) || is_pattern(n) {
+        return Ok(());
+    }
+    let b = n.literal_bytes();
+    // the lookup: one hash of the name and a comparison (round 8, finding 8).
+    // A name already recorded in the scope is not stored again.
+    budget.charge(b.len() as u64 + 1)?;
+    if functions.contains(scope, b) {
+        return Ok(());
+    }
+    // A new scope's set, and a full table's growth: it doubles and rehashes
+    // every name it holds, that scope's only (round 9, finding 4). Both
+    // charged before they happen (§8).
+    let entry = std::mem::size_of::<(
+        Option<UnitIndex>,
+        (std::collections::HashSet<Vec<u8>>, usize),
+    )>();
+    let slot = std::mem::size_of::<Vec<u8>>() + 8;
+    if !functions.by_scope.contains_key(&scope) {
+        let cap = functions.by_scope.capacity();
+        if functions.by_scope.len() == cap {
+            budget.charge(cap as u64 + 1)?;
+            budget.charge_alloc(cap.saturating_mul(2).max(4).saturating_mul(entry + 8))?;
+        }
+        functions.by_scope.reserve(1);
+    }
+    let (set, held) = functions.by_scope.entry(scope).or_default();
+    if set.len() == set.capacity() {
+        budget.charge((*held as u64).saturating_add(set.capacity() as u64) + 1)?;
+        budget.charge_alloc(set.capacity().saturating_mul(2).max(4).saturating_mul(slot))?;
+        set.reserve(1);
+    }
+    // the copy: its bytes and its allocation (round 8, finding 8)
+    budget.charge(b.len() as u64 + 1)?;
+    budget.charge_alloc(b.len())?;
+    set.insert(b.to_vec());
+    *held = held.saturating_add(b.len());
+    Ok(())
+}
+
+/// Whether zsh's `print` or `printf` at `argv[at]` may assign a variable
+/// (round 5, finding 2): `printf -v NAME …` and `print -v NAME …` (also in
+/// a cluster, `print -rv NAME`, or attached, `-vNAME`) do. Under D-205 any
+/// NAME, `options[autocd]` and `functions[ls]` included, only sets state
+/// (M1-52 round 7), so the name itself isn't read. An option word with
+/// live expansion, an unquoted `{` or a glob pattern may become `-v`: true
+/// too. `print`'s options end at `--`, `-` or the first word that isn't
+/// one; `printf` reads only its first word, where any option counts (`-v`,
+/// or another, an error). Stops before a word P1 marked as after or inside
+/// a parenthesis. Each word is charged before it is read (§8).
+fn print_sets_state(
+    argv: &[Word],
+    at: usize,
+    is_print: bool,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    for a in argv.iter().skip(at + 1) {
+        if a.after_paren() || a.in_subshell() {
+            break;
+        }
+        // four passes: expansion, brace, pattern, the letters
+        budget.charge((a.len() as u64).saturating_mul(4) + 1)?;
+        if has_live_expansion(a) || has_unquoted_brace(a) || is_pattern(a) {
+            return Ok(true);
+        }
+        let b = a.literal_bytes();
+        if b.len() < 2 || b[0] != b'-' || b == b"--" {
+            break;
+        }
+        if !is_print || b[1..].contains(&b'v') {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `NAME[subscript]=value` or `NAME[subscript]+=value`: an assignment to an
+/// array or hash element, which bash and zsh read as an assignment before
+/// any glob (zsh's `options[autocd]=on`, `functions[cd]=…`, `aliases[ls]=…`;
+/// bash's `BASH_ALIASES[cd]=…`). Under D-205 it only sets state (M1-52
+/// round 7). Over-approximated: a shell name, a `[`, and a later `]=` or
+/// `]+=`, quotes in the subscript not looked at. The caller charged the
+/// bytes.
+fn is_element_assignment(b: &[u8]) -> bool {
+    let name_len = b
+        .iter()
+        .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+        .unwrap_or(b.len());
+    if name_len == 0 || b[0].is_ascii_digit() || b.get(name_len) != Some(&b'[') {
+        return false;
+    }
+    b[name_len..].windows(2).any(|p| p == b"]=" || p == b"]+")
+}
+
+/// Whether `set` at `argv[at]` may set state that can redirect a later `cd`
+/// (round 4, finding 3): true unless every option is positively harmless.
+/// A letter outside `SET_SAFE_LETTERS`, a `-o` name outside
+/// `SET_SAFE_NAMES` (`set_name_is_safe`), a lone `-` or `+`, or an option
+/// word, a `-o` name or a first positional parameter with live expansion,
+/// an unquoted `{` or a glob pattern (it may become any option) makes it
+/// true. `set -e`, `set -euo pipefail`, `set +x` and `set -- a b` set
+/// nothing. Under D-205 no `set` moves the cwd (M1-52 round 7): zsh's `set
+/// -J` (`AUTO_CD`) and `set -G` (`NULL_GLOB`) only set state.
+///
+/// Options end at `--`, at a lone `-` or `+`, and at the first positional
+/// parameter (`set foo -J` sets `$1` and `$2`, no option); positional
+/// parameters are harmless. The reading stops before a word P1 marked as
+/// after or inside a parenthesis. Every word is charged before it is read
+/// (§8).
+fn set_sets_state(argv: &[Word], at: usize, budget: &mut ComputeBudget) -> Result<bool, Exhausted> {
+    let mut names_due = 0usize;
+    for a in argv.iter().skip(at + 1) {
+        if a.after_paren() || a.in_subshell() {
+            break;
+        }
+        // up to four passes over the word: expansion, brace, pattern, and
+        // the letters or the name
+        budget.charge((a.len() as u64).saturating_mul(4) + 1)?;
+        let b = a.literal_bytes();
+        let dynamic = has_live_expansion(a) || has_unquoted_brace(a) || is_pattern(a);
+        if names_due > 0 {
+            names_due -= 1;
+            if dynamic || !set_name_is_safe(b) {
+                return Ok(true);
+            }
+            continue;
+        }
+        match b.first() {
+            _ if dynamic => return Ok(true),
+            Some(b'-') if b == b"--" => break,
+            Some(b'-' | b'+') if b.len() == 1 => return Ok(true),
+            Some(b'-' | b'+') => {
+                for &c in &b[1..] {
+                    if c == b'o' {
+                        names_due += 1;
+                    } else if !SET_SAFE_LETTERS.contains(&c) {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(false)
+}
+
+/// `NAME=value` or `NAME+=value` with a shell name (`[A-Za-z_][A-Za-z0-9_]*`):
+/// an assignment before the command word. The caller charged the bytes.
+fn is_assignment(b: &[u8]) -> bool {
+    let Some(eq) = b.iter().position(|&c| c == b'=') else {
+        return false;
+    };
+    let name = b[..eq].strip_suffix(b"+").unwrap_or(&b[..eq]);
+    matches!(name.first(), Some(c) if c.is_ascii_alphabetic() || *c == b'_')
+        && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// The word has live expansion: an unquoted or double-quoted `$` or
+/// backquote, so the shell doesn't run its literal bytes. The caller
+/// charged the bytes.
+fn has_live_expansion(w: &Word) -> bool {
+    w.literal_bytes()
+        .iter()
+        .zip(w.provenance())
+        .any(|(&b, &p)| {
+            matches!(b, b'$' | b'`')
+                && matches!(p, ByteProvenance::Unquoted | ByteProvenance::DoubleQuoted)
+        })
+}
+
+/// The word has an unquoted `{`, which bash and zsh may brace-expand into
+/// several words (`{cd,sub}`, `c{d,}`). The caller charged the bytes.
+fn has_unquoted_brace(w: &Word) -> bool {
+    w.literal_bytes()
+        .iter()
+        .zip(w.provenance())
+        .any(|(&b, &p)| b == b'{' && p == ByteProvenance::Unquoted)
+}
+
+/// Whether `w` is a glob pattern the shell may expand (§3): an unquoted `*`
+/// or `?`, or an unquoted `[` with an unquoted `]` after it. A `[` alone
+/// (the `test` builtin `[`, bash's `[[`) is no pattern. Under D-205 a
+/// pattern is never read as a word it may match (M1-52 round 7): a pattern
+/// command word is outside the model (D-204) and keeps the cwd known, so
+/// the matcher the earlier rounds had is gone. One pass over the bytes, in
+/// linear time; the caller charged it (§8).
+pub(super) fn is_pattern(w: &Word) -> bool {
+    let mut open = false;
+    for (&b, &p) in w.literal_bytes().iter().zip(w.provenance()) {
+        if p != ByteProvenance::Unquoted {
+            continue;
+        }
+        match b {
+            b'*' | b'?' => return true,
+            b'[' => open = true,
+            b']' if open => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The cwd after `unit`, a command `may_change_cwd` found, that is certain
+/// to run (the caller checks the separator, P1 and earlier writers). §5 and
+/// D-201 as an allowlist (M1-52 round 2): the model follows the unit only
+/// when all of these hold, so it knows the `cd` runs in this shell and
+/// succeeds; anything else makes the cwd unknown.
+/// - The command word is literally `cd` (quotes that cook to `cd` are
+///   fine), so the shell runs its builtin: not `/usr/bin/cd`, `CD`, `pushd`,
+///   `eval`…
+/// - No §4 wrapper was removed, or only `command` itself, spelled `command`,
+///   with nothing but `--`: every other wrapper runs a child (`env`,
+///   `nice`, `timeout`, `time` in `dash`) or replaces the shell (`exec`).
+/// - It is not in a pipeline (a stage may run in a subshell).
+/// - Its only redirects are to `/dev/null`, which always opens, and fd
+///   duplications. A redirect to anything else may fail, and then the `cd`
+///   doesn't run (`cd sub < /missing`); a close may make a later
+///   duplication fail (`cd sub >&- 2>&1`).
+/// - Its flags are only `-L` and `-P` (and `--`), before exactly one
+///   operand (the operand ends the options: round 3, finding 2): a literal
+///   word, no glob, not starting with `-` or `+` (`$OLDPWD`, zsh's
+///   directory stack: round 3, finding 3), with no `..` component. Logical
+///   and physical `cd` read `..` differently, and `..` after a missing,
+///   plain or locked component fails in some shells; the model doesn't
+///   follow either. A bare `cd` (home) is not followed either.
+/// - The operand, as written, is a folder the user can enter
+///   (`dir_enterable` on the entry path, so a link whose target holds `..`
+///   after a bad component fails as `chdir` does: round 3, finding 1), and
+///   it resolves (in the current cwd, which must be known) to one.
 fn next_cwd_after_cd(
     unit: &CommandUnit,
-    eff: &ToolEffects,
     current: &CwdState,
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
     caps: &mut FsCaps,
     budget: &mut ComputeBudget,
 ) -> Result<CwdState, Exhausted> {
-    // `cd` inside a pipeline differs across shells (subshell vs zsh last-stage).
-    if unit.pipeline_id.is_some() || !eff.unread.is_empty() {
+    if unit.pipeline_id.is_some()
+        || unit.argv.first().map(Word::literal_bytes) != Some(b"cd".as_slice())
+    {
+        return Ok(CwdState::Unknown);
+    }
+    budget.charge((unit.removed_wrappers.len() + unit.redirects.len()) as u64 + 1)?;
+    let builtin_wrappers = match unit.removed_wrappers.as_slice() {
+        [] => true,
+        [w] => {
+            w.kind == WrapperKind::Command
+                && w.words.len() <= 2
+                && w.words.first().map(Word::literal_bytes) == Some(b"command".as_slice())
+                && w.words[1..].iter().all(|x| x.literal_bytes() == b"--")
+        }
+        _ => false,
+    };
+    if !builtin_wrappers {
+        return Ok(CwdState::Unknown);
+    }
+    let redirects_certain = unit.redirects.iter().all(|r| match r {
+        ModelRedirect::Dup { .. } => true,
+        ModelRedirect::Close { .. } => false,
+        _ => r
+            .target()
+            .is_some_and(|t| t.literal_bytes() == b"/dev/null"),
+    });
+    if !redirects_certain {
+        return Ok(CwdState::Unknown);
+    }
+    // the flags and the one operand
+    let mut operand = None;
+    let mut options_ended = false;
+    for (i, w) in unit.argv.iter().enumerate().skip(1) {
+        let b = w.literal_bytes();
+        budget.charge(b.len() as u64 + 1)?;
+        if !options_ended && b == b"--" {
+            options_ended = true;
+        } else if !options_ended && b.len() > 1 && b[0] == b'-' {
+            if !b[1..].iter().all(|&c| c == b'L' || c == b'P') {
+                return Ok(CwdState::Unknown);
+            }
+        } else {
+            // the first operand ends the options: a later `-L`, `-P` or
+            // `--` is a second operand, and `cd sub -L` fails (bash: too
+            // many arguments; zsh: `cd old new`) (M1-52 round 3, finding 2)
+            options_ended = true;
+            if operand.replace(i).is_some() {
+                return Ok(CwdState::Unknown);
+            }
+        }
+    }
+    let Some(idx) = operand else {
+        return Ok(CwdState::Unknown);
+    };
+    let word = &unit.argv[idx];
+    let bytes = word.literal_bytes();
+    // the two scans below (glob, `..` components), charged before they
+    // run; the loop above charged one (§8; round 6, finding 4)
+    budget.charge((bytes.len() as u64).saturating_mul(2) + 1)?;
+    // An operand that starts with `-` or `+` is not followed, after `--`
+    // too: `-` is `$OLDPWD`, and `+N` / `-N` pick zsh's directory stack
+    // (`cd +0` stays put even when `./+0` exists) (M1-52 round 3, finding 3)
+    if word.has_unquoted_glob()
+        || matches!(bytes.first(), Some(b'-' | b'+'))
+        || bytes.split(|&b| b == b'/').any(|c| c == b"..")
+    {
         return Ok(CwdState::Unknown);
     }
     let CwdState::Known(cur, cur_written) = current else {
         return Ok(CwdState::Unknown);
     };
-    match eff.cd_target_operand {
-        Some(idx) => {
-            let Some(word) = unit.argv.get(idx) else {
-                return Ok(CwdState::Unknown);
-            };
-            if word.has_unquoted_glob() || word.literal_bytes() == b"-" {
-                return Ok(CwdState::Unknown);
-            }
-            let Some(written) = word_spelling(word, cur_written, &protected.home, budget)? else {
-                return Ok(CwdState::Unknown);
-            };
-            let resolved = resolve_word_literal(
-                word,
-                cur,
-                &protected.home,
-                TargetOrigin::Operand {
-                    unit: unit.index,
-                    argv_index: idx,
-                },
-                AccessMode::Read,
-                resolver,
-                caps,
-                budget,
-            )?;
-            match resolved.resolution {
-                TargetResolution::Resolved { canonical, .. } => {
-                    // Only move cwd when the destination is an existing directory;
-                    // otherwise `cd` fails at runtime and later units run in the
-                    // prior directory, so treat cwd as Unknown (fail closed).
-                    match resolver.stat(&canonical, caps, budget) {
-                        Ok(md) if md.file_type == FileType::Dir => {
-                            Ok(CwdState::Known(canonical, written))
-                        }
-                        Ok(_)
-                        | Err(
-                            ResolveError::NotFound
-                            | ResolveError::Io(_)
-                            | ResolveError::CapReached(_),
-                        ) => Ok(CwdState::Unknown),
-                        Err(ResolveError::Exhausted(e)) => Err(e),
-                    }
-                }
-                TargetResolution::Unread(_) => Ok(CwdState::Unknown),
-            }
+    let Some(written) = word_spelling(word, cur_written, &protected.home, budget)? else {
+        return Ok(CwdState::Unknown);
+    };
+    let resolved = resolve_word_literal(
+        word,
+        cur,
+        &protected.home,
+        TargetOrigin::Operand {
+            unit: unit.index,
+            argv_index: idx,
+        },
+        AccessMode::Read,
+        resolver,
+        caps,
+        budget,
+    )?;
+    let TargetResolution::Resolved { canonical, .. } = resolved.resolution else {
+        return Ok(CwdState::Unknown);
+    };
+    // The kernel's `chdir` walks the operand as written, through each link
+    // to its target as the link spells it: `link -> sub/nonexistent/..`
+    // fails although the resolution collapses `..` onto `sub`. So the entry
+    // path itself (not collapsed, links not resolved) must be enterable, and
+    // the folder the resolution names too (M1-52 round 3, finding 1).
+    let Some(entry) = word_entry_path(word, cur, &protected.home, budget)? else {
+        return Ok(CwdState::Unknown);
+    };
+    if dir_enterable(&entry, resolver, caps, budget)?
+        && dir_enterable(&canonical, resolver, caps, budget)?
+    {
+        Ok(CwdState::Known(canonical, written))
+    } else {
+        Ok(CwdState::Unknown)
+    }
+}
+
+/// Whether a `cd` into `dir` (a real path) succeeds: it is an existing
+/// directory the user can enter. Otherwise `cd` fails at runtime and later
+/// units run in the prior directory, so the caller makes the cwd unknown
+/// (fail closed). `stat` of `dir/.` needs search permission on `dir`, as
+/// `chdir` does, so a folder that can't be entered fails here too (§5,
+/// D-201; M1-52 B3 and round 1, finding 2).
+fn dir_enterable(
+    dir: &[u8],
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let sep = usize::from(dir.last() != Some(&b'/'));
+    // the copy below, compute and allocation, charged first (§8; round 6,
+    // finding 4)
+    budget.charge((dir.len() + sep + 1) as u64)?;
+    budget.charge_alloc(dir.len() + sep + 1)?;
+    let mut enter = Vec::with_capacity(dir.len() + sep + 1);
+    enter.extend_from_slice(dir);
+    if sep == 1 {
+        enter.push(b'/');
+    }
+    enter.push(b'.');
+    match resolver.stat(&enter, caps, budget) {
+        Ok(md) => Ok(md.file_type == FileType::Dir),
+        Err(ResolveError::NotFound | ResolveError::Io(_) | ResolveError::CapReached(_)) => {
+            Ok(false)
         }
-        None => {
-            // Bare `cd` (or `cd -L` / `cd -P` / `cd --` with no positional operand) moves to `home`.
-            let only_flags = unit.argv.len() == 1
-                || (eff.roles.len() == unit.argv.len()
-                    && eff.roles[1..].iter().all(|r| *r == OperandRole::Flag));
-            if only_flags {
-                budget.charge_alloc(2 * protected.home.len())?;
-                Ok(CwdState::Known(
-                    protected.home.clone(),
-                    protected.home.clone(),
-                ))
-            } else {
-                Ok(CwdState::Unknown)
-            }
-        }
+        Err(ResolveError::Exhausted(e)) => Err(e),
     }
 }
 

@@ -154,6 +154,10 @@ pub(super) struct RawUnitLexMeta {
     pub(super) leading_assignment_count: usize,
     /// `true` iff any of those leading assignment words targets `HOME`.
     pub(super) sets_home: bool,
+    /// Byte offset in the lexed text of the unit's first argv word
+    /// (assignments included), `None` for a unit with no word: the unit's
+    /// place in `UnitOrigin` (M1-52 round 17).
+    pub(super) start: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -839,6 +843,11 @@ struct PendingUnit {
     seen_command_word: bool,
     leading_assignment_count: usize,
     leading_sets_home: bool,
+    /// A parenthesis was dropped from this unit since its last word: the
+    /// next word is marked `Word::after_paren` (M1-52 round 3).
+    after_paren: bool,
+    /// Byte offset of the first argv word (`RawUnitLexMeta::start`).
+    start: Option<usize>,
 }
 
 impl PendingUnit {
@@ -851,12 +860,28 @@ impl PendingUnit {
             seen_command_word: false,
             leading_assignment_count: 0,
             leading_sets_home: false,
+            after_paren: false,
+            start: None,
         }
     }
 
     fn is_empty(&self) -> bool {
         self.argv.is_empty() && self.redirects.is_empty()
     }
+}
+
+/// The raw token just before the one `read_word` reads next (M1-52 round 6,
+/// finding 2): an unquoted `=` or `:` lets a `~` after it be
+/// tilde-expanded, and the word's first unquoted `=` also tells whether
+/// its value may be (`Word::eq_tilde`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevRaw {
+    /// Any other token, quotes and escapes included (even empty ones).
+    Other,
+    /// The word's first unquoted `=` (not its first byte).
+    FirstEq,
+    /// An unquoted `:`, or another unquoted `=`.
+    EqOrColon,
 }
 
 struct ReadWordOutcome {
@@ -884,6 +909,10 @@ struct ReadWordOutcome {
     /// `[[` (reserved words that contain bytes outside the allowed set). The
     /// reason's string was charged before the token was consumed.
     standalone_reserved: Option<&'static str>,
+    /// Whether the token held an odd number of unquoted backquotes, so it
+    /// opens or closes a command substitution (M1-52 round 7: the words
+    /// between are marked `Word::in_subshell`).
+    toggles_backquote: bool,
 }
 
 impl ReadWordOutcome {
@@ -897,6 +926,7 @@ impl ReadWordOutcome {
             contained_quoting: false,
             assignment_name_end: None,
             standalone_reserved: None,
+            toggles_backquote: false,
         }
     }
 }
@@ -1169,10 +1199,31 @@ fn read_word(
     let mut assign_prefix = AssignPrefix::Empty;
     let mut seen_first_unquoted_eq = false;
     let mut assignment_name_end: Option<usize> = None;
+    // M1-52 B1, §3: a word-initial `~` expands only when its tilde-prefix
+    // (up to the first unquoted `/` or the end of the word) holds no quote or
+    // escape, and a `~` after quotes that produced no bytes (`''~/x`) is not
+    // the word's first byte at all. The cooked word can't show either, so
+    // the reading is recorded on the word.
+    let mut tilde_prefix_open = false;
+    let mut tilde_literal = false;
+    // M1-52 round 6, finding 2: what the raw token just before the current
+    // one was. A `~` may be tilde-expanded only right after an unquoted `=`
+    // or `:` in the raw text; quotes that produce no bytes (`=''~`) or a
+    // quoted `=` (`'of='~`) leave the cooked word's last byte an `=`, but the
+    // shell reads that `~` literally. Reset by every other token.
+    let mut prev_raw = PrevRaw::Other;
+    let mut eq_tilde = false;
+    // M1-52 round 7: unquoted backquotes, counted as they are read
+    let mut toggles_backquote = false;
 
     while let Some(b) = scanner.peek() {
         if is_word_boundary(b) {
             break;
+        }
+        let prev = std::mem::replace(&mut prev_raw, PrevRaw::Other);
+        if tilde_prefix_open && b == b'/' {
+            tilde_prefix_open = false;
+            tilde_literal = contained_quoting;
         }
         match b {
             b'\'' => {
@@ -1192,10 +1243,17 @@ fn read_word(
                 assign_prefix = AssignPrefix::Invalid;
                 scan_double_quoted(scanner, &mut word, sink, None)?;
             }
+            b'\\' if scanner.peek_at(1) == Some(b'\n') => {
+                // Backslash-newline is outside the model. The shell removes
+                // it before reading words, so it neither starts the word nor
+                // quotes anything: `\<newline>~/x` and `~\<newline>/x` keep
+                // a home `~` (M1-52 round 18, Neon round 17 finding 4).
+                prev_raw = prev;
+                scan_unquoted_escape(scanner, &mut word, sink, None)?;
+            }
             b'\\' => {
                 // Outside quotes: backslash allowed ONLY before allowed
                 // characters or glob characters (`*`, `?`, `[`, `]`).
-                // Backslash-newline is outside the model.
                 started = true;
                 all_unquoted_digits = false;
                 contained_quoting = true;
@@ -1209,6 +1267,14 @@ fn read_word(
                 assign_prefix = AssignPrefix::Invalid;
                 scanner.next_byte()?;
                 if at_word_start {
+                    tilde_prefix_open = true;
+                } else if word.is_empty() {
+                    // `''~/x`, `""~/x`: quotes came first, so this `~` is
+                    // not the word's first byte and stays literal (§3), even
+                    // though it lands at index 0 of the cooked word.
+                    tilde_literal = true;
+                }
+                if at_word_start {
                     match scanner.peek() {
                         None | Some(b'/') => {}
                         Some(next) if is_word_boundary(next) => {}
@@ -1216,12 +1282,18 @@ fn read_word(
                             push_unread(scanner, sink, UnreadReason::UnsupportedTildeForm)?;
                         }
                     }
-                } else if matches!(word.bytes.last(), Some(b'=' | b':')) {
+                } else if prev != PrevRaw::Other {
                     // §3 as amended (§11 item 16, D-176): a `~` right after
                     // `=` or `:` may be tilde-expanded (`a=~/x`,
                     // `--opt=~/x`, `PATH=x:~/bin`), so the line is outside
                     // the model. Elsewhere in a word `~` is a literal byte,
-                    // as bash and zsh read it (`HEAD~1`, `a~b`).
+                    // as bash and zsh read it (`HEAD~1`, `a~b`), and so is
+                    // a `~` after empty quotes or a quoted `=` (`of=''~/x`,
+                    // `'of='~/x`): "right after" is in the raw text (round
+                    // 6, finding 2).
+                    if prev == PrevRaw::FirstEq {
+                        eq_tilde = true;
+                    }
                     push_unread(
                         scanner,
                         sink,
@@ -1246,6 +1318,8 @@ fn read_word(
                     )?;
                 } else if !seen_first_unquoted_eq {
                     seen_first_unquoted_eq = true;
+                    // the word's first unquoted `=` (round 6, finding 2)
+                    prev_raw = PrevRaw::FirstEq;
                     if assign_prefix.is_valid_before_eq() {
                         let name_end = if assign_prefix == AssignPrefix::ValidNamePlus {
                             word.bytes.len() - 1
@@ -1255,6 +1329,10 @@ fn read_word(
                         assignment_name_end = Some(name_end);
                     }
                     assign_prefix = AssignPrefix::Invalid;
+                }
+                if prev_raw == PrevRaw::Other {
+                    // a word-initial or later unquoted `=`
+                    prev_raw = PrevRaw::EqOrColon;
                 }
                 scanner.push_word_byte(&mut word, b'=', ByteProvenance::Unquoted)?;
             }
@@ -1371,7 +1449,10 @@ fn read_word(
                         }
                         c => {
                             // `[` (named classes too), `*`, `?`, `/` and every
-                            // other byte outside the allowed set.
+                            // other byte outside the allowed set. A
+                            // backquote opens or closes a substitution there
+                            // too (M1-52 round 8, finding 2).
+                            toggles_backquote ^= c == b'`';
                             scanner.next_byte()?;
                             push_unread(
                                 scanner,
@@ -1402,6 +1483,9 @@ fn read_word(
                     all_unquoted_digits = false;
                 }
                 assign_prefix.advance_unquoted_byte(c);
+                if c == b':' {
+                    prev_raw = PrevRaw::EqOrColon;
+                }
                 scanner.next_byte()?;
                 scanner.push_word_byte(&mut word, c, ByteProvenance::Unquoted)?;
             }
@@ -1422,6 +1506,7 @@ fn read_word(
                 started = true;
                 all_unquoted_digits = false;
                 assign_prefix = AssignPrefix::Invalid;
+                toggles_backquote ^= c == b'`';
                 scanner.next_byte()?;
                 push_unread(
                     scanner,
@@ -1437,8 +1522,17 @@ fn read_word(
         all_unquoted_digits = false;
     }
 
+    if tilde_prefix_open {
+        tilde_literal = contained_quoting;
+    }
+
     let is_digits = started && all_unquoted_digits && !word.is_empty();
     let mut rw = ReadWordOutcome::from_builder(word);
+    rw.word.set_tilde_literal(tilde_literal);
+    if eq_tilde {
+        rw.word.set_eq_tilde();
+    }
+    rw.toggles_backquote = toggles_backquote;
     rw.all_unquoted_digits = is_digits;
     rw.digits_value = digits_value;
     rw.contained_quoting = contained_quoting;
@@ -1550,13 +1644,16 @@ fn read_heredoc_delimiter(
 }
 
 /// Parses a redirect starting at `<` or `>` (with optional preceding explicit
-/// fd digits, or `&>` / `&>>`).
+/// fd digits, or `&>` / `&>>`). A backquote in the target word opens or
+/// closes a substitution for the caller's `in_backquote` (M1-52 round 8,
+/// finding 2).
 fn lex_exact_redirect(
     scanner: &mut ExactScanner<'_, '_>,
     explicit_fd: Option<(u32, usize)>,
     cur: &mut PendingUnit,
     sink: &mut ReasonSink<'_>,
     heredocs: &mut Vec<(Option<Vec<u8>>, bool)>,
+    in_backquote: &mut bool,
 ) -> Result<(), Exhausted> {
     let c0 = scanner.peek().unwrap_or(0);
     let c1 = scanner.peek_at(1);
@@ -1569,7 +1666,8 @@ fn lex_exact_redirect(
         push_unread(scanner, sink, UnreadReason::CombinedRedirect)?;
         scanner.skip_horiz_ws()?;
         if scanner.peek().is_some_and(|b| !is_word_boundary(b)) {
-            let _ = read_word(scanner, sink, false)?;
+            let rw = read_word(scanner, sink, false)?;
+            *in_backquote ^= rw.toggles_backquote;
         } else {
             let op = if len == 3 { "&>>" } else { "&>" };
             push_unread_redirect_op(scanner, sink, op)?;
@@ -1588,7 +1686,8 @@ fn lex_exact_redirect(
         }
         scanner.skip_horiz_ws()?;
         if scanner.peek().is_some_and(|b| !is_word_boundary(b)) {
-            let _ = read_word(scanner, sink, false)?;
+            let rw = read_word(scanner, sink, false)?;
+            *in_backquote ^= rw.toggles_backquote;
         }
         return Ok(());
     }
@@ -1667,6 +1766,9 @@ fn lex_exact_redirect(
     } else {
         None
     };
+    if let Some(t) = &target_opt {
+        *in_backquote ^= t.toggles_backquote;
+    }
     let target_fd_over_std = |t: &ReadWordOutcome| -> Option<u32> {
         (t.all_unquoted_digits && t.digits_value > 2).then_some(t.digits_value)
     };
@@ -1924,6 +2026,7 @@ fn flush_unit(
         RawUnitLexMeta {
             leading_assignment_count: finished.leading_assignment_count,
             sets_home: finished.leading_sets_home,
+            start: finished.start,
         },
     );
     Ok(())
@@ -1959,6 +2062,12 @@ pub(super) fn lex_exact_core(
     let mut next_pipe_id = 0u32;
     let mut expecting_after_op: Option<&'static str> = None;
     let mut heredocs: Vec<(Option<Vec<u8>>, bool)> = Vec::new();
+    // M1-52 round 7 (D-205): how many dropped parentheses are open (`(`,
+    // `$(`, `<(`, `((`; a `)` with none open, as in a `case` arm, counts as
+    // nothing), and whether an unquoted backquote is open. A word read
+    // inside either is marked `Word::in_subshell`.
+    let mut nest = 0u32;
+    let mut in_backquote = false;
 
     let run = (|| -> Result<(), Stop> {
         while let Some(b) = scanner.peek() {
@@ -2041,8 +2150,15 @@ pub(super) fn lex_exact_core(
                     }
                     Some(b'>') => {
                         expecting_after_op = None;
-                        lex_exact_redirect(&mut scanner, None, &mut cur, &mut sink, &mut heredocs)
-                            .map_err(Err)?;
+                        lex_exact_redirect(
+                            &mut scanner,
+                            None,
+                            &mut cur,
+                            &mut sink,
+                            &mut heredocs,
+                            &mut in_backquote,
+                        )
+                        .map_err(Err)?;
                     }
                     _ => {
                         scanner.next_byte().map_err(Err)?;
@@ -2140,18 +2256,43 @@ pub(super) fn lex_exact_core(
                         if b == b'(' { "(" } else { ")" }
                     };
                     push_unread_construct(&mut scanner, &mut sink, construct).map_err(Err)?;
+                    // the next word may be in command position (a function
+                    // body, a `case` arm): it is marked (M1-52 round 3)
+                    cur.after_paren = true;
+                    // one level per parenthesis byte: `((` opens two and
+                    // `))` closes two (M1-52 round 8, finding 1)
+                    match construct {
+                        "(" => nest = nest.saturating_add(1),
+                        "((" => nest = nest.saturating_add(2),
+                        ")" => nest = nest.saturating_sub(1),
+                        "))" => nest = nest.saturating_sub(2),
+                        _ => {}
+                    }
                 }
                 b'<' | b'>' => {
                     expecting_after_op = None;
-                    lex_exact_redirect(&mut scanner, None, &mut cur, &mut sink, &mut heredocs)
-                        .map_err(Err)?;
+                    // process substitution `<(` / `>(`: its `(` opens a
+                    // subshell too (M1-52 round 7)
+                    if scanner.peek_at(1) == Some(b'(') {
+                        nest = nest.saturating_add(1);
+                    }
+                    lex_exact_redirect(
+                        &mut scanner,
+                        None,
+                        &mut cur,
+                        &mut sink,
+                        &mut heredocs,
+                        &mut in_backquote,
+                    )
+                    .map_err(Err)?;
                 }
                 _ => {
                     expecting_after_op = None;
                     let in_cmd_pos = !cur.seen_command_word;
+                    let word_start = scanner.pos;
                     reserve_word_storage(&mut scanner, &mut cur, &mut sink, in_cmd_pos)
                         .map_err(Err)?;
-                    let rw = read_word(&mut scanner, &mut sink, in_cmd_pos).map_err(Err)?;
+                    let mut rw = read_word(&mut scanner, &mut sink, in_cmd_pos).map_err(Err)?;
 
                     // Unquoted digits directly followed by `<` or `>` (not
                     // process substitution `<(` / `>(`) form an explicit fd.
@@ -2166,9 +2307,27 @@ pub(super) fn lex_exact_core(
                             &mut cur,
                             &mut sink,
                             &mut heredocs,
+                            &mut in_backquote,
                         )
                         .map_err(Err)?;
                         continue;
+                    }
+
+                    // the first word after a dropped parenthesis (a
+                    // redirect between them doesn't count as a word)
+                    if std::mem::take(&mut cur.after_paren) {
+                        rw.word.set_after_paren();
+                    }
+                    // inside dropped parentheses or backquotes: a subshell,
+                    // a substitution or arithmetic (M1-52 round 7, D-205)
+                    if nest > 0 || in_backquote {
+                        rw.word.set_in_subshell();
+                    }
+                    in_backquote ^= rw.toggles_backquote;
+                    // every path below stores the word in `cur.argv`: the
+                    // unit's first word starts here (M1-52 round 17)
+                    if cur.argv.is_empty() {
+                        cur.start = Some(word_start);
                     }
 
                     // From here on the finished word goes into its reserved
@@ -2269,6 +2428,7 @@ pub(super) fn lex_exact_core(
                     RawUnitLexMeta {
                         leading_assignment_count: cur.leading_assignment_count,
                         sets_home: cur.leading_sets_home,
+                        start: cur.start,
                     },
                 );
             } else {

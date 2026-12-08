@@ -15,11 +15,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::policy::model::{ComputeBudget, FoldRules};
+use crate::policy::model::{ComputeBudget, FoldRules, TildeAt, TildeLit, TildeMarks, UnitOrigin};
 use crate::policy::v4::paths::sensitive::fold_listed_component;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
-use super::{spent, spent_alloc, strings_bytes};
+use super::{grow, spent, spent_alloc, strings_bytes};
 
 pub(super) const MAX_DEPTH: u8 = 6;
 
@@ -84,6 +84,22 @@ pub(super) struct Unit {
     /// The other readings of its wrappers (`eff` is the first): every check
     /// of what the command runs looks at all of them (M1-18, K1).
     pub(super) alt: Vec<Vec<String>>,
+    /// Where it was written (M1-52 round 17): the byte offset of its first
+    /// word that is not part of a redirect in the text it was lexed from,
+    /// nested in the origin of the shell unit whose `-c` script that text
+    /// is. `None` for a unit of any other text (`eval`, `| sh`, `find
+    /// -exec`, a substitution, a here-doc or here-string body, `env -S`, a
+    /// wrapper's other reading, `ambiguous_tail`, `crontab`): the exact
+    /// model has no unit for it, and it takes only facts that add hard
+    /// denies (`deny::unit_facts`).
+    pub(super) origin: Option<UnitOrigin>,
+    /// `dev`'s own reading of a leading `~` the shell doesn't expand (M1-52
+    /// round 19), per argv word and redirect target of `seg`, in the order
+    /// they were read; empty when no word has one. The cooked words keep
+    /// their `~…` text (code payloads read them as text); only the unit's
+    /// own path words (`words::walk`) and targets (`deny`'s
+    /// `tilde_readings`) consult it.
+    pub(super) tilde: TildeMarks,
 }
 
 impl Unit {
@@ -91,6 +107,56 @@ impl Unit {
     pub(super) fn readings(&self) -> impl Iterator<Item = &[String]> {
         std::iter::once(self.eff.as_slice()).chain(self.alt.iter().map(Vec::as_slice))
     }
+
+    /// The marks of `tilde` on the argv words that `eff` reads, by their
+    /// index in `eff` (when `eff` is the end of `seg.argv`, as a reading
+    /// without substituted words is), ascending. Empty when the unit has
+    /// none or the budget is spent; charged first (§8).
+    pub(super) fn eff_marks(
+        &self,
+        eff: &[String],
+        m: &mut ComputeBudget,
+    ) -> Vec<(usize, TildeLit)> {
+        if self.tilde.is_empty() {
+            return vec![];
+        }
+        let n = self.seg.argv.len();
+        let Some(k0) = n.checked_sub(eff.len()) else {
+            return vec![];
+        };
+        // §8 (round 20, Neon round 19, finding 5): `eff`'s length before
+        // its bytes are summed, the comparison and the scan of the marks
+        // before they run, and the result's one exact allocation before it
+        // is made
+        if spent(m, eff.len() + 1) {
+            return vec![];
+        }
+        if spent(m, strings_bytes(eff) + 2 * self.tilde.len()) || self.seg.argv[k0..] != *eff {
+            return vec![];
+        }
+        let n = self
+            .tilde
+            .iter()
+            .filter(|(at, _)| matches!(at, TildeAt::Argv(k) if *k >= k0))
+            .count();
+        if spent_alloc(m, n * std::mem::size_of::<(usize, TildeLit)>()) {
+            return vec![];
+        }
+        let mut out = Vec::with_capacity(n);
+        for &(at, lit) in &self.tilde {
+            if let TildeAt::Argv(k) = at
+                && k >= k0
+            {
+                out.push((k - k0, lit));
+            }
+        }
+        out
+    }
+}
+
+/// Heap bytes of a unit's tilde marks (charged with a copy, §8).
+pub(super) fn tilde_bytes(t: &TildeMarks) -> usize {
+    t.len() * std::mem::size_of::<(TildeAt, TildeLit)>()
 }
 
 /// Heap bytes a copy of `u` allocates (charged before a copy, §8).
@@ -111,6 +177,7 @@ pub(super) fn unit_bytes(u: &Unit) -> usize {
         + strings_bytes(&u.eff)
         + strings_bytes(&u.subs)
         + u.exec_roots.as_deref().map_or(0, strings_bytes)
+        + tilde_bytes(&u.tilde)
         + u.compound.len() * std::mem::size_of::<(Compound, u32)>()
         + u.alt.iter().map(|a| strings_bytes(a)).sum::<usize>()
 }
@@ -225,6 +292,11 @@ struct Builder {
     background: bool,
     compound: Vec<(Compound, u32)>,
     close_join: Option<Join>,
+    /// Char index of its first word that is not part of a redirect
+    /// (`Unit::origin`, M1-52 round 17).
+    start: Option<usize>,
+    /// `Unit::tilde` (M1-52 round 19).
+    tilde: TildeMarks,
 }
 
 static PIPE_IDS: AtomicU32 = AtomicU32::new(1);
@@ -246,6 +318,8 @@ impl Builder {
             background: false,
             compound: vec![],
             close_join: None,
+            start: None,
+            tilde: vec![],
         }
     }
     fn is_empty(&self) -> bool {
@@ -670,6 +744,23 @@ fn lex_depth_uncached(
         return out;
     }
     let chars: Vec<char> = line.chars().collect();
+    // each char's byte offset, for `Unit::origin` (M1-52 round 17), when a
+    // char is wider than a byte; charged first
+    let byte_at: Vec<usize> = if line.is_ascii() {
+        vec![]
+    } else {
+        if spent_alloc(m, chars.len().saturating_mul(std::mem::size_of::<usize>())) {
+            return out;
+        }
+        line.char_indices().map(|(b, _)| b).collect()
+    };
+    let byte_of = |c: usize| {
+        if byte_at.is_empty() {
+            c
+        } else {
+            byte_at.get(c).copied().unwrap_or(line.len())
+        }
+    };
     // Shells treat `\r` as a word character; any other control character is
     // something this lexer can't vouch for.
     if chars.iter().any(|c| {
@@ -990,6 +1081,22 @@ fn lex_depth_uncached(
         let mut expansion = false;
         let mut quoted_prefix_empty = true; // no quote seen before first char
         let mut assign_name_end: Option<usize> = None;
+        // M1-52 round 18 (D-209): a word-initial unquoted `~` whose tilde
+        // prefix (up to the first unquoted `/` or the end of the word) holds
+        // a quoted or escaped byte is a literal `~`, as in bash, zsh and P1
+        // (`~''/x`, `~""/x`, `~\/x`). A `\<newline>` is a line continuation,
+        // not quoting (`~\<newline>/x` is home). Round 19 (Neon round 18,
+        // finding 2): an unquoted `{` ends the prefix too, as brace
+        // expansion runs first (`~{,''}/x` is `~/x` and `~''/x`).
+        let mut tilde_open = false;
+        let mut tilde_quoted = false;
+        // the word's first byte is that unquoted `~` (round 19)
+        let mut tilde_home = false;
+        // round 20 (Neon round 19, finding 2): the word has a quote or an
+        // escape anywhere, and an unquoted `{`, so a brace branch may start
+        // with a literal `~` (`~{,''}/x`, `{~'',x}/y`, `{,''}~/x`)
+        let mut has_quote = false;
+        let mut saw_brace = false;
         let start_i = i;
         while i < chars.len() {
             // one step, and at most one char (4 bytes) copied into the word
@@ -1007,6 +1114,8 @@ fn lex_depth_uncached(
                     if let Some(n) = chars.get(i + 1) {
                         if *n != '\n' {
                             word.push(*n);
+                            tilde_quoted |= tilde_open;
+                            has_quote = true;
                         }
                         i += 2;
                     } else {
@@ -1017,6 +1126,8 @@ fn lex_depth_uncached(
                 '\'' => {
                     i += 1;
                     quoted_prefix_empty = false;
+                    tilde_quoted |= tilde_open;
+                    has_quote = true;
                     let mut closed = false;
                     while i < chars.len() {
                         if spent(m, 1) || spent_alloc(m, 4) {
@@ -1037,6 +1148,8 @@ fn lex_depth_uncached(
                 '"' => {
                     i += 1;
                     quoted_prefix_empty = false;
+                    tilde_quoted |= tilde_open;
+                    has_quote = true;
                     let mut closed = false;
                     while i < chars.len() {
                         if spent(m, 1) || spent_alloc(m, 4) {
@@ -1239,6 +1352,8 @@ fn lex_depth_uncached(
                     }
                     word.push(c);
                     i += 1;
+                    tilde_open = false;
+                    saw_brace = true;
                 }
                 '~' if word.is_empty() && quoted_prefix_empty => {
                     // `~` and `~/x` are the user's home; `~name` is someone else's.
@@ -1248,6 +1363,8 @@ fn lex_depth_uncached(
                         Some(_) => reason(&mut out, "tilde expansion", m),
                     }
                     word.push('~');
+                    tilde_open = true;
+                    tilde_home = true;
                     i += 1;
                 }
                 '=' if assign_name_end.is_none() && is_name(&word) && quoted_prefix_empty => {
@@ -1258,6 +1375,9 @@ fn lex_depth_uncached(
                 ch => {
                     word.push(ch);
                     i += 1;
+                    if ch == '/' {
+                        tilde_open = false;
+                    }
                     if ch != '=' {
                         // keep `quoted_prefix_empty` semantics: only quotes clear it
                     }
@@ -1269,6 +1389,29 @@ fn lex_depth_uncached(
             i += 1;
             continue;
         }
+        // `dev`'s own reading of a `~` the shell doesn't expand (round 19,
+        // Neon round 18, findings 1, 3–5): the cooked text stays `~…`, as
+        // quote removal leaves it (so it still matches P2's facts by text,
+        // and an inner shell reading it again expands it), and the word
+        // takes a mark its unit's path checks read, on a call not read
+        // in full (D-212, D-213): literal as well as home, for a quoted or
+        // escaped tilde prefix (`~''/x`), and for a `~` after quoting or
+        // quoted itself (`''~/x`, `\~/x`; finding 4). It only adds a
+        // reading (round 21). Not for a here-string, whose text is a body.
+        let lit = if matches!(pending, Some(Pending::HereString)) {
+            None
+        } else if (tilde_home && tilde_quoted)
+            || (!tilde_home && word.starts_with('~'))
+            || (saw_brace && has_quote && !spent(m, word.len()) && word.contains('~'))
+        {
+            // (round 20: a brace word whose branches may start with a
+            // literal `~`; only such a branch reads the mark, `words_of`.
+            // An unquoted `{` makes a line Unread in P1, so this is never
+            // on a line P1 read in full)
+            Some(TildeLit::Both)
+        } else {
+            None
+        };
         if spent(m, word.len()) {
             return out;
         }
@@ -1284,11 +1427,14 @@ fn lex_depth_uncached(
         if expansion {
             reason(&mut out, "expansion", m);
         }
-        // `2>file` / `3<file`: a number glued to a redirect is its fd.
+        // `2>file` / `3<file`: a number glued to a redirect is its fd, when
+        // written unquoted (M1-52 round 17, finding 4: `'2'<in` is a word
+        // and a redirect, as POSIX, P1 and P1's tolerant lexer read it)
         if let Some(op_c) = chars.get(i)
             && (*op_c == '<' || *op_c == '>')
             && chars.get(i + 1) != Some(&'(')
             && !word.is_empty()
+            && quoted_prefix_empty
             && word.chars().all(|c| c.is_ascii_digit())
             && pending.is_none()
         {
@@ -1324,6 +1470,14 @@ fn lex_depth_uncached(
         match pending.take() {
             Some(Pending::Redirect(fd, op)) => {
                 let op = fix_dup(op, &word);
+                if let Some(lit) = lit {
+                    // the mark's slot, charged before it grows (§8)
+                    if grow(&mut cur.tilde, m) {
+                        return out;
+                    }
+                    cur.tilde
+                        .push((TildeAt::Redirect(cur.redirects.len()), lit));
+                }
                 cur.redirects.push(Redirect {
                     fd,
                     op,
@@ -1335,6 +1489,11 @@ fn lex_depth_uncached(
                 bodies.push((raw_units.len(), word));
             }
             None => {
+                // the unit's first word that is not part of a redirect
+                // (`Unit::origin`, M1-52 round 17)
+                if cur.start.is_none() {
+                    cur.start = Some(start_i);
+                }
                 // `{ …; }` groups, for a pipe into one
                 // command position: nothing yet, or only words that start
                 // a body (`then {`, `do if …`, `else (…)`) — round 5
@@ -1391,6 +1550,13 @@ fn lex_depth_uncached(
                     cur.assignments
                         .push((word[..n].to_string(), word[n + 1..].to_string()));
                 } else {
+                    if let Some(lit) = lit {
+                        // the mark's slot, charged before it grows (§8)
+                        if grow(&mut cur.tilde, m) {
+                            return out;
+                        }
+                        cur.tilde.push((TildeAt::Argv(cur.argv.len()), lit));
+                    }
                     cur.argv.push(word);
                 }
             }
@@ -1431,7 +1597,12 @@ fn lex_depth_uncached(
             background,
             compound,
             close_join,
+            start,
+            tilde,
         } = b;
+        // this text's own place for the unit; the caller nests it in the
+        // origin of the shell unit whose `-c` script the text is
+        let origin = start.and_then(|s| UnitOrigin::ROOT.nest(byte_of(s), line.len()));
         let seg = Segment {
             assignments,
             argv,
@@ -1530,6 +1701,20 @@ fn lex_depth_uncached(
             &mut out.unbounded_unknown_words,
             m,
         );
+        // M1-52 round 17: only a shell's own `-c` script nests its units'
+        // origins in this unit's; the units of any other payload (`eval`,
+        // `env -S`, a substitution's output, `<(…)`, another reading) have
+        // none. Round 18 (Neon round 17, finding 3): the script is the one
+        // `-c` operand of the primary reading (`shell_c_codes(&eff)`, which
+        // charges its scan), never any word of `eff` (`<(echo 'rm -rf ~;
+        // /sh')` spelling the command word); each comparison is charged.
+        let script: Option<String> =
+            if origin.is_some() && eff.first().is_some_and(|f| is_shell(f, m)) {
+                let mut codes = shell_c_codes(&eff, m);
+                if codes.len() == 1 { codes.pop() } else { None }
+            } else {
+                None
+            };
         for p in &payloads {
             let l = lex_depth_fresh(p, depth + 1, cache, m);
             out.overflow |= l.overflow;
@@ -1538,12 +1723,17 @@ fn lex_depth_uncached(
                 &l.unbounded_unknown_words,
                 m,
             );
+            let is_script = script
+                .as_ref()
+                .is_some_and(|s| !spent(m, s.len().min(p.len()) + 1) && s == p);
+            let base = if is_script { origin } else { None };
             let ctx = l.ctx;
             payload_units.extend(l.units.into_iter().map(|mut u| {
                 if u.ctx == ctx {
                     u.same_shell = same_shell_owner;
                     u.shell_union = same_shell_owner && owner_maybe_child;
                 }
+                u.origin = base.zip(u.origin).and_then(|(b, o)| b.join(o));
                 u
             }));
             // reasons of a payload don't matter: the call is `sh -c …`, which
@@ -1569,6 +1759,8 @@ fn lex_depth_uncached(
             close_join,
             shell_union: false,
             alt: other_readings.iter().map(|r| own_vec(r, m)).collect(),
+            origin,
+            tilde,
         };
         let mut readings: Vec<Unit> = vec![];
         for e in other_readings {
@@ -1587,15 +1779,23 @@ fn lex_depth_uncached(
                 compound: vec![],
                 close_join: None,
                 alt: vec![],
+                origin: None,
                 ..unit.clone()
             });
         }
         if spent_alloc(m, std::mem::size_of::<Unit>()) {
             return out;
         }
+        // the `-exec` words' tilde marks (round 19), by index in `eff`
+        let find = eff.first().is_some_and(|s| base(s, m) == "find");
+        let marks = if find {
+            unit.eff_marks(&eff, m)
+        } else {
+            vec![]
+        };
         out.units.push(unit);
-        if eff.first().is_some_and(|s| base(s, m) == "find") {
-            find_exec_units(&eff, &mut out, depth + 1, cache, m);
+        if find {
+            find_exec_units(&eff, &marks, &mut out, depth + 1, cache, m);
         }
         for u in readings {
             if spent_alloc(m, std::mem::size_of::<Unit>()) {
@@ -1603,8 +1803,9 @@ fn lex_depth_uncached(
             }
             if u.eff.first().is_some_and(|s| base(s, m) == "find") {
                 let e = own_vec(&u.eff, m);
+                let marks = u.eff_marks(&e, m);
                 out.units.push(u);
-                find_exec_units(&e, &mut out, depth + 1, cache, m);
+                find_exec_units(&e, &marks, &mut out, depth + 1, cache, m);
             } else {
                 out.units.push(u);
             }
@@ -1616,6 +1817,7 @@ fn lex_depth_uncached(
                 }
                 u.grouped = true;
                 u.derived = true;
+                u.origin = None;
                 out.units.push(u);
             }
         }
@@ -1771,6 +1973,7 @@ fn lex_depth_uncached(
                 return out;
             }
             u.derived = true;
+            u.origin = None;
             if u.ctx == l.ctx {
                 u.same_shell = owner.is_some();
                 u.shell_union = owner.is_some() && *union;
@@ -3156,6 +3359,123 @@ fn split_words(
 
 fn is_assignment_word(w: &str) -> bool {
     w.split_once('=').is_some_and(|(n, _)| is_name(n))
+}
+
+/// D-218 (rev 4 §2, "A directory change always asks"): whether any of
+/// `units` changes directory, read on each unit's words as written
+/// (`seg.argv`), so every text `dev`'s lexer read counts: the line, a
+/// subshell, a substitution, an `eval`/`source` payload, a `-c` script, a
+/// `find -exec` command, and the `cd D && …` payload it writes for `env -C
+/// D`. Charged first (§8); a spent budget answers false, and the call
+/// asks anyway (Exhausted).
+pub(super) fn changes_dir(units: &[Unit], m: &mut ComputeBudget) -> bool {
+    // one look per unit, an empty one included (Neon round 24, finding 5)
+    if spent(m, units.len() + 1) {
+        return false;
+    }
+    units.iter().any(|u| argv_changes_dir(&u.seg.argv, m))
+}
+
+/// D-218 on a raw text `dev`'s lexer left without units (an expansion it
+/// couldn't bound): it errs toward Ask, so any word of the text that names
+/// a directory change (`cd`, `chdir`, `pushd`, `popd`, as a path's last
+/// component too) or an `env` beside a `-…C…`/`--ch…` option counts.
+/// Charged first (§8).
+pub(super) fn raw_changes_dir(text: &str, m: &mut ComputeBudget) -> bool {
+    if spent(m, 2 * text.len() + 1) {
+        return false;
+    }
+    let word = |c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let mut env = false;
+    let mut chdir_opt = false;
+    for t in text.split(word).filter(|t| !t.is_empty()) {
+        if ["cd", "chdir", "pushd", "popd"]
+            .iter()
+            .any(|n| t.eq_ignore_ascii_case(n))
+        {
+            return true;
+        }
+        env |= t.eq_ignore_ascii_case("env");
+        chdir_opt |= t.starts_with("--ch")
+            || (!t.starts_with("--") && t.starts_with('-') && t.contains('C'));
+    }
+    env && chdir_opt
+}
+
+/// D-218 on one command's words: its command word, past leading
+/// assignments, reserved words (and zsh's `-`, `noglob`, `nocorrect`) and
+/// `builtin`, `command`, `exec` or `time` with their options (D-205), is
+/// `cd`, `chdir`, `pushd` or `popd` (folded as CR-19, `base`; the three
+/// wrappers only as written); or it is
+/// `env` with `-C`/`--chdir` among its options. `command -v cd` (`v`/`V`)
+/// queries, and runs nothing. Each word is charged before it is read.
+fn argv_changes_dir(argv: &[String], m: &mut ComputeBudget) -> bool {
+    let mut i = 0;
+    while let Some(w) = argv.get(i) {
+        if spent(m, 2 * w.len() + 1) {
+            return false;
+        }
+        if is_assignment_word(w) {
+            i += 1;
+            continue;
+        }
+        // `builtin`, `command` and `exec` as written: spelled otherwise
+        // (`/usr/bin/command`, `COMMAND`) it is a program, which runs what
+        // follows in a child (D-205)
+        let name = match w.as_str() {
+            "builtin" | "command" | "exec" => Cow::Borrowed(w.as_str()),
+            _ => base(w, m),
+        };
+        match &*name {
+            "cd" | "chdir" | "pushd" | "popd" => return true,
+            "{" | "!" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "-"
+            | "noglob" | "nocorrect" | "coproc" | "time" => i += 1,
+            "builtin" | "command" | "exec" if w.as_str() == &*name => {
+                let exec = name == "exec";
+                i += 1;
+                while let Some(o) = argv.get(i) {
+                    if spent(m, o.len() + 1) {
+                        return false;
+                    }
+                    if o.len() < 2 || !o.starts_with('-') {
+                        break;
+                    }
+                    i += 1;
+                    if o == "--" {
+                        break;
+                    }
+                    if !exec && o.contains(['v', 'V']) {
+                        return false;
+                    }
+                    // `exec -a NAME`: the name is no command word
+                    if exec && o.ends_with('a') {
+                        i += 1;
+                    }
+                }
+            }
+            "env" => {
+                for o in &argv[i + 1..] {
+                    if spent(m, o.len() + 1) {
+                        return false;
+                    }
+                    if o == "--" || !o.starts_with('-') {
+                        break;
+                    }
+                    if let Some(long) = o.strip_prefix("--") {
+                        let long = long.split('=').next().unwrap_or(long);
+                        if !long.is_empty() && "chdir".starts_with(long) {
+                            return true;
+                        }
+                    } else if o.contains('C') {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 pub(super) const SHELLS: &[&str] = &[
@@ -4607,9 +4927,11 @@ pub(super) fn find_roots_explicit(
 /// every reading of its wrappers; what `CMD` runs as code (`sh -c …`,
 /// `env -C DIR …`, `eval`, a substitution) becomes units too, read the same
 /// way as for a command written on the line (M1-18, K4), and a `find` it
-/// runs is read again.
+/// runs is read again. `marks`: the tilde marks of `eff`'s words, by index
+/// in `eff` (round 19), which the command's words keep.
 fn find_exec_units(
     eff: &[String],
+    marks: &[(usize, TildeLit)],
     out: &mut Lexed,
     level: u8,
     cache: &mut LexCache,
@@ -4628,9 +4950,26 @@ fn find_exec_units(
                 argv.push(own(&eff[mi], m));
                 mi += 1;
             }
+            let first = k + 1;
             k = mi + 1;
             if argv.is_empty() {
                 continue;
+            }
+            // the command's words' marks, by index in its argv (each mark
+            // read once per command; the copy charged first)
+            let mut tilde: TildeMarks = vec![];
+            if !marks.is_empty() {
+                if spent(m, marks.len()) {
+                    return;
+                }
+                for &(idx, lit) in marks {
+                    if (first..mi).contains(&idx) {
+                        if grow(&mut tilde, m) {
+                            return;
+                        }
+                        tilde.push((TildeAt::Argv(idx - first), lit));
+                    }
+                }
             }
             // every reading of its wrappers and substituted words (`-exec
             // $(which sudo) id`: round 8 blocker 4)
@@ -4664,12 +5003,13 @@ fn find_exec_units(
                         std::mem::size_of::<Unit>()
                             + strings_bytes(&argv)
                             + strings_bytes(e)
-                            + strings_bytes(&roots),
+                            + strings_bytes(&roots)
+                            + tilde_bytes(&tilde),
                     )
                 {
                     return;
                 }
-                out.units.push(Unit {
+                let unit = Unit {
                     seg: Segment {
                         assignments: vec![],
                         argv: argv.clone(),
@@ -4692,9 +5032,14 @@ fn find_exec_units(
                     close_join: None,
                     shell_union: false,
                     alt: vec![],
-                });
-                if level < MAX_DEPTH && e.first().is_some_and(|f| base(f, m) == "find") {
-                    find_exec_units(e, out, level + 1, cache, m);
+                    origin: None,
+                    tilde: tilde.clone(),
+                };
+                let nested = level < MAX_DEPTH && e.first().is_some_and(|f| base(f, m) == "find");
+                let inner = if nested { unit.eff_marks(e, m) } else { vec![] };
+                out.units.push(unit);
+                if nested {
+                    find_exec_units(e, &inner, out, level + 1, cache, m);
                 }
             }
             // `find` runs it in a child: nothing it runs moves this shell
@@ -4711,6 +5056,7 @@ fn find_exec_units(
                         return;
                     }
                     u.derived = true;
+                    u.origin = None;
                     out.units.push(u);
                 }
             }

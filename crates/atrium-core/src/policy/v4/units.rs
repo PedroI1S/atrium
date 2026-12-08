@@ -9,7 +9,7 @@ use crate::policy::limits;
 use crate::policy::model::{
     ByteProvenance, Cap, CommandUnit, ComputeBudget, Exhausted, FoldRules, ParsedCommandUnits,
     PartId, PartOutcome, PartResult, PipelineId, RawCommandUnit, RemovedWrapper, UnitIndex,
-    UnreadReason, UnwrapResult, ValueRole, Word, WrapperKind,
+    UnitOrigin, UnreadReason, UnwrapResult, ValueRole, Word, WrapperKind,
 };
 use crate::policy::tools::{FlagKind, ToolSpec};
 
@@ -157,6 +157,11 @@ struct UnitsSink<'p> {
     pipe_offset: u32,
     max_pipe: u32,
     meta: Vec<RawUnitLexMeta>,
+    /// The origin of the unit whose `-c` script this text is (`ROOT` for
+    /// the line), and the text's length: each unit's `UnitOrigin` is this
+    /// one nested at its first word (M1-52 round 17).
+    origin_base: Option<UnitOrigin>,
+    text_len: usize,
 }
 
 impl ExactSink for UnitsSink<'_> {
@@ -170,6 +175,7 @@ impl ExactSink for UnitsSink<'_> {
 
     fn reserve_unit(&mut self, budget: &mut ComputeBudget) -> Result<(), Exhausted> {
         charge_vec_growth(&mut self.parsed.units, 1, budget)?;
+        charge_vec_growth(&mut self.parsed.origins, 1, budget)?;
         charge_vec_growth(&mut self.meta, 1, budget)
     }
 
@@ -199,6 +205,13 @@ impl ExactSink for UnitsSink<'_> {
                 parent_unit: raw.parent_unit,
             },
         );
+        // indexed like `units`: every unit is pushed here, with its slot
+        // reserved by `reserve_unit`
+        let origin = self
+            .origin_base
+            .zip(meta.start)
+            .and_then(|(b, s)| b.nest(s, self.text_len));
+        push_reserved(&mut self.parsed.origins, origin);
         push_reserved(&mut self.meta, meta);
     }
 
@@ -240,6 +253,11 @@ fn process_text_recursive(
 ) -> Result<(), PartOutcome> {
     let text_part = parent_unit.map_or(PartId::WholeCall, PartId::Unit);
     let base = parsed.units.len();
+    // a `-c` script's units are nested in the origin of the unit running it
+    let origin_base = match parent_unit {
+        None => Some(UnitOrigin::ROOT),
+        Some(p) => parsed.origins.get(p.0).copied().flatten(),
+    };
     let mut sink = UnitsSink {
         parsed,
         base,
@@ -247,6 +265,8 @@ fn process_text_recursive(
         pipe_offset: *next_pipe_offset,
         max_pipe: 0,
         meta: Vec::new(),
+        origin_base,
+        text_len: text.len(),
     };
     match lex_exact_core(text, depth, parent_unit, &mut sink, budget) {
         Ok(()) => {}

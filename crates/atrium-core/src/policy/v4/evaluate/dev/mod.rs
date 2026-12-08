@@ -41,7 +41,7 @@ use crate::policy::model::{
 use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
-pub(crate) use deny::{GlobExpand, Hooks, WordHook};
+pub(crate) use deny::{ExactUnit, GlobExpand, Hooks, UnitHooks, UnitPaths, ValueKey, WordHook};
 
 /// Charges `n` units of work before it runs (§8). `true` once the budget is
 /// spent: the caller stops.
@@ -156,8 +156,9 @@ fn record(
 
 /// A P1 tolerant unit as one of `dev`'s units. P1's units carry no join,
 /// compound or text structure, so the walk reads them with
-/// `WalkOpts::fixed_cwd`.
-fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
+/// `WalkOpts::fixed_cwd`. Without `literal` (a call read in full,
+/// D-212) the unit keeps no tilde marks.
+fn convert(u: &BestEffortUnit, literal: bool, m: &mut ComputeBudget) -> Option<shell::Unit> {
     let bytes = strings_bytes(&u.raw_argv)
         + strings_bytes(&u.effective_argv)
         + u.alt_argv.iter().map(|a| strings_bytes(a)).sum::<usize>()
@@ -166,6 +167,11 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
             .map(|(k, v)| k.len() + v.len() + 48)
             .sum::<usize>()
         + u.redirects.iter().map(|(_, t)| t.len() + 48).sum::<usize>()
+        + if literal {
+            shell::tilde_bytes(&u.tilde)
+        } else {
+            0
+        }
         + std::mem::size_of::<shell::Unit>();
     if spent_alloc(m, bytes) {
         return None;
@@ -210,18 +216,20 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
         close_join: None,
         shell_union: false,
         alt: u.alt_argv.clone(),
+        origin: u.origin,
+        tilde: if literal { u.tilde.clone() } else { vec![] },
     })
 }
 
 /// The units of the raw texts' finished analyses, by argv (P5 round 5,
-/// timing). A P1 unit that reads exactly as one of them (same assignments,
-/// argv, redirects, effective argv and other readings) and is not in a
-/// pipeline adds nothing to the P1 pass: P1's units are read with
+/// timing). A P1 unit that reads exactly as one of them (same origin,
+/// assignments, argv, redirects, effective argv and other readings) and is
+/// not in a pipeline adds nothing to the P1 pass: P1's units are read with
 /// `WalkOpts::fixed_cwd`, which checks the subset of that unit's checks that
 /// doesn't depend on the working directory (its absolute and `~` words, the
 /// same paths from every directory), and the raw analysis already ran all of
 /// them on the same words, roles and hooks (the hooks are looked up by the
-/// effective argv), and more (its relative words, its delete targets from
+/// unit's origin, M1-52 round 17), and more (its relative words, its delete targets from
 /// every directory). Units in a pipeline stay, since the pipe-to-shell check
 /// reads the units around them, which P1 may have grouped differently.
 struct RawUnits<'a> {
@@ -257,8 +265,15 @@ impl<'a> RawUnits<'a> {
             return false;
         };
         raw.iter().any(|r| {
-            // each comparison reads both units once
-            !spent(m, shell::unit_bytes(c)) && r.seg == c.seg && r.eff == c.eff && r.alt == c.alt
+            // each comparison reads both units once; the same origin too
+            // (M1-52 round 17): a raw unit read with an exact unit's facts
+            // never stands for a P1 unit that has none
+            !spent(m, shell::unit_bytes(c))
+                && r.origin == c.origin
+                && r.seg == c.seg
+                && r.eff == c.eff
+                && r.alt == c.alt
+                && r.tilde == c.tilde
         })
     }
 }
@@ -277,6 +292,27 @@ pub(super) fn check_command(
     m: &mut ComputeBudget,
     out: &mut Vec<PartResult>,
 ) -> Result<(), Exhausted> {
+    check_command_noting_cd(
+        lines, units, start_cwd, kind, protected, hooks, m, out, None,
+    )
+}
+
+/// [`check_command`] that also notes, in `changes_dir`, whether a unit
+/// `dev`'s lexer read changes directory (D-218, rev 4 §2: the call then
+/// asks in every setting). `None`: no scan, as for a call that isn't a
+/// command line.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_command_noting_cd(
+    lines: &[String],
+    units: &[BestEffortUnit],
+    start_cwd: &[u8],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    hooks: &Hooks,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+    mut changes_dir: Option<&mut bool>,
+) -> Result<(), Exhausted> {
     if m.is_exhausted() {
         return Err(exhausted(m));
     }
@@ -291,13 +327,16 @@ pub(super) fn check_command(
         search: None,
         hooks,
     };
+    // D-212 (M1-52 round 21): `dev` reads a `~` with quoting near it both
+    // ways only on a call not read in full
+    let literal = !hooks.read_in_full;
     // the raw texts' analyses that ran to the end, for the P1 pass below
     let mut checked: Vec<std::rc::Rc<deny::Analysis>> = vec![];
     for line in lines {
         if m.is_exhausted() {
             break;
         }
-        let a = deny::analyze_line_kept(line, &start, &home, &s, m);
+        let a = deny::analyze_line_kept(line, &start, &home, &s, literal, m);
         // §2: "Exhausted asks everywhere, as on `dev` for … K9": `dev`'s
         // M1-18 K1 fail-closed reading of an unbounded unknown wrapper
         // (P5 round 4)
@@ -324,6 +363,17 @@ pub(super) fn check_command(
         // text only, `analyze_line_kept`)
         let ids = deny::hard_deny(&facts, &a, &s, m);
         record(ids, out, m)?;
+        // D-218: a unit of the text that changes directory; a text left
+        // without units (an expansion `dev` couldn't bound) is read raw
+        if let Some(c) = changes_dir.as_deref_mut()
+            && !*c
+        {
+            *c = if a.units.is_empty() {
+                shell::raw_changes_dir(line, m)
+            } else {
+                shell::changes_dir(&a.units, m)
+            };
+        }
         // (an overflowing analysis was replaced above, with no units)
         if !m.is_exhausted() && !a.units.is_empty() {
             checked.push(a);
@@ -333,7 +383,7 @@ pub(super) fn check_command(
         let seen = RawUnits::of(&checked, m);
         let mut conv = Vec::with_capacity(units.len().min(shell::MAX_UNITS + 1));
         for u in units.iter().take(shell::MAX_UNITS + 1) {
-            match convert(u, m) {
+            match convert(u, literal, m) {
                 Some(c) => {
                     if !seen.covers(&c, m) {
                         conv.push(c);
@@ -346,6 +396,12 @@ pub(super) fn check_command(
             return finish(m);
         }
         let a = deny::analyze_units(conv, &start, &home, m);
+        // D-218, on the tolerant lexer's units too
+        if let Some(c) = changes_dir
+            && !*c
+        {
+            *c = shell::changes_dir(&a.units, m);
+        }
         if !a.overflow {
             let ids = deny::hard_deny(&facts, &a, &s, m);
             record(ids, out, m)?;

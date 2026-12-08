@@ -21,11 +21,12 @@ use crate::policy::model::{
 use crate::policy::tools::{self, ToolRowKind};
 use crate::policy::v4::lex::lex_best_effort;
 use crate::policy::v4::paths::sensitive::{
-    ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_ROOTS, CRED_FILES, CRED_TREES,
-    SharedSensitive, fold_path_listed, join_folded, push_charged, under_bytes,
+    ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_ROOTS, CRED_FILES, CRED_TREES, RootAliases,
+    SharedSensitive, fold_path_listed, push_charged, push_target_records, under_bytes,
 };
 use crate::policy::v4::paths::{
-    PathResolver, resolve_command_targets, resolve_literal, resolve_subject_paths,
+    PathResolver, resolve_command_targets_with_unread, resolve_literal, resolve_subject_paths,
+    resolve_word_target, units_change_dir,
 };
 use crate::policy::v4::rules::{evaluate_rules, remember_matcher};
 use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
@@ -431,6 +432,105 @@ fn evaluate_call_seeded(
 // 1. `ToolSubject::Command`
 // ---------------------------------------------------------------------------
 
+/// D-219 (under D-218, rev 4 §2): whether the call's raw text may change
+/// directory, by a conservative scan that knows no grammar. Quote
+/// characters and backslashes are dropped; the rest splits into tokens on
+/// whitespace, the shell's operators and punctuation (`; & | ( ) { } < > `
+/// `` ` `` `$ ,`) and `=`. The text changes directory when a token's last
+/// path component, ASCII case-folded, is `cd`, `chdir`, `pushd` or `popd`;
+/// when a token starts with `--chdir`; or, on a text that also has a token
+/// whose last component is `env`, when a token starts with `-C` (or is a
+/// short-option cluster holding `C`, or a prefix of `--chdir` of three bytes
+/// or more, as GNU `env` reads it). It errs toward asking (`grep cd
+/// notes.txt` asks) and never makes a line Allow.
+///
+/// One pass over the bytes with fixed buffers (no allocation), charged
+/// before it runs (§8); a budget that can't pay for it counts as a
+/// directory change.
+fn text_changes_dir(text: &str, budget: &mut ComputeBudget) -> bool {
+    if budget.charge(text.len() as u64 + 1).is_err() {
+        return true;
+    }
+    const NAMES: [&[u8]; 4] = [b"cd", b"chdir", b"pushd", b"popd"];
+    // the token so far: its first bytes, its last component's bytes (both
+    // capped at `CAP`; a longer last component is no name), its length
+    const CAP: usize = 8;
+    struct Tok {
+        head: [u8; CAP],
+        head_len: usize,
+        last: [u8; CAP],
+        last_len: usize,
+        last_long: bool,
+        len: usize,
+    }
+    let empty = Tok {
+        head: [0; CAP],
+        head_len: 0,
+        last: [0; CAP],
+        last_len: 0,
+        last_long: false,
+        len: 0,
+    };
+    let mut tok = Tok { ..empty };
+    let (mut env, mut short_c) = (false, false);
+    // what one finished token says: (a directory change, `env`, a `-C` form)
+    let end = |t: &Tok| -> (bool, bool, bool) {
+        if t.len == 0 {
+            return (false, false, false);
+        }
+        let last = &t.last[..t.last_len];
+        let name = !t.last_long && NAMES.iter().any(|n| n.eq_ignore_ascii_case(last));
+        let head = &t.head[..t.head_len];
+        let chdir = head.starts_with(b"--chdir");
+        let is_env = !t.last_long && last.eq_ignore_ascii_case(b"env");
+        let short = head.len() >= 2
+            && head[0] == b'-'
+            && head[1] != b'-'
+            && (head[1] == b'C' || t.len <= CAP && head[1..].contains(&b'C'));
+        let long_prefix = t.len >= 3 && t.len <= 7 && b"--chdir".starts_with(head);
+        (name || chdir, is_env, short || long_prefix)
+    };
+    for &b in text.as_bytes() {
+        match b {
+            b'\'' | b'"' | b'\\' => {}
+            b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}'
+            | b'<' | b'>' | b'`' | b'$' | b',' | b'=' => {
+                let (cd, e, c) = end(&tok);
+                if cd {
+                    return true;
+                }
+                env |= e;
+                short_c |= c;
+                tok = Tok { ..empty };
+            }
+            b'/' => {
+                tok.len += 1;
+                if tok.head_len < CAP {
+                    tok.head[tok.head_len] = b;
+                    tok.head_len += 1;
+                }
+                tok.last_len = 0;
+                tok.last_long = false;
+            }
+            _ => {
+                tok.len += 1;
+                if tok.head_len < CAP {
+                    tok.head[tok.head_len] = b;
+                    tok.head_len += 1;
+                }
+                if tok.last_len < CAP {
+                    tok.last[tok.last_len] = b;
+                    tok.last_len += 1;
+                } else {
+                    tok.last_long = true;
+                }
+            }
+        }
+    }
+    let (cd, e, c) = end(&tok);
+    cd || ((env || e) && (short_c || c))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_command(
     input: &PolicyInput<'_>,
@@ -444,14 +544,20 @@ fn evaluate_command(
     budget: &mut ComputeBudget,
     outcome: &mut CallOutcome,
 ) -> CallEvaluation {
-    // Structural cap FIRST before any fallible charge (D-150).
-    if line.len() > limits::MAX_BYTES {
+    // Structural cap FIRST before any fallible charge (D-150): the line and
+    // the directory it runs in (§1 step 1, §8; M1-52 m1).
+    if line.len() > limits::MAX_BYTES || cwd_override.is_some_and(|c| c.len() > limits::MAX_BYTES) {
         outcome.parts.push(PartResult {
             part: PartId::WholeCall,
             outcome: PartOutcome::TooLarge(Cap::Bytes),
         });
         return finalize_too_large(std::mem::take(outcome));
     }
+
+    // D-219 (under D-218, rev 4 §2): the conservative text scan of the
+    // whole line is the floor of "a directory change always asks"; the
+    // precise scanners of P1 and `dev` below add to it
+    let text_changes_dir = text_changes_dir(line, budget);
 
     // 1. P1: exact lex + unwrap + nested shells + best-effort lex, wired with
     //    P3's `CodeRunnerHook` (`build_units_with_hook` / `UnitReasonSink`) so
@@ -540,10 +646,28 @@ fn evaluate_command(
     // Preserve all P1 outcomes (and remember which units P1 rejected as nested shells).
     let mut p1_rejected_nested: HashSet<UnitIndex> = HashSet::new();
     let mut p1_exhausted = false;
+    // whether P1 left any part of the line Unread (the whole call, a unit or
+    // a parent unit): then no `cd` in it is followed (§5, D-201; M1-52 round
+    // 2). One flag, no collection; the scan is charged first (§8), and a
+    // spent budget is sticky and recorded below. `p1_parens`: P1 saw
+    // parentheses (`(`, `)`, `()`, `((`, `))`), where a function definition
+    // (`f()`, `f ( )`) may hide, so P2 reads every word of a unit before it
+    // calls it a plain command that can't move the cwd (M1-52 round 3,
+    // finding 4). Two units per outcome: the kind and the construct's first
+    // byte.
+    let mut p1_unread = false;
+    let mut p1_parens = false;
+    let _ = budget.charge((parsed.outcomes.len() as u64).saturating_mul(2) + 1);
     for pr in &parsed.outcomes {
         if matches!(pr.outcome, PartOutcome::Exhausted(_)) {
             p1_exhausted = true;
         }
+        p1_unread |= matches!(pr.outcome, PartOutcome::Unread(_));
+        p1_parens |= matches!(
+            &pr.outcome,
+            PartOutcome::Unread(UnreadReason::ReservedWordOrConstruct { construct })
+                if construct.starts_with(['(', ')'])
+        );
         if let PartId::Unit(uid) = pr.part
             && matches!(
                 pr.outcome,
@@ -684,10 +808,18 @@ fn evaluate_command(
     }
     // 3. P2: resolve command targets, globs, recursive roots, filters, writers, cd.
     let mut targets: Vec<Target> = Vec::new();
+    let mut unit_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)> = Vec::new();
+    // D-206 (M1-52 round 8): the last cwd P2 knew for each unit at an
+    // unknown one, and the operand targets resolved there (for `dev`'s
+    // hard-deny checks only)
+    let mut unit_last_known_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut last_known_targets: Vec<Target> = Vec::new();
     if !budget.is_exhausted() && !parsed.units.is_empty() {
-        match resolve_command_targets(
+        match resolve_command_targets_with_unread(
             &parsed.units,
             &effects,
+            p1_unread,
+            p1_parens,
             &effective_start_cwd,
             protected,
             resolver,
@@ -698,6 +830,9 @@ fn evaluate_command(
                 outcome.multiply_linked_file |= resolved.multiply_linked_file;
                 outcome.parts.extend(resolved.outcomes);
                 targets = resolved.targets;
+                unit_cwds = resolved.unit_cwds;
+                unit_last_known_cwds = resolved.unit_last_known_cwds;
+                last_known_targets = resolved.last_known_targets;
             }
             Err(e) => {
                 record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
@@ -706,25 +841,41 @@ fn evaluate_command(
     }
 
     // 3b. Resolve `key=value` / `--flag=value` RHS path operands on modeled
-    //     units (e.g. `dd if=link`, `cat --file=link`) so symlinks to hard-deny
-    //     targets behind `=` are caught on disk; only `HardDenyHit` is promoted
-    //     so ordinary non-path flag values (`--color=auto`) never emit Unread.
+    //     units (e.g. `dd if=link`, `cat --file=link`) at the unit's cwd so
+    //     symlinks to hard-deny targets behind `=` are caught on disk; hits,
+    //     multiply-linked files and path-resolution doubts are kept, and
+    //     ordinary non-path flag values (`--color=auto`) name nothing, so
+    //     they never emit Unread. The values' canonical paths go
+    //     on to `dev`'s checks that need them (`dd of=link` to a device;
+    //     M1-52 B2).
+    let mut value_paths: Vec<(UnitIndex, usize, dev::ValueKey, Vec<u8>)> = Vec::new();
+    let mut value_targets: Vec<Target> = Vec::new();
     if !budget.is_exhausted()
         && !parsed.units.is_empty()
         && let Err(e) = resolve_kv_hard_deny_aliases(
             &parsed.units,
             &effects,
-            &targets,
+            &unit_cwds,
+            &unit_last_known_cwds,
+            (&targets, &last_known_targets),
             &effective_start_cwd,
             protected,
             resolver,
             fs_caps,
             budget,
             &mut outcome.parts,
+            &mut outcome.multiply_linked_file,
+            &mut value_paths,
+            &mut value_targets,
         )
     {
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
+
+    // D-218 (rev 4 §2, "A directory change always asks"): a unit that
+    // changes directory, wherever P1 (below) or `dev`'s lexer (in its pass)
+    // sees it, or the text scan above (D-219)
+    let mut changes_dir = text_changes_dir;
 
     // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
     //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
@@ -735,10 +886,39 @@ fn evaluate_command(
             caps: std::cell::RefCell::new(&mut *fs_caps),
             home: &protected.home,
         };
-        let mut hooks: dev::Hooks<'_> = command_hooks(&parsed.units, &effects, &targets, budget);
+        // D-209 (M1-52 round 18): the exact units by origin, which alone
+        // lend `dev` the facts that remove a hit, only on a line P1 read in
+        // full; on any other line `dev` keeps its own reading plus P2's
+        // additive facts (`Hooks::by_eff`)
+        let read_in_full = !p1_unread && !p1_exhausted;
+        let mut hooks: dev::Hooks<'_> = command_hooks(
+            (
+                &parsed.units,
+                read_in_full.then_some(parsed.origins.as_slice()),
+            ),
+            &effects,
+            &targets,
+            &last_known_targets,
+            &value_paths,
+            (&unit_cwds, &unit_last_known_cwds),
+            budget,
+        );
         hooks.expand = Some(&expander);
+        // D-212, D-213 (M1-52 round 22): `dev` adds no literal reading of a
+        // `~` of its own only on a call read in full: P1 read the line in
+        // full, and no stage before this one left a part Unread or
+        // Exhausted (P2 not following a `cd`, `UnknownCwd`). The scan is
+        // charged first (§8); a spent budget stops `dev` below anyway.
+        hooks.read_in_full = read_in_full
+            && budget.charge(outcome.parts.len() as u64 + 1).is_ok()
+            && !outcome.parts.iter().any(|p| {
+                matches!(
+                    p.outcome,
+                    PartOutcome::Unread(_) | PartOutcome::Exhausted(_)
+                )
+            });
         if !budget.is_exhausted()
-            && let Err(e) = dev::check_command(
+            && let Err(e) = dev::check_command_noting_cd(
                 &parsed.best_effort.raw_texts,
                 &parsed.best_effort.units,
                 &effective_start_cwd,
@@ -747,9 +927,44 @@ fn evaluate_command(
                 &hooks,
                 budget,
                 &mut outcome.parts,
+                Some(&mut changes_dir),
             )
         {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+    }
+    if !changes_dir {
+        match units_change_dir(&parsed.units, &folds, budget) {
+            Ok(b) => changes_dir = b,
+            Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+        }
+    }
+
+    // The rules see the values' resolved targets after P2's own (§7; round
+    // 2, finding 5), charged before the storage grows (§8). Home's
+    // read-only check below keeps P2's targets only (`p2_targets`). When
+    // the spare capacity is short, the storage is reallocated to the exact
+    // size (`reserve_exact`, so `append` doesn't double it), which is
+    // charged first: the new buffer, and one unit per target copied, those
+    // already there included. Otherwise only the moved targets are charged
+    // (round 3, finding 5).
+    let p2_targets = targets.len();
+    if !value_targets.is_empty() {
+        let n = value_targets.len();
+        let charged = if targets.capacity() - targets.len() < n {
+            let total = targets.len().saturating_add(n);
+            budget
+                .charge(total as u64)
+                .and_then(|()| {
+                    budget.charge_alloc(total.saturating_mul(std::mem::size_of::<Target>()))
+                })
+                .map(|()| targets.reserve_exact(n))
+        } else {
+            budget.charge(n as u64)
+        };
+        match charged {
+            Ok(()) => targets.append(&mut value_targets),
+            Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
         }
     }
 
@@ -779,7 +994,7 @@ fn evaluate_command(
         line,
         &parsed.units,
         &effects,
-        &targets,
+        &targets[..p2_targets],
         &rule_coverage,
         protected,
         budget,
@@ -787,8 +1002,14 @@ fn evaluate_command(
     );
 
     ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
-    let remember = if verdict == PolicyVerdict::Ask {
+    let mut verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
+    // D-218: after the hard-deny checks, a call that changes directory is
+    // at least Ask in every setting; no rule covers it (an Allow becomes
+    // Ask; a Deny stays), and the ask is not rememberable
+    if changes_dir && matches!(verdict, PolicyVerdict::Allow { .. }) {
+        verdict = PolicyVerdict::Ask;
+    }
+    let remember = if verdict == PolicyVerdict::Ask && !changes_dir {
         let rule_ctx = RuleEvalContext {
             check: input.check,
             preset: input.preset,
@@ -817,10 +1038,33 @@ fn evaluate_command(
 /// units, P3's operand roles and P2's targets, per unit and per argv word
 /// (`dev::Hooks`). Charged as built (§8); on exhaustion what was built so
 /// far is returned (the pass then stops on the spent budget).
+///
+/// D-207 (M1-52 round 9, findings 1 and 2): also per unit, P2's cwds (its
+/// real cwd, or the last known one at an unknown cwd: `cwds`) and its
+/// redirect targets' canonical paths (`dev::UnitPaths`), and each glob
+/// operand's established matches at the last known cwd, so `dev`'s
+/// `disk-wipe` and `recursive-delete-outside-cwd` checks see what P2
+/// resolved.
+///
+/// M1-52 round 17: each unit with an origin (`ParsedCommandUnits::origins`,
+/// indexed like `units`) goes to `Hooks::by_origin`, whole; every unit's
+/// additive facts merge into `Hooks::by_eff` by its effective argv. D-209
+/// (round 18): `origins` is `None` on a line P1 didn't read in full, and
+/// then `Hooks::by_origin` stays empty.
+#[allow(clippy::type_complexity)]
 fn command_hooks(
-    units: &[CommandUnit],
+    (units, origins): (
+        &[CommandUnit],
+        Option<&[Option<crate::policy::model::UnitOrigin>]>,
+    ),
     effects: &[ToolEffects],
     targets: &[Target],
+    last_known_targets: &[Target],
+    value_paths: &[(UnitIndex, usize, dev::ValueKey, Vec<u8>)],
+    cwds: (
+        &[(UnitIndex, Vec<u8>, Vec<u8>)],
+        &[(UnitIndex, Vec<u8>, Vec<u8>)],
+    ),
     budget: &mut ComputeBudget,
 ) -> dev::Hooks<'static> {
     use crate::policy::model::ValueRole;
@@ -841,14 +1085,22 @@ fn command_hooks(
     };
     // each unit's argv as text and its words' facts, in `units` order
     let mut built: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
-    // per unit: its nesting depth (P1's `depth`)
-    let mut depths: Vec<u8> = Vec::new();
+    // per unit: its origin (round 17), only on a line read in full (D-209)
+    let mut unit_origins: Vec<Option<crate::policy::model::UnitOrigin>> = Vec::new();
+    let origin_slot = origins.map_or(0, |_| {
+        std::mem::size_of::<Option<crate::policy::model::UnitOrigin>>()
+    });
+    // per unit: the §4 wrapper words P1 stripped from its front, as text,
+    // and their hooks (quoting and `~` reading only)
+    let mut wrapped: Vec<(Vec<String>, Vec<dev::WordHook>)> = Vec::new();
     // per unit and word: no unquoted `$` or backtick (P2 reads it as written)
     let mut plain: Vec<Vec<bool>> = Vec::new();
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
     for (u, e) in units.iter().zip(effects) {
         if budget
-            .charge_alloc(u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 25) + 96)
+            .charge_alloc(
+                u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 25) + 96 + origin_slot,
+            )
             .is_err()
         {
             return hooks;
@@ -925,18 +1177,157 @@ fn command_hooks(
             words.push(dev::WordHook {
                 non_path,
                 quoted,
+                // §3: P1's reading of a leading unquoted `~` (M1-52 B1)
+                tilde_literal: w.has_literal_unquoted_tilde(),
+                ..dev::WordHook::default()
+            });
+        }
+        // the §4 wrapper words P1 stripped, as text (round 12, finding 2),
+        // with their own quoting and `~` reading (round 13, finding 3:
+        // `''~/env rm -rf ''~/env`), each charged as it is made
+        if budget.charge(u.removed_wrappers.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        let n_pre: usize = u.removed_wrappers.iter().map(|r| r.words.len()).sum();
+        if budget
+            .charge_alloc(
+                n_pre * (std::mem::size_of::<String>() + std::mem::size_of::<dev::WordHook>()) + 48,
+            )
+            .is_err()
+        {
+            return hooks;
+        }
+        let mut pre = Vec::with_capacity(n_pre);
+        let mut pre_hooks = Vec::with_capacity(n_pre);
+        for w in u.removed_wrappers.iter().flat_map(|r| r.words.iter()) {
+            let Some(s) = word_string(w, budget) else {
+                return hooks;
+            };
+            if budget.charge(w.len().max(1) as u64).is_err()
+                || budget.charge_alloc(w.len() + 24).is_err()
+            {
+                return hooks;
+            }
+            let quoted: Vec<bool> = w
+                .provenance()
+                .iter()
+                .map(|&p| p != crate::policy::model::ByteProvenance::Unquoted)
+                .collect();
+            pre.push(s);
+            pre_hooks.push(dev::WordHook {
+                quoted,
+                tilde_literal: w.has_literal_unquoted_tilde(),
                 ..dev::WordHook::default()
             });
         }
         at.insert(u.index, built.len());
         built.push((argv, words));
         plain.push(word_plain);
-        depths.push(u.depth);
+        if let Some(origins) = origins {
+            unit_origins.push(origins.get(u.index.0).copied().flatten());
+        }
+        wrapped.push((pre, pre_hooks));
+    }
+    // per unit, in `built`'s order: P2's facts for the unit as a whole
+    // (D-207), charged before they are made
+    if budget
+        .charge_alloc(built.len() * std::mem::size_of::<dev::UnitPaths>() + 16)
+        .is_err()
+    {
+        return hooks;
+    }
+    let mut unit_paths: Vec<dev::UnitPaths> = vec![dev::UnitPaths::default(); built.len()];
+    // P2's cwd for each unit when it knows it, and its last known cwd when
+    // it doesn't (D-206), the real folder (`c`)
+    for (unit, c, _) in cwds.0.iter().chain(cwds.1) {
+        if budget.charge(c.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        let Some(u) = at.get(unit).and_then(|&i| unit_paths.get_mut(i)) else {
+            continue;
+        };
+        let Some(p) = path_of(c, budget) else {
+            return hooks;
+        };
+        // each once (round 10, finding 3)
+        u.cwds.insert(p);
     }
     // §5: P2's canonical paths for operand words, and its established glob
     // matches (not the literal no-match fallback, which still spells the
-    // glob characters)
-    for t in targets {
+    // glob characters). Then a word's canonical paths and glob matches at
+    // its unit's last known cwd (D-206; D-207 for the matches): `dev`'s
+    // checks only add hard denies, so another path for the word can only
+    // add a hit found there. A write redirect's canonical path goes to the
+    // call's set (D-207, round 13 finding 1), here or at the last known cwd.
+    let n_known = targets.len();
+    for (n, t) in targets.iter().chain(last_known_targets).enumerate() {
+        let at_last_known = n >= n_known;
+        if let TargetOrigin::Redirect { .. } = &t.origin {
+            // Round 13, finding 1: P2's resolved write redirects, over the
+            // whole call, not matched to a `dev` unit by argv text (P1 and
+            // `dev` split and unwrap units differently: `X=1 echo hi > f`,
+            // `(echo hi) > f`, `echo $(true) > f`). A write to a device is a
+            // disk-wipe whatever the command, so `dev` checks the set once.
+            // Read redirects (`< f`) never enter it. Each path once, in a
+            // hash set (round 14, finding 2): the text's decoding and the
+            // lookup's hashing charged first, and only for a new path its
+            // insert's hashing and its copy, before it is made. Round 15,
+            // finding 3: text that isn't UTF-8 is decoded into a new string
+            // of up to 3 bytes per byte, charged first; the hashing is
+            // charged on the decoded text; and a decoded string becomes the
+            // path without a second copy.
+            if t.access != AccessMode::Write {
+                continue;
+            }
+            let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
+                continue;
+            };
+            if budget.charge(canonical.len() as u64 + 1).is_err() {
+                return hooks;
+            }
+            // Round 17, finding 5: the decode of text that isn't UTF-8 is
+            // charged in full first, compute and allocation (up to 3 bytes
+            // per byte each), and done in one pass into a string of that
+            // capacity, with no other scan of the text.
+            let s: std::borrow::Cow<'_, str> = match std::str::from_utf8(canonical) {
+                Ok(s) => std::borrow::Cow::Borrowed(s),
+                Err(_) => {
+                    let n = canonical.len().saturating_mul(3);
+                    if budget.charge(n as u64 + 1).is_err() || budget.charge_alloc(n).is_err() {
+                        return hooks;
+                    }
+                    let mut d = String::with_capacity(n);
+                    for chunk in canonical.utf8_chunks() {
+                        d.push_str(chunk.valid());
+                        if !chunk.invalid().is_empty() {
+                            d.push(char::REPLACEMENT_CHARACTER);
+                        }
+                    }
+                    std::borrow::Cow::Owned(d)
+                }
+            };
+            if budget.charge(s.len() as u64 + 1).is_err() {
+                return hooks;
+            }
+            if !hooks
+                .write_redirect_paths
+                .contains(std::path::Path::new(&*s))
+            {
+                let copy = match &s {
+                    std::borrow::Cow::Borrowed(b) => b.len(),
+                    std::borrow::Cow::Owned(_) => 0,
+                };
+                if budget.charge(s.len() as u64 + 1).is_err()
+                    || budget.charge_alloc(copy + 96).is_err()
+                {
+                    return hooks;
+                }
+                hooks
+                    .write_redirect_paths
+                    .insert(std::path::PathBuf::from(s.into_owned()));
+            }
+            continue;
+        }
         let (unit, k, is_match, variant_only) = match &t.origin {
             TargetOrigin::Operand { unit, argv_index } => (*unit, *argv_index, false, false),
             TargetOrigin::ExpandedFrom {
@@ -947,8 +1338,11 @@ fn command_hooks(
         };
         // P2 expanded this word as a glob and read it as the shell does (no
         // unquoted `$` or backtick, which it takes literally; `plain`): its
-        // matches are P2's answer
+        // matches are P2's answer. Not for matches at the last known cwd,
+        // which only add to the word's matches (`dev` still expands it at
+        // its own cwd).
         if is_match
+            && !at_last_known
             && let Some(&i) = at.get(&unit)
             && plain.get(i).and_then(|p| p.get(k)).copied() == Some(true)
             && let Some(h) = built.get_mut(i).and_then(|(_, words)| words.get_mut(k))
@@ -964,7 +1358,14 @@ fn command_hooks(
         if budget.charge(canonical.len() as u64 + 1).is_err() {
             return hooks;
         }
-        if is_match && canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
+        // only a glob's literal fallback (no match: `spelled` unset) whose
+        // path still holds a glob character is dropped; a real match stays
+        // whatever bytes its path holds (`$HOME/store[1]/d`; M1-52 round
+        // 24, Neon round 23, finding 2)
+        if is_match
+            && t.spelled.is_none()
+            && canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'['))
+        {
             continue;
         }
         let Some((argv, words)) = at.get(&unit).and_then(|&i| built.get_mut(i)) else {
@@ -979,33 +1380,238 @@ fn command_hooks(
         if is_match {
             h.matches.push(p);
         } else {
+            // by spelling for the call, each path once (round 10
+            // verification: 240 units of one argv made 240 copies)
+            if by_word_insert(&mut hooks.by_word, s, &p, budget).is_err() {
+                return hooks;
+            }
+            h.canonical.push(p);
+        }
+    }
+    // §5 (M1-52 B2): P2's canonical paths for the value of a `key=value`
+    // word, resolved at the unit's cwd (`resolve_kv_hard_deny_aliases`), by
+    // argv position and by the key it was read under (round 11, findings 1
+    // and 4). `dev` reads `of` values (`dd`) and flag values (a writer's
+    // `--output=`); any other key's value is checked by P2's records only.
+    for (unit, k, key, canonical) in value_paths {
+        if *key == dev::ValueKey::Other {
+            continue;
+        }
+        if budget.charge(canonical.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        let Some(h) = at
+            .get(unit)
+            .and_then(|&i| built.get_mut(i))
+            .and_then(|(_, words)| words.get_mut(*k))
+        else {
+            continue;
+        };
+        let Some(p) = path_of(canonical, budget) else {
+            return hooks;
+        };
+        match key {
+            dev::ValueKey::Of => h.value_of.push(p),
+            _ => h.value_flag.push(p),
+        }
+    }
+    // Round 11, finding 2: a word identical to an earlier one of its unit
+    // (same text, quoting, `~` reading and role) that P2 recorded nothing
+    // for (it expands a repeated glob operand once) stands for that one:
+    // `dev` reads the first's facts, `expanded` and matches included, by
+    // index, not a copy. Each word's hashing is charged first. Round 12,
+    // finding 3: only P2's own facts count as recorded (not the values
+    // `literal_kv` adds to a repeat: `cat of=a* of=a*`), and only a recorded
+    // word is one a later word stands for, so an earlier unrecorded word
+    // never hides a later recorded one (`cat -* -- -* -*`).
+    for ((argv, words), word_plain) in built.iter_mut().zip(&plain) {
+        let mut first: HashMap<(&str, &[bool], bool, bool, bool), usize> = HashMap::new();
+        let mut repeats: Vec<(usize, usize)> = Vec::new();
+        for (k, (s, h)) in argv.iter().zip(words.iter()).enumerate().skip(1) {
             if budget
-                .charge_alloc(s.len() + p.as_os_str().len() + 64)
+                .charge((s.len() + h.quoted.len()) as u64 + 1)
+                .and_then(|()| budget.charge_alloc(96))
                 .is_err()
             {
                 return hooks;
             }
-            hooks.by_word.entry(s.clone()).or_default().push(p.clone());
-            h.canonical.push(p);
+            let key = (
+                s.as_str(),
+                h.quoted.as_slice(),
+                h.tilde_literal,
+                h.non_path,
+                word_plain.get(k).copied().unwrap_or(false),
+            );
+            let p2_recorded = h.expanded || !h.canonical.is_empty() || !h.matches.is_empty();
+            if p2_recorded {
+                first.entry(key).or_insert(k);
+            } else if let Some(&j) = first.get(&key) {
+                repeats.push((k, j));
+            }
+        }
+        drop(first);
+        for (k, j) in repeats {
+            if let Some(h) = words.get_mut(k) {
+                h.same_as = Some(j);
+            }
         }
     }
-    // per occurrence, in source order at each nesting depth (review 5,
-    // finding 1; review 6, finding 1); the merge a `dev` unit falls back to
-    // is charged as two deep copies of the words (the copy, and its growth
-    // as later units merge in), paths included (review 6, finding 7)
-    for ((argv, words), depth) in built.into_iter().zip(depths) {
-        let bytes: usize = words.iter().map(dev::WordHook::deep_bytes).sum();
-        if budget.charge(bytes as u64).is_err()
-            // (and the unit's slot in the by-depth index)
-            || budget
-                .charge_alloc(bytes.saturating_mul(2).saturating_add(64))
+    // M1-52 round 17: a `dev` unit takes the facts that may remove a hit
+    // only from the exact unit at its origin (`Hooks::by_origin`), never by
+    // argv text and occurrence counts (round 16, finding 1). Each unit:
+    //
+    // - merges into `Hooks::by_eff`, by its effective argv (`same_as` as P1
+    //   made it), only the facts that add hard denies (`WordHook::additive`:
+    //   P2's paths for each word and `same_as`) and its cwds (finding 2:
+    //   `find -delete`'s implicit `.`), for a `dev` unit no exact unit is
+    //   matched to. `push_with` charges what it copies: the first unit of an
+    //   argv is copied, a later one adds only its new paths (review 6,
+    //   finding 7; round 10 verification). The key is hashed (charged) at
+    //   each lookup and copied (charged) only when new.
+    // - with an origin, moves in whole to `Hooks::by_origin`: its argv as
+    //   written, the §4 wrapper words P1 stripped first (round 12, finding
+    //   2), with hooks for those (their quoting and `~` reading, no paths)
+    //   so positions line up (`same_as` moved with them). The longer lists
+    //   are charged first and reserved exactly (round 14, finding 3).
+    //
+    // `Hooks::wrapped_by_eff` and its `spelled_otherwise` gate (rounds 14
+    // and 15) are gone: any unit not matched by origin borrows only
+    // additive facts. D-209 (round 18): with no origins (a line P1 didn't
+    // read in full) nothing goes to `Hooks::by_origin`.
+    let mut clashed: HashSet<crate::policy::model::UnitOrigin> = HashSet::new();
+    for (k, (((argv, words), paths), (pre, pre_hooks))) in
+        built.into_iter().zip(unit_paths).zip(wrapped).enumerate()
+    {
+        // the key's length, then its hashing (round 17, finding 5: one
+        // lookup on a hit, the entry on a miss)
+        if budget.charge(argv.len() as u64 + 1).is_err() {
+            return hooks;
+        }
+        let key: usize = argv.iter().map(|s| s.len() + 1).sum();
+        if budget.charge(key as u64 + 1).is_err() {
+            return hooks;
+        }
+        let merged = if let Some(merge) = hooks.by_eff.get_mut(argv.as_slice()) {
+            merge.push_with(&words, &paths, budget)
+        } else {
+            // the insert's hashing and the key's copy
+            if budget
+                .charge(key as u64 + 1)
+                .and_then(|()| {
+                    budget.charge_alloc(
+                        key + argv.len() * std::mem::size_of::<String>()
+                            + std::mem::size_of::<(Vec<String>, dev::UnitHooks)>()
+                            + 32,
+                    )
+                })
                 .is_err()
+            {
+                return hooks;
+            }
+            hooks
+                .by_eff
+                .entry(argv.clone())
+                .or_default()
+                .push_with(&words, &paths, budget)
+        };
+        if !merged {
+            return hooks;
+        }
+        let Some(origin) = unit_origins.get(k).copied().flatten() else {
+            continue;
+        };
+        let n = pre.len();
+        // the entry, and its key's hashing (a fixed-size key)
+        if budget
+            .charge(16)
+            .and_then(|()| {
+                budget.charge_alloc(
+                    std::mem::size_of::<(crate::policy::model::UnitOrigin, dev::ExactUnit)>() + 32,
+                )
+            })
+            .is_err()
         {
             return hooks;
         }
-        hooks.units.entry(argv).or_default().push(depth, words);
+        let (full, full_words) = if n == 0 {
+            (argv, words)
+        } else {
+            if budget
+                .charge((n + argv.len()) as u64 + 1)
+                .and_then(|()| {
+                    budget.charge_alloc(
+                        (n + argv.len())
+                            * (std::mem::size_of::<String>()
+                                + std::mem::size_of::<dev::WordHook>()),
+                    )
+                })
+                .is_err()
+            {
+                return hooks;
+            }
+            let mut full = pre;
+            full.reserve_exact(argv.len());
+            full.extend(argv);
+            let mut full_words = pre_hooks;
+            full_words.reserve_exact(words.len());
+            full_words.extend(words.into_iter().map(|mut h| {
+                h.same_as = h.same_as.map(|s| s + n);
+                h
+            }));
+            (full, full_words)
+        };
+        // two units at one origin can't be told apart: neither is matched
+        // (none is expected: two commands never start at one byte)
+        if clashed.contains(&origin) {
+            continue;
+        }
+        if hooks.by_origin.remove(&origin).is_some() {
+            if budget
+                .charge_alloc(std::mem::size_of::<crate::policy::model::UnitOrigin>() + 16)
+                .is_err()
+            {
+                return hooks;
+            }
+            clashed.insert(origin);
+            continue;
+        }
+        hooks.by_origin.insert(
+            origin,
+            dev::ExactUnit {
+                argv: full,
+                words: full_words,
+                paths,
+            },
+        );
     }
     hooks
+}
+
+/// Adds P2's canonical path `p` of operand spelling `s` to the call's
+/// `Hooks::by_word`, once: a set per spelling, the key's and the path's
+/// hashing charged before the lookup, and a copy (with its allocation) only
+/// when the path or the key is new (round 11, finding 5: a scan of every
+/// earlier path per insert was quadratic in the paths of one spelling).
+fn by_word_insert(
+    by_word: &mut HashMap<String, HashSet<std::path::PathBuf>>,
+    s: &str,
+    p: &std::path::Path,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    budget.charge((s.len() + p.as_os_str().len()) as u64 + 1)?;
+    match by_word.get_mut(s) {
+        Some(set) => {
+            if !set.contains(p) {
+                budget.charge_alloc(p.as_os_str().len() + 64)?;
+                set.insert(p.to_path_buf());
+            }
+        }
+        None => {
+            budget.charge_alloc(s.len() + p.as_os_str().len() + 128)?;
+            by_word.insert(s.to_string(), std::iter::once(p.to_path_buf()).collect());
+        }
+    }
+    Ok(())
 }
 
 /// P2's glob expansion on the call's resolver and caps, for the best-effort
@@ -1061,14 +1667,19 @@ impl dev::GlobExpand for P2Expand<'_> {
         ) else {
             return vec![];
         };
+        // M1-52 round 24 (Neon round 23, finding 2): only a glob's literal
+        // fallback (no match: `spelled` unset) is dropped; a real match, or
+        // a literal word's own path, stays whatever bytes its canonical
+        // path holds (`$HOME/store[1]`)
+        let globbed = word.has_unquoted_glob();
         let mut out = vec![];
         for t in exp.exact_matches {
+            if globbed && t.spelled.is_none() {
+                continue;
+            }
             let TargetResolution::Resolved { canonical, .. } = t.resolution else {
                 continue;
             };
-            if canonical.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
-                continue;
-            }
             if m.charge_alloc(canonical.len() + 32).is_err() {
                 return vec![];
             }
@@ -1126,63 +1737,86 @@ fn attached_value_role(
     Ok(None)
 }
 
-/// The written working directory P2 resolved operand `argv_index` of unit
-/// `unit` in: its target's written spelling without the word's own
-/// components. `None` when P2 has no resolved target for it (cwd unknown)
-/// or the word has `.`/`..` components (then the spelling isn't the word
-/// appended).
-fn operand_dir(
-    targets: &[Target],
-    unit: UnitIndex,
-    argv_index: usize,
-    word: &[u8],
-    budget: &mut ComputeBudget,
-) -> Result<Option<Vec<u8>>, Exhausted> {
-    budget.charge((targets.len() as u64).saturating_add(word.len() as u64))?;
-    let Some(t) = targets
-        .iter()
-        .find(|t| t.origin == TargetOrigin::Operand { unit, argv_index })
-    else {
-        return Ok(None);
-    };
-    if !matches!(t.resolution, TargetResolution::Resolved { .. }) {
-        return Ok(None);
-    }
-    let Some(written) = &t.written else {
-        return Ok(None);
-    };
-    let comps: Vec<&[u8]> = word
-        .split(|&b| b == b'/')
-        .filter(|c| !c.is_empty())
-        .collect();
-    if word.starts_with(b"/") || comps.iter().any(|c| *c == b"." || *c == b"..") {
-        return Ok(None);
-    }
-    let mut dir: &[u8] = written;
-    for _ in 0..comps.len() {
-        match dir.iter().rposition(|&b| b == b'/') {
-            Some(0) => dir = b"/",
-            Some(i) => dir = &dir[..i],
-            None => return Ok(None),
-        }
-    }
-    budget.charge_alloc(dir.len())?;
-    Ok(Some(dir.to_vec()))
-}
-
+/// Resolves the value of each `key=value` / `--flag=value` path operand of
+/// the modeled units at the unit's working directory, as P2 recorded it
+/// (`ResolvedCallPaths::unit_cwds`; §5, M1-52 B2), keeps its hits and
+/// path doubts in `outcomes`, collects the values' canonical paths in
+/// `value_paths` as `(unit, argv index, key kind, canonical)` for `dev`'s
+/// checks, and the resolved value targets in `value_targets` for the rules'
+/// path scopes and path globs (§7; round 2, finding 5). An unquoted glob
+/// operand also gives the value of each of P2's established matches, split
+/// at the match's first `=` as the shell spells it (round 11, finding 1).
+///
+/// The value is cut from its word with its provenance (§3), so a quoted `~`
+/// right after `=` names an entry in the cwd, and `.`/`..` components are
+/// followed as the filesystem resolves them. An unquoted `~` there is
+/// outside the model (the lexer already marked the line Unread, §3 as
+/// amended by D-176); it keeps the home reading so a hard-deny target is
+/// still caught. A relative value of a unit whose cwd P2 doesn't know is
+/// left alone: P2 already left the unit Unread.
 #[allow(clippy::too_many_arguments)]
 fn resolve_kv_hard_deny_aliases(
     units: &[CommandUnit],
     effects: &[ToolEffects],
-    targets: &[Target],
+    unit_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
+    unit_last_known_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
+    globbed: (&[Target], &[Target]),
     start_cwd: &[u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
     fs_caps: &mut FsCaps,
     budget: &mut ComputeBudget,
     outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
+    value_paths: &mut Vec<(UnitIndex, usize, dev::ValueKey, Vec<u8>)>,
+    value_targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
     budget.charge(start_cwd.len().max(1) as u64)?;
+    budget.charge((unit_cwds.len() + unit_last_known_cwds.len()) as u64 + 1)?;
+    // One charged index of P2's cwds, built once, and one alias table for
+    // the call (§8; M1-52 round 1, finding 7): no scan per operand. The
+    // first record of a unit wins, as a linear `find` would. The same for
+    // the last known cwds of units at an unknown one (D-206).
+    budget.charge_alloc((unit_cwds.len() + unit_last_known_cwds.len()) * 48 + 128)?;
+    let mut cwd_of: UnitCwdMap<'_> = std::collections::HashMap::with_capacity(unit_cwds.len());
+    for (unit, c, w) in unit_cwds {
+        cwd_of.entry(*unit).or_insert((c.as_slice(), w.as_slice()));
+    }
+    let mut last_known_of: UnitCwdMap<'_> =
+        std::collections::HashMap::with_capacity(unit_last_known_cwds.len());
+    for (unit, c, w) in unit_last_known_cwds {
+        last_known_of
+            .entry(*unit)
+            .or_insert((c.as_slice(), w.as_slice()));
+    }
+    // P2's established glob matches of each operand, by (unit, argv
+    // index), at the unit's cwd (`globbed.0`) or its last known one
+    // (`globbed.1`): one charged index, built once (round 10, finding 2)
+    let (at_cwd, at_last) = globbed;
+    budget.charge((at_cwd.len() + at_last.len()) as u64 + 1)?;
+    type Matches<'t> = Vec<(&'t Target, bool)>;
+    let mut matches_of: std::collections::HashMap<(UnitIndex, usize), Matches<'_>> =
+        std::collections::HashMap::new();
+    for (n, t) in at_cwd.iter().chain(at_last).enumerate() {
+        let TargetOrigin::ExpandedFrom {
+            source: PartId::Operand { unit, argv_index },
+            variant_only: false,
+        } = &t.origin
+        else {
+            continue;
+        };
+        // an established match only (the no-match fallback has no
+        // spelling: it is the word itself, read below as written)
+        if t.spelled.is_none() {
+            continue;
+        }
+        budget.charge_alloc(std::mem::size_of::<(&Target, bool)>() + 64)?;
+        matches_of
+            .entry((*unit, *argv_index))
+            .or_default()
+            .push((t, n >= at_cwd.len()));
+    }
+    let mut aliases = RootAliases::default();
     for (idx, u) in units.iter().enumerate() {
         let eff = effects.get(idx);
         for (argv_index, w) in u.argv.iter().enumerate().skip(1) {
@@ -1204,75 +1838,322 @@ fn resolve_kv_hard_deny_aliases(
                 continue;
             }
             let bytes = w.literal_bytes();
-            budget.charge(bytes.len().max(1) as u64)?;
-            let Some(eq) = bytes.iter().position(|&b| b == b'=') else {
-                continue;
+            // the `=` scan and the glob test each read the word once, charged
+            // first (round 11, finding 5)
+            budget.charge(2 * bytes.len() as u64 + 1)?;
+            let globbed = w.has_unquoted_glob();
+            let operand_access = eff
+                .and_then(|e| e.operand_access.get(argv_index))
+                .copied()
+                .unwrap_or(AccessMode::ReadWrite);
+            // `of` opens for writing; any other key keeps the operand's access
+            let access_of = |key: &[u8]| {
+                if key == b"of" {
+                    AccessMode::Write
+                } else {
+                    operand_access
+                }
             };
-            let key = &bytes[..eq];
-            let val = &bytes[eq + 1..];
-            if key.is_empty() || val.is_empty() {
+            if let Some(eq) = bytes.iter().position(|&b| b == b'=')
+                && eq > 0
+                && eq + 1 < bytes.len()
+            {
+                literal_kv(
+                    u,
+                    w,
+                    argv_index,
+                    eq,
+                    access_of(&bytes[..eq]),
+                    (&cwd_of, &last_known_of),
+                    start_cwd,
+                    &mut KvSink {
+                        protected,
+                        resolver,
+                        fs_caps: &mut *fs_caps,
+                        aliases: &mut aliases,
+                        outcomes: &mut *outcomes,
+                        multiply_linked_file: &mut *multiply_linked_file,
+                        value_paths: &mut *value_paths,
+                        value_targets: &mut *value_targets,
+                    },
+                    budget,
+                )?;
+            }
+            // Round 10, finding 2, and round 11, findings 1 and 4 (§5 "Shell
+            // globs"): the shell expands a globbed word whole, and the tool
+            // then splits the expanded word at its first `=`, whatever the
+            // pattern spelled: `dd of=dev*`, `dd of*`, `dd [o]f=devlink`, `dd
+            // of=sub/../*` and `patch --output* a.patch` all can give a
+            // value. So each of P2's established matches of an unquoted glob
+            // operand, as the shell spells it in the argv (`Target::spelled`:
+            // relative to the cwd it was expanded at, `.` and `..` kept),
+            // is split at its first `=`; the key is the match's, and the
+            // value is resolved literally at that cwd and kept as a literal
+            // value is. The no-match fallback is the word itself, read above.
+            if !globbed {
                 continue;
             }
-            let Ok(val_str) = std::str::from_utf8(val) else {
+            let Some(ms) = matches_of.get(&(u.index, argv_index)) else {
                 continue;
             };
-            let access = if key == b"of" {
-                AccessMode::Write
-            } else {
-                eff.and_then(|e| e.operand_access.get(argv_index))
-                    .copied()
-                    .unwrap_or(AccessMode::ReadWrite)
-            };
-            // The working directory is P2's (P5 round 4; review 3, finding
-            // 8): the directory P2 resolved this same operand in, read off
-            // its target's written spelling. A target P2 could not resolve
-            // (its cwd unknown after `eval`, `source`, `.`, a `cd` it can't
-            // follow) gives no directory, and a relative value is then left
-            // alone, as P2 leaves the word Unread.
-            let joined_val: String = if val.starts_with(b"/") || val.starts_with(b"~") {
-                budget.charge_alloc(val_str.len())?;
-                val_str.to_owned()
-            } else {
-                let Some(dir) = operand_dir(targets, u.index, argv_index, bytes, budget)? else {
+            for &(t, last) in ms {
+                let at = if last {
+                    last_known_of.get(&u.index)
+                } else {
+                    cwd_of.get(&u.index)
+                };
+                let (Some(&(c, wc)), Some(spelled)) = (at, t.spelled.as_deref()) else {
                     continue;
                 };
-                let needed = dir.len() + 1 + val.len();
-                budget.charge(needed as u64)?;
-                budget.charge_alloc(needed)?;
-                let joined = join_folded(&dir, val);
-                match String::from_utf8(joined) {
-                    Ok(s) => s,
-                    Err(_) => continue,
+                budget.charge(spelled.len() as u64 + 1)?;
+                let Some(eq) = spelled.iter().position(|&b| b == b'=') else {
+                    continue;
+                };
+                let (key, val) = (&spelled[..eq], &spelled[eq + 1..]);
+                if key.is_empty() || val.is_empty() {
+                    continue;
                 }
-            };
-            let res = resolve_subject_paths(
-                &[joined_val],
-                None,
-                false,
-                access,
-                protected,
-                resolver,
-                fs_caps,
-                budget,
-            )?;
-            for pr in res.outcomes {
-                if matches!(pr.outcome, PartOutcome::HardDenyHit(_)) {
-                    push_charged(
-                        outcomes,
-                        PartResult {
-                            part: PartId::Operand {
-                                unit: u.index,
-                                argv_index,
-                            },
-                            outcome: pr.outcome,
-                        },
-                        budget,
-                    )?;
-                }
+                // the value's bytes and provenance, copied and filled, and
+                // their allocation, charged first: a name the shell
+                // produced, literal (no `~`, no glob)
+                budget.charge(2 * val.len() as u64 + 1)?;
+                budget.charge_alloc(val.len() * 2 + 64)?;
+                let mut value = crate::policy::model::Word::derived(val.to_vec());
+                value.set_tilde_literal(true);
+                let target = resolve_word_target(
+                    &value,
+                    c,
+                    wc,
+                    &protected.home,
+                    TargetOrigin::Operand {
+                        unit: u.index,
+                        argv_index,
+                    },
+                    access_of(key),
+                    resolver,
+                    fs_caps,
+                    budget,
+                )?;
+                let mut sink = KvSink {
+                    protected,
+                    resolver,
+                    fs_caps: &mut *fs_caps,
+                    aliases: &mut aliases,
+                    outcomes: &mut *outcomes,
+                    multiply_linked_file: &mut *multiply_linked_file,
+                    value_paths: &mut *value_paths,
+                    value_targets: &mut *value_targets,
+                };
+                sink.record(
+                    target,
+                    last,
+                    u.index,
+                    argv_index,
+                    dev::ValueKey::of_key(key),
+                    budget,
+                )?;
             }
         }
     }
     Ok(())
+}
+
+/// Each unit's cwd as `(real, written)`, by unit
+/// (`resolve_kv_hard_deny_aliases`).
+type UnitCwdMap<'a> = std::collections::HashMap<UnitIndex, (&'a [u8], &'a [u8])>;
+
+/// The value of the literal `key=value` operand `w` (argv word `argv_index`
+/// of unit `u`, its first `=` at `eq`), resolved at the unit's cwd and kept
+/// in `sink` (`resolve_kv_hard_deny_aliases`).
+#[allow(clippy::too_many_arguments)]
+fn literal_kv(
+    u: &CommandUnit,
+    w: &crate::policy::model::Word,
+    argv_index: usize,
+    eq: usize,
+    access: AccessMode,
+    cwds: (&UnitCwdMap<'_>, &UnitCwdMap<'_>),
+    start_cwd: &[u8],
+    sink: &mut KvSink<'_>,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    use crate::policy::model::ByteProvenance;
+    let (cwd_of, last_known_of) = cwds;
+    let bytes = w.literal_bytes();
+    let key = &bytes[..eq];
+    let val = &bytes[eq + 1..];
+    // §3: the value with its own provenance. A `~` right after `=`
+    // is literal unless it was written unquoted (then the home
+    // reading, see above): never test the raw bytes.
+    let mut value = crate::policy::v4::tools::slice_word_budgeted(w, eq + 1, budget)?;
+    // The raw text decides (round 6, finding 2): the `=` written
+    // unquoted and the `~` right after it in the raw text, not after
+    // empty quotes (`of=''~/x`) or a quoted `=` (`'of='~/x`). The
+    // first `=` being unquoted makes it the first unquoted one, the
+    // one `Word::eq_tilde` speaks of.
+    let home_tilde = val.first() == Some(&b'~')
+        && w.provenance().get(eq) == Some(&ByteProvenance::Unquoted)
+        && w.provenance().get(eq + 1) == Some(&ByteProvenance::Unquoted)
+        && w.eq_tilde();
+    value.set_tilde_literal(!home_tilde);
+    // The working directory is P2's, recorded where it resolved
+    // the unit (P5 round 4; review 3, finding 8; M1-52 B2). A unit
+    // whose cwd P2 doesn't know (after `eval`, `source`, `.`, a `cd`
+    // it can't follow) has none, and a relative value is then left
+    // alone, as P2 leaves the unit Unread; but the shell may still
+    // be in the last cwd P2 knew, so the value is also resolved
+    // there, and only a hard-deny hit found there counts (D-206,
+    // M1-52 round 8).
+    let cwd = cwd_of.get(&u.index).copied();
+    let mut at_last_known = false;
+    let (cwd, written_cwd) = match cwd {
+        Some(c) => c,
+        None if val.starts_with(b"/") || value.starts_with_unquoted_tilde() => {
+            (start_cwd, start_cwd)
+        }
+        None => match last_known_of.get(&u.index) {
+            Some(&c) => {
+                at_last_known = true;
+                c
+            }
+            None => return Ok(()),
+        },
+    };
+    let target = resolve_word_target(
+        &value,
+        cwd,
+        written_cwd,
+        &sink.protected.home,
+        TargetOrigin::Operand {
+            unit: u.index,
+            argv_index,
+        },
+        access,
+        sink.resolver,
+        sink.fs_caps,
+        budget,
+    )?;
+    sink.record(
+        target,
+        at_last_known,
+        u.index,
+        argv_index,
+        dev::ValueKey::of_key(key),
+        budget,
+    )
+}
+
+/// Where `resolve_kv_hard_deny_aliases` keeps what one value's target gives.
+struct KvSink<'a> {
+    protected: &'a ProtectedSet,
+    resolver: &'a dyn PathResolver,
+    fs_caps: &'a mut FsCaps,
+    aliases: &'a mut RootAliases,
+    outcomes: &'a mut Vec<PartResult>,
+    multiply_linked_file: &'a mut bool,
+    value_paths: &'a mut Vec<(UnitIndex, usize, dev::ValueKey, Vec<u8>)>,
+    value_targets: &'a mut Vec<Target>,
+}
+
+impl KvSink<'_> {
+    /// Keeps one value's `target`, resolved at the unit's cwd or, when
+    /// `at_last_known`, at its last known one (D-206), its canonical path
+    /// by argv position and by the key it was read under (`key`; round 11,
+    /// findings 1 and 4).
+    fn record(
+        &mut self,
+        target: Target,
+        at_last_known: bool,
+        unit: UnitIndex,
+        argv_index: usize,
+        key: dev::ValueKey,
+        budget: &mut ComputeBudget,
+    ) -> Result<(), Exhausted> {
+        if let TargetResolution::Resolved {
+            canonical,
+            multiply_linked,
+            ..
+        } = &target.resolution
+        {
+            // §1 step 4: a multiply-linked regular file named directly
+            // (round 1, finding 5); not one found only at the last known
+            // cwd (D-206)
+            *self.multiply_linked_file |= *multiply_linked && !at_last_known;
+            // the clone's copy and allocation, then the vector's growth,
+            // each charged first (§8; M1-52 round 6, finding 4)
+            budget.charge(canonical.len() as u64 + 1)?;
+            budget.charge_alloc(canonical.len())?;
+            let copy = canonical.clone();
+            push_vec_charged(self.value_paths, (unit, argv_index, key, copy), budget)?;
+        }
+        let mut found: Vec<PartResult> = Vec::new();
+        // A hit found before the budget ran out still stands (§8): the
+        // records are kept even when the check or the scan below runs it
+        // out, as `last_known_hits` keeps them (round 9, finding 5).
+        let checked = push_target_records(
+            &target,
+            self.protected,
+            self.resolver,
+            self.fs_caps,
+            budget,
+            self.aliases,
+            &mut found,
+            true,
+        );
+        // the scan of `found`, charged first
+        let scan = budget.charge(found.len() as u64 + 1);
+        let complete = checked.is_ok() && scan.is_ok();
+        let mut pushed = Ok(());
+        // Hits and the path-resolution doubts are kept (§1, §2, §3
+        // "Process-dependent paths", §5 "Names"; round 1, finding 5, and
+        // round 2, finding 4 for unlisted name equivalences): a value like
+        // `auto` in `--color=auto` names nothing, so it is Clear and none of
+        // these fires on it. Once the budget ran out, the hard-deny hits
+        // only.
+        for pr in found {
+            // at the last known cwd, the hard-deny hits only (D-206)
+            let kept = if at_last_known || !complete {
+                matches!(pr.outcome, PartOutcome::HardDenyHit(_))
+            } else {
+                matches!(
+                    pr.outcome,
+                    PartOutcome::HardDenyHit(_)
+                        | PartOutcome::StoreHit(_)
+                        | PartOutcome::Unread(
+                            UnreadReason::ProcessDependentPath { .. }
+                                | UnreadReason::UnresolvablePath { .. }
+                                | UnreadReason::WalkCapReached(_)
+                                | UnreadReason::UnlistedNameEquivalence { .. }
+                        )
+                )
+            };
+            if kept
+                && let Err(err) = push_charged(
+                    self.outcomes,
+                    PartResult {
+                        part: PartId::Operand { unit, argv_index },
+                        outcome: pr.outcome,
+                    },
+                    budget,
+                )
+            {
+                pushed = Err(err);
+            }
+        }
+        checked.and(scan).and(pushed)?;
+        // §7: "Path scopes are checked against §5's canonical targets": the
+        // value's target too, so a path scope or path glob sees where
+        // `--files0-from=link` or `of=/etc/hosts` really goes (round 2,
+        // finding 5). Only resolved ones: a value that doesn't resolve (a
+        // pattern such as `--include=*.rs`) names no target, and its real
+        // doubts were kept above. One resolved only at the last known cwd
+        // goes to `dev`'s hard-deny checks above (`value_paths`), never to
+        // the rules (D-206).
+        if !at_last_known && matches!(target.resolution, TargetResolution::Resolved { .. }) {
+            push_vec_charged(self.value_targets, target, budget)?;
+        }
+        Ok(())
+    }
 }
 
 fn resolve_command_cwd_override(
@@ -1475,9 +2356,8 @@ fn evaluate_paths(
         });
         return finalize_too_large(std::mem::take(outcome));
     }
-    if let Some(g) = glob
-        && g.len() > limits::MAX_BYTES
-    {
+    // the paths' total bytes, and the glob (§1 step 1, §8; M1-52 m1)
+    if paths_too_large(paths) || glob.is_some_and(|g| g.len() > limits::MAX_BYTES) {
         outcome.parts.push(PartResult {
             part: PartId::WholeCall,
             outcome: PartOutcome::TooLarge(Cap::Bytes),
@@ -2299,6 +3179,20 @@ fn home_recursive_root_ok(
         }
     }
     Ok(true)
+}
+
+/// Returns `true` if a file tool's paths together exceed `MAX_BYTES` (§1
+/// step 1, §8; M1-52 m1): a structural cap, checked before any compute
+/// charge (D-150). Stops counting once over the limit.
+pub(crate) fn paths_too_large(paths: &[String]) -> bool {
+    let mut total = 0usize;
+    for p in paths {
+        total = total.saturating_add(p.len());
+        if total > limits::MAX_BYTES {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extracts strings (including object keys, matching `dev` `strings_of`) from

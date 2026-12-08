@@ -92,55 +92,65 @@ fn ordinary_lines_after_a_working_cd() {
     // Contract §5: `cd` verifies its target directory via `resolver.stat`.
     // Under `Env::home()`'s virtual resolver no directories exist, so `cd`
     // fails closed to `Unread(UnknownCwd)` -> Ask under prefix rules while
-    // `Any` and `FullAccess` allow and nothing is falsely hard-denied.
-    let ask = ["Ask", "Ask", "Allow", "Allow"];
+    // `Any` and `FullAccess` allow.
+    //
+    // D-206 (M1-52 round 8, amends D-201): when the cwd becomes unknown the
+    // shell may still be in the last folder the model knew, here home (the
+    // `cd` really fails: its folder doesn't exist), so a relative operand is
+    // also resolved there and a hard-deny hit there stands in every setting.
+    // `.npmrc`, `.netrc`, `.kube/config`, `.docker/config.json`,
+    // `.claude.json` and `.gnupg` are credentials at home; `../proj-old`
+    // from home and `.` (home itself) are outside the cwd or home for a
+    // recursive delete. These rows were `ask` before D-206; on a real disk,
+    // where the folders exist, the `cd`s are followed and nothing changes
+    // (below). The others name nothing protected at home: unchanged.
+    //
+    // D-207 (M1-52 round 9, finding 1): `dev`'s recursive-delete check also
+    // reads a relative glob at P2's last known cwd, home, so `rm -rf *` and
+    // `rm -rf ./*` there delete home's entries: HardDeny in every setting
+    // (`ask` before D-207).
+    // D-218 (rev 4 §2, "A directory change always asks"): a line that
+    // changes directory asks in every setting (`["Ask", "Ask", "Allow",
+    // "Allow"]` before)
+    let d218 = ["Ask", "Ask", "Ask", "Ask"];
+    let cr = ["Hard(credential-read)"; 4];
+    let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
     check_table(&[
-        ("cd proj && cat README.md", ask),
-        ("cd proj && rm -rf build", ask),
-        ("cd proj && cat .npmrc", ask),
-        ("cd ~/proj && cat .npmrc", ask),
-        ("cd /tmp && cat .npmrc", ask),
-        ("cd proj && cat .netrc", ask),
-        ("cd infra && cat .kube/config", ask),
-        ("cd app && cat .docker/config.json", ask),
-        ("cd proj && cat .claude.json", ask),
-        ("cd proj && grep registry .npmrc", ask),
-        ("cd proj && ls -la .gnupg", ask),
-        ("cd packages/app && cat ../.npmrc", ask),
-        ("cd a/b/c && cat ../../.npmrc", ask),
-        ("cd build && rm -rf *", ["Ask", "Ask", "Allow", "Allow"]),
-        ("cd dist && rm -rf ./*", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "cd proj && rm -rf ../proj-old",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cd build && find . -delete",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cd proj && find . -name '*.o' -delete",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("cd build && make", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "cd proj && rm -rf node_modules",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("cd proj && cat .gitignore", ask),
-        ("cd src && ls", ask),
-        ("cd .. && ls", ask),
-        ("cd ~ && ls", ask),
-        ("cd /tmp && ls", ask),
-        ("cd proj && git status", ask),
-        ("cd proj && cargo build", ask),
-        ("cd proj && npm install", ask),
-        ("cd proj && rm -rf target dist", ask),
-        ("cd proj && find . -name '*.tmp' -delete", ask),
-        ("cd proj && cat .env.example", ask),
-        ("cd proj && cat .eslintrc.json", ask),
-        ("cd proj && cat .gitconfig", ask),
-        ("cd docs && cat ../README.md", ask),
+        ("cd proj && cat README.md", d218),
+        ("cd proj && rm -rf build", d218),
+        ("cd proj && cat .npmrc", cr),
+        ("cd ~/proj && cat .npmrc", cr),
+        ("cd /tmp && cat .npmrc", cr),
+        ("cd proj && cat .netrc", cr),
+        ("cd infra && cat .kube/config", cr),
+        ("cd app && cat .docker/config.json", cr),
+        ("cd proj && cat .claude.json", cr),
+        ("cd proj && grep registry .npmrc", cr),
+        ("cd proj && ls -la .gnupg", cr),
+        ("cd packages/app && cat ../.npmrc", d218),
+        ("cd a/b/c && cat ../../.npmrc", d218),
+        // D-207 (round 9, finding 1): `*` at the last known cwd, home
+        ("cd build && rm -rf *", rd),
+        ("cd dist && rm -rf ./*", rd),
+        ("cd proj && rm -rf ../proj-old", rd),
+        ("cd build && find . -delete", rd),
+        ("cd proj && find . -name '*.o' -delete", rd),
+        ("cd build && make", d218),
+        ("cd proj && rm -rf node_modules", d218),
+        ("cd proj && cat .gitignore", d218),
+        ("cd src && ls", d218),
+        ("cd .. && ls", d218),
+        ("cd ~ && ls", d218),
+        ("cd /tmp && ls", d218),
+        ("cd proj && git status", d218),
+        ("cd proj && cargo build", d218),
+        ("cd proj && npm install", d218),
+        ("cd proj && rm -rf target dist", d218),
+        ("cd proj && find . -name '*.tmp' -delete", rd),
+        ("cd proj && cat .env.example", d218),
+        ("cd proj && cat .eslintrc.json", d218),
+        ("cd proj && cat .gitconfig", d218),
+        ("cd docs && cat ../README.md", d218),
     ]);
 
     // Real directories on disk (`SessionGate`): §5 `cd` tracks cwd cleanly and
@@ -179,7 +189,11 @@ fn ordinary_lines_after_a_working_cd() {
         "cd proj && cat .gitconfig",
     ] {
         let d = block_on(g.gate.check(&cmd_check(line)));
-        assert_eq!(d, GateDecision::Allow, "{line:?} [real-disk prefix]");
+        // D-218 (rev 4 §2): no rule covers a directory change (Allow before)
+        assert!(
+            matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable),
+            "{line:?} [real-disk prefix]: {d:?}"
+        );
     }
 }
 
@@ -191,6 +205,10 @@ fn ordinary_lines_after_a_working_cd() {
 /// finding 2. Written with `&&` (above) they keep dev's verdicts.
 #[test]
 fn after_a_cd_that_may_fail_the_old_directory_counts() {
+    // D-218 (rev 4 §2, "A directory change always asks"): a line that
+    // changes directory asks in every setting (`["Ask", "Ask", "Allow",
+    // "Allow"]` before)
+    let d218 = ["Ask", "Ask", "Ask", "Ask"];
     check_table(&[
         (
             "cd proj; cat .npmrc",
@@ -222,14 +240,23 @@ fn after_a_cd_that_may_fail_the_old_directory_counts() {
         // an uncertain cwd asks under rules (brief item 1(2), contract §9);
         // `Any` and FullAccess allow what isn't hard-denied (dev: Allow with
         // the prefix rules)
-        ("cd proj; ls", ["Ask", "Ask", "Allow", "Allow"]),
-        ("cd proj; cat README.md", ["Ask", "Ask", "Allow", "Allow"]),
-        // `cd X || exit`: past it the shell is in X
+        ("cd proj; ls", d218),
+        ("cd proj; cat README.md", d218),
+        // `cd X || exit`: past it the shell is in X. D-207 (M1-52 round 9,
+        // finding 1): the virtual `build` doesn't exist, so the `cd` isn't
+        // followed, and `dev`'s recursive-delete check also reads `*` at
+        // P2's last known cwd, home, whose entries it deletes (was `[Ask,
+        // Ask, Allow, Allow]` before D-207)
         (
             "cd build || exit 1; rm -rf *",
-            ["Ask", "Ask", "Allow", "Allow"],
+            [
+                "Hard(recursive-delete-outside-cwd)",
+                "Hard(recursive-delete-outside-cwd)",
+                "Hard(recursive-delete-outside-cwd)",
+                "Hard(recursive-delete-outside-cwd)",
+            ],
         ),
-        ("(cd sub && make)", ["Ask", "Ask", "Allow", "Allow"]),
+        ("(cd sub && make)", d218),
     ]);
 }
 
@@ -240,30 +267,34 @@ fn after_a_cd_that_may_fail_the_old_directory_counts() {
 /// by `&&` they keep dev's verdicts.
 #[test]
 fn ordinary_nested_cds() {
-    let ask = ["Ask", "Ask", "Allow", "Allow"];
+    // D-218 (rev 4 §2, "A directory change always asks"): a line that
+    // changes directory asks in every setting (`["Ask", "Ask", "Allow",
+    // "Allow"]` before)
+    let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // Virtual resolver (`Env::home()`): directories do not exist so §5 `cd`
     // fails closed to `UnknownCwd` -> Ask under prefix rules, never TooLarge.
     check_table(&[
         (
             "cd a && cd b && cd c && cd d && cd e && cd f && cd g && ls",
-            ask,
+            d218,
         ),
-        ("cd a && cd b && cd c && cd d && cd e && cd f && ls", ask),
-        ("cd a && cd b && cd c && ls", ask),
-        ("cd a; cd b; cd c; cd d; cd e; cd f; cd g; ls", ask),
-        ("cd a/b/c/d/e/f/g && ls", ask),
+        ("cd a && cd b && cd c && cd d && cd e && cd f && ls", d218),
+        ("cd a && cd b && cd c && ls", d218),
+        ("cd a; cd b; cd c; cd d; cd e; cd f; cd g; ls", d218),
+        ("cd a/b/c/d/e/f/g && ls", d218),
         (
             "cd a && cd b && cd c && cd d && cd e && cd f && cd g && cat README.md",
-            ask,
+            d218,
         ),
         (
             "cd a && cd b && cd c && cd d && cd e && cd f && cd g && rm -rf build",
-            ask,
+            d218,
         ),
     ]);
 
     // Real directories on disk (`SessionGate`): `&&`-chained `cd`s track cwd
-    // and prefix rules allow them.
+    // and prefix rules allowed them; D-218: no rule covers a directory
+    // change, which asks and can't be remembered.
     let t = Tmp::new();
     std::fs::create_dir_all(t.home.join("a/b/c/d/e/f/g")).unwrap();
     let g = t.gate(Preset::Home, prefix_rules());
@@ -275,7 +306,11 @@ fn ordinary_nested_cds() {
         "cd a && cd b && cd c && cd d && cd e && cd f && cd g && cat README.md",
     ] {
         let d = block_on(g.gate.check(&cmd_check(line)));
-        assert_eq!(d, GateDecision::Allow, "{line:?} [real-disk prefix]");
+        // D-218 (rev 4 §2): no rule covers a directory change (Allow before)
+        assert!(
+            matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable),
+            "{line:?} [real-disk prefix]: {d:?}"
+        );
     }
 }
 
@@ -418,21 +453,44 @@ fn ordinary_heredoc_text_with_a_substitution_is_not_a_false_hard_deny() {
 /// `&&` rule. Verdicts are dev's (run on dev's `src`, see the handoff).
 /// `env -C DIR CMD` is a hard deny on dev too (dev reads `CMD` in the start
 /// directory), so those rows keep dev's verdict.
+///
+/// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
+/// exists, so each `cd` really fails and is not followed; the cwd is
+/// unknown and a relative operand is also resolved at the last known cwd,
+/// home, inside `-c` texts too. `.npmrc` there is a credential and `.` is
+/// home itself for `find -delete`: HardDeny in every setting (`ask` before
+/// D-206). D-206 doesn't reach `eval`'s text: it isn't a P2 operand, and
+/// `&&` runs the `cat` only after a `cd` that succeeded, so the real read is
+/// `proj/.npmrc`: `ask`.
+///
+/// D-207 (M1-52 round 9, finding 1): `dev`'s recursive-delete check also
+/// reads a relative glob at P2's last known cwd, home, so the `rm -rf *`
+/// rows (whose `*` matches nothing at home on the virtual resolver) delete
+/// home's entries: HardDeny in every setting (`ask` before D-207).
 #[test]
 fn round_4_majors_derived_units_keep_their_own_chain() {
-    let ask = ["Ask", "Ask", "Allow", "Allow"];
+    // D-218 (rev 4 §2, "A directory change always asks"): a line that
+    // changes directory asks in every setting (`["Ask", "Ask", "Allow",
+    // "Allow"]` before)
+    let d218 = ["Ask", "Ask", "Ask", "Ask"];
+    let cr = ["Hard(credential-read)"; 4];
+    let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
     check_table(&[
-        ("cd proj && echo $(date) && cat .npmrc", ask),
-        ("cd build && TAG=$(date +%F) && rm -rf *", ask),
+        ("cd proj && echo $(date) && cat .npmrc", cr),
+        // D-207: `*` at the last known cwd, home
+        ("cd build && TAG=$(date +%F) && rm -rf *", rd),
         (
             "cd proj && find . -name '*.o' -exec true {} + && cat .npmrc",
-            ask,
+            cr,
         ),
-        ("cd proj && sh -c 'true' && cat .npmrc", ask),
-        ("sh -c 'cd proj && cat .npmrc'", ask),
-        ("sh -c 'cd build && rm -rf *'", ask),
-        ("sh -c \"cd proj && find . -name '*.o' -delete\"", ask),
-        ("eval 'cd proj && cat .npmrc'", ask),
+        ("cd proj && sh -c 'true' && cat .npmrc", cr),
+        ("sh -c 'cd proj && cat .npmrc'", cr),
+        // D-207: `*` at the `-c` text's last known cwd, home
+        ("sh -c 'cd build && rm -rf *'", rd),
+        ("sh -c \"cd proj && find . -name '*.o' -delete\"", rd),
+        // Not D-206: `eval`'s text isn't a P2 operand, and `&&` guards the
+        // `cat`, so the read is `proj/.npmrc`.
+        ("eval 'cd proj && cat .npmrc'", d218),
         (
             "env -C proj cat .npmrc",
             [
@@ -461,26 +519,55 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
 /// it ended. Plus the re-review's trade-off: a pipe into a word built by a
 /// substitution whose program is known and isn't a shell. Verdicts are
 /// dev's (run on dev's `src`, see the handoff).
+///
+/// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
+/// exists, so each `cd` really fails and is not followed; the cwd is
+/// unknown (in the `-c` texts and `$(...)` substitutions run after it too)
+/// and a relative operand is also resolved at the last known cwd, home,
+/// where `.npmrc` is a credential: HardDeny in every setting (`ask` before
+/// D-206); for `cat .npmrc` inside `$(...)` that is the accepted false
+/// block. Unchanged: `eval`'s text (not a P2 operand, and `&&` runs it only
+/// after a `cd` that succeeded, so the read is `proj/.npmrc`; so `rm -rf *`
+/// there too), a here-string payload, and `nohup`'s payload (none is a path
+/// operand the model resolves).
+///
+/// D-207 (M1-52 round 9, finding 1): `dev`'s recursive-delete check also
+/// reads a relative glob at P2's last known cwd, home (for a `find -exec`
+/// command, its `find`'s), so `rm -rf *` in the `-c` text and in `find`'s
+/// `-exec` deletes home's entries: HardDeny in every setting (`ask` before
+/// D-207).
 #[test]
 fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
     let ask = ["Ask", "Ask", "Allow", "Allow"];
+    // D-218 (rev 4 §2, "A directory change always asks"): a line that
+    // changes directory asks in every setting (`["Ask", "Ask", "Allow",
+    // "Allow"]` before)
+    let d218 = ["Ask", "Ask", "Ask", "Ask"];
+    let cr = ["Hard(credential-read)"; 4];
+    let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
     check_table(&[
-        ("cd proj && sh -c 'cat .npmrc'", ask),
-        ("cd build && sh -c 'rm -rf *'", ask),
-        ("cd proj && eval 'cat .npmrc'", ask),
-        ("cd build && eval 'rm -rf *'", ask),
-        ("cd proj && echo $(cat .npmrc)", ask),
-        ("cd proj && find . -name '*.o' -exec cat .npmrc \\;", ask),
-        ("cd build && find . -name '*.o' -exec rm -rf * \\;", ask),
-        ("eval 'cd proj && echo hi' && cat .npmrc", ask),
-        ("cd proj && bash -c 'cat .npmrc'", ask),
-        ("cd proj && make && sh -c 'cat .npmrc'", ask),
-        ("cd a && cd b && sh -c 'cat .npmrc'", ask),
-        ("cd proj && time sh -c 'cat .npmrc'", ask),
-        ("eval 'cd proj && true' && eval 'cat .npmrc'", ask),
-        ("cd proj && source /dev/stdin <<<'cat .npmrc'", ask),
-        ("cd proj && echo `cat .npmrc`", ask),
-        ("cd proj && nohup sh -c 'cat .npmrc'", ask),
+        ("cd proj && sh -c 'cat .npmrc'", cr),
+        // D-207: `*` at the last known cwd, home
+        ("cd build && sh -c 'rm -rf *'", rd),
+        // Not D-206: `eval`'s text isn't a P2 operand, and `&&` guards it.
+        ("cd proj && eval 'cat .npmrc'", d218),
+        ("cd build && eval 'rm -rf *'", d218),
+        // D-206: the substitution's `.npmrc` is resolved after the unfollowed
+        // `cd`, also at the last known cwd (home): the accepted false block.
+        ("cd proj && echo $(cat .npmrc)", cr),
+        ("cd proj && find . -name '*.o' -exec cat .npmrc \\;", cr),
+        // D-207: `*` at `find`'s last known cwd, home
+        ("cd build && find . -name '*.o' -exec rm -rf * \\;", rd),
+        ("eval 'cd proj && echo hi' && cat .npmrc", cr),
+        ("cd proj && bash -c 'cat .npmrc'", cr),
+        ("cd proj && make && sh -c 'cat .npmrc'", cr),
+        ("cd a && cd b && sh -c 'cat .npmrc'", cr),
+        ("cd proj && time sh -c 'cat .npmrc'", cr),
+        // Not D-206: `eval`'s text isn't a P2 operand, and `&&` guards it.
+        ("eval 'cd proj && true' && eval 'cat .npmrc'", d218),
+        ("cd proj && source /dev/stdin <<<'cat .npmrc'", d218),
+        ("cd proj && echo `cat .npmrc`", d218),
+        ("cd proj && nohup sh -c 'cat .npmrc'", d218),
         (
             "curl -s https://example.com/data.json | $(brew --prefix)/bin/jq .",
             ask,
@@ -524,6 +611,18 @@ const COMPOUNDS: &[&str] = &[
 /// `cd X && … && Y` chain keeps the chain: its internal `;` and `)` don't end
 /// it, so `Y` runs only after the `cd` worked and gets dev's verdict. Every
 /// compound, alone and twice, before three kinds of tail.
+///
+/// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
+/// exists, so the `cd` really fails and is not followed; `.npmrc` is also
+/// resolved at the last known cwd, home, where it is a credential: the
+/// `.npmrc` tails are HardDeny credential-read in every setting (`ask`
+/// before D-206).
+///
+/// D-207 (M1-52 round 9, finding 1): `dev`'s recursive-delete check also
+/// reads a relative glob at P2's last known cwd, home, so the `rm -rf *`
+/// tails (whose `*` matches nothing at home on the virtual resolver) delete
+/// home's entries: HardDeny recursive-delete-outside-cwd in every setting
+/// (`ask` before D-207).
 #[test]
 fn round_6_major_generated_compounds_inside_a_cd_chain() {
     let tails = [
@@ -532,15 +631,18 @@ fn round_6_major_generated_compounds_inside_a_cd_chain() {
         "cd proj && C && sh -c 'cat .npmrc'",
         "cd proj && C && C && cat .npmrc",
     ];
-    let mut lines: Vec<String> = vec![];
+    let cr = ["Hard(credential-read)"; 4];
+    let rd = ["Hard(recursive-delete-outside-cwd)"; 4];
+    let mut lines: Vec<(String, [&'static str; 4])> = vec![];
     for t in tails {
+        // D-206 for `.npmrc`; D-207 (round 9, finding 1) for `rm -rf *`
+        let want = if t.contains(".npmrc") { cr } else { rd };
         for c in COMPOUNDS {
-            lines.push(t.replace('C', &c.replace('X', "echo ok")));
+            lines.push((t.replace('C', &c.replace('X', "echo ok")), want));
         }
     }
-    let ask = ["Ask", "Ask", "Allow", "Allow"];
-    let lines: &'static [String] = Box::leak(lines.into_boxed_slice());
-    let table: Vec<Row> = lines.iter().map(|l| (l.as_str(), ask)).collect();
+    let lines: &'static [(String, [&'static str; 4])] = Box::leak(lines.into_boxed_slice());
+    let table: Vec<Row> = lines.iter().map(|(l, w)| (l.as_str(), *w)).collect();
     check_table(&table);
 }
 
@@ -548,6 +650,10 @@ fn round_6_major_generated_compounds_inside_a_cd_chain() {
 /// chains, substituted programs, recursive readers) at dev's verdict.
 #[test]
 fn round_6_ordinary_lines_keep_devs_verdict() {
+    // D-218 (rev 4 §2, "A directory change always asks"): a line that
+    // changes directory asks in every setting (`["Ask", "Ask", "Allow",
+    // "Allow"]` before)
+    let d218 = ["Ask", "Ask", "Ask", "Ask"];
     check_table(&[
         ("nice -n 10 make", ["Ask", "Ask", "Allow", "Allow"]),
         ("nice -10 make", ["Ask", "Ask", "Allow", "Allow"]),
@@ -613,36 +719,18 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
             ["Ask", "Ask", "Allow", "Allow"],
         ),
         ("arch -arm64 make", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "cd proj && make && make test",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cd proj && if [ -f x ]; then make; fi && make test",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cd proj && for f in *.rs; do echo $f; done && make",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("cd proj && make && make test", d218),
+        ("cd proj && if [ -f x ]; then make; fi && make test", d218),
+        ("cd proj && for f in *.rs; do echo $f; done && make", d218),
         (
             "cd proj && while read l; do echo \"$l\"; done < list && make",
-            ["Ask", "Ask", "Allow", "Allow"],
+            d218,
         ),
-        (
-            "cd proj && { make; make test; } && echo done",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cd proj && (make) && echo done",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cd proj && case x in x) make;; esac && echo ok",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("cd proj && make || true", ["Ask", "Ask", "Allow", "Allow"]),
-        ("cd proj; make", ["Ask", "Ask", "Allow", "Allow"]),
+        ("cd proj && { make; make test; } && echo done", d218),
+        ("cd proj && (make) && echo done", d218),
+        ("cd proj && case x in x) make;; esac && echo ok", d218),
+        ("cd proj && make || true", d218),
+        ("cd proj; make", d218),
         (
             "if true; then echo ok; fi",
             ["Ask", "Ask", "Allow", "Allow"],
@@ -664,7 +752,7 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
             "{ echo a; echo b; } | sort",
             ["Ask", "Ask", "Allow", "Allow"],
         ),
-        ("(cd src && ls)", ["Ask", "Ask", "Allow", "Allow"]),
+        ("(cd src && ls)", d218),
         (
             "git log | while read l; do echo \"$l\"; done",
             ["Ask", "Ask", "Allow", "Allow"],
@@ -748,6 +836,13 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
 /// `.npmrc` read after it is in `proj`, as dev reads it (eb0aa88 hard-denied
 /// these). Generated: compounds × what follows them × what comes after.
 /// Home asks, `Any` and FullAccess allow, prefix rules never hard-deny.
+///
+/// D-206 (M1-52 round 8, amends D-201): under `Env::home()` no folder
+/// exists, so `cd proj` really fails and is not followed; `.npmrc` is also
+/// resolved at the last known cwd, home, where it is a credential: every
+/// line is HardDeny credential-read in every setting (the Ask/Allow rows
+/// above before D-206). On a real disk the `cd` is followed and `proj` has
+/// no `.npmrc`.
 #[test]
 fn round_7_major_generated_redirected_and_piped_compounds_in_a_cd_chain() {
     let compounds = [
@@ -792,10 +887,9 @@ fn round_7_major_generated_redirected_and_piped_compounds_in_a_cd_chain() {
                         code(&env.eval_check(&cmd_check(&line), rules, *preset))
                     })
                     .collect();
-                let ok = got[0] == "Ask"
-                    && matches!(got[1].as_str(), "Ask" | "Allow")
-                    && got[2] == "Allow"
-                    && got[3] == "Allow";
+                // D-206: HardDeny in every setting (was: Ask, Ask or Allow,
+                // Allow, Allow)
+                let ok = got.iter().all(|g| g == "Hard(credential-read)");
                 if !ok {
                     failures.push(format!("{line:?}: got {got:?}"));
                 }
@@ -812,6 +906,10 @@ fn round_7_major_generated_redirected_and_piped_compounds_in_a_cd_chain() {
 /// sequences).
 #[test]
 fn round_7_ordinary_lines_keep_devs_verdict() {
+    // D-218 (rev 4 §2, "A directory change always asks"): a line that
+    // changes directory asks in every setting (`["Ask", "Ask", "Allow",
+    // "Allow"]` before)
+    let d218 = ["Ask", "Ask", "Ask", "Ask"];
     check_table(&[
         ("{ f() { true; }; } && f", ["Ask", "Ask", "Allow", "Allow"]),
         (
@@ -825,7 +923,7 @@ fn round_7_ordinary_lines_keep_devs_verdict() {
             "false || eval 'echo hi' && ls",
             ["Ask", "Ask", "Allow", "Allow"],
         ),
-        ("true || cd /tmp && ls", ["Ask", "Ask", "Allow", "Allow"]),
+        ("true || cd /tmp && ls", d218),
         ("script out.log", ["Ask", "Ask", "Allow", "Allow"]),
         ("script -q out.log make", ["Ask", "Ask", "Allow", "Allow"]),
         ("timeout -k 2 5 make", ["Ask", "Ask", "Allow", "Allow"]),
@@ -844,9 +942,9 @@ fn round_7_ordinary_lines_keep_devs_verdict() {
         ),
         ("cat proj/{a..c}.md", ["Ask", "Ask", "Allow", "Allow"]),
         ("echo {1..1000}", ["Ask", "Ask", "Allow", "Allow"]),
-        ("(cd proj && make)", ["Ask", "Ask", "Allow", "Allow"]),
-        ("(cd proj && make) > log", ["Ask", "Ask", "Allow", "Allow"]),
-        ("(cd proj && ls) | wc -l", ["Ask", "Ask", "Allow", "Allow"]),
+        ("(cd proj && make)", d218),
+        ("(cd proj && make) > log", d218),
+        ("(cd proj && ls) | wc -l", d218),
     ]);
 }
 
@@ -912,6 +1010,10 @@ fn round_8_major_6_searches_given_a_folder_beside_a_linked_one() {
 /// Round 8: ordinary lines next to the blockers keep dev's verdict.
 #[test]
 fn round_8_ordinary_lines_keep_devs_verdict() {
+    // D-218 (rev 4 §2, "A directory change always asks"): a line that
+    // changes directory asks in every setting (`["Ask", "Ask", "Allow",
+    // "Allow"]` before)
+    let d218 = ["Ask", "Ask", "Ask", "Ask"];
     check_table(&[
         (
             "timeout --signal=KILL 5 make",
@@ -922,8 +1024,8 @@ fn round_8_ordinary_lines_keep_devs_verdict() {
             ["Ask", "Ask", "Allow", "Allow"],
         ),
         ("nice --adjustment=5 make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("env --chdir=proj make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("env --chd proj make", ["Ask", "Ask", "Allow", "Allow"]),
+        ("env --chdir=proj make", d218),
+        ("env --chd proj make", d218),
         ("xargs -I {} echo {}", ["Ask", "Ask", "Allow", "Allow"]),
         ("xargs -0 -n 1 echo", ["Ask", "Ask", "Allow", "Allow"]),
         ("flock /tmp/l make", ["Ask", "Ask", "Allow", "Allow"]),
@@ -944,7 +1046,7 @@ fn round_8_ordinary_lines_keep_devs_verdict() {
         ("$(which eval) 'echo hi'", ["Ask", "Ask", "Allow", "Allow"]),
         (
             "cd proj && $(which source) .venv/bin/activate && pytest",
-            ["Ask", "Ask", "Allow", "Allow"],
+            d218,
         ),
     ]);
 }

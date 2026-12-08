@@ -27,7 +27,8 @@ use crate::policy::v4::paths::sensitive::{
 };
 use crate::policy::v4::paths::{
     FsResolver, PathResolver, check_recursive_root, check_target, expand_shell_glob,
-    resolve_command_targets, resolve_literal, resolve_subject_paths,
+    resolve_command_targets, resolve_command_targets_with_unread, resolve_literal,
+    resolve_subject_paths,
 };
 
 const HOME: &[u8] = b"/h/u";
@@ -4735,18 +4736,20 @@ fn round5_d145_unlistable_tree_root_is_a_gap_through_it() {
 
 #[test]
 fn round4_f3_cached_listing_failure_is_recorded_for_every_access_scope() {
-    // Review round 3, finding 3: the write-protected Atrium path is the first
-    // to list `.azure` (and fail); the store discovery that reuses the cached
-    // failure is read-sensitive. Under D-145 rule 4 an unreadable folder on
-    // the path to a root may hide fold spellings whose identity is unknown,
-    // so each consumer records an `AnyTarget` gap in its own access scope.
+    // Review round 3, finding 3: the write-protected Atrium path and the
+    // read-sensitive store discovery both list `.azure` (and fail), one
+    // reusing the other's cached failure. Under D-145 rule 4 an unreadable
+    // folder on the path to a root may hide fold spellings whose identity is
+    // unknown, so each consumer records an `AnyTarget` gap in its own access
+    // scope. Since M1-52 round 23 (D-217) the stores are listed first, so
+    // their read gap is recorded first and subsumes the Atrium path's
+    // write-only one (`Collector::gap`): writes are covered either way.
     let mut fs = FakeFs::new();
     fs.add_file(b"/tmp/token");
     fs.mkdir_all(b"/h/u/.azure/atrium");
     fs.add_symlink(b"/h/u/.azure/msal_token_cache.json", b"/tmp/token");
     fs.set_dir_read_error(b"/h/u/.azure", FsIoError::PermissionDenied);
     let prot = build_with(&fs, &[], &[b"/h/u/.azure/atrium"]);
-    assert!(prot.identity_gaps.iter().any(|g| g.write_only));
     assert!(
         prot.identity_gaps
             .iter()
@@ -11187,4 +11190,1515 @@ fn round15_attach_applicable_gap_edge_cases() {
         cmd_res.outcomes
     );
     assert!(cmd_mid_budget.is_exhausted());
+}
+
+/// M1-52 B3 (§5, "`cd`"; D-201): a `cd` moves resolution only when the
+/// model knows it runs and succeeds. One that may not run (after `||`, or
+/// after `&&` behind a unit that isn't a followed `cd`) or may fail (its
+/// folder can't be entered) leaves the later units' cwd unknown, so they are
+/// `Unread(UnknownCwd)`. D-206 (M1-52 round 8, amends D-201): the shell may
+/// still be in the last folder the model knew, so a relative operand is
+/// also resolved there and a hard-deny hit there stands (`x` links to the
+/// key at `/h/u`; `sub/y` at `/h/u/sub`). A chain of followed `cd`s still
+/// moves it, and P2 records the cwd each unit ran in (M1-52 B2).
+#[test]
+fn m1_52_b3_cd_that_may_not_run_or_fail_makes_cwd_unknown() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/x", b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub/deep");
+    fs.mkdir_all(b"/h/u/other");
+    fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/sub/deep/z", b"/h/u/.ssh/id_rsa");
+    fs.set_dir_unreadable(b"/h/u/locked", FsIoError::PermissionDenied);
+    let prot = default_protected(&fs);
+    let mut cd_eff = reader_effects("cd", 2);
+    cd_eff.cd_target_operand = Some(1);
+    let run = |units: Vec<CommandUnit>, effs: Vec<ToolEffects>| {
+        resolve_command_targets(
+            &units,
+            &effs,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths, i: usize| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(i))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+    let cd = |i: usize, dir: &[u8], sep: Separator| {
+        unit(i, vec![unquoted(b"cd"), unquoted(dir)], vec![], sep, None)
+    };
+    let cat = |i: usize, file: &[u8], sep: Separator| {
+        unit(i, vec![unquoted(b"cat"), unquoted(file)], vec![], sep, None)
+    };
+
+    // `pwd || cd sub; cat x`: the `cd` may not run
+    let res = run(
+        vec![
+            unit(0, vec![unquoted(b"pwd")], vec![], Separator::Start, None),
+            cd(1, b"sub", Separator::Or),
+            cat(2, b"x", Separator::Semi),
+        ],
+        vec![
+            reader_effects("pwd", 1),
+            cd_eff.clone(),
+            reader_effects("cat", 2),
+        ],
+    );
+    assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    // D-206: `x` at the last known cwd `/h/u` links to the key
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+
+    // `cat /missing && cd sub; cat x`: the `cd` runs only if `cat` worked
+    let res = run(
+        vec![
+            cat(0, b"/missing", Separator::Start),
+            cd(1, b"sub", Separator::And),
+            cat(2, b"x", Separator::Semi),
+        ],
+        vec![
+            reader_effects("cat", 2),
+            cd_eff.clone(),
+            reader_effects("cat", 2),
+        ],
+    );
+    assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    // D-206: `x` at the last known cwd `/h/u`
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+
+    // `cd locked; cat x`: the folder can't be entered, so the `cd` fails
+    let res = run(
+        vec![
+            cd(0, b"locked", Separator::Start),
+            cat(1, b"x", Separator::Semi),
+        ],
+        vec![cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(unknown_cwd(&res, 1), "{:?}", res.outcomes);
+    // D-206: the shell stayed in `/h/u`, where `x` links to the key
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+
+    // `cd sub || cd other; cat y`: after a followed `cd`, a `||` `cd` is
+    // read as unknown too (fail closed)
+    let res = run(
+        vec![
+            cd(0, b"sub", Separator::Start),
+            cd(1, b"other", Separator::Or),
+            cat(2, b"y", Separator::Semi),
+        ],
+        vec![cd_eff.clone(), cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    // D-206: the last known cwd is `/h/u/sub` (the followed `cd`), where
+    // `y` links to the key
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+    // the last known cwd is recorded for the unit resolved at an unknown cwd
+    assert!(
+        res.unit_last_known_cwds.contains(&(
+            UnitIndex(2),
+            b"/h/u/sub".to_vec(),
+            b"/h/u/sub".to_vec()
+        )),
+        "{:?}",
+        res.unit_last_known_cwds
+    );
+
+    // `pwd || cd sub; cat q`: nothing protected named `q` at the last known
+    // cwd: Unread, no hit (D-206 changes nothing there)
+    let res = run(
+        vec![
+            unit(0, vec![unquoted(b"pwd")], vec![], Separator::Start, None),
+            cd(1, b"sub", Separator::Or),
+            cat(2, b"q", Separator::Semi),
+        ],
+        vec![
+            reader_effects("pwd", 1),
+            cd_eff.clone(),
+            reader_effects("cat", 2),
+        ],
+    );
+    assert!(unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+
+    // `cd sub; cat y`: an ordinary `cd` moves resolution, as on `dev`
+    let res = run(
+        vec![
+            cd(0, b"sub", Separator::Start),
+            cat(1, b"y", Separator::Semi),
+        ],
+        vec![cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(!unknown_cwd(&res, 1), "{:?}", res.outcomes);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+    assert!(
+        res.unit_cwds
+            .contains(&(UnitIndex(1), b"/h/u/sub".to_vec(), b"/h/u/sub".to_vec())),
+        "{:?}",
+        res.unit_cwds
+    );
+
+    // `cd sub && cd deep && cat z`: each `cd` runs only if the one before
+    // it worked, and the model followed that one
+    let res = run(
+        vec![
+            cd(0, b"sub", Separator::Start),
+            cd(1, b"deep", Separator::And),
+            cat(2, b"z", Separator::And),
+        ],
+        vec![cd_eff.clone(), cd_eff, reader_effects("cat", 2)],
+    );
+    assert!(!unknown_cwd(&res, 2), "{:?}", res.outcomes);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+}
+
+/// M1-52 round 2 (§5, D-201, the `cd` allowlist): the model follows a `cd`
+/// only with exactly one literal operand, so a bare `cd` (home) is never
+/// followed: `cat x` after it has an unknown cwd whether home is a regular
+/// file, missing, a folder without search permission (where the `cd`
+/// fails), or an ordinary folder.
+#[test]
+fn m1_52_r2_bare_cd_is_not_followed() {
+    let run = |fs: &FakeFs| {
+        let prot = build_protected_set(
+            b"/h/u",
+            b"/w",
+            vec![],
+            vec![],
+            FoldRules::REV4,
+            fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("build_protected_set fits default budget");
+        resolve_command_targets(
+            &[
+                unit(0, vec![unquoted(b"cd")], vec![], Separator::Start, None),
+                unit(
+                    1,
+                    vec![unquoted(b"cat"), unquoted(b"x")],
+                    vec![],
+                    Separator::Semi,
+                    None,
+                ),
+            ],
+            &[reader_effects("cd", 1), reader_effects("cat", 2)],
+            b"/w",
+            &prot,
+            fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+
+    // home is a regular file
+    let mut fs = FakeFs::new();
+    fs.mkdir_all(b"/w");
+    fs.add_file(b"/h/u");
+    let res = run(&fs);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+
+    // home is missing
+    let mut fs = FakeFs::new();
+    fs.mkdir_all(b"/w");
+    fs.mkdir_all(b"/h");
+    let res = run(&fs);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+
+    // home can't be entered
+    let mut fs = FakeFs::new();
+    fs.mkdir_all(b"/w");
+    fs.set_dir_unreadable(b"/h/u", FsIoError::PermissionDenied);
+    let res = run(&fs);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+
+    // an ordinary home folder: still not followed
+    let mut fs = FakeFs::new();
+    fs.mkdir_all(b"/w");
+    fs.mkdir_all(b"/h/u");
+    let res = run(&fs);
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(
+        !res.unit_cwds.iter().any(|(u, _, _)| *u == UnitIndex(1)),
+        "{:?}",
+        res.unit_cwds
+    );
+}
+
+/// M1-52 round 2 (§5, D-201): the `cd` allowlist, unit by unit. `sub/y`
+/// links to the key and there is no `/h/u/y`, so `cat y` after a followed
+/// `cd sub` is a HardDeny hit, and after any other unit that may move the
+/// cwd it is `UnknownCwd` with no hit (§1: an over-approximation never
+/// claims a hit at the wrong cwd).
+#[test]
+fn m1_52_r2_cd_allowlist_follows_only_plain_cds() {
+    use crate::policy::model::{RemovedWrapper, StdFd, WrapperKind};
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
+    let prot = default_protected(&fs);
+    let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
+    let wrapper = |kind: WrapperKind, ws: &[&[u8]]| RemovedWrapper {
+        kind,
+        words: words(ws),
+    };
+    // `first; cat y`, with `first`'s argv, removed wrappers and redirects,
+    // and whether P1 left part of the line Unread
+    let run = |argv: &[&[u8]],
+               wrappers: Vec<RemovedWrapper>,
+               redirects: Vec<ModelRedirect>,
+               p1_unread: bool| {
+        let mut first = unit(0, words(argv), redirects, Separator::Start, None);
+        first.removed_wrappers = wrappers;
+        let name = if argv[0] == b"cd" { "cd" } else { "other" };
+        resolve_command_targets_with_unread(
+            &[
+                first,
+                unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+            ],
+            &[reader_effects(name, argv.len()), reader_effects("cat", 2)],
+            p1_unread,
+            false,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+    let followed = |res: &crate::policy::model::ResolvedCallPaths| {
+        !unknown_cwd(res) && has_hard_deny(&res.outcomes, "credential-read")
+    };
+    let not_followed = |res: &crate::policy::model::ResolvedCallPaths| {
+        unknown_cwd(res) && !has_any_hard_deny(&res.outcomes)
+    };
+    let dev_null = || unquoted(b"/dev/null");
+
+    // followed: the plain builtin `cd` with one literal operand
+    for argv in [
+        &[b"cd".as_slice(), b"sub"][..],
+        &[b"cd", b"-P", b"sub"],
+        &[b"cd", b"-L", b"-P", b"--", b"sub"],
+        &[b"cd", b"--", b"sub"],
+    ] {
+        let res = run(argv, vec![], vec![], false);
+        assert!(followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    for ws in [&[b"command".as_slice()][..], &[b"command", b"--"]] {
+        let res = run(
+            &[b"cd", b"sub"],
+            vec![wrapper(WrapperKind::Command, ws)],
+            vec![],
+            false,
+        );
+        assert!(followed(&res), "{ws:?} cd sub: {:?}", res.outcomes);
+    }
+    let res = run(
+        &[b"cd", b"sub"],
+        vec![],
+        vec![
+            ModelRedirect::Write { target: dev_null() },
+            ModelRedirect::Dup {
+                from: StdFd::Stderr,
+                to: StdFd::Stdout,
+            },
+        ],
+        false,
+    );
+    assert!(followed(&res), "cd sub >/dev/null 2>&1: {:?}", res.outcomes);
+
+    // not followed: P1 left part of the line Unread (a subshell, `&`, a
+    // function body, a substitution, anywhere in the line)
+    let res = run(&[b"cd", b"sub"], vec![], vec![], true);
+    assert!(not_followed(&res), "P1 Unread: {:?}", res.outcomes);
+
+    // not followed: other commands that may move the cwd, and `cd` spelled
+    // or invoked otherwise
+    for argv in [
+        &[b"pushd".as_slice(), b"sub"][..],
+        &[b"popd"],
+        &[b"chdir", b"sub"],
+        &[b"PUSHD", b"sub"],
+        &[b"eval", b"cd sub"],
+        &[b"source", b"f"],
+        &[b".", b"f"],
+        &[b"builtin", b"cd", b"sub"],
+        &[b"builtin", b"--", b"cd", b"sub"],
+        &[b"builtin", b"chdir", b"sub"],
+        &[b"builtin", b"command", b"cd", b"sub"],
+        &[b"command", b"-p", b"cd", b"sub"],
+        &[b"CD", b"sub"],
+        &[b"/usr/bin/cd", b"sub"],
+    ] {
+        let res = run(argv, vec![], vec![], false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // not followed: a `cd` behind the shell's own `exec` or `time`
+    for (kind, ws) in [
+        (WrapperKind::Exec, &[b"exec".as_slice()][..]),
+        (WrapperKind::Time, &[b"time"]),
+    ] {
+        let res = run(&[b"cd", b"sub"], vec![wrapper(kind, ws)], vec![], false);
+        assert!(not_followed(&res), "{ws:?} cd sub: {:?}", res.outcomes);
+    }
+    // M1-52 round 8, finding 5.1: behind `env`, `nice` (external programs
+    // that run `cd` in a child) or `command` spelled otherwise (not the
+    // builtin), the `cd` can't move this shell: no mover, the cwd stays
+    // known, and `/h/u/y` doesn't exist (no hit)
+    for (kind, ws) in [
+        (WrapperKind::Command, &[b"/usr/bin/command".as_slice()][..]),
+        (WrapperKind::Command, &[b"COMMAND"]),
+        (WrapperKind::Env, &[b"env"]),
+        (WrapperKind::Nice, &[b"nice"]),
+        (WrapperKind::Timeout, &[b"timeout", b"5"]),
+    ] {
+        let res = run(&[b"cd", b"sub"], vec![wrapper(kind, ws)], vec![], false);
+        assert!(
+            !unknown_cwd(&res) && !has_any_hard_deny(&res.outcomes),
+            "{ws:?} cd sub: {:?}",
+            res.outcomes
+        );
+    }
+    // not followed: flags other than `-L`/`-P`, no operand or two, `-`,
+    // a glob, and any `..` component
+    for argv in [
+        &[b"cd".as_slice(), b"-e", b"sub"][..],
+        &[b"cd", b"-Pe", b"sub"],
+        &[b"cd", b"-@", b"sub"],
+        &[b"cd"],
+        &[b"cd", b"-P"],
+        &[b"cd", b"sub", b"sub"],
+        &[b"cd", b"-"],
+        &[b"cd", b"su*"],
+        &[b"cd", b"sub/.."],
+        &[b"cd", b"-P", b"sub/../sub"],
+        &[b"cd", b"nope/../sub"],
+    ] {
+        let res = run(argv, vec![], vec![], false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // not followed: a redirect that may fail, a close (then a duplication
+    // of the closed fd fails)
+    for redirects in [
+        vec![ModelRedirect::Read {
+            target: unquoted(b"/missing"),
+        }],
+        vec![ModelRedirect::Write {
+            target: unquoted(b"out"),
+        }],
+        vec![
+            ModelRedirect::Close { fd: StdFd::Stdout },
+            ModelRedirect::Dup {
+                from: StdFd::Stderr,
+                to: StdFd::Stdout,
+            },
+        ],
+        vec![ModelRedirect::Close { fd: StdFd::Stderr }],
+    ] {
+        let res = run(&[b"cd", b"sub"], vec![], redirects.clone(), false);
+        assert!(not_followed(&res), "{redirects:?}: {:?}", res.outcomes);
+    }
+}
+
+/// M1-52 round 3 (§5, D-201), unit by unit, in `first; cat y`. `sub/y`
+/// links to the key and there is no `/h/u/y`: after a followed `cd` into
+/// `sub`, `cat y` is a HardDeny hit; after a unit that may move the cwd it
+/// is `UnknownCwd` with no hit; after a plain command the cwd stays known
+/// (no `UnknownCwd`, and `/h/u/y` doesn't exist: no hit).
+#[test]
+fn m1_52_r3_cd_allowlist_and_fail_closed_classification() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
+    fs.add_file(b"/h/u/sub/afile");
+    fs.add_symlink(b"/h/u/sub/dangling", b"/h/u/sub/nope");
+    fs.set_dir_unreadable(b"/h/u/sub/locked", FsIoError::PermissionDenied);
+    fs.add_symlink(b"/h/u/link_missing", b"sub/nonexistent/..");
+    fs.add_symlink(b"/h/u/link_file", b"sub/afile/..");
+    fs.add_symlink(b"/h/u/link_dangling", b"sub/dangling/..");
+    fs.add_symlink(b"/h/u/link_locked", b"sub/locked/..");
+    fs.add_symlink(b"/h/u/link_ok", b"sub");
+    fs.mkdir_all(b"/h/u/+0");
+    fs.mkdir_all(b"/h/u/+1");
+    fs.add_symlink(b"/h/u/+0/y", b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/+1/y", b"/h/u/.ssh/id_rsa");
+    let prot = default_protected(&fs);
+    let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
+    // `first; cat y`, with whether P1 saw parentheses in the line
+    let run = |argv: &[&[u8]], p1_parens: bool| {
+        let first = unit(0, words(argv), vec![], Separator::Start, None);
+        let name = if argv[0] == b"cd" { "cd" } else { "other" };
+        resolve_command_targets_with_unread(
+            &[
+                first,
+                unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+            ],
+            &[reader_effects(name, argv.len()), reader_effects("cat", 2)],
+            false,
+            p1_parens,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+    let followed = |res: &crate::policy::model::ResolvedCallPaths| {
+        !unknown_cwd(res) && has_hard_deny(&res.outcomes, "credential-read")
+    };
+    let not_followed = |res: &crate::policy::model::ResolvedCallPaths| {
+        unknown_cwd(res) && !has_any_hard_deny(&res.outcomes)
+    };
+    let kept = |res: &crate::policy::model::ResolvedCallPaths| {
+        !unknown_cwd(res) && !has_any_hard_deny(&res.outcomes)
+    };
+
+    // followed: a link to a folder, as a plain operand
+    let res = run(&[b"cd", b"link_ok"], false);
+    assert!(followed(&res), "cd link_ok: {:?}", res.outcomes);
+
+    // finding 1: a link whose target holds `..` after a missing component,
+    // a file, a dangling link or a folder that can't be entered
+    for link in [
+        b"link_missing".as_slice(),
+        b"link_file",
+        b"link_dangling",
+        b"link_locked",
+    ] {
+        let res = run(&[b"cd", link], false);
+        assert!(not_followed(&res), "cd {link:?}: {:?}", res.outcomes);
+    }
+    // finding 2: the operand ends the options
+    for argv in [
+        &[b"cd".as_slice(), b"sub", b"-L"][..],
+        &[b"cd", b"sub", b"-P"],
+        &[b"cd", b"sub", b"--"],
+        &[b"cd", b"-P", b"sub", b"-L"],
+    ] {
+        let res = run(argv, false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // finding 3: an operand that starts with `+` or `-`, after `--` too
+    for argv in [
+        &[b"cd".as_slice(), b"+0"][..],
+        &[b"cd", b"+1"],
+        &[b"cd", b"--", b"+0"],
+        &[b"cd", b"--", b"-1"],
+    ] {
+        let res = run(argv, false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // finding 4: assignments, compound prefixes, `time` options, zsh's
+    // modifiers before a visible `cd` (D-205 reads the command word past
+    // them)
+    for argv in [
+        &[b"FOO=1".as_slice(), b"cd", b"sub"][..],
+        &[b"CDPATH=/tmp", b"cd", b"sub"],
+        &[b"A+=1", b"cd", b"sub"],
+        &[b"!", b"cd", b"sub"],
+        &[b"{", b"cd", b"sub"],
+        &[b"if", b"cd", b"sub"],
+        &[b"then", b"cd", b"sub"],
+        &[b"else", b"cd", b"sub"],
+        &[b"elif", b"cd", b"sub"],
+        &[b"while", b"cd", b"sub"],
+        &[b"until", b"cd", b"sub"],
+        &[b"do", b"cd", b"sub"],
+        &[b"time", b"cd", b"sub"],
+        &[b"time", b"-p", b"cd", b"sub"],
+        &[b"time", b"--", b"cd", b"sub"],
+        &[b"noglob", b"cd", b"sub"],
+        &[b"nocorrect", b"cd", b"sub"],
+        &[b"-", b"cd", b"sub"],
+        &[b"!", b"time", b"-p", b"builtin", b"cd", b"sub"],
+    ] {
+        let res = run(argv, false);
+        assert!(not_followed(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // round 6, finding 1: a command word with live expansion or a glob, and
+    // a function definition marked only by `{`, are outside the model (§3),
+    // so they are assumed to move nothing (D-204): the cwd stays known (and
+    // `/h/u/y` doesn't exist: no hit). D-205 (M1-52 round 7): `function f`,
+    // `alias` and `trap` aren't on the closed list either, so they only set
+    // state and keep the cwd known
+    for argv in [
+        &[b"function".as_slice(), b"f"][..],
+        &[b"alias", b"f=cd sub"],
+        &[b"trap", b"cd sub", b"DEBUG"],
+        &[b"cd${IFS}sub".as_slice()][..],
+        &[b"$X", b"sub"],
+        &[b"$", b"sub"],
+        &[b"`echo", b"cd`", b"sub"],
+        &[b"c?", b"sub"],
+        &[b"*", b"sub"],
+        &[b"[c]d", b"sub"],
+        &[b"f", b"{", b"cd", b"sub"],
+    ] {
+        let res = run(argv, false);
+        assert!(kept(&res), "{argv:?}: {:?}", res.outcomes);
+    }
+    // with parentheses in the line, a function body opened by a compound
+    // word, one with live expansion, and a word of the `cd` family that P1
+    // didn't mark as coming right after a dropped parenthesis (an argument,
+    // as `cd` in `b) $(echo cd) sub`) are outside the model or no command:
+    // kept (round 6, finding 1; D-204). The marked forms (`f() cd sub`,
+    // `case a in a) cd sub`) are below.
+    for argv in [
+        &[b"f".as_slice(), b"if", b"true"][..],
+        &[b"f", b"while", b"true"],
+        &[b"f", b"$X"],
+        &[b"b", b"$", b"echo", b"cd", b"sub"],
+    ] {
+        let res = run(argv, true);
+        assert!(kept(&res), "{argv:?} with parens: {:?}", res.outcomes);
+    }
+    // kept: a plain literal command outside the `cd` family, an external
+    // wrapper P1 doesn't remove (`nohup eval …` runs a child), assignments
+    // alone, globs that can't name the `cd` family, zsh's `=cmd` (an
+    // external program), `select` (its body is in later units), the lone
+    // `$` of `cat $(echo f)`, and a quoted `$`
+    for (argv, parens) in [
+        (&[b"echo".as_slice(), b"hi"][..], false),
+        (&[b"echo", b"hi"], true),
+        (&[b"nohup", b"eval", b"cd sub"], false),
+        (&[b"X=cd"], false),
+        (&[b"FOO=1", b"ls"], false),
+        (&[b"!", b"ls"], false),
+        (&[b"{", b"ls"], false),
+        (&[b"time", b"-p", b"ls"], false),
+        (&[b"f", b"cd", b"sub"], false),
+        (&[b"c?t", b"f"], false),
+        (&[b"/bin/ca*", b"f"], false),
+        (&[b"[c]at", b"f"], false),
+        (&[b"=cd", b"sub"], false),
+        (&[b"select", b"x", b"in", b"a"], false),
+        (&[b"cat", b"$", b"echo", b"f"], true),
+    ] {
+        let res = run(argv, parens);
+        assert!(kept(&res), "{argv:?} (parens {parens}): {:?}", res.outcomes);
+    }
+    let mut quoted = unquoted(b"echo");
+    quoted.extend_with_provenance(b"$X", ByteProvenance::SingleQuoted);
+    let res = resolve_command_targets_with_unread(
+        &[
+            unit(0, vec![quoted], vec![], Separator::Start, None),
+            unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+        ],
+        &[reader_effects("other", 1), reader_effects("cat", 2)],
+        false,
+        false,
+        CWD,
+        &prot,
+        &fs,
+        &mut FsCaps::with_default_limits(),
+        &mut ComputeBudget::with_default_limits(),
+    )
+    .expect("fits default budget");
+    assert!(kept(&res), "echo'$X': {:?}", res.outcomes);
+
+    // a word right after a parenthesis P1 dropped is outside the model
+    // (D-204), so under D-205 it never makes the cwd unknown (M1-52 round
+    // 7): `f() $(printf 'c%s' d) sub`, `b) $(printf …) sub`, `a) FOO=1 cd
+    // sub`, `cat $(echo f)` and `case a in a) cat f` all keep it known, with
+    // or without the line flag
+    let run_words = |argv: &[&[u8]], after_paren: usize, p1_parens: bool| {
+        let mut ws = words(argv);
+        ws[after_paren].set_after_paren();
+        resolve_command_targets_with_unread(
+            &[
+                unit(0, ws, vec![], Separator::Start, None),
+                unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+            ],
+            &[
+                reader_effects("other", argv.len()),
+                reader_effects("cat", 2),
+            ],
+            false,
+            p1_parens,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    // a function body or a `case` arm whose marked word starts the `cd`
+    // family (`f() cd sub`, `f() builtin cd sub`, `f() { cd sub; }`, `f() if
+    // cd sub`, `case a in a) cd sub`): kept under D-205 (round 7; the round
+    // 3 reading made them unknown); and a command word there with live
+    // expansion or a glob (round 6, finding 1)
+    for (argv, at) in [
+        (&[b"a".as_slice(), b"FOO=1", b"cd", b"sub"][..], 1),
+        (&[b"f", b"cd", b"sub"], 1),
+        (&[b"f", b"builtin", b"cd", b"sub"], 1),
+        (&[b"f", b"{", b"cd", b"sub"], 1),
+        (&[b"f", b"if", b"cd", b"sub"], 1),
+        (&[b"case", b"a", b"in", b"a", b"cd", b"sub"], 4),
+        (&[b"f", b"$", b"printf", b"c%s", b"d", b"sub"], 1),
+        (&[b"b", b"$", b"printf", b"c%s", b"d", b"sub"], 1),
+        (&[b"a", b"!", b"time", b"-p", b"c?", b"sub"], 1),
+        (&[b"f", b"`printf", b"cd`", b"sub"], 1),
+    ] {
+        for parens in [false, true] {
+            let res = run_words(argv, at, parens);
+            assert!(
+                kept(&res),
+                "{argv:?} after a paren at {at} (parens {parens}): {:?}",
+                res.outcomes
+            );
+        }
+    }
+    for (argv, at) in [
+        (&[b"cat".as_slice(), b"$", b"echo", b"f"][..], 2),
+        (&[b"case", b"a", b"in", b"a", b"cat", b"f"], 4),
+        (&[b"echo", b"hi"], 0),
+    ] {
+        let res = run_words(argv, at, true);
+        assert!(
+            kept(&res),
+            "{argv:?} after a paren at {at}: {:?}",
+            res.outcomes
+        );
+    }
+}
+
+/// M1-52 round 4, finding 1 (§8), as round 7 reworked it under D-205: a
+/// command word that is a glob pattern is outside the model (D-204), never
+/// read as a word it may match, so the matcher is gone and `is_pattern`
+/// only tells a pattern from a literal word, in one pass however many
+/// unclosed `[` it holds. A pattern is an unquoted `*` or `?`, or an
+/// unquoted `[` with an unquoted `]` after it; a lone `[` (the `test`
+/// builtin), `[[`, a quoted glob character and a `]` before any `[` are no
+/// pattern.
+#[test]
+fn m1_52_r4_glob_reading_is_linear_and_a_superset() {
+    use crate::policy::v4::paths::command::is_pattern;
+
+    for word in [
+        "[".repeat(25_000),
+        "[a".repeat(12_500),
+        "x[".repeat(12_500),
+        format!("[{}", "a".repeat(24_999)),
+        "]".repeat(25_000),
+    ] {
+        assert!(
+            !is_pattern(&unquoted(word.as_bytes())),
+            "{} bytes",
+            word.len()
+        );
+    }
+    let mut closed = "[".repeat(25_000);
+    closed.push(']');
+    for word in [
+        closed,
+        "[ab]".repeat(6_250),
+        "[]c]d".to_owned(),
+        "[[:alpha:]]d".to_owned(),
+        "[c]ommand".to_owned(),
+        "s?t".to_owned(),
+        "c?".to_owned(),
+        "*".to_owned(),
+        "zz*".to_owned(),
+        "/bin/ca*".to_owned(),
+    ] {
+        assert!(is_pattern(&unquoted(word.as_bytes())), "{word:?}");
+    }
+    for word in [b"[".as_slice(), b"[[", b"]]", b"cd", b"a]b[", b""] {
+        assert!(!is_pattern(&unquoted(word)), "{word:?}");
+    }
+    let mut quoted = unquoted(b"c");
+    quoted.extend_with_provenance(b"*?[a]", ByteProvenance::SingleQuoted);
+    assert!(!is_pattern(&quoted), "a quoted glob is literal");
+}
+
+/// M1-52 round 4, findings 2 and 3, unit by unit.
+/// - Finding 2 (§8): with 2,000 words each right after a dropped
+///   parenthesis, every command position is read once, within the default
+///   budget.
+/// - Finding 3, as narrowed by round 6, finding 1, D-204 and D-205 (round
+///   7): only a visible `cd` after a prefix (`exec -{a,} cd sub`) makes the
+///   cwd unknown. zsh's `repeat`, `emulate`, `setopt`, `unsetopt` and
+///   `autoload`, `shopt -s nullglob`, and `set` with `-J`, `-G`, an
+///   `autocd`/`nullglob` name or a dynamic option are not on D-205's closed
+///   list: they only set state, the cwd stays known and the hit stands. So
+///   do a dynamic option of `command`, `builtin` or `time`, brace expansion
+///   or a glob in command position (outside the model), `enable -n`,
+///   `disable`, `set -`, `set a -J`, harmless `set` lines, braces in
+///   operands and the reserved word `{`.
+#[test]
+fn m1_52_r4_linear_marks_and_more_forms_that_move_the_cwd() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    fs.add_symlink(b"/h/u/y", b"/h/u/.ssh/id_rsa");
+    let prot = default_protected(&fs);
+    let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
+    // `first; cat y`, with the words at `marks` coming right after a
+    // parenthesis P1 dropped
+    let run = |first: Vec<Word>, marks: &[usize], p1_parens: bool| {
+        let n = first.len();
+        let mut first = first;
+        for &m in marks {
+            first[m].set_after_paren();
+        }
+        resolve_command_targets_with_unread(
+            &[
+                unit(0, first, vec![], Separator::Start, None),
+                unit(1, words(&[b"cat", b"y"]), vec![], Separator::Semi, None),
+            ],
+            &[reader_effects("other", n), reader_effects("cat", 2)],
+            false,
+            p1_parens,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+
+    // finding 2: `echo ) noglob ) noglob …`
+    let mut argv = vec![unquoted(b"echo")];
+    argv.extend((0..2_000).map(|_| unquoted(b"noglob")));
+    let marks: Vec<usize> = (1..=2_000).collect();
+    let res = run(argv, &marks, true).expect("each command position is read once");
+    assert!(
+        !unknown_cwd(&res) && has_hard_deny(&res.outcomes, "credential-read"),
+        "echo ) noglob …: {:?}",
+        res.outcomes
+    );
+    // and with a `set` whose harmless options are read up to a marked word
+    let mut argv = vec![unquoted(b"set"), unquoted(b"-e")];
+    for _ in 0..1_000 {
+        argv.push(unquoted(b"set"));
+        argv.push(unquoted(b"-e"));
+    }
+    let marks: Vec<usize> = (2..argv.len()).step_by(2).collect();
+    let res = run(argv, &marks, true).expect("each command position is read once");
+    assert!(!unknown_cwd(&res), "set -e ) set -e …: {:?}", res.outcomes);
+
+    // finding 3: the cwd is unknown after a visible `cd` behind a prefix
+    // option outside the model (the `cd` is on D-205's list, and isn't
+    // followed). D-206 (M1-52 round 8): `y` is still resolved at the last
+    // known cwd `/h/u`, where it links to the key: HardDeny
+    let argv: &[&[u8]] = &[b"exec", b"-{a,}", b"cd", b"sub"];
+    let res = run(words(argv), &[], false).expect("fits default budget");
+    assert!(
+        unknown_cwd(&res) && has_hard_deny(&res.outcomes, "credential-read"),
+        "{argv:?}: {:?}",
+        res.outcomes
+    );
+    // D-205 (M1-52 round 7): the forms rounds 4 and 6 read as moving the cwd
+    // through zsh or bash state (`AUTO_CD`, `NULL_GLOB`, `repeat`,
+    // `emulate -c`, `autoload`) aren't on the closed list, so they only set
+    // state: the cwd stays known and the hit stands HardDeny, even where the
+    // state they set would move the cwd (the line errs toward blocking).
+    // Round 6, finding 1: a dynamic option of a prefix, brace expansion or a
+    // glob in command position is outside the model (§3), so it is assumed
+    // to move nothing (D-204). `enable -n` and `disable` only set state, a
+    // lone `set -` ends the options, and `set a -J` sets `$1` and `$2`
+    for argv in [
+        &[b"repeat".as_slice(), b"1", b"cd", b"sub"][..],
+        &[b"setopt", b"autocd"],
+        &[b"unsetopt", b"noautocd"],
+        &[b"emulate", b"zsh", b"-c", b"cd sub"],
+        &[b"shopt", b"-s", b"nullglob"],
+        &[b"autoload", b"-Uz", b"cd"],
+        &[b"set", b"-o", b"autocd"],
+        &[b"set", b"-o", b"AUTO_CD"],
+        &[b"set", b"+o", b"noautocd"],
+        &[b"set", b"-J"],
+        &[b"set", b"-eJ"],
+        &[b"set", b"-G"],
+        &[b"set", b"-euo", b"pipefail", b"-J"],
+        &[b"set", b"$X"],
+        &[b"set", b"-o", b"$X"],
+        &[b"set", b"-o", b"auto*"],
+        &[b"command", b"set", b"-J"],
+        &[b"command", b"-$X"],
+        &[b"command", b"-$", b"printf", b"p c%s sub", b"d"],
+        &[b"builtin", b"-$X"],
+        &[b"time", b"-`echo", b"p`", b"cd"],
+        &[b"{cd,sub}"],
+        &[b"c{d,}", b"sub"],
+        &[b"FOO=1", b"{cd,sub}"],
+        &[b"{", b"{cd,sub}"],
+        &[b"noglob", b"{cd,sub}"],
+        &[b"[c]ommand", b"cd", b"sub"],
+        &[b"[b]uiltin", b"cd", b"sub"],
+        &[b"[s]et", b"-J"],
+        &[b"enable", b"-n", b"cd"],
+        &[b"disable", b"cd"],
+        &[b"set", b"-"],
+        &[b"set", b"a", b"-J"],
+    ] {
+        let res = run(words(argv), &[], false).expect("fits default budget");
+        assert!(
+            !unknown_cwd(&res) && has_hard_deny(&res.outcomes, "credential-read"),
+            "{argv:?}: {:?}",
+            res.outcomes
+        );
+    }
+    // a `case` arm's brace expansion, right after the dropped `)`: outside
+    // the model too (round 6, finding 1; D-204)
+    let res = run(
+        words(&[b"case", b"a", b"in", b"a", b"{cd,sub}"]),
+        &[4],
+        true,
+    )
+    .expect("fits default budget");
+    assert!(
+        !unknown_cwd(&res) && has_hard_deny(&res.outcomes, "credential-read"),
+        "case a in a) {{cd,sub}}: {:?}",
+        res.outcomes
+    );
+
+    // kept: the cwd stays known, so `cat y` reaches the key
+    for argv in [
+        &[b"set".as_slice(), b"-e"][..],
+        &[b"set", b"-euo", b"pipefail"],
+        &[b"set", b"+x"],
+        &[b"set", b"-v"],
+        &[b"set", b"-o", b"errexit"],
+        &[b"set", b"-o", b"ERR_EXIT"],
+        &[b"set", b"+o", b"nounset"],
+        &[b"set"],
+        &[b"set", b"--", b"-J", b"$X", b"*"],
+        &[b"set", b"a", b"b"],
+        &[b"cat", b"{a,b}"],
+        &[b"{", b"ls"],
+        &[b"command", b"-p", b"ls"],
+        &[b"[c]at", b"f"],
+    ] {
+        let res = run(words(argv), &[], false).expect("fits default budget");
+        assert!(
+            !unknown_cwd(&res) && has_hard_deny(&res.outcomes, "credential-read"),
+            "{argv:?}: {:?}",
+            res.outcomes
+        );
+    }
+}
+
+/// M1-52 round 4, the in-line half of the forms found while reading
+/// finding 3: after a unit that may set shell state that can redirect a
+/// `cd` (§3's pattern for `HOME`), a later `cd sub` isn't followed, so `cat
+/// y` (`sub/y` links to the key) is Unread at an unknown cwd. D-206 (M1-52
+/// round 8): `y` is also resolved at the last known cwd `/h/u`, where it
+/// links to the key too, so those rows are HardDeny as well; `unknown` still
+/// tells them from the followed ones. A plain
+/// command or a harmless `set` before it keeps the `cd` followed. With no
+/// `cd`, the cwd stays known after every state setter: D-205 (M1-52 round
+/// 7) keeps element assignments and the forms that may assign one or turn
+/// on `AUTO_CD` or `NULL_GLOB` (`options[autocd]=on`, `functions[ls]=…`,
+/// `set -J`) off the closed list of movers, as round 6, finding 1 did a
+/// plain `NAME=value`, a glob command word and `export X=1`, `printf -v X
+/// z`, `hash -r`.
+#[test]
+fn m1_52_r4_state_set_earlier_blocks_a_later_cd() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    fs.add_symlink(b"/h/u/sub/y", b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/y", b"/h/u/.ssh/id_rsa");
+    let prot = default_protected(&fs);
+    let words = |ws: &[&[u8]]| ws.iter().map(|w| unquoted(w)).collect::<Vec<_>>();
+    // `first; cd sub; cat y`, or `first; cat y` without the `cd`; P3 gives
+    // `first` the tool name `tool` (none for a tool outside §6's table);
+    // with `text_args`, `first`'s operands are text, not paths
+    let run_full = |argv: &[&[u8]], with_cd: bool, tool: Option<&'static str>, text_args: bool| {
+        let mut units = vec![unit(0, words(argv), vec![], Separator::Start, None)];
+        let mut first = reader_effects("other", argv.len());
+        first.tool_name = tool;
+        if text_args {
+            for role in first.roles.iter_mut().skip(1) {
+                *role = OperandRole::Text;
+            }
+        }
+        let mut effects = vec![first];
+        if with_cd {
+            units.push(unit(
+                1,
+                words(&[b"cd", b"sub"]),
+                vec![],
+                Separator::Semi,
+                None,
+            ));
+            effects.push(reader_effects("cd", 2));
+        }
+        let last = units.len();
+        units.push(unit(
+            last,
+            words(&[b"cat", b"y"]),
+            vec![],
+            Separator::Semi,
+            None,
+        ));
+        effects.push(reader_effects("cat", 2));
+        let res = resolve_command_targets_with_unread(
+            &units,
+            &effects,
+            false,
+            false,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget");
+        let unknown = res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(last))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        });
+        (
+            unknown,
+            has_hard_deny(&res.outcomes, "credential-read"),
+            res,
+        )
+    };
+    let run_as = |argv: &[&[u8]], with_cd: bool, tool: Option<&'static str>| {
+        run_full(argv, with_cd, tool, false)
+    };
+    let run = |argv: &[&[u8]], with_cd: bool| run_as(argv, with_cd, Some("other"));
+
+    // the `cd` isn't followed
+    for argv in [
+        &[b"CDPATH=/tmp".as_slice()][..],
+        &[b"FOO=1", b"true"],
+        &[b"export", b"CDPATH=/tmp"],
+        &[b"declare", b"CDPATH=/tmp"],
+        &[b"typeset", b"CDPATH=/tmp"],
+        &[b"local", b"CDPATH=/tmp"],
+        &[b"readonly", b"CDPATH=/tmp"],
+        &[b"read", b"CDPATH"],
+        &[b"printf", b"-v", b"CDPATH", b"/tmp"],
+        &[b"let", b"X=1"],
+        &[b"unset", b"CDPATH"],
+        &[b"unalias", b"cd"],
+        &[b"hash", b"-r"],
+        &[b"zmodload", b"zsh/parameter"],
+        &[b"builtin", b"export", b"CDPATH=/tmp"],
+        &[b"options[autocd]=on"],
+        &[b"functions[cd]=:"],
+        &[b"BASH_ALIASES[cd]=:"],
+        &[b"cdpath+=(/tmp)"],
+        &[b"c?t", b"f"],
+        &[b"[e]xport", b"CDPATH=/tmp"],
+        &[b"set", b"-J"],
+        &[b"setopt", b"autocd"],
+        &[b"alias", b"cd=:"],
+        // round 5, finding 2: zsh's `print -v`, and a `printf` whose first
+        // word is a glob that may match a file `-v`
+        &[b"print", b"-v", b"CDPATH", b"/tmp"],
+        &[b"print", b"-r", b"-v", b"CDPATH", b"/tmp"],
+        &[b"[p]rint", b"-v", b"CDPATH", b"/tmp"],
+        &[b"printf", b"?v", b"CDPATH", b"/tmp"],
+    ] {
+        let (unknown, hit, res) = run(argv, true);
+        // D-206: the hit at the last known cwd `/h/u` stands
+        assert!(unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
+    }
+    // followed: nothing before the `cd` may set such state
+    for argv in [
+        &[b"ls".as_slice()][..],
+        &[b"true"],
+        &[b"echo", b"CDPATH=/tmp"],
+        &[b"printf", b"%s", b"x"],
+        &[b"printf", b"--", b"-v"],
+        &[b"set", b"-e"],
+        &[b"set", b"-euo", b"pipefail"],
+        &[b"set", b"--", b"a"],
+        &[b"command", b"-p", b"ls"],
+        // the `test` builtin `[`: a `[` with no `]` is no pattern
+        &[b"[", b"-d", b"sub", b"]"],
+    ] {
+        let (unknown, hit, res) = run(argv, true);
+        assert!(!unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
+    }
+    // the shell's `set` is no tool of §6's table, so P3 gives it no tool
+    // name, as in the gate's own path (round 4 verification): a harmless
+    // `set` still writes no file, so it is no earlier writer and the `cd`
+    // is followed. With an option that sets state, it isn't (that `cd`, on
+    // D-205's list, then makes the cwd unknown).
+    for argv in [
+        &[b"set".as_slice(), b"-e"][..],
+        &[b"set", b"-euo", b"pipefail"],
+        &[b"set", b"-o", b"errexit"],
+        &[b"set", b"+x"],
+        &[b"set", b"--", b"a"],
+    ] {
+        let (unknown, hit, res) = run_as(argv, true, None);
+        assert!(
+            !unknown && hit,
+            "{argv:?} (no tool name); cd sub: {:?}",
+            res.outcomes
+        );
+    }
+    for argv in [&[b"set".as_slice(), b"-J"][..], &[b"set", b"-o", b"autocd"]] {
+        let (unknown, hit, res) = run_as(argv, true, None);
+        // D-206: the hit at the last known cwd `/h/u` stands
+        assert!(
+            unknown && hit,
+            "{argv:?} (no tool name); cd sub: {:?}",
+            res.outcomes
+        );
+    }
+    // round 5, finding 5: a long `set -o` name is folded into a fixed
+    // 8-byte buffer, with no allocation. 100 KiB of `_` then `errexit`
+    // folds to `errexit` (harmless: followed); 100 KiB of `a`, and
+    // `pipefailx` (9 bytes), are longer than any safe name (not followed).
+    // `set`'s operands are text here, so only the reading of `set` is
+    // tested, within the default budget.
+    let long_safe = [vec![b'_'; 100 * 1024], b"errexit".to_vec()].concat();
+    let long_unsafe = vec![b'a'; 100 * 1024];
+    let (unknown, hit, res) = run_full(
+        &[b"set".as_slice(), b"-o", long_safe.as_slice()],
+        true,
+        None,
+        true,
+    );
+    assert!(
+        !unknown && hit,
+        "set -o <long errexit>; cd sub: {:?}",
+        res.outcomes
+    );
+    for name in [long_unsafe.as_slice(), b"pipefailx"] {
+        let (unknown, hit, res) = run_full(&[b"set".as_slice(), b"-o", name], true, None, true);
+        // D-206: the hit at the last known cwd `/h/u` stands
+        assert!(
+            unknown && hit,
+            "set -o <{} bytes>; cd sub: {:?}",
+            name.len(),
+            res.outcomes
+        );
+    }
+
+    // without a `cd`, the cwd stays known and the hit stands after every
+    // one of them. D-205 (M1-52 round 7): an element assignment, a builtin
+    // assigning a name with a `[`, a glob or a special hash, `set
+    // -J`/`-G`/`-o autocd`, `shopt -s autocd`, `enable -f`, `setopt autocd`,
+    // `print -v 'options[autocd]'`, `printf ?v …` aren't on the closed list
+    // of movers, so they only set state; rounds 4 to 6 made the cwd unknown
+    // after them. Likewise a plain assignment, a prefix assignment, a glob
+    // command word (outside the model: assumed to move nothing, D-204), and
+    // the other state setters (round 6, finding 1: these set state, so a
+    // later `cd` isn't followed, but with no `cd` the cwd stays known). The
+    // first unit's own words name nothing protected (its operands resolve
+    // at the cwd it starts in: `y` would be the key)
+    for argv in [
+        &[b"options[autocd]=on".as_slice()][..],
+        &[b"functions[ls]=cd sub"],
+        &[b"read", b"functions[ls]"],
+        &[b"export", b"options[autocd]=on"],
+        &[b"typeset", b"-f", b"ls"],
+        &[b"declare", b"-A", b"functions"],
+        &[b"set", b"-J"],
+        &[b"set", b"-G"],
+        &[b"set", b"-o", b"auto_cd"],
+        &[b"set", b"-o", b"NULL_GLOB"],
+        &[b"shopt", b"-s", b"autocd"],
+        &[b"enable", b"-f", b"x.so", b"cd"],
+        &[b"setopt", b"autocd"],
+        &[b"print", b"-v", b"options[autocd]", b"on"],
+        &[b"print", b"-v", b"functions[ls]", b"cd sub"],
+        &[b"printf", b"-v", b"aliases", b"x"],
+        &[b"printf", b"?v", b"X", b"z"],
+        &[b"X=1"],
+        &[b"FOO=1", b"true"],
+        &[b"c?t", b"f"],
+        &[b"[c]at", b"f"],
+        &[b"[e]xport", b"CDPATH=/tmp"],
+        &[b"export", b"X=1"],
+        &[b"printf", b"-v", b"X", b"z"],
+        &[b"printf", b"-v", b"X", b"1"],
+        &[b"print", b"-v", b"CDPATH", b"/tmp"],
+        &[b"print", b"hello"],
+        &[b"unset", b"X"],
+        &[b"hash", b"-r"],
+        &[b"set", b"-f"],
+        &[b"set", b"foo", b"-J"],
+        &[b"set", b"-o", b"cdablevars"],
+        &[b"shopt", b"-s", b"cdable_vars"],
+        &[b"shopt", b"-u", b"autocd"],
+        &[b"enable", b"-n", b"cd"],
+        &[b"read", b"CDPATH"],
+        &[b"let", b"X=1"],
+    ] {
+        let (unknown, hit, res) = run(argv, false);
+        assert!(!unknown && hit, "{argv:?}: {:?}", res.outcomes);
+    }
+    // with a `cd` after them, those state setters still stop it (round 6,
+    // finding 1: `sets_state` is kept for every one), and `set foo -J`,
+    // whose `-J` is a positional parameter, and `print hello` set nothing
+    for argv in [
+        &[b"set".as_slice(), b"-f"][..],
+        &[b"shopt", b"-s", b"cdable_vars"],
+        &[b"shopt", b"-u", b"autocd"],
+        &[b"enable", b"-n", b"cd"],
+    ] {
+        let (unknown, hit, res) = run(argv, true);
+        // D-206: the hit at the last known cwd `/h/u` stands
+        assert!(unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
+    }
+    for argv in [
+        &[b"set".as_slice(), b"foo", b"-J"][..],
+        &[b"print", b"hello"],
+    ] {
+        let (unknown, hit, res) = run(argv, true);
+        assert!(!unknown && hit, "{argv:?}; cd sub: {:?}", res.outcomes);
+    }
+}
+
+/// M1-52 round 8, D-206 (amends D-201): when the cwd becomes unknown the
+/// shell may still be in the last folder the model knew, so a later
+/// relative operand or redirect target is also resolved there. A hard-deny
+/// hit there stays (`x` links to the key at `/h/u`; a write to
+/// `.ssh/id_rsa`); otherwise the part is only `Unread(UnknownCwd)` (`q`
+/// names nothing protected). The last known cwd is recorded for each unit
+/// resolved at an unknown cwd. A `cd` the model follows moves resolution
+/// and records nothing (`sub/x` doesn't exist: no hit, no false block).
+#[test]
+fn m1_52_r8_d206_last_known_cwd_keeps_hard_deny_hits() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.add_symlink(b"/h/u/x", b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/sub");
+    let prot = default_protected(&fs);
+    let mut cd_eff = reader_effects("cd", 2);
+    cd_eff.cd_target_operand = Some(1);
+    let run = |units: Vec<CommandUnit>, effs: Vec<ToolEffects>| {
+        resolve_command_targets(
+            &units,
+            &effs,
+            CWD,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let unknown_cwd = |res: &crate::policy::model::ResolvedCallPaths| {
+        res.outcomes.iter().any(|r| {
+            r.part == PartId::Unit(UnitIndex(1))
+                && r.outcome == PartOutcome::Unread(UnreadReason::UnknownCwd)
+        })
+    };
+    let cd = |dir: &[u8]| {
+        unit(
+            0,
+            vec![unquoted(b"cd"), unquoted(dir)],
+            vec![],
+            Separator::Start,
+            None,
+        )
+    };
+    let cat = |file: &[u8]| {
+        unit(
+            1,
+            vec![unquoted(b"cat"), unquoted(file)],
+            vec![],
+            Separator::Semi,
+            None,
+        )
+    };
+
+    // `cd nope; cat x`: the `cd` fails, the shell stays in `/h/u`
+    let res = run(
+        vec![cd(b"nope"), cat(b"x")],
+        vec![cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+    assert!(
+        res.unit_last_known_cwds
+            .contains(&(UnitIndex(1), b"/h/u".to_vec(), b"/h/u".to_vec())),
+        "{:?}",
+        res.unit_last_known_cwds
+    );
+
+    // `cd nope; echo hi > .ssh/id_rsa`: a redirect target, written
+    let res = run(
+        vec![
+            cd(b"nope"),
+            unit(
+                1,
+                vec![unquoted(b"echo"), unquoted(b"hi")],
+                vec![ModelRedirect::Write {
+                    target: unquoted(b".ssh/id_rsa"),
+                }],
+                Separator::Semi,
+                None,
+            ),
+        ],
+        vec![cd_eff.clone(), reader_effects("echo", 2)],
+    );
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+
+    // `cd nope; cat q`: nothing protected at the last known cwd
+    let res = run(
+        vec![cd(b"nope"), cat(b"q")],
+        vec![cd_eff.clone(), reader_effects("cat", 2)],
+    );
+    assert!(unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+
+    // `cd sub; cat x`: followed, read at `/h/u/sub`, nothing recorded
+    let res = run(
+        vec![cd(b"sub"), cat(b"x")],
+        vec![cd_eff, reader_effects("cat", 2)],
+    );
+    assert!(!unknown_cwd(&res), "{:?}", res.outcomes);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+    assert!(
+        res.unit_last_known_cwds.is_empty(),
+        "{:?}",
+        res.unit_last_known_cwds
+    );
+}
+
+/// M1-52 round 5, finding 5, as round 7 reworked the reading under D-205
+/// (§8: "Every stage charges it before doing the work"): the command-word
+/// reading charges its seven passes over a word (two assignment forms, two
+/// each; expansion, brace and pattern, one each) before any runs. On a 128
+/// KiB command word that ends in `*` (a pattern: outside the model, so the
+/// reading stops there with no other charge), a zero budget, or one unit
+/// short of `7 × len + 1`, is Exhausted, not an answer after an uncharged
+/// scan; `7 × len + 1` units is exactly enough, and the answer is "keeps
+/// the cwd known, sets state".
+#[test]
+fn m1_52_r5_glob_reading_charges_before_its_scan() {
+    use crate::policy::v4::paths::command::{FunctionDefs, command_word_moves};
+
+    let fs = FakeFs::new();
+    let prot = default_protected(&fs);
+    let len = 128 * 1024;
+    let mut bytes = vec![b'a'; len - 1];
+    bytes.push(b'*');
+    let argv = vec![unquoted(&bytes)];
+    let need = 7 * len as u64 + 1;
+    for units in [0, need - 1] {
+        let mut budget = ComputeBudget::new(units, 0);
+        let mut sets_state = false;
+        assert!(
+            command_word_moves(
+                &argv,
+                &prot.folds,
+                None,
+                &mut FunctionDefs::default(),
+                &mut sets_state,
+                &mut budget
+            )
+            .is_err(),
+            "{units} units: a scan ran uncharged"
+        );
+    }
+    let mut budget = ComputeBudget::new(need, 0);
+    let mut sets_state = false;
+    assert_eq!(
+        command_word_moves(
+            &argv,
+            &prot.folds,
+            None,
+            &mut FunctionDefs::default(),
+            &mut sets_state,
+            &mut budget
+        ),
+        Ok(false)
+    );
+    assert!(sets_state);
+    assert_eq!(budget.remaining_units(), 0);
+}
+
+/// M1-52 round 9, finding 3 (§5, D-206): a recursive reader's relative
+/// root at an unknown cwd is still an explicit root, so no implicit-root
+/// walk of the last known cwd runs for it; with no explicit root the
+/// implicit root is still walked at the last known cwd, and its hard-deny
+/// hits stand. Shown at a last known cwd that isn't S8-exempt (§11 item 12
+/// exempts home): `/h/u/proj`, holding `key_link` to the key. `cd nope; rg
+/// -L x` follows the link (§5 followed links, no filter): HardDeny
+/// credential-read. `cd nope; rg -L x clean` walks only `clean`, which
+/// holds no link: no hard deny, so the project was not walked. (Round 10,
+/// finding 5: a first half at `/h/u`, home, proved nothing, since a walk of
+/// home gives no hard deny; removed. Plain `rg` follows no link below its
+/// root: §5, D-139.)
+#[test]
+fn m1_52_r9_f3_a_relative_recursive_root_at_an_unknown_cwd_is_explicit() {
+    let mut cd_eff = reader_effects("cd", 2);
+    cd_eff.cd_target_operand = Some(1);
+    // the implicit root at a last known cwd that isn't S8-exempt
+    let proj: &[u8] = b"/h/u/proj";
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.mkdir_all(b"/h/u/proj/clean");
+    fs.add_symlink(b"/h/u/proj/key_link", b"/h/u/.ssh/id_rsa");
+    let prot = build_protected_set(
+        HOME,
+        proj,
+        vec![b"/h/u/.local/share/atrium".to_vec()],
+        vec![b"/h/u/.config/atrium".to_vec()],
+        FoldRules::REV4,
+        &fs,
+        &mut FsCaps::with_default_limits(),
+        &mut ComputeBudget::with_default_limits(),
+    )
+    .expect("build_protected_set fits default budget");
+    // `rg -L <pattern> [root]`
+    let rg_follow = |argv_len: usize| {
+        let mut e = reader_effects("rg", argv_len);
+        e.roles[1] = OperandRole::Flag;
+        e.roles[2] = OperandRole::Pattern;
+        e.reads_recursively = true;
+        e.links = LinkPolicy {
+            at_root: true,
+            below_root: true,
+        };
+        e
+    };
+    let run = |argv: Vec<Word>| {
+        let n = argv.len();
+        resolve_command_targets(
+            &[
+                unit(
+                    0,
+                    vec![unquoted(b"cd"), unquoted(b"nope")],
+                    vec![],
+                    Separator::Start,
+                    None,
+                ),
+                unit(1, argv, vec![], Separator::Semi, None),
+            ],
+            &[cd_eff.clone(), rg_follow(n)],
+            proj,
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .expect("fits default budget")
+    };
+    let res = run(vec![unquoted(b"rg"), unquoted(b"-L"), unquoted(b"x")]);
+    assert!(
+        has_hard_deny(&res.outcomes, "credential-read"),
+        "{:?}",
+        res.outcomes
+    );
+    let res = run(vec![
+        unquoted(b"rg"),
+        unquoted(b"-L"),
+        unquoted(b"x"),
+        unquoted(b"clean"),
+    ]);
+    assert!(!has_any_hard_deny(&res.outcomes), "{:?}", res.outcomes);
+}
+
+/// M1-52 round 9, finding 4 (§8: linear in the line): each `-c` scope's
+/// function set charges a growth by its own names only. After a function
+/// with a 100,000-byte name in the line's scope, recording `function a` in
+/// another scope costs a few units, not the other scope's 100,000 bytes;
+/// 250 such scopes fit a budget far below 250 × 100,000.
+#[test]
+fn m1_52_r9_f4_function_sets_charge_their_own_scope() {
+    use crate::policy::v4::paths::command::{FunctionDefs, command_word_moves};
+
+    let fs = FakeFs::new();
+    let prot = default_protected(&fs);
+    let mut functions = FunctionDefs::default();
+    let long = vec![b'a'; 100_000];
+    let mut sets_state = false;
+    assert_eq!(
+        command_word_moves(
+            &[unquoted(b"function"), unquoted(&long)],
+            &prot.folds,
+            None,
+            &mut functions,
+            &mut sets_state,
+            &mut ComputeBudget::with_default_limits(),
+        ),
+        Ok(false)
+    );
+    let mut budget = ComputeBudget::new(250 * 10_000, 1 << 24);
+    for k in 1..=250 {
+        let mut sets_state = false;
+        assert_eq!(
+            command_word_moves(
+                &[unquoted(b"function"), unquoted(b"a")],
+                &prot.folds,
+                Some(UnitIndex(k)),
+                &mut functions,
+                &mut sets_state,
+                &mut budget,
+            ),
+            Ok(false),
+            "scope {k}: a growth charged another scope's names"
+        );
+    }
 }

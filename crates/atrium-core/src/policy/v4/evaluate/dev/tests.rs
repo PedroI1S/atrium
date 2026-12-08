@@ -5,7 +5,34 @@
 use atrium_protocol::agent::ToolKind;
 
 use super::*;
-use crate::policy::model::{ComputeBudget, FoldRules, PartOutcome, ProtectedSet};
+use crate::policy::model::{ComputeBudget, FoldRules, PartOutcome, ProtectedSet, UnitOrigin};
+
+/// The exact model's facts for the unit of the top-level `line` whose first
+/// word starts at byte `at` (round 17: matched by origin), its argv as text,
+/// one hook per word.
+fn exact_at(h: &mut Hooks, line: &str, at: usize, argv: &[&str], words: Vec<WordHook>) {
+    exact_with(h, line, at, argv, words, deny::UnitPaths::default());
+}
+
+/// `exact_at`, with the unit's facts as a whole.
+fn exact_with(
+    h: &mut Hooks,
+    line: &str,
+    at: usize,
+    argv: &[&str],
+    words: Vec<WordHook>,
+    paths: deny::UnitPaths,
+) {
+    let origin = UnitOrigin::ROOT.nest(at, line.len()).expect("origin");
+    h.by_origin.insert(
+        origin,
+        deny::ExactUnit {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            words,
+            paths,
+        },
+    );
+}
 
 fn protected() -> ProtectedSet {
     ProtectedSet {
@@ -213,13 +240,11 @@ fn hooks_drop_non_path_operands_and_quoted_globs() {
         );
         out.len()
     };
-    // the exact model's facts for one unit: its argv as text, one per word
-    let unit = |argv: &[&str], words: Vec<WordHook>| {
+    // the exact model's facts for the first unit of `line`: its argv as
+    // text, one per word (round 17: by origin, so per line)
+    let unit = |line: &str, argv: &[&str], words: Vec<WordHook>| {
         let mut h = Hooks::default();
-        h.units
-            .entry(argv.iter().map(|s| s.to_string()).collect())
-            .or_default()
-            .push(0, words);
+        exact_at(&mut h, line, 0, argv, words);
         h
     };
     // per byte: `1` written quoted or escaped, `0` unquoted
@@ -234,68 +259,187 @@ fn hooks_drop_non_path_operands_and_quoted_globs() {
     };
     let hooks = Hooks::default();
     assert_eq!(run("grep .npmrc README.md", &hooks), 1, "dev's reading");
+    let line = "grep .npmrc README.md";
     let hooks = unit(
+        line,
         &["grep", ".npmrc", "README.md"],
         vec![plain(), pattern(), plain()],
     );
-    assert_eq!(run("grep .npmrc README.md", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
     assert_eq!(run("cat .npmrc", &hooks), 1, "only grep's pattern");
     // per unit (review 4, finding 3): `cat`'s `.npmrc` in `proj` is not
     // `grep`'s pattern, and neither reads `~/.npmrc`
-    assert_eq!(
-        run("grep .npmrc README.md; cd proj && cat .npmrc", &hooks),
-        0
-    );
-    // a value attached to a flag P3 knows (review 4, finding 4)
+    let line = "grep .npmrc README.md; cd proj && cat .npmrc";
     let hooks = unit(
+        line,
+        &["grep", ".npmrc", "README.md"],
+        vec![plain(), pattern(), plain()],
+    );
+    assert_eq!(run(line, &hooks), 0);
+    // a value attached to a flag P3 knows (review 4, finding 4)
+    let line = "grep -e.npmrc README.md";
+    let hooks = unit(
+        line,
         &["grep", "-e.npmrc", "README.md"],
         vec![plain(), pattern(), plain()],
     );
-    assert_eq!(run("grep -e.npmrc README.md", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
+    let line = "grep --regexp=.npmrc README.md";
     let hooks = unit(
+        line,
         &["grep", "--regexp=.npmrc", "README.md"],
         vec![plain(), pattern(), plain()],
     );
-    assert_eq!(run("grep --regexp=.npmrc README.md", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
     let hooks = Hooks::default();
     assert_eq!(run("grep -e.npmrc README.md", &hooks), 1, "dev's reading");
     // §3 provenance per byte (review 4, finding 5)
     assert_eq!(run("cat '.npmr?'", &hooks), 1, "dev read the glob");
-    let hooks = unit(&["cat", ".npmr?"], vec![plain(), quoted("111111")]);
-    assert_eq!(run("cat '.npmr?'", &hooks), 0);
+    let line = "cat '.npmr?'";
+    let hooks = unit(line, &["cat", ".npmr?"], vec![plain(), quoted("111111")]);
+    assert_eq!(run(line, &hooks), 0);
     let hooks = Hooks::default();
     assert_eq!(run("cat '.npmr?'*", &hooks), 1, "dev read the glob");
-    let hooks = unit(&["cat", ".npmr?*"], vec![plain(), quoted("1111110")]);
-    assert_eq!(run("cat '.npmr?'*", &hooks), 0);
+    let line = "cat '.npmr?'*";
+    let hooks = unit(line, &["cat", ".npmr?*"], vec![plain(), quoted("1111110")]);
+    assert_eq!(run(line, &hooks), 0);
     // the other way round: the `?` matches, the `*` must be there
-    let hooks = unit(&["cat", ".npm?c*"], vec![plain(), quoted("0000001")]);
-    assert_eq!(run("cat .npm?c'*'", &hooks), 0, "names `.npmXc*` only");
+    let line = "cat .npm?c'*'";
+    let hooks = unit(line, &["cat", ".npm?c*"], vec![plain(), quoted("0000001")]);
+    assert_eq!(run(line, &hooks), 0, "names `.npmXc*` only");
     // review 5, finding 2: an escaped `-` in a class is a member, not a
     // range (`[a\-z]` is `a`, `-` or `z`)
     let hooks = Hooks::default();
     assert_eq!(run("cat .npmr[a-z]", &hooks), 1, "a range");
-    let hooks = unit(&["cat", ".npmr[a-z]"], vec![plain(), quoted("0000000100")]);
-    assert_eq!(run("cat .npmr[a\\-z]", &hooks), 0);
-    let hooks = unit(&["cat", ".npmr[a-z]"], vec![plain(), quoted("0000000000")]);
-    assert_eq!(run("cat .npmr[a-z]", &hooks), 1, "unquoted: still a range");
+    let line = "cat .npmr[a\\-z]";
+    let hooks = unit(
+        line,
+        &["cat", ".npmr[a-z]"],
+        vec![plain(), quoted("0000000100")],
+    );
+    assert_eq!(run(line, &hooks), 0);
+    let line = "cat .npmr[a-z]";
+    let hooks = unit(
+        line,
+        &["cat", ".npmr[a-z]"],
+        vec![plain(), quoted("0000000000")],
+    );
+    assert_eq!(run(line, &hooks), 1, "unquoted: still a range");
     // review 5, finding 3: a value read out of `key=value` keeps the
     // quoting of its bytes
+    let line = "dd if='.npmr?' of=/dev/null";
     let hooks = unit(
+        line,
         &["dd", "if=.npmr?", "of=/dev/null"],
         vec![plain(), quoted("000111111"), plain()],
     );
-    assert_eq!(run("dd if='.npmr?' of=/dev/null", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
+    let line = "dd if=.npmr? of=/dev/null";
     let hooks = unit(
+        line,
         &["dd", "if=.npmr?", "of=/dev/null"],
         vec![plain(), quoted("000000000"), plain()],
     );
-    assert_eq!(run("dd if=.npmr? of=/dev/null", &hooks), 1, "unquoted");
+    assert_eq!(run(line, &hooks), 1, "unquoted");
     // and so does an attached path-option value
+    let line = "grep -f'.npmr?' x";
     let hooks = unit(
+        line,
         &["grep", "-f.npmr?", "x"],
         vec![plain(), quoted("00111111"), plain()],
     );
-    assert_eq!(run("grep -f'.npmr?' x", &hooks), 0);
+    assert_eq!(run(line, &hooks), 0);
+}
+
+/// Round 17 (Neon round 16, finding 1): two `dev` units with the same argv
+/// but different origins never share the facts that remove a hit. The
+/// exact model's reading of the first `cat` (its `?` quoted) doesn't reach
+/// the second, nor one no exact unit is at (`eval`'s text).
+#[test]
+fn origins_keep_subtractive_facts_apart() {
+    let run = |line: &str, hooks: &Hooks| {
+        let mut m = budget();
+        let mut out = vec![];
+        let _ = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            hooks,
+            &mut m,
+            &mut out,
+        );
+        out.len()
+    };
+    // the `?` of `~/.npmr?` written quoted: a literal name, no `.npmrc`
+    let quoted = || WordHook {
+        quoted: vec![true; 8],
+        ..WordHook::default()
+    };
+    let argv = ["cat", "~/.npmr?"];
+    let one = "cat '~/.npmr?'";
+    let mut hooks = Hooks::default();
+    exact_at(
+        &mut hooks,
+        one,
+        0,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    assert_eq!(run(one, &hooks), 0, "its own exact unit");
+    // a second `cat` with the same argv, at byte 16, has no exact unit: it
+    // keeps dev's reading (a glob in home)
+    let two = "cat '~/.npmr?'; cat ~/.npmr?";
+    let mut hooks = Hooks::default();
+    exact_at(
+        &mut hooks,
+        two,
+        0,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    assert_ne!(run(two, &hooks), 0, "the first's reading isn't lent");
+    // each at its own origin reads its own
+    exact_at(
+        &mut hooks,
+        two,
+        16,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    assert_eq!(run(two, &hooks), 0, "the second's own exact unit");
+    // the same origin in another text (another length) is another unit
+    let mut hooks = Hooks::default();
+    exact_at(
+        &mut hooks,
+        one,
+        0,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    exact_at(
+        &mut hooks,
+        one,
+        16,
+        &argv,
+        vec![WordHook::default(), quoted()],
+    );
+    assert_ne!(run(two, &hooks), 0);
+    // the reading lent by text alone (the additive merge) removes nothing
+    let mut hooks = Hooks::default();
+    let mut m = budget();
+    let merged = hooks
+        .by_eff
+        .entry(argv.iter().map(|s| s.to_string()).collect())
+        .or_default();
+    assert!(merged.push_with(
+        &[WordHook::default(), quoted()],
+        &deny::UnitPaths::default(),
+        &mut m,
+    ));
+    assert!(merged.merged.iter().all(|h| h.quoted.is_empty()));
+    assert_ne!(run(one, &hooks), 0, "dev's reading");
 }
 
 /// Review 5, finding 1: two units with the same cooked argv keep their own
@@ -321,20 +465,43 @@ fn hooks_are_per_occurrence() {
         quoted: flags.bytes().map(|b| b == b'1').collect(),
         ..WordHook::default()
     };
-    let argv: Vec<String> = vec!["cat".into(), ".npmr?".into()];
+    let argv = ["cat", ".npmr?"];
     let line = "cat '.npmr?'; cd proj && cat .npmr?";
-    // first `cat` quoted (a literal name), second unquoted (a glob, in proj)
+    // first `cat` quoted (a literal name), second unquoted (a glob, in
+    // proj), each by its origin (round 17)
     let mut hooks = Hooks::default();
-    let u = hooks.units.entry(argv.clone()).or_default();
-    u.push(0, vec![WordHook::default(), word("111111")]);
-    u.push(0, vec![WordHook::default(), word("000000")]);
+    exact_at(
+        &mut hooks,
+        line,
+        0,
+        &argv,
+        vec![WordHook::default(), word("111111")],
+    );
+    exact_at(
+        &mut hooks,
+        line,
+        25,
+        &argv,
+        vec![WordHook::default(), word("000000")],
+    );
     assert_eq!(run(line, &hooks), 0);
     // home's `.npmrc` through the unquoted one, from home
     let line = "cat .npmr?; cd proj && cat '.npmr?'";
     let mut hooks = Hooks::default();
-    let u = hooks.units.entry(argv).or_default();
-    u.push(0, vec![WordHook::default(), word("000000")]);
-    u.push(0, vec![WordHook::default(), word("111111")]);
+    exact_at(
+        &mut hooks,
+        line,
+        0,
+        &argv,
+        vec![WordHook::default(), word("000000")],
+    );
+    exact_at(
+        &mut hooks,
+        line,
+        23,
+        &argv,
+        vec![WordHook::default(), word("111111")],
+    );
     assert_eq!(run(line, &hooks), 1);
 }
 
@@ -360,24 +527,20 @@ fn glob_tree_hits_need_established_matches() {
     let line = "cat ~/.local/sh?re/atrium/missing";
     assert_eq!(run(line, &Hooks::default()), 0);
     let mut hooks = Hooks::default();
-    hooks
-        .units
-        .entry(vec![
-            "cat".to_string(),
-            "~/.local/sh?re/atrium/missing".to_string(),
-        ])
-        .or_default()
-        .push(
-            0,
-            vec![
-                WordHook::default(),
-                WordHook {
-                    matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
-                    expanded: true,
-                    ..WordHook::default()
-                },
-            ],
-        );
+    exact_at(
+        &mut hooks,
+        line,
+        0,
+        &["cat", "~/.local/sh?re/atrium/missing"],
+        vec![
+            WordHook::default(),
+            WordHook {
+                matches: vec![std::path::PathBuf::from("/h/u/.local/share/atrium/missing")],
+                expanded: true,
+                ..WordHook::default()
+            },
+        ],
+    );
     assert_eq!(run(line, &hooks), 1);
 }
 
@@ -643,22 +806,22 @@ fn a_quoted_bracket_class_does_not_reach_a_protected_path_with_brackets() {
             })
             .collect::<Vec<_>>()
     };
+    let line = "cat /h/u/vault[a']'']']";
     let mut hooks = Hooks::default();
-    hooks
-        .units
-        .entry(vec!["cat".into(), "/h/u/vault[a]]]".into()])
-        .or_default()
-        .push(
-            0,
-            vec![
-                WordHook::default(),
-                WordHook {
-                    quoted: "000000000000110".bytes().map(|b| b == b'1').collect(),
-                    ..WordHook::default()
-                },
-            ],
-        );
-    assert!(run("cat /h/u/vault[a']'']']", &hooks).is_empty());
+    exact_at(
+        &mut hooks,
+        line,
+        0,
+        &["cat", "/h/u/vault[a]]]"],
+        vec![
+            WordHook::default(),
+            WordHook {
+                quoted: "000000000000110".bytes().map(|b| b == b'1').collect(),
+                ..WordHook::default()
+            },
+        ],
+    );
+    assert!(run(line, &hooks).is_empty());
     // the folder itself, written plainly, is still a hit
     assert_eq!(
         run("cat /h/u/vault]a]", &Hooks::default()),
@@ -666,18 +829,23 @@ fn a_quoted_bracket_class_does_not_reach_a_protected_path_with_brackets() {
     );
 }
 
-/// Review 7, finding 3: finding the k-th of many identical units at one
-/// level is constant work, so the charge grows linearly with the units.
+/// Review 7, finding 3: finding the exact unit of each of many identical
+/// units is constant work (round 17: by origin), so the charge grows
+/// linearly with the units.
 #[test]
 fn occurrence_lookup_is_indexed() {
     let used = |n: usize| {
-        let argv: Vec<String> = vec!["cat".into(), "x".into()];
-        let mut hooks = Hooks::default();
-        let u = hooks.units.entry(argv).or_default();
-        for _ in 0..n {
-            u.push(0, vec![WordHook::default(), WordHook::default()]);
-        }
         let line = vec!["cat x"; n].join("; ");
+        let mut hooks = Hooks::default();
+        for k in 0..n {
+            exact_at(
+                &mut hooks,
+                &line,
+                7 * k,
+                &["cat", "x"],
+                vec![WordHook::default(), WordHook::default()],
+            );
+        }
         let mut m = budget();
         let before = m.remaining_units();
         let mut out = vec![];
@@ -773,5 +941,332 @@ fn caches_change_no_charge_cold_or_warm() {
     assert!(
         kept_before_running_out,
         "some run that ran out kept a hit found before it did"
+    );
+}
+
+#[test]
+fn m1_52_r10_merging_identical_units_is_linear() {
+    // Round 10, finding 3 and its verification: N units of one argv
+    // (`sh -c 'rm -rf <100 a>'` repeated) are merged at a cost linear in N,
+    // not N × the merge (§8 charges every step; the budget is fixed, so a
+    // quadratic merge turns a long line into Exhausted). The cost of 2N
+    // units is at most about twice that of N, in units and in allocation.
+    let a = "a".repeat(100);
+    let target = std::path::PathBuf::from(format!("/h/u/proj/{a}"));
+    let unit = || {
+        let word = |canonical: Vec<std::path::PathBuf>| WordHook {
+            quoted: vec![false; 100],
+            canonical,
+            expanded: true,
+            ..WordHook::default()
+        };
+        let words = vec![word(vec![]), word(vec![]), word(vec![target.clone()])];
+        let mut paths = UnitPaths::default();
+        paths.cwds.insert(std::path::PathBuf::from("/h/u/proj"));
+        (words, paths)
+    };
+    let cost = |n: usize| {
+        let mut hooks = deny::UnitHooks::default();
+        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+        let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+        for _ in 0..n {
+            let (words, paths) = unit();
+            assert!(hooks.push_with(&words, &paths, &mut m));
+        }
+        (
+            units - m.remaining_units(),
+            alloc - m.remaining_alloc_bytes(),
+        )
+    };
+    let (n_units, n_alloc) = cost(120);
+    let (two_n_units, two_n_alloc) = cost(240);
+    assert!(n_units > 0 && n_alloc > 0);
+    assert!(
+        two_n_units * 10 <= n_units * 22,
+        "units: {n_units} for 120, {two_n_units} for 240"
+    );
+    assert!(
+        two_n_alloc * 10 <= n_alloc * 22,
+        "alloc: {n_alloc} for 120, {two_n_alloc} for 240"
+    );
+}
+
+#[test]
+fn m1_52_r16_the_merge_holds_only_additive_facts() {
+    // Round 16: the fallback for a `dev` unit not matched one to one
+    // (`UnitHooks::merged`) carries P2's paths and `same_as`, never a
+    // reading that removes a hit, whether one exact unit read the argv or
+    // several agreed on it.
+    let p = std::path::PathBuf::from;
+    let word = || WordHook {
+        non_path: true,
+        quoted: vec![true; 3],
+        canonical: vec![p("/h/u/proj/~/x")],
+        matches: vec![p("/h/u/proj/~/x")],
+        expanded: true,
+        tilde_literal: true,
+        value_of: vec![p("/dev/sda")],
+        value_flag: vec![p("/dev/sdb")],
+        same_as: None,
+    };
+    for n in [1, 2] {
+        let mut hooks = deny::UnitHooks::default();
+        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+        for _ in 0..n {
+            let mut paths = UnitPaths::default();
+            paths.cwds.insert(p("/"));
+            assert!(hooks.push_with(&[word()], &paths, &mut m));
+        }
+        // round 17, finding 2: the cwds are additive, and merged
+        assert_eq!(
+            hooks.merged_paths.cwds.iter().collect::<Vec<_>>(),
+            vec![&p("/")],
+            "{n}"
+        );
+        let h = &hooks.merged[0];
+        assert!(!h.non_path && !h.expanded && !h.tilde_literal, "{n}: {h:?}");
+        assert!(h.quoted.is_empty(), "{n}: {h:?}");
+        assert_eq!(h.canonical, vec![p("/h/u/proj/~/x")], "{n}");
+        assert_eq!(h.matches, vec![p("/h/u/proj/~/x")], "{n}");
+        assert_eq!(h.value_of, vec![p("/dev/sda")], "{n}");
+        assert_eq!(h.value_flag, vec![p("/dev/sdb")], "{n}");
+    }
+}
+
+#[test]
+fn m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark() {
+    use crate::policy::model::{TildeAt, TildeLit};
+    // Neon round 18, findings 1, 3 and 5: the cooked word stays as quote
+    // removal leaves it (`~/x`, not `./~/x`), and the literal reading is a
+    // mark on the word. D-212 (round 21): every mark reads home too
+    // (`Both`), so a literal reading never removes the home one
+    let mut m = budget();
+    let l = shell::lex("rm -rf ~''/x", &mut m);
+    let u = &l.units[0];
+    assert_eq!(u.seg.argv, ["rm", "-rf", "~/x"]);
+    assert_eq!(u.eff, ["rm", "-rf", "~/x"]);
+    assert_eq!(u.tilde, vec![(TildeAt::Argv(2), TildeLit::Both)]);
+    for line in ["rm -rf ~\"\"/x", "rm -rf ~\\/x"] {
+        let l = shell::lex(line, &mut m);
+        assert_eq!(l.units[0].seg.argv, ["rm", "-rf", "~/x"], "{line}");
+        assert_eq!(
+            l.units[0].tilde,
+            vec![(TildeAt::Argv(2), TildeLit::Both)],
+            "{line}"
+        );
+    }
+    // a redirect target's mark
+    let l = shell::lex("echo hi > ~''/x", &mut m);
+    assert_eq!(l.units[0].seg.redirects[0].target, "~/x");
+    assert_eq!(
+        l.units[0].tilde,
+        vec![(TildeAt::Redirect(0), TildeLit::Both)]
+    );
+    // finding 4: quoting before the `~` adds the literal reading
+    for line in ["cat ''~/x", "cat \"\"~/x", "cat \\~/x"] {
+        let l = shell::lex(line, &mut m);
+        assert_eq!(l.units[0].seg.argv, ["cat", "~/x"], "{line}");
+        assert_eq!(
+            l.units[0].tilde,
+            vec![(TildeAt::Argv(1), TildeLit::Both)],
+            "{line}"
+        );
+    }
+    // finding 2: an unquoted `{` ends the tilde prefix; round 20 (Neon round 19, finding 2): with quoting in
+    // it, a branch may still start with a literal `~`, so it is `Both`
+    for (line, word) in [
+        ("rm -rf ~{,''}", "~{,}"),
+        ("cat ~{,''}/.npmrc", "~{,}/.npmrc"),
+        ("cat ~{'',/}.npmrc", "~{,/}.npmrc"),
+    ] {
+        let l = shell::lex(line, &mut m);
+        let argv = &l.units[0].seg.argv;
+        assert_eq!(argv[1..].last().unwrap(), word, "{line}");
+        assert_eq!(
+            l.units[0].tilde,
+            vec![(TildeAt::Argv(argv.len() - 1), TildeLit::Both)],
+            "{line}"
+        );
+    }
+    // finding 3: a payload reads the cooked text, which its shell expands
+    let l = shell::lex("eval rm -rf ~''", &mut m);
+    assert!(
+        l.units
+            .iter()
+            .any(|u| u.seg.argv == ["rm", "-rf", "~"] && u.tilde.is_empty()),
+        "{:?}",
+        l.units.iter().map(|u| &u.seg.argv).collect::<Vec<_>>()
+    );
+    // no mark: no allocation for one
+    let l = shell::lex("rm -rf ~/x", &mut m);
+    assert!(l.units[0].tilde.is_empty());
+    assert_eq!(l.units[0].tilde.capacity(), 0);
+}
+
+/// `words::walk` over `line`, lexically, at `/h/u/proj` with home `/h/u`,
+/// on a line P1 didn't read in full (`literal_tilde`, D-212): each use's
+/// word and paths.
+fn r20_walk(line: &str) -> Vec<(String, Vec<std::path::PathBuf>)> {
+    walk_uses(line, true)
+}
+
+/// `r20_walk`, with `WalkOpts::literal_tilde` as given.
+fn walk_uses(line: &str, literal_tilde: bool) -> Vec<(String, Vec<std::path::PathBuf>)> {
+    let mut m = budget();
+    let l = shell::lex(line, &mut m);
+    use std::path::Path;
+    let (start, home) = (Path::new("/h/u/proj"), Path::new("/h/u"));
+    let resolve =
+        |w: &str, c: &Path, h: &Path, m: &mut ComputeBudget| words::lexical_resolve(w, c, h, m);
+    let w = words::walk(
+        &l.units,
+        start,
+        home,
+        &resolve,
+        words::WalkOpts {
+            fixed_cwd: false,
+            literal_tilde,
+        },
+        &mut m,
+    );
+    w.uses.into_iter().map(|u| (u.word, u.paths)).collect()
+}
+
+/// The paths of the use of `word` in `uses`.
+fn r20_paths<'u>(
+    uses: &'u [(String, Vec<std::path::PathBuf>)],
+    word: &str,
+) -> &'u [std::path::PathBuf] {
+    uses.iter()
+        .find(|(w, _)| w == word)
+        .map(|(_, p)| p.as_slice())
+        .unwrap_or_else(|| panic!("no use of {word}: {uses:?}"))
+}
+
+#[test]
+fn m1_52_r20_brace_words_and_split_values_read_a_literal_tilde() {
+    use crate::policy::model::{TildeAt, TildeLit};
+    fn p(s: &str) -> std::path::PathBuf {
+        s.into()
+    }
+    let mut m = budget();
+    // Neon round 19, finding 2: a brace word with quoting whose branch may
+    // start with a literal `~` is `Both`, as is a quoted tilde prefix
+    // before the `{` (D-212, round 21); no quoting, no mark
+    for line in [
+        "cat ~{,''}/x",
+        "cat {~'',y}/x",
+        "cat {''~,y}/x",
+        "cat {\\~,y}/x",
+        "cat {,''}~/x",
+    ] {
+        let l = shell::lex(line, &mut m);
+        assert_eq!(
+            l.units[0].tilde,
+            vec![(TildeAt::Argv(1), TildeLit::Both)],
+            "{line}"
+        );
+    }
+    let l = shell::lex("cat ~''{a,b}", &mut m);
+    assert_eq!(l.units[0].tilde, vec![(TildeAt::Argv(1), TildeLit::Both)]);
+    for line in ["cat ~{a,b}/x", "cat {a,b}''/x"] {
+        let l = shell::lex(line, &mut m);
+        assert!(l.units[0].tilde.is_empty(), "{line}");
+    }
+    // only a branch that starts with the `~` reads it
+    let uses = r20_walk("cat {~'',/etc/y}/x");
+    assert_eq!(r20_paths(&uses, "~/x"), [p("/h/u/x"), p("/h/u/proj/~/x")]);
+    assert_eq!(r20_paths(&uses, "/etc/y/x"), [p("/etc/y/x")]);
+    // finding 4: a value split out of a word reads both ways
+    for (line, word) in [
+        ("dd if=~/x", "~/x"),
+        ("dd if=''~/x", "~/x"),
+        ("wc --files0-from=~/x", "~/x"),
+        ("grep -f~/x f", "~/x"),
+        ("sed -n 'w ~/x' f", "~/x"),
+    ] {
+        let uses = r20_walk(line);
+        assert_eq!(
+            r20_paths(&uses, word),
+            [p("/h/u/x"), p("/h/u/proj/~/x")],
+            "{line}"
+        );
+    }
+    // finding 3: the mark comes before the `$OLDPWD` / `$PWD` reading. A
+    // marked `~-` / `~+` leaves the cwd unknown, with `./~-` / `./~+` among
+    // its candidates (D-212, round 21: `~''-` too, which round 20 followed
+    // into `./~-` alone)
+    for (line, dir) in [
+        ("cd ~''- && cat a", "~-"),
+        ("cd ~''+ && cat a", "~+"),
+        ("cd ''~- && cat a", "~-"),
+        ("cd \\~+ && cat a", "~+"),
+    ] {
+        let uses = r20_walk(line);
+        let a = r20_paths(&uses, "a");
+        assert!(
+            a.contains(&p(&format!("/h/u/proj/{dir}/a"))),
+            "{line}: {a:?}"
+        );
+        assert!(a.contains(&p("/h/u/proj/a")), "{line}: {a:?}");
+    }
+}
+
+/// M1-52 round 21 (D-212; Neon round 20, findings 3 and 4): a value split
+/// out of a word keeps its literal reading on the brace branch that starts
+/// with the `~`, after brace expansion; on a line P1 read in full
+/// (`literal_tilde` off) `dev` adds no literal reading at all, for a marked
+/// word, a split value, a cluster suffix or a script token.
+#[test]
+fn m1_52_r21_split_braces_and_no_literal_reading_on_a_full_line() {
+    fn p(s: &str) -> std::path::PathBuf {
+        s.into()
+    }
+    for line in [
+        "grep --file={./y,~''/x} f",
+        "dd of={a/b,~''}/x",
+        "grep -f{a/,~''/}x f",
+    ] {
+        let uses = r20_walk(line);
+        assert_eq!(
+            r20_paths(&uses, "~/x"),
+            [p("/h/u/x"), p("/h/u/proj/~/x")],
+            "{line}"
+        );
+    }
+    for line in [
+        "sed 's|a| ~/x |g' f",
+        "ls -Ia/~/x",
+        "cat ''~/x",
+        "cat ~''/x",
+        "dd if=~/x",
+        "grep --file={./y,~''/x} f",
+    ] {
+        let uses = walk_uses(line, false);
+        assert_eq!(r20_paths(&uses, "~/x"), [p("/h/u/x")], "{line}");
+    }
+}
+
+/// Neon round 19, finding 5 (§8): `Unit::eff_marks` makes one allocation of
+/// exactly the marks it returns, charged before it is made (a `collect`
+/// from a `filter_map` grew geometrically past what was charged).
+#[test]
+fn m1_52_r20_eff_marks_allocate_exactly_what_they_charge() {
+    let mut line = String::from("find . -exec echo");
+    for _ in 0..513 {
+        line.push_str(" ~''");
+    }
+    line.push_str(" \\;");
+    let mut m = budget();
+    let l = shell::lex(&line, &mut m);
+    let u = &l.units[0];
+    assert_eq!(u.tilde.len(), 513);
+    let alloc0 = m.remaining_alloc_bytes();
+    let marks = u.eff_marks(&u.eff, &mut m);
+    assert_eq!(marks.len(), 513);
+    assert_eq!(marks.capacity(), marks.len());
+    assert!(
+        marks.capacity() * std::mem::size_of::<(usize, crate::policy::model::TildeLit)>()
+            <= alloc0 - m.remaining_alloc_bytes()
     );
 }

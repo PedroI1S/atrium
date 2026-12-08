@@ -283,6 +283,119 @@ fn lex_exact_tilde_rules() {
     }
 }
 
+/// M1-52 B1, §3: "`~` only as a word's first byte, followed by `/` or the
+/// end of the word". After quotes that produced no bytes (`''~/x`, `""~/x`)
+/// the `~` is not the word's first byte, and a tilde-prefix holding a quote
+/// or an escape (`~''/x`, `~""/x`, `~"/x"`, `~\/x`) is not expanded either:
+/// the word is the literal `~/x`, though the `~` lands unquoted at index 0
+/// of the cooked word.
+#[test]
+fn m1_52_b1_tilde_after_or_in_quotes_is_literal() {
+    // In the model: no Unread, and the word is literal.
+    for line in ["cat ''~/id_rsa", "cat \"\"~/id_rsa", "cat ''~", "cat ''~/*"] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(
+            unread_reasons(&out).is_empty(),
+            "{line}: {:?}",
+            out.outcomes
+        );
+        let w = &out.units[0].argv[1];
+        assert_eq!(w.literal_bytes()[0], b'~', "{line}");
+        assert_eq!(w.provenance()[0], ByteProvenance::Unquoted, "{line}");
+        assert!(!w.starts_with_unquoted_tilde(), "{line}");
+        assert!(w.has_literal_unquoted_tilde(), "{line}");
+    }
+    // Outside the model already (`UnsupportedTildeForm`), and literal too, so
+    // nothing reads them as `$HOME`.
+    for line in ["cat ~''/x", "cat ~\"\"/x", "cat ~\"/x\"", "cat ~\\/x"] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(
+            unread_reasons(&out)
+                .iter()
+                .any(|r| matches!(r, UnreadReason::UnsupportedTildeForm)),
+            "{line}: {:?}",
+            out.outcomes
+        );
+        let w = &out.units[0].argv[1];
+        assert_eq!(w.literal_bytes(), b"~/x", "{line}");
+        assert!(!w.starts_with_unquoted_tilde(), "{line}");
+        assert!(w.has_literal_unquoted_tilde(), "{line}");
+    }
+    // Unchanged: a plain leading `~` expands, and a quote after the first
+    // unquoted `/` doesn't touch the tilde-prefix.
+    for line in ["cat ~/x", "cat ~", "cat ~/'x'", "cat ~/\"x\""] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(
+            unread_reasons(&out).is_empty(),
+            "{line}: {:?}",
+            out.outcomes
+        );
+        let w = &out.units[0].argv[1];
+        assert!(w.starts_with_unquoted_tilde(), "{line}");
+        assert!(!w.has_literal_unquoted_tilde(), "{line}");
+    }
+    // A redirect target carries the reading too.
+    let mut budget = ComputeBudget::with_default_limits();
+    let out = lex_exact("cat x > ''~/out", 0, None, &mut budget).unwrap();
+    let target = out.units[0].redirects[0].target().expect("file redirect");
+    assert!(!target.starts_with_unquoted_tilde());
+    assert!(target.has_literal_unquoted_tilde());
+}
+
+/// M1-52 round 6, finding 2 (§3 as amended by D-176): a `~` may be
+/// tilde-expanded only right after an unquoted `=` or `:` in the raw text.
+/// After empty quotes (`=''~`, `=""~`, `:''~`) or a quoted `=` (`'of='~`,
+/// `"of="~`) no shell expands it: it is a literal byte inside the model (no
+/// Unread), and the word doesn't carry `eq_tilde`, so the value isn't read
+/// as `$HOME`. A raw `of=~/x` keeps its reading: Unread, with `eq_tilde`
+/// (the first unquoted `=` right before an unquoted `~`); a raw `:~` after
+/// a later `=` is Unread without `eq_tilde`.
+#[test]
+fn m1_52_r6_tilde_after_empty_quotes_or_a_quoted_eq_is_literal() {
+    let tilde_unread = |out: &LexExactOutput| {
+        unread_reasons(out)
+            .iter()
+            .any(|r| matches!(r, UnreadReason::UnquotedByteOutsideModel { byte: b'~' }))
+    };
+    for (line, value) in [
+        (
+            "wc --files0-from=''~/link",
+            b"--files0-from=~/link".as_slice(),
+        ),
+        ("wc --files0-from=\"\"~/link", b"--files0-from=~/link"),
+        ("wc '--files0-from='~/link", b"--files0-from=~/link"),
+        ("dd if=''~/link", b"if=~/link"),
+        ("dd 'if='~/link", b"if=~/link"),
+        ("dd of=''~/devlink", b"of=~/devlink"),
+        ("dd 'of='~/devlink", b"of=~/devlink"),
+        ("dd \"of=\"~/devlink", b"of=~/devlink"),
+        ("patch --output=''~/devlink", b"--output=~/devlink"),
+        ("echo P=a:''~/bin", b"P=a:~/bin"),
+    ] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(!tilde_unread(&out), "{line}: {:?}", out.outcomes);
+        let w = &out.units[0].argv[1];
+        assert_eq!(w.literal_bytes(), value, "{line}");
+        assert!(!w.eq_tilde(), "{line}");
+    }
+    for line in ["dd of=~/x", "wc --files0-from=~/x", "dd of=~"] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(tilde_unread(&out), "{line}: {:?}", out.outcomes);
+        assert!(out.units[0].argv[1].eq_tilde(), "{line}");
+    }
+    for line in ["echo P=a:~/bin", "dd of=a=~/x"] {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        assert!(tilde_unread(&out), "{line}: {:?}", out.outcomes);
+        assert!(!out.units[0].argv[1].eq_tilde(), "{line}");
+    }
+}
+
 #[test]
 fn lex_exact_quotes_escapes_and_provenance() {
     // Brief provenance check: `cat 'proj/key*'` vs `cat proj/key*`.
@@ -2767,4 +2880,162 @@ fn r9_max_bytes_beats_exhaustion_at_every_entry_point() {
         lex_exact(&exact, 0, None, &mut ComputeBudget::new(0, 0)),
         Err(PartOutcome::Exhausted(_))
     ));
+}
+
+/// M1-52 round 3 (finding 4's residual): the first word after a dropped
+/// parenthesis is marked `after_paren`, so P2 reads it as a command word;
+/// no other word is, a redirect in between doesn't take the mark, and a
+/// new unit starts unmarked.
+#[test]
+fn m1_52_r3_word_after_a_dropped_paren_is_marked() {
+    let marked = |line: &str| -> Vec<Vec<u8>> {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        out.units
+            .iter()
+            .flat_map(|u| u.argv.iter())
+            .filter(|w| w.after_paren())
+            .map(|w| w.literal_bytes().to_vec())
+            .collect()
+    };
+    let bytes = |ws: &[&str]| ws.iter().map(|w| w.as_bytes().to_vec()).collect::<Vec<_>>();
+    assert_eq!(
+        marked("f() $(printf 'c%s' d) sub; f"),
+        bytes(&["$", "printf", "sub"])
+    );
+    assert_eq!(
+        marked("case a in b) $(printf 'c%s' d) sub;; esac"),
+        bytes(&["$", "printf", "sub"])
+    );
+    assert_eq!(
+        marked("case a in a) 2>/dev/null cd sub;; esac"),
+        bytes(&["cd"])
+    );
+    assert_eq!(marked("(cat x); ls"), bytes(&["cat"]));
+    assert_eq!(marked("cat x; ls -l"), Vec::<Vec<u8>>::new());
+}
+
+/// M1-52 round 7 (D-205: "a unit inside a subshell, a command or process
+/// substitution, or arithmetic can't move this shell"): every word read
+/// inside dropped parentheses (`(…)`, `$(…)`, `<(…)`, `$((…))`) or unquoted
+/// backquotes is marked `in_subshell`, whatever unit it lands in, so P2
+/// never reads it as a unit that moves the cwd. The word that opens the
+/// substitution (`$`, the first backquoted word) and every word after the
+/// closing one aren't; nor is a word after a `case` arm's `)`, which opens
+/// nothing (the count never goes below zero), and `()` opens nothing.
+#[test]
+fn m1_52_r7_words_inside_parens_or_backquotes_are_marked() {
+    let inside = |line: &str| -> Vec<Vec<u8>> {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        out.units
+            .iter()
+            .flat_map(|u| u.argv.iter())
+            .filter(|w| w.in_subshell())
+            .map(|w| w.literal_bytes().to_vec())
+            .collect()
+    };
+    let bytes = |ws: &[&str]| ws.iter().map(|w| w.as_bytes().to_vec()).collect::<Vec<_>>();
+    let none = Vec::<Vec<u8>>::new();
+    assert_eq!(inside("(cd sub); cat x"), bytes(&["cd", "sub"]));
+    assert_eq!(
+        inside("echo $(pwd; cd sub; pwd); cat x"),
+        bytes(&["pwd", "cd", "sub", "pwd"])
+    );
+    assert_eq!(
+        inside("echo `pwd; cd sub; pwd`; cat x"),
+        bytes(&["cd", "sub", "pwd`"])
+    );
+    assert_eq!(inside("echo $(date) .; cat x"), bytes(&["date"]));
+    assert_eq!(inside("diff <(echo a) .; cat x"), bytes(&["echo", "a"]));
+    assert_eq!(inside("echo $((cd + 1)); cat x"), bytes(&["cd", "+", "1"]));
+    assert_eq!(inside("arr=(cd); cat x"), bytes(&["cd"]));
+    assert_eq!(inside("((x + 1)); cd sub"), bytes(&["x", "+", "1"]));
+    assert_eq!(inside("case a in a) cd sub;; esac; cat x"), none);
+    assert_eq!(inside("f() { cd sub; }; f; cat x"), none);
+    assert_eq!(inside("function f { cd sub; }; f; cat x"), none);
+    assert_eq!(inside("cd sub; cat x"), none);
+}
+
+/// M1-52 round 8, findings 1 and 2: `((` opens two levels and `))` closes
+/// two, so `((pwd); cd sub)` keeps its `cd` inside and `$(echo $(date))`
+/// leaves the later `cd sub` outside; a backquote in a redirect target
+/// toggles the backquote state like one in an argument.
+#[test]
+fn m1_52_r8_double_parens_and_backquoted_redirect_targets() {
+    let inside = |line: &str| -> Vec<Vec<u8>> {
+        let mut budget = ComputeBudget::with_default_limits();
+        let out = lex_exact(line, 0, None, &mut budget).unwrap();
+        out.units
+            .iter()
+            .flat_map(|u| u.argv.iter())
+            .filter(|w| w.in_subshell())
+            .map(|w| w.literal_bytes().to_vec())
+            .collect()
+    };
+    let bytes = |ws: &[&str]| ws.iter().map(|w| w.as_bytes().to_vec()).collect::<Vec<_>>();
+    assert_eq!(
+        inside("((pwd); cd sub); cat x"),
+        bytes(&["pwd", "cd", "sub"])
+    );
+    assert_eq!(
+        inside("echo $(echo $(date)); cd sub; cat x"),
+        bytes(&["echo", "$", "date"])
+    );
+    assert_eq!(
+        inside("(true && (true)); cd sub; cat x"),
+        bytes(&["true", "true"])
+    );
+    assert_eq!(
+        inside("true > `echo /dev/null; true`; cd sub; cat x"),
+        bytes(&["/dev/null", "true`"])
+    );
+}
+
+/// M1-52 round 20 (Neon round 19, findings 2 and 5), in the best-effort
+/// lexer: a brace word with quoting whose branch may start with a literal
+/// `~` is marked `Both`, and `reading_marks` makes one exact allocation,
+/// charged before it is made.
+#[test]
+fn m1_52_r20_best_effort_brace_marks_and_exact_reading_marks() {
+    use crate::policy::model::{TildeAt, TildeLit};
+    for line in [
+        "cat ~{,''}/x",
+        "cat {~'',y}/x",
+        "cat {''~,y}/x",
+        "cat {\\~,y}/x",
+        "cat {,''}~/x",
+    ] {
+        let mut b = ComputeBudget::with_default_limits();
+        let rec = lex_best_effort(&[line], &mut b).unwrap();
+        assert_eq!(
+            rec.units[0].tilde,
+            vec![(TildeAt::Argv(1), TildeLit::Both)],
+            "{line}"
+        );
+    }
+    let mut b = ComputeBudget::with_default_limits();
+    let rec = lex_best_effort(&["cat ~''{a,b}"], &mut b).unwrap();
+    // (D-212, round 21: a quoted tilde prefix reads home too)
+    assert_eq!(rec.units[0].tilde, vec![(TildeAt::Argv(1), TildeLit::Both)]);
+    for line in ["cat ~{a,b}/x", "cat {a,b}''/x"] {
+        let mut b = ComputeBudget::with_default_limits();
+        let rec = lex_best_effort(&[line], &mut b).unwrap();
+        assert!(rec.units[0].tilde.is_empty(), "{line}");
+    }
+    let argv: Vec<String> = std::iter::once("echo".to_string())
+        .chain((0..513).map(|_| "~".to_string()))
+        .collect();
+    let tilde: Vec<(TildeAt, TildeLit)> = (1..=513)
+        .map(|k| (TildeAt::Argv(k), TildeLit::Both))
+        .collect();
+    let mut b = ComputeBudget::with_default_limits();
+    let alloc0 = b.remaining_alloc_bytes();
+    let marks = best_effort::reading_marks(&argv, &tilde, &argv, &mut b).unwrap();
+    assert_eq!(marks.len(), 513);
+    assert_eq!(marks.capacity(), marks.len());
+    assert!(
+        marks.capacity() * std::mem::size_of::<(usize, TildeLit)>()
+            <= alloc0 - b.remaining_alloc_bytes()
+    );
 }

@@ -39,10 +39,62 @@ pub(crate) enum ByteProvenance {
 /// A shell word carrying its bytes and per-byte [`ByteProvenance`] (contract §3).
 ///
 /// Invariant: `bytes.len() == provenance.len()`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+///
+/// Equality and hashing cover the bytes, their provenance and
+/// `tilde_literal`, which say what the word is; `after_paren` says only
+/// where the lexer read it, so it is left out of both.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Word {
     bytes: Vec<u8>,
     provenance: Vec<ByteProvenance>,
+    /// The word's first byte is an unquoted `~` that the shell does NOT
+    /// tilde-expand (§3: "`~` only as a word's first byte, followed by `/` or
+    /// the end of the word"; M1-52 B1). Set by the lexer when quotes or
+    /// escapes that produced no bytes came before the `~` (`''~/x`,
+    /// `""~/x`), or when the tilde-prefix holds a quote or an escape
+    /// (`~''/x`, `~"/x"`): the cooked bytes and their provenance can't tell
+    /// those from `~/x`, so the word carries the lexer's reading.
+    tilde_literal: bool,
+    /// The lexer read this word right after a parenthesis it dropped from
+    /// the unit (`(`, `)`, `()`, `((`, `))`; §3 leaves them outside the
+    /// model). Such a word may be in command position although it isn't the
+    /// unit's first word: a function body (`f() $(…) sub`), a `case` arm
+    /// (`a) cd sub`). Outside the model (D-204): P2 never reads it as a
+    /// command that moves the cwd (D-205; M1-52 round 7).
+    after_paren: bool,
+    /// The lexer read this word inside parentheses it dropped (`(…)`,
+    /// `$(…)`, `<(…)`, `$((…))`) or inside unquoted backquotes: a unit whose
+    /// command word it is runs in a subshell, a substitution or arithmetic,
+    /// so it can't move this shell's cwd (D-205; M1-52 round 7). Left out of
+    /// equality and hashing, like `after_paren`: the lexer already makes
+    /// such a word's line Unread.
+    in_subshell: bool,
+    /// The word's first `=` was written unquoted and the very next thing in
+    /// the raw text is an unquoted `~` (`of=~/x`, `--opt=~/x`): only then
+    /// may the shell tilde-expand the value (§3 as amended, D-176). The
+    /// cooked bytes can't tell `of=~/x` from `of=''~/x` or `'of='~/x`, whose
+    /// `~` is literal, so the lexer records it (M1-52 round 6, finding 2).
+    /// Left out of equality and hashing, like `after_paren`: the lexer
+    /// already makes such a word's line Unread.
+    eq_tilde: bool,
+}
+
+impl PartialEq for Word {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && self.provenance == other.provenance
+            && self.tilde_literal == other.tilde_literal
+    }
+}
+
+impl Eq for Word {}
+
+impl std::hash::Hash for Word {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+        self.provenance.hash(state);
+        self.tilde_literal.hash(state);
+    }
 }
 
 impl Word {
@@ -51,19 +103,89 @@ impl Word {
         Self {
             bytes: Vec::new(),
             provenance: Vec::new(),
+            tilde_literal: false,
+            after_paren: false,
+            in_subshell: false,
+            eq_tilde: false,
         }
     }
 
     /// Creates a word from pre-built byte and provenance buffers if their
     /// lengths match.
     pub(crate) fn from_parts(bytes: Vec<u8>, provenance: Vec<ByteProvenance>) -> Option<Self> {
-        (bytes.len() == provenance.len()).then_some(Self { bytes, provenance })
+        (bytes.len() == provenance.len()).then_some(Self {
+            bytes,
+            provenance,
+            tilde_literal: false,
+            after_paren: false,
+            in_subshell: false,
+            eq_tilde: false,
+        })
     }
 
     /// Creates a word whose bytes are all marked [`ByteProvenance::Derived`].
     pub(crate) fn derived(bytes: Vec<u8>) -> Self {
         let provenance = vec![ByteProvenance::Derived; bytes.len()];
-        Self { bytes, provenance }
+        Self {
+            bytes,
+            provenance,
+            tilde_literal: false,
+            after_paren: false,
+            in_subshell: false,
+            eq_tilde: false,
+        }
+    }
+
+    /// Records whether the word's leading unquoted `~` is a literal byte
+    /// rather than a tilde expansion (see the field; M1-52 B1).
+    pub(crate) fn set_tilde_literal(&mut self, literal: bool) {
+        self.tilde_literal = literal;
+    }
+
+    /// Records that the lexer read this word right after a parenthesis it
+    /// dropped (see the field; M1-52 round 3).
+    pub(crate) fn set_after_paren(&mut self) {
+        self.after_paren = true;
+    }
+
+    /// The lexer read this word right after a parenthesis it dropped (see
+    /// the field; M1-52 round 3).
+    pub(crate) fn after_paren(&self) -> bool {
+        self.after_paren
+    }
+
+    /// Records that the lexer read this word inside dropped parentheses or
+    /// unquoted backquotes (see the field; M1-52 round 7).
+    pub(crate) fn set_in_subshell(&mut self) {
+        self.in_subshell = true;
+    }
+
+    /// The lexer read this word inside dropped parentheses or unquoted
+    /// backquotes (see the field; M1-52 round 7).
+    pub(crate) fn in_subshell(&self) -> bool {
+        self.in_subshell
+    }
+
+    /// Records that the word's first `=` was unquoted and directly followed
+    /// in the raw text by an unquoted `~` (see the field; M1-52 round 6).
+    pub(crate) fn set_eq_tilde(&mut self) {
+        self.eq_tilde = true;
+    }
+
+    /// The word's first `=` was unquoted and directly followed in the raw
+    /// text by an unquoted `~`, so the value after it may be
+    /// tilde-expanded (see the field; M1-52 round 6, finding 2).
+    pub(crate) fn eq_tilde(&self) -> bool {
+        self.eq_tilde
+    }
+
+    /// The word starts with an unquoted `~` that the shell takes literally
+    /// (`''~/x`, `~''/x`; M1-52 B1). A quoted or escaped leading `~` is
+    /// literal too, but its provenance already says so.
+    pub(crate) fn has_literal_unquoted_tilde(&self) -> bool {
+        self.tilde_literal
+            && self.bytes.first() == Some(&b'~')
+            && self.provenance.first() == Some(&ByteProvenance::Unquoted)
     }
 
     /// Appends one byte with its provenance.
@@ -121,10 +243,14 @@ impl Word {
             .all(|&p| p == ByteProvenance::Unquoted)
     }
 
-    /// Returns `true` iff the word starts with an unquoted `~` (contract §3).
+    /// Returns `true` iff the word starts with an unquoted `~` that the shell
+    /// tilde-expands (contract §3). A `~` the lexer read as literal
+    /// ([`Self::has_literal_unquoted_tilde`]: `''~/x`, `~''/x`) is not one,
+    /// whatever its cooked provenance says (M1-52 B1).
     pub(crate) fn starts_with_unquoted_tilde(&self) -> bool {
         self.bytes.first() == Some(&b'~')
             && self.provenance.first() == Some(&ByteProvenance::Unquoted)
+            && !self.tilde_literal
     }
 }
 
@@ -314,6 +440,58 @@ impl CommandUnit {
     }
 }
 
+/// Levels a [`UnitOrigin`] holds: the line, and one per nested `-c` script
+/// up to `MAX_DEPTH`.
+const ORIGIN_LEVELS: usize = crate::policy::limits::MAX_DEPTH as usize + 1;
+
+/// Where a command unit was written (M1-52 round 17): for each text on the
+/// way to it (the line, then each modeled `-c` script it is nested in), the
+/// byte offset of the first word of the unit that holds the next text, or,
+/// last, of the unit itself, with that text's length. The first word is the
+/// first word that is not part of a redirect, before any wrapper or
+/// assignment is removed. Two commands of one text can't start at the same
+/// byte, so equal origins name one command, whichever lexer read it. A
+/// fixed-size `Copy` value: making and comparing one allocates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) struct UnitOrigin {
+    len: u8,
+    at: [(u32, u32); ORIGIN_LEVELS],
+}
+
+impl UnitOrigin {
+    /// No text yet: a unit of the line itself is `ROOT.nest(offset, len)`.
+    pub(crate) const ROOT: Self = Self {
+        len: 0,
+        at: [(0, 0); ORIGIN_LEVELS],
+    };
+
+    /// The origin of a unit at byte `offset` of a text of `text_len` bytes
+    /// held by the unit `self` names (`ROOT` for the line). `None` past
+    /// `MAX_DEPTH` or past `u32`.
+    pub(crate) fn nest(self, offset: usize, text_len: usize) -> Option<Self> {
+        let i = usize::from(self.len);
+        let (Ok(o), Ok(l)) = (u32::try_from(offset), u32::try_from(text_len)) else {
+            return None;
+        };
+        let mut out = self;
+        *out.at.get_mut(i)? = (o, l);
+        out.len += 1;
+        Some(out)
+    }
+
+    /// `inner`, read in the text of the unit `self` names: `self`'s levels,
+    /// then `inner`'s. `None` past `MAX_DEPTH`.
+    pub(crate) fn join(self, inner: Self) -> Option<Self> {
+        let mut out = self;
+        for &(o, l) in &inner.at[..usize::from(inner.len)] {
+            let i = usize::from(out.len);
+            *out.at.get_mut(i)? = (o, l);
+            out.len += 1;
+        }
+        Some(out)
+    }
+}
+
 /// Result of exact lexing of one command text (contract §3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LexExactOutput {
@@ -341,6 +519,9 @@ pub(crate) struct ParsedCommandUnits {
     pub(crate) outcomes: Vec<PartResult>,
     /// Separate best-effort record for §2 hard-deny and §7 Deny-rule matching.
     pub(crate) best_effort: BestEffortRecord,
+    /// Per unit of `units`, by index: where it was written (M1-52 round
+    /// 17), `None` when the lexer can't say (no word, too deep).
+    pub(crate) origins: Vec<Option<UnitOrigin>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -354,6 +535,32 @@ pub(crate) enum BestEffortRedirectKind {
     Write,
     Dup,
 }
+
+/// Where a word with a literal `~` sits in its unit (M1-52 round 19): an
+/// argv word or a redirect target, by index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TildeAt {
+    Argv(usize),
+    Redirect(usize),
+}
+
+/// How the best-effort pass reads a word whose cooked text has a `~` with
+/// quoting or an escape near it (M1-52 round 19, D-209, D-212). The cooked
+/// text stays `~…`, as quote removal leaves it (an inner shell that reads it
+/// again expands it); only the word's own path reading takes this mark, and
+/// only on a call not read in full (D-212).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TildeLit {
+    /// `~''/x`, `~""/x`, `~\/x`, `''~/x`, `""~/x`, `\~/x`, a brace word with
+    /// a quote and a `~`: `./~…` at the unit's cwd as well as the home
+    /// reading. D-212 (round 21): readings only add, so there is no reading
+    /// that drops home (round 19's `Literal` is gone).
+    Both,
+}
+
+/// The marks of one unit's words, in the order they were read (argv and
+/// redirect indices ascending). Empty when no word has one.
+pub(crate) type TildeMarks = Vec<(TildeAt, TildeLit)>;
 
 /// One unit produced by the tolerant best-effort lexer (contract §2).
 ///
@@ -371,6 +578,14 @@ pub(crate) struct BestEffortUnit {
     pub(crate) piped: bool,
     pub(crate) depth: u8,
     pub(crate) derived: bool,
+    /// Where it was written (M1-52 round 17): `Some` only for a unit of the
+    /// line itself or of a `-c` script a shell unit of it runs, nested the
+    /// same way; `None` for every other derived unit (`eval`, `| sh`,
+    /// substitutions, here-doc bodies, `env -S`, `find -exec`, …).
+    pub(crate) origin: Option<UnitOrigin>,
+    /// The words of `raw_argv` and `redirects` with a literal `~` (M1-52
+    /// round 19), by index; empty when none has one.
+    pub(crate) tilde: TildeMarks,
 }
 
 /// Raw text and tolerant-lexer units for the best-effort pass (contract §2).
@@ -994,6 +1209,14 @@ pub(crate) struct Target {
     /// D-149). `None` when the target has no written form (for example a
     /// filesystem entry found by a walk).
     pub(crate) written: Option<Vec<u8>>,
+    /// For an established match of a shell glob: the word the shell puts in
+    /// the argv, as it spells it, not normalised (`.` and `..` kept): the
+    /// match relative to the cwd it was expanded at for a relative pattern,
+    /// the absolute match otherwise. A tool that splits the word at its
+    /// first `=` reads its value from this spelling (`dd of=sub/../*` gives
+    /// `of=sub/../devlink`; M1-52 round 11, finding 1). `None` for every
+    /// other target, the no-match fallback included.
+    pub(crate) spelled: Option<Vec<u8>>,
 }
 
 /// Result of expanding one shell glob against the filesystem (contract §5).
@@ -1015,6 +1238,21 @@ pub(crate) struct ResolvedCallPaths {
     pub(crate) targets: Vec<Target>,
     pub(crate) outcomes: Vec<PartResult>,
     pub(crate) multiply_linked_file: bool,
+    /// The working directory each command unit ran in, where P2 knew it:
+    /// `(unit, real (canonical) cwd, written cwd)` (§5; M1-52 B2). A unit
+    /// whose cwd is unknown has no entry. Later checks that resolve a part of
+    /// a unit's word (a `key=value` value) take the cwd from here.
+    pub(crate) unit_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)>,
+    /// For each unit whose cwd is unknown, the last cwd the model knew in
+    /// its scope (the cwd before the first unit that made it unknown), as
+    /// `(unit, real cwd, written cwd)`. The shell may still be there, so a
+    /// relative part is also resolved at it, and only a hard-deny hit found
+    /// there counts (D-206, amending D-201; M1-52 round 8).
+    pub(crate) unit_last_known_cwds: Vec<(UnitIndex, Vec<u8>, Vec<u8>)>,
+    /// The operand targets resolved at a unit's last known cwd (D-206).
+    /// They feed only `dev`'s hard-deny checks (`command_hooks`), never the
+    /// rules: a store hit or an Unread reason found there changes nothing.
+    pub(crate) last_known_targets: Vec<Target>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,6 +1901,7 @@ mod tests {
                 multiply_linked: false,
             },
             written: Some(b"/Users/alice/.config/google-chrome/Cookies".to_vec()),
+            spelled: None,
         };
 
         let without_written = Target {
@@ -1677,6 +1916,7 @@ mod tests {
                 multiply_linked: false,
             },
             written: None,
+            spelled: None,
         };
 
         assert_eq!(

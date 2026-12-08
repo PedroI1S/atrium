@@ -15,8 +15,8 @@ mod p2_tests;
 pub(crate) use resolver::FsResolver;
 
 use crate::policy::model::{
-    AccessMode, CommandUnit, ComputeBudget, DirEntry, Exhausted, FsCaps, GlobExpansion, LinkPolicy,
-    PartId, PartResult, PathMetadata, ProtectedSet, RecursiveRootResult, ResolveError,
+    AccessMode, CommandUnit, ComputeBudget, DirEntry, Exhausted, FoldRules, FsCaps, GlobExpansion,
+    LinkPolicy, PartId, PartResult, PathMetadata, ProtectedSet, RecursiveRootResult, ResolveError,
     ResolvedCallPaths, SearchFilter, Target, TargetOrigin, ToolEffects, Word,
 };
 
@@ -109,6 +109,32 @@ pub(crate) fn resolve_literal(
     resolve::resolve_literal_impl(raw, cwd, home, origin, access, resolver, caps, budget)
 }
 
+/// Resolves a [`Word`] as one literal path at a unit's working directory:
+/// `cwd` the real one, `written_cwd` its written spelling (§3, §5, D-147).
+/// A leading `~` the shell doesn't expand (quoted, or literal per the
+/// lexer) names an entry in the cwd; `.` and `..` components are followed
+/// as the filesystem resolves them. Used for the value of a `key=value`
+/// operand (M1-52 B2), cut from its word with its provenance.
+///
+/// **Owned by:** P2 · **Contract:** §3, §5, §8.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_word_target(
+    word: &Word,
+    cwd: &[u8],
+    written_cwd: &[u8],
+    home: &[u8],
+    origin: TargetOrigin,
+    access: AccessMode,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<Target, Exhausted> {
+    let mut target =
+        resolve::resolve_word_literal(word, cwd, home, origin, access, resolver, caps, budget)?;
+    target.written = resolve::word_spelling(word, written_cwd, home, budget)?;
+    Ok(target)
+}
+
 /// Expands an unquoted shell glob against `cwd` via `resolver`, separating
 /// intersection matches (`sh`/`bash`/`zsh` defaults) from dialect-variant-only
 /// matches (dot-matching, recursive `**`).
@@ -185,7 +211,52 @@ pub(crate) fn resolve_command_targets(
     budget: &mut ComputeBudget,
 ) -> Result<ResolvedCallPaths, Exhausted> {
     command::resolve_command_targets_impl(
-        units, effects, start_cwd, protected, resolver, caps, budget,
+        units, effects, false, false, start_cwd, protected, resolver, caps, budget,
+    )
+}
+
+/// D-218 (rev 4 §2, "A directory change always asks"): whether any of P1's
+/// `units` changes directory (`command::unit_changes_dir`), charged.
+///
+/// **Owned by:** P2 · **Contract:** §2, §8.
+pub(crate) fn units_change_dir(
+    units: &[CommandUnit],
+    folds: &FoldRules,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    // one look per unit (Neon round 24, finding 5)
+    budget.charge(units.len() as u64 + 1)?;
+    for u in units {
+        if command::unit_changes_dir(u, folds, budget)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`resolve_command_targets`] for a line of which P1 left part Unread
+/// (`p1_unread`: a subshell, a background job, a function body, a
+/// substitution…): a `cd` anywhere in it may not run in this shell as
+/// written, so none is followed and each makes the cwd unknown (§5, D-201;
+/// M1-52 round 2). `p1_parens`: P1 saw parentheses, where a function
+/// definition (`f()`, `f ( )`) may hide, so every word of a unit counts
+/// when deciding whether it may move the cwd (M1-52 round 3, finding 4).
+///
+/// **Owned by:** P2 · **Contract:** §5, §8.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_command_targets_with_unread(
+    units: &[CommandUnit],
+    effects: &[ToolEffects],
+    p1_unread: bool,
+    p1_parens: bool,
+    start_cwd: &[u8],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<ResolvedCallPaths, Exhausted> {
+    command::resolve_command_targets_impl(
+        units, effects, p1_unread, p1_parens, start_cwd, protected, resolver, caps, budget,
     )
 }
 

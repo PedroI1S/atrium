@@ -3371,13 +3371,6 @@ pub(crate) fn build_protected_set(
         }
     }
 
-    // 5. Atrium protected paths: write-only.
-    for d in &atrium_protected_paths {
-        for p in c.folded_spellings(d, true, caps, budget)? {
-            c.record_tree(&p, ListKind::WriteOnly, "atrium-self", caps, budget)?;
-        }
-    }
-
     // 6. Credential stores that ask (CR-12 + CR-17).
     let st = ListKind::Store;
     for &(f, family) in ASK_FILES {
@@ -3421,6 +3414,17 @@ pub(crate) fn build_protected_set(
                     c.record_root(&p, st, family, caps, budget)?;
                 }
             }
+        }
+    }
+
+    // 5, last: Atrium protected paths, write-only. Last because the
+    // daemon's folder (last in the daemon's list, M1-56) may be past the
+    // build's aggregate listing caps; a folder first listed after it would
+    // fail, and a store missing there would be an `AnyTarget` gap that
+    // leaves every call Unread (M1-52 round 23, D-217, from M1-56's review).
+    for d in &atrium_protected_paths {
+        for p in c.folded_spellings(d, true, caps, budget)? {
+            c.record_tree(&p, ListKind::WriteOnly, "atrium-self", caps, budget)?;
         }
     }
 

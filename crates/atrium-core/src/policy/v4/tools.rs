@@ -151,7 +151,15 @@ pub(super) fn slice_word_budgeted(
     b.extend_from_slice(bytes);
     let mut p = Vec::with_capacity(len);
     p.extend_from_slice(prov);
-    Ok(Word::from_parts(b, p).unwrap_or_default())
+    let mut out = Word::from_parts(b, p).unwrap_or_default();
+    // §3 (M1-52 B1): a `~` that was not the original word's first byte is a
+    // literal byte, and the whole word keeps the lexer's reading.
+    out.set_tilde_literal(if start == 0 {
+        word.has_literal_unquoted_tilde()
+    } else {
+        true
+    });
+    Ok(out)
 }
 
 /// Views `word` as UTF-8 after charging its byte length for the UTF-8 check.
@@ -583,7 +591,10 @@ fn classify_cd(
             && !tok[1..].starts_with(|c: char| c.is_ascii_digit())
         {
             budget.charge(tok.len() as u64)?;
-            if tok[1..].chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@')) {
+            // §3's intersection of `sh`, `bash` and `zsh`: only `-L` and
+            // `-P`. `-e` fails in `dash`, `zsh` and macOS's `sh`/`bash` 3.2,
+            // and `-@` in all of them (M1-52 round 1, finding 1).
+            if tok[1..].chars().all(|c| matches!(c, 'L' | 'P')) {
                 effects.roles[idx] = OperandRole::Flag;
                 effects.operand_access[idx] = AccessMode::Read;
             } else {
