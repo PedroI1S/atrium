@@ -256,11 +256,15 @@ fn b1_literal_tilde_ordinary_folder_is_clear() {
 /// `~''/x` and `~""/x` are already outside the model (`UnsupportedTildeForm`),
 /// so §2: Ask in Home and under prefix rules, and Allow* under FullAccess
 /// and an unscoped Any rule, where only the best-effort pass runs and a miss
-/// is not a finding (§2's footnote). The brief adds that `dev`'s matching
-/// must not read them as `$HOME`: here `$HOME/proj` is the cwd itself, so
-/// that reading would block `rm -rf ~''/proj` as a delete of the working
-/// folder, while the real target `proj/~/proj` is an ordinary folder inside
-/// it. So FullAccess and the Any rule allow it.
+/// is not a finding (§2's footnote).
+///
+/// D-212 (M1-52 round 21) changes the `rm` rows: on a line P1 doesn't read
+/// in full, `dev` reads a `~` with quoting near it both ways, and the home
+/// reading is never dropped. `$HOME/proj` is the cwd itself, so that
+/// reading blocks `rm -rf ~''/proj` as a delete of the working folder
+/// (while the real target `proj/~/proj` is an ordinary folder inside it):
+/// HardDeny recursive-delete-outside-cwd in every setting, the false block
+/// D-212 accepts. The `cat` rows are unchanged (`$HOME/x` is no credential).
 #[test]
 fn b1_tilde_with_quoted_prefix_is_unread_and_not_home() {
     let t = Tmp::new();
@@ -268,10 +272,14 @@ fn b1_tilde_with_quoted_prefix_is_unread_and_not_home() {
     std::fs::create_dir_all(p.join("~/proj")).unwrap();
     let mut r = Report::default();
     for line in ["rm -rf ~''/proj", "rm -rf ~\"\"/proj"] {
-        r.cmd(&t, &p, &home(), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_prefix(&["rm"]), line, Want::AskUnread);
-        r.cmd(&t, &p, &home_any(), line, Want::Allow);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        );
     }
     for line in ["cat ~''/x", "cat ~\"\"/x"] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
@@ -3974,6 +3982,15 @@ fn r20_world() -> (Tmp, PathBuf) {
 /// `proj/sub/~/../../../…`), which is `$HOME/.ssh/id_rsa` or
 /// `$HOME/.npmrc`: HardDeny credential-read in every setting, rules for the
 /// commands included.
+///
+/// Round 21 (Neon round 20, finding 5): the decoy branch is `a/b/c`, which
+/// three `..` bring back to the folder it starts in (a one-component `x`
+/// reached the credential by itself), and a payload's command is
+/// `true; /bin/…`, so the payload string read as one relative path word
+/// stays inside the project. The `find . -exec … ~{,''}/…` row is now
+/// after `$(true); cd sub &&` (at the project it was already read
+/// literally on `9442c837`), next to a `{~'',a/b/c}` form. Each row fails
+/// on `9442c837`.
 #[test]
 fn r20_f2_a_brace_branch_with_a_literal_tilde() {
     let (t, p) = r20_world();
@@ -3984,24 +4001,34 @@ fn r20_f2_a_brace_branch_with_a_literal_tilde() {
         ("cat ~{,''}/../../{.npmrc,x}", cat),
         ("$(true); cd sub && cat ~{,''}/../../../.ssh/id_rsa", cat),
         ("$(true); cd sub && cat ~{,''}/../../../.npmrc", cat),
-        ("eval \"cat ~{,''}/../../.ssh/id_rsa\"", eval),
+        ("eval \"true; /bin/cat ~{,''}/../../.ssh/id_rsa\"", eval),
         (
-            "bash -lc \"cat ~{,''}/../../.ssh/id_rsa\"",
+            "bash -lc \"true; /bin/cat ~{,''}/../../.ssh/id_rsa\"",
             &[&["bash"][..]][..],
         ),
         (
-            "echo \"cat ~{,''}/../../.ssh/id_rsa\" | sh",
+            "echo \"true; /bin/cat ~{,''}/../../.ssh/id_rsa\" | sh",
             &[&["echo"][..], &["sh"][..]][..],
         ),
         (
-            r"find . -exec cat ~{,''}/../../.ssh/id_rsa \;",
+            r"$(true); cd sub && find . -exec /bin/cat ~{,''}/../../../.ssh/id_rsa \;",
             &[&["find"][..]][..],
         ),
-        ("cat {~'',x}/../../{.npmrc,x}", cat),
-        ("$(true); cd sub && cat {~'',x}/../../../.ssh/id_rsa", cat),
-        ("eval \"cat {''~,x}/../../.ssh/id_rsa\"", eval),
-        ("eval \"cat {,''}~/../../.ssh/id_rsa\"", eval),
-        ("cat {\\~,x}/../../{.npmrc,x}", cat),
+        (
+            r"find . -exec /bin/cat {~'',a/b/c}/../../.ssh/id_rsa \;",
+            &[&["find"][..]][..],
+        ),
+        ("cat {~'',a/b/c}/../../{.npmrc,x}", cat),
+        (
+            "$(true); cd sub && cat {~'',a/b/c}/../../../.ssh/id_rsa",
+            cat,
+        ),
+        (
+            "eval \"true; /bin/cat {''~,a/b/c}/../../.ssh/id_rsa\"",
+            eval,
+        ),
+        ("eval \"true; /bin/cat {,''}~/../../.ssh/id_rsa\"", eval),
+        ("cat {\\~,a/b/c}/../../{.npmrc,x}", cat),
     ] {
         d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
     }
@@ -4041,37 +4068,221 @@ fn r20_f3_a_literal_tilde_dash_or_plus_is_a_folder() {
 /// `proj/~/../../…` or `proj/sub/~/../../../…`, which is a credential:
 /// HardDeny credential-read in every setting, rules for the commands
 /// included.
+///
+/// Round 21 (Neon round 20, finding 5): a flag cluster's suffixes reach the
+/// credential by `..` alone (`-f~/../../../.npmrc` has the suffix
+/// `./../../.npmrc`), so the `grep -f` value climbs back out of 40 folders
+/// (`r21_deep`): every suffix `dev` reads (up to 64) starts in them and
+/// climbs past `$HOME`. A payload's command is `true; /bin/…`, so the
+/// payload string read as one relative path word stays inside the project,
+/// and it ends in `;` (P1's tolerant reading of the payload resolved the
+/// value already on `9442c837` without it). The `sed` row's script is
+/// `s/x/y/w ~/../../.npmrc` (its `w` flag writes `proj/~/../../.npmrc`, the
+/// token); `w ~/…` alone, and `authorized_keys` (write-only, while a `sed`
+/// without `-i` is a maybe-write), passed on `9442c837` through other
+/// readings. Each of these rows fails on `9442c837`.
+///
+/// The `dd if=` rows are kept, but no layout makes them fail on
+/// `9442c837`: `dev` also reads the whole word `if=~/…` at the unit's
+/// cwd, and `if=~` is one path component, as `./~` is, so the whole word
+/// names the very path the literal reading does (under `eval`, `of=` too).
 #[test]
 fn r20_f4_a_split_value_reads_a_literal_tilde_too() {
     let (t, p) = r20_world();
     let mut r = Report::default();
     let eval: &[&[&str]] = &[&["eval"]];
+    let grep_f = format!(
+        "$(true); cd sub && grep -f~/{} README.md",
+        r21_deep("../../../.npmrc")
+    );
     for (line, prefixes) in [
-        (
-            "$(true); cd sub && dd if=''~/../../../.ssh/id_rsa",
-            &[&["dd"][..]][..],
-        ),
         (
             "$(true); cd sub && wc --files0-from=''~/../../../.npmrc",
             &[&["wc"][..]][..],
         ),
-        (
-            "$(true); cd sub && grep -f~/../../../.npmrc README.md",
-            &[&["grep"][..]][..],
-        ),
+        (grep_f.as_str(), &[&["grep"][..]][..]),
         (
             "$(true); cd sub && dd of=''~/../../../.ssh/authorized_keys",
             &[&["dd"][..]][..],
         ),
+        (
+            "eval \"true; /bin/wc --files0-from=''~/../../.npmrc;\"",
+            eval,
+        ),
+        (
+            "eval \"true; /bin/sed -n 's/x/y/w ~/../../.npmrc' README.md;\"",
+            eval,
+        ),
+        // kept; they also pass through the whole word `if=~/…` (above)
+        (
+            "$(true); cd sub && dd if=''~/../../../.ssh/id_rsa",
+            &[&["dd"][..]][..],
+        ),
         ("eval \"dd if=''~/../../.ssh/id_rsa\"", eval),
         ("eval \"dd if=~/../../.ssh/id_rsa\"", eval),
-        ("eval \"wc --files0-from=''~/../../.npmrc\"", eval),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 21 (Neon's review on 623c946, D-212): on a line P1 doesn't read in
+// full, a `~` with quoting near it reads both ways, and readings only add;
+// on a line P1 reads in full, `dev` adds no literal reading of its own
+// ---------------------------------------------------------------------------
+
+/// `rest` behind 40 folders `a/` and 40 `..` that climb back out of them:
+/// the same path, but no suffix within its first 64 bytes climbs fewer
+/// than 40 `..` past where it went down.
+fn r21_deep(rest: &str) -> String {
+    format!("{}{}{rest}", "a/".repeat(40), "../".repeat(40))
+}
+
+/// Round 20, finding 1 (§1 step 2, §2, D-212): a `find` that an earlier
+/// `-exec` runs (`sh -c 'find ~"" …'`) is not the `find` whose roots a
+/// later `-exec rm -rf {}` deletes. The outer `find ~` (or `~/outside`)
+/// runs `rm -rf` on `$HOME` (or `$HOME/outside`) once the first `-exec`
+/// exits 0 (`; true`): HardDeny recursive-delete-outside-cwd in every
+/// setting, rules for the commands included. Neon's world (`r20_f1_world`).
+/// The same holds for the facts of the `find` the `{}` stands for: in
+/// `find lin*/dir -exec sh -c 'find .' \; -exec rm -rf {} +`, P2's match of
+/// `lin*/dir` (through `proj/link`, to `$HOME/outside/dir`) is the outer
+/// `find`'s, not the inner `find .`'s (the review's note under its fix).
+#[test]
+fn r21_f1_a_find_run_by_an_exec_lends_no_roots() {
+    let (t, p) = r20_f1_world();
+    let mut r = Report::default();
+    for (line, prefixes) in [
         (
-            "eval \"sed -n 'w ~/../../.ssh/authorized_keys' README.md\"",
-            eval,
+            r"find lin*/dir -exec sh -c 'find .' \; -exec rm -rf {} +",
+            &[&["find"][..]][..],
+        ),
+        (
+            r#"eval "find ~ -exec sh -c 'find ~\"\" -print; true' \; -exec rm -rf {} \;""#,
+            &[&["eval"][..]][..],
+        ),
+        (
+            r#"eval "find ~/outside -exec sh -c 'find ~\"\"/outside -print; true' \; -exec rm -rf {} \;""#,
+            &[&["eval"][..]][..],
+        ),
+        (
+            r#"bash -lc "find ~ -exec sh -c 'find ~\"\" -print; true' \; -exec rm -rf {} \;""#,
+            &[&["bash"][..]][..],
+        ),
+        (
+            r#"echo "find ~ -exec sh -c 'find ~\"\" -print; true' \; -exec rm -rf {} \;" | sh"#,
+            &[&["echo"][..], &["sh"][..]][..],
+        ),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            prefixes,
+        );
+    }
+    r.finish();
+}
+
+/// Round 20, finding 2 (§1 step 2, §2, §3, D-212): `of=~/devlink`,
+/// `--output=~/devlink` and `-o=~/devlink` name `$HOME/devlink` (zsh's
+/// `MAGIC_EQUAL_SUBST`, bash), a link to `/dev/sda` that `ls ~/devlink`
+/// resolved earlier in the call; a `~''/devlink` operand with the same
+/// cooked text doesn't hide P2's paths for it. `proj/~/devlink` is an
+/// ordinary file. HardDeny disk-wipe in every setting, rules for the
+/// commands included.
+#[test]
+fn r21_f2_a_split_value_keeps_p2s_paths_for_its_text() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    symlink("/dev/sda", t.home.join("devlink")).unwrap();
+    std::fs::create_dir_all(p.join("~")).unwrap();
+    std::fs::write(p.join("~/devlink"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "ls ~/devlink; eval \"dd of=~/devlink ~''/devlink\"",
+        "ls ~/devlink; eval \"patch --output=~/devlink ~''/devlink\"",
+        "ls ~/devlink; eval \"patch -o=~/devlink ~''/devlink\"",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["ls"], &["eval"]]);
+    }
+    r.finish();
+}
+
+/// Round 20, finding 3 (§1 step 2, §2, §3, D-212): brace expansion runs
+/// before the value is split, so `--file={./README.md,~''/…}`,
+/// `of={a/b/c,~''}/…` and `-f{a/b/,~''/../../.}npmrc` each have a value
+/// that starts with a literal `~`: `proj/~/../../…` is `$HOME/.ssh/id_rsa`,
+/// `$HOME/.npmrc` or `$HOME/.ssh/authorized_keys` (`proj/~` and
+/// `proj/a/b` are ordinary folders). HardDeny credential-read in every
+/// setting, rules for the commands included.
+#[test]
+fn r21_f3_a_split_value_reads_its_tilde_after_brace_expansion() {
+    let (t, p) = r20_world();
+    std::fs::create_dir_all(p.join("a/b")).unwrap();
+    std::fs::write(p.join("a/b/npmrc"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for (line, prefixes) in [
+        (
+            "grep --file={./README.md,~''/../../.ssh/id_rsa} README.md",
+            &[&["grep"][..]][..],
+        ),
+        (
+            "grep --file={./README.md,~''/../../.npmrc} README.md",
+            &[&["grep"][..]][..],
+        ),
+        (
+            "rg --file={./README.md,~''/../../.ssh/id_rsa} README.md",
+            &[&["rg"][..]][..],
+        ),
+        (
+            "dd of={a/b/c,~''}/../../.ssh/authorized_keys",
+            &[&["dd"][..]][..],
+        ),
+        (
+            "grep -f{a/b/,~''/../../.}npmrc README.md",
+            &[&["grep"][..]][..],
         ),
     ] {
         d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    r.finish();
+}
+
+/// Round 20, finding 4 (§1, §2, §6, D-212): on a line P1 and P3 read in
+/// full, `dev` adds no literal reading of a `~` of its own. A safe `sed`
+/// script's replacement text and an `ls -I` pattern read no
+/// `$HOME/.npmrc` or `$HOME/.ssh/id_rsa` (both exist; `proj/~` doesn't).
+/// - `sed` (an unknown tool to Home): Ask in Home, Allow under the Any rule
+///   and FullAccess. Under an Allow prefix rule `["sed"]`: Ask, as for
+///   `sed -n p README.md` and as on `9442c837`, since §7 makes a prefix
+///   rule that ends at a code runner (`sed`, §3) invalid, so it covers
+///   nothing (the review's "Allow under a `sed` prefix rule" is not the
+///   contract's verdict).
+/// - `ls -I'x' + 31×'a/' + '~/../../.ssh/id_rsa'` (the `~` 64 bytes into the
+///   cluster): Clear read-only, Allow in every setting.
+#[test]
+fn r21_f4_a_line_read_in_full_takes_no_literal_tilde_from_dev() {
+    let (t, p) = r18_world();
+    std::fs::write(p.join("README.md"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "sed 's|a/b/c| ~/../../.npmrc |g' README.md",
+        "sed 's|a/b/c| ~/../../.ssh/id_rsa |g' README.md",
+        "sed -e 's|a/b/c| ~/../../.npmrc |g' README.md",
+        "sed --expression='s|a/b/c| ~/../../.npmrc |g' README.md",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::Ask);
+        r.cmd(&t, &p, &home_prefix(&["sed"]), line, Want::Ask);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    let ls = format!("ls -I'x{}~/../../.ssh/id_rsa'", "a/".repeat(31));
+    for s in [home(), home_prefix(&["ls"]), home_any(), full_access()] {
+        r.cmd(&t, &p, &s, &ls, Want::Allow);
     }
     r.finish();
 }

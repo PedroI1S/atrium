@@ -3016,10 +3016,8 @@ fn m1_52_r20_best_effort_brace_marks_and_exact_reading_marks() {
     }
     let mut b = ComputeBudget::with_default_limits();
     let rec = lex_best_effort(&["cat ~''{a,b}"], &mut b).unwrap();
-    assert_eq!(
-        rec.units[0].tilde,
-        vec![(TildeAt::Argv(1), TildeLit::Literal)]
-    );
+    // (D-212, round 21: a quoted tilde prefix reads home too)
+    assert_eq!(rec.units[0].tilde, vec![(TildeAt::Argv(1), TildeLit::Both)]);
     for line in ["cat ~{a,b}/x", "cat {a,b}''/x"] {
         let mut b = ComputeBudget::with_default_limits();
         let rec = lex_best_effort(&[line], &mut b).unwrap();
@@ -3029,7 +3027,7 @@ fn m1_52_r20_best_effort_brace_marks_and_exact_reading_marks() {
         .chain((0..513).map(|_| "~".to_string()))
         .collect();
     let tilde: Vec<(TildeAt, TildeLit)> = (1..=513)
-        .map(|k| (TildeAt::Argv(k), TildeLit::Literal))
+        .map(|k| (TildeAt::Argv(k), TildeLit::Both))
         .collect();
     let mut b = ComputeBudget::with_default_limits();
     let alloc0 = b.remaining_alloc_bytes();

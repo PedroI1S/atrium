@@ -27,7 +27,7 @@ use atrium_protocol::policy::HARD_DENY_DEFAULTS;
 use globset::GlobBuilder;
 
 use crate::policy::RedirectOp;
-use crate::policy::model::{ComputeBudget, FoldRules, ProtectedSet, TildeLit, UnitOrigin};
+use crate::policy::model::{ComputeBudget, FoldRules, ProtectedSet, TildeAt, UnitOrigin};
 use crate::policy::v4::paths::sensitive::{
     ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_FILES, BROWSER_ROOTS, CRED_FILES, CRED_TREES,
     SSH_PROBES, fold_path_listed,
@@ -136,6 +136,12 @@ pub(crate) struct Hooks<'f> {
     /// (`expand_glob`) before `in_trees` (review 4, finding 6). `None` runs
     /// the pass without it.
     pub(crate) expand: Option<&'f dyn GlobExpand>,
+    /// P1 read the line in full (D-209). D-212 (M1-52 round 21): there
+    /// `dev` adds no literal reading of a `~` of its own (P1/P2's exact
+    /// reading decides); on any other line it reads a `~` with quoting
+    /// near it both ways, and no lookup by text removes a reading or P2's
+    /// canonical paths for the text (`Ctx::literal`).
+    pub(crate) read_in_full: bool,
 }
 
 /// Expands an absolute shell glob, written unquoted, on the filesystem, as
@@ -946,12 +952,16 @@ fn resolve(word: &str, cwd: &Path, home: &Path, m: &mut ComputeBudget) -> PathBu
 }
 
 /// `dev`'s `analyze_with` for a command line (`ToolSubject::Command`, and
-/// each string of `ToolSubject::Unknown`), resolved lexically.
+/// each string of `ToolSubject::Unknown`), resolved lexically. `literal`:
+/// the line is not one P1 read in full, so `dev` also reads a `~` with
+/// quoting near it literally (D-212, `WalkOpts::literal_tilde`); otherwise
+/// its units keep no marks (`Unit::tilde`).
 pub(super) fn analyze_line(
     line: &str,
     start: &Path,
     home: &Path,
     s: &Sensitive,
+    literal: bool,
     m: &mut ComputeBudget,
 ) -> Analysis {
     let mut a = Analysis {
@@ -973,12 +983,30 @@ pub(super) fn analyze_line(
         a.overflow = true;
         return a;
     }
-    let walk: Walk = words::walk(&a.units, start, home, &resolve, WalkOpts::default(), m);
+    if !literal {
+        drop_marks(&mut a.units, m);
+    }
+    let opts = WalkOpts {
+        fixed_cwd: false,
+        literal_tilde: literal,
+    };
+    let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
     finish(a, walk, m)
 }
 
+/// D-212 (M1-52 round 21): on a line P1 read in full, `dev` adds no
+/// literal reading of a `~` of its own, so its units keep no marks (each
+/// cleared in place, one unit charged per unit).
+fn drop_marks(units: &mut [Unit], m: &mut ComputeBudget) {
+    for u in units {
+        let _ = spent(m, 1);
+        u.tilde.clear();
+    }
+}
+
 /// The same analysis over units given by the caller (P1's tolerant units,
-/// converted), with no raw text: see `WalkOpts::fixed_cwd`.
+/// converted), with no raw text: see `WalkOpts::fixed_cwd`. (On a line P1
+/// read in full the caller dropped the units' marks, D-212.)
 pub(super) fn analyze_units(
     units: Vec<Unit>,
     start: &Path,
@@ -995,7 +1023,12 @@ pub(super) fn analyze_units(
         return a;
     }
     a.fixed_cwd = true;
-    let opts = WalkOpts { fixed_cwd: true };
+    // (the fixed-cwd walk reads only a word's home reading: a literal `~`
+    // depends on the folder)
+    let opts = WalkOpts {
+        fixed_cwd: true,
+        literal_tilde: false,
+    };
     let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
     finish(a, walk, m)
 }
@@ -1167,12 +1200,17 @@ type Probes = Rc<Vec<(String, Option<&'static str>)>>;
 /// `glob_hit` answers by folded pattern, one slot per role.
 type GlobAnswers = HashMap<String, [Option<Reuse<Option<&'static str>>>; 3]>;
 
+/// A text's analyses from one starting folder, indexed by `literal`
+/// (`analyze_line`; D-212).
+type ByLiteral = [Option<Reuse<Rc<Analysis>>>; 2];
+
 /// Raw-text analyses indexed by the whole key, text then starting folder
-/// (review 6, finding 5), with how many are kept and the storage they
-/// took (what building them charged for allocation).
+/// (review 6, finding 5) then whether `dev` reads literal tildes (D-212),
+/// with how many are kept and the storage they took (what building them
+/// charged for allocation).
 #[derive(Default)]
 struct KeptAnalyses {
-    by_text: HashMap<String, HashMap<PathBuf, Reuse<Rc<Analysis>>>>,
+    by_text: HashMap<String, HashMap<PathBuf, ByLiteral>>,
     entries: usize,
     bytes: usize,
 }
@@ -1190,13 +1228,14 @@ const ANALYSES_BYTES: usize = 64 << 20;
 /// returned "too large" before its hard-deny list; rev 4's size caps are
 /// P1's, §1 step 1), and its unbounded-unknown flag. Kept in the core under
 /// its rule (P5 round 6, timing): the analysis is a pure function of the
-/// text, the starting folder, the home and the core (its unknown-word
-/// check).
+/// text, the starting folder, the home, the core (its unknown-word check)
+/// and `literal` (`analyze_line`; D-212), its key.
 pub(super) fn analyze_line_kept(
     line: &str,
     start: &Path,
     home: &Path,
     s: &Sensitive,
+    literal: bool,
     m: &mut ComputeBudget,
 ) -> Rc<Analysis> {
     let key = line.len() + start.as_os_str().len();
@@ -1212,12 +1251,12 @@ pub(super) fn analyze_line_kept(
         .by_text
         .get(line)
         .and_then(|by_start| by_start.get(start))
-        .cloned();
+        .and_then(|by_literal| by_literal[usize::from(literal)].clone());
     if let Some(a) = kept.and_then(|k| k.take(m)) {
         return a;
     }
     let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
-    let a = analyze_line(line, start, home, s, m);
+    let a = analyze_line(line, start, home, s, literal, m);
     let a = if a.overflow {
         Analysis {
             raw: a.raw,
@@ -1236,18 +1275,18 @@ pub(super) fn analyze_line_kept(
         if kept.entries >= ANALYSES || kept.bytes.saturating_add(alloc) > ANALYSES_BYTES {
             *kept = KeptAnalyses::default();
         }
-        let fresh = kept
+        let by_literal = kept
             .by_text
             .entry(line.to_owned())
             .or_default()
-            .insert(
-                start.to_path_buf(),
-                Reuse {
-                    value: a.clone(),
-                    units,
-                    alloc,
-                },
-            )
+            .entry(start.to_path_buf())
+            .or_default();
+        let fresh = by_literal[usize::from(literal)]
+            .replace(Reuse {
+                value: a.clone(),
+                units,
+                alloc,
+            })
             .is_none();
         if fresh {
             kept.entries += 1;
@@ -2618,58 +2657,47 @@ struct UnitFacts<'a> {
     /// words' established matches it also reads (round 10, finding 4:
     /// `find vic*/dir -exec rm -rf {} +`, `find . -exec shred dev* \;`).
     exec_find: Option<usize>,
-    /// `dev`'s own reading of a leading `~` (M1-52 round 19), by the text
-    /// of the unit's argv words and redirect targets: `(literal, home)`
-    /// (`own_tilde_readings`). Built once, only for a unit with a marked
-    /// word (`Unit::tilde`); `None` otherwise.
-    tilde: Option<OwnTildeMap>,
+    /// The texts of the unit's marked argv words and redirect targets
+    /// (`Unit::tilde`, M1-52 round 19): a leading `~` in them also reads
+    /// literally (`marked`). Built once, only for a unit with a marked word
+    /// (only on a line P1 didn't read in full, D-212); `None` otherwise.
+    /// A text in it only adds the literal reading (round 21).
+    marked: Option<HashSet<String>>,
 }
 
-/// `dev`'s own `(literal, home)` reading of a leading `~`, by word text
-/// (`UnitFacts::tilde`).
-type OwnTildeMap = HashMap<String, (bool, bool)>;
-
-/// `UnitFacts::tilde` for unit `x`: each text of its argv words and
-/// redirect targets, `literal` when one word with it is marked, `home` when
-/// one is unmarked or marked `Both`. `None` when no word is marked, or when
-/// the budget is spent (the caller stops); the scan, the copies and the
-/// table are charged first (§8).
-fn own_tilde_map(x: &Unit, m: &mut ComputeBudget) -> Result<Option<OwnTildeMap>, ()> {
+/// `UnitFacts::marked` for unit `x`. `Ok(None)` when no word is marked,
+/// `Err` when the budget is spent (the caller stops); the scan, the copies
+/// and the set are charged first (§8).
+fn marked_texts(x: &Unit, m: &mut ComputeBudget) -> Result<Option<HashSet<String>>, ()> {
     if x.tilde.is_empty() {
         return Ok(None);
     }
-    let n = x.seg.argv.len() + x.seg.redirects.len();
-    if spent(m, n + 2 * x.tilde.len() + 1) {
-        return Err(());
-    }
-    let bytes = strings_bytes(&x.seg.argv)
-        + x.seg
-            .redirects
-            .iter()
-            .map(|r| r.target.len() + std::mem::size_of::<String>())
-            .sum::<usize>();
-    let slot = std::mem::size_of::<(String, (bool, bool))>() + 16;
-    if spent(m, bytes.saturating_mul(2)) || spent_alloc(m, bytes + n.saturating_mul(2 * slot)) {
-        return Err(());
-    }
-    let mut map: OwnTildeMap = HashMap::with_capacity(n);
-    let mut read = |w: &str, lit: Option<TildeLit>| {
-        let e = map.entry(w.to_string()).or_insert((false, false));
-        match lit {
-            Some(TildeLit::Literal) => e.0 = true,
-            Some(TildeLit::Both) => *e = (true, true),
-            None => e.1 = true,
-        }
+    let text = |at: &TildeAt| match *at {
+        TildeAt::Argv(k) => x.seg.argv.get(k).map(String::as_str),
+        TildeAt::Redirect(k) => x.seg.redirects.get(k).map(|r| r.target.as_str()),
     };
-    let mut argv_marks = words::MarkCursor::new(&x.tilde, false);
-    for (k, w) in x.seg.argv.iter().enumerate() {
-        read(w, argv_marks.at(k));
+    if spent(m, x.tilde.len() + 1) {
+        return Err(());
     }
-    let mut redirect_marks = words::MarkCursor::new(&x.tilde, true);
-    for (k, r) in x.seg.redirects.iter().enumerate() {
-        read(&r.target, redirect_marks.at(k));
+    let bytes: usize = x
+        .tilde
+        .iter()
+        .filter_map(|(at, _)| text(at))
+        .map(str::len)
+        .sum();
+    let slot = std::mem::size_of::<String>() + 16;
+    if spent(m, bytes.saturating_mul(2))
+        || spent_alloc(m, bytes + x.tilde.len().saturating_mul(2 * slot))
+    {
+        return Err(());
     }
-    Ok(Some(map))
+    let mut set = HashSet::with_capacity(x.tilde.len());
+    for (at, _) in &x.tilde {
+        if let Some(w) = text(at) {
+            set.insert(w.to_string());
+        }
+    }
+    Ok(Some(set))
 }
 
 /// The exact model's word facts a `dev` unit reads (round 17): word `k` of
@@ -2759,10 +2787,15 @@ fn unit_facts<'a>(
         return None;
     }
     let mut out = Vec::with_capacity(units.len());
-    // the facts of the closest `find` so far, for the `-exec` units `dev`
-    // lists right after it (D-207)
-    let mut last_find: Option<&UnitPaths> = None;
-    let mut last_find_idx: Option<usize> = None;
+    // the closest `find` so far at each text level (its level, index and
+    // facts), for the `-exec` units `dev` lists after it (D-207). An exec
+    // unit reads the closest one at its own level or above: a `find` that
+    // an earlier `-exec` of the same `find` runs (`-exec sh -c 'find ~""'`)
+    // is lexed one level deeper, so it never stands for the `find` whose
+    // roots a later `-exec rm -rf {}` reads (round 21, Neon round 20,
+    // finding 1). Levels strictly rise along the stack, so it holds at most
+    // `MAX_DEPTH + 1` entries.
+    let mut finds: Vec<(u8, usize, Option<&UnitPaths>)> = vec![];
     for (idx, x) in units.iter().enumerate() {
         let first = x.eff.first().map(|f| base(f, m));
         let walks = recursive_reader(&x.eff, m) || tree_walker(&x.eff, m);
@@ -2809,16 +2842,28 @@ fn unit_facts<'a>(
                 }
             }
         };
+        if spent(m, finds.len() + 1) {
+            return None;
+        }
         let (exec_paths, exec_find) = if x.exec_roots.is_some() {
-            (last_find, last_find_idx)
+            finds
+                .iter()
+                .rev()
+                .find(|f| f.0 <= x.level)
+                .map_or((None, None), |&(_, j, p)| (p, Some(j)))
         } else {
             if first.as_deref() == Some("find") {
-                last_find = paths;
-                last_find_idx = Some(idx);
+                while finds.last().is_some_and(|f| f.0 >= x.level) {
+                    finds.pop();
+                }
+                if super::grow(&mut finds, m) {
+                    return None;
+                }
+                finds.push((x.level, idx, paths));
             }
             (None, None)
         };
-        let Ok(tilde) = own_tilde_map(x, m) else {
+        let Ok(marked) = marked_texts(x, m) else {
             return None;
         };
         out.push(UnitFacts {
@@ -2829,7 +2874,7 @@ fn unit_facts<'a>(
             exact,
             exec_paths,
             exec_find,
-            tilde,
+            marked,
         });
     }
     Some(out)
@@ -2870,9 +2915,9 @@ impl Hits {
 
 /// How a target string is read (round 20, Neon round 19, finding 1): by
 /// which unit's words, hooks and cwds, and with which reading of a leading
-/// `~`. A string that is not a word of that unit (a `find -exec` `{}` root,
-/// a value split out of a word) never takes the reading of another word
-/// with the same text.
+/// `~`. D-212 (round 21): on a line P1 didn't read in full, a lookup by
+/// text only adds (the home reading always stays, `tilde_readings`, and
+/// P2's canonical paths for the text are always read, `target_paths_of`).
 #[derive(Clone, Copy)]
 struct Target {
     /// The unit whose facts read the string.
@@ -2902,13 +2947,13 @@ impl Target {
 
     /// A value split out of a word of unit `i` (`of=`, `--flag=`, `-o=`):
     /// a `~` that is not the word's first byte may be literal to the shell,
-    /// so it reads both ways (`Both`), whatever another word with the same
-    /// text reads.
-    fn split(i: usize) -> Self {
+    /// so with `literal` (a line P1 didn't read in full, D-212) it reads
+    /// both ways; otherwise it reads home only, as on `dev`.
+    fn split(i: usize, literal: bool) -> Self {
         Self {
             unit: i,
             call_wide: true,
-            tilde: Some((true, true)),
+            tilde: Some((literal, true)),
             by_word: false,
         }
     }
@@ -2917,6 +2962,13 @@ impl Target {
 impl Ctx<'_> {
     fn home(&self) -> &Path {
         self.facts.home
+    }
+
+    /// D-212 (M1-52 round 21): the line is not one P1 read in full, so
+    /// `dev` reads a `~` with quoting near it both ways, and no lookup by
+    /// text removes a reading or P2's canonical paths for the text.
+    fn literal(&self) -> bool {
+        !self.facts.hooks.read_in_full
     }
 
     fn is_home_or_ancestor(&self, p: &Path, m: &mut ComputeBudget) -> bool {
@@ -3049,9 +3101,10 @@ impl Ctx<'_> {
     ///
     /// D-209 (round 19): the exact model's reading, which can remove the
     /// home one, holds only for the exact unit at the unit's origin (a line
-    /// P1 read in full). Elsewhere, and for a text no exact word has, it is
-    /// `dev`'s own reading (`own_tilde_readings`), plus any literal reading
-    /// a hook adds.
+    /// P1 read in full). Elsewhere the home reading always stays, and the
+    /// literal one is added by a hook, or (D-212, round 21: only on a line
+    /// P1 didn't read in full) by a marked word of the unit with this text
+    /// (`marked`): readings only add.
     fn tilde_readings(&self, i: usize, word: &str, m: &mut ComputeBudget) -> (bool, bool) {
         if !word.starts_with('~') {
             return (false, true);
@@ -3068,26 +3121,19 @@ impl Ctx<'_> {
         if any && self.units.get(i).is_some_and(|f| f.exact) {
             return (literal, home);
         }
-        let (own_literal, own_home) = self.own_tilde_readings(i, word, m);
-        (literal || own_literal, own_home)
+        (literal || self.marked(i, word, m), true)
     }
 
-    /// `dev`'s own reading of a leading `~` of `word` in unit `i` (M1-52
-    /// round 19, `Unit::tilde`): `(literal, home)`, over the unit's argv
-    /// words and redirect targets with this text. `literal`: one is marked
-    /// (`~''/x`, or `''~/x`), so it names `./~…`. `home`: one is unmarked or
-    /// marked `Both` (`''~/x`), or none has this text (a word brace
-    /// expansion made, a `find` root); only a text all of whose words are
-    /// marked `Literal` loses it. A lookup in the unit's table built once
-    /// (`UnitFacts::tilde`), its hashing charged first.
-    fn own_tilde_readings(&self, i: usize, word: &str, m: &mut ComputeBudget) -> (bool, bool) {
-        let Some(map) = self.units.get(i).and_then(|f| f.tilde.as_ref()) else {
-            return (false, true);
+    /// A marked argv word or redirect target of unit `i` has the text
+    /// `word` (M1-52 round 19, `Unit::tilde`; `~''/x`, `''~/x`), so a
+    /// leading `~` of it also names `./~…`. A lookup in the unit's set
+    /// built once (`UnitFacts::marked`), its hashing charged first. Never on
+    /// a line P1 read in full, whose units keep no marks (D-212).
+    fn marked(&self, i: usize, word: &str, m: &mut ComputeBudget) -> bool {
+        let Some(set) = self.units.get(i).and_then(|f| f.marked.as_ref()) else {
+            return false;
         };
-        if spent(m, word.len() + 1) {
-            return (false, true);
-        }
-        map.get(word).copied().unwrap_or((false, true))
+        !spent(m, word.len() + 1) && set.contains(word)
     }
 
     /// `word` (whose leading `~` is a literal byte) as a name in each of unit
@@ -3222,9 +3268,13 @@ impl Ctx<'_> {
         }
         // (the value of a `key=value` word is read by position, by the
         // checks that split one: `dd`'s `of=`, a writer's flag; round 11,
-        // findings 1 and 4)
+        // findings 1 and 4). D-212 (round 21, Neon round 20, finding 2): on
+        // a line P1 didn't read in full, a word of the unit with this text
+        // never hides P2's paths for it (`of=~/devlink` next to
+        // `~''/devlink`)
         let in_unit = !call_wide
             || (!t.by_word
+                && !self.literal()
                 && self
                     .a
                     .units
@@ -3343,7 +3393,8 @@ impl Ctx<'_> {
     /// hooks and cwds (its own mark among them), and with P2's canonical
     /// paths for its text over the call, never with the reading of an exec
     /// unit's word that has the same text (`find ~ -exec rm -rf ~'' {}`).
-    /// With no `find` unit: both readings of a leading `~`.
+    /// With no `find` unit: the home reading, and on a line P1 didn't read
+    /// in full the literal one too (D-212).
     fn exec_roots_blocked(&self, i: usize, roots: &[String], m: &mut ComputeBudget) -> bool {
         let find = self.units.get(i).and_then(|f| f.exec_find);
         let t = Target {
@@ -3352,7 +3403,7 @@ impl Ctx<'_> {
             tilde: if find.is_some() {
                 None
             } else {
-                Some((true, true))
+                Some((self.literal(), true))
             },
             by_word: true,
         };
@@ -3743,7 +3794,7 @@ impl Ctx<'_> {
                     }
                     if let Some(v) = w.strip_prefix("of=")
                         && seen_of.insert(v)
-                        && self.is_device_as(Target::split(i), v, m)
+                        && self.is_device_as(Target::split(i, self.literal()), v, m)
                     {
                         hits.push("disk-wipe", m);
                         break;
@@ -3953,7 +4004,9 @@ impl Ctx<'_> {
         // the value is split out of the word: its own reading of a `~`
         // (round 20, Neon round 19, finding 1)
         w.split_once('=').is_some_and(|(k, v)| {
-            k.len() > 1 && !v.is_empty() && self.is_device_as(Target::split(i), v, m)
+            k.len() > 1
+                && !v.is_empty()
+                && self.is_device_as(Target::split(i, self.literal()), v, m)
         })
     }
 

@@ -795,6 +795,9 @@ fn evaluate_command(
             budget,
         );
         hooks.expand = Some(&expander);
+        // D-212 (M1-52 round 21): `dev`'s own literal readings of a `~`
+        // only on a line P1 didn't read in full
+        hooks.read_in_full = read_in_full;
         if !budget.is_exhausted()
             && let Err(e) = dev::check_command(
                 &parsed.best_effort.raw_texts,

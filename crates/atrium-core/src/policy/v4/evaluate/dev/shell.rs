@@ -1393,15 +1393,15 @@ fn lex_depth_uncached(
         // Neon round 18, findings 1, 3–5): the cooked text stays `~…`, as
         // quote removal leaves it (so it still matches P2's facts by text,
         // and an inner shell reading it again expands it), and the word
-        // takes a mark its unit's path checks read. Only literal: a quoted
-        // or escaped tilde prefix. Literal as well as home: a `~` after
-        // quoting or quoted itself (`''~/x`, `\~/x`; finding 4), which only
-        // adds a reading. Not for a here-string, whose text is a body.
+        // takes a mark its unit's path checks read, on a line P1 doesn't
+        // read in full (D-212): literal as well as home, for a quoted or
+        // escaped tilde prefix (`~''/x`), and for a `~` after quoting or
+        // quoted itself (`''~/x`, `\~/x`; finding 4). It only adds a
+        // reading (round 21). Not for a here-string, whose text is a body.
         let lit = if matches!(pending, Some(Pending::HereString)) {
             None
-        } else if tilde_home && tilde_quoted {
-            Some(TildeLit::Literal)
-        } else if (!tilde_home && word.starts_with('~'))
+        } else if (tilde_home && tilde_quoted)
+            || (!tilde_home && word.starts_with('~'))
             || (saw_brace && has_quote && !spent(m, word.len()) && word.contains('~'))
         {
             // (round 20: a brace word whose branches may start with a

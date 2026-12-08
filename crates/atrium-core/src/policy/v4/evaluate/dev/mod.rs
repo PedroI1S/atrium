@@ -156,8 +156,9 @@ fn record(
 
 /// A P1 tolerant unit as one of `dev`'s units. P1's units carry no join,
 /// compound or text structure, so the walk reads them with
-/// `WalkOpts::fixed_cwd`.
-fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
+/// `WalkOpts::fixed_cwd`. Without `literal` (a line P1 read in full,
+/// D-212) the unit keeps no tilde marks.
+fn convert(u: &BestEffortUnit, literal: bool, m: &mut ComputeBudget) -> Option<shell::Unit> {
     let bytes = strings_bytes(&u.raw_argv)
         + strings_bytes(&u.effective_argv)
         + u.alt_argv.iter().map(|a| strings_bytes(a)).sum::<usize>()
@@ -166,7 +167,11 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
             .map(|(k, v)| k.len() + v.len() + 48)
             .sum::<usize>()
         + u.redirects.iter().map(|(_, t)| t.len() + 48).sum::<usize>()
-        + shell::tilde_bytes(&u.tilde)
+        + if literal {
+            shell::tilde_bytes(&u.tilde)
+        } else {
+            0
+        }
         + std::mem::size_of::<shell::Unit>();
     if spent_alloc(m, bytes) {
         return None;
@@ -212,7 +217,7 @@ fn convert(u: &BestEffortUnit, m: &mut ComputeBudget) -> Option<shell::Unit> {
         shell_union: false,
         alt: u.alt_argv.clone(),
         origin: u.origin,
-        tilde: u.tilde.clone(),
+        tilde: if literal { u.tilde.clone() } else { vec![] },
     })
 }
 
@@ -301,13 +306,16 @@ pub(super) fn check_command(
         search: None,
         hooks,
     };
+    // D-212 (M1-52 round 21): `dev` reads a `~` with quoting near it both
+    // ways only on a line P1 didn't read in full
+    let literal = !hooks.read_in_full;
     // the raw texts' analyses that ran to the end, for the P1 pass below
     let mut checked: Vec<std::rc::Rc<deny::Analysis>> = vec![];
     for line in lines {
         if m.is_exhausted() {
             break;
         }
-        let a = deny::analyze_line_kept(line, &start, &home, &s, m);
+        let a = deny::analyze_line_kept(line, &start, &home, &s, literal, m);
         // §2: "Exhausted asks everywhere, as on `dev` for … K9": `dev`'s
         // M1-18 K1 fail-closed reading of an unbounded unknown wrapper
         // (P5 round 4)
@@ -343,7 +351,7 @@ pub(super) fn check_command(
         let seen = RawUnits::of(&checked, m);
         let mut conv = Vec::with_capacity(units.len().min(shell::MAX_UNITS + 1));
         for u in units.iter().take(shell::MAX_UNITS + 1) {
-            match convert(u, m) {
+            match convert(u, literal, m) {
                 Some(c) => {
                     if !seen.covers(&c, m) {
                         conv.push(c);

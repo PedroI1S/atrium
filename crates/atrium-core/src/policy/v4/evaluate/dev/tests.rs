@@ -1038,19 +1038,20 @@ fn m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark() {
     use crate::policy::model::{TildeAt, TildeLit};
     // Neon round 18, findings 1, 3 and 5: the cooked word stays as quote
     // removal leaves it (`~/x`, not `./~/x`), and the literal reading is a
-    // mark on the word
+    // mark on the word. D-212 (round 21): every mark reads home too
+    // (`Both`), so a literal reading never removes the home one
     let mut m = budget();
     let l = shell::lex("rm -rf ~''/x", &mut m);
     let u = &l.units[0];
     assert_eq!(u.seg.argv, ["rm", "-rf", "~/x"]);
     assert_eq!(u.eff, ["rm", "-rf", "~/x"]);
-    assert_eq!(u.tilde, vec![(TildeAt::Argv(2), TildeLit::Literal)]);
+    assert_eq!(u.tilde, vec![(TildeAt::Argv(2), TildeLit::Both)]);
     for line in ["rm -rf ~\"\"/x", "rm -rf ~\\/x"] {
         let l = shell::lex(line, &mut m);
         assert_eq!(l.units[0].seg.argv, ["rm", "-rf", "~/x"], "{line}");
         assert_eq!(
             l.units[0].tilde,
-            vec![(TildeAt::Argv(2), TildeLit::Literal)],
+            vec![(TildeAt::Argv(2), TildeLit::Both)],
             "{line}"
         );
     }
@@ -1059,7 +1060,7 @@ fn m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark() {
     assert_eq!(l.units[0].seg.redirects[0].target, "~/x");
     assert_eq!(
         l.units[0].tilde,
-        vec![(TildeAt::Redirect(0), TildeLit::Literal)]
+        vec![(TildeAt::Redirect(0), TildeLit::Both)]
     );
     // finding 4: quoting before the `~` adds the literal reading
     for line in ["cat ''~/x", "cat \"\"~/x", "cat \\~/x"] {
@@ -1071,8 +1072,7 @@ fn m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark() {
             "{line}"
         );
     }
-    // finding 2: an unquoted `{` ends the tilde prefix, so the word is no
-    // `Literal` one; round 20 (Neon round 19, finding 2): with quoting in
+    // finding 2: an unquoted `{` ends the tilde prefix; round 20 (Neon round 19, finding 2): with quoting in
     // it, a branch may still start with a literal `~`, so it is `Both`
     for (line, word) in [
         ("rm -rf ~{,''}", "~{,}"),
@@ -1103,9 +1103,15 @@ fn m1_52_r19_a_literal_tilde_keeps_its_cooked_text_and_takes_a_mark() {
     assert_eq!(l.units[0].tilde.capacity(), 0);
 }
 
-/// `words::walk` over `line`, lexically, at `/h/u/proj` with home `/h/u`:
-/// each use's word and paths.
+/// `words::walk` over `line`, lexically, at `/h/u/proj` with home `/h/u`,
+/// on a line P1 didn't read in full (`literal_tilde`, D-212): each use's
+/// word and paths.
 fn r20_walk(line: &str) -> Vec<(String, Vec<std::path::PathBuf>)> {
+    walk_uses(line, true)
+}
+
+/// `r20_walk`, with `WalkOpts::literal_tilde` as given.
+fn walk_uses(line: &str, literal_tilde: bool) -> Vec<(String, Vec<std::path::PathBuf>)> {
     let mut m = budget();
     let l = shell::lex(line, &mut m);
     use std::path::Path;
@@ -1117,7 +1123,10 @@ fn r20_walk(line: &str) -> Vec<(String, Vec<std::path::PathBuf>)> {
         start,
         home,
         &resolve,
-        words::WalkOpts::default(),
+        words::WalkOpts {
+            fixed_cwd: false,
+            literal_tilde,
+        },
         &mut m,
     );
     w.uses.into_iter().map(|u| (u.word, u.paths)).collect()
@@ -1142,8 +1151,8 @@ fn m1_52_r20_brace_words_and_split_values_read_a_literal_tilde() {
     }
     let mut m = budget();
     // Neon round 19, finding 2: a brace word with quoting whose branch may
-    // start with a literal `~` is `Both`; a quoted tilde prefix before the
-    // `{` is still `Literal`; no quoting, no mark
+    // start with a literal `~` is `Both`, as is a quoted tilde prefix
+    // before the `{` (D-212, round 21); no quoting, no mark
     for line in [
         "cat ~{,''}/x",
         "cat {~'',y}/x",
@@ -1159,10 +1168,7 @@ fn m1_52_r20_brace_words_and_split_values_read_a_literal_tilde() {
         );
     }
     let l = shell::lex("cat ~''{a,b}", &mut m);
-    assert_eq!(
-        l.units[0].tilde,
-        vec![(TildeAt::Argv(1), TildeLit::Literal)]
-    );
+    assert_eq!(l.units[0].tilde, vec![(TildeAt::Argv(1), TildeLit::Both)]);
     for line in ["cat ~{a,b}/x", "cat {a,b}''/x"] {
         let l = shell::lex(line, &mut m);
         assert!(l.units[0].tilde.is_empty(), "{line}");
@@ -1187,17 +1193,15 @@ fn m1_52_r20_brace_words_and_split_values_read_a_literal_tilde() {
         );
     }
     // finding 3: the mark comes before the `$OLDPWD` / `$PWD` reading. A
-    // `Literal` `~-` / `~+` is a folder the `cd` moves into; a `Both` one
-    // leaves the cwd unknown, with `./~-` / `./~+` among its candidates
-    for (line, dir) in [("cd ~''- && cat a", "~-"), ("cd ~''+ && cat a", "~+")] {
-        let uses = r20_walk(line);
-        assert_eq!(
-            r20_paths(&uses, "a"),
-            [p(&format!("/h/u/proj/{dir}/a"))],
-            "{line}"
-        );
-    }
-    for (line, dir) in [("cd ''~- && cat a", "~-"), ("cd \\~+ && cat a", "~+")] {
+    // marked `~-` / `~+` leaves the cwd unknown, with `./~-` / `./~+` among
+    // its candidates (D-212, round 21: `~''-` too, which round 20 followed
+    // into `./~-` alone)
+    for (line, dir) in [
+        ("cd ~''- && cat a", "~-"),
+        ("cd ~''+ && cat a", "~+"),
+        ("cd ''~- && cat a", "~-"),
+        ("cd \\~+ && cat a", "~+"),
+    ] {
         let uses = r20_walk(line);
         let a = r20_paths(&uses, "a");
         assert!(
@@ -1205,6 +1209,41 @@ fn m1_52_r20_brace_words_and_split_values_read_a_literal_tilde() {
             "{line}: {a:?}"
         );
         assert!(a.contains(&p("/h/u/proj/a")), "{line}: {a:?}");
+    }
+}
+
+/// M1-52 round 21 (D-212; Neon round 20, findings 3 and 4): a value split
+/// out of a word keeps its literal reading on the brace branch that starts
+/// with the `~`, after brace expansion; on a line P1 read in full
+/// (`literal_tilde` off) `dev` adds no literal reading at all, for a marked
+/// word, a split value, a cluster suffix or a script token.
+#[test]
+fn m1_52_r21_split_braces_and_no_literal_reading_on_a_full_line() {
+    fn p(s: &str) -> std::path::PathBuf {
+        s.into()
+    }
+    for line in [
+        "grep --file={./y,~''/x} f",
+        "dd of={a/b,~''}/x",
+        "grep -f{a/,~''/}x f",
+    ] {
+        let uses = r20_walk(line);
+        assert_eq!(
+            r20_paths(&uses, "~/x"),
+            [p("/h/u/x"), p("/h/u/proj/~/x")],
+            "{line}"
+        );
+    }
+    for line in [
+        "sed 's|a| ~/x |g' f",
+        "ls -Ia/~/x",
+        "cat ''~/x",
+        "cat ~''/x",
+        "dd if=~/x",
+        "grep --file={./y,~''/x} f",
+    ] {
+        let uses = walk_uses(line, false);
+        assert_eq!(r20_paths(&uses, "~/x"), [p("/h/u/x")], "{line}");
     }
 }
 

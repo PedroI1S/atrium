@@ -544,17 +544,17 @@ pub(crate) enum TildeAt {
     Redirect(usize),
 }
 
-/// How the best-effort pass reads a word whose cooked text starts with a
-/// `~` the shell doesn't expand (M1-52 round 19, D-209). The cooked text
-/// stays `~…`, as quote removal leaves it (an inner shell that reads it
-/// again expands it); only the word's own path reading takes this mark.
+/// How the best-effort pass reads a word whose cooked text has a `~` with
+/// quoting or an escape near it (M1-52 round 19, D-209, D-212). The cooked
+/// text stays `~…`, as quote removal leaves it (an inner shell that reads it
+/// again expands it); only the word's own path reading takes this mark, and
+/// only on a line P1 doesn't read in full (D-212).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TildeLit {
-    /// A word-initial unquoted `~` whose tilde prefix holds a quote or an
-    /// escape (`~''/x`, `~""/x`, `~\/x`): only `./~…` at the unit's cwd.
-    Literal,
-    /// A `~` after quoting, or quoted itself (`''~/x`, `""~/x`, `\~/x`):
-    /// `./~…` at the unit's cwd as well as the home reading (only adds).
+    /// `~''/x`, `~""/x`, `~\/x`, `''~/x`, `""~/x`, `\~/x`, a brace word with
+    /// a quote and a `~`: `./~…` at the unit's cwd as well as the home
+    /// reading. D-212 (round 21): readings only add, so there is no reading
+    /// that drops home (round 19's `Literal` is gone).
     Both,
 }
 

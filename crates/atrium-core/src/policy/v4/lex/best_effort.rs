@@ -1216,11 +1216,13 @@ fn lex_one_text(
                     // (round 19, Neon round 18, findings 1, 3 and 4): the
                     // cooked text stays `~…`, and the word takes a mark
                     // (`BestEffortUnit::tilde`) that only its unit's path
-                    // checks read. Only literal: a quoted or escaped tilde
-                    // prefix; literal as well as home: a `~` after quoting
-                    // or quoted itself (`''~/x`, `\~/x`). Not for an
-                    // assignment or a here-string, whose text is a body.
-                    // (the scan for a `~` charged first)
+                    // checks read, on a line P1 doesn't read in full
+                    // (D-212): literal as well as home, for a quoted or
+                    // escaped tilde prefix (`~''/x`) and for a `~` after
+                    // quoting or quoted itself (`''~/x`, `\~/x`); it only
+                    // adds a reading (round 21). Not for an assignment or a
+                    // here-string, whose text is a body. (the scan for a
+                    // `~` charged first)
                     let brace_tilde = if saw_brace && has_quote {
                         budget.charge(word.s.len() as u64).map_err(ex)?;
                         word.s.contains('~')
@@ -1230,9 +1232,10 @@ fn lex_one_text(
                     let lit =
                         if assign_eq.is_some() || matches!(pending, Some(BePending::HereString)) {
                             None
-                        } else if tilde_home && tilde_quoted {
-                            Some(TildeLit::Literal)
-                        } else if (!tilde_home && word.s.starts_with('~')) || brace_tilde {
+                        } else if (tilde_home && tilde_quoted)
+                            || (!tilde_home && word.s.starts_with('~'))
+                            || brace_tilde
+                        {
                             // (round 20: a brace word whose branches may
                             // start with a literal `~`; never on a line P1
                             // read in full, where an unquoted `{` is Unread)

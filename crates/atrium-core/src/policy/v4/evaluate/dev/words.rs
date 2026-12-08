@@ -95,6 +95,13 @@ pub(super) struct WalkOpts {
     /// did, checks the rest. Without this, a lost `&&` would resolve
     /// `cd proj && cat .npmrc`'s `.npmrc` in home (review 2, finding 2c).
     pub(super) fixed_cwd: bool,
+    /// D-212 (M1-52 round 21): the line is not one P1 read in full, so a
+    /// `~` with quoting near it (a word's mark, `Unit::tilde`) and a `~`
+    /// that starts a value split out of a word also read as `./~…` at the
+    /// unit's cwd, next to the home reading. On a line P1 read in full the
+    /// units carry no marks and this is `false`: `dev` adds no literal
+    /// reading of its own there.
+    pub(super) literal_tilde: bool,
 }
 
 pub(super) const MAX_USES: usize = 4096;
@@ -603,7 +610,15 @@ fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
 type PathWord = (String, Role, Src, Option<TildeLit>);
 
 /// Words that name paths, in the order the gate and the engine both use.
-fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<PathWord> {
+/// With `literal` (D-212: a line P1 didn't read in full), a word or value
+/// that may hold a literal `~` keeps its mark on each brace branch that
+/// starts with a `~`; otherwise no word has one.
+fn words_of(
+    unit: &Unit,
+    literal: bool,
+    overflow: &mut bool,
+    m: &mut ComputeBudget,
+) -> Vec<PathWord> {
     let mut out = vec![];
     for (w, role, src, tilde) in raw_words_of(unit, m) {
         match brace_expand(&w, m) {
@@ -612,9 +627,11 @@ fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<Path
                     if super::grow(&mut out, m) {
                         return out;
                     }
-                    // only a branch that starts with the `~` reads it
-                    // (round 20: `{~'',/etc/passwd}`)
-                    let tilde = tilde.filter(|_| e.starts_with('~'));
+                    // only a branch that starts with the `~` reads it,
+                    // after brace expansion (round 20: `{~'',/etc/passwd}`;
+                    // round 21, Neon round 20, finding 3: a split value
+                    // `{./README.md,~''/…}`)
+                    let tilde = tilde.filter(|_| literal && e.starts_with('~'));
                     out.push((e, role, src, tilde));
                 }
             }
@@ -635,9 +652,9 @@ fn words_of(unit: &Unit, overflow: &mut bool, m: &mut ComputeBudget) -> Vec<Path
 
 /// One resolution of `word` per directory of `cands`, as written (a leading
 /// `~` read as home); for a word with a literal `~` (M1-52 round 19), also
-/// `./word` in each, which a `Literal` word has alone. Either way path
-/// `n < cands.len()` is `cands[n]`'s (a `Both` word's literal paths come
-/// after). The literal name and the list's growth are charged first.
+/// `./word` in each, after them (D-212: readings only add). Path
+/// `n < cands.len()` is `cands[n]`'s. The literal name and the list's
+/// growth are charged first.
 fn resolutions(
     word: &str,
     tilde: Option<TildeLit>,
@@ -648,11 +665,7 @@ fn resolutions(
 ) -> Vec<PathBuf> {
     // only a word that starts with the `~` reads it (round 20)
     let tilde = tilde.filter(|_| word.starts_with('~'));
-    let mut paths: Vec<PathBuf> = if tilde == Some(TildeLit::Literal) {
-        vec![]
-    } else {
-        cands.iter().map(|c| resolve(word, c, home, m)).collect()
-    };
+    let mut paths: Vec<PathBuf> = cands.iter().map(|c| resolve(word, c, home, m)).collect();
     if tilde.is_some() {
         if spent_alloc(m, word.len() + 2 + std::mem::size_of_val(cands)) {
             return paths;
@@ -677,10 +690,10 @@ fn push_script_tokens(script: &str, role: Role, out: &mut Vec<PathWord>, m: &mut
             if super::grow(out, m) {
                 return;
             }
-            // a `~` inside a script is no word's first byte, so the shell
-            // reading the script may take it literally (round 20)
-            let tilde = t.starts_with('~').then_some(TildeLit::Both);
-            out.push((own(t, m), role, Src::Other, tilde));
+            // a `~` inside a script is no word's first byte, so the tool
+            // reading the script may take it literally (round 20; read so
+            // only on a line P1 didn't read in full, `words_of`)
+            out.push((own(t, m), role, Src::Other, split_tilde(t, m)));
         }
     }
 }
@@ -688,14 +701,14 @@ fn push_script_tokens(script: &str, role: Role, out: &mut Vec<PathWord>, m: &mut
 /// The marks of a unit (`Unit::tilde`, ascending) at its argv words or at
 /// its redirect targets, read in order: `at(idx)` for ascending `idx` gives
 /// the mark there, each mark passed once (round 19).
-pub(super) struct MarkCursor<'t> {
+struct MarkCursor<'t> {
     marks: &'t [(TildeAt, TildeLit)],
     pos: usize,
     redirects: bool,
 }
 
 impl<'t> MarkCursor<'t> {
-    pub(super) fn new(marks: &'t [(TildeAt, TildeLit)], redirects: bool) -> Self {
+    fn new(marks: &'t [(TildeAt, TildeLit)], redirects: bool) -> Self {
         Self {
             marks,
             pos: 0,
@@ -703,7 +716,7 @@ impl<'t> MarkCursor<'t> {
         }
     }
 
-    pub(super) fn at(&mut self, idx: usize) -> Option<TildeLit> {
+    fn at(&mut self, idx: usize) -> Option<TildeLit> {
         while let Some(&(at, lit)) = self.marks.get(self.pos) {
             let k = match (at, self.redirects) {
                 (TildeAt::Argv(k), false) | (TildeAt::Redirect(k), true) => k,
@@ -724,14 +737,17 @@ impl<'t> MarkCursor<'t> {
     }
 }
 
-/// `dev`'s reading of a `~` that starts a value split out of a word
-/// (`key=value`, `--flag=value`, a flag cluster's suffix, an assignment's
-/// value; round 20, Neon round 19, finding 4): it is not the word's first
-/// byte, so a shell may take it literally (bash and dash after `if=`; any
-/// shell when it was quoted), and `dev` reads it both ways (`Both`: home,
-/// and `./~…`), which only adds.
-fn split_tilde(v: &str) -> Option<TildeLit> {
-    v.starts_with('~').then_some(TildeLit::Both)
+/// `dev`'s reading of a `~` in a value split out of a word (`key=value`,
+/// `--flag=value`, a flag cluster's suffix, an assignment's value, a
+/// `sed`/`awk` token; round 20, Neon round 19, finding 4): it is not the
+/// word's first byte, so a shell may take it literally (bash and dash after
+/// `if=`; any shell when it was quoted), and `dev` reads it both ways
+/// (`Both`: home, and `./~…`), which only adds. Any `~` in the value marks
+/// it: `words_of` keeps the mark only on a brace branch that starts with
+/// the `~`, after brace expansion (round 21, Neon round 20, finding 3:
+/// `--file={./README.md,~''/…}`). The scan is charged first.
+fn split_tilde(v: &str, m: &mut ComputeBudget) -> Option<TildeLit> {
+    (!spent(m, v.len()) && v.contains('~')).then_some(TildeLit::Both)
 }
 
 fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
@@ -746,7 +762,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(v, m), Role::Read, Src::Other, split_tilde(v)));
+        out.push((own(v, m), Role::Read, Src::Other, split_tilde(v, m)));
     }
     let role = if is_known_writer(&unit.eff, m) {
         Role::Write
@@ -781,7 +797,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), role, Src::FromArgv(idx), split_tilde(v)));
+                out.push((own(v, m), role, Src::FromArgv(idx), split_tilde(v, m)));
                 if script_cmd {
                     push_script_tokens(v, role, &mut out, m);
                 }
@@ -811,7 +827,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                         rest.to_string(),
                         role,
                         Src::FromArgv(idx),
-                        split_tilde(rest),
+                        split_tilde(rest, m),
                     ));
                     if script_cmd {
                         push_script_tokens(rest, role, &mut out, m);
@@ -834,7 +850,7 @@ fn raw_words_of(unit: &Unit, m: &mut ComputeBudget) -> Vec<PathWord> {
                 if super::grow(&mut out, m) {
                     return out;
                 }
-                out.push((own(v, m), r, Src::FromArgv(idx), split_tilde(v)));
+                out.push((own(v, m), r, Src::FromArgv(idx), split_tilde(v, m)));
             }
         }
     }
@@ -946,15 +962,14 @@ fn cd_effect(
         // other; only the home reading of `~-` / `~+` is `$OLDPWD` / `$PWD`
         let lit = lit.filter(|_| a.starts_with('~'));
         let stack = a.starts_with("~+") || a.starts_with("~-") || stack_form(a);
-        let home_reading = lit != Some(TildeLit::Literal) && !stack;
+        let home_reading = !stack;
         if stack && lit.is_none() {
             return None;
         }
         let unreadable = |w: &str| has_unknown_var(w) || w.contains(['*', '?', '[']);
-        // a literal `~` (round 19) is `./~…` in each directory: alone for
-        // a `Literal` word, after the home reading for a `Both` one. The
-        // list is allocated once, its slots charged first (round 20,
-        // finding 5)
+        // a literal `~` (round 19) is `./~…` in each directory, after the
+        // home reading (D-212: readings only add). The list is allocated
+        // once, its slots charged first (round 20, finding 5)
         let expanded = if home_reading {
             let e = expand_home(a, home, start, m);
             if unreadable(&e) {
@@ -962,7 +977,9 @@ fn cd_effect(
             }
             Some(e)
         } else {
-            if unreadable(a) {
+            // the scans, charged first (round 21, Neon round 20, finding 6:
+            // a later operand of `cd OLD NEW` was not charged before)
+            if spent(m, a.len().saturating_mul(3)) || unreadable(a) {
                 return None;
             }
             None
@@ -997,10 +1014,10 @@ fn cd_effect(
                 out.push(resolve(&rel, c, home, m));
             }
         }
-        // a `Both` `~-` / `~+`: the home reading names no folder the line
+        // a marked `~-` / `~+`: the home reading names no folder the line
         // does, so the `cd` can't be followed (the literal one is still a
         // candidate)
-        Some((out, stack && lit == Some(TildeLit::Both)))
+        Some((out, stack))
     };
     let targets: Option<Vec<PathBuf>> = match args.as_slice() {
         [] if name == "pushd" => None,
@@ -1257,10 +1274,10 @@ pub(super) fn walk(
                 return w;
             }
             w.unit_cwd.push(CwdState::Known(vec![start.to_path_buf()]));
-            for (word, role, src, tilde) in words_of(unit, &mut w.overflow, m) {
+            for (word, role, src, _) in words_of(unit, opts.literal_tilde, &mut w.overflow, m) {
                 // a literal `~` names `./~…`, which depends on the folder
-                // (round 19); a `Both` word keeps its home reading here
-                if tilde == Some(TildeLit::Literal) || !fixed_cwd_word(&word, home, start, m) {
+                // (round 19): only the home reading is read here
+                if !fixed_cwd_word(&word, home, start, m) {
                     continue;
                 }
                 let paths = vec![resolve(&word, start, home, m)];
@@ -1428,7 +1445,7 @@ pub(super) fn walk(
         } else {
             CwdState::Known(c)
         });
-        for (word, role, src, tilde) in words_of(unit, &mut w.overflow, m) {
+        for (word, role, src, tilde) in words_of(unit, opts.literal_tilde, &mut w.overflow, m) {
             let paths = resolutions(&word, tilde, &lv.cands, home, resolve, m);
             w.total += paths.len();
             if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
