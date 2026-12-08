@@ -1466,3 +1466,10 @@ D-120 (task gate at 100%) and every other rule stand. Also: `scripts/handoff` fa
 - **D-120 exception:** M1-52 merges at `110e413` with these findings open. Pedro's go ("just finish after it, i want it closed, the m1") was for a clean approval; this merge is rodrigo's decision as driver.
 - **Follow-up, a task after M1:** Neon's four small fixes from round 25 (no `CAP` on `-…C…` clusters and a `--chdir`/`--c` window for `-S` payloads; join `\<newline>` in the scan; apply the D-219 token check to every unit `dev`'s lexer produces, `seg.argv` and `eff`; fold U+017F), together with the earlier follow-ups: the Unread lines without a directory change from round 24's handoff (`cat $PWD/sshl/id_rsa`, `eval 'rm -rf olink/d*'`), D-208 and D-210.
 - Pedro confirms D-218/D-219/D-220 at the M1 gate sign-off (they change the contract's promise for Any/FullAccess on directory changes).
+
+## D-221 — 2026-12-08 — rodrigo: go for M1-57, M1-58 and the M2 stage 1 contract, while M1's gate waits for Pedro
+**Decided by rodrigo (driver).** M1's remaining gate items are Pedro's (macOS). On rodrigo's machine `dev` @ `000bb17` passes `app/scripts/m1_demo.py` 27/27 (Linux, WSLg). Go, in parallel (D-211 limits):
+- **M1-57 policy follow-ups** (D-220's list: Neon round 25's four fixes, round 24's Unread lines without a directory change, D-208's linear deep-`cd` cost, D-210's `grep '~/.npmrc' f` false block). Opus worker, Neon review.
+- **M1-58 Rust 1.100** (D-215): the adapters' tests find their fake CLIs under cargo 1.100's layout, and the new clippy lint. Codex (GPT-6.1 Sol) worker, cross-provider review. The pin moves only when the driver says so.
+- **M2 stage 1 contract** (PLAN §5, D-195): drafted by an Opus orchestrator subagent, reviewed by Codex; frozen only after rodrigo approves (and Pedro confirms security defaults, as for rev 4).
+Branches merge into `dev` only with the driver's ok; nothing changes M1's gate scope.
