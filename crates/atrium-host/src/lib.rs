@@ -10,10 +10,20 @@
 //!   `PATH` at startup; with the `test-support` feature, a child's signal
 //!   dispositions for other crates' tests).
 
+//!
+//! M2 stage 1 (contract `m2-stage1.md` §3.5): [`pty`] (terminals), and new
+//! items in [`supervise`] (process records, cancellation) and [`peer`] (the
+//! app checks its daemon). Their bodies are M2S1-04's and M2S1-09's.
+
 pub mod lifecycle;
 pub mod peer;
 pub mod process;
+pub mod pty;
 pub mod supervise;
+
+/// The same alias as `atrium_agents::BoxFuture`, which this crate can't
+/// depend on (M2 stage 1 contract §2).
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 pub(crate) fn current_euid() -> u32 {
     // SAFETY: `geteuid` takes no arguments, has no preconditions, and is

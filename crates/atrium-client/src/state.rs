@@ -532,6 +532,19 @@ impl State {
             ServerMessage::Welcome { .. } | ServerMessage::Incompatible { .. } => {
                 return Err("a handshake message after the handshake".into());
             }
+            // M2 stage 1: routed by M2S1-09. Not subscribed to before then.
+            ServerMessage::WorkspaceUpdated { .. }
+            | ServerMessage::WorkspaceRemoved { .. }
+            | ServerMessage::WorktreeUpdated { .. }
+            | ServerMessage::WorktreeRemoved { .. }
+            | ServerMessage::BlockUpdated { .. }
+            | ServerMessage::BlockRemoved { .. }
+            | ServerMessage::CheckRunUpdated { .. }
+            | ServerMessage::GitOpUpdated { .. }
+            | ServerMessage::TerminalUpdated { .. }
+            | ServerMessage::WorkspacesSynced
+            | ServerMessage::StreamClosed { .. }
+            | ServerMessage::StreamInputDropped { .. } => {}
         }
         Ok(())
     }
@@ -1014,6 +1027,7 @@ mod tests {
             attention_detail: None,
             created_at_ms: 1,
             updated_at_ms: 2,
+            checks_failed: None,
         }
     }
 

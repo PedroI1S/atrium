@@ -172,6 +172,7 @@ async fn atriumd_registers_claude_and_codex_adapters() {
                     preset: Preset::Home,
                 },
                 message: None,
+                location: Default::default(),
             })
             .await;
 

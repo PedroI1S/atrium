@@ -633,6 +633,7 @@ mod tests {
                 attention_detail: None,
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_000_000 + index as u64,
+                checks_failed: None,
             },
         }
     }

@@ -234,6 +234,7 @@ fn body(reason: NotifyReason) -> &'static str {
         NotifyReason::Approval => "Needs your approval",
         NotifyReason::Question => "Has a question for you",
         NotifyReason::Failed => "Failed",
+        NotifyReason::ChecksFailed => "Checks failed",
     }
 }
 

@@ -13,18 +13,37 @@
 //! | [`history`] | M1-11 | `history::reconstruct_message`, `history::Redactor`, `history::export_thread`, `history::create_export_file` |
 //!
 //! Snapshot scheduling (once a day over [`Store::snapshot`]) is the daemon's (M1-05).
+//!
+//! **M2 stage 1 (contract `m2-stage1.md` §2, §3.6).** Same rules; this file,
+//! `schema/0002_workspaces.sql` and `policy::gate::SessionGateConfig`'s
+//! fields are the orchestrator's:
+//!
+//! | Module | Task | Implements |
+//! |---|---|---|
+//! | [`store`] | M2S1-05 | [`WorkspaceStore`] (`Store::workspaces`), registering and applying migration 0002 |
+//! | [`policy`] | M2S1-06 | S1 (presets for workspace threads) |
+//! | [`attention`] | M2S1-08 | `InboxReason::ChecksFailed` |
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use atrium_agents::{ApprovalTicket, BoxFuture, ToolCheck};
-use atrium_host::supervise::ProcessIdentity;
+use atrium_host::supervise::{ProcessId, ProcessIdentity, ProcessOwner};
 use atrium_protocol::agent::{AgentEventEnvelope, ApprovalDecision, Provider};
+use atrium_protocol::checks::{CheckRunId, CheckRunSummary, RunConfig};
+use atrium_protocol::git::GitOpSummary;
 use atrium_protocol::policy::{
     EnforcementDescriptor, PolicyContext, Preset, RememberScope, Rule, RuleId,
 };
+use atrium_protocol::terminal::{TerminalId, TerminalState};
 use atrium_protocol::thread::{Cleanup, Location, ThreadId, ThreadSummary};
 use atrium_protocol::wire::{EventId, StoredEvent};
+use atrium_protocol::workspace::{
+    BaseRef, Block, BlockId, BranchDeletion, RootId, WorkspaceId, WorkspaceSettings, WorktreeId,
+    WorktreeKind, WorktreeState,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod attention;
@@ -58,6 +77,9 @@ pub enum StoreError {
     Sqlite(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// M2 stage 1 (S13): a removal refused while something belongs to it.
+    #[error("busy: {0}")]
+    Busy(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -222,6 +244,172 @@ pub trait Store: Send + Sync {
 
     /// The ledger's persistence (see [`ApprovalLedger`]).
     fn requests(&self) -> Arc<dyn RequestStore>;
+
+    /// Workspaces, worktrees, runs, terminals, processes and blocks (M2
+    /// stage 1 contract §3.6). The default is a stub until M2S1-05 overrides
+    /// it in `store::SqliteStore`.
+    fn workspaces(&self) -> Arc<dyn WorkspaceStore> {
+        unimplemented!("M2S1-05")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspaces (M2 stage 1 contract `m2-stage1.md` §3.6, S7, S12, S13, S15).
+// Persisted records: `Serialize`/`Deserialize` (JSON columns where they
+// aren't plain columns), no `specta`. `store::SqliteStore` implements
+// [`WorkspaceStore`] (M2S1-05) over `schema/0002_workspaces.sql`.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootRecord {
+    pub root_id: RootId,
+    pub position: u32,
+    pub path: PathBuf,
+    pub common_dir: PathBuf,
+    pub trusted_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRecord {
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub settings: WorkspaceSettings,
+    pub roots: Vec<RootRecord>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// An owned worktree folder's identity, kept for the record's life (S7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeafId {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// A worktree operation in progress, for recovery (S7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorktreeOp {
+    Create {
+        branch: String,
+        /// Stored true only after `create_branch` succeeded.
+        branch_created: bool,
+        base_commit: String,
+    },
+    Remove {
+        discard_changes: bool,
+        branch: BranchDeletion,
+        branch_tip: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRecord {
+    pub worktree_id: WorktreeId,
+    pub root_id: RootId,
+    pub path: PathBuf,
+    pub kind: WorktreeKind,
+    pub branch: Option<String>,
+    pub base: Option<BaseRef>,
+    /// Owned: kept for the record's life.
+    pub leaf: Option<LeafId>,
+    pub state: WorktreeState,
+    pub op: Option<WorktreeOp>,
+    /// S12 watermark; only `finish_run` changes it, and pruning never lowers it.
+    pub verdict_seq: u64,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub summary: CheckRunSummary,
+    pub config: RunConfig,
+    pub selected: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRecord {
+    pub terminal_id: TerminalId,
+    pub worktree_id: WorktreeId,
+    pub thread_id: Option<ThreadId>,
+    pub state: TerminalState,
+    pub created_ms: u64,
+}
+
+/// A row exists only while its process's cleanup is pending (S13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessRecord {
+    pub id: ProcessId,
+    pub owner: ProcessOwner,
+    /// `None`: a crash between `intent` and `confirm`.
+    pub identity: Option<ProcessIdentity>,
+    pub started_ms: u64,
+}
+
+/// Persistence for M2 stage 1. Every method is one transaction.
+pub trait WorkspaceStore: Send + Sync {
+    fn create_workspace(&self, ws: WorkspaceRecord) -> BoxFuture<'_, StoreResult<()>>;
+    fn update_workspace(
+        &self,
+        id: &WorkspaceId,
+        name: Option<String>,
+        settings: Option<WorkspaceSettings>,
+    ) -> BoxFuture<'_, StoreResult<WorkspaceRecord>>;
+    fn add_root(
+        &self,
+        id: &WorkspaceId,
+        root: RootRecord,
+    ) -> BoxFuture<'_, StoreResult<WorkspaceRecord>>;
+    /// Refuses with [`StoreError::Busy`] if a queued or running run, a
+    /// running git op, a running terminal, a process row or a block belongs
+    /// to it (S13). Finished history doesn't refuse: in the same transaction
+    /// it is deleted, the threads archived, and the log dirs returned.
+    fn remove_root(
+        &self,
+        id: &WorkspaceId,
+        root: &RootId,
+    ) -> BoxFuture<'_, StoreResult<Vec<PathBuf>>>;
+    /// As `remove_root`, for every root.
+    fn remove_workspace(&self, id: &WorkspaceId) -> BoxFuture<'_, StoreResult<Vec<PathBuf>>>;
+    fn set_trusted(&self, root: &RootId, sha256: &str) -> BoxFuture<'_, StoreResult<()>>;
+    fn workspaces(&self) -> BoxFuture<'_, StoreResult<Vec<WorkspaceRecord>>>;
+    /// Insert or replace; live paths are unique.
+    fn put_worktree(&self, wt: &WorktreeRecord) -> BoxFuture<'_, StoreResult<()>>;
+    /// Archives its threads, deletes its runs; returns their log dirs.
+    fn remove_worktree_record(&self, id: &WorktreeId) -> BoxFuture<'_, StoreResult<Vec<PathBuf>>>;
+    fn worktrees(&self) -> BoxFuture<'_, StoreResult<Vec<WorktreeRecord>>>;
+    /// Returns the run's `seq`.
+    fn insert_run(&self, run: &RunRecord) -> BoxFuture<'_, StoreResult<u64>>;
+    fn update_run(&self, run: &CheckRunSummary) -> BoxFuture<'_, StoreResult<()>>;
+    /// The S12 rule and S15's pruning; returns the pruned runs' log dirs.
+    fn finish_run(&self, run: &CheckRunSummary) -> BoxFuture<'_, StoreResult<Vec<PathBuf>>>;
+    fn runs(&self, worktree: &WorktreeId) -> BoxFuture<'_, StoreResult<Vec<CheckRunSummary>>>;
+    fn open_runs(&self) -> BoxFuture<'_, StoreResult<Vec<RunRecord>>>;
+    fn run_ids(&self) -> BoxFuture<'_, StoreResult<HashSet<CheckRunId>>>;
+    /// Prunes finished ops past `GIT_OPS_KEPT_PER_WORKTREE`.
+    fn put_git_op(&self, op: &GitOpSummary) -> BoxFuture<'_, StoreResult<()>>;
+    fn git_ops(&self) -> BoxFuture<'_, StoreResult<Vec<GitOpSummary>>>;
+    /// Prunes exited terminals past `TERMINALS_EXITED_KEPT`.
+    fn put_terminal(&self, t: &TerminalRecord) -> BoxFuture<'_, StoreResult<()>>;
+    fn terminals(&self) -> BoxFuture<'_, StoreResult<Vec<TerminalRecord>>>;
+    fn process_intent(&self, owner: &ProcessOwner) -> BoxFuture<'_, StoreResult<ProcessId>>;
+    fn process_confirm(
+        &self,
+        id: ProcessId,
+        identity: &ProcessIdentity,
+    ) -> BoxFuture<'_, StoreResult<()>>;
+    fn process_clear(&self, id: ProcessId) -> BoxFuture<'_, StoreResult<()>>;
+    /// Adds `blocks` and deletes the row, in one transaction (S13).
+    fn process_retire_unverified(
+        &self,
+        id: ProcessId,
+        blocks: &[Block],
+    ) -> BoxFuture<'_, StoreResult<()>>;
+    fn processes(&self) -> BoxFuture<'_, StoreResult<Vec<ProcessRecord>>>;
+    fn add_block(&self, block: &Block) -> BoxFuture<'_, StoreResult<()>>;
+    fn remove_block(&self, id: &BlockId) -> BoxFuture<'_, StoreResult<()>>;
+    fn blocks(&self) -> BoxFuture<'_, StoreResult<Vec<Block>>>;
 }
 
 // ---------------------------------------------------------------------------

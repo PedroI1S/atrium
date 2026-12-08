@@ -451,6 +451,7 @@ fn thread(id: &str, state: ThreadState, unread: bool, since: Option<u64>) -> Thr
         attention_detail: Some(format!("detail {id}")),
         created_at_ms: 1,
         updated_at_ms: 2,
+        checks_failed: None,
     }
 }
 

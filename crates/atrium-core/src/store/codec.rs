@@ -108,6 +108,8 @@ pub(crate) fn summary_from_row(r: &Row<'_>) -> StoreResult<ThreadSummary> {
         pending_questions: r.get(10).map_err(g)?,
         attention_since_ms: r.get::<_, Option<i64>>(11).map_err(g)?.map(|v| v as u64),
         attention_detail: r.get(12).map_err(g)?,
+        // M2S1-05: `threads.checks_failed_run` (migration 0002).
+        checks_failed: None,
         created_at_ms: r.get::<_, i64>(13).map_err(g)? as u64,
         updated_at_ms: r.get::<_, i64>(14).map_err(g)? as u64,
     })

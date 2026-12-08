@@ -111,6 +111,7 @@ async fn the_client_and_the_daemon_work_together() {
         .command(DaemonCommand::StartThread {
             agent: native(),
             message: Some("Tidy the desktop".into()),
+            location: Default::default(),
         })
         .await
         .expect("starts");

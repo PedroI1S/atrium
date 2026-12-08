@@ -171,7 +171,19 @@ pub(crate) async fn run(
     command: DaemonCommand,
 ) -> Result<Value, Failure> {
     match command {
-        DaemonCommand::StartThread { agent, message } => start_thread(inner, agent, message).await,
+        DaemonCommand::StartThread {
+            agent,
+            message,
+            location,
+        } => {
+            if location.is_home() {
+                start_thread(inner, agent, message).await
+            } else {
+                // M2S1-07a: the worktree, then `start_thread` there.
+                let _ = (agent, message);
+                crate::workspaces::start_in(inner, location).await
+            }
+        }
         DaemonCommand::ListThreads => {
             let threads = inner.store.threads().await.map_err(store_failure)?;
             value(&threads)
@@ -380,6 +392,45 @@ pub(crate) async fn run(
             // answer is queued (`server::handle`).
             Ok(Value::Null)
         }
+
+        // ---- M2 stage 1 (contract m2-stage1.md §3.4): one owner per group.
+        command @ (DaemonCommand::AddWorkspace { .. }
+        | DaemonCommand::UpdateWorkspace { .. }
+        | DaemonCommand::AddRoot { .. }
+        | DaemonCommand::RemoveRoot { .. }
+        | DaemonCommand::RemoveWorkspace { .. }
+        | DaemonCommand::GetConfig { .. }
+        | DaemonCommand::TrustConfig { .. }) => crate::workspaces::command(inner, command).await,
+        command @ (DaemonCommand::RefreshWorktree { .. }
+        | DaemonCommand::CreateWorktree { .. }
+        | DaemonCommand::RemoveWorktree { .. }
+        | DaemonCommand::SetWorktreeBase { .. }
+        | DaemonCommand::GetDiff { .. }
+        | DaemonCommand::GetFileDiff { .. }
+        | DaemonCommand::GetCommitInfo { .. }) => crate::worktrees::command(inner, command).await,
+        command @ (DaemonCommand::Commit { .. }
+        | DaemonCommand::PreparePush { .. }
+        | DaemonCommand::Push { .. }
+        | DaemonCommand::CreatePullRequest { .. }
+        | DaemonCommand::PrepareMerge { .. }
+        | DaemonCommand::Merge { .. }
+        | DaemonCommand::CancelGitOperation { .. }) => {
+            crate::git_ops::command(inner, command).await
+        }
+        command @ (DaemonCommand::RunChecks { .. }
+        | DaemonCommand::CancelCheckRun { .. }
+        | DaemonCommand::ListCheckRuns { .. }) => crate::checks::command(inner, command).await,
+        command @ DaemonCommand::AcknowledgeBlock { .. } => {
+            crate::blocks::command(inner, command).await
+        }
+        command @ (DaemonCommand::OpenCheckOutput { .. }
+        | DaemonCommand::AttachTerminal { .. }
+        | DaemonCommand::DetachStream { .. }) => {
+            crate::streams::command(inner, conn, command).await
+        }
+        command @ (DaemonCommand::OpenTerminal { .. }
+        | DaemonCommand::ResizeTerminal { .. }
+        | DaemonCommand::CloseTerminal { .. }) => crate::terminals::command(inner, command).await,
     }
 }
 

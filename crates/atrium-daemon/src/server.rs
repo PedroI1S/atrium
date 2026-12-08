@@ -328,6 +328,14 @@ async fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, message: ClientMessage) ->
                 inner.hub().subscribe_inbox(conn, request_id);
             }
         }
+        ClientMessage::SubscribeWorkspaces { request_id } => {
+            if !authorized(Authority::HumanControl) {
+                conn.err(request_id, ErrorCode::Forbidden, "not allowed");
+            } else {
+                // M2 stage 1 (contract m2-stage1.md §3.4): M2S1-07a.
+                crate::workspaces::subscribe(inner, conn, request_id);
+            }
+        }
         ClientMessage::Command {
             request_id,
             command,

@@ -80,3 +80,91 @@ pub const MAX_INLINE_IMAGE_BYTES: usize = 1024 * 1024;
 
 /// At most one notification per thread per interval.
 pub const NOTIFY_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+// ---- Workspaces (M2 stage 1 contract §5, S14) ----
+//
+// Identifiers and semantic inputs over their cap are refused (`Invalid`), or
+// left out of a result and counted; never truncated. Display fields are cut
+// at a char boundary with `…`, at `MAX_TEXT_BYTES` unless given another cap.
+
+pub const MAX_WORKSPACES: usize = 16;
+pub const MAX_ROOTS_PER_WORKSPACE: usize = 4;
+/// Past it worktrees aren't recorded (creation refused; `omitted_worktrees`).
+pub const MAX_WORKTREES_TOTAL: usize = 512;
+pub const MAX_THREADS_LISTED_PER_WORKTREE: usize = 16;
+/// Paths and URLs.
+pub const MAX_PATH_BYTES: usize = 1024;
+/// Workspace and worktree names.
+pub const MAX_NAME_CHARS: usize = 80;
+pub const WORKTREE_SLUG_MAX: usize = 40;
+/// Ref, branch, base names.
+pub const MAX_REF_BYTES: usize = 255;
+/// Remote names (S4).
+pub const MAX_REMOTE_NAME_BYTES: usize = 64;
+/// Every response and message, serialized.
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Every command answers within it, all subprocesses included (the bridge's
+/// deadline is 10 s). Past it: `DeadlineExceeded`.
+pub const COMMAND_DEADLINE: Duration = Duration::from_secs(8);
+/// Any string without its own cap.
+pub const MAX_TEXT_BYTES: usize = 4 * 1024;
+
+pub const ATRIUM_TOML_MAX_BYTES: usize = 256 * 1024;
+pub const MAX_CHECKS_PER_ROOT: usize = 32;
+pub const MAX_CHECK_NAME_BYTES: usize = 64;
+pub const MAX_CONFIG_ERRORS: usize = 20;
+pub const MAX_CONFIG_ERROR_BYTES: usize = 256;
+pub const MAX_NOTICES: usize = 20;
+pub const MAX_CHECK_COMMAND_BYTES: usize = 8 * 1024;
+pub const MAX_ENV_VARS: usize = 32;
+pub const CHECK_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const CHECK_MAX_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+pub const CHECK_KILL_GRACE: Duration = Duration::from_secs(5);
+/// Per check: the first `CHECK_OUTPUT_HEAD_BYTES` and the last
+/// `MAX_CHECK_OUTPUT_BYTES - CHECK_OUTPUT_HEAD_BYTES` are kept (S15).
+pub const MAX_CHECK_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+pub const CHECK_OUTPUT_HEAD_BYTES: u64 = 1024 * 1024;
+pub const MAX_RUNNER_SLOTS: u32 = 4;
+pub const MAX_QUEUED_RUNS_PER_WORKSPACE: usize = 32;
+pub const CHECK_RUNS_KEPT_PER_WORKTREE: usize = 20;
+
+pub const GIT_OPS_KEPT_PER_WORKTREE: usize = 20;
+pub const GIT_WORKTREE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const GIT_COMMIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const GIT_MERGE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const GH_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const GIT_STDERR_TAIL_BYTES: usize = 16 * 1024;
+/// Status: past it `overflow`; diff: `omitted_files`/`truncated`.
+pub const MAX_GIT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_DIFF_FILES: usize = 1000;
+pub const MAX_FILE_DIFF_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DIFF_LINE_BYTES: usize = 16 * 1024;
+/// Serialized.
+pub const MAX_FILE_DIFF_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Serialized.
+pub const MAX_DIFF_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONFLICT_PATHS: usize = 100;
+pub const MAX_BLOCKERS: usize = 20;
+pub const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
+pub const MAX_COMMIT_FILES: usize = 1000;
+pub const MAX_PR_TITLE_BYTES: usize = 256;
+pub const MAX_PR_BODY_BYTES: usize = 64 * 1024;
+pub const PREVIEW_TTL: Duration = Duration::from_secs(10 * 60);
+
+pub const MAX_TERMINALS: usize = 32;
+pub const MAX_TERMINALS_PER_WORKTREE: usize = 8;
+pub const TERMINALS_EXITED_KEPT: usize = 32;
+pub const TERMINAL_INPUT_QUEUE_BYTES: usize = 256 * 1024;
+pub const TERMINAL_HANGUP_GRACE: Duration = Duration::from_secs(2);
+pub const TERMINAL_COLS: std::ops::RangeInclusive<u16> = 2..=1000;
+pub const TERMINAL_ROWS: std::ops::RangeInclusive<u16> = 1..=500;
+
+pub const MAX_STREAMS_PER_CONNECTION: usize = 64;
+/// One `FrameKind::Stream` frame's bytes, either way.
+pub const STREAM_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_STREAM_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Blocks are never dropped; at this many, no new process starts anywhere
+/// until some are cleared (S13).
+pub const BLOCKS_STOP_ALL: usize = 64;

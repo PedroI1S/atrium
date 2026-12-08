@@ -306,6 +306,10 @@ impl Inner {
                 atrium_protected_paths: self.protected_paths.clone(),
                 preset,
                 provider,
+                // M2S1-07a: set for workspace threads (S1).
+                folder: None,
+                git_dirs: Vec::new(),
+                workspace_id: None,
             },
             self.ledger.clone(),
             Arc::new(StoreRules(self.store.clone())),

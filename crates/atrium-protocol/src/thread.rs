@@ -8,8 +8,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::agent::Provider;
+use crate::checks::CheckRunId;
 use crate::policy::EnforcementDescriptor;
 use crate::wire::EventId;
+use crate::workspace::{WorkspaceId, WorktreeId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(specta::Type))]
@@ -58,6 +60,11 @@ pub enum ThreadState {
 pub enum Location {
     /// Home: cwd `~`, policy "read freely, approve changes".
     Home,
+    /// A worktree of a workspace (M2 stage 1): cwd is the worktree's path.
+    Worktree {
+        workspace_id: WorkspaceId,
+        worktree_id: WorktreeId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +93,10 @@ pub struct ThreadSummary {
     /// The ask itself, for the inbox: the oldest pending approval's title,
     /// the question's first prompt, the error message.
     pub attention_detail: Option<String>,
+    /// The failed check run this thread's latest turn is flagged for (M2
+    /// stage 1, S12). Omitted from JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_failed: Option<CheckRunId>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -100,6 +111,8 @@ pub enum InboxReason {
     Question,
     Failed,
     CleanupUnverified,
+    /// M2 stage 1 (S12).
+    ChecksFailed,
     Reply,
 }
 

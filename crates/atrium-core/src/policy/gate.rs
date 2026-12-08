@@ -47,6 +47,14 @@ pub struct SessionGateConfig {
     pub atrium_protected_paths: Vec<PathBuf>,
     pub preset: Preset,
     pub provider: Provider,
+    /// M2 stage 1 (S1): the thread's folder, resolved: the worktree's path
+    /// (the root for a `Main` worktree). `None` for Home threads.
+    pub folder: Option<PathBuf>,
+    /// M2 stage 1 (S1): the worktree's gitdir and the common dir, resolved.
+    /// Empty for Home threads.
+    pub git_dirs: Vec<PathBuf>,
+    /// M2 stage 1 (S1). `None` for Home threads.
+    pub workspace_id: Option<atrium_protocol::workspace::WorkspaceId>,
 }
 
 pub(super) const MAX_HOPS: u8 = 40;
