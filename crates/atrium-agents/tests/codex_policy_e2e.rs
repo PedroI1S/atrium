@@ -1,10 +1,12 @@
 #![doc = "End-to-end tests wiring codex::tools::tool_check and CodexAdapter into atrium_core::policy::SessionGate."]
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use atrium_agents::codex::{CodexAdapter, CodexOptions, tools};
 use atrium_agents::fixture;
@@ -188,29 +190,7 @@ impl Drop for Layout {
 }
 
 fn fake() -> PathBuf {
-    static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let exe = std::env::current_exe().expect("current_exe");
-            let dir = exe.parent().expect("deps").parent().expect("profile");
-            let path = dir.join("examples").join("codex-fake");
-            if !path.exists() {
-                let status = std::process::Command::new(env!("CARGO"))
-                    .args([
-                        "build",
-                        "-p",
-                        "atrium-agents",
-                        "--example",
-                        "codex-fake",
-                        "--offline",
-                    ])
-                    .status()
-                    .expect("build codex-fake");
-                assert!(status.success(), "codex-fake build failed");
-            }
-            path
-        })
-        .clone()
+    common::fake_bin("codex-fake")
 }
 
 async fn next_matching(

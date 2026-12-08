@@ -225,10 +225,7 @@ impl Sanitizer {
             return false;
         }
         let decoded = decode_all_escapes(text);
-        if decoded != text && !self.is_clean_raw(&decoded) {
-            return false;
-        }
-        true
+        decoded == text || self.is_clean_raw(&decoded)
     }
 }
 

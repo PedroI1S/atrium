@@ -1,6 +1,8 @@
 //! Adapter tests against the offline stand-in for the CLI
 //! (`examples/claude-fake.rs`): no network, no real `claude`.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,16 +23,7 @@ use atrium_protocol::policy::{ConfigSourceKind, EnforcementLevel, ReasonCode, To
 use serde_json::Value;
 
 fn fake() -> PathBuf {
-    // Examples are built next to the test binaries (`target/<profile>/examples`).
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().parent().unwrap();
-    let path = dir.join("examples/claude-fake");
-    assert!(
-        path.exists(),
-        "build the examples first: {}",
-        path.display()
-    );
-    path
+    common::fake_bin("claude-fake")
 }
 
 type CheckFn = dyn Fn(&ToolCheck) -> GateDecision + Send + Sync;
