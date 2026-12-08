@@ -2301,3 +2301,49 @@ Then the whole `cargo test --workspace`, clippy, and the policy timing against `
 - fmt and clippy: clean.
 
 **Warning about shared target dirs:** Cargo names `atrium-core`'s artifacts the same from every checkout, and decides they are fresh by mtime. So a target dir shared by two trees can run the other tree's test binary. Before trusting a run in a dir that another tree used, `touch` the crate's sources or `cargo clean -p atrium-core`.
+
+## Round 22 rework (D-213)
+
+This round closes Neon round 21 (`reviews/M1-52-gate-policy-bypasses-round21.md`): 2 blockers and 1 minor. It follows D-213 and D-214. Code and tests are in `046c12a`.
+
+**F1 (blocker, D-213): "read in full" now means the whole call**
+- **Fix, in `v4/evaluate.rs`:** `hooks.read_in_full` is D-212's flag, which decides whether `dev` adds its own literal readings of a `~`. It is now true only when two things hold:
+  - P1 read the line in full;
+  - no part recorded before `dev` runs is Unread or Exhausted. That covers P2 not following a `cd` (`UnknownCwd`).
+- The scan over the recorded parts is charged first (`parts.len() + 1`).
+- D-209's own flag (`origins`, which facts may remove a hit) is unchanged and still P1's.
+- Everything that hangs off D-212's flag follows it:
+  - `drop_marks`, `convert`, `literal_tilde`;
+  - `split_tilde` and `last_tilde`;
+  - `Target::split`, `exec_roots_blocked` and `Ctx::literal`.
+- Docs now say "a call (not) read in full" where they meant D-212's flag.
+- **Test: `r22_f1_a_call_p2_leaves_unread_keeps_devs_literal_tilde`.** Every line in Neon's F1 is a row. Each must be HardDeny in every setting (`d206_hard_rows`).
+  - **Credential-read, 21 rows:**
+    - split values;
+    - quoted leading-`~` words;
+    - redirect targets;
+    - `cd ''~` / `'~'` / `~''-` / `~''+` after `true &&`, `pwd ||`, `cd -e` and `touch x;`.
+  - **Recursive-delete-outside-cwd, 2 rows:** `cd .. && rm -rf '~'/proj/x` and `cd .. && find '~'/proj/x -delete`, with `$HOME/~/proj/x` present.
+  - **Disk-wipe, 2 rows:** `cd ../../.. && dd of=''~/<up>dev/sda` and the same with `echo x >`. Here `<up>` is one `../` per component of the temp root, so only the literal reading reaches `/dev/sda`. The home reading stops one folder short of `/`, and P2's project cwd three short.
+- **The sed / `ls -I` rows (`r21_f4`) keep their verdicts:** those lines have no Unread part.
+
+**F2 (blocker): stale `find`s on the exec stack**
+- **Fix, in `unit_facts`:** each unit now first pops the `find`s deeper than its own level. This is covered by the existing `finds.len() + 1` charge.
+- So a later `-exec find … -exec rm/shred` reads the outer `find`'s facts. Before, it read the finished payload `find .` of an earlier `-exec sh -c 'find .'`.
+- **Test: `r22_f2_a_finished_exec_find_lends_no_facts`.** It has Neon's 3 lines plus their 3 controls (the controls already passed):
+  - `lin*/dir` and `~''/proj/x` give recursive-delete-outside-cwd;
+  - `dev*` gives disk-wipe.
+
+**F3 (minor): split values and same-text words**
+- **Fix:** on a call not read in full, `Target::split(i, literal)` now sets `by_word: literal`. A split value then always reads P2's call-wide paths for its text. Before, a same-text word of a unit that had no facts of its own (`eval "patch --output=devlink devlink"`) hid them.
+- On a call read in full nothing changes.
+- **Cost:** one lookup per split value, so it stays linear. `r10_f3` has no split values.
+- **Test: `r22_f3_a_split_value_reads_p2s_paths_next_to_a_twin`.** It covers `--output=`, `-o=` and `dd of=`, each next to a `devlink` operand, plus Neon's control.
+
+**Failing first:** every non-control row of the three `r22_*` tests failed on `ce1f8a8` (Ask (Unread) in Home and under prefix rules, Allow under Any and FullAccess). The controls passed.
+
+**Results** (`RUSTUP_TOOLCHAIN=1.99.1`, on `046c12a`):
+- `cargo test -p atrium-core --no-fail-fast` with `CARGO_TARGET_DIR=/home/rodrigo/.t`: **757 passed, 0 failed**.
+- `m1_gate_bypasses`: **107 passed**. It ran with both `/home/rodrigo/atrium/target` and `/home/rodrigo/.t`, after `cargo clean -p atrium-core` in each. That includes `r4_f1_f2`, `r9_f4`, `r10_f3` and `r11_f5`.
+- fmt and clippy (`-D warnings`): clean.
+- Every test row was written with the file tools.
