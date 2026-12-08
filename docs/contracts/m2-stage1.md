@@ -1,7 +1,7 @@
 # M2 stage 1 contracts (move-in)
 
-Status: **draft 6, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
-- **Reviews so far:** Astra reviewed drafts 1 to 5 (`reviews/M2-stage1-contract-round{1,…,5}.md`): rework four times (25, 25, 14 and 5 findings), then approve with fixes (1 finding).
+Status: **draft 7, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
+- **Reviews so far:** Astra reviewed drafts 1 to 6 (`reviews/M2-stage1-contract-round{1,…,6}.md`): rework four times (25, 25, 14 and 5 findings), then approve with fixes twice (1 finding each).
 - **Method (since draft 3).** The contract freezes only four things:
   - (a) interfaces that cross task boundaries;
   - (b) safety and security promises, each one with its test;
@@ -9,7 +9,7 @@ Status: **draft 6, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrat
   - (d) numeric limits and performance rows.
 
   Behaviour inside one task's paths is no longer described in prose. It is a numbered acceptance requirement in that task (§8). Conveniences that the move-in doesn't need were cut further.
-- Appendix A maps the round 5 finding to its resolution (earlier maps: draft 3 `b114e02`, draft 4 `4479cb2`, draft 5 `3e8bc23`).
+- Appendix A maps the round 6 finding to its resolution (earlier maps: drafts 3–6, `b114e02`, `4479cb2`, `3e8bc23`, `1d267d2`).
 - Next: Astra round 5, then rodrigo approves. Pedro confirms each item marked **[D-013]** before the task that implements it starts. After the freeze, changes go through `change-requests.md`.
 
 **Builds on:** D-011, D-012/D-044, D-045, D-046, D-120, D-123/D-211, D-195, D-200/D-202, D-218 to D-220, rev 4 (`m1-policy-rev4.md`) and M1's process supervision (`atrium_host::supervise`, `m1.md` §10). **(proposal)** marks a choice PLAN doesn't make.
@@ -762,8 +762,18 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
   - development: `<dir of the app's own executable>/atriumd`;
   - stable: `<stable root>/<40-hex commit>/atriumd` on Linux, `<stable root>/<40-hex commit>/Atrium.app/Contents/MacOS/atriumd` on macOS (S17);
 - every folder from that root down is owned by the user or root and isn't group- or world-writable;
-- the executable backing the verified process is owned by the user or root and isn't group- or world-writable. It is checked through the pin, never by reopening the path: on Linux `fstat` of `/proc/<pid>/exe` followed by the `pidfd_send_signal(0)` re-check; on macOS `fstat` of the file `SecCodeCopyPath` names, whose device and inode must match the audit-token process's (`proc_pidinfo` `PROC_PIDREGIONPATHINFO` of the text segment);
-- a replaced binary: Linux's ` (deleted)` suffix is accepted on a path of that shape (the kernel reports it; it is not a claim), and the executable check still applies to the deleted file the process runs.
+- the executable backing the verified process is owned by the user or root and isn't group- or world-writable. Pathname metadata alone is never trusted: the file checked must be shown to be the one the pinned process runs.
+  - **Linux:** open `/proc/<pid>/exe` (the process's own executable, deleted or not) and `fstat` that descriptor, then the `pidfd_send_signal(0)` re-check.
+  - **macOS:** each step must pass, or the peer is refused:
+    1. take `pid` and `pidversion` from the socket's audit token;
+    2. `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO)` must give `p_idversion == pidversion`; keep `p_uniqueid`;
+    3. `SecCodeCopyGuestWithAttributes` with the audit token, then `SecCodeCopyPath`, give the path;
+    4. open it `O_RDONLY | O_NOFOLLOW`, and `fstat` that descriptor for the owner, the mode, the device and the inode;
+    5. the main executable mapping is the lowest-addressed file-backed executable region found by walking `PROC_PIDREGIONPATHINFO` from address 0. Its `vip_path` must equal the path, and its `vst_dev`/`vst_ino` must equal the **same descriptor's** device and inode. A missing region, or one with other metadata, is refused;
+    6. `PROC_PIDUNIQIDENTIFIERINFO` again must give the same `p_uniqueid` and `p_idversion`, so an exit, a pid reuse or an `exec` between steps 2 and 6 is refused.
+
+    The steps that take a bare pid (2, 5, 6) are bracketed by 2 and 6, so they are tied to the audit token's process generation. Why not a simpler `SecCode` comparison: Security's static-code APIs take a path, not a descriptor, so they can't bind the owner and mode check to the file that was hashed. **Demonstrated on macOS before the freeze (§8).**
+- a replaced binary: Linux's ` (deleted)` suffix is accepted on a path of that shape (the kernel reports it; it is not a claim), and the executable check still applies to the deleted file the process runs. On macOS, a binary replaced at the same path fails step 5 and is refused; the window asks the user to quit that daemon. The stable install never replaces in place (S17).
 
 Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal the verified pid, or the connection is dropped. The lock file only corroborates (its identity must match too); it never stands in for a failed check, and there is no other fallback.
 
@@ -779,7 +789,8 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
 - a copy outside the root, and `<stable root>/foo/atriumd`, are refused and nothing is killed;
 - a group-writable root is refused;
 - inside an otherwise valid install tree, a group-writable, a world-writable and a foreign-owned `atriumd` are each refused, and nothing is killed;
-- a rebuilt development daemon is accepted;
+- a rebuilt (replaced) development daemon is accepted on Linux and refused on macOS;
+- macOS: an exit and pid reuse between the Security lookup (step 3) and the region inspection (step 5) are refused; a missing main-executable region, or one with another path, device or inode, is refused;
 - a fabricated handshake whose `daemon_pid` differs from the peer is dropped, with no signal;
 - a peer that exits between accept and inspection (pid reused) is refused;
 - a lock file naming another process doesn't help;
@@ -1044,6 +1055,7 @@ The views:
    - Astra approves this contract;
    - rodrigo approves;
    - Pedro confirms S1, S2 and S16;
+   - **S16's macOS mechanism is demonstrated on macOS (Pedro) before the freeze:** a spike runs steps 1–6 against a sibling daemon, a replaced binary and a pid-reuse case. If a step isn't available as written, S16 is amended (with Astra's review) before the freeze;
    - Astra reviews the generated contract code (`lib.rs` files, the schema, the protocol, `peer.rs`/`supervise.rs` declarations, the §3.7 fixtures) before the freeze is declared.
 2. **Each task:** the D-120 task gate.
 3. **Stage gate:**
@@ -1056,8 +1068,8 @@ The views:
    - Opus integrates.
 5. **Sign-off:** the driver signs off; `main` moves.
 
-## Appendix A. Round 5 findings → draft 6
+## Appendix A. Round 6 findings → draft 7
 
 | # | Resolution |
 |---|---|
-| 1 | S16 also checks the executable backing the verified process: owned by the user or root, not group- or world-writable. The check goes through the pin (Linux `/proc/<pid>/exe` plus the pidfd re-check, the deleted-file case included; macOS device and inode matched to the audit-token process). S17 installs binaries 0755, owned by the user. Refusal tests cover group-writable, world-writable and foreign-owned `atriumd` inside otherwise valid trees. |
+| 1 | S16's macOS step is rewritten. Every bare-pid inspection is bracketed by `PROC_PIDUNIQIDENTIFIERINFO` checks tied to the audit token's `pidversion`, and the token's `p_uniqueid` is kept. The main executable mapping is identified explicitly, and its device and inode are compared with the same open descriptor whose owner and mode are checked. "Never by reopening the path" becomes "pathname metadata alone is never trusted". Tests cover pid reuse between the Security lookup and the region inspection, a binary replaced at the same path, and missing or wrong-region metadata. A pre-freeze item has Pedro demonstrate the mechanism on macOS. A `SecCode`-only comparison was considered and rejected: the static-code APIs take a path, not a descriptor. |
