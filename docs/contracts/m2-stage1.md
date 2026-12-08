@@ -1,7 +1,7 @@
 # M2 stage 1 contracts (move-in)
 
-Status: **draft 5, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
-- **Reviews so far:** Astra reviewed drafts 1 to 4 (`reviews/M2-stage1-contract-round{1,2,3,4}.md`); all verdicts were rework (25, 25, 14 and 5 findings).
+Status: **draft 6, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
+- **Reviews so far:** Astra reviewed drafts 1 to 5 (`reviews/M2-stage1-contract-round{1,…,5}.md`): rework four times (25, 25, 14 and 5 findings), then approve with fixes (1 finding).
 - **Method (since draft 3).** The contract freezes only four things:
   - (a) interfaces that cross task boundaries;
   - (b) safety and security promises, each one with its test;
@@ -9,7 +9,7 @@ Status: **draft 5, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrat
   - (d) numeric limits and performance rows.
 
   Behaviour inside one task's paths is no longer described in prose. It is a numbered acceptance requirement in that task (§8). Conveniences that the move-in doesn't need were cut further.
-- Appendix A maps the round 4 findings to their resolutions (earlier maps: draft 3 `b114e02`, draft 4 `4479cb2`).
+- Appendix A maps the round 5 finding to its resolution (earlier maps: draft 3 `b114e02`, draft 4 `4479cb2`, draft 5 `3e8bc23`).
 - Next: Astra round 5, then rodrigo approves. Pedro confirms each item marked **[D-013]** before the task that implements it starts. After the freeze, changes go through `change-requests.md`.
 
 **Builds on:** D-011, D-012/D-044, D-045, D-046, D-120, D-123/D-211, D-195, D-200/D-202, D-218 to D-220, rev 4 (`m1-policy-rev4.md`) and M1's process supervision (`atrium_host::supervise`, `m1.md` §10). **(proposal)** marks a choice PLAN doesn't make.
@@ -762,7 +762,8 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
   - development: `<dir of the app's own executable>/atriumd`;
   - stable: `<stable root>/<40-hex commit>/atriumd` on Linux, `<stable root>/<40-hex commit>/Atrium.app/Contents/MacOS/atriumd` on macOS (S17);
 - every folder from that root down is owned by the user or root and isn't group- or world-writable;
-- a replaced binary: Linux's ` (deleted)` suffix is accepted on a path of that shape (the kernel reports it; it is not a claim).
+- the executable backing the verified process is owned by the user or root and isn't group- or world-writable. It is checked through the pin, never by reopening the path: on Linux `fstat` of `/proc/<pid>/exe` followed by the `pidfd_send_signal(0)` re-check; on macOS `fstat` of the file `SecCodeCopyPath` names, whose device and inode must match the audit-token process's (`proc_pidinfo` `PROC_PIDREGIONPATHINFO` of the text segment);
+- a replaced binary: Linux's ` (deleted)` suffix is accepted on a path of that shape (the kernel reports it; it is not a claim), and the executable check still applies to the deleted file the process runs.
 
 Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal the verified pid, or the connection is dropped. The lock file only corroborates (its identity must match too); it never stands in for a failed check, and there is no other fallback.
 
@@ -777,6 +778,7 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
 - an older stable daemon in another commit folder is accepted and replaced through `replace`, only from a verified App connection;
 - a copy outside the root, and `<stable root>/foo/atriumd`, are refused and nothing is killed;
 - a group-writable root is refused;
+- inside an otherwise valid install tree, a group-writable, a world-writable and a foreign-owned `atriumd` are each refused, and nothing is killed;
 - a rebuilt development daemon is accepted;
 - a fabricated handshake whose `daemon_pid` differs from the peer is dropped, with no signal;
 - a peer that exits between accept and inspection (pid reused) is refused;
@@ -785,6 +787,7 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
 
 **S17. The stable Atrium is isolated.** `scripts/install-stable <ref>`:
 - builds `--profile perf`;
+- installs binaries mode 0755 and folders mode 0755, owned by the user (S16 refuses anything group- or world-writable);
 - installs one versioned layout per OS under a dedicated **stable root** that holds `.atrium-install-root` and nothing but commit folders:
   - Linux: `~/.local/opt/atrium-stable/<commit>/{atrium,atriumd}`;
   - macOS: `~/Library/Application Support/Atrium Stable/<commit>/Atrium.app` (both binaries in `Contents/MacOS`);
@@ -1053,13 +1056,8 @@ The views:
    - Opus integrates.
 5. **Sign-off:** the driver signs off; `main` moves.
 
-## Appendix A. Round 4 findings → draft 5
+## Appendix A. Round 5 findings → draft 6
 
 | # | Resolution |
 |---|---|
-| 1 | S14 lists every collection cap (`MergePreview.blockers` ≤ `MAX_BLOCKERS` with `omitted_blockers`, env, results, and so on) and splits strings: identifiers and semantic inputs are refused or omitted and counted, never truncated; display fields are cut. `GetConfig` returns the complete accepted file with its `sha256`, which `TrustConfig` takes. Over-cap input tests added. |
-| 2 | S16 separates authenticating the connection from signalling. Replacement uses `Hello.replace` (protocol ≥ 3; the old daemon stops itself, with no pid signal). Protocol 2 daemons get a pidfd signal on Linux, and nothing on macOS (the user is asked to quit them). Test for exit and pid reuse between the re-check and the stop. |
-| 3 | `RunnerConfig { data_dir, slots_root }` frozen in §3.5; M2S1-03 tests two runners with distinct data dirs. |
-| 4 | Process rows exist only while cleanup is pending: `process_retire_unverified` adds the blocks and retires the row in one transaction, so restart never recreates acknowledged blocks and never claims verified cleanup. `remove_root` now matches S13: finished history is deleted, not refused. Tests for ack plus restart, shared-root uncertainty, and history-only removal. |
-| 5 | §3's derive rule is limited to protocol types (with `specta`) and persisted records (without it); runtime handles, contexts and errors are listed as exempt. |
-| — | Checked against the crates: `Cleanup` is `atrium_protocol::thread::Cleanup`; `ProcessIdentity` and `PeerError` exist in `atrium-host`; `BoxFuture` lives in `atrium-agents`, so the host gets its own alias; `StoreError` gains `Busy`; `server.rs` (the handshake) gets an owner (07b); the dependency line now includes `atrium-agents`; `Hello` has no `deny_unknown_fields`, so M1 daemons ignore `replace`. |
+| 1 | S16 also checks the executable backing the verified process: owned by the user or root, not group- or world-writable. The check goes through the pin (Linux `/proc/<pid>/exe` plus the pidfd re-check, the deleted-file case included; macOS device and inode matched to the audit-token process). S17 installs binaries 0755, owned by the user. Refusal tests cover group-writable, world-writable and foreign-owned `atriumd` inside otherwise valid trees. |
