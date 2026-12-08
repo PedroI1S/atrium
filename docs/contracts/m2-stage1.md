@@ -1,7 +1,7 @@
 # M2 stage 1 contracts (move-in)
 
-Status: **draft 7, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
-- **Reviews so far:** Astra reviewed drafts 1 to 6 (`reviews/M2-stage1-contract-round{1,…,6}.md`): rework four times (25, 25, 14 and 5 findings), then approve with fixes twice (1 finding each).
+Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
+- **Reviews:** Astra reviewed drafts 1 to 7 (`reviews/M2-stage1-contract-round{1,…,7}.md`): rework four times (25, 25, 14 and 5 findings), approve with fixes twice (1 finding each), then **approve, no findings** (round 7).
 - **Method (since draft 3).** The contract freezes only four things:
   - (a) interfaces that cross task boundaries;
   - (b) safety and security promises, each one with its test;
@@ -10,7 +10,7 @@ Status: **draft 7, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrat
 
   Behaviour inside one task's paths is no longer described in prose. It is a numbered acceptance requirement in that task (§8). Conveniences that the move-in doesn't need were cut further.
 - Appendix A maps the round 6 finding to its resolution (earlier maps: drafts 3–6, `b114e02`, `4479cb2`, `3e8bc23`, `1d267d2`).
-- Next: Astra round 5, then rodrigo approves. Pedro confirms each item marked **[D-013]** before the task that implements it starts. After the freeze, changes go through `change-requests.md`.
+- **Before the freeze (§8):** Pedro confirms each item marked **[D-013]** (S1, S2, S16) before the task that implements it starts; Pedro demonstrates S16's macOS mechanism; Astra reviews the generated contract code. M2S1-01 may start now (approved). After the freeze, changes go through `change-requests.md`.
 
 **Builds on:** D-011, D-012/D-044, D-045, D-046, D-120, D-123/D-211, D-195, D-200/D-202, D-218 to D-220, rev 4 (`m1-policy-rev4.md`) and M1's process supervision (`atrium_host::supervise`, `m1.md` §10). **(proposal)** marks a choice PLAN doesn't make.
 
