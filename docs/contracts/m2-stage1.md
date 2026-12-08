@@ -1,7 +1,7 @@
 # M2 stage 1 contracts (move-in)
 
-Status: **draft 4, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
-- **Reviews so far:** Astra reviewed drafts 1, 2 and 3 (`reviews/M2-stage1-contract-round{1,2,3}.md`); all three verdicts were rework (25, 25 and 14 findings).
+Status: **draft 5, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
+- **Reviews so far:** Astra reviewed drafts 1 to 4 (`reviews/M2-stage1-contract-round{1,2,3,4}.md`); all verdicts were rework (25, 25, 14 and 5 findings).
 - **Method (since draft 3).** The contract freezes only four things:
   - (a) interfaces that cross task boundaries;
   - (b) safety and security promises, each one with its test;
@@ -9,8 +9,8 @@ Status: **draft 4, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrat
   - (d) numeric limits and performance rows.
 
   Behaviour inside one task's paths is no longer described in prose. It is a numbered acceptance requirement in that task (§8). Conveniences that the move-in doesn't need were cut further.
-- Appendix A maps the round 3 findings to their resolutions (round 2's map is in draft 3, `b114e02`).
-- Next: Astra round 4, then rodrigo approves. Pedro confirms each item marked **[D-013]** before the task that implements it starts. After the freeze, changes go through `change-requests.md`.
+- Appendix A maps the round 4 findings to their resolutions (earlier maps: draft 3 `b114e02`, draft 4 `4479cb2`).
+- Next: Astra round 5, then rodrigo approves. Pedro confirms each item marked **[D-013]** before the task that implements it starts. After the freeze, changes go through `change-requests.md`.
 
 **Builds on:** D-011, D-012/D-044, D-045, D-046, D-120, D-123/D-211, D-195, D-200/D-202, D-218 to D-220, rev 4 (`m1-policy-rev4.md`) and M1's process supervision (`atrium_host::supervise`, `m1.md` §10). **(proposal)** marks a choice PLAN doesn't make.
 
@@ -67,7 +67,7 @@ Status: **draft 4, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrat
 | `crates/atrium-core/src/policy/**` (except `SessionGateConfig` fields), `tests/m2s1_policy*.rs` | M2S1-06 |
 | `crates/atrium-core/src/attention/**`, `tests/m2s1_attention.rs` | M2S1-08 |
 | `crates/atrium-daemon/src/{workspaces,worktrees,git_ops,checks,blocks}.rs`, `sessions.rs`, their arms' and recovery bodies, `hub.rs` posting, `tests/m2s1_{workspaces,worktrees,git,checks,sessions,recovery}.rs` | M2S1-07a |
-| `crates/atrium-daemon/src/{streams,terminals}.rs`, `codec.rs`, `conn.rs`, their arms' and recovery bodies, `tests/m2s1_{streams,terminals}.rs` | M2S1-07b |
+| `crates/atrium-daemon/src/{streams,terminals}.rs`, `codec.rs`, `conn.rs`, `server.rs` (handshake), their arms' and recovery bodies, `tests/m2s1_{streams,terminals}.rs` | M2S1-07b |
 | `crates/atrium-client/**`, `app/src-tauri/src/{lib.rs,bridge.rs,streams.rs,upgrade.rs}`, `crates/atrium-host/src/peer.rs` new items' bodies, `crates/atrium-host/tests/m2s1_daemon_peer.rs`, `app/src/daemon/{client,reduce}.ts` and tests | M2S1-09 |
 | `app/src/{App.tsx,index.tsx,state.ts}`, `app/src/workspace/**`, `app/src/chat/rule-form.ts`, `app/src/ui/{Sidebar,ContextPanel,Settings,Security,RulesList,RuleEditor}.tsx` and tests | M2S1-10 |
 | `app/src/changes/**` | M2S1-11 |
@@ -80,7 +80,8 @@ Status: **draft 4, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrat
 | `spikes/m2s1-orchestrator/**`, `docs/spikes/M2S1-01-orchestrator.md` | M2S1-01 |
 
 **Dependencies.**
-- Direction: `atrium-protocol` ← `atrium-host` ← {`atrium-git`, `atrium-checks`, `atrium-core`} ← `atrium-daemon`. `atrium-core` depends on neither new crate.
+- Direction (as in M1, plus the two new crates): `atrium-protocol` ← `atrium-host` ← {`atrium-git`, `atrium-checks`}; `atrium-host` ← `atrium-agents` ← `atrium-core`; `atrium-daemon` depends on all of them. `atrium-core` depends on neither new crate.
+- `atrium-host` can't use `atrium_agents::BoxFuture`, so it gets its own identical alias, `atrium_host::BoxFuture`. The new crates use only workspace dependencies already in the lock file (`tokio`, `serde`, `serde_json`, `thiserror`, `sha2`, `libc`), plus `toml` for `atrium-checks`.
 - Added at freeze:
   - Rust: `portable-pty` (MIT) and `toml` with `preserve_order` (MIT/Apache-2.0);
   - npm: `@xterm/xterm`, `@xterm/addon-webgl`, `@xterm/addon-fit`, and `@codemirror/{view,state,language,lang-rust,lang-javascript,lang-markdown,lang-json}` (all MIT).
@@ -88,8 +89,10 @@ Status: **draft 4, 2026-12-08, not approved.** Written by an Opus 5.5 orchestrat
 
 ## 3. Frozen interfaces
 
-Rules for every type below:
-- All are `Serialize`/`Deserialize`, with `specta::Type` behind `ts`, as in M1.
+Rules for the types below:
+- **Protocol types** (§3.1–3.4, including `CheckDef` and `RunConfig`) are `Serialize`/`Deserialize`, with `specta::Type` behind `ts`, as in M1.
+- **Persisted records** (§3.6, and `ProcessOwner`, `ProcessIdentity`, `WorktreeOp`, `LeafId` inside them) are `Serialize`/`Deserialize` (stored as JSON columns where they aren't plain columns), without `specta`.
+- **Runtime types** are neither: `CancelToken`, `GitCtx`, `Repo`, `RepoInfo`, `WorktreeEntry`, `PushSpec`, `MergeSpec`, `GitError`, `PtySpec`, `Pty`, `DaemonInstall`, `VerifiedDaemon`, `RunnerConfig`, `RunRequest`, `StartDecision`, `RunError`, `AtriumToml`, `WorktreeConfig`, `Runner` and the traits.
 - Enums with data use `#[serde(tag = "type", rename_all = "snake_case")]`.
 - Ids are transparent strings: a prefix plus 16 lowercase hex digits from a CSPRNG. The prefixes are `ws_`, `rt_`, `wt_`, `run_`, `term_`, `op_`, `blk_` and `pv_`.
 
@@ -161,7 +164,7 @@ pub struct PushPreview { pub preview_id: PreviewId, pub branch: String, pub comm
     pub url_display: String /* userinfo removed */, pub dest_ref: String, pub remote_tip: Option<String>, pub commits: Option<u32>, pub expires_at_ms: u64 }
 pub enum MergeMode { NoFf, FfOnly }
 pub struct MergePreview { pub preview_id: PreviewId, pub branch: String, pub branch_commit: String, pub into: String, pub into_commit: String,
-    pub main_worktree_id: WorktreeId, pub mode: MergeMode, pub blockers: Vec<String>, pub expires_at_ms: u64 }
+    pub main_worktree_id: WorktreeId, pub mode: MergeMode, pub blockers: Vec<String> /* ≤ MAX_BLOCKERS */, pub omitted_blockers: u32, pub expires_at_ms: u64 }
 pub struct PullRequestRequest { pub base: String, pub title: String, pub body: String, pub draft: bool }
 pub enum GitOpKind { Commit, Push, Merge, PullRequest }
 pub struct GitOpSummary { pub op_id: GitOpId, pub worktree_id: WorktreeId, pub kind: GitOpKind, pub state: GitOpState, pub started_at_ms: u64, pub finished_at_ms: Option<u64> }
@@ -217,6 +220,7 @@ pub enum StreamEnd { Detached, TerminalExited, OutputEnded, Lagged, Error { mess
 - **`policy.rs`:** `RuleScope::Workspace { workspace_id }` and `RememberScope::Workspace`. Precedence: thread, then workspace or Home, then global. Home threads are offered Home, workspace threads Workspace; any other pairing is `Invalid`.
 - **`wire.rs`:** `PROTOCOL_VERSION = 3`.
   - `StartThread` gains `#[serde(default)] location: LocationRequest`.
+  - `Hello` gains `#[serde(default)] replace: Option<StopMode>` (`StopMode { WhenIdle, Now }`, S16). From protocol 3 on, `Hello`'s `protocol_version`, `role` and `replace` and all of `Incompatible` keep their shape in every later version.
   - `ClientMessage::SubscribeWorkspaces { request_id }` answers `{}` and then streams the snapshot as ordinary updates, one item per message: every `WorkspaceUpdated`, `WorktreeUpdated`, `TerminalUpdated`, `BlockUpdated`, and `GitOpUpdated` (running ops and the last one per worktree), then `WorkspacesSynced`. They are produced under the hub's lock, so no update is lost or reordered around them. Updates follow.
   - Every new command needs `HumanControl`.
 
@@ -226,7 +230,7 @@ pub enum LocationRequest { #[default] Home, Existing { worktree_id: WorktreeId }
 AddWorkspace { name: Option<String>, roots: Vec<String> }                    // WorkspaceSummary
 UpdateWorkspace { workspace_id, name: Option<String>, settings: Option<WorkspaceSettings> } // WorkspaceSummary
 AddRoot { workspace_id, path: String } / RemoveRoot { workspace_id, root_id } / RemoveWorkspace { workspace_id }
-GetConfig { workspace_id, root_id }                                         // {"text": String|null, "state": ConfigState}
+GetConfig { workspace_id, root_id }                                         // {"text": String|null, "sha256": String|null, "state": ConfigState}: the complete file (S14)
 TrustConfig { workspace_id, root_id, sha256: String }                       // ConfigState
 RefreshWorktree { worktree_id }                                             // WorktreeSummary (S9)
 AcknowledgeBlock { block_id }
@@ -275,7 +279,8 @@ pub trait ProcessRecorder: Send + Sync {
     fn confirm(&self, id: ProcessId, identity: &ProcessIdentity) -> BoxFuture<'_, Result<(), String>>;
     /// Only after `terminate` returned a verified-empty group (or session).
     fn clear(&self, id: ProcessId) -> BoxFuture<'_, ()>;
-    /// Cleanup couldn't be verified: the daemon adds the S13 blocks.
+    /// Cleanup couldn't be verified. One store transaction adds the S13 blocks and retires the row
+    /// (`process_retire_unverified`): the blocks now carry the uncertainty, and nothing recreates it on restart.
     fn unverified(&self, id: ProcessId, message: &str) -> BoxFuture<'_, ()>;
 }
 
@@ -294,7 +299,8 @@ pub fn kill_recorded_session(recorded: &ProcessIdentity) -> Cleanup;
 // atrium_host::peer (new; S16). M1's verify_app_peer is unchanged.
 pub enum DaemonInstall { Dev { dir: PathBuf }, Stable { root: PathBuf } }
 pub struct VerifiedDaemon { pub pid: u32, pub executable: PathBuf, pub identity: ProcessIdentity /* + the pidfd (Linux) or audit token (macOS), kept */ }
-impl VerifiedDaemon { pub fn signal(&self, sig: Signal) -> io::Result<()>; }   // Linux: pidfd_send_signal; macOS: re-identify, then kill
+#[cfg(target_os = "linux")]
+impl VerifiedDaemon { pub fn signal(&self, sig: i32) -> io::Result<()>; }   // pidfd_send_signal only; ESRCH once it has exited. No macOS signal (S16)
 pub fn verify_daemon_peer(stream: &tokio::net::UnixStream, install: &DaemonInstall) -> Result<VerifiedDaemon, PeerError>;
 pub fn own_install() -> io::Result<DaemonInstall>;
 
@@ -343,8 +349,12 @@ pub struct RunRequest { pub run_id: CheckRunId, pub seq: u64, pub workspace_id: 
     pub worktree_path: PathBuf, pub root_path: PathBuf, pub trigger: CheckTrigger, pub selected: Vec<String>, pub complete: bool, pub config: RunConfig }
 pub enum StartDecision { Start, Hold, Reject { message: String } }
 pub enum RunError { QueueFull }
+pub struct RunnerConfig {
+    pub data_dir: PathBuf,    // canonical ATRIUM data dir: logs at <data_dir>/checks/<run_id>/<position>.log (S15); hashed into slot names (S8)
+    pub slots_root: PathBuf,  // <cache>/atrium (S8): slots at <slots_root>/<12 hex>/<n>
+}
 impl Runner {
-    pub fn new(sink: Arc<dyn RunSink>, recorder: Arc<dyn ProcessRecorder>, slots_root: PathBuf) -> Self;
+    pub fn new(config: RunnerConfig, sink: Arc<dyn RunSink>, recorder: Arc<dyn ProcessRecorder>) -> Self;
     pub fn set_slots(&self, workspace: &WorkspaceId, slots: u32);
     pub fn wake(&self);    // re-asks may_start for held runs: the daemon calls it on block removal, store writable again, and set_slots
     pub fn enqueue(&self, req: RunRequest) -> Result<CheckRunSummary, RunError>;   // req already stored (persist-before-enqueue)
@@ -384,9 +394,10 @@ pub trait WorkspaceStore: Send + Sync {
     fn create_workspace(&self, ws: WorkspaceRecord) -> BoxFuture<'_, StoreResult<()>>;
     fn update_workspace(&self, id: &WorkspaceId, name: Option<String>, settings: Option<WorkspaceSettings>) -> BoxFuture<'_, StoreResult<WorkspaceRecord>>;
     fn add_root(&self, id: &WorkspaceId, root: RootRecord) -> BoxFuture<'_, StoreResult<WorkspaceRecord>>;
-    /// Refuses (StoreError::Busy) if any run, git op, terminal, process row or block belongs to it (S13); else archives its threads, same transaction.
-    fn remove_root(&self, id: &WorkspaceId, root: &RootId) -> BoxFuture<'_, StoreResult<()>>;
-    fn remove_workspace(&self, id: &WorkspaceId) -> BoxFuture<'_, StoreResult<()>>;                    // same
+    /// Refuses (new `StoreError::Busy(String)`) if a queued or running run, a running git op, a running terminal, a process row or a block
+    /// belongs to it (S13). Finished history doesn't refuse: in the same transaction it is deleted, the threads archived, and the log dirs returned.
+    fn remove_root(&self, id: &WorkspaceId, root: &RootId) -> BoxFuture<'_, StoreResult<Vec<PathBuf>>>;
+    fn remove_workspace(&self, id: &WorkspaceId) -> BoxFuture<'_, StoreResult<Vec<PathBuf>>>;          // same
     fn set_trusted(&self, root: &RootId, sha256: &str) -> BoxFuture<'_, StoreResult<()>>;
     fn workspaces(&self) -> BoxFuture<'_, StoreResult<Vec<WorkspaceRecord>>>;
     fn put_worktree(&self, wt: &WorktreeRecord) -> BoxFuture<'_, StoreResult<()>>;                    // insert or replace; live-path unique
@@ -405,6 +416,7 @@ pub trait WorkspaceStore: Send + Sync {
     fn process_intent(&self, owner: &ProcessOwner) -> BoxFuture<'_, StoreResult<ProcessId>>;
     fn process_confirm(&self, id: ProcessId, identity: &ProcessIdentity) -> BoxFuture<'_, StoreResult<()>>;
     fn process_clear(&self, id: ProcessId) -> BoxFuture<'_, StoreResult<()>>;
+    fn process_retire_unverified(&self, id: ProcessId, blocks: &[Block]) -> BoxFuture<'_, StoreResult<()>>;  // one transaction
     fn processes(&self) -> BoxFuture<'_, StoreResult<Vec<ProcessRecord>>>;
     fn add_block(&self, block: &Block) -> BoxFuture<'_, StoreResult<()>>;
     fn remove_block(&self, id: &BlockId) -> BoxFuture<'_, StoreResult<()>>;
@@ -685,7 +697,8 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
   5. `clear` after a verified-empty group or session.
 
   A failing `confirm` kills the group, and the operation fails with `Record`.
-- **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`). A row with no identity (a crash between `intent` and `confirm`) counts as unverified.
+- **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`).
+- **Disposition:** a process row exists only while its cleanup is pending. Once retired unverified, the uncertainty lives only in its blocks, one per affected resource, each acknowledged on its own. A restart never recreates a block that was acknowledged, and never claims a verified cleanup that didn't happen.
 - **What an unverified cleanup blocks** (persisted `CleanupUnverified` blocks):
   - for a check: its worktree, its root and its slot;
   - for git: its root, and its worktree if any;
@@ -700,19 +713,24 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
   - `LockFile` blocks (a lock file left by an interrupted write) clear only when a refresh finds the file gone, and **Atrium never deletes lock files**;
   - blocks are independent records, so recovery steps never overwrite one another.
 - **Blocks are never dropped.** There is no cap on recording them. At `BLOCKS_STOP_ALL` blocks, no new process starts anywhere until some are cleared.
-- **Removal:** `RemoveRoot` and `RemoveWorkspace` refuse (`Busy`/`Blocked`) while any live session, queued or running run, running git op, running terminal, process row or block belongs to the root or workspace (its worktrees and slots included). `RemoveWorktree` already refuses the same for its worktree (S7). So no block loses the resource it names.
+- **Removal:** `RemoveRoot` and `RemoveWorkspace` refuse (`Busy`/`Blocked`) while any live session, queued or running run, running git op, running terminal, process row or block belongs to the root or workspace (its worktrees and slots included). Finished history never refuses. `RemoveWorktree` already refuses the same for its worktree (S7). So no block loses the resource it names.
 
 **Test:**
 - the daemon killed between `intent` and `confirm`, during a check, during a commit, and during a terminal session;
 - a leader that exits while children remain;
 - each block stops exactly its resources;
 - acknowledging one block leaves the others;
-- removing a root with a block or a queued run is refused;
+- removing a root with a block or a queued run is refused, and with finished history only it succeeds;
+- acknowledging a block, then restarting, doesn't bring it back;
+- two unverified processes sharing a root give two root blocks, and acknowledging one leaves the other;
 - more than `BLOCKS_STOP_ALL` unverified cleanups are all recorded.
 
 **S14. Bounded wire and commands.**
 - **Size limits (counted in serialized bytes):**
-  - every `String` in §3 is at most `MAX_TEXT_BYTES` unless §5 gives it another cap (paths, commit messages, diff lines, commands), cut at a char boundary; every `Vec` has a cap in §5;
+  - **identifiers and semantic inputs are never truncated.** Over its cap, an input is refused with `Invalid`; an output item (a worktree, diff file or conflict path) is left out and counted (`omitted_worktrees`, `omitted_files`, `omitted`). They are: ids, `FileId`, paths and URLs (`MAX_PATH_BYTES`), ref, branch, base and remote names (`MAX_REF_BYTES`), commit hashes, check names (64), commands (`MAX_CHECK_COMMAND_BYTES`), env keys and values (`MAX_TEXT_BYTES`), names (`MAX_NAME_CHARS`), commit messages, PR titles and bodies, `sha256` values and `GetConfig.text`. A worktree whose path or branch is over its cap isn't recorded;
+  - **`GetConfig.text`** is the complete file, returned only when it is UTF-8 and ≤ `ATRIUM_TOML_MAX_BYTES`, with the `sha256` of exactly those bytes. `TrustConfig` takes that `sha256`, so trust always covers what was shown;
+  - **display fields** are cut at a char boundary with `…`: every `message`, `ConfigError.message` (256 bytes), `notices` and `blockers` entries, `Hunk.header`, `DiffLine.text` (with `cut`), `CommitInfo.author`, `url_display`, `attention_detail`, stderr tails (`GIT_STDERR_TAIL_BYTES`); all at most `MAX_TEXT_BYTES` unless given another cap;
+  - **collections:** `roots` ≤ `MAX_ROOTS_PER_WORKSPACE`; `ConfigState.errors` ≤ `MAX_CONFIG_ERRORS`; `ConfigState.checks`, `RunChecks.checks`, `RunConfig.checks` ≤ `MAX_CHECKS_PER_ROOT`; `CheckRunSummary.results` ≤ `MAX_CHECKS_PER_ROOT` + 1; `RunConfig.env` ≤ `MAX_ENV_VARS`; `notices` ≤ `MAX_NOTICES`; `WorktreeSummary.threads` ≤ `MAX_THREADS_LISTED_PER_WORKTREE`; `DiffSummary.files` ≤ `MAX_DIFF_FILES`; `CommitRequest.files` ≤ `MAX_COMMIT_FILES`; `MergePreview.blockers` ≤ `MAX_BLOCKERS` (`omitted_blockers`); `Conflict.paths` ≤ `MAX_CONFLICT_PATHS`; `FileDiff.hunks` and `Hunk.lines` by the byte rule below;
   - `FileDiff` takes lines until the next would push its JSON past `MAX_FILE_DIFF_RESPONSE_BYTES`, then sets `truncated` and counts `truncated_lines`; `DiffSummary` likewise with `MAX_DIFF_SUMMARY_BYTES` and `omitted_files`; a long line is cut with `cut: true`;
   - status output past `MAX_GIT_OUTPUT_BYTES` gives `overflow: true`;
   - the snapshot is one message per item (§3.4), so its total size is unbounded but each message is bounded; worktrees past `MAX_WORKTREES_TOTAL` aren't recorded (creation refused, `omitted_worktrees` counts them);
@@ -721,7 +739,7 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
 - **Deadlines:** every command answers within `COMMAND_DEADLINE`, all subprocesses included. Past it, they are cancelled and the answer is `DeadlineExceeded`. Long writes (commit, push, merge, PR, worktree create and remove, terminal close) answer at once and report their outcome through `GitOpUpdated`, `WorktreeUpdated` or `TerminalUpdated`.
 - **Lanes:** the writer serves at most 4 control frames, then 1 stream frame, then 1 event frame, whenever the other lanes have data. Control updates are coalesced per id, so the control queue is bounded by the number of ids.
 
-**Test:** the largest instances; a 1 GB `GetDiff` repository hitting the deadline; a control flood with a terminal and a replay running alongside.
+**Test:** the largest instances; every semantic input one byte over its cap is refused and never truncated (path, ref, `FileId`, message, title, check name, a 257 KiB config); a 1 GB `GetDiff` repository hitting the deadline; a control flood with a terminal and a replay running alongside.
 
 **S15. Check logs.**
 - **Storage:** mode 0600, `O_NOFOLLOW`, never readable by agents.
@@ -746,19 +764,24 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
 - every folder from that root down is owned by the user or root and isn't group- or world-writable;
 - a replaced binary: Linux's ` (deleted)` suffix is accepted on a path of that shape (the kernel reports it; it is not a claim).
 
-Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal the verified pid, or the connection is dropped. The `VerifiedDaemon` is kept for the connection, and the upgrade path (`upgrade.rs`) signals only through it. The lock file only corroborates (its identity must match too); it never stands in for a failed check, and there is no other fallback.
+Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal the verified pid, or the connection is dropped. The lock file only corroborates (its identity must match too); it never stands in for a failed check, and there is no other fallback.
+
+**Replacing an older daemon.** The pin authenticates the connection; it does not make a later pid-directed signal safe (on macOS the pid can be reused between a re-check and `kill`). So replacement sends no pid signal:
+- **protocol ≥ 3:** the app opens a fresh connection, verifies it again, and sends `Hello { replace: Some(mode) }`. A daemon of another version answers `Incompatible` and, if the connection is a verified App (M1's `verify_app_peer`), then stops itself as M1's SIGTERM (`WhenIdle`) or SIGINT (`Now`) would. The app waits for the lock to be released.
+- **protocol 2** (M1 development daemons only; no stable install ever runs one): on Linux the app signals through the connection's pidfd (`VerifiedDaemon::signal`). On macOS it sends nothing: the window names the older daemon (pid, path) and asks the user to quit it.
 
 **On failure:** no command is sent, `Incompatible` is not acted on (nothing is killed), and the window says "Atrium couldn't verify its daemon (<path>)". This doesn't protect against a same-user process that rewrites files inside the root (`m1.md` §4); it stops a stray process on the socket from driving the UI and its previews.
 
 **Test (Linux and macOS):**
 - the sibling daemon is accepted;
-- an older stable daemon in another commit folder is accepted and replaced;
+- an older stable daemon in another commit folder is accepted and replaced through `replace`, only from a verified App connection;
 - a copy outside the root, and `<stable root>/foo/atriumd`, are refused and nothing is killed;
 - a group-writable root is refused;
 - a rebuilt development daemon is accepted;
 - a fabricated handshake whose `daemon_pid` differs from the peer is dropped, with no signal;
 - a peer that exits between accept and inspection (pid reused) is refused;
-- a lock file naming another process doesn't help.
+- a lock file naming another process doesn't help;
+- the old daemon exits and its pid is reused between the re-check and the stop: on Linux `pidfd_send_signal` gets `ESRCH` and the reused process is untouched; with `replace` nothing is signalled at all.
 
 **S17. The stable Atrium is isolated.** `scripts/install-stable <ref>`:
 - builds `--profile perf`;
@@ -803,6 +826,8 @@ Development runs keep the default paths; the stable socket, lock, identity, data
 | `MAX_STREAMS_PER_CONNECTION` | 64 | | `STREAM_FRAME_BYTES` / `MAX_STREAM_QUEUE_BYTES` | 64 KiB / 4 MiB |
 | `BLOCKS_STOP_ALL` | 64 (blocks are never dropped) | | `MAX_TEXT_BYTES` | 4 KiB |
 | `MAX_FILE_DIFF_RESPONSE_BYTES` / `MAX_DIFF_SUMMARY_BYTES` | 4 MiB / 4 MiB (serialized) | | `MAX_CONFLICT_PATHS` / `MAX_NOTICES` | 100 / 20 |
+| `MAX_BLOCKERS` / `MAX_ENV_VARS` | 20 / 32 | | `MAX_REF_BYTES` | 255 |
+| `MAX_PR_TITLE_BYTES` / `MAX_PR_BODY_BYTES` | 256 / 64 KiB | | | |
 
 **Performance.**
 - **Where:** on the stage candidate (§6), with committed commands. Linux runs are M2S1-14's; macOS runs are Pedro's. D-111's conditions apply, and frames are read by D-111/D-196's rule.
@@ -846,7 +871,7 @@ Claude Code on its own, `scripts/handoff`, `scripts/agent-run` and the `agy` hoo
 
 1. **S1, the presets [D-013, Pedro].** Recommendation: adopt the table. Rules keep rev 4's per-part authority, and the table only fills uncovered parts.
 2. **S2, trust and opt-in automatic checks [D-013, Pedro].** Recommendation: adopt.
-3. **S16, daemon identity [D-013, Pedro].** Recommendation: keep it in stage 1, as Astra asked, pinned to the connection as M1's peer check is. The alternative is to defer it to M8, which would need an explicit security exception: until then a stray process on the socket could fabricate UI state and previews.
+3. **S16, daemon identity [D-013, Pedro].** Recommendation: keep it in stage 1, as Astra asked, pinned to the connection as M1's peer check is. Replacement uses no pid signal on macOS, so no residual signal race is left to accept. The alternative is to defer it to M8, which would need an explicit security exception: until then a stray process on the socket could fabricate UI state and previews.
 
 Settled in the text (proposals):
 - one root per thread;
@@ -926,7 +951,8 @@ That makes **18 tasks**.
 6. run each check under `/bin/sh -c`, with stdin `/dev/null`, one pipe for output, the daemon's environment without `ATRIUM_*` plus the `ATRIUM_*` run variables and the config's `env`;
 7. on timeout, SIGTERM then SIGKILL after `CHECK_KILL_GRACE`;
 8. compute `changed_during_run` from the before and after fingerprints, or `None` if either one failed;
-9. follow S8, S13, S15 and the `RunSink` order.
+9. follow S8, S13, S15 and the `RunSink` order;
+10. keep two runners with distinct `RunnerConfig.data_dir`s in one process fully apart: logs, slot folders and markers.
 
 **M2S1-04** must:
 1. implement `Pty` and `kill_recorded_session` to S10 and S13, on Linux (`/proc` session ids) and macOS (`proc_listallpids` / `proc_pidinfo`);
@@ -957,7 +983,8 @@ That makes **18 tasks**.
 **M2S1-07b** must:
 1. implement stream frames in both directions;
 2. implement S10 and S14's lanes, and their Tests;
-3. drain the terminal reader while no client is attached.
+3. drain the terminal reader while no client is attached;
+4. act on `Hello.replace` as S16 says, in `server.rs`.
 
 **M2S1-08** must: rank `ChecksFailed` below `CleanupUnverified`, keep the attention fields, and honour `notify_checks_failed`.
 
@@ -1026,21 +1053,13 @@ The views:
    - Opus integrates.
 5. **Sign-off:** the driver signs off; `main` moves.
 
-## Appendix A. Round 3 findings → draft 4
+## Appendix A. Round 4 findings → draft 5
 
 | # | Resolution |
 |---|---|
-| 1 | `CheckDef`/`RunConfig` move to `atrium_protocol::checks` (core depends on neither new crate). `Repo`, `RepoInfo`, `WorktreeEntry`, `GitCtx` defined in `atrium-git`; `CancelToken` in `atrium_host::supervise`. Every git method takes `GitCtx { owner, deadline, cancel }`; `ProcessOwner::Git` carries `root: Option` and `path`, so a probe before registration is attributed (a `Path` block). The generated code, these included, is reviewed before the freeze. |
-| 2 | §2: `inbox.ts` → 12; `upgrade.rs` and `peer.rs` new items' bodies → 09; the DDL stays contract-owned while 05 registers, applies and tests it. |
-| 3 | §3.5: one `RunSink` order with before and after fingerprints; `output` is non-blocking and live-only; `Runner::wake` is the hold wake-up; an `updated` failure stops the run and holds the runner (recovery finishes it `Interrupted`); tests for cancel in `prepare` and a failing store. |
-| 4 | S9: every git command Atrium runs gets `core.hooksPath=<empty dir>` except commit, merge, push and `worktree add`; automatic-safe methods are marked in §3.5; recovery tests with a `reference-transaction` marker. |
-| 5 | S4: the expanded URL must be a fixed point of `insteadOf`/`pushInsteadOf` (re-checked under the lock); `--` before the URL; no leading `-`, control characters, `ext::` or `fd::`; tests for chained rewrites, explicit pushurl, option-shaped URLs and the contacted repository. |
-| 6 | S16: `verify_daemon_peer` pins the peer with pidfd or the audit token as M1's `peer.rs` does; `daemon_pid` must equal the pinned pid; signals go through the pin; the lock file only corroborates, with no fallback; pid-reuse and fabricated-handshake tests. |
-| 7 | S17: one versioned layout per OS under a dedicated stable root (macOS `~/Library/Application Support/Atrium Stable/<commit>/Atrium.app`); S16 accepts only that exact path shape; data moves to `… Atrium Stable Data`; tests for retention, upgrade, pruning and an unrelated folder. |
-| 8 | S14: caps in serialized bytes (`FileDiff`, `DiffSummary`), `MAX_TEXT_BYTES` for every uncapped string, `DiffLine.cut`, `Conflict.omitted`, `GitSummary.overflow`, the snapshot streamed one item per message, `CheckRunList` covering active plus retained runs, worst-case-escaping largest-instance tests. |
-| 9 | S3: one write lock per root for every W method, the upstream step, recovery ref ops and revalidation; `expected_head` checked under it (`None` = unborn); race tests. |
-| 10 | S13 and §3.6: root and workspace removal refuse while anything is active, recorded or blocked; blocks are never dropped, and `BLOCKS_STOP_ALL` stops new processes instead. |
-| 11 | `worktrees.verdict_seq`, raised in `finish_run`'s transaction and never lowered by pruning; restart-plus-pruning test. |
-| 12 | S18: `SinceBase` for every worktree with a base; discovered worktrees default to the main checkout's branch; `SetWorktreeBase` and a base picker; the demo includes a worker that commits before review. |
-| 13 | §3.7: the `atrium.toml` grammar (PLAN §3.5's `[checks]` and `[checks.policy]`, plus `prepare`, `env`, `[worktree]`, `[merge]`), selection and base rules, and contract-owned valid and invalid fixtures. |
-| 14 | The cloud-sync notice is cut (`cloud_synced` removed). |
+| 1 | S14 lists every collection cap (`MergePreview.blockers` ≤ `MAX_BLOCKERS` with `omitted_blockers`, env, results, and so on) and splits strings: identifiers and semantic inputs are refused or omitted and counted, never truncated; display fields are cut. `GetConfig` returns the complete accepted file with its `sha256`, which `TrustConfig` takes. Over-cap input tests added. |
+| 2 | S16 separates authenticating the connection from signalling. Replacement uses `Hello.replace` (protocol ≥ 3; the old daemon stops itself, with no pid signal). Protocol 2 daemons get a pidfd signal on Linux, and nothing on macOS (the user is asked to quit them). Test for exit and pid reuse between the re-check and the stop. |
+| 3 | `RunnerConfig { data_dir, slots_root }` frozen in §3.5; M2S1-03 tests two runners with distinct data dirs. |
+| 4 | Process rows exist only while cleanup is pending: `process_retire_unverified` adds the blocks and retires the row in one transaction, so restart never recreates acknowledged blocks and never claims verified cleanup. `remove_root` now matches S13: finished history is deleted, not refused. Tests for ack plus restart, shared-root uncertainty, and history-only removal. |
+| 5 | §3's derive rule is limited to protocol types (with `specta`) and persisted records (without it); runtime handles, contexts and errors are listed as exempt. |
+| — | Checked against the crates: `Cleanup` is `atrium_protocol::thread::Cleanup`; `ProcessIdentity` and `PeerError` exist in `atrium-host`; `BoxFuture` lives in `atrium-agents`, so the host gets its own alias; `StoreError` gains `Busy`; `server.rs` (the handshake) gets an owner (07b); the dependency line now includes `atrium-agents`; `Hello` has no `deny_unknown_fields`, so M1 daemons ignore `replace`. |
