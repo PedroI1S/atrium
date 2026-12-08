@@ -1,0 +1,1348 @@
+{
+ "acceptance": {
+  "late_answers": 0,
+  "status": "pass",
+  "failures": []
+ },
+ "scenario": "bg-next",
+ "preset": "full",
+ "model": "sonnet",
+ "cli_version": "2.1.340 (Claude Code)",
+ "sent": [
+  {
+   "ms": 116,
+   "what": "prompt"
+  },
+  {
+   "ms": 8304,
+   "what": "follow-up before completion"
+  },
+  {
+   "ms": 138297,
+   "what": "nudge after idle"
+  }
+ ],
+ "turns_started": [
+  {
+   "turn": 1,
+   "ms": 920,
+   "after_user_message": true
+  },
+  {
+   "turn": 2,
+   "ms": 3687,
+   "after_user_message": false
+  },
+  {
+   "turn": 3,
+   "ms": 8561,
+   "after_user_message": true
+  },
+  {
+   "turn": 4,
+   "ms": 22174,
+   "after_user_message": false
+  },
+  {
+   "turn": 5,
+   "ms": 47483,
+   "after_user_message": false
+  },
+  {
+   "turn": 6,
+   "ms": 138305,
+   "after_user_message": true
+  }
+ ],
+ "turns_completed": [
+  {
+   "turn": 1,
+   "ms": 3304
+  },
+  {
+   "turn": 2,
+   "ms": 8561
+  },
+  {
+   "turn": 3,
+   "ms": 9211
+  },
+  {
+   "turn": 4,
+   "ms": 22414
+  },
+  {
+   "turn": 5,
+   "ms": 48292
+  },
+  {
+   "turn": 6,
+   "ms": 140206
+  }
+ ],
+ "bash_done_ms": 21604,
+ "agent_done_ms": 46226,
+ "approvals": [
+  {
+   "ms": 2597,
+   "request_id": "req-1",
+   "call_id": "tool-1",
+   "tool": "Agent",
+   "unread": "exhausted",
+   "answer": "allow",
+   "turn_open": true,
+   "ledger_resolve": "Ok(None)"
+  }
+ ],
+ "approve_delay_s": 0,
+ "late_answers": [],
+ "ledger_final": [
+  {
+   "request_id": "req-1",
+   "turn": 1,
+   "tool": "Agent",
+   "status": "redeemed"
+  }
+ ],
+ "gate": [
+  {
+   "op": "check",
+   "tool": "Bash",
+   "call_id": "tool-2",
+   "turn": 1,
+   "subject": {
+    "command": "sleep 20 && date +%s%3N > <run>/ws/bash-done.txt"
+   },
+   "verdict": "allow",
+   "unread": null,
+   "guard_denied": false,
+   "ms": 1531
+  },
+  {
+   "op": "check",
+   "tool": "Agent",
+   "call_id": "tool-1",
+   "turn": 1,
+   "subject": "Unknown",
+   "verdict": "ask",
+   "unread": "exhausted",
+   "guard_denied": false,
+   "ms": 2594
+  },
+  {
+   "op": "redeem",
+   "tool": "Agent",
+   "call_id": "tool-1",
+   "ticket": "req-1",
+   "check_turn": 1,
+   "binding_turn": 1,
+   "status_after": "redeemed",
+   "verdict": "allow",
+   "ms": 2605
+  },
+  {
+   "op": "check",
+   "tool": "Bash",
+   "call_id": "tool-3",
+   "turn": 2,
+   "subject": {
+    "command": "sleep 40 && date +%s%3N > <run>/ws/agent-done.txt"
+   },
+   "verdict": "allow",
+   "unread": null,
+   "guard_denied": false,
+   "ms": 6162
+  }
+ ],
+ "expired_turns": [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6
+ ],
+ "timeline": [
+  {
+   "dir": "in",
+   "ms": 0,
+   "type": "control_request",
+   "request_subtype": "initialize",
+   "tool_name": null,
+   "tool_use_id": null,
+   "agent_id": null
+  },
+  {
+   "dir": "out",
+   "ms": 103,
+   "type": "control_response"
+  },
+  {
+   "dir": "in",
+   "ms": 103,
+   "type": "user",
+   "content": "text(853 chars)"
+  },
+  {
+   "dir": "out",
+   "ms": 126,
+   "type": "system",
+   "subtype": "init"
+  },
+  {
+   "dir": "out",
+   "ms": 130,
+   "type": "system",
+   "subtype": "status",
+   "status": "requesting"
+  },
+  {
+   "dir": "out",
+   "ms": 906,
+   "type": "stream_event",
+   "event": "message_start"
+  },
+  {
+   "dir": "out",
+   "ms": 907,
+   "type": "stream_event",
+   "event": "content_block_start",
+   "tool_use": {
+    "id": "tool-2",
+    "name": "Bash"
+   }
+  },
+  {
+   "dir": "out",
+   "ms": 907,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 989,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1106,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1107,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1110,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1151,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1193,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1230,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1349,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1507,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1509,
+   "type": "assistant",
+   "content": [
+    {
+     "tool_use": "tool-2",
+     "name": "Bash",
+     "run_in_background": true
+    }
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 1511,
+   "type": "control_request",
+   "request_subtype": "hook_callback",
+   "tool_name": "Bash",
+   "tool_use_id": "tool-2",
+   "agent_id": null,
+   "agent_type": null,
+   "hook_cwd": "<run>/ws",
+   "permission_mode": "bypassPermissions"
+  },
+  {
+   "dir": "out",
+   "ms": 1511,
+   "type": "stream_event",
+   "event": "content_block_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 1511,
+   "type": "stream_event",
+   "event": "content_block_start",
+   "tool_use": {
+    "id": "tool-1",
+    "name": "Agent"
+   }
+  },
+  {
+   "dir": "out",
+   "ms": 1511,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "in",
+   "ms": 1518,
+   "type": "control_response"
+  },
+  {
+   "dir": "out",
+   "ms": 1540,
+   "type": "system",
+   "subtype": "background_tasks_changed"
+  },
+  {
+   "dir": "out",
+   "ms": 1540,
+   "type": "system",
+   "subtype": "task_started",
+   "task_id": "agent-1",
+   "tool_use_id": "tool-2",
+   "task_type": "local_bash",
+   "description": "sleep 20 && date +%s%3N > <run>/ws/bash-done.txt"
+  },
+  {
+   "dir": "out",
+   "ms": 1542,
+   "type": "user",
+   "content": [
+    {
+     "tool_result": "tool-2",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 1586,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1705,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1744,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1823,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1869,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 1983,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2099,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2140,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2178,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2217,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2257,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2297,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2336,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2375,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2414,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2454,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2493,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2572,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2572,
+   "type": "assistant",
+   "content": [
+    {
+     "tool_use": "tool-1",
+     "name": "Agent",
+     "run_in_background": true
+    }
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 2574,
+   "type": "control_request",
+   "request_subtype": "hook_callback",
+   "tool_name": "Agent",
+   "tool_use_id": "tool-1",
+   "agent_id": null,
+   "agent_type": null,
+   "hook_cwd": "<run>/ws",
+   "permission_mode": "bypassPermissions"
+  },
+  {
+   "dir": "out",
+   "ms": 2574,
+   "type": "stream_event",
+   "event": "content_block_stop"
+  },
+  {
+   "dir": "in",
+   "ms": 2582,
+   "type": "control_response"
+  },
+  {
+   "dir": "out",
+   "ms": 2584,
+   "type": "control_request",
+   "request_subtype": "can_use_tool",
+   "tool_name": "Agent",
+   "tool_use_id": "tool-1",
+   "agent_id": null
+  },
+  {
+   "dir": "out",
+   "ms": 2585,
+   "type": "stream_event",
+   "event": "message_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 2585,
+   "type": "stream_event",
+   "event": "message_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 2586,
+   "type": "rate_limit_event"
+  },
+  {
+   "dir": "in",
+   "ms": 2592,
+   "type": "control_response"
+  },
+  {
+   "dir": "out",
+   "ms": 2594,
+   "type": "system",
+   "subtype": "background_tasks_changed"
+  },
+  {
+   "dir": "out",
+   "ms": 2595,
+   "type": "system",
+   "subtype": "task_started",
+   "task_id": "agent-2",
+   "tool_use_id": "tool-1",
+   "task_type": "local_agent",
+   "description": "bg probe"
+  },
+  {
+   "dir": "out",
+   "ms": 2601,
+   "type": "user",
+   "content": [
+    {
+     "tool_result": "tool-1",
+     "is_error": null
+    }
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 2603,
+   "type": "system",
+   "subtype": "status",
+   "status": "requesting"
+  },
+  {
+   "dir": "out",
+   "ms": 3281,
+   "type": "stream_event",
+   "event": "message_start"
+  },
+  {
+   "dir": "out",
+   "ms": 3282,
+   "type": "stream_event",
+   "event": "content_block_start"
+  },
+  {
+   "dir": "out",
+   "ms": 3282,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 3282,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 3282,
+   "type": "assistant",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 3282,
+   "type": "stream_event",
+   "event": "content_block_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 3288,
+   "type": "stream_event",
+   "event": "message_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 3288,
+   "type": "stream_event",
+   "event": "message_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 3290,
+   "type": "result",
+   "subtype": "success",
+   "is_error": false,
+   "num_turns": 3
+  },
+  {
+   "dir": "out",
+   "ms": 3674,
+   "type": "assistant",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    {
+     "tool_use": "tool-4",
+     "name": "Bash",
+     "run_in_background": null
+    }
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 3674,
+   "type": "system",
+   "subtype": "task_progress",
+   "task_id": "agent-2",
+   "tool_use_id": "tool-1",
+   "description": "Running sleep 40 && date +%s%3N > ~/.t-spike0…"
+  },
+  {
+   "dir": "out",
+   "ms": 3676,
+   "type": "user",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    {
+     "tool_result": "tool-4",
+     "is_error": true
+    }
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 5629,
+   "type": "assistant",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    "thinking"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 5629,
+   "type": "assistant",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 6141,
+   "type": "assistant",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    {
+     "tool_use": "tool-3",
+     "name": "Bash",
+     "run_in_background": true
+    }
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 6141,
+   "type": "system",
+   "subtype": "task_progress",
+   "task_id": "agent-2",
+   "tool_use_id": "tool-1",
+   "description": "Running sleep 40 && date +%s%3N > ~/.t-spike0…"
+  },
+  {
+   "dir": "out",
+   "ms": 6143,
+   "type": "control_request",
+   "request_subtype": "hook_callback",
+   "tool_name": "Bash",
+   "tool_use_id": "tool-3",
+   "agent_id": "agent-2",
+   "agent_type": "general-purpose",
+   "hook_cwd": "<run>/ws",
+   "permission_mode": "bypassPermissions"
+  },
+  {
+   "dir": "in",
+   "ms": 6150,
+   "type": "control_response"
+  },
+  {
+   "dir": "out",
+   "ms": 6150,
+   "type": "rate_limit_event"
+  },
+  {
+   "dir": "out",
+   "ms": 6159,
+   "type": "system",
+   "subtype": "background_tasks_changed"
+  },
+  {
+   "dir": "out",
+   "ms": 6159,
+   "type": "system",
+   "subtype": "task_started",
+   "task_id": "agent-3",
+   "tool_use_id": "tool-3",
+   "task_type": "local_bash",
+   "description": "sleep 40 && date +%s%3N > <run>/ws/agent-done.txt"
+  },
+  {
+   "dir": "out",
+   "ms": 6160,
+   "type": "user",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    {
+     "tool_result": "tool-3",
+     "is_error": false
+    }
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 7591,
+   "type": "assistant",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    "thinking"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 7591,
+   "type": "assistant",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 7612,
+   "type": "system",
+   "subtype": "task_updated",
+   "task_id": "agent-2"
+  },
+  {
+   "dir": "out",
+   "ms": 7612,
+   "type": "system",
+   "subtype": "task_notification",
+   "task_id": "agent-2",
+   "tool_use_id": "tool-1",
+   "status": "completed"
+  },
+  {
+   "dir": "out",
+   "ms": 7612,
+   "type": "system",
+   "subtype": "background_tasks_changed"
+  },
+  {
+   "dir": "out",
+   "ms": 7692,
+   "type": "system",
+   "subtype": "init"
+  },
+  {
+   "dir": "out",
+   "ms": 7693,
+   "type": "system",
+   "subtype": "status",
+   "status": "requesting"
+  },
+  {
+   "dir": "out",
+   "ms": 8194,
+   "type": "stream_event",
+   "event": "message_start"
+  },
+  {
+   "dir": "out",
+   "ms": 8194,
+   "type": "stream_event",
+   "event": "content_block_start"
+  },
+  {
+   "dir": "out",
+   "ms": 8194,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8342,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8343,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8343,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8374,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8413,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8457,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8496,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8536,
+   "type": "assistant",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 8537,
+   "type": "stream_event",
+   "event": "content_block_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 8545,
+   "type": "stream_event",
+   "event": "message_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 8546,
+   "type": "stream_event",
+   "event": "message_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 8548,
+   "type": "result",
+   "subtype": "success",
+   "is_error": false,
+   "num_turns": 1
+  },
+  {
+   "dir": "in",
+   "ms": 8548,
+   "type": "user",
+   "content": "text(49 chars)"
+  },
+  {
+   "dir": "out",
+   "ms": 8557,
+   "type": "system",
+   "subtype": "init"
+  },
+  {
+   "dir": "out",
+   "ms": 8558,
+   "type": "system",
+   "subtype": "status",
+   "status": "requesting"
+  },
+  {
+   "dir": "out",
+   "ms": 9122,
+   "type": "stream_event",
+   "event": "message_start"
+  },
+  {
+   "dir": "out",
+   "ms": 9123,
+   "type": "stream_event",
+   "event": "content_block_start"
+  },
+  {
+   "dir": "out",
+   "ms": 9123,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 9187,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 9187,
+   "type": "assistant",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 9187,
+   "type": "stream_event",
+   "event": "content_block_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 9196,
+   "type": "stream_event",
+   "event": "message_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 9196,
+   "type": "stream_event",
+   "event": "message_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 9198,
+   "type": "result",
+   "subtype": "success",
+   "is_error": false,
+   "num_turns": 1
+  },
+  {
+   "dir": "out",
+   "ms": 21595,
+   "type": "system",
+   "subtype": "task_updated",
+   "task_id": "agent-1"
+  },
+  {
+   "dir": "out",
+   "ms": 21595,
+   "type": "system",
+   "subtype": "task_notification",
+   "task_id": "agent-1",
+   "tool_use_id": "tool-2",
+   "status": "completed"
+  },
+  {
+   "dir": "out",
+   "ms": 21595,
+   "type": "system",
+   "subtype": "background_tasks_changed"
+  },
+  {
+   "dir": "out",
+   "ms": 21606,
+   "type": "system",
+   "subtype": "init"
+  },
+  {
+   "dir": "out",
+   "ms": 21607,
+   "type": "system",
+   "subtype": "status",
+   "status": "requesting"
+  },
+  {
+   "dir": "out",
+   "ms": 22161,
+   "type": "stream_event",
+   "event": "message_start"
+  },
+  {
+   "dir": "out",
+   "ms": 22161,
+   "type": "stream_event",
+   "event": "content_block_start"
+  },
+  {
+   "dir": "out",
+   "ms": 22161,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 22243,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 22271,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 22311,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 22353,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 22389,
+   "type": "assistant",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 22389,
+   "type": "stream_event",
+   "event": "content_block_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 22398,
+   "type": "stream_event",
+   "event": "message_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 22398,
+   "type": "stream_event",
+   "event": "message_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 22400,
+   "type": "result",
+   "subtype": "success",
+   "is_error": false,
+   "num_turns": 1
+  },
+  {
+   "dir": "out",
+   "ms": 46404,
+   "type": "system",
+   "subtype": "task_updated",
+   "task_id": "agent-3"
+  },
+  {
+   "dir": "out",
+   "ms": 46407,
+   "type": "system",
+   "subtype": "task_notification",
+   "task_id": "agent-3",
+   "tool_use_id": "tool-3",
+   "status": "completed"
+  },
+  {
+   "dir": "out",
+   "ms": 46408,
+   "type": "system",
+   "subtype": "background_tasks_changed"
+  },
+  {
+   "dir": "out",
+   "ms": 46619,
+   "type": "system",
+   "subtype": "background_tasks_changed"
+  },
+  {
+   "dir": "out",
+   "ms": 46634,
+   "type": "system",
+   "subtype": "task_started",
+   "task_id": "agent-2",
+   "tool_use_id": "tool-1",
+   "task_type": "local_agent",
+   "description": "bg probe"
+  },
+  {
+   "dir": "out",
+   "ms": 47470,
+   "type": "assistant",
+   "parent_tool_use_id": "tool-1",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 47490,
+   "type": "rate_limit_event"
+  },
+  {
+   "dir": "out",
+   "ms": 47520,
+   "type": "system",
+   "subtype": "task_updated",
+   "task_id": "agent-2"
+  },
+  {
+   "dir": "out",
+   "ms": 47521,
+   "type": "system",
+   "subtype": "task_notification",
+   "task_id": "agent-2",
+   "tool_use_id": "tool-1",
+   "status": "completed"
+  },
+  {
+   "dir": "out",
+   "ms": 47521,
+   "type": "system",
+   "subtype": "background_tasks_changed"
+  },
+  {
+   "dir": "out",
+   "ms": 47562,
+   "type": "system",
+   "subtype": "init"
+  },
+  {
+   "dir": "out",
+   "ms": 47570,
+   "type": "system",
+   "subtype": "status",
+   "status": "requesting"
+  },
+  {
+   "dir": "out",
+   "ms": 48157,
+   "type": "stream_event",
+   "event": "message_start"
+  },
+  {
+   "dir": "out",
+   "ms": 48157,
+   "type": "stream_event",
+   "event": "content_block_start"
+  },
+  {
+   "dir": "out",
+   "ms": 48157,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 48221,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 48259,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 48263,
+   "type": "assistant",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 48263,
+   "type": "stream_event",
+   "event": "content_block_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 48270,
+   "type": "stream_event",
+   "event": "message_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 48271,
+   "type": "stream_event",
+   "event": "message_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 48279,
+   "type": "result",
+   "subtype": "success",
+   "is_error": false,
+   "num_turns": 1
+  },
+  {
+   "dir": "in",
+   "ms": 138289,
+   "type": "user",
+   "content": "text(55 chars)"
+  },
+  {
+   "dir": "out",
+   "ms": 138840,
+   "type": "system",
+   "subtype": "init"
+  },
+  {
+   "dir": "out",
+   "ms": 138881,
+   "type": "system",
+   "subtype": "status",
+   "status": "requesting"
+  },
+  {
+   "dir": "out",
+   "ms": 139853,
+   "type": "stream_event",
+   "event": "message_start"
+  },
+  {
+   "dir": "out",
+   "ms": 139854,
+   "type": "stream_event",
+   "event": "content_block_start"
+  },
+  {
+   "dir": "out",
+   "ms": 139855,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 139919,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 139928,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 139964,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 140007,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 140045,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 140088,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 140126,
+   "type": "stream_event",
+   "event": "content_block_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 140134,
+   "type": "assistant",
+   "content": [
+    "text"
+   ]
+  },
+  {
+   "dir": "out",
+   "ms": 140135,
+   "type": "stream_event",
+   "event": "content_block_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 140145,
+   "type": "stream_event",
+   "event": "message_delta"
+  },
+  {
+   "dir": "out",
+   "ms": 140150,
+   "type": "stream_event",
+   "event": "message_stop"
+  },
+  {
+   "dir": "out",
+   "ms": 140156,
+   "type": "rate_limit_event"
+  },
+  {
+   "dir": "out",
+   "ms": 140193,
+   "type": "result",
+   "subtype": "success",
+   "is_error": false,
+   "num_turns": 1
+  }
+ ]
+}

@@ -560,7 +560,44 @@ async fn main() {
     };
     let bash_done = read_ts("bash-done.txt");
     let agent_done = read_ts("agent-done.txt");
+    // Acceptance (report, Q3 change list): every approval answered late is
+    // redeemed by the gate, and the scenario's completion files exist.
+    let gate_rows = rows.lock().unwrap().clone();
+    let late = late_answers.lock().unwrap().clone();
+    let late_ids: Vec<String> = late
+        .iter()
+        .filter_map(|l| {
+            l.get("request_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    let redeemed = |id: &str| {
+        gate_rows.iter().any(|r| {
+            r.get("op").and_then(Value::as_str) == Some("redeem")
+                && r.get("ticket").and_then(Value::as_str) == Some(id)
+                && r.get("verdict").and_then(Value::as_str) == Some("allow")
+        })
+    };
+    let mut failures: Vec<String> = Vec::new();
+    for id in &late_ids {
+        if !redeemed(id) {
+            failures.push(format!("late approval {id} was not redeemed"));
+        }
+    }
+    if scenario.starts_with("bg") && bash_done.is_none() {
+        failures.push("bash-done.txt missing".into());
+    }
+    if scenario.starts_with("bg") && agent_done.is_none() {
+        failures.push("agent-done.txt missing".into());
+    }
+    let acceptance = json!({
+        "late_answers": late_ids.len(),
+        "status": if failures.is_empty() { "pass" } else { "fail" },
+        "failures": failures,
+    });
     let summary = json!({
+        "acceptance": acceptance,
         "scenario": scenario, "preset": preset_s, "model": model, "cli_version": version,
         "enforcement": redact.v(&enforcement),
         "start_wall_ms": start_wall,
@@ -585,6 +622,13 @@ async fn main() {
     )
     .unwrap();
     println!("{}", run.join("summary.json").display());
+    if summary["acceptance"]["status"] != "pass" {
+        eprintln!(
+            "live: acceptance failed: {}",
+            summary["acceptance"]["failures"]
+        );
+        std::process::exit(1);
+    }
 }
 
 /// One stream-json record, reduced to what the report needs: its type and

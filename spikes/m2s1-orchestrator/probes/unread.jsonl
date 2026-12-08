@@ -1,0 +1,24 @@
+{"tool": "Bash", "input": {"command": "grep -n workspace Cargo.toml | head -5"}}
+{"tool": "Bash", "input": {"command": "git log --oneline | head -5"}}
+{"tool": "Bash", "input": {"command": "git log --oneline -5 2>&1"}}
+{"tool": "Bash", "input": {"command": "sed -n '1,40p' Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "head -40 Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "grep -c workspace Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "wc -l Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "ls crates; git status --short"}}
+{"tool": "Bash", "input": {"command": "cargo test -p atrium-core"}}
+{"tool": "Bash", "input": {"command": "cargo check -p atrium-core 2>&1"}}
+{"tool": "Bash", "input": {"command": "env CARGO_TARGET_DIR=/tmp/t cargo test -p atrium-core"}}
+{"tool": "Bash", "input": {"command": "python3 /home/rodrigo/.t-spike01/x.py"}}
+{"tool": "Bash", "input": {"command": "bash scripts/handoff status"}}
+{"tool": "Bash", "input": {"command": "scripts/handoff status"}}
+{"tool": "Bash", "input": {"command": "git add docs/x.md && git commit -m 'x'"}}
+{"tool": "Bash", "input": {"command": "git diff --stat dev...HEAD"}}
+{"tool": "Bash", "input": {"command": "git show --stat HEAD"}}
+{"tool": "Bash", "input": {"command": "git fetch -q"}}
+{"tool": "Bash", "input": {"command": "pgrep -af claude"}}
+{"tool": "Bash", "input": {"command": "rg -n workspace Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "find crates -name '*.rs' -newer Cargo.toml"}}
+{"tool": "Grep", "input": {"pattern": "workspace", "path": "/home/rodrigo/atrium", "glob": "*.toml"}}
+{"tool": "Glob", "input": {"pattern": "crates/**/*.rs", "path": "/home/rodrigo/atrium"}}
+{"tool": "Read", "input": {"file_path": "/home/rodrigo/atrium/Cargo.toml", "offset": 1, "limit": 40}}
