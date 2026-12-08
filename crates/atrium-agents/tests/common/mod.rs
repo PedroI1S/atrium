@@ -11,7 +11,7 @@ pub fn fake_bin(example: &str) -> PathBuf {
     let slot = match example {
         "claude-fake" => &CLAUDE,
         "codex-fake" => &CODEX,
-        _ => panic!("unknown fake example: {example}"),
+        _ => panic!("unknown fake example: {example}; allowed examples: claude-fake, codex-fake"),
     };
     slot.get_or_init(|| {
         let exe = std::env::current_exe().expect("current_exe");
@@ -35,6 +35,8 @@ pub fn fake_bin(example: &str) -> PathBuf {
                         )
                     })
             };
+            // Fakes don't import atrium_* crates, so only their own source makes
+            // them stale. Change this rule if a fake starts depending on the lib.
             if modified(&binary) >= modified(&source) {
                 return binary;
             }
@@ -50,15 +52,8 @@ pub fn fake_bin(example: &str) -> PathBuf {
             "--example",
             example,
         ]);
-        if profile.file_name().is_some_and(|name| name == "release") {
-            build.arg("--release");
-        }
-        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
-            build.env(
-                "CARGO_TARGET_DIR",
-                profile.parent().expect("target directory"),
-            );
-        }
+        let (args, target_root) = lookup::nested_build_args(profile);
+        build.args(args).env("CARGO_TARGET_DIR", target_root);
         let status = build
             .status()
             .unwrap_or_else(|error| panic!("failed to build {example} with Cargo: {error}"));

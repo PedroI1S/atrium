@@ -11,8 +11,27 @@ fn finds_examples_across_cargo_layouts() {
             .unwrap()
             .as_nanos()
     ));
-    for profile_name in ["debug", "release"] {
-        let profile = root.join("custom-target").join(profile_name);
+    std::fs::create_dir_all(root.join("custom-target")).unwrap();
+    std::fs::write(root.join("custom-target/.rustc_info.json"), b"{}").unwrap();
+    for (layout, expected_profile, target) in [
+        ("debug", "dev", None),
+        ("release", "release", None),
+        ("foo", "foo", None),
+        (
+            "x86_64-unknown-linux-gnu/foo",
+            "foo",
+            Some("x86_64-unknown-linux-gnu"),
+        ),
+    ] {
+        let profile = root.join("custom-target").join(layout);
+        let (args, target_root) = lookup::nested_build_args(&profile);
+        let mut expected: Vec<std::ffi::OsString> =
+            vec!["--profile".into(), expected_profile.into()];
+        if let Some(target) = target {
+            expected.extend(["--target".into(), target.into()]);
+        }
+        assert_eq!(args, expected);
+        assert_eq!(target_root, root.join("custom-target"));
         let examples = profile.join("examples");
         std::fs::create_dir_all(&examples).unwrap();
         std::fs::create_dir_all(profile.join("deps")).unwrap();
