@@ -2145,3 +2145,140 @@ env RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR=<short shared dir> cargo test -p at
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 Process note: early in this round I added the round 20 test rows (Rust source, no credentials) through a shell heredoc. README rule 6 forbids this for test data. I fixed the result with the file tools, and nothing ran outside the worktree.
+
+## Round 21 rework (D-212)
+
+Neon's review on `623c946` (`reviews/M1-52-gate-policy-bypasses-round20.md`) found 2 blockers, 2 majors, 1 minor and 1 nit. Round 21 implements the driver's D-212 rule instead of another round of per-word marks. One code commit, `dafeff5`, plus this handoff. Written by a fresh Opus 5.5 worker.
+
+### The design as implemented
+
+- **Line rule (D-212).** `dev::Hooks` gets `read_in_full`, set in `evaluate.rs` from the same `!p1_unread && !p1_exhausted` as D-209. `check_command` passes `literal = !read_in_full` down.
+  - **On a line P1 doesn't read in full:** every `~` with quoting or an escape near it reads both ways: home, and `./~…` at each candidate cwd. That covers an argv word, a redirect target, each brace branch (after `brace_expand`), a split value (`key=value`, `--flag=value`, `-o=`, a cluster suffix, an assignment, a `sed`/`awk` token) and a `find -exec` root.
+  - **On a line P1 reads in full:** `dev` adds no literal reading of its own.
+    - `analyze_line` clears its units' marks (`drop_marks`), and `convert` drops the P1 tolerant units' marks.
+    - `WalkOpts::literal_tilde` is false, so `words_of` gives no mark to any word, split value or script token.
+    - `Target::split` reads home only.
+    - P1/P2's exact reading decides, as D-209 says.
+- **Readings only add.**
+  - `TildeLit::Literal` is gone. Both lexers (`dev/shell.rs`, `lex/best_effort.rs`) now mark a quoted or escaped tilde prefix (`~''/x`, `~""/x`, `~\/x`) as `Both`, like `''~/x`.
+  - `resolutions` always keeps the home paths. The fixed-cwd walk reads every word's home reading. `cd_effect` always resolves the home reading, except for `~+`/`~-`: there a marked one is `Lost`, with `./~±` among the candidates.
+  - `Ctx::tilde_readings` returns P1's exact reading only for the exact unit on a full line (D-209, unchanged). Everywhere else it returns `(hook literal || marked, true)`: home always stays.
+- **A text lookup never removes anything on an Unread line.**
+  - `target_paths_of`'s `in_unit` suppression of `Hooks::by_word` (a word of the unit with this text) applies only on a full line.
+  - `own_tilde_map` (a text → `(literal, home)` table, whose `home = false` dropped readings) is replaced by `marked_texts`, a set of marked texts that can only add the literal reading.
+- **The `find` an exec unit reads.** `unit_facts` keeps the closest `find` per text level, a stack of at most `MAX_DEPTH + 1` entries, charged.
+  - An exec unit reads the closest one at its own level or above.
+  - A `find` run by an earlier `-exec` (`sh -c 'find ~""'`) is lexed one level deeper, so it never stands for the outer `find`. That holds for its roots, its cwds (`exec_paths`) and its glob matches (`match_paths`).
+- **Split values** are marked when they hold any `~` (`split_tilde`, the scan charged). `words_of` keeps the mark only on a brace branch that starts with `~`.
+- **§8.** In `cd_effect`, a later operand's scans (`unreadable(a)` when there is no home reading) are charged first.
+- **Analyses kept per flag.** `analyze_line_kept`'s key is now (text, start folder, `literal`): `KeptAnalyses::by_text` holds a `[Option<Reuse<…>>; 2]` per folder.
+
+### Machinery removed
+
+- **`TildeLit::Literal`, and every branch on it:**
+  - `resolutions` dropped the home paths for it;
+  - the fixed-cwd walk skipped such words;
+  - `cd_effect` moved into `./~±` alone;
+  - `own_tilde_map` cleared `home` for it.
+- **`own_tilde_map` / `own_tilde_readings` / `OwnTildeMap`.** The replacement, `marked_texts` / `marked`, holds only the marked words and returns a bool.
+- **`last_find` / `last_find_idx`**, which any later `find` overwrote.
+- **`MarkCursor`** is no longer used by `deny.rs`, so it is private to `words.rs`.
+
+### Per-finding closure (Neon round 20)
+
+1. **F1 (blocker), `exec_find` taken over by a `find` in an earlier `-exec` payload.** Closed two ways.
+   - The payload `find` is a level deeper, so the `rm -rf {}` exec unit reads the outer `find` (roots, cwds, matches).
+   - Even if a lookup did land on another unit, the home reading of `~`/`~/outside` is never dropped.
+   - Rows: `r21_f1_*`.
+2. **F2 (blocker), `Target::split` with `by_word: false`.**
+   - On an Unread line, no word of the unit hides `Hooks::by_word` for its text, so `of=~/devlink` next to `~''/devlink` reads P2's `/dev/sda`.
+   - The secondary case (a `use_index` entry of a `Literal` sibling hiding the home fallback) can't happen any more: every marked word's use includes its home paths.
+3. **F3 (major), split value checked before `brace_expand`.**
+   - `split_tilde` marks any value with a `~`, and `words_of` keeps the mark per branch after expansion.
+   - `--file={./README.md,~''/…}`, `of={a/b/c,~''}/…` and `-f{a/b/,~''/../../.}npmrc` read `proj/~/../../…`.
+4. **F4 (major), false HardDeny on `sed` safe scripts and `ls -I` suffixes, on lines P1 and P3 read in full.**
+   - On a full line `dev` adds no literal readings (marks dropped, `literal_tilde` off).
+   - So these are back to `9442c837`'s verdicts: `sed` is Ask in Home and under a `sed` prefix rule, and Allow under Any and FullAccess; `ls -I…` is Allow everywhere.
+   - **Contract vs review:** the review says "Allow under a `sed` prefix rule". §7 makes an Allow prefix rule that ends at a code runner invalid, and `sed` is a code runner (§3), so such a rule covers nothing. `9442c837` and a plain `sed -n p README.md` give Ask there too. The row follows the contract.
+5. **F5 (minor), `r20_f2` / `r20_f4` rows that passed on `9442c837` by path collapse.** Reworked; see Tests.
+6. **F6 (nit, §8), `cd_effect`'s uncharged `unreadable(a)`.** Charged `3 × a.len()` first.
+   - No unit test: `cd_effect` is a private function inside `walk`, and the charge is a few units among the lexer's and walk's per-byte charges for the same operand. No observable result separates it: the verdicts are the same, and the totals differ only by this constant factor.
+
+### Accepted cost (D-212)
+
+- **`rm -rf ~''/proj` and `rm -rf ~""/proj`, an Unread line:** now HardDeny recursive-delete-outside-cwd in every setting, because the home reading `$HOME/proj` is the working folder. `b1_tilde_with_quoted_prefix_is_unread_and_not_home` changes for these two lines only, with a comment citing D-212. Its `cat ~''/x` rows are unchanged.
+- **The same class on any Unread line.** For example `$(true); sed 's|a/b/c| ~/../../.npmrc |g' README.md` is now HardDeny: the script token reads `./~/…` too. This is the cost D-212 accepts.
+- **No expectation changed for a line P1 reads in full.**
+
+### Not by construction (updated)
+
+- **Unread lines, readings by text.** A text lookup in a unit (`marked`) adds the literal reading to every string of the unit with a marked word's text. In `rm -rf ~ ~''` the text `~` reads both ways. It never removes anything.
+- **Full lines.** `dev` reads only the home reading of any `~` of its own words. A literal reading comes only from P1/P2 (the exact unit's `tilde_literal`, P2's canonical paths and values). Where P1 reads a word literally, its exact reading may drop home, as D-209 allows.
+- **The `find` an exec unit reads** is found by text level (the closest at the exec unit's level or above). Exec units of a nested `find` (an exec unit that is itself a `find`) read the outermost `find`, as before.
+- **`raw_hit`**, `dev`'s other `expand_home` users, and the `grep '~/.npmrc' f` false block (D-210) are unchanged.
+- **Seen, not in scope.** `eval "find victim/dir -exec rm -rf {} +"` (`victim` a link outside) is Allow under FullAccess before and after this round. Inside `eval`, P2 has no facts, and `dev` reads `victim/dir` lexically, as it does `eval "rm -rf victim/dir"`. That is a miss on an Unread part (§2's footnote), and nothing to do with `~`.
+
+### Tests
+
+**New rows** in `m1_gate_bypasses.rs`, through `d206_hard_rows` (Home, Home+`cd`, Home+the commands' prefix rules, Home+Any, FullAccess) unless stated:
+
+- **`r21_f1_a_find_run_by_an_exec_lends_no_roots`**, `r20_f1_world`, 5 lines, HardDeny recursive-delete-outside-cwd:
+  - `find lin*/dir -exec sh -c 'find .' \; -exec rm -rf {} +`;
+  - the 4 lines of the review: `eval` ×2, `bash -lc` and `echo … | sh`, each running `find ~… -exec sh -c 'find ~"" …; true' \; -exec rm -rf {} \;`.
+- **`r21_f2_a_split_value_keeps_p2s_paths_for_its_text`**, `$HOME/devlink -> /dev/sda` and `proj/~/devlink` ordinary, 3 lines, HardDeny disk-wipe: `ls ~/devlink; eval "dd of=~/devlink ~''/devlink"`, then the same with `patch --output=` and `patch -o=`.
+- **`r21_f3_a_split_value_reads_its_tilde_after_brace_expansion`**, `r20_world` plus `proj/a/b/npmrc`, 5 lines, HardDeny credential-read: the review's `grep --file=` ×2, `rg --file=`, `dd of={a/b/c,~''}/…` and `grep -f{a/b/,~''/../../.}npmrc`.
+- **`r21_f4_a_line_read_in_full_takes_no_literal_tilde_from_dev`**, `r18_world` plus `README.md`:
+  - the 4 `sed` lines: Ask in Home and under `["sed"]`, Allow under Any and FullAccess;
+  - the `ls -I'x' + 31×'a/' + '~/../../.ssh/id_rsa'` line: Allow in all four settings.
+
+**Which failed on `623c946`.** I wrote the tests first and ran them on `623c946`, in the worktree before any code change, and again in a clean copy at `623c946` for the `find lin*/dir` row I added later. All four `r21_*` tests fail there, on every line:
+- F1, F2, F3: Ask (Unread) in Home and under the prefix rules, Allow under Any and FullAccess.
+- F4: HardDeny credential-read in every setting.
+
+**F5 (reworked rows).** Checked in a clean copy at `9442c837` with its own target dir.
+- **`r20_f2`.** All 13 rows fail on `9442c837`.
+  - The decoy branch is `a/b/c`, not `x`.
+  - The payload lines run `true; /bin/cat …`, so the payload string read as one relative path word stays in the project.
+  - The `find . -exec …` row became two rows: `$(true); cd sub && find . -exec /bin/cat ~{,''}/../../../.ssh/id_rsa \;` and `find . -exec /bin/cat {~'',a/b/c}/../../.ssh/id_rsa \;`. At the project, the original form was already read literally on `9442c837`.
+- **`r20_f4`.** The 5 reworked rows fail on `9442c837`:
+  - `$(true); cd sub && wc --files0-from=''~/…` (unchanged);
+  - `$(true); cd sub && grep -f~/<40×a/><40×../>../../../.npmrc README.md`: 40 folders down and back up, so no cluster suffix within the 64 that `dev` reads climbs only to `$HOME`;
+  - `$(true); cd sub && dd of=''~/…/authorized_keys` (unchanged);
+  - `eval "true; /bin/wc --files0-from=''~/../../.npmrc;"`;
+  - `eval "true; /bin/sed -n 's/x/y/w ~/../../.npmrc' README.md;"`.
+
+  The trailing `;` and the `s///w` form are there because P1's tolerant reading of the payload, and P3's reading of a bare `w ~/…`, resolved those values already on `9442c837`. The old `sed … 'w ~/…/authorized_keys'` row passed only through the payload string: `sed` without `-i` is a maybe-write, which doesn't reach the write-only `authorized_keys`.
+- **Kept, not distinguishing.** The 3 `dd if=` rows (`$(true); cd sub && dd if=''~/…`, `eval "dd if=''~/…"`, `eval "dd if=~/…"`) still pass on `9442c837`, and no layout changes that.
+  - `dev` also reads the whole word `if=~/…` at the unit's cwd. `if=~` is one path component, as `./~` is, so the whole word names the same path as the literal reading.
+  - Under `eval`, `of=` behaves the same way, so I didn't add `eval "dd of=…"` rows.
+  - They are kept as rows and commented as such.
+
+**Changed expectation:** `b1_tilde_with_quoted_prefix_is_unread_and_not_home`, its 2 `rm` lines only (D-212, above). Every other existing expectation is unchanged (`r13_f3`, `r17_f4`, `r18_*`, `r19_*`, `r20_f1`, `r20_f3`, the rest of `b1_*`).
+
+**Unit tests:**
+- `dev/tests.rs`:
+  - `m1_52_r19_…_takes_a_mark`: the `~''`/`~""`/`~\` marks are now `Both`.
+  - `m1_52_r20_brace_words_and_split_values_read_a_literal_tilde`: `~''{a,b}` is `Both`, and `cd ~''-` / `~''+` now leave the cwd unknown, with both `proj/~±/a` and `proj/a` as candidates. Its walk runs with `literal_tilde`.
+  - New: **`m1_52_r21_split_braces_and_no_literal_reading_on_a_full_line`**.
+    - The 3 braced split values read `/h/u/x` and `/h/u/proj/~/x`.
+    - With `literal_tilde` off, `sed 's|a| ~/x |g' f`, `ls -Ia/~/x`, `cat ''~/x`, `cat ~''/x`, `dd if=~/x` and the braced `--file=` read `/h/u/x` only.
+- `lex/tests.rs`: `m1_52_r20_best_effort_brace_marks_and_exact_reading_marks`: `~''{a,b}` is `Both`, and its 513 marks are `Both`.
+
+### Results (D-211)
+
+Run with `RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR=/home/rodrigo/.t CARGO_BUILD_JOBS=8`, on `dafeff5`:
+- `cargo fmt --all --check`: clean.
+- `cargo clippy -p atrium-core --tests -- -D warnings`: clean.
+- `cargo test -p atrium-core --no-fail-fast`: **754 passed, 0 failed**. That includes the lib tests (291) and `m1_gate_bypasses` (104).
+
+### For the verification task (round 21)
+
+```
+env RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR=<short shared dir> cargo test -p atrium-core --test m1_gate_bypasses
+env RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR=<short shared dir> cargo test -p atrium-core --lib m1_52_r
+env RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR=<short shared dir> cargo test -p atrium-core --test adversarial_policy --test adversarial_ordinary --test adversarial_regression --test adversarial_gate
+```
+
+Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
+
+**Process note (README rule 6):** I made some source edits with `python3` heredocs that replaced exact strings. Most were in `src/` (`model.rs`, `dev/mod.rs`). Two touched test code: `dev/tests.rs` and `lex/tests.rs`, renaming `Literal` to `Both` and changing the walk helper. That code holds no credentials and no paths outside a temp folder, and nothing ran outside the worktree. All test rows and test data were written with the file tools. The probes against `9442c837` and `623c946` ran in copies under the session's scratch folder, with their own target dirs, and wrote nothing to the worktree.
