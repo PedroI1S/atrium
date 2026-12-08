@@ -2282,3 +2282,22 @@ env RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR=<short shared dir> cargo test -p at
 Then the whole `cargo test --workspace`, clippy, and the policy timing against `dev`.
 
 **Process note (README rule 6):** I made some source edits with `python3` heredocs that replaced exact strings. Most were in `src/` (`model.rs`, `dev/mod.rs`). Two touched test code: `dev/tests.rs` and `lex/tests.rs`, renaming `Literal` to `Both` and changing the walk helper. That code holds no credentials and no paths outside a temp folder, and nothing ran outside the worktree. All test rows and test data were written with the file tools. The probes against `9442c837` and `623c946` ran in copies under the session's scratch folder, with their own target dirs, and wrote nothing to the worktree.
+
+## Round 21 fix-up (budget regression, D-120)
+
+**What failed:** round 21 verification found `r10_f3_repeated_redirects_globs_and_merged_cwds_stay_linear` failing with `CARGO_TARGET_DIR=/home/rodrigo/atrium/target`. That dir's temp root is a longer path, so the protected set costs more. The 120-copy `sh -c 'rm -rf a…'` line got Ask (Exhausted) where it should get Hard privilege-escalation. It passes on `623c946` with the same dir.
+
+**Cause:** the cost came from `dev`'s `hard_deny` on that Unread line, which cost about 250K units more than on `623c946`. That pushed the line past the deny reserve before `sudo id` was reached. The extra cost was `target_paths_of`'s D-212 change: on an Unread line, every word target paid the call-wide `by_word` lookup, even a word with no `~`.
+
+**Fix** (`6512754`):
+- **`dev/deny.rs`:** the in-unit text match is now bypassed only for a text containing a `~`. A text with no `~` reads the same wherever it is, so the lookup could add nothing. Its scan is covered by the function's charge on the word.
+- **`dev/words.rs`:** `split_tilde` scans only with `literal` (on an Unread line), and scans each value once. A flag cluster's suffixes now use the cluster's last `~`, found in one charged scan, instead of rescanning each of up to 64 suffixes. A full line pays no tilde scans.
+
+**Cost after the fix:** with the long target dir, that line's `analyze_line` and `hard_deny` are within a few hundred units of `623c946` (+363 and +243, from the `find` stack's per-unit charge). No budget or test limit changed.
+
+**Results** (`RUSTUP_TOOLCHAIN=1.99.1`, on `6512754`):
+- `cargo test -p atrium-core`: **754 passed** with `CARGO_TARGET_DIR=/home/rodrigo/.t`.
+- `m1_gate_bypasses`: **104 passed** with both `/home/rodrigo/.t` and `/home/rodrigo/atrium/target`. That includes `r4_f1_f2`, `r9_f4`, `r10_f3` and `r11_f5`.
+- fmt and clippy: clean.
+
+**Warning about shared target dirs:** Cargo names `atrium-core`'s artifacts the same from every checkout, and decides they are fresh by mtime. So a target dir shared by two trees can run the other tree's test binary. Before trusting a run in a dir that another tree used, `touch` the crate's sources or `cargo clean -p atrium-core`.
