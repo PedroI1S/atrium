@@ -2347,3 +2347,86 @@ This round closes Neon round 21 (`reviews/M1-52-gate-policy-bypasses-round21.md`
 - `m1_gate_bypasses`: **107 passed**. It ran with both `/home/rodrigo/atrium/target` and `/home/rodrigo/.t`, after `cargo clean -p atrium-core` in each. That includes `r4_f1_f2`, `r9_f4`, `r10_f3` and `r11_f5`.
 - fmt and clippy (`-D warnings`): clean.
 - Every test row was written with the file tools.
+
+## Round 23 rework (D-217 sweep)
+
+This round closes Neon round 22 (`reviews/M1-52-gate-policy-bypasses-round22.md`), which had 2 blockers. Following D-217, it sweeps `dev` instead of patching only the listed lines. It also folds in M1-56's follow-up to `build_protected_set`. Code and tests are in `7e30a42`.
+
+**The rule applied to every entry below:**
+- D-209 still holds: the exact model's subtractive facts may remove a reading only for the exact unit at its origin, on a line P1 read in full. Those facts are `quoted`, `tilde_literal`, `non_path` and `expanded`.
+- They never remove `dev`'s own `./~…` reading, which is a mark, and is present only on a call not read in full (D-213).
+- No lookup by text removes a reading.
+- On a call not read in full, P2's facts never replace `dev`'s own reading.
+
+### Sweep table
+
+**Changed this round:**
+
+| # | file: function | what it narrowed or removed | condition | now |
+|---|---|---|---|---|
+| 1 | `dev/deny.rs`: `Ctx::tilde_readings` | `dev`'s own `./~…` reading (its mark). The exact branch returned the exact `(literal, home)` without `marked`. | an exact unit (P1 full) on a call P2 or P3 leaves Unread: `cd - && rm -rf '~'/sub` | **Changed:** the literal bit is always `literal \|\| marked`. Home removal by `tilde_literal` stays (D-209). Rows: `r23_f1_the_exact_reading_keeps_devs_literal_tilde`. |
+| 2 | `dev/deny.rs`: `Ctx::check`, redirect loop (was `is_device_in(i, target, false)` → `tilde_readings`) | the **home reading** of a write redirect target. An argv word with the same text and `tilde_literal` lent `home = false`. | a text twin in the unit: `echo ''~/X > ~/X` | **Removed:** the new `Ctx::redirect_target` reads the target as written: home, plus its own mark. Rows: `r23_f1_a_redirect_reads_its_own_tilde`. |
+| 3 | `dev/deny.rs`: `Ctx::check`, `WordGlob::Mixed` | the `./~…` half of a marked word's paths. `candidates().get(n)` was `None` past the cwds and `./` was dropped. | mixed quoting plus a mark: `'~'/…/.npmr[c'-']` | **Changed:** path `n` at or past the cwd count is the `./~…` reading in cwd `n − cwds`, as `words::resolutions` lays them out. Rows: `r23_f2_*`. |
+| 4 | `dev/deny.rs`: `Ctx::check`, tree test | **`dev`'s own expansion** of a glob. P2's matches (`expanded`), made in P2's cwds, replaced it. | `whole && expanded` | **Gated (D-213):** on a call not read in full, both run, and `dev`'s matches are also name-checked (`Sensitive::hit`, links followed). On a call read in full, P2's matches alone, as before. That keeps `r12_f3` (`env cd other`) Clear. Rows: `r23_sweep_p2s_matches_dont_replace_devs_expansion`, `r23_f2` (`link/id_rs[a'-']`). |
+| 5 | `dev/deny.rs`: `Ctx::target_paths_of`, `in_unit` | a **`Hooks::by_word`** hit. A same-text argv word skipped the lookup even in a unit with no facts of its own. | a unit P1 didn't parse: `eval "shred devlink"` | **Changed:** the skip needs the unit to have hooks. `r10_f3` has hooks on every unit, so its cost is unchanged. Rows: `r23_sweep_a_word_of_a_unit_with_no_facts_reads_p2s_paths`. |
+| 6 | `dev/words.rs` walk (`cd_effect`), read by `target_paths_of` and `check` | `dev`'s **relative and `./~…` readings**. They were only lexical after `cd link`, while P2 follows no `cd` on such a call (D-201). | a call not read in full | **Added `real_cwds`:** each `dev` cwd other than the start, resolved once by P2 (links followed), is one more cwd. It is used in `target_paths_of`'s D-207 block (deletes, devices) and in `check` (`real_cwd_hits`: names, globs, `~/.ssh`, trees). It only adds. Rows: `r23_sweep_a_cd_through_a_link_reads_where_it_goes`, and Neon's `\~/proj/x` and `find … -exec rm -rf {} +` rows in `r23_f1`. |
+
+**Already gated on D-213 (`hooks.read_in_full`), or removed in rounds 21–22:**
+
+| # | file: function | what it narrows | condition | status |
+|---|---|---|---|---|
+| 7 | `dev/deny.rs`: `analyze_line` / `drop_marks`; `dev/mod.rs`: `convert` | every mark, so no `./~…` reading | call read in full | Gated D-213. |
+| 8 | `dev/words.rs`: `split_tilde`, `last_tilde`, `push_script_tokens`, `words_of` | split, cluster and script `./~…` readings | call read in full | Gated D-213. `words_of` keeps a mark only on a branch starting with `~` (a branch without one has no leading-`~` reading). |
+| 9 | `dev/deny.rs`: `Target::split` (`tilde`, `by_word`) | a split value's `./~…` reading and `by_word` | call read in full | Gated D-213 (round 22). |
+| 10 | `dev/deny.rs`: `exec_roots_blocked` with no `find` | a `{}` root's `./~…` reading | call read in full | Gated D-213. |
+| 11 | `dev/deny.rs`: `KeptAnalyses` | (cache) | keyed by `literal` | No cross-talk. |
+| 12 | `dev/deny.rs`: `TildeLit::Literal` / `own_tilde_map` | the home reading, by text | — | Removed in round 21. |
+| 13 | `dev/deny.rs`: `unit_facts` `finds` stack | another `find`'s facts | — | Fixed in round 22. |
+
+**Kept, with the reason:**
+
+| # | file: function | what it narrows | condition | why it stays |
+|---|---|---|---|---|
+| 14 | `dev/deny.rs`: `check`, `non_path` → `continue` | the use as a path | P3 reads the word as a pattern, text or member (exact only) | D-209. No reading of its `~` makes it a path. |
+| 15 | `dev/deny.rs`: `check`, `WordGlob::Literal` → not globby | the glob reading | all glob characters quoted (exact `quoted`) | D-209. Quoting is the same in both `~` readings. |
+| 16 | `dev/deny.rs`: `check`, `literal_tilde` replaces `u.paths` with `literal_tilde_paths` | the home reading | exact `tilde_literal` | D-209. The `./~…` reading at every `dev` cwd stays. |
+| 17 | `dev/deny.rs`: `check` / `delete_blocked_as`, `fixed_cwd` → `continue` | cwd-dependent words of P1's tolerant units | `fixed_cwd` | Not a narrowing of the pass: those words are read by the raw-text analysis. |
+| 18 | `dev/deny.rs`: `target_paths_of`, `!home_reading` → `return` | the home reading | `tilde_of` says `home == false`: exact `tilde_literal` only | D-209 (entry 1 keeps the literal half). |
+| 19 | `dev/deny.rs`: `target_paths_of` `own`; `unit_paths(i, exact_only)` | P2's word and cwd facts for a redirect target | not the exact unit | These are additive facts, never lent across units (round 17). Entry 6 adds `dev`'s real cwds. |
+| 20 | `dev/deny.rs`: `tilde_of`, `Some(_)` on a non-leading `~` | a `~` reading | the string doesn't start with `~` | No shell expands it. Split values carry their own reading (`Target::split`). |
+| 21 | `dev/deny.rs`: `globby` (by text over `word_hooks`) | the glob reading | every same-text word of the unit is quoted-literal (exact `quoted`; merges carry none) | D-209. |
+| 22 | `dev/deny.rs`: `unit_facts` / `exact_view` / `WordHook::additive` | subtractive facts on non-exact units | merges | These drop facts that remove a hit, so they only add. |
+| 23 | `dev/deny.rs`: `check`'s `seen_uses`, `seen_redirects`, `seen_device(_hooks)`, `seen_of` | repeats | a key holding everything the checks read | No reading is lost. |
+| 24 | `dev/words.rs`: `resolutions`, `tilde.filter(starts_with('~'))` | `./~…` on a word without a leading `~` | — | As entry 20. Home is always kept. |
+| 25 | `dev/words.rs`: `walk`'s `fixed_cwd` branch ignores marks | `./~…` under `fixed_cwd` | `fixed_cwd` | As entry 17. |
+| 26 | `dev/words.rs`: `cd_effect`, `stack && lit.is_none()` → `None`; `home_reading = !stack` | following `~-`/`~+` | `~-`/`~+` | The cwd becomes Lost or Unknown, which adds hits. A marked `~±` keeps `./~±` as a candidate. |
+| 27 | `dev/mod.rs`: `RawUnits::covers` | a P1 unit's own pass | identical raw unit (origin, seg, eff, alt, marks) | Same words and readings. |
+| 28 | `v4/evaluate.rs`: `command_hooks` origins; `WordHook::tilde_literal = has_literal_unquoted_tilde()` | exact facts | P1 read the line in full | D-209. Quoted `'~'` gets no exact literal flag, so `dev`'s mark adds it in every branch (entry 1). |
+| 29 | `v4/evaluate.rs`: `hooks.read_in_full` | — | D-213 | The flag entries 4 and 6–10 read. |
+
+### Neon's lines and the extra rows
+
+All `r23_*` tests failed on `bf793ad` and pass now. Each row is HardDeny in every setting (`d206_hard_rows`), with Neon's controls kept.
+- **`r23_f1_the_exact_reading_keeps_devs_literal_tilde`:** 1A (home as cwd: `cd -`, `popd`, `pushd sub`, `cd ''~-`) and 1B (`cd link`, `$HOME/outside/~/proj/x` a self-link).
+- **`r23_f1_a_redirect_reads_its_own_tilde`:** 1C. I couldn't build Neon's stats-cap prefix, because the compute budget runs out before `FS_MAX_STATS`: P1-full operand lines of about 250 multi-component words reach Exhausted (Ask everywhere, so no bypass to show).
+  - The row instead uses `~/<up>dev/fd/../sda`. P2 leaves `/dev/fd/…` unresolved (process-dependent), so the call is Unread and the check is `dev`'s. On macOS `/dev/fd` is a folder of `/dev`, so the shell writes `/dev/sda`.
+- **`r23_f2_a_mixed_glob_reads_its_literal_tilde_where_it_is`:** Neon's 11 lines.
+- **Sweep rows:**
+  - `r23_sweep_p2s_matches_dont_replace_devs_expansion` (entry 4);
+  - `r23_sweep_a_word_of_a_unit_with_no_facts_reads_p2s_paths` (entry 5);
+  - `r23_sweep_a_cd_through_a_link_reads_where_it_goes` (entry 6). It includes `$(true); cd link && rm -rf x` and `$(true); cd sshl && cat id_rsa`, both Allow under Any on `bf793ad`, plus two `cd sub` rows that must stay Ask (Unread) / Allow.
+
+### Folded in from M1-56 (D-217)
+
+- **Order change:** `v4/paths/sensitive.rs` `build_protected_set` now runs step 5 (Atrium protected paths, write-only) last, after step 6 (`ASK_FILES`, `ASK_TREES`, `ASK_NAME_PREFIXES`).
+- **Test, `r23_d217_a_large_daemon_folder_leaves_the_credential_stores_read`** (in `m1_gate_bypasses.rs`): a daemon in a 17,000-entry folder, with an empty `~/.cargo`.
+  - `touch` and `echo` stay ordinary rememberable asks, and `cat notes.txt` stays Allow (all three were Unread before).
+  - The daemon stays `atrium-self`.
+- **`p2_tests::round4_f3_cached_listing_failure_is_recorded_for_every_access_scope`:** the stores now list `.azure` first. Their read gap subsumes the Atrium path's write-only one (`Collector::gap`), so the test no longer asserts a separate write-only gap. The read `AnyTarget` gap, which covers writes, is still asserted.
+
+### Results (`RUSTUP_TOOLCHAIN=1.99.1`, on `7e30a42`)
+
+- `cargo test -p atrium-core --no-fail-fast` with `/home/rodrigo/.t`: **764 passed, 0 failed**.
+- `m1_gate_bypasses`: **114 passed**. It ran with both `/home/rodrigo/atrium/target` and `/home/rodrigo/.t`, after `cargo clean -p atrium-core` in each. That includes `r4_f1_f2`, `r9_f4`, `r10_f3` and `r11_f5`.
+- fmt and clippy (`-D warnings`): clean.
+- Test rows were written with the file tools. I wrote temporary probes and tracing while investigating and removed them before committing.
