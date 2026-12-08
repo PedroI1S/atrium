@@ -5,10 +5,12 @@
 //! Runs against `examples/claude-fake.rs` and `examples/codex-fake.rs` (never a
 //! real provider) backed by a real `SessionGate` + `SqliteStore`.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use atrium_agents::claude::{ClaudeAdapter, ClaudeOptions};
@@ -24,37 +26,7 @@ use atrium_protocol::agent::{AgentEvent, Provider, SessionCommand};
 use atrium_protocol::policy::Preset;
 use atrium_protocol::thread::{Location, ThreadId};
 
-fn fake_bin(example: &str) -> PathBuf {
-    static CLAUDE_BUILT: OnceLock<PathBuf> = OnceLock::new();
-    static CODEX_BUILT: OnceLock<PathBuf> = OnceLock::new();
-    let cell = match example {
-        "claude-fake" => &CLAUDE_BUILT,
-        "codex-fake" => &CODEX_BUILT,
-        other => panic!("unexpected fake example {other}"),
-    };
-    cell.get_or_init(|| {
-        let exe = std::env::current_exe().expect("current_exe");
-        let dir = exe.parent().expect("deps").parent().expect("profile");
-        let path = dir.join("examples").join(example);
-        if !path.exists() {
-            let status = std::process::Command::new(env!("CARGO"))
-                .args([
-                    "build",
-                    "-p",
-                    "atrium-agents",
-                    "--example",
-                    example,
-                    "--offline",
-                ])
-                .status()
-                .expect("build fake example");
-            assert!(status.success(), "{example} build failed");
-        }
-        assert!(path.exists(), "missing {}", path.display());
-        path
-    })
-    .clone()
-}
+use common::fake_bin;
 
 fn scratch(name: &str) -> PathBuf {
     static SEQ: AtomicUsize = AtomicUsize::new(0);

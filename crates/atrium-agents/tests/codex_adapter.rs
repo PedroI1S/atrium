@@ -1,9 +1,11 @@
 #![doc = "Offline integration tests for CodexAdapter using examples/codex-fake.rs."]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use atrium_agents::codex::{CodexAdapter, CodexOptions, process_args, process_env};
@@ -21,30 +23,7 @@ use atrium_protocol::policy::{ConfigSourceKind, EnforcementLevel, ReasonCode, To
 use serde_json::Value;
 
 fn fake() -> PathBuf {
-    static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let exe = std::env::current_exe().expect("current_exe");
-            let dir = exe.parent().expect("deps").parent().expect("profile");
-            let path = dir.join("examples").join("codex-fake");
-            if !path.exists() {
-                let status = std::process::Command::new(env!("CARGO"))
-                    .args([
-                        "build",
-                        "-p",
-                        "atrium-agents",
-                        "--example",
-                        "codex-fake",
-                        "--offline",
-                    ])
-                    .status()
-                    .expect("build codex-fake");
-                assert!(status.success(), "codex-fake build failed");
-            }
-            assert!(path.exists(), "missing {}", path.display());
-            path
-        })
-        .clone()
+    common::fake_bin("codex-fake")
 }
 
 type CheckFn = dyn Fn(&ToolCheck) -> GateDecision + Send + Sync;
