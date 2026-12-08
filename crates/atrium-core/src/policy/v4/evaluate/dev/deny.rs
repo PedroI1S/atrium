@@ -2629,6 +2629,75 @@ struct Ctx<'a> {
     s: &'a Sensitive,
     /// One per unit of `a`, built once (P5 round 5).
     units: Vec<UnitFacts<'a>>,
+    /// `real_cwds`: per unit, `dev`'s cwds as P2 resolves them on disk
+    /// (empty on a call read in full).
+    real: Vec<Vec<PathBuf>>,
+}
+
+/// D-217 sweep (M1-52 round 23; Neon round 22, finding 1): on a call not
+/// read in full, P2 follows no `cd` it can't model (D-201), while `dev`'s
+/// walk follows one lexically, so after `cd link` it names `proj/link/…`,
+/// never the folder the link reaches. Each of `dev`'s cwds for a unit
+/// (other than the starting folder) is also read as P2 resolves it on disk,
+/// links followed: one more cwd for the unit's relative and `./~…`
+/// readings (`target_paths_of`, as P2's own cwds, D-207), which only adds
+/// paths. Each distinct folder is resolved once (a table, its hashing and
+/// the escaped copy charged first; P2's resolution charges itself). Empty
+/// on a call read in full, under `fixed_cwd`, and without P2's resolver.
+fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<Vec<PathBuf>> {
+    let Some(x) = facts.hooks.expand else {
+        return vec![];
+    };
+    if facts.hooks.read_in_full || a.fixed_cwd {
+        return vec![];
+    }
+    let mut out: Vec<Vec<PathBuf>> = vec![];
+    let mut table: HashMap<&PathBuf, Vec<PathBuf>> = HashMap::new();
+    for c in &a.unit_cwd {
+        if super::grow(&mut out, m) {
+            return out;
+        }
+        let mut v = vec![];
+        for p in c.candidates() {
+            let len = p.as_os_str().len();
+            if spent(m, len + 1) {
+                return out;
+            }
+            if *p == a.start {
+                continue;
+            }
+            if !table.contains_key(p) {
+                // the folder as a literal pattern: each glob-special
+                // character escaped (`GlobExpand`'s reading of `\`)
+                if spent_alloc(m, 2 * len + 2) {
+                    return out;
+                }
+                let mut pat = String::with_capacity(2 * len);
+                for ch in p.to_string_lossy().chars() {
+                    if ch.is_ascii() && glob_special(ch as u8) {
+                        pat.push('\\');
+                    }
+                    pat.push(ch);
+                }
+                let found = x.matches(Path::new(&pat), m);
+                if spent_alloc(m, std::mem::size_of::<(&PathBuf, Vec<PathBuf>)>() + 16) {
+                    return out;
+                }
+                table.insert(p, found);
+            }
+            for r in table.get(p).into_iter().flatten() {
+                if *r == *p {
+                    continue;
+                }
+                if spent_alloc(m, r.as_os_str().len() + std::mem::size_of::<PathBuf>()) {
+                    return out;
+                }
+                v.push(r.clone());
+            }
+        }
+        out.push(v);
+    }
+    out
 }
 
 /// What `check` reads about a unit for each of its uses, computed once per
@@ -3114,10 +3183,12 @@ impl Ctx<'_> {
     ///
     /// D-209 (round 19): the exact model's reading, which can remove the
     /// home one, holds only for the exact unit at the unit's origin (a line
-    /// P1 read in full). Elsewhere the home reading always stays, and the
-    /// literal one is added by a hook, or (D-212, round 21: only on a call
-    /// not read in full, D-213) by a marked word of the unit with this text
-    /// (`marked`): readings only add.
+    /// P1 read in full). Elsewhere the home reading always stays. Either
+    /// way the literal one is added by a hook, or (D-212, round 21: only on
+    /// a call not read in full, D-213) by a marked word of the unit with
+    /// this text (`marked`): readings only add. Round 23 (Neon round 22,
+    /// finding 1): the exact reading never takes away `dev`'s own literal
+    /// one (`'~'/x` after a `cd -` P2 doesn't follow).
     fn tilde_readings(&self, i: usize, word: &str, m: &mut ComputeBudget) -> (bool, bool) {
         if !word.starts_with('~') {
             return (false, true);
@@ -3131,10 +3202,11 @@ impl Ctx<'_> {
                 home = true;
             }
         }
+        let literal = literal || self.marked(i, word, m);
         if any && self.units.get(i).is_some_and(|f| f.exact) {
             return (literal, home);
         }
-        (literal || self.marked(i, word, m), true)
+        (literal, true)
     }
 
     /// A marked argv word or redirect target of unit `i` has the text
@@ -3287,9 +3359,13 @@ impl Ctx<'_> {
         // to `~''/devlink`). A text with none has one reading wherever it
         // is, so the lookup there could add nothing and is skipped (its
         // scan is the one charged above).
+        // Round 23 sweep: a unit with no facts of its own (one P1 didn't
+        // parse, `eval "shred devlink"`) has no hook for the word, so its
+        // text never hides P2's paths either.
         let in_unit = !call_wide
             || (!t.by_word
                 && !(self.literal() && word.contains('~'))
+                && self.units.get(i).is_some_and(|f| f.hooks.is_some())
                 && self
                     .a
                     .units
@@ -3340,7 +3416,14 @@ impl Ctx<'_> {
                 } else {
                     None
                 };
-                for c in self.unit_paths(i, !call_wide).flat_map(|u| u.cwds.iter()) {
+                // (and on a call not read in full, `dev`'s own cwds as
+                // P2 resolves them, `real_cwds`)
+                let real = self.real.get(i).into_iter().flatten();
+                for c in self
+                    .unit_paths(i, !call_wide)
+                    .flat_map(|u| u.cwds.iter())
+                    .chain(real)
+                {
                     let each =
                         c.as_os_str().len() + word.len() + 2 + std::mem::size_of::<PathBuf>();
                     if let Some(rel) = &rel {
@@ -3637,15 +3720,25 @@ impl Ctx<'_> {
                 }
                 if globby {
                     // the same resolution as the use's path `n`, of the
-                    // escaped pattern when quoting is mixed
+                    // escaped pattern when quoting is mixed. A marked
+                    // word's paths are its home reading in each cwd, then
+                    // its `./~…` one in each (`words::resolutions`, D-212):
+                    // path `n` past the cwds is the `./~…` reading in cwd
+                    // `n - cwds` (round 23, Neon round 22, finding 2)
                     let pat = mixed.map(|pattern| {
-                        let cwd = self
+                        let cands = self
                             .a
                             .unit_cwd
                             .get(u.unit)
-                            .and_then(|c| c.candidates().get(n).map(|c| (*c).clone()))
+                            .map(CwdState::candidates)
+                            .unwrap_or_default();
+                        let own_literal = !literal_tilde && !cands.is_empty() && n >= cands.len();
+                        let k = if own_literal { n - cands.len() } else { n };
+                        let cwd = cands
+                            .get(k)
+                            .map(|c| (*c).clone())
                             .unwrap_or_else(|| self.a.start.clone());
-                        if literal_tilde {
+                        if literal_tilde || own_literal {
                             // (M1-52 B1: `./~…`, charged first; a spent
                             // budget is sticky and stops the pass; nothing
                             // is made once it is spent, as `lexical_resolve`
@@ -3667,23 +3760,42 @@ impl Ctx<'_> {
                     // `dev`'s gate `in_trees` over the glob's matches on
                     // disk, which are P2's (review 4, finding 6)
                     if !lister {
-                        let h = match &hook {
-                            // the word as written: P2's own matches
-                            Some(wh) if wh.whole && wh.hook.expanded => {
-                                self.s.tree_match_hit(&wh.hook.matches, u.role, walks, m)
-                            }
-                            // no exact reading: P2's expansion of the
-                            // pattern as `dev` resolved it (escaped where
-                            // quoted)
-                            _ => match self.facts.hooks.expand {
-                                Some(x) => {
-                                    let found = x.matches(pat.as_deref().unwrap_or(p), m);
-                                    self.s.tree_match_hit(&found, u.role, walks, m)
+                        // the word as written: P2's own matches
+                        let p2 = hook
+                            .as_ref()
+                            .filter(|wh| wh.whole && wh.hook.expanded)
+                            .map(|wh| &wh.hook.matches);
+                        if let Some(found) = p2 {
+                            let h = self.s.tree_match_hit(found, u.role, walks, m);
+                            hits.extend(h, m);
+                        }
+                        // no exact reading, or (D-213, round 23 sweep) a
+                        // call not read in full, where P2's matches, made
+                        // in P2's cwds, never replace `dev`'s own: P2's
+                        // expansion of the pattern as `dev` resolved it
+                        // (escaped where quoted)
+                        if (p2.is_none() || self.literal())
+                            && let Some(x) = self.facts.hooks.expand
+                        {
+                            let found = x.matches(pat.as_deref().unwrap_or(p), m);
+                            let h = self.s.tree_match_hit(&found, u.role, walks, m);
+                            hits.extend(h, m);
+                            // on a call not read in full (D-213), and for
+                            // the exact model's `./~…` reading, the matches
+                            // are real paths the command reads, links
+                            // followed: a credential file named through a
+                            // link (`'~'/../../link/id_rs[a'-']` after `true
+                            // && cd sub`; round 23, Neon round 22, finding
+                            // 2) is a hit. (On a call read in full `dev`'s
+                            // own cwds may be ones the shell is never in,
+                            // `env cd other`, round 12, finding 3.)
+                            if literal_tilde || self.literal() {
+                                for f in &found {
+                                    let h = self.s.hit(f, u.role, m);
+                                    hits.extend(h, m);
                                 }
-                                None => None,
-                            },
-                        };
-                        hits.extend(h, m);
+                            }
+                        }
                     }
                 }
                 if walks {
@@ -3692,6 +3804,15 @@ impl Ctx<'_> {
                         hits.push("credential-read", m);
                     }
                 }
+            }
+            // D-217 sweep (round 23): on a call not read in full, the use
+            // also names its word in `dev`'s cwds as P2 resolves them
+            // (`real_cwds`: after `cd link`, the folder the link reaches),
+            // in each reading it has: home when relative, `./~…` when its
+            // `~` is literal. Only adds hits.
+            if self.real.get(u.unit).is_some_and(|r| !r.is_empty()) {
+                let h = self.real_cwd_hits(u, literal_tilde, mixed, (globby, walks, lister), m);
+                hits.extend(h, m);
             }
         }
         // (`dev` also checked the gate's flat list of filesystem
@@ -3763,8 +3884,12 @@ impl Ctx<'_> {
                 {
                     return hits.ids;
                 }
+                // read as written: its home reading, and `dev`'s own
+                // literal one when it is marked (D-212), never an argv
+                // word's reading of the same text (round 23, Neon round 22,
+                // finding 1: `echo ''~/x > ~/x`)
                 if seen_redirects.insert(r.target.as_str())
-                    && self.is_device_in(i, &r.target, false, m)
+                    && self.is_device_as(self.redirect_target(i, &r.target, m), &r.target, m)
                 {
                     hits.push("disk-wipe", m);
                 }
@@ -3943,6 +4068,86 @@ impl Ctx<'_> {
         hits.ids
     }
 
+    /// `check`'s hits for use `u` in its unit's `real_cwds` (D-217 sweep,
+    /// round 23): its word (and its mixed-quoting pattern, `mixed`) resolved
+    /// in each, as relative to it when its home reading is relative, and as
+    /// `./~…` when its `~` is literal (the exact model's `literal_tilde`, or
+    /// `dev`'s own mark: `u`'s paths past one per cwd, `words::resolutions`).
+    /// The name, glob, `~/.ssh` and tree tests of the main loop, on each.
+    fn real_cwd_hits(
+        &self,
+        u: &Use,
+        literal_tilde: bool,
+        mixed: Option<&str>,
+        (globby, walks, lister): (bool, bool, bool),
+        m: &mut ComputeBudget,
+    ) -> Vec<&'static str> {
+        let mut hits = Hits { ids: vec![] };
+        let Some(real) = self.real.get(u.unit) else {
+            return hits.ids;
+        };
+        let cwds = self
+            .a
+            .unit_cwd
+            .get(u.unit)
+            .map_or(1, |c| c.candidates().len());
+        let own_literal = !literal_tilde && u.word.starts_with('~') && u.paths.len() > cwds;
+        let relative = !literal_tilde && {
+            let e = words::expand_home(&u.word, self.home(), &self.a.start, m);
+            !Path::new(&e).is_absolute() && !e.starts_with('~')
+        };
+        for r in real {
+            // (word, pattern) pairs: the home reading, then the `./~…` one
+            let mut names: Vec<(PathBuf, Option<PathBuf>)> = vec![];
+            for lit in [false, true] {
+                if (lit && !(literal_tilde || own_literal)) || (!lit && !relative) {
+                    continue;
+                }
+                let n = u.word.len() + mixed.map_or(0, str::len) + 4;
+                if spent_alloc(m, 2 * n + 2 * r.as_os_str().len()) {
+                    return hits.ids;
+                }
+                let at = |t: &str, m: &mut ComputeBudget| {
+                    let t = if lit { format!("./{t}") } else { t.to_string() };
+                    lexical_resolve(&t, r, self.home(), m)
+                };
+                let q = at(&u.word, m);
+                let qp = mixed.map(|p| at(p, m));
+                names.push((q, qp));
+            }
+            for (q, qp) in names {
+                let ql = lower(&q, m);
+                if let Some(h) = self.s.hit_folded(&ql, u.role, m) {
+                    hits.push(h, m);
+                }
+                if self.s.is_ssh_dir_folded(&ql, m) && self.ssh_dir_hit(u, m) {
+                    hits.push("credential-read", m);
+                }
+                if globby {
+                    let pat = qp.as_deref().unwrap_or(&q);
+                    let h = self.s.glob_hit(pat, u.role, m);
+                    hits.extend(h, m);
+                    if !lister && let Some(x) = self.facts.hooks.expand {
+                        let found = x.matches(pat, m);
+                        let h = self.s.tree_match_hit(&found, u.role, walks, m);
+                        hits.extend(h, m);
+                        for f in &found {
+                            let h = self.s.hit(f, u.role, m);
+                            hits.extend(h, m);
+                        }
+                    }
+                }
+                if walks {
+                    let (inside, holds) = self.s.ssh_linked_reach(&ql, m);
+                    if inside || holds {
+                        hits.push("credential-read", m);
+                    }
+                }
+            }
+        }
+        hits.ids
+    }
+
     /// `~/.ssh` itself: listing it is fine; searching, copying or writing into
     /// it is not.
     fn ssh_dir_hit(&self, u: &Use, m: &mut ComputeBudget) -> bool {
@@ -4029,13 +4234,22 @@ impl Ctx<'_> {
     /// P2's established matches of it as a glob (D-207, round 9 finding 1:
     /// `shred dev*` with `devlink -> /dev/sda`).
     fn is_device(&self, i: usize, word: &str, m: &mut ComputeBudget) -> bool {
-        self.is_device_in(i, word, true, m)
+        self.is_device_as(Target::word(i, true), word, m)
     }
 
-    /// `is_device`, reading the word's paths over the whole call only when
-    /// `call_wide` (`target_paths_in`).
-    fn is_device_in(&self, i: usize, word: &str, call_wide: bool, m: &mut ComputeBudget) -> bool {
-        self.is_device_as(Target::word(i, call_wide), word, m)
+    /// How unit `i`'s output redirect target `target` is read (round 23,
+    /// Neon round 22, finding 1): with its unit's facts and cwds (not over
+    /// the call), its home reading, and `dev`'s literal one when it is
+    /// marked (only on a call not read in full, D-212), never the reading
+    /// of an argv word with the same text. The mark's lookup is charged.
+    fn redirect_target(&self, i: usize, target: &str, m: &mut ComputeBudget) -> Target {
+        let literal = target.starts_with('~') && self.marked(i, target, m);
+        Target {
+            unit: i,
+            call_wide: false,
+            tilde: Some((literal, true)),
+            by_word: false,
+        }
     }
 
     /// `is_device`, `word` read as `t` says (round 20).
@@ -4886,7 +5100,14 @@ pub(super) fn hard_deny(
     let Some(units) = unit_facts(facts.hooks, &a.units, m) else {
         return vec![];
     };
-    let ctx = Ctx { facts, a, s, units };
+    let real = real_cwds(facts, a, m);
+    let ctx = Ctx {
+        facts,
+        a,
+        s,
+        units,
+        real,
+    };
     let hits = ctx.check(m);
     HARD_DENY_DEFAULTS
         .iter()

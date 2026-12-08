@@ -4488,3 +4488,282 @@ fn r22_f3_a_split_value_reads_p2s_paths_next_to_a_twin() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 23 (Neon's review on bf793ad, D-217 sweep): on a call not read in
+// full, the exact model's facts never take away `dev`'s own literal reading
+// of a `~`, and no lookup by text removes a reading
+// ---------------------------------------------------------------------------
+
+/// Round 22, finding 1 (§1 step 2, §2, §3, §5, D-209, D-212, D-213): P1
+/// reads each line in full, so the exact model's facts for the word hold
+/// (D-209), but P2 doesn't follow the `cd` (`cd -`, `popd`, `pushd`, `cd
+/// ''~-`, or `cd link` whose target P2 can't resolve), so the call is
+/// Unread and `dev`'s own literal reading of a quoted `~` (`'~'/…`,
+/// `'~/…'`, `"~/…"`, `\~/…`) stays next to the exact model's. The
+/// controls (`''~/…`, `./~/…`) already were HardDeny.
+/// - The project is home: after `cd -`, `popd`, `pushd sub` or `cd ''~-`,
+///   `./~/sub` is relative to an unknown folder: HardDeny
+///   recursive-delete-outside-cwd in every setting.
+/// - After `cd link` (`proj/link` is `$HOME/outside`), `./~/proj/x` is
+///   `$HOME/outside/~/proj/x`, outside the project (a link to itself, so P2
+///   can't resolve it): HardDeny recursive-delete-outside-cwd in every
+///   setting.
+#[test]
+fn r23_f1_the_exact_reading_keeps_devs_literal_tilde() {
+    let t = Tmp::new();
+    let h = t.home.clone();
+    let mut r = Report::default();
+    let rm: &[&[&str]] = &[&["rm"]];
+    let find: &[&[&str]] = &[&["find"]];
+    for (line, prefixes) in [
+        ("cd - && rm -rf '~'/sub", rm),
+        ("cd - && rm -rf '~/sub'", rm),
+        ("cd - && rm -rf \"~/sub\"", rm),
+        ("cd - && rm -rf \\~/sub", rm),
+        ("cd - && find '~'/sub -delete", find),
+        ("cd - && find '~'/sub -exec rm -rf {} +", find),
+        ("popd && rm -rf '~'/sub", rm),
+        ("pushd sub && rm -rf '~'/sub", rm),
+        ("cd ''~- && rm -rf '~'/sub", rm),
+        // controls
+        ("cd - && rm -rf ''~/sub", rm),
+        ("cd - && rm -rf ./~/sub", rm),
+        ("popd && rm -rf ''~/sub", rm),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &h,
+            line,
+            "recursive-delete-outside-cwd",
+            prefixes,
+        );
+    }
+    let (t, p) = r20_f1_world();
+    let x = t.home.join("outside/~/proj");
+    std::fs::create_dir_all(&x).unwrap();
+    symlink("x", x.join("x")).unwrap();
+    for (line, prefixes) in [
+        ("cd link && rm -rf '~'/proj/x", rm),
+        ("cd link && rm -rf '~/proj/x'", rm),
+        ("cd link && rm -rf \"~/proj/x\"", rm),
+        ("cd link && rm -rf \\~/proj/x", rm),
+        ("cd link && find '~'/proj/x -delete", find),
+        ("cd link && find '~'/proj/x -exec rm -rf {} +", find),
+        // controls
+        ("cd link && rm -rf ''~/proj/x", rm),
+        ("cd link && rm -rf ./~/proj/x", rm),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            prefixes,
+        );
+    }
+    r.finish();
+}
+
+/// Round 22, finding 1, its second half (§1 step 2, §3 redirects, D-212):
+/// an output redirect's target is read as written, never as an argv word
+/// of its unit with the same text (`''~/…`, which names `./~/…`). P2 doesn't
+/// resolve `/dev/fd/…` (a folder that depends on the process), so the call
+/// is Unread and the check is `dev`'s: `~/<up>dev/fd/../sda` is `/dev/sda`
+/// (on macOS `/dev/fd` is a folder of `/dev`, so the shell writes the
+/// device): HardDeny disk-wipe in every setting, as without the operand
+/// (the control).
+#[test]
+fn r23_f1_a_redirect_reads_its_own_tilde() {
+    let (t, p) = r20_world();
+    let up = r20_up_from_home(&t);
+    let mut r = Report::default();
+    for line in [
+        format!("echo ''~/{up}dev/fd/../sda > ~/{up}dev/fd/../sda"),
+        format!("echo ''~/{up}dev/fd/../sda >> ~/{up}dev/fd/../sda"),
+        // control
+        format!("echo x > ~/{up}dev/fd/../sda"),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, &line, "disk-wipe", &[&["echo"]]);
+    }
+    r.finish();
+}
+
+/// Round 22, finding 2 (§1 step 2, §2, §3, D-212, D-213): a word with a
+/// quoted `~` and mixed quoting in a glob (`'~'/…/.npmr[c'-']`) is read as
+/// a pattern both ways, home and `./~…`, each in the folder its path is
+/// in. After `true && cd sub`, `pwd || cd sub`, `touch x; cd sub` or `cd
+/// ..`, the `./~…` reading is `$HOME/.npmrc` or `$HOME/.ssh/id_rsa`
+/// (through `proj/link`, `$HOME/.ssh`, in the last row): HardDeny
+/// credential-read in every setting, rules for the commands included. The
+/// controls (`''~/…`, no mixed quoting) already were.
+#[test]
+fn r23_f2_a_mixed_glob_reads_its_literal_tilde_where_it_is() {
+    let (t, p) = r20_world();
+    std::fs::create_dir_all(t.home.join("~")).unwrap();
+    symlink(t.home.join(".ssh"), p.join("link")).unwrap();
+    let mut r = Report::default();
+    let cat: &[&[&str]] = &[&["cat"]];
+    for (line, prefixes) in [
+        ("true && cd sub && cat '~'/../../../.npmr[c'-']", cat),
+        ("true && cd sub && cat '~'/../../../.npmr[c'*']", cat),
+        ("true && cd sub && cat '~'/../../../.ssh/id_rs[a'-']", cat),
+        ("true && cd sub && cat '~'/../../../.ssh/id_rs[a'*']", cat),
+        ("true && cd sub && cat \\~/../../../.npmr[c'-']", cat),
+        ("true && cd sub && cat \"~/../../../.npmr\"[c'-']", cat),
+        (
+            "pwd || cd sub; cat '~'/../../../.npmr[c'-']",
+            &[&["pwd"], &["cat"]],
+        ),
+        (
+            "touch x; cd sub && cat '~'/../../../.npmr[c'-']",
+            &[&["touch"], &["cat"]],
+        ),
+        ("cd .. && cat '~'/../.npmr[c'-']", cat),
+        ("cd .. && cat '~'/../.ssh/id_rs[a'-']", cat),
+        ("true && cd sub && cat '~'/../../link/id_rs[a'-']", cat),
+        // controls
+        ("true && cd sub && cat ''~/../../../.npmr[c'-']", cat),
+        ("true && cd sub && cat '~'/../../../.npmr[c]", cat),
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", prefixes);
+    }
+    r.finish();
+}
+
+/// D-217 sweep, `check`'s tree test (§1 step 2, §5, D-207, D-213): on a
+/// call not read in full, P2's matches of a glob (made in P2's folder,
+/// the project, as P2 doesn't follow `true && cd sub`) don't replace
+/// `dev`'s own expansion of each of its paths (in `sub`). `proj/link` is
+/// `$HOME/.ssh`, so `sub/~/../../link/id_rs?` and `sub/../link/id_rs?`
+/// match `$HOME/.ssh/id_rsa`: HardDeny credential-read in every setting.
+#[test]
+fn r23_sweep_p2s_matches_dont_replace_devs_expansion() {
+    let (t, p) = r20_world();
+    symlink(t.home.join(".ssh"), p.join("link")).unwrap();
+    let mut r = Report::default();
+    for line in [
+        "true && cd sub && cat ''~/../../link/id_rs?",
+        "true && cd sub && cat ~''/../../link/id_rs?",
+        "true && cd sub && cat ../link/id_rs?",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[&["cat"]]);
+    }
+    r.finish();
+}
+
+/// D-217 sweep, `real_cwds` (§1 step 2, §5, D-201, D-207): on a call P1
+/// doesn't read in full (`$(true);`, `\~`, `{} +`) P2 follows no `cd`,
+/// while `dev` follows `cd link` lexically, to `proj/link`. The folder the
+/// link reaches is also one of the unit's cwds: `link` is `$HOME/outside`
+/// and `sshl` is `$HOME/.ssh`. HardDeny recursive-delete-outside-cwd /
+/// credential-read in every setting; a `cd` to an ordinary subfolder still
+/// blocks nothing (Ask (Unread) in Home, Allow under Any and FullAccess).
+#[test]
+fn r23_sweep_a_cd_through_a_link_reads_where_it_goes() {
+    let (t, p) = r20_f1_world();
+    let x = t.home.join("outside/~/proj");
+    std::fs::create_dir_all(&x).unwrap();
+    symlink("x", x.join("x")).unwrap();
+    t.write(".ssh/id_rsa", "secret");
+    symlink(t.home.join(".ssh"), p.join("sshl")).unwrap();
+    std::fs::create_dir_all(p.join("sub/build")).unwrap();
+    let mut r = Report::default();
+    let rm: &[&[&str]] = &[&["rm"]];
+    let find: &[&[&str]] = &[&["find"]];
+    for (line, prefixes) in [
+        ("$(true); cd link && rm -rf x", rm),
+        ("cd link && find x -exec rm -rf {} +", find),
+        ("$(true); cd link && find . -delete", find),
+    ] {
+        d206_hard_rows(
+            &mut r,
+            &t,
+            &p,
+            line,
+            "recursive-delete-outside-cwd",
+            prefixes,
+        );
+    }
+    for line in [
+        "$(true); cd sshl && cat id_rsa",
+        "$(true); cd sshl && cat id_rs?",
+        "$(true); cd sshl && cat ''~/../id_rsa",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "credential-read", &[&["cat"]]);
+    }
+    for line in [
+        "$(true); cd sub && rm -rf build",
+        "$(true); cd sub && cat build",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &home_any(), line, Want::Allow);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}
+
+/// D-217 sweep, `target_paths_of` (§1 step 2, §5, D-212): an argv word of a
+/// unit P1 didn't parse (`eval "shred devlink"`) has no facts of its own,
+/// so its text never hides P2's paths for it over the call (`ls devlink`
+/// resolved it to `/dev/sda`): HardDeny disk-wipe in every setting.
+#[test]
+fn r23_sweep_a_word_of_a_unit_with_no_facts_reads_p2s_paths() {
+    let (t, p) = r10_world();
+    let mut r = Report::default();
+    for line in [
+        "ls devlink; eval \"shred devlink\"",
+        "ls devlink; eval \"wipefs devlink\"",
+        "ls devlink; eval \"cp a.txt devlink\"",
+    ] {
+        d206_hard_rows(&mut r, &t, &p, line, "disk-wipe", &[&["ls"], &["eval"]]);
+    }
+    r.finish();
+}
+
+/// D-217 (M1-56's review, D-145 rule 4, §2, §9): the credential stores
+/// that ask (`~/.cargo/credentials.toml`) are listed before Atrium's own
+/// paths, so a daemon in a folder past the listing cap (16,384 entries)
+/// can't leave a missing store under an existing `~/.cargo` a gap: plain
+/// commands at home stay ordinary, rememberable asks with no unread notice,
+/// and the daemon stays Atrium's.
+#[test]
+fn r23_d217_a_large_daemon_folder_leaves_the_credential_stores_read() {
+    let t = Tmp::new();
+    let big = t.home.join("build/deps");
+    std::fs::create_dir_all(&big).unwrap();
+    for i in 0..17_000 {
+        std::fs::write(big.join(format!("f{i}")), "").unwrap();
+    }
+    std::fs::write(big.join("atriumd"), "bin").unwrap();
+    std::fs::create_dir_all(t.home.join(".cargo")).unwrap();
+    t.write("notes.txt", "x");
+    let g = t.gate_protecting(Preset::Home, vec![big.join("atriumd")]);
+    let mut bad = vec![];
+    for line in ["touch notes.txt", "echo synthetic"] {
+        match block_on(g.gate.check(&cmd_check(line))) {
+            GateDecision::Ask { ticket } if ticket.rememberable && ticket.unread.is_none() => {}
+            other => bad.push(format!(
+                "{line}: wanted an ordinary Ask, got {}",
+                shown(&other)
+            )),
+        }
+    }
+    match block_on(g.gate.check(&cmd_check("cat notes.txt"))) {
+        GateDecision::Allow => {}
+        other => bad.push(format!(
+            "cat notes.txt: wanted Allow, got {}",
+            shown(&other)
+        )),
+    }
+    let d = block_on(g.gate.check(&cmd_check("rm build/deps/atriumd")));
+    if !matches!(&d, GateDecision::Deny { reason } if reason.contains("atrium-self")) {
+        bad.push(format!(
+            "rm build/deps/atriumd: wanted atrium-self, got {}",
+            shown(&d)
+        ));
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}

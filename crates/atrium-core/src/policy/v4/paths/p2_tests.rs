@@ -4736,18 +4736,20 @@ fn round5_d145_unlistable_tree_root_is_a_gap_through_it() {
 
 #[test]
 fn round4_f3_cached_listing_failure_is_recorded_for_every_access_scope() {
-    // Review round 3, finding 3: the write-protected Atrium path is the first
-    // to list `.azure` (and fail); the store discovery that reuses the cached
-    // failure is read-sensitive. Under D-145 rule 4 an unreadable folder on
-    // the path to a root may hide fold spellings whose identity is unknown,
-    // so each consumer records an `AnyTarget` gap in its own access scope.
+    // Review round 3, finding 3: the write-protected Atrium path and the
+    // read-sensitive store discovery both list `.azure` (and fail), one
+    // reusing the other's cached failure. Under D-145 rule 4 an unreadable
+    // folder on the path to a root may hide fold spellings whose identity is
+    // unknown, so each consumer records an `AnyTarget` gap in its own access
+    // scope. Since M1-52 round 23 (D-217) the stores are listed first, so
+    // their read gap is recorded first and subsumes the Atrium path's
+    // write-only one (`Collector::gap`): writes are covered either way.
     let mut fs = FakeFs::new();
     fs.add_file(b"/tmp/token");
     fs.mkdir_all(b"/h/u/.azure/atrium");
     fs.add_symlink(b"/h/u/.azure/msal_token_cache.json", b"/tmp/token");
     fs.set_dir_read_error(b"/h/u/.azure", FsIoError::PermissionDenied);
     let prot = build_with(&fs, &[], &[b"/h/u/.azure/atrium"]);
-    assert!(prot.identity_gaps.iter().any(|g| g.write_only));
     assert!(
         prot.identity_gaps
             .iter()
