@@ -755,6 +755,23 @@ fn app_path(daemon_executable: &Path) -> Option<PathBuf> {
 ///
 /// `xdg_config_home` is the `XDG_CONFIG_HOME` the service files are placed
 /// by ([`Options::xdg_config_home`]).
+///
+/// **The order matters: the app and the daemon come last** (M1-56). The
+/// gate finds every spelling of these paths by listing their folders, in
+/// this order, against one listing budget per protected-set build
+/// (`FS_MAX_ENTRIES_READ`, shared with the credential roots). The daemon's
+/// folder may be larger than that whole budget (a build's
+/// `target/debug/deps`); once its listing has used the budget up, every
+/// folder that build has not listed yet fails too, and a protected path
+/// missing in such a folder has no identity to scope the gap by, so the gap
+/// covers every target and every call is Unread (contract rev 4 §2, §8;
+/// D-145 rule 4). The service files are mostly missing (Linux's drop-in
+/// folder always is) in folders that exist (`~/Library/LaunchAgents`;
+/// `~/.config/systemd/user` once any user unit is there), so they are
+/// listed before the daemon's folder can use the budget up. The app and the
+/// daemon are in the same folder, and a missing app is only listed in a
+/// small one (above). The gate's later roots (the credential stores that
+/// ask) still come after the daemon's folder: see M1-56's handoff.
 fn protected_paths(
     paths: &Paths,
     home: &Path,
@@ -762,6 +779,18 @@ fn protected_paths(
     xdg_config_home: Option<&OsStr>,
 ) -> Vec<PathBuf> {
     let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
+    // Where this environment's install puts the service files, and on Linux
+    // also the default `~/.config` place, which systemd's user manager reads
+    // when its own environment has no `XDG_CONFIG_HOME`.
+    for files in [
+        keep_running_files(home, xdg_config_home),
+        keep_running_files(home, None),
+    ] {
+        for path in files.paths() {
+            found.extend(entry_and_target(&path));
+        }
+    }
+    // Last: the daemon's folder may be past the gate's listing budget.
     if let Some(daemon) = daemon_executable {
         let daemon = resolved(daemon);
         if let Some(app) = app_path(&daemon)
@@ -773,17 +802,6 @@ fn protected_paths(
             found.extend(entry_and_target(&app));
         }
         found.push(daemon);
-    }
-    // Where this environment's install puts the service files, and on Linux
-    // also the default `~/.config` place, which systemd's user manager reads
-    // when its own environment has no `XDG_CONFIG_HOME`.
-    for files in [
-        keep_running_files(home, xdg_config_home),
-        keep_running_files(home, None),
-    ] {
-        for path in files.paths() {
-            found.extend(entry_and_target(&path));
-        }
     }
     let mut seen = HashSet::new();
     found.retain(|path| seen.insert(path.clone()));
@@ -1458,5 +1476,49 @@ mod tests {
             "{protected:?}"
         );
         assert!(protected.contains(&bundled), "{protected:?}");
+    }
+
+    /// M1-56: the app and the daemon come after every other protected path,
+    /// so a daemon folder past the gate's listing budget can't use it up
+    /// before the service files' folders are listed.
+    #[test]
+    fn protected_paths_put_the_app_and_the_daemon_last() {
+        use super::protected_paths;
+        let folder = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(folder.path()).expect("canonical");
+        let home = root.join("home");
+        std::fs::create_dir(&home).expect("home");
+        let paths = atrium_host::lifecycle::Paths {
+            runtime_dir: root.join("run"),
+            data_dir: root.join("data"),
+            socket: root.join("run/daemon.sock"),
+            lock: root.join("run/daemon.lock"),
+            store: root.join("data/atrium.db"),
+            snapshots_dir: root.join("data/snapshots"),
+            logs_dir: root.join("data/logs"),
+            app_identity: root.join("data/app-identity.json"),
+        };
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        let daemon = bin.join("atriumd");
+        std::fs::write(&daemon, "").expect("daemon");
+        let app = bin.join("atrium");
+        let xdg = root.join("xdg");
+        for xdg_config_home in [None, Some(xdg.as_os_str())] {
+            let protected = protected_paths(&paths, &home, Some(&daemon), xdg_config_home);
+            let n = protected.len();
+            assert!(n > 2, "{protected:?}");
+            assert_eq!(
+                protected[n - 2..],
+                [app.clone(), daemon.clone()],
+                "{protected:?}"
+            );
+            assert!(
+                protected[..n - 2]
+                    .iter()
+                    .all(|path| !path.starts_with(&bin)),
+                "{protected:?}"
+            );
+        }
     }
 }

@@ -372,3 +372,46 @@ async fn an_ordinary_approval_stays_rememberable_with_the_new_protected_paths() 
     assert_self_denied(&script, &writes(&app, &app), "app in a large folder").await;
     rig.stop(true).await;
 }
+
+/// M1-56, the cause of the Linux failure above: the gate lists the folders
+/// of the protected paths against one listing budget per check, in the
+/// daemon's order. A daemon folder past that budget, listed before the
+/// service files, used it up, so the folder holding the service files could
+/// not be listed; a service file missing there (the unit's drop-in folder
+/// always is) had no identity, and every call was Unread. That is a home
+/// where the service files' folder exists and they don't: every Mac
+/// (`~/Library/LaunchAgents`), and a Linux home with any user unit. No link
+/// is needed. An ordinary write stays a rememberable, fully read ask
+/// (contract `m1.md` §5 "Remember", §9 Home; rev 4 §1, §2: Clear in Home is
+/// the preset's Ask), and the missing service files there stay HardDeny
+/// `atrium-self` (`m1.md` §9 "Atrium's own paths"; rev 4 §1 step 2).
+#[tokio::test]
+async fn a_service_files_folder_without_them_stays_rememberable_beside_a_large_daemon_folder() {
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let mut rig = Rig::in_folder(common::folder());
+        let home = rig.home.clone();
+        std::fs::create_dir_all(home.join("proj")).expect("proj");
+        std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+        // More entries than `FS_MAX_ENTRIES_READ` (16,384).
+        let daemon = daemon_folder(&rig, 17_000, false);
+        // The folders that hold the service files, with another program's
+        // file in each, and no service file.
+        for (path, _) in service_files(&home) {
+            let folder = path.parent().expect("a folder");
+            std::fs::create_dir_all(folder).expect("folder");
+            std::fs::write(folder.join("other.service"), "other").expect("a file");
+        }
+        rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+            .await;
+        let script = session(&mut rig, preset).await;
+        if preset == Preset::Home {
+            assert_rememberable(&script, &home, "service files' folder, no files").await;
+        }
+        for (path, tilde) in service_files(&home) {
+            let absolute = text(&path);
+            assert_self_denied(&script, &writes(&absolute, &absolute), "folder only").await;
+            assert_self_denied(&script, &writes(&absolute, &tilde), "folder only, ~").await;
+        }
+        rig.stop(true).await;
+    }
+}
