@@ -21,7 +21,26 @@ pub fn fake_bin(example: &str) -> PathBuf {
                 exe.display()
             )
         });
-        // Always build once: an existing example may predate changes to its source.
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(format!("{example}.rs"));
+        if let Some(binary) = find_example(&exe, example) {
+            let modified = |path: &std::path::Path| {
+                std::fs::metadata(path)
+                    .and_then(|metadata| metadata.modified())
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "cannot read modification time for {}: {error}",
+                            path.display()
+                        )
+                    })
+            };
+            if modified(&binary) >= modified(&source) {
+                return binary;
+            }
+        }
+        // Build only missing or stale examples: nested package builds can replace
+        // workspace artifacts while other test binaries or doctests still use them.
         let mut build = std::process::Command::new(env!("CARGO"));
         build.current_dir(env!("CARGO_MANIFEST_DIR")).args([
             "build",
