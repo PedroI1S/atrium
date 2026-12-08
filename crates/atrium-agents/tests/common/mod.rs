@@ -1,53 +1,58 @@
-use std::path::{Path, PathBuf};
+mod lookup;
 
-// Cargo's integration-test location varies between toolchains. Search near the
-// executable instead of assuming a fixed number of parents or a target directory.
-fn find_example(exe: &Path, example: &str) -> Option<PathBuf> {
-    exe.ancestors()
-        .skip(1)
-        .take(8)
-        .map(|dir| {
-            dir.join("examples")
-                .join(format!("{example}{}", std::env::consts::EXE_SUFFIX))
-        })
-        .find(|path| path.is_file())
-}
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use lookup::{find_example, profile_dir};
 
 pub fn fake_bin(example: &str) -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    find_example(&exe, example).unwrap_or_else(|| {
-        panic!(
-            "missing {example} near {}; build the atrium-agents examples with the same toolchain, target and profile before running these tests",
-            exe.display()
-        )
-    })
-}
-
-#[test]
-fn finds_examples_across_cargo_layouts() {
-    let root = std::env::temp_dir().join(format!(
-        "atrium-fake-lookup-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let profile = root.join("custom-target/debug");
-    let examples = profile.join("examples");
-    std::fs::create_dir_all(&examples).unwrap();
-    let fake = examples.join(format!("test-fake{}", std::env::consts::EXE_SUFFIX));
-    std::fs::write(&fake, b"").unwrap();
-    for relative in ["deps/test", "build/package/hash/out/test"] {
-        assert_eq!(
-            find_example(&profile.join(relative), "test-fake"),
-            Some(fake.clone())
+    static CLAUDE: OnceLock<PathBuf> = OnceLock::new();
+    static CODEX: OnceLock<PathBuf> = OnceLock::new();
+    let slot = match example {
+        "claude-fake" => &CLAUDE,
+        "codex-fake" => &CODEX,
+        _ => panic!("unknown fake example: {example}"),
+    };
+    slot.get_or_init(|| {
+        let exe = std::env::current_exe().expect("current_exe");
+        let profile = profile_dir(&exe).unwrap_or_else(|| {
+            panic!(
+                "cannot locate Cargo profile directory near {}",
+                exe.display()
+            )
+        });
+        // Always build once: an existing example may predate changes to its source.
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+            "build",
+            "--offline",
+            "-p",
+            "atrium-agents",
+            "--example",
+            example,
+        ]);
+        if profile.file_name().is_some_and(|name| name == "release") {
+            build.arg("--release");
+        }
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            build.env(
+                "CARGO_TARGET_DIR",
+                profile.parent().expect("target directory"),
+            );
+        }
+        let status = build
+            .status()
+            .unwrap_or_else(|error| panic!("failed to build {example} with Cargo: {error}"));
+        assert!(
+            status.success(),
+            "Cargo build failed for {example}: {status}"
         );
-    }
-    assert_eq!(find_example(&profile.join("deps/test"), "missing"), None);
-    assert_eq!(
-        find_example(&profile.join("a/b/c/d/e/f/g/h/test"), "test-fake"),
-        None
-    );
-    std::fs::remove_dir_all(root).unwrap();
+        find_example(&exe, example).unwrap_or_else(|| {
+            panic!(
+                "missing {example} in {} after successful Cargo build",
+                profile.join("examples").display()
+            )
+        })
+    })
+    .clone()
 }
