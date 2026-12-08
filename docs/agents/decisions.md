@@ -1437,3 +1437,15 @@ D-120 (task gate at 100%) and every other rule stand. Also: `scripts/handoff` fa
 - On a line P1 reads in full, `dev` adds no literal-tilde readings of its own: P1/P2's exact reading decides (D-209 unchanged).
 - **Accepted cost:** false HardDeny on `rm -rf ~''/proj` (and the like) on an Unread line; the `b1_*` row that encodes it changes expectation, citing this decision.
 - Round 21 is written by a fresh Opus 5.5 worker (the rule is a simplification, not another round of the same scheme); review stays with Neon `xhigh`. D-120 is unchanged: every round 20 finding must be closed.
+
+## D-213 — 2026-12-08 — rodrigo: D-212's "read in full" means the whole call has no Unread part
+**Decided by rodrigo (driver), "Sim, corrigir".** Neon round 21 (`reviews/M1-52-gate-policy-bypasses-round21.md`, finding 1): D-212 as written keyed `dev`'s extra literal-tilde readings on P1 alone (`!p1_unread && !p1_exhausted`, D-209's flag). On a line P1 reads in full but P2 or P3 leaves Unread (e.g. `UnknownCwd` after `true && cd sub`, `pwd || cd sub`, `cd ..`), `dev` then dropped its readings and lines reached Allow. Correction: `dev` adds no literal-tilde readings **only when the whole call is read in full (no Unread part from P1, P2 or P3)**; on any other line D-212's both-ways rule applies. D-209's own flag (which facts may remove a hit) is unchanged.
+
+## D-214 — 2026-12-08 — rodrigo: M1-52 round 22 stays with the round 21 Opus writer (escalation exception)
+**Decided by rodrigo (driver), "Mesmo worker Opus".** PLAN §8.3 / D-120 escalate to another provider after 2 rework rounds that still leave blockers. Exception: D-212 restarted the design in round 21 and it is converging (round 20: 6 findings, round 21: 3), so round 22 resumes the same Opus worker, which has the code in context. Review stays with Neon `xhigh`.
+
+## D-215 — 2026-12-08 — rodrigo: pin the Rust toolchain to 1.99.1
+**Decided by rodrigo (driver).** rodrigo's new machine had cargo 1.100.1, on which `dev` was never verified: 1.100 moves test binaries (the adapters' tests can't find `claude-fake`/`codex-fake`, 63 failures) and adds a clippy lint (`atrium-agents/src/fixture.rs:228`). Pedro's Mac and rodrigo's old machine used 1.99.1. A `rust-toolchain.toml` (channel 1.99.1, clippy, rustfmt) now pins it for both drivers and every worker. Moving to 1.100 is a separate task after M1.
+
+## D-216 — 2026-12-08 — rodrigo: dispatch M1-56 (Linux `protected_service_files` failure on `dev`)
+**Decided by rodrigo (driver), "Sim, despachar agora".** `crates/atrium-daemon/tests/protected_service_files.rs::an_ordinary_approval_stays_rememberable_with_the_new_protected_paths` fails on `dev` alone on Linux (from M1-53, merged on Pedro's Mac, never run on Linux): after the fake service files are installed, `touch proj/notes.txt` asks with `unread: Some(Unread)` and `rememberable: false` instead of a rememberable, fully-read ask. It blocks the M1 gate (all checks green). M1-56 runs in parallel with M1-52 round 22 (D-211 limits).
