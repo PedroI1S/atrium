@@ -251,8 +251,22 @@ impl<'a> RawUnits<'a> {
         let mut by_argv: RawByArgv<'a> = std::collections::HashMap::new();
         for a in analyses {
             for u in &a.units {
-                // hashing the argv reads it once; one slot per unit
-                if spent(m, strings_bytes(&u.seg.argv)) || spent_alloc(m, 64) {
+                // hashing the key reads the argv and the origin once; per
+                // unit, a slot of the table (twice, for its growth) and a
+                // list's first buffer (M1-57 round 2, review round 1,
+                // finding 6: the origin made the slot bigger)
+                type Slot<'s> = (
+                    (&'s [String], Option<crate::policy::model::UnitOrigin>),
+                    Vec<&'s shell::Unit>,
+                );
+                if spent(
+                    m,
+                    strings_bytes(&u.seg.argv)
+                        + std::mem::size_of::<Option<crate::policy::model::UnitOrigin>>(),
+                ) || spent_alloc(
+                    m,
+                    2 * std::mem::size_of::<Slot<'_>>() + 4 * std::mem::size_of::<&shell::Unit>(),
+                ) {
                     return Self {
                         by_argv: std::collections::HashMap::new(),
                     };
@@ -381,7 +395,7 @@ pub(super) fn check_command_noting_cd(
             && !*c
         {
             *c = if a.units.is_empty() {
-                shell::raw_changes_dir(line, m)
+                a.units_change_dir || shell::raw_changes_dir(line, m)
             } else {
                 shell::changes_dir(&a.units, m)
             };

@@ -599,3 +599,253 @@ fn d208_a_deep_cd_chain_fits_the_budget() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 2 (Neon's M1-57 review, round 1): every concrete line
+// ---------------------------------------------------------------------------
+
+/// `line`'s words split on spaces, for an exact rule (lines with no quotes).
+fn words(line: &str) -> Vec<&str> {
+    line.split(' ').collect()
+}
+
+/// Review round 1, finding 1 (D-210, §1 step 2, §6): POSIX `grep`
+/// (`POSIXLY_CORRECT`, BusyBox, BSD), `egrep`, `fgrep` and `zgrep` stop
+/// reading options at the first operand, so in `grep . -e ~/.ssh/id_rsa`
+/// the `.` is the pattern and `-e` and `~/.ssh/id_rsa` are files: the key
+/// is read. A word after an operand is never a pattern, so the raw hit
+/// stays: HardDeny credential-read in every setting, under a prefix rule
+/// on the first word and an exact rule on the line too (as on `937c66f`).
+#[test]
+fn r2_f1_a_grep_option_after_an_operand_is_not_a_pattern() {
+    let (t, p) = npmrc_world();
+    let home_key = format!("grep . -e {}/.ssh/id_rsa", t.home.display());
+    let mut r = Report::default();
+    for line in [
+        "grep . -e ~/.ssh/id_rsa",
+        "grep . -e ~/.npmrc",
+        "grep . --regexp ~/.ssh/id_rsa",
+        "grep . --include ~/.ssh/id_rsa",
+        home_key.as_str(),
+        "zgrep . -e ~/.ssh/id_rsa",
+        "zgrep . -e ~/.npmrc",
+        "egrep . -e ~/.ssh/id_rsa",
+        "fgrep . -e ~/.ssh/id_rsa",
+    ] {
+        let argv = words(line);
+        r.every(
+            &t,
+            &p,
+            line,
+            &[&[argv[0]]],
+            Some(&argv),
+            Want::Hard("credential-read"),
+        );
+    }
+    r.finish();
+}
+
+/// Review round 1, finding 2a (D-218/D-219/D-220): an escaped backslash
+/// before a newline (`x\\<LF>`, a real line break) next to a continuation
+/// (`c\<LF>d`, joined into `cd`) in one script. Only a reading that joins
+/// a newline after an odd run of backslashes finds `cd sub`. A
+/// non-rememberable Ask in every setting, prefix rules on `env` and the
+/// first word included, and an exact rule on the `repeat` lines.
+#[test]
+fn r2_f2_mixed_parity_continuations_ask() {
+    let (t, p) = r24_world();
+    let payload = "echo x\\\\\nc\\\nd sub";
+    let mut r = Report::default();
+    for line in [
+        format!("function f {{ eval '{payload}'; }}; f"),
+        format!("function f {{ sh -c '{payload}'; }}; f"),
+        format!("{{ FOO+=1 eval '{payload}'; }}"),
+        format!("{{ FOO+=1 sh -c '{payload}'; }}"),
+        format!("coproc MYP {{ sh -c '{payload}'; }}"),
+        format!("{{ true; }} always {{ eval '{payload}'; }}"),
+    ] {
+        d220_rows(&mut r, &t, &p, &line, None);
+    }
+    d220_rows(
+        &mut r,
+        &t,
+        &p,
+        &format!("repeat 1 eval '{payload}'"),
+        Some(&["repeat", "1", "eval", payload]),
+    );
+    d220_rows(
+        &mut r,
+        &t,
+        &p,
+        &format!("repeat 1 sh -c '{payload}'"),
+        Some(&["repeat", "1", "sh", "-c", payload]),
+    );
+    r.finish();
+}
+
+/// Review round 1, finding 2b (D-219/D-220): a brace expansion over
+/// `dev`'s limit used to drop the units `dev`'s lexer decoded
+/// (`$(printf …)`, `<(printf …)`, `$(echo -e …)`) before the directory
+/// check read them. A non-rememberable Ask in every setting.
+#[test]
+fn r2_f2_a_brace_overflow_keeps_decoded_units() {
+    let (t, p) = r24_world();
+    let mut r = Report::default();
+    for line in [
+        "echo {1..20}{1..20}; eval \"$(printf '%s%s sub' c d)\"",
+        "echo {1..20}{1..20}; eval \"$(printf 'time -p %s%s sub' c d)\"",
+        "echo {1..20}{1..20}; sh -c \"$(printf 'time -p %s%s sub' c d)\"",
+        "echo {1..20}{1..20}; eval \"$(echo -e 'time -p \\x63\\x64 sub')\"",
+        "echo {1..20}{1..20}; source <(printf 'time -p %s%s sub' c d)",
+    ] {
+        d220_rows(&mut r, &t, &p, line, None);
+    }
+    r.finish();
+}
+
+/// `link_world` with `proj/devlink` → `/dev/sda`.
+fn dev_link_world() -> (Tmp, PathBuf) {
+    let (t, p) = link_world();
+    symlink("/dev/sda", p.join("devlink")).unwrap();
+    (t, p)
+}
+
+/// Review round 1, finding 3 (item 2, §1 step 2): the forms item 2 missed
+/// on lines with no directory change, read through links by `dev`'s
+/// best-effort pass:
+/// - a redirect through `sshl` → `~/.ssh` (credential-read);
+/// - a glob in the linked component (`olink*`, `link*`) and a trailing
+///   `/.` on a link to `$HOME/outside` (recursive-delete-outside-cwd);
+/// - a write to `devlink` → `/dev/sda` (disk-wipe).
+///
+/// HardDeny in every setting, prefix rules on the line's words included.
+#[test]
+fn r2_f3_redirects_globs_dots_and_devices_through_links() {
+    let (t, p) = dev_link_world();
+    let mut r = Report::default();
+    for (line, id, prefixes) in [
+        (
+            "cat < $PWD/sshl/id_rsa",
+            "credential-read",
+            &[&["cat"][..]][..],
+        ),
+        (
+            "$(true); cat < ~+/sshl/id_rsa",
+            "credential-read",
+            &[&["cat"]],
+        ),
+        (
+            "$(true); cat < $HOME/proj/sshl/id_rsa",
+            "credential-read",
+            &[&["cat"]],
+        ),
+        (
+            "eval 'cat < sshl/id_rsa'",
+            "credential-read",
+            &[&["eval"], &["cat"]],
+        ),
+        ("echo x > $PWD/sshl/id_rsa", "credential-read", &[&["echo"]]),
+        (
+            "eval 'echo x > sshl/id_rsa'",
+            "credential-read",
+            &[&["eval"], &["echo"]],
+        ),
+        (
+            "eval 'rm -rf olink*/d'",
+            "recursive-delete-outside-cwd",
+            &[&["eval"], &["rm"]],
+        ),
+        (
+            "rm -rf $PWD/link*/x",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "$(true); rm -rf ~+/link*/x",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "rm -rf $HOME/proj/link*/x",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "rm -rf $PWD/link/.",
+            "recursive-delete-outside-cwd",
+            &[&["rm"]],
+        ),
+        (
+            "eval 'rm -rf link/.'",
+            "recursive-delete-outside-cwd",
+            &[&["eval"], &["rm"]],
+        ),
+        ("echo hi > $PWD/devlink", "disk-wipe", &[&["echo"]]),
+        (
+            "eval 'echo hi > devlink'",
+            "disk-wipe",
+            &[&["eval"], &["echo"]],
+        ),
+        ("dd of=$PWD/devlink", "disk-wipe", &[&["dd"]]),
+    ] {
+        r.every(&t, &p, line, prefixes, None, Want::Hard(id));
+    }
+    r.finish();
+}
+
+/// Review round 1, finding 4 (D-210): a pattern word with a redirect
+/// attached (`'~/.ssh/id_rsa'<.pub`) must not cancel a second
+/// `~/.ssh/id_rsa` on the line: the name stops at `<` and `>`. HardDeny
+/// credential-read in every setting (as on `937c66f`). Neon's two lines
+/// (`echo ~/.ssh/id_rsa`) were already blocked on `9b7f0f3`, by `dev`'s
+/// word check on the `echo` operand; with the second key inside a quoted
+/// word only the raw scan sees it, and `<.pub` made it Allow.
+#[test]
+fn r2_f4_a_redirect_ends_a_key_name() {
+    let (t, p) = npmrc_world();
+    std::fs::write(p.join(".pub"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "grep '~/.ssh/id_rsa'<.pub; echo ~/.ssh/id_rsa",
+        "grep '~/.ssh/id_rsa'>.pub; echo ~/.ssh/id_rsa",
+        "grep '~/.ssh/id_rsa'<.pub; echo 'x ~/.ssh/id_rsa'",
+    ] {
+        r.every(
+            &t,
+            &p,
+            line,
+            &[&["grep"], &["echo"]],
+            None,
+            Want::Hard("credential-read"),
+        );
+    }
+    r.finish();
+}
+
+/// What round 2 must not block (controls, passing before and after): a
+/// `grep` flag after an operand on ordinary files, and `rg`'s (which
+/// always permutes); a redirect, a trailing `/.` and a write through
+/// `$PWD` to ordinary files and folders in the project; `rm -rf` of a link
+/// itself through a glob (`l*nk` removes the link, not its target). No hard
+/// deny in Home and under an Any rule, Allow under FullAccess.
+#[test]
+fn r2_controls_stay_unblocked() {
+    let (t, p) = dev_link_world();
+    std::fs::write(p.join("f"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for line in [
+        "grep x f -n",
+        "grep . -e f",
+        "rg x . -e y",
+        "cat < $PWD/x",
+        "echo hi > $PWD/x",
+        "rm -rf $PWD/sub/.",
+        "eval 'rm -rf sub/.'",
+        "rm -rf $PWD/l*nk",
+    ] {
+        r.cmd(&t, &p, &home(), line, Want::NotHard);
+        r.cmd(&t, &p, &home_any(), line, Want::NotHard);
+        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    }
+    r.finish();
+}

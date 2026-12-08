@@ -72,8 +72,11 @@ pub(super) enum Src {
     /// A value read out of `seg.argv[k]`: a suffix of a short-flag cluster
     /// (`-e.npmrc`), the value of `--flag=value`, or of `key=value`.
     FromArgv(usize),
-    /// An assignment, a redirect target, or a token of a `sed`/`awk` script.
+    /// An assignment, or a token of a `sed`/`awk` script.
     Other,
+    /// A redirect target (M1-57 round 2: the shell opens it, so item 2
+    /// reads it through links as it reads an argv word).
+    Redirect,
 }
 
 #[derive(Debug, Default)]
@@ -902,7 +905,7 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(&r.target, m), role, Src::Other, tilde));
+        out.push((own(&r.target, m), role, Src::Redirect, tilde));
     }
     out
 }
@@ -1278,9 +1281,12 @@ fn too_many(
     w: &mut Walk,
     m: &mut ComputeBudget,
 ) {
-    // each folder once (D-208), before the count
+    // each folder once (D-208), before the count. Only the candidates,
+    // which stay few: the pool of an `&&` chain grows by one folder per
+    // command and is read again here on every command, so it is
+    // deduplicated as it joins the candidates (`flush_pool`, then here),
+    // once per chain (M1-57 round 2, review round 1, finding 5).
     dedup_paths(&mut lv.cands, m);
-    dedup_paths(&mut lv.pool, m);
     if !lv.unknown && lv.cands.len() > MAX_CANDIDATES {
         push_seen(seen, &lv.cands, m);
         push_seen(seen, &lv.pool, m);

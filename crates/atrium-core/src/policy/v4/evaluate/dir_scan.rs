@@ -15,16 +15,20 @@
 //!
 //! A backslash-newline is a line continuation in every shell, and inside
 //! quotes it may become one in a nested script (`sh -c "c\\<LF>d"`), so the
-//! text is read twice: once with every backslash-newline joined (`c\<LF>d`
-//! is `cd`, Neon round 25 finding 2) and once with it splitting, as before.
-//! Either reading counts.
+//! text is read three times: with every backslash-newline joined (`c\<LF>d`
+//! is `cd`, Neon round 25 finding 2), with it splitting, as before, and
+//! joined only after an odd run of backslashes, as one shell reads it
+//! (`x\\<LF>c\<LF>d`: an escaped backslash and a line break, then `cd`;
+//! M1-57 review round 1, finding 2). Either reading counts.
 //!
 //! Used on the raw text of a command line (`evaluate::text_changes_dir`)
 //! and on every word of every unit `dev`'s lexer produced
 //! (`dev::shell::changes_dir`, Neon round 25 finding 3), so a payload `dev`
 //! decodes (`printf`, `echo -e`) counts too. It errs toward asking and
 //! never makes a line Allow. One pass per reading with fixed buffers and no
-//! allocation; the callers charge it before it runs (§8).
+//! allocation, charged before it runs (§8; `DirScan::feed_charged`).
+
+use crate::policy::model::ComputeBudget;
 
 const NAMES: [&[u8]; 4] = [b"cd", b"chdir", b"pushd", b"popd"];
 /// The bytes kept of a token's start and of its last component. A longer
@@ -124,20 +128,32 @@ impl Tok {
 /// One reading of a text, fed word by word (or as one text).
 struct Reading {
     tok: Tok,
-    /// Join a backslash-newline (`true`) or split at it.
-    join: bool,
-    prev_bs: bool,
+    /// How a backslash-newline is read.
+    join: Join,
+    /// The backslashes just before this character.
+    bs_run: usize,
     env: bool,
     short_c: bool,
     found: bool,
 }
 
+/// How a [`Reading`] reads a backslash-newline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    /// Always a continuation.
+    Always,
+    /// Never: the newline splits.
+    Never,
+    /// After an odd run of backslashes only (one shell's reading).
+    Odd,
+}
+
 impl Reading {
-    const fn new(join: bool) -> Self {
+    const fn new(join: Join) -> Self {
         Self {
             tok: EMPTY,
             join,
-            prev_bs: false,
+            bs_run: 0,
             env: false,
             short_c: false,
             found: false,
@@ -157,11 +173,16 @@ impl Reading {
             if self.found {
                 return;
             }
-            let bs = self.prev_bs;
-            self.prev_bs = ch == '\\';
+            let run = self.bs_run;
+            self.bs_run = if ch == '\\' { run + 1 } else { 0 };
+            let joined = match self.join {
+                Join::Always => run > 0,
+                Join::Never => false,
+                Join::Odd => run % 2 == 1,
+            };
             match ch {
                 '\'' | '"' | '\\' => {}
-                '\n' if bs && self.join => {}
+                '\n' if joined => {}
                 ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>'
                 | '`' | '$' | ',' | '=' => self.split(),
                 // CR-19's listed folds
@@ -188,42 +209,75 @@ impl Reading {
 pub(super) struct DirScan {
     joined: Reading,
     split: Reading,
+    odd: Reading,
 }
 
 impl DirScan {
     pub(super) const fn new() -> Self {
         Self {
-            joined: Reading::new(true),
-            split: Reading::new(false),
+            joined: Reading::new(Join::Always),
+            split: Reading::new(Join::Never),
+            odd: Reading::new(Join::Odd),
         }
     }
 
-    /// Reads `text` as a whole word or text; the caller has charged
-    /// `cost(text)`.
-    pub(super) fn feed(&mut self, text: &str) {
-        for r in [&mut self.joined, &mut self.split] {
+    /// Reads `text` as a whole word or text, in the three readings.
+    fn feed(&mut self, text: &str) {
+        for r in [&mut self.joined, &mut self.split, &mut self.odd] {
             r.feed(text);
             r.split();
-            r.prev_bs = false;
+            r.bs_run = 0;
         }
+    }
+
+    /// `feed`, charged first (§8): a look for a backslash-newline (one unit
+    /// per byte), then the readings, one unit per byte each. With no
+    /// backslash-newline in `text` the three readings read it alike (each
+    /// feed starts a new token), so it is read once and what it says goes
+    /// to all three. `false`, with nothing read, once the budget is spent.
+    pub(super) fn feed_charged(&mut self, text: &str, m: &mut ComputeBudget) -> bool {
+        let n = text.len() as u64 + 1;
+        if m.charge(n).is_err() {
+            return false;
+        }
+        let continued = text.as_bytes().windows(2).any(|w| w == b"\\\n");
+        if m.charge(if continued { 3 * n } else { n }).is_err() {
+            return false;
+        }
+        if continued {
+            self.feed(text);
+        } else {
+            let mut once = Reading::new(Join::Never);
+            once.feed(text);
+            once.split();
+            for r in [&mut self.joined, &mut self.split, &mut self.odd] {
+                r.found |= once.found;
+                r.env |= once.env;
+                r.short_c |= once.short_c;
+            }
+        }
+        true
     }
 
     /// Whether what was fed changes directory (D-219).
     pub(super) fn done(mut self) -> bool {
         let a = self.joined.done();
         let b = self.split.done();
-        a || b
-    }
-
-    /// The units to charge before feeding `text` (§8): two readings, one
-    /// unit per byte each.
-    pub(super) fn cost(text: &str) -> u64 {
-        2 * (text.len() as u64 + 1)
+        let c = self.odd.done();
+        a || b || c
     }
 }
 
-/// Whether `text` changes directory, by the scan above.
-pub(super) fn changes_dir(text: &str) -> bool {
+/// Whether `text` changes directory, by the scan above, charged first
+/// (§8). `None` once the budget is spent.
+pub(super) fn changes_dir_charged(text: &str, m: &mut ComputeBudget) -> Option<bool> {
+    let mut s = DirScan::new();
+    s.feed_charged(text, m).then(|| s.done())
+}
+
+/// Whether `text` changes directory, by the scan above (uncharged).
+#[cfg(test)]
+fn changes_dir(text: &str) -> bool {
     let mut s = DirScan::new();
     s.feed(text);
     s.done()
@@ -250,6 +304,7 @@ mod tests {
             "env -\\\n-ch\\\ndir sub ls",
             "echo x\\\\\ncd sub",
             "echo --chdir",
+            "echo x\\\\\nc\\\nd sub",
         ] {
             assert!(changes_dir(t), "{t:?}");
         }

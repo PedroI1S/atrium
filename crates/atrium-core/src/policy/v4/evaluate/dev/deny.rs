@@ -72,6 +72,11 @@ pub(super) struct Analysis {
     pub(super) unbounded_unknown_dangerous: bool,
     /// The roots of a search, resolved (`analyze_search`).
     pub(super) search_roots: Vec<PathBuf>,
+    /// D-218/D-219, on an analysis `analyze_line_kept` emptied: whether
+    /// the units `dev`'s lexer produced (decoded payloads included) change
+    /// directory, read before they were dropped (M1-57 round 2, review
+    /// round 1, finding 2).
+    pub(super) units_change_dir: bool,
 }
 
 /// The call facts `dev`'s checks read from its `PolicyInput`.
@@ -1267,7 +1272,9 @@ pub(super) fn analyze_line_kept(
     let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
     let a = analyze_line(line, start, home, s, literal, m);
     let a = if a.overflow {
+        let units_change_dir = shell::changes_dir(&a.units, m);
         Analysis {
+            units_change_dir,
             raw: a.raw,
             start: a.start,
             unbounded_unknown_dangerous: a.unbounded_unknown_dangerous,
@@ -2068,27 +2075,21 @@ impl Sensitive {
                 return Some(id);
             }
         }
+        if spent_alloc(m, self.home.len() + 6) {
+            return None;
+        }
         let home_ssh = format!("{}/.ssh/", self.home);
         for anchor in ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", home_ssh.as_str()] {
             let mut rest = t.as_str();
             loop {
-                if spent(m, rest.len() + anchor.len()) {
+                if spent(m, 2 * rest.len() + anchor.len()) {
                     return None;
                 }
                 let Some(i) = rest.find(anchor) else { break };
                 // `i` is where `anchor` starts and `anchor` is whole
                 // chars, so `i + anchor.len()` is a char boundary
                 rest = &rest[i + anchor.len()..];
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '|' | '&' | ')' | '`'))
-                    .collect();
-                if !name.is_empty()
-                    && !(name.ends_with(".pub")
-                        || name.starts_with("known_hosts")
-                        || name == "config"
-                        || name == "authorized_keys")
-                {
+                if Self::ssh_private_at(rest) {
                     return Some("credential-read");
                 }
             }
@@ -2117,26 +2118,43 @@ impl Sensitive {
         let mut n = 0;
         let mut rest = t;
         loop {
-            if spent(m, rest.len() + anchor.len()) {
+            if spent(m, 2 * rest.len() + anchor.len()) {
                 return None;
             }
             let Some(i) = rest.find(anchor) else {
                 return Some(n);
             };
             rest = &rest[i + anchor.len()..];
-            let name: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '|' | '&' | ')' | '`'))
-                .collect();
-            if !name.is_empty()
+            if Self::ssh_private_at(rest) {
+                n += 1;
+            }
+        }
+    }
+
+    /// Whether the name at the start of `rest` (just after a `~/.ssh/`
+    /// anchor) is a private key's, not a public or readable file. The name
+    /// is read twice, ending at a blank or ``; | & ) ` `` and also at `< > (`
+    /// (M1-57 round 2, review round 1, finding 4: `id_rsa<.pub` is
+    /// `id_rsa` read from `.pub`), and either private reading counts, so
+    /// the second reading only adds hits (`~/.ssh/(id_rsa)` stays one).
+    /// Borrows `rest`, allocating nothing; the callers charge reading it.
+    fn ssh_private_at(rest: &str) -> bool {
+        let private = |name: &str| {
+            !name.is_empty()
                 && !(name.ends_with(".pub")
                     || name.starts_with("known_hosts")
                     || name == "config"
                     || name == "authorized_keys")
-            {
-                n += 1;
-            }
-        }
+        };
+        let end = |more: bool| {
+            rest.find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ';' | '|' | '&' | ')' | '`')
+                    || (more && matches!(c, '<' | '>' | '('))
+            })
+            .unwrap_or(rest.len())
+        };
+        private(&rest[..end(false)]) || private(&rest[..end(true)])
     }
 
     /// D-210 (§6, §11 item 9): `raw_hit` on a call read in full, where a
@@ -2161,9 +2179,18 @@ impl Sensitive {
         if spent_alloc(m, std::mem::size_of_val(patterns)) {
             return None;
         }
+        // a pattern is credited only where the text holds it as written
+        // (`$'~/.npm\x72c'` reads differently in the text, so it covers no
+        // form there)
         let mut ps: Vec<String> = Vec::with_capacity(patterns.len());
         for p in patterns {
-            ps.push(Self::raw_normal(p, m)?);
+            let q = Self::raw_normal(p, m)?;
+            if spent(m, t.len() + q.len()) {
+                return None;
+            }
+            if t.contains(q.as_str()) {
+                ps.push(q);
+            }
         }
         let p_bytes: usize = ps.iter().map(String::len).sum();
         for (form, id) in &self.raw_forms {
@@ -2177,6 +2204,9 @@ impl Sensitive {
             if n > 0 && n > ps.iter().map(|p| p.matches(form.as_str()).count()).sum() {
                 return Some(id);
             }
+        }
+        if spent_alloc(m, self.home.len() + 6) {
+            return None;
         }
         let home_ssh = format!("{}/.ssh/", self.home);
         for anchor in ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", home_ssh.as_str()] {
@@ -2780,8 +2810,11 @@ struct Ctx<'a> {
     /// `real_cwds`: per unit, `dev`'s cwds as P2 resolves them on disk
     /// (empty on a call read in full).
     real: Vec<Vec<PathBuf>>,
-    /// `Ctx::through_links`'s resolutions, each path once.
-    linked: std::cell::RefCell<HashMap<PathBuf, Rc<[PathBuf]>>>,
+    /// `Ctx::through_links`'s resolutions, each path (and reading: as a
+    /// literal or as a glob) once.
+    linked: std::cell::RefCell<[HashMap<PathBuf, Rc<[PathBuf]>>; 2]>,
+    /// The empty answer of `Ctx::through_links`, shared (one allocation).
+    no_links: Rc<[PathBuf]>,
     /// `Ctx::at_start`: some unit of the text changes directory.
     moves: std::cell::OnceCell<bool>,
 }
@@ -3248,44 +3281,68 @@ impl Ctx<'_> {
     /// with `sshl` → `~/.ssh` named only `proj/sshl/id_rsa`. Only adds
     /// hits. Empty on a call read in full (P2's exact reading decides
     /// there), under `fixed_cwd` and without P2's resolver. Each path is
-    /// resolved once per call: a table, its hashing and the escaped copy
-    /// charged first; P2's resolution charges itself (§8).
+    /// resolved once per call (§8): the lookup and the insert hash it, its
+    /// text is read (a non-UTF-8 byte may become three) and copied with
+    /// escapes, the answer is copied into the table, all charged first;
+    /// P2's resolution charges itself.
     fn through_links(&self, p: &Path, m: &mut ComputeBudget) -> Rc<[PathBuf]> {
-        let none: Rc<[PathBuf]> = Rc::from(Vec::new());
+        self.resolve_links(p, false, m)
+    }
+
+    /// `through_links` with `p` read as a glob (round 2, review round 1,
+    /// finding 3: `eval 'rm -rf olink*/d'`, whose parent `olink*` names
+    /// the link only as a pattern): its matches on disk, links followed.
+    fn through_links_glob(&self, p: &Path, m: &mut ComputeBudget) -> Rc<[PathBuf]> {
+        self.resolve_links(p, true, m)
+    }
+
+    fn resolve_links(&self, p: &Path, glob: bool, m: &mut ComputeBudget) -> Rc<[PathBuf]> {
+        let none = || Rc::clone(&self.no_links);
         let Some(x) = self.facts.hooks.expand else {
-            return none;
+            return none();
         };
         if !self.literal() || self.a.fixed_cwd {
-            return none;
+            return none();
         }
         let len = p.as_os_str().len();
-        if spent(m, len + 1) {
-            return none;
+        // the lookup's and the insert's hashing
+        if spent(m, 2 * len + 2) {
+            return none();
         }
-        if let Some(v) = self.linked.borrow().get(p) {
+        if let Some(v) = self.linked.borrow()[usize::from(glob)].get(p) {
             return Rc::clone(v);
         }
-        if spent_alloc(m, 2 * len + 2) {
-            return none;
+        // reading the text, and the escaped copy
+        if spent(m, 3 * len + 1) || spent_alloc(m, 9 * len + 6) {
+            return none();
         }
-        let mut pat = String::with_capacity(2 * len + 2);
-        for ch in p.to_string_lossy().chars() {
-            if ch.is_ascii() && glob_special(ch as u8) {
-                pat.push('\\');
+        let text = p.to_string_lossy();
+        let pat: std::borrow::Cow<'_, str> = if glob {
+            text
+        } else {
+            let mut pat = String::with_capacity(2 * text.len() + 2);
+            for ch in text.chars() {
+                if ch.is_ascii() && glob_special(ch as u8) {
+                    pat.push('\\');
+                }
+                pat.push(ch);
             }
-            pat.push(ch);
-        }
-        let found: Rc<[PathBuf]> = Rc::from(x.matches(Path::new(&pat), m));
-        // the key's copy and the table's slot (and its growth)
+            pat.into()
+        };
+        let found = x.matches(Path::new(&*pat), m);
+        // the answer's copy, the key's copy and the table's slot (and its
+        // growth)
         if spent_alloc(
             m,
-            len + 2 * (std::mem::size_of::<(PathBuf, Rc<[PathBuf]>)>() + 16),
+            found.len() * std::mem::size_of::<PathBuf>()
+                + 16
+                + len
+                + 2 * (std::mem::size_of::<(PathBuf, Rc<[PathBuf]>)>() + 16),
         ) {
-            return found;
+            return none();
         }
-        self.linked
-            .borrow_mut()
-            .insert(p.to_path_buf(), Rc::clone(&found));
+        let found: Rc<[PathBuf]> = Rc::from(found);
+        self.linked.borrow_mut()[usize::from(glob)].insert(p.to_path_buf(), Rc::clone(&found));
         found
     }
 
@@ -3411,7 +3468,7 @@ impl Ctx<'_> {
         let (k, from_word) = match u.src {
             words::Src::Argv(k) => (k, true),
             words::Src::FromArgv(k) => (k, false),
-            words::Src::Other => return None,
+            words::Src::Other | words::Src::Redirect => return None,
         };
         let v = self.units.get(u.unit)?.hooks?;
         let argv = &self.a.units.get(u.unit)?.seg.argv;
@@ -3867,10 +3924,48 @@ impl Ctx<'_> {
                 // link` removes the link, not what it points to. Only adds
                 // hits; compared with the folder as written or as resolved.
                 // (only for a unit at the starting folder, as in `check`)
+                //
+                // Round 2 (review round 1, finding 3): a parent with a
+                // glob in it is matched on disk as a glob (`eval 'rm -rf
+                // olink*/d'`), and a target written with a trailing `/` or
+                // `/.` is followed itself (`rm -rf $PWD/link/.`: `rm` goes
+                // through the link; `lexical_resolve` dropped the `/.`).
+                let through_name = t.ends_with('/') || t.ends_with("/.");
+                if through_name && self.at_start(r.unit, m) {
+                    for q in self.through_links(&p, m).iter() {
+                        if spent(m, q.as_os_str().len() + 1) {
+                            return false;
+                        }
+                        if *q == p {
+                            continue;
+                        }
+                        let ql = lower(q, m);
+                        if ql == "/" || self.is_home_or_ancestor(q, m) {
+                            return true;
+                        }
+                        match self.under_cwd(&ql, m) {
+                            None => return true,
+                            Some("") if filtered_find != Some(true) => return true,
+                            _ => {}
+                        }
+                    }
+                }
                 if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
                     && self.at_start(r.unit, m)
                 {
-                    for rp in self.through_links(parent, m).iter() {
+                    let glob_parent = globby
+                        && !spent(m, parent.as_os_str().len() + 1)
+                        && parent
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .iter()
+                            .any(|&b| glob_special(b));
+                    let parents = if glob_parent {
+                        self.through_links_glob(parent, m)
+                    } else {
+                        self.through_links(parent, m)
+                    };
+                    for rp in parents.iter() {
                         // no link on the way: the checks above read it
                         if spent(m, rp.as_os_str().len() + 1) {
                             return false;
@@ -4131,9 +4226,10 @@ impl Ctx<'_> {
             // (`cat $PWD/sshl/id_rsa`, `eval 'rg secret link'`): the name
             // and `~/.ssh` tests, and for a walking reader a folder linked
             // from `~/.ssh`. (A glob's matches are read above.) Only adds
-            // hits. Only for an argv word (not an assignment's value,
-            // which no command reads: `VAR=link cat $VAR`) of a unit at the
-            // starting folder: `dev`'s other cwds are guesses (a `cd` in a
+            // hits. Only for an argv word or a redirect target (round 2:
+            // `cat < $PWD/sshl/id_rsa`), not an assignment's value, which
+            // no command reads (`VAR=link cat $VAR`), and only for a unit at
+            // the starting folder: `dev`'s other cwds are guesses (a `cd` in a
             // subshell, one that may fail), and resolving a word through a
             // link there would block a line for a folder the shell is not
             // in (`(cd sub); cat x`). A line that changes directory asks
@@ -4141,7 +4237,10 @@ impl Ctx<'_> {
             if !globby
                 && self.literal()
                 && !a.fixed_cwd
-                && matches!(u.src, words::Src::Argv(_) | words::Src::FromArgv(_))
+                && matches!(
+                    u.src,
+                    words::Src::Argv(_) | words::Src::FromArgv(_) | words::Src::Redirect
+                )
                 && self.at_start(u.unit, m)
             {
                 for p in paths {
@@ -4636,7 +4735,34 @@ impl Ctx<'_> {
         if word.contains(['*', '?', '[']) {
             paths.extend(self.match_paths(t.unit, word, m));
         }
-        Self::any_device(&paths, m)
+        if Self::any_device(&paths, m) {
+            return true;
+        }
+        // M1-57 round 2 (review round 1, finding 3): on a call not read in
+        // full, each path as P2 resolves it on disk, links followed, as
+        // item 2 reads a word (`echo hi > $PWD/devlink`, `eval 'echo hi >
+        // devlink'` with `devlink` → `/dev/sda`). Only adds hits; only for
+        // a unit at the starting folder (`at_start`).
+        // A resolution equal to the path as written was read above, and
+        // only one under `/dev/` can be a device: the prefix is compared
+        // in place first (charged), so only those are folded.
+        if !self.at_start(t.unit, m) {
+            return false;
+        }
+        paths.iter().any(|p| {
+            let found = self.through_links(p, m);
+            if spent(m, 6 * found.len()) {
+                return false;
+            }
+            let dev = found.iter().filter(|q| {
+                *q != p
+                    && q.as_os_str()
+                        .as_encoded_bytes()
+                        .get(..5)
+                        .is_some_and(|b| b.eq_ignore_ascii_case(b"/dev/"))
+            });
+            Self::any_device(dev, m)
+        })
     }
 
     fn search_glob_hit(
@@ -5479,13 +5605,18 @@ pub(super) fn hard_deny(
         return vec![];
     };
     let real = real_cwds(facts, a, m);
+    // `no_links`' one shared allocation (its counts)
+    if spent_alloc(m, 2 * std::mem::size_of::<usize>()) {
+        return vec![];
+    }
     let ctx = Ctx {
         facts,
         a,
         s,
         units,
         real,
-        linked: std::cell::RefCell::new(HashMap::new()),
+        linked: std::cell::RefCell::new([HashMap::new(), HashMap::new()]),
+        no_links: Rc::from(Vec::new()),
         moves: std::cell::OnceCell::new(),
     };
     let hits = ctx.check(m);

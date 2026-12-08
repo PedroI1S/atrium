@@ -442,10 +442,7 @@ fn evaluate_call_seeded(
 /// Charged before it runs (§8); a budget that can't pay for it counts as a
 /// directory change.
 fn text_changes_dir(text: &str, budget: &mut ComputeBudget) -> bool {
-    if budget.charge(dir_scan::DirScan::cost(text)).is_err() {
-        return true;
-    }
-    dir_scan::changes_dir(text)
+    dir_scan::changes_dir_charged(text, budget).unwrap_or(true)
 }
 
 #[allow(clippy::too_many_arguments)]

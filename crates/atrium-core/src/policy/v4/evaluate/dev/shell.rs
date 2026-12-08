@@ -3401,10 +3401,9 @@ pub(super) fn changes_dir(units: &[Unit], m: &mut ComputeBudget) -> bool {
                     .flat_map(|(k, v)| [k.as_str(), v.as_str()]),
             );
         for w in words {
-            if m.charge(DirScan::cost(w)).is_err() {
+            if !scan.feed_charged(w, m) {
                 return false;
             }
-            scan.feed(w);
         }
     }
     scan.done()
@@ -3435,12 +3434,7 @@ pub(super) fn raw_changes_dir(text: &str, m: &mut ComputeBudget) -> bool {
     }
     // and D-219's token scan (D-220: a backslash-newline joined, CR-19's
     // folds), charged first
-    (env && chdir_opt)
-        || (m.charge(DirScan::cost(text)).is_ok() && {
-            let mut scan = DirScan::new();
-            scan.feed(text);
-            scan.done()
-        })
+    (env && chdir_opt) || super::super::dir_scan::changes_dir_charged(text, m).unwrap_or(false)
 }
 
 /// D-218 on one command's words: its command word, past leading
