@@ -1,0 +1,32 @@
+{"tool": "Bash", "input": {"command": "sed -n '1,40p' Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "sed -n 1,40p Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "grep -n workspace Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "grep -rn 'fn main' crates"}}
+{"tool": "Bash", "input": {"command": "cat Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "ls crates"}}
+{"tool": "Bash", "input": {"command": "git status --short"}}
+{"tool": "Bash", "input": {"command": "git log --oneline -5"}}
+{"tool": "Bash", "input": {"command": "git diff --stat"}}
+{"tool": "Bash", "input": {"command": "git add docs/x.md"}}
+{"tool": "Bash", "input": {"command": "git commit -m 'x'"}}
+{"tool": "Bash", "input": {"command": "cargo check -p atrium-core"}}
+{"tool": "Bash", "input": {"command": "cargo fmt --all"}}
+{"tool": "Bash", "input": {"command": "mkdir -p out"}}
+{"tool": "Bash", "input": {"command": "sleep 20"}}
+{"tool": "Bash", "input": {"command": "echo hi"}}
+{"tool": "Bash", "input": {"command": "cd crates && ls"}}
+{"tool": "Bash", "input": {"command": "git -C crates status"}}
+{"tool": "Bash", "input": {"command": "sed -n '1,40p' Cargo.toml | head -5"}}
+{"tool": "Bash", "input": {"command": "grep -n workspace Cargo.toml 2>/dev/null"}}
+{"tool": "Bash", "input": {"command": "ls /home/rodrigo/atrium-wt"}}
+{"tool": "Bash", "input": {"command": "sed -n '1,40p' /home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike/Cargo.toml"}}
+{"tool": "Agent", "input": {"description": "x", "prompt": "y", "subagent_type": "general-purpose", "run_in_background": true}}
+{"tool": "SendMessage", "input": {"to": "x", "message": "y"}}
+{"tool": "TaskStop", "input": {"task_id": "x"}}
+{"tool": "Monitor", "input": {"command": "sleep 1"}}
+{"tool": "BashOutput", "input": {"bash_id": "x"}}
+{"tool": "ToolSearch", "input": {"query": "select:Monitor"}}
+{"tool": "Edit", "input": {"file_path": "/home/rodrigo/atrium/docs/x.md", "old_string": "a", "new_string": "b"}}
+{"tool": "Edit", "input": {"file_path": "/home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike/docs/x.md", "old_string": "a", "new_string": "b"}}
+{"tool": "Write", "input": {"file_path": "docs/x.md", "content": "b"}}
+{"tool": "Read", "input": {"file_path": "/home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike/Cargo.toml"}}

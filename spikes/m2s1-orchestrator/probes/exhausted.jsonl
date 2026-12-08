@@ -1,0 +1,10 @@
+{"tool": "Bash", "input": {"command": "cd /home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike && sed -i 's/a/b/' docs/x.md"}}
+{"tool": "Bash", "input": {"command": "sed -i 's/a/b/' docs/x.md"}}
+{"tool": "Bash", "input": {"command": "cd /home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike && python3 -c 'print(1)'"}}
+{"tool": "Bash", "input": {"command": "python3 -c 'print(1)'"}}
+{"tool": "Bash", "input": {"command": "python3 - <<'EOF'\nprint(1)\nEOF"}}
+{"tool": "Bash", "input": {"command": "cd /home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike && python3 - <<'EOF'\nprint(1)\nEOF"}}
+{"tool": "Bash", "input": {"command": "cd /home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike && git status --short"}}
+{"tool": "Bash", "input": {"command": "git -C /home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike status --short"}}
+{"tool": "Bash", "input": {"command": "sed -n '1,20p' /home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike/Cargo.toml"}}
+{"tool": "Bash", "input": {"command": "grep -n workspace /home/rodrigo/atrium-wt/M2S1-01-orchestrator-spike/Cargo.toml"}}
