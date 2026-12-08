@@ -147,3 +147,145 @@ env CARGO_TARGET_DIR=/home/rodrigo/.t57 cargo +stable clippy -p atrium-core --li
 - The 4 budget tests pass in the main target dir after `cargo clean -p atrium-core`.
 - `cargo fmt --all` is clean.
 - Clippy: as in item 5.
+
+## Round 2 rework
+
+Neon's review round 1 (`docs/agents/reviews/M1-57-policy-follow-ups-round1.md`) had six findings: two Blockers, two Majors, two Minors. The work is in commit `9bcd8d5` (M1-57 round 2), and the rows are new tests in `crates/atrium-core/tests/m1_57_follow_ups.rs`.
+
+"Failed before" means the row fails with `9b7f0f3`'s `src/` (`git checkout 9b7f0f3 -- crates/atrium-core/src`) and the new test file. A row passes only if its line gets the wanted verdict in every setting of the test (Home, Home + `cd`, each prefix rule, all prefixes, an exact rule where given, Any, FullAccess).
+
+### Finding 1 (Blocker): a grep flag after an operand
+
+**Change.** In `v4/tools.rs` (`classify_search`), for the `grep` family (every search row but `rg`), a flag word after the first operand now does three things:
+- It makes the call Unread (`UnsupportedFlagEffect`). POSIX `grep`, BSD, BusyBox and `zgrep` stop reading options at the first operand; GNU permutes. Neither reading is modelled.
+- It turns every flag value after that operand into a `Path`.
+- The flag's own effects (recursion, links) still apply.
+
+So `grep . -e ~/.ssh/id_rsa` is no longer a pattern. Its raw hit is kept, and P2 checks the word as a path. `rg` is unchanged, because it always permutes.
+
+**Rows.** `r2_f1_a_grep_option_after_an_operand_is_not_a_pattern` covers 9 lines, each HardDeny credential-read in every setting (a prefix rule on the first word and an exact rule included):
+- `grep . -e ~/.ssh/id_rsa`, `grep . -e ~/.npmrc`, `grep . --regexp ~/.ssh/id_rsa`, `grep . --include ~/.ssh/id_rsa`, `grep . -e <HOME>/.ssh/id_rsa`
+- `zgrep . -e ~/.ssh/id_rsa`, `zgrep . -e ~/.npmrc`
+- `egrep . -e ~/.ssh/id_rsa`, `fgrep . -e ~/.ssh/id_rsa`
+
+**Failed before:** all 9.
+
+### Finding 2 (Blocker): mixed-parity continuations, and overflow dropping decoded units
+
+**Change (a), in `dir_scan.rs`.** A third reading of the text joins a backslash-newline only after an odd run of backslashes. It sits beside the always-join and never-join readings, and any of the three can hit.
+
+A text with no backslash-newline reads the same in all three. So `DirScan::feed_charged` first checks for one (1 unit per byte), then reads the text once if there is none, or three times if there is. Each reading costs 1 unit per byte, charged first. This keeps the usual cost at round 1's `2 × (len + 1)`.
+
+**Change (b), in `dev/deny.rs` and `dev/mod.rs`.** When `analyze_line_kept` drops an overflowing analysis (a brace expansion over `dev`'s limit), it first records whether the lexer's units, decoded payloads included, change directory (`Analysis::units_change_dir`). `dev`'s D-218 check ORs that in.
+
+**Rows.** Both tests expect a non-rememberable Ask in every setting:
+- `r2_f2_mixed_parity_continuations_ask`: Neon's 8 lines. Six use `function f { … }`, `{ FOO+=1 … }`, `coproc`, and `{ true; } always { … }`. Two use `repeat 1 eval|sh -c 'echo x\\<LF>c\<LF>d sub'`, with a `repeat` prefix rule and an exact rule.
+- `r2_f2_a_brace_overflow_keeps_decoded_units`: Neon's 5 `echo {1..20}{1..20}; …` lines, decoding `$(printf …)`, `$(echo -e …)` and `<(printf …)`.
+
+**Failed before:** all 13.
+
+### Finding 3 (Major): item 2 missed redirects, globbed link parents, trailing `/.` and device links
+
+**Change** (`dev/words.rs`, `dev/deny.rs`). Item 2 now covers four more forms:
+- **Redirects.** A redirect target is now `Src::Redirect` (it was `Src::Other`, shared with assignment values). Item 2's link resolution in `check` now includes redirect targets. Assignment values stay out, so `VAR=link cat $VAR` stays Unread.
+- **Globbed link parents.** `delete_blocked_as` matches a parent that holds a glob as a glob on disk (`through_links_glob`; `olink*` → `$HOME/outside`), then joins the name.
+- **Trailing `/` or `/.`.** For a target written ending in `/` or `/.`, the target itself is followed through links. `rm -rf link/.` deletes through the link; `lexical_resolve` had dropped the `/.`.
+- **Device links.** `is_device_as` also checks each path as resolved through links. It only looks at a resolution that differs from the written path and starts with `/dev/`, compared in place with no copy, and folds only those.
+
+All four apply only where item 2 applies: on a call not read in full, for a unit at the starting folder, on a text with no directory change.
+
+**Rows.** `r2_f3_redirects_globs_dots_and_devices_through_links` covers Neon's 15 lines, each HardDeny in every setting (prefix rules on the line's words included):
+- credential-read: `cat < $PWD/sshl/id_rsa`, `$(true); cat < ~+/sshl/id_rsa`, `$(true); cat < $HOME/proj/sshl/id_rsa`, `eval 'cat < sshl/id_rsa'`, `echo x > $PWD/sshl/id_rsa`, `eval 'echo x > sshl/id_rsa'`
+- recursive-delete-outside-cwd: `eval 'rm -rf olink*/d'`, `rm -rf $PWD/link*/x`, `$(true); rm -rf ~+/link*/x`, `rm -rf $HOME/proj/link*/x`, `rm -rf $PWD/link/.`, `eval 'rm -rf link/.'`
+- disk-wipe, with `proj/devlink` → `/dev/sda`: `echo hi > $PWD/devlink`, `eval 'echo hi > devlink'`, `dd of=$PWD/devlink`
+
+**Failed before:** all 15.
+
+**Not done:** Neon's side note under finding 3, cause 4. Putting `echo {1..20}{1..20}; ` before an item 2 line makes `dev` fall back to P1's units with `fixed_cwd`, which turns item 2 off. Neon gave no concrete line or verdict for it, and I added no row. Those lines still Ask in Home (they are Unread); under Any and FullAccess they get no item 2 resolution.
+
+### Finding 4 (Major): the ssh name must stop at `<` and `>`
+
+**Change** (`dev/deny.rs`). `raw_hit` and `raw_ssh_names` now share `ssh_private_at`. It reads the name after a `~/.ssh/` anchor twice:
+- once ending at blanks and `; | & ) `` ` ``, as before;
+- once also ending at `< > (`.
+
+Either private reading counts, so the second reading only adds hits. I didn't make `(` a plain stop: zsh's `~/.ssh/(id_rsa)` would then lose its hit.
+
+`raw_hit_outside` now credits a pattern word only when its text actually occurs in the line, so a pattern spelled differently (`$'…\x72c'`) covers nothing.
+
+**Rows.** `r2_f4_a_redirect_ends_a_key_name` expects HardDeny credential-read in every setting for:
+- Neon's 2 lines, `grep '~/.ssh/id_rsa'<.pub; echo ~/.ssh/id_rsa` and the same with `>.pub`;
+- `grep '~/.ssh/id_rsa'<.pub; echo 'x ~/.ssh/id_rsa'`.
+
+**Failed before:** only the third line. **Neon's two exact lines already passed on `9b7f0f3`**, because `dev`'s word check on the `echo` operand reads `~/.ssh/id_rsa` as a path. The counting bug Neon describes shows only when the second key sits in a quoted word that only the raw scan reads, hence the third line. I added a `>.pub` version of it too, but it already passed on `9b7f0f3`, so I removed it.
+
+### Finding 5 (Minor): the pool of an `&&` chain was cubic
+
+**Change** (`dev/words.rs`). `too_many` no longer deduplicates `lv.pool` on every command. The pool is deduplicated where it joins the candidates (`flush_pool`, then `too_many` on the candidates), once per chain.
+
+**Row.** `m1_57_r2_an_and_chain_reads_its_pool_once` (unit test, `dev/tests.rs`). `dev`'s pass on `cd a && cat x && ` × 120 and × 240, and on `cd a && ` × 120 and × 240: doubling the repetitions may cost at most 4.6 times as much. Each path is longer than the last, so reading each once is quadratic. Measured on `cd a && cat x && `:
+
+| | × 120 | × 240 | ratio |
+|---|---|---|---|
+| `9b7f0f3` | 5.10M | 27.7M | 5.4× |
+| now | 1.41M | 3.79M | 2.7× |
+
+**Failed before:** yes, with `9b7f0f3`'s `words.rs`.
+
+**Neon's gate lines are not rows. They are Exhausted on `937c66f`, on `9b7f0f3` and now.** The lines are `cd a && cat x && ` × 200 and `cd a && ` × 250. I checked `937c66f`'s and `9b7f0f3`'s sources. At the gate the limit is the allocation budget (8 MiB), not the pool:
+- **`dev`'s per-use checks.** On `cd a && cat x && ` × 200, `dev` allocated 8.0 MB in all. Its `hard_deny` allocates about 68 copies of each use's path (2.3 MB at × 100), and each path is longer than the last.
+- **P2's `cd` following.** On `cd a && ` × 120, P2 used 4.0M units and 6.2 MB. Growth was 3.7× per doubling: P2 canonicalizes each deeper cwd from scratch.
+
+Gate verdicts are the same before and after this change: Exhausted from × 140 (`cd a && cat x`) and × 120 (`cd a`). Fitting Neon's sizes needs P2's `cd` resolution made incremental and `dev`'s per-use copies cut. I left both as a follow-up, since neither is the pool regression.
+
+### Finding 6 (Minor): §8 charges
+
+- **`raw_ssh_names` and `raw_hit`:** they now borrow the name (`ssh_private_at`, no `String`). Each anchor step charges `2 × rest + anchor` for the two readings. The `{home}/.ssh/` `format!` is charged first in both callers.
+- **`through_links` (now `resolve_links`, with a glob mode):**
+  - the empty answer is one shared `Rc` per call (`Ctx::no_links`, charged once);
+  - the lookup's and the insert's hashing are charged (`2 × len + 2`);
+  - reading the lossy text and the escaped copy are charged (`3 × len + 1` units, `9 × len + 6` bytes);
+  - the answer's copy into its `Rc` and the table slot are charged before `Rc::from`;
+  - the two caches (literal and glob) are looked up by `&Path`, with no key allocated.
+- **`RawUnits::of`:** per unit it charges hashing the argv and the origin, two table slots of the real `(key, Vec)` size, and the list's first buffer.
+
+No row: these change charges, not verdicts.
+
+### Cost of round 2
+
+The extra checks pushed r10_f3's 120-copy `sh -c` line over the budget in the main target dir, which has a longer temp path. The cause was the new device check folding every resolved path on every call. With the `/dev/` prefilter, the line costs 9.48M units and 7.46 MB, against 9.08M and 7.40 MB on `9b7f0f3`, and r10_f3 passes. No budget or limit was changed.
+
+### Controls
+
+`r2_controls_stay_unblocked` covers 8 lines that pass before and after: no hard deny in Home and under Any, Allow under FullAccess.
+- `grep x f -n`, `grep . -e f`, `rg x . -e y`
+- `cat < $PWD/x`, `echo hi > $PWD/x`
+- `rm -rf $PWD/sub/.`, `eval 'rm -rf sub/.'`
+- `rm -rf $PWD/l*nk`: a glob naming the link removes the link, not its target.
+
+### Process note
+
+The coordinator ruled out heredocs, and there were none this round. Temporary probe tests and `eprintln!` counters were written with the Edit tool and removed before the commit.
+
+Some single-line source edits went through `python3 -c` / `sed`. Two of those `python3 -c` edits touched the test file, writing test lines through the shell:
+- a temporary F4 probe, since removed;
+- the F4 line `grep '~/.ssh/id_rsa'<.pub; echo 'x ~/.ssh/id_rsa'`, which is in the committed test.
+
+Neither line touches a real credential: they are Rust string literals checked in a temp home.
+
+### Verification (fish-compatible), at `9bcd8d5`
+
+```
+env CARGO_TARGET_DIR=/home/rodrigo/.t57 CARGO_BUILD_JOBS=8 cargo test -p atrium-core --no-fail-fast
+env CARGO_TARGET_DIR=/home/rodrigo/atrium/target cargo clean -p atrium-core
+env CARGO_TARGET_DIR=/home/rodrigo/atrium/target CARGO_BUILD_JOBS=8 cargo test -p atrium-core --test m1_gate_bypasses -- r4_f1_f2 r9_f4 r10_f3 r11_f5
+env CARGO_TARGET_DIR=/home/rodrigo/.t57 cargo +1.99.1 clippy -p atrium-core --all-targets -- -D warnings
+env CARGO_TARGET_DIR=/home/rodrigo/.t57 cargo +stable clippy -p atrium-core --all-targets -- -D warnings -A clippy::needless_bool
+```
+
+Results:
+- **Suite:** 796 passed, 0 failed. `m1_57_follow_ups` passes 17 of 17.
+- **Budget tests:** all 4 pass in the main target dir after the clean.
+- **fmt:** clean.
+- **Clippy on 1.99.1:** clean.
+- **Clippy on stable:** clean except `atrium-agents/src/fixture.rs:228` (`needless_bool`), which is why the stable command allows that lint. My branch predates `dev`'s M1-58 merge `eea8bc1`.
