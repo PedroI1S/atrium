@@ -59,10 +59,10 @@ fn s7_crash_at_each_create_and_remove_step() {
     unimplemented!("M2S1-07a")
 }
 
-/// S15.
+/// S15: a crash after the run's rows are deleted and before its log folder is unlinked; the next start sweeps the orphan folder.
 #[test]
 #[ignore = "M2S1-07a"]
-fn s15_orphan_logs_are_swept() {
+fn s15_crash_between_row_delete_and_unlink_is_swept() {
     unimplemented!("M2S1-07a")
 }
 

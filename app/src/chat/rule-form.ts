@@ -25,7 +25,8 @@ export interface RuleForm {
    * engine can match it (see `pathScopeOffered`).
    */
   pathScope: string;
-  scope: RuleScope["type"];
+  /** The Workspace scope arrives with M2S1-10 (contract §3.4). */
+  scope: Exclude<RuleScope["type"], "workspace">;
   /** For `scope === "thread"`. */
   threadId: string | null;
 }

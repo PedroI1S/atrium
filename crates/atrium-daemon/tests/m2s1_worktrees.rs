@@ -24,6 +24,13 @@ fn s7_removal_refused_while_live() {
     unimplemented!("M2S1-07a")
 }
 
+/// S7: a folder whose `LeafId` differs from the stored one isn't removed, and no git command runs on it.
+#[test]
+#[ignore = "M2S1-07a"]
+fn s7_replaced_folder_is_refused_before_removal() {
+    unimplemented!("M2S1-07a")
+}
+
 /// S9: daemon start, discovery, recovery and 100 agent tool events run no marker program.
 #[test]
 #[ignore = "M2S1-07a"]

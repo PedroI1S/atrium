@@ -5,8 +5,8 @@
 
 import type { InboxItem, InboxReason } from "../daemon/types";
 
-/** Contract §8: storage full > approval > question > failed > unverified cleanup > unread reply. */
-export const REASON_RANK: Record<InboxReason, number> = { storage_full: 0, approval: 1, question: 2, failed: 3, cleanup_unverified: 4, reply: 5 };
+/** Contract §8: storage full > approval > question > failed > unverified cleanup > checks failed (M2 stage 1) > unread reply. */
+export const REASON_RANK: Record<InboxReason, number> = { storage_full: 0, approval: 1, question: 2, failed: 3, cleanup_unverified: 4, checks_failed: 5, reply: 6 };
 
 /** Ranked by reason, then oldest first (`since_ms`), then by thread id for a stable order. */
 export function rankInbox(items: readonly InboxItem[]): InboxItem[] {
@@ -16,7 +16,7 @@ export function rankInbox(items: readonly InboxItem[]): InboxItem[] {
 export type InboxFilter = "all" | "asks" | "replies";
 export type InboxGroup = "needs-you" | "failed" | "replies";
 
-export const GROUP_OF: Record<InboxReason, InboxGroup> = { storage_full: "needs-you", approval: "needs-you", question: "needs-you", failed: "failed", cleanup_unverified: "failed", reply: "replies" };
+export const GROUP_OF: Record<InboxReason, InboxGroup> = { storage_full: "needs-you", approval: "needs-you", question: "needs-you", failed: "failed", cleanup_unverified: "failed", checks_failed: "failed", reply: "replies" };
 export const GROUP_LABEL: Record<InboxGroup, string> = { "needs-you": "Approvals and questions", failed: "Failed", replies: "Ready for you" };
 
 export function filterInbox(items: readonly InboxItem[], filter: InboxFilter): InboxItem[] {

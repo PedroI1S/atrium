@@ -1,6 +1,6 @@
 # M2 stage 1 contracts (move-in)
 
-Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221).
+Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221). Amended at contract-code review round 1 (`docs/agents/reviews/M2S1-contract-code-round1.md`): workspace policy scopes and `PolicyInput` fields frozen with fail-closed handling, `ConfigFile`/`StreamOpened`/update payload names and four limits recorded, `protocol.ts` regenerated at freeze, stub ownership for UI, installer and bridge tests (§2, §3.4, §3.7, §5, §8).
 - **Reviews:** Astra reviewed drafts 1 to 7 (`reviews/M2-stage1-contract-round{1,…,7}.md`): rework four times (25, 25, 14 and 5 findings), approve with fixes twice (1 finding each), then **approve, no findings** (round 7).
 - **Method (since draft 3).** The contract freezes only four things:
   - (a) interfaces that cross task boundaries;
@@ -59,7 +59,7 @@ Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written
 
 | Path | Owner |
 |---|---|
-| `crates/atrium-protocol/src/{workspace,git,checks,terminal}.rs` (new), `thread.rs`, `policy.rs`, `wire.rs`, `limits.rs`, `lib.rs`; `crates/atrium-git/src/lib.rs` and `crates/atrium-checks/src/lib.rs` declarations; `crates/atrium-host/src/{lib.rs (mod pty), pty.rs declarations, supervise.rs and peer.rs new items' declarations}`; `crates/atrium-checks/tests/fixtures/**` (§3.7); `crates/atrium-core/src/lib.rs`; `crates/atrium-core/src/policy/gate.rs` `SessionGateConfig` fields only; `crates/atrium-core/schema/0002_workspaces.sql` (the DDL; applying and testing it is M2S1-05's); daemon skeleton: `commands.rs` arms, `lib.rs` init/recovery call sites, `hub.rs` notification kind; root `Cargo.toml`/`Cargo.lock`; `app/package.json`/`pnpm-lock.yaml`; every `m2s1_*` test stub | orchestrator (contract) |
+| `crates/atrium-protocol/src/{workspace,git,checks,terminal}.rs` (new), `thread.rs`, `policy.rs`, `wire.rs`, `limits.rs`, `lib.rs`; `crates/atrium-git/src/lib.rs` and `crates/atrium-checks/src/lib.rs` declarations; `crates/atrium-host/src/{lib.rs (mod pty), pty.rs declarations, supervise.rs and peer.rs new items' declarations}`; `crates/atrium-checks/tests/fixtures/**` (§3.7); `crates/atrium-core/src/lib.rs`; `crates/atrium-core/src/policy/gate.rs` `SessionGateConfig` fields and the `PolicyInput` wiring only; in `policy/**`, the fail-closed arms for the new `RuleScope`/`RememberScope` variants and `PolicyInput`'s Home defaults at existing construction sites (behaviour is M2S1-06's); `crates/atrium-protocol/bindings/protocol.ts` regenerated at freeze (*); `crates/atrium-core/schema/0002_workspaces.sql` (the DDL; applying and testing it is M2S1-05's); daemon skeleton: `commands.rs` arms, `lib.rs` init/recovery call sites, `hub.rs` notification kind; root `Cargo.toml`/`Cargo.lock`, the daemon's dependencies on the new crates; `app/package.json`/`pnpm-lock.yaml`; mechanical `app/src` updates for new enum variants; every `m2s1_*` test stub (Rust `#[ignore = "M2S1-xx"]`, vitest `test.todo`, Python `unittest.skip("M2S1-xx")`) | orchestrator (contract) |
 | `crates/atrium-git/**` (bodies, tests) | M2S1-02 |
 | `crates/atrium-checks/**` (bodies, tests; not the fixtures) | M2S1-03 |
 | `crates/atrium-host/src/pty.rs` bodies, `supervise.rs` new items' bodies, `crates/atrium-host/tests/m2s1_*.rs` | M2S1-04 |
@@ -68,16 +68,18 @@ Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written
 | `crates/atrium-core/src/attention/**`, `tests/m2s1_attention.rs` | M2S1-08 |
 | `crates/atrium-daemon/src/{workspaces,worktrees,git_ops,checks,blocks}.rs`, `sessions.rs`, their arms' and recovery bodies, `hub.rs` posting, `tests/m2s1_{workspaces,worktrees,git,checks,sessions,recovery}.rs` | M2S1-07a |
 | `crates/atrium-daemon/src/{streams,terminals}.rs`, `codec.rs`, `conn.rs`, `server.rs` (handshake), their arms' and recovery bodies, `tests/m2s1_{streams,terminals}.rs` | M2S1-07b |
-| `crates/atrium-client/**`, `app/src-tauri/src/{lib.rs,bridge.rs,streams.rs,upgrade.rs}`, `crates/atrium-host/src/peer.rs` new items' bodies, `crates/atrium-host/tests/m2s1_daemon_peer.rs`, `app/src/daemon/{client,reduce}.ts` and tests | M2S1-09 |
+| `crates/atrium-client/**`, `app/src-tauri/src/{lib.rs,bridge.rs,streams.rs,upgrade.rs}`, `app/src-tauri/tests/m2s1_bridge.rs`, `crates/atrium-host/src/peer.rs` new items' bodies, `crates/atrium-host/tests/m2s1_daemon_peer.rs`, `app/src/daemon/{client,reduce}.ts` and tests | M2S1-09 |
 | `app/src/{App.tsx,index.tsx,state.ts}`, `app/src/workspace/**`, `app/src/chat/rule-form.ts`, `app/src/ui/{Sidebar,ContextPanel,Settings,Security,RulesList,RuleEditor}.tsx` and tests | M2S1-10 |
 | `app/src/changes/**` | M2S1-11 |
-| `app/src/{terminal,checks}/**`, `app/src/ui/InboxCard.tsx`, `app/src/chat/inbox.ts` | M2S1-12 |
-| `crates/atrium-protocol/{bindings/protocol.ts,examples/export-ts.rs,tests/**}` | M2S1-13a |
-| `crates/atrium-{daemon,core}/tests/m2s1_adversarial*.rs` | M2S1-13b |
-| `app/scripts/{startup_bench,linuxmem,stream_bench}.py` (workspace load), new `app/scripts/{terminal_bench,diff_bench,worktree_bench,checks_bench}.py` and their `test_*.py`, `app/src/{stream-bench,m2s1-bench}.ts`, `crates/atrium-daemon/examples/{perf,m2s1_perf}.rs`, `docs/spikes/M2S1-perf.md` | M2S1-14 |
-| `atrium.toml`, `scripts/install-stable`, `app/scripts/m2s1_demo.py`, `app/src/m2s1-demo.ts`, `docs/demos/M2S1-demo.md` | M2S1-15 |
+| `app/src/{terminal,checks}/**` (except `m2s1_adversarial*`), `app/src/ui/InboxCard.tsx`, `app/src/chat/inbox.ts` | M2S1-12 |
+| `crates/atrium-protocol/{bindings/protocol.ts,examples/export-ts.rs,tests/**}` (*) | M2S1-13a |
+| `crates/atrium-{daemon,core}/tests/m2s1_adversarial*.rs`, `app/src/terminal/m2s1_adversarial.test.ts` (hostile S11), `app/scripts/test_m2s1_adversarial_install.py` (hostile S17) | M2S1-13b |
+| `app/scripts/{startup_bench,linuxmem,stream_bench}.py` (workspace load), new `app/scripts/{terminal_bench,diff_bench,worktree_bench,checks_bench}.py` and their `test_*.py`, `app/scripts/test_m2s1_perf_rows.py`, `app/src/{stream-bench,m2s1-bench}.ts`, `crates/atrium-daemon/examples/{perf,m2s1_perf}.rs`, `docs/spikes/M2S1-perf.md` | M2S1-14 |
+| `atrium.toml`, `scripts/install-stable`, `app/scripts/{m2s1_demo,test_m2s1_demo,test_install_stable}.py`, `app/src/m2s1-demo.ts`, `docs/demos/M2S1-demo.md` | M2S1-15 |
 | paths named in M2S1-01's accepted report (assigned by the orchestrator before "go"; a contract change there is a CR) | M2S1-16 |
 | `spikes/m2s1-orchestrator/**`, `docs/spikes/M2S1-01-orchestrator.md` | M2S1-01 |
+
+(*) **`protocol.ts` at freeze** (D-222, contract code review round 1, finding 9): the contract code regenerates `bindings/protocol.ts` from the frozen declarations, so `scripts/check-protocol-ts` passes from the freeze on. M2S1-13a keeps the file afterwards: the comprehensive exports (types no command or message names yet, such as `ConfigFile` and `StreamOpened`) and the serde-shape tests.
 
 **Dependencies.**
 - Direction (as in M1, plus the two new crates): `atrium-protocol` ← `atrium-host` ← {`atrium-git`, `atrium-checks`}; `atrium-host` ← `atrium-agents` ← `atrium-core`; `atrium-daemon` depends on all of them. `atrium-core` depends on neither new crate.
@@ -217,7 +219,7 @@ pub enum StreamEnd { Detached, TerminalExited, OutputEnded, Lagged, Error { mess
   - `InboxReason` order: `StorageFull, Approval, Question, Failed, CleanupUnverified, ChecksFailed, Reply`;
   - `ThreadSummary.checks_failed: Option<CheckRunId>` (S12). The existing `attention_detail` carries "Checks failed: <names>".
   - `ThreadState` and `Signal` don't change.
-- **`policy.rs`:** `RuleScope::Workspace { workspace_id }` and `RememberScope::Workspace`. Precedence: thread, then workspace or Home, then global. Home threads are offered Home, workspace threads Workspace; any other pairing is `Invalid`.
+- **`policy.rs`:** `RuleScope::Workspace { workspace_id }` and `RememberScope::Workspace`. Precedence: thread, then workspace or Home, then global. Home threads are offered Home, workspace threads Workspace; any other pairing is `Invalid`. Until M2S1-06, a Workspace rule never matches, and the daemon refuses to create one or to remember with `RememberScope::Workspace` (fail closed).
 - **`wire.rs`:** `PROTOCOL_VERSION = 3`.
   - `StartThread` gains `#[serde(default)] location: LocationRequest`.
   - `Hello` gains `#[serde(default)] replace: Option<StopMode>` (`StopMode { WhenIdle, Now }`, S16). From protocol 3 on, `Hello`'s `protocol_version`, `role` and `replace` and all of `Incompatible` keep their shape in every later version.
@@ -230,7 +232,7 @@ pub enum LocationRequest { #[default] Home, Existing { worktree_id: WorktreeId }
 AddWorkspace { name: Option<String>, roots: Vec<String> }                    // WorkspaceSummary
 UpdateWorkspace { workspace_id, name: Option<String>, settings: Option<WorkspaceSettings> } // WorkspaceSummary
 AddRoot { workspace_id, path: String } / RemoveRoot { workspace_id, root_id } / RemoveWorkspace { workspace_id }
-GetConfig { workspace_id, root_id }                                         // {"text": String|null, "sha256": String|null, "state": ConfigState}: the complete file (S14)
+GetConfig { workspace_id, root_id }                                         // ConfigFile { text: Option<String>, sha256: Option<String>, state: ConfigState }: the complete file (S14)
 TrustConfig { workspace_id, root_id, sha256: String }                       // ConfigState
 RefreshWorktree { worktree_id }                                             // WorktreeSummary (S9)
 AcknowledgeBlock { block_id }
@@ -249,12 +251,15 @@ Merge { preview_id: PreviewId }                                             // G
 CancelGitOperation { op_id }
 RunChecks { worktree_id, checks: Option<Vec<String>>, thread_id: Option<ThreadId> } // CheckRunSummary
 CancelCheckRun { run_id } / ListCheckRuns { worktree_id }                   // CheckRunList
-OpenCheckOutput { run_id, position: u32 }                                   // {"stream_id": u32}
+OpenCheckOutput { run_id, position: u32 }                                   // StreamOpened { stream_id: u32 }
 OpenTerminal { worktree_id, thread_id: Option<ThreadId>, cols: u16, rows: u16 } // TerminalSummary
-AttachTerminal { terminal_id, cols: u16, rows: u16 }                        // {"stream_id": u32}
+AttachTerminal { terminal_id, cols: u16, rows: u16 }                        // StreamOpened { stream_id: u32 }
 ResizeTerminal { terminal_id, cols, rows } / DetachStream { stream_id: u32 } / CloseTerminal { terminal_id }
-// Server messages (control lane): WorkspaceUpdated, WorkspaceRemoved, WorktreeUpdated, WorktreeRemoved, BlockUpdated, BlockRemoved,
-// CheckRunUpdated, GitOpUpdated, TerminalUpdated, WorkspacesSynced, StreamClosed { stream_id, reason: StreamEnd }, StreamInputDropped { stream_id, bytes: u64 }.
+// Server messages (control lane): WorkspaceUpdated { workspace: WorkspaceSummary }, WorkspaceRemoved { workspace_id },
+// WorktreeUpdated { worktree: WorktreeSummary }, WorktreeRemoved { worktree_id }, BlockUpdated { block: Block }, BlockRemoved { block_id },
+// CheckRunUpdated { run: CheckRunSummary }, GitOpUpdated { op: GitOpSummary }, TerminalUpdated { terminal: TerminalSummary }, WorkspacesSynced,
+// StreamClosed { stream_id, reason: StreamEnd }, StreamInputDropped { stream_id, bytes: u64 }.
+// ConfigFile is in workspace.rs, StreamOpened in terminal.rs.
 // RemoveRoot / RemoveWorkspace answer Busy or Blocked while S13's removal rule refuses them.
 // ErrorCode additions: UnknownTarget, Precondition, GitFailed, Untrusted, LimitReached, Busy, Blocked, DeadlineExceeded.
 ```
@@ -472,7 +477,7 @@ mode = "no-ff"                        # "no-ff" (default) | "ff-only"
 - **Errors:** a wrong type, a duplicate name, more than `MAX_CHECKS_PER_ROOT` checks, a command over `MAX_CHECK_COMMAND_BYTES`, non-UTF-8 text, or more than `ATRIUM_TOML_MAX_BYTES`.
 - **Selections:** `RunChecks { checks: None }` runs every check in file order, `complete = true`. A selection runs the named checks in file order, with `complete` true only if it names all of them.
 - **New worktree base:** the request's `base`, else `[worktree] base`, else the main checkout's current branch.
-- **Fixtures (contract-owned):** `crates/atrium-checks/tests/fixtures/{valid,invalid}/*.toml`, each with its expected `.json` (an `AtriumToml` or the `ConfigError` lines). Valid: minimal, full, mixed forms, stage-2 keys, unknown table. Invalid: duplicate name, bad name, reserved name, bad timeout, refused `env` key, unknown key, wrong type, 33 checks, non-UTF-8.
+- **Fixtures (contract-owned):** `crates/atrium-checks/tests/fixtures/{valid,invalid}/*.toml`, each with its expected `.json` (an `AtriumToml` or the `ConfigError` lines). Valid: minimal, full, mixed forms, stage-2 keys, unknown table, boundaries (a 64-byte name, a command of exactly `MAX_CHECK_COMMAND_BYTES`, a `1s` timeout). Invalid: duplicate name, bad name, a 65-byte name, reserved name, bad timeout, `0s`, over 6 h, refused `env` key, unknown `env` variable, unknown key, an extra key in a check's table form, wrong type, 33 checks, a command one byte over the limit, non-UTF-8. `non_utf8` and the size limit are checked where the bytes are loaded (the daemon), since `parse` takes `&str`.
 
 ## 4. Safety and security promises
 
@@ -503,7 +508,7 @@ Presets that can't be chosen:
 - Workspace threads refuse `Preset::Home`.
 - `default_preset` refuses Home and FullAccess.
 
-`SessionGateConfig` and `PolicyInput` gain `folder`, `git_dirs` and `workspace_id`.
+`SessionGateConfig` and `PolicyInput` gain `folder`, `git_dirs` and `workspace_id` (owned in the config: `Option<PathBuf>`, `Vec<PathBuf>`, `Option<WorkspaceId>`; borrowed in the input: `Option<&'a Path>`, `&'a [PathBuf]`, `Option<&'a WorkspaceId>`; `None`/empty for Home threads).
 
 **Test:** the table as rows × presets × {contained, outside, symlinked out, move across, `.git`, nested `.git`}, each with and without a covering rule. rev 4's and D-218's suites pass unchanged.
 
@@ -841,7 +846,8 @@ Development runs keep the default paths; the stable socket, lock, identity, data
 | `BLOCKS_STOP_ALL` | 64 (blocks are never dropped) | | `MAX_TEXT_BYTES` | 4 KiB |
 | `MAX_FILE_DIFF_RESPONSE_BYTES` / `MAX_DIFF_SUMMARY_BYTES` | 4 MiB / 4 MiB (serialized) | | `MAX_CONFLICT_PATHS` / `MAX_NOTICES` | 100 / 20 |
 | `MAX_BLOCKERS` / `MAX_ENV_VARS` | 20 / 32 | | `MAX_REF_BYTES` | 255 |
-| `MAX_PR_TITLE_BYTES` / `MAX_PR_BODY_BYTES` | 256 / 64 KiB | | | |
+| `MAX_PR_TITLE_BYTES` / `MAX_PR_BODY_BYTES` | 256 / 64 KiB | | `MAX_REMOTE_NAME_BYTES` / `MAX_CHECK_NAME_BYTES` | 64 / 64 |
+| `MAX_CONFIG_ERROR_BYTES` | 256 | | `CHECK_OUTPUT_HEAD_BYTES` | 1 MiB (the head of `MAX_CHECK_OUTPUT_BYTES`) |
 
 **Performance.**
 - **Where:** on the stage candidate (§6), with committed commands. Linux runs are M2S1-14's; macOS runs are Pedro's. D-111's conditions apply, and frames are read by D-111/D-196's rule.
@@ -1038,7 +1044,7 @@ The views:
 
 **M2S1-13a** must: keep `protocol.ts` generated and checked, and add serde shapes for every new type, including `StartThread` without `location`.
 
-**M2S1-13b** must: write hostile versions of every §4 Test, including the rows of S1's table against hostile paths.
+**M2S1-13b** must: write hostile versions of every §4 Test, including the rows of S1's table against hostile paths, S11 in `app/src/terminal/m2s1_adversarial.test.ts` and S17 in `app/scripts/test_m2s1_adversarial_install.py`.
 
 **M2S1-14** must: commit a command for every §5 performance row, extend the M1 harnesses with the workspace load, and record the Linux numbers in `docs/spikes/M2S1-perf.md`.
 

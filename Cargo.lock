@@ -173,8 +173,10 @@ name = "atrium-daemon"
 version = "0.0.0"
 dependencies = [
  "atrium-agents",
+ "atrium-checks",
  "atrium-client",
  "atrium-core",
+ "atrium-git",
  "atrium-host",
  "atrium-protocol",
  "libc",

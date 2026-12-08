@@ -241,6 +241,9 @@ fn evaluate_sync(
         atrium_protected_paths: &c.atrium_protected_paths,
         resolved_paths: &[],
         preset,
+        folder: c.folder.as_deref(),
+        git_dirs: &c.git_dirs,
+        workspace_id: c.workspace_id.as_ref(),
     };
 
     let resolver = v4::paths::FsResolver::new();

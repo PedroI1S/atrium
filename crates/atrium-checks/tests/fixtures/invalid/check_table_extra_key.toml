@@ -1,0 +1,2 @@
+[checks]
+test = { command = "cargo test", timeout = "1m", retries = 3 }

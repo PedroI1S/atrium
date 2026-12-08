@@ -143,10 +143,10 @@ fn s7_unsafe_ancestors_are_refused() {
     unimplemented!("M2S1-02")
 }
 
-/// S7: a folder whose `LeafId` changed isn't removed.
+/// S7: `remove_worktree` refuses a path that isn't a registered linked worktree of the repository, or has an unsafe ancestor. (The stored-`LeafId` comparison is the daemon's: `m2s1_worktrees.rs`.)
 #[test]
 #[ignore = "M2S1-02"]
-fn s7_replaced_folder_is_refused_before_removal() {
+fn s7_remove_worktree_validates_path_and_ancestors() {
     unimplemented!("M2S1-02")
 }
 

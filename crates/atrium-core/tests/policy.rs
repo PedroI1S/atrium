@@ -60,6 +60,9 @@ impl Env {
             atrium_protected_paths: &self.prot,
             resolved_paths: &[],
             preset,
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
         };
         DefaultPolicy::new().evaluate(&input, rules)
     }

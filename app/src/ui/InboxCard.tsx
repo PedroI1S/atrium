@@ -23,6 +23,7 @@ const REASON: Record<InboxItem["reason"], { tone: Tone; label: string }> = {
   question: { tone: "needs-you", label: "Question" },
   failed: { tone: "failed", label: "Failed" },
   cleanup_unverified: { tone: "failed", label: "Cleanup unverified" },
+  checks_failed: { tone: "failed", label: "Checks failed" },
   reply: { tone: "ready", label: "New reply" },
 };
 

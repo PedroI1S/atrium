@@ -3074,7 +3074,7 @@ fn deny_past_exhaustion(
     // rank. `evaluate_rules` decides whether a thread rule is this thread's.
     let rank = |r: &Rule| match r.scope {
         RuleScope::Thread { .. } => 0,
-        RuleScope::Home => 1,
+        RuleScope::Home | RuleScope::Workspace { .. } => 1,
         RuleScope::Global => 2,
     };
     for want in 0..3 {

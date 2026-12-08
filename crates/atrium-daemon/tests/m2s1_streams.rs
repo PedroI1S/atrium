@@ -24,10 +24,24 @@ fn frame_on_unknown_or_closed_stream_is_dropped() {
     unimplemented!("M2S1-07b")
 }
 
-/// S10.
+/// S10: App (verified) and Dev connections open, attach to and write a terminal stream.
 #[test]
 #[ignore = "M2S1-07b"]
-fn non_app_role_cannot_attach_or_write() {
+fn s10_app_and_dev_roles_attach_and_write() {
+    unimplemented!("M2S1-07b")
+}
+
+/// S10: an `Agent { token }` connection is refused before any stream command (as in M1), and a stream command or frame from it never reaches a terminal.
+#[test]
+#[ignore = "M2S1-07b"]
+fn s10_agent_role_cannot_attach_or_write() {
+    unimplemented!("M2S1-07b")
+}
+
+/// S10: an App connection whose peer fails `verify_app_peer` never reaches the stream commands.
+#[test]
+#[ignore = "M2S1-07b"]
+fn s10_unverified_app_cannot_attach_or_write() {
     unimplemented!("M2S1-07b")
 }
 

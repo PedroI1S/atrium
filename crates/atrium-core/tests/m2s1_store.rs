@@ -10,6 +10,41 @@ fn req1_migration_0002_from_m1_database() {
     unimplemented!("M2S1-05")
 }
 
+/// Requirement 2: create, update, add and remove roots, list; `Busy` on a duplicate root path.
+#[test]
+#[ignore = "M2S1-05"]
+fn req2_workspace_and_root_round_trip() {
+    unimplemented!("M2S1-05")
+}
+
+/// Requirement 2: upsert, state changes, `verdict_seq`, removal.
+#[test]
+#[ignore = "M2S1-05"]
+fn req2_worktree_records_round_trip() {
+    unimplemented!("M2S1-05")
+}
+
+/// Requirement 2: enqueue (`seq`), start, results, finish, list per worktree.
+#[test]
+#[ignore = "M2S1-05"]
+fn req2_runs_and_results_round_trip() {
+    unimplemented!("M2S1-05")
+}
+
+/// Requirement 2: each record's write, read and clear.
+#[test]
+#[ignore = "M2S1-05"]
+fn req2_git_ops_terminals_processes_and_blocks_round_trip() {
+    unimplemented!("M2S1-05")
+}
+
+/// Requirement 2: `threads.worktree_id` and `checks_failed_run` read back through `ThreadSummary`.
+#[test]
+#[ignore = "M2S1-05"]
+fn req2_thread_worktree_and_checks_failed_columns() {
+    unimplemented!("M2S1-05")
+}
+
 /// Requirement 1.
 #[test]
 #[ignore = "M2S1-05"]

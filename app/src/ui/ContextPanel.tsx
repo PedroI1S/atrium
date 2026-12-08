@@ -118,6 +118,7 @@ const REASON_TEXT: Record<InboxItem["reason"], string> = {
   question: "Waiting for your answer",
   failed: "The session failed",
   cleanup_unverified: "Atrium couldn't confirm that this chat's agent stopped",
+  checks_failed: "Checks failed after this chat's turn",
   reply: "A new reply",
 };
 

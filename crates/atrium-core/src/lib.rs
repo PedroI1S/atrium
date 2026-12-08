@@ -435,6 +435,14 @@ pub struct PolicyInput<'a> {
     /// and resolved by the gate. The engine never touches the filesystem.
     pub resolved_paths: &'a [PathBuf],
     pub preset: Preset,
+    /// M2 stage 1 (S1): a workspace thread's worktree folder, resolved.
+    /// `None` for Home threads. Its semantics are M2S1-06's.
+    pub folder: Option<&'a Path>,
+    /// S1: the worktree's git directory and the root's common git
+    /// directory, resolved. Empty for Home threads.
+    pub git_dirs: &'a [PathBuf],
+    /// S1: the thread's workspace. `None` for Home threads.
+    pub workspace_id: Option<&'a atrium_protocol::workspace::WorkspaceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

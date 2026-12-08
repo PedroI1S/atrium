@@ -100,3 +100,10 @@ fn hostile_s15_logs() {
 fn hostile_s16_daemon_identity() {
     unimplemented!("M2S1-13b")
 }
+
+/// S18: a base ref that names a tag, a remote ref, an option-shaped or over-long name, or a commit unrelated to HEAD.
+#[test]
+#[ignore = "M2S1-13b"]
+fn hostile_s18_bases() {
+    unimplemented!("M2S1-13b")
+}

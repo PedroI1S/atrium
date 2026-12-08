@@ -18,7 +18,9 @@ use atrium_core::{
 use atrium_host::lifecycle;
 use atrium_protocol::agent::SessionCommand;
 use atrium_protocol::limits::REPLAY_PAGE_EVENTS;
-use atrium_protocol::policy::{ListedRule, Preset, Rule, RuleDraft, RuleId, RuleOrigin, RuleScope};
+use atrium_protocol::policy::{
+    ListedRule, Preset, RememberScope, Rule, RuleDraft, RuleId, RuleOrigin, RuleScope,
+};
 use atrium_protocol::thread::{Location, ThreadId, ThreadSummary};
 use atrium_protocol::wire::{
     AgentLaunch, DaemonCommand, ErrorCode, EventId, ExportFormat, ProviderProbe, StoredEvent,
@@ -220,6 +222,10 @@ pub(crate) async fn run(
             decision,
             remember,
         } => {
+            if remember == Some(RememberScope::Workspace) {
+                // Workspace rules are M2S1-06's (contract §3.4).
+                return Err(crate::not_implemented("M2S1-06"));
+            }
             let key = RequestKey {
                 thread: thread_id.clone(),
                 incarnation,
@@ -670,6 +676,10 @@ async fn probe(inner: &Arc<Inner>, preset: Preset) -> Result<Value, Failure> {
 }
 
 async fn create_rule(inner: &Arc<Inner>, draft: RuleDraft) -> Result<Value, Failure> {
+    if let RuleScope::Workspace { .. } = &draft.scope {
+        // Workspace rules are M2S1-06's (contract §3.4).
+        return Err(crate::not_implemented("M2S1-06"));
+    }
     if let RuleScope::Thread { thread_id } = &draft.scope
         && thread_id.0.is_empty()
     {

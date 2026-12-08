@@ -66,6 +66,13 @@ fn s14_get_config_returns_the_complete_file_and_its_hash() {
     unimplemented!("M2S1-07a")
 }
 
+/// §3.7: `ConfigState::TooLarge` past `ATRIUM_TOML_MAX_BYTES`; non-UTF-8 bytes give a `ConfigError` before `parse`.
+#[test]
+#[ignore = "M2S1-07a"]
+fn config_over_max_bytes_or_non_utf8_is_refused_at_load() {
+    unimplemented!("M2S1-07a")
+}
+
 /// §3.4: one item per message, then `WorkspacesSynced`, nothing lost or reordered.
 #[test]
 #[ignore = "M2S1-07a"]

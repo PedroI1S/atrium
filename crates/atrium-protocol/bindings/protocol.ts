@@ -128,6 +128,94 @@ export type Authority =
 /**  Human control: approvals, answers, rules, settings, every thread. */
 "human_control";
 
+export type BaseRef = {
+	name: string,
+	commit: string,
+};
+
+/**
+ *  A persisted safety block (S13). Blocks are independent records: each is
+ *  lifted on its own.
+ */
+export type Block = {
+	block_id: BlockId,
+	resource: BlockedResource,
+	kind: BlockKind,
+	since_ms: number,
+};
+
+/**  `blk_` + 16 lowercase hex digits. */
+export type BlockId = string;
+
+export type BlockKind = 
+/**  Acknowledgeable. */
+{ type: "cleanup_unverified"; message: string } | 
+/**
+ *  Clears only when a refresh finds the file gone. Atrium never deletes
+ *  lock files.
+ */
+{ type: "lock_file"; path: string } | 
+/**  Acknowledgeable. */
+{ type: "merge_residue"; op_id: GitOpId; message: string };
+
+export type BlockedResource = { type: "worktree"; worktree_id: WorktreeId } | { type: "root"; root_id: RootId } | { type: "slot"; workspace_id: WorkspaceId; slot: number } | 
+/**
+ *  A probe before the root was registered: `AddWorkspace`/`AddRoot` of
+ *  that path refuse.
+ */
+{ type: "path"; path: string };
+
+/**  What `RemoveWorktree` does with the worktree's branch (S7). */
+export type BranchDeletion = "keep" | "if_merged" | "force";
+
+export type CheckResult = {
+	name: string,
+	status: CheckStatus,
+	duration_ms: number | null,
+	output_bytes: number,
+	dropped_bytes: number,
+	log_error: boolean,
+};
+
+/**  `run_` + 16 lowercase hex digits. */
+export type CheckRunId = string;
+
+export type CheckRunState = { type: "queued" } | { type: "running"; position: number } | { type: "finished"; outcome: RunOutcome };
+
+export type CheckRunSummary = {
+	run_id: CheckRunId,
+	/**  Durable enqueue order (S12). */
+	seq: number,
+	workspace_id: WorkspaceId,
+	worktree_id: WorktreeId,
+	thread_id: ThreadId | null,
+	trigger: CheckTrigger,
+	state: CheckRunState,
+	/**  ≤ `MAX_CHECKS_PER_ROOT` + 1 (`prepare` is result 0). */
+	results: CheckResult[],
+	complete: boolean,
+	config_sha256: string,
+	slot: number | null,
+	/**  `None` when either fingerprint failed. */
+	changed_during_run: boolean | null,
+	cleanup: Cleanup | null,
+	queued_at_ms: number,
+	started_at_ms: number | null,
+	finished_at_ms: number | null,
+};
+
+export type CheckStatus = { type: "pending" } | { type: "running" } | { type: "passed" } | { type: "failed"; exit_code: number | null; signal: number | null } | { type: "timed_out" } | { type: "cancelled" } | { type: "skipped" } | { type: "error"; message: string };
+
+export type CheckTrigger = { type: "manual" } | { type: "after_turn"; thread_id: ThreadId; incarnation: number; turn: number };
+
+export type ChecksSummary = {
+	run_id: CheckRunId,
+	outcome: RunOutcome | null,
+	complete: boolean,
+	changed_during_run: boolean | null,
+	finished_at_ms: number | null,
+};
+
 export type ClassCoverage = {
 	class: ToolClass,
 	coverage: Coverage,
@@ -144,11 +232,30 @@ export type Cleanup =
  */
 "unverified";
 
-export type ClientMessage = { type: "hello"; protocol_version: number; client_name: string; role: ClientRole } | { type: "subscribe"; request_id: number; thread_id: ThreadId; 
+export type ClientMessage = 
+/**
+ *  From protocol 3 on, `protocol_version`, `role` and `replace` keep
+ *  their shape in every later version (M2 stage 1, S16).
+ */
+{ type: "hello"; protocol_version: number; client_name: string; role: ClientRole; 
+/**
+ *  Asks a daemon of another protocol version to stop itself after
+ *  answering `Incompatible`, if this connection is a verified App
+ *  (S16). Omitted from JSON when `None`.
+ */
+replace?: StopMode | null } | { type: "subscribe"; request_id: number; thread_id: ThreadId; 
 /**  The last event the consumer applied; `None` replays from the start. */
 after: EventId | null } | { type: "unsubscribe"; thread_id: ThreadId } | 
 /**  Thread summaries and the inbox, for every thread (see the module docs). */
-{ type: "subscribe_inbox"; request_id: number } | { type: "command"; request_id: number; command: DaemonCommand };
+{ type: "subscribe_inbox"; request_id: number } | 
+/**
+ *  M2 stage 1 (§3.4). Answered `Ok {}`, then the snapshot as ordinary
+ *  updates, one item per message (`WorkspaceUpdated`, `WorktreeUpdated`,
+ *  `TerminalUpdated`, `BlockUpdated`, `GitOpUpdated` for running ops and
+ *  the last one per worktree), then `WorkspacesSynced`; then updates.
+ *  Produced under the hub's lock, so nothing is lost or reordered.
+ */
+{ type: "subscribe_workspaces"; request_id: number } | { type: "command"; request_id: number; command: DaemonCommand };
 
 export type ClientRole = 
 /**  The Atrium app. Human-control authority, after peer verification. */
@@ -159,6 +266,22 @@ export type ClientRole =
 { type: "agent"; token: string };
 
 export type CommandResult = { status: "ok"; value: Value } | { status: "err"; code: ErrorCode; message: string };
+
+/**  S5. */
+export type CommitRequest = {
+	/**  ≤ `MAX_COMMIT_FILES`. */
+	files: FileId[],
+	/**  ≤ `MAX_COMMIT_MESSAGE_BYTES`. */
+	message: string,
+	/**  `None` = unborn. Checked under the root write lock (S3). */
+	expected_head: string | null,
+};
+
+export type ConfigError = {
+	line: number | null,
+	/**  ≤ `MAX_CONFIG_ERROR_BYTES`. */
+	message: string,
+};
 
 /**  A configuration source the provider loads for this session. */
 export type ConfigSource = {
@@ -178,6 +301,15 @@ export type ConfigSourceKind = "user_settings" | "project_settings" | "local_set
 /**  A settings file passed explicitly (e.g. Claude `--settings`). */
 "explicit_settings" | "plugin" | "hooks" | "other";
 
+/**  The root's main-checkout `atrium.toml` (S2). */
+export type ConfigState = { type: "missing" } | { type: "too_large"; bytes: number } | { type: "present"; sha256: string; trusted: boolean; 
+/**  ≤ `MAX_CONFIG_ERRORS`. */
+errors: ConfigError[]; 
+/**  Check names in file order, ≤ `MAX_CHECKS_PER_ROOT`. */
+checks: string[]; run_after: RunAfter; 
+/**  ≤ `MAX_NOTICES`. */
+notices: string[] };
+
 export type Coverage = 
 /**  Every call of this class reaches the gate before it runs. */
 "intercepted" | 
@@ -195,10 +327,12 @@ export type Coverage =
  *  variant (`null` when none is given), or [`CommandResult::Err`].
  */
 export type DaemonCommand = 
-/**  Starts a Home thread. Value: [`ThreadSummary`]. */
+/**  Starts a thread. Value: [`ThreadSummary`]. */
 { type: "start_thread"; agent: AgentLaunch; 
 /**  The first user message, sent once the session starts. */
-message: string | null } | 
+message: string | null; 
+/**  M2 stage 1. Omitted from JSON when `Home`. */
+location?: LocationRequest } | 
 /**  Value: `Vec<ThreadSummary>`, newest first, archived ones excluded. */
 { type: "list_threads" } | 
 /**
@@ -255,7 +389,65 @@ message: string | null } |
  *  running, else `Err { code: TurnsRunning }` and nothing changes. With
  *  `force`: running turns are interrupted (resumable) and it exits.
  */
-{ type: "shutdown_daemon"; force: boolean };
+{ type: "shutdown_daemon"; force: boolean } | 
+/**  Value: [`WorkspaceSummary`]. */
+{ type: "add_workspace"; name: string | null; roots: string[] } | 
+/**  Value: [`WorkspaceSummary`]. */
+{ type: "update_workspace"; workspace_id: WorkspaceId; name: string | null; settings: WorkspaceSettings | null } | 
+/**  Value: [`WorkspaceSummary`]. */
+{ type: "add_root"; workspace_id: WorkspaceId; path: string } | 
+/**  `Busy` or `Blocked` while S13's removal rule refuses it. */
+{ type: "remove_root"; workspace_id: WorkspaceId; root_id: RootId } | 
+/**  `Busy` or `Blocked` while S13's removal rule refuses it. */
+{ type: "remove_workspace"; workspace_id: WorkspaceId } | 
+/**  Value: [`crate::workspace::ConfigFile`]. */
+{ type: "get_config"; workspace_id: WorkspaceId; root_id: RootId } | 
+/**  `sha256` from `GetConfig`. Value: [`crate::workspace::ConfigState`]. */
+{ type: "trust_config"; workspace_id: WorkspaceId; root_id: RootId; sha256: string } | 
+/**  Sent only on a user gesture (S9). Value: [`WorktreeSummary`]. */
+{ type: "refresh_worktree"; worktree_id: WorktreeId } | { type: "acknowledge_block"; block_id: BlockId } | 
+/**  Value: [`WorktreeSummary`] (`Creating`). */
+{ type: "create_worktree"; workspace_id: WorkspaceId; root_id: RootId; name: string; base: string | null } | { type: "remove_worktree"; worktree_id: WorktreeId; discard_changes: boolean; branch: BranchDeletion } | 
+/**  Value: [`WorktreeSummary`] (S18). */
+{ type: "set_worktree_base"; worktree_id: WorktreeId; base: string } | 
+/**  Value: [`crate::git::DiffSummary`]. */
+{ type: "get_diff"; worktree_id: WorktreeId; scope: DiffScope } | 
+/**  Value: [`crate::git::FileDiff`]. */
+{ type: "get_file_diff"; worktree_id: WorktreeId; scope: DiffScope; file: FileId; context: DiffContext } | 
+/**  Value: [`crate::git::CommitInfo`]. */
+{ type: "get_commit_info"; worktree_id: WorktreeId } | 
+/**  Value: [`GitOpSummary`]. */
+{ type: "commit"; worktree_id: WorktreeId; request: CommitRequest } | 
+/**  Value: [`crate::git::PushPreview`]. */
+{ type: "prepare_push"; worktree_id: WorktreeId; remote: string | null } | 
+/**  Value: [`GitOpSummary`]. */
+{ type: "push"; preview_id: PreviewId } | 
+/**  Value: [`GitOpSummary`]. */
+{ type: "create_pull_request"; worktree_id: WorktreeId; request: PullRequestRequest } | 
+/**  Value: [`crate::git::MergePreview`]. */
+{ type: "prepare_merge"; worktree_id: WorktreeId; into: string; mode: MergeMode } | 
+/**  Value: [`GitOpSummary`]. */
+{ type: "merge"; preview_id: PreviewId } | { type: "cancel_git_operation"; op_id: GitOpId } | 
+/**  Value: [`CheckRunSummary`]. */
+{ type: "run_checks"; worktree_id: WorktreeId; checks: string[] | null; thread_id: ThreadId | null } | { type: "cancel_check_run"; run_id: CheckRunId } | 
+/**  Value: [`crate::checks::CheckRunList`]. */
+{ type: "list_check_runs"; worktree_id: WorktreeId } | 
+/**  Value: [`crate::terminal::StreamOpened`]. */
+{ type: "open_check_output"; run_id: CheckRunId; position: number } | 
+/**  Value: [`TerminalSummary`]. */
+{ type: "open_terminal"; worktree_id: WorktreeId; thread_id: ThreadId | null; cols: number; rows: number } | 
+/**  Value: [`crate::terminal::StreamOpened`]. */
+{ type: "attach_terminal"; terminal_id: TerminalId; cols: number; rows: number } | { type: "resize_terminal"; terminal_id: TerminalId; cols: number; rows: number } | { type: "detach_stream"; stream_id: number } | { type: "close_terminal"; terminal_id: TerminalId };
+
+export type DiffContext = 
+/**  `n` ≤ 100. */
+{ type: "lines"; n: number } | { type: "full" };
+
+export type DiffScope = 
+/**  Against `merge-base(HEAD, base.commit)` (S18). */
+"since_base" | 
+/**  Against HEAD (the empty tree when HEAD is unborn). */
+"uncommitted";
 
 /**
  *  What Atrium can enforce for one session. Persisted with the session and
@@ -298,12 +490,77 @@ export type ErrorCode =
 /**  The thread has no live session (resume it first). */
 "not_running" | "storage_read_only" | "turns_running" | 
 /**  The connection's role can't send this command. */
-"forbidden" | "invalid" | "internal";
+"forbidden" | "invalid" | "internal" | 
+/**
+ *  An unknown workspace, root, worktree, run, terminal, op, block or
+ *  preview.
+ */
+"unknown_target" | "precondition" | "git_failed" | "untrusted" | "limit_reached" | "busy" | "blocked" | "deadline_exceeded";
 
 /**  Global, strictly increasing, assigned by the daemon's store. */
 export type EventId = number;
 
 export type ExportFormat = "markdown" | "jsonl";
+
+/**
+ *  Lowercase hex of the path's bytes, relative to the worktree. Lossless for
+ *  non-UTF-8 names; never truncated (S14).
+ */
+export type FileId = string;
+
+/**  `op_` + 16 lowercase hex digits. */
+export type GitOpId = string;
+
+export type GitOpKind = "commit" | "push" | "merge" | "pull_request";
+
+/**
+ *  `cleaned` is true only when the post-failure check (S6, S7) found the
+ *  starting state.
+ */
+export type GitOpOutcome = { type: "committed"; commit: string } | 
+/**  `upstream_set` false: pushed, tracking not installed. */
+{ type: "pushed"; commit: string; upstream_set: boolean } | { type: "merged"; commit: string } | { type: "pull_request"; url: string } | 
+/**  Nothing was run. */
+{ type: "refused"; code: GitRefusal; message: string } | { type: "conflict"; 
+/**  ≤ `MAX_CONFLICT_PATHS`. */
+paths: string[]; omitted: number; cleaned: boolean } | { type: "failed"; message: string; cleaned: boolean } | { type: "cancelled"; cleaned: boolean } | { type: "timed_out"; cleaned: boolean } | 
+/**  Push: the remote may have the commit. Nothing retries. */
+{ type: "unknown"; message: string } | 
+/**  The daemon stopped or crashed. */
+{ type: "interrupted"; cleaned: boolean };
+
+export type GitOpState = { type: "running" } | { type: "finished"; outcome: GitOpOutcome };
+
+export type GitOpSummary = {
+	op_id: GitOpId,
+	worktree_id: WorktreeId,
+	kind: GitOpKind,
+	state: GitOpState,
+	started_at_ms: number,
+	finished_at_ms: number | null,
+};
+
+export type GitOperation = "merge" | "rebase" | "cherry_pick" | "revert" | "bisect";
+
+export type GitRefusal = "preview_changed" | "preview_expired" | "precondition" | "invalid" | "busy" | "blocked";
+
+/**  Transient: computed on a user action (S9), never stored. */
+export type GitSummary = {
+	changed_files: number,
+	additions: number,
+	deletions: number,
+	untracked: number,
+	conflicted: number,
+	ahead_of_base: number | null,
+	upstream: UpstreamStatus | null,
+	operation: GitOperation | null,
+	/**
+	 *  Status output passed `MAX_GIT_OUTPUT_BYTES`: the counts are lower
+	 *  bounds.
+	 */
+	overflow: boolean,
+	computed_at_ms: number,
+};
 
 export type InboxItem = {
 	/**  `None` only for `StorageFull`. */
@@ -319,7 +576,9 @@ export type InboxItem = {
 	detail: string | null,
 };
 
-export type InboxReason = "storage_full" | "approval" | "question" | "failed" | "cleanup_unverified" | "reply";
+export type InboxReason = "storage_full" | "approval" | "question" | "failed" | "cleanup_unverified" | 
+/**  M2 stage 1 (S12). */
+"checks_failed" | "reply";
 
 export type ListedRule = {
 	id: RuleId,
@@ -336,7 +595,14 @@ export type ListedRule = {
 
 export type Location = 
 /**  Home: cwd `~`, policy "read freely, approve changes". */
-{ type: "home" };
+{ type: "home" } | 
+/**  A worktree of a workspace (M2 stage 1): cwd is the worktree's path. */
+{ type: "worktree"; workspace_id: WorkspaceId; worktree_id: WorktreeId };
+
+/**  Where `StartThread` puts the thread (M2 stage 1). */
+export type LocationRequest = { type: "home" } | { type: "existing"; worktree_id: WorktreeId } | { type: "new_worktree"; workspace_id: WorkspaceId; root_id: RootId; name: string; base: string | null };
+
+export type MergeMode = "no_ff" | "ff_only";
 
 /**  The text of a completed message. */
 export type MessageBody = 
@@ -395,6 +661,12 @@ export type Preset =
 /**  The provider's full-access mode, chosen by the user (D-011). */
 "full_access";
 
+/**
+ *  `pv_` + 16 lowercase hex digits. Held by the daemon, one use, expires
+ *  after `PREVIEW_TTL` (S3).
+ */
+export type PreviewId = string;
+
 /**  The native agent behind a session. */
 export type Provider = "claude" | "codex" | "agy" | "acp";
 
@@ -404,6 +676,15 @@ export type ProviderProbe = {
 	/**  `None` when the CLI isn't installed. */
 	enforcement: EnforcementDescriptor | null,
 	error: string | null,
+};
+
+export type PullRequestRequest = {
+	base: string,
+	/**  ≤ `MAX_PR_TITLE_BYTES`. */
+	title: string,
+	/**  ≤ `MAX_PR_BODY_BYTES`. */
+	body: string,
+	draft: boolean,
 };
 
 export type Question = {
@@ -445,13 +726,32 @@ export type ReasonCode = "class_not_intercepted" | "coverage_unknown" | "unteste
 "external_hooks" | "gate_unreachable";
 
 /**  "Always…" choices offered with an approval. The thread is implied. */
-export type RememberScope = "thread" | "home" | "global";
+export type RememberScope = "thread" | "home" | 
+/**
+ *  The thread's workspace (M2 stage 1 contract §3.4). Offered only to
+ *  workspace threads, as Home only to Home threads.
+ */
+"workspace" | "global";
 
 export type RequestOutcome = "approved" | "denied" | "answered" | 
 /**  The turn or session ended first, or the provider withdrew the request. */
 "cancelled" | 
 /**  The provider's own timeout fired first. */
 "expired";
+
+/**  `rt_` + 16 lowercase hex digits. */
+export type RootId = string;
+
+export type RootSummary = {
+	root_id: RootId,
+	path: string,
+	config: ConfigState,
+	/**
+	 *  Worktrees past `MAX_WORKTREES_TOTAL`, or over a path or branch cap,
+	 *  that aren't recorded (S14).
+	 */
+	omitted_worktrees: number,
+};
 
 export type Rule = {
 	id: RuleId,
@@ -513,7 +813,18 @@ export type RuleOrigin =
 /**  Created or edited in settings. */
 { type: "settings" };
 
-export type RuleScope = { type: "thread"; thread_id: ThreadId } | { type: "home" } | { type: "global" };
+export type RuleScope = { type: "thread"; thread_id: ThreadId } | { type: "home" } | 
+/**
+ *  Threads of one workspace (M2 stage 1 contract §3.4). Precedence:
+ *  thread, then workspace or Home, then global.
+ */
+{ type: "workspace"; workspace_id: WorkspaceId } | { type: "global" };
+
+export type RunAfter = "turn" | 
+/**  Behaves as `Manual` in stage 1. */
+"done" | "manual";
+
+export type RunOutcome = { type: "passed" } | { type: "failed" } | { type: "cancelled" } | { type: "superseded"; by: CheckRunId } | { type: "interrupted" } | { type: "error"; message: string };
 
 export type ServerMessage = { type: "welcome"; protocol_version: number; daemon_version: string; daemon_pid: number; 
 /**  The role granted (always the one asked for; otherwise `Incompatible`). */
@@ -544,7 +855,16 @@ role: ClientRole } |
  *  The thread's subscription was dropped because this connection's event
  *  lane was full. Resubscribe from the applied cursor.
  */
-{ type: "subscription_lagged"; thread_id: ThreadId; last_sent: EventId | null };
+{ type: "subscription_lagged"; thread_id: ThreadId; last_sent: EventId | null } | { type: "workspace_updated"; workspace: WorkspaceSummary } | { type: "workspace_removed"; workspace_id: WorkspaceId } | { type: "worktree_updated"; worktree: WorktreeSummary } | { type: "worktree_removed"; worktree_id: WorktreeId } | { type: "block_updated"; block: Block } | { type: "block_removed"; block_id: BlockId } | { type: "check_run_updated"; run: CheckRunSummary } | { type: "git_op_updated"; op: GitOpSummary } | { type: "terminal_updated"; terminal: TerminalSummary } | 
+/**  The end of a `SubscribeWorkspaces` snapshot. */
+{ type: "workspaces_synced" } | 
+/**  No frame of the stream follows it. */
+{ type: "stream_closed"; stream_id: number; reason: StreamEnd } | 
+/**
+ *  Terminal input dropped past `TERMINAL_INPUT_QUEUE_BYTES`, coalesced
+ *  per stream.
+ */
+{ type: "stream_input_dropped"; stream_id: number; bytes: number };
 
 /**  What a client can tell a running session. */
 export type SessionCommand = 
@@ -561,11 +881,38 @@ export type SessionCommand =
 /**  End the session and the provider process. */
 { type: "shutdown" };
 
+/**
+ *  How a replaced daemon stops itself (`Hello.replace`, S16): as M1's
+ *  `SIGTERM` (`WhenIdle`) or `SIGINT` (`Now`) would.
+ */
+export type StopMode = "when_idle" | "now";
+
 /**  An agent event after the daemon has stored it. */
 export type StoredEvent = {
 	id: EventId,
 	thread_id: ThreadId,
 	envelope: AgentEventEnvelope,
+};
+
+/**
+ *  Why a stream ended (`ServerMessage::StreamClosed`). No frame of the
+ *  stream follows it.
+ */
+export type StreamEnd = { type: "detached" } | { type: "terminal_exited" } | { type: "output_ended" } | { type: "lagged" } | { type: "error"; message: string };
+
+export type TerminalEnd = "shell_exited" | "closed" | "worktree_removed" | "daemon_stopped" | "daemon_restarted";
+
+/**  `term_` + 16 lowercase hex digits. */
+export type TerminalId = string;
+
+export type TerminalState = { type: "running" } | { type: "closing" } | { type: "exited"; code: number | null; end: TerminalEnd; cleanup: Cleanup };
+
+export type TerminalSummary = {
+	terminal_id: TerminalId,
+	worktree_id: WorktreeId,
+	thread_id: ThreadId | null,
+	state: TerminalState,
+	created_at_ms: number,
 };
 
 export type ThreadId = string;
@@ -621,6 +968,11 @@ export type ThreadSummary = {
 	 *  the question's first prompt, the error message.
 	 */
 	attention_detail: string | null,
+	/**
+	 *  The failed check run this thread's latest turn is flagged for (M2
+	 *  stage 1, S12). Omitted from JSON when `None`.
+	 */
+	checks_failed?: CheckRunId | null,
 	created_at_ms: number,
 	updated_at_ms: number,
 };
@@ -681,6 +1033,13 @@ export type UnreadNotice =
 /**  The check ran out of its budget, or the tool subject is unknown. */
 "exhausted";
 
+/**  From local refs only; Atrium never fetches. */
+export type UpstreamStatus = {
+	name: string,
+	ahead: number,
+	behind: number,
+};
+
 /**  Token counts. Fields a provider doesn't report stay `None`. */
 export type Usage = {
 	input_tokens: number | null,
@@ -692,3 +1051,62 @@ export type Usage = {
 };
 
 export type Value = null | boolean | number | string | Value[] | { [key in string]: Value };
+
+/**  `ws_` + 16 lowercase hex digits. */
+export type WorkspaceId = string;
+
+export type WorkspaceSettings = {
+	/**  Careful, Normal or Trusted; Home and FullAccess are refused [D-013]. */
+	default_preset: Preset,
+	/**  Opt-in automatic checks after a completed turn (S2) [D-013]. */
+	auto_checks: boolean,
+	/**  `1..=MAX_RUNNER_SLOTS` (D-123). */
+	runner_slots: number,
+	notify_checks_failed: boolean,
+};
+
+export type WorkspaceSummary = {
+	workspace_id: WorkspaceId,
+	name: string,
+	roots: RootSummary[],
+	settings: WorkspaceSettings,
+	created_at_ms: number,
+	updated_at_ms: number,
+};
+
+/**  `wt_` + 16 lowercase hex digits. */
+export type WorktreeId = string;
+
+export type WorktreeKind = 
+/**  The root's main checkout. */
+"main" | 
+/**  Created by Atrium (S7): the only kind Atrium removes. */
+"owned" | 
+/**  Found by `git worktree list`; never removed by Atrium. */
+"discovered";
+
+export type WorktreeState = { type: "creating" } | { type: "ready" } | { type: "missing" } | { type: "removing" } | { type: "failed"; message: string };
+
+export type WorktreeSummary = {
+	worktree_id: WorktreeId,
+	workspace_id: WorkspaceId,
+	root_id: RootId,
+	path: string,
+	kind: WorktreeKind,
+	/**  `None`: detached HEAD. */
+	branch: string | null,
+	/**  `None`: unborn HEAD. */
+	head: string | null,
+	/**
+	 *  Owned: from creation. Main and Discovered: `SetWorktreeBase` or the
+	 *  discovery default (S18).
+	 */
+	base: BaseRef | null,
+	state: WorktreeState,
+	/**  The last user-requested refresh (S9). Never stored. */
+	git: GitSummary | null,
+	checks: ChecksSummary | null,
+	/**  Newest first, ≤ `MAX_THREADS_LISTED_PER_WORKTREE`. */
+	threads: ThreadId[],
+	updated_at_ms: number,
+};

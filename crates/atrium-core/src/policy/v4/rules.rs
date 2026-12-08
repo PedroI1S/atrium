@@ -798,6 +798,11 @@ fn scope_rank_budgeted(
             budget.charge(1)?;
             Ok((call.preset == Preset::Home).then_some(1))
         }
+        // Never matches until M2S1-06 implements workspace rules.
+        RuleScope::Workspace { .. } => {
+            budget.charge(1)?;
+            Ok(None)
+        }
         RuleScope::Global => {
             budget.charge(1)?;
             Ok(Some(2))
