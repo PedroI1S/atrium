@@ -1,0 +1,11 @@
+[checks]
+test = "cargo test"
+
+[checks.policy]
+run_after = "done"
+auto_fix_attempts = 2
+
+[worktree]
+copy = [".env"]
+setup = "pnpm install"
+teardown = ""

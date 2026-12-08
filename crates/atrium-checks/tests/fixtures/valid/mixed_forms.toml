@@ -1,0 +1,5 @@
+[checks]
+lint = "cargo clippy -- -D warnings"
+unit = { command = "cargo test --lib", timeout = "90s" }
+slow = { command = "cargo test --release", timeout = "6h" }
+types = "pnpm tsc --noEmit"

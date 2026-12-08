@@ -1,0 +1,23 @@
+[checks]
+fmt  = "cargo fmt --check"
+test = { command = "cargo test --workspace", timeout = "45m" }
+
+[checks.policy]
+run_after = "turn"
+fail_fast = true
+
+[checks.prepare]
+command = "pnpm install --frozen-lockfile"
+timeout = "10m"
+
+[checks.env]
+CARGO_TARGET_DIR = "${ATRIUM_SHARED_DIR}/target"
+CARGO_BUILD_JOBS = "8"
+
+[worktree]
+dir = "/home/me/atrium-wt"
+branch_prefix = "agent/"
+base = "dev"
+
+[merge]
+mode = "ff-only"

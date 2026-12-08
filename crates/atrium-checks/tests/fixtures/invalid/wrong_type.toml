@@ -1,0 +1,5 @@
+[checks]
+test = "cargo test"
+
+[checks.policy]
+fail_fast = "yes"

@@ -1,0 +1,5 @@
+[checks]
+test = "cargo test"
+
+[worktree]
+branch_prefx = "a/"
