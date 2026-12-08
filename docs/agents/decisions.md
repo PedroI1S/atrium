@@ -1473,3 +1473,8 @@ D-120 (task gate at 100%) and every other rule stand. Also: `scripts/handoff` fa
 - **M1-58 Rust 1.100** (D-215): the adapters' tests find their fake CLIs under cargo 1.100's layout, and the new clippy lint. Codex (GPT-6.1 Sol) worker, cross-provider review. The pin moves only when the driver says so.
 - **M2 stage 1 contract** (PLAN §5, D-195): drafted by an Opus orchestrator subagent, reviewed by Codex; frozen only after rodrigo approves (and Pedro confirms security defaults, as for rev 4).
 Branches merge into `dev` only with the driver's ok; nothing changes M1's gate scope.
+
+## D-222 — 2026-12-08 — rodrigo: M2 stage 1 contract approved (draft 7), not yet frozen
+**Decided by rodrigo (driver):** "Aprovar e seguir". `docs/contracts/m2-stage1.md` draft 7 (1075 lines, 18 tasks, method since draft 3: freeze only cross-task interfaces, safety promises S1–S18 each with a test, path ownership, limits) is approved after seven Astra rounds (25, 25, 14, 5 findings; approve with fixes twice; **approve, no findings** at round 7; `reviews/M2-stage1-contract-round1..7.md`).
+- **Not frozen yet.** Before the freeze (contract §8): Pedro confirms the three [D-013] items (S1 presets, S2 `atrium.toml` trust and opt-in automatic checks, S16 daemon identity); Pedro demonstrates S16's macOS mechanism; Astra reviews the generated contract code.
+- **Go now:** M2S1-01 (the orchestrator-loop spike; the contract lets it start on approval) and the orchestrator-owned contract code (contract §2's first row: declarations, stubs `unimplemented!("M2S1-xx")`, `#[ignore = "M2S1-xx"]` test stubs, schema 0002 DDL, §3.7 fixtures, deps). Implementation tasks 02–16 wait for the freeze.
