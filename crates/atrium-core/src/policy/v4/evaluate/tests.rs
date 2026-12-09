@@ -98,6 +98,7 @@ fn default_protected() -> ProtectedSet {
         store_identities: Vec::new(),
         ssh_linked_dirs: Vec::new(),
         folds: FoldRules::REV4,
+        atrium_prefix_count: 0,
     }
 }
 

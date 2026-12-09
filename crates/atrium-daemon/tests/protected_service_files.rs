@@ -246,10 +246,9 @@ async fn an_unrelated_file_beside_the_service_files_is_unchanged() {
         let home = rig.home.clone();
         let script = session(&mut rig, preset).await;
         install_fake_service_files(&home);
-        for rel in [
-            "Library/LaunchAgents/com.example.other.plist",
-            ".config/systemd/user/other.service",
-        ] {
+        // (On Linux, no unit of another program in `~/.config/systemd/user`
+        // either: the whole folder is protected, D-234.)
+        for rel in ["Library/LaunchAgents/com.example.other.plist"] {
             let path = text(&home.join(rel));
             for check in [file_tool("Write", &path), shell(&format!("touch ~/{rel}"))] {
                 let decision = script.config.gate.check(&check).await;
@@ -734,13 +733,13 @@ async fn a_slow_unit_paths_command_does_not_hold_the_daemon_up() {
 
 /// M1 gate round 3, finding 8: the user manager's system unit folders
 /// (root-owned `/usr/lib/systemd/user`, `/etc/systemd/user`, `/nix/store`)
-/// are left out when the daemon's user can't write them, so listing them
-/// can't make every write in every thread an unreadable gap. Here a folder
-/// the user can't even enter (`0000`, as a `0700 root` one is for the user)
-/// stands in for a root-owned one, declared not writable through the seam.
+/// are protected whole by path prefix and never listed (D-234), so they can't
+/// make every write in every thread an unreadable gap. Here a folder the user
+/// can't even enter (`0000`, as a `0700 root` one is for the user) stands in
+/// for a root-owned one.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
+async fn unreadable_system_unit_folders_do_not_break_ordinary_writes() {
     use std::os::unix::fs::PermissionsExt;
     for preset in [Preset::FullAccess, Preset::Home] {
         let mut rig = Rig::in_folder(common::folder());
@@ -751,12 +750,9 @@ async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
         let locked = root.join("locked");
         std::fs::create_dir_all(locked.join("systemd/user")).expect("locked");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("mode");
-        let (answer, sys) = (
-            format!(
-                "{0}/locked/systemd/user\n{0}/missing-in-locked/systemd/user\n",
-                root.display()
-            ),
-            root.clone(),
+        let answer = format!(
+            "{0}/locked/systemd/user\n{0}/missing-in-locked/systemd/user\n",
+            root.display()
         );
         let xdg = format!("{}/locked", root.display());
         rig.boot(|options| {
@@ -764,9 +760,6 @@ async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
                 Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
             options.xdg_config_dirs = Some(xdg.clone().into());
             options.xdg_data_dirs = Some(xdg.into());
-            options.unit_dir_writable = Some(std::sync::Arc::new(move |path: &Path| {
-                !path.starts_with(&sys)
-            }));
         })
         .await;
         let script = session(&mut rig, preset).await;
@@ -780,15 +773,23 @@ async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
         // The protection of the user's own places is unchanged.
         let path = text(&home.join(".config/systemd/user/atriumd.service.d/override.conf"));
         assert_self_denied(&script, &writes(&path, &path), "default").await;
+        // And so is what is in the unreadable and the missing ones.
+        for rel in [
+            "locked/systemd/user/atriumd.service",
+            "locked/systemd/user/other.service",
+            "missing-in-locked/systemd/user/service.d/x.conf",
+        ] {
+            let path = text(&root.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), rel).await;
+        }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
         rig.stop(true).await;
     }
 }
 
-/// The same with a writable unit folder holding 17 000 entries (more than
-/// the gate's whole listing budget): it is left out, bounded, so ordinary
-/// writes stay allowed and rememberable; a small writable one stays
-/// protected.
+/// The same with a unit folder holding 17 000 entries (more than the gate's
+/// whole listing budget): ordinary writes stay allowed and rememberable, and
+/// everything in it, and in a small one, is protected.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_huge_unit_folder_does_not_exhaust_the_listing_budget() {
@@ -811,7 +812,6 @@ async fn a_huge_unit_folder_does_not_exhaust_the_listing_budget() {
         rig.boot(|options| {
             options.unit_paths_runner =
                 Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
-            options.unit_dir_writable = Some(std::sync::Arc::new(|_: &Path| true));
         })
         .await;
         let script = session(&mut rig, preset).await;
@@ -824,8 +824,9 @@ async fn a_huge_unit_folder_does_not_exhaust_the_listing_budget() {
         }
         let path = text(&root.join("small/systemd/user/atriumd.service.d/override.conf"));
         assert_self_denied(&script, &writes(&path, &path), "small writable folder").await;
-        // A writable folder is never left out, however large (round 1b).
+        // A folder is never left out, however large.
         for rel in [
+            "big/systemd/user/other.service",
             "big/systemd/user/atriumd.service",
             "big/systemd/user/atriumd.service.d/override.conf",
             "big/systemd/user/service.d/override.conf",
@@ -837,12 +838,12 @@ async fn a_huge_unit_folder_does_not_exhaust_the_listing_budget() {
     }
 }
 
-/// M1-64 round 1b: an agent can pad a writable unit folder past the listing
-/// bound, and it must not get its name left out: `atriumd.service` stays
-/// HardDeny there, and ordinary writes stay allowed.
+/// M1-64 round 2b (review finding 3): padding a unit folder after startup
+/// changes nothing, since it is never listed: ordinary writes stay allowed
+/// and everything in it stays protected.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_padded_writable_unit_folder_keeps_its_protection() {
+async fn padding_a_unit_folder_after_startup_changes_nothing() {
     let mut rig = Rig::in_folder(common::folder());
     let home = rig.home.clone();
     std::fs::create_dir_all(home.join("proj")).expect("proj");
@@ -850,23 +851,23 @@ async fn a_padded_writable_unit_folder_keeps_its_protection() {
     let root = rig.folder.path().to_owned();
     let padded = root.join("padded/systemd/user");
     std::fs::create_dir_all(&padded).expect("padded");
-    for k in 0..5000 {
-        std::fs::File::create(padded.join(format!("p{k:04}.service"))).expect("a unit");
-    }
     let answer = format!("{}/padded/systemd/user\n", root.display());
     rig.boot(|options| {
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
-        options.unit_dir_writable = Some(std::sync::Arc::new(|_: &Path| true));
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
+    for k in 0..17_000 {
+        std::fs::File::create(padded.join(format!("p{k:05}.service"))).expect("a unit");
+    }
     let a = file_tool("Write", &text(&home.join("proj/a.txt")));
     assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
     for rel in [
         "atriumd.service",
         "atriumd.service.d/override.conf",
         "service.d/override.conf",
+        "p00001.service",
     ] {
         let path = text(&padded.join(rel));
         assert_self_denied(&script, &writes(&path, &path), rel).await;
@@ -874,35 +875,105 @@ async fn a_padded_writable_unit_folder_keeps_its_protection() {
     rig.stop(true).await;
 }
 
-/// M1-64 round 1b: twenty writable unit folders (past the count that is
-/// protected by name) all keep their protection.
+/// Review finding 1: permissions changed around startup don't matter. A
+/// folder that is read-only at start, or made writable again after it, is
+/// protected the same.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn twenty_writable_unit_folders_all_keep_their_protection() {
+async fn a_unit_folders_permissions_changing_after_startup_change_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::in_folder(common::folder());
+    let root = rig.folder.path().to_owned();
+    let unit = root.join("mine/systemd/user");
+    std::fs::create_dir_all(unit.join("service.d")).expect("folder");
+    std::fs::set_permissions(&unit, std::fs::Permissions::from_mode(0o555)).expect("mode");
+    let answer = format!("{}\n", unit.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    std::fs::set_permissions(&unit, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for rel in [
+        "atriumd.service",
+        "service.d/override.conf",
+        "unrelated.service",
+    ] {
+        let path = text(&unit.join(rel));
+        assert_self_denied(&script, &writes(&path, &path), rel).await;
+    }
+    rig.stop(true).await;
+}
+
+/// Review finding 2: entries past the old 64-path limit keep their
+/// protection, up to the 1024 that are accepted (D-234).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_65th_and_the_1024th_unit_path_are_protected() {
     let mut rig = Rig::in_folder(common::folder());
     let home = rig.home.clone();
     std::fs::create_dir_all(home.join("proj")).expect("proj");
     std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
     let root = rig.folder.path().to_owned();
-    let mut answer = String::new();
-    for k in 0..20 {
-        std::fs::create_dir_all(root.join(format!("d{k}/systemd/user"))).expect("folder");
-        answer.push_str(&format!("{}/d{k}/systemd/user\n", root.display()));
-    }
+    let answer: String = (0..1024)
+        .map(|k| format!("{}/m{k}/systemd/user\n", root.display()))
+        .collect();
     rig.boot(|options| {
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
-        options.unit_dir_writable = Some(std::sync::Arc::new(|_: &Path| true));
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
     let a = file_tool("Write", &text(&home.join("proj/a.txt")));
     assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
-    for k in 0..20 {
-        for rel in ["atriumd.service", "atriumd.service.d/override.conf"] {
-            let path = text(&root.join(format!("d{k}/systemd/user/{rel}")));
-            assert_self_denied(&script, &writes(&path, &path), &path).await;
-        }
+    for k in [0, 64, 1023] {
+        let path = text(&root.join(format!("m{k}/systemd/user/atriumd.service")));
+        assert_self_denied(&script, &writes(&path, &path), &path).await;
     }
     rig.stop(true).await;
+}
+
+/// Review finding 3: a small, or missing, unit folder under an ancestor
+/// holding 17 000 entries doesn't make ordinary writes a gap, in FullAccess
+/// and in Home, and stays protected.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_unit_folder_under_a_huge_ancestor_does_not_break_ordinary_writes() {
+    for preset in [Preset::FullAccess, Preset::Home] {
+        let mut rig = Rig::in_folder(common::folder());
+        let home = rig.home.clone();
+        std::fs::create_dir_all(home.join("proj")).expect("proj");
+        std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+        let root = rig.folder.path().to_owned();
+        let huge = root.join("huge");
+        std::fs::create_dir_all(huge.join("small/systemd/user")).expect("small");
+        for k in 0..17_000 {
+            std::fs::File::create(huge.join(format!("e{k:05}"))).expect("an entry");
+        }
+        let answer = format!(
+            "{0}/huge/small/systemd/user\n{0}/huge/missing/systemd/user\n",
+            root.display()
+        );
+        rig.boot(|options| {
+            options.unit_paths_runner =
+                Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+        })
+        .await;
+        let script = session(&mut rig, preset).await;
+        let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+        if preset == Preset::FullAccess {
+            assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+        } else {
+            assert_rememberable(&script, &home, "a unit folder under a huge ancestor").await;
+        }
+        for rel in [
+            "huge/small/systemd/user/atriumd.service",
+            "huge/missing/systemd/user/atriumd.service.d/x.conf",
+        ] {
+            let path = text(&root.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), rel).await;
+        }
+        rig.stop(true).await;
+    }
 }

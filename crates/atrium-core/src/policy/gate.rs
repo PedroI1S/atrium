@@ -219,6 +219,7 @@ fn evaluate_sync(
     rules: &[Rule],
     preset: Preset,
     budget_limits: Option<(u64, usize)>,
+    protected_prefixes: &[PathBuf],
 ) -> Result<Evaluated, String> {
     if precheck_too_large(check) {
         return Ok(Evaluated {
@@ -272,7 +273,14 @@ fn evaluate_sync(
         .map(|p| path_to_bytes(p))
         .collect();
 
-    let protected = match v4::paths::sensitive::build_protected_set(
+    // D-234: folders protected whole by resolved prefix. They join the
+    // protected names after the set is built, so the builder never lists them
+    // or their ancestors: no identity, no gap, only the name match.
+    let prefix_bytes: Vec<Vec<u8>> = protected_prefixes
+        .iter()
+        .map(|p| path_to_bytes(p))
+        .collect();
+    let mut protected = match v4::paths::sensitive::build_protected_set(
         &home_bytes,
         &cwd_bytes,
         data_bytes.clone(),
@@ -295,8 +303,9 @@ fn evaluate_sync(
                 home: home_bytes,
                 cwd: cwd_bytes,
                 atrium_data_paths: data_bytes,
-                atrium_protected_paths: prot_bytes,
+                atrium_protected_paths: prot_bytes.into_iter().chain(prefix_bytes).collect(),
                 folds: FoldRules::REV4,
+                atrium_prefix_count: protected_prefixes.len(),
                 ..ProtectedSet::default()
             };
             let eval = v4::evaluate::evaluate_call_exhausted(
@@ -315,6 +324,8 @@ fn evaluate_sync(
         }
     };
 
+    protected.atrium_prefix_count = prefix_bytes.len();
+    protected.atrium_protected_paths.extend(prefix_bytes);
     let eval =
         v4::evaluate::evaluate_call_with_budget(&input, rules, &protected, &resolver, &mut budget);
     let unread = v4::evaluate::unread_notice_for_outcome(&eval.outcome);
@@ -347,7 +358,19 @@ impl SessionGate {
             rules,
             opened: Mutex::new(HashMap::new()),
             budget_limits: None,
+            protected_prefixes: Vec::new(),
         }
+    }
+
+    /// D-234: protects each folder in `prefixes` whole, by resolved path
+    /// prefix: a write that resolves inside one is HardDeny `atrium-self`.
+    /// The folders are never listed, and neither are their ancestors, so a
+    /// missing, huge or unreadable one costs ordinary calls nothing. Paths are
+    /// absolute and resolved, and compared as written (case-sensitive).
+    #[must_use]
+    pub fn with_protected_prefixes(mut self, prefixes: Vec<PathBuf>) -> Self {
+        self.protected_prefixes = prefixes;
+        self
     }
 
     /// Test only (D-177 item 1): a gate whose calls run on a compute budget
@@ -392,9 +415,10 @@ impl SessionGate {
         let check = check.clone();
         let rules = rules.to_vec();
         let limits = self.budget_limits;
+        let prefixes = self.protected_prefixes.clone();
         tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                evaluate_sync(&cfg, &check, &rules, preset, limits)
+                evaluate_sync(&cfg, &check, &rules, preset, limits, &prefixes)
             }))
             .map_err(|_| "internal error while checking".to_string())?
         })

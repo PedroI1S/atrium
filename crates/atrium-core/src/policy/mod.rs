@@ -2,6 +2,7 @@
 //! **Owned by M1-03.** Public items named in `lib.rs` are contract.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
@@ -298,4 +299,7 @@ pub struct SessionGate {
     /// call (D-177 item 1); `None` in production, which uses the frozen
     /// `limits` values.
     budget_limits: Option<(u64, usize)>,
+    /// Folders protected whole, by resolved path prefix, never listed
+    /// (D-234; [`SessionGate::with_protected_prefixes`]).
+    protected_prefixes: Vec<PathBuf>,
 }

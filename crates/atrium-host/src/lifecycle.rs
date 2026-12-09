@@ -547,9 +547,9 @@ pub fn keep_running_files(home: &Path, xdg_config_home: Option<&OsStr>) -> KeepR
 /// reading its output and its exit.
 pub const UNIT_PATHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most output read from it, in bytes.
-const UNIT_PATHS_MAX_OUTPUT: usize = 64 * 1024;
+const UNIT_PATHS_MAX_OUTPUT: usize = 1024 * 1024;
 /// The most paths kept, and the longest one, in bytes.
-pub const UNIT_PATHS_MAX_PATHS: usize = 64;
+pub const UNIT_PATHS_MAX_PATHS: usize = 1024;
 const UNIT_PATHS_MAX_PATH_BYTES: usize = 4096;
 
 /// Where `systemctl` may be: the first of these that [`trusted_executable`]
@@ -1719,10 +1719,10 @@ mod unit_tests {
 
     #[test]
     fn unit_paths_past_the_limit_are_counted_not_lost_silently() {
-        let many: String = (0..200).map(|k| format!("/p{k} ")).collect();
+        let many: String = (0..1500).map(|k| format!("/p{k} ")).collect();
         let got = paths(&many);
         assert_eq!(got.paths.len(), UNIT_PATHS_MAX_PATHS);
-        assert_eq!(got.dropped, 200 - UNIT_PATHS_MAX_PATHS);
+        assert_eq!(got.dropped, 1500 - UNIT_PATHS_MAX_PATHS);
         // Repeats don't use the limit up.
         let repeated: String = (0..500).map(|_| "/same ".to_owned()).collect();
         assert_eq!(paths(&repeated).paths, [p("/same")]);

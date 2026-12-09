@@ -537,16 +537,6 @@ pub struct Options {
     /// daemon's environment doesn't show. `None` asks nothing.
     #[allow(clippy::type_complexity)]
     pub unit_paths_runner: Option<Arc<dyn Fn() -> io::Result<Vec<u8>> + Send + Sync>>,
-    /// Whether the daemon's user can write in a folder (its deepest existing
-    /// ancestor, for one that is missing). The unit folders the user manager
-    /// or `XDG_*_DIRS` report that it can't write (root-owned
-    /// `/usr/lib/systemd/user`, `/etc/systemd/user`, `/nix/store`) are left
-    /// out of the protected set at start: an agent running as the user can't
-    /// plant a unit there, and listing them would spend the gate's listing
-    /// budget (M1 gate round 3, finding 8). [`Options::new`] checks access;
-    /// a test seam, so tests can simulate root-owned folders.
-    #[allow(clippy::type_complexity)]
-    pub unit_dir_writable: Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
 }
 
 /// Connections without a place (all `MAX_CONNECTIONS` taken) that are
@@ -579,7 +569,6 @@ impl Options {
                 Arc::new(atrium_host::lifecycle::run_systemctl_unit_paths)
                     as Arc<dyn Fn() -> io::Result<Vec<u8>> + Send + Sync>
             }),
-            unit_dir_writable: None,
         }
     }
 }
@@ -662,6 +651,9 @@ pub(crate) struct Inner {
     /// Atrium's data and protected paths, resolved, for the session gates.
     pub(crate) data_paths: Vec<PathBuf>,
     pub(crate) protected_paths: Vec<PathBuf>,
+    /// Folders protected whole by resolved path prefix, never listed (D-234):
+    /// every systemd user unit search folder, on Linux.
+    pub(crate) protected_prefixes: Vec<PathBuf>,
     /// Dropped last: it removes the socket.
     _lock: InstanceLock,
 }
@@ -827,9 +819,6 @@ fn protected_paths(
     home: &Path,
     daemon_executable: Option<&Path>,
     xdg_config_home: Option<&OsStr>,
-    xdg_data_home: Option<&OsStr>,
-    xdg_runtime_dir: Option<&OsStr>,
-    extra_unit_dirs: &[UnitDir],
 ) -> Vec<PathBuf> {
     let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
     // Where this environment's install puts the service files, and on Linux
@@ -842,15 +831,6 @@ fn protected_paths(
         for path in files.paths() {
             found.extend(entry_and_target(&path));
         }
-    }
-    for path in systemd_user_paths(
-        home,
-        xdg_config_home,
-        xdg_data_home,
-        xdg_runtime_dir,
-        extra_unit_dirs,
-    ) {
-        found.extend(entry_and_target(&path));
     }
     // Last: the daemon's folder may be past the gate's listing budget.
     if let Some(daemon) = daemon_executable {
@@ -870,21 +850,20 @@ fn protected_paths(
     found
 }
 
-/// Linux: the other places `systemd --user` reads units and drop-ins from
-/// (`systemd.unit(5)`), beyond [`atrium_host::lifecycle::keep_running_files`]
-/// (M1 gate round 2, finding 9). `service.d/` is merged into every user
-/// service, `atriumd.service` included, so it is protected as a tree, as is
-/// a unit or drop-in of Atrium's under `$XDG_DATA_HOME/systemd/user`
-/// (default `~/.local/share`) and `$XDG_RUNTIME_DIR/systemd/user`. Like the
-/// config place, the default data place stays protected when the variable
-/// names another. Missing is fine: protection names paths before they exist.
+/// Linux: every folder `systemd --user` reads units and drop-ins from
+/// (`systemd.unit(5)`), resolved: the defaults under `$XDG_CONFIG_HOME` and
+/// `~/.config`, `$XDG_DATA_HOME` and `~/.local/share`, `$XDG_RUNTIME_DIR`, and
+/// every folder the user manager and `XDG_*_DIRS` report (`extra_unit_dirs`).
+/// The session gate protects each whole, by path prefix, without listing it
+/// or its ancestors (D-234): any file in one can change how `atriumd` starts
+/// (`service.d/`, drop-ins, other units it depends on). Missing is fine.
 /// Nothing on other platforms.
 fn systemd_user_paths(
     home: &Path,
     xdg_config_home: Option<&OsStr>,
     xdg_data_home: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
-    extra_unit_dirs: &[UnitDir],
+    extra_unit_dirs: &[PathBuf],
 ) -> Vec<PathBuf> {
     if !cfg!(target_os = "linux") {
         return Vec::new();
@@ -898,10 +877,8 @@ fn systemd_user_paths(
     let config = [absolute(xdg_config_home), Some(home.join(".config"))];
     let data = [absolute(xdg_data_home), Some(home.join(".local/share"))];
     let runtime = absolute(xdg_runtime_dir);
-    // Every user-writable search location `systemd.unit(5)` lists for
-    // `--user` (the system ones, `/etc`, `/run/systemd/user`, `/usr/lib`, are
-    // not the user's to write): unit files, `.control` (D-Bus), `transient`
-    // and the three generator folders.
+    // Every user search location `systemd.unit(5)` lists for `--user`: unit
+    // files, `.control` (D-Bus), `transient` and the three generator folders.
     let mut unit_dirs: Vec<PathBuf> = Vec::new();
     for dir in config.into_iter().flatten() {
         unit_dirs.push(dir.join("systemd/user"));
@@ -923,31 +900,15 @@ fn systemd_user_paths(
         }
     }
     // The user manager's own search path, which its environment may make
-    // differ from the daemon's: protect every entry (root-owned ones cost
-    // nothing).
-    let mut out = Vec::new();
-    for extra in extra_unit_dirs {
-        match extra {
-            UnitDir::Names(dir) => unit_dirs.push(dir.clone()),
-            UnitDir::Tree(dir) => out.push(dir.clone()),
-        }
-    }
-    // In each: the unit, its drop-ins, the type-wide drop-ins merged into
-    // every service, its dependency folders and the link that enables it.
-    for dir in unit_dirs {
-        for rel in [
-            "atriumd.service",
-            "atriumd.service.d",
-            "service.d",
-            "atriumd.service.wants",
-            "atriumd.service.requires",
-            "atriumd.service.upholds",
-            "default.target.wants/atriumd.service",
-        ] {
-            out.push(dir.join(rel));
-        }
-    }
-    out
+    // differ from the daemon's: every entry, writable or not (D-234).
+    unit_dirs.extend(extra_unit_dirs.iter().cloned());
+    // Each is protected whole, by resolved path prefix, and never listed.
+    let mut seen = HashSet::new();
+    unit_dirs
+        .iter()
+        .map(|dir| resolved(dir))
+        .filter(|dir| seen.insert(dir.clone()))
+        .collect()
 }
 
 /// The unit folders to protect beyond the fixed ones: every absolute path
@@ -990,82 +951,6 @@ fn extra_unit_dirs(
         }
     }
     out
-}
-
-/// Whether the daemon's user can write in `folder`, or, when it is missing,
-/// in its deepest existing ancestor (where a unit would be created from).
-fn user_can_write(folder: &Path) -> bool {
-    let mut current = folder;
-    loop {
-        if std::fs::symlink_metadata(current).is_ok() || current.parent().is_none() {
-            return rustix::fs::access(current, rustix::fs::Access::WRITE_OK).is_ok();
-        }
-        match current.parent() {
-            Some(parent) => current = parent,
-            None => return false,
-        }
-    }
-}
-
-/// The most unit folders protected by name beyond the fixed user ones.
-const UNIT_DIRS_MAX: usize = 16;
-
-/// A unit folder the user manager or `XDG_*_DIRS` reports, as protected.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum UnitDir {
-    /// The unit, its drop-ins and the rest, by name. The gate lists the
-    /// folder to find their spellings.
-    Names(PathBuf),
-    /// The folder itself, as a tree (M1-64 round 1b). For a writable folder
-    /// whose listing doesn't fit the gate's budget: the gate lists only its
-    /// parent, so nothing in it is listed, and nothing in it can be written.
-    Tree(PathBuf),
-}
-
-/// Bounds the unit folders the user manager and `XDG_*_DIRS` report so that
-/// they can't use the gate's listing budget up (M1 gate round 3, finding 8).
-/// Only the folders the daemon's user can't write are dropped: an agent
-/// running as the user can't plant a unit there, and the gate would list them
-/// on every call, failing on a `0700 root` one. A writable folder is never
-/// dropped (an agent could pad it, or add folders, to get its name left
-/// out): the first [`UNIT_DIRS_MAX`] whose listing keeps the total within
-/// [`APP_FOLDER_MAX_ENTRIES`] are protected by name, and the others as
-/// trees, which needs no listing of their own (the folder that is listed
-/// for a missing one is its deepest existing ancestor). The fixed user
-/// places are not touched.
-fn bound_unit_dirs(dirs: Vec<PathBuf>, writable: &dyn Fn(&Path) -> bool) -> Vec<UnitDir> {
-    let mut kept = Vec::new();
-    let mut named = 0usize;
-    let mut spent = 0usize;
-    for dir in dirs {
-        if !writable(&dir) {
-            continue;
-        }
-        let mut listed = dir.as_path();
-        while std::fs::symlink_metadata(listed).is_err() {
-            match listed.parent() {
-                Some(parent) => listed = parent,
-                None => break,
-            }
-        }
-        let remaining = APP_FOLDER_MAX_ENTRIES - spent;
-        let cost = match std::fs::read_dir(listed) {
-            Ok(entries) => entries.take(remaining + 1).count(),
-            Err(_) => remaining + 1,
-        };
-        if named >= UNIT_DIRS_MAX || cost > remaining {
-            eprintln!(
-                "atriumd: the unit folder {} is protected as a whole (too many folders or entries to list)",
-                dir.display()
-            );
-            kept.push(UnitDir::Tree(dir));
-            continue;
-        }
-        named += 1;
-        spent += cost;
-        kept.push(UnitDir::Names(dir));
-    }
-    kept
 }
 
 /// The most entries the daemon's folder may hold for a missing app beside
@@ -1160,14 +1045,14 @@ impl Daemon {
             options.xdg_config_dirs.as_deref(),
             options.xdg_data_dirs.as_deref(),
         );
-        let extra_unit_dirs = match options.unit_dir_writable.clone() {
-            Some(writable) => bound_unit_dirs(extra_unit_dirs, &*writable),
-            None => bound_unit_dirs(extra_unit_dirs, &user_can_write),
-        };
         let protected_paths = protected_paths(
             &paths,
             &home,
             daemon_executable.as_deref(),
+            options.xdg_config_home.as_deref(),
+        );
+        let protected_prefixes = systemd_user_paths(
+            &home,
             options.xdg_config_home.as_deref(),
             options.xdg_data_home.as_deref(),
             options.xdg_runtime_dir.as_deref(),
@@ -1200,6 +1085,7 @@ impl Daemon {
             home,
             data_paths,
             protected_paths,
+            protected_prefixes,
             _lock: lock,
         });
 
@@ -1594,58 +1480,28 @@ mod tests {
     // Protected paths (gate review N4 / O1.1: D-050, contract §9)
     // -----------------------------------------------------------------------
 
-    /// M1 gate round 3, finding 8: the real writability check follows the
-    /// deepest existing ancestor, and the bound drops what can't be written,
-    /// what is too big and what is past the count.
+    /// D-234: every unit search folder is a prefix, defaults and reported
+    /// ones alike, whoever owns it; none is dropped, however many.
     #[cfg(target_os = "linux")]
     #[test]
-    fn unit_folders_are_bounded_by_writability_size_and_count() {
-        use super::{
-            APP_FOLDER_MAX_ENTRIES, UNIT_DIRS_MAX, UnitDir, bound_unit_dirs, user_can_write,
-        };
+    fn every_unit_folder_is_a_protected_prefix() {
+        use super::systemd_user_paths;
         let folder = tempfile::tempdir().expect("tempdir");
-        assert!(user_can_write(&folder.path().join("missing/deeper")));
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        assert!(!user_can_write(Path::new("/usr/lib/systemd/user")));
-        assert!(!user_can_write(Path::new("/proc/no-such-unit-dir")));
-        let big = folder.path().join("big");
-        std::fs::create_dir_all(&big).expect("big");
-        for k in 0..(APP_FOLDER_MAX_ENTRIES + 1) {
-            std::fs::File::create(big.join(format!("f{k}"))).expect("file");
-        }
-        let small = folder.path().join("small");
-        std::fs::create_dir_all(&small).expect("small");
-        let kept = bound_unit_dirs(
-            vec![
-                PathBuf::from("/usr/lib/systemd/user"),
-                big.clone(),
-                big.join("missing"),
-                small.clone(),
-            ],
-            &user_can_write,
-        );
-        // Only the unwritable one is dropped; a writable one past the budget
-        // is protected as a tree, never left out.
-        assert_eq!(
-            kept,
-            vec![
-                UnitDir::Tree(big.clone()),
-                UnitDir::Tree(big.join("missing")),
-                UnitDir::Names(small.clone()),
-            ]
-        );
-        let many: Vec<PathBuf> = (0..UNIT_DIRS_MAX + 5)
-            .map(|k| folder.path().join(format!("none{k}")))
+        let home = folder.path().join("home");
+        let extra: Vec<PathBuf> = std::iter::once(PathBuf::from("/usr/lib/systemd/user"))
+            .chain((0..1500).map(|k| folder.path().join(format!("u{k}/systemd/user"))))
             .collect();
-        let kept = bound_unit_dirs(many, &|_: &Path| true);
-        assert_eq!(kept.len(), UNIT_DIRS_MAX + 5);
-        let trees = kept
-            .iter()
-            .filter(|d| matches!(d, UnitDir::Tree(_)))
-            .count();
-        assert_eq!(trees, 5);
+        let found = systemd_user_paths(&home, None, None, None, &extra);
+        for want in [
+            home.join(".config/systemd/user"),
+            home.join(".config/systemd/user.control"),
+            home.join(".local/share/systemd/user"),
+            PathBuf::from("/usr/lib/systemd/user"),
+            folder.path().join("u1499/systemd/user"),
+        ] {
+            assert!(found.contains(&want), "{want:?}");
+        }
+        assert_eq!(found.len(), 3 + extra.len());
     }
 
     /// The bounded count behind the missing-app rule (review round 1,
@@ -1741,7 +1597,7 @@ mod tests {
         std::fs::write(&daemon, "").expect("daemon");
         // No app beside the daemon in a small folder: the missing app is
         // protected, so an agent can't plant one there.
-        let protected = protected_paths(&paths, &home, Some(&daemon), None, None, None, &[]);
+        let protected = protected_paths(&paths, &home, Some(&daemon), None);
         assert!(protected.contains(&bin.join("atrium")), "{protected:?}");
         assert!(protected.contains(&daemon), "{protected:?}");
         // No app beside a daemon in a folder past the count: left out (the
@@ -1754,26 +1610,18 @@ mod tests {
         }
         let big_daemon = big.join("atriumd");
         std::fs::write(&big_daemon, "").expect("daemon");
-        let protected = protected_paths(&paths, &home, Some(&big_daemon), None, None, None, &[]);
+        let protected = protected_paths(&paths, &home, Some(&big_daemon), None);
         assert!(!protected.contains(&big.join("atrium")), "{protected:?}");
         assert!(protected.contains(&big_daemon), "{protected:?}");
         // The same large folder once the app is there: protected.
         std::fs::write(big.join("atrium"), "").expect("app");
-        let protected = protected_paths(&paths, &home, Some(&big_daemon), None, None, None, &[]);
+        let protected = protected_paths(&paths, &home, Some(&big_daemon), None);
         assert!(protected.contains(&big.join("atrium")), "{protected:?}");
         // With the app there.
         std::fs::write(bin.join("atrium"), "").expect("app");
         // Through the unresolved spelling of the temp folder (`/tmp` and
         // `/var` are links on macOS).
-        let protected = protected_paths(
-            &paths,
-            &folder.path().join("home"),
-            Some(&daemon),
-            None,
-            None,
-            None,
-            &[],
-        );
+        let protected = protected_paths(&paths, &folder.path().join("home"), Some(&daemon), None);
         let has = |path: PathBuf| {
             assert!(protected.contains(&path), "{path:?} in {protected:?}");
         };
@@ -1794,15 +1642,7 @@ mod tests {
         // process's environment here): its place and the default
         // `~/.config` place are both protected on Linux; macOS ignores it.
         let xdg = root.join("xdg");
-        let protected = protected_paths(
-            &paths,
-            &home,
-            Some(&daemon),
-            Some(xdg.as_os_str()),
-            None,
-            None,
-            &[],
-        );
+        let protected = protected_paths(&paths, &home, Some(&daemon), Some(xdg.as_os_str()));
         #[cfg(target_os = "macos")]
         {
             assert!(
@@ -1833,7 +1673,7 @@ mod tests {
         std::fs::create_dir_all(&macos).expect("bundle");
         let bundled = macos.join("atriumd");
         std::fs::write(&bundled, "").expect("daemon");
-        let protected = protected_paths(&paths, &home, Some(&bundled), None, None, None, &[]);
+        let protected = protected_paths(&paths, &home, Some(&bundled), None);
         assert!(
             protected.contains(&root.join("Atrium.app")),
             "{protected:?}"
@@ -1868,15 +1708,7 @@ mod tests {
         let app = bin.join("atrium");
         let xdg = root.join("xdg");
         for xdg_config_home in [None, Some(xdg.as_os_str())] {
-            let protected = protected_paths(
-                &paths,
-                &home,
-                Some(&daemon),
-                xdg_config_home,
-                None,
-                None,
-                &[],
-            );
+            let protected = protected_paths(&paths, &home, Some(&daemon), xdg_config_home);
             let n = protected.len();
             assert!(n > 2, "{protected:?}");
             assert_eq!(
