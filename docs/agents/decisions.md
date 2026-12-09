@@ -1584,3 +1584,17 @@ Each list entry is one more chance to be wrong, so the lists shrink to what can'
 - **Review scope:** in later rounds, "option X should be modeled" is not a finding. An option that is listed but is not portable or not inert is a finding.
 
 Pedro confirms D-231 at the M1 gate with D-218 to D-230.
+
+## D-232 — 2026-12-09 — orchestrator (under D-226): MCP "not a path" rule is measured on a normalized value, in characters
+**Decided by the orchestrator under D-226**, after Neon's M1-60 round 5 review (`reviews/M1-60-gate-r2-policy-rules-round5.md`: 1 blocker, 1 minor). The lexical "not a path" rule from round 5 measured the raw text. A path-normalizing MCP server collapses `//` and `.` before `open(2)`, so padding a real path past 4096 bytes made it skip resolution and reach Allow. Measuring the component limit in UTF-8 bytes also made ordinary 256–765-byte ASCII text ask.
+- **Normalize first.** The rule measures the value after collapsing repeated `/` and dropping `.` components. `/.vol` is matched on the normalized form, ASCII-case-insensitively.
+- **The rule does not apply**, so the value keeps today's resolution and Unread handling, to a value that:
+  - has a `..` component;
+  - contains `%` or `\`;
+  - starts with a URI scheme (`name:`).
+
+  A server may decode or translate those before opening the file.
+- **Limits:**
+  - **Total:** 4096 bytes or more on the normalized form. That is Linux's PATH_MAX, and macOS's is lower.
+  - **Component:** more than 255 Unicode scalar values. That is the most permissive count among mainstream file systems: ext4/btrfs count bytes, HFS+ counts UTF-16 units, APFS counts characters, and each is ≥ the character count.
+- **Accepted risk:** file systems that allow longer names (OpenZFS `longname`, some FUSE/NFS mounts) could open a value this rule treats as not a path. Reaching that needs a pre-existing long-named directory or link, which an earlier, checked write would have had to create. Pedro may overrule this at the M1 gate with D-218 to D-231.
