@@ -1,0 +1,14 @@
+# Thread rules proposed for the orchestrator thread under D-223 + D-224
+# (report, change 15). One rule per line: prefix|exact ARGV...
+prefix cargo test
+prefix cargo check
+prefix cargo clippy
+prefix cargo fmt
+prefix cargo build
+prefix pnpm -C app
+prefix scripts/handoff
+prefix bash scripts/handoff
+prefix scripts/verify-M1-52.sh
+prefix python3 scripts/check_links.py
+# A fixed scratch script the agents rewrite: allows arbitrary code (see report).
+exact python3 -I /home/rodrigo/.t-x/run.py

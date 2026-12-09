@@ -1,0 +1,30 @@
+# M2S1-01 spike: can the orchestrator loop run inside Atrium?
+#
+# Its own workspace (the empty `[workspace]` below), so it is never part of
+# `cargo test --workspace` at the repo root. Build with
+#   env CARGO_TARGET_DIR=/home/rodrigo/.t-spike01/target CARGO_BUILD_JOBS=8 \
+#     cargo build --release --manifest-path spikes/m2s1-orchestrator/Cargo.toml
+#
+# Binaries:
+# - `live`: real `claude -p` sessions through Atrium's Claude adapter and the
+#   real rev 4 `SessionGate` (questions 1 and 2 of the brief).
+# - `replay`: replays the Bash commands of real orchestrator transcripts
+#   through the same gate under the S1 stand-ins (question 3).
+[package]
+name = "m2s1-orchestrator-spike"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "UNLICENSED"
+
+[workspace]
+
+[dependencies]
+atrium-agents = { path = "../../crates/atrium-agents" }
+atrium-core = { path = "../../crates/atrium-core" }
+atrium-protocol = { path = "../../crates/atrium-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "net"] }

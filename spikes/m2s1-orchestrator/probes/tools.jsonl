@@ -1,0 +1,11 @@
+{"tool": "Grep", "input": {"pattern": "workspace", "path": "/home/rodrigo/atrium/crates/atrium-core/src"}}
+{"tool": "Grep", "input": {"pattern": "workspace", "path": "/home/rodrigo/atrium/crates/atrium-core/src/lib.rs"}}
+{"tool": "Grep", "input": {"pattern": "workspace", "path": "/home/rodrigo/atrium/docs"}}
+{"tool": "Grep", "input": {"pattern": "workspace", "path": "/home/rodrigo/atrium/crates", "glob": "*.rs"}}
+{"tool": "Glob", "input": {"pattern": "**/*.rs", "path": "/home/rodrigo/atrium/crates/atrium-core/src"}}
+{"tool": "Grep", "input": {"pattern": "workspace"}}
+{"tool": "Bash", "input": {"command": "git commit -m 'x'"}}
+{"tool": "Bash", "input": {"command": "git add docs/x.md"}}
+{"tool": "Bash", "input": {"command": "git add docs/x.md; git status"}}
+{"tool": "Bash", "input": {"command": "grep -rn workspace crates/atrium-core/src"}}
+{"tool": "Bash", "input": {"command": "grep -rn workspace crates"}}

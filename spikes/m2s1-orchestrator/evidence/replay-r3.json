@@ -1,0 +1,1953 @@
+{
+ "input": {
+  "transcripts_given": 9,
+  "excluded_by_id": 1,
+  "until": 1796755440000,
+  "transcripts": [
+   {
+    "label": "orchestrator-0",
+    "entries": 1737,
+    "active_hours": 6.2,
+    "calls": 297,
+    "bash_calls": 256
+   },
+   {
+    "label": "subagent-1",
+    "entries": 184,
+    "active_hours": 0.19,
+    "calls": 43,
+    "bash_calls": 34
+   },
+   {
+    "label": "subagent-2",
+    "entries": 1439,
+    "active_hours": 1.4,
+    "calls": 372,
+    "bash_calls": 261
+   },
+   {
+    "label": "subagent-3",
+    "entries": 381,
+    "active_hours": 1.23,
+    "calls": 87,
+    "bash_calls": 78
+   },
+   {
+    "label": "subagent-4",
+    "entries": 43,
+    "active_hours": 0.01,
+    "calls": 7,
+    "bash_calls": 2
+   },
+   {
+    "label": "subagent-5",
+    "entries": 435,
+    "active_hours": 0.53,
+    "calls": 110,
+    "bash_calls": 91
+   },
+   {
+    "label": "subagent-6",
+    "entries": 1902,
+    "active_hours": 1.91,
+    "calls": 510,
+    "bash_calls": 402
+   },
+   {
+    "label": "subagent-7",
+    "entries": 54,
+    "active_hours": 0.33,
+    "calls": 7,
+    "bash_calls": 7
+   }
+  ],
+  "ask_user_question_calls_skipped": 8
+ },
+ "sample": {
+  "ok": true,
+  "short_of": [],
+  "minimum": {
+   "blocks": 3,
+   "active_hours": 2.0,
+   "calls": 300,
+   "worker_transcripts_with_50_calls": 2
+  },
+  "orchestrator_blocks": 8,
+  "qualifying_blocks": [
+   1.35,
+   0.82,
+   0.6,
+   0.58,
+   1.31,
+   0.9,
+   1.11
+  ],
+  "thread_active_hours": 7.39,
+  "worker_transcripts": 4,
+  "percentile": "nearest rank: p90 = value at rank ceil(0.9 n); with n <= 10 that is the highest block"
+ },
+ "calls": 1433,
+ "bash_calls": 1131,
+ "bash_cwd_not_folder": 22,
+ "pre_d223": {
+  "per_tool": {
+   "Agent": {
+    "FullAccess": {
+     "calls": 8,
+     "asks": 8,
+     "denies": 0
+    },
+    "S1 Normal (derived)": {
+     "calls": 8,
+     "asks": 8,
+     "denies": 0
+    },
+    "S1 Trusted (derived)": {
+     "calls": 8,
+     "asks": 8,
+     "denies": 0
+    },
+    "rev4 Normal": {
+     "calls": 8,
+     "asks": 8,
+     "denies": 0
+    },
+    "rev4 Trusted": {
+     "calls": 8,
+     "asks": 8,
+     "denies": 0
+    }
+   },
+   "Bash": {
+    "FullAccess": {
+     "calls": 1131,
+     "asks": 1043,
+     "denies": 25
+    },
+    "S1 Normal (derived)": {
+     "calls": 1131,
+     "asks": 1092,
+     "denies": 25
+    },
+    "S1 Trusted (derived)": {
+     "calls": 1131,
+     "asks": 1090,
+     "denies": 25
+    },
+    "rev4 Normal": {
+     "calls": 1131,
+     "asks": 1092,
+     "denies": 25
+    },
+    "rev4 Trusted": {
+     "calls": 1131,
+     "asks": 1092,
+     "denies": 25
+    }
+   },
+   "Edit": {
+    "FullAccess": {
+     "calls": 158,
+     "asks": 0,
+     "denies": 0
+    },
+    "S1 Normal (derived)": {
+     "calls": 158,
+     "asks": 158,
+     "denies": 0
+    },
+    "S1 Trusted (derived)": {
+     "calls": 158,
+     "asks": 0,
+     "denies": 0
+    },
+    "rev4 Normal": {
+     "calls": 158,
+     "asks": 158,
+     "denies": 0
+    },
+    "rev4 Trusted": {
+     "calls": 158,
+     "asks": 158,
+     "denies": 0
+    }
+   },
+   "Monitor": {
+    "FullAccess": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    },
+    "S1 Normal (derived)": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    },
+    "S1 Trusted (derived)": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    },
+    "rev4 Normal": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    },
+    "rev4 Trusted": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    }
+   },
+   "Read": {
+    "FullAccess": {
+     "calls": 66,
+     "asks": 0,
+     "denies": 0
+    },
+    "S1 Normal (derived)": {
+     "calls": 66,
+     "asks": 0,
+     "denies": 0
+    },
+    "S1 Trusted (derived)": {
+     "calls": 66,
+     "asks": 0,
+     "denies": 0
+    },
+    "rev4 Normal": {
+     "calls": 66,
+     "asks": 0,
+     "denies": 0
+    },
+    "rev4 Trusted": {
+     "calls": 66,
+     "asks": 0,
+     "denies": 0
+    }
+   },
+   "SendMessage": {
+    "FullAccess": {
+     "calls": 20,
+     "asks": 18,
+     "denies": 2
+    },
+    "S1 Normal (derived)": {
+     "calls": 20,
+     "asks": 18,
+     "denies": 2
+    },
+    "S1 Trusted (derived)": {
+     "calls": 20,
+     "asks": 18,
+     "denies": 2
+    },
+    "rev4 Normal": {
+     "calls": 20,
+     "asks": 18,
+     "denies": 2
+    },
+    "rev4 Trusted": {
+     "calls": 20,
+     "asks": 18,
+     "denies": 2
+    }
+   },
+   "SubagentHandback": {
+    "FullAccess": {
+     "calls": 1,
+     "asks": 0,
+     "denies": 1
+    },
+    "S1 Normal (derived)": {
+     "calls": 1,
+     "asks": 0,
+     "denies": 1
+    },
+    "S1 Trusted (derived)": {
+     "calls": 1,
+     "asks": 0,
+     "denies": 1
+    },
+    "rev4 Normal": {
+     "calls": 1,
+     "asks": 0,
+     "denies": 1
+    },
+    "rev4 Trusted": {
+     "calls": 1,
+     "asks": 0,
+     "denies": 1
+    }
+   },
+   "TaskStop": {
+    "FullAccess": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    },
+    "S1 Normal (derived)": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    },
+    "S1 Trusted (derived)": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    },
+    "rev4 Normal": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    },
+    "rev4 Trusted": {
+     "calls": 1,
+     "asks": 1,
+     "denies": 0
+    }
+   },
+   "ToolSearch": {
+    "FullAccess": {
+     "calls": 4,
+     "asks": 4,
+     "denies": 0
+    },
+    "S1 Normal (derived)": {
+     "calls": 4,
+     "asks": 4,
+     "denies": 0
+    },
+    "S1 Trusted (derived)": {
+     "calls": 4,
+     "asks": 4,
+     "denies": 0
+    },
+    "rev4 Normal": {
+     "calls": 4,
+     "asks": 4,
+     "denies": 0
+    },
+    "rev4 Trusted": {
+     "calls": 4,
+     "asks": 4,
+     "denies": 0
+    }
+   },
+   "WebFetch": {
+    "FullAccess": {
+     "calls": 4,
+     "asks": 0,
+     "denies": 0
+    },
+    "S1 Normal (derived)": {
+     "calls": 4,
+     "asks": 4,
+     "denies": 0
+    },
+    "S1 Trusted (derived)": {
+     "calls": 4,
+     "asks": 0,
+     "denies": 0
+    },
+    "rev4 Normal": {
+     "calls": 4,
+     "asks": 4,
+     "denies": 0
+    },
+    "rev4 Trusted": {
+     "calls": 4,
+     "asks": 4,
+     "denies": 0
+    }
+   },
+   "Write": {
+    "FullAccess": {
+     "calls": 39,
+     "asks": 0,
+     "denies": 0
+    },
+    "S1 Normal (derived)": {
+     "calls": 39,
+     "asks": 31,
+     "denies": 0
+    },
+    "S1 Trusted (derived)": {
+     "calls": 39,
+     "asks": 0,
+     "denies": 0
+    },
+    "rev4 Normal": {
+     "calls": 39,
+     "asks": 39,
+     "denies": 0
+    },
+    "rev4 Trusted": {
+     "calls": 39,
+     "asks": 39,
+     "denies": 0
+    }
+   }
+  },
+  "ask_reasons": {
+   "FullAccess": {
+    "D-218 directory change": 954,
+    "Exhausted (budget)": 89,
+    "tool subject Unknown (Exhausted)": 32
+   },
+   "S1 Normal (derived)": {
+    "Clear, not authorized by the preset": 195,
+    "D-218 directory change": 954,
+    "Exhausted (budget)": 89,
+    "Unread": 47,
+    "tool subject Unknown (Exhausted)": 32
+   },
+   "S1 Trusted (derived)": {
+    "D-218 directory change": 954,
+    "Exhausted (budget)": 89,
+    "Unread": 47,
+    "tool subject Unknown (Exhausted)": 32
+   },
+   "rev4 Normal": {
+    "Clear, not authorized by the preset": 203,
+    "D-218 directory change": 954,
+    "Exhausted (budget)": 89,
+    "Unread": 47,
+    "tool subject Unknown (Exhausted)": 32
+   },
+   "rev4 Trusted": {
+    "Clear, not authorized by the preset": 203,
+    "D-218 directory change": 954,
+    "Exhausted (budget)": 89,
+    "Unread": 47,
+    "tool subject Unknown (Exhausted)": 32
+   }
+  },
+  "ask_reasons_by_source": {
+   "FullAccess / orchestrator": {
+    "D-218 directory change": 176,
+    "Exhausted (budget)": 31,
+    "tool subject Unknown (Exhausted)": 29
+   },
+   "FullAccess / subagents": {
+    "D-218 directory change": 778,
+    "Exhausted (budget)": 58,
+    "tool subject Unknown (Exhausted)": 3
+   },
+   "S1 Normal (derived) / orchestrator": {
+    "Clear, not authorized by the preset": 1,
+    "D-218 directory change": 176,
+    "Exhausted (budget)": 31,
+    "Unread": 28,
+    "tool subject Unknown (Exhausted)": 29
+   },
+   "S1 Normal (derived) / subagents": {
+    "Clear, not authorized by the preset": 194,
+    "D-218 directory change": 778,
+    "Exhausted (budget)": 58,
+    "Unread": 19,
+    "tool subject Unknown (Exhausted)": 3
+   },
+   "S1 Trusted (derived) / orchestrator": {
+    "D-218 directory change": 176,
+    "Exhausted (budget)": 31,
+    "Unread": 28,
+    "tool subject Unknown (Exhausted)": 29
+   },
+   "S1 Trusted (derived) / subagents": {
+    "D-218 directory change": 778,
+    "Exhausted (budget)": 58,
+    "Unread": 19,
+    "tool subject Unknown (Exhausted)": 3
+   },
+   "rev4 Normal / orchestrator": {
+    "Clear, not authorized by the preset": 9,
+    "D-218 directory change": 176,
+    "Exhausted (budget)": 31,
+    "Unread": 28,
+    "tool subject Unknown (Exhausted)": 29
+   },
+   "rev4 Normal / subagents": {
+    "Clear, not authorized by the preset": 194,
+    "D-218 directory change": 778,
+    "Exhausted (budget)": 58,
+    "Unread": 19,
+    "tool subject Unknown (Exhausted)": 3
+   },
+   "rev4 Trusted / orchestrator": {
+    "Clear, not authorized by the preset": 9,
+    "D-218 directory change": 176,
+    "Exhausted (budget)": 31,
+    "Unread": 28,
+    "tool subject Unknown (Exhausted)": 29
+   },
+   "rev4 Trusted / subagents": {
+    "Clear, not authorized by the preset": 194,
+    "D-218 directory change": 778,
+    "Exhausted (budget)": 58,
+    "Unread": 19,
+    "tool subject Unknown (Exhausted)": 3
+   }
+  },
+  "rates_asks_per_active_hour": {
+   "rev4 Normal": {
+    "thread": {
+     "n_blocks": 7,
+     "median": 158.9,
+     "p90_nearest_rank": 287.6,
+     "max": 287.6,
+     "aggregate": 179.4
+    },
+    "thread_d218_only": {
+     "n_blocks": 7,
+     "median": 119.0,
+     "p90_nearest_rank": 223.5,
+     "max": 223.5,
+     "aggregate": 129.2
+    },
+    "orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 33.6,
+     "p90_nearest_rank": 62.9,
+     "max": 62.9,
+     "aggregate": 37.0
+    }
+   },
+   "rev4 Trusted": {
+    "thread": {
+     "n_blocks": 7,
+     "median": 158.9,
+     "p90_nearest_rank": 287.6,
+     "max": 287.6,
+     "aggregate": 179.4
+    },
+    "thread_d218_only": {
+     "n_blocks": 7,
+     "median": 119.0,
+     "p90_nearest_rank": 223.5,
+     "max": 223.5,
+     "aggregate": 129.2
+    },
+    "orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 33.6,
+     "p90_nearest_rank": 62.9,
+     "max": 62.9,
+     "aggregate": 37.0
+    }
+   },
+   "S1 Normal (derived)": {
+    "thread": {
+     "n_blocks": 7,
+     "median": 158.9,
+     "p90_nearest_rank": 286.5,
+     "max": 286.5,
+     "aggregate": 178.3
+    },
+    "thread_d218_only": {
+     "n_blocks": 7,
+     "median": 119.0,
+     "p90_nearest_rank": 223.5,
+     "max": 223.5,
+     "aggregate": 129.2
+    },
+    "orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 61.4,
+     "max": 61.4,
+     "aggregate": 35.9
+    }
+   },
+   "S1 Trusted (derived)": {
+    "thread": {
+     "n_blocks": 7,
+     "median": 148.5,
+     "p90_nearest_rank": 257.8,
+     "max": 257.8,
+     "aggregate": 151.9
+    },
+    "thread_d218_only": {
+     "n_blocks": 7,
+     "median": 119.0,
+     "p90_nearest_rank": 223.5,
+     "max": 223.5,
+     "aggregate": 129.2
+    },
+    "orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 61.4,
+     "max": 61.4,
+     "aggregate": 35.7
+    }
+   },
+   "FullAccess": {
+    "thread": {
+     "n_blocks": 7,
+     "median": 145.1,
+     "p90_nearest_rank": 251.1,
+     "max": 251.1,
+     "aggregate": 145.5
+    },
+    "thread_d218_only": {
+     "n_blocks": 7,
+     "median": 119.0,
+     "p90_nearest_rank": 223.5,
+     "max": 223.5,
+     "aggregate": 129.2
+    },
+    "orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 55.3,
+     "max": 55.3,
+     "aggregate": 31.9
+    }
+   }
+  },
+  "top_shapes": {
+   "rev4 Normal": [
+    {
+     "shape": "Bash: cd <dir> && sed -n",
+     "asks": 212,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Edit",
+     "asks": 158,
+     "first_reason": "Clear, not authorized by the preset"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -n",
+     "asks": 132,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3",
+     "asks": 81,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && cat",
+     "asks": 41,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Write",
+     "asks": 39,
+     "first_reason": "Clear, not authorized by the preset"
+    },
+    {
+     "shape": "Bash: cd <dir> && sed -i",
+     "asks": 38,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3 -I",
+     "asks": 28,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -rn",
+     "asks": 23,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "SendMessage",
+     "asks": 18,
+     "first_reason": "tool subject Unknown (Exhausted)"
+    },
+    {
+     "shape": "Bash: cd <dir> && git add",
+     "asks": 17,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cat",
+     "asks": 16,
+     "first_reason": "Unread"
+    },
+    {
+     "shape": "Bash: cd <dir> && printf",
+     "asks": 16,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && for",
+     "asks": 15,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && ls",
+     "asks": 13,
+     "first_reason": "D-218 directory change"
+    }
+   ],
+   "rev4 Trusted": [
+    {
+     "shape": "Bash: cd <dir> && sed -n",
+     "asks": 212,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Edit",
+     "asks": 158,
+     "first_reason": "Clear, not authorized by the preset"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -n",
+     "asks": 132,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3",
+     "asks": 81,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && cat",
+     "asks": 41,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Write",
+     "asks": 39,
+     "first_reason": "Clear, not authorized by the preset"
+    },
+    {
+     "shape": "Bash: cd <dir> && sed -i",
+     "asks": 38,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3 -I",
+     "asks": 28,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -rn",
+     "asks": 23,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "SendMessage",
+     "asks": 18,
+     "first_reason": "tool subject Unknown (Exhausted)"
+    },
+    {
+     "shape": "Bash: cd <dir> && git add",
+     "asks": 17,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cat",
+     "asks": 16,
+     "first_reason": "Unread"
+    },
+    {
+     "shape": "Bash: cd <dir> && printf",
+     "asks": 16,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && for",
+     "asks": 15,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && ls",
+     "asks": 13,
+     "first_reason": "D-218 directory change"
+    }
+   ],
+   "S1 Normal (derived)": [
+    {
+     "shape": "Bash: cd <dir> && sed -n",
+     "asks": 212,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Edit",
+     "asks": 158,
+     "first_reason": "Clear, not authorized by the preset"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -n",
+     "asks": 132,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3",
+     "asks": 81,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && cat",
+     "asks": 41,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && sed -i",
+     "asks": 38,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Write",
+     "asks": 31,
+     "first_reason": "Clear, not authorized by the preset"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3 -I",
+     "asks": 28,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -rn",
+     "asks": 23,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "SendMessage",
+     "asks": 18,
+     "first_reason": "tool subject Unknown (Exhausted)"
+    },
+    {
+     "shape": "Bash: cd <dir> && git add",
+     "asks": 17,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cat",
+     "asks": 16,
+     "first_reason": "Unread"
+    },
+    {
+     "shape": "Bash: cd <dir> && printf",
+     "asks": 16,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && for",
+     "asks": 15,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && ls",
+     "asks": 13,
+     "first_reason": "D-218 directory change"
+    }
+   ],
+   "S1 Trusted (derived)": [
+    {
+     "shape": "Bash: cd <dir> && sed -n",
+     "asks": 212,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -n",
+     "asks": 132,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3",
+     "asks": 81,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && cat",
+     "asks": 41,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && sed -i",
+     "asks": 38,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3 -I",
+     "asks": 28,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -rn",
+     "asks": 23,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "SendMessage",
+     "asks": 18,
+     "first_reason": "tool subject Unknown (Exhausted)"
+    },
+    {
+     "shape": "Bash: cd <dir> && git add",
+     "asks": 17,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && printf",
+     "asks": 16,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cat",
+     "asks": 15,
+     "first_reason": "Unread"
+    },
+    {
+     "shape": "Bash: cd <dir> && for",
+     "asks": 15,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && ls",
+     "asks": 13,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && cargo fmt --all",
+     "asks": 12,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && cargo test -p --test",
+     "asks": 11,
+     "first_reason": "D-218 directory change"
+    }
+   ],
+   "FullAccess": [
+    {
+     "shape": "Bash: cd <dir> && sed -n",
+     "asks": 212,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -n",
+     "asks": 132,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3",
+     "asks": 81,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && cat",
+     "asks": 41,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && sed -i",
+     "asks": 38,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && python3 -I",
+     "asks": 28,
+     "first_reason": "Exhausted (budget)"
+    },
+    {
+     "shape": "Bash: cd <dir> && grep -rn",
+     "asks": 23,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "SendMessage",
+     "asks": 18,
+     "first_reason": "tool subject Unknown (Exhausted)"
+    },
+    {
+     "shape": "Bash: cd <dir> && git add",
+     "asks": 17,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && printf",
+     "asks": 16,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && for",
+     "asks": 15,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && ls",
+     "asks": 13,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && cargo fmt --all",
+     "asks": 12,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && cargo test -p --test",
+     "asks": 11,
+     "first_reason": "D-218 directory change"
+    },
+    {
+     "shape": "Bash: cd <dir> && cargo test -p --test --nocapture",
+     "asks": 11,
+     "first_reason": "D-218 directory change"
+    }
+   ]
+  },
+  "unread_bash_asks_not_d218": 47,
+  "unread_primary_label": {
+   "code runner or wrapper form": 6,
+   "command substitution": 4,
+   "here-document": 4,
+   "loop or compound": 5,
+   "nested shell": 1,
+   "other (glob, quoting, tool form)": 15,
+   "parameter expansion ($VAR)": 10,
+   "program (build, script)": 1,
+   "subshell": 1
+  },
+  "unread_label_present": {
+   "! (history or negation)": 2,
+   "background &": 2,
+   "code runner or wrapper form": 13,
+   "command substitution": 6,
+   "here-document": 4,
+   "leading assignment": 10,
+   "loop or compound": 14,
+   "nested shell": 2,
+   "non-ASCII": 2,
+   "other (glob, quoting, tool form)": 15,
+   "parameter expansion ($VAR)": 14,
+   "program (build, script)": 2,
+   "redirect outside the model": 1,
+   "subshell": 1,
+   "~ inside a word": 2
+  },
+  "s1_trusted_allows_naming_a_store_path": 0
+ },
+ "d218_kinds": {
+  "`cd` later in the line": 37,
+  "leading `cd DIR &&`": 913,
+  "leading `cd` (other form)": 3,
+  "text scan only (no `cd` unit; D-219)": 1
+ },
+ "deny_reasons_rev4_normal": {
+  "Bash: Always blocked (credential-read): Reading or wri": 10,
+  "Bash: Always blocked (privilege-escalation): sudo, su,": 5,
+  "Bash: Always blocked (recursive-delete-outside-cwd): R": 9,
+  "Bash: too large to check": 1,
+  "SendMessage: Always blocked (credential-read): Reading or wri": 2,
+  "SubagentHandback: too large to check": 1
+ },
+ "leading_cd_whatif": {
+  "outcome": {
+   "Allow under Normal": 140,
+   "Ask under Normal; Allow under S1 Trusted": 120,
+   "Unread: Ask under Normal and Trusted; Allow under FullAccess before D-223": 595,
+   "still Ask in every setting (D-218 or Exhausted)": 58
+  },
+  "still_unread_labels_present": {
+   "! (history or negation)": 51,
+   "background &": 35,
+   "code runner or wrapper form": 348,
+   "command substitution": 82,
+   "comment": 5,
+   "here-document": 76,
+   "leading assignment": 154,
+   "loop or compound": 124,
+   "nested shell": 9,
+   "non-ASCII": 47,
+   "other (glob, quoting, tool form)": 146,
+   "parameter expansion ($VAR)": 91,
+   "program (build, script)": 49,
+   "redirect outside the model": 24,
+   "subshell": 11,
+   "~ inside a word": 23
+  },
+  "still_unread_by_category": {
+   "in-place edit (sed -i)": 28,
+   "inline script (heredoc, -c, awk, jq)": 73,
+   "other": 37,
+   "program (build, test, script file)": 195,
+   "reads only (Read/Grep/Glob tools)": 248,
+   "shell syntax ($VAR, $(…), loops, !, assignments)": 71
+  }
+ },
+ "unread_lines_after_l1_by_category": {
+  "in-place edit (sed -i)": 29,
+  "inline script (heredoc, -c, awk, jq)": 81,
+  "other": 61,
+  "program (build, test, script file)": 218,
+  "reads only (Read/Grep/Glob tools)": 253,
+  "shell syntax ($VAR, $(…), loops, !, assignments)": 96
+ },
+ "d223_levels": {
+  "S1 Normal + D-218 + D-223": {
+   "L0 as recorded": {
+    "asks": 1317,
+    "asks_orchestrator_own_calls": 265,
+    "rate": {
+     "n_blocks": 7,
+     "median": 158.9,
+     "p90_nearest_rank": 286.5,
+     "max": 286.5,
+     "aggregate": 178.3
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 61.4,
+     "max": 61.4,
+     "aggregate": 35.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 195,
+     "D-218 directory change": 954,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 6,
+     "other": 16,
+     "program (build, test, script file)": 4,
+     "reads only (Read/Grep/Glob tools)": 4,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 17,
+     "tool subject Unknown (Exhausted)": 32
+    }
+   },
+   "L1 no leading `cd DIR &&`": {
+    "asks": 1177,
+    "asks_orchestrator_own_calls": 242,
+    "rate": {
+     "n_blocks": 7,
+     "median": 145.0,
+     "p90_nearest_rank": 245.6,
+     "max": 245.6,
+     "aggregate": 159.3
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 53.3,
+     "max": 53.3,
+     "aggregate": 32.8
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 315,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "in-place edit (sed -i)": 27,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "reads only (Read/Grep/Glob tools)": 248,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 83,
+     "tool subject Unknown (Exhausted)": 32
+    }
+   },
+   "L2 + reads through file tools, sed -i through Edit, orchestration tools with a subject": {
+    "asks": 898,
+    "asks_orchestrator_own_calls": 191,
+    "rate": {
+     "n_blocks": 7,
+     "median": 106.1,
+     "p90_nearest_rank": 192.3,
+     "max": 192.3,
+     "aggregate": 121.6
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 43.6,
+     "max": 43.6,
+     "aggregate": 25.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 342,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 83,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L3 + shell syntax rewritten as literal calls": {
+    "asks": 898,
+    "asks_orchestrator_own_calls": 191,
+    "rate": {
+     "n_blocks": 7,
+     "median": 106.1,
+     "p90_nearest_rank": 192.3,
+     "max": 192.3,
+     "aggregate": 121.6
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 43.6,
+     "max": 43.6,
+     "aggregate": 25.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 425,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L4 (D-224) + thread rules naming the programs cover Unread (program), except `cargo fmt`": {
+    "asks": 755,
+    "asks_orchestrator_own_calls": 157,
+    "rate": {
+     "n_blocks": 7,
+     "median": 86.3,
+     "p90_nearest_rank": 175.3,
+     "max": 175.3,
+     "aggregate": 102.2
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 18.5,
+     "p90_nearest_rank": 32.5,
+     "max": 32.5,
+     "aggregate": 21.3
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 425,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L5 (D-224) + inline scripts written to a fixed, rule-pinned script file and run as a program": {
+    "asks": 606,
+    "asks_orchestrator_own_calls": 105,
+    "rate": {
+     "n_blocks": 7,
+     "median": 64.9,
+     "p90_nearest_rank": 155.8,
+     "max": 155.8,
+     "aggregate": 82.0
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 8.4,
+     "p90_nearest_rank": 25.1,
+     "max": 25.1,
+     "aggregate": 14.2
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 425,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L6 bound (D-224): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
+    "asks": 606,
+    "asks_orchestrator_own_calls": 105,
+    "rate": {
+     "n_blocks": 7,
+     "median": 64.9,
+     "p90_nearest_rank": 155.8,
+     "max": 155.8,
+     "aggregate": 82.0
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 8.4,
+     "p90_nearest_rank": 25.1,
+     "max": 25.1,
+     "aggregate": 14.2
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 425,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C1 (unchanged D-223) L3 + builds, tests, lints and verify scripts run as Atrium Checks": {
+    "asks": 898,
+    "asks_orchestrator_own_calls": 191,
+    "rate": {
+     "n_blocks": 7,
+     "median": 106.1,
+     "p90_nearest_rank": 192.3,
+     "max": 192.3,
+     "aggregate": 121.6
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 43.6,
+     "max": 43.6,
+     "aggregate": 25.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 562,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C2 bound (unchanged D-223): C1 + remaining `cd` lines split into cd-free calls that L1-L3/C1 allow": {
+    "asks": 898,
+    "asks_orchestrator_own_calls": 191,
+    "rate": {
+     "n_blocks": 7,
+     "median": 106.1,
+     "p90_nearest_rank": 192.3,
+     "max": 192.3,
+     "aggregate": 121.6
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 43.6,
+     "max": 43.6,
+     "aggregate": 25.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 562,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C3 bound (unchanged D-223): C2 + no inline scripts at all (the work done with file tools and literal commands instead)": {
+    "asks": 898,
+    "asks_orchestrator_own_calls": 191,
+    "rate": {
+     "n_blocks": 7,
+     "median": 106.1,
+     "p90_nearest_rank": 192.3,
+     "max": 192.3,
+     "aggregate": 121.6
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 43.6,
+     "max": 43.6,
+     "aggregate": 25.9
+    },
+    "remaining_by_cause": {
+     "Clear, not authorized by the preset": 562,
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   }
+  },
+  "S1 Trusted + D-218 + D-223": {
+   "L0 as recorded": {
+    "asks": 1122,
+    "asks_orchestrator_own_calls": 264,
+    "rate": {
+     "n_blocks": 7,
+     "median": 148.5,
+     "p90_nearest_rank": 257.8,
+     "max": 257.8,
+     "aggregate": 151.9
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 61.4,
+     "max": 61.4,
+     "aggregate": 35.7
+    },
+    "remaining_by_cause": {
+     "D-218 directory change": 954,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 6,
+     "other": 16,
+     "program (build, test, script file)": 4,
+     "reads only (Read/Grep/Glob tools)": 4,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 17,
+     "tool subject Unknown (Exhausted)": 32
+    }
+   },
+   "L1 no leading `cd DIR &&`": {
+    "asks": 862,
+    "asks_orchestrator_own_calls": 235,
+    "rate": {
+     "n_blocks": 7,
+     "median": 114.0,
+     "p90_nearest_rank": 178.1,
+     "max": 178.1,
+     "aggregate": 116.7
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 52.0,
+     "max": 52.0,
+     "aggregate": 31.8
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "in-place edit (sed -i)": 27,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "reads only (Read/Grep/Glob tools)": 248,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 83,
+     "tool subject Unknown (Exhausted)": 32
+    }
+   },
+   "L2 + reads through file tools, sed -i through Edit, orchestration tools with a subject": {
+    "asks": 556,
+    "asks_orchestrator_own_calls": 180,
+    "rate": {
+     "n_blocks": 7,
+     "median": 74.0,
+     "p90_nearest_rank": 105.1,
+     "max": 105.1,
+     "aggregate": 75.3
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 39.9,
+     "max": 39.9,
+     "aggregate": 24.4
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 83,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L3 + shell syntax rewritten as literal calls": {
+    "asks": 473,
+    "asks_orchestrator_own_calls": 141,
+    "rate": {
+     "n_blocks": 7,
+     "median": 67.4,
+     "p90_nearest_rank": 87.4,
+     "max": 87.4,
+     "aggregate": 64.0
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 14.4,
+     "p90_nearest_rank": 33.3,
+     "max": 33.3,
+     "aggregate": 19.1
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L4 (D-224) + thread rules naming the programs cover Unread (program), except `cargo fmt`": {
+    "asks": 330,
+    "asks_orchestrator_own_calls": 107,
+    "rate": {
+     "n_blocks": 7,
+     "median": 47.3,
+     "p90_nearest_rank": 63.3,
+     "max": 63.3,
+     "aggregate": 44.7
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 22.2,
+     "max": 22.2,
+     "aggregate": 14.5
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L5 (D-224) + inline scripts written to a fixed, rule-pinned script file and run as a program": {
+    "asks": 181,
+    "asks_orchestrator_own_calls": 55,
+    "rate": {
+     "n_blocks": 7,
+     "median": 25.1,
+     "p90_nearest_rank": 43.8,
+     "max": 43.8,
+     "aggregate": 24.5
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 3.7,
+     "p90_nearest_rank": 14.8,
+     "max": 14.8,
+     "aggregate": 7.4
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L6 bound (D-224): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
+    "asks": 91,
+    "asks_orchestrator_own_calls": 33,
+    "rate": {
+     "n_blocks": 7,
+     "median": 10.1,
+     "p90_nearest_rank": 22.1,
+     "max": 22.1,
+     "aggregate": 12.3
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 1.7,
+     "p90_nearest_rank": 10.4,
+     "max": 10.4,
+     "aggregate": 4.5
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 9,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C1 (unchanged D-223) L3 + builds, tests, lints and verify scripts run as Atrium Checks": {
+    "asks": 336,
+    "asks_orchestrator_own_calls": 118,
+    "rate": {
+     "n_blocks": 7,
+     "median": 54.2,
+     "p90_nearest_rank": 63.1,
+     "max": 63.1,
+     "aggregate": 45.5
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 26.6,
+     "max": 26.6,
+     "aggregate": 16.0
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C2 bound (unchanged D-223): C1 + remaining `cd` lines split into cd-free calls that L1-L3/C1 allow": {
+    "asks": 271,
+    "asks_orchestrator_own_calls": 107,
+    "rate": {
+     "n_blocks": 7,
+     "median": 38.6,
+     "p90_nearest_rank": 55.3,
+     "max": 55.3,
+     "aggregate": 36.7
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 23.7,
+     "max": 23.7,
+     "aggregate": 14.5
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 34,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C3 bound (unchanged D-223): C2 + no inline scripts at all (the work done with file tools and literal commands instead)": {
+    "asks": 104,
+    "asks_orchestrator_own_calls": 45,
+    "rate": {
+     "n_blocks": 7,
+     "median": 12.1,
+     "p90_nearest_rank": 23.2,
+     "max": 23.2,
+     "aggregate": 14.1
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 1.7,
+     "p90_nearest_rank": 14.8,
+     "max": 14.8,
+     "aggregate": 6.1
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 16,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   }
+  },
+  "FullAccess + D-218 + D-223": {
+   "L0 as recorded": {
+    "asks": 1122,
+    "asks_orchestrator_own_calls": 264,
+    "rate": {
+     "n_blocks": 7,
+     "median": 148.5,
+     "p90_nearest_rank": 257.8,
+     "max": 257.8,
+     "aggregate": 151.9
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 61.4,
+     "max": 61.4,
+     "aggregate": 35.7
+    },
+    "remaining_by_cause": {
+     "D-218 directory change": 954,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 6,
+     "other": 16,
+     "program (build, test, script file)": 4,
+     "reads only (Read/Grep/Glob tools)": 4,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 17,
+     "tool subject Unknown (Exhausted)": 32
+    }
+   },
+   "L1 no leading `cd DIR &&`": {
+    "asks": 862,
+    "asks_orchestrator_own_calls": 235,
+    "rate": {
+     "n_blocks": 7,
+     "median": 114.0,
+     "p90_nearest_rank": 178.1,
+     "max": 178.1,
+     "aggregate": 116.7
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 31.9,
+     "p90_nearest_rank": 52.0,
+     "max": 52.0,
+     "aggregate": 31.8
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "in-place edit (sed -i)": 27,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "reads only (Read/Grep/Glob tools)": 248,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 83,
+     "tool subject Unknown (Exhausted)": 32
+    }
+   },
+   "L2 + reads through file tools, sed -i through Edit, orchestration tools with a subject": {
+    "asks": 556,
+    "asks_orchestrator_own_calls": 180,
+    "rate": {
+     "n_blocks": 7,
+     "median": 74.0,
+     "p90_nearest_rank": 105.1,
+     "max": 105.1,
+     "aggregate": 75.3
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 25.2,
+     "p90_nearest_rank": 39.9,
+     "max": 39.9,
+     "aggregate": 24.4
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "shell syntax ($VAR, $(…), loops, !, assignments)": 83,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L3 + shell syntax rewritten as literal calls": {
+    "asks": 473,
+    "asks_orchestrator_own_calls": 141,
+    "rate": {
+     "n_blocks": 7,
+     "median": 67.4,
+     "p90_nearest_rank": 87.4,
+     "max": 87.4,
+     "aggregate": 64.0
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 14.4,
+     "p90_nearest_rank": 33.3,
+     "max": 33.3,
+     "aggregate": 19.1
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 169,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L4 (D-224) + thread rules naming the programs cover Unread (program), except `cargo fmt`": {
+    "asks": 330,
+    "asks_orchestrator_own_calls": 107,
+    "rate": {
+     "n_blocks": 7,
+     "median": 47.3,
+     "p90_nearest_rank": 63.3,
+     "max": 63.3,
+     "aggregate": 44.7
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 22.2,
+     "max": 22.2,
+     "aggregate": 14.5
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L5 (D-224) + inline scripts written to a fixed, rule-pinned script file and run as a program": {
+    "asks": 181,
+    "asks_orchestrator_own_calls": 55,
+    "rate": {
+     "n_blocks": 7,
+     "median": 25.1,
+     "p90_nearest_rank": 43.8,
+     "max": 43.8,
+     "aggregate": 24.5
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 3.7,
+     "p90_nearest_rank": 14.8,
+     "max": 14.8,
+     "aggregate": 7.4
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "L6 bound (D-224): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
+    "asks": 91,
+    "asks_orchestrator_own_calls": 33,
+    "rate": {
+     "n_blocks": 7,
+     "median": 10.1,
+     "p90_nearest_rank": 22.1,
+     "max": 22.1,
+     "aggregate": 12.3
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 1.7,
+     "p90_nearest_rank": 10.4,
+     "max": 10.4,
+     "aggregate": 4.5
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 9,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 26,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C1 (unchanged D-223) L3 + builds, tests, lints and verify scripts run as Atrium Checks": {
+    "asks": 336,
+    "asks_orchestrator_own_calls": 118,
+    "rate": {
+     "n_blocks": 7,
+     "median": 54.2,
+     "p90_nearest_rank": 63.1,
+     "max": 63.1,
+     "aggregate": 45.5
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 26.6,
+     "max": 26.6,
+     "aggregate": 16.0
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 99,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C2 bound (unchanged D-223): C1 + remaining `cd` lines split into cd-free calls that L1-L3/C1 allow": {
+    "asks": 271,
+    "asks_orchestrator_own_calls": 107,
+    "rate": {
+     "n_blocks": 7,
+     "median": 38.6,
+     "p90_nearest_rank": 55.3,
+     "max": 55.3,
+     "aggregate": 36.7
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 11.7,
+     "p90_nearest_rank": 23.7,
+     "max": 23.7,
+     "aggregate": 14.5
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 34,
+     "Exhausted (budget): inline script": 51,
+     "Exhausted (budget): other": 3,
+     "Exhausted (budget): program with a long here-document": 35,
+     "inline script (heredoc, -c, awk, jq)": 63,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   },
+   "C3 bound (unchanged D-223): C2 + no inline scripts at all (the work done with file tools and literal commands instead)": {
+    "asks": 104,
+    "asks_orchestrator_own_calls": 45,
+    "rate": {
+     "n_blocks": 7,
+     "median": 12.1,
+     "p90_nearest_rank": 23.2,
+     "max": 23.2,
+     "aggregate": 14.1
+    },
+    "rate_orchestrator_own_calls": {
+     "n_blocks": 7,
+     "median": 1.7,
+     "p90_nearest_rank": 14.8,
+     "max": 14.8,
+     "aggregate": 6.1
+    },
+    "remaining_by_cause": {
+     "D-218 (`cd` not leading: not removed by L1)": 16,
+     "Exhausted (budget): other": 3,
+     "other": 52,
+     "program (build, test, script file)": 32,
+     "tool subject Unknown (Exhausted)": 1
+    }
+   }
+  }
+ },
+ "checks_alternative": {
+  "assumption": "C1/C2: a line whose programs are all build/test/lint tools (cargo, pnpm, npm, make, just) or repo verify scripts runs as an Atrium Check started from the App, so it never reaches the gate; each such line is one check run a person starts",
+  "lines_moved_c1": 137,
+  "lines_moved_c2": 179,
+  "check_runs_per_active_hour_c2": {
+   "n_blocks": 7,
+   "median": 21.8,
+   "p90_nearest_rank": 43.8,
+   "max": 43.8,
+   "aggregate": 24.2
+  }
+ },
+ "acceptance": {
+  "setting": "S1 Trusted + D-218 + D-223",
+  "max_rate": 20.0,
+  "median": 148.5,
+  "status": "fail"
+ }
+}
