@@ -18,3 +18,9 @@
 - The new field makes the new daemon tests fail to compile on 294eb04; the "failing first" run was done on the branch with the field added and the filter not yet wired.
 - A writable but huge unit folder is dropped from protection (logged); the review asked for it to be bounded, and it can't be listed within the gate's budget.
 - A Cargo.toml feature line was edited with `sed -i` (not test data).
+
+## Round 1b (supersedes the "dropped" notes above)
+- Only folders the user can't write are dropped. A writable unit folder is never left out: the first 16 that fit the 4096-entry listing budget are protected by name (7 names); every other writable one (padded, or past 16) is protected as a tree (`UnitDir::Tree`), so the gate lists only its parent and nothing in it is writable. The exact-name-only route isn't available: the gate always lists a protected path's folder, so the tree is the listing-free form (coarser: no unit at all can be written there).
+- Limit: a writable folder that is missing, under a huge existing ancestor, still gets the gate's capped-listing gap (the ancestor is what is listed); it stays protected.
+- Tests: `a_padded_writable_unit_folder_keeps_its_protection` (5000 entries), `twenty_writable_unit_folders_all_keep_their_protection`, and the 17 000 test now also asserts the big folder's names; all three failed on round 1's code. The lib test covers the Tree/Names split.
+- Cargo.toml: the line is `rustix = { version = "1", features = ["fs", "process"] }`, as intended.

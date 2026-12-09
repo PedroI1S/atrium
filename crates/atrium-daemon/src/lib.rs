@@ -829,7 +829,7 @@ fn protected_paths(
     xdg_config_home: Option<&OsStr>,
     xdg_data_home: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
-    extra_unit_dirs: &[PathBuf],
+    extra_unit_dirs: &[UnitDir],
 ) -> Vec<PathBuf> {
     let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
     // Where this environment's install puts the service files, and on Linux
@@ -884,7 +884,7 @@ fn systemd_user_paths(
     xdg_config_home: Option<&OsStr>,
     xdg_data_home: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
-    extra_unit_dirs: &[PathBuf],
+    extra_unit_dirs: &[UnitDir],
 ) -> Vec<PathBuf> {
     if !cfg!(target_os = "linux") {
         return Vec::new();
@@ -925,10 +925,15 @@ fn systemd_user_paths(
     // The user manager's own search path, which its environment may make
     // differ from the daemon's: protect every entry (root-owned ones cost
     // nothing).
-    unit_dirs.extend(extra_unit_dirs.iter().cloned());
+    let mut out = Vec::new();
+    for extra in extra_unit_dirs {
+        match extra {
+            UnitDir::Names(dir) => unit_dirs.push(dir.clone()),
+            UnitDir::Tree(dir) => out.push(dir.clone()),
+        }
+    }
     // In each: the unit, its drop-ins, the type-wide drop-ins merged into
     // every service, its dependency folders and the link that enables it.
-    let mut out = Vec::new();
     for dir in unit_dirs {
         for rel in [
             "atriumd.service",
@@ -1002,19 +1007,35 @@ fn user_can_write(folder: &Path) -> bool {
     }
 }
 
-/// The most unit folders kept beyond the fixed user ones.
+/// The most unit folders protected by name beyond the fixed user ones.
 const UNIT_DIRS_MAX: usize = 16;
 
+/// A unit folder the user manager or `XDG_*_DIRS` reports, as protected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnitDir {
+    /// The unit, its drop-ins and the rest, by name. The gate lists the
+    /// folder to find their spellings.
+    Names(PathBuf),
+    /// The folder itself, as a tree (M1-64 round 1b). For a writable folder
+    /// whose listing doesn't fit the gate's budget: the gate lists only its
+    /// parent, so nothing in it is listed, and nothing in it can be written.
+    Tree(PathBuf),
+}
+
 /// Bounds the unit folders the user manager and `XDG_*_DIRS` report so that
-/// they can't use the gate's listing budget up (M1 gate round 3, finding 8):
-/// folders the daemon's user can't write are dropped (an agent running as
-/// the user can't plant a unit there, and the gate would list them on every
-/// call, failing on a `0700 root` one), and so are the folders past
-/// [`UNIT_DIRS_MAX`] or whose listing would take the total past
-/// [`APP_FOLDER_MAX_ENTRIES`] (the folder that is listed for a missing one
-/// is its deepest existing ancestor). The fixed user places are not touched.
-fn bound_unit_dirs(dirs: Vec<PathBuf>, writable: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+/// they can't use the gate's listing budget up (M1 gate round 3, finding 8).
+/// Only the folders the daemon's user can't write are dropped: an agent
+/// running as the user can't plant a unit there, and the gate would list them
+/// on every call, failing on a `0700 root` one. A writable folder is never
+/// dropped (an agent could pad it, or add folders, to get its name left
+/// out): the first [`UNIT_DIRS_MAX`] whose listing keeps the total within
+/// [`APP_FOLDER_MAX_ENTRIES`] are protected by name, and the others as
+/// trees, which needs no listing of their own (the folder that is listed
+/// for a missing one is its deepest existing ancestor). The fixed user
+/// places are not touched.
+fn bound_unit_dirs(dirs: Vec<PathBuf>, writable: &dyn Fn(&Path) -> bool) -> Vec<UnitDir> {
     let mut kept = Vec::new();
+    let mut named = 0usize;
     let mut spent = 0usize;
     for dir in dirs {
         if !writable(&dir) {
@@ -1032,15 +1053,17 @@ fn bound_unit_dirs(dirs: Vec<PathBuf>, writable: &dyn Fn(&Path) -> bool) -> Vec<
             Ok(entries) => entries.take(remaining + 1).count(),
             Err(_) => remaining + 1,
         };
-        if kept.len() >= UNIT_DIRS_MAX || cost > remaining {
+        if named >= UNIT_DIRS_MAX || cost > remaining {
             eprintln!(
-                "atriumd: the unit folder {} is left out of the protected paths (too many folders or entries)",
+                "atriumd: the unit folder {} is protected as a whole (too many folders or entries to list)",
                 dir.display()
             );
+            kept.push(UnitDir::Tree(dir));
             continue;
         }
+        named += 1;
         spent += cost;
-        kept.push(dir);
+        kept.push(UnitDir::Names(dir));
     }
     kept
 }
@@ -1577,7 +1600,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn unit_folders_are_bounded_by_writability_size_and_count() {
-        use super::{APP_FOLDER_MAX_ENTRIES, UNIT_DIRS_MAX, bound_unit_dirs, user_can_write};
+        use super::{
+            APP_FOLDER_MAX_ENTRIES, UNIT_DIRS_MAX, UnitDir, bound_unit_dirs, user_can_write,
+        };
         let folder = tempfile::tempdir().expect("tempdir");
         assert!(user_can_write(&folder.path().join("missing/deeper")));
         if rustix::process::geteuid().is_root() {
@@ -1601,11 +1626,26 @@ mod tests {
             ],
             &user_can_write,
         );
-        assert_eq!(kept, vec![small.clone()]);
+        // Only the unwritable one is dropped; a writable one past the budget
+        // is protected as a tree, never left out.
+        assert_eq!(
+            kept,
+            vec![
+                UnitDir::Tree(big.clone()),
+                UnitDir::Tree(big.join("missing")),
+                UnitDir::Names(small.clone()),
+            ]
+        );
         let many: Vec<PathBuf> = (0..UNIT_DIRS_MAX + 5)
             .map(|k| folder.path().join(format!("none{k}")))
             .collect();
-        assert_eq!(bound_unit_dirs(many, &|_: &Path| true).len(), UNIT_DIRS_MAX);
+        let kept = bound_unit_dirs(many, &|_: &Path| true);
+        assert_eq!(kept.len(), UNIT_DIRS_MAX + 5);
+        let trees = kept
+            .iter()
+            .filter(|d| matches!(d, UnitDir::Tree(_)))
+            .count();
+        assert_eq!(trees, 5);
     }
 
     /// The bounded count behind the missing-app rule (review round 1,

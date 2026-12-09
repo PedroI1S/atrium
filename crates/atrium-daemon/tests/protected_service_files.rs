@@ -824,6 +824,85 @@ async fn a_huge_unit_folder_does_not_exhaust_the_listing_budget() {
         }
         let path = text(&root.join("small/systemd/user/atriumd.service.d/override.conf"));
         assert_self_denied(&script, &writes(&path, &path), "small writable folder").await;
+        // A writable folder is never left out, however large (round 1b).
+        for rel in [
+            "big/systemd/user/atriumd.service",
+            "big/systemd/user/atriumd.service.d/override.conf",
+            "big/systemd/user/service.d/override.conf",
+        ] {
+            let path = text(&root.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), rel).await;
+        }
         rig.stop(true).await;
     }
+}
+
+/// M1-64 round 1b: an agent can pad a writable unit folder past the listing
+/// bound, and it must not get its name left out: `atriumd.service` stays
+/// HardDeny there, and ordinary writes stay allowed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_padded_writable_unit_folder_keeps_its_protection() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let root = rig.folder.path().to_owned();
+    let padded = root.join("padded/systemd/user");
+    std::fs::create_dir_all(&padded).expect("padded");
+    for k in 0..5000 {
+        std::fs::File::create(padded.join(format!("p{k:04}.service"))).expect("a unit");
+    }
+    let answer = format!("{}/padded/systemd/user\n", root.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+        options.unit_dir_writable = Some(std::sync::Arc::new(|_: &Path| true));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    for rel in [
+        "atriumd.service",
+        "atriumd.service.d/override.conf",
+        "service.d/override.conf",
+    ] {
+        let path = text(&padded.join(rel));
+        assert_self_denied(&script, &writes(&path, &path), rel).await;
+    }
+    rig.stop(true).await;
+}
+
+/// M1-64 round 1b: twenty writable unit folders (past the count that is
+/// protected by name) all keep their protection.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn twenty_writable_unit_folders_all_keep_their_protection() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let root = rig.folder.path().to_owned();
+    let mut answer = String::new();
+    for k in 0..20 {
+        std::fs::create_dir_all(root.join(format!("d{k}/systemd/user"))).expect("folder");
+        answer.push_str(&format!("{}/d{k}/systemd/user\n", root.display()));
+    }
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+        options.unit_dir_writable = Some(std::sync::Arc::new(|_: &Path| true));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    for k in 0..20 {
+        for rel in ["atriumd.service", "atriumd.service.d/override.conf"] {
+            let path = text(&root.join(format!("d{k}/systemd/user/{rel}")));
+            assert_self_denied(&script, &writes(&path, &path), &path).await;
+        }
+    }
+    rig.stop(true).await;
 }
