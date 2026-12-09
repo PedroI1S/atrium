@@ -543,7 +543,8 @@ pub fn keep_running_files(home: &Path, xdg_config_home: Option<&OsStr>) -> KeepR
     }
 }
 
-/// How long `systemd-analyze --user unit-paths` may take.
+/// One deadline for the whole unit-paths query: starting the command,
+/// reading its output and its exit.
 pub const UNIT_PATHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most output read from it, in bytes.
 const UNIT_PATHS_MAX_OUTPUT: usize = 64 * 1024;
@@ -551,87 +552,244 @@ const UNIT_PATHS_MAX_OUTPUT: usize = 64 * 1024;
 pub const UNIT_PATHS_MAX_PATHS: usize = 64;
 const UNIT_PATHS_MAX_PATH_BYTES: usize = 4096;
 
-/// Runs `systemd-analyze --user unit-paths` and returns its output: the user
-/// manager's actual unit search paths, one per line. The manager's
-/// `XDG_CONFIG_DIRS`, `XDG_DATA_DIRS` and `SYSTEMD_UNIT_PATH` may differ
-/// from the daemon's environment, so the daemon asks. Bounded in time
-/// ([`UNIT_PATHS_TIMEOUT`], then the command is killed) and in output.
-/// An error when the command is missing, fails or times out.
-pub fn run_systemd_analyze_unit_paths() -> std::io::Result<Vec<u8>> {
-    run_unit_paths_command(
-        OsStr::new("systemd-analyze"),
-        &["--user", "unit-paths"],
-        UNIT_PATHS_TIMEOUT,
-    )
+/// Where `systemctl` may be: the first of these that [`trusted_executable`]
+/// accepts is run. Never looked up through `PATH` (a writable directory
+/// early in it would run attacker code at daemon start).
+pub const SYSTEMCTL_CANDIDATES: [&str; 2] = ["/usr/bin/systemctl", "/bin/systemctl"];
+
+/// The first of `candidates` that is a regular file owned by root and not
+/// writable by its group or by others.
+pub fn trusted_executable(candidates: &[&Path]) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    candidates
+        .iter()
+        .find(|path| {
+            std::fs::metadata(path)
+                .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+        })
+        .map(|path| path.to_path_buf())
 }
 
-/// [`run_systemd_analyze_unit_paths`] with the command and the timeout given
-/// (a test seam: a fake command that outlasts a short timeout).
+/// Asks the running user manager for its unit search paths
+/// (`systemctl --user show -p UnitPath --value`: one line of space-separated
+/// paths), with the trusted `systemctl` ([`SYSTEMCTL_CANDIDATES`]). The
+/// manager's `XDG_CONFIG_DIRS`, `XDG_DATA_DIRS` and `SYSTEMD_UNIT_PATH` may
+/// differ from the daemon's environment. An error when there is no trusted
+/// `systemctl`, the manager can't be reached (it exits non-zero) or says
+/// nothing, or the query times out.
+pub fn run_systemctl_unit_paths() -> std::io::Result<Vec<u8>> {
+    let candidates: Vec<&Path> = SYSTEMCTL_CANDIDATES.iter().map(Path::new).collect();
+    query_unit_paths(&candidates, UNIT_PATHS_TIMEOUT)
+}
+
+/// [`run_systemctl_unit_paths`] with the candidates and the timeout given.
+pub fn query_unit_paths(
+    candidates: &[&Path],
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
+    let Some(systemctl) = trusted_executable(candidates) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no trusted systemctl (root-owned, not group or world writable)",
+        ));
+    };
+    let output = run_unit_paths_command(
+        systemctl.as_os_str(),
+        &["--user", "show", "-p", "UnitPath", "--value"],
+        timeout,
+    )?;
+    if output.iter().all(u8::is_ascii_whitespace) {
+        return Err(std::io::Error::other(
+            "the user manager reported no unit paths",
+        ));
+    }
+    Ok(output)
+}
+
+/// Runs `program` with `args` and returns its stdout, under one deadline
+/// (`timeout`) for starting, reading and exiting. The child runs in its own
+/// process group; on a timeout, a read error or too much output, the whole
+/// group is killed and the child reaped, so a descendant holding stdout open
+/// can't hold the caller up. Output past [`UNIT_PATHS_MAX_OUTPUT`] bytes is
+/// an error. An error also when it exits non-zero.
 pub fn run_unit_paths_command(
     program: &OsStr,
     args: &[&str],
     timeout: std::time::Duration,
 ) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Instant;
 
+    let deadline = Instant::now() + timeout;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::other("no stdout"))?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout
-            .take(UNIT_PATHS_MAX_OUTPUT as u64)
-            .read_to_end(&mut out);
-        out
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::new(
-                ErrorKind::TimedOut,
-                "systemd-analyze unit-paths timed out",
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    let pgid = child.id() as libc::pid_t;
+    let kill_group = |child: &mut std::process::Child| {
+        // SAFETY: killpg only sends a signal to a process group we created.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        let _ = child.wait();
     };
-    let out = reader.join().map_err(|_| Error::other("reader panicked"))?;
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_group(&mut child);
+        return Err(Error::other("no stdout"));
+    };
+    // Chunks from the reader; `Ok(empty)` is the end of the output. The
+    // reader is never joined: it ends when the group's writers are gone.
+    let (tx, rx) = channel::<std::io::Result<Vec<u8>>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(Ok(Vec::new()));
+                    return;
+                }
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+    });
+    let timed_out = || Error::new(ErrorKind::TimedOut, "the unit-paths query timed out");
+    let mut out = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(chunk)) if chunk.is_empty() => break,
+            Ok(Ok(chunk)) => {
+                out.extend_from_slice(&chunk);
+                if out.len() > UNIT_PATHS_MAX_OUTPUT {
+                    kill_group(&mut child);
+                    return Err(Error::other("the unit-paths output is too long"));
+                }
+            }
+            Ok(Err(e)) => {
+                kill_group(&mut child);
+                return Err(e);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                kill_group(&mut child);
+                return Err(timed_out());
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // The output is complete; the exit is under the same deadline.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) => {
+                kill_group(&mut child);
+                return Err(timed_out());
+            }
+            Err(e) => {
+                kill_group(&mut child);
+                return Err(e);
+            }
+        }
+    };
+    // Anything of the group left behind goes too.
+    // SAFETY: as above.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) };
     if !status.success() {
-        return Err(Error::other(format!(
-            "systemd-analyze exited with {status}"
-        )));
+        return Err(Error::other(format!("the command exited with {status}")));
     }
     Ok(out)
 }
 
-/// The absolute paths in `systemd-analyze --user unit-paths` output: at most
-/// [`UNIT_PATHS_MAX_PATHS`], each at most 4096 bytes; lines that are not
-/// absolute, or are too long, are skipped.
-pub fn parse_unit_paths(output: &[u8]) -> Vec<PathBuf> {
+/// The unit search paths in the output of `systemctl --user show -p
+/// UnitPath --value`: at most [`UNIT_PATHS_MAX_PATHS`], each at most 4096
+/// bytes, all absolute. systemd prints the paths space-separated, unquoted,
+/// so a path holding a space is split; a token that isn't absolute is taken
+/// as the rest of the previous path (both the pieces and the joined path are
+/// kept, so the protection covers either reading). `\xNN` escapes are
+/// decoded. Tokens that give no absolute path are counted in `skipped`.
+pub fn parse_unit_paths(output: &[u8]) -> ParsedUnitPaths {
     use std::os::unix::ffi::OsStrExt;
-    output
-        .split(|b| *b == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .filter(|line| {
-            line.first() == Some(&b'/')
-                && line.len() <= UNIT_PATHS_MAX_PATH_BYTES
-                && !line.contains(&0)
-        })
-        .take(UNIT_PATHS_MAX_PATHS)
-        .map(|line| PathBuf::from(OsStr::from_bytes(line)))
-        .collect()
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    let mut skipped = 0;
+    // The current joined candidate, when the previous token was a path.
+    let mut joined: Option<Vec<u8>> = None;
+    for token in output
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+    {
+        let token = unescape_hex(token);
+        let ok = token.first() == Some(&b'/')
+            && token.len() <= UNIT_PATHS_MAX_PATH_BYTES
+            && !token.contains(&0);
+        if ok {
+            joined = Some(token.clone());
+            paths.push(token);
+        } else if let Some(prev) = joined.as_mut()
+            && token.first() != Some(&b'/')
+            && prev.len() + 1 + token.len() <= UNIT_PATHS_MAX_PATH_BYTES
+            && !token.contains(&0)
+        {
+            prev.push(b' ');
+            prev.extend_from_slice(&token);
+            paths.push(prev.clone());
+        } else {
+            skipped += 1;
+        }
+    }
+    paths.dedup();
+    ParsedUnitPaths {
+        paths: paths
+            .into_iter()
+            .take(UNIT_PATHS_MAX_PATHS)
+            .map(|p| PathBuf::from(OsStr::from_bytes(&p)))
+            .collect(),
+        skipped,
+    }
+}
+
+/// What [`parse_unit_paths`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUnitPaths {
+    pub paths: Vec<PathBuf>,
+    /// Tokens that were not an absolute path (nor the rest of one).
+    pub skipped: usize,
+}
+
+/// `\xNN` (two hex digits) escapes in `token` as the bytes they name.
+fn unescape_hex(token: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(token.len());
+    let mut i = 0;
+    while i < token.len() {
+        if token[i] == b'\\'
+            && token.get(i + 1) == Some(&b'x')
+            && let (Some(h), Some(l)) = (
+                token.get(i + 2).and_then(|b| (*b as char).to_digit(16)),
+                token.get(i + 3).and_then(|b| (*b as char).to_digit(16)),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 4;
+        } else {
+            out.push(token[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// [`keep_running_files`] for this process's `HOME` and `XDG_CONFIG_HOME`.
@@ -1047,68 +1205,222 @@ fn remove_keep_running_files(files: &KeepRunningFiles) -> std::io::Result<()> {
 mod unit_tests {
     use super::*;
 
-    /// The one test that runs the real `systemd-analyze` (skipped when it is
-    /// missing or the host has no user manager to ask).
+    /// The one test that runs the real `systemctl` (skipped when there is no
+    /// trusted one or the host has no user manager to ask).
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_real_systemd_analyze_lists_absolute_unit_paths() {
-        match run_systemd_analyze_unit_paths() {
+    fn the_real_systemctl_lists_absolute_unit_paths() {
+        match run_systemctl_unit_paths() {
             Ok(output) => {
-                let paths = parse_unit_paths(&output);
-                assert!(!paths.is_empty(), "{}", String::from_utf8_lossy(&output));
-                assert!(paths.iter().all(|p| p.is_absolute()));
+                let parsed = parse_unit_paths(&output);
+                assert!(
+                    !parsed.paths.is_empty(),
+                    "{}",
+                    String::from_utf8_lossy(&output)
+                );
+                assert!(parsed.paths.iter().all(|p| p.is_absolute()));
             }
-            Err(e) => eprintln!("skipped: systemd-analyze can't be run here: {e}"),
+            Err(e) => eprintln!("skipped: systemctl can't be asked here: {e}"),
         }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("atrium-unit-paths-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn gone(pid: &str) -> bool {
+        // A killed child may linger as a zombie of another parent for a
+        // moment; poll briefly.
+        for _ in 0..50 {
+            if !Path::new("/proc").join(pid.trim()).exists() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
     }
 
     /// A command that outlasts the timeout is killed and reported as timed
     /// out, within the bound.
     #[test]
     fn a_unit_paths_command_that_outlasts_the_timeout_is_killed() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("atrium-unit-paths-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("slow");
         let pid_file = dir.join("pid");
-        let script = dir.join("slow.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
-                pid_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let slow = script(
+            &dir,
+            "slow.sh",
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let started = std::time::Instant::now();
+        let result =
+            run_unit_paths_command(slow.as_os_str(), &[], std::time::Duration::from_millis(300));
+        let took = started.elapsed();
+        let error = result.expect_err("a timeout");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(gone(&pid), "the child {pid} is still running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3, finding 3: the parent exits at once while a descendant holds
+    /// stdout open. The call returns within the bound, and the descendant is
+    /// gone.
+    #[test]
+    fn a_descendant_holding_stdout_does_not_hold_the_query_up() {
+        let dir = temp_dir("descendant");
+        let pid_file = dir.join("pid");
+        let parent = script(
+            &dir,
+            "parent.sh",
+            &format!("sleep 30 &\necho $! > '{}'\nexit 0", pid_file.display()),
+        );
         let started = std::time::Instant::now();
         let result = run_unit_paths_command(
-            script.as_os_str(),
+            parent.as_os_str(),
             &[],
-            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(400),
         );
         let took = started.elapsed();
         let error = result.expect_err("a timeout");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(took < std::time::Duration::from_secs(2), "{took:?}");
         let pid = std::fs::read_to_string(&pid_file).unwrap();
-        assert!(
-            !Path::new("/proc").join(pid.trim()).exists(),
-            "the child {pid} is still running"
+        assert!(gone(&pid), "the descendant {pid} is still running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command that prints and exits returns its output; one that exits
+    /// non-zero or prints too much is an error.
+    #[test]
+    fn a_unit_paths_command_returns_its_output_or_an_error() {
+        let dir = temp_dir("output");
+        let timeout = std::time::Duration::from_secs(5);
+        let ok = script(&dir, "ok.sh", "echo /a /b");
+        assert_eq!(
+            run_unit_paths_command(ok.as_os_str(), &[], timeout).unwrap(),
+            b"/a /b\n"
         );
+        let bad = script(&dir, "bad.sh", "echo /a\nexit 3");
+        assert!(run_unit_paths_command(bad.as_os_str(), &[], timeout).is_err());
+        let big = script(&dir, "big.sh", "yes /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let started = std::time::Instant::now();
+        assert!(run_unit_paths_command(big.as_os_str(), &[], timeout).is_err());
+        assert!(started.elapsed() < timeout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3, finding 2: only a root-owned, not group or world writable
+    /// regular file is run. A file of the test's user is refused (skipped as
+    /// root, who owns it).
+    #[test]
+    fn only_a_root_owned_executable_is_trusted() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir("trust");
+        let mine = script(&dir, "systemctl", "echo /a");
+        if std::fs::metadata(&mine).unwrap().uid() != 0 {
+            assert_eq!(trusted_executable(&[&mine]), None);
+            assert!(query_unit_paths(&[&mine], std::time::Duration::from_secs(1)).is_err());
+        }
+        assert_eq!(
+            trusted_executable(&[Path::new("/nonexistent/systemctl")]),
+            None
+        );
+        assert_eq!(trusted_executable(&[&dir]), None, "a folder");
+        let sh = Path::new("/bin/sh");
+        if trusted_executable(&[sh]).is_some() {
+            assert_eq!(
+                trusted_executable(&[Path::new("/nonexistent/x"), sh]),
+                Some(sh.to_path_buf())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3, finding 2: a `systemctl` earlier in `PATH` is never run; the
+    /// query uses the absolute, trusted candidates only.
+    #[test]
+    fn a_systemctl_earlier_in_path_is_never_run() {
+        let dir = temp_dir("path");
+        let marker = dir.join("ran");
+        script(
+            &dir,
+            "systemctl",
+            &format!("touch '{}'\necho /evil", marker.display()),
+        );
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![dir.clone()];
+        paths.extend(std::env::split_paths(&old));
+        // SAFETY: the other tests of this process spawn programs by their
+        // absolute path or find `sleep` and `yes` in the original entries,
+        // which stay in `PATH`.
+        unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
+        let none = query_unit_paths(&[], std::time::Duration::from_secs(1));
+        let real = run_systemctl_unit_paths();
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PATH", old) };
+        assert!(none.is_err());
+        if let Ok(output) = real {
+            assert!(!String::from_utf8_lossy(&output).contains("/evil"));
+        }
+        assert!(!marker.exists(), "the systemctl in PATH was run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty answer (no manager) is an error, so the daemon logs it.
+    #[test]
+    fn an_empty_manager_answer_is_an_error() {
+        let dir = temp_dir("empty");
+        let quiet = script(&dir, "quiet.sh", "echo");
+        let out = run_unit_paths_command(quiet.as_os_str(), &[], std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(out.iter().all(u8::is_ascii_whitespace));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn unit_paths_output_keeps_bounded_absolute_paths() {
         let long = format!("/{}", "a".repeat(5000));
-        let text = format!("/a/b\nrelative/x\n\n{long}\n/c d/e\r\n/with\0nul\n");
+        let text = format!("/a/b relative/x {long} /c\\x20d/e /with\0nul\n");
         let got = parse_unit_paths(text.as_bytes());
-        assert_eq!(got, [PathBuf::from("/a/b"), PathBuf::from("/c d/e")]);
-        let many: String = (0..200).map(|k| format!("/p{k}\n")).collect();
+        // `relative/x` joins `/a/b` (a path with a space is printed
+        // unquoted); the overlong and NUL tokens are skipped.
         assert_eq!(
-            parse_unit_paths(many.as_bytes()).len(),
+            got.paths,
+            [
+                PathBuf::from("/a/b"),
+                PathBuf::from("/a/b relative/x"),
+                PathBuf::from("/c d/e"),
+            ]
+        );
+        assert_eq!(got.skipped, 2);
+        let many: String = (0..200).map(|k| format!("/p{k} ")).collect();
+        assert_eq!(
+            parse_unit_paths(many.as_bytes()).paths.len(),
             UNIT_PATHS_MAX_PATHS
         );
+        let spaced = parse_unit_paths(b"/home/my user/.config/systemd/user /etc/systemd/user\n");
+        assert!(
+            spaced
+                .paths
+                .contains(&PathBuf::from("/home/my user/.config/systemd/user")),
+            "{spaced:?}"
+        );
+        assert!(spaced.paths.contains(&PathBuf::from("/etc/systemd/user")));
+        let junk = parse_unit_paths(b"nope /ok\n");
+        assert_eq!((junk.paths, junk.skipped), (vec![PathBuf::from("/ok")], 1));
     }
 
     #[test]

@@ -638,7 +638,7 @@ async fn the_user_unit_search_places_stay_rememberable_beside_a_large_daemon_fol
 
 /// M1-61 round 3, finding 1 (Linux): the user manager's search path can
 /// differ from the daemon's environment (its own `XDG_CONFIG_DIRS`,
-/// `SYSTEMD_UNIT_PATH`). The daemon asks `systemd-analyze --user unit-paths`
+/// `SYSTEMD_UNIT_PATH`). The daemon asks `systemctl --user show -p UnitPath --value`
 /// (a fake answer here) and protects every path it reports, with the
 /// daemon's own `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS` entries.
 #[cfg(target_os = "linux")]

@@ -532,7 +532,7 @@ pub struct Options {
     pub xdg_config_dirs: Option<OsString>,
     pub xdg_data_dirs: Option<OsString>,
     /// Asks the user manager for its unit search paths (the output of
-    /// `systemd-analyze --user unit-paths`), at start. [`Options::new`] runs
+    /// `systemctl --user show -p UnitPath --value`), at start. [`Options::new`] runs
     /// the real command on Linux; a test seam, so tests can give paths the
     /// daemon's environment doesn't show. `None` asks nothing.
     #[allow(clippy::type_complexity)]
@@ -566,7 +566,7 @@ impl Options {
             xdg_config_dirs: std::env::var_os("XDG_CONFIG_DIRS"),
             xdg_data_dirs: std::env::var_os("XDG_DATA_DIRS"),
             unit_paths_runner: cfg!(target_os = "linux").then(|| {
-                Arc::new(atrium_host::lifecycle::run_systemd_analyze_unit_paths)
+                Arc::new(atrium_host::lifecycle::run_systemctl_unit_paths)
                     as Arc<dyn Fn() -> io::Result<Vec<u8>> + Send + Sync>
             }),
         }
@@ -935,8 +935,8 @@ fn systemd_user_paths(
 }
 
 /// The unit folders to protect beyond the fixed ones: every absolute path
-/// the user manager reports (`manager_output` is `systemd-analyze --user
-/// unit-paths`; empty when it couldn't be asked), and `systemd/user` under
+/// the user manager reports (`manager_output` is `systemctl --user show -p UnitPath --value`;
+/// empty when it couldn't be asked), and `systemd/user` under
 /// each `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS` entry of the daemon's own
 /// environment (their defaults when unset).
 fn extra_unit_dirs(
@@ -944,7 +944,14 @@ fn extra_unit_dirs(
     xdg_config_dirs: Option<&OsStr>,
     xdg_data_dirs: Option<&OsStr>,
 ) -> Vec<PathBuf> {
-    let mut out = atrium_host::lifecycle::parse_unit_paths(manager_output);
+    let parsed = atrium_host::lifecycle::parse_unit_paths(manager_output);
+    if parsed.skipped > 0 {
+        eprintln!(
+            "atriumd: {} token(s) of the user manager's unit paths are not absolute paths and were skipped",
+            parsed.skipped
+        );
+    }
+    let mut out = parsed.paths;
     let defaults = |value: Option<&OsStr>, default: &'static str| -> Vec<PathBuf> {
         let value = value
             .filter(|v| !v.is_empty())
