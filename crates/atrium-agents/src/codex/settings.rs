@@ -499,12 +499,22 @@ fn inspect_rules_dir(out: &mut Inspection, dir: &Path, env: &[(String, String)])
             return;
         }
     };
+    rules_from_entries(out, dir, entries.map(|e| e.map(|e| e.path())), env);
+}
+
+/// The `.rules` files among `entries` of `dir`; an entry that is an error
+/// fails closed.
+fn rules_from_entries(
+    out: &mut Inspection,
+    dir: &Path,
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+    env: &[(String, String)],
+) {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut failed = false;
     for entry in entries {
         match entry {
-            Ok(e) => {
-                let p = e.path();
+            Ok(p) => {
                 if p.extension().and_then(|s| s.to_str()) == Some("rules") {
                     paths.push(p);
                 }
@@ -558,15 +568,25 @@ fn inspect_plugins_dir(out: &mut Inspection, dir: &Path, env: &[(String, String)
             return;
         }
     };
+    plugins_from_entries(out, dir, entries.map(|e| e.map(|e| e.path())), env);
+}
+
+/// The plugins among `entries` of `dir`; an entry that is an error fails
+/// closed.
+fn plugins_from_entries(
+    out: &mut Inspection,
+    dir: &Path,
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+    env: &[(String, String)],
+) {
     let mut subdirs = Vec::new();
     let mut has_files = false;
     let mut failed = false;
     for entry in entries {
-        let Ok(entry) = entry else {
+        let Ok(path) = entry else {
             failed = true;
             continue;
         };
-        let path = entry.path();
         if path.is_dir() {
             subdirs.push(path);
         } else if path.is_file() {
@@ -1430,6 +1450,34 @@ mod tests {
         }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder entry that can't be listed fails closed: a rules folder
+    /// gets `exec_rules`, a plugins folder `ExternalHooks`.
+    #[test]
+    fn a_folder_entry_that_errors_fails_closed() {
+        let err = || Err(std::io::Error::from(ErrorKind::PermissionDenied));
+        let dir = Path::new("/x/.codex/rules");
+        let mut out = Inspection::default();
+        rules_from_entries(&mut out, dir, std::iter::once(err()), &[]);
+        assert!(out.exec_rules);
+        assert_eq!(out.sources.len(), 1);
+
+        let mut out = Inspection::default();
+        plugins_from_entries(
+            &mut out,
+            Path::new("/x/.codex/plugins"),
+            std::iter::once(err()),
+            &[],
+        );
+        assert!(out.external_hooks(), "{:?}", out.reasons);
+        assert_eq!(out.sources.len(), 1);
+
+        // Readable entries alone change nothing.
+        let mut out = Inspection::default();
+        rules_from_entries(&mut out, dir, std::iter::empty(), &[]);
+        plugins_from_entries(&mut out, dir, std::iter::empty(), &[]);
+        assert!(!out.exec_rules && !out.external_hooks());
     }
 
     /// A Home thread (cwd = home, the user folder is `<home>/.codex`) reads

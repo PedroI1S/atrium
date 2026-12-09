@@ -16,3 +16,8 @@
 
 ## Run
 `env CARGO_TARGET_DIR=/home/rodrigo/.t61 cargo test -p atrium-daemon -p atrium-host -p atrium-agents`
+
+## Round 2 (coordinator's gaps)
+- **Tests fail without the fix (verified):** with `883f5da`'s non-test `settings.rs` plus the new tests, `an_unreadable_plugin_hooks_file_downgrades`, `project_layers_rules_and_plugins_are_inspected` and `rules_and_plugins_are_read_once_for_a_home_thread` FAILED (15 passed, 3 failed). With `systemd_user_paths` disabled (fields kept), the 3 new `protected_service_files` tests FAILED (11 passed, 3 failed). Both restored afterwards.
+- **Per-entry error:** entry handling split into `rules_from_entries` / `plugins_from_entries` over `io::Result<PathBuf>` items; `a_folder_entry_that_errors_fails_closed` feeds them an `Err`. It can't run on the old code (the seam is new), so it has no before-failure.
+- `cargo test -p atrium-agents` (whole crate): all pass. clippy, fmt clean.
