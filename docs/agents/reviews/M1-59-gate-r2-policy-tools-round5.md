@@ -1,0 +1,33 @@
+<!-- Reviewer: Gemini 4 Neon (xhigh) via agy, read-only. Round 5 = agent/opus/M1-59-gate-r2-policy-tools e270ae0..dd56c5d. 2026-12-09. -->
+
+# M1-59 review, round 5 (Neon)
+
+## Verdict
+
+**approve.** Commit `dd56c5d` cleanly fixes round 4's sole minor finding by changing `--list-cmds` in `GIT_GLOBAL_OPTIONS` from `Required` (`lv`) to `Optional` (`lo`), matching `git.c::handle_options` (`skip_prefix(cmd, "--list-cmds=", &cmd)` never takes the next word) and restoring `883f5da`'s `HardDeny("force-push-protected")` on `git --list-cmds push …` across all settings. Auditing every remaining entry in `GIT_GLOBAL_OPTIONS` against `git.c::handle_options` confirms no other global option has wrong arity, the change introduces no regressions (including `=`-value path resolution via `literal_kv`, base-dir/diff/output handling, and `883f5da` `HardDeny` parity), and all prior round 3/4 fixes, gate findings, and merged M1-60 behaviors remain intact and green under the test suite.
+
+## Findings
+
+None.
+
+## Round 4 findings
+
+- **Finding 1 (`GIT_GLOBAL_OPTIONS` `--list-cmds` arity and `883f5da` `force-push-protected` regression):** **Fixed** — `--list-cmds` is now `lo("list-cmds", Tx)` ([tools.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/tools.rs#L3461-L3464)), so `options::read_token` ([options.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/v4/tools/options.rs#L160-L166)) never pushes a pending next-word value for bare `--list-cmds`, leaving `push` as `git_sub` for `dev::deny::force_push` ([deny.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/v4/evaluate/dev/deny.rs#L2710-L2725)). Verified by running `r5_1_git_list_cmds_takes_no_next_word` ([m1_gate_r2_tools.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/tests/m1_gate_r2_tools.rs#L1701-L1716)), which passes all 3 round 4 cases (`git --list-cmds push origin +main`, `git --list-cmds push --force origin main`, `git --list-cmds push -f origin main`) across all 4 settings.
+
+## Gate findings
+
+- **Finding 1 (`git diff --no-index` / outside repo):** **Fixed** — `f1_*`, `r2_1_*`, and `r3_4_*` pass; bare `--list-cmds` before `diff` no longer swallows the subcommand.
+- **Finding 2 (attached short path-valued options without `=`):** **Fixed** — `f2_*`, `r2_4_*`, `r2_5_*`, `r3_2_*`, `r3_5_*`, `r3_6_*`, `r3_7_*`, and `r4_1_*` pass; `OptValue::Text` on `lo("list-cmds", Tx)` leaves `exact` as `None` so `literal_kv` ([evaluate.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/v4/evaluate.rs#L1862-L1951)) still resolves `--list-cmds=<path>` aliases.
+- **Finding 3 (base-folder options & recursive archive/copy/diff readers):** **Fixed** — `f3_*`, `r2_2_*`, `r3_1_*`, `r3_2_*`, `r3_8_*`, `r3_9_*`, and `r4_1_*`–`r4_4_*` pass.
+- **Finding 6 (`git push --repo=<remote> +main`):** **Fixed** — `f6_*`, `r2_7_*`, `r3_3_*`, and `r5_1_*` pass.
+- **Finding 4 (`dev` side — MCP write role, Fetch read role):** **Fixed** — `dev::check_path_strings` ([mod.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/v4/evaluate/dev/mod.rs#L589)) continues to pass `kind` to `deny::analyze_path_strings`; `mcp_path_strings_are_writes_and_fetch_paths_reads` and all 29 tests in `m1_gate_r2_rules` pass.
+
+## Checked and fine
+
+- **Full `GIT_GLOBAL_OPTIONS` arity audit (`git.c::handle_options`):** Checked all 23 entries in [tools.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/tools.rs#L3435-L3475):
+  - *`=`-only options:* `--list-cmds` is now `lo("list-cmds", Tx)` (never consumes next word; `list_cmds` only lists command names and exits 0, and bare `--list-cmds` exits 129); `--exec-path` is `lu("exec-path")` (`OptArg::Unread`, never consumes next word; `--exec-path=...` hits `TokenRead::Unknown` without consuming the next word and also trips `GIT_TRIGGERS`).
+  - *Space-or-`=` options:* `--config-env`, `--attr-source`, `--namespace`, `--git-dir`, and `--work-tree` all have both `!strcmp(cmd, "--...")` (next word) and `skip_prefix(cmd, "--...=", &cmd)` in `git.c`; `-c` and `-C` take the next word via `!strcmp`, and attached forms are `Unread`/`BaseDir` without consuming the next word; `--super-prefix` took either form prior to git 2.40 (rejected in 2.40+) and stays `BaseDir` (`Unread`) while preserving `883f5da` `force_push` handling.
+  - *Boolean options (13 entries):* `-P`/`--no-pager`, `-v`/`--version`, `--no-replace-objects`, `--no-lazy-fetch`, `--literal-pathspecs`, `--glob-pathspecs`, `--noglob-pathspecs`, `--icase-pathspecs`, `--no-optional-locks`, `--no-advice`, `--html-path`, `--man-path`, and `--info-path` take no value; `clusters: false` and `long_prefixes: false` ensure attached values, clusters, or prefixes become `Unread(UnknownFlag)`.
+- **No `HardDeny` lost vs `883f5da` & round 5 diff hygiene:** `git diff e270ae0..HEAD` touches only [tools.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/tools.rs#L3458-L3468), [m1_gate_r2_tools.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/tests/m1_gate_r2_tools.rs#L1692-L1716), and [M1-59-gate-r2-policy-tools.md](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/docs/agents/handoffs/M1-59-gate-r2-policy-tools.md#L812-L826). Leading global options keep `home_readonly_eligible = false` in [v4/tools.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/v4/tools.rs#L2043-L2045), so bare `--list-cmds` cannot widen Home auto-allow.
+- **M1-60 merged behavior & round 3/4 fixes intact:** Diff against `8221a9b` leaves M1-60's `evaluate_mcp`, `evaluate_fetch`, `evaluate_rules`, and `rules.rs` changes untouched (only the round 1 `git -C src status` expectation in [rules/tests.rs](file:///home/rodrigo/atrium-wt/M1-59-gate-r2-policy-tools/crates/atrium-core/src/policy/v4/rules/tests.rs#L1904-L1920) differs).
+- **Test runs (`RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR=/home/rodrigo/.t59n`):** `m1_gate_r2_tools` (42/42, including `r5_1_git_list_cmds_takes_no_next_word`), `m1_gate_r2_rules` (29/29), `m1_gate_bypasses` (124/124, including budget tests `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`), `adversarial_m1_18` (41/41), `m1_57_follow_ups` (31/31), `adversarial_gate` (25/25), `adversarial_ordinary` (16/16), `adversarial_policy` (19/19), `adversarial_regression` (all passed), `policy` (47/47), `policy_rev4_properties` (4/4), `policy_rev4_section10` (40/40), and `--lib policy::` (288/288) — all passed with 0 failures.
