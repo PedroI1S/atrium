@@ -1517,3 +1517,21 @@ Branches merge into `dev` only with the driver's ok; nothing changes M1's gate s
   - Atrium Checks for whatever a rule can't cover.
 - **`cargo fmt`** (not coverable today): M2S1-16 either runs it as a check or proposes a CR adding it to rev 4 §6's table.
 - **Accepted consequence:** the ≤ 20 asks/h target is not reachable on the recorded workflow without L5. The forecast is L4 at 47.3/h; the C routes with Checks could go lower. M2S1-16's acceptance re-run (change 14) measures the new workflow. If it stays well above 20/h, the target or these choices are revisited with the driver, not loosened silently.
+
+## D-228 — 2026-12-09 — orchestrator (under D-226): run the M1 gate review again (round 2) on today's `dev`
+**Decided by the orchestrator under D-226.** M1-51's gate review (2026-12-02, `reviews/M1-gate-findings.md`: Neon fail, Opus pass with conditions) has had every finding turned into rework, and all of it is now merged:
+- M1-52 to M1-58;
+- the policy decisions D-218 to D-225.
+
+Pedro's sign-off needs a gate review of the code he would merge to `main`, so it runs again, read-only, on `dev` @ `4d4783f`:
+- **Architecture and the overall verdict:** GPT-6 Astra via Codex. It was the brief's choice; in round 1 Opus stood in because Codex usage was out.
+- **Security:** Gemini 4 Neon `xhigh`, as in round 1 (D-198).
+
+**Scope:**
+- M1-51's brief.
+- The status of each round 1 finding.
+- What changed since `c65f6d9a`.
+
+M2 stage 1's contract code (stubs, `#[ignore = "M2S1-xx"]`, new types; not frozen, D-222) is on `dev` but is not M1. Reviewers check only that it leaves M1's behaviour unchanged.
+
+This is not the gate. Pedro's runs on macOS, his D-013 confirmations and his sign-off stay his. Findings go to rework under D-120.
