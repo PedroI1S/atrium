@@ -77,7 +77,8 @@ enum FileRole {
 /// - in a linked Git worktree, "a project layer can read hooks from the
 ///   corresponding directory in the main checkout": those are read too.
 ///
-/// `rules/` and `plugins/` are still read from the cwd's `.codex` only.
+/// `rules/` and `plugins/` are inspected in the user folder and in every
+/// project layer above (each once), as the config and hooks files are.
 pub fn inspect(input: InspectInput<'_>) -> Inspection {
     let mut out = Inspection::default();
     let user_dir = resolve_codex_home(input.env, input.user_dir);

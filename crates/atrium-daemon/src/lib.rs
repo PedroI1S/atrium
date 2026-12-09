@@ -860,22 +860,47 @@ fn systemd_user_paths(
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
     };
-    let mut out = Vec::new();
-    for config in [absolute(xdg_config_home), Some(home.join(".config"))]
-        .into_iter()
-        .flatten()
-    {
-        out.push(config.join("systemd/user/service.d"));
+    let config = [absolute(xdg_config_home), Some(home.join(".config"))];
+    let data = [absolute(xdg_data_home), Some(home.join(".local/share"))];
+    let runtime = absolute(xdg_runtime_dir);
+    // Every user-writable search location `systemd.unit(5)` lists for
+    // `--user` (the system ones, `/etc`, `/run/systemd/user`, `/usr/lib`, are
+    // not the user's to write): unit files, `.control` (D-Bus), `transient`
+    // and the three generator folders.
+    let mut unit_dirs: Vec<PathBuf> = Vec::new();
+    for dir in config.into_iter().flatten() {
+        unit_dirs.push(dir.join("systemd/user"));
+        unit_dirs.push(dir.join("systemd/user.control"));
     }
-    let unit_dirs = [
-        absolute(xdg_data_home).map(|d| d.join("systemd/user")),
-        Some(home.join(".local/share/systemd/user")),
-        absolute(xdg_runtime_dir).map(|d| d.join("systemd/user")),
-    ];
-    for dir in unit_dirs.into_iter().flatten() {
-        out.push(dir.join("atriumd.service"));
-        out.push(dir.join("atriumd.service.d"));
-        out.push(dir.join("service.d"));
+    for dir in data.into_iter().flatten() {
+        unit_dirs.push(dir.join("systemd/user"));
+    }
+    if let Some(run) = runtime {
+        for sub in [
+            "user",
+            "user.control",
+            "transient",
+            "generator",
+            "generator.early",
+            "generator.late",
+        ] {
+            unit_dirs.push(run.join("systemd").join(sub));
+        }
+    }
+    // In each: the unit, its drop-ins, the type-wide drop-ins merged into
+    // every service, its dependency folders and the link that enables it.
+    let mut out = Vec::new();
+    for dir in unit_dirs {
+        for rel in [
+            "atriumd.service",
+            "atriumd.service.d",
+            "service.d",
+            "atriumd.service.wants",
+            "atriumd.service.requires",
+            "default.target.wants/atriumd.service",
+        ] {
+            out.push(dir.join(rel));
+        }
     }
     out
 }

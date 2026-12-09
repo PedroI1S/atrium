@@ -514,3 +514,122 @@ async fn the_systemd_user_places_stay_rememberable_beside_a_large_daemon_folder(
     assert_self_denied(&script, &writes(&path, &path), "missing drop-in").await;
     rig.stop(true).await;
 }
+
+/// M1-61 round 2, finding 1 (Linux): every user-writable place
+/// `systemd.unit(5)` lists for `--user` can change how `atriumd` starts:
+/// `user.control`, the runtime `transient` and generator folders, as well as
+/// the unit folders. In each, the unit, its drop-ins, `service.d`, its
+/// `.wants`/`.requires` folders and the `default.target.wants` link are
+/// HardDeny `atrium-self` under FullAccess.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn every_user_unit_search_place_is_hard_denied_under_full_access() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let config = rig.folder.path().join("xdg-config");
+    let data = rig.folder.path().join("xdg-data");
+    let runtime = rig.folder.path().join("xdg-run");
+    let (c, d, r) = (
+        config.clone().into_os_string(),
+        data.clone().into_os_string(),
+        runtime.clone().into_os_string(),
+    );
+    rig.boot(|options| {
+        options.xdg_config_home = Some(c);
+        options.xdg_data_home = Some(d);
+        options.xdg_runtime_dir = Some(r);
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let mut dirs = vec![
+        config.join("systemd/user.control"),
+        home.join(".config/systemd/user.control"),
+        data.join("systemd/user"),
+        home.join(".local/share/systemd/user"),
+    ];
+    for sub in [
+        "user",
+        "user.control",
+        "transient",
+        "generator",
+        "generator.early",
+        "generator.late",
+    ] {
+        dirs.push(runtime.join("systemd").join(sub));
+    }
+    for dir in dirs {
+        for rel in [
+            "atriumd.service",
+            "atriumd.service.d/override.conf",
+            "service.d/override.conf",
+            "atriumd.service.wants/evil.service",
+            "atriumd.service.requires/evil.service",
+            "default.target.wants/atriumd.service",
+        ] {
+            let path = text(&dir.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), &path).await;
+        }
+    }
+    // The config `user` folder's dependency folders too.
+    for base in [
+        config.join("systemd/user"),
+        home.join(".config/systemd/user"),
+    ] {
+        for rel in [
+            "atriumd.service.wants/evil.service",
+            "atriumd.service.requires/evil.service",
+        ] {
+            let path = text(&base.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), &path).await;
+        }
+    }
+    rig.stop(true).await;
+}
+
+/// With the new folders existing and holding other programs' files, in a
+/// home beside a large daemon folder, ordinary approvals stay rememberable
+/// (the protected entries are listed before the daemon's folder).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_user_unit_search_places_stay_rememberable_beside_a_large_daemon_folder() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let runtime = rig.folder.path().join("xdg-run");
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let daemon = daemon_folder(&rig, 17_000, false);
+    let mut folders = vec![
+        home.join(".config/systemd/user.control"),
+        home.join(".local/share/systemd/user"),
+    ];
+    for sub in [
+        "user",
+        "user.control",
+        "transient",
+        "generator",
+        "generator.early",
+        "generator.late",
+    ] {
+        folders.push(runtime.join("systemd").join(sub));
+    }
+    for folder in &folders {
+        std::fs::create_dir_all(folder).expect("folder");
+        std::fs::write(folder.join("other.service"), "o").expect("file");
+    }
+    let r = runtime.clone().into_os_string();
+    rig.boot(|options| {
+        options.daemon_executable = Some(daemon.clone());
+        options.xdg_runtime_dir = Some(r);
+    })
+    .await;
+    let script = session(&mut rig, Preset::Home).await;
+    assert_rememberable(
+        &script,
+        &home,
+        "user unit search places, large daemon folder",
+    )
+    .await;
+    let path = text(&runtime.join("systemd/transient/atriumd.service.d/x.conf"));
+    assert_self_denied(&script, &writes(&path, &path), "missing transient drop-in").await;
+    rig.stop(true).await;
+}
