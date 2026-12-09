@@ -215,3 +215,57 @@ The kept rows still pass: `~5 minutes`, `~2 hours`, `~100 users affected`, the 1
 | `cargo fmt --all -- --check`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
 | Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5`, in my own target dir | 4/4 pass |
 | App | not changed this round |
+
+## Round 5
+
+This round fixes Neon round 4 (`docs/agents/reviews/M1-60-gate-r2-policy-rules-round4.md`, request changes: 2 majors, 1 minor), following the coordinator's fixed rules under D-226. As before, I used only the Edit/Write tools and only `/home/rodrigo/.t60`, and ran no `cargo clean`.
+
+**`evaluate_mcp`: three tiers, each resolved after the one before.**
+- **Tier 0** is `883f5da`'s exact candidate set: `dev::path_like` values, in its order, with no dedup and no length filter. It is resolved first, with `ReadWrite` (gate finding 4). `dev::check_path_strings` runs right after it, before any other tier spends budget. Its classification charges `len × 3` (path_like's three passes) where `883f5da` charged `len × 1`. That is the only extra spending before tier 0, about 0.4M units at `MAX_BYTES`.
+- **Tier 1** is the other path-shaped values: a `/` inside, or a `~`/`.` start. `~ …` prose is read literally as `./…`. Values are deduplicated, capped at `MCP_SHAPED_MAX` = 512 (new), and resolved after tier 0.
+- **Tier 2** is bare names, deduplicated and capped at 512, resolved after tier 1.
+- Past either cap, the call gets a WholeCall `Unread(WalkCapReached(Stats))`. If the budget runs out in tier 1 or 2, the part is `Exhausted`. Either way the call asks.
+- An earlier tier's HardDeny always stands, because step 2 of `decide` ranks HardDeny above Exhausted and Unread.
+- The tiers' parts are numbered one after another.
+
+**"Not a path" (`mcp_unopenable`) is decided lexically on the raw value, before resolution, for tiers 1 and 2.** A value is not a path if it has a component over 255 bytes, or is 4096 bytes or more. Such a value is skipped and adds no Unread.
+- **Exceptions:** a raw value with a `..` component, or one naming `/.vol`, keeps its usual reading.
+- `mcp_name_too_long` and every look at resolved paths are gone. A link target with a long component keeps its Unread.
+- Tier 0 is not filtered (parity with `883f5da`).
+
+**Minor: `paths/resolve.rs` `resolve_literal_inner`.** This is outside my owned paths; the coordinator asked for it in round 5, and M1-59's branch doesn't touch this file.
+- `is_process_dependent_path` reads at most the first 5 components: the firmlink prefix (3) plus 2.
+- The full path is now rebuilt and checked on a `..` pop or a missing-tail push only when the resulting depth is at most 5 (new `PROCESS_PATH_DEPTH`). Deeper, the first 5 components can't change, so neither can the answer.
+- A long missing tail now costs linear work. The final canonical check is unchanged.
+
+**New tests in `m1_gate_r2_rules.rs`.** I checked each against `6ab274d`'s `src/` and against round 5 without the resolver fix.
+- `r5_f2_padding_never_starves_an_earlier_tier` failed on `6ab274d` (Ask, Exhausted or Unread). It covers the review's pads:
+  - `a/`×2750;
+  - two 4003-byte `a /…` strings;
+  - `~ 0…3299`, `. 0…3299` and `a /0…3299`;
+  - `/tmp/..`×16400.
+
+  Each pad is paired with five tier 0 targets: `~/.ssh/id_rsa`, the `.local` db and the systemd unit (no links), and `<proj>/sub/link` and `<proj>/sub/dlink` → the Atrium db (links). All of these are now HardDeny under FullAccess, Home + Any and Home.
+  - The `Application Support` db path has a space, so it is tier 1. It is HardDeny behind the first two pads. Behind the 3300-value and stat-exhausting pads it is held (asks), as the rules allow.
+  - The two-string pad needs the resolver fix.
+- `r5_f3_long_single_line_text_stays_allowed`: `"2026/12/09, "`×1000 (12 KB), `"see a/b and c/d, then e/f. "`×430, and `x/../` + the 12 KB dates are Allow in project and Home threads. All three got Ask (Exhausted) on `6ab274d`. The `..` row also fails without the resolver fix.
+- `r5_f1_link_targets_and_volfs_keep_their_unread`: the review's cases are all held (Ask) now:
+  - `sshdir/ak2` and `ssh dir/ak 2` through a link to `~/.ssh`, where the entry links to a 260-byte target;
+  - a chain;
+  - `./slink` and `./s link` → `<260 a>/../../.ssh/id_rsa`;
+  - `/.vol/…/` + `é`×128, `a`×256 and `a `×128.
+
+  **These rows did not fail on `6ab274d` in my World:** each had another Unread part, so they asked there too. They guard the rule rather than reproduce the Allow the review saw.
+
+All earlier rows pass unchanged. I changed no existing expectation, only the doc comment on `r3_f2`.
+
+**Open point for macOS:** the 255-byte `NAME_MAX` rule follows the coordinator. HFS+ allows 255 UTF-16 units, which can be more than 255 UTF-8 bytes. Only `/.vol` is exempted here.
+
+**Round 5 results** (toolchain 1.99.1, `CARGO_TARGET_DIR=/home/rodrigo/.t60`):
+
+| Check | Result |
+|---|---|
+| `cargo test -p atrium-core` | 837 passed, 0 failed (`m1_gate_r2_rules` 24/24) |
+| `cargo fmt --all -- --check`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
+| Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5`, in my own target dir | 4/4 pass |
+| App | not changed this round |

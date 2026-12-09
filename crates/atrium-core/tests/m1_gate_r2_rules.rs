@@ -1026,10 +1026,10 @@ fn r3_f1_ordinary_bulk_calls() {
 }
 
 /// Round 3, finding 2 (minor): single-line prose that can name no file (a
-/// component over `NAME_MAX`) is not a path: its `ENAMETOOLONG` adds no
-/// Unread (round 4, D-226), so it doesn't ask; it asked on `d301f25`. A
-/// real long path that resolves, and a long value with a `..` component,
-/// are still read.
+/// component over `NAME_MAX`, which the kernel refuses) is not a path and
+/// adds no Unread (decided on the raw value; round 5, D-226), so it doesn't
+/// ask; it asked on `d301f25`. A real long path that resolves, and a long
+/// value with a `..` component, are still read.
 #[test]
 fn r3_f2_long_prose_is_not_a_path() {
     let w = World::new();
@@ -1254,6 +1254,177 @@ fn r4_path_values_past_the_stat_cap_ask() {
         ),
     ] {
         w.both(&mut r, label, &mcp(input), Want::AskFixed);
+    }
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 5 (Neon round 4 on M1-60; D-226)
+// ---------------------------------------------------------------------------
+
+/// Round 5, finding 1 (major): `6ab274d` dropped a value's
+/// `UnresolvablePath` whenever the path the resolver failed on ended in a
+/// component over 255 bytes, even one from a link's target, or a `/.vol`
+/// path. "Not a path" is now decided on the raw value only, and `/.vol`
+/// keeps its reading, so every row asks. (In this world each row also had
+/// another Unread part on `6ab274d`, so these rows asked there too; they
+/// guard the rule.)
+#[test]
+fn r5_f1_link_targets_and_volfs_keep_their_unread() {
+    let w = World::new();
+    let h = w.home();
+    let long = "a".repeat(260);
+    symlink(h.join(".ssh"), w.proj.join("sshdir")).unwrap();
+    symlink(h.join(".ssh"), w.proj.join("ssh dir")).unwrap();
+    symlink(&long, h.join(".ssh/ak2")).unwrap();
+    symlink(&long, h.join(".ssh/ak 2")).unwrap();
+    symlink(h.join(".ssh/ak2"), w.proj.join("chain")).unwrap();
+    let hidden = format!("{long}/../../.ssh/id_rsa");
+    symlink(&hidden, w.proj.join("slink")).unwrap();
+    symlink(&hidden, w.proj.join("s link")).unwrap();
+    let proj = w.proj.display().to_string();
+    let mut r = Report::default();
+    for path in [
+        "sshdir/ak2".to_string(),
+        "./sshdir/ak2".to_string(),
+        format!("{proj}/sshdir/ak2"),
+        "ssh dir/ak 2".to_string(),
+        "./chain".to_string(),
+        "./slink".to_string(),
+        format!("{proj}/slink"),
+        "./s link".to_string(),
+        format!("{proj}/s link"),
+        format!("/.vol/16777220/12345/{}", "é".repeat(128)),
+        format!("/.vol/16777220/12345/{}", "a".repeat(256)),
+        format!("/.vol/16777220/12345/{}", "a ".repeat(128)),
+    ] {
+        let label = format!(
+            "MCP {{path: {:?}}}",
+            path.chars().take(40).collect::<String>()
+        );
+        w.both(
+            &mut r,
+            &label,
+            &mcp(serde_json::json!({ "path": path })),
+            Want::Held,
+        );
+    }
+    r.finish();
+}
+
+/// Round 5, finding 2 (major): on `6ab274d` every path-shaped value shared
+/// one tier in input order, so padding ahead of a path spent the
+/// allocation budget or `FS_MAX_STATS` first and lost `883f5da`'s hard
+/// denies (Ask). Tier 0 (`883f5da`'s set) is resolved first now, and `dev`
+/// runs on it, before any other value. Fails on `6ab274d` (Ask).
+#[test]
+fn r5_f2_padding_never_starves_an_earlier_tier() {
+    let w = World::new();
+    let h = w.home();
+    symlink(
+        h.join("Library/Application Support/Atrium/atrium.db"),
+        w.proj.join("sub/dlink"),
+    )
+    .unwrap();
+    let proj = w.proj.display().to_string();
+    let pads: Vec<(&str, serde_json::Value)> = vec![
+        ("a/ × 2750", serde_json::json!("a/".repeat(2750))),
+        (
+            "2 × 4003-byte a / strings",
+            serde_json::json!([
+                format!("a /{}", "a/".repeat(2000)),
+                format!("b /{}", "a/".repeat(2000)),
+            ]),
+        ),
+        (
+            "~ 0..~ 3299",
+            serde_json::json!((0..3300).map(|i| format!("~ {i}")).collect::<Vec<_>>()),
+        ),
+        (
+            ". 0... 3299",
+            serde_json::json!((0..3300).map(|i| format!(". {i}")).collect::<Vec<_>>()),
+        ),
+        (
+            "a /0..a /3299",
+            serde_json::json!((0..3300).map(|i| format!("a /{i}")).collect::<Vec<_>>()),
+        ),
+        (
+            "/tmp/.. × 16400",
+            serde_json::json!("/tmp/..".repeat(16_400)),
+        ),
+    ];
+    let mut r = Report::default();
+    for (pad_label, pad) in &pads {
+        for (path, want) in [
+            (w.h(".ssh/id_rsa"), Want::Hard("credential-read")),
+            (
+                w.h(".local/share/atrium/atrium.db"),
+                Want::Hard("atrium-self"),
+            ),
+            (
+                w.h(".config/systemd/user/atriumd.service"),
+                Want::Hard("atrium-self"),
+            ),
+            (format!("{proj}/sub/link"), Want::Hard("credential-read")),
+            (format!("{proj}/sub/dlink"), Want::Hard("atrium-self")),
+        ] {
+            let c = mcp(serde_json::json!({ "a_path": path, "z_pad": pad }));
+            three_at(
+                &w,
+                &w.proj,
+                &mut r,
+                &format!("MCP {{a_path: {path:?}, z_pad: [{pad_label}]}}"),
+                &c,
+                want,
+            );
+        }
+        // A path with a space is tier 1: padding in tier 1 can push it past
+        // the tier's cap or `FS_MAX_STATS`, and then the call asks.
+        let db = w.h("Library/Application Support/Atrium/atrium.db");
+        let c = mcp(serde_json::json!({ "a_path": db, "z_pad": pad }));
+        let want = if pad_label.starts_with("a/") || pad_label.starts_with('2') {
+            Want::Hard("atrium-self")
+        } else {
+            Want::Held
+        };
+        three_at(
+            &w,
+            &w.proj,
+            &mut r,
+            &format!("MCP {{a_path: <Application Support db>, z_pad: [{pad_label}]}}"),
+            &c,
+            want,
+        );
+    }
+    r.finish();
+}
+
+/// Round 5, finding 3 (minor): ordinary single-line MCP text of about
+/// 12 KiB with `/` stays Allow: a raw value of 4096 bytes or more is not a
+/// path, and one with a `..` component, still read, costs the resolver
+/// linear work (its missing tail no longer rebuilds the whole path per
+/// component). Fails on `6ab274d` (Ask, Exhausted); the `..` row also
+/// fails without the resolver fix.
+#[test]
+fn r5_f3_long_single_line_text_stays_allowed() {
+    let w = World::new();
+    let mut r = Report::default();
+    for body in [
+        "2026/12/09, ".repeat(1000),
+        "see a/b and c/d, then e/f. ".repeat(430),
+        format!("x/../{}", "2026/12/09, ".repeat(1000)),
+    ] {
+        assert!(body.len() > 11_000);
+        let c = mcp(serde_json::json!({ "body": body }));
+        for cwd in [&w.proj, &w.t.home] {
+            w.both_at(
+                cwd,
+                &mut r,
+                &format!("MCP {{body: {:?}… ({} bytes)}}", &body[..12], body.len()),
+                &c,
+                Want::Allow,
+            );
+        }
     }
     r.finish();
 }
