@@ -543,6 +543,83 @@ pub fn keep_running_files(home: &Path, xdg_config_home: Option<&OsStr>) -> KeepR
     }
 }
 
+/// How long `systemd-analyze --user unit-paths` may take.
+pub const UNIT_PATHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most output read from it, in bytes.
+const UNIT_PATHS_MAX_OUTPUT: usize = 64 * 1024;
+/// The most paths kept, and the longest one, in bytes.
+pub const UNIT_PATHS_MAX_PATHS: usize = 64;
+const UNIT_PATHS_MAX_PATH_BYTES: usize = 4096;
+
+/// Runs `systemd-analyze --user unit-paths` and returns its output: the user
+/// manager's actual unit search paths, one per line. The manager's
+/// `XDG_CONFIG_DIRS`, `XDG_DATA_DIRS` and `SYSTEMD_UNIT_PATH` may differ
+/// from the daemon's environment, so the daemon asks. Bounded in time
+/// ([`UNIT_PATHS_TIMEOUT`], then the command is killed) and in output.
+/// An error when the command is missing, fails or times out.
+pub fn run_systemd_analyze_unit_paths() -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("systemd-analyze")
+        .args(["--user", "unit-paths"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::other("no stdout"))?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout
+            .take(UNIT_PATHS_MAX_OUTPUT as u64)
+            .read_to_end(&mut out);
+        out
+    });
+    let deadline = std::time::Instant::now() + UNIT_PATHS_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "systemd-analyze unit-paths timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let out = reader.join().map_err(|_| Error::other("reader panicked"))?;
+    if !status.success() {
+        return Err(Error::other(format!(
+            "systemd-analyze exited with {status}"
+        )));
+    }
+    Ok(out)
+}
+
+/// The absolute paths in `systemd-analyze --user unit-paths` output: at most
+/// [`UNIT_PATHS_MAX_PATHS`], each at most 4096 bytes; lines that are not
+/// absolute, or are too long, are skipped.
+pub fn parse_unit_paths(output: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    output
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| {
+            line.first() == Some(&b'/')
+                && line.len() <= UNIT_PATHS_MAX_PATH_BYTES
+                && !line.contains(&0)
+        })
+        .take(UNIT_PATHS_MAX_PATHS)
+        .map(|line| PathBuf::from(OsStr::from_bytes(line)))
+        .collect()
+}
+
 /// [`keep_running_files`] for this process's `HOME` and `XDG_CONFIG_HOME`.
 fn current_keep_running_files() -> std::io::Result<KeepRunningFiles> {
     let home = resolve_home_dir()?;
@@ -955,6 +1032,19 @@ fn remove_keep_running_files(files: &KeepRunningFiles) -> std::io::Result<()> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn unit_paths_output_keeps_bounded_absolute_paths() {
+        let long = format!("/{}", "a".repeat(5000));
+        let text = format!("/a/b\nrelative/x\n\n{long}\n/c d/e\r\n/with\0nul\n");
+        let got = parse_unit_paths(text.as_bytes());
+        assert_eq!(got, [PathBuf::from("/a/b"), PathBuf::from("/c d/e")]);
+        let many: String = (0..200).map(|k| format!("/p{k}\n")).collect();
+        assert_eq!(
+            parse_unit_paths(many.as_bytes()).len(),
+            UNIT_PATHS_MAX_PATHS
+        );
+    }
 
     #[test]
     fn launchd_plist_and_systemd_unit_preserve_unrelated_files() {

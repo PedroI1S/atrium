@@ -564,6 +564,7 @@ async fn every_user_unit_search_place_is_hard_denied_under_full_access() {
             "service.d/override.conf",
             "atriumd.service.wants/evil.service",
             "atriumd.service.requires/evil.service",
+            "atriumd.service.upholds/evil.service",
             "default.target.wants/atriumd.service",
         ] {
             let path = text(&dir.join(rel));
@@ -578,6 +579,7 @@ async fn every_user_unit_search_place_is_hard_denied_under_full_access() {
         for rel in [
             "atriumd.service.wants/evil.service",
             "atriumd.service.requires/evil.service",
+            "atriumd.service.upholds/evil.service",
         ] {
             let path = text(&base.join(rel));
             assert_self_denied(&script, &writes(&path, &path), &path).await;
@@ -631,5 +633,67 @@ async fn the_user_unit_search_places_stay_rememberable_beside_a_large_daemon_fol
     .await;
     let path = text(&runtime.join("systemd/transient/atriumd.service.d/x.conf"));
     assert_self_denied(&script, &writes(&path, &path), "missing transient drop-in").await;
+    rig.stop(true).await;
+}
+
+/// M1-61 round 3, finding 1 (Linux): the user manager's search path can
+/// differ from the daemon's environment (its own `XDG_CONFIG_DIRS`,
+/// `SYSTEMD_UNIT_PATH`). The daemon asks `systemd-analyze --user unit-paths`
+/// (a fake answer here) and protects every path it reports, with the
+/// daemon's own `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS` entries.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_user_managers_own_unit_paths_are_hard_denied_under_full_access() {
+    let mut rig = Rig::in_folder(common::folder());
+    let root = rig.folder.path().to_owned();
+    let answer = format!(
+        "{0}/extra/systemd/user\nrelative/ignored\n{0}/unit-path-override\n",
+        root.display()
+    );
+    let (cfg_dirs, data_dirs) = (
+        format!("{0}/cfg-a:{0}/cfg-b", root.display()),
+        format!("{0}/data-a", root.display()),
+    );
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+        options.xdg_config_dirs = Some(cfg_dirs.into());
+        options.xdg_data_dirs = Some(data_dirs.into());
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for rel in [
+        "extra/systemd/user/atriumd.service.d/override.conf",
+        "extra/systemd/user/atriumd.service",
+        "extra/systemd/user/service.d/override.conf",
+        "extra/systemd/user/atriumd.service.upholds/evil.service",
+        "unit-path-override/atriumd.service.d/override.conf",
+        "cfg-a/systemd/user/atriumd.service.d/override.conf",
+        "cfg-b/systemd/user/atriumd.service.wants/evil.service",
+        "data-a/systemd/user/atriumd.service.d/override.conf",
+    ] {
+        let path = text(&root.join(rel));
+        assert_self_denied(&script, &writes(&path, &path), rel).await;
+    }
+    rig.stop(true).await;
+}
+
+/// A command that fails (missing, error, timeout) leaves the defaults
+/// protected, and the daemon starts.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failing_unit_paths_command_keeps_the_defaults() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    rig.boot(|options| {
+        options.xdg_config_home = None;
+        options.unit_paths_runner = Some(std::sync::Arc::new(|| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let path = text(&home.join(".config/systemd/user/atriumd.service.d/override.conf"));
+    assert_self_denied(&script, &writes(&path, &path), "default").await;
     rig.stop(true).await;
 }
