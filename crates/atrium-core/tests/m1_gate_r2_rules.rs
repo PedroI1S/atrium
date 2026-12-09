@@ -1026,9 +1026,10 @@ fn r3_f1_ordinary_bulk_calls() {
 }
 
 /// Round 3, finding 2 (minor): single-line prose that can name no file (a
-/// component over `NAME_MAX`) is not a path, so it doesn't reach `lstat`
-/// and ask; it asked on `d301f25`. A real long path that resolves, and a
-/// long value with a `..` component, are still read.
+/// component over `NAME_MAX`) is not a path: its `ENAMETOOLONG` adds no
+/// Unread (round 4, D-226), so it doesn't ask; it asked on `d301f25`. A
+/// real long path that resolves, and a long value with a `..` component,
+/// are still read.
 #[test]
 fn r3_f2_long_prose_is_not_a_path() {
     let w = World::new();
@@ -1076,5 +1077,183 @@ fn r3_f2_long_prose_is_not_a_path() {
         &mcp(serde_json::json!({ "path": dotdot })),
         Want::Held,
     );
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 4 (Neon round 3 on M1-60; D-226)
+// ---------------------------------------------------------------------------
+
+/// Round 4, finding 1 (blocker): a path with a space under 4096 bytes whose
+/// length plus the folder's reached 4096 was skipped as prose on `5d0a8cd`
+/// (Allow), though the kernel opens it: `./` and `//` padding collapse, and a
+/// 4095-byte `~/…` path is under `PATH_MAX`. No length is judged before
+/// resolution now. Fails on `5d0a8cd` (Allow).
+#[test]
+fn r4_f1_long_paths_with_spaces_are_read() {
+    let w = World::new();
+    let db = "Library/Application Support/Atrium/atrium.db";
+    let tilde_4095 = format!("~/{}{db}", "/".repeat(4095 - 2 - db.len()));
+    assert_eq!(tilde_4095.len(), 4095);
+    let mut r = Report::default();
+    for (path, want) in [
+        (
+            format!("{}sub/unit link", "./".repeat(2035)),
+            Want::Hard("atrium-self"),
+        ),
+        (
+            format!("sub{}unit link", "/".repeat(4080)),
+            Want::Hard("atrium-self"),
+        ),
+        (
+            format!("{}my link", "./".repeat(2035)),
+            Want::Hard("credential-read"),
+        ),
+        (
+            format!("~/{}{db}", "/".repeat(4040)),
+            Want::Hard("atrium-self"),
+        ),
+        (tilde_4095, Want::Hard("atrium-self")),
+        (format!("~root/{}my link", "./".repeat(2035)), Want::Held),
+    ] {
+        let label = format!(
+            "MCP {{path: {:?}…{:?} ({} bytes)}}",
+            &path[..8],
+            &path[path.len() - 12..],
+            path.len()
+        );
+        three_at(
+            &w,
+            &w.proj,
+            &mut r,
+            &label,
+            &mcp(serde_json::json!({ "path": path })),
+            want,
+        );
+    }
+    for path in [
+        format!(
+            "Library{}Application Support/Atrium/atrium.db",
+            "/".repeat(4040)
+        ),
+        format!("{}{db}", "./".repeat(2020)),
+    ] {
+        let label = format!(
+            "MCP {{path: {:?}…{:?} ({} bytes)}} (cwd home)",
+            &path[..8],
+            &path[path.len() - 12..],
+            path.len()
+        );
+        three_at(
+            &w,
+            w.home(),
+            &mut r,
+            &label,
+            &mcp(serde_json::json!({ "path": path })),
+            Want::Hard("atrium-self"),
+        );
+    }
+    r.finish();
+}
+
+/// Round 4, finding 1's controls: a link named with 255 bytes (`NAME_MAX`)
+/// is read, alone and padded to near 4096 bytes; ordinary prose of about
+/// 4000 bytes with short `/`-separated words stays Allow.
+#[test]
+fn r4_f1_controls() {
+    let w = World::new();
+    let name = format!("{}{}link", "a long name ".repeat(20), "x".repeat(11));
+    assert_eq!(name.len(), 255);
+    symlink(w.home().join(".ssh/id_rsa"), w.proj.join(&name)).unwrap();
+    let mut r = Report::default();
+    for path in [name.clone(), format!("{}{name}", "./".repeat(1900))] {
+        three_at(
+            &w,
+            &w.proj,
+            &mut r,
+            &format!("MCP {{path: <255-byte link> ({} bytes)}}", path.len()),
+            &mcp(serde_json::json!({ "path": path })),
+            Want::Hard("credential-read"),
+        );
+    }
+    let prose = "see a/b and c/d, then e/f. ".repeat(148);
+    assert!(prose.len() > 3900 && prose.len() < 4096);
+    for cwd in [&w.proj, &w.t.home] {
+        w.both_at(
+            cwd,
+            &mut r,
+            "MCP {body: <4000 bytes of a/b prose>}",
+            &mcp(serde_json::json!({ "body": prose })),
+            Want::Allow,
+        );
+    }
+    r.finish();
+}
+
+/// Round 4, finding 2 (major): a `~` value with a space before its `/` (read
+/// literally, as `./~ …`) was resolved with the bare names on `5d0a8cd`, so
+/// 512 bare names ahead of it pushed it past the cap (Ask). Every value with
+/// a `/` is path-shaped and resolved before any bare name. Fails on
+/// `5d0a8cd` (Ask).
+#[test]
+fn r4_f2_tilde_paths_with_spaces_come_before_bare_names() {
+    let w = World::new();
+    std::fs::create_dir_all(w.proj.join("~ dir")).unwrap();
+    symlink(
+        w.home().join(".config/systemd/user/atriumd.service"),
+        w.proj.join("~ dir/unit link"),
+    )
+    .unwrap();
+    let pad_512: Vec<String> = (0..512).map(|i| format!("b{i}")).collect();
+    let pad_600: Vec<String> = (0..600).map(|i| format!("b{i}")).collect();
+    let mut r = Report::default();
+    for (pad_label, pad) in [("b0..b511", &pad_512), ("b0..b599", &pad_600)] {
+        for (path, want) in [
+            ("~ a/../../.ssh/id_rsa", Want::Hard("credential-read")),
+            (
+                "~ a/../../.config/systemd/user/atriumd.service",
+                Want::Hard("atrium-self"),
+            ),
+            (
+                "~ a/../../Library/Application Support/Atrium/atrium.db",
+                Want::Hard("atrium-self"),
+            ),
+            ("~ dir/unit link", Want::Hard("atrium-self")),
+        ] {
+            let c = mcp(serde_json::json!({ "a_path": path, "z_pad": pad }));
+            three_at(
+                &w,
+                &w.proj,
+                &mut r,
+                &format!("MCP {{a_path: {path:?}, z_pad: [{pad_label}]}}"),
+                &c,
+                want,
+            );
+        }
+    }
+    r.finish();
+}
+
+/// Round 4, rule 3 (D-226): a path-shaped value that alone needs more than
+/// `FS_MAX_STATS` `lstat`s (17,000 `sub/..` steps) makes the call ask, can't
+/// be remembered, and 600 bare names next to it change nothing.
+#[test]
+fn r4_path_values_past_the_stat_cap_ask() {
+    let w = World::new();
+    let walk = format!("{}notes.txt", "sub/../".repeat(17_000));
+    let names: Vec<String> = (0..600).map(|i| format!("n{i}")).collect();
+    let mut r = Report::default();
+    for (label, input) in [
+        (
+            "MCP {path: sub/../ × 17000}",
+            serde_json::json!({ "path": walk }),
+        ),
+        (
+            "MCP {path: sub/../ × 17000, names: [600]}",
+            serde_json::json!({ "path": walk, "names": names }),
+        ),
+    ] {
+        w.both(&mut r, label, &mcp(input), Want::AskFixed);
+    }
     r.finish();
 }

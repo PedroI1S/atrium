@@ -162,3 +162,56 @@ All three pass now. No existing expectation was changed.
 | `cargo fmt --all`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
 | Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5` in my own target dir | 4/4 pass |
 | App | not changed this round |
+
+## Round 4
+
+This round fixes Neon round 3 (`docs/agents/reviews/M1-60-gate-r2-policy-rules-round3.md`, request changes: 1 blocker, 1 major). Both came from round 3's length and tier heuristics. Following the coordinator's rules under D-226, I replaced those heuristics in `evaluate.rs`. Every edit was made with the Edit/Write tools, and every build used `/home/rodrigo/.t60`. I ran no `cargo clean`.
+
+**The rules as implemented:**
+- **Tier 1 (path-shaped).** A value is in tier 1 if it contains `/`, or starts with `~` or `.`. Every `dev::path_like` value is also in tier 1; that adds only a `$` start, so every `883f5da` candidate stays in tier 1. Tier 1 values are deduplicated and all resolved first, in their own `resolve_subject_paths` call.
+  - `~` followed by text with a space before any `/` is resolved literally, as `./…`. This covers `~5 minutes` and `~ a/…`.
+  - Empty strings and strings with a NUL or a line break are still text.
+- **Tier 2 (bare names).** All other values are in tier 2. They are deduplicated, copied and resolved only after tier 1, in a second call. At most `MCP_BARE_NAMES_MAX` = 512 are resolved; past that, a WholeCall `Unread(WalkCapReached(Stats))`. Tier 2's parts are numbered after tier 1's.
+- **No length is judged before resolution.** I removed `MCP_PATH_MAX`, the `base + len` test and the `len >= 4096` skip.
+- **ENAMETOOLONG.** `paths` reports it as a plain `Io` error, so evaluate.rs cannot see the errno. Instead, `resolve_mcp_tier` recognises the result:
+  - It drops a value's `Unread(UnresolvablePath { path })` part and target when the failing path's last component is over `NAME_MAX` (255 bytes); the kernel answers ENAMETOOLONG for that.
+  - It keeps the Unread when the value has a `..` component, because a normalizing server removes `long/..` before it opens the path. This keeps round 3's held row.
+  - It keeps the Unread when the whole joined path reaches 4096 bytes but every component is short. A relative `open` would still succeed there (review finding 1, case 2).
+  - Every other error keeps today's treatment.
+  - If the budget runs out during this check, the remaining Unreads are kept.
+- **Rule 3.** A tier 1 value that runs past `FS_MAX_STATS` gets the resolver's `WalkCapReached` Unread, so the call asks. Tier 2 runs only after tier 1, so it never takes tier 1's share.
+
+**New tests** in `m1_gate_r2_rules.rs`. I ran them against `5d0a8cd`'s `src/`.
+- `r4_f1_long_paths_with_spaces_are_read`. The review's cases all got Allow on `5d0a8cd` and now get HardDeny under FullAccess, Home + Any and Home:
+  - `./`×2035 + `sub/unit link`;
+  - `sub` + `/`×4080 + `unit link`;
+  - `./`×2035 + `my link`;
+  - `~/` + `/`×4040 + the Atrium db;
+  - a 4095-byte `~/…` db path;
+  - in a Home thread, `Library` + `/`×4040 + `Application Support/…` and `./`×2020 + the db.
+
+  `~root/` + `./`×2035 + `my link` is held.
+- `r4_f2_tilde_paths_with_spaces_come_before_bare_names`. These got Ask on `5d0a8cd` and now get HardDeny:
+  - `~ a/../../.ssh/id_rsa`;
+  - `~ a/../../.config/systemd/user/atriumd.service`;
+  - `~ a/../../Library/Application Support/Atrium/atrium.db`;
+  - `~ dir/unit link`, a link created in the test.
+
+  Each case has 512 and 600 bare names (`b0…`) ahead of it.
+- `r4_f1_controls` (failed on `5d0a8cd` in its padded row):
+  - a 255-byte link name, alone and padded to 4055 bytes, is HardDeny;
+  - about 4000 bytes of `a/b` prose is Allow.
+- `r4_path_values_past_the_stat_cap_ask`: `sub/../`×17000 + `notes.txt` asks with a non-rememberable Ask, with or without 600 names. On `5d0a8cd` it was Allow, because of the removed 4096 skip.
+
+The kept rows still pass: `~5 minutes`, `~2 hours`, `~100 users affected`, the 1000-byte prose, and round 3's long-prose rows (`"word "×55 + "and/or more"` and the others). I changed no existing expectation, only the doc comment on `r3_f2`.
+
+**A consequence:** a value of 4096 bytes or more that resolves through real folders is now read, where it used to be skipped. It can now give a hard deny or an ask, even though a kernel `open` would refuse a string that long. This errs on the closed side.
+
+**Round 4 results** (toolchain 1.99.1, `CARGO_TARGET_DIR=/home/rodrigo/.t60`):
+
+| Check | Result |
+|---|---|
+| `cargo test -p atrium-core` | 834 passed, 0 failed (`m1_gate_r2_rules` 21/21) |
+| `cargo fmt --all -- --check`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
+| Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5`, in my own target dir | 4/4 pass |
+| App | not changed this round |
