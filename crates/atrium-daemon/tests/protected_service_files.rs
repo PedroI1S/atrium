@@ -415,3 +415,319 @@ async fn a_service_files_folder_without_them_stays_rememberable_beside_a_large_d
         rig.stop(true).await;
     }
 }
+
+/// M1 gate round 2, finding 9 (Linux): systemd's user manager merges
+/// `service.d/*.conf` into every user service, `atriumd.service` included, and
+/// reads units and drop-ins from `$XDG_DATA_HOME/systemd/user` and
+/// `$XDG_RUNTIME_DIR/systemd/user` too. Every one is HardDeny `atrium-self`
+/// under FullAccess, before it exists, in the default places and in the ones
+/// the environment names.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_other_systemd_user_places_are_hard_denied_under_full_access() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let config = rig.folder.path().join("xdg-config");
+    let data = rig.folder.path().join("xdg-data");
+    let runtime = rig.folder.path().join("xdg-run");
+    let (c, d, r) = (
+        config.clone().into_os_string(),
+        data.clone().into_os_string(),
+        runtime.clone().into_os_string(),
+    );
+    rig.boot(|options| {
+        options.xdg_config_home = Some(c);
+        options.xdg_data_home = Some(d);
+        options.xdg_runtime_dir = Some(r);
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let mut targets = vec![
+        config.join("systemd/user/service.d/override.conf"),
+        home.join(".config/systemd/user/service.d/override.conf"),
+    ];
+    for base in [
+        data.join("systemd/user"),
+        home.join(".local/share/systemd/user"),
+        runtime.join("systemd/user"),
+    ] {
+        targets.push(base.join("atriumd.service"));
+        targets.push(base.join("atriumd.service.d/override.conf"));
+        targets.push(base.join("service.d/override.conf"));
+    }
+    for target in targets {
+        let path = text(&target);
+        assert_self_denied(&script, &writes(&path, &path), &path).await;
+    }
+    let tilde = "~/.local/share/systemd/user/atriumd.service.d/override.conf";
+    let path = text(&home.join(".local/share/systemd/user/atriumd.service.d/override.conf"));
+    assert_self_denied(&script, &writes(&path, tilde), "~ spelling").await;
+    rig.stop(true).await;
+}
+
+/// The same, with no `XDG_*` given: the home's default places.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_default_systemd_user_places_are_hard_denied_under_full_access() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    rig.boot(|options| {
+        options.xdg_config_home = None;
+        options.xdg_data_home = None;
+        options.xdg_runtime_dir = None;
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for rel in [
+        ".config/systemd/user/service.d/override.conf",
+        ".local/share/systemd/user/atriumd.service",
+        ".local/share/systemd/user/atriumd.service.d/override.conf",
+        ".local/share/systemd/user/service.d/override.conf",
+    ] {
+        let path = text(&home.join(rel));
+        assert_self_denied(&script, &writes(&path, &path), rel).await;
+        assert_self_denied(&script, &writes(&path, &format!("~/{rel}")), rel).await;
+    }
+    rig.stop(true).await;
+}
+
+/// The new paths in a large daemon folder keep ordinary approvals
+/// rememberable (they are listed before the daemon's folder).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_systemd_user_places_stay_rememberable_beside_a_large_daemon_folder() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let daemon = daemon_folder(&rig, 17_000, false);
+    // The folders exist, with another program's file and none of ours.
+    for rel in [".config/systemd/user", ".local/share/systemd/user"] {
+        std::fs::create_dir_all(home.join(rel)).expect("folder");
+        std::fs::write(home.join(rel).join("other.service"), "o").expect("file");
+    }
+    rig.boot(|options| options.daemon_executable = Some(daemon.clone()))
+        .await;
+    let script = session(&mut rig, Preset::Home).await;
+    assert_rememberable(&script, &home, "systemd user folders, large daemon folder").await;
+    let path = text(&home.join(".local/share/systemd/user/atriumd.service.d/x.conf"));
+    assert_self_denied(&script, &writes(&path, &path), "missing drop-in").await;
+    rig.stop(true).await;
+}
+
+/// M1-61 round 2, finding 1 (Linux): every user-writable place
+/// `systemd.unit(5)` lists for `--user` can change how `atriumd` starts:
+/// `user.control`, the runtime `transient` and generator folders, as well as
+/// the unit folders. In each, the unit, its drop-ins, `service.d`, its
+/// `.wants`/`.requires` folders and the `default.target.wants` link are
+/// HardDeny `atrium-self` under FullAccess.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn every_user_unit_search_place_is_hard_denied_under_full_access() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let config = rig.folder.path().join("xdg-config");
+    let data = rig.folder.path().join("xdg-data");
+    let runtime = rig.folder.path().join("xdg-run");
+    let (c, d, r) = (
+        config.clone().into_os_string(),
+        data.clone().into_os_string(),
+        runtime.clone().into_os_string(),
+    );
+    rig.boot(|options| {
+        options.xdg_config_home = Some(c);
+        options.xdg_data_home = Some(d);
+        options.xdg_runtime_dir = Some(r);
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let mut dirs = vec![
+        config.join("systemd/user.control"),
+        home.join(".config/systemd/user.control"),
+        data.join("systemd/user"),
+        home.join(".local/share/systemd/user"),
+    ];
+    for sub in [
+        "user",
+        "user.control",
+        "transient",
+        "generator",
+        "generator.early",
+        "generator.late",
+    ] {
+        dirs.push(runtime.join("systemd").join(sub));
+    }
+    for dir in dirs {
+        for rel in [
+            "atriumd.service",
+            "atriumd.service.d/override.conf",
+            "service.d/override.conf",
+            "atriumd.service.wants/evil.service",
+            "atriumd.service.requires/evil.service",
+            "atriumd.service.upholds/evil.service",
+            "default.target.wants/atriumd.service",
+        ] {
+            let path = text(&dir.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), &path).await;
+        }
+    }
+    // The config `user` folder's dependency folders too.
+    for base in [
+        config.join("systemd/user"),
+        home.join(".config/systemd/user"),
+    ] {
+        for rel in [
+            "atriumd.service.wants/evil.service",
+            "atriumd.service.requires/evil.service",
+            "atriumd.service.upholds/evil.service",
+        ] {
+            let path = text(&base.join(rel));
+            assert_self_denied(&script, &writes(&path, &path), &path).await;
+        }
+    }
+    rig.stop(true).await;
+}
+
+/// With the new folders existing and holding other programs' files, in a
+/// home beside a large daemon folder, ordinary approvals stay rememberable
+/// (the protected entries are listed before the daemon's folder).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_user_unit_search_places_stay_rememberable_beside_a_large_daemon_folder() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let runtime = rig.folder.path().join("xdg-run");
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let daemon = daemon_folder(&rig, 17_000, false);
+    let mut folders = vec![
+        home.join(".config/systemd/user.control"),
+        home.join(".local/share/systemd/user"),
+    ];
+    for sub in [
+        "user",
+        "user.control",
+        "transient",
+        "generator",
+        "generator.early",
+        "generator.late",
+    ] {
+        folders.push(runtime.join("systemd").join(sub));
+    }
+    for folder in &folders {
+        std::fs::create_dir_all(folder).expect("folder");
+        std::fs::write(folder.join("other.service"), "o").expect("file");
+    }
+    let r = runtime.clone().into_os_string();
+    rig.boot(|options| {
+        options.daemon_executable = Some(daemon.clone());
+        options.xdg_runtime_dir = Some(r);
+    })
+    .await;
+    let script = session(&mut rig, Preset::Home).await;
+    assert_rememberable(
+        &script,
+        &home,
+        "user unit search places, large daemon folder",
+    )
+    .await;
+    let path = text(&runtime.join("systemd/transient/atriumd.service.d/x.conf"));
+    assert_self_denied(&script, &writes(&path, &path), "missing transient drop-in").await;
+    rig.stop(true).await;
+}
+
+/// M1-61 round 3, finding 1 (Linux): the user manager's search path can
+/// differ from the daemon's environment (its own `XDG_CONFIG_DIRS`,
+/// `SYSTEMD_UNIT_PATH`). The daemon asks `systemctl --user show -p UnitPath --value`
+/// (a fake answer here) and protects every path it reports, with the
+/// daemon's own `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS` entries.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_user_managers_own_unit_paths_are_hard_denied_under_full_access() {
+    let mut rig = Rig::in_folder(common::folder());
+    let root = rig.folder.path().to_owned();
+    let answer = format!(
+        "{0}/extra/systemd/user\nrelative/ignored\n{0}/unit-path-override\n",
+        root.display()
+    );
+    let (cfg_dirs, data_dirs) = (
+        format!("{0}/cfg-a:{0}/cfg-b", root.display()),
+        format!("{0}/data-a", root.display()),
+    );
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+        options.xdg_config_dirs = Some(cfg_dirs.into());
+        options.xdg_data_dirs = Some(data_dirs.into());
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for rel in [
+        "extra/systemd/user/atriumd.service.d/override.conf",
+        "extra/systemd/user/atriumd.service",
+        "extra/systemd/user/service.d/override.conf",
+        "extra/systemd/user/atriumd.service.upholds/evil.service",
+        "unit-path-override/atriumd.service.d/override.conf",
+        "cfg-a/systemd/user/atriumd.service.d/override.conf",
+        "cfg-b/systemd/user/atriumd.service.wants/evil.service",
+        "data-a/systemd/user/atriumd.service.d/override.conf",
+    ] {
+        let path = text(&root.join(rel));
+        assert_self_denied(&script, &writes(&path, &path), rel).await;
+    }
+    rig.stop(true).await;
+}
+
+/// A command that fails (missing, error, timeout) leaves the defaults
+/// protected, and the daemon starts.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failing_unit_paths_command_keeps_the_defaults() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    rig.boot(|options| {
+        options.xdg_config_home = None;
+        options.unit_paths_runner = Some(std::sync::Arc::new(|| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let path = text(&home.join(".config/systemd/user/atriumd.service.d/override.conf"));
+    assert_self_denied(&script, &writes(&path, &path), "default").await;
+    rig.stop(true).await;
+}
+
+/// A unit-paths command that outlasts its timeout (a fake that sleeps) does
+/// not hold the daemon up past the bound, and the defaults stay protected.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_slow_unit_paths_command_does_not_hold_the_daemon_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let script = rig.folder.path().join("slow.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let started = std::time::Instant::now();
+    rig.boot(|options| {
+        options.xdg_config_home = None;
+        options.unit_paths_runner = Some(std::sync::Arc::new(move || {
+            atrium_host::lifecycle::run_unit_paths_command(
+                script.as_os_str(),
+                &[],
+                std::time::Duration::from_millis(300),
+            )
+        }));
+    })
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let path = text(&home.join(".config/systemd/user/atriumd.service.d/override.conf"));
+    assert_self_denied(&script, &writes(&path, &path), "default").await;
+    rig.stop(true).await;
+}

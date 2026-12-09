@@ -392,6 +392,9 @@ impl Rig {
         // The service files are placed by the test's home alone, never by
         // the runner's `XDG_CONFIG_HOME` (review round 1, finding 3).
         options.xdg_config_home = None;
+        // No `systemd-analyze` in the rig: the defaults apply, whatever the host
+        // or its load (M1-61 round 3). One host test runs the real command.
+        options.unit_paths_runner = Some(Arc::new(|| Ok(Vec::new())));
         options.dev_socket = true;
         options.adapters = vec![self.adapter.clone()];
         options.notifier = self.notes.clone();

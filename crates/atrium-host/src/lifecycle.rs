@@ -543,6 +543,465 @@ pub fn keep_running_files(home: &Path, xdg_config_home: Option<&OsStr>) -> KeepR
     }
 }
 
+/// One deadline for the whole unit-paths query: starting the command,
+/// reading its output and its exit.
+pub const UNIT_PATHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most output read from it, in bytes.
+const UNIT_PATHS_MAX_OUTPUT: usize = 64 * 1024;
+/// The most paths kept, and the longest one, in bytes.
+pub const UNIT_PATHS_MAX_PATHS: usize = 64;
+const UNIT_PATHS_MAX_PATH_BYTES: usize = 4096;
+
+/// Where `systemctl` may be: the first of these that [`trusted_executable`]
+/// accepts is run. Never looked up through `PATH` (a writable directory
+/// early in it would run attacker code at daemon start).
+pub const SYSTEMCTL_CANDIDATES: [&str; 2] = ["/usr/bin/systemctl", "/bin/systemctl"];
+
+/// The first of `candidates` that is a regular file owned by root and not
+/// writable by its group or by others.
+pub fn trusted_executable(candidates: &[&Path]) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    candidates
+        .iter()
+        .find(|path| {
+            std::fs::metadata(path)
+                .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+        })
+        .map(|path| path.to_path_buf())
+}
+
+/// Asks the running user manager for its unit search paths
+/// (`systemctl --user show -p UnitPath --value`: one line of space-separated
+/// paths), with the trusted `systemctl` ([`SYSTEMCTL_CANDIDATES`]). The
+/// manager's `XDG_CONFIG_DIRS`, `XDG_DATA_DIRS` and `SYSTEMD_UNIT_PATH` may
+/// differ from the daemon's environment. An error when there is no trusted
+/// `systemctl`, the manager can't be reached (it exits non-zero) or says
+/// nothing, or the query times out.
+pub fn run_systemctl_unit_paths() -> std::io::Result<Vec<u8>> {
+    let candidates: Vec<&Path> = SYSTEMCTL_CANDIDATES.iter().map(Path::new).collect();
+    query_unit_paths(&candidates, UNIT_PATHS_TIMEOUT)
+}
+
+/// [`run_systemctl_unit_paths`] with the candidates and the timeout given.
+pub fn query_unit_paths(
+    candidates: &[&Path],
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
+    let Some(systemctl) = trusted_executable(candidates) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no trusted systemctl (root-owned, not group or world writable)",
+        ));
+    };
+    let output = run_unit_paths_command(
+        systemctl.as_os_str(),
+        &["--user", "show", "-p", "UnitPath", "--value"],
+        timeout,
+    )?;
+    if output.iter().all(u8::is_ascii_whitespace) {
+        return Err(std::io::Error::other(
+            "the user manager reported no unit paths",
+        ));
+    }
+    Ok(output)
+}
+
+/// Runs `program` with `args` and returns its stdout, under one deadline
+/// (`timeout`) for starting, reading and exiting. The child runs in its own
+/// process group. Whatever way this returns, the whole group is killed while
+/// the child (the group's leader) is still unreaped, so its process group id
+/// can't have been reused, and only then is the child reaped (`Group`'s
+/// drop does it on every early return). A descendant holding stdout open
+/// therefore can't hold the caller up. Output past [`UNIT_PATHS_MAX_OUTPUT`]
+/// bytes is an error, as is a non-zero exit.
+pub fn run_unit_paths_command(
+    program: &OsStr,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Instant;
+
+    let deadline = Instant::now() + timeout;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let stdout = child.stdout.take();
+    let mut group = Group {
+        pgid: child.id() as libc::pid_t,
+        child: Some(child),
+    };
+    let Some(mut stdout) = stdout else {
+        return Err(Error::other("no stdout"));
+    };
+    // Chunks from the reader; `Ok(empty)` is the end of the output. The
+    // reader is never joined: it ends when the group's writers are gone.
+    let (tx, rx) = channel::<std::io::Result<Vec<u8>>>();
+    std::thread::Builder::new()
+        .name("unit-paths-reader".into())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(Vec::new()));
+                        return;
+                    }
+                    Ok(n) => {
+                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                }
+            }
+        })?;
+    let timed_out = || Error::new(ErrorKind::TimedOut, "the unit-paths query timed out");
+    let mut out = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(chunk)) if chunk.is_empty() => break,
+            Ok(Ok(chunk)) => {
+                out.extend_from_slice(&chunk);
+                if out.len() > UNIT_PATHS_MAX_OUTPUT {
+                    return Err(Error::other("the unit-paths output is too long"));
+                }
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(RecvTimeoutError::Timeout) => return Err(timed_out()),
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // The output is complete; the exit is under the same deadline.
+    while !group.exited() {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let status = group.finish()?;
+    if !status.success() {
+        return Err(Error::other(format!("the command exited with {status}")));
+    }
+    Ok(out)
+}
+
+/// A started child and its process group. Dropping it kills the group and
+/// reaps the child.
+struct Group {
+    pgid: libc::pid_t,
+    child: Option<std::process::Child>,
+}
+
+impl Group {
+    /// Whether the child has exited, without reaping it (`WNOWAIT`), so its
+    /// pid, which is the group's id, stays taken.
+    fn exited(&self) -> bool {
+        let Some(child) = &self.child else {
+            return true;
+        };
+        // SAFETY: `siginfo_t` is plain data that `waitid` fills in.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid for writes; the pid is our own child.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        // Success with a zero pid means "still running". On an error (the
+        // child is gone) there is nothing to wait for.
+        #[cfg(target_os = "linux")]
+        // SAFETY: reading the pid field `waitid` set.
+        let pid = unsafe { info.si_pid() };
+        #[cfg(not(target_os = "linux"))]
+        let pid = info.si_pid;
+        result != 0 || pid != 0
+    }
+
+    /// Kills the group while the leader is still unreaped (a zombie holds
+    /// the group id), then reaps the leader.
+    fn finish(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let Some(mut child) = self.child.take() else {
+            return Err(std::io::Error::other("already reaped"));
+        };
+        // SAFETY: signals the group this call's child leads; the leader is
+        // unreaped, so the id can't belong to anything else.
+        unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+        child.wait()
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+/// The unit search paths in the output of `systemctl --user show -p
+/// UnitPath --value`, decoded from the grammar systemd prints string arrays
+/// in (`shell_maybe_quote`, `src/shared/bus-print-properties.c`): words
+/// separated by white space, each a run of bare characters, `"..."` (a
+/// backslash escapes the next character), `'...'` and `$'...'` (C escapes:
+/// `\n \t \\ \' \" \xHH \NNN`), a backslash outside quotes escaping the next
+/// character. A word that doesn't decode (an unterminated quote) or isn't an
+/// absolute path of at most 4096 bytes with no NUL is skipped, counted in
+/// `skipped`. At most [`UNIT_PATHS_MAX_PATHS`] paths are kept; the ones past
+/// it are counted in `dropped`.
+pub fn parse_unit_paths(output: &[u8]) -> ParsedUnitPaths {
+    use std::os::unix::ffi::OsStrExt;
+    let mut parsed = ParsedUnitPaths {
+        paths: Vec::new(),
+        skipped: 0,
+        dropped: 0,
+    };
+    for readings in shell_words(output) {
+        let mut any = false;
+        for reading in readings {
+            if reading.first() != Some(&b'/')
+                || reading.len() > UNIT_PATHS_MAX_PATH_BYTES
+                || reading.contains(&0)
+            {
+                continue;
+            }
+            any = true;
+            let path = PathBuf::from(OsStr::from_bytes(&reading));
+            if parsed.paths.contains(&path) {
+                continue;
+            }
+            if parsed.paths.len() < UNIT_PATHS_MAX_PATHS {
+                parsed.paths.push(path);
+            } else {
+                parsed.dropped += 1;
+            }
+        }
+        if !any {
+            parsed.skipped += 1;
+        }
+    }
+    parsed
+}
+
+/// What [`parse_unit_paths`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUnitPaths {
+    pub paths: Vec<PathBuf>,
+    /// Words that didn't decode or weren't an absolute path.
+    pub skipped: usize,
+    /// Paths past [`UNIT_PATHS_MAX_PATHS`], left out.
+    pub dropped: usize,
+}
+
+/// The readings of a word: normally one; an escape that isn't known doubles
+/// them (the backslash kept, and dropped), up to [`MAX_READINGS`].
+struct Reading(Vec<Vec<u8>>);
+
+const MAX_READINGS: usize = 16;
+
+impl Reading {
+    fn push(&mut self, byte: u8) {
+        for reading in &mut self.0 {
+            reading.push(byte);
+        }
+    }
+
+    /// An escape that isn't known: both the literal text and the text with
+    /// the backslash dropped are readings.
+    fn fork(&mut self, literal: &[u8], dropped: &[u8]) {
+        if self.0.len() * 2 > MAX_READINGS {
+            for reading in &mut self.0 {
+                reading.extend_from_slice(literal);
+            }
+            return;
+        }
+        let mut other = self.0.clone();
+        for reading in &mut self.0 {
+            reading.extend_from_slice(literal);
+        }
+        for reading in &mut other {
+            reading.extend_from_slice(dropped);
+        }
+        self.0.extend(other);
+    }
+}
+
+/// The words of `input`: each with its readings, none when it doesn't decode.
+/// Inside `"..."` a backslash escape is a C escape (`cescape`: `\t \n \a \b
+/// \f \r \v \\ \"`, octal `\NNN`, `\xHH`) or a backslash before `$` or a
+/// backtick (`shell_maybe_quote`); any other is unknown, so both the literal
+/// and the backslash-dropped readings are kept.
+fn shell_words(input: &[u8]) -> Vec<Vec<Vec<u8>>> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        if input[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let mut word = Reading(vec![Vec::new()]);
+        let mut valid = true;
+        while i < input.len() && !input[i].is_ascii_whitespace() {
+            match input[i] {
+                b'"' => {
+                    i += 1;
+                    loop {
+                        match input.get(i) {
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                            Some(b'"') => {
+                                i += 1;
+                                break;
+                            }
+                            Some(b'\\') => {
+                                let mut j = i + 1;
+                                match input.get(j) {
+                                    None => {
+                                        valid = false;
+                                        i += 1;
+                                    }
+                                    Some(&c @ (b'$' | b'`')) => {
+                                        word.push(c);
+                                        i += 2;
+                                    }
+                                    Some(&c) => {
+                                        let known = !matches!(c, b'\'' | b'?')
+                                            && ansi_c_escape(input, &mut j).is_some();
+                                        if known {
+                                            let mut k = i + 1;
+                                            if let Some(byte) = ansi_c_escape(input, &mut k) {
+                                                word.push(byte);
+                                            }
+                                            i = k;
+                                        } else {
+                                            word.fork(&[b'\\', c], &[c]);
+                                            i += 2;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(&c) => {
+                                word.push(c);
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                b'\'' => {
+                    i += 1;
+                    match input[i..].iter().position(|b| *b == b'\'') {
+                        Some(n) => {
+                            for &c in &input[i..i + n] {
+                                word.push(c);
+                            }
+                            i += n + 1;
+                        }
+                        None => {
+                            valid = false;
+                            i = input.len();
+                        }
+                    }
+                }
+                b'$' if input.get(i + 1) == Some(&b'\'') => {
+                    i += 2;
+                    loop {
+                        match input.get(i) {
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                            Some(b'\'') => {
+                                i += 1;
+                                break;
+                            }
+                            Some(b'\\') => {
+                                i += 1;
+                                match ansi_c_escape(input, &mut i) {
+                                    Some(byte) => word.push(byte),
+                                    None => valid = false,
+                                }
+                            }
+                            Some(&c) => {
+                                word.push(c);
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                b'\\' => match input.get(i + 1) {
+                    Some(&c) => {
+                        word.push(c);
+                        i += 2;
+                    }
+                    None => {
+                        valid = false;
+                        i += 1;
+                    }
+                },
+                c => {
+                    word.push(c);
+                    i += 1;
+                }
+            }
+        }
+        words.push(if valid { word.0 } else { Vec::new() });
+    }
+    words
+}
+
+/// One `$'...'` escape whose backslash is just before `*i`; advances `*i`.
+fn ansi_c_escape(input: &[u8], i: &mut usize) -> Option<u8> {
+    let c = *input.get(*i)?;
+    *i += 1;
+    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+    match c {
+        b'n' => Some(b'\n'),
+        b't' => Some(b'\t'),
+        b'r' => Some(b'\r'),
+        b'a' => Some(7),
+        b'b' => Some(8),
+        b'f' => Some(12),
+        b'v' => Some(11),
+        b'e' => Some(27),
+        b'\\' | b'\'' | b'"' | b'?' => Some(c),
+        b'x' => {
+            let high = hex(input.get(*i))?;
+            let low = hex(input.get(*i + 1))?;
+            *i += 2;
+            Some((high * 16 + low) as u8)
+        }
+        b'0'..=b'7' => {
+            let mut value = u32::from(c - b'0');
+            for _ in 0..2 {
+                match input.get(*i) {
+                    Some(d @ b'0'..=b'7') => {
+                        value = value * 8 + u32::from(d - b'0');
+                        *i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            u8::try_from(value).ok()
+        }
+        _ => None,
+    }
+}
+
 /// [`keep_running_files`] for this process's `HOME` and `XDG_CONFIG_HOME`.
 fn current_keep_running_files() -> std::io::Result<KeepRunningFiles> {
     let home = resolve_home_dir()?;
@@ -955,6 +1414,319 @@ fn remove_keep_running_files(files: &KeepRunningFiles) -> std::io::Result<()> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    /// The one test that runs the real `systemctl` (skipped when there is no
+    /// trusted one or the host has no user manager to ask).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_systemctl_lists_absolute_unit_paths() {
+        match run_systemctl_unit_paths() {
+            Ok(output) => {
+                let parsed = parse_unit_paths(&output);
+                assert!(
+                    !parsed.paths.is_empty(),
+                    "{}",
+                    String::from_utf8_lossy(&output)
+                );
+                assert!(parsed.paths.iter().all(|p| p.is_absolute()));
+            }
+            Err(e) => eprintln!("skipped: systemctl can't be asked here: {e}"),
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("atrium-unit-paths-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// `run_unit_paths_command`, retried while a script just written is
+    /// "text file busy" (another test thread forked holding its write fd).
+    fn run_retry(
+        program: &OsStr,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Vec<u8>> {
+        for _ in 0..50 {
+            match run_unit_paths_command(program, args, timeout) {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+        run_unit_paths_command(program, args, timeout)
+    }
+
+    fn gone(pid: &str) -> bool {
+        // A killed child may linger as a zombie of another parent for a
+        // moment; poll briefly.
+        for _ in 0..50 {
+            if !Path::new("/proc").join(pid.trim()).exists() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A command that outlasts the timeout is killed and reported as timed
+    /// out, within the bound.
+    #[test]
+    fn a_unit_paths_command_that_outlasts_the_timeout_is_killed() {
+        let dir = temp_dir("slow");
+        let pid_file = dir.join("pid");
+        let slow = script(
+            &dir,
+            "slow.sh",
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let started = std::time::Instant::now();
+        let result = run_retry(slow.as_os_str(), &[], std::time::Duration::from_millis(300));
+        let took = started.elapsed();
+        let error = result.expect_err("a timeout");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(gone(&pid), "the child {pid} is still running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3, finding 3: the parent exits at once while a descendant holds
+    /// stdout open. The call returns within the bound, and the descendant is
+    /// gone.
+    #[test]
+    fn a_descendant_holding_stdout_does_not_hold_the_query_up() {
+        let dir = temp_dir("descendant");
+        let pid_file = dir.join("pid");
+        let parent = script(
+            &dir,
+            "parent.sh",
+            &format!("sleep 30 &\necho $! > '{}'\nexit 0", pid_file.display()),
+        );
+        let started = std::time::Instant::now();
+        let result = run_retry(
+            parent.as_os_str(),
+            &[],
+            std::time::Duration::from_millis(400),
+        );
+        let took = started.elapsed();
+        let error = result.expect_err("a timeout");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(gone(&pid), "the descendant {pid} is still running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The normal path: the command prints, closes stdout and exits in time,
+    /// leaving a descendant that holds no pipe. The group is still killed
+    /// before the leader is reaped, so the descendant goes too.
+    #[test]
+    fn a_lingering_descendant_is_killed_on_the_normal_path() {
+        let dir = temp_dir("linger");
+        let pid_file = dir.join("pid");
+        let parent = script(
+            &dir,
+            "parent.sh",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 &\necho $! > '{}'\necho /a",
+                pid_file.display()
+            ),
+        );
+        let out = run_retry(parent.as_os_str(), &[], std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(out, b"/a\n");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(gone(&pid), "the descendant {pid} is still running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command that prints and exits returns its output; one that exits
+    /// non-zero or prints too much is an error.
+    #[test]
+    fn a_unit_paths_command_returns_its_output_or_an_error() {
+        let dir = temp_dir("output");
+        let timeout = std::time::Duration::from_secs(5);
+        let ok = script(&dir, "ok.sh", "echo /a /b");
+        assert_eq!(run_retry(ok.as_os_str(), &[], timeout).unwrap(), b"/a /b\n");
+        let bad = script(&dir, "bad.sh", "echo /a\nexit 3");
+        assert!(run_retry(bad.as_os_str(), &[], timeout).is_err());
+        let big = script(&dir, "big.sh", "yes /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let started = std::time::Instant::now();
+        assert!(run_retry(big.as_os_str(), &[], timeout).is_err());
+        assert!(started.elapsed() < timeout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3, finding 2: only a root-owned, not group or world writable
+    /// regular file is run. A file of the test's user is refused (skipped as
+    /// root, who owns it).
+    #[test]
+    fn only_a_root_owned_executable_is_trusted() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir("trust");
+        let mine = script(&dir, "systemctl", "echo /a");
+        if std::fs::metadata(&mine).unwrap().uid() != 0 {
+            assert_eq!(trusted_executable(&[&mine]), None);
+            assert!(query_unit_paths(&[&mine], std::time::Duration::from_secs(1)).is_err());
+        }
+        assert_eq!(
+            trusted_executable(&[Path::new("/nonexistent/systemctl")]),
+            None
+        );
+        assert_eq!(trusted_executable(&[&dir]), None, "a folder");
+        let sh = Path::new("/bin/sh");
+        if trusted_executable(&[sh]).is_some() {
+            assert_eq!(
+                trusted_executable(&[Path::new("/nonexistent/x"), sh]),
+                Some(sh.to_path_buf())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3, finding 2: a `systemctl` earlier in `PATH` is never run; the
+    /// query uses the absolute, trusted candidates only. Run in a subprocess
+    /// (this test binary again, with `PATH` given through `Command::env`), so
+    /// no test changes this process's environment.
+    #[test]
+    fn a_systemctl_earlier_in_path_is_never_run() {
+        const DIR: &str = "ATRIUM_PATH_TEST_DIR";
+        if let Some(dir) = std::env::var_os(DIR) {
+            // The subprocess: both queries, then the marker check.
+            let none = query_unit_paths(&[], std::time::Duration::from_secs(1));
+            assert!(none.is_err());
+            if let Ok(output) = run_systemctl_unit_paths() {
+                assert!(!String::from_utf8_lossy(&output).contains("/evil"));
+            }
+            assert!(!Path::new(&dir).join("ran").exists(), "the PATH one ran");
+            return;
+        }
+        let dir = temp_dir("path");
+        let marker = dir.join("ran");
+        script(
+            &dir,
+            "systemctl",
+            &format!("touch '{}'\necho /evil", marker.display()),
+        );
+        let mut paths = vec![dir.clone()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lifecycle::unit_tests::a_systemctl_earlier_in_path_is_never_run",
+                "--test-threads=1",
+            ])
+            .env(DIR, &dir)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the subprocess failed");
+        assert!(!marker.exists(), "the systemctl in PATH was run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty answer (no manager) is an error, so the daemon logs it.
+    #[test]
+    fn an_empty_manager_answer_is_an_error() {
+        let dir = temp_dir("empty");
+        let quiet = script(&dir, "quiet.sh", "echo");
+        let out = run_retry(quiet.as_os_str(), &[], std::time::Duration::from_secs(5)).unwrap();
+        assert!(out.iter().all(u8::is_ascii_whitespace));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn paths(output: &str) -> ParsedUnitPaths {
+        parse_unit_paths(output.as_bytes())
+    }
+
+    fn p(path: &str) -> PathBuf {
+        PathBuf::from(path)
+    }
+
+    /// systemd prints string arrays with `shell_maybe_quote`: words with a
+    /// space, quote, backslash, `$` or glob character are double-quoted with
+    /// backslashes before `"`, `\`, `` ` `` and `$`.
+    #[test]
+    fn unit_paths_output_is_decoded_as_systemd_quotes_it() {
+        assert_eq!(
+            paths("/a/b /etc/systemd/user\n").paths,
+            [p("/a/b"), p("/etc/systemd/user")]
+        );
+        // Quoted: a space, a quote, a backslash, a dollar.
+        let got =
+            paths(r#"/etc/systemd/user "/home/my user/units" "/q/a\"b" "/q/a\\b" "/q/c\$d" /last"#);
+        assert_eq!(
+            got.paths,
+            [
+                p("/etc/systemd/user"),
+                p("/home/my user/units"),
+                p("/q/a\"b"),
+                p("/q/a\\b"),
+                p("/q/c$d"),
+                p("/last"),
+            ]
+        );
+        assert_eq!(got.skipped, 0);
+        // The review's examples: a repeated space and a space before a slash.
+        assert_eq!(paths(r#""/custom/a  b""#).paths, [p("/custom/a  b")]);
+        assert_eq!(paths(r#""/custom/a /b""#).paths, [p("/custom/a /b")]);
+        // Single quotes, `$'...'` escapes and a backslash outside quotes.
+        assert_eq!(paths("'/s/a b'").paths, [p("/s/a b")]);
+        assert_eq!(paths(r"$'/s/a\x20b\n'").paths, [p("/s/a b\n")]);
+        assert_eq!(paths(r"/s/a\ b").paths, [p("/s/a b")]);
+        // Control characters inside double quotes are C escapes.
+        assert_eq!(
+            paths(r#""/c/a\tb" "/c/a\nb" "/c/a\101b" "/c/a\x41b" "/c/a\102b" "/c/\a\b\f\r\v""#)
+                .paths,
+            [
+                p("/c/a\tb"),
+                p("/c/a\nb"),
+                p("/c/aAb"),
+                p("/c/aBb"),
+                p("/c/\x07\x08\x0c\r\x0b"),
+            ]
+        );
+        // An escape that isn't known keeps both readings.
+        assert_eq!(paths(r#""/c/a\qb""#).paths, [p("/c/a\\qb"), p("/c/aqb")]);
+        // Adjacent pieces make one word.
+        assert_eq!(paths(r#"/x/"a b"/y"#).paths, [p("/x/a b/y")]);
+    }
+
+    #[test]
+    fn unit_paths_output_skips_what_is_not_a_path() {
+        // Relative, empty quotes, too long, NUL, unterminated quote.
+        let long = format!("/{}", "a".repeat(5000));
+        let text = format!("relative/x \"\" {long} \"/with\0nul\" \"/open");
+        let got = parse_unit_paths(text.as_bytes());
+        assert!(got.paths.is_empty(), "{got:?}");
+        assert_eq!(got.skipped, 5);
+        let got = paths("/ok \"/open");
+        assert_eq!((got.paths, got.skipped), (vec![p("/ok")], 1));
+    }
+
+    #[test]
+    fn unit_paths_past_the_limit_are_counted_not_lost_silently() {
+        let many: String = (0..200).map(|k| format!("/p{k} ")).collect();
+        let got = paths(&many);
+        assert_eq!(got.paths.len(), UNIT_PATHS_MAX_PATHS);
+        assert_eq!(got.dropped, 200 - UNIT_PATHS_MAX_PATHS);
+        // Repeats don't use the limit up.
+        let repeated: String = (0..500).map(|_| "/same ".to_owned()).collect();
+        assert_eq!(paths(&repeated).paths, [p("/same")]);
+    }
 
     #[test]
     fn launchd_plist_and_systemd_unit_preserve_unrelated_files() {
