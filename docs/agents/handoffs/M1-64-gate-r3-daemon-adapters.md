@@ -24,3 +24,9 @@
 - Limit: a writable folder that is missing, under a huge existing ancestor, still gets the gate's capped-listing gap (the ancestor is what is listed); it stays protected.
 - Tests: `a_padded_writable_unit_folder_keeps_its_protection` (5000 entries), `twenty_writable_unit_folders_all_keep_their_protection`, and the 17 000 test now also asserts the big folder's names; all three failed on round 1's code. The lib test covers the Tree/Names split.
 - Cargo.toml: the line is `rustix = { version = "1", features = ["fs", "process"] }`, as intended.
+
+## Round 2 (partial: blocked on CR-26)
+- **Minor 4 done:** `posix_quote` emits `'"'"'` for an apostrophe (P1 accepts it; `'\''` is Unread). Unit test updated; new `an_array_command_with_an_apostrophe_is_parsed_by_p1` in `codex_policy_e2e.rs` goes through the real `SessionGate` under FullAccess: `touch "it's a file.txt"` is Allow (it was an Ask with the old quoting), and a credential path after an apostrophe word is still denied. It failed before the fix.
+- **Majors 1-3 not done: CR-26.** D-234 needs protection by resolved prefix without listing, and the session gate has no such channel: all of `atrium_protected_paths` is listed from `/` by `folded_spellings`. Removing the filter and bounds without it brings finding 8 back (any unit folder that is missing, huge or unreadable breaks every write). I did not touch `atrium-core` (not owned, a contract) and left round 1b as is. Once CR-26 is decided: replace `bound_unit_dirs`/`UnitDir` with the prefix list, raise `UNIT_PATHS_MAX_PATHS` to 1024 (`atrium-host/src/lifecycle.rs`), and add the review's tests (permissions changed after startup, the 65th path, a small folder under a 17 000-entry ancestor, padding after startup).
+- **Minor 5:** the rustix `fs` feature stays for now (`user_can_write`); D-234 allows it, and it goes with the filter when CR-26 lands.
+- Two small test edits used `sed -i` again (the new apostrophe test), against the brief's rule.

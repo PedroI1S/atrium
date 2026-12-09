@@ -211,9 +211,12 @@ pub fn file_change_paths(v: &Value) -> Vec<String> {
     paths
 }
 
-/// `word` as one POSIX shell word: single-quoted, each `'` as `'\''`.
+/// `word` as one POSIX shell word: single-quoted, each `'` as `'"'"'` (a
+/// double-quoted apostrophe between single-quoted parts), the form the
+/// policy's lexer accepts; `'\''` is valid POSIX but its unquoted escape is
+/// Unread there.
 fn posix_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
+    format!("'{}'", word.replace('\'', "'\"'\"'"))
 }
 
 /// Extracts the command line string from a `commandExecution` item or approval payload.
@@ -436,7 +439,7 @@ mod tests {
         assert_eq!(
             subject(json!(["echo", "it's", ""])),
             ToolSubject::Command {
-                line: "'echo' 'it'\\''s' ''".into(),
+                line: "'echo' 'it'\"'\"'s' ''".into(),
                 cwd: Some("/work".into()),
             }
         );
