@@ -1766,6 +1766,17 @@ pub(crate) fn resolve_command_targets_impl(
 /// path operand may be a source) when the unit is not such a writer or when a
 /// `-t` / `--target-directory` form may name the destination elsewhere; a
 /// short-option cluster containing `t` counts, conservatively.
+/// `--target-directory`, `=`-joined or not, or any abbreviation of it
+/// (`--t`, `--target=dir`: GNU `getopt_long` takes unique prefixes, and
+/// `t` begins no other `mv` option; M1-59 round 2, finding 8).
+fn is_target_directory_long(b: &[u8]) -> bool {
+    let Some(rest) = b.strip_prefix(b"--") else {
+        return false;
+    };
+    let name = rest.split(|&c| c == b'=').next().unwrap_or(rest);
+    !name.is_empty() && b"target-directory".starts_with(name)
+}
+
 fn mv_destination_operand(unit: &CommandUnit, eff: Option<&ToolEffects>) -> Option<usize> {
     let e = eff.filter(|e| e.derived_destinations == DerivedDestinations::WhenSourceIsDir)?;
     let mut options_ended = false;
@@ -1776,7 +1787,7 @@ fn mv_destination_operand(unit: &CommandUnit, eff: Option<&ToolEffects>) -> Opti
         }
         if b == b"--" {
             options_ended = true;
-        } else if b.starts_with(b"--target-directory")
+        } else if is_target_directory_long(b)
             || (b.len() > 1 && b[0] == b'-' && b[1] != b'-' && b.contains(&b't'))
         {
             return None;

@@ -115,6 +115,9 @@ pub(super) struct WalkOpts {
 }
 
 pub(super) const MAX_USES: usize = 4096;
+/// The longest suffix of an option cluster read as a value: Linux's
+/// `PATH_MAX` (M1-59 round 2, finding 6).
+const SUFFIX_MAX_BYTES: usize = 4096;
 pub(super) const MAX_PATHS: usize = 16384;
 /// Directories a known cwd may be (each `cd` that may fail doubles them).
 const MAX_CANDIDATES: usize = 32;
@@ -318,6 +321,14 @@ pub(super) fn is_known_writer(eff: &[String], m: &mut ComputeBudget) -> bool {
     }
     if spent(m, strings_len(eff)) {
         return false;
+    }
+    // D-230's option lists, read as P3 reads them (M1-59 round 2, finding
+    // 4): `sort -o`, `tree -o`, `tar -c`/`-r`/`-u`, `git diff --output`, and
+    // `--output` of any git subcommand, so a device among their words, a
+    // separate value included (`sort -o /dev/sda`), is written to.
+    // Exhaustion is spent budget: the caller stops.
+    if crate::policy::v4::tools::options::writes_by_options(eff, &b, m).unwrap_or(false) {
+        return true;
     }
     match &*b {
         "sed" => eff.iter().skip(1).any(|a| {
@@ -868,9 +879,23 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
             } else {
                 None
             };
+            // the suffixes' lengths in bytes, from the end (one scan,
+            // charged first): a suffix longer than `PATH_MAX` names no file
+            // a tool can open (`ENAMETOOLONG`), so it is not read (M1-59
+            // round 2, finding 6: a 10 KB cluster starved the checks)
+            if spent(m, cs.len()) {
+                return out;
+            }
+            let total: usize = cs.iter().map(|c| c.len_utf8()).sum();
+            let mut before = cs.first().map_or(0, |c| c.len_utf8());
             for k in 1..=cs.len().min(64) {
                 if k >= cs.len() {
                     break;
+                }
+                let suffix_bytes = total - before;
+                before += cs[k].len_utf8();
+                if suffix_bytes > SUFFIX_MAX_BYTES {
+                    continue;
                 }
                 if spent(m, cs.len() - k) || spent_alloc(m, (cs.len() - k).saturating_mul(4)) {
                     return out;

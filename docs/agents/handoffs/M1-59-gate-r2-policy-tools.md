@@ -133,3 +133,111 @@ The brief asks for tests, which overrides README D-123.
   - result: 4 passed.
   - Earlier in the task, before that instruction arrived, I ran `cargo clean -p atrium-core` twice in `/home/rodrigo/atrium/target` and ran the budget tests there (4 passed). The orchestrator's next build there will rebuild `atrium-core`.
   - `r10_f3` failed once, before the attached-value cache was added; it passes now.
+
+## Round 2
+
+Neon's round 1 review (`docs/agents/reviews/M1-59-gate-r2-policy-tools-round1.md`: 6 blockers, 3 majors, 1 nit) and D-230.
+
+Tests came first. `tests/m1_gate_r2_tools.rs` has `r2_1` … `r2_9`, one per finding. All 9 fail on fee6e6d and pass now. The fee6e6d run used a fresh build of an extracted copy, in a scratch target dir.
+
+### D-230: closed option lists
+
+- **The table.** `policy/tools.rs` has `MODELED_OPTIONS`, one closed list per tool:
+  - `tar`/`bsdtar`/`gtar`, `zip`, `unzip`, `diff`, `du`, `wc`, `cp`, `mv`, `ln`, `install`, `sort`, `patch`, `rsync`, `tree`;
+  - `GIT_GLOBAL_OPTIONS` (exact names only, as git takes them), `GIT_DIFF_OPTIONS` and `GIT_PUSH_OPTIONS`.
+- **Each option** has a short letter, a long name, or both, and an arity: none, required value, value only when attached, or "modeled but Unread" (`zip -R`).
+- **Each value** has a kind:
+  - text;
+  - a path read, written, or read and written;
+  - a destination folder;
+  - a base folder: `tar -C`, `patch -d`, `git -C`/`--git-dir`/`--work-tree`/`--super-prefix`, which give `UnsupportedBaseDirChange`.
+- **One reader for P3, P2 and `dev`:** `policy/v4/tools/options.rs`.
+  - It handles clusters, attached values and `=` values, a value in the next word, `--`, tar key bundles (`tar cfC …`), and the git regions (global options, subcommand, then its list).
+  - Long names take a unique prefix among the listed names, except git's global options.
+- **P3** (`tools/trees.rs::apply_modeled` / `apply_git`) gives:
+  - `UnknownFlag` for an unlisted option, an ambiguous abbreviation, or a value given to a flag that takes none;
+  - `UnsupportedBaseDirChange` for a base folder;
+  - `UnsupportedFlagEffect` for `zip -R`.
+
+  It adds one reason only when the unit has none yet. A word that is a writing option's value (`sort -o out`) is also checked for writing.
+- **P2** resolves a listed option's attached or `=` value exactly, with the access its kind gives, and keeps every record. **`dev`** counts a tool as a known writer when a listed option writes (finding 4).
+- **On no list:**
+  - tar: `-T`/`--files-from`, `-I`/`--use-compress-program`, `-F`, `--checkpoint-action`, `--to-command`, `--rsh-command`, `--rmt-command`, `--add-file`, `--remove-files`;
+  - zip: `-@`, `-T`, `-m`;
+  - `--files0-from` (du, wc, sort);
+  - diff: `--from-file`/`--to-file`;
+  - sort: `--compress-program`;
+  - install: `--strip-program`;
+  - rsync: `-e`/`--rsh`, `--rsync-path`, `--files-from`, `--filter`;
+  - git push: `--exec`/`--receive-pack`;
+  - git diff: `--ext-diff`.
+- **`tree`'s row:** `-R` and `--output` are listed. The row's forbidden options are "writes, not Home-eligible", never Unread (`home_readonly_forbidden_flags_and_only_never_emit_unread`).
+
+### Findings
+
+1. **`git diff` with two or more operands** reads them as trees (`operands >= 2`; an option's value or a third pathspec counts).
+2. **Link following in `diff` and `zip`.** `diff` always reads trees, and follows links unless D-230's reading proves `--no-dereference`. `zip` follows unless the reading proves `-y`/`--symlinks`.
+   - "Proves" means: given as an option (not another option's value, not after `--`), with no unlisted option in the unit. This is the review's suggested fix. So:
+     - `diff -r -x --no-dereference`, `-L --no-dereference`, `zip -r -n.py`, `-x -y` and `zip -r x.zip -- -y hsub` follow links: HardDeny;
+     - `zip -ry`, `zip -r --symlinks` and `diff -r --no-dereference` don't.
+   - `zip -R` is Unread. `TreeLinkFollow::UnlessFlags` is gone.
+3. **Covered by D-230.** `-T`, `--files-from`, `-I`, `--checkpoint-action`, `-@`, `--files0-from`, `--add-file=` and `--from-file=` are on no list: Ask in every setting.
+4. **Known writers.** `sort -o`, `tree -o`/`--output`, `tar -c`/`-r`/`-u`/`-A` and `git … --output` are known writers in `dev` (`words::is_known_writer` uses the shared reader). So `sort -o /dev/sda`, `tar -cf /dev/sda a`, `tree -o /dev/sda` and `git diff --output /dev/sda` are disk-wipe, with a literal device or a link to one.
+5. **Globbed words and full records.**
+   - A globbed word's matches that are short options are read: exactly under the tool's list (`cp -tslin*` matching `-tslink`), else speculatively. The no-match fallback, the word itself, is read too (`cp -tklink*` with a link named `klink*`).
+   - `record_attached` now keeps Store hits, process-dependent paths, unlisted name equivalences, walk caps, multiply-linked files and the value's target for the rules (only hard-deny hits at a last-known cwd).
+6. **No HardDeny lost.**
+   - Every exact value runs first: `key=value`, listed options' values, and glob `=` splits.
+   - Speculative peeling runs after, on its own budget and filesystem caps:
+     - the budget is at most 1/16 of the defaults, carved from what is left (at most 1/8);
+     - the caps are 1,024 entries, 64 directory opens, 1,024 stats, 128 link reads and 256 canonicalizations.
+   - If that budget runs out, the word becomes `Unread(UnresolvablePath)`. Hits already found stand.
+   - P2 and `dev` skip any peeled suffix longer than `PATH_MAX` (4,096 bytes): no tool can open it (`ENAMETOOLONG`). A 10 KB cluster therefore no longer starves `dev`. On 883f5da as well as fee6e6d, `echo -<a×10000>; sudo id` was `Ask(Exhausted)`; now it is HardDeny.
+   - **Not done:** the cwd canonicalization is not cached. The separate budget and caps, plus the `PATH_MAX` skip, bound the cost.
+   - **Deviation:** the review's exact 65-cluster `dd`/`cat`/`cp` lines are "too large to check" (Deny), not HardDeny. On 883f5da too, `dev` reads 63 suffixes of each cluster, which exceeds its `MAX_USES`. The rows pin Deny. Single 10 KB-cluster variants pin HardDeny. The review's "HardDeny on 883f5da" did not reproduce for either line in this harness.
+7. **`force_push`** skips the value of every global option in `GIT_GLOBAL_OPTIONS` that takes one, `--attr-source` included.
+8. **`mv_destination_operand`** accepts every abbreviation of `--target-directory` (`--t=`, `--target=`, `--target DIR`).
+9. **Globbed `--output`.** P2 splits a flag word's glob matches at `=` too. git's `--output`, and every abbreviation of it from `--out` on, is written to: `git diff --output*` matching `--output=out` (out linked to `~/.ssh/authorized_keys`) is credential-read, and atrium-self for the unit file.
+10. **Nit.** `trees.rs` no longer uses the raw D-156 match: it reads D-230's options. The lossy text of a reason's flag is charged first, at 3× its length.
+
+### Ordinary commands that ask because of D-230
+
+The coordinator's list keeps fee6e6d's verdicts in Home, under a prefix rule on the tool, and in FullAccess. `d230_ordinary_commands_of_listed_tools` pins them, and passes on fee6e6d and on HEAD alike. The list covers:
+
+- `cp -r`, `cp -a`, `cp -v`, `cp -p`;
+- `tar -czf`, `tar -cvf`, `tar -tf`, `tar -xzf`;
+- `git diff --stat`, `--name-only`, `--cached`, `HEAD~1`, `-U5 HEAD~1`;
+- `git push origin main`, `git push -u origin main`;
+- `du -sh .`, `du -s -h src`, `wc -l f`, `wc -c f`, `sort -u f`, `sort -n -k2 f`;
+- `rsync -av src/ dst/`, `diff -u a b`, `diff -ru src dst`, `zip -r`, `unzip -l`;
+- `ln -s`, `mv -v`, `install -m 644`, `patch -p1 -i`, `tree -L 2`.
+
+What now asks (non-rememberable Ask; D-230 by design): any option not on its tool's list. For example:
+
+- `wc --files0-from=list.txt` and `du --files0-from=…`: an Allow before, in Home and under rules;
+- `rsync -e ssh`, `tar -T`, `git diff --ext-diff`, `git push --exec=…`, `cp --foo`, `git --foo status`.
+
+### Existing expectations changed
+
+- **`tests/m1_gate_bypasses.rs` (outside my owned paths, test expectations only):**
+  - `r1_f5_value_store_hits_and_doubts_are_kept` (D-230): the `wc`/`du --files0-from` rows now want `AskUnread`. The Store-hit rows moved to `du --exclude-from=sub/./pglink`, with the old verdicts.
+  - `r1_f5_plain_values_stay_clear` (D-230): `wc --files0-from=list.txt` now wants `AskUnread`. `du --exclude-from=list.txt` is the Allow row.
+  - `r7_f1_f2_f3…` (finding 2): the first unit `diff <(echo a) .` became `diff <(echo a) new.txt`. `diff` now reads `.` as a tree, and `key_link` is in it, so that unit was itself a credential-read hit, which took precedence over the `dd` tail's disk-wipe.
+- **`tests/m1_gate_r2_tools.rs`:**
+  - `tar -cfdevlin* a` wants any HardDeny. `dev` reads the cluster's last suffix, `*`, as a path written to, and in that world it matches `ulink` (atrium-self wins over disk-wipe). This was already so on fee6e6d.
+  - `tar -cfdevli[n]k a` pins disk-wipe.
+  - The `secret` deny row uses `secret` and `secret/**`: a `/**` path glob does not match the folder itself, so even `cp -t SECRET a` is Allow under `secret/**` alone. That is rules behavior, not changed here.
+
+### Verification (round 2)
+
+All in my own target dir, `/home/rodrigo/.t59`. No `cargo clean` was run anywhere.
+
+- `cargo test -p atrium-core --no-fail-fast`: 837 passed, 0 failed, 27 ignored (26 test binaries).
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy -p atrium-core --all-targets -- -D warnings`: clean.
+- Budget tests `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`: 4 passed, in debug (full suite) and in `--release`.
+- The fee6e6d and 883f5da comparisons used extracted copies in the scratchpad, with target dir `/home/rodrigo/.t59b`.
+
+### For the driver
+
+The contract (`docs/contracts/m1-policy-rev4-tools.md`, §5/§6) does not describe D-230's lists. `render_markdown` is unchanged, so `tool_table_markdown_matches_doc` passes. A contract section is needed if the lists should be normative text.

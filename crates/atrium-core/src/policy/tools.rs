@@ -2521,11 +2521,12 @@ pub(crate) const UNKNOWN_BY_DESIGN: &[UnknownByDesignEntry] = &[
 /// (§5 "Recursive reads").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TreeReadTrigger {
-    /// Always (`tar`, `bsdtar`, `gtar`, `rsync`).
+    /// Always (`tar`, `bsdtar`, `gtar`, `rsync`, and `diff`, which compares
+    /// the files of directory operands without `-r` too: M1-59 round 2,
+    /// finding 2).
     Always,
-    /// When one of these flags is present: a short letter anywhere in a
-    /// short-option cluster, a long name exactly, with `=value`, or as a
-    /// GNU unique prefix (`cp -r`, `zip -r`, `diff -r`).
+    /// When one of these options is present, as D-230's option reading
+    /// finds it (`cp -r`, `zip -r`).
     Flags(&'static [&'static str]),
 }
 
@@ -2534,12 +2535,15 @@ pub(crate) enum TreeReadTrigger {
 /// resolved through its links (§5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TreeLinkFollow {
-    /// Only when one of these flags is present (`tar -h`, `cp -L`,
-    /// `rsync -L`/`--copy-links`/`-k`), matched as in [`TreeReadTrigger`].
+    /// Only when one of these options is present, as D-230's option
+    /// reading finds it (`tar -h`, `cp -L`, `rsync -L`/`--copy-links`/`-k`).
     WithFlags(&'static [&'static str]),
-    /// By default, unless one of these flags is present (`zip` without
-    /// `-y`, `diff` without `--no-dereference`).
-    UnlessFlags(&'static [&'static str]),
+    /// By default, unless D-230's reading proves one of these options is
+    /// given as an option (not as another option's value, not after `--`)
+    /// and finds no unlisted option (`zip -y`/`--symlinks`, `diff
+    /// --no-dereference`; M1-59 round 2, finding 2: the match that read
+    /// `diff -x --no-dereference` or `zip -n.py` as the option failed open).
+    UnlessProven(&'static [&'static str]),
 }
 
 /// A tool that reads whole trees: archivers, copiers and `diff -r` (Neon
@@ -2555,56 +2559,37 @@ pub(crate) struct TreeReaderRow {
     pub(crate) name: &'static str,
     pub(crate) reads: TreeReadTrigger,
     pub(crate) follows: TreeLinkFollow,
-    /// `argv[1]` may be an old-style key bundle without `-` (`tar chf a.tar
-    /// dir`), whose letters count as short flags.
-    pub(crate) key_bundle: bool,
-    /// Options that move the folder the tool resolves its operands in
-    /// (`tar -C`/`--directory`, also inside a key bundle): the unit is
-    /// `Unread(UnsupportedBaseDirChange)` (§5, §6).
-    pub(crate) base_dir_flags: &'static [&'static str],
 }
 
-/// `tar`'s link-following flags (`-h`/`--dereference`; `-L` is bsdtar's
+/// `tar`'s link-following options (`-h`/`--dereference`; `-L` is bsdtar's
 /// spelling, and `tar` is bsdtar on macOS).
 const TAR_FOLLOW: &[&str] = &["-h", "-L", "--dereference"];
-/// `tar`'s base-folder options (`--cd` is bsdtar's long alias).
-const TAR_BASE_DIR: &[&str] = &["-C", "--directory", "--cd"];
 
 pub(crate) const TREE_READERS: &[TreeReaderRow] = &[
     TreeReaderRow {
         name: "tar",
         reads: TreeReadTrigger::Always,
         follows: TreeLinkFollow::WithFlags(TAR_FOLLOW),
-        key_bundle: true,
-        base_dir_flags: TAR_BASE_DIR,
     },
     TreeReaderRow {
         name: "bsdtar",
         reads: TreeReadTrigger::Always,
         follows: TreeLinkFollow::WithFlags(TAR_FOLLOW),
-        key_bundle: true,
-        base_dir_flags: TAR_BASE_DIR,
     },
     TreeReaderRow {
         name: "gtar",
         reads: TreeReadTrigger::Always,
         follows: TreeLinkFollow::WithFlags(TAR_FOLLOW),
-        key_bundle: true,
-        base_dir_flags: TAR_BASE_DIR,
     },
     TreeReaderRow {
         name: "zip",
-        reads: TreeReadTrigger::Flags(&["-r", "-R", "--recurse-paths", "--recurse-patterns"]),
-        follows: TreeLinkFollow::UnlessFlags(&["-y", "--symlinks"]),
-        key_bundle: false,
-        base_dir_flags: &[],
+        reads: TreeReadTrigger::Flags(&["-r", "--recurse-paths"]),
+        follows: TreeLinkFollow::UnlessProven(&["-y", "--symlinks"]),
     },
     TreeReaderRow {
         name: "cp",
         reads: TreeReadTrigger::Flags(&["-r", "-R", "-a", "--recursive", "--archive"]),
         follows: TreeLinkFollow::WithFlags(&["-L", "--dereference"]),
-        key_bundle: false,
-        base_dir_flags: &[],
     },
     TreeReaderRow {
         name: "rsync",
@@ -2616,35 +2601,12 @@ pub(crate) const TREE_READERS: &[TreeReaderRow] = &[
             "--copy-dirlinks",
             "--copy-unsafe-links",
         ]),
-        key_bundle: false,
-        base_dir_flags: &[],
     },
     TreeReaderRow {
         name: "diff",
-        reads: TreeReadTrigger::Flags(&["-r", "--recursive"]),
-        follows: TreeLinkFollow::UnlessFlags(&["--no-dereference"]),
-        key_bundle: false,
-        base_dir_flags: &[],
+        reads: TreeReadTrigger::Always,
+        follows: TreeLinkFollow::UnlessProven(&["--no-dereference"]),
     },
-];
-
-/// `git`'s global options that move the folder or repository its operands
-/// are read in (`git -C sub …`, `--git-dir`, `--work-tree`,
-/// `--super-prefix`): the unit is `Unread(UnsupportedBaseDirChange)`.
-pub(crate) const GIT_BASE_DIR_FLAGS: &[&str] =
-    &["-C", "--git-dir", "--work-tree", "--super-prefix"];
-
-/// `git`'s global options that take their value as the next word, so the
-/// leading options end at the first other word (the subcommand).
-pub(crate) const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
-    "-C",
-    "-c",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-    "--super-prefix",
-    "--config-env",
-    "--attr-source",
 ];
 
 /// `git`'s option that writes its output to a file (`--output=<file>` or
@@ -2659,6 +2621,1118 @@ pub(crate) const GIT_NO_INDEX_FLAG: &str = "--no-index";
 /// Looks up a [`TreeReaderRow`] by its folded tool name.
 pub(crate) fn lookup_tree_reader(folded_name: &str) -> Option<&'static TreeReaderRow> {
     TREE_READERS.iter().find(|r| r.name == folded_name)
+}
+
+// ---------------------------------------------------------------------------
+// D-230: the closed lists of modeled options (M1-59 round 2)
+// ---------------------------------------------------------------------------
+
+/// What the value of a modeled option is (D-230).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OptValue {
+    /// Not a path (a pattern, number, name, format, …).
+    Text,
+    /// A path the tool reads (`du -X`, `diff -X`, `patch -i`).
+    Read,
+    /// A path the tool writes (`sort -o`, `patch -o`, `tree -o`,
+    /// `git diff --output`).
+    Write,
+    /// A path read or written depending on the mode (`tar -f`).
+    ReadWrite,
+    /// A destination folder written into (`cp -t`, `unzip -d`).
+    Dest,
+    /// A folder the tool moves to before resolving its operands (`tar -C`,
+    /// `patch -d`, `git -C`, `--git-dir`, `--work-tree`): the unit is
+    /// `Unread(UnsupportedBaseDirChange)` (§5, §6).
+    BaseDir,
+}
+
+/// How a modeled option takes a value (D-230).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OptArg {
+    /// No value.
+    Bool,
+    /// A value: the rest of a short cluster, `--name=value`, or else the
+    /// next word.
+    Required(OptValue),
+    /// An optional value, only attached (`-M50%`, `--stat=80`).
+    Optional(OptValue),
+    /// Modeled, but its effect is not followed (`zip -R` walks the cwd
+    /// with patterns): the unit is `Unread(UnsupportedFlagEffect)`.
+    Unread,
+}
+
+/// One modeled option: its short letter, its long name (without `--`), or
+/// both (D-230).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ModeledOpt {
+    pub(crate) short: Option<char>,
+    pub(crate) long: Option<&'static str>,
+    pub(crate) arg: OptArg,
+}
+
+impl ModeledOpt {
+    /// Whether this option is `flag` (`-x` or `--name`).
+    pub(crate) fn is(&self, flag: &str) -> bool {
+        if let Some(l) = flag.strip_prefix("--") {
+            self.long == Some(l)
+        } else if let Some(s) = flag.strip_prefix('-') {
+            let mut cs = s.chars();
+            matches!((cs.next(), cs.next()), (Some(c), None) if self.short == Some(c))
+        } else {
+            false
+        }
+    }
+}
+
+/// A tool's closed list of modeled options (D-230): any option not on it,
+/// or a long-name abbreviation that is not unique among its listed long
+/// options, makes the unit Unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ModeledOptions {
+    /// The folded tool names the list is for (empty for `git`'s lists,
+    /// which `GIT_GLOBAL_OPTIONS`, `GIT_DIFF_OPTIONS` and
+    /// `GIT_PUSH_OPTIONS` name).
+    pub(crate) names: &'static [&'static str],
+    pub(crate) opts: &'static [ModeledOpt],
+    /// Short options may be clustered (`-czf`); otherwise a short option is
+    /// one letter, with an attached value only when it takes one.
+    pub(crate) clusters: bool,
+    /// Long names may be abbreviated to a unique prefix (GNU
+    /// `getopt_long`, git's parse-options); `git`'s global options may not.
+    pub(crate) long_prefixes: bool,
+    /// `argv[1]` may be an old-style key bundle without `-` (`tar cfC a.tar
+    /// dir x`): its letters are short options, and the value letters take
+    /// the following words in order.
+    pub(crate) key_bundle: bool,
+    /// Options whose presence makes the tool write its operands or an
+    /// archive (`tar -c`/`-r`/`-u`/`-A`), for `dev`'s known writers.
+    pub(crate) creates: &'static [&'static str],
+}
+
+const fn sb(c: char) -> ModeledOpt {
+    ModeledOpt {
+        short: Some(c),
+        long: None,
+        arg: OptArg::Bool,
+    }
+}
+const fn lb(l: &'static str) -> ModeledOpt {
+    ModeledOpt {
+        short: None,
+        long: Some(l),
+        arg: OptArg::Bool,
+    }
+}
+const fn bb(c: char, l: &'static str) -> ModeledOpt {
+    ModeledOpt {
+        short: Some(c),
+        long: Some(l),
+        arg: OptArg::Bool,
+    }
+}
+const fn sv(c: char, v: OptValue) -> ModeledOpt {
+    ModeledOpt {
+        short: Some(c),
+        long: None,
+        arg: OptArg::Required(v),
+    }
+}
+const fn lv(l: &'static str, v: OptValue) -> ModeledOpt {
+    ModeledOpt {
+        short: None,
+        long: Some(l),
+        arg: OptArg::Required(v),
+    }
+}
+const fn bv(c: char, l: &'static str, v: OptValue) -> ModeledOpt {
+    ModeledOpt {
+        short: Some(c),
+        long: Some(l),
+        arg: OptArg::Required(v),
+    }
+}
+const fn so(c: char, v: OptValue) -> ModeledOpt {
+    ModeledOpt {
+        short: Some(c),
+        long: None,
+        arg: OptArg::Optional(v),
+    }
+}
+const fn lo(l: &'static str, v: OptValue) -> ModeledOpt {
+    ModeledOpt {
+        short: None,
+        long: Some(l),
+        arg: OptArg::Optional(v),
+    }
+}
+const fn bu(c: char, l: &'static str) -> ModeledOpt {
+    ModeledOpt {
+        short: Some(c),
+        long: Some(l),
+        arg: OptArg::Unread,
+    }
+}
+
+use OptValue::{BaseDir, Dest, Read as RdP, ReadWrite as RwP, Text as Tx, Write as WrP};
+
+/// `tar`, `bsdtar`, `gtar` (GNU and libarchive options in common use).
+/// Not listed (Unread): `-T`/`--files-from`, `-I`/`--use-compress-program`,
+/// `-F`/`--info-script`, `--checkpoint-action`, `--to-command`,
+/// `--rsh-command`, `--rmt-command`, `--add-file`, `--remove-files`,
+/// `-g`/`--listed-incremental`, `-s`, and every other option.
+const TAR_OPTS: &[ModeledOpt] = &[
+    bb('A', "catenate"),
+    lb("concatenate"),
+    bb('c', "create"),
+    bb('d', "diff"),
+    lb("compare"),
+    lb("delete"),
+    bb('r', "append"),
+    bb('t', "list"),
+    bb('u', "update"),
+    bb('x', "extract"),
+    lb("get"),
+    bb('z', "gzip"),
+    lb("gunzip"),
+    lb("ungzip"),
+    bb('j', "bzip2"),
+    bb('J', "xz"),
+    lb("lzma"),
+    lb("lzip"),
+    lb("lzop"),
+    lb("zstd"),
+    bb('Z', "compress"),
+    lb("uncompress"),
+    bb('a', "auto-compress"),
+    bb('v', "verbose"),
+    bb('k', "keep-old-files"),
+    lb("keep-newer-files"),
+    lb("skip-old-files"),
+    lb("overwrite"),
+    lb("overwrite-dir"),
+    lb("no-overwrite-dir"),
+    bb('m', "touch"),
+    bb('p', "preserve-permissions"),
+    lb("same-permissions"),
+    lb("no-same-permissions"),
+    lb("same-owner"),
+    lb("no-same-owner"),
+    lb("numeric-owner"),
+    bb('P', "absolute-names"),
+    bb('h', "dereference"),
+    sb('L'),
+    bb('O', "to-stdout"),
+    bb('S', "sparse"),
+    bb('W', "verify"),
+    bb('i', "ignore-zeros"),
+    bb('U', "unlink-first"),
+    bb('w', "interactive"),
+    lb("confirmation"),
+    sb('n'),
+    lb("no-recursion"),
+    lb("recursion"),
+    bb('l', "check-links"),
+    sb('o'),
+    sb('q'),
+    lb("fast-read"),
+    bb('B', "read-full-records"),
+    lb("one-file-system"),
+    lb("wildcards"),
+    lb("no-wildcards"),
+    lb("anchored"),
+    lb("no-anchored"),
+    lb("ignore-case"),
+    lb("no-ignore-case"),
+    lb("null"),
+    lb("exclude-vcs"),
+    lb("exclude-vcs-ignores"),
+    lb("exclude-caches"),
+    lb("exclude-caches-all"),
+    lb("exclude-backups"),
+    lb("posix"),
+    lb("xattrs"),
+    lb("no-xattrs"),
+    lb("acls"),
+    lb("no-acls"),
+    lb("selinux"),
+    lb("no-selinux"),
+    lb("show-transformed-names"),
+    lb("show-stored-names"),
+    lb("utc"),
+    lb("full-time"),
+    lb("preserve-order"),
+    lb("same-order"),
+    lb("delay-directory-restore"),
+    lb("no-delay-directory-restore"),
+    lb("help"),
+    lb("version"),
+    lo("totals", Tx),
+    lo("checkpoint", Tx),
+    lo("occurrence", Tx),
+    bv('f', "file", RwP),
+    bv('C', "directory", BaseDir),
+    lv("cd", BaseDir),
+    bv('b', "blocking-factor", Tx),
+    lv("record-size", Tx),
+    bv('X', "exclude-from", RdP),
+    lv("exclude", Tx),
+    sv('H', Tx),
+    lv("format", Tx),
+    bv('N', "newer", Tx),
+    lv("after-date", Tx),
+    lv("newer-mtime", Tx),
+    bv('V', "label", Tx),
+    lv("owner", Tx),
+    lv("group", Tx),
+    lv("mode", Tx),
+    lv("mtime", Tx),
+    lv("sort", Tx),
+    lv("strip-components", Tx),
+    lv("transform", Tx),
+    lv("xform", Tx),
+    lv("warning", Tx),
+    lv("options", Tx),
+    lv("quoting-style", Tx),
+];
+
+/// `zip`. Not listed: `-@`/`--names-stdin`, `-T`/`-TT` (runs a test
+/// command), `-m` (moves the files), `-O`, `-b`, and every other option.
+/// `-R` walks the cwd by patterns: Unread.
+const ZIP_OPTS: &[ModeledOpt] = &[
+    bb('r', "recurse-paths"),
+    bu('R', "recurse-patterns"),
+    bb('q', "quiet"),
+    bb('v', "verbose"),
+    bb('j', "junk-paths"),
+    bb('D', "no-dir-entries"),
+    bb('y', "symlinks"),
+    bb('u', "update"),
+    bb('f', "freshen"),
+    bb('d', "delete"),
+    bb('g', "grow"),
+    bb('o', "latest-time"),
+    bb('e', "encrypt"),
+    bb('X', "no-extra"),
+    bb('S', "system-hidden"),
+    bb('l', "to-crlf"),
+    sb('0'),
+    sb('1'),
+    sb('2'),
+    sb('3'),
+    sb('4'),
+    sb('5'),
+    sb('6'),
+    sb('7'),
+    sb('8'),
+    sb('9'),
+    bb('h', "help"),
+    lb("version"),
+    bv('x', "exclude", Tx),
+    bv('i', "include", Tx),
+    bv('n', "suffixes", Tx),
+    bv('P', "password", Tx),
+    bv('Z', "compression-method", Tx),
+    sv('t', Tx),
+];
+
+/// `unzip` (always `Unread(DerivedDestinations)` too).
+const UNZIP_OPTS: &[ModeledOpt] = &[
+    sb('l'),
+    sb('t'),
+    sb('v'),
+    sb('q'),
+    sb('o'),
+    sb('n'),
+    sb('j'),
+    sb('a'),
+    sb('b'),
+    sb('C'),
+    sb('L'),
+    sb('p'),
+    sb('u'),
+    sb('f'),
+    sb('z'),
+    sb('T'),
+    sb('X'),
+    sb('K'),
+    sb('U'),
+    sb('V'),
+    sv('d', Dest),
+    sv('x', Tx),
+    sv('P', Tx),
+];
+
+/// `diff` (GNU). Not listed: `--from-file`, `--to-file`, and every other
+/// option.
+const DIFF_OPTS: &[ModeledOpt] = &[
+    bb('a', "text"),
+    bb('b', "ignore-space-change"),
+    bb('B', "ignore-blank-lines"),
+    sb('c'),
+    bb('d', "minimal"),
+    bb('e', "ed"),
+    bb('E', "ignore-tab-expansion"),
+    bb('i', "ignore-case"),
+    bb('l', "paginate"),
+    bb('n', "rcs"),
+    bb('N', "new-file"),
+    bb('p', "show-c-function"),
+    bb('q', "brief"),
+    bb('r', "recursive"),
+    bb('s', "report-identical-files"),
+    bb('t', "expand-tabs"),
+    bb('T', "initial-tab"),
+    sb('u'),
+    bb('w', "ignore-all-space"),
+    bb('y', "side-by-side"),
+    bb('Z', "ignore-trailing-space"),
+    lb("normal"),
+    lb("left-column"),
+    lb("suppress-common-lines"),
+    lb("suppress-blank-empty"),
+    lb("no-dereference"),
+    lb("unidirectional-new-file"),
+    lb("ignore-file-name-case"),
+    lb("no-ignore-file-name-case"),
+    lb("strip-trailing-cr"),
+    lb("speed-large-files"),
+    lb("help"),
+    bb('v', "version"),
+    lo("context", Tx),
+    lo("unified", Tx),
+    lo("color", Tx),
+    sv('C', Tx),
+    sv('U', Tx),
+    bv('D', "ifdef", Tx),
+    bv('F', "show-function-line", Tx),
+    bv('I', "ignore-matching-lines", Tx),
+    bv('L', "label", Tx),
+    bv('S', "starting-file", Tx),
+    bv('W', "width", Tx),
+    bv('x', "exclude", Tx),
+    bv('X', "exclude-from", RdP),
+    lv("tabsize", Tx),
+    lv("horizon-lines", Tx),
+    lv("palette", Tx),
+    lv("line-format", Tx),
+    lv("old-line-format", Tx),
+    lv("new-line-format", Tx),
+    lv("unchanged-line-format", Tx),
+    lv("old-group-format", Tx),
+    lv("new-group-format", Tx),
+    lv("unchanged-group-format", Tx),
+    lv("changed-group-format", Tx),
+];
+
+/// `du`. Not listed: `--files0-from`, and every other option.
+const DU_OPTS: &[ModeledOpt] = &[
+    bb('a', "all"),
+    lb("apparent-size"),
+    bb('b', "bytes"),
+    bb('c', "total"),
+    bb('D', "dereference-args"),
+    sb('H'),
+    bb('h', "human-readable"),
+    lb("si"),
+    lb("inodes"),
+    sb('k'),
+    sb('m'),
+    bb('l', "count-links"),
+    bb('L', "dereference"),
+    bb('P', "no-dereference"),
+    bb('0', "null"),
+    bb('S', "separate-dirs"),
+    bb('s', "summarize"),
+    bb('x', "one-file-system"),
+    sb('g'),
+    lb("help"),
+    lb("version"),
+    lo("time", Tx),
+    bv('B', "block-size", Tx),
+    bv('d', "max-depth", Tx),
+    bv('t', "threshold", Tx),
+    lv("time-style", Tx),
+    lv("exclude", Tx),
+    bv('X', "exclude-from", RdP),
+];
+
+/// `wc`. Not listed: `--files0-from`, and every other option.
+const WC_OPTS: &[ModeledOpt] = &[
+    bb('c', "bytes"),
+    bb('m', "chars"),
+    bb('l', "lines"),
+    bb('L', "max-line-length"),
+    bb('w', "words"),
+    lb("help"),
+    lb("version"),
+    lo("total", Tx),
+];
+
+/// `cp` (GNU and BSD).
+const CP_OPTS: &[ModeledOpt] = &[
+    bb('a', "archive"),
+    lb("attributes-only"),
+    sb('b'),
+    sb('c'),
+    lb("copy-contents"),
+    sb('d'),
+    bb('f', "force"),
+    bb('i', "interactive"),
+    sb('H'),
+    bb('l', "link"),
+    bb('L', "dereference"),
+    bb('n', "no-clobber"),
+    bb('P', "no-dereference"),
+    sb('p'),
+    lb("parents"),
+    bb('R', "recursive"),
+    sb('r'),
+    lb("remove-destination"),
+    lb("strip-trailing-slashes"),
+    bb('s', "symbolic-link"),
+    bb('T', "no-target-directory"),
+    sb('u'),
+    bb('v', "verbose"),
+    bb('x', "one-file-system"),
+    sb('Z'),
+    lb("keep-directory-symlink"),
+    lb("debug"),
+    lb("help"),
+    lb("version"),
+    lo("backup", Tx),
+    lo("preserve", Tx),
+    lo("reflink", Tx),
+    lo("update", Tx),
+    lo("context", Tx),
+    lv("no-preserve", Tx),
+    lv("sparse", Tx),
+    bv('S', "suffix", Tx),
+    bv('t', "target-directory", Dest),
+];
+
+/// `mv` (GNU and BSD).
+const MV_OPTS: &[ModeledOpt] = &[
+    sb('b'),
+    bb('f', "force"),
+    bb('i', "interactive"),
+    bb('n', "no-clobber"),
+    lb("no-copy"),
+    lb("strip-trailing-slashes"),
+    bb('T', "no-target-directory"),
+    sb('u'),
+    bb('v', "verbose"),
+    sb('Z'),
+    lb("exchange"),
+    lb("debug"),
+    lb("help"),
+    lb("version"),
+    lo("backup", Tx),
+    lo("update", Tx),
+    lo("context", Tx),
+    bv('S', "suffix", Tx),
+    bv('t', "target-directory", Dest),
+];
+
+/// `ln` (GNU and BSD).
+const LN_OPTS: &[ModeledOpt] = &[
+    sb('b'),
+    bb('d', "directory"),
+    sb('F'),
+    bb('f', "force"),
+    bb('i', "interactive"),
+    bb('L', "logical"),
+    bb('n', "no-dereference"),
+    bb('P', "physical"),
+    bb('r', "relative"),
+    bb('s', "symbolic"),
+    bb('T', "no-target-directory"),
+    bb('v', "verbose"),
+    sb('h'),
+    lb("help"),
+    lb("version"),
+    lo("backup", Tx),
+    bv('S', "suffix", Tx),
+    bv('t', "target-directory", Dest),
+];
+
+/// `install` (GNU and BSD). Not listed: `--strip-program` (runs a
+/// program), and every other option.
+const INSTALL_OPTS: &[ModeledOpt] = &[
+    sb('b'),
+    bb('C', "compare"),
+    sb('c'),
+    bb('d', "directory"),
+    sb('D'),
+    bb('p', "preserve-timestamps"),
+    bb('s', "strip"),
+    bb('T', "no-target-directory"),
+    bb('v', "verbose"),
+    sb('Z'),
+    lb("preserve-context"),
+    lb("debug"),
+    lb("help"),
+    lb("version"),
+    lo("backup", Tx),
+    lo("context", Tx),
+    bv('g', "group", Tx),
+    bv('m', "mode", Tx),
+    bv('o', "owner", Tx),
+    bv('S', "suffix", Tx),
+    bv('t', "target-directory", Dest),
+];
+
+/// `sort` (GNU and BSD). Not listed: `--files0-from`,
+/// `--compress-program` (runs a program), and every other option.
+const SORT_OPTS: &[ModeledOpt] = &[
+    bb('b', "ignore-leading-blanks"),
+    bb('d', "dictionary-order"),
+    bb('f', "ignore-case"),
+    bb('g', "general-numeric-sort"),
+    bb('h', "human-numeric-sort"),
+    bb('i', "ignore-nonprinting"),
+    bb('M', "month-sort"),
+    bb('n', "numeric-sort"),
+    bb('R', "random-sort"),
+    bb('r', "reverse"),
+    bb('V', "version-sort"),
+    sb('c'),
+    sb('C'),
+    bb('m', "merge"),
+    bb('s', "stable"),
+    bb('u', "unique"),
+    bb('z', "zero-terminated"),
+    lb("debug"),
+    lb("help"),
+    lb("version"),
+    lo("check", Tx),
+    bv('k', "key", Tx),
+    bv('t', "field-separator", Tx),
+    bv('o', "output", WrP),
+    bv('S', "buffer-size", Tx),
+    bv('T', "temporary-directory", WrP),
+    lv("sort", Tx),
+    lv("batch-size", Tx),
+    lv("parallel", Tx),
+    lv("random-source", RdP),
+];
+
+/// `patch` (GNU). `-d`/`--directory` moves the folder: Unread.
+const PATCH_OPTS: &[ModeledOpt] = &[
+    bb('b', "backup"),
+    lb("backup-if-mismatch"),
+    lb("no-backup-if-mismatch"),
+    lb("binary"),
+    bb('c', "context"),
+    lb("dry-run"),
+    bb('e', "ed"),
+    bb('E', "remove-empty-files"),
+    bb('f', "force"),
+    bb('l', "ignore-whitespace"),
+    bb('n', "normal"),
+    bb('N', "forward"),
+    bb('R', "reverse"),
+    bb('s', "quiet"),
+    lb("silent"),
+    bb('t', "batch"),
+    bb('T', "set-time"),
+    bb('Z', "set-utc"),
+    bb('u', "unified"),
+    lb("verbose"),
+    lb("posix"),
+    lb("follow-symlinks"),
+    lb("help"),
+    bb('v', "version"),
+    lo("merge", Tx),
+    bv('B', "prefix", WrP),
+    bv('d', "directory", BaseDir),
+    bv('D', "ifdef", Tx),
+    bv('F', "fuzz", Tx),
+    bv('g', "get", Tx),
+    bv('i', "input", RdP),
+    bv('o', "output", WrP),
+    bv('p', "strip", Tx),
+    bv('r', "reject-file", WrP),
+    bv('V', "version-control", Tx),
+    bv('Y', "basename-prefix", WrP),
+    bv('z', "suffix", Tx),
+    lv("quoting-style", Tx),
+    lv("reject-format", Tx),
+    lv("read-only", Tx),
+];
+
+/// `rsync` (always `Unread(DerivedDestinations)` too). Not listed:
+/// `-e`/`--rsh`, `--rsync-path`, `--files-from`, `-f`/`--filter`,
+/// `--remove-source-files`, and every other option.
+const RSYNC_OPTS: &[ModeledOpt] = &[
+    bb('v', "verbose"),
+    bb('q', "quiet"),
+    bb('c', "checksum"),
+    bb('a', "archive"),
+    bb('r', "recursive"),
+    bb('R', "relative"),
+    bb('b', "backup"),
+    bb('u', "update"),
+    lb("inplace"),
+    lb("append"),
+    bb('l', "links"),
+    bb('L', "copy-links"),
+    lb("copy-unsafe-links"),
+    lb("safe-links"),
+    bb('k', "copy-dirlinks"),
+    bb('K', "keep-dirlinks"),
+    bb('H', "hard-links"),
+    bb('p', "perms"),
+    bb('E', "executability"),
+    bb('A', "acls"),
+    bb('X', "xattrs"),
+    bb('o', "owner"),
+    bb('g', "group"),
+    sb('D'),
+    lb("devices"),
+    lb("specials"),
+    bb('t', "times"),
+    bb('O', "omit-dir-times"),
+    bb('n', "dry-run"),
+    bb('W', "whole-file"),
+    bb('x', "one-file-system"),
+    lb("existing"),
+    lb("ignore-existing"),
+    lb("delete"),
+    lb("delete-before"),
+    lb("delete-during"),
+    lb("delete-delay"),
+    lb("delete-after"),
+    lb("delete-excluded"),
+    bb('m', "prune-empty-dirs"),
+    lb("numeric-ids"),
+    bb('I', "ignore-times"),
+    lb("size-only"),
+    bb('z', "compress"),
+    lb("stats"),
+    bb('h', "human-readable"),
+    lb("progress"),
+    lb("partial"),
+    sb('P'),
+    bb('i', "itemize-changes"),
+    bb('S', "sparse"),
+    lb("mkpath"),
+    lb("no-perms"),
+    lb("no-owner"),
+    lb("no-group"),
+    lb("no-times"),
+    lb("no-links"),
+    lb("help"),
+    bb('V', "version"),
+    lv("exclude", Tx),
+    lv("include", Tx),
+    lv("exclude-from", RdP),
+    lv("include-from", RdP),
+    lv("chmod", Tx),
+    lv("max-size", Tx),
+    lv("min-size", Tx),
+    lv("bwlimit", Tx),
+    lv("timeout", Tx),
+    lv("compress-level", Tx),
+    lv("info", Tx),
+    lv("debug", Tx),
+    lv("out-format", Tx),
+    lv("suffix", Tx),
+    lv("backup-dir", WrP),
+    bv('T', "temp-dir", WrP),
+    lv("partial-dir", WrP),
+    lv("log-file", WrP),
+    lv("link-dest", RdP),
+    lv("compare-dest", RdP),
+    lv("copy-dest", RdP),
+];
+
+/// `tree`. `-o`/`--output` and `-R` (which writes a page in each folder with
+/// `-H`) are the row's forbidden options: listed, so they make `tree` a
+/// writer that isn't Home-eligible, as the row says, never Unread. Not
+/// listed: `--fromfile`, and every other option.
+const TREE_OPTS: &[ModeledOpt] = &[
+    sb('R'),
+    lv("output", WrP),
+    sb('a'),
+    sb('d'),
+    sb('f'),
+    sb('i'),
+    sb('l'),
+    sb('x'),
+    sb('p'),
+    sb('s'),
+    sb('h'),
+    sb('u'),
+    sb('g'),
+    sb('D'),
+    sb('F'),
+    sb('q'),
+    sb('N'),
+    sb('Q'),
+    sb('C'),
+    sb('n'),
+    sb('A'),
+    sb('S'),
+    sb('J'),
+    sb('v'),
+    sb('t'),
+    sb('r'),
+    sb('c'),
+    sb('U'),
+    lb("help"),
+    lb("version"),
+    lb("noreport"),
+    lb("inodes"),
+    lb("device"),
+    lb("dirsfirst"),
+    lb("prune"),
+    lb("matchdirs"),
+    lb("ignore-case"),
+    lb("du"),
+    lb("si"),
+    sv('L', Tx),
+    sv('P', Tx),
+    sv('I', Tx),
+    sv('H', Tx),
+    sv('T', Tx),
+    sv('o', WrP),
+    lv("charset", Tx),
+    lv("filelimit", Tx),
+    lv("timefmt", Tx),
+    lv("sort", Tx),
+];
+
+/// D-230's tools and their closed option lists.
+pub(crate) const MODELED_OPTIONS: &[ModeledOptions] = &[
+    ModeledOptions {
+        names: &["tar", "bsdtar", "gtar"],
+        opts: TAR_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: true,
+        creates: &["-c", "-r", "-u", "-A", "--concatenate"],
+    },
+    ModeledOptions {
+        names: &["zip"],
+        opts: ZIP_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["unzip"],
+        opts: UNZIP_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["diff"],
+        opts: DIFF_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["du"],
+        opts: DU_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["wc"],
+        opts: WC_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["cp"],
+        opts: CP_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["mv"],
+        opts: MV_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["ln"],
+        opts: LN_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["install"],
+        opts: INSTALL_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["sort"],
+        opts: SORT_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["patch"],
+        opts: PATCH_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["rsync"],
+        opts: RSYNC_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+    ModeledOptions {
+        names: &["tree"],
+        opts: TREE_OPTS,
+        clusters: true,
+        long_prefixes: true,
+        key_bundle: false,
+        creates: &[],
+    },
+];
+
+/// `git`'s global options (before the subcommand). git takes them whole: no
+/// clusters, no abbreviations. `-c`, `--config-env` and `--exec-path` are
+/// also code-runner triggers (`GIT_TRIGGERS`).
+pub(crate) const GIT_GLOBAL_OPTIONS: ModeledOptions = ModeledOptions {
+    names: &[],
+    opts: &[
+        bb('p', "paginate"),
+        bb('P', "no-pager"),
+        bb('v', "version"),
+        bb('h', "help"),
+        lb("bare"),
+        lb("no-replace-objects"),
+        lb("no-lazy-fetch"),
+        lb("literal-pathspecs"),
+        lb("glob-pathspecs"),
+        lb("noglob-pathspecs"),
+        lb("icase-pathspecs"),
+        lb("no-optional-locks"),
+        lb("no-advice"),
+        lb("html-path"),
+        lb("man-path"),
+        lb("info-path"),
+        lo("exec-path", Tx),
+        sv('C', BaseDir),
+        sv('c', Tx),
+        lv("git-dir", BaseDir),
+        lv("work-tree", BaseDir),
+        lv("super-prefix", BaseDir),
+        lv("namespace", Tx),
+        lv("config-env", Tx),
+        lv("attr-source", Tx),
+        lv("list-cmds", Tx),
+    ],
+    clusters: false,
+    long_prefixes: false,
+    key_bundle: false,
+    creates: &[],
+};
+
+/// `git diff`'s options. Not listed: `--ext-diff` (a code-runner trigger
+/// too), and every other option.
+pub(crate) const GIT_DIFF_OPTIONS: ModeledOptions = ModeledOptions {
+    names: &[],
+    opts: &[
+        bb('p', "patch"),
+        sb('u'),
+        bb('s', "no-patch"),
+        lb("raw"),
+        lb("patch-with-raw"),
+        lb("patch-with-stat"),
+        lb("minimal"),
+        lb("patience"),
+        lb("histogram"),
+        lb("numstat"),
+        lb("shortstat"),
+        lb("summary"),
+        lb("compact-summary"),
+        lb("cumulative"),
+        lb("name-only"),
+        lb("name-status"),
+        sb('z'),
+        lb("full-index"),
+        lb("binary"),
+        bb('a', "text"),
+        lb("ignore-cr-at-eol"),
+        lb("ignore-space-at-eol"),
+        bb('b', "ignore-space-change"),
+        bb('w', "ignore-all-space"),
+        lb("ignore-blank-lines"),
+        bb('W', "function-context"),
+        lb("exit-code"),
+        lb("quiet"),
+        lb("no-ext-diff"),
+        lb("textconv"),
+        lb("no-textconv"),
+        lb("check"),
+        lb("no-renames"),
+        lb("rename-empty"),
+        lb("no-rename-empty"),
+        bb('D', "irreversible-delete"),
+        lb("find-copies-harder"),
+        lb("pickaxe-all"),
+        lb("pickaxe-regex"),
+        lb("no-prefix"),
+        lb("default-prefix"),
+        lb("ita-invisible-in-index"),
+        lb("ita-visible-in-index"),
+        lb("cached"),
+        lb("staged"),
+        lb("merge-base"),
+        lb("no-index"),
+        lb("indent-heuristic"),
+        lb("no-indent-heuristic"),
+        lb("no-color"),
+        lb("no-color-moved"),
+        lb("no-stat"),
+        lb("combined-all-paths"),
+        bb('R', "reverse"),
+        bb('1', "base"),
+        bb('2', "ours"),
+        bb('3', "theirs"),
+        sb('0'),
+        lo("stat", Tx),
+        lo("unified", Tx),
+        lo("word-diff", Tx),
+        lo("color", Tx),
+        lo("color-words", Tx),
+        lo("color-moved", Tx),
+        lo("relative", Tx),
+        lo("abbrev", Tx),
+        lo("ignore-submodules", Tx),
+        lo("submodule", Tx),
+        lo("dirstat", Tx),
+        ModeledOpt {
+            short: Some('M'),
+            long: Some("find-renames"),
+            arg: OptArg::Optional(Tx),
+        },
+        ModeledOpt {
+            short: Some('C'),
+            long: Some("find-copies"),
+            arg: OptArg::Optional(Tx),
+        },
+        ModeledOpt {
+            short: Some('B'),
+            long: Some("break-rewrites"),
+            arg: OptArg::Optional(Tx),
+        },
+        so('X', Tx),
+        sv('U', Tx),
+        sv('G', Tx),
+        sv('S', Tx),
+        sv('O', RdP),
+        sv('l', Tx),
+        bv('I', "ignore-matching-lines", Tx),
+        lv("diff-algorithm", Tx),
+        lv("word-diff-regex", Tx),
+        lv("color-moved-ws", Tx),
+        lv("src-prefix", Tx),
+        lv("dst-prefix", Tx),
+        lv("line-prefix", Tx),
+        lv("diff-filter", Tx),
+        lv("output", WrP),
+        lv("output-indicator-new", Tx),
+        lv("output-indicator-old", Tx),
+        lv("output-indicator-context", Tx),
+        lv("inter-hunk-context", Tx),
+        lv("stat-width", Tx),
+        lv("stat-name-width", Tx),
+        lv("stat-count", Tx),
+        lv("stat-graph-width", Tx),
+        lv("anchored", Tx),
+        lv("rotate-to", Tx),
+        lv("skip-to", Tx),
+    ],
+    clusters: true,
+    long_prefixes: true,
+    key_bundle: false,
+    creates: &[],
+};
+
+/// `git push`'s options. Not listed: `--receive-pack`, `--exec`, and every
+/// other option.
+pub(crate) const GIT_PUSH_OPTIONS: ModeledOptions = ModeledOptions {
+    names: &[],
+    opts: &[
+        lb("all"),
+        lb("branches"),
+        lb("mirror"),
+        lb("tags"),
+        lb("follow-tags"),
+        lb("no-follow-tags"),
+        lb("atomic"),
+        lb("no-atomic"),
+        bb('n', "dry-run"),
+        lb("porcelain"),
+        bb('d', "delete"),
+        lb("prune"),
+        bb('f', "force"),
+        lb("no-force-with-lease"),
+        lb("force-if-includes"),
+        lb("no-force-if-includes"),
+        bb('u', "set-upstream"),
+        lb("thin"),
+        lb("no-thin"),
+        bb('q', "quiet"),
+        bb('v', "verbose"),
+        lb("progress"),
+        lb("no-progress"),
+        lb("no-recurse-submodules"),
+        lb("verify"),
+        lb("no-verify"),
+        lb("no-signed"),
+        bb('4', "ipv4"),
+        bb('6', "ipv6"),
+        lo("force-with-lease", Tx),
+        lo("signed", Tx),
+        lv("repo", Tx),
+        lv("recurse-submodules", Tx),
+        bv('o', "push-option", Tx),
+    ],
+    clusters: true,
+    long_prefixes: true,
+    key_bundle: false,
+    creates: &[],
+};
+
+/// Looks up D-230's option list of a tool by its folded name (not `git`,
+/// whose lists depend on the position: `GIT_GLOBAL_OPTIONS` and the
+/// subcommands').
+pub(crate) fn lookup_modeled_options(folded_name: &str) -> Option<&'static ModeledOptions> {
+    MODELED_OPTIONS
+        .iter()
+        .find(|m| m.names.contains(&folded_name))
 }
 
 // ---------------------------------------------------------------------------

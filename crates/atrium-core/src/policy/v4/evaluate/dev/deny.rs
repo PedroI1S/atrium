@@ -2715,20 +2715,23 @@ fn force_push(eff: &[String], m: &mut ComputeBudget) -> bool {
     if spent(m, strings_bytes(eff).saturating_mul(4)) {
         return false;
     }
-    // skip git's own options up to the subcommand
+    // skip git's own options up to the subcommand: the ones that take the
+    // next word are D-230's global list's (`--attr-source` included: M1-59
+    // round 2, finding 7), and `--exec-path` as before
+    let takes_next = |w: &str| {
+        w == "--exec-path"
+            || crate::policy::tools::GIT_GLOBAL_OPTIONS
+                .opts
+                .iter()
+                .any(|o| matches!(o.arg, crate::policy::tools::OptArg::Required(_)) && o.is(w))
+    };
     let mut i = 1;
     while i < eff.len() {
         let w = eff[i].as_str();
-        if matches!(
-            w,
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--super-prefix"
-                | "--config-env"
-                | "--exec-path"
-        ) {
+        if spent(m, crate::policy::tools::GIT_GLOBAL_OPTIONS.opts.len()) {
+            return false;
+        }
+        if takes_next(w) {
             i += 2;
         } else if w.starts_with('-') {
             i += 1;

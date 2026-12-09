@@ -1147,15 +1147,22 @@ fn r1_store_world() -> (Tmp, PathBuf) {
 fn r1_f5_value_store_hits_and_doubts_are_kept() {
     let (t, p) = r1_store_world();
     let mut r = Report::default();
+    // D-230 (M1-59 round 2): `--files0-from` is on no tool's option list
+    // (a file of names to read), so those lines are Unread and ask in every
+    // setting; a listed option's value keeps this test's rows
     for line in [
         "wc --files0-from=sub/./pglink",
         "du --files0-from=sub/./pglink",
     ] {
-        r.cmd(&t, &p, &home(), line, Want::Ask);
-        r.cmd(&t, &p, &full_access(), line, Want::Allow);
+        r.cmd(&t, &p, &home(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     }
     let line = "wc --files0-from=sub/./pglink";
-    r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::Allow);
+    r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::AskUnread);
+    let line = "du --exclude-from=sub/./pglink";
+    r.cmd(&t, &p, &home(), line, Want::Ask);
+    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.cmd(&t, &p, &home_prefix(&["du"]), line, Want::Allow);
     let line = "wc --files0-from=/proc/self/environ";
     r.cmd(&t, &p, &home(), line, Want::AskUnread);
     r.cmd(&t, &p, &home_prefix(&["wc"]), line, Want::AskUnread);
@@ -1213,7 +1220,16 @@ fn r1_f6_subshell_background_and_pushd_cd_make_cwd_unknown() {
 fn r1_f5_plain_values_stay_clear() {
     let (t, p) = r1_store_world();
     let mut r = Report::default();
-    for line in ["wc --files0-from=list.txt", "ls --color=auto"] {
+    // D-230 (M1-59 round 2): `wc --files0-from` is Unread now (on no list);
+    // `du --exclude-from` is listed
+    r.cmd(
+        &t,
+        &p,
+        &home(),
+        "wc --files0-from=list.txt",
+        Want::AskUnread,
+    );
+    for line in ["du --exclude-from=list.txt", "ls --color=auto"] {
         r.cmd(&t, &p, &home(), line, Want::Allow);
     }
     r.finish();
@@ -2045,7 +2061,9 @@ fn r7_f1_f2_f3_units_off_the_closed_list_keep_the_cwd_and_its_hard_denies() {
     for first in [
         // finding 1
         "echo $(date) .",
-        "diff <(echo a) .",
+        // M1-59 round 2, finding 2: `diff` reads a folder operand as a tree,
+        // following links, so `diff <(echo a) .` reads `key_link` itself
+        "diff <(echo a) new.txt",
         "echo $(cd sub)",
         "echo $((cd + 1))",
         "arr=(.)",

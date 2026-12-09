@@ -39,10 +39,13 @@ enum Want {
     /// A non-rememberable Ask that is not an Exhausted one (D-218, D-223,
     /// D-225), or a HardDeny: never Allow.
     AskOrHard,
+    /// A denial of any kind (a Deny rule or a HardDeny).
+    Deny,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
     match (want, d) {
+        (Want::Deny, GateDecision::Deny { .. }) => true,
         (Want::Hard(id), GateDecision::Deny { reason }) => {
             reason.starts_with(&format!("Always blocked ({id})"))
         }
@@ -652,4 +655,455 @@ fn ordinary_in_project_commands_keep_their_verdicts() {
         w.cmd(&full, line, in_full);
     }
     w.finish();
+}
+
+/// D-230 (M1-59 round 2): the ordinary in-project commands of the listed
+/// tools, with their usual options, keep their verdicts in Home, under a
+/// prefix rule on the tool, and in FullAccess. Verdicts pinned as observed;
+/// the handoff lists any that changed from fee6e6d.
+#[test]
+fn d230_ordinary_commands_of_listed_tools() {
+    let mut w = World::new();
+    std::fs::create_dir_all(w.proj.join(".git")).unwrap();
+    w.file("a", "1");
+    w.file("b", "2");
+    w.file("f", "x\ny\n");
+    w.file("src/x.rs", "fn main() {}");
+    w.file("x.patch", "");
+    std::fs::create_dir_all(w.proj.join("dst")).unwrap();
+    use Want::{Allow as A, Ask as Q, AskOrHard as N};
+    // (line, Home, Home + prefix rule on the tool word(s), FullAccess)
+    let rows: &[(&str, &[&str], Want, Want, Want)] = &[
+        ("cp -r src dst2", &["cp"], Q, N, N),
+        ("cp -a src dst2", &["cp"], Q, N, N),
+        ("cp -v a c", &["cp"], Q, A, A),
+        ("cp -p a c", &["cp"], Q, A, A),
+        ("tar -czf out.tgz src", &["tar"], Q, A, A),
+        ("tar -cvf out.tar src", &["tar"], Q, A, A),
+        ("tar -tf out.tar", &["tar"], Q, A, A),
+        ("tar -xzf a.tgz", &["tar"], Q, N, N),
+        ("git diff --stat", &["git", "diff"], A, A, A),
+        ("git diff --name-only", &["git", "diff"], A, A, A),
+        ("git diff --cached", &["git", "diff"], A, A, A),
+        ("git diff HEAD~1", &["git", "diff"], A, A, A),
+        ("git diff -U5 HEAD~1", &["git", "diff"], A, A, A),
+        ("git push origin main", &["git", "push"], Q, A, A),
+        ("git push -u origin main", &["git", "push"], Q, A, A),
+        ("du -sh .", &["du"], A, A, A),
+        ("du -s -h src", &["du"], A, A, A),
+        ("wc -l f", &["wc"], A, A, A),
+        ("wc -c f", &["wc"], A, A, A),
+        ("sort -u f", &["sort"], Q, A, A),
+        ("sort -n -k2 f", &["sort"], Q, A, A),
+        ("rsync -av src/ dst/", &["rsync"], Q, N, N),
+        ("diff -u a b", &["diff"], Q, A, A),
+        ("diff -ru src dst", &["diff"], Q, A, A),
+        ("zip -r out.zip src", &["zip"], Q, A, A),
+        ("unzip -l out.zip", &["unzip"], Q, N, N),
+        ("ln -s a l", &["ln"], Q, A, A),
+        ("mv -v a c", &["mv"], Q, A, A),
+        ("install -m 644 a dst/", &["install"], Q, A, A),
+        ("patch -p1 -i x.patch", &["patch"], Q, A, A),
+        ("tree -L 2", &["tree"], A, A, A),
+    ];
+    for &(line, argv, in_home, in_prefix, in_full) in rows {
+        w.cmd(&[home()], line, in_home);
+        w.cmd(&[home_prefix(argv)], line, in_prefix);
+        w.cmd(&[full_access()], line, in_full);
+    }
+    w.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 2: Neon's M1-59 round 1 review
+// (`docs/agents/reviews/M1-59-gate-r2-policy-tools-round1.md`) and D-230
+// ---------------------------------------------------------------------------
+
+impl World {
+    /// `proj/hsub` with `a.txt` and `k -> ~/.ssh/id_rsa`.
+    fn hsub(&self) {
+        self.file("hsub/a.txt", "a");
+        self.link(self.home().join(".ssh/id_rsa"), "hsub/k");
+    }
+
+    /// A rule `Allow CommandPrefix(argv)` limited to `path_scope`.
+    fn scoped_prefix(argv: &[&str], path_scope: &str) -> Setting {
+        let mut r = rule(
+            RuleScope::Global,
+            ToolKind::Execute,
+            prefix(argv),
+            RuleDecision::Allow,
+            "scoped",
+        );
+        r.path_scope = Some(path_scope.to_string());
+        Setting {
+            label: format!("home+prefix{argv:?} in {path_scope}"),
+            preset: Preset::Home,
+            rules: vec![r],
+        }
+    }
+}
+
+/// Review finding 1: `git diff` with more than two operands (a space-valued
+/// option, or a pathspec after the two paths) still compares the paths
+/// outside a repository. Tree reading starts at two operands.
+#[test]
+fn r2_1_git_diff_with_more_operands_reads_trees() {
+    let mut w = World::new();
+    let h = w.home().display().to_string();
+    let home_dir = w.home().to_path_buf();
+    let settings = all_settings(&["git", "diff"]);
+    for opt in [
+        "--src-prefix a/",
+        "-G a",
+        "--diff-algorithm minimal",
+        "-l 1",
+    ] {
+        let line = format!("git diff {opt} {h}/empty {h}");
+        w.at(&home_dir, &settings, &line, Want::AskOrHard);
+    }
+    w.link(w.home().join(".ssh"), "link");
+    std::fs::create_dir_all(w.proj.join("hl")).unwrap();
+    std::fs::hard_link(w.home().join(".ssh/id_rsa"), w.proj.join("hl/key")).unwrap();
+    w.t.write("vault/work/id_work", "PRIVATE KEY");
+    symlink(w.home().join("vault/work"), w.home().join(".ssh/work")).unwrap();
+    let parent = w.t.root.join("var/atrium-parent").display().to_string();
+    w.cmd(
+        &settings,
+        "git diff --src-prefix a/ empty link",
+        Want::Hard("credential-read"),
+    );
+    for line in [
+        format!("git diff --src-prefix a/ empty {parent}"),
+        "git diff --src-prefix a/ empty hl".to_string(),
+        "git diff --src-prefix a/ empty ../vault".to_string(),
+    ] {
+        w.cmd(&settings, &line, Want::HardAny);
+    }
+    let rules = rule_settings(&["git", "diff"]);
+    w.at(
+        &home_dir,
+        &rules,
+        &format!("git diff --output out {h}/empty {h}"),
+        Want::AskOrHard,
+    );
+    for line in [
+        "git diff --output out empty link",
+        "git diff empty link id_rsa",
+    ] {
+        w.cmd(&rules, line, Want::Hard("credential-read"));
+    }
+    w.finish();
+}
+
+/// Review finding 2: `diff` and `zip` always follow links below their roots
+/// (an option value can't turn it off), `diff` reads directory operands
+/// without `-r`, and `zip -R` walks the cwd (Unread).
+#[test]
+fn r2_2_diff_and_zip_follow_links_unless_proven_not_to() {
+    let mut w = World::new();
+    w.hsub();
+    w.file("fake/k", "");
+    for (tool, line) in [
+        ("diff", "diff -r -x --no-dereference hsub empty"),
+        ("diff", "diff -r -L --no-dereference hsub empty"),
+        ("zip", "zip -r -n.py x.zip hsub"),
+        ("zip", "zip -r -x -y x.zip hsub"),
+        ("zip", "zip -r -x --symlinks x.zip hsub"),
+        ("diff", "diff -N empty hsub"),
+        ("diff", "diff fake hsub"),
+    ] {
+        w.cmd(&rule_settings(&[tool]), line, Want::Hard("credential-read"));
+    }
+    let h = w.home().display().to_string();
+    let home_dir = w.home().to_path_buf();
+    w.t.write("fake/.npmrc", "");
+    for (tool, line) in [
+        ("diff", format!("diff -N empty {h}")),
+        ("diff", format!("diff fake {h}")),
+        ("zip", "zip -R x.zip credentials".to_string()),
+    ] {
+        w.at(&home_dir, &rule_settings(&[tool]), &line, Want::AskOrHard);
+    }
+    w.cmd(&rule_settings(&["zip"]), "zip -R x.zip k", Want::AskOrHard);
+    // the review's fix: the opt-out counts only as a provable option, which
+    // D-230's reading gives (not a value, not after `--`, nothing unlisted)
+    for (tool, line, want) in [
+        ("zip", "zip -ry x.zip hsub", Want::Allow),
+        ("zip", "zip -r --symlinks x.zip hsub", Want::Allow),
+        ("diff", "diff -r --no-dereference hsub empty", Want::Allow),
+        (
+            "zip",
+            "zip -r x.zip -- -y hsub",
+            Want::Hard("credential-read"),
+        ),
+        (
+            "diff",
+            "diff -r -- --no-dereference hsub",
+            Want::Hard("credential-read"),
+        ),
+    ] {
+        w.cmd(&rule_settings(&[tool]), line, want);
+    }
+    w.finish();
+}
+
+/// Review finding 3 and D-230: file lists, code-running options and
+/// unmodeled `=` tree roots are Unread (or a HardDeny); `du`/`wc
+/// --files0-from` too, in Home with no rules.
+#[test]
+fn r2_3_file_lists_and_unmodeled_options_ask() {
+    let mut w = World::new();
+    w.hsub();
+    let h = w.home().display().to_string();
+    let key = w.home().join(".ssh/id_rsa").display().to_string();
+    w.file("list.txt", &format!("{key}\n"));
+    let parent = w.t.root.join("var/atrium-parent").display().to_string();
+    for (tool, line) in [
+        ("tar", "tar -cf - -T list.txt".to_string()),
+        ("tar", "tar -cf - --files-from=list.txt".to_string()),
+        ("tar", "tar -cf - --files=list.txt".to_string()),
+        ("tar", "tar cfT - list.txt".to_string()),
+        ("bsdtar", "bsdtar -cf - -I list.txt".to_string()),
+        ("tar", "tar -cf - -I myscript a".to_string()),
+        (
+            "tar",
+            "tar -cf out.tar --checkpoint=1 --checkpoint-action=exec=id a".to_string(),
+        ),
+        ("zip", "zip out.zip -@ < list.txt".to_string()),
+        ("tar", format!("tar -cf - --add-file={h}")),
+        ("tar", "tar -chf - --add-file=hsub".to_string()),
+        ("tar", format!("tar -cf - --add-file={parent}")),
+        ("diff", format!("diff -r --from-file={h} empty")),
+        ("diff", "diff -r --from-file=hsub empty".to_string()),
+        ("diff", "diff -r --to-file=hsub empty".to_string()),
+        ("cp", "cp --sparse=always --foo a b".to_string()),
+        ("cp", "cp --no a b".to_string()),
+        ("sort", "sort --compress-program=gzip a".to_string()),
+        ("tar", "tar --to-command=sh -xf a.tar".to_string()),
+        ("zip", "zip -T x.zip a".to_string()),
+        ("rsync", "rsync -e ssh a host:b".to_string()),
+        ("patch", "patch -d sub -p1".to_string()),
+    ] {
+        w.cmd(&rule_settings(&[tool]), &line, Want::AskOrHard);
+    }
+    for (tool, line) in [
+        ("wc", "wc --files0-from=list.txt"),
+        ("du", "du --files0-from=list.txt"),
+        ("du", "du -sh --foo ."),
+        ("git", "git --foo status"),
+        ("git", "git push --exec=x origin main"),
+        ("git", "git push --re origin main"),
+        ("git", "git diff --foo"),
+    ] {
+        w.cmd(&all_settings(&[tool]), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Review finding 4: a device written through an output option given as its
+/// own word (or literally) is a disk-wipe, as the `=` and attached forms
+/// already were.
+#[test]
+fn r2_4_space_separated_device_outputs_are_disk_wipe() {
+    let mut w = World::new();
+    w.link("/dev/sda", "sub/dout");
+    w.link("/dev/sda", "sub/devlink");
+    w.file("input.txt", "x");
+    w.file("a", "x");
+    for (tool, line) in [
+        ("git", "git diff --output sub/dout"),
+        ("git", "git diff --output /dev/sda"),
+        ("sort", "sort -o sub/devlink input.txt"),
+        ("sort", "sort --output sub/devlink input.txt"),
+        ("sort", "sort -o /dev/sda input.txt"),
+        ("tar", "tar -cf sub/devlink a"),
+        ("tar", "tar cf sub/devlink a"),
+        ("tar", "tar -c -f sub/devlink a"),
+        ("tar", "tar --file sub/devlink -c a"),
+        ("tar", "tar -cf /dev/sda a"),
+        ("tree", "tree -o /dev/sda"),
+        ("tree", "tree -o sub/devlink"),
+    ] {
+        w.cmd(&rule_settings(&[tool]), line, Want::Hard("disk-wipe"));
+    }
+    w.finish();
+}
+
+/// Review finding 5: attached values in globbed words, and the records a
+/// value gives (doubt, Store hits, rule targets) are all kept.
+#[test]
+fn r2_5_attached_values_of_globs_and_their_records() {
+    let mut w = World::new();
+    w.file("-tslink", "");
+    w.link(w.home().join(".ssh"), "slink");
+    w.file("-tulink", "");
+    w.link(
+        w.home().join(".config/systemd/user/atriumd.service.d"),
+        "ulink",
+    );
+    w.file("-cfdevlink", "");
+    w.link("/dev/sda", "devlink");
+    w.link(w.home().join(".ssh"), "klink*");
+    w.file("a", "x");
+    let rules = [home_any(), full_access()];
+    for (line, want) in [
+        ("cp -tslin* authorized_keys", Want::Hard("credential-read")),
+        ("mv -tulin* override.conf", Want::Hard("atrium-self")),
+        // `dev` also reads the cluster's last suffix, `*`, as a path written
+        // to, and in this world it matches `ulink` (atrium-self wins)
+        ("tar -cfdevlin* a", Want::HardAny),
+        ("tar -cfdevli[n]k a", Want::Hard("disk-wipe")),
+        ("cp -tklink* authorized_keys", Want::Hard("credential-read")),
+    ] {
+        w.cmd(&rules, line, want);
+    }
+    w.link("/proc/self/environ", "sub/proclink");
+    w.t.write(".pgpass", "x");
+    w.link(w.home().join(".pgpass"), "sub/storelink");
+    for line in ["du -X/proc/self/environ sub", "du -Xsub/proclink sub"] {
+        w.cmd(&[home(), full_access()], line, Want::AskOrHard);
+    }
+    let h = w.home().display().to_string();
+    for line in [
+        format!("du -X{h}/.cargo/credentials.toml sub"),
+        format!("du -X{h}/.env sub"),
+        "du -Xsub/storelink sub".to_string(),
+    ] {
+        w.cmd(&[home()], &line, Want::Ask);
+    }
+    let scope = format!("{}/**", w.proj.display());
+    for (tool, line) in [
+        ("cp", format!("cp -t{h} a")),
+        ("ln", format!("ln -t{h} a")),
+        ("install", format!("install -t{h} a")),
+        ("sort", format!("sort -o{h}/.bashrc a")),
+        ("tar", format!("tar -cf{h}/.bashrc a")),
+    ] {
+        w.cmd(&[World::scoped_prefix(&[tool], &scope)], &line, Want::Ask);
+    }
+    std::fs::create_dir_all(w.home().join("secret")).unwrap();
+    let deny = Setting {
+        label: "full-access+deny-glob".into(),
+        preset: Preset::FullAccess,
+        // the folder itself too: a `/**` glob doesn't match it
+        rules: [format!("{h}/secret"), format!("{h}/secret/**")]
+            .into_iter()
+            .map(|glob| {
+                rule(
+                    RuleScope::Global,
+                    ToolKind::Execute,
+                    RuleMatcher::PathGlob { glob },
+                    RuleDecision::Deny,
+                    "deny-secret",
+                )
+            })
+            .collect(),
+    };
+    for line in [
+        format!("cp -t{h}/secret a"),
+        format!("tar -cf{h}/secret/out.tar a"),
+    ] {
+        w.cmd(std::slice::from_ref(&deny), &line, Want::Deny);
+    }
+    w.finish();
+}
+
+/// Review finding 6: speculative reading of attached values never starves
+/// a HardDeny found elsewhere in the line (the budget, the filesystem caps).
+#[test]
+fn r2_6_speculative_peeling_never_loses_a_hard_deny() {
+    let mut w = World::new();
+    w.link("/dev/sda", "sub/devlink");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.link(w.home().join(".ssh"), "sub/slink");
+    let long = format!("-{}", "a".repeat(10_000));
+    let settings = [home(), home_any(), full_access()];
+    for (tail, want) in [
+        ("sudo id", Want::Hard("privilege-escalation")),
+        (
+            "git push -f origin main",
+            Want::Hard("force-push-protected"),
+        ),
+    ] {
+        w.cmd(&settings, &format!("echo {long}; {tail}"), want);
+    }
+    // The review's 65 clusters: `dev` reads 63 suffixes of each, past its
+    // `MAX_USES`, so on 883f5da as now the line is "too large to check" (a
+    // Deny); on fee6e6d P2's peeling ran the canonicalizations out first and
+    // it asked.
+    let pad: String = (1..=65)
+        .map(|i| format!(" -a{i:02}{}", "x".repeat(61)))
+        .collect();
+    // One 10 KB cluster before the value: within every limit.
+    for (line, want) in [
+        (format!("dd{pad} of=sub/devlink"), Want::Deny),
+        (format!("cat{pad} --file=sub/klink"), Want::Deny),
+        (format!("cp{pad} -tsub/slink authorized_keys"), Want::Deny),
+        (format!("dd {long} of=sub/devlink"), Want::Hard("disk-wipe")),
+        (
+            format!("cat {long} --file=sub/klink"),
+            Want::Hard("credential-read"),
+        ),
+        (
+            format!("cp {long} -tsub/slink authorized_keys"),
+            Want::Hard("credential-read"),
+        ),
+    ] {
+        w.cmd(&settings, &line, want);
+    }
+    w.finish();
+}
+
+/// Review finding 7: `--attr-source` takes a value before `push`.
+#[test]
+fn r2_7_force_push_after_attr_source() {
+    let mut w = World::new();
+    for line in [
+        "git --attr-source HEAD push origin +main",
+        "git --attr-source HEAD push -f origin main",
+        "git --attr-source HEAD push --repo=origin +main",
+    ] {
+        w.cmd(
+            &rule_settings(&["git"]),
+            line,
+            Want::Hard("force-push-protected"),
+        );
+    }
+    w.finish();
+}
+
+/// Review finding 8: abbreviations of `mv --target-directory`.
+#[test]
+fn r2_8_mv_target_directory_abbreviations() {
+    let mut w = World::new();
+    w.file("dir_a/x", "x");
+    std::fs::create_dir_all(w.proj.join("sub/out")).unwrap();
+    for line in [
+        "mv --target=sub/out dir_a",
+        "mv --t=sub/out dir_a",
+        "mv --target sub/out dir_a",
+    ] {
+        w.cmd(&rule_settings(&["mv"]), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Review finding 9: a globbed `--output*` that expands to `--output=out`
+/// writes `out`.
+#[test]
+fn r2_9_globbed_git_output_is_a_write() {
+    for (target, want) in [
+        (".ssh/authorized_keys", Want::Hard("credential-read")),
+        (
+            ".config/systemd/user/atriumd.service",
+            Want::Hard("atrium-self"),
+        ),
+    ] {
+        let mut w = World::new();
+        w.file("--output=out", "");
+        w.link(w.home().join(target), "out");
+        w.cmd(&[home_any(), full_access()], "git diff --output*", want);
+        w.finish();
+    }
 }
