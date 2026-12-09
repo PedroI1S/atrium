@@ -580,3 +580,62 @@ fn f4_many_file_uris_are_capped() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 2 (Codex Sol round 1 on M1-63; D-236)
+// ---------------------------------------------------------------------------
+
+/// Round 2, finding 1 (blocker; D-236): a value that starts with a URI
+/// scheme other than `file:`, `http`, `https`, `ws` or `wss`, followed by
+/// `/`, is Unread: a server may map it to a local file (`vscode-file:`,
+/// `vscode-resource:`, custom schemes), and Atrium can't tell which. It is
+/// a non-rememberable Ask in every setting, whatever case the scheme is in
+/// and wherever a URL parser would still read it as the head. Fails on
+/// `558e916` (Allow).
+#[test]
+fn r2_f1_other_uri_schemes_are_unread() {
+    let w = World::new();
+    let h = w.home().display().to_string();
+    let mut r = Report::default();
+    for value in [
+        format!("vscode-file://vscode-app{h}/.ssh/id_rsa"),
+        format!("vscode-file://vscode-app{h}/Library/Application%20Support/Atrium/atrium.db"),
+        format!("vscode-file://vscode-app{h}/.local/share/atrium/atrium.db"),
+        format!("vscode-resource:{h}/.ssh/id_rsa"),
+        format!("vscode-resource://file{h}/.local/share/atrium/atrium.db"),
+        format!("vscode-resource:/{h}/Library/Application Support/Atrium/atrium.db"),
+        format!("x-foo:/{h}/.ssh/id_rsa"),
+        "x-foo:/notes.txt".to_string(),
+        format!("VSCODE-FILE://vscode-app{h}/.ssh/id_rsa"),
+        format!(" vscode-file://vscode-app{h}/.ssh/id_rsa\n"),
+        format!("vscode-\tfile://vscode-app{h}/.ssh/id_rsa"),
+        format!("jar:file:{h}/.ssh/id_rsa!/x"),
+        "git+ssh://host/repo.git".to_string(),
+        "s3://bucket/key".to_string(),
+    ] {
+        w.value_rows(&mut r, &value, Want::AskFixed);
+    }
+    r.finish();
+}
+
+/// Round 2's controls (D-236): network schemes (`http`, `https`, `ws`,
+/// `wss`, any case) get no path check and stay Allow where they were;
+/// prose with a colon not followed by `/` (`note: see a/b`) is not a URI.
+#[test]
+fn r2_f1_network_uris_and_prose_stay_allowed() {
+    let w = World::new();
+    let mut r = Report::default();
+    for value in [
+        "https://example.com/a",
+        "HTTPS://example.com/a",
+        "http://localhost:8080/x/y",
+        "ws://example.com/socket",
+        "wss://example.com/socket",
+        "note: see a/b",
+        "note:see a/b",
+        "todo: fix src/foo bar",
+    ] {
+        w.value_rows(&mut r, value, Want::Allow);
+    }
+    r.finish();
+}

@@ -3771,17 +3771,72 @@ fn home_var(s: &str) -> HomeVar<'_> {
     }
 }
 
-/// `s` starts with `file:` (any case) as a URL parser reads it: after
-/// leading spaces and control characters, with tabs and line breaks
-/// skipped ([`file_url_paths`]'s clean-up). One pass at most.
-fn file_url_head(s: &str) -> bool {
+/// How an MCP value's URI scheme head is read (D-236).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UriHead {
+    /// No URI head: no `scheme:` followed by `/` (prose such as
+    /// `note: see a/b`), and not `file:`.
+    None,
+    /// `file:`, with or without a `/` after it: decoded and checked
+    /// ([`file_url_paths`]).
+    File,
+    /// `http:`, `https:`, `ws:` or `wss:` followed by `/`: network, so no
+    /// path check.
+    Network,
+    /// Any other scheme followed by `/` (`vscode-file:`, `x-foo:`), or a
+    /// scheme followed by another scheme head (`jar:file:…`): a server may
+    /// map it to a local file Atrium can't name, so the call is Unread.
+    Other,
+}
+
+/// [`UriHead`] of `s`, read as a URL parser reads it: after leading
+/// spaces and control characters, with tabs and line breaks skipped
+/// ([`file_url_paths`]'s clean-up). Schemes are RFC 3986's (a letter,
+/// then letters, digits, `+`, `-` or `.`) and match in any case. One pass
+/// at most, with no allocation.
+fn uri_head(s: &str) -> UriHead {
     let mut chars = s
         .trim_start_matches(|c: char| c <= ' ')
         .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'));
-    "file:"
-        .chars()
-        .all(|want| chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&want)))
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .peekable();
+    let mut schemes = 0usize;
+    let mut first = UriHead::Other;
+    loop {
+        // one `scheme:`, its name kept (lowercased) only while it could be
+        // one of the five named schemes
+        if !chars.peek().is_some_and(char::is_ascii_alphabetic) {
+            return UriHead::None;
+        }
+        let mut name = [0u8; 5];
+        let mut len = 0usize;
+        loop {
+            match chars.next() {
+                Some(':') => break,
+                Some(c) if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') => {
+                    if len < name.len() {
+                        name[len] = c.to_ascii_lowercase() as u8;
+                    }
+                    len += 1;
+                }
+                _ => return UriHead::None,
+            }
+        }
+        let kind = match name.get(..len) {
+            Some(b"file") => UriHead::File,
+            Some(b"http" | b"https" | b"ws" | b"wss") => UriHead::Network,
+            _ => UriHead::Other,
+        };
+        if schemes == 0 {
+            first = kind;
+        }
+        schemes += 1;
+        if chars.peek() == Some(&'/') || kind == UriHead::File {
+            return if schemes == 1 { first } else { UriHead::Other };
+        }
+        // a scheme not followed by `/`: a URI only if another scheme head
+        // follows (`jar:file:…`)
+    }
 }
 
 /// Tier 0b's values, and whether it stopped at `MCP_DERIVED_MAX`.
@@ -3862,6 +3917,8 @@ impl McpDerived {
 ///   percent-decoded and `\`-as-`/` reading, as for Fetch, and a reading's
 ///   `$HOME` head expanded. One Atrium can't decode is Unread
 ///   (`UnresolvablePath`), its raw spelling still checked.
+/// - Another URI scheme head ([`uri_head`]; D-236): `http`, `https`, `ws`
+///   and `wss` get no path check; any other scheme makes the call Unread.
 /// - `$HOME…` and `${HOME}…` ([`home_var`]), with or without a space: the
 ///   home folder joined to the rest. P2 reads `$` literally, and `dev`
 ///   skipped a value with a space and never follows links. `${HOME…}`
@@ -3891,7 +3948,21 @@ fn mcp_derived_paths<'s>(
      -> Result<(), Exhausted> {
         // the head checks and the text scan
         budget.charge((s.len() as u64).saturating_mul(3).saturating_add(1))?;
-        let file_url = file_url_head(s);
+        let file_url = match uri_head(s) {
+            UriHead::File => true,
+            UriHead::None => false,
+            // network: no path check (D-236)
+            UriHead::Network => return Ok(()),
+            // a scheme Atrium doesn't read: Unread (D-236), the first one
+            // is enough to ask
+            UriHead::Other => {
+                if unread.is_none() {
+                    budget.charge_alloc(s.len())?;
+                    *unread = Some(s.as_bytes().to_vec());
+                }
+                return Ok(());
+            }
+        };
         if !file_url && s.contains(['\0', '\n', '\r']) {
             return Ok(());
         }
@@ -3992,7 +4063,8 @@ fn evaluate_mcp(
         //   set in its order, then `dev`'s best-effort pass on them;
         // - tier 0b: the paths `file:` URIs name and the `$HOME`, `${HOME}`
         //   and `~/` forms (M1 gate round 3, finding 4), at most
-        //   `MCP_DERIVED_MAX`, then `dev`'s pass on them;
+        //   `MCP_DERIVED_MAX`, then `dev`'s pass on them; any other URI
+        //   scheme but `http(s)`/`ws(s)` is Unread (D-236);
         // - tier 1: the other path-shaped values (a path may contain spaces;
         //   M1 gate round 2, finding 4), at most `MCP_SHAPED_MAX`;
         // - tier 2: bare names (M1-60 round 2, finding 2), at most

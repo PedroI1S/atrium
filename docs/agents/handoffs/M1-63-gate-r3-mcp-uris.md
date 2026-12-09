@@ -84,3 +84,40 @@ I never built in or cleaned `/home/rodrigo/atrium/target`.
 - 1,000 repeated path-like values were already an Exhausted Ask on `294eb04`: tier 0 doesn't deduplicate. That is unchanged, so the repeated-URI control uses 200.
 - `dev/mod.rs` is shared with M1-62. My change is limited to `check_path_strings` and a new `check_path_values` next to it at the end of the file.
 - All edits used the Edit/Write tools. No heredocs, `sed -i` or `python3 -c`.
+
+## Round 2
+
+This round fixes Codex Sol's round 1 review (`docs/agents/reviews/M1-63-gate-r3-mcp-uris-round1.md`, request changes: 1 blocker) by implementing D-236. Every edit used the Edit/Write tools.
+
+**Tests first.** Two new tests in `m1_gate_r3_mcp.rs`:
+- `r2_f1_other_uri_schemes_are_unread` failed on `558e916`'s `src/`: 168 rows got Allow. It passes now.
+- `r2_f1_network_uris_and_prose_stay_allowed` holds controls only, so it passes before and after.
+
+No existing expectation was changed.
+
+| Test | Rows |
+|---|---|
+| `r2_f1_other_uri_schemes_are_unread` | Each value runs as `{"uri"}` and nested, from a project thread and a Home thread, in all four settings. Expected: a non-rememberable, non-Exhausted Ask. Values: `vscode-file://vscode-app<home>/.ssh/id_rsa`; the same to `Application%20Support/Atrium/atrium.db` and `.local/share/atrium/atrium.db`; `vscode-resource:<home>/.ssh/id_rsa`; `vscode-resource://file<home>/…/atrium.db`; `vscode-resource:/…/Application Support/…/atrium.db`; `x-foo:/<home>/.ssh/id_rsa`; `x-foo:/notes.txt`; `VSCODE-FILE://…`; a leading space and a trailing newline; a tab inside the scheme; `jar:file:<home>/.ssh/id_rsa!/x`; `git+ssh://host/repo.git`; `s3://bucket/key`. |
+| `r2_f1_network_uris_and_prose_stay_allowed` | These stay Allow under FullAccess and both Allow rules: `https://example.com/a`, `HTTPS://…`, `http://localhost:8080/x/y`, `ws://…`, `wss://…`, `note: see a/b`, `note:see a/b`, `todo: fix src/foo bar`. |
+
+**What changed** (`evaluate.rs`): `file_url_head` is replaced by `uri_head`, which reads the value where `file:` was already looked for. That means after leading spaces and control characters, with tabs and line breaks skipped, and matching in any case. It returns:
+- `File` for `file:`, decoded as before.
+- `Network` for `http`, `https`, `ws` or `wss` followed by `/`. These get no path check.
+- `Other` for any other RFC 3986 scheme followed by `/`. Tier 0b records `Unread(UnresolvablePath)` with the value's bytes (the first such value), and the call asks in every setting.
+- `None` otherwise. Prose such as `note: see a/b` has no `/` after the colon.
+
+The pass is single, with no allocation. Tier 0 and tier 1 still read every value as written.
+
+**One reading beyond D-236's letter:** a scheme followed by another scheme head (`jar:file:…`) is also `Other`. D-236 names `jar:` as a scheme that should ask, but `jar:file:/…` has no `/` right after `jar:`. So a chain counts as a URI when a later scheme in it is `file:` or is followed by `/`. Prose like `note:todo: x` still has no URI head.
+
+**Accepted cost (D-236):**
+- Ordinary MCP values with other schemes now ask, for example `s3://…`, `git+ssh://…` and `mailto:/…`.
+- Windows drive paths written `C:/…` read as scheme `C` and ask too.
+
+**Round 2 results** (same toolchain and target dir):
+
+| Check | Result |
+|---|---|
+| `cargo test -p atrium-core` | 893 passed, 0 failed, 27 ignored (`m1_gate_r3_mcp` 8/8, `m1_gate_r2_rules` 29/29) |
+| Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5` | 4/4 pass |
+| `cargo fmt --all`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
