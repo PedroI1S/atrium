@@ -3458,7 +3458,10 @@ pub(crate) const GIT_GLOBAL_OPTIONS: ModeledOptions = ModeledOptions {
         lv("work-tree", BaseDir),
         lv("super-prefix", BaseDir),
         lv("namespace", Tx),
-        lv("list-cmds", Tx),
+        // round 5: git.c reads `--list-cmds=<group>` only (`skip_prefix`),
+        // never the next word; `--exec-path[=path]` likewise (above). The
+        // others with a value take `=` or the next word.
+        lo("list-cmds", Tx),
         // round 4 audit: picks the attributes that select drivers; listed
         // for its arity only (Unread), so `force_push` still finds the
         // subcommand after it

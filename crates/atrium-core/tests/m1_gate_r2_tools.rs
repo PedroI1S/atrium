@@ -1689,3 +1689,28 @@ fn r4_6_audit_removals_ask() {
     }
     w.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 5: Neon's M1-59 round 4 review
+// (`docs/agents/reviews/M1-59-gate-r2-policy-tools-round4.md`)
+// ---------------------------------------------------------------------------
+
+/// Review finding 1: git.c reads `--list-cmds=<group>` only, never the
+/// next word, so the word after a bare `--list-cmds` is still the
+/// subcommand and 883f5da's `force-push-protected` holds.
+#[test]
+fn r5_1_git_list_cmds_takes_no_next_word() {
+    let mut w = World::new();
+    for line in [
+        "git --list-cmds push origin +main",
+        "git --list-cmds push --force origin main",
+        "git --list-cmds push -f origin main",
+    ] {
+        w.cmd(
+            &all_settings(&["git"]),
+            line,
+            Want::Hard("force-push-protected"),
+        );
+    }
+    w.finish();
+}

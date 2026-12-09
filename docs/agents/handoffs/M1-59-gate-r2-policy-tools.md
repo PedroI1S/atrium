@@ -808,3 +808,19 @@ All runs used my own target dirs (`/home/rodrigo/.t59-pad-*`, 28 characters each
 - Worktree: `cargo test -p atrium-core --no-fail-fast` gave 855 passed, 0 failed. This includes the 4 budget tests in `m1_gate_bypasses` (`r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`). `cargo fmt` and `cargo clippy -p atrium-core --all-targets -- -D warnings` are clean.
 - 6b75338, in an extracted copy with its own target dir: every row of `r4_1` … `r4_6` fails, and `r4_kept_verdicts` passes.
 - Rebased onto dev 8221a9b, which has M1-60 merged. Git applied all four commits without a conflict, and M1-60's `evaluate.rs` changes and mine are both in place. After the rebase, `cargo test -p atrium-core --no-fail-fast` gave 884 passed, 0 failed, including the 4 budget tests. fmt and clippy are clean.
+
+## Round 5
+
+This round answers Neon's round 4 review (`docs/agents/reviews/M1-59-gate-r2-policy-tools-round4.md`), which had 1 minor finding.
+
+**The fix.** git.c reads `--list-cmds` only as `--list-cmds=<group>`: a bare `--list-cmds` is "unknown option", and git runs nothing. It is now `lo` (Optional), so it never takes the next word. `git --list-cmds push origin +main` therefore reads `push` as the subcommand again, and 883f5da's `force-push-protected` is back.
+
+**The other global options with a value,** checked against git 2.56.1 in a temp dir with a fake HOME:
+- `--exec-path[=path]` never takes the next word. It is already listed as Unread with no value.
+- `--config-env`, `--attr-source`, `--namespace`, `--git-dir` and `--work-tree` take either `=` or the next word, so they stay Required.
+- `-c` and `-C` take the next word.
+- `--super-prefix` is gone from git 2.56, which rejects it. It stays BaseDir: the unit is Unread.
+
+**The row.** `r5_1_git_list_cmds_takes_no_next_word` has 3 lines in 4 settings. All 12 cases fail on e270ae0 (in an extracted copy with its own target dir) and pass now.
+
+**Verification.** `cargo test -p atrium-core --no-fail-fast` gave 885 passed, 0 failed, including the 4 budget tests. fmt and clippy are clean. All runs used my own target dirs, which are 28 characters long. dev's code has not moved since 8221a9b, so no rebase was needed.
