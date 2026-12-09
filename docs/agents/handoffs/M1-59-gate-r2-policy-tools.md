@@ -807,3 +807,4 @@ All runs used my own target dirs (`/home/rodrigo/.t59-pad-*`, 28 characters each
 
 - Worktree: `cargo test -p atrium-core --no-fail-fast` gave 855 passed, 0 failed. This includes the 4 budget tests in `m1_gate_bypasses` (`r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`). `cargo fmt` and `cargo clippy -p atrium-core --all-targets -- -D warnings` are clean.
 - 6b75338, in an extracted copy with its own target dir: every row of `r4_1` … `r4_6` fails, and `r4_kept_verdicts` passes.
+- Rebased onto dev 8221a9b, which has M1-60 merged. Git applied all four commits without a conflict, and M1-60's `evaluate.rs` changes and mine are both in place. After the rebase, `cargo test -p atrium-core --no-fail-fast` gave 884 passed, 0 failed, including the 4 budget tests. fmt and clippy are clean.
