@@ -417,6 +417,9 @@ fn a_budget_spent_at_the_end_still_shows_exhausted() {
             atrium_data_paths: &data,
             atrium_protected_paths: &prot_paths,
             resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
         };
         let run = |units: u64| {
             let mut b = ComputeBudget::new(units, 1 << 30);
