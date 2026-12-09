@@ -548,8 +548,8 @@ pub fn keep_running_files(home: &Path, xdg_config_home: Option<&OsStr>) -> KeepR
 pub const UNIT_PATHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most output read from it, in bytes.
 const UNIT_PATHS_MAX_OUTPUT: usize = 1024 * 1024;
-/// The most paths kept, and the longest one, in bytes.
-pub const UNIT_PATHS_MAX_PATHS: usize = 1024;
+/// The longest path, in bytes. There is no cap on how many are kept (D-234:
+/// every one is protected); the output cap above bounds them.
 const UNIT_PATHS_MAX_PATH_BYTES: usize = 4096;
 
 /// Where `systemctl` may be: the first of these that [`trusted_executable`]
@@ -760,15 +760,15 @@ impl Drop for Group {
 /// `\n \t \\ \' \" \xHH \NNN`), a backslash outside quotes escaping the next
 /// character. A word that doesn't decode (an unterminated quote) or isn't an
 /// absolute path of at most 4096 bytes with no NUL is skipped, counted in
-/// `skipped`. At most [`UNIT_PATHS_MAX_PATHS`] paths are kept; the ones past
-/// it are counted in `dropped`.
+/// `skipped`. Every path is kept, once (the output is read up to
+/// [`UNIT_PATHS_MAX_OUTPUT`] bytes, which bounds their number).
 pub fn parse_unit_paths(output: &[u8]) -> ParsedUnitPaths {
     use std::os::unix::ffi::OsStrExt;
     let mut parsed = ParsedUnitPaths {
         paths: Vec::new(),
         skipped: 0,
-        dropped: 0,
     };
+    let mut seen = std::collections::HashSet::new();
     for readings in shell_words(output) {
         let mut any = false;
         for reading in readings {
@@ -780,13 +780,8 @@ pub fn parse_unit_paths(output: &[u8]) -> ParsedUnitPaths {
             }
             any = true;
             let path = PathBuf::from(OsStr::from_bytes(&reading));
-            if parsed.paths.contains(&path) {
-                continue;
-            }
-            if parsed.paths.len() < UNIT_PATHS_MAX_PATHS {
+            if seen.insert(path.clone()) {
                 parsed.paths.push(path);
-            } else {
-                parsed.dropped += 1;
             }
         }
         if !any {
@@ -802,8 +797,6 @@ pub struct ParsedUnitPaths {
     pub paths: Vec<PathBuf>,
     /// Words that didn't decode or weren't an absolute path.
     pub skipped: usize,
-    /// Paths past [`UNIT_PATHS_MAX_PATHS`], left out.
-    pub dropped: usize,
 }
 
 /// The readings of a word: normally one; an escape that isn't known doubles
@@ -1718,12 +1711,11 @@ mod unit_tests {
     }
 
     #[test]
-    fn unit_paths_past_the_limit_are_counted_not_lost_silently() {
+    fn every_unit_path_is_kept_however_many() {
         let many: String = (0..1500).map(|k| format!("/p{k} ")).collect();
         let got = paths(&many);
-        assert_eq!(got.paths.len(), UNIT_PATHS_MAX_PATHS);
-        assert_eq!(got.dropped, 1500 - UNIT_PATHS_MAX_PATHS);
-        // Repeats don't use the limit up.
+        assert_eq!(got.paths.len(), 1500);
+        // Repeats are one.
         let repeated: String = (0..500).map(|_| "/same ".to_owned()).collect();
         assert_eq!(paths(&repeated).paths, [p("/same")]);
     }

@@ -922,13 +922,6 @@ fn extra_unit_dirs(
     xdg_data_dirs: Option<&OsStr>,
 ) -> Vec<PathBuf> {
     let parsed = atrium_host::lifecycle::parse_unit_paths(manager_output);
-    if parsed.dropped > 0 {
-        eprintln!(
-            "atriumd: the user manager reports more unit paths than the {} kept: {} left out",
-            atrium_host::lifecycle::UNIT_PATHS_MAX_PATHS,
-            parsed.dropped
-        );
-    }
     if parsed.skipped > 0 {
         eprintln!(
             "atriumd: {} word(s) of the user manager's unit paths did not decode to an absolute path and were skipped",

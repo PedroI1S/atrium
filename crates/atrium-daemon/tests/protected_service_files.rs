@@ -907,16 +907,16 @@ async fn a_unit_folders_permissions_changing_after_startup_change_nothing() {
 }
 
 /// Review finding 2: entries past the old 64-path limit keep their
-/// protection, up to the 1024 that are accepted (D-234).
+/// protection, and so do the 1025th and later: there is no cap (D-234, 2c).
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn the_65th_and_the_1024th_unit_path_are_protected() {
+async fn the_65th_and_the_1025th_and_later_unit_paths_are_protected() {
     let mut rig = Rig::in_folder(common::folder());
     let home = rig.home.clone();
     std::fs::create_dir_all(home.join("proj")).expect("proj");
     std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
     let root = rig.folder.path().to_owned();
-    let answer: String = (0..1024)
+    let answer: String = (0..1100)
         .map(|k| format!("{}/m{k}/systemd/user\n", root.display()))
         .collect();
     rig.boot(|options| {
@@ -927,7 +927,8 @@ async fn the_65th_and_the_1024th_unit_path_are_protected() {
     let script = session(&mut rig, Preset::FullAccess).await;
     let a = file_tool("Write", &text(&home.join("proj/a.txt")));
     assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
-    for k in [0, 64, 1023] {
+    // 1025 and more: past what D-234's first design cut off.
+    for k in [0, 64, 1023, 1024, 1099] {
         let path = text(&root.join(format!("m{k}/systemd/user/atriumd.service")));
         assert_self_denied(&script, &writes(&path, &path), &path).await;
     }
