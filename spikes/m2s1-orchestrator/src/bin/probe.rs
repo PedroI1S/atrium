@@ -12,7 +12,7 @@ use std::sync::Arc;
 use atrium_agents::claude::tool_check;
 use atrium_agents::{GateDecision, ToolGate};
 use atrium_protocol::policy::Preset;
-use m2s1_orchestrator_spike::{MemLedger, gate_with_rules, rule_from_spec};
+use m2s1_orchestrator_spike::{MemLedger, gate_with_rules, load_rules};
 use serde_json::Value;
 
 #[tokio::main]
@@ -20,17 +20,16 @@ async fn main() {
     let mut args = std::env::args().skip(1);
     let cwd = PathBuf::from(args.next().expect("CWD"));
     let file = PathBuf::from(args.next().expect("FILE"));
+    let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
     let mut rules = Vec::new();
     if args.next().as_deref() == Some("--rules") {
-        let r = std::fs::read_to_string(args.next().expect("--rules FILE")).expect("read RULES");
-        for (n, l) in r.lines().enumerate() {
-            let l = l.split('#').next().unwrap_or("").trim();
-            if !l.is_empty() {
-                rules.push(rule_from_spec(n, l).expect("prefix|exact ARGV..."));
-            }
-        }
+        let f = PathBuf::from(args.next().expect("--rules FILE"));
+        rules = load_rules(&f, &home)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
     }
-    let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
     let text = std::fs::read_to_string(&file).expect("read FILE");
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let v: Value = serde_json::from_str(line).expect("json line");

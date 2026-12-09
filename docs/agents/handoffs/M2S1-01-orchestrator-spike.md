@@ -79,3 +79,12 @@ The driver amended D-223 with D-224: a prefix or exact rule that names the progr
   - **Clear (S1 Trusted allows them without rules):** `scripts/handoff`, `scripts/verify-*.sh` and `pnpm -C app`.
 - **Replay change:** L4 no longer covers `cargo fmt` lines (+26 asks). S1 Trusted is now L4 47.3/h, L5 25.1/h and L6 bound 10.1/h (p90 22.1); `evidence/replay-r3.json` is regenerated.
 - **Report:** the verdict, the "go" prerequisites and change 11 are updated. A new "Change 15 in detail" gives the rules by program. The pinned scratch script (L5) is flagged as a driver decision, because the rule allows any agent-written code. The Checks route stays as the alternative.
+
+## Round 4
+
+Codex round 3 (`docs/agents/reviews/M2S1-01-orchestrator-spike-round3.md`): one major, fixed. The replay's acceptance used no rules.
+- **`replay --rules FILE`** (the same format as `probe --rules`; the shared loader is `lib.rs` `load_rules`) builds the three gates with thread rules through the real gate. D-223 stays derived for uncovered Unread parts. The rules are recorded, sanitized, in `input.thread_rules`, and L4's assumption is switched off.
+- **Sample rules** in `spikes/m2s1-orchestrator/rules/orchestrator-thread.rules`: `cargo test/check/clippy/build` and `bash scripts/handoff`; the pinned scratch script is commented out.
+- **`tests/rules.rs`** (3 tests, passing): covered programs allow, while pipes, chains, `env`/`VAR=` forms, `cargo fmt`, unnamed programs, `python3 -I` and D-218 lines still ask.
+- **Measured L4 on the recorded sample:** the rules cover 0 of 169 program lines, because every recorded build line has a leading assignment, `env`, a pipe or a chain. That gives 67.4/h (= L3), against the 47.3/h forecast, which needs change 11 rule 6's rewrite. Evidence: `evidence/replay-r4-rules.json`.
+- **The "go" acceptance command** now passes the thread's rules file.

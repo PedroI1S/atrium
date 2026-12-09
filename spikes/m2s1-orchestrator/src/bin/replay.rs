@@ -51,8 +51,9 @@ use atrium_agents::claude::tool_check;
 use atrium_agents::{GateDecision, ToolGate};
 use atrium_core::policy::SessionGate;
 use atrium_protocol::agent::UnreadNotice;
+use atrium_protocol::policy::Rule;
 use atrium_protocol::policy::{Preset, ToolSubject};
-use m2s1_orchestrator_spike::{MemLedger, command_shape, gate};
+use m2s1_orchestrator_spike::{MemLedger, command_shape, gate_with_rules, load_rules};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
@@ -422,16 +423,34 @@ struct Gates {
     l_full: Arc<MemLedger>,
 }
 
-fn gates(folder: &Path, home: &Path) -> Gates {
+fn gates(folder: &Path, home: &Path, rules: &[Rule]) -> Gates {
     let (l_normal, l_trusted, l_full) = (
         Arc::new(MemLedger::default()),
         Arc::new(MemLedger::default()),
         Arc::new(MemLedger::default()),
     );
     Gates {
-        normal: gate(Preset::Normal, folder, home, l_normal.clone()),
-        trusted: gate(Preset::Trusted, folder, home, l_trusted.clone()),
-        full: gate(Preset::FullAccess, folder, home, l_full.clone()),
+        normal: gate_with_rules(
+            Preset::Normal,
+            folder,
+            home,
+            l_normal.clone(),
+            rules.to_vec(),
+        ),
+        trusted: gate_with_rules(
+            Preset::Trusted,
+            folder,
+            home,
+            l_trusted.clone(),
+            rules.to_vec(),
+        ),
+        full: gate_with_rules(
+            Preset::FullAccess,
+            folder,
+            home,
+            l_full.clone(),
+            rules.to_vec(),
+        ),
         l_normal,
         l_trusted,
         l_full,
@@ -833,6 +852,7 @@ async fn main() {
     let mut min_workers = 2usize;
     let mut accept: Option<String> = None;
     let mut max_rate = 20.0f64;
+    let mut rules_file: Option<PathBuf> = None;
     while let Some(a) = args.next() {
         let mut next = |what: &str| args.next().unwrap_or_else(|| panic!("{a} needs {what}"));
         match a.as_str() {
@@ -846,6 +866,7 @@ async fn main() {
             "--min-workers" => min_workers = next("N").parse().expect("number"),
             "--accept" => accept = Some(next("SETTING")),
             "--max-rate" => max_rate = next("R").parse().expect("number"),
+            "--rules" => rules_file = Some(PathBuf::from(next("FILE"))),
             _ => files.push(PathBuf::from(a)),
         }
     }
@@ -884,7 +905,21 @@ async fn main() {
     }
 
     let is_orch = |i: usize| transcripts[i].label.starts_with("orchestrator");
-    let g = gates(&folder, &home);
+    // Thread rules (D-224): with `--rules`, every gate gets them, so a rule
+    // that names the program of an Unread (program) part covers it, measured
+    // through the real gate. D-223 stays derived from the Normal verdict: an
+    // Unread part no rule covers still asks in every setting. L4 (assumed
+    // rule coverage) is then switched off: the rules are measured instead.
+    let rules: Vec<(String, Rule)> = match &rules_file {
+        None => Vec::new(),
+        Some(f) => load_rules(f, &home).unwrap_or_else(|e| {
+            eprintln!("replay: {e}");
+            std::process::exit(2);
+        }),
+    };
+    let measured_rules = !rules.is_empty();
+    let rule_list: Vec<Rule> = rules.iter().map(|(_, r)| r.clone()).collect();
+    let g = gates(&folder, &home, &rule_list);
     let folder_str = folder.to_string_lossy().into_owned();
     let mut evals: Vec<Eval> = Vec::with_capacity(calls.len());
     let mut levels: Vec<Lv> = Vec::with_capacity(calls.len());
@@ -1067,7 +1102,11 @@ async fn main() {
                 .any(|u| base(&u[0]) == "cargo" && u.get(1).map(String::as_str) == Some("fmt"));
         }
         let mut l4 = l3;
-        if lv.category == Some("program (build, test, script file)") && !l1_d218 && !lv.fmt {
+        if !measured_rules
+            && lv.category == Some("program (build, test, script file)")
+            && !l1_d218
+            && !lv.fmt
+        {
             l4 = [V::Allow; 3];
         }
         // Level 5: inline scripts (and the oversized ones that exhaust the
@@ -1429,6 +1468,8 @@ async fn main() {
     let out = json!({
         "input": {
             "transcripts_given": given,
+            "thread_rules": rules.iter().map(|(spec, _)| spec.clone()).collect::<Vec<_>>(),
+            "rule_coverage": if measured_rules { "measured: rules applied through the real gate; L4's assumption is off" } else { "none: no --rules; L4 assumes rule coverage" },
             "excluded_by_id": excluded,
             "until": until,
             "transcripts": transcripts.iter().enumerate().map(|(i, t)| json!({

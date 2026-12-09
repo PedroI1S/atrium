@@ -253,6 +253,34 @@ pub fn rule_from_spec(n: usize, spec: &str) -> Option<Rule> {
     })
 }
 
+/// Reads a rules file: one thread Allow rule per line, `prefix ARGV...` or
+/// `exact ARGV...`; `#` starts a comment. Returns each rule with its spec
+/// sanitized for output (the home directory shown as `~`).
+pub fn load_rules(path: &Path, home: &Path) -> Result<Vec<(String, Rule)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("rules file unreadable: {}", e.kind()))?;
+    let home_s = home.to_string_lossy().into_owned();
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let l = line.split('#').next().unwrap_or("").trim();
+        if l.is_empty() {
+            continue;
+        }
+        let rule = rule_from_spec(n, l)
+            .ok_or_else(|| format!("rules line {}: expected `prefix|exact ARGV...`", n + 1))?;
+        let shown = if home_s.is_empty() {
+            l.to_owned()
+        } else {
+            l.replace(&home_s, "~")
+        };
+        out.push((shown, rule));
+    }
+    if out.is_empty() {
+        return Err("rules file has no rules".into());
+    }
+    Ok(out)
+}
+
 /// [`gate`] with thread rules.
 pub fn gate_with_rules(
     preset: Preset,

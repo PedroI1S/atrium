@@ -4,7 +4,7 @@
     python3 -I export_evidence.py SCRATCH_ROOT OUT_DIR
 
 SCRATCH_ROOT is the spike's scratch dir (`~/.t-spike01`): it reads
-`live/*/summary.json` (written by `live`) and `out/replay-r3.json` (written
+`live/*/summary.json` (written by `live`) and `out/replay-r3.json` and `out/replay-r4-rules.json` (written
 by `replay --json`).
 
 What is kept: timings, record and event types, tool names, gate verdicts,
@@ -12,7 +12,7 @@ ledger states and the scenario's own synthetic commands (paths replaced by
 `<run>`). What is dropped: wall-clock times, message text (already reduced
 to lengths by `live`), tool-use and agent ids (replaced by short stable
 labels), the enforcement report, file paths outside the run dir.
-`replay-r3.json` already holds only counts, rates and command shapes; it is
+The replay files already hold only counts, rates and command shapes; it is
 copied with the input file names reduced to labels (it never had paths).
 """
 
@@ -21,7 +21,8 @@ import re
 import sys
 from pathlib import Path
 
-REPLAY = "replay-r3.json"
+# Without rules (round 3), and with the sample thread rules (round 4).
+REPLAYS = ["replay-r3.json", "replay-r4-rules.json"]
 SCENARIOS = ["bg-full", "bg-next-full", "bg-normal-delay25", "sub-normal", "sub-trusted", "sub-full"]
 DROP_KEYS = {"wall", "start_wall_ms", "bash_done_wall", "agent_done_wall", "enforcement", "keys", "hook_keys", "request_keys"}
 ID_KEYS = {"call_id", "tool_use_id", "parent_tool_use_id", "agent_id", "task_id"}
@@ -142,8 +143,9 @@ def main():
         e["acceptance"] = acc
         e = {"acceptance": e.pop("acceptance"), **e}
         (out / "live" / f"{sc}.json").write_text(json.dumps(e, indent=1, ensure_ascii=False) + "\n")
-    r = json.loads((root / "out" / REPLAY).read_text())
-    (out / REPLAY).write_text(json.dumps(r, indent=1, ensure_ascii=False) + "\n")
+    for name in REPLAYS:
+        r = json.loads((root / "out" / name).read_text())
+        (out / name).write_text(json.dumps(r, indent=1, ensure_ascii=False) + "\n")
     # A last guard: nothing that looks like a home path, an email or a token.
     bad = re.compile(r"/home/|[A-Za-z0-9._-]+@[a-z0-9-]+\.[a-z]{2,}|\b(?:sk-|ghp_|gho_|github_pat_|xox[bp]-)[A-Za-z0-9_-]{16,}")
     for f in sorted(out.rglob("*.json")):

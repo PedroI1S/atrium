@@ -1,0 +1,23 @@
+# Sample thread rules for the orchestrator thread under D-223 + D-224
+# (report, "Change 15 in detail"). One thread Allow rule per line:
+#   prefix ARGV...   (CommandPrefix)
+#   exact ARGV...    (CommandExact)
+# Used by `replay --rules` and `probe --rules`. The driver keeps the real
+# list in the driver files; this one is what the spike measured.
+
+# Builds and tests (Unread (program): a project build runs code).
+prefix cargo test
+prefix cargo check
+prefix cargo clippy
+prefix cargo build
+
+# A repo script called through a shell (calling it directly is Clear and
+# needs no rule).
+prefix bash scripts/handoff
+
+# Checked-in Python scripts: one rule per script, run without `-I`.
+# prefix python3 scripts/<name>.py
+
+# Driver decision (L5): one fixed scratch script that agents overwrite. This
+# rule allows whatever an agent writes there. Not enabled in the sample.
+# exact python3 <scratch>/run.py

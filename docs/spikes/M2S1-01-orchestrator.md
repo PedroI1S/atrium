@@ -13,6 +13,8 @@ Spike for contract `docs/contracts/m2-stage1.md` §8 ("M2S1-01 must") and §6 it
 - **New probes** (`probes/programs*.jsonl` with `probes/rules-*.txt`) ran thread rules through the real gate. A rule covers the program only on a single simple command. `cargo fmt` is not covered by any rule. So L4 now leaves `cargo fmt` lines asking (+26 asks), and L4–L6 are recomputed.
 - **The Checks route** (C1–C3) stays as the alternative.
 
+**Round 4** (after Codex's round 3 review). `replay --rules FILE` builds the three gates with thread rules, through the real gate. D-223 stays derived for any Unread part that no rule covers, the rules are recorded in the replay metadata, and L4's assumption is switched off. A sample rules file (`rules/orchestrator-thread.rules`) and a test (`tests/rules.rs`) show what the rules cover and what still asks. **Measured on the recorded sample, the rules cover none of its 169 program lines**, because every recorded build line uses a form no rule covers. So L4 measured on the recorded forms is 67.4/h (= L3), against the 47.3/h forecast, which needs rule 6's rewrite.
+
 ## Verdict
 
 **No-go today.** Under D-218 + D-223 + D-224, the thread reaches ≤ 20 asks/h only at the optimistic L6 bound: **10.1/h** median, p90 22.1, with S1 Trusted. L6 needs all of the following:
@@ -21,7 +23,7 @@ Spike for contract `docs/contracts/m2-stage1.md` §8 ("M2S1-01 must") and §6 it
 - inline scripts written to **one rule-pinned scratch script**. The rule allows whatever an agent writes there; that is the driver's choice (change 15);
 - every remaining `cd` line split.
 
-Without the pinned scratch script, the rules give 47.3/h (L4). The Checks route without program rules needs the speculative C3: 12.1/h, plus about 22 check runs per hour that a person starts.
+Without the pinned scratch script, the rules give 47.3/h (L4, forecast). **Measured with the sample rules on the recorded command forms, they give nothing (67.4/h, the same as L3).** Every recorded `cargo` line carries `CARGO_TARGET_DIR=…`, `env`, a pipe or a chain, and none of those forms is covered. The forecast holds only once build lines are rewritten as change 11 rule 6 says. The Checks route without program rules needs the speculative C3: 12.1/h, plus about 22 check runs per hour that a person starts.
 
 "Go" also needs the code fixes (changes 1–5, 7).
 
@@ -41,7 +43,8 @@ Two things block the move-in:
 | L2 + reads through Read/Grep/Glob, `sed -i` through Edit, orchestration tools get a subject (change 3) | 74.0 / 105.1 | 25.2 / 39.9 | 106.1 / 192.3 |
 | L3 + shell syntax rewritten as literal, split calls | 67.4 / 87.4 | **14.4** / 33.3 | 106.1 / 192.3 |
 | **With thread program rules (D-224)** | | | |
-| L4 = L3 + rules naming `cargo test/check/clippy/build`, the repo's scripts, script files (not `cargo fmt`) | 47.3 / 63.3 | 11.7 / 22.2 | 86.3 / 175.3 |
+| L4 = L3 + rules naming `cargo test/check/clippy/build`, the repo's scripts, script files (not `cargo fmt`): **forecast**, build lines rewritten into covered forms | 47.3 / 63.3 | 11.7 / 22.2 | 86.3 / 175.3 |
+| L4 **measured**: `replay --rules rules/orchestrator-thread.rules` on the recorded command forms (0 of 169 program lines covered) | 67.4 / 87.4 | 14.4 / 33.3 | 106.1 / 192.3 |
 | L5 + inline scripts run as one rule-pinned scratch script | 25.1 / 43.8 | 3.7 / 14.8 | 64.9 / 155.8 |
 | L6 bound: + the remaining `cd` lines that L5 can fix, as cd-free calls | **10.1** / 22.1 | 1.7 / 10.4 | 64.9 / 155.8 |
 | **Alternative without program rules: Atrium Checks** | | | |
@@ -66,7 +69,7 @@ What these numbers show:
 - the orchestrator thread has the change 15 rules, and the driver has decided on the pinned scratch script (L5). Otherwise builds and tests go through Atrium Checks (C1–C3);
 - `cargo fmt` is either covered (a rev 4 §6 table entry, so that a rule can name it) or run as a check;
 - `live bg normal --idle 120 --approve-delay 25 --tag delay25` **passes** (exit 0). That needs a worker approval asked after the first parent turn and still pending when an orchestrator turn completed; that same request must then be redeemed, and `agent-done.txt` must be written. Exit 4 ("inconclusive") means the run did not exercise the bug: run it again, because it does not count as a pass;
-- `replay --accept 'S1 Trusted + D-218 + D-223'` (or the preset chosen) exits 0 on a fresh session recorded with the new workflow. That means a thread median of ≤ 20 asks per active hour, on a sample at least the minimum size (§3c).
+- `replay --rules <the thread's rules file> --accept 'S1 Trusted + D-218 + D-223'` (or the preset chosen) exits 0 on a fresh session recorded with the new workflow. That means a thread median of ≤ 20 asks per active hour, on a sample at least the minimum size (§3c), **with the thread's own rules applied through the gate**. The sample is `spikes/m2s1-orchestrator/rules/orchestrator-thread.rules`.
 
 ## How it was measured
 
@@ -280,7 +283,8 @@ Round 1's "652 Unread" is the 595 plus the 57 Unread lines that still hold a `cd
 | C2 | bound: + the lines whose `cd` is not leading, split into cd-free calls, where the rest is one C1 allows (42 more lines go to Checks; 179 in all) | optimistic bound | 271 | 898 |
 | C3 | bound: + no inline scripts at all, the work done with file tools and literal commands instead (the 63 Unread and the 86 budget-Exhausted ones) | speculative: nothing measured shows agents can work without them | 104 | 898 |
 | **With thread program rules (D-224)** | | | | |
-| L4 | L3 + the change 15 rules cover every program line except those running `cargo fmt` (26 lines) | the forms are probed (change 15); per line assumed: the line is in a form a rule covers, after L3's rewrite | 330 | 755 |
+| L4 | L3 + the change 15 rules cover every program line except those running `cargo fmt` (26 lines) | forecast: the forms are probed (change 15), and each line is assumed to be in a form a rule covers after L3's rewrite | 330 | 755 |
+| L4 measured | the same rules through the real gate (`--rules`), on the recorded lines (L0) and their `cd`-free rest (L1); L2–L3 assumptions on top | measured: 0 of the 169 program lines are covered (leading `CARGO_TARGET_DIR=…`, `env`, pipes, chains, `cargo fmt`) | 473 | 898 |
 | L5 | + inline scripts (and the 86 budget-Exhausted ones) written to the one rule-pinned scratch script | assumed; needs the pinned-script rule | 181 | 606 |
 | L6 | bound: + the lines whose `cd` is not leading, split into cd-free calls, where the rest is one L1–L5 allows | optimistic bound | 91 | 606 |
 
@@ -318,6 +322,10 @@ The `replay` checks behave like this:
   - **2 subagent transcripts with ≥ 50 calls each**, so worker activity is in the sample.
 
   Below any of these, every rate is reported as `"unavailable"`, `sample.short_of` says why, and the exit status is **3**. Tested: a single orchestrator transcript gives 3 (no worker transcripts). With 3 blocks, the median is the middle block and the nearest-rank p90 is the highest; fewer blocks would make the median one block's rate.
+- **`--rules FILE`** (round 4): the three gates are built with these thread Allow rules (`prefix ARGV…` / `exact ARGV…`, the format `probe --rules` reads). A rule that names the program of an Unread (program) part covers it through the real gate (D-224). D-223 is still derived for every Unread part no rule covers. The rules are recorded, with the home directory shown as `~`, in `input.thread_rules`, and `input.rule_coverage` says the coverage was measured; L4's assumption is then off. An unreadable or empty rules file exits 2. **Verified** by `tests/rules.rs` (`cargo test --release --test rules`, 3 tests):
+  - covered builds and tests allow in every preset, while without the rules they are Unread;
+  - pipes, `;`/`&&` chains, `env VAR=`/`VAR=` forms, `cargo fmt`, an unnamed program and `python3 -I` keep the Unread notice, so they ask under D-223;
+  - `cd DIR && cargo …` still asks under FullAccess (D-218).
 - **`--accept '<setting> + D-218 + D-223'`** passes (exit 0) when the thread median, for the calls as recorded, is ≤ `--max-rate` (default **20**, the driver-approved target). Otherwise it exits 1. Today: `S1 Trusted + D-218 + D-223` gives a median of 148.5, so it **fails**, as expected on a pre-workflow session. The p90 is reported, not gated.
 - **`live`** ends with an `acceptance` block (`live.rs` `acceptance`, mirrored in `export_evidence.py`). `live check SUMMARY` re-runs it on a recorded summary.
   - **Every `bg` run:** `bash-done.txt` and `agent-done.txt` must exist, otherwise **fail** (exit 1).
@@ -331,7 +339,7 @@ The `replay` checks behave like this:
 - one orchestrator session, on one machine, from one driver (none of Pedro's);
 - 7 blocks, so the p90 is the highest block;
 - the Unread labels and categories are heuristics;
-- L2–L6 and C1–C3 apply assumptions per category, as marked; only L0 and L1 are measured line by line through the gate. L4's rule coverage is measured on synthetic forms (`probe --rules`), not on each replayed line;
+- L2–L6 and C1–C3 apply assumptions per category, as marked; only L0 and L1 are measured line by line through the gate. L4's forecast is measured on synthetic forms (`probe --rules`, `tests/rules.rs`); the measured L4 (`--rules`) is per replayed line, on the recorded forms;
 - the probes run on `dev`'s code, which has neither D-223 nor D-224; rule coverage of Unread (program) is rev 4 §7's, which D-224 keeps;
 - the Store-hit/Clear split in the derived Trusted column is not exact (0 store paths were named).
 
@@ -359,7 +367,7 @@ The first column gives a suggested owner: **16** = M2S1-16 within its paths; **C
 
 ### Change 15 in detail: the orchestrator thread's rules (D-224)
 
-**Rules, by program.** The probes ran each rule through the real gate (`probes/rules-orchestrator.txt`, `probes/programs*.jsonl`). This is rev 4's rule coverage on `dev`, which D-224 keeps. The rules are thread rules, created in the rules editor: "Always…" is not offered for an Unread unit (rev 4 §7).
+**Rules, by program.** The probes ran each rule through the real gate (`probes/rules-orchestrator.txt`, `probes/programs*.jsonl`); the sample file `rules/orchestrator-thread.rules` holds the enabled ones, and `tests/rules.rs` checks them. This is rev 4's rule coverage on `dev`, which D-224 keeps. The rules are thread rules, created in the rules editor: "Always…" is not offered for an Unread unit (rev 4 §7).
 
 | Program | Rule | Probe result |
 |---|---|---|
@@ -470,7 +478,8 @@ Committed in `spikes/m2s1-orchestrator/evidence/` and written by `export_evidenc
   - the expired turns and the completion times.
 
   Tool-use and agent ids are replaced by stable labels, and wall-clock times and the enforcement report are dropped. The only commands are the scenarios' own synthetic ones, with paths shown as `<run>`.
-- **`replay-r3.json`**, the aggregate replay output (it replaces round 2's `replay-r2.json`; the pre-D-223 tables and the input are identical):
+- **`replay-r4-rules.json`** (round 4): the same replay with `--rules rules/orchestrator-thread.rules`. Its `input.thread_rules` lists the rules, and its L4 is the measured one.
+- **`replay-r3.json`**, the aggregate replay output without rules (it replaces round 2's `replay-r2.json`; the pre-D-223 tables and the input are identical):
   - input-selection metadata: transcripts given, excluded by id, the cut-off time, and each transcript's label, entry count, active hours and call counts;
   - the sample check;
   - the pre-D-223 tables;
@@ -491,6 +500,8 @@ env CARGO_TARGET_DIR=/home/rodrigo/.t-spike01/target CARGO_BUILD_JOBS=8 cargo bu
 /home/rodrigo/.t-spike01/target/release/live bg-next full --idle 90
 /home/rodrigo/.t-spike01/target/release/live bg normal --idle 120 --approve-delay 25 --tag delay25
 /home/rodrigo/.t-spike01/target/release/replay --until 2026-12-08T18:44:00Z --exclude <own-agent-id> --accept 'S1 Trusted + D-218 + D-223' --json /home/rodrigo/.t-spike01/out/replay-r3.json ~/.claude/projects/-home-rodrigo-atrium/*.jsonl ~/.claude/projects/-home-rodrigo-atrium/*/subagents/*.jsonl
+/home/rodrigo/.t-spike01/target/release/replay --until 2026-12-08T18:44:00Z --exclude <own-agent-id> --rules spikes/m2s1-orchestrator/rules/orchestrator-thread.rules --accept 'S1 Trusted + D-218 + D-223' --json /home/rodrigo/.t-spike01/out/replay-r4-rules.json ~/.claude/projects/-home-rodrigo-atrium/*.jsonl ~/.claude/projects/-home-rodrigo-atrium/*/subagents/*.jsonl
+env CARGO_TARGET_DIR=/home/rodrigo/.t-spike01/target CARGO_BUILD_JOBS=8 cargo test --release --manifest-path spikes/m2s1-orchestrator/Cargo.toml --test rules
 /home/rodrigo/.t-spike01/target/release/probe /home/rodrigo/atrium spikes/m2s1-orchestrator/probes/commands.jsonl   # also: exhausted, unread, tools
 /home/rodrigo/.t-spike01/target/release/probe /home/rodrigo/atrium spikes/m2s1-orchestrator/probes/programs.jsonl --rules spikes/m2s1-orchestrator/probes/rules-orchestrator.txt
 /home/rodrigo/.t-spike01/target/release/probe /home/rodrigo/atrium spikes/m2s1-orchestrator/probes/programs2.jsonl --rules spikes/m2s1-orchestrator/probes/rules-variants.txt
