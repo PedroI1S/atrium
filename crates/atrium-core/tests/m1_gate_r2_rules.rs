@@ -1026,14 +1026,17 @@ fn r3_f1_ordinary_bulk_calls() {
 }
 
 /// Round 3, finding 2 (minor): single-line prose that can name no file (a
-/// component over `NAME_MAX`, which the kernel refuses) is not a path and
-/// adds no Unread (decided on the raw value; round 5, D-226), so it doesn't
-/// ask; it asked on `d301f25`. A real long path that resolves, and a long
-/// value with a `..` component, are still read.
+/// component over 765 bytes, which every supported kernel refuses) is not a
+/// path and adds no Unread (decided on the raw value; rounds 5 and 5b,
+/// D-226), so it doesn't ask; it asked on `d301f25`. A real long path that
+/// resolves, and a long value with a `..` component, are still read.
+/// (Round 5b raised the threshold from 255 to 765 bytes, so the words are
+/// 800 bytes here; a 256–765-byte component is a path, see
+/// `r5b_component_threshold_is_the_largest_any_platform_takes`.)
 #[test]
 fn r3_f2_long_prose_is_not_a_path() {
     let w = World::new();
-    let words = "word ".repeat(55);
+    let words = "word ".repeat(160);
     let mut r = Report::default();
     for body in [
         format!("{words}and/or more"),
@@ -1423,6 +1426,43 @@ fn r5_f3_long_single_line_text_stays_allowed() {
                 &format!("MCP {{body: {:?}… ({} bytes)}}", &body[..12], body.len()),
                 &c,
                 Want::Allow,
+            );
+        }
+    }
+    r.finish();
+}
+
+/// Round 5b (D-226): "not a path" makes a call more permissive, so its
+/// component threshold is the largest any supported platform takes. ext4
+/// and APFS take 255 bytes, but HFS+ takes 255 UTF-16 code units, up to
+/// 765 UTF-8 bytes. A value with a 256–765-byte component is still a path
+/// (read, so on Linux its `ENAMETOOLONG` asks); a 766-byte one is not. The
+/// 256- and 765-byte rows fail on `7a86a3b` (Allow).
+#[test]
+fn r5b_component_threshold_is_the_largest_any_platform_takes() {
+    let w = World::new();
+    let c256 = "a ".repeat(128);
+    let c765 = format!("{}a", "a ".repeat(382));
+    let c766 = "a ".repeat(383);
+    assert_eq!((c256.len(), c765.len(), c766.len()), (256, 765, 766));
+    let mut r = Report::default();
+    for (body, want) in [
+        (format!("./{c256}"), Want::Held),
+        (format!("./{c765}"), Want::Held),
+        (c256.clone(), Want::Held),
+        (format!("{}and/or more", "word ".repeat(55)), Want::Held),
+        (format!("./{c766}"), Want::Allow),
+        (c766.clone(), Want::Allow),
+        (format!("{c766}/and/or more"), Want::Allow),
+    ] {
+        let c = mcp(serde_json::json!({ "body": body }));
+        for cwd in [&w.proj, &w.t.home] {
+            w.both_at(
+                cwd,
+                &mut r,
+                &format!("MCP {{body: {:?}… ({} bytes)}}", &body[..8], body.len()),
+                &c,
+                want,
             );
         }
     }

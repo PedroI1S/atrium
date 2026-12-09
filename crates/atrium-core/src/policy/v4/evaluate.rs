@@ -2836,9 +2836,13 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Longest name one path component can have (`NAME_MAX` on Linux and
-/// macOS): the kernel refuses a longer one (`ENAMETOOLONG`).
-const MCP_NAME_MAX: usize = 255;
+/// Longest name, in UTF-8 bytes, one path component can have on any
+/// supported platform (D-226; M1-60 round 5b). "Not a path" makes a call
+/// more permissive, so its threshold is the largest any platform accepts:
+/// ext4 and APFS take 255 bytes, but HFS+ takes 255 UTF-16 code units,
+/// which is up to 765 UTF-8 bytes. A longer component names no file
+/// anywhere.
+const MCP_COMPONENT_MAX: usize = 765;
 /// Longest path the kernel takes (`PATH_MAX` on Linux, with its NUL; 1024
 /// on macOS): a raw value this long or longer is refused (`ENAMETOOLONG`),
 /// whatever the cwd.
@@ -2886,15 +2890,16 @@ enum McpCandidate {
 /// whitespace scan, the `/` search, and [`mcp_unopenable`]'s two.
 const MCP_CANDIDATE_PASSES: u64 = 9;
 
-/// Whether the kernel refuses a raw value as given, whatever the cwd and
-/// the links: a component over `NAME_MAX` bytes or a whole of `PATH_MAX`
-/// bytes or more (`ENAMETOOLONG`). Such a value is not a path and adds no
+/// Whether every supported kernel refuses a raw value as given, whatever
+/// the cwd and the links: a component over `MCP_COMPONENT_MAX` bytes or a
+/// whole of `MCP_PATH_MAX` bytes or more (`ENAMETOOLONG`; 4096 is Linux's
+/// `PATH_MAX`, above macOS's 1024). Such a value is not a path and adds no
 /// Unread (D-226; M1-60 round 5), unless it has a `..` component (a server
 /// that normalizes paths drops `long/..` before it opens one) or names
 /// macOS's `/.vol` (its names are read by identity), which keep their
 /// usual reading. Decided on the raw value only, never on a resolved path.
 fn mcp_unopenable(s: &str) -> bool {
-    if s.len() < MCP_PATH_MAX && !s.split('/').any(|seg| seg.len() > MCP_NAME_MAX) {
+    if s.len() < MCP_PATH_MAX && !s.split('/').any(|seg| seg.len() > MCP_COMPONENT_MAX) {
         return false;
     }
     let volfs = s

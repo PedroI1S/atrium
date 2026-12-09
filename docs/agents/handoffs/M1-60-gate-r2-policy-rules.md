@@ -269,3 +269,24 @@ All earlier rows pass unchanged. I changed no existing expectation, only the doc
 | `cargo fmt --all -- --check`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
 | Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5`, in my own target dir | 4/4 pass |
 | App | not changed this round |
+
+## Round 5b
+
+The coordinator decided my macOS open point under D-226. "Not a path" makes a call more permissive, so its threshold must be the largest any supported platform accepts:
+- ext4 and APFS take 255 bytes per component;
+- HFS+ takes 255 UTF-16 code units, which is up to 765 UTF-8 bytes.
+
+**The change:** `mcp_unopenable` now uses `MCP_COMPONENT_MAX = 765`, which replaces `MCP_NAME_MAX = 255`; the comment gives the reason. The total threshold stays at 4096 bytes or more, which is above macOS's `PATH_MAX` of 1024. The `..` and `/.vol` exceptions are unchanged.
+
+**New test `r5b_component_threshold_is_the_largest_any_platform_takes`**, run in project and Home threads, under FullAccess and Home + Any:
+- 256- and 765-byte components (`./…` and bare) are still paths. On Linux their ENAMETOOLONG asks, so they are held.
+- `"word "×55 + "and/or more"` (a 278-byte component) is also held now.
+- 766-byte components are not paths and stay Allow.
+- The held rows failed on `7a86a3b`, where they were Allow.
+
+**Changed expectation:** `r3_f2`'s prose now uses 800-byte words, over the new threshold, so its rows still test "not a path". Round 3's 275-byte prose row moved into the new test, where it now asks: long single-line prose with a 256–765-byte component asks again, by this decision.
+
+**Results** (toolchain 1.99.1, `.t60`):
+- atrium-core: 838 passed, 0 failed (`m1_gate_r2_rules` 25/25).
+- fmt and clippy: clean.
+- Budget tests: 4/4 pass.
