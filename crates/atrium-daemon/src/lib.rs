@@ -522,6 +522,11 @@ pub struct Options {
     /// [`Options::new`] reads it from the environment, as the install does;
     /// a test seam, so tests don't depend on the runner's environment.
     pub xdg_config_home: Option<OsString>,
+    /// `XDG_DATA_HOME` and `XDG_RUNTIME_DIR`, which place the other
+    /// `systemd/user` folders the daemon protects on Linux. Read from the
+    /// environment by [`Options::new`]; test seams like the above.
+    pub xdg_data_home: Option<OsString>,
+    pub xdg_runtime_dir: Option<OsString>,
 }
 
 /// Connections without a place (all `MAX_CONNECTIONS` taken) that are
@@ -546,6 +551,8 @@ impl Options {
             max_refusals: MAX_REFUSALS,
             daemon_executable: None,
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+            xdg_data_home: std::env::var_os("XDG_DATA_HOME"),
+            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
         }
     }
 }
@@ -793,6 +800,8 @@ fn protected_paths(
     home: &Path,
     daemon_executable: Option<&Path>,
     xdg_config_home: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    xdg_runtime_dir: Option<&OsStr>,
 ) -> Vec<PathBuf> {
     let mut found = vec![resolved(&paths.runtime_dir), resolved(&paths.data_dir)];
     // Where this environment's install puts the service files, and on Linux
@@ -805,6 +814,9 @@ fn protected_paths(
         for path in files.paths() {
             found.extend(entry_and_target(&path));
         }
+    }
+    for path in systemd_user_paths(home, xdg_config_home, xdg_data_home, xdg_runtime_dir) {
+        found.extend(entry_and_target(&path));
     }
     // Last: the daemon's folder may be past the gate's listing budget.
     if let Some(daemon) = daemon_executable {
@@ -822,6 +834,50 @@ fn protected_paths(
     let mut seen = HashSet::new();
     found.retain(|path| seen.insert(path.clone()));
     found
+}
+
+/// Linux: the other places `systemd --user` reads units and drop-ins from
+/// (`systemd.unit(5)`), beyond [`atrium_host::lifecycle::keep_running_files`]
+/// (M1 gate round 2, finding 9). `service.d/` is merged into every user
+/// service, `atriumd.service` included, so it is protected as a tree, as is
+/// a unit or drop-in of Atrium's under `$XDG_DATA_HOME/systemd/user`
+/// (default `~/.local/share`) and `$XDG_RUNTIME_DIR/systemd/user`. Like the
+/// config place, the default data place stays protected when the variable
+/// names another. Missing is fine: protection names paths before they exist.
+/// Nothing on other platforms.
+fn systemd_user_paths(
+    home: &Path,
+    xdg_config_home: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    xdg_runtime_dir: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let absolute = |value: Option<&OsStr>| {
+        value
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let mut out = Vec::new();
+    for config in [absolute(xdg_config_home), Some(home.join(".config"))]
+        .into_iter()
+        .flatten()
+    {
+        out.push(config.join("systemd/user/service.d"));
+    }
+    let unit_dirs = [
+        absolute(xdg_data_home).map(|d| d.join("systemd/user")),
+        Some(home.join(".local/share/systemd/user")),
+        absolute(xdg_runtime_dir).map(|d| d.join("systemd/user")),
+    ];
+    for dir in unit_dirs.into_iter().flatten() {
+        out.push(dir.join("atriumd.service"));
+        out.push(dir.join("atriumd.service.d"));
+        out.push(dir.join("service.d"));
+    }
+    out
 }
 
 /// The most entries the daemon's folder may hold for a missing app beside
@@ -899,6 +955,8 @@ impl Daemon {
             &home,
             daemon_executable.as_deref(),
             options.xdg_config_home.as_deref(),
+            options.xdg_data_home.as_deref(),
+            options.xdg_runtime_dir.as_deref(),
         );
 
         let adapters = options
@@ -1414,7 +1472,7 @@ mod tests {
         std::fs::write(&daemon, "").expect("daemon");
         // No app beside the daemon in a small folder: the missing app is
         // protected, so an agent can't plant one there.
-        let protected = protected_paths(&paths, &home, Some(&daemon), None);
+        let protected = protected_paths(&paths, &home, Some(&daemon), None, None, None);
         assert!(protected.contains(&bin.join("atrium")), "{protected:?}");
         assert!(protected.contains(&daemon), "{protected:?}");
         // No app beside a daemon in a folder past the count: left out (the
@@ -1427,18 +1485,25 @@ mod tests {
         }
         let big_daemon = big.join("atriumd");
         std::fs::write(&big_daemon, "").expect("daemon");
-        let protected = protected_paths(&paths, &home, Some(&big_daemon), None);
+        let protected = protected_paths(&paths, &home, Some(&big_daemon), None, None, None);
         assert!(!protected.contains(&big.join("atrium")), "{protected:?}");
         assert!(protected.contains(&big_daemon), "{protected:?}");
         // The same large folder once the app is there: protected.
         std::fs::write(big.join("atrium"), "").expect("app");
-        let protected = protected_paths(&paths, &home, Some(&big_daemon), None);
+        let protected = protected_paths(&paths, &home, Some(&big_daemon), None, None, None);
         assert!(protected.contains(&big.join("atrium")), "{protected:?}");
         // With the app there.
         std::fs::write(bin.join("atrium"), "").expect("app");
         // Through the unresolved spelling of the temp folder (`/tmp` and
         // `/var` are links on macOS).
-        let protected = protected_paths(&paths, &folder.path().join("home"), Some(&daemon), None);
+        let protected = protected_paths(
+            &paths,
+            &folder.path().join("home"),
+            Some(&daemon),
+            None,
+            None,
+            None,
+        );
         let has = |path: PathBuf| {
             assert!(protected.contains(&path), "{path:?} in {protected:?}");
         };
@@ -1459,7 +1524,14 @@ mod tests {
         // process's environment here): its place and the default
         // `~/.config` place are both protected on Linux; macOS ignores it.
         let xdg = root.join("xdg");
-        let protected = protected_paths(&paths, &home, Some(&daemon), Some(xdg.as_os_str()));
+        let protected = protected_paths(
+            &paths,
+            &home,
+            Some(&daemon),
+            Some(xdg.as_os_str()),
+            None,
+            None,
+        );
         #[cfg(target_os = "macos")]
         {
             assert!(
@@ -1490,7 +1562,7 @@ mod tests {
         std::fs::create_dir_all(&macos).expect("bundle");
         let bundled = macos.join("atriumd");
         std::fs::write(&bundled, "").expect("daemon");
-        let protected = protected_paths(&paths, &home, Some(&bundled), None);
+        let protected = protected_paths(&paths, &home, Some(&bundled), None, None, None);
         assert!(
             protected.contains(&root.join("Atrium.app")),
             "{protected:?}"
@@ -1525,7 +1597,8 @@ mod tests {
         let app = bin.join("atrium");
         let xdg = root.join("xdg");
         for xdg_config_home in [None, Some(xdg.as_os_str())] {
-            let protected = protected_paths(&paths, &home, Some(&daemon), xdg_config_home);
+            let protected =
+                protected_paths(&paths, &home, Some(&daemon), xdg_config_home, None, None);
             let n = protected.len();
             assert!(n > 2, "{protected:?}");
             assert_eq!(

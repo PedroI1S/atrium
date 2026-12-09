@@ -142,7 +142,7 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
             inspected: false,
         });
     }
-    for layer in layers {
+    for layer in &layers {
         files.push((
             ConfigSourceKind::ProjectSettings,
             FileRole::Config,
@@ -156,7 +156,6 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
             "project hooks",
         ));
     }
-    let project_dir = input.cwd.join(".codex");
 
     let mut parsed_configs: Vec<(String, toml::Table)> = Vec::new();
     let mut config_profile: Option<String> = None;
@@ -247,8 +246,17 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
         rules_dirs.push(dir.join("rules"));
         plugin_dirs.push(dir.join("plugins"));
     }
-    rules_dirs.push(project_dir.join("rules"));
-    plugin_dirs.push(project_dir.join("plugins"));
+    // Every project layer is inspected as the user's is. The user folder is
+    // never a layer (`project_layers`), so a Home thread reads it once; the
+    // set also guards any other repeat.
+    for layer in &layers {
+        rules_dirs.push(layer.join("rules"));
+        plugin_dirs.push(layer.join("plugins"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    rules_dirs.retain(|dir| seen.insert(dir.clone()));
+    let mut seen = std::collections::HashSet::new();
+    plugin_dirs.retain(|dir| seen.insert(dir.clone()));
 
     for rdir in rules_dirs {
         inspect_rules_dir(&mut out, &rdir, input.env);
@@ -491,11 +499,29 @@ fn inspect_rules_dir(out: &mut Inspection, dir: &Path, env: &[(String, String)])
             return;
         }
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rules"))
-        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut failed = false;
+    for entry in entries {
+        match entry {
+            Ok(e) => {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("rules") {
+                    paths.push(p);
+                }
+            }
+            Err(_) => failed = true,
+        }
+    }
+    if failed {
+        // An entry that can't be listed may be a `.rules` file: fail closed.
+        out.exec_rules = true;
+        out.sources.push(ConfigSource {
+            kind: ConfigSourceKind::Other,
+            path: display_path(dir, env),
+            sha256: None,
+            inspected: false,
+        });
+    }
     paths.sort();
     for path in paths {
         out.exec_rules = true;
@@ -534,7 +560,12 @@ fn inspect_plugins_dir(out: &mut Inspection, dir: &Path, env: &[(String, String)
     };
     let mut subdirs = Vec::new();
     let mut has_files = false;
-    for entry in entries.filter_map(Result::ok) {
+    let mut failed = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            failed = true;
+            continue;
+        };
         let path = entry.path();
         if path.is_dir() {
             subdirs.push(path);
@@ -542,18 +573,47 @@ fn inspect_plugins_dir(out: &mut Inspection, dir: &Path, env: &[(String, String)
             has_files = true;
         }
     }
+    if failed {
+        // An entry that can't be listed may be a plugin with hooks.
+        let shown = display_path(dir, env);
+        out.reasons.push(EnforcementReason {
+            code: ReasonCode::ExternalHooks,
+            message: format!(
+                "Codex plugins folder has an entry that can't be read ({shown}): treated as hooks outside Atrium"
+            ),
+        });
+        out.sources.push(ConfigSource {
+            kind: ConfigSourceKind::Plugin,
+            path: shown,
+            sha256: None,
+            inspected: false,
+        });
+    }
     subdirs.sort();
     for pdir in subdirs {
         let shown = display_path(&pdir, env);
         let mut sha = None;
         for rel in ["hooks/hooks.json", "hooks.json"] {
-            if let Ok(bytes) = fs::read(pdir.join(rel)) {
-                sha = Some(sha256_hex(&bytes));
-                out.reasons.push(EnforcementReason {
-                    code: ReasonCode::ExternalHooks,
-                    message: format!("Codex plugin ships hooks outside Atrium ({shown})"),
-                });
-                break;
+            match fs::read(pdir.join(rel)) {
+                Ok(bytes) => {
+                    sha = Some(sha256_hex(&bytes));
+                    out.reasons.push(EnforcementReason {
+                        code: ReasonCode::ExternalHooks,
+                        message: format!("Codex plugin ships hooks outside Atrium ({shown})"),
+                    });
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => {
+                    // It exists and can't be read: it may hold hooks.
+                    out.reasons.push(EnforcementReason {
+                        code: ReasonCode::ExternalHooks,
+                        message: format!(
+                            "Codex plugin hooks file can't be read ({shown}): treated as hooks outside Atrium"
+                        ),
+                    });
+                    break;
+                }
             }
         }
         if sha.is_none() {
@@ -1345,6 +1405,85 @@ mod tests {
             "expected ExternalHooks for [features] hooks = true, got {:?}",
             i.reasons
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M1 gate round 2, finding 10: a plugin's `hooks.json` that exists and
+    /// can't be read (a folder here, mode 0000 below) is hooks outside Atrium.
+    #[test]
+    fn an_unreadable_plugin_hooks_file_downgrades() {
+        let root = tmp_dir("plugin-hooks-unreadable");
+        let user = root.join("u");
+        for rel in ["hooks/hooks.json", "hooks.json"] {
+            fs::create_dir_all(user.join("plugins/p").join(rel)).unwrap();
+            let i = inspect_at(&root, &root, Some(&user));
+            assert!(i.external_hooks(), "{rel}: {:?}", i.reasons);
+            fs::remove_dir_all(user.join("plugins/p")).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let path = user.join("plugins/q/hooks/hooks.json");
+        write(&path, PROBE_HOOKS);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_err() {
+            let i = inspect_at(&root, &root, Some(&user));
+            assert!(i.external_hooks(), "{:?}", i.reasons);
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A Home thread (cwd = home, the user folder is `<home>/.codex`) reads
+    /// the `rules/` and `plugins/` folders once.
+    #[test]
+    fn rules_and_plugins_are_read_once_for_a_home_thread() {
+        let root = tmp_dir("rules-plugins-home");
+        let user = root.join(".codex");
+        write(&user.join("rules/a.rules"), "prefix_rule()\n");
+        fs::create_dir_all(user.join("plugins/p")).unwrap();
+        write(&user.join("plugins/p/plugin.json"), "{}");
+        let i = inspect_at(&root, &root, Some(&user));
+        let count = |suffix: &str| {
+            i.sources
+                .iter()
+                .filter(|s| s.path.ends_with(suffix))
+                .count()
+        };
+        assert_eq!(count(".codex/rules/a.rules"), 1, "{:?}", i.sources);
+        assert_eq!(count(".codex/plugins/p"), 1, "{:?}", i.sources);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The project layers' `rules/` and `plugins/` are inspected as the
+    /// user's are, the cwd's and every ancestor's.
+    #[test]
+    fn project_layers_rules_and_plugins_are_inspected() {
+        let root = tmp_dir("rules-plugins-layers");
+        let user = root.join("home/.codex");
+        let repo = root.join("repo");
+        let cwd = repo.join("sub");
+        fs::create_dir_all(&cwd).unwrap();
+        write(&repo.join(".codex/rules/outer.rules"), "prefix_rule()\n");
+        write(&cwd.join(".codex/rules/inner.rules"), "prefix_rule()\n");
+        write(&repo.join(".codex/plugins/pp/hooks.json"), "{}");
+        let i = inspect_at(&root, &cwd, Some(&user));
+        for suffix in [
+            "repo/.codex/rules/outer.rules",
+            "sub/.codex/rules/inner.rules",
+        ] {
+            assert!(
+                i.sources.iter().any(|s| s.path.ends_with(suffix)),
+                "{suffix}: {:?}",
+                i.sources
+            );
+        }
+        assert!(i.exec_rules);
+        assert!(
+            i.sources.iter().any(|s| s.kind == ConfigSourceKind::Plugin
+                && s.path.ends_with("repo/.codex/plugins/pp")),
+            "{:?}",
+            i.sources
+        );
+        assert!(i.external_hooks(), "{:?}", i.reasons);
         let _ = fs::remove_dir_all(&root);
     }
 

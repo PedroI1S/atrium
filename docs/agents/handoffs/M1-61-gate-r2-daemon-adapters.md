@@ -1,0 +1,18 @@
+# M1-61-gate-r2-daemon-adapters handoff
+
+## Done
+- **Finding 9:** `protected_paths` (`crates/atrium-daemon/src/lib.rs`) gains `systemd_user_paths`, listed before the daemon's folder: `<config>/systemd/user/service.d` (the `XDG_CONFIG_HOME` one and `~/.config`), and `atriumd.service`, `atriumd.service.d`, `service.d` under `<XDG_DATA_HOME or ~/.local/share>/systemd/user` (the default place stays protected when the variable names another) and `$XDG_RUNTIME_DIR/systemd/user`. Linux only. New `Options::xdg_data_home` and `Options::xdg_runtime_dir`, read from the environment by `Options::new`.
+- **Finding 10:** `codex/settings.rs`: unreadable plugin `hooks.json` gives `ExternalHooks`; per-entry `read_dir` errors in `rules/` (sets `exec_rules`) and `plugins/` (`ExternalHooks`) fail closed; `rules/` and `plugins/` of every project layer are inspected and the dir lists are deduplicated (Home thread read once).
+- **Astra 1:** the demo's "Always" step uses `touch /tmp/atrium-live-demo-always.txt`.
+
+## Tests (new; fail on the branch point)
+- `protected_service_files.rs`: `the_other_systemd_user_places_are_hard_denied_under_full_access`, `the_default_systemd_user_places_are_hard_denied_under_full_access`, `the_systemd_user_places_stay_rememberable_beside_a_large_daemon_folder` (the first two don't compile/pass without the new options and paths).
+- `settings.rs`: `an_unreadable_plugin_hooks_file_downgrades`, `rules_and_plugins_are_read_once_for_a_home_thread`, `project_layers_rules_and_plugins_are_inspected`.
+- A per-entry `read_dir` error is not unit-tested (can't be provoked portably).
+
+## Gotchas
+- `tests/common/mod.rs` (not owned) still leaves the rig's `xdg_data_home` and `xdg_runtime_dir` to the runner's environment; the new tests set them in `boot`. Harmless (extra protection only); a follow-up could set them to `None` in `Rig::options`.
+- `protected_paths` now takes two more parameters.
+
+## Run
+`env CARGO_TARGET_DIR=/home/rodrigo/.t61 cargo test -p atrium-daemon -p atrium-host -p atrium-agents`

@@ -31,7 +31,7 @@ Launch the app (`cargo run -p atrium-app --features custom-protocol` or the buil
    - **Expect:** the thread pill changes to **Needs approval** and an approval card docks above the composer showing the exact command.
    - Click **Allow once** (`↵`) — the tool call finishes **Done**.
    - Send a follow-up that runs a different command (`Run touch /tmp/atrium-live-demo-2.txt`) and click **Deny** (`esc`) — the tool call finishes **Denied** and the agent adapts.
-   - Send `Run echo hello > /tmp/atrium-live-demo.txt` again, click **Always… → Always in Home**, then repeat the same request once more — **Expect:** a rule appears under **Settings → Approvals** and the next turn runs without asking.
+   - Send `Run touch /tmp/atrium-live-demo-always.txt` (not a redirected command: a redirect is a write the rule can't cover), click **Always… → Always in Home**, then send the same `touch` request once more — **Expect:** a rule appears under **Settings → Approvals** and the next turn runs without asking.
 
 3. **Question forms**
    - Trigger a question from the agent (or ask it to confirm one of two options before continuing).
