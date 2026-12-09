@@ -1490,4 +1490,11 @@ Branches merge into `dev` only with the driver's ok; nothing changes M1's gate s
 - **Rule:** a **prefix or exact rule that names the program** behind an Unread (program) part still authorizes that part (rev 4 §7; e.g. an exact rule for `python build.py`). Unscoped Any and FullAccess name no program, so under them an Unread line is still a non-rememberable Ask (D-223). HardDeny, TooLarge and Exhausted are decided first and unchanged; D-218 directory changes still always ask.
 - **Why:** without it no program rule could allow anything on an Unread line, and the orchestrator thread inside Atrium could not get below ~67 asks/h (M2S1-01: ~22/h with it, given the workflow changes).
 - **Accepted cost (D-223):** Any and FullAccess now ask on everyday lines P1 doesn't read in full (`cargo build`, `make`, `python x.py`, `echo done | cat`, `for` loops, `$VAR` words, bare redirects) unless a rule names the program.
-- Neon reviews M1-57 round 4 under D-223 + D-224. **Pedro confirms D-218, D-223 and D-224 at the M1 gate (D-013).**
+- Neon reviews M1-57 round 4 under D-223 + D-224. **Pedro confirms D-218, D-223 and D-224 at the M1 gate (D-013).** (Scope widened to every call by D-225.)
+
+## D-225 — 2026-12-08 — rodrigo: D-223 applies to every call, not only command lines
+**Decided by rodrigo (driver):** "sim, pode seguir" on the orchestrator's recommendation, after Neon's M1-57 round 4 finding 3:
+- **Rule:** any call with an Unread part (Read, Search/Glob, Fetch, MCP and command lines alike) is at least a non-rememberable Ask in every setting, unscoped Any and FullAccess included. D-224's exception (a prefix/exact rule naming the program) applies only to Unread (program) parts of command lines. HardDeny still wins.
+- **Why:** otherwise D-223 has a trivial bypass: `cat /proc/self/environ` asks, but the Read tool or `Fetch file:///proc/self/environ` would be Allow under FullAccess. The non-command Unread cases (process-dependent paths, unresolvable paths/link loops, Unicode-equivalent protected names, globs escaping the folder) are exactly where the reader can't tell what will be read.
+- **Accepted cost:** under FullAccess, a Search/Glob that hits the walk cap or uses an escaping glob asks (not rememberable). Ordinary in-project Read/Grep/Glob stay Allow. M2S1-16 measures the walk-cap rate with the spike's replay.
+- M1-57 enforces it in `decide()` and moves the D-100 Allow rows to Ask. **Pedro confirms D-218, D-223, D-224 and D-225 at the M1 gate (D-013).**
