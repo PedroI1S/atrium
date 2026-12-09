@@ -1565,3 +1565,22 @@ Neon reviews M1-59 and M1-60; Codex Sol reviews M1-61. After the three merge, Ne
   An option in such a tool that isn't on its list, or an abbreviation that isn't unique among the listed long options, makes the unit **Unread**. Under D-223/D-225 it is therefore a non-rememberable Ask in every setting. HardDeny checks still run first.
 - **Ordinary use keeps working:** each row lists the common options (`cp -r/-a/-p/-v`, `tar -c/-x/-t/-z/-j/-f/-v/-C`, `git diff --stat/--name-only/--cached`, `du -s/-h`, …). M1-59 reports in its handoff which ordinary commands start asking.
 - **Other modeled tools stay as they are for M1;** extending this to them is a post-M1 task. Pedro confirms D-230 at the M1 gate with D-218 to D-225.
+
+## D-231 — 2026-12-09 — orchestrator (under D-226): D-230's lists hold only portable, inert options; one reader per tool; program names match case-insensitively
+**Decided by the orchestrator under D-226**, after Neon's M1-59 round 2 review (`reviews/M1-59-gate-r2-policy-tools-round2.md`: 7 blockers, 2 majors, 2 minors). D-230 closed the "options nobody modeled" loop, but the lists themselves now carry the risk:
+- options whose arity or meaning differs between implementations (GNU vs `bsdtar`/macOS `tar -W`/`-H`, Info-ZIP `-lf`, `install -S`);
+- options that run code or follow links (`patch -e/-g/--follow-symlinks`, `tree -l -o`);
+- a second parser (`dev`'s `force_push`) that reads `git push` differently from the table.
+
+Each list entry is one more chance to be wrong, so the lists shrink to what can't be wrong:
+- **A listed option must be portable and inert.** An option goes on a tool's list only if:
+  - it has the same arity and meaning in every implementation Atrium can meet (GNU, BSD/macOS, busybox, Info-ZIP);
+  - it does not run code, follow symbolic links, read a file list, or name a path other than as the row models.
+
+  Everything else is Unread (D-223/D-225: a non-rememberable Ask). When in doubt, leave it out: a missing option costs one Ask, a wrong one costs an Allow.
+- **One reader per tool.** Every check that reads a tool's options goes through the same `options.rs` table, including `dev`'s deny checks such as `force_push` and `disk-wipe`. Two parsers of one command line must not exist.
+- **Program names match ASCII-case-insensitively** (`GIT`, `Tar`), because macOS's default file system is case-insensitive.
+- **No verdict from `883f5da` is lost.** Any HardDeny or Ask that `883f5da` gives must stay. A new size skip or speculative step must not drop an earlier check.
+- **Review scope:** in later rounds, "option X should be modeled" is not a finding. An option that is listed but is not portable or not inert is a finding.
+
+Pedro confirms D-231 at the M1 gate with D-218 to D-230.
