@@ -131,6 +131,9 @@ fn eval_cmd(line: &str, rules: &[Rule], preset: Preset) -> crate::policy::model:
         atrium_data_paths: &data,
         atrium_protected_paths: &prot_paths,
         resolved_paths: &[],
+        folder: None,
+        git_dirs: &[],
+        workspace_id: None,
     };
     let protected = default_protected();
     evaluate_call(&input, rules, &protected, &VirtualTestResolver)
@@ -313,6 +316,9 @@ fn d150_too_large_beats_exhausted_even_with_zero_budget() {
         atrium_data_paths: &data,
         atrium_protected_paths: &prot_paths,
         resolved_paths: &[],
+        folder: None,
+        git_dirs: &[],
+        workspace_id: None,
     };
     let protected = default_protected();
     let mut zero_budget = ComputeBudget::new(0, 0);
@@ -345,6 +351,9 @@ fn exhaustion_asks_everywhere_and_never_creates_a_hit() {
         atrium_data_paths: &data,
         atrium_protected_paths: &prot_paths,
         resolved_paths: &[],
+        folder: None,
+        git_dirs: &[],
+        workspace_id: None,
     };
     let protected = default_protected();
     let any_rule = [Rule {
@@ -408,6 +417,9 @@ fn a_budget_spent_at_the_end_still_shows_exhausted() {
             atrium_data_paths: &data,
             atrium_protected_paths: &prot_paths,
             resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
         };
         let run = |units: u64| {
             let mut b = ComputeBudget::new(units, 1 << 30);
@@ -641,6 +653,9 @@ fn section13_properties_3_and_4_exhaustion_across_subjects_and_settings() {
                 atrium_data_paths: &data,
                 atrium_protected_paths: &prot_paths,
                 resolved_paths: &[],
+                folder: None,
+                git_dirs: &[],
+                workspace_id: None,
             };
 
             let mut budgets = Vec::new();
@@ -726,6 +741,9 @@ fn section13_properties_3_and_4_exhaustion_across_subjects_and_settings() {
             atrium_data_paths: &data,
             atrium_protected_paths: &prot_paths,
             resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
         };
         for &u in &unit_cutoffs {
             let mut b = ComputeBudget::new(u, 64 * 1024);
@@ -783,6 +801,9 @@ fn round2_finding9_deny_rule_decides_past_exhaustion() {
             atrium_data_paths: &data,
             atrium_protected_paths: &prot_paths,
             resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
         };
         let mut units = 0u64;
         while units < 400_000 {
@@ -1154,6 +1175,9 @@ fn m1_52_eval(check: &ToolCheck, zero_budget: bool) -> crate::policy::model::Cal
         atrium_data_paths: &data,
         atrium_protected_paths: &prot_paths,
         resolved_paths: &[],
+        folder: None,
+        git_dirs: &[],
+        workspace_id: None,
     };
     let protected = default_protected();
     if zero_budget {

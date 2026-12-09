@@ -1,0 +1,9 @@
+[checks]
+test = "cargo test"
+
+[preview]
+command = "pnpm dev"
+
+[[schedules]]
+name = "deps"
+cron = "0 3 * * 1-5"

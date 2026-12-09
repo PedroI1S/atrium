@@ -486,6 +486,7 @@ impl Wire {
             protocol_version: PROTOCOL_VERSION,
             client_name: "test".into(),
             role,
+            replace: None,
         })
         .await;
         let first = wire.read().await;
@@ -678,6 +679,7 @@ impl Wire {
             .ok(DaemonCommand::StartThread {
                 agent,
                 message: message.map(str::to_owned),
+                location: Default::default(),
             })
             .await;
         serde_json::from_value(value).expect("a summary")

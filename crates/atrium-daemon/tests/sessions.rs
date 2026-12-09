@@ -541,6 +541,7 @@ async fn a_session_that_cannot_start_fails_or_is_stopped() {
                 preset: atrium_protocol::policy::Preset::Home,
             },
             message: None,
+            location: Default::default(),
         })
         .await,
         ErrorCode::Invalid
@@ -683,7 +684,8 @@ async fn full_storage_interrupts_running_turns_and_refuses_new_ones() {
     assert_eq!(
         wire.refused(DaemonCommand::StartThread {
             agent: native(),
-            message: Some("more".into())
+            message: Some("more".into()),
+            location: Default::default(),
         })
         .await,
         ErrorCode::StorageReadOnly
@@ -748,7 +750,8 @@ async fn shutdown_waits_for_turns_unless_forced() {
     assert_eq!(
         wire.refused(DaemonCommand::StartThread {
             agent: native(),
-            message: None
+            message: None,
+            location: Default::default(),
         })
         .await,
         ErrorCode::Invalid

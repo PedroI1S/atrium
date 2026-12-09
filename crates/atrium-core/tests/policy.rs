@@ -60,6 +60,9 @@ impl Env {
             atrium_protected_paths: &self.prot,
             resolved_paths: &[],
             preset,
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
         };
         DefaultPolicy::new().evaluate(&input, rules)
     }
@@ -1773,6 +1776,9 @@ impl Tmp {
                 atrium_protected_paths: vec![self.home.join(".config/atrium")],
                 preset,
                 provider: Provider::Claude,
+                folder: None,
+                git_dirs: Vec::new(),
+                workspace_id: None,
             },
             ledger.clone(),
             Arc::new(MemRules(store.clone())),
@@ -1898,6 +1904,9 @@ fn gate_failure_denies() {
         atrium_protected_paths: vec![],
         preset: Preset::Home,
         provider: Provider::Codex,
+        folder: None,
+        git_dirs: Vec::new(),
+        workspace_id: None,
     };
     let g = SessionGate::new(cfg(1), ledger.clone(), Arc::new(NoRules));
     for line in ["ls", "touch x"] {

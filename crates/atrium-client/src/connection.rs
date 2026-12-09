@@ -265,6 +265,8 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
         protocol_version: PROTOCOL_VERSION,
         client_name: options.name.clone(),
         role: options.role.clone(),
+        // M2S1-09: S16's replacement.
+        replace: None,
     })
     .map_err(|_| failed("the client's name is too long for a frame"))?;
     within(writer.write_all(&hello))

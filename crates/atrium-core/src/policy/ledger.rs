@@ -199,6 +199,11 @@ impl ApprovalLedger for Ledger {
                                             thread_id: key.thread.clone(),
                                         },
                                         RememberScope::Home => RuleScope::Home,
+                                        // Until M2S1-06: narrowed to the thread
+                                        // (fail closed). The daemon refuses it first.
+                                        RememberScope::Workspace => RuleScope::Thread {
+                                            thread_id: key.thread.clone(),
+                                        },
                                         RememberScope::Global => RuleScope::Global,
                                     },
                                     tool_kind: binding.tool_kind,

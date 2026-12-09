@@ -1,0 +1,8 @@
+{
+  "errors": [
+    {
+      "line": 3,
+      "contains": "duplicate"
+    }
+  ]
+}

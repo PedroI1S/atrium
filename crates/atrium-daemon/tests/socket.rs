@@ -69,6 +69,7 @@ async fn a_role_is_granted_or_the_connection_is_refused() {
         protocol_version: PROTOCOL_VERSION + 1,
         client_name: "newer".into(),
         role: ClientRole::Dev,
+        replace: None,
     })
     .await;
     assert_eq!(incompatible(wire.read().await), "protocol version mismatch");
@@ -86,6 +87,7 @@ async fn a_role_is_granted_or_the_connection_is_refused() {
         protocol_version: PROTOCOL_VERSION,
         client_name: "again".into(),
         role: ClientRole::Dev,
+        replace: None,
     })
     .await;
     assert!(wire.closed().await);
@@ -305,6 +307,7 @@ async fn past_the_refusal_bound_a_connection_is_closed_at_once_and_the_waiters_s
             protocol_version: PROTOCOL_VERSION,
             client_name: "test".into(),
             role: ClientRole::App,
+            replace: None,
         })
         .await;
         waiters.push(wire);

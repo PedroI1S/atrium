@@ -30,6 +30,9 @@ pub enum NotifyReason {
     Approval,
     Question,
     Failed,
+    /// M2 stage 1 (S12). Gated by the workspace's `notify_checks_failed`
+    /// before it is posted (M2S1-07a, M2S1-08).
+    ChecksFailed,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +58,7 @@ impl NotifySwitches {
             NotifyReason::Approval => self.approval,
             NotifyReason::Question => self.question,
             NotifyReason::Failed => self.failed,
+            NotifyReason::ChecksFailed => true,
         }
     }
 

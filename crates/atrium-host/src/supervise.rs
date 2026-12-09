@@ -971,6 +971,87 @@ fn platform_zombie_timings(raw_pid: i32) -> io::Result<(u32, u64)> {
     Ok((stat.pgid, stat.start_time))
 }
 
+// ---------------------------------------------------------------------------
+// M2 stage 1 (contract `m2-stage1.md` §3.5, S13). Declarations are the
+// contract's; bodies (and private fields) are M2S1-04's.
+// ---------------------------------------------------------------------------
+
+/// A `processes` row (S13). Persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProcessId(pub i64);
+
+/// Cancellation shared by a git operation or a check run and the process
+/// running it. Cloning shares the token.
+#[derive(Debug, Clone)]
+pub struct CancelToken(std::sync::Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::watch::channel(false).0))
+    }
+}
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        let _ = &self.0;
+        unimplemented!("M2S1-04")
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        unimplemented!("M2S1-04")
+    }
+
+    /// Completes once `cancel` was called (at once if it already was).
+    pub async fn cancelled(&self) {
+        unimplemented!("M2S1-04")
+    }
+}
+
+/// What a recorded process belongs to, so an unverified cleanup blocks
+/// exactly what it could touch (S13). Persisted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProcessOwner {
+    Git {
+        op: Option<atrium_protocol::git::GitOpId>,
+        /// `None`: a probe of `path` before the root was registered.
+        root: Option<atrium_protocol::workspace::RootId>,
+        worktree: Option<atrium_protocol::workspace::WorktreeId>,
+        path: PathBuf,
+    },
+    CheckRun {
+        run: atrium_protocol::checks::CheckRunId,
+        worktree: atrium_protocol::workspace::WorktreeId,
+        slot: u32,
+    },
+    Terminal {
+        terminal: atrium_protocol::terminal::TerminalId,
+        worktree: atrium_protocol::workspace::WorktreeId,
+    },
+}
+
+/// Records every git, check and terminal process (S13): `intent` →
+/// [`spawn_group`] (or `Pty::spawn`) → `confirm` → completion only through
+/// [`terminate`] (or `Pty::close`) → `clear`. Implemented by the daemon over
+/// the store.
+pub trait ProcessRecorder: Send + Sync {
+    /// Durable before return. Called BEFORE spawn: a crash after it and
+    /// before `confirm` leaves a row with no identity (S13).
+    fn intent(&self, owner: &ProcessOwner) -> crate::BoxFuture<'_, Result<ProcessId, String>>;
+    fn confirm(
+        &self,
+        id: ProcessId,
+        identity: &ProcessIdentity,
+    ) -> crate::BoxFuture<'_, Result<(), String>>;
+    /// Only after `terminate` returned a verified-empty group (or session).
+    fn clear(&self, id: ProcessId) -> crate::BoxFuture<'_, ()>;
+    /// Cleanup couldn't be verified. One store transaction adds the S13
+    /// blocks and retires the row (`process_retire_unverified`): the blocks
+    /// now carry the uncertainty, and nothing recreates it on restart.
+    fn unverified(&self, id: ProcessId, message: &str) -> crate::BoxFuture<'_, ()>;
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;

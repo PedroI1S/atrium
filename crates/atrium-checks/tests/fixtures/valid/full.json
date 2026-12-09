@@ -1,0 +1,38 @@
+{
+  "checks": [
+    {
+      "name": "fmt",
+      "command": "cargo fmt --check",
+      "timeout_s": 1800
+    },
+    {
+      "name": "test",
+      "command": "cargo test --workspace",
+      "timeout_s": 2700
+    }
+  ],
+  "run_after": "turn",
+  "fail_fast": true,
+  "prepare": {
+    "name": "prepare",
+    "command": "pnpm install --frozen-lockfile",
+    "timeout_s": 600
+  },
+  "env": [
+    [
+      "CARGO_TARGET_DIR",
+      "${ATRIUM_SHARED_DIR}/target"
+    ],
+    [
+      "CARGO_BUILD_JOBS",
+      "8"
+    ]
+  ],
+  "worktree": {
+    "dir": "/home/me/atrium-wt",
+    "branch_prefix": "agent/",
+    "base": "dev"
+  },
+  "merge": "ff_only",
+  "notices": []
+}

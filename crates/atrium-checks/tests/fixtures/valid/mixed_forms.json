@@ -1,0 +1,35 @@
+{
+  "checks": [
+    {
+      "name": "lint",
+      "command": "cargo clippy -- -D warnings",
+      "timeout_s": 1800
+    },
+    {
+      "name": "unit",
+      "command": "cargo test --lib",
+      "timeout_s": 90
+    },
+    {
+      "name": "slow",
+      "command": "cargo test --release",
+      "timeout_s": 21600
+    },
+    {
+      "name": "types",
+      "command": "pnpm tsc --noEmit",
+      "timeout_s": 1800
+    }
+  ],
+  "run_after": "manual",
+  "fail_fast": false,
+  "prepare": null,
+  "env": [],
+  "worktree": {
+    "dir": null,
+    "branch_prefix": "atrium/",
+    "base": null
+  },
+  "merge": "no_ff",
+  "notices": []
+}

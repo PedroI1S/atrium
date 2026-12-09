@@ -101,6 +101,7 @@ impl Peer {
                 protocol_version: PROTOCOL_VERSION,
                 client_name: "test".into(),
                 role: ClientRole::Dev,
+                replace: None,
             }
         );
         self.send(&ServerMessage::Welcome {

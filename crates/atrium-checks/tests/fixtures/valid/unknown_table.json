@@ -1,0 +1,23 @@
+{
+  "checks": [
+    {
+      "name": "test",
+      "command": "cargo test",
+      "timeout_s": 1800
+    }
+  ],
+  "run_after": "manual",
+  "fail_fast": false,
+  "prepare": null,
+  "env": [],
+  "worktree": {
+    "dir": null,
+    "branch_prefix": "atrium/",
+    "base": null
+  },
+  "merge": "no_ff",
+  "notices": [
+    "preview",
+    "schedules"
+  ]
+}

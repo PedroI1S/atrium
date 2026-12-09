@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{Provider, ToolKind};
 use crate::thread::ThreadId;
+use crate::workspace::WorkspaceId;
 
 // ---------------------------------------------------------------------------
 // Enforcement descriptor (G1)
@@ -261,8 +262,15 @@ pub enum RuleDecision {
 #[cfg_attr(feature = "ts", derive(specta::Type))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuleScope {
-    Thread { thread_id: ThreadId },
+    Thread {
+        thread_id: ThreadId,
+    },
     Home,
+    /// Threads of one workspace (M2 stage 1 contract §3.4). Precedence:
+    /// thread, then workspace or Home, then global.
+    Workspace {
+        workspace_id: WorkspaceId,
+    },
     Global,
 }
 
@@ -273,6 +281,9 @@ pub enum RuleScope {
 pub enum RememberScope {
     Thread,
     Home,
+    /// The thread's workspace (M2 stage 1 contract §3.4). Offered only to
+    /// workspace threads, as Home only to Home threads.
+    Workspace,
     Global,
 }
 

@@ -45,6 +45,7 @@ impl Wire {
             protocol_version: PROTOCOL_VERSION,
             client_name: "perf".into(),
             role: ClientRole::Dev,
+            replace: None,
         })
         .await?;
         match wire.read().await? {
@@ -187,6 +188,7 @@ async fn load(
         .command(DaemonCommand::StartThread {
             agent: fake(tokens, 200_000),
             message: Some("load".into()),
+            location: Default::default(),
         })
         .await?;
     let thread: ThreadSummary = serde_json::from_value(started)?;

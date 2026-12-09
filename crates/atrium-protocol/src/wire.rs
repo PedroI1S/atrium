@@ -12,7 +12,9 @@
 //!   [`ClientMessage`] (client → daemon) or a [`ServerMessage`] (daemon → client).
 //! - `kind` = [`FrameKind::Stream`]: payload is `[stream_id: u32 big-endian][bytes]`,
 //!   for raw byte streams (PTY output, screencast frames). Stream ids are
-//!   announced in a control message before first use.
+//!   announced in a control message before first use. From protocol 3 (M2
+//!   stage 1 contract §3.4), clients may send stream frames too, only on a
+//!   terminal stream they attached; at most `STREAM_FRAME_BYTES` either way.
 //! - `len` covers kind + payload and never exceeds [`MAX_FRAME_LEN`]
 //!   (daemon → client) or [`crate::limits::MAX_CLIENT_FRAME_LEN`] (client →
 //!   daemon); a peer that receives a larger frame, an unknown kind or invalid
@@ -101,8 +103,18 @@ use serde_json::Value;
 use crate::agent::{
     AgentEventEnvelope, ApprovalDecision, Provider, QuestionAnswer, SessionCommand,
 };
+use crate::checks::{CheckRunId, CheckRunSummary};
+use crate::git::{
+    CommitRequest, DiffContext, DiffScope, FileId, GitOpId, GitOpSummary, MergeMode, PreviewId,
+    PullRequestRequest,
+};
 use crate::policy::{EnforcementDescriptor, Preset, RememberScope, RuleDraft, RuleId};
+use crate::terminal::{StreamEnd, TerminalId, TerminalSummary};
 use crate::thread::{InboxItem, ThreadSummary};
+use crate::workspace::{
+    Block, BlockId, BranchDeletion, RootId, WorkspaceId, WorkspaceSettings, WorkspaceSummary,
+    WorktreeId, WorktreeSummary,
+};
 
 pub use crate::thread::ThreadId;
 
@@ -178,10 +190,17 @@ impl ClientRole {
 #[cfg_attr(feature = "ts", derive(specta::Type))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
+    /// From protocol 3 on, `protocol_version`, `role` and `replace` keep
+    /// their shape in every later version (M2 stage 1, S16).
     Hello {
         protocol_version: u32,
         client_name: String,
         role: ClientRole,
+        /// Asks a daemon of another protocol version to stop itself after
+        /// answering `Incompatible`, if this connection is a verified App
+        /// (S16). Omitted from JSON when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace: Option<StopMode>,
     },
     Subscribe {
         request_id: u64,
@@ -196,6 +215,14 @@ pub enum ClientMessage {
     SubscribeInbox {
         request_id: u64,
     },
+    /// M2 stage 1 (§3.4). Answered `Ok {}`, then the snapshot as ordinary
+    /// updates, one item per message (`WorkspaceUpdated`, `WorktreeUpdated`,
+    /// `TerminalUpdated`, `BlockUpdated`, `GitOpUpdated` for running ops and
+    /// the last one per worktree), then `WorkspacesSynced`; then updates.
+    /// Produced under the hub's lock, so nothing is lost or reordered.
+    SubscribeWorkspaces {
+        request_id: u64,
+    },
     Command {
         request_id: u64,
         command: DaemonCommand,
@@ -208,11 +235,14 @@ pub enum ClientMessage {
 #[cfg_attr(feature = "ts", derive(specta::Type))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonCommand {
-    /// Starts a Home thread. Value: [`ThreadSummary`].
+    /// Starts a thread. Value: [`ThreadSummary`].
     StartThread {
         agent: AgentLaunch,
         /// The first user message, sent once the session starts.
         message: Option<String>,
+        /// M2 stage 1. Omitted from JSON when `Home`.
+        #[serde(default, skip_serializing_if = "LocationRequest::is_home")]
+        location: LocationRequest,
     },
     /// Value: `Vec<ThreadSummary>`, newest first, archived ones excluded.
     ListThreads,
@@ -307,6 +337,194 @@ pub enum DaemonCommand {
     ShutdownDaemon {
         force: bool,
     },
+
+    // ---- M2 stage 1 (contract §3.4). Each answers within
+    // `COMMAND_DEADLINE` (S14); long writes answer at once and report their
+    // outcome through `GitOpUpdated`, `WorktreeUpdated` or `TerminalUpdated`.
+    /// Value: [`WorkspaceSummary`].
+    AddWorkspace {
+        name: Option<String>,
+        roots: Vec<String>,
+    },
+    /// Value: [`WorkspaceSummary`].
+    UpdateWorkspace {
+        workspace_id: WorkspaceId,
+        name: Option<String>,
+        settings: Option<WorkspaceSettings>,
+    },
+    /// Value: [`WorkspaceSummary`].
+    AddRoot {
+        workspace_id: WorkspaceId,
+        path: String,
+    },
+    /// `Busy` or `Blocked` while S13's removal rule refuses it.
+    RemoveRoot {
+        workspace_id: WorkspaceId,
+        root_id: RootId,
+    },
+    /// `Busy` or `Blocked` while S13's removal rule refuses it.
+    RemoveWorkspace {
+        workspace_id: WorkspaceId,
+    },
+    /// Value: [`crate::workspace::ConfigFile`].
+    GetConfig {
+        workspace_id: WorkspaceId,
+        root_id: RootId,
+    },
+    /// `sha256` from `GetConfig`. Value: [`crate::workspace::ConfigState`].
+    TrustConfig {
+        workspace_id: WorkspaceId,
+        root_id: RootId,
+        sha256: String,
+    },
+    /// Sent only on a user gesture (S9). Value: [`WorktreeSummary`].
+    RefreshWorktree {
+        worktree_id: WorktreeId,
+    },
+    AcknowledgeBlock {
+        block_id: BlockId,
+    },
+    /// Value: [`WorktreeSummary`] (`Creating`).
+    CreateWorktree {
+        workspace_id: WorkspaceId,
+        root_id: RootId,
+        name: String,
+        base: Option<String>,
+    },
+    RemoveWorktree {
+        worktree_id: WorktreeId,
+        discard_changes: bool,
+        branch: BranchDeletion,
+    },
+    /// Value: [`WorktreeSummary`] (S18).
+    SetWorktreeBase {
+        worktree_id: WorktreeId,
+        base: String,
+    },
+    /// Value: [`crate::git::DiffSummary`].
+    GetDiff {
+        worktree_id: WorktreeId,
+        scope: DiffScope,
+    },
+    /// Value: [`crate::git::FileDiff`].
+    GetFileDiff {
+        worktree_id: WorktreeId,
+        scope: DiffScope,
+        file: FileId,
+        context: DiffContext,
+    },
+    /// Value: [`crate::git::CommitInfo`].
+    GetCommitInfo {
+        worktree_id: WorktreeId,
+    },
+    /// Value: [`GitOpSummary`].
+    Commit {
+        worktree_id: WorktreeId,
+        request: CommitRequest,
+    },
+    /// Value: [`crate::git::PushPreview`].
+    PreparePush {
+        worktree_id: WorktreeId,
+        remote: Option<String>,
+    },
+    /// Value: [`GitOpSummary`].
+    Push {
+        preview_id: PreviewId,
+    },
+    /// Value: [`GitOpSummary`].
+    CreatePullRequest {
+        worktree_id: WorktreeId,
+        request: PullRequestRequest,
+    },
+    /// Value: [`crate::git::MergePreview`].
+    PrepareMerge {
+        worktree_id: WorktreeId,
+        into: String,
+        mode: MergeMode,
+    },
+    /// Value: [`GitOpSummary`].
+    Merge {
+        preview_id: PreviewId,
+    },
+    CancelGitOperation {
+        op_id: GitOpId,
+    },
+    /// Value: [`CheckRunSummary`].
+    RunChecks {
+        worktree_id: WorktreeId,
+        checks: Option<Vec<String>>,
+        thread_id: Option<ThreadId>,
+    },
+    CancelCheckRun {
+        run_id: CheckRunId,
+    },
+    /// Value: [`crate::checks::CheckRunList`].
+    ListCheckRuns {
+        worktree_id: WorktreeId,
+    },
+    /// Value: [`crate::terminal::StreamOpened`].
+    OpenCheckOutput {
+        run_id: CheckRunId,
+        position: u32,
+    },
+    /// Value: [`TerminalSummary`].
+    OpenTerminal {
+        worktree_id: WorktreeId,
+        thread_id: Option<ThreadId>,
+        cols: u16,
+        rows: u16,
+    },
+    /// Value: [`crate::terminal::StreamOpened`].
+    AttachTerminal {
+        terminal_id: TerminalId,
+        cols: u16,
+        rows: u16,
+    },
+    ResizeTerminal {
+        terminal_id: TerminalId,
+        cols: u16,
+        rows: u16,
+    },
+    DetachStream {
+        stream_id: u32,
+    },
+    CloseTerminal {
+        terminal_id: TerminalId,
+    },
+}
+
+/// Where `StartThread` puts the thread (M2 stage 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LocationRequest {
+    #[default]
+    Home,
+    Existing {
+        worktree_id: WorktreeId,
+    },
+    NewWorktree {
+        workspace_id: WorkspaceId,
+        root_id: RootId,
+        name: String,
+        base: Option<String>,
+    },
+}
+
+impl LocationRequest {
+    pub fn is_home(&self) -> bool {
+        matches!(self, LocationRequest::Home)
+    }
+}
+
+/// How a replaced daemon stops itself (`Hello.replace`, S16): as M1's
+/// `SIGTERM` (`WhenIdle`) or `SIGINT` (`Now`) would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum StopMode {
+    WhenIdle,
+    Now,
 }
 
 impl DaemonCommand {
@@ -423,6 +641,50 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         last_sent: Option<EventId>,
     },
+
+    // ---- M2 stage 1 (contract §3.4), control lane, for
+    // `SubscribeWorkspaces` connections (stream messages: every connection
+    // with the stream).
+    WorkspaceUpdated {
+        workspace: WorkspaceSummary,
+    },
+    WorkspaceRemoved {
+        workspace_id: WorkspaceId,
+    },
+    WorktreeUpdated {
+        worktree: WorktreeSummary,
+    },
+    WorktreeRemoved {
+        worktree_id: WorktreeId,
+    },
+    BlockUpdated {
+        block: Block,
+    },
+    BlockRemoved {
+        block_id: BlockId,
+    },
+    CheckRunUpdated {
+        run: CheckRunSummary,
+    },
+    GitOpUpdated {
+        op: GitOpSummary,
+    },
+    TerminalUpdated {
+        terminal: TerminalSummary,
+    },
+    /// The end of a `SubscribeWorkspaces` snapshot.
+    WorkspacesSynced,
+    /// No frame of the stream follows it.
+    StreamClosed {
+        stream_id: u32,
+        reason: StreamEnd,
+    },
+    /// Terminal input dropped past `TERMINAL_INPUT_QUEUE_BYTES`, coalesced
+    /// per stream.
+    StreamInputDropped {
+        stream_id: u32,
+        bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -450,4 +712,15 @@ pub enum ErrorCode {
     Forbidden,
     Invalid,
     Internal,
+    // ---- M2 stage 1 (contract §3.4).
+    /// An unknown workspace, root, worktree, run, terminal, op, block or
+    /// preview.
+    UnknownTarget,
+    Precondition,
+    GitFailed,
+    Untrusted,
+    LimitReached,
+    Busy,
+    Blocked,
+    DeadlineExceeded,
 }

@@ -92,6 +92,62 @@ pub fn current_app_identity() -> std::io::Result<AppIdentity> {
     platform::current_identity()
 }
 
+// ---------------------------------------------------------------------------
+// The app checks its daemon (M2 stage 1 contract `m2-stage1.md` §3.5, S16).
+// Declarations are the contract's; bodies (and private fields) are M2S1-09's.
+// ---------------------------------------------------------------------------
+
+/// Where this app's own daemon must live (S16, S17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonInstall {
+    /// Development: `<dir>/atriumd`, `dir` being the app executable's folder.
+    Dev { dir: PathBuf },
+    /// Stable: `<root>/<40-hex commit>/…/atriumd`, `root` holding
+    /// `.atrium-install-root`.
+    Stable { root: PathBuf },
+}
+
+/// A daemon peer verified through the connection's pin (pidfd on Linux,
+/// audit token on macOS), kept for the connection.
+#[derive(Debug)]
+pub struct VerifiedDaemon {
+    pub pid: u32,
+    pub executable: PathBuf,
+    pub identity: crate::supervise::ProcessIdentity,
+    #[allow(dead_code)]
+    pin: DaemonPin,
+}
+
+/// The pidfd (Linux) or audit token (macOS). M2S1-09 defines it.
+#[derive(Debug)]
+struct DaemonPin;
+
+#[cfg(target_os = "linux")]
+impl VerifiedDaemon {
+    /// `pidfd_send_signal` only; `ESRCH` once it has exited. There is no
+    /// macOS signal (S16).
+    pub fn signal(&self, sig: i32) -> std::io::Result<()> {
+        let _ = (sig, &self.pin);
+        unimplemented!("M2S1-09")
+    }
+}
+
+/// S16: pins the connected process exactly as [`verify_app_peer`] does, then
+/// checks the executable path's shape, its folders and the executable itself
+/// through the pin. Any failure is an error.
+pub fn verify_daemon_peer(
+    stream: &tokio::net::UnixStream,
+    install: &DaemonInstall,
+) -> Result<VerifiedDaemon, PeerError> {
+    let _ = (stream, install);
+    unimplemented!("M2S1-09")
+}
+
+/// This app's own install, from its executable's canonical path.
+pub fn own_install() -> std::io::Result<DaemonInstall> {
+    unimplemented!("M2S1-09")
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::OsStr;

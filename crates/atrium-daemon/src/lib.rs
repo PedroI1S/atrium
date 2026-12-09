@@ -22,6 +22,9 @@
 //! - `commands`: every `DaemonCommand`.
 //! - `upkeep`: recovery at start, the storage watch, daily snapshots.
 //! - `fake`: the synthetic agent behind `AgentLaunch::Fake`.
+//! - M2 stage 1 (contract `m2-stage1.md` §2): `workspaces`, `worktrees`,
+//!   `git_ops`, `checks`, `blocks` (M2S1-07a); `streams`, `terminals`
+//!   (M2S1-07b). Stubs until those tasks land.
 //!
 //! **One rule holds the replay/live boundary together:** an append and the
 //! publishing of what it stored happen under `Inner::publish`, and a
@@ -54,14 +57,21 @@ use atrium_protocol::thread::{ThreadId, ThreadSummary};
 use atrium_protocol::wire::ErrorCode;
 use tokio::sync::{Notify, watch};
 
+mod blocks;
+mod checks;
 mod codec;
 mod commands;
 mod conn;
 mod fake;
+mod git_ops;
 mod hub;
 mod server;
 mod sessions;
+mod streams;
+mod terminals;
 mod upkeep;
+mod workspaces;
+mod worktrees;
 
 pub use commands::{
     KEEP_RUNNING_SETTING, NOTIFY_APPROVAL_SETTING, NOTIFY_FAILED_SETTING, NOTIFY_QUESTION_SETTING,
@@ -566,10 +576,16 @@ pub(crate) fn failure(code: ErrorCode, message: impl Into<String>) -> Failure {
     (code, message.into())
 }
 
+/// An M2 stage 1 command whose task hasn't landed yet (contract skeleton).
+pub(crate) fn not_implemented(task: &str) -> Failure {
+    failure(ErrorCode::Internal, format!("not implemented yet ({task})"))
+}
+
 pub(crate) fn store_failure(error: StoreError) -> Failure {
     let code = match &error {
         StoreError::ReadOnly { .. } => ErrorCode::StorageReadOnly,
         StoreError::UnknownThread(_) => ErrorCode::UnknownThread,
+        StoreError::Busy(_) => ErrorCode::Busy,
         _ => ErrorCode::Internal,
     };
     (code, error.to_string())
@@ -916,6 +932,9 @@ impl Daemon {
 
         // Before any client is accepted or any session starts (contract §5).
         upkeep::recover(&inner).await?;
+        // M2 stage 1 (contract m2-stage1.md S13; M2S1-07a, M2S1-07b).
+        workspaces::recover(&inner).await?;
+        terminals::recover(&inner).await?;
         commands::reconcile_service(&inner).await;
         let threads = inner.store.threads().await?;
         let settings = inner.store.settings().await?;
@@ -935,6 +954,7 @@ impl Daemon {
                 // No client is left: end the sessions, storing their
                 // closing events.
                 sessions::stop_all(&inner).await;
+                terminals::stop_all(&inner).await;
             }
         });
         Ok(Self {

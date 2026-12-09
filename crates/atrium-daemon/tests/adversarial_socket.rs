@@ -195,6 +195,7 @@ async fn socket_roles_wrong_app_identity_dev_off_and_pre_hello_commands() {
             protocol_version: ver,
             client_name: "bad-ver".into(),
             role: ClientRole::App,
+            replace: None,
         })
         .await;
         assert_incompatible(wire.read().await, "protocol version mismatch");
@@ -222,6 +223,7 @@ async fn hello_sent_byte_by_byte_across_timeout_is_closed() {
         protocol_version: PROTOCOL_VERSION,
         client_name: "drip".into(),
         role: ClientRole::Dev,
+        replace: None,
     })
     .expect("serializes");
     let mut frame = ((hello_payload.len() + 1) as u32).to_be_bytes().to_vec();
@@ -289,6 +291,7 @@ async fn oversized_zero_and_truncated_frames_close_the_connection() {
             protocol_version: PROTOCOL_VERSION,
             client_name: "test".into(),
             role: ClientRole::Dev,
+            replace: None,
         })
         .expect("serializes");
         let mut hframe = ((hello.len() + 1) as u32).to_be_bytes().to_vec();
@@ -386,6 +389,7 @@ async fn flooding_unread_list_threads_past_8_mib_control_lane_closes_connection(
             protocol_version: PROTOCOL_VERSION,
             client_name: "test".into(),
             role: ClientRole::Dev,
+            replace: None,
         },
     )
     .await

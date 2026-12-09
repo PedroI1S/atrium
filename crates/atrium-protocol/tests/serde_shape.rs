@@ -850,6 +850,7 @@ fn thread_and_inbox_types() {
             attention_detail: Some("Review changes".into()),
             created_at_ms: 1699999000,
             updated_at_ms: 1700000000,
+            checks_failed: None,
         },
         json!({
             "thread_id": "t1",
@@ -1014,6 +1015,7 @@ fn wire_client_messages_and_daemon_commands() {
             protocol_version: 1,
             client_name: "atrium-app".into(),
             role: ClientRole::App,
+            replace: None,
         },
         json!({
             "type": "hello",
@@ -1067,6 +1069,7 @@ fn wire_client_messages_and_daemon_commands() {
                 preset: Preset::Home,
             },
             message: Some("hello".into()),
+            location: Default::default(),
         },
         json!({
             "type": "start_thread",
@@ -1383,6 +1386,7 @@ fn wire_server_messages_and_error_codes() {
                 attention_detail: None,
                 created_at_ms: 1700000000,
                 updated_at_ms: 1700000000,
+                checks_failed: None,
             },
         },
         json!({

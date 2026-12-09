@@ -77,6 +77,9 @@ export function ruleText(rule: ListedRule, titleOf: (threadId: string) => string
     case "home":
       scope = "In every Home chat";
       break;
+    case "workspace":
+      scope = "In every chat of one workspace";
+      break;
     case "global":
       scope = "In every chat";
       break;

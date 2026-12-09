@@ -1,0 +1,5 @@
+[checks]
+test = "cargo test"
+
+[checks.env]
+PATH = "/tmp/evil"
