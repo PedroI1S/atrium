@@ -1629,3 +1629,12 @@ The new findings are the same class as before: a tool or subcommand whose file e
 
 ## D-235 — 2026-12-09 — orchestrator (under D-226): agy is out of quota, so Neon's reviews move to Codex Sol
 `agy` reports "Individual quota reached … Resets in 120h49m" (about 2026-12-14). Neon's open and future reviews (M1-62, M1-63, and the M1 gate round 4 security review) move to **GPT-6.1 Sol via Codex**, read-only. It is still a different provider from the Claude workers, so PLAN §8's cross-provider review holds. If Codex also runs out, they move to Claude Opus 5.5 (D-226), as a fresh read-only subagent that did not write the code. The rest of the review is unchanged: prompts, D-120 and severities.
+
+## D-236 — 2026-12-09 — orchestrator (under D-226): closed list of URI schemes in MCP arguments
+**Decided by the orchestrator under D-226**, after Codex's M1-63 round 1 review (`reviews/M1-63-gate-r3-mcp-uris-round1.md`: 1 blocker). Schemes other than `file:` that an MCP server may map to a local file, such as `vscode-file://…`, were resolved as literal relative paths. Listing every such scheme would never be complete, so the list closes the other way, as D-230 did for options.
+- An MCP string value that starts with a URI scheme (`scheme:` per RFC 3986, followed by `/`) is read as follows:
+  - **`file:`** is decoded and checked, as M1-63 does now.
+  - **`http`, `https`, `ws`, `wss`** are network, so no path check. The host isn't a local path; Fetch rules apply where they exist.
+  - **Any other scheme** (`vscode-file:`, `vscode-resource:`, `jar:`, `s3:`, `git+ssh:`, custom ones) makes the call **Unread**: a non-rememberable Ask.
+- Prose such as `note: …` isn't a URI under this rule, because no `/` follows the colon.
+- **Accepted cost:** ordinary MCP calls that pass other URIs ask. Pedro confirms D-236 with D-218 to D-235.
