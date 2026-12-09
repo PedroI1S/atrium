@@ -1598,3 +1598,20 @@ Pedro confirms D-231 at the M1 gate with D-218 to D-230.
   - **Total:** 4096 bytes or more on the normalized form. That is Linux's PATH_MAX, and macOS's is lower.
   - **Component:** more than 255 Unicode scalar values. That is the most permissive count among mainstream file systems: ext4/btrfs count bytes, HFS+ counts UTF-16 units, APFS counts characters, and each is ≥ the character count.
 - **Accepted risk:** file systems that allow longer names (OpenZFS `longname`, some FUSE/NFS mounts) could open a value this rule treats as not a path. Reaching that needs a pre-existing long-named directory or link, which an earlier, checked write would have had to create. Pedro may overrule this at the M1 gate with D-218 to D-231.
+
+## D-233 — 2026-12-09 — orchestrator (under D-226): M1 gate round 3 rework; D-230/D-231 closed lists extended to every modeled tool and every git subcommand now
+**Decided by the orchestrator under D-226**, after the M1 gate round 3 reviews (`reviews/M1-gate-r3-astra.md`: pass with conditions, no new findings; `reviews/M1-gate-r3-neon.md`: fail, 4 blockers, 4 majors, 1 minor, 1 nit). Every round 2 finding is fixed.
+
+The new findings are the same class as before: a tool or subcommand whose file effects nobody modeled. Examples are `patch`/`git apply` writing the paths named in a patch, `git grep --no-index` walking a tree, `git log --ext-diff` running code, and `curl -o` writing a device. D-230 said "other modeled tools stay as they are for M1". That left this class open, so it is pulled into M1.
+- **Closed world for every row:**
+  - Every program row in `TOOLS` and every `git` subcommand gets a closed list of portable, inert options (D-230/D-231). Any other option is Unread.
+  - A `git` subcommand without a row is Unread.
+  - A program whose file effects come from data rather than argv (patches, archives, scripts, manifests) is `DerivedDestinations`. That means a non-rememberable Ask, and HardDeny checks on its explicit operands still run.
+  - Each row's audit line (D-231) goes in the handoff.
+- **Rework (D-120 applies to each):**
+  - **M1-62-gate-r3-policy-tools** (Opus; review: Neon) covers Neon r3 findings 1, 2, 3, 5, 6 and 7, plus the closed world above.
+  - **M1-63-gate-r3-mcp-uris** (Opus; review: Neon) covers finding 4: `file:` URIs in MCP arguments, and `$HOME`/`${HOME}` forms with spaces.
+  - **M1-64-gate-r3-daemon-adapters** (Sonnet; review: Codex Sol) covers findings 8 and 9.
+  - Finding 10 (status wording) was already fixed in `e905baf`.
+- After all three merge, Neon re-reviews the gate (round 4). Astra re-reviews only if the rework changes architecture or scope.
+- **Ordinary commands that start asking** because of the closed world are accepted, as under D-231. M1-62 lists them. Pedro confirms D-233 at the gate with D-218 to D-232.
