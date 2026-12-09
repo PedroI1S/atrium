@@ -208,8 +208,8 @@ pub(crate) fn decide(
             }
             PartOutcome::Unread(UnreadReason::Program { .. }) => {
                 // Unread (program) is authorized ONLY by a covering rule naming
-                // that program (or unscoped Any, already handled above; §1 step 6, §7).
-                if !part_covers_pinned_program(&pr.part, rule_coverage) {
+                // that program (§1 step 6, §7, D-224).
+                if !part_names_program(&pr.part, rule_coverage) {
                     return PolicyVerdict::Ask;
                 }
             }
@@ -287,17 +287,9 @@ fn part_has_covering_allow(part: &PartId, coverage: &RuleCoverage) -> bool {
         .is_some_and(|u| u.allow_rule.is_some())
 }
 
-fn part_covers_pinned_program(part: &PartId, coverage: &RuleCoverage) -> bool {
-    let Some(slot) = part_slot_index(part, coverage.per_unit.len()) else {
-        return false;
-    };
-    coverage.per_unit.get(slot).is_some_and(|u| {
-        u.unscoped_any_allow || (u.allow_rule.is_some() && u.covers_pinned_program)
-    })
-}
-
-/// D-223: whether a prefix or exact Allow rule that names the program
-/// covers this Unread (program) part (§7), not an unscoped Any rule.
+/// D-224: whether a prefix or exact Allow rule that names the program
+/// covers this Unread (program) part (§7). An unscoped Any rule never does
+/// (D-223).
 fn part_names_program(part: &PartId, coverage: &RuleCoverage) -> bool {
     let Some(slot) = part_slot_index(part, coverage.per_unit.len()) else {
         return false;
@@ -312,9 +304,7 @@ fn all_parts_rule_authorized(outcome: &CallOutcome, coverage: &RuleCoverage) -> 
     outcome.parts.iter().all(|pr| match &pr.outcome {
         PartOutcome::Clear => true,
         PartOutcome::StoreHit(_) => part_has_covering_allow(&pr.part, coverage),
-        PartOutcome::Unread(UnreadReason::Program { .. }) => {
-            part_covers_pinned_program(&pr.part, coverage)
-        }
+        PartOutcome::Unread(UnreadReason::Program { .. }) => part_names_program(&pr.part, coverage),
         PartOutcome::Unread(_)
         | PartOutcome::TooLarge(_)
         | PartOutcome::HardDenyHit(_)

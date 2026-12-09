@@ -588,3 +588,43 @@ Results:
 - **fmt and clippy:** clean on 1.99.1 and on stable (stable with `-A clippy::needless_bool`).
 
 All file changes went through Edit and Write.
+
+## Round 6
+
+This round covers Neon review round 5: 1 Major and 1 Nit.
+
+### Finding 1 (Major): unscoped Any covers no Unread part of any subject
+
+- **Fix:** `evaluate_rules` now uses one flag, `any_unread`, for every subject. It replaces the command-only `cmd_any_unread`. It is set by:
+  - any `Unread` part outcome;
+  - any Unread or variant-only P2 target;
+  - a command unit's plain or program Unread.
+- **With the flag set, an unscoped Any rule:**
+  - doesn't set `unscoped_any_rule`;
+  - skips Unread slots. A slot is Unread if the whole call is Unread. On a command line that means an Unread or program unit; on any other call it means `non_cmd_plain_unread`.
+- **`all_units_and_be_covered`:** now returns `false` for a whole-call Unread or a non-command Unread before it looks at an Any rule. So a higher-ranked rule never stops a lower-ranked Deny on such a call.
+- **Command lines are unchanged:** a command's Unread units are still checked slot by slot, so a rule naming the program (D-224) keeps `dev`'s precedence.
+- **Comment:** the stale comment in `apply_allow_rule` now says an unscoped Any rule covers no Unread part of any call.
+- **Contract:** the §2 D-223/D-225 paragraph now says "on a call of any subject with an Unread part".
+- **Rows:** `r6_f1_an_any_rule_does_not_hide_a_lower_deny_on_an_unread_call` in `m1_57_follow_ups.rs`. Each case is a rule's Deny in 27 checks:
+  - Calls: Read `/proc/self/environ`; Read `[proj/secret.txt, /proc/self/environ]`; Search `../other/*.rs`; Glob `*/*` at the walk cap; `Fetch file:///proc/self/environ`; MCP with `{"path": "/proc/self/environ"}`.
+  - Rules: an Allow Any for the call's tool kind at Thread rank (in Home and FullAccess) or Home rank (in Home), plus a Global Deny. The Deny is an Any rule, or a `PathGlob` (`**/secret.txt`, `**/proj`, `**/big`).
+  - All 27 fail on `056f4a4` (an Ask that can't be remembered).
+
+### Finding 2 (Nit): stale text and a dead branch
+
+- **Contract §5 "Selectors":** a glob that escapes its root without a hit is Unread (D-100), so it asks in every setting under D-225. A hit it reaches is still a hit.
+- **`evaluate.rs`:**
+  - `part_covers_pinned_program` (with its dead `unscoped_any_allow` branch) is removed. `decide` and `all_parts_rule_authorized` now use `part_names_program`.
+  - The stale comment "or unscoped Any, already handled above" is gone.
+
+### Verification (fish-compatible)
+
+The commands are the same as round 3.
+
+Results:
+- **Suite:** 813 passed, 0 failed. `m1_57_follow_ups` passes 31 of 31.
+- **Budget tests:** `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5` and the `r4_*`/`r5_*`/`r6_*` rows pass in `/home/rodrigo/atrium/target` after `cargo clean -p atrium-core`.
+- **fmt and clippy:** clean on 1.99.1 and on stable (stable with `-A clippy::needless_bool`).
+
+All file changes went through Edit and Write.

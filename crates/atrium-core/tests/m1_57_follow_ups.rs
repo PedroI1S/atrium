@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_protocol::agent::{ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
+use atrium_protocol::thread::ThreadId;
 use common_adversarial::{Tmp, block_on, cmd_check, exact, paths_check, prefix, rule};
 
 /// The verdict a case wants, read off the gate's decision.
@@ -33,6 +34,8 @@ enum Want {
     /// Neither a hard deny nor "too large to check" (a control row: the
     /// change adds no hard deny here).
     NotHard,
+    /// A rule's Deny (§1 step 3): neither a hard deny nor "too large".
+    RuleDeny,
     /// `Deny` "too large to check" (§1 step 1).
     TooLarge,
     /// The Ask of an exhausted budget (§1 step 5).
@@ -56,6 +59,9 @@ fn matches(d: &GateDecision, want: Want) -> bool {
             !reason.starts_with("Always blocked") && !reason.contains("too large")
         }
         (Want::NotHard, _) => true,
+        (Want::RuleDeny, GateDecision::Deny { reason }) => {
+            !reason.starts_with("Always blocked") && !reason.contains("too large")
+        }
         (Want::TooLarge, GateDecision::Deny { reason }) => reason.contains("too large"),
         (Want::AskExhausted, GateDecision::Ask { ticket }) => {
             !ticket.rememberable && ticket.unread == Some(UnreadNotice::Exhausted)
@@ -1540,5 +1546,118 @@ fn r5_d225_every_call_with_an_unread_part_asks() {
     r.call(&t, &p, "Search *.rs", &grep, Want::Allow);
     let glob = paths_check(ToolKind::Search, "Glob", &[&proj_s], true, Some("**/*.rs"));
     r.call(&t, &p, "Glob **/*.rs", &glob, Want::Allow);
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 6 (Neon's M1-57 review, round 5)
+// ---------------------------------------------------------------------------
+
+/// Review round 5, finding 1 (D-223, D-225, §1 step 3): an unscoped Any
+/// Allow rule covers no Unread part of a call of any subject, so a
+/// higher-ranked one (Thread, or Home in the Home preset) doesn't stop a
+/// lower-ranked Deny: the Global Deny (an Any rule, or a `PathGlob` on the
+/// call's paths) denies, in Home and FullAccess. Read, Search, a Glob at
+/// the walk cap, Fetch and MCP. Fails on `056f4a4` (Ask).
+#[test]
+fn r6_f1_an_any_rule_does_not_hide_a_lower_deny_on_an_unread_call() {
+    let t = Tmp::new();
+    let p = proj(&t);
+    std::fs::write(p.join("secret.txt"), "ordinary").unwrap();
+    let odd = t.home.join("odd");
+    let big = odd.join("big");
+    for i in 0..4100 {
+        std::fs::create_dir_all(big.join(format!("d{i:04}"))).unwrap();
+    }
+    let proj_s = p.display().to_string();
+    let big_s = big.display().to_string();
+    let secret = format!("{proj_s}/secret.txt");
+    let url = "file:///proc/self/environ".to_string();
+    let calls: Vec<(&str, ToolCheck, Option<String>)> = vec![
+        (
+            "Read /proc/self/environ",
+            paths_check(ToolKind::Read, "Read", &["/proc/self/environ"], false, None),
+            None,
+        ),
+        (
+            "Read secret.txt + /proc/self/environ",
+            paths_check(
+                ToolKind::Read,
+                "Read",
+                &[&secret, "/proc/self/environ"],
+                false,
+                None,
+            ),
+            Some("**/secret.txt".to_string()),
+        ),
+        (
+            "Search ../other/*.rs",
+            paths_check(
+                ToolKind::Search,
+                "Grep",
+                &[&proj_s],
+                true,
+                Some("../other/*.rs"),
+            ),
+            Some("**/proj".to_string()),
+        ),
+        (
+            "Glob big/*/*",
+            paths_check(ToolKind::Search, "Glob", &[&big_s], true, Some("*/*")),
+            Some("**/big".to_string()),
+        ),
+        (
+            "Fetch file:///proc/self/environ",
+            subject_check(
+                ToolKind::Fetch,
+                ToolSubject::Fetch { url: url.clone() },
+                serde_json::json!({ "url": url }),
+            ),
+            None,
+        ),
+        (
+            "MCP {path: /proc/self/environ}",
+            subject_check(
+                ToolKind::Mcp,
+                ToolSubject::Mcp {
+                    server: "s".into(),
+                    tool: "t".into(),
+                },
+                serde_json::json!({ "path": "/proc/self/environ" }),
+            ),
+            None,
+        ),
+    ];
+    let thread = || RuleScope::Thread {
+        thread_id: ThreadId("t1".into()),
+    };
+    let mut r = Report::default();
+    for (label, c, path_glob) in &calls {
+        let mut denies = vec![("deny-any", RuleMatcher::Any)];
+        if let Some(g) = path_glob {
+            denies.push(("deny-path", RuleMatcher::PathGlob { glob: g.clone() }));
+        }
+        for (deny_label, deny) in denies {
+            let deny = rule(RuleScope::Global, c.kind, deny, RuleDecision::Deny, "deny");
+            for (allow_label, scope, presets) in [
+                ("thread", thread(), &[Preset::Home, Preset::FullAccess][..]),
+                ("home", RuleScope::Home, &[Preset::Home][..]),
+            ] {
+                let allow = rule(scope, c.kind, RuleMatcher::Any, RuleDecision::Allow, "any");
+                for &preset in presets {
+                    let rules = vec![allow.clone(), deny.clone()];
+                    let g = t.gate_with("t1", 1, &p, preset, rules, None);
+                    let d = block_on(g.gate.check(c));
+                    if !matches(&d, Want::RuleDeny) {
+                        r.0.push(format!(
+                            "{label} [{allow_label} Any + global {deny_label}, {preset:?}]: \
+                             wanted a rule's Deny, got {}",
+                            shown(&d)
+                        ));
+                    }
+                }
+            }
+        }
+    }
     r.finish();
 }
