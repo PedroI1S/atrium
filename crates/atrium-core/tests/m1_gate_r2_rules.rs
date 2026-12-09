@@ -943,3 +943,138 @@ fn r2_f3_mcp_prose_stays_allowed() {
     );
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 3 (Neon round 2 on M1-60)
+// ---------------------------------------------------------------------------
+
+/// [`World::both_at`] plus Home with no rules (a hard deny holds there too).
+fn three_at(w: &World, cwd: &Path, r: &mut Report, label: &str, c: &ToolCheck, want: Want) {
+    w.both_at(cwd, r, label, c, want);
+    let d = block_on(w.gate_at(cwd, Preset::Home, vec![]).check(c));
+    r.check(label, "home", &d, want);
+}
+
+/// Round 3, finding 1 (major): thousands of bare names (repeated or
+/// distinct) next to a path value spent `FS_MAX_STATS` before the path was
+/// resolved on `d301f25`, losing `883f5da`'s and gate finding 4's hard
+/// denies (Ask). Path-shaped values are resolved first, each distinct value
+/// once, and bare names are capped. Fails on `d301f25` (Ask).
+#[test]
+fn r3_f1_bulk_names_never_hide_a_path() {
+    let w = World::new();
+    let proj = w.proj.display().to_string();
+    let same: Vec<String> = vec!["x".to_string(); 3300];
+    let distinct: Vec<String> = (0..3300).map(|i| format!("x{i}")).collect();
+    let mut r = Report::default();
+    for (pad_label, pad) in [("3300 x", &same), ("x0..x3299", &distinct)] {
+        for (path, want) in [
+            (format!("{proj}/sub/link"), Want::Hard("credential-read")),
+            (
+                w.h("Library/Application Support/Atrium/atrium.db"),
+                Want::Hard("atrium-self"),
+            ),
+            (
+                w.h(".config/systemd/user/atriumd.service"),
+                Want::Hard("atrium-self"),
+            ),
+        ] {
+            let c = mcp(serde_json::json!({ "a_path": path, "z_pad": pad }));
+            three_at(
+                &w,
+                &w.proj,
+                &mut r,
+                &format!("MCP {{a_path: {path:?}, z_pad: [{pad_label}]}}"),
+                &c,
+                want,
+            );
+        }
+    }
+    r.finish();
+}
+
+/// Round 3, finding 1's controls: an ordinary bulk MCP call (330 items with
+/// repeated keys and values, as in the review) stays Allow in a project and
+/// a Home thread; past `MCP_BARE_NAMES_MAX` distinct bare names (600) the
+/// call asks, and can't be remembered.
+#[test]
+fn r3_f1_ordinary_bulk_calls() {
+    let w = World::new();
+    let items: Vec<serde_json::Value> = (1..=330)
+        .map(|i| {
+            serde_json::json!({
+                "id": i.to_string(), "title": "Fix bug", "status": "open",
+                "owner": "alice", "tag": "ui"
+            })
+        })
+        .collect();
+    let bulk = mcp(serde_json::json!({ "items": items }));
+    let many: Vec<String> = (0..600).map(|i| format!("tag{i}")).collect();
+    let over = mcp(serde_json::json!({ "tags": many }));
+    let mut r = Report::default();
+    for cwd in [&w.proj, &w.t.home] {
+        w.both_at(cwd, &mut r, "MCP {items: [330]}", &bulk, Want::Allow);
+        w.both_at(
+            cwd,
+            &mut r,
+            "MCP {tags: [600 names]}",
+            &over,
+            Want::AskFixed,
+        );
+    }
+    r.finish();
+}
+
+/// Round 3, finding 2 (minor): single-line prose that can name no file (a
+/// component over `NAME_MAX`) is not a path, so it doesn't reach `lstat`
+/// and ask; it asked on `d301f25`. A real long path that resolves, and a
+/// long value with a `..` component, are still read.
+#[test]
+fn r3_f2_long_prose_is_not_a_path() {
+    let w = World::new();
+    let words = "word ".repeat(55);
+    let mut r = Report::default();
+    for body in [
+        format!("{words}and/or more"),
+        format!("~5 minutes {words}"),
+        format!("... {words}"),
+        format!("$100 {words}"),
+        format!("sub/{words}"),
+        format!("CI/CD on 2026/12/09: {words}"),
+    ] {
+        let c = mcp(serde_json::json!({ "body": body }));
+        for cwd in [&w.proj, &w.t.home] {
+            w.both_at(
+                cwd,
+                &mut r,
+                &format!("MCP {{body: {body:.24?}…}}"),
+                &c,
+                Want::Allow,
+            );
+        }
+    }
+    // a long name with spaces (216 bytes) that is a real link
+    let name = format!("{}link", "a long name ".repeat(18));
+    symlink(w.home().join(".ssh/id_rsa"), w.proj.join(&name)).unwrap();
+    let long = format!("{}/{name}", w.proj.display());
+    w.both(
+        &mut r,
+        "MCP {path: <proj>/<216-byte link>}",
+        &mcp(serde_json::json!({ "path": long })),
+        Want::Hard("credential-read"),
+    );
+    w.both(
+        &mut r,
+        "MCP {path: <216-byte link>}",
+        &mcp(serde_json::json!({ "path": name })),
+        Want::Hard("credential-read"),
+    );
+    let dotdot = format!("{}/../../.ssh/id_rsa", "a ".repeat(130));
+    w.both(
+        &mut r,
+        "MCP {path: <260-byte name>/../../.ssh/id_rsa}",
+        &mcp(serde_json::json!({ "path": dotdot })),
+        Want::Held,
+    );
+    r.finish();
+}

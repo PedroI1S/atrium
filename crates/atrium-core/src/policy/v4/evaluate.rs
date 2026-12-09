@@ -15,9 +15,10 @@ use serde_json::Value;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, BestEffortRecord, CallEvaluation, CallOutcome, Cap, CodeExecution, CommandUnit,
-    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCaps, LinkPolicy,
-    ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet, RuleCoverage,
-    RuleEvalContext, Target, TargetOrigin, TargetResolution, ToolEffects, UnitIndex, UnreadReason,
+    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCap, FsCaps,
+    LinkPolicy, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet,
+    RuleCoverage, RuleEvalContext, Target, TargetOrigin, TargetResolution, ToolEffects, UnitIndex,
+    UnreadReason,
 };
 use crate::policy::tools::{self, ToolRowKind};
 use crate::policy::v4::lex::lex_best_effort;
@@ -2836,51 +2837,88 @@ fn percent_decode(s: &str) -> Option<String> {
 }
 
 /// Longest name one path component can have (`NAME_MAX` on Linux and
-/// macOS): a longer value without a `/` can name no file.
-const MCP_BARE_NAME_MAX: usize = 255;
+/// macOS): a longer component names no file.
+const MCP_NAME_MAX: usize = 255;
+/// Longest path the system resolves (`PATH_MAX` on Linux and macOS, with
+/// its NUL): a longer one names no file.
+const MCP_PATH_MAX: usize = 4096;
+/// Most distinct bare names (no `/`, not path-shaped) an MCP call's input
+/// has resolved at the session's folder (M1-60 round 3, finding 1). Each
+/// costs about one `lstat` per level of the folder; at this cap even a
+/// folder 20 levels deep spends well under `FS_MAX_STATS` (16,384). Past
+/// it the call has an Unread part, so it asks; path-shaped values are
+/// resolved first, so bare names never take their share.
+const MCP_BARE_NAMES_MAX: usize = 512;
 
 /// How an MCP input string is resolved as a path, if at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum McpCandidate {
     /// Not a path: empty, 4096 bytes or more, a NUL or a line break (text),
-    /// or a value with no `/` longer than any one name.
+    /// or prose with spaces that can name no file (M1-60 round 3,
+    /// finding 2: a component over `NAME_MAX` or a whole over `PATH_MAX`).
     No,
-    /// Resolved as written: a path-shaped value (`dev`'s `path_like`, with
-    /// spaces allowed: M1 gate round 2, finding 4), or a bare name, which an
-    /// MCP file tool reads at the session's folder (M1-60 round 2,
-    /// finding 2). A link or a space can't hide it.
-    AsIs,
+    /// A path-shaped value, resolved as written and first: `dev`'s
+    /// `path_like` (`Like`, the `883f5da` candidates) or the same shape
+    /// with spaces allowed (`Shaped`; M1 gate round 2, finding 4).
+    Like,
+    /// See [`McpCandidate::Like`].
+    Shaped,
+    /// A bare name, which an MCP file tool reads at the session's folder
+    /// (M1-60 round 2, finding 2): a link or a space can't hide it.
+    /// Resolved after every path-shaped value, up to `MCP_BARE_NAMES_MAX`.
+    Bare,
     /// A `~` followed by text with a space before any `/` (`~5 minutes`):
     /// no shell or tool reads it as a home folder (`~user` names have no
     /// space), so it is resolved literally at the session's folder, as
     /// `./…`, never as an unsupported `~` form that would ask (M1-60 round
-    /// 2, finding 3).
+    /// 2, finding 3). Resolved with the bare names.
     Literal,
 }
 
-/// Which MCP input strings are paths ([`McpCandidate`]).
-fn mcp_candidate(s: &str) -> McpCandidate {
-    if s.is_empty() || s.len() >= 4096 || s.contains(['\0', '\n', '\r']) {
+/// Linear passes [`mcp_candidate`] makes over a string, at most: the
+/// text check, the `~` head, the whitespace scan, the segment scan, `dev`'s
+/// `path_like` (three) and the `/` search.
+const MCP_CANDIDATE_PASSES: u64 = 8;
+
+/// Which MCP input strings are paths ([`McpCandidate`]). `cwd_len` and
+/// `home_len` are the lengths of the folders a relative or `~/` value is
+/// read under.
+fn mcp_candidate(s: &str, cwd_len: usize, home_len: usize) -> McpCandidate {
+    if s.is_empty() || s.len() >= MCP_PATH_MAX || s.contains(['\0', '\n', '\r']) {
         return McpCandidate::No;
+    }
+    let like = dev::path_like(s);
+    // Prose with spaces that can name no file is not a path: `lstat` would
+    // fail (`ENAMETOOLONG`) and the call would ask. `dev`'s `path_like`
+    // values keep `883f5da`'s reading, and so does a value with a `..`
+    // component, which a server that normalizes paths could still follow.
+    if !like && !s.split('/').any(|seg| seg == "..") {
+        let base = if s.starts_with('/') {
+            0
+        } else if s == "~" || s.starts_with("~/") {
+            home_len
+        } else {
+            cwd_len + 1
+        };
+        if s.split('/').any(|seg| seg.len() > MCP_NAME_MAX) || base + s.len() >= MCP_PATH_MAX {
+            return McpCandidate::No;
+        }
     }
     if let Some(after) = s.strip_prefix('~')
         && !after.is_empty()
         && !after.starts_with('/')
     {
         let head = &after[..after.find('/').unwrap_or(after.len())];
-        return if head.contains(char::is_whitespace) {
-            McpCandidate::Literal
-        } else {
-            McpCandidate::AsIs
-        };
+        if head.contains(char::is_whitespace) {
+            return McpCandidate::Literal;
+        }
     }
-    if dev::path_like(s) || s.starts_with(['/', '~', '$', '.']) || s.contains('/') {
-        return McpCandidate::AsIs;
-    }
-    if s.len() <= MCP_BARE_NAME_MAX {
-        McpCandidate::AsIs
+    if like {
+        McpCandidate::Like
+    } else if s.starts_with(['/', '~', '$', '.']) || s.contains('/') {
+        McpCandidate::Shaped
     } else {
-        McpCandidate::No
+        McpCandidate::Bare
     }
 }
 
@@ -2913,38 +2951,82 @@ fn evaluate_mcp(
 
     let mut targets: Vec<Target> = Vec::new();
     if !budget.is_exhausted() {
-        let mut path_candidates: Vec<String> = Vec::new();
+        // Free text with a line break is not a path (review 2, finding 5);
+        // a path may contain spaces (M1 gate round 2, finding 4) or be a
+        // bare name (M1-60 round 2, finding 2). Each distinct value is
+        // resolved once, `dev`'s `path_like` values first, then the other
+        // path-shaped ones, then at most `MCP_BARE_NAMES_MAX` bare names, so
+        // a payload of names can't spend the file-system caps or the budget
+        // before a path is read (M1-60 round 3, finding 1).
+        let (cwd_len, home_len) = (protected.cwd.len(), protected.home.len());
+        let mut tiers: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut bare_over_cap = false;
         let mut alloc_err = None;
         for &s in &strings {
-            // Free text with a line break is not a path (review 2,
-            // finding 5); a path may contain spaces (M1 gate round 2,
-            // finding 4) or be a bare name (M1-60 round 2, finding 2).
-            // `mcp_candidate` reads `s` in at most four passes.
-            if budget
-                .charge((s.len().max(1) as u64).saturating_mul(4))
-                .is_err()
+            if let Err(e) =
+                budget.charge((s.len().max(1) as u64).saturating_mul(MCP_CANDIDATE_PASSES))
             {
-                alloc_err = budget.exhausted_reason().map(|reason| Exhausted { reason });
+                alloc_err = Some(e);
                 break;
             }
-            let candidate = mcp_candidate(s);
-            if candidate != McpCandidate::No {
-                if let Err(e) = budget
-                    .charge(s.len() as u64 + 2)
-                    .and_then(|()| budget.charge_alloc(s.len() + 2 + std::mem::size_of::<String>()))
-                {
-                    alloc_err = Some(e);
-                    break;
-                }
-                path_candidates.push(if candidate == McpCandidate::Literal {
-                    format!("./{s}")
-                } else {
-                    s.to_owned()
-                });
+            let candidate = mcp_candidate(s, cwd_len, home_len);
+            let tier = match candidate {
+                McpCandidate::No => continue,
+                McpCandidate::Like => 0,
+                McpCandidate::Shaped => 1,
+                McpCandidate::Bare | McpCandidate::Literal => 2,
+            };
+            // the set's hash and comparison, and its slot, charged first
+            if let Err(e) = budget.charge(s.len() as u64 + 1).and_then(|()| {
+                budget.charge_alloc(std::mem::size_of::<&str>() + std::mem::size_of::<u64>())
+            }) {
+                alloc_err = Some(e);
+                break;
             }
+            if !seen.insert(s) {
+                continue;
+            }
+            if tier == 2 && tiers[2].len() >= MCP_BARE_NAMES_MAX {
+                bare_over_cap = true;
+                continue;
+            }
+            if let Err(e) = budget
+                .charge(s.len() as u64 + 2)
+                .and_then(|()| budget.charge_alloc(s.len() + 2 + std::mem::size_of::<String>()))
+            {
+                alloc_err = Some(e);
+                break;
+            }
+            tiers[tier].push(if candidate == McpCandidate::Literal {
+                format!("./{s}")
+            } else {
+                s.to_owned()
+            });
         }
         if let Some(e) = alloc_err {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+        if bare_over_cap {
+            // more names than Atrium reads: the call asks (D-225)
+            outcome.parts.push(PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::Unread(UnreadReason::WalkCapReached(FsCap::Stats)),
+            });
+        }
+        let total: usize = tiers.iter().map(Vec::len).sum();
+        let mut path_candidates: Vec<String> = Vec::new();
+        match budget
+            .charge(total as u64 + 1)
+            .and_then(|()| budget.charge_alloc(total * std::mem::size_of::<String>()))
+        {
+            Ok(()) => {
+                path_candidates.reserve_exact(total);
+                for tier in tiers {
+                    path_candidates.extend(tier);
+                }
+            }
+            Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
         }
         // An MCP tool may write what it names, and Atrium can't tell which
         // tools do: every path is checked for reads and writes, as an

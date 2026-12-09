@@ -134,3 +134,31 @@ Four new tests in `m1_gate_r2_rules.rs` (`r2_f1` … `r2_f4`). All four failed o
 | `pnpm typecheck`; `pnpm test` (in `app/`, no app change this round) | clean; 384 passed, 41 todo |
 
 Before the orchestrator's instruction to stop building in `/home/rodrigo/atrium/target` reached me, this round had already run `cargo clean -p atrium-core` there once, followed by the 4 budget tests, which passed. From then on the budget tests run only in my own target dir (above). The orchestrator's verification may need to rebuild atrium-core there.
+
+## Round 3
+
+This round fixes Neon round 2 (`docs/agents/reviews/M1-60-gate-r2-policy-rules-round2.md`, request changes: 1 major, 1 minor, 1 nit). Every edit was made with the Edit/Write tools, and every build used my own target dir (`/home/rodrigo/.t60`). I ran no `cargo clean` in the main target.
+
+Three new tests in `m1_gate_r2_rules.rs` (`r3_f1_bulk_names_never_hide_a_path`, `r3_f1_ordinary_bulk_calls`, `r3_f2_long_prose_is_not_a_path`). I ran all three against `d301f25`'s `src/` (`git stash` of `src/`) and all three failed there:
+- the bulk rows got an Ask (Exhausted);
+- the long prose got an Ask (Unread);
+- 600 names were Allowed.
+
+All three pass now. No existing expectation was changed.
+
+| # | Fix (`evaluate.rs` unless noted) | Rows, now as expected |
+|---|---|---|
+| 1 (major) | `evaluate_mcp` sorts candidates into tiers: `dev`'s `path_like` values (the `883f5da` candidates) first, then other path-shaped values (spaces allowed), then bare names and `~` prose (`./…`). Each distinct value goes in once (a charged `HashSet`). One ordered `resolve_subject_paths` call reads the path-shaped values before any bare name, so bare names can't spend `FS_MAX_STATS` or the budget ahead of them. At most `MCP_BARE_NAMES_MAX` = 512 distinct bare names are read: about 10K `lstat`s even 20 levels deep, under `FS_MAX_STATS` (16,384). Past that cap, the call gets a WholeCall `Unread(WalkCapReached(Stats))`, so it asks. | `{"a_path": <path>, "z_pad": [3300 × "x"]}` and `[x0..x3299]` with `<proj>/sub/link`, `Application Support/Atrium/atrium.db` and the systemd unit: HardDeny (credential-read / atrium-self) under FullAccess, Home + Any and plain Home. The review's ordinary bulk call (330 items: `id` "1"…"330", `title`, `status`, `owner`, `tag`) is Allow in project and Home threads. 600 distinct names give a non-rememberable Ask. |
+| 2 (minor) | `mcp_candidate`: a value that isn't `dev`'s `path_like` (prose with spaces) and has no `..` component is not a path when any `/` component is over `NAME_MAX` (255 bytes), or when the path it names is `PATH_MAX` (4096 bytes) or longer: the value under the cwd, or under home for `~/…`. This is checked before any `lstat`. `path_like` values keep `883f5da`'s reading. A `..` value stays a candidate, so a normalizing server can't hide traversal behind a long dummy component. | Allow in project and Home threads for `"word "×55 + "and/or more"`, `"~5 minutes " + …`, `"... " + …`, `"$100 " + …`, `"sub/" + …` and `"CI/CD on 2026/12/09: " + …`. A real 216-byte link name with spaces (→ `~/.ssh/id_rsa`) is still HardDeny, both as an absolute path and as a bare name. `"a "×130 + "/../../.ssh/id_rsa"` is held. |
+| 3 (nit) | `mcp_candidate` charges `MCP_CANDIDATE_PASSES` = 8 per string (`dev`'s `path_like` is kept for the tiers and counted), plus the set's hash and slot and the merged list. `rules.rs` `rule_is_valid_budgeted` charges `(argv.len() + 1).min(MAX_WRAP + 1)` table scans, so the wrapped command's second lookup is counted. | Verdicts unaffected; budget tests pass. |
+
+**A consequence of the cap:** an MCP call with more than 512 distinct bare values (short strings without `/` that aren't path-shaped) now asks in every setting. Repeated keys and values count once. The review's ordinary bulk call has about 340 distinct values and stays Allow.
+
+**Round 3 results** (toolchain 1.99.1, `CARGO_TARGET_DIR=/home/rodrigo/.t60`):
+
+| Check | Result |
+|---|---|
+| `env CARGO_TARGET_DIR=/home/rodrigo/.t60 CARGO_BUILD_JOBS=8 cargo test -p atrium-core` | 830 passed, 0 failed (`m1_gate_r2_rules` 17/17) |
+| `cargo fmt --all`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
+| Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5` in my own target dir | 4/4 pass |
+| App | not changed this round |

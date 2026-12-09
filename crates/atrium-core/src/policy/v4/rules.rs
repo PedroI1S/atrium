@@ -1045,9 +1045,11 @@ fn rule_is_valid_budgeted(
                 alloc = alloc.saturating_add(w.len().saturating_mul(4));
             }
             // Charge for the table scans on the command word, one per §4
-            // wrapper stripped before it (up to `MAX_WRAP`, then the wrapped
-            // command; M1-60 round 2, finding 5), + any sed script vector.
-            let scans = argv.len().clamp(1, limits::MAX_WRAP + 1);
+            // wrapper stripped before it (up to `MAX_WRAP`), then two on the
+            // wrapped command (the wrapper loop's lookup and
+            // `validate_unwrapped_prefix`'s; M1-60 rounds 2 and 3), + any sed
+            // script vector.
+            let scans = (argv.len() + 1).min(limits::MAX_WRAP + 1);
             cost = cost.saturating_add(
                 ((tools::all_tools().len() + tools::outside_model().len()) * scans) as u64,
             );
