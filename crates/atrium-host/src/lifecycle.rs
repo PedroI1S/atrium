@@ -769,27 +769,28 @@ pub fn parse_unit_paths(output: &[u8]) -> ParsedUnitPaths {
         skipped: 0,
         dropped: 0,
     };
-    for word in shell_words(output) {
-        let path = match word {
-            Some(path)
-                if path.first() == Some(&b'/')
-                    && path.len() <= UNIT_PATHS_MAX_PATH_BYTES
-                    && !path.contains(&0) =>
+    for readings in shell_words(output) {
+        let mut any = false;
+        for reading in readings {
+            if reading.first() != Some(&b'/')
+                || reading.len() > UNIT_PATHS_MAX_PATH_BYTES
+                || reading.contains(&0)
             {
-                PathBuf::from(OsStr::from_bytes(&path))
-            }
-            _ => {
-                parsed.skipped += 1;
                 continue;
             }
-        };
-        if parsed.paths.contains(&path) {
-            continue;
+            any = true;
+            let path = PathBuf::from(OsStr::from_bytes(&reading));
+            if parsed.paths.contains(&path) {
+                continue;
+            }
+            if parsed.paths.len() < UNIT_PATHS_MAX_PATHS {
+                parsed.paths.push(path);
+            } else {
+                parsed.dropped += 1;
+            }
         }
-        if parsed.paths.len() < UNIT_PATHS_MAX_PATHS {
-            parsed.paths.push(path);
-        } else {
-            parsed.dropped += 1;
+        if !any {
+            parsed.skipped += 1;
         }
     }
     parsed
@@ -805,8 +806,45 @@ pub struct ParsedUnitPaths {
     pub dropped: usize,
 }
 
-/// The words of `input` (`None` for one that doesn't decode).
-fn shell_words(input: &[u8]) -> Vec<Option<Vec<u8>>> {
+/// The readings of a word: normally one; an escape that isn't known doubles
+/// them (the backslash kept, and dropped), up to [`MAX_READINGS`].
+struct Reading(Vec<Vec<u8>>);
+
+const MAX_READINGS: usize = 16;
+
+impl Reading {
+    fn push(&mut self, byte: u8) {
+        for reading in &mut self.0 {
+            reading.push(byte);
+        }
+    }
+
+    /// An escape that isn't known: both the literal text and the text with
+    /// the backslash dropped are readings.
+    fn fork(&mut self, literal: &[u8], dropped: &[u8]) {
+        if self.0.len() * 2 > MAX_READINGS {
+            for reading in &mut self.0 {
+                reading.extend_from_slice(literal);
+            }
+            return;
+        }
+        let mut other = self.0.clone();
+        for reading in &mut self.0 {
+            reading.extend_from_slice(literal);
+        }
+        for reading in &mut other {
+            reading.extend_from_slice(dropped);
+        }
+        self.0.extend(other);
+    }
+}
+
+/// The words of `input`: each with its readings, none when it doesn't decode.
+/// Inside `"..."` a backslash escape is a C escape (`cescape`: `\t \n \a \b
+/// \f \r \v \\ \"`, octal `\NNN`, `\xHH`) or a backslash before `$` or a
+/// backtick (`shell_maybe_quote`); any other is unknown, so both the literal
+/// and the backslash-dropped readings are kept.
+fn shell_words(input: &[u8]) -> Vec<Vec<Vec<u8>>> {
     let mut words = Vec::new();
     let mut i = 0;
     while i < input.len() {
@@ -814,7 +852,7 @@ fn shell_words(input: &[u8]) -> Vec<Option<Vec<u8>>> {
             i += 1;
             continue;
         }
-        let mut word = Vec::new();
+        let mut word = Reading(vec![Vec::new()]);
         let mut valid = true;
         while i < input.len() && !input[i].is_ascii_whitespace() {
             match input[i] {
@@ -830,16 +868,33 @@ fn shell_words(input: &[u8]) -> Vec<Option<Vec<u8>>> {
                                 i += 1;
                                 break;
                             }
-                            Some(b'\\') => match input.get(i + 1) {
-                                Some(&c) => {
-                                    word.push(c);
-                                    i += 2;
+                            Some(b'\\') => {
+                                let mut j = i + 1;
+                                match input.get(j) {
+                                    None => {
+                                        valid = false;
+                                        i += 1;
+                                    }
+                                    Some(&c @ (b'$' | b'`')) => {
+                                        word.push(c);
+                                        i += 2;
+                                    }
+                                    Some(&c) => {
+                                        let known = !matches!(c, b'\'' | b'?')
+                                            && ansi_c_escape(input, &mut j).is_some();
+                                        if known {
+                                            let mut k = i + 1;
+                                            if let Some(byte) = ansi_c_escape(input, &mut k) {
+                                                word.push(byte);
+                                            }
+                                            i = k;
+                                        } else {
+                                            word.fork(&[b'\\', c], &[c]);
+                                            i += 2;
+                                        }
+                                    }
                                 }
-                                None => {
-                                    valid = false;
-                                    i += 1;
-                                }
-                            },
+                            }
                             Some(&c) => {
                                 word.push(c);
                                 i += 1;
@@ -851,7 +906,9 @@ fn shell_words(input: &[u8]) -> Vec<Option<Vec<u8>>> {
                     i += 1;
                     match input[i..].iter().position(|b| *b == b'\'') {
                         Some(n) => {
-                            word.extend_from_slice(&input[i..i + n]);
+                            for &c in &input[i..i + n] {
+                                word.push(c);
+                            }
                             i += n + 1;
                         }
                         None => {
@@ -902,7 +959,7 @@ fn shell_words(input: &[u8]) -> Vec<Option<Vec<u8>>> {
                 }
             }
         }
-        words.push(valid.then_some(word));
+        words.push(if valid { word.0 } else { Vec::new() });
     }
     words
 }
@@ -1630,6 +1687,20 @@ mod unit_tests {
         assert_eq!(paths("'/s/a b'").paths, [p("/s/a b")]);
         assert_eq!(paths(r"$'/s/a\x20b\n'").paths, [p("/s/a b\n")]);
         assert_eq!(paths(r"/s/a\ b").paths, [p("/s/a b")]);
+        // Control characters inside double quotes are C escapes.
+        assert_eq!(
+            paths(r#""/c/a\tb" "/c/a\nb" "/c/a\101b" "/c/a\x41b" "/c/a\102b" "/c/\a\b\f\r\v""#)
+                .paths,
+            [
+                p("/c/a\tb"),
+                p("/c/a\nb"),
+                p("/c/aAb"),
+                p("/c/aBb"),
+                p("/c/\x07\x08\x0c\r\x0b"),
+            ]
+        );
+        // An escape that isn't known keeps both readings.
+        assert_eq!(paths(r#""/c/a\qb""#).paths, [p("/c/a\\qb"), p("/c/aqb")]);
         // Adjacent pieces make one word.
         assert_eq!(paths(r#"/x/"a b"/y"#).paths, [p("/x/a b/y")]);
     }

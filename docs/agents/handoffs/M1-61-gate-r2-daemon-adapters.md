@@ -54,3 +54,8 @@
 - **4. PATH test:** `a_systemctl_earlier_in_path_is_never_run` re-executes the test binary with `--exact` and `PATH` set through `Command::env`; no `set_var` anywhere in the tests.
 - Test flake found and fixed: a script just written could fail to start with "text file busy" while other test threads forked; the host tests now retry on that (`run_retry`). It showed once as `a_unit_paths_command_returns_its_output_or_an_error` failing in one full run.
 - `cargo test -p atrium-daemon -p atrium-host`: 197 passed, 0 failed, twice; fmt and clippy clean. No `cargo clean`.
+
+## Round 6 (Codex round 5: the double-quote escapes)
+- Inside `"..."` the decoder now reads C escapes (`\t \n \a \b \f \r \v \\ \"`, octal `\NNN`, `\xHH`) and a backslash before `$` or a backtick. An escape that isn't known keeps both readings (the backslash kept, and dropped), up to 16 readings per word; each reading that is an absolute path is protected. `\'` and `\?` inside double quotes are treated as unknown (both readings). No network here: written from my knowledge of `cescape` and `shell_maybe_quote`, not checked against the cited source.
+- Tests (in `unit_paths_output_is_decoded_as_systemd_quotes_it`): tab, newline, `\a\b\f\r\v`, octal `\101`/`\102`, `\x41`, and an unknown `\q` with both readings.
+- `cargo test -p atrium-daemon -p atrium-host`: 197 passed, 0 failed; fmt and clippy clean.
