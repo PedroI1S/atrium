@@ -1044,9 +1044,13 @@ fn rule_is_valid_budgeted(
                 cost = cost.saturating_add((w.len() as u64).saturating_mul(4));
                 alloc = alloc.saturating_add(w.len().saturating_mul(4));
             }
-            // Charge for table scan on command word + any sed script vector.
-            cost = cost
-                .saturating_add((tools::all_tools().len() + tools::outside_model().len()) as u64);
+            // Charge for the table scans on the command word, one per §4
+            // wrapper stripped before it (up to `MAX_WRAP`, then the wrapped
+            // command; M1-60 round 2, finding 5), + any sed script vector.
+            let scans = argv.len().clamp(1, limits::MAX_WRAP + 1);
+            cost = cost.saturating_add(
+                ((tools::all_tools().len() + tools::outside_model().len()) * scans) as u64,
+            );
             alloc = alloc.saturating_add(argv.len().saturating_mul(std::mem::size_of::<&str>()));
             budget.charge(cost)?;
             if alloc > 0 {

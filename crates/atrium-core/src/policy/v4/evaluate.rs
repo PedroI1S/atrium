@@ -2602,28 +2602,22 @@ fn evaluate_fetch(
         return finalize_too_large(std::mem::take(outcome));
     }
     let mut targets: Vec<Target> = Vec::new();
-    // The URL is read in a few linear passes, with at most four copies of
-    // it kept (§8), charged before it is read.
-    let file_url = match budget
-        .charge((url.len() as u64).saturating_mul(4).max(1))
-        .and_then(|()| budget.charge_alloc(url.len().saturating_mul(4)))
-    {
-        Ok(()) => file_url_paths(url),
+    // charged inside, before each pass (§8)
+    let mut file_url = match file_url_paths(url, budget) {
+        Ok(f) => f,
         Err(e) => {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
             None
         }
     };
-    if let Some(file_url) = &file_url {
+    if let Some(file_url) = &mut file_url {
         // a path a fetcher would read that Atrium can't decode is Unread
         // (D-225: it asks in every setting); its raw spelling is still
         // checked below
-        if let Some(raw) = &file_url.undecodable {
+        if let Some(raw) = file_url.undecodable.take() {
             outcome.parts.push(PartResult {
                 part: PartId::SubjectPath { path_index: 0 },
-                outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath {
-                    path: raw.as_bytes().to_vec(),
-                }),
+                outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath { path: raw }),
             });
         }
         if !budget.is_exhausted() {
@@ -2694,17 +2688,35 @@ struct FileUrlPaths {
     paths: Vec<String>,
     /// The path as written, when it can't be decoded: a malformed `%`
     /// escape, `%00`, or decoded bytes that aren't UTF-8.
-    undecodable: Option<String>,
+    undecodable: Option<Vec<u8>>,
 }
+
+/// Linear passes over a `file:` URL in [`file_url_paths`], at most: the
+/// clean-up and scheme check, the `\` reading, the query cut and authority
+/// search for each, then for each of up to six readings (three per
+/// spelling) the copy, the `%` scan, the decode, the UTF-8 check and the
+/// comparison.
+const FILE_URL_PASSES: u64 = 40;
+/// Copies of a `file:` URL [`file_url_paths`] holds at most: the cleaned
+/// URL, its `\` reading, six readings, their six decoded forms and the
+/// undecodable spelling.
+const FILE_URL_COPIES: usize = 16;
 
 /// Reads a `file:` URL the way URL parsers do (WHATWG): leading and
 /// trailing spaces and control characters are trimmed and tabs and line
-/// breaks removed; the scheme matches in any case; `file://[localhost]/p`,
-/// `file:///p` and `file:/p` name `/p` (another host's `file://host/p`, and
-/// `file:p`, are read as `/p` too, the stricter reading; `file:p` also as
-/// `p`); `?…` and `#…` are dropped; and the path is percent-decoded.
-/// `None` when `url` isn't a `file:` URL. The caller charges the passes.
-fn file_url_paths(url: &str) -> Option<FileUrlPaths> {
+/// breaks removed; the scheme matches in any case; `?…` and `#…` are
+/// dropped; and each path is percent-decoded (M1 gate round 2, finding 8).
+/// Readings (`file_url_readings`) are taken from the URL as written and,
+/// when it has a `\`, with each `\` read as `/` (WHATWG's special-scheme
+/// separator; M1-60 round 2, finding 4). `Ok(None)` when `url` isn't a
+/// `file:` URL. Every pass and copy is charged before it runs (§8).
+fn file_url_paths(
+    url: &str,
+    budget: &mut ComputeBudget,
+) -> Result<Option<FileUrlPaths>, Exhausted> {
+    // trim, the control-character scan, and a possible cleaned copy
+    budget.charge((url.len() as u64).saturating_mul(2).saturating_add(1))?;
+    budget.charge_alloc(url.len())?;
     let trimmed = url.trim_matches(|c: char| c <= ' ');
     let cleaned: std::borrow::Cow<'_, str> = if trimmed.contains(['\t', '\n', '\r']) {
         trimmed.replace(['\t', '\n', '\r'], "").into()
@@ -2714,30 +2726,19 @@ fn file_url_paths(url: &str) -> Option<FileUrlPaths> {
     // prefixes compared on bytes, so a multibyte character right after one
     // is never split (integrated review 1, finding 4); each prefix is ASCII,
     // so the slice after a match starts on a char boundary
-    let has_prefix = |s: &str, p: &str| {
-        s.as_bytes()
-            .get(..p.len())
-            .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
-    };
-    if !has_prefix(&cleaned, "file:") {
-        return None;
+    if !has_prefix_ignore_case(&cleaned, "file:") {
+        return Ok(None);
     }
-    let rest = &cleaned["file:".len()..];
-    // the path ends at the query or the fragment
-    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
-    let mut raw: Vec<String> = Vec::with_capacity(2);
-    if let Some(after) = rest.strip_prefix("//") {
-        // the authority (`localhost`, empty, or another host) is not part
-        // of the path
-        let path = &after[after.find('/').unwrap_or(after.len())..];
-        raw.push(if path.is_empty() { "/" } else { path }.to_owned());
-    } else if rest.starts_with('/') {
-        raw.push(rest.to_owned());
-    } else if !rest.is_empty() {
-        raw.push(format!("/{rest}"));
-        raw.push(rest.to_owned());
-    } else {
-        return None;
+    budget.charge((cleaned.len() as u64).saturating_mul(FILE_URL_PASSES))?;
+    budget.charge_alloc(cleaned.len().saturating_mul(FILE_URL_COPIES))?;
+    let mut raw: Vec<String> = Vec::with_capacity(4);
+    file_url_readings(&cleaned["file:".len()..], &mut raw);
+    if cleaned.contains('\\') {
+        let slashed = cleaned.replace('\\', "/");
+        file_url_readings(&slashed["file:".len()..], &mut raw);
+    }
+    if raw.is_empty() {
+        return Ok(None);
     }
     let mut paths = Vec::with_capacity(raw.len() * 2);
     let mut undecodable = None;
@@ -2749,12 +2750,57 @@ fn file_url_paths(url: &str) -> Option<FileUrlPaths> {
             }
             Some(_) => paths.push(r),
             None => {
-                undecodable.get_or_insert_with(|| r.clone());
+                if undecodable.is_none() {
+                    undecodable = Some(r.as_bytes().to_vec());
+                }
                 paths.push(r);
             }
         }
     }
-    Some(FileUrlPaths { paths, undecodable })
+    Ok(Some(FileUrlPaths { paths, undecodable }))
+}
+
+/// `s` starts with the ASCII `prefix`, in any case.
+fn has_prefix_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// The paths one spelling of a `file:` URL names, `rest` being what follows
+/// `file:`. The path ends at `?` or `#`.
+/// - `file://` alone names no path: `""`, which P2 reads as Unread, as on
+///   `883f5da`.
+/// - `file:///p` and `file://localhost/p` (`localhost` in any case) name
+///   `/p`; `file://localhost` names `""`, as on `883f5da`.
+/// - `file://x/p`, any other first segment `x`: a host to WHATWG (`/p`, or
+///   `/` without a path), and a path to `883f5da`'s reading (`x/p`, which
+///   P2 resolves at the cwd, or under the home folder for `~/p`). Both are
+///   checked, so neither is lost (M1-60 round 2, finding 1), and so is
+///   `/x/p`, a reader that drops the host's slashes only (`file:/\x\p`
+///   once `\` is read as `/`).
+/// - `file:/p` names `/p`; `file:p` names `/p` (WHATWG) and `p`.
+fn file_url_readings(rest: &str, out: &mut Vec<String>) {
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    if let Some(after) = rest.strip_prefix("//") {
+        if after.is_empty() || after.starts_with('/') {
+            out.push(after.to_owned());
+        } else if has_prefix_ignore_case(after, "localhost")
+            && matches!(after.as_bytes().get("localhost".len()), None | Some(b'/'))
+        {
+            out.push(after["localhost".len()..].to_owned());
+        } else {
+            let host_path = &after[after.find('/').unwrap_or(after.len())..];
+            out.push(if host_path.is_empty() { "/" } else { host_path }.to_owned());
+            out.push(after.to_owned());
+            out.push(format!("/{after}"));
+        }
+    } else if rest.starts_with('/') {
+        out.push(rest.to_owned());
+    } else if !rest.is_empty() {
+        out.push(format!("/{rest}"));
+        out.push(rest.to_owned());
+    }
 }
 
 /// `%XX` escapes decoded; `None` on a malformed escape, `%00`, or bytes
@@ -2789,15 +2835,53 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// An MCP input string that looks like one path: `dev`'s `path_like`
-/// (`deny.rs`), except that a path may contain spaces (M1 gate round 2,
-/// finding 4). A line break or NUL still makes it text.
-fn mcp_path_like(s: &str) -> bool {
-    dev::path_like(s)
-        || (!s.is_empty()
-            && s.len() < 4096
-            && !s.contains(['\0', '\n', '\r'])
-            && (s.starts_with(['/', '~', '$', '.']) || s.contains('/')))
+/// Longest name one path component can have (`NAME_MAX` on Linux and
+/// macOS): a longer value without a `/` can name no file.
+const MCP_BARE_NAME_MAX: usize = 255;
+
+/// How an MCP input string is resolved as a path, if at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpCandidate {
+    /// Not a path: empty, 4096 bytes or more, a NUL or a line break (text),
+    /// or a value with no `/` longer than any one name.
+    No,
+    /// Resolved as written: a path-shaped value (`dev`'s `path_like`, with
+    /// spaces allowed: M1 gate round 2, finding 4), or a bare name, which an
+    /// MCP file tool reads at the session's folder (M1-60 round 2,
+    /// finding 2). A link or a space can't hide it.
+    AsIs,
+    /// A `~` followed by text with a space before any `/` (`~5 minutes`):
+    /// no shell or tool reads it as a home folder (`~user` names have no
+    /// space), so it is resolved literally at the session's folder, as
+    /// `./…`, never as an unsupported `~` form that would ask (M1-60 round
+    /// 2, finding 3).
+    Literal,
+}
+
+/// Which MCP input strings are paths ([`McpCandidate`]).
+fn mcp_candidate(s: &str) -> McpCandidate {
+    if s.is_empty() || s.len() >= 4096 || s.contains(['\0', '\n', '\r']) {
+        return McpCandidate::No;
+    }
+    if let Some(after) = s.strip_prefix('~')
+        && !after.is_empty()
+        && !after.starts_with('/')
+    {
+        let head = &after[..after.find('/').unwrap_or(after.len())];
+        return if head.contains(char::is_whitespace) {
+            McpCandidate::Literal
+        } else {
+            McpCandidate::AsIs
+        };
+    }
+    if dev::path_like(s) || s.starts_with(['/', '~', '$', '.']) || s.contains('/') {
+        return McpCandidate::AsIs;
+    }
+    if s.len() <= MCP_BARE_NAME_MAX {
+        McpCandidate::AsIs
+    } else {
+        McpCandidate::No
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2832,23 +2916,31 @@ fn evaluate_mcp(
         let mut path_candidates: Vec<String> = Vec::new();
         let mut alloc_err = None;
         for &s in &strings {
-            // `dev` read only strings that look like one path (`deny.rs:296`;
-            // review 2, finding 5): free text is not a path. A path may
-            // contain spaces (M1 gate round 2, finding 4: `~/my link`,
-            // `~/Library/Application Support/…`).
-            if budget.charge(s.len().max(1) as u64).is_err() {
+            // Free text with a line break is not a path (review 2,
+            // finding 5); a path may contain spaces (M1 gate round 2,
+            // finding 4) or be a bare name (M1-60 round 2, finding 2).
+            // `mcp_candidate` reads `s` in at most four passes.
+            if budget
+                .charge((s.len().max(1) as u64).saturating_mul(4))
+                .is_err()
+            {
                 alloc_err = budget.exhausted_reason().map(|reason| Exhausted { reason });
                 break;
             }
-            if mcp_path_like(s) {
+            let candidate = mcp_candidate(s);
+            if candidate != McpCandidate::No {
                 if let Err(e) = budget
-                    .charge(s.len() as u64)
-                    .and_then(|()| budget.charge_alloc(s.len() + std::mem::size_of::<String>()))
+                    .charge(s.len() as u64 + 2)
+                    .and_then(|()| budget.charge_alloc(s.len() + 2 + std::mem::size_of::<String>()))
                 {
                     alloc_err = Some(e);
                     break;
                 }
-                path_candidates.push(s.to_owned());
+                path_candidates.push(if candidate == McpCandidate::Literal {
+                    format!("./{s}")
+                } else {
+                    s.to_owned()
+                });
             }
         }
         if let Some(e) = alloc_err {

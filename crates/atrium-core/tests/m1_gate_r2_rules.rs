@@ -128,6 +128,16 @@ impl World {
             proj.join("sub/unit link"),
         )
         .unwrap();
+        // round 2, finding 2: bare names in the project folder
+        symlink(
+            h.join(".config/systemd/user/atriumd.service"),
+            proj.join("unit link"),
+        )
+        .unwrap();
+        symlink(h.join(".ssh/authorized_keys"), proj.join("link")).unwrap();
+        symlink(h.join(".ssh/id_rsa"), proj.join("my link")).unwrap();
+        // round 2, finding 1: `file://sub/link`
+        symlink(h.join(".ssh/id_rsa"), proj.join("sub/key")).unwrap();
         let data = vec![
             h.join(".local/share/atrium"),
             h.join("Library/Application Support/Atrium"),
@@ -155,6 +165,10 @@ impl World {
     }
 
     fn gate(&self, preset: Preset, rules: Vec<Rule>) -> SessionGate {
+        self.gate_at(&self.proj, preset, rules)
+    }
+
+    fn gate_at(&self, cwd: &Path, preset: Preset, rules: Vec<Rule>) -> SessionGate {
         let store: Arc<MemStore> = Arc::default();
         {
             let mut g = store.0.lock().unwrap();
@@ -166,7 +180,7 @@ impl World {
             SessionGateConfig {
                 thread: ThreadId("t1".into()),
                 incarnation: 1,
-                cwd: self.proj.clone(),
+                cwd: cwd.to_path_buf(),
                 home: self.t.home.clone(),
                 atrium_data_paths: self.data.clone(),
                 atrium_protected_paths: self.prot.clone(),
@@ -184,6 +198,11 @@ impl World {
     /// `want` under FullAccess and under Home with an unscoped Any Allow
     /// rule for the call's tool kind (the findings' two settings).
     fn both(&self, r: &mut Report, label: &str, c: &ToolCheck, want: Want) {
+        self.both_at(&self.proj, r, label, c, want);
+    }
+
+    /// [`World::both`] with the session's working directory at `cwd`.
+    fn both_at(&self, cwd: &Path, r: &mut Report, label: &str, c: &ToolCheck, want: Want) {
         let any = rule(
             RuleScope::Global,
             c.kind,
@@ -195,7 +214,7 @@ impl World {
             ("full-access", Preset::FullAccess, vec![]),
             ("home+any", Preset::Home, vec![any]),
         ] {
-            let d = block_on(self.gate(preset, rules).check(c));
+            let d = block_on(self.gate_at(cwd, preset, rules).check(c));
             r.check(label, setting, &d, want);
         }
     }
@@ -410,7 +429,7 @@ fn f8_undecodable_file_urls_are_unread() {
     }
     w.both(
         &mut r,
-        "Fetch file://~/.ssh/id_rsa%zz",
+        "Fetch file://<home>/.ssh/id_rsa%zz",
         &fetch(&format!("file://{h}/.ssh/id_rsa%zz")),
         Want::Held,
     );
@@ -751,5 +770,176 @@ fn f7_a_stored_wrapper_prefix_rule_covers_nothing() {
             ));
         }
     }
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 (Neon round 1 on M1-60)
+// ---------------------------------------------------------------------------
+
+/// Round 2, finding 1 (major): `file://` read its first segment as a host
+/// in every URL, which lost `883f5da`'s hard denies on `file://~/…` and
+/// relative `file://x/…` URLs. The first segment is a host only when it is
+/// empty or `localhost`; otherwise both readings are checked. Bare
+/// `file://` names no path: Unread, as on `883f5da`. Fails on `c87b7b6`
+/// (Allow).
+#[test]
+fn r2_f1_file_url_tilde_and_relative_readings_are_kept() {
+    let w = World::new();
+    let h = w.home().display().to_string();
+    let mut r = Report::default();
+    let in_proj: Vec<(String, Want)> = vec![
+        ("file://~/.ssh/id_rsa".into(), Want::Hard("credential-read")),
+        ("file://~/.npmrc".into(), Want::Hard("credential-read")),
+        (
+            "file://~/.local/share/atrium/atrium.db".into(),
+            Want::Hard("atrium-self"),
+        ),
+        ("file://~/my%20link".into(), Want::Hard("credential-read")),
+        (
+            "file://../.ssh/id_rsa".into(),
+            Want::Hard("credential-read"),
+        ),
+        ("file://sub/key".into(), Want::Hard("credential-read")),
+        (
+            "FILE://~/.ssh/id_rsa?x#y".into(),
+            Want::Hard("credential-read"),
+        ),
+        // a host reading is still checked too
+        (
+            format!("file://host{h}/.ssh/id_rsa"),
+            Want::Hard("credential-read"),
+        ),
+        ("file://".into(), Want::AskFixed),
+    ];
+    for (url, want) in &in_proj {
+        w.both(
+            &mut r,
+            &format!("Fetch {url:?} (cwd proj)"),
+            &fetch(url),
+            *want,
+        );
+    }
+    for url in ["file://.ssh/id_rsa", "file://.npmrc", "file://my%20link"] {
+        w.both_at(
+            w.home(),
+            &mut r,
+            &format!("Fetch {url:?} (cwd home)"),
+            &fetch(url),
+            Want::Hard("credential-read"),
+        );
+    }
+    r.finish();
+}
+
+/// Round 2, finding 4 (minor): `file:` is a special scheme, so WHATWG
+/// parsers read `\` as `/`. Both the literal and the `/` readings are
+/// checked. Fails on `c87b7b6` (Allow).
+#[test]
+fn r2_f4_file_url_backslashes_are_separators() {
+    let w = World::new();
+    let h = w.home().display().to_string();
+    let bs = h.replace('/', "\\");
+    let mut r = Report::default();
+    for url in [
+        format!("file://{h}/.ssh\\id_rsa"),
+        format!("file://localhost{bs}\\.ssh\\id_rsa"),
+        format!("file:\\\\\\{}\\.ssh\\id_rsa", &bs[1..]),
+        format!("file:{bs}\\.ssh\\id_rsa"),
+        format!("file:/\\{}\\.ssh\\id_rsa", &bs[1..]),
+        "file:~\\.ssh\\id_rsa".to_string(),
+    ] {
+        w.both(
+            &mut r,
+            &format!("Fetch {url:?}"),
+            &fetch(&url),
+            Want::Hard("credential-read"),
+        );
+    }
+    r.finish();
+}
+
+/// Round 2, finding 2 (major): an MCP value that is a bare relative name
+/// is resolved against the session's folder, so a link (with or without a
+/// space in its name) can't hide a protected target. Fails on `c87b7b6`
+/// (Allow).
+#[test]
+fn r2_f2_bare_relative_mcp_values_are_paths() {
+    let w = World::new();
+    let mut r = Report::default();
+    // project thread
+    for (path, want) in [
+        ("unit link", Want::Hard("atrium-self")),
+        ("link", Want::Hard("credential-read")),
+        ("my link", Want::Hard("credential-read")),
+    ] {
+        let c = mcp(serde_json::json!({ "path": path, "content": "x" }));
+        w.both(
+            &mut r,
+            &format!("MCP {{path: {path:?}}} (cwd proj)"),
+            &c,
+            want,
+        );
+        let c = mcp(serde_json::json!({ "files": [path] }));
+        w.both(
+            &mut r,
+            &format!("MCP {{files: [{path:?}]}} (cwd proj)"),
+            &c,
+            want,
+        );
+    }
+    // Home thread
+    for (path, want) in [
+        ("my link", Want::Hard("credential-read")),
+        ("my db", Want::Hard("atrium-self")),
+    ] {
+        let c = mcp(serde_json::json!({ "path": path }));
+        w.both_at(
+            w.home(),
+            &mut r,
+            &format!("MCP {{path: {path:?}}} (cwd home)"),
+            &c,
+            want,
+        );
+    }
+    r.finish();
+}
+
+/// Round 2, finding 3 (minor): ordinary MCP prose stays Allow: a `~`
+/// followed by text with a space is not a `~user` home (`~5 minutes` asked
+/// on `c87b7b6`), and plain words, sentences and long text are not
+/// protected paths. `~user` forms without a space still fail closed (they
+/// did on `883f5da`).
+#[test]
+fn r2_f3_mcp_prose_stays_allowed() {
+    let w = World::new();
+    let long = "word ".repeat(200);
+    let inputs = vec![
+        serde_json::json!({ "text": "~5 minutes" }),
+        serde_json::json!({ "estimate": "~2 hours" }),
+        serde_json::json!({ "summary": "~100 users affected" }),
+        serde_json::json!({ "summary": "~5 min / task" }),
+        serde_json::json!({ "title": "hello world", "tags": ["fix", "ui", "notes"] }),
+        serde_json::json!({ "body": long }),
+        serde_json::json!({ "status": "done", "count": 3 }),
+    ];
+    let mut r = Report::default();
+    for input in inputs {
+        let label = format!("MCP {input}");
+        w.both(&mut r, &label, &mcp(input.clone()), Want::Allow);
+        w.both_at(
+            w.home(),
+            &mut r,
+            &format!("{label} (cwd home)"),
+            &mcp(input),
+            Want::Allow,
+        );
+    }
+    w.both(
+        &mut r,
+        "MCP {path: \"~root/.ssh/id_rsa\"}",
+        &mcp(serde_json::json!({ "path": "~root/.ssh/id_rsa" })),
+        Want::Held,
+    );
     r.finish();
 }
