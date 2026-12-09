@@ -16,9 +16,11 @@ use crate::policy::tools::{
 };
 
 mod git;
+pub(crate) mod options;
 mod sed;
 #[cfg(test)]
 mod tests;
+mod trees;
 
 pub(super) use sed::{SedParseOutcome, inspect_sed_script};
 
@@ -490,13 +492,26 @@ pub(crate) fn classify_unit(
         return Ok(effects);
     }
 
-    // 6. Lookup in normative TOOLS table.
-    let Some(spec) = lookup_tool_budgeted(&folded, budget)? else {
+    // 6. Lookup in normative TOOLS table. `bsdtar` and `gtar` are `tar`
+    //    (macOS's `tar` is bsdtar): they share its row, so extraction is
+    //    `Unread(DerivedDestinations)` for them too (M1-59 round 4,
+    //    finding 3).
+    budget.charge(folded.len() as u64 + 1)?;
+    let row_name = if folded.eq_ignore_ascii_case("bsdtar") || folded.eq_ignore_ascii_case("gtar") {
+        "tar"
+    } else {
+        &folded
+    };
+    let Some(spec) = lookup_tool_budgeted(row_name, budget)? else {
         // Unknown tool (§4, including UNKNOWN_BY_DESIGN).
         // `cd` is handled directly by P2's §5 cwd tracker via `cd_target_operand`.
         if folded == "cd" {
             classify_cd(unit, redirect_writes, &mut effects, budget)?;
         }
+        // D-230's closed option lists, and the unknown tree readers (`zip
+        // -r`, `bsdtar`, `gtar`, `diff`) read their operands as trees (M1
+        // gate round 2, Neon finding 3; M1-59 round 2).
+        trees::apply_modeled(unit, &folded, &mut effects, budget)?;
         return Ok(effects);
     };
 
@@ -556,6 +571,10 @@ pub(crate) fn classify_unit(
             classify_derived_destination_writer(unit, spec.name, row, 1, &mut effects, budget)?;
         }
     }
+    // D-230's closed option lists, and the known tree readers (`tar`, `cp
+    // -r`, `rsync`) read their operands as trees (M1 gate round 2, Neon
+    // finding 3; M1-59 round 2).
+    trees::apply_modeled(unit, spec.name, &mut effects, budget)?;
 
     Ok(effects)
 }
@@ -1714,7 +1733,7 @@ fn classify_conditional_runner(
 ) -> Result<(), Exhausted> {
     // Subcommand-bearing conditional runner (`git`).
     if !row.subcommands.is_empty() {
-        return classify_git(
+        classify_git(
             unit,
             spec,
             row,
@@ -1722,7 +1741,10 @@ fn classify_conditional_runner(
             redirect_writes,
             effects,
             budget,
-        );
+        )?;
+        // D-230's git lists, base-folder options, `--output`, and `git diff`
+        // of trees (M1 gate round 2, Neon findings 1 and 3; M1-59 round 2).
+        return trees::apply_git(unit, effects, budget);
     }
 
     // Script-command / program-file conditional runner (`sed`).

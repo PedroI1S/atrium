@@ -1727,6 +1727,8 @@ fn attached_value_role(
     Ok(None)
 }
 
+use crate::policy::v4::tools::options;
+
 /// Resolves the value of each `key=value` / `--flag=value` path operand of
 /// the modeled units at the unit's working directory, as P2 recorded it
 /// (`ResolvedCallPaths::unit_cwds`; §5, M1-52 B2), keeps its hits and
@@ -1745,13 +1747,13 @@ fn attached_value_role(
 /// still caught. A relative value of a unit whose cwd P2 doesn't know is
 /// left alone: P2 already left the unit Unread.
 #[allow(clippy::too_many_arguments)]
-fn resolve_kv_hard_deny_aliases(
-    units: &[CommandUnit],
+fn resolve_kv_hard_deny_aliases<'a>(
+    units: &'a [CommandUnit],
     effects: &[ToolEffects],
-    unit_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
-    unit_last_known_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
-    globbed: (&[Target], &[Target]),
-    start_cwd: &[u8],
+    unit_cwds: &'a [(UnitIndex, Vec<u8>, Vec<u8>)],
+    unit_last_known_cwds: &'a [(UnitIndex, Vec<u8>, Vec<u8>)],
+    globbed: (&'a [Target], &'a [Target]),
+    start_cwd: &'a [u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
     fs_caps: &mut FsCaps,
@@ -1807,14 +1809,34 @@ fn resolve_kv_hard_deny_aliases(
             .push((t, n >= at_cwd.len()));
     }
     let mut aliases = RootAliases::default();
+    // The words whose attached values are read speculatively, after every
+    // exact value of the call (M1-59 round 2, finding 6): the unit, the argv
+    // index, and the spelling (the word itself, or one of P2's matches of
+    // it, with the cwd it was expanded at).
+    // (M1-59 round 3: small entries, the rare glob spellings kept apart,
+    // so a long line of option clusters costs little of the budget)
+    let mut speculative: Vec<Speculative> = Vec::new();
+    let mut spellings: Vec<Spelling<'a>> = Vec::new();
     for (idx, u) in units.iter().enumerate() {
         let eff = effects.get(idx);
+        // D-230: the unit's option reading, as P3 reads it (M1-59 round 2)
+        let read = options::read_words_of(&u.argv, budget)?;
+        let tool_name = eff.and_then(|e| e.tool_name);
+        // `of` opens for writing, and so does git's `--output` (M1-59 round
+        // 2, finding 9), the program named in any case (round 3, finding 9:
+        // D-231, `GIT` on a case-insensitive file system)
+        let is_git = tool_name == Some("git")
+            || u.argv.first().is_some_and(|c| {
+                let c = c.literal_bytes();
+                let base = c.rsplit(|&b| b == b'/').next().unwrap_or(c);
+                base.eq_ignore_ascii_case(b"git")
+            });
         for (argv_index, w) in u.argv.iter().enumerate().skip(1) {
             let role = eff
                 .and_then(|e| e.roles.get(argv_index))
                 .copied()
                 .unwrap_or(OperandRole::Path);
-            if !matches!(
+            let path_role = matches!(
                 role,
                 OperandRole::Path
                     | OperandRole::DestinationRoot
@@ -1824,27 +1846,85 @@ fn resolve_kv_hard_deny_aliases(
                             | crate::policy::model::ValueRole::DestinationRoot
                             | crate::policy::model::ValueRole::ProgramFile
                     )
-            ) {
-                continue;
-            }
+            );
             let bytes = w.literal_bytes();
             // the `=` scan and the glob test each read the word once, charged
             // first (round 11, finding 5)
             budget.charge(2 * bytes.len() as u64 + 1)?;
             let globbed = w.has_unquoted_glob();
+            let word_read = read.as_ref().and_then(|r| r.words.get(argv_index)).copied();
+            let spec = word_read.and_then(|(_, s)| s);
+            // M1-59 round 2 (D-230, findings 5 and 6): the value a listed
+            // option holds inside this word (`-t<dir>`, `-cf<file>`,
+            // `--output=<file>`) is read exactly, with the access its kind
+            // says, and kept as a `key=value` value is (every record, its
+            // target for the rules).
+            let exact = match word_read {
+                Some((
+                    options::WordRead::Options {
+                        attached: Some((at, v)),
+                    },
+                    _,
+                )) => options::value_access(v).map(|a| (at, a)),
+                _ => None,
+            };
+            if let Some((at, access)) = exact {
+                exact_value(
+                    u,
+                    argv_index,
+                    ValueSrc::Word(w),
+                    at,
+                    access,
+                    ValueCwd::OfUnit((&cwd_of, &last_known_of), start_cwd),
+                    &mut KvSink {
+                        protected,
+                        resolver,
+                        fs_caps: &mut *fs_caps,
+                        aliases: &mut aliases,
+                        outcomes: &mut *outcomes,
+                        multiply_linked_file: &mut *multiply_linked_file,
+                        value_paths: &mut *value_paths,
+                        value_targets: &mut *value_targets,
+                    },
+                    budget,
+                )?;
+            }
+            if !path_role && role != OperandRole::Flag {
+                continue;
+            }
+            if exact.is_none()
+                && bytes.len() > 2
+                && bytes[0] == b'-'
+                && bytes[1] != b'-'
+                && speculative_word(word_read, tool_name, bytes, budget)?
+            {
+                // M1 gate round 2, Neon finding 2: a short option's value
+                // attached without `=` that no list reads (a tool without
+                // one, an unlisted option): every place a value can start,
+                // after the exact values (finding 6). Only a word that may
+                // be a path or is a flag (M1-59 round 3, finding 11: a
+                // `grep -e` pattern is not a path, D-210).
+                push_vec_charged(
+                    &mut speculative,
+                    speculative_entry(idx, argv_index, None),
+                    budget,
+                )?;
+            }
             let operand_access = eff
                 .and_then(|e| e.operand_access.get(argv_index))
                 .copied()
                 .unwrap_or(AccessMode::ReadWrite);
-            // `of` opens for writing; any other key keeps the operand's access
+            // any key but `of` and git's `--output` keeps the operand's access
             let access_of = |key: &[u8]| {
-                if key == b"of" {
+                if key == b"of" || (is_git && is_git_output_key(key)) {
                     AccessMode::Write
                 } else {
                     operand_access
                 }
             };
-            if let Some(eq) = bytes.iter().position(|&b| b == b'=')
+            if path_role
+                && exact.is_none()
+                && let Some(eq) = bytes.iter().position(|&b| b == b'=')
                 && eq > 0
                 && eq + 1 < bytes.len()
             {
@@ -1880,6 +1960,11 @@ fn resolve_kv_hard_deny_aliases(
             // is split at its first `=`; the key is the match's, and the
             // value is resolved literally at that cwd and kept as a literal
             // value is. The no-match fallback is the word itself, read above.
+            // M1-59 round 2, findings 5 and 9: a flag word's matches too
+            // (`git diff --output*`), and a match that is a short option
+            // with an attached value (`cp -tslin*` matching `-tslink`) is
+            // read as the word is: exactly under the tool's list, else
+            // speculatively.
             if !globbed {
                 continue;
             }
@@ -1896,6 +1981,51 @@ fn resolve_kv_hard_deny_aliases(
                     continue;
                 };
                 budget.charge(spelled.len() as u64 + 1)?;
+                if spelled.len() > 2 && spelled[0] == b'-' {
+                    let read_match = match spec {
+                        Some(s) => Some(options::read_token(s, spelled, &mut |_| {}, budget)?),
+                        None => None,
+                    };
+                    if let Some(options::TokenRead::Options {
+                        attached: Some((at, v)),
+                        ..
+                    }) = read_match
+                        && let Some(access) = options::value_access(v)
+                    {
+                        exact_value(
+                            u,
+                            argv_index,
+                            ValueSrc::Spelled(spelled),
+                            at,
+                            access,
+                            ValueCwd::Fixed(c, wc, last),
+                            &mut KvSink {
+                                protected,
+                                resolver,
+                                fs_caps: &mut *fs_caps,
+                                aliases: &mut aliases,
+                                outcomes: &mut *outcomes,
+                                multiply_linked_file: &mut *multiply_linked_file,
+                                value_paths: &mut *value_paths,
+                                value_targets: &mut *value_targets,
+                            },
+                            budget,
+                        )?;
+                        continue;
+                    }
+                    if spelled[1] != b'-'
+                        && !matches!(read_match, Some(options::TokenRead::Options { .. }))
+                        && (spec.is_some() || attached_may_be_path(tool_name, spelled, budget)?)
+                    {
+                        let at = spellings.len();
+                        push_vec_charged(&mut spellings, (spelled, c, wc, last), budget)?;
+                        push_vec_charged(
+                            &mut speculative,
+                            speculative_entry(idx, argv_index, Some(at)),
+                            budget,
+                        )?;
+                    }
+                }
                 let Some(eq) = spelled.iter().position(|&b| b == b'=') else {
                     continue;
                 };
@@ -1945,7 +2075,279 @@ fn resolve_kv_hard_deny_aliases(
             }
         }
     }
+    if speculative.is_empty() {
+        return Ok(());
+    }
+    // M1-59 round 2, finding 6: the speculative readings run last, on their
+    // own small budget and filesystem caps, carved out of the call's (at
+    // most an eighth of what is left), so they never starve a check that
+    // can find a HardDeny: every exact value above is read already, and
+    // `dev`'s checks run on what is left. A hit they find stands (§8); once
+    // their budget is spent, the word they were reading is a doubt.
+    // The call's budget is charged what the pass spent, after it (M1-59
+    // round 3): never more than the cap, which is at most an eighth of what
+    // is left, so the charge always fits.
+    let units_cap = SPECULATIVE_UNITS.min(budget.remaining_units() / 8);
+    let alloc_cap = SPECULATIVE_ALLOC.min(budget.remaining_alloc_bytes() / 8);
+    let mut spec_budget = ComputeBudget::new(units_cap, alloc_cap);
+    let mut spec_caps = FsCaps::new(
+        SPECULATIVE_FS.0,
+        SPECULATIVE_FS.1,
+        SPECULATIVE_FS.2,
+        SPECULATIVE_FS.3,
+        SPECULATIVE_FS.4,
+    );
+    // The attached values already resolved, by cwd, access and text (one
+    // charged cache for the pass): a repeat is not resolved again (M1 gate
+    // round 2, finding 2).
+    let mut seen_attached: AttachedSeen<'a> = std::collections::HashMap::new();
+    let mut unfinished: Option<(UnitIndex, usize, &'a [u8])> = None;
+    for &(idx, argv_index, spelled) in &speculative {
+        let (idx, argv_index) = (idx as usize, argv_index as usize);
+        let spelled = spellings.get(spelled as usize).copied();
+        let u = &units[idx];
+        let access = effects
+            .get(idx)
+            .and_then(|e| e.operand_access.get(argv_index))
+            .copied()
+            .unwrap_or(AccessMode::ReadWrite);
+        let (src, fixed) = match spelled {
+            Some((s, c, wc, last)) => (ValueSrc::Spelled(s), Some((c, wc, last))),
+            None => (ValueSrc::Word(&u.argv[argv_index]), None),
+        };
+        let done = attached_values(
+            u,
+            src,
+            argv_index,
+            access,
+            (&cwd_of, &last_known_of),
+            start_cwd,
+            fixed,
+            &mut seen_attached,
+            &mut KvSink {
+                protected,
+                resolver,
+                fs_caps: &mut spec_caps,
+                aliases: &mut aliases,
+                outcomes: &mut *outcomes,
+                multiply_linked_file: &mut *multiply_linked_file,
+                value_paths: &mut *value_paths,
+                value_targets: &mut *value_targets,
+            },
+            &mut spec_budget,
+        );
+        if done.is_err() {
+            unfinished = Some((u.index, argv_index, src.bytes()));
+            break;
+        }
+    }
+    budget.charge(units_cap - spec_budget.remaining_units())?;
+    budget.charge_alloc(alloc_cap - spec_budget.remaining_alloc_bytes())?;
+    if let Some((unit, argv_index, word)) = unfinished {
+        // the word's readings not made are a doubt (§2), on the call's
+        // budget: a path that could not be resolved
+        let shown = &word[..word.len().min(256)];
+        budget.charge(shown.len() as u64 + 1)?;
+        budget.charge_alloc(shown.len())?;
+        push_charged(
+            outcomes,
+            PartResult {
+                part: PartId::Operand { unit, argv_index },
+                outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath {
+                    path: shown.to_vec(),
+                }),
+            },
+            budget,
+        )?;
+    }
     Ok(())
+}
+
+/// The speculative readings' budget and filesystem caps (entries read,
+/// directory opens, stats, link reads, canonicalizations), at most: M1-59
+/// round 2, finding 6.
+const SPECULATIVE_UNITS: u64 = crate::policy::limits::COMPUTE_BUDGET_UNITS / 16;
+const SPECULATIVE_ALLOC: usize = crate::policy::limits::COMPUTE_BUDGET_ALLOC_BYTES / 16;
+const SPECULATIVE_FS: (usize, usize, usize, usize, usize) = (1_024, 64, 1_024, 128, 256);
+
+/// A word read speculatively: its unit (by position), argv index, and the
+/// spelling when it is one of P2's glob matches (with the cwd it was
+/// expanded at: real, written, and whether it is the last known one).
+/// As `(unit position, argv index, spelling index or u32::MAX)`.
+type Speculative = (u32, u32, u32);
+
+/// A glob match's spelling and the cwd it was expanded at.
+type Spelling<'a> = (&'a [u8], &'a [u8], &'a [u8], bool);
+
+/// A [`Speculative`] entry. A unit's position and an argv index fit in 32
+/// bits: a command line is at most `MAX_BYTES` long.
+fn speculative_entry(idx: usize, argv_index: usize, spelling: Option<usize>) -> Speculative {
+    let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    (
+        small(idx),
+        small(argv_index),
+        spelling.map_or(u32::MAX, small),
+    )
+}
+
+/// Where an attached value is cut from: the argv word (its provenance kept),
+/// or a glob match's spelling (a name the shell produced: literal).
+#[derive(Clone, Copy)]
+enum ValueSrc<'a> {
+    Word(&'a crate::policy::model::Word),
+    Spelled(&'a [u8]),
+}
+
+impl<'a> ValueSrc<'a> {
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Word(w) => w.literal_bytes(),
+            Self::Spelled(s) => s,
+        }
+    }
+
+    /// The value from byte `from` on, as a word, charged first.
+    fn value(
+        self,
+        from: usize,
+        budget: &mut ComputeBudget,
+    ) -> Result<crate::policy::model::Word, Exhausted> {
+        match self {
+            Self::Word(w) => crate::policy::v4::tools::slice_word_budgeted(w, from, budget),
+            Self::Spelled(s) => {
+                let val = &s[from..];
+                budget.charge(2 * val.len() as u64 + 1)?;
+                budget.charge_alloc(val.len() * 2 + 64)?;
+                let mut value = crate::policy::model::Word::derived(val.to_vec());
+                value.set_tilde_literal(true);
+                Ok(value)
+            }
+        }
+    }
+}
+
+/// Whether git's `key` is `--output` (or an abbreviation of at least
+/// `--out`): M1-59 round 2, finding 9.
+fn is_git_output_key(key: &[u8]) -> bool {
+    key.strip_prefix(b"--")
+        .is_some_and(|n| n.len() >= 3 && b"output".starts_with(n))
+}
+
+/// Whether short-option word `bytes` is read speculatively: a word of a
+/// tool without a D-230 list that may carry a path ([`attached_may_be_path`]),
+/// or a word a list can't read (an unlisted option, a `git` subcommand
+/// without a list).
+fn speculative_word(
+    word_read: Option<(options::WordRead, Option<&'static tools::ModeledOptions>)>,
+    tool: Option<&'static str>,
+    bytes: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    match word_read {
+        Some((options::WordRead::Unknown | options::WordRead::Unmodeled, _)) => Ok(true),
+        Some(_) => Ok(false),
+        None => attached_may_be_path(tool, bytes, budget),
+    }
+}
+
+/// The cwd a value of unit `u` is resolved at, as `(real, written, at the
+/// last known one)`: the unit's, else the start for an absolute value,
+/// else its last known one (D-206); `None` when there is none.
+fn word_cwd<'a>(
+    u: &CommandUnit,
+    val: &[u8],
+    home_tilde: bool,
+    cwds: (&UnitCwdMap<'a>, &UnitCwdMap<'a>),
+    start_cwd: &'a [u8],
+) -> Option<(&'a [u8], &'a [u8], bool)> {
+    let (cwd_of, last_known_of) = cwds;
+    match cwd_of.get(&u.index).copied() {
+        Some((c, w)) => Some((c, w, false)),
+        // an absolute value, or one read from the home (`--x=~/k`), needs
+        // no cwd (M1-59 round 3, finding 5: as `literal_kv` reads it)
+        None if val.starts_with(b"/") || home_tilde => Some((start_cwd, start_cwd, false)),
+        None => last_known_of.get(&u.index).map(|&(c, w)| (c, w, true)),
+    }
+}
+
+/// Where an exact value is resolved: at the cwd a glob match was expanded
+/// at, or at its unit's ([`word_cwd`]).
+enum ValueCwd<'m, 'a> {
+    Fixed(&'a [u8], &'a [u8], bool),
+    OfUnit((&'m UnitCwdMap<'a>, &'m UnitCwdMap<'a>), &'a [u8]),
+}
+
+/// Whether the value of word `w` from byte `at` on, right after its first
+/// `=` (`--exclude-from=~/k`), starts with a `~` the shell expands: the
+/// raw text decides, as [`literal_kv`] reads it (M1-59 round 3, finding 5).
+fn value_home_tilde(w: &crate::policy::model::Word, at: usize) -> bool {
+    use crate::policy::model::ByteProvenance;
+    let bytes = w.literal_bytes();
+    at > 0
+        && bytes.iter().position(|&b| b == b'=') == Some(at - 1)
+        && bytes.get(at) == Some(&b'~')
+        && w.provenance().get(at - 1) == Some(&ByteProvenance::Unquoted)
+        && w.provenance().get(at) == Some(&ByteProvenance::Unquoted)
+        && w.eq_tilde()
+}
+
+/// One exact option value (M1-59 round 2, D-230): the value from byte `at`
+/// of `src`, resolved at `cwd` with `access` and kept in `sink` with every
+/// record, as a `key=value` value is ([`KvSink::record`]). A `~` right
+/// after the word's first `=` is read as [`literal_kv`] reads it (round 3,
+/// finding 5).
+#[allow(clippy::too_many_arguments)]
+fn exact_value(
+    u: &CommandUnit,
+    argv_index: usize,
+    src: ValueSrc<'_>,
+    at: usize,
+    access: AccessMode,
+    cwd: ValueCwd<'_, '_>,
+    sink: &mut KvSink<'_>,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    if at >= src.bytes().len() {
+        return Ok(());
+    }
+    let mut value = src.value(at, budget)?;
+    let home_tilde = match src {
+        ValueSrc::Word(w) => {
+            let home = value_home_tilde(w, at);
+            value.set_tilde_literal(!home);
+            home
+        }
+        ValueSrc::Spelled(_) => false,
+    };
+    let found = match cwd {
+        ValueCwd::Fixed(c, wc, last) => Some((c, wc, last)),
+        ValueCwd::OfUnit(cwds, start) => word_cwd(u, &src.bytes()[at..], home_tilde, cwds, start),
+    };
+    let Some((c, wc, last)) = found else {
+        return Ok(());
+    };
+    let target = resolve_word_target(
+        &value,
+        c,
+        wc,
+        &sink.protected.home,
+        TargetOrigin::Operand {
+            unit: u.index,
+            argv_index,
+        },
+        access,
+        sink.resolver,
+        sink.fs_caps,
+        budget,
+    )?;
+    sink.record(
+        target,
+        last,
+        u.index,
+        argv_index,
+        dev::ValueKey::Flag,
+        budget,
+    )
 }
 
 /// Each unit's cwd as `(real, written)`, by unit
@@ -2032,6 +2434,145 @@ fn literal_kv(
         budget,
     )
 }
+
+/// Whether short-option word `word` of `tool` may carry a path attached
+/// (M1 gate round 2, finding 2). A tool with an option table in P3
+/// (`grep`, `rg`, `sed`, …) says it: only a value whose role is a path, a
+/// destination or a program file (`grep -f.npmrc`, not `grep -e.npmrc`),
+/// as `dev`'s hooks read the word. A tool without one (`cp`, `mv`, `tar`,
+/// `du`, `sort`, an unknown tool) may take a value after any letter.
+fn attached_may_be_path(
+    tool: Option<&'static str>,
+    word: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    use crate::policy::model::ValueRole;
+    budget.charge(1)?;
+    if tool
+        .and_then(tools::lookup)
+        .is_none_or(|s| s.flags().is_empty())
+    {
+        return Ok(true);
+    }
+    match attached_value_role(tool, word, budget) {
+        Ok(r) => Ok(matches!(
+            r,
+            Some(ValueRole::Path | ValueRole::DestinationRoot | ValueRole::ProgramFile)
+        )),
+        // the budget ran out in the lookup: report it
+        Err(()) => budget.charge(u64::MAX).map(|()| false),
+    }
+}
+
+/// The most option letters an attached value may follow in one word, as
+/// `dev`'s `raw_words_of` peels them (M1 gate round 2, finding 2).
+const ATTACHED_MAX_LETTERS: usize = 64;
+
+/// The longest attached value read speculatively: Linux's `PATH_MAX`
+/// (4,096 bytes; Apple's is 1,024). A longer pathname fails with
+/// `ENAMETOOLONG` before it names anything (M1-59 round 2, finding 6).
+const ATTACHED_MAX_VALUE: usize = 4096;
+
+/// M1 gate round 2, Neon finding 2: the values a short-option word `w`
+/// (`-…`, not `--…`) may carry attached without `=`: `cp -t<dir>`,
+/// `sort -o<file>`, `tar -cf<file>`, `du -X<file>`. Without the tool's
+/// option arities (D-156), each place a value can start is read: after
+/// each of the first 64 letters of the cluster, as long as every byte
+/// before it is an option letter (ASCII alphanumeric), a leading `=` of
+/// the value dropped, as `dev`'s `raw_words_of` peels a cluster. Each value
+/// is resolved at the unit's cwd like a `key=value` value ([`literal_kv`],
+/// a `~` in it literal, as the shell leaves it) with the word's access.
+/// Only what can't come from an ordinary flag is kept: hard-deny hits, a
+/// walk cap reached (doubt), and a device path for `dev`'s `disk-wipe`
+/// check ([`KvSink::record_attached`]). A text already read at the same
+/// cwd, for the same access, is not resolved again: its records stand for
+/// both, and its device path, if any, is kept for this word too. The
+/// cache's growth is charged first.
+#[allow(clippy::too_many_arguments)]
+fn attached_values<'u>(
+    u: &CommandUnit,
+    src: ValueSrc<'u>,
+    argv_index: usize,
+    access: AccessMode,
+    cwds: (&UnitCwdMap<'u>, &UnitCwdMap<'u>),
+    start_cwd: &'u [u8],
+    fixed_cwd: Option<(&'u [u8], &'u [u8], bool)>,
+    seen: &mut AttachedSeen<'u>,
+    sink: &mut KvSink<'_>,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    let bytes = src.bytes();
+    let last = bytes.len().min(ATTACHED_MAX_LETTERS + 1);
+    for start in 2..=last {
+        // the letters before `start` are `bytes[1..start]`
+        if !bytes[start - 1].is_ascii_alphanumeric() {
+            break;
+        }
+        let from = if bytes.get(start) == Some(&b'=') {
+            start + 1
+        } else {
+            start
+        };
+        if from >= bytes.len() {
+            continue;
+        }
+        let val = &bytes[from..];
+        // A value longer than `PATH_MAX` names no file a tool can open
+        // (`ENAMETOOLONG`): not read (M1-59 round 2, finding 6). The
+        // values get shorter as the start moves on.
+        if val.len() > ATTACHED_MAX_VALUE {
+            continue;
+        }
+        let Some((cwd, written_cwd, at_last_known)) =
+            fixed_cwd.or_else(|| word_cwd(u, val, false, cwds, start_cwd))
+        else {
+            return Ok(());
+        };
+        // the key's hashing and the cache's growth, charged first
+        budget.charge((val.len() + cwd.len()) as u64 + 1)?;
+        budget.charge_alloc(std::mem::size_of::<(AttachedKey<'_>, Option<Vec<u8>>)>() + 16)?;
+        let key = (cwd, at_last_known, access, val);
+        if let Some(device) = seen.get(&key) {
+            if let Some(d) = device {
+                budget.charge(d.len() as u64 + 1)?;
+                budget.charge_alloc(d.len())?;
+                let copy = d.clone();
+                push_vec_charged(
+                    sink.value_paths,
+                    (u.index, argv_index, dev::ValueKey::Flag, copy),
+                    budget,
+                )?;
+            }
+            continue;
+        }
+        let value = src.value(from, budget)?;
+        let target = resolve_word_target(
+            &value,
+            cwd,
+            written_cwd,
+            &sink.protected.home,
+            TargetOrigin::Operand {
+                unit: u.index,
+                argv_index,
+            },
+            access,
+            sink.resolver,
+            sink.fs_caps,
+            budget,
+        )?;
+        let device = sink.record_attached(target, at_last_known, u.index, argv_index, budget)?;
+        seen.insert(key, device);
+    }
+    Ok(())
+}
+
+/// An attached value as [`attached_values`] resolves it: the cwd, whether
+/// it is the last known one, the access, and the value's text.
+type AttachedKey<'u> = (&'u [u8], bool, AccessMode, &'u [u8]);
+
+/// The attached values already resolved in a call, with the device path
+/// each gave, if any (`attached_values`).
+type AttachedSeen<'u> = std::collections::HashMap<AttachedKey<'u>, Option<Vec<u8>>>;
 
 /// Where `resolve_kv_hard_deny_aliases` keeps what one value's target gives.
 struct KvSink<'a> {
@@ -2143,6 +2684,91 @@ impl KvSink<'_> {
             push_vec_charged(self.value_targets, target, budget)?;
         }
         Ok(())
+    }
+
+    /// Keeps what one speculative attached value's `target`
+    /// ([`attached_values`]) gives: its hard-deny hits, Store hits and path
+    /// doubts (a process-dependent path, an unlisted name equivalence, a walk
+    /// cap reached), a multiply-linked file, its target for the rules (M1-59
+    /// round 2, finding 5), and its canonical path when it is under `/dev/`
+    /// (for `dev`'s `disk-wipe` check, as a flag's value; also returned, for
+    /// a repeat). At the last known cwd only the hard-deny hits (D-206). The
+    /// value is one reading among several of the word, so a path that does
+    /// not resolve is not a doubt, and only a device path goes to `dev`.
+    fn record_attached(
+        &mut self,
+        target: Target,
+        at_last_known: bool,
+        unit: UnitIndex,
+        argv_index: usize,
+        budget: &mut ComputeBudget,
+    ) -> Result<Option<Vec<u8>>, Exhausted> {
+        let mut device = None;
+        if let TargetResolution::Resolved {
+            canonical,
+            multiply_linked,
+            ..
+        } = &target.resolution
+        {
+            *self.multiply_linked_file |= *multiply_linked && !at_last_known;
+            budget.charge(5)?;
+            if canonical.len() > 5 && canonical[..5].eq_ignore_ascii_case(b"/dev/") {
+                // two copies: the one kept here and the one returned
+                budget.charge(2 * canonical.len() as u64 + 1)?;
+                budget.charge_alloc(2 * canonical.len())?;
+                device = Some(canonical.clone());
+                push_vec_charged(
+                    self.value_paths,
+                    (unit, argv_index, dev::ValueKey::Flag, canonical.clone()),
+                    budget,
+                )?;
+            }
+        }
+        let mut found: Vec<PartResult> = Vec::new();
+        // a hit found before the budget ran out still stands (§8)
+        let checked = push_target_records(
+            &target,
+            self.protected,
+            self.resolver,
+            self.fs_caps,
+            budget,
+            self.aliases,
+            &mut found,
+            false,
+        );
+        let scan = budget.charge(found.len() as u64 + 1);
+        let complete = checked.is_ok() && scan.is_ok();
+        let mut pushed = Ok(());
+        for pr in found {
+            let kept = match &pr.outcome {
+                PartOutcome::HardDenyHit(_) => true,
+                PartOutcome::StoreHit(_)
+                | PartOutcome::Unread(
+                    UnreadReason::WalkCapReached(_)
+                    | UnreadReason::ProcessDependentPath { .. }
+                    | UnreadReason::UnlistedNameEquivalence { .. },
+                ) => !at_last_known && complete,
+                _ => false,
+            };
+            if kept
+                && let Err(err) = push_charged(
+                    self.outcomes,
+                    PartResult {
+                        part: PartId::Operand { unit, argv_index },
+                        outcome: pr.outcome,
+                    },
+                    budget,
+                )
+            {
+                pushed = Err(err);
+            }
+        }
+        checked.and(scan).and(pushed)?;
+        // the value's target, for the rules' path scopes and path globs (§7)
+        if !at_last_known && matches!(target.resolution, TargetResolution::Resolved { .. }) {
+            push_vec_charged(self.value_targets, target, budget)?;
+        }
+        Ok(device)
     }
 }
 

@@ -14,7 +14,18 @@ use crate::policy::model::{
 use crate::policy::v4::lex::fold_command_word;
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
-use crate::policy::v4::paths::recursive::{check_filter_on_root, check_recursive_root_impl};
+use crate::policy::v4::paths::recursive::{
+    check_filter_on_root, check_recursive_root_impl, check_tree_root_impl,
+};
+
+/// The tool a recursive unit names when it reads whole trees rather than
+/// searching them: P3 gives every search a filter dialect, and the tree
+/// readers (`tar`, `zip -r`, `cp -r`, `rsync`, `diff -r`, `git diff
+/// --no-index`) none (M1 gate round 2, Neon findings 1 and 3).
+fn tree_reader_of(e: &ToolEffects) -> Option<&'static str> {
+    (e.reads_recursively && e.filter_dialect.is_none())
+        .then(|| e.tool_name.unwrap_or("tree reader"))
+}
 use crate::policy::v4::paths::resolve::{
     join_bytes, resolve_literal_impl, resolve_word_literal, word_entry_path, word_spelling,
 };
@@ -417,10 +428,11 @@ fn last_known_checks(
     for t in checked {
         match recursive {
             Some(e) => {
-                let rec = check_recursive_root_impl(
+                let rec = check_tree_root_impl(
                     &t,
                     e.links,
                     &e.filters,
+                    tree_reader_of(e),
                     ctx.protected,
                     ctx.resolver,
                     ctx.caps,
@@ -775,10 +787,11 @@ fn exec_unit_sequence(
                     }
                     record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
                     if is_rec_root && let Some(e) = eff {
-                        match check_recursive_root_impl(
+                        match check_tree_root_impl(
                             &target,
                             e.links,
                             &e.filters,
+                            tree_reader_of(e),
                             ctx.protected,
                             ctx.resolver,
                             ctx.caps,
@@ -929,10 +942,11 @@ fn exec_unit_sequence(
                 target.written = written_spelling;
                 record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
                 if is_rec_root && let Some(e) = eff {
-                    match check_recursive_root_impl(
+                    match check_tree_root_impl(
                         &target,
                         e.links,
                         &e.filters,
+                        tree_reader_of(e),
                         ctx.protected,
                         ctx.resolver,
                         ctx.caps,
@@ -1043,10 +1057,11 @@ fn exec_unit_sequence(
                     let mut target = target;
                     target.written = written_spelling;
                     record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
-                    match check_recursive_root_impl(
+                    match check_tree_root_impl(
                         &target,
                         e.links,
                         &e.filters,
+                        tree_reader_of(e),
                         ctx.protected,
                         ctx.resolver,
                         ctx.caps,
@@ -1751,6 +1766,17 @@ pub(crate) fn resolve_command_targets_impl(
 /// path operand may be a source) when the unit is not such a writer or when a
 /// `-t` / `--target-directory` form may name the destination elsewhere; a
 /// short-option cluster containing `t` counts, conservatively.
+/// `--target-directory`, `=`-joined or not, or any abbreviation of it
+/// (`--t`, `--target=dir`: GNU `getopt_long` takes unique prefixes, and
+/// `t` begins no other `mv` option; M1-59 round 2, finding 8).
+fn is_target_directory_long(b: &[u8]) -> bool {
+    let Some(rest) = b.strip_prefix(b"--") else {
+        return false;
+    };
+    let name = rest.split(|&c| c == b'=').next().unwrap_or(rest);
+    !name.is_empty() && b"target-directory".starts_with(name)
+}
+
 fn mv_destination_operand(unit: &CommandUnit, eff: Option<&ToolEffects>) -> Option<usize> {
     let e = eff.filter(|e| e.derived_destinations == DerivedDestinations::WhenSourceIsDir)?;
     let mut options_ended = false;
@@ -1761,7 +1787,7 @@ fn mv_destination_operand(unit: &CommandUnit, eff: Option<&ToolEffects>) -> Opti
         }
         if b == b"--" {
             options_ended = true;
-        } else if b.starts_with(b"--target-directory")
+        } else if is_target_directory_long(b)
             || (b.len() > 1 && b[0] == b'-' && b[1] != b'-' && b.contains(&b't'))
         {
             return None;

@@ -194,12 +194,34 @@ fn home_readonly_guards_redirects_globs_and_wrappers() {
 
 #[test]
 fn home_readonly_forbidden_flags_and_only_never_emit_unread() {
-    // Forbidden flags remove Home eligibility ONLY (never Unread).
+    // Forbidden flags remove Home eligibility. D-231 (M1-59 round 3):
+    // `tree`'s are not inert (`-o` writes a file, `-R` a page in each
+    // folder), so its unit is Unread too: `-o`/`--output` as an effect not
+    // followed, an abbreviation or `-R` as an unlisted option.
+    for (cmd, flag) in [
+        (&["tree", "-o", "out.txt"][..], "-o"),
+        (&["tree", "--output=out.txt"][..], "--output=out.txt"),
+        (&["tree", "--out=out.txt"][..], "--out=out.txt"),
+        (&["tree", "-aR"][..], "-aR"),
+    ] {
+        let e = classify(cmd);
+        assert!(!e.home_readonly_eligible, "{cmd:?}");
+        assert!(e.writes, "{cmd:?}");
+        let tool = "tree".to_string();
+        let flag = flag.to_string();
+        assert!(
+            e.unread
+                == vec![UnreadReason::UnsupportedFlagEffect {
+                    tool: tool.clone(),
+                    flag: flag.clone()
+                }]
+                || e.unread == vec![UnreadReason::UnknownFlag { tool, flag }],
+            "{cmd:?}: {:?}",
+            e.unread
+        );
+    }
+    // The other forbidden flags remove Home eligibility only (never Unread).
     for cmd in [
-        &["tree", "-o", "out.txt"][..],
-        &["tree", "--output=out.txt"][..],
-        &["tree", "--out=out.txt"][..], // 3+ char long abbrev matching `forbidden_flag`
-        &["tree", "-aR"][..],           // short cluster
         &["date", "-s", "now"][..],
         &["date", "--file=/tmp/x"][..],
         &["file", "-Cf", "list"][..],
@@ -773,11 +795,19 @@ fn conditional_runner_git_triggers_and_subcommands() {
     assert!(show.git_selects_by_name);
     assert!(show.unread.is_empty());
 
-    // Global `-C repo` disables Home eligibility but preserves subcommand detection.
+    // Global `-C repo` disables Home eligibility but preserves subcommand
+    // detection; it moves the folder git resolves in, so the unit is Unread
+    // (M1 gate round 2, Neon finding 3).
     let git_c = classify(&["git", "-C", "repo", "status"]);
     assert_eq!(git_c.subcommand, Some("status"));
     assert!(!git_c.home_readonly_eligible);
-    assert!(git_c.unread.is_empty());
+    assert_eq!(
+        git_c.unread,
+        vec![UnreadReason::UnsupportedBaseDirChange {
+            tool: "git".into(),
+            flag: "-C".into()
+        }]
+    );
 
     // `git cat-file`: unknown-tool treatment plus CR-12 name selection.
     let cat_file = classify(&["git", "cat-file", "-p", "HEAD:.env"]);
@@ -1405,18 +1435,38 @@ fn classify_unit_and_git_selection_respect_compute_and_alloc_budgets() {
 fn d156_git_trigger_detection_never_consumes_option_values() {
     // Non-triggering global forms: no word or short-option letter matches `-c`,
     // `--config-env`, or `--exec-path`.
-    for no_trig in [
-        &["git", "-C", "src", "status"][..],
-        &["git", "--git-dir=repo-git", "status"][..],
-        &["git", "--attr-source", "HEAD", "status"][..],
+    // A base-folder option (`-C`, `--git-dir`) is no trigger, but it moves
+    // the folder git resolves in: the unit is Unread for it alone (M1 gate
+    // round 2, Neon finding 3).
+    // M1-59 round 4 audit: `--attr-source` picks the attributes that select
+    // drivers, so it is listed for its arity only: Unread, never a trigger.
+    for (no_trig, base_dir, unsupported) in [
+        (&["git", "-C", "src", "status"][..], Some("-C"), None),
+        (
+            &["git", "--git-dir=repo-git", "status"][..],
+            Some("--git-dir=repo-git"),
+            None,
+        ),
+        (
+            &["git", "--attr-source", "HEAD", "status"][..],
+            None,
+            Some("--attr-source"),
+        ),
     ] {
         let e = classify(no_trig);
         assert_eq!(e.subcommand, Some("status"), "{no_trig:?}");
-        assert!(
-            e.unread.is_empty(),
-            "unexpected trigger on {no_trig:?}: {:?}",
-            e.unread
-        );
+        let want: Vec<UnreadReason> = base_dir
+            .map(|flag| UnreadReason::UnsupportedBaseDirChange {
+                tool: "git".into(),
+                flag: flag.into(),
+            })
+            .into_iter()
+            .chain(unsupported.map(|flag| UnreadReason::UnsupportedFlagEffect {
+                tool: "git".into(),
+                flag: flag.into(),
+            }))
+            .collect();
+        assert_eq!(e.unread, want, "unexpected trigger on {no_trig:?}");
         assert!(!e.home_readonly_eligible, "{no_trig:?}");
         assert!(e.writes, "{no_trig:?}");
     }
@@ -1628,7 +1678,10 @@ fn d156_arities_stay_only_in_frozen_table_and_review3_findings_1_and_2() {
     //    clear, while any trigger word or short-option cluster containing `r`/`R`/`a` fires.
     for cp_no_trig in [
         &["cp", "-t", "archive", "a.txt"][..],
-        &["cp", "-S", ".old", "a.txt", "b.txt"][..],
+        // D-231 (M1-59 rounds 3 and 4): `-S`/`--suffix` are not listed
+        // (BSD `install -S` is a safe copy; a backup suffix writes a name
+        // the line does not hold); `--sparse` takes the next word
+        &["cp", "--sparse", "always", "a.txt", "b.txt"][..],
         &["cp", "--target-directory=dir", "a.txt"][..],
         &["cp", "--", "-R", "a.txt", "b.txt"][..],
     ] {
@@ -1670,9 +1723,19 @@ fn d156_arities_stay_only_in_frozen_table_and_review3_findings_1_and_2() {
     // 3. DerivedDestinationWriter `tar` (Review 3 Finding 1 & D-156):
     //    `tar -s -x -f archive.tar` and every form with `-x`/`--extract`/`--get`
     //    or an `x` letter in a cluster triggers DerivedDestinations.
+    // `-C dir` is no trigger, but it moves the folder tar resolves in: the
+    // unit is Unread for it alone (M1 gate round 2, Neon finding 3).
+    let tar_c = classify(&["tar", "-C", "dir", "-cf", "out.tar", "src"]);
+    assert_eq!(tar_c.derived_destinations, DerivedDestinations::None);
+    assert_eq!(
+        tar_c.unread,
+        vec![UnreadReason::UnsupportedBaseDirChange {
+            tool: "tar".into(),
+            flag: "-C".into()
+        }]
+    );
     for tar_no_trig in [
         &["tar", "-cf", "out.tar", "src"][..],
-        &["tar", "-C", "dir", "-cf", "out.tar", "src"][..],
         &["tar", "cf", "out.tar", "src"][..],
         &["tar", "--file=out.tar", "-c", "src"][..],
         &["tar", "-cf", "out.tar", "--", "-x"][..],

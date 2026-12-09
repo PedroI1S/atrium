@@ -206,6 +206,33 @@ fn mcp_strings_are_read_only_when_path_like() {
     assert_eq!(out.len(), 1);
 }
 
+#[test]
+fn mcp_path_strings_are_writes_and_fetch_paths_reads() {
+    // M1 gate round 2, Neon finding 4: an MCP call may write the paths it is
+    // given, so the write-only hard denies apply; a fetch only reads.
+    let ids = |s: &str, kind: ToolKind| {
+        let mut m = budget();
+        let mut out = vec![];
+        check_path_strings(&[s], kind, &protected(), &mut m, &mut out).unwrap();
+        out.iter()
+            .filter_map(|r| match &r.outcome {
+                PartOutcome::HardDenyHit(h) => Some(h.hard_deny_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // written only: a fetch reads them, an MCP call may write them
+    for s in ["~/.ssh/authorized_keys", "/h/u/.ssh/config"] {
+        assert!(!ids(s, ToolKind::Mcp).is_empty(), "MCP {s} must be denied");
+        assert!(ids(s, ToolKind::Fetch).is_empty(), "fetch {s} only reads");
+    }
+    // denied either way
+    for s in ["~/.npmrc", "/h/u/.local/share/atrium/atrium.db"] {
+        assert!(!ids(s, ToolKind::Fetch).is_empty(), "fetch {s}");
+        assert!(!ids(s, ToolKind::Mcp).is_empty(), "MCP {s}");
+    }
+}
+
 /// Review 3, finding 9: a `Vec`'s slots and a `String`'s buffer are charged
 /// before they are allocated. 100 words need 100 `String` slots (at least
 /// 2,400 bytes) before their buffers, so a 500-byte allocation budget runs
