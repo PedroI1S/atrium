@@ -3729,6 +3729,233 @@ fn shift_subject_path(part: &mut PartId, first: usize) {
     }
 }
 
+/// Most paths tier 0b ([`mcp_derived_paths`]) resolves: the paths `file:`
+/// URIs name and the home folder forms expanded. Each costs about one
+/// `lstat` per level of the folder up to its first missing component, as
+/// a tier 1 value does; past the cap the call has an Unread part, so it
+/// asks (D-225).
+const MCP_DERIVED_MAX: usize = 512;
+/// Linear passes over one tier 0b value, at most: the NUL scan,
+/// [`mcp_unopenable`]'s six, the [`home_var`] head check and
+/// [`tilde_head`]'s two.
+const MCP_DERIVED_VALUE_PASSES: u64 = 10;
+
+/// A value's home folder head, as a server that expands `$HOME` the way a
+/// shell does reads it (M1 gate round 3, finding 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeVar<'a> {
+    /// No `$HOME` or `${HOME}` head. `$HOMEDIR` and `${HOMEDIR}` name
+    /// another variable.
+    No,
+    /// `$HOME` followed by the end or a character that can't continue a
+    /// variable name, or `${HOME}`: the home folder, then `rest`.
+    Expanded { rest: &'a str },
+    /// `${HOME` followed by anything else (`${HOME:-…}`, `${HOME%/}`): a
+    /// form Atrium doesn't expand, so the value is Unread.
+    Unexpandable,
+}
+
+/// [`HomeVar`] of `s`.
+fn home_var(s: &str) -> HomeVar<'_> {
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if let Some(rest) = s.strip_prefix("${HOME") {
+        return match rest.strip_prefix('}') {
+            Some(rest) => HomeVar::Expanded { rest },
+            None if rest.starts_with(name_char) => HomeVar::No,
+            None => HomeVar::Unexpandable,
+        };
+    }
+    match s.strip_prefix("$HOME") {
+        Some(rest) if !rest.starts_with(name_char) => HomeVar::Expanded { rest },
+        _ => HomeVar::No,
+    }
+}
+
+/// `s` starts with `file:` (any case) as a URL parser reads it: after
+/// leading spaces and control characters, with tabs and line breaks
+/// skipped ([`file_url_paths`]'s clean-up). One pass at most.
+fn file_url_head(s: &str) -> bool {
+    let mut chars = s
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'));
+    "file:"
+        .chars()
+        .all(|want| chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&want)))
+}
+
+/// Tier 0b's values, and whether it stopped at `MCP_DERIVED_MAX`.
+#[derive(Default)]
+struct McpDerived {
+    paths: Vec<String>,
+    over_cap: bool,
+}
+
+impl McpDerived {
+    /// Adds `value` unless it names no file a server opens: a NUL, or
+    /// [`mcp_unopenable`] (D-232, measured on the value as opened). A `~`
+    /// prose head is read literally, as `./…`, as tier 1 reads it
+    /// ([`McpCandidate::Literal`]). Past the cap, marks the call over it
+    /// instead. Charged first (§8).
+    fn push(&mut self, value: String, budget: &mut ComputeBudget) -> Result<(), Exhausted> {
+        budget.charge(
+            (value.len().max(1) as u64)
+                .saturating_mul(MCP_DERIVED_VALUE_PASSES)
+                .saturating_add(1),
+        )?;
+        if value.is_empty() || value.contains('\0') || mcp_unopenable(&value) {
+            return Ok(());
+        }
+        if self.paths.len() >= MCP_DERIVED_MAX {
+            self.over_cap = true;
+            return Ok(());
+        }
+        let value = if tilde_head(&value) == TildeHead::Prose {
+            budget.charge_alloc(value.len() + 2)?;
+            format!("./{value}")
+        } else {
+            value
+        };
+        budget.charge_alloc(std::mem::size_of::<String>())?;
+        self.paths.push(value);
+        Ok(())
+    }
+
+    /// Adds `value`'s home folder expansion ([`home_var`]), if it has one.
+    /// A `${HOME…}` form Atrium doesn't expand, or a home folder that isn't
+    /// UTF-8, is recorded in `unread` (the first one is enough to ask).
+    fn push_home_expansion(
+        &mut self,
+        value: &str,
+        home: &[u8],
+        budget: &mut ComputeBudget,
+        unread: &mut Option<Vec<u8>>,
+    ) -> Result<(), Exhausted> {
+        let rest = match home_var(value) {
+            HomeVar::No => return Ok(()),
+            HomeVar::Expanded { rest } => rest,
+            HomeVar::Unexpandable => {
+                if unread.is_none() {
+                    budget.charge_alloc(value.len())?;
+                    *unread = Some(value.as_bytes().to_vec());
+                }
+                return Ok(());
+            }
+        };
+        let Ok(home) = std::str::from_utf8(home) else {
+            if unread.is_none() {
+                budget.charge_alloc(value.len())?;
+                *unread = Some(value.as_bytes().to_vec());
+            }
+            return Ok(());
+        };
+        budget.charge((home.len() + rest.len()) as u64 + 1)?;
+        budget.charge_alloc(home.len() + rest.len())?;
+        self.push(format!("{home}{rest}"), budget)
+    }
+}
+
+/// Tier 0b of an MCP call's values (M1 gate round 3, finding 4): the paths
+/// a server opens once it reads a value as a `file:` URI or expands its
+/// home folder head, which tiers 0 and 1 read only as written.
+/// - A `file:` URI (after [`file_url_paths`]'s trimming): each raw,
+///   percent-decoded and `\`-as-`/` reading, as for Fetch, and a reading's
+///   `$HOME` head expanded. One Atrium can't decode is Unread
+///   (`UnresolvablePath`), its raw spelling still checked.
+/// - `$HOME…` and `${HOME}…` ([`home_var`]), with or without a space: the
+///   home folder joined to the rest. P2 reads `$` literally, and `dev`
+///   skipped a value with a space and never follows links. `${HOME…}`
+///   forms Atrium doesn't expand are Unread.
+/// - `~/…` with a space, a tier 1 path ([`mcp_candidate`]): moved here, so
+///   `dev` checks it too and it comes before tier 1's other values.
+///
+/// Text (a NUL or a line break) is not a home folder form (review 2,
+/// finding 5); a `file:` URI drops its tabs and line breaks as a URL
+/// parser does. Each distinct value is read once, and values past
+/// `MCP_DERIVED_MAX` paths make the call Unread. Charged first (§8).
+fn mcp_derived_paths<'s>(
+    strings: &[&'s str],
+    home: &[u8],
+    budget: &mut ComputeBudget,
+    tier1_seen: &mut HashSet<&'s str>,
+    parts: &mut Vec<PartResult>,
+) -> McpDerived {
+    let mut out = McpDerived::default();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut unread: Option<Vec<u8>> = None;
+    let mut step = |s: &'s str,
+                    out: &mut McpDerived,
+                    seen: &mut HashSet<&'s str>,
+                    unread: &mut Option<Vec<u8>>,
+                    budget: &mut ComputeBudget|
+     -> Result<(), Exhausted> {
+        // the head checks and the text scan
+        budget.charge((s.len() as u64).saturating_mul(3).saturating_add(1))?;
+        let file_url = file_url_head(s);
+        if !file_url && s.contains(['\0', '\n', '\r']) {
+            return Ok(());
+        }
+        let tilde = !file_url && s.starts_with("~/") && s.contains(char::is_whitespace);
+        if !file_url && !tilde && home_var(s) == HomeVar::No {
+            return Ok(());
+        }
+        // the set's hash and comparison, and its slot, charged first
+        budget.charge(s.len() as u64 + 1)?;
+        budget.charge_alloc(std::mem::size_of::<&str>() + std::mem::size_of::<u64>())?;
+        if !seen.insert(s) {
+            return Ok(());
+        }
+        if out.paths.len() >= MCP_DERIVED_MAX {
+            out.over_cap = true;
+            return Ok(());
+        }
+        if file_url {
+            if let Some(f) = file_url_paths(s, budget)? {
+                if let Some(raw) = f.undecodable
+                    && unread.is_none()
+                {
+                    *unread = Some(raw);
+                }
+                for p in f.paths {
+                    out.push_home_expansion(&p, home, budget, unread)?;
+                    out.push(p, budget)?;
+                }
+            }
+        } else if tilde {
+            budget.charge((s.len() as u64).saturating_mul(MCP_CANDIDATE_PASSES))?;
+            if mcp_candidate(s) == McpCandidate::Path {
+                budget.charge(s.len() as u64 + 1)?;
+                budget.charge_alloc(
+                    s.len() + std::mem::size_of::<&str>() + std::mem::size_of::<u64>(),
+                )?;
+                tier1_seen.insert(s);
+                out.push(s.to_owned(), budget)?;
+            }
+        } else {
+            out.push_home_expansion(s, home, budget, unread)?;
+        }
+        Ok(())
+    };
+    for &s in strings {
+        if budget.is_exhausted() || out.over_cap {
+            break;
+        }
+        if let Err(e) = step(s, &mut out, &mut seen, &mut unread, budget) {
+            record_exhausted(parts, PartId::WholeCall, e.reason);
+            break;
+        }
+    }
+    if let Some(raw) = unread {
+        // a path a server would open that Atrium can't read is Unread
+        // (D-225: it asks in every setting)
+        parts.push(PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath { path: raw }),
+        });
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // 4. `ToolSubject::Mcp`
 // ---------------------------------------------------------------------------
@@ -3763,6 +3990,9 @@ fn evaluate_mcp(
         // file-system caps, and an earlier tier's verdict always stands:
         // - tier 0: `dev`'s `path_like` values, `883f5da`'s exact candidate
         //   set in its order, then `dev`'s best-effort pass on them;
+        // - tier 0b: the paths `file:` URIs name and the `$HOME`, `${HOME}`
+        //   and `~/` forms (M1 gate round 3, finding 4), at most
+        //   `MCP_DERIVED_MAX`, then `dev`'s pass on them;
         // - tier 1: the other path-shaped values (a path may contain spaces;
         //   M1 gate round 2, finding 4), at most `MCP_SHAPED_MAX`;
         // - tier 2: bare names (M1-60 round 2, finding 2), at most
@@ -3816,9 +4046,52 @@ fn evaluate_mcp(
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
         }
 
+        // Tier 0b, after tier 0's checks so it never takes their budget:
+        // the paths `file:` URIs name and the home folder forms expanded
+        // (M1 gate round 3, finding 4), resolved by P2 and then checked by
+        // `dev`, which reads them whatever their spaces.
+        let mut seen: HashSet<&str> = HashSet::new();
+        let derived = if budget.is_exhausted() {
+            McpDerived::default()
+        } else {
+            mcp_derived_paths(
+                &strings,
+                &protected.home,
+                budget,
+                &mut seen,
+                &mut outcome.parts,
+            )
+        };
+        resolve_mcp_tier_into(
+            &derived.paths,
+            tier0.len(),
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+            outcome,
+            &mut targets,
+        );
+        if !budget.is_exhausted() && !derived.paths.is_empty() {
+            let values: Result<Vec<&str>, Exhausted> = budget
+                .charge_alloc(derived.paths.len() * std::mem::size_of::<&str>())
+                .map(|()| derived.paths.iter().map(String::as_str).collect());
+            if let Err(e) = values.and_then(|values| {
+                dev::check_path_values(
+                    &values,
+                    input.check.kind,
+                    protected,
+                    budget,
+                    &mut outcome.parts,
+                )
+            }) {
+                record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+            }
+        }
+        let tier1_first = tier0.len() + derived.paths.len();
+
         // Tiers 1 and 2: each distinct value once (M1-60 round 3,
         // finding 1); the bare names' copies and lookups come after tier 1.
-        let mut seen: HashSet<&str> = HashSet::new();
         let mut paths: Vec<String> = Vec::new();
         let mut bare: Vec<&str> = Vec::new();
         let mut shaped_over_cap = false;
@@ -3877,7 +4150,7 @@ fn evaluate_mcp(
         }
         resolve_mcp_tier_into(
             &paths,
-            tier0.len(),
+            tier1_first,
             protected,
             resolver,
             fs_caps,
@@ -3920,7 +4193,7 @@ fn evaluate_mcp(
         }
         resolve_mcp_tier_into(
             &names,
-            tier0.len() + paths.len(),
+            tier1_first + paths.len(),
             protected,
             resolver,
             fs_caps,
@@ -3928,7 +4201,7 @@ fn evaluate_mcp(
             outcome,
             &mut targets,
         );
-        if shaped_over_cap || over_cap {
+        if derived.over_cap || shaped_over_cap || over_cap {
             // more values than Atrium reads: the call asks (D-225)
             outcome.parts.push(PartResult {
                 part: PartId::WholeCall,
