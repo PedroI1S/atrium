@@ -1535,3 +1535,19 @@ Pedro's sign-off needs a gate review of the code he would merge to `main`, so it
 M2 stage 1's contract code (stubs, `#[ignore = "M2S1-xx"]`, new types; not frozen, D-222) is on `dev` but is not M1. Reviewers check only that it leaves M1's behaviour unchanged.
 
 This is not the gate. Pedro's runs on macOS, his D-013 confirmations and his sign-off stay his. Findings go to rework under D-120.
+
+## D-229 — 2026-12-09 — orchestrator (under D-226): M1 gate round 2 rework in three tasks; M3's argv residual is deferred
+**Decided by the orchestrator under D-226.** Round 2 of the M1 gate review (D-228) found the following:
+- **Astra** (`reviews/M1-gate-r2-astra.md`): pass with conditions; 1 minor finding; M3 and M6 partially fixed.
+- **Neon** (`reviews/M1-gate-r2-neon.md`): **fail**. It found 4 new blockers (Allow on credentials, `atrium-self` and devices), 4 majors, 2 minors and 1 nit. Every round 1 code finding is fixed.
+
+**Rework, under D-120**, in three tasks with disjoint paths, all running in parallel:
+- **M1-59-gate-r2-policy-tools** (Opus; Neon findings 1, 2, 3 and 6): the tool model, P2, `dev`.
+- **M1-60-gate-r2-policy-rules** (Opus; Neon findings 4, 5, 7, 8 and 11): `evaluate.rs` apart from the key/value aliases, `rules.rs`, the rule form, the Security text.
+- **M1-61-gate-r2-daemon-adapters** (Sonnet; Neon findings 9 and 10, Astra finding 1).
+
+Neon reviews M1-59 and M1-60; Codex Sol reviews M1-61. After the three merge, Neon and Astra re-review the gate.
+
+**M3's residual is deferred (exception to D-120).** Codex MCP server *arguments* still reach argv; environment values no longer do. M1 passes no MCP servers (`sessions.rs`: `mcp_servers: Vec::new()`), so the residual is unreachable in M1. It must be resolved before any milestone lets a user or a workspace configure MCP servers for Codex: a secret-safe channel for arguments, or a refusal of arguments with a visible reason. Pedro may overrule this at the gate.
+
+**M6's missing §14 rows** (keystroke→paint p95, first launch after reboot) are measurements on Pedro's macOS. They stay a gate item for Pedro (D-200).
