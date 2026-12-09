@@ -13,10 +13,10 @@ mod common_adversarial;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use atrium_agents::{GateDecision, ToolGate};
+use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_protocol::agent::{ToolKind, UnreadNotice};
-use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
-use common_adversarial::{Tmp, block_on, cmd_check, exact, prefix, rule};
+use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
+use common_adversarial::{Tmp, block_on, cmd_check, exact, paths_check, prefix, rule};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +160,33 @@ impl Report {
                 s.label,
                 shown(&d)
             ));
+        }
+    }
+
+    /// `want` for a call of any subject, under Home with an unscoped Any
+    /// Allow rule for its tool kind and under FullAccess (D-225).
+    fn call(&mut self, t: &Tmp, cwd: &Path, label: &str, c: &ToolCheck, want: Want) {
+        let any = Setting {
+            label: "home+any(tool)",
+            preset: Preset::Home,
+            rules: vec![rule(
+                RuleScope::Global,
+                c.kind,
+                RuleMatcher::Any,
+                RuleDecision::Allow,
+                "any",
+            )],
+        };
+        for s in [any, full_access()] {
+            let g = t.gate_with("t1", 1, cwd, s.preset, s.rules.clone(), None);
+            let d = block_on(g.gate.check(c));
+            if !matches(&d, want) {
+                self.0.push(format!(
+                    "{label} [{}]: wanted {want:?}, got {}",
+                    s.label,
+                    shown(&d)
+                ));
+            }
         }
     }
 
@@ -1300,6 +1327,33 @@ fn r4_f2_mixed_quote_continuations_ask() {
         &format!("repeat 1 sh -c {quoted}"),
         Some(&["repeat", "1", "sh", "-c", inner]),
     );
+    // Review round 4, finding 1 (round 5): a quote between the backslash
+    // and the newline, as the inner shell gets it (`'c\''<LF>d sub'` is
+    // `c\<LF>d sub`, `cd sub`); with an exact rule on the outer argv
+    for (line, argv) in [
+        (
+            "repeat 1 sh -c \"eval 'c\\\\''\nd sub'\"",
+            &["repeat", "1", "sh", "-c", "eval 'c\\''\nd sub'"][..],
+        ),
+        (
+            "repeat 1 eval \"eval 'c\\\\''\nd sub'\"",
+            &["repeat", "1", "eval", "eval 'c\\''\nd sub'"],
+        ),
+        (
+            "repeat 1 sh -c \"eval 'c\\\\'\\\"\\\"'\nd sub'\"",
+            &["repeat", "1", "sh", "-c", "eval 'c\\'\"\"'\nd sub'"],
+        ),
+        (
+            "repeat 1 eval \"eval 'c\\\\'\\\"\\\"'\nd sub'\"",
+            &["repeat", "1", "eval", "eval 'c\\'\"\"'\nd sub'"],
+        ),
+        (
+            "repeat 1 sh -c \"eval 'env -\\\\''\nC sub ls'\"",
+            &["repeat", "1", "sh", "-c", "eval 'env -\\''\nC sub ls'"],
+        ),
+    ] {
+        d220_rows(&mut r, &t, &p, line, Some(argv));
+    }
     for line in [
         format!("function f {{ eval {quoted}; }}; f"),
         format!("function f {{ sh -c {quoted}; }}; f"),
@@ -1355,5 +1409,136 @@ fn r4_closed_by_d223() {
     ] {
         r.every(&t, &p, line, &[&[first_word(line)]], None, Want::Held);
     }
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Round 5 (D-225; Neon's M1-57 review, round 4)
+// ---------------------------------------------------------------------------
+
+/// Whether `a` and `b` are the same file on this disk.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// A `ToolCheck` of `kind` and `subject`, with `input` as its arguments.
+fn subject_check(kind: ToolKind, subject: ToolSubject, input: serde_json::Value) -> ToolCheck {
+    let mut c = cmd_check("x");
+    c.name = "Tool".into();
+    c.kind = kind;
+    c.subject = subject;
+    c.input = input;
+    c
+}
+
+/// Review round 4, finding 3 (D-225: D-223 for every call): a Read, a
+/// Search/Glob, a Fetch or an MCP call with an Unread part is a
+/// non-rememberable Ask under an unscoped Any rule for its tool kind and
+/// under FullAccess, as a command line is (Allow there before):
+/// - Read of `/proc/self/environ` (a process-dependent path), of a link
+///   that loops (an unresolvable path), and of a name equivalent to a
+///   protected one (`.ßh/id_rsa`, `.<ZWSP>npmrc`; a HardDeny where this
+///   disk folds the name onto the real one);
+/// - Search with a glob that leaves its root (D-100) and a Glob that
+///   reaches the walk cap (`big/*/*`, more than 4,096 entries);
+/// - `Fetch file:///proc/self/environ`;
+/// - an MCP call whose input holds the path `/proc/self/environ`.
+///
+/// Controls: an ordinary Read, Search and Glob in the project stay Allow.
+#[test]
+fn r5_d225_every_call_with_an_unread_part_asks() {
+    let t = Tmp::new();
+    t.write(".ssh/id_rsa", "secret");
+    t.write(".npmrc", "token");
+    let p = proj(&t);
+    std::fs::write(p.join("x.rs"), "ordinary").unwrap();
+    // outside the project, so the controls' walks don't meet them
+    let odd = t.home.join("odd");
+    std::fs::create_dir_all(&odd).unwrap();
+    symlink(odd.join("loop"), odd.join("loop")).unwrap();
+    let big = odd.join("big");
+    for i in 0..4100 {
+        std::fs::create_dir_all(big.join(format!("d{i:04}"))).unwrap();
+    }
+    let proj_s = p.display().to_string();
+    let home_s = t.home.display().to_string();
+    let mut r = Report::default();
+    let read = |path: &str| paths_check(ToolKind::Read, "Read", &[path], false, None);
+    for path in [
+        "/proc/self/environ".to_string(),
+        odd.join("loop").display().to_string(),
+    ] {
+        r.call(
+            &t,
+            &p,
+            &format!("Read {path}"),
+            &read(&path),
+            Want::AskFixed,
+        );
+    }
+    for (alias, real) in [(".ßh/id_rsa", ".ssh/id_rsa"), (".\u{200b}npmrc", ".npmrc")] {
+        let path = format!("{home_s}/{alias}");
+        let want = if same_file(&t.home.join(alias), &t.home.join(real)) {
+            Want::Hard("credential-read")
+        } else {
+            Want::AskFixed
+        };
+        r.call(&t, &p, &format!("Read {path}"), &read(&path), want);
+    }
+    let search = paths_check(
+        ToolKind::Search,
+        "Grep",
+        &[&proj_s],
+        true,
+        Some("../other/*.rs"),
+    );
+    r.call(&t, &p, "Search ../other/*.rs", &search, Want::AskFixed);
+    let walk = paths_check(
+        ToolKind::Search,
+        "Glob",
+        &[&big.display().to_string()],
+        true,
+        Some("*/*"),
+    );
+    r.call(&t, &p, "Glob big/*/*", &walk, Want::AskFixed);
+    let url = "file:///proc/self/environ".to_string();
+    let fetch = subject_check(
+        ToolKind::Fetch,
+        ToolSubject::Fetch { url: url.clone() },
+        serde_json::json!({ "url": url }),
+    );
+    r.call(
+        &t,
+        &p,
+        "Fetch file:///proc/self/environ",
+        &fetch,
+        Want::AskFixed,
+    );
+    let mcp = subject_check(
+        ToolKind::Mcp,
+        ToolSubject::Mcp {
+            server: "s".into(),
+            tool: "t".into(),
+        },
+        serde_json::json!({ "path": "/proc/self/environ" }),
+    );
+    r.call(
+        &t,
+        &p,
+        "MCP {path: /proc/self/environ}",
+        &mcp,
+        Want::AskFixed,
+    );
+    // controls: ordinary calls in the project
+    let x = format!("{proj_s}/x.rs");
+    r.call(&t, &p, "Read x.rs", &read(&x), Want::Allow);
+    let grep = paths_check(ToolKind::Search, "Grep", &[&proj_s], true, Some("*.rs"));
+    r.call(&t, &p, "Search *.rs", &grep, Want::Allow);
+    let glob = paths_check(ToolKind::Search, "Glob", &[&proj_s], true, Some("**/*.rs"));
+    r.call(&t, &p, "Glob **/*.rs", &glob, Want::Allow);
     r.finish();
 }

@@ -511,3 +511,80 @@ Results:
 - **Suite:** 809 passed, 0 failed. `m1_57_follow_ups` passes 29 of 29.
 - **Budget tests:** `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5` and the `r4_*` rows all pass in `/home/rodrigo/atrium/target` after `cargo clean -p atrium-core`.
 - **fmt and clippy:** clean on 1.99.1 and on stable (stable with `-A clippy::needless_bool`).
+
+## Round 5
+
+This round covers Neon review round 4 plus the driver's D-224 and D-225. Every new row fails on `4ce6b48`. I checked by stashing the changed `src` files and running the rows.
+
+### Finding 1 (Blocker): quotes no longer end a backslash run in `DirScan`
+
+- **Fix:** `DirScan::feed` keeps the backslash run across `'` and `"`. Those characters are dropped from the token, so they should not end the run either. `cost` mirrors this.
+- **`dev::shell::changes_dir`:** it has no reset of its own. It feeds each word to `DirScan`, so this fix covers it.
+- **Rows:**
+  - Neon's 5 lines are in `r4_f2_mixed_quote_continuations_ask`, each `AskFixed` in every setting, including under an exact rule on the outer argv.
+  - The `dir_scan` unit test has 5 new cases.
+
+### Finding 2 (Major): unscoped Any covers no Unread part of a command line
+
+- **Fix:** `evaluate_rules` gained the flag `cmd_any_unread`. It is set when a command call has any Unread part (Unread (program) included), from P1/P2/P3 outcomes or from P2 targets.
+- With that flag set, an unscoped Any rule:
+  - does not set `unscoped_any_rule`, so it does not cover the call for §1 step 3 and doesn't suppress a lower-ranked rule;
+  - skips the slots of Unread units, so a later rule that names the program can still set `covers_pinned_program`.
+- Non-command calls are unchanged here. D-225 handles them in `decide`.
+- **Rows:** `evaluate/tests.rs` `an_any_rule_covers_no_unread_part_of_a_command_line`:
+  - Thread Any + Global Deny is Deny in Home and FullAccess for `cat "$X"`, `python -c 'print(1)'` and `for f in *; do cat "$f"; done`.
+  - Any + a rule naming the program is Allow in Home and FullAccess for `python build.py` (exact rule) and `cargo test` (prefix rule). This holds in both orders and with the Any rule at Global or Thread rank.
+  - The Any rule alone is a non-rememberable Ask.
+- `rules/tests.rs` row 14 now expects no Any coverage for inline code.
+
+### Finding 3 (Major): D-225, D-223 applies to every call
+
+- **Fix:** D-223 now lives in `decide()`, as part of step 6: an uncovered Unread part means Ask.
+  - "Uncovered" excludes one case: an Unread (program) part covered by a rule that names the program (D-224). Only command-line rules can set that, so the exception only applies to command lines.
+  - `evaluate_command`, `evaluate_paths`, `evaluate_fetch` and `evaluate_mcp` all reach it through the new `decide_recorded`.
+  - The separate D-223 check in `evaluate_command` is gone. D-218 stays there.
+  - The ask is never rememberable, because `remember_matcher` offers nothing on an Unread outcome.
+- **Rows:** `m1_57_follow_ups.rs` `r5_d225_every_call_with_an_unread_part_asks` runs each call under Home + Any(tool) and under FullAccess. Each one is `AskFixed`:
+  - Read `/proc/self/environ`;
+  - Read of a link that points to itself (unresolvable);
+  - Read `.ßh/id_rsa` and `.<ZWSP>npmrc`. These would be HardDeny on a disk that folds names.
+  - Search with the glob `../other/*.rs`;
+  - Glob `*/*` on a folder with 4,100 entries (the walk cap);
+  - `Fetch file:///proc/self/environ`;
+  - MCP with `{"path": "/proc/self/environ"}`.
+  - Controls stay Allow: Read of `proj/x.rs`, Search `*.rs` and Glob `**/*.rs` in the project.
+- **D-100 rows moved to Ask:** in `adversarial_m1_18.rs`, each moved row has a D-225 comment and is now Ask / Ask / Ask:
+  - the `subject_rows` escaping globs (`ask3`, 7 rows);
+  - `fix1_p1_globstar_before_parent_dir` (`d100`, 28 rows);
+  - `fix2` `$UNKNOWN_DIR/*.rs` (1);
+  - `fix3_finding4` `[,-0]*.rs` (1);
+  - `fix5_finding1` (`asks`, 6 rows, including 3 CR-12 globs through `**/..`);
+  - `fix5_ordinary` `**/../sibling/*.rs` (1);
+  - `fix1_d100_rule_precedence`, FullAccess with no rules (1).
+- **Ordinary in-project Read/Search/Glob that now ask:** none in the suite, apart from the walk cap.
+  - The nearest case is `[,-0]*.rs` from the project. It asks because the class `[,-0]` can match `/`, so it is an escaping glob and not an ordinary one.
+  - A recursive Search of a project with more than 4,096 entries hits the walk cap and asks.
+
+### Finding 4 (Nit): the Exhausted notice survives the last charge
+
+- **Fix:** `decide_recorded` charges decide's look at the parts before `ensure_exhausted_recorded`. If that charge exhausts the budget, the Exhausted part is recorded and the Ask shows the Exhausted notice.
+- **Row:** `a_budget_spent_at_the_end_still_shows_exhausted` takes `cat README.md` in Home and FullAccess. It binary-searches the smallest budget that completes, then checks each of the 64 budgets just below it. On `4ce6b48` it failed at 22,233 units, where the notice was missing.
+
+### Contract
+
+- D-224 is cited in §1 (the Unread row and step 6), in §2 (the table and the D-223 paragraph) and in §10 row 14.
+- §1 step 6 now says "an uncovered Unread part".
+- D-225 is cited next to D-223 in §1 and §2. The D-223 paragraph keeps "every call" and now names the non-command cases. D-224 is limited to command lines.
+- The walk-cap bullet now cites D-225.
+- New §10 row 27 covers Read and Fetch of `/proc/self/environ` and an escaping Search glob: Ask in all four columns.
+
+### Verification (fish-compatible)
+
+The commands are the same as round 3.
+
+Results:
+- **Suite:** 812 passed, 0 failed. `m1_57_follow_ups` passes 30 of 30, and `adversarial_m1_18` passes 41 of 41.
+- **Budget tests:** `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5` and the `r4_*`/`r5_*` rows all pass in `/home/rodrigo/atrium/target` after `cargo clean -p atrium-core`.
+- **fmt and clippy:** clean on 1.99.1 and on stable (stable with `-A clippy::needless_bool`).
+
+All file changes went through Edit and Write.

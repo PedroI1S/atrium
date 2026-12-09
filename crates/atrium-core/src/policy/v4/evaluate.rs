@@ -79,8 +79,11 @@ pub(crate) fn run_best_effort(
 /// 3. Winning Deny rule → `Deny`;
 /// 4. Multiply-linked regular file → `Ask`;
 /// 5. Any `Exhausted` part → `Ask`;
-/// 6. Every part authorized by §2's table under `preset` and covering rules →
+/// 6. Any uncovered `Unread` part → `Ask` (D-223, D-224, D-225); otherwise
+///    every part authorized by §2's table under `preset` and covering rules →
 ///    `Allow`, otherwise `Ask`.
+///
+/// Its look at the parts is charged by [`decide_recorded`] (§8).
 ///
 /// **Owned by:** P5 · **Contract:** §1, §2.
 pub(crate) fn decide(
@@ -140,6 +143,23 @@ pub(crate) fn decide(
         return PolicyVerdict::Ask;
     }
 
+    // D-223, D-225 (rev 4 §2, "An Unread line always asks"): a call of any
+    // subject with an Unread part is at least a non-rememberable Ask in
+    // every setting, unscoped Any and FullAccess included (`remember_matcher`
+    // offers nothing on an Unread outcome). The one Unread part that doesn't
+    // count is a command line's Unread (program) that a prefix or exact rule
+    // naming that program covers (§7, D-224). One place for every subject:
+    // `evaluate_command`, `evaluate_paths`, `evaluate_fetch`, `evaluate_mcp`.
+    if outcome.parts.iter().any(|p| match &p.outcome {
+        PartOutcome::Unread(UnreadReason::Program { .. }) => {
+            !part_names_program(&p.part, rule_coverage)
+        }
+        PartOutcome::Unread(_) => true,
+        _ => false,
+    }) {
+        return PolicyVerdict::Ask;
+    }
+
     // Step 6: §2 authorization table.
     let all_slots_ruled = !rule_coverage.per_unit.is_empty()
         && rule_coverage
@@ -155,15 +175,16 @@ pub(crate) fn decide(
         })
     };
 
-    // Unscoped Any Allow rule authorizes Clear, StoreHit, and Unread in every preset.
+    // Unscoped Any Allow rule authorizes Clear and StoreHit in every preset
+    // (Unread asked above, D-223).
     if let Some(rule_id) = &rule_coverage.unscoped_any_rule {
         return PolicyVerdict::Allow {
             rule: Some(rule_id.clone()),
         };
     }
 
-    // FullAccess authorizes Clear, StoreHit, and Unread (after HardDeny, Deny,
-    // multiply-linked, and Exhausted above).
+    // FullAccess authorizes Clear and StoreHit (after HardDeny, Deny,
+    // multiply-linked, Exhausted and Unread above).
     if preset == Preset::FullAccess {
         let rule = if all_slots_ruled && all_parts_rule_authorized(outcome, rule_coverage) {
             first_allow_rule()
@@ -225,6 +246,23 @@ pub(crate) fn decide(
         }
         Preset::FullAccess => PolicyVerdict::Allow { rule: None },
     }
+}
+
+/// `decide` at the end of a call's evaluation, for every subject: its look
+/// at the parts is charged first (§8; one more for the part
+/// `ensure_exhausted_recorded` may add), and before the exhaustion is
+/// recorded, so a budget spent there still shows the Exhausted notice (§9;
+/// M1-57 round 5, review round 4, finding 4).
+fn decide_recorded(
+    outcome: &mut CallOutcome,
+    rule_coverage: &RuleCoverage,
+    preset: Preset,
+    home_readonly_all: bool,
+    budget: &mut ComputeBudget,
+) -> PolicyVerdict {
+    let _ = budget.charge(outcome.parts.len() as u64 + 1);
+    ensure_exhausted_recorded(budget, &mut outcome.parts);
+    decide(outcome, rule_coverage, preset, home_readonly_all)
 }
 
 fn part_slot_index(part: &PartId, slot_count: usize) -> Option<usize> {
@@ -927,31 +965,22 @@ fn evaluate_command(
         &mut outcome.parts,
     );
 
-    ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let mut verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
-    // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part, wherever it came from (P1, P2, P3 or `dev`'s pass), is treated
-    // as D-218 treats a directory change. The one Unread part that doesn't
-    // count is an Unread (program) that a prefix or exact rule naming that
-    // program covers (§7): the user's own rule for that program's contents
-    // (an Any rule or FullAccess is not). Charged first (§8).
-    let unread = budget.charge(outcome.parts.len() as u64 + 1).is_err()
-        || outcome.parts.iter().any(|p| match &p.outcome {
-            PartOutcome::Unread(UnreadReason::Program { .. }) => {
-                !part_names_program(&p.part, &rule_coverage)
-            }
-            PartOutcome::Unread(_) => true,
-            _ => false,
-        });
-    // D-218, D-223: after the hard-deny checks, a call that changes
-    // directory or has an Unread part is at least Ask in every setting; no
-    // rule covers it (an Allow becomes Ask; a Deny stays), and the ask is
-    // not rememberable
-    let always_asks = changes_dir || unread;
-    if always_asks && matches!(verdict, PolicyVerdict::Allow { .. }) {
+    // D-223, D-224, D-225 (an uncovered Unread part asks) are `decide`'s,
+    // for every subject
+    let mut verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        home_readonly_all,
+        budget,
+    );
+    // D-218: after the hard-deny checks, a call that changes directory is
+    // at least Ask in every setting; no rule covers it (an Allow becomes
+    // Ask; a Deny stays), and the ask is not rememberable
+    if changes_dir && matches!(verdict, PolicyVerdict::Allow { .. }) {
         verdict = PolicyVerdict::Ask;
     }
-    let remember = if verdict == PolicyVerdict::Ask && !always_asks {
+    let remember = if verdict == PolicyVerdict::Ask && !changes_dir {
         let rule_ctx = RuleEvalContext {
             check: input.check,
             preset: input.preset,
@@ -2422,8 +2451,13 @@ fn evaluate_paths(
         _ => false,
     };
 
-    ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
+    let verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        home_readonly_all,
+        budget,
+    );
     let remember = if verdict == PolicyVerdict::Ask {
         let rule_ctx = RuleEvalContext {
             check: input.check,
@@ -2621,8 +2655,7 @@ fn evaluate_fetch(
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
-    ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let verdict = decide(outcome, &rule_coverage, input.preset, false);
+    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, false, budget);
     CallEvaluation {
         verdict,
         outcome: std::mem::take(outcome),
@@ -2756,8 +2789,7 @@ fn evaluate_mcp(
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
-    ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let verdict = decide(outcome, &rule_coverage, input.preset, false);
+    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, false, budget);
     CallEvaluation {
         verdict,
         outcome: std::mem::take(outcome),

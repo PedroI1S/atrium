@@ -234,7 +234,14 @@ impl DirScan {
                 return;
             }
             let run = bs_run;
-            bs_run = if ch == '\\' { run + 1 } else { 0 };
+            // a quote character is dropped, so it doesn't end a run either:
+            // `'c\''<LF>d'` is `c\<LF>d` to a nested shell (round 5, review
+            // round 4, finding 1)
+            bs_run = match ch {
+                '\\' => run + 1,
+                '\'' | '"' => run,
+                _ => 0,
+            };
             match ch {
                 '\'' | '"' | '\\' => {}
                 '\n' if run > 0 => self.branch(),
@@ -270,7 +277,12 @@ impl DirScan {
                 live = 1;
             }
             cost += live;
-            run = if b == b'\\' { run + 1 } else { 0 };
+            // as `feed` reads a run: quote characters don't end it
+            run = match b {
+                b'\\' => run + 1,
+                b'\'' | b'"' => run,
+                _ => 0,
+            };
         }
         cost
     }
@@ -340,6 +352,13 @@ mod tests {
             "echo x\\\\\\\\\nc\\\\\\\\\nd sub",
             // and a join after a split after a join
             "p\\\nu\\\nx\\\nc\\\nd sub",
+            // review round 4, finding 1: a quote between the backslash and
+            // the newline (`'c\''<LF>d sub'` is `c\<LF>d sub`)
+            "eval 'c\\''\nd sub'",
+            "eval 'c\\'\"\"'\nd sub'",
+            "eval 'env -\\''\nC sub ls'",
+            "repeat 1 sh -c \"eval 'c\\\\''\nd sub'\"",
+            "repeat 1 eval \"eval 'c\\\\'\\\"\\\"'\nd sub'\"",
         ] {
             assert!(changes_dir(t), "{t:?}");
         }
