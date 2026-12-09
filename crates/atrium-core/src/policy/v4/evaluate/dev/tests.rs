@@ -1270,3 +1270,30 @@ fn m1_52_r20_eff_marks_allocate_exactly_what_they_charge() {
             <= alloc0 - m.remaining_alloc_bytes()
     );
 }
+
+/// M1-57 round 2 (review round 1, finding 5; D-208, §8): on an `&&` chain
+/// of `cd a` the candidates stay one folder and the pool of folders seen
+/// grows by one per command; reading that pool again on every command (as
+/// `9b7f0f3` deduplicated it) made the chain cubic. Each path here is
+/// longer than the last (`/h/u/a/a/…`), so reading each once is quadratic:
+/// twice the repetitions may cost at most 4.6 times as much. Measured
+/// (`cd a && cat x && `, 120 then 240): 5.10M then 27.7M units on
+/// `9b7f0f3` (5.4 times), 1.41M then 3.79M now (2.7 times).
+#[test]
+fn m1_57_r2_an_and_chain_reads_its_pool_once() {
+    let cost = |line: &str| {
+        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+        let u0 = m.remaining_units();
+        let (_, exhausted) = hits_with(line, &mut m);
+        assert!(!exhausted);
+        u0 - m.remaining_units()
+    };
+    for unit in ["cd a && cat x && ", "cd a && "] {
+        let n = cost(&format!("{}true", unit.repeat(120)));
+        let two_n = cost(&format!("{}true", unit.repeat(240)));
+        assert!(
+            two_n * 10 <= n * 46,
+            "{unit:?}: {n} for 120, {two_n} for 240"
+        );
+    }
+}

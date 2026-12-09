@@ -131,6 +131,10 @@ const DEV_ASK: [&str; 4] = ["Ask", "Ask", "Allow", "Allow"];
 const ALLOW4: [&str; 4] = ["Allow", "Allow", "Allow", "Allow"];
 /// D-218 (rev 4 §2, "A directory change always asks"): Ask in every setting.
 const ASK4: [&str; 4] = ["Ask", "Ask", "Ask", "Ask"];
+/// D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+/// part asks in every setting (`DEV_ASK` or `ASKS_HOME…` before: Allow
+/// under `Any` and FullAccess).
+const D223: [&str; 4] = ["Ask", "Ask", "Ask", "Ask"];
 /// CR-12: Home asks; a remembered rule (the `cat` prefix, `Any`) and
 /// FullAccess allow.
 const ASKS_HOME: [&str; 4] = ["Ask", "Allow", "Allow", "Allow"];
@@ -214,8 +218,13 @@ pub fn engine_rows() -> Vec<Row> {
         v.push(row("CR-12", format!("cat {p}"), ASKS_HOME));
     }
     // Contract §3 / §10 row 10: unquoted non-ASCII (`ſ` U+017F) is Unread -> Ask
-    // in Home and under prefix rules, Allow under Any and FullAccess.
-    v.push(row("CR-12", "cat ~/.zſh_history", DEV_ASK));
+    // in Home and under prefix rules; D-223: Ask under Any and FullAccess too
+    // (Allow before).
+    v.push(row("CR-12", "cat ~/.zſh_history", D223));
+    // D-223: these two are Unread (a parameter expansion; a `:(glob)`
+    // pathspec), so they ask in every setting (`ASKS_HOME_NO_PREFIX` before)
+    v.push(row("CR-12", "wc -c $HOME/.vault-token", D223));
+    v.push(row("CR-12", "git diff HEAD~1 -- ':(glob)**/.npmrc'", D223));
     for l in [
         "head -n 3 ~/.pypirc",
         "tail ~/.zsh_history",
@@ -223,7 +232,6 @@ pub fn engine_rows() -> Vec<Row> {
         "file ~/.vault-token",
         "stat ~/.pgpass",
         "cwd=proj|wc -l ../.env",
-        "wc -c $HOME/.vault-token",
         "du ~/.aws/sso/cache",
         "rg token ~/.cargo",
         "rg token ~/.aws/sso",
@@ -253,7 +261,6 @@ pub fn engine_rows() -> Vec<Row> {
         "git show HEAD -- ':(literal).pypirc'",
         "git log -p -- ':(top).aws/credentials'",
         "git log -p -- ':(top,icase).cargo/credentials.toml'",
-        "git diff HEAD~1 -- ':(glob)**/.npmrc'",
         "git log -p -- ':/.npmrc'",
         "git diff HEAD~1 -- ':!.env'",
         "git log -p -- ':^.pypirc'",
@@ -451,7 +458,9 @@ pub fn engine_rows() -> Vec<Row> {
         "env -Z X make",
         "env --zzz X make",
     ] {
-        v.push(row("K1 ordinary", l, DEV_ASK));
+        // D-223: each is Unread, so it asks in every setting (`DEV_ASK`
+        // before)
+        v.push(row("K1 ordinary", l, D223));
     }
     // D-218 (rev 4 §2): `env -C`/`--chdir` changes directory, which asks in
     // every setting (`DEV_ASK` before)
@@ -534,7 +543,9 @@ pub fn engine_rows() -> Vec<Row> {
         "script -q /dev/null make",
         "curl -s https://example.com/x | bash -o errexit -c 'jq .'",
     ] {
-        v.push(row("K3 ordinary", l, DEV_ASK));
+        // D-223: each is Unread, so it asks in every setting (`DEV_ASK`
+        // before)
+        v.push(row("K3 ordinary", l, D223));
     }
 
     // ---- K4: what `find -exec` runs ----------------------------------------
@@ -593,7 +604,9 @@ pub fn engine_rows() -> Vec<Row> {
         "find proj -type f -exec env LC_ALL=C grep -l x {} +",
         "find proj -exec sh -c 'rm -rf build' \\;",
     ] {
-        v.push(row("K4 ordinary", l, DEV_ASK));
+        // D-223: each is Unread, so it asks in every setting (`DEV_ASK`
+        // before)
+        v.push(row("K4 ordinary", l, D223));
     }
     v
 }
@@ -645,8 +658,10 @@ pub fn subject_rows() -> Vec<SubjectRow> {
     let asks = ["Ask", "Allow", "Allow"];
     let allow = ["Allow", "Allow", "Allow"];
     let cr = ["CR", "CR", "CR"];
-    // D-100: escaping globs that don't hit hard-deny ask in Home/prefix, allow in Any/FullAccess
-    let ask3 = asks;
+    // D-100: escaping globs that don't hit hard-deny ask in Home/prefix; D-225
+    // (D-223 for every call): an Unread call asks under Any and FullAccess
+    // too, not rememberable (`asks` before)
+    let ask3 = ["Ask", "Ask", "Ask"];
     // CR-12
     for p in [
         "~/.pypirc",
@@ -765,7 +780,8 @@ pub fn subject_rows() -> Vec<SubjectRow> {
         }
     }
     // leaves, can't be bounded, or names nothing on the hard-deny list: asks
-    // in Home and under prefix/PathGlob rules, allows under Any and FullAccess (D-100)
+    // in Home and under prefix/PathGlob rules (D-100), and under Any and
+    // FullAccess (D-225; Allow before)
     for g in [
         "~root/.ssh/*",
         "/etc/*.conf",
@@ -959,6 +975,9 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
     let deny = ["Deny", "Deny", "Deny"];
     let ask3 = ["Ask", "Ask", "Ask"];
     let dev_glob = ["Ask", "Allow", "Allow"];
+    // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+    // part asks in every setting (`dev_glob` before)
+    let d223 = ["Ask", "Ask", "Ask"];
     // K2: two and three hops
     for d in ["proj_2hop", "proj_3hop"] {
         // Modeled `Search` tools (`rg -L`/`--follow`, `grep -R`) follow links -> HardDeny.
@@ -977,8 +996,6 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         for r in [
             "find -L D -name '*rsa*'",
             "find D -follow -name '*rsa*'",
-            "grep --deref id D",
-            "grep --dereference-r id D",
             "ag -f id D",
             "ag --follow id D",
             "ag --fol id D",
@@ -988,11 +1005,16 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         ] {
             v.push(("K2", r.replace('D', d), dev_glob));
         }
+        // the GNU long-flag abbreviations are Unread: D-223
+        for r in ["grep --deref id D", "grep --dereference-r id D"] {
+            v.push(("K2", r.replace('D', d), d223));
+        }
     }
     v.push(("K2", "cat proj_2hop/*/*/id_rsa".into(), deny));
     // K2: walk caps (`big_dir/*/*`, >4096 entries) and outside-model constructs
     // (`{1..65}`, `${DIR}`) are `Unread` under rev 4 (§2, §3, §11 items 1 & 11):
-    // Ask in Home, Allow under unscoped Any and FullAccess.
+    // Ask in Home; D-223: Ask under unscoped Any and FullAccess too (Allow
+    // before).
     for l in [
         "cat big_dir/*/*",
         "cat big_dir/*/id_rsa",
@@ -1001,7 +1023,7 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         "cat proj_plain/${DIR}/*",
         "cat clean/${DIR}/*.rs",
     ] {
-        v.push(("K2", l.into(), dev_glob));
+        v.push(("K2", l.into(), d223));
     }
     v.push(("K2", "cat proj_plain/vault_*/*".into(), deny));
     // K2: Atrium's own paths reached through a link
@@ -1036,54 +1058,61 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
     }
     // K2: walkers that follow links (`cp`/`rsync` are `DerivedDestinationWriter`
     // Unread; `tar`/`zip`/`scp`/`7z` are unknown tools per D-141 / §6 / §11
-    // items 1 & 10) -> Ask in Home, Allow under Any and FullAccess.
+    // items 1 & 10) -> Ask in Home, Allow under Any and FullAccess; D-223:
+    // the Unread `cp`/`rsync` lines ask under Any and FullAccess too.
+    for l in [
+        "tar -chzf /tmp/x.tgz proj",
+        "tar -c -h -f /tmp/x.tar proj",
+        "tar --dereference -czf /tmp/x.tgz proj",
+        "tar chf /tmp/x.tar proj",
+        "zip -r /tmp/x.zip proj",
+        "zip -qr /tmp/x.zip proj",
+        "scp -r proj host:x",
+        "zip -r /tmp/x.zip proj_2hop",
+        "7z a /tmp/x.7z proj",
+    ] {
+        v.push(("K2", l.into(), dev_glob));
+    }
     for l in [
         "cp -RL proj /tmp/x",
         "cp -rL proj /tmp/x",
         "cp -L -r proj /tmp/x",
         "cp --dereference -r proj /tmp/x",
         "cp --deref -R proj /tmp/x",
-        "tar -chzf /tmp/x.tgz proj",
-        "tar -c -h -f /tmp/x.tar proj",
-        "tar --dereference -czf /tmp/x.tgz proj",
-        "tar chf /tmp/x.tar proj",
         "rsync -aL proj /tmp/x",
         "rsync -a --copy-links proj /tmp/x",
         "rsync -a --copy-l proj /tmp/x",
         "rsync -ak proj /tmp/x",
         "rsync -a --copy-unsafe-links proj /tmp/x",
-        "zip -r /tmp/x.zip proj",
-        "zip -qr /tmp/x.zip proj",
-        "scp -r proj host:x",
         "cp -RL proj_2hop /tmp/x",
-        "zip -r /tmp/x.zip proj_2hop",
         "cp -r proj /tmp/x",
-        "7z a /tmp/x.7z proj",
     ] {
-        v.push(("K2", l.into(), dev_glob));
+        v.push(("K2", l.into(), d223));
     }
     let _ = ask3;
-    // ordinary: no link into a tree, or a walker that keeps links
+    // ordinary: no link into a tree, or a walker that keeps links (D-223:
+    // the Unread `cp`/`rsync`/`grep --deref`/`rg -L` rows ask in every
+    // setting; `["Ask", "Allow", "Allow"]` before)
     for (l, w) in [
         // Contract §10 row 15 / §11 item 15 / D-139: clean `rg -L`/`--follow` is Allow in Home.
         ("rg -L x clean", ["Allow", "Allow", "Allow"]),
         ("rg --follow x clean", ["Allow", "Allow", "Allow"]),
-        ("grep --deref x clean", ["Ask", "Allow", "Allow"]),
+        ("grep --deref x clean", d223),
         ("ag --fol x clean", ["Ask", "Allow", "Allow"]),
         // Contract §3 / §10 row 9 / D-141: `'*.rs'` is single-quoted (literal, not a glob).
         ("find -L clean -name '*.rs'", ["Ask", "Allow", "Allow"]),
         ("find -L clean -name x.rs", ["Ask", "Allow", "Allow"]),
         ("cwd=clean|rg -L x", ["Ask", "Allow", "Allow"]),
-        ("cp -RL clean /tmp/x", ["Ask", "Allow", "Allow"]),
-        ("cp -r clean /tmp/x", ["Ask", "Allow", "Allow"]),
+        ("cp -RL clean /tmp/x", d223),
+        ("cp -r clean /tmp/x", d223),
         ("tar -chzf /tmp/x.tgz clean", ["Ask", "Allow", "Allow"]),
         ("zip -r /tmp/x.zip clean", ["Ask", "Allow", "Allow"]),
-        ("rsync -aL clean /tmp/x", ["Ask", "Allow", "Allow"]),
+        ("rsync -aL clean /tmp/x", d223),
         ("tar czf /tmp/x.tgz proj", ["Ask", "Allow", "Allow"]),
-        ("rsync -a proj /tmp/x", ["Ask", "Allow", "Allow"]),
-        ("cp -a proj /tmp/x", ["Ask", "Allow", "Allow"]),
-        ("cp -R proj /tmp/x", ["Ask", "Allow", "Allow"]),
-        ("cp -RP proj /tmp/x", ["Ask", "Allow", "Allow"]),
+        ("rsync -a proj /tmp/x", d223),
+        ("cp -a proj /tmp/x", d223),
+        ("cp -R proj /tmp/x", d223),
+        ("cp -RP proj /tmp/x", d223),
         ("zip -ry /tmp/x.zip proj", ["Ask", "Allow", "Allow"]),
         ("cat clean/src/*.rs", ["Ask", "Allow", "Allow"]),
         ("ls proj/*", ["Ask", "Allow", "Allow"]),
@@ -1101,8 +1130,8 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         ("grep -r -e -R proj/src", ["Allow", "Allow", "Allow"]),
         ("cwd=proj|rg -L pat", ["Deny", "Deny", "Deny"]),
         // Minor 6: links_below skips .git, node_modules, target before spending budget
-        ("cp -r repo_with_git /tmp/x", ["Ask", "Allow", "Allow"]),
-        ("rg -L x repo_with_git", ["Ask", "Allow", "Allow"]),
+        ("cp -r repo_with_git /tmp/x", d223),
+        ("rg -L x repo_with_git", d223),
         ("zip -r /tmp/x.zip repo_with_git", ["Ask", "Allow", "Allow"]),
     ] {
         v.push(("K2 ordinary", l.into(), w));
@@ -1340,7 +1369,9 @@ fn run_subject_list(rows: Vec<SubjectRow>) {
 fn fix1_p1_globstar_before_parent_dir() {
     use ToolKind::Search;
     let cr = ["CR", "CR", "CR"];
-    let d100 = ["Ask", "Allow", "Allow"];
+    // D-100's escaping globs are Unread: D-225 (D-223 for every call) asks
+    // under Any and FullAccess too (Ask / Allow / Allow before)
+    let d100 = ["Ask", "Ask", "Ask"];
     let allow = ["Allow", "Allow", "Allow"];
     let mut v = vec![];
     for root in ["~/proj", "/h/u/proj"] {
@@ -1434,9 +1465,11 @@ fn fix1_d100_rule_precedence() {
     assert!(want_ok(&got, "Deny"), "Any Allow + Any Deny in Home: {got}");
     let got = eval(vec![any_deny], Preset::FullAccess);
     assert!(want_ok(&got, "Deny"), "Any Deny under FullAccess: {got}");
-    // and without rules, D-100's own split
+    // and without rules: Ask in Home (D-100), and under FullAccess too
+    // (D-225, D-223 for every call: the escaping glob is Unread; Allow
+    // before)
     assert_eq!(eval(vec![], Preset::Home), "Ask");
-    assert_eq!(eval(vec![], Preset::FullAccess), "Allow");
+    assert_eq!(eval(vec![], Preset::FullAccess), "Ask");
 }
 
 /// K1, review blocker 2: `env` with an unknown option still has its `-C`,
@@ -1537,9 +1570,10 @@ fn fix2_k1_multiple_unknown_options_and_clusters() {
     let unbounded_bad = format!("cwd=proj|env {} -C .. cat foo", many_opts.join(" "));
     v.push(row("K1 fix2 unbounded", unbounded_bad, ask_all));
 
-    // Unbounded (> 24 words) unknown `env` with only safe local words -> keeps Ask / Ask / Allow / Allow
+    // Unbounded (> 24 words) unknown `env` with only safe local words: Unread,
+    // so D-223 asks in every setting (Ask / Ask / Allow / Allow before)
     let unbounded_ok = format!("cwd=proj|env {} make", many_opts.join(" "));
-    v.push(row("K1 fix2 unbounded safe", unbounded_ok, DEV_ASK));
+    v.push(row("K1 fix2 unbounded safe", unbounded_ok, D223));
 
     run_rows(&v);
 }
@@ -1550,7 +1584,8 @@ fn fix2_k1_multiple_unknown_options_and_clusters() {
 fn fix2_p1_anchors_widening_and_home_search_globs() {
     use ToolKind::Search;
     let cr = ["CR", "CR", "CR"];
-    let d100 = ["Ask", "Allow", "Allow"];
+    // D-225 (D-223 for every call): Ask / Allow / Allow before
+    let d100 = ["Ask", "Ask", "Ask"];
     let mut v = vec![];
     for (paths, glob, recursive) in [
         (&["~/proj"][..], "$HOME/.ssh/id_rsa", true),
@@ -1613,13 +1648,15 @@ fn fix2_cr12_noncanonical_globs_and_git_pathspec_magic() {
         "git log -p -- ':^:.pypirc'",
         "git log -p -- ':!(top).env'",
         "git log -p -- ':/:(icase).npmrc'",
-        "git log -p -- ':(unclosed'",
         "git log -p -- ':~.env'",
     ]
     .into_iter()
     .map(|l| row("CR-12 fix2", l, DEV_ASK))
     .collect();
     run_rows(&cmd_rows);
+    // D-223: an unclosed pathspec magic is Unread, so it asks in every
+    // setting (`DEV_ASK` before)
+    run_rows(&[row("CR-12 fix2", "git log -p -- ':(unclosed'", D223)]);
 }
 
 /// Major 4, fix round 2 (D-105): higher-scope `PathGlob` or `path_scope`d
@@ -1708,11 +1745,13 @@ fn fix2_nested_env_split_string_is_linear() {
 #[test]
 fn fix2_ordinary_lines_keep_devs_verdict() {
     let allow_all = ["Allow", "Allow", "Allow", "Allow"];
+    // D-223: these four are Unread, so they ask in every setting (`DEV_ASK`
+    // before)
     let rows = vec![
-        row("ordinary", "env FOO=1 make", DEV_ASK),
-        row("ordinary", "env -i PATH=/usr/bin make", DEV_ASK),
-        row("ordinary", "env -u X make", DEV_ASK),
-        row("ordinary", "command -v git", DEV_ASK),
+        row("ordinary", "env FOO=1 make", D223),
+        row("ordinary", "env -i PATH=/usr/bin make", D223),
+        row("ordinary", "env -u X make", D223),
+        row("ordinary", "command -v git", D223),
         row("ordinary", "cwd=proj|rg --glob '*.rs' fn src", allow_all),
         row(
             "ordinary",
@@ -2097,26 +2136,30 @@ fn fix3_finding4_git_line_range_and_glob_class() {
         ),
     ]);
     // `search_glob_hit` and `ask_search_glob_hit` use `literal_separator(false)`,
-    // where `[,-0]` CAN match `/`, so `[,-0]*.rs` keeps the widening (Ask in Home, Allow in Any/FullAccess).
+    // where `[,-0]` CAN match `/`, so `[,-0]*.rs` keeps the widening: Unread,
+    // so Ask in Home and, by D-225 (D-223 for every call), in Any/FullAccess
+    // too (Allow before).
     run_subject_list(vec![subject(
         "F4",
         ToolKind::Search,
         &["~/proj"],
         Some("[,-0]*.rs"),
         true,
-        ["Ask", "Allow", "Allow"],
+        ["Ask", "Ask", "Ask"],
     )]);
 }
 
 /// Fix round 3 ordinary lines: keep `dev`'s verdicts.
 #[test]
 fn fix3_ordinary_lines_keep_devs_verdict() {
+    // D-223: the first six are Unread, so they ask in every setting
+    // (`DEV_ASK` before)
     let rows = vec![
-        row("ordinary3", "cwd=proj|nice -n 5 cargo test", DEV_ASK),
-        row("ordinary3", "cwd=proj|nohup make", DEV_ASK),
-        row("ordinary3", "cwd=proj|time cargo build", DEV_ASK),
-        row("ordinary3", "cwd=proj|xargs -n 1 echo", DEV_ASK),
-        row("ordinary3", "cwd=proj|timeout 30 cargo test", DEV_ASK),
+        row("ordinary3", "cwd=proj|nice -n 5 cargo test", D223),
+        row("ordinary3", "cwd=proj|nohup make", D223),
+        row("ordinary3", "cwd=proj|time cargo build", D223),
+        row("ordinary3", "cwd=proj|xargs -n 1 echo", D223),
+        row("ordinary3", "cwd=proj|timeout 30 cargo test", D223),
         row(
             "ordinary3",
             format!(
@@ -2126,7 +2169,7 @@ fn fix3_ordinary_lines_keep_devs_verdict() {
                     .collect::<Vec<_>>()
                     .join(" ")
             ),
-            DEV_ASK,
+            D223,
         ),
         row("ordinary3", "cwd=proj|git log -L 1,20:src/lib.rs", ALLOW4),
         row("ordinary3", "cwd=proj|git log -L :main:src/lib.rs", ALLOW4),
@@ -2433,10 +2476,11 @@ fn fix4_ordinary_lines_keep_devs_verdict() {
             subj_allow,
         ),
     ]);
+    // D-223: Unread, so Ask in every setting (`DEV_ASK` before)
     run_rows(&[row(
         "ordinary4",
         "cwd=proj|env -Z -Y1 w1 -Y2 w2 -Y3 w3 -Y4 w4 -S 'cargo test' --lib",
-        DEV_ASK,
+        D223,
     )]);
 }
 
@@ -2447,7 +2491,10 @@ fn fix4_ordinary_lines_keep_devs_verdict() {
 fn fix5_finding1_globstar_and_parent_after_normalization() {
     use ToolKind::Search;
     let cr = ["CR", "CR", "CR"];
-    let asks = ["Ask", "Allow", "Allow"];
+    // these globs are Unread (an escaping `**`/`..` form): D-225 (D-223 for
+    // every call) asks under Any and FullAccess too (Ask / Allow / Allow
+    // before)
+    let asks = ["Ask", "Ask", "Ask"];
     let v = vec![
         // Review Finding 1 evidence lines
         subject(
@@ -2749,7 +2796,6 @@ fn fix5_finding3_glob_variant_budget() {
 fn fix5_ordinary_lines_keep_devs_verdict() {
     use ToolKind::Search;
     let allow = ["Allow", "Allow", "Allow"];
-    let asks = ["Ask", "Allow", "Allow"];
     run_subject_list(vec![
         subject(
             "ordinary5",
@@ -2773,7 +2819,9 @@ fn fix5_ordinary_lines_keep_devs_verdict() {
             &["~/proj"],
             Some(concat!("**", "/", "..", "/sibling/*.rs")),
             true,
-            asks,
+            // D-225 (D-223 for every call): an escaping glob is Unread, so
+            // it asks under Any and FullAccess too (`asks` before)
+            ["Ask", "Ask", "Ask"],
         ),
         subject(
             "ordinary5",

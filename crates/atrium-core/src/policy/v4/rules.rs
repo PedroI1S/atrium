@@ -460,6 +460,10 @@ struct CallOutcomeFlags {
     non_cmd_plain_unread: bool,
     non_cmd_exhausted: bool,
     any_exhausted: bool,
+    /// A call of any subject with an Unread part, a command's Unread
+    /// (program) included: an unscoped Any rule covers none of it (D-223,
+    /// D-224, D-225).
+    any_unread: bool,
 }
 
 fn part_unit_index(part: &PartId) -> Option<UnitIndex> {
@@ -552,10 +556,12 @@ pub(crate) fn evaluate_rules(
     let mut whole_call_exhausted = false;
     let mut non_cmd_plain_unread = false;
     let mut non_cmd_exhausted = false;
+    let mut any_unread = false;
 
     // Incorporate prior P1/P2/P3 outcomes (`call.outcomes`, D-153).
     budget.charge(call.outcomes.len().max(1) as u64)?;
     for pr in call.outcomes {
+        any_unread |= matches!(pr.outcome, PartOutcome::Unread(_));
         match &pr.outcome {
             PartOutcome::Exhausted(_) => {
                 if is_command && let Some(uid) = part_unit_index(&pr.part) {
@@ -619,6 +625,7 @@ pub(crate) fn evaluate_rules(
     for t in call.targets {
         if matches!(t.resolution, TargetResolution::Unread(_)) || target_is_variant_only(&t.origin)
         {
+            any_unread = true;
             if is_command && let Some(uid) = target_unit_index(&t.origin) {
                 if let Some(slot) = find_unit_slot(call.units, uid, budget)? {
                     unit_info[slot].has_plain_unread = true;
@@ -642,6 +649,7 @@ pub(crate) fn evaluate_rules(
         if info.has_exhausted {
             any_unit_exhausted = true;
         }
+        any_unread |= info.has_plain_unread || info.pinned_program_words.is_some();
         if info.has_plain_unread || info.has_exhausted {
             info.pinned_program_words = None;
         }
@@ -653,6 +661,7 @@ pub(crate) fn evaluate_rules(
         non_cmd_plain_unread,
         non_cmd_exhausted,
         any_exhausted: whole_call_exhausted || non_cmd_exhausted || any_unit_exhausted,
+        any_unread,
     };
 
     let mut unscoped_any_rule: Option<RuleId> = None;
@@ -1115,11 +1124,15 @@ fn all_units_and_be_covered(
     if flags.any_exhausted {
         return Ok(false);
     }
+    // An Unread call that isn't a command (or a command's whole-call
+    // Unread part) is never covered (D-223, D-225); a command's Unread
+    // units are checked slot by slot below (a rule naming the program,
+    // D-224).
+    if flags.whole_call_plain_unread || (!is_command && flags.non_cmd_plain_unread) {
+        return Ok(false);
+    }
     if unscoped_any_rule.is_some() {
         return Ok(true);
-    }
-    if flags.whole_call_plain_unread {
-        return Ok(false);
     }
     if is_command && call.units.is_empty() {
         return Ok(false);
@@ -1260,9 +1273,13 @@ fn apply_allow_rule(
                     per_unit[0].allow_rule = Some(clone_rule_id(&rule.id, budget)?);
                 }
             } else {
-                // Unscoped Any rule covers Clear, StoreHit, and plain Unread,
-                // but NEVER Exhausted (§2, D-153).
-                if !flags.any_exhausted && unscoped_any_rule.is_none() {
+                // Unscoped Any rule covers Clear and StoreHit, but NEVER
+                // Exhausted (§2, D-153) and no Unread part of any call
+                // (D-223, D-224, D-225; rounds 5 and 6, review rounds 4
+                // and 5): not the call, so it doesn't suppress a
+                // lower-ranked rule, a Deny or a rule naming the program,
+                // and not an Unread slot.
+                if !flags.any_exhausted && !flags.any_unread && unscoped_any_rule.is_none() {
                     *unscoped_any_rule = Some(clone_rule_id(&rule.id, budget)?);
                 }
                 for (idx, slot) in per_unit.iter_mut().enumerate() {
@@ -1272,7 +1289,15 @@ fn apply_allow_rule(
                         } else {
                             flags.non_cmd_exhausted
                         };
-                    if slot_exhausted {
+                    let slot_unread = flags.whole_call_plain_unread
+                        || if is_command {
+                            unit_info.get(idx).is_some_and(|u| {
+                                u.has_plain_unread || u.pinned_program_words.is_some()
+                            })
+                        } else {
+                            flags.non_cmd_plain_unread
+                        };
+                    if slot_exhausted || slot_unread {
                         continue;
                     }
                     slot.unscoped_any_allow = true;

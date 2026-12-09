@@ -665,9 +665,13 @@ fn evaluate_rules_row_14_pinned_program_and_stored_invalid_rules() {
         RuleMatcher::Any,
         RuleDecision::Allow,
     )];
+    // D-223, D-224 (M1-57 round 5, review round 4, finding 2): an unscoped
+    // Any rule covers no Unread part of a command line, inline code
+    // included (it covered the call and the unit before)
     let cov_any = evaluate_rules(&ctx_inline, &unscoped_any, &mut budget).unwrap();
-    assert_eq!(cov_any.unscoped_any_rule, Some(RuleId("r_any".into())));
-    assert!(cov_any.per_unit[0].unscoped_any_allow);
+    assert_eq!(cov_any.unscoped_any_rule, None);
+    assert!(!cov_any.per_unit[0].unscoped_any_allow);
+    assert!(cov_any.per_unit[0].allow_rule.is_none());
 }
 
 #[test]

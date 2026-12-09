@@ -1002,8 +1002,9 @@ fn finding_3_popd_pushd_and_cdpath_leave_the_directory_unknown() {
 }
 
 // Contract §3, §10 row 6, §11 items 1–2, §12 (M1-28 dropped the `$'…'` reader):
-// ANSI-C `$'…'` words are `Unread`, so Home and prefix rules ask while unscoped
-// `Any` and `FullAccess` allow (after the best-effort pass).
+// ANSI-C `$'…'` words are `Unread`, so Home and prefix rules ask; D-223 (rev 4
+// §2, "An Unread line always asks"): unscoped `Any` and `FullAccess` ask too
+// (Allow before).
 #[test]
 fn finding_4_ansi_c_quoted_words_are_decoded() {
     let env = Env::home();
@@ -1034,14 +1035,14 @@ fn finding_4_ansi_c_quoted_words_are_decoded() {
         assert!(
             matches!(
                 env.eval_check(&c, &any, Preset::Home),
-                atrium_core::PolicyVerdict::Allow { .. }
+                atrium_core::PolicyVerdict::Ask
             ),
             "{line} [any]"
         );
         assert!(
             matches!(
                 env.eval_check(&c, &[], Preset::FullAccess),
-                atrium_core::PolicyVerdict::Allow { .. }
+                atrium_core::PolicyVerdict::Ask
             ),
             "{line} [full]"
         );

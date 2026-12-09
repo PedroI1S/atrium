@@ -386,6 +386,66 @@ fn exhaustion_asks_everywhere_and_never_creates_a_hit() {
     }
 }
 
+/// Round 5 (review round 4, finding 4; §9): a budget that runs out on the
+/// last charges of a command line, D-223's look at the parts included,
+/// still shows the Exhausted notice on the Ask. Each budget from just
+/// under the line's whole cost up to it, in Home and FullAccess.
+#[test]
+fn a_budget_spent_at_the_end_still_shows_exhausted() {
+    let check = cmd_check("cat README.md");
+    let data = vec![];
+    let prot_paths = vec![];
+    let thread = ThreadId("t1".into());
+    let protected = default_protected();
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let input = PolicyInput {
+            check: &check,
+            thread: &thread,
+            provider: Provider::Claude,
+            preset,
+            cwd: Path::new("/h/u"),
+            home: Path::new("/h/u"),
+            atrium_data_paths: &data,
+            atrium_protected_paths: &prot_paths,
+            resolved_paths: &[],
+        };
+        let run = |units: u64| {
+            let mut b = ComputeBudget::new(units, 1 << 30);
+            let ev =
+                evaluate_call_with_budget(&input, &[], &protected, &VirtualTestResolver, &mut b);
+            (b.is_exhausted(), ev)
+        };
+        // the smallest budget the line runs to its end on (the Deny
+        // reserve comes out of it, so it is found, not computed)
+        let (mut lo, mut hi) = (0u64, 1u64 << 30);
+        let (spent, ev) = run(hi);
+        assert!(!spent, "{preset:?}");
+        assert_eq!(
+            ev.verdict,
+            PolicyVerdict::Allow { rule: None },
+            "{preset:?}"
+        );
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if run(mid).0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        for units in hi.saturating_sub(64)..hi {
+            let (spent, ev) = run(units);
+            assert!(spent, "{preset:?} units={units}");
+            assert_eq!(ev.verdict, PolicyVerdict::Ask, "{preset:?} units={units}");
+            assert_eq!(
+                unread_notice_for_outcome(&ev.outcome),
+                Some(UnreadNotice::Exhausted),
+                "{preset:?} units={units}"
+            );
+        }
+    }
+}
+
 #[test]
 fn home_readonly_reads_ssh_config_and_atrium_protected_paths_and_grep_pattern_relaxed() {
     assert_eq!(
@@ -858,6 +918,102 @@ fn rule(id: &str, scope: RuleScope, argv: &[&str], decision: RuleDecision) -> Ru
         decision,
         origin: RuleOrigin::Settings,
         created_at_ms: 0,
+    }
+}
+
+fn any_rule_in(id: &str, scope: RuleScope) -> Rule {
+    Rule {
+        id: RuleId(id.into()),
+        scope,
+        tool_kind: ToolKind::Execute,
+        tool_name: None,
+        matcher: RuleMatcher::Any,
+        path_scope: None,
+        decision: RuleDecision::Allow,
+        origin: RuleOrigin::Settings,
+        created_at_ms: 0,
+    }
+}
+
+fn exact_rule_in(id: &str, scope: RuleScope, argv: &[&str]) -> Rule {
+    Rule {
+        matcher: RuleMatcher::CommandExact {
+            argv: argv.iter().map(|s| (*s).to_string()).collect(),
+        },
+        ..rule(id, scope, argv, RuleDecision::Allow)
+    }
+}
+
+/// M1-57 round 5 (review round 4, finding 2; D-223, D-224, §1 step 3): an
+/// unscoped Any rule covers no Unread part of a command line, so it
+/// doesn't take the call from a lower-ranked rule: a Global Deny still
+/// denies under a Thread Any, and a rule naming the program still allows
+/// `python build.py` and `cargo test`, whatever the order or rank of the
+/// Any rule.
+#[test]
+fn an_any_rule_covers_no_unread_part_of_a_command_line() {
+    let t1 = || RuleScope::Thread {
+        thread_id: ThreadId("t1".into()),
+    };
+    for (line, first) in [
+        ("cat \"$X\"", "cat"),
+        ("python -c 'print(1)'", "python"),
+        ("for f in *; do cat \"$f\"; done", "cat"),
+    ] {
+        let rules = [
+            any_rule_in("thread-any", t1()),
+            rule(
+                "global-deny",
+                RuleScope::Global,
+                &[first],
+                RuleDecision::Deny,
+            ),
+        ];
+        for preset in [Preset::Home, Preset::FullAccess] {
+            let v = eval_cmd(line, &rules, preset).verdict;
+            assert!(
+                matches!(v, PolicyVerdict::Deny { .. }),
+                "{line} {preset:?}: {v:?}"
+            );
+        }
+    }
+    for (line, argv, exact) in [
+        ("python build.py", &["python", "build.py"][..], true),
+        ("cargo test", &["cargo", "test"], false),
+    ] {
+        let named = |scope: RuleScope| {
+            if exact {
+                exact_rule_in("named", scope, argv)
+            } else {
+                rule("named", scope, argv, RuleDecision::Allow)
+            }
+        };
+        let sets = [
+            vec![
+                any_rule_in("any", RuleScope::Global),
+                named(RuleScope::Global),
+            ],
+            vec![
+                named(RuleScope::Global),
+                any_rule_in("any", RuleScope::Global),
+            ],
+            vec![any_rule_in("any", t1()), named(RuleScope::Global)],
+            vec![named(RuleScope::Global), any_rule_in("any", t1())],
+        ];
+        for rules in &sets {
+            for preset in [Preset::Home, Preset::FullAccess] {
+                let v = eval_cmd(line, rules, preset).verdict;
+                assert!(
+                    matches!(v, PolicyVerdict::Allow { .. }),
+                    "{line} {preset:?} {:?}: {v:?}",
+                    rules.iter().map(|r| &r.id.0).collect::<Vec<_>>()
+                );
+            }
+        }
+        // the Any rule alone: a non-rememberable Ask (D-223)
+        let ev = eval_cmd(line, &[any_rule_in("any", t1())], Preset::Home);
+        assert_eq!(ev.verdict, PolicyVerdict::Ask, "{line}");
+        assert!(ev.remember_matcher.is_none(), "{line}");
     }
 }
 

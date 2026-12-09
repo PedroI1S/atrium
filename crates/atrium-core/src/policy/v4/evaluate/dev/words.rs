@@ -72,8 +72,11 @@ pub(super) enum Src {
     /// A value read out of `seg.argv[k]`: a suffix of a short-flag cluster
     /// (`-e.npmrc`), the value of `--flag=value`, or of `key=value`.
     FromArgv(usize),
-    /// An assignment, a redirect target, or a token of a `sed`/`awk` script.
+    /// An assignment, or a token of a `sed`/`awk` script.
     Other,
+    /// A redirect target (M1-57 round 2: the shell opens it, so item 2
+    /// reads it through links as it reads an argv word).
+    Redirect,
 }
 
 #[derive(Debug, Default)]
@@ -628,7 +631,28 @@ fn words_of(
 ) -> Vec<PathWord> {
     let mut out = vec![];
     for (w, role, src, tilde) in raw_words_of(unit, literal, m) {
-        match brace_expand(&w, m) {
+        // M1-57 round 3 (review round 2, finding 3): a word whose brace
+        // expansion is over `dev`'s limit (`{1..20}{1..20}`, `{1..1000}`)
+        // is read as written (one word) and the walk goes on: ending it
+        // here dropped every later unit of the line, and with them every
+        // hit `dev` finds on them (`echo {1..20}{1..20}; sudo id`). The raw
+        // text's checks still read the word's text. A spent budget still
+        // stops here. A bounded expansion is always expanded (round 4,
+        // review round 3, finding 1.2): one that takes the unit past
+        // `MAX_USES` words is "too large", as on `937c66f`, not dropped.
+        let expanded = match brace_expand(&w, m) {
+            Some(v) => Some(v),
+            None if m.is_exhausted() => return out,
+            None => None,
+        };
+        match expanded {
+            None => {
+                if super::grow(&mut out, m) {
+                    return out;
+                }
+                let tilde = tilde.filter(|_| literal && w.starts_with('~'));
+                out.push((w, role, src, tilde));
+            }
             Some(v) => {
                 for e in v {
                     if super::grow(&mut out, m) {
@@ -641,12 +665,6 @@ fn words_of(
                     let tilde = tilde.filter(|_| literal && e.starts_with('~'));
                     out.push((e, role, src, tilde));
                 }
-            }
-            None => {
-                if !m.is_exhausted() {
-                    *overflow = true;
-                }
-                return out;
             }
         }
         if out.len() > MAX_USES {
@@ -902,7 +920,7 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
         if super::grow(&mut out, m) {
             return out;
         }
-        out.push((own(&r.target, m), role, Src::Other, tilde));
+        out.push((own(&r.target, m), role, Src::Redirect, tilde));
     }
     out
 }
@@ -1125,7 +1143,36 @@ fn lost_cands(home: &Path, start: &Path, seen: &[PathBuf], m: &mut ComputeBudget
     }
     let mut v = vec![home.to_path_buf(), start.to_path_buf()];
     v.extend(seen.iter().cloned());
+    dedup_paths(&mut v, m);
     v
+}
+
+/// D-208: drops the later copies of a directory already in `v`, keeping
+/// the order. A `cd` that may fail keeps both where it went and where the
+/// shell was, so `cd a; cat x; cd a; …` made `2^k` candidates holding only
+/// `k + 1` folders (`S`, `S/a`, `S/a/a`, …), each read again for every word
+/// of every later unit. The same folder twice resolves a word to the same
+/// path twice, so nothing is lost. Each path is hashed once, charged first
+/// with the set (§8).
+fn dedup_paths(v: &mut Vec<PathBuf>, m: &mut ComputeBudget) {
+    if v.len() < 2 {
+        return;
+    }
+    if spent(m, paths_bytes(v))
+        || spent_alloc(m, v.len() * (2 * std::mem::size_of::<&PathBuf>() + 1))
+    {
+        return;
+    }
+    let keep: Vec<bool> = {
+        let mut set: std::collections::HashSet<&PathBuf> =
+            std::collections::HashSet::with_capacity(v.len());
+        v.iter().map(|p| set.insert(p)).collect()
+    };
+    if keep.iter().all(|&k| k) {
+        return;
+    }
+    let mut it = keep.into_iter();
+    v.retain(|_| it.next().unwrap_or(true));
 }
 
 /// Whether the command after unit `i` in the same text is an `exit` that
@@ -1249,6 +1296,12 @@ fn too_many(
     w: &mut Walk,
     m: &mut ComputeBudget,
 ) {
+    // each folder once (D-208), before the count. Only the candidates,
+    // which stay few: the pool of an `&&` chain grows by one folder per
+    // command and is read again here on every command, so it is
+    // deduplicated as it joins the candidates (`flush_pool`, then here),
+    // once per chain (M1-57 round 2, review round 1, finding 5).
+    dedup_paths(&mut lv.cands, m);
     if !lv.unknown && lv.cands.len() > MAX_CANDIDATES {
         push_seen(seen, &lv.cands, m);
         push_seen(seen, &lv.pool, m);

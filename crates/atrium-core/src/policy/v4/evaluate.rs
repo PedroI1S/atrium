@@ -2,6 +2,7 @@
 //! contract §1, §2, §8, §9).
 
 mod dev;
+mod dir_scan;
 #[cfg(test)]
 mod tests;
 
@@ -78,8 +79,11 @@ pub(crate) fn run_best_effort(
 /// 3. Winning Deny rule → `Deny`;
 /// 4. Multiply-linked regular file → `Ask`;
 /// 5. Any `Exhausted` part → `Ask`;
-/// 6. Every part authorized by §2's table under `preset` and covering rules →
+/// 6. Any uncovered `Unread` part → `Ask` (D-223, D-224, D-225); otherwise
+///    every part authorized by §2's table under `preset` and covering rules →
 ///    `Allow`, otherwise `Ask`.
+///
+/// Its look at the parts is charged by [`decide_recorded`] (§8).
 ///
 /// **Owned by:** P5 · **Contract:** §1, §2.
 pub(crate) fn decide(
@@ -139,6 +143,23 @@ pub(crate) fn decide(
         return PolicyVerdict::Ask;
     }
 
+    // D-223, D-225 (rev 4 §2, "An Unread line always asks"): a call of any
+    // subject with an Unread part is at least a non-rememberable Ask in
+    // every setting, unscoped Any and FullAccess included (`remember_matcher`
+    // offers nothing on an Unread outcome). The one Unread part that doesn't
+    // count is a command line's Unread (program) that a prefix or exact rule
+    // naming that program covers (§7, D-224). One place for every subject:
+    // `evaluate_command`, `evaluate_paths`, `evaluate_fetch`, `evaluate_mcp`.
+    if outcome.parts.iter().any(|p| match &p.outcome {
+        PartOutcome::Unread(UnreadReason::Program { .. }) => {
+            !part_names_program(&p.part, rule_coverage)
+        }
+        PartOutcome::Unread(_) => true,
+        _ => false,
+    }) {
+        return PolicyVerdict::Ask;
+    }
+
     // Step 6: §2 authorization table.
     let all_slots_ruled = !rule_coverage.per_unit.is_empty()
         && rule_coverage
@@ -154,15 +175,16 @@ pub(crate) fn decide(
         })
     };
 
-    // Unscoped Any Allow rule authorizes Clear, StoreHit, and Unread in every preset.
+    // Unscoped Any Allow rule authorizes Clear and StoreHit in every preset
+    // (Unread asked above, D-223).
     if let Some(rule_id) = &rule_coverage.unscoped_any_rule {
         return PolicyVerdict::Allow {
             rule: Some(rule_id.clone()),
         };
     }
 
-    // FullAccess authorizes Clear, StoreHit, and Unread (after HardDeny, Deny,
-    // multiply-linked, and Exhausted above).
+    // FullAccess authorizes Clear and StoreHit (after HardDeny, Deny,
+    // multiply-linked, Exhausted and Unread above).
     if preset == Preset::FullAccess {
         let rule = if all_slots_ruled && all_parts_rule_authorized(outcome, rule_coverage) {
             first_allow_rule()
@@ -186,8 +208,8 @@ pub(crate) fn decide(
             }
             PartOutcome::Unread(UnreadReason::Program { .. }) => {
                 // Unread (program) is authorized ONLY by a covering rule naming
-                // that program (or unscoped Any, already handled above; §1 step 6, §7).
-                if !part_covers_pinned_program(&pr.part, rule_coverage) {
+                // that program (§1 step 6, §7, D-224).
+                if !part_names_program(&pr.part, rule_coverage) {
                     return PolicyVerdict::Ask;
                 }
             }
@@ -226,6 +248,23 @@ pub(crate) fn decide(
     }
 }
 
+/// `decide` at the end of a call's evaluation, for every subject: its look
+/// at the parts is charged first (§8; one more for the part
+/// `ensure_exhausted_recorded` may add), and before the exhaustion is
+/// recorded, so a budget spent there still shows the Exhausted notice (§9;
+/// M1-57 round 5, review round 4, finding 4).
+fn decide_recorded(
+    outcome: &mut CallOutcome,
+    rule_coverage: &RuleCoverage,
+    preset: Preset,
+    home_readonly_all: bool,
+    budget: &mut ComputeBudget,
+) -> PolicyVerdict {
+    let _ = budget.charge(outcome.parts.len() as u64 + 1);
+    ensure_exhausted_recorded(budget, &mut outcome.parts);
+    decide(outcome, rule_coverage, preset, home_readonly_all)
+}
+
 fn part_slot_index(part: &PartId, slot_count: usize) -> Option<usize> {
     match part {
         PartId::Unit(u) | PartId::Operand { unit: u, .. } | PartId::Redirect { unit: u, .. } => {
@@ -248,22 +287,24 @@ fn part_has_covering_allow(part: &PartId, coverage: &RuleCoverage) -> bool {
         .is_some_and(|u| u.allow_rule.is_some())
 }
 
-fn part_covers_pinned_program(part: &PartId, coverage: &RuleCoverage) -> bool {
+/// D-224: whether a prefix or exact Allow rule that names the program
+/// covers this Unread (program) part (§7). An unscoped Any rule never does
+/// (D-223).
+fn part_names_program(part: &PartId, coverage: &RuleCoverage) -> bool {
     let Some(slot) = part_slot_index(part, coverage.per_unit.len()) else {
         return false;
     };
-    coverage.per_unit.get(slot).is_some_and(|u| {
-        u.unscoped_any_allow || (u.allow_rule.is_some() && u.covers_pinned_program)
-    })
+    coverage
+        .per_unit
+        .get(slot)
+        .is_some_and(|u| u.allow_rule.is_some() && u.covers_pinned_program)
 }
 
 fn all_parts_rule_authorized(outcome: &CallOutcome, coverage: &RuleCoverage) -> bool {
     outcome.parts.iter().all(|pr| match &pr.outcome {
         PartOutcome::Clear => true,
         PartOutcome::StoreHit(_) => part_has_covering_allow(&pr.part, coverage),
-        PartOutcome::Unread(UnreadReason::Program { .. }) => {
-            part_covers_pinned_program(&pr.part, coverage)
-        }
+        PartOutcome::Unread(UnreadReason::Program { .. }) => part_names_program(&pr.part, coverage),
         PartOutcome::Unread(_)
         | PartOutcome::TooLarge(_)
         | PartOutcome::HardDenyHit(_)
@@ -433,102 +474,15 @@ fn evaluate_call_seeded(
 // ---------------------------------------------------------------------------
 
 /// D-219 (under D-218, rev 4 §2): whether the call's raw text may change
-/// directory, by a conservative scan that knows no grammar. Quote
-/// characters and backslashes are dropped; the rest splits into tokens on
-/// whitespace, the shell's operators and punctuation (`; & | ( ) { } < > `
-/// `` ` `` `$ ,`) and `=`. The text changes directory when a token's last
-/// path component, ASCII case-folded, is `cd`, `chdir`, `pushd` or `popd`;
-/// when a token starts with `--chdir`; or, on a text that also has a token
-/// whose last component is `env`, when a token starts with `-C` (or is a
-/// short-option cluster holding `C`, or a prefix of `--chdir` of three bytes
-/// or more, as GNU `env` reads it). It errs toward asking (`grep cd
-/// notes.txt` asks) and never makes a line Allow.
+/// directory, by the conservative scan in [`dir_scan`] (Neon round 25,
+/// findings 1, 2 and 4: `env` clusters and `-S` payloads, backslash-newline
+/// joined, CR-19's `ſ` fold). It errs toward asking (`grep cd notes.txt`
+/// asks) and never makes a line Allow.
 ///
-/// One pass over the bytes with fixed buffers (no allocation), charged
-/// before it runs (§8); a budget that can't pay for it counts as a
+/// Charged before it runs (§8); a budget that can't pay for it counts as a
 /// directory change.
 fn text_changes_dir(text: &str, budget: &mut ComputeBudget) -> bool {
-    if budget.charge(text.len() as u64 + 1).is_err() {
-        return true;
-    }
-    const NAMES: [&[u8]; 4] = [b"cd", b"chdir", b"pushd", b"popd"];
-    // the token so far: its first bytes, its last component's bytes (both
-    // capped at `CAP`; a longer last component is no name), its length
-    const CAP: usize = 8;
-    struct Tok {
-        head: [u8; CAP],
-        head_len: usize,
-        last: [u8; CAP],
-        last_len: usize,
-        last_long: bool,
-        len: usize,
-    }
-    let empty = Tok {
-        head: [0; CAP],
-        head_len: 0,
-        last: [0; CAP],
-        last_len: 0,
-        last_long: false,
-        len: 0,
-    };
-    let mut tok = Tok { ..empty };
-    let (mut env, mut short_c) = (false, false);
-    // what one finished token says: (a directory change, `env`, a `-C` form)
-    let end = |t: &Tok| -> (bool, bool, bool) {
-        if t.len == 0 {
-            return (false, false, false);
-        }
-        let last = &t.last[..t.last_len];
-        let name = !t.last_long && NAMES.iter().any(|n| n.eq_ignore_ascii_case(last));
-        let head = &t.head[..t.head_len];
-        let chdir = head.starts_with(b"--chdir");
-        let is_env = !t.last_long && last.eq_ignore_ascii_case(b"env");
-        let short = head.len() >= 2
-            && head[0] == b'-'
-            && head[1] != b'-'
-            && (head[1] == b'C' || t.len <= CAP && head[1..].contains(&b'C'));
-        let long_prefix = t.len >= 3 && t.len <= 7 && b"--chdir".starts_with(head);
-        (name || chdir, is_env, short || long_prefix)
-    };
-    for &b in text.as_bytes() {
-        match b {
-            b'\'' | b'"' | b'\\' => {}
-            b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}'
-            | b'<' | b'>' | b'`' | b'$' | b',' | b'=' => {
-                let (cd, e, c) = end(&tok);
-                if cd {
-                    return true;
-                }
-                env |= e;
-                short_c |= c;
-                tok = Tok { ..empty };
-            }
-            b'/' => {
-                tok.len += 1;
-                if tok.head_len < CAP {
-                    tok.head[tok.head_len] = b;
-                    tok.head_len += 1;
-                }
-                tok.last_len = 0;
-                tok.last_long = false;
-            }
-            _ => {
-                tok.len += 1;
-                if tok.head_len < CAP {
-                    tok.head[tok.head_len] = b;
-                    tok.head_len += 1;
-                }
-                if tok.last_len < CAP {
-                    tok.last[tok.last_len] = b;
-                    tok.last_len += 1;
-                } else {
-                    tok.last_long = true;
-                }
-            }
-        }
-    }
-    let (cd, e, c) = end(&tok);
-    cd || ((env || e) && (short_c || c))
+    dir_scan::changes_dir_charged(text, budget).unwrap_or(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1001,8 +955,15 @@ fn evaluate_command(
         &mut outcome.parts,
     );
 
-    ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let mut verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
+    // D-223, D-224, D-225 (an uncovered Unread part asks) are `decide`'s,
+    // for every subject
+    let mut verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        home_readonly_all,
+        budget,
+    );
     // D-218: after the hard-deny checks, a call that changes directory is
     // at least Ask in every setting; no rule covers it (an Allow becomes
     // Ask; a Deny stays), and the ask is not rememberable
@@ -1124,27 +1085,46 @@ fn command_hooks(
                         | ValueRole::Text
                 )
             };
+            // (D-210: whether the word is a pattern, for the raw-text
+            // matcher on a call read in full)
+            let mut pattern = false;
             let non_path = k > 0
                 && match e.roles.get(k) {
-                    Some(
-                        OperandRole::Pattern
-                        | OperandRole::ArchiveMember
-                        | OperandRole::Ref
-                        | OperandRole::Text,
-                    ) => true,
-                    Some(OperandRole::FlagValue(r)) => non_path_value(*r),
+                    Some(OperandRole::Pattern) => {
+                        pattern = true;
+                        true
+                    }
+                    Some(OperandRole::ArchiveMember | OperandRole::Ref | OperandRole::Text) => true,
+                    Some(OperandRole::FlagValue(r)) => {
+                        pattern = *r == ValueRole::Pattern;
+                        non_path_value(*r)
+                    }
                     // a flag word: only when the value attached to it has a
                     // non-path role in P3's table (`-e.npmrc`), not a
                     // destination, program file or code (`cp -t/h/u/.ssh`),
                     // and not a cluster of flags with no value
                     Some(OperandRole::Flag) => {
                         match attached_value_role(e.tool_name, w.literal_bytes(), budget) {
-                            Ok(r) => r.is_some_and(non_path_value),
+                            Ok(r) => {
+                                pattern = r == Some(ValueRole::Pattern);
+                                r.is_some_and(non_path_value)
+                            }
                             Err(()) => return hooks,
                         }
                     }
                     _ => false,
                 };
+            if pattern && origins.is_some() {
+                // charged as copied, the slot too
+                if budget.charge(s.len() as u64 + 1).is_err()
+                    || budget
+                        .charge_alloc(s.len() + 2 * std::mem::size_of::<String>())
+                        .is_err()
+                {
+                    return hooks;
+                }
+                hooks.pattern_words.push(s.clone());
+            }
             // §3 provenance per byte: anything but an unquoted byte was
             // written quoted, escaped, or produced by expansion (literal)
             if budget.charge(w.len().max(1) as u64).is_err()
@@ -2461,8 +2441,13 @@ fn evaluate_paths(
         _ => false,
     };
 
-    ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let verdict = decide(outcome, &rule_coverage, input.preset, home_readonly_all);
+    let verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        home_readonly_all,
+        budget,
+    );
     let remember = if verdict == PolicyVerdict::Ask {
         let rule_ctx = RuleEvalContext {
             check: input.check,
@@ -2660,8 +2645,7 @@ fn evaluate_fetch(
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
-    ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let verdict = decide(outcome, &rule_coverage, input.preset, false);
+    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, false, budget);
     CallEvaluation {
         verdict,
         outcome: std::mem::take(outcome),
@@ -2795,8 +2779,7 @@ fn evaluate_mcp(
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
-    ensure_exhausted_recorded(budget, &mut outcome.parts);
-    let verdict = decide(outcome, &rule_coverage, input.preset, false);
+    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, false, budget);
     CallEvaluation {
         verdict,
         outcome: std::mem::take(outcome),

@@ -778,15 +778,13 @@ fn round_4_blocker_2_every_grep_recursion_spelling_reaches_the_hard_link_check()
             }
         }
         // Abbreviated long options aren't in P3's table: §6 makes an unknown
-        // flag Unread, so Ask in Home and Allow under Any and FullAccess
-        // (D-176's last paragraph; §11 items 1 and 2).
+        // flag Unread, so Ask in Home (D-176's last paragraph; §11 items 1
+        // and 2), and D-223 (rev 4 §2, "An Unread line always asks") makes
+        // it a non-rememberable Ask under Any and FullAccess too (Allow
+        // before).
         for line in ["grep --dir=recurse x proj", "grep --rec x proj"] {
             let d = block_on(g.gate.check(&cmd_check(line)));
-            let ok = if setting == "home" {
-                matches!(d, GateDecision::Ask { .. })
-            } else {
-                d == GateDecision::Allow
-            };
+            let ok = matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable);
             if !ok {
                 failures.push(format!(
                     "[{setting}] {line:?}: got {d:?}, wanted Unread (D-176)"
@@ -1984,16 +1982,14 @@ fn round_6_items_1_and_2_generated_globs_and_readers_reaching_a_linked_folder() 
             }
         }
     }
+    // D-223 (rev 4 §2, "An Unread line always asks"): a non-rememberable Ask
+    // in every setting (Ask/Allow/Allow before)
     for line in &unread3 {
         for (name, d) in run(line) {
-            let ok = if name == "home" {
-                matches!(d, GateDecision::Ask { .. })
-            } else {
-                d == GateDecision::Allow
-            };
+            let ok = matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable);
             if !ok {
                 failures.push(format!(
-                    "[{name}] {line:?}: got {d:?}, wanted Unread (Ask/Allow/Allow, §5)"
+                    "[{name}] {line:?}: got {d:?}, wanted Unread (Ask/Ask/Ask, §5, D-223)"
                 ));
             }
         }

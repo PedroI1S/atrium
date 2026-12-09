@@ -232,23 +232,49 @@ fn convert(u: &BestEffortUnit, literal: bool, m: &mut ComputeBudget) -> Option<s
 /// unit's origin, M1-52 round 17), and more (its relative words, its delete targets from
 /// every directory). Units in a pipeline stay, since the pipe-to-shell check
 /// reads the units around them, which P1 may have grouped differently.
+///
+/// D-208: keyed by argv and origin together. A P1 unit stands for a raw
+/// unit only with the same origin, so a lookup by argv alone scanned every
+/// raw unit with that argv (the 100 `cat x` of `cd a; cat x; ` × 100) for
+/// each P1 unit: quadratic in the repeats.
 struct RawUnits<'a> {
-    by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>>,
+    by_argv: RawByArgv<'a>,
 }
+
+type RawByArgv<'a> = std::collections::HashMap<
+    (&'a [String], Option<crate::policy::model::UnitOrigin>),
+    Vec<&'a shell::Unit>,
+>;
 
 impl<'a> RawUnits<'a> {
     fn of(analyses: &'a [std::rc::Rc<deny::Analysis>], m: &mut ComputeBudget) -> Self {
-        let mut by_argv: std::collections::HashMap<&'a [String], Vec<&'a shell::Unit>> =
-            std::collections::HashMap::new();
+        let mut by_argv: RawByArgv<'a> = std::collections::HashMap::new();
         for a in analyses {
             for u in &a.units {
-                // hashing the argv reads it once; one slot per unit
-                if spent(m, strings_bytes(&u.seg.argv)) || spent_alloc(m, 64) {
+                // hashing the key reads the argv and the origin once; per
+                // unit, a slot of the table (twice, for its growth) and a
+                // list's first buffer (M1-57 round 2, review round 1,
+                // finding 6: the origin made the slot bigger)
+                type Slot<'s> = (
+                    (&'s [String], Option<crate::policy::model::UnitOrigin>),
+                    Vec<&'s shell::Unit>,
+                );
+                if spent(
+                    m,
+                    strings_bytes(&u.seg.argv)
+                        + std::mem::size_of::<Option<crate::policy::model::UnitOrigin>>(),
+                ) || spent_alloc(
+                    m,
+                    2 * std::mem::size_of::<Slot<'_>>() + 4 * std::mem::size_of::<&shell::Unit>(),
+                ) {
                     return Self {
                         by_argv: std::collections::HashMap::new(),
                     };
                 }
-                by_argv.entry(u.seg.argv.as_slice()).or_default().push(u);
+                by_argv
+                    .entry((u.seg.argv.as_slice(), u.origin))
+                    .or_default()
+                    .push(u);
             }
         }
         Self { by_argv }
@@ -258,10 +284,16 @@ impl<'a> RawUnits<'a> {
         if c.pipe != 0 || c.seg.piped || c.grouped {
             return false;
         }
-        if spent(m, strings_bytes(&c.seg.argv)) {
+        // the key's hashing: the argv and the origin (M1-57 round 3,
+        // review round 2, finding 5)
+        if spent(
+            m,
+            strings_bytes(&c.seg.argv)
+                + std::mem::size_of::<Option<crate::policy::model::UnitOrigin>>(),
+        ) {
             return false;
         }
-        let Some(raw) = self.by_argv.get(c.seg.argv.as_slice()) else {
+        let Some(raw) = self.by_argv.get(&(c.seg.argv.as_slice(), c.origin)) else {
             return false;
         };
         raw.iter().any(|r| {
@@ -359,6 +391,20 @@ pub(super) fn check_command_noting_cd(
                 m,
             )?;
         }
+        // M1-57 round 3 (review round 2, finding 3; §8, fail closed): any
+        // other analysis `dev` couldn't finish (a line over `MAX_BYTES`,
+        // more units than `MAX_UNITS`, a unit with more words than
+        // `MAX_USES`) left the rest of the line unread, and with it every
+        // hit `dev` would find there: Exhausted, which asks everywhere. (A
+        // brace expansion over the limit no longer ends the reading.)
+        if a.overflow && !a.structural && !m.is_exhausted() {
+            push_part(
+                out,
+                PartId::WholeCall,
+                PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
+                m,
+            )?;
+        }
         // (an analysis bigger than `dev` takes on comes back with its raw
         // text only, `analyze_line_kept`)
         let ids = deny::hard_deny(&facts, &a, &s, m);
@@ -369,7 +415,7 @@ pub(super) fn check_command_noting_cd(
             && !*c
         {
             *c = if a.units.is_empty() {
-                shell::raw_changes_dir(line, m)
+                a.units_change_dir || shell::raw_changes_dir(line, m)
             } else {
                 shell::changes_dir(&a.units, m)
             };
@@ -405,6 +451,15 @@ pub(super) fn check_command_noting_cd(
         if !a.overflow {
             let ids = deny::hard_deny(&facts, &a, &s, m);
             record(ids, out, m)?;
+        } else if !m.is_exhausted() {
+            // round 3 (fail closed, as above): P1's units `dev` couldn't
+            // read are too large when structural, Exhausted otherwise
+            let outcome = if a.structural {
+                PartOutcome::TooLarge(crate::policy::model::Cap::Uses)
+            } else {
+                PartOutcome::Exhausted(ExhaustReason::ComputeBudget)
+            };
+            push_part(out, PartId::WholeCall, outcome, m)?;
         }
     }
     finish(m)

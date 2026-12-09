@@ -318,43 +318,31 @@ fn ordinary_nested_cds() {
 /// here-docs of plain text (round 6 finding 1).
 #[test]
 fn ordinary_pipes_variables_and_heredocs() {
+    // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask"; 4];
     check_table(&[
-        (
-            "curl -s https://example.com/notes.txt | $PAGER",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "echo \"sudo apt install foo\" | $CLIP",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("git log | $PAGER", ["Ask", "Ask", "Allow", "Allow"]),
-        ("echo done | cat", ["Ask", "Ask", "Allow", "Allow"]),
-        ("printf '%s\\n' x | sort", ["Ask", "Ask", "Allow", "Allow"]),
-        ("$CC -c foo.c -o foo.o", ["Ask", "Ask", "Allow", "Allow"]),
-        ("echo y | sh install.sh", ["Ask", "Ask", "Allow", "Allow"]),
+        ("curl -s https://example.com/notes.txt | $PAGER", d223),
+        ("echo \"sudo apt install foo\" | $CLIP", d223),
+        ("git log | $PAGER", d223),
+        ("echo done | cat", d223),
+        ("printf '%s\\n' x | sort", d223),
+        ("$CC -c foo.c -o foo.o", d223),
+        ("echo y | sh install.sh", d223),
         (
             "git commit -F - <<EOF\nfix $(git rev-parse --short HEAD)\nEOF",
-            ["Ask", "Ask", "Allow", "Allow"],
+            d223,
         ),
-        (
-            "cat <<EOF > out.txt\nhello\nEOF",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("echo hello | tee out.txt", ["Ask", "Ask", "Allow", "Allow"]),
+        ("cat <<EOF > out.txt\nhello\nEOF", d223),
+        ("echo hello | tee out.txt", d223),
         ("ls | wc -l", ["Allow", "Allow", "Allow", "Allow"]),
-        ("git diff | less", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "cat package.json | jq .name",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("docker ps | grep web", ["Ask", "Ask", "Allow", "Allow"]),
-        ("ps aux | grep node", ["Ask", "Ask", "Allow", "Allow"]),
-        ("sort data.txt | uniq -c", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "echo $PATH | tr ':' '\\n'",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("$EDITOR notes.md", ["Ask", "Ask", "Allow", "Allow"]),
+        ("git diff | less", d223),
+        ("cat package.json | jq .name", d223),
+        ("docker ps | grep web", d223),
+        ("ps aux | grep node", d223),
+        ("sort data.txt | uniq -c", d223),
+        ("echo $PATH | tr ':' '\\n'", d223),
+        ("$EDITOR notes.md", d223),
         ("echo hello", ["Ask", "Ask", "Allow", "Allow"]),
     ]);
 }
@@ -362,6 +350,9 @@ fn ordinary_pipes_variables_and_heredocs() {
 /// Everyday Home lines: reads, searches, builds, git, plain deletes.
 #[test]
 fn ordinary_everyday_home_lines() {
+    // D-223: a line with an Unread part asks in every setting (`["Ask",
+    // "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask"; 4];
     check_table(&[
         ("ls", ["Allow", "Allow", "Allow", "Allow"]),
         ("ls -la", ["Allow", "Allow", "Allow", "Allow"]),
@@ -377,8 +368,8 @@ fn ordinary_everyday_home_lines() {
         ("grep -rn TODO src", ["Allow", "Allow", "Allow", "Allow"]),
         ("find . -name '*.rs'", ["Ask", "Ask", "Allow", "Allow"]),
         ("find . -name '*.o'", ["Ask", "Ask", "Allow", "Allow"]),
-        ("cargo build", ["Ask", "Ask", "Allow", "Allow"]),
-        ("cargo test", ["Ask", "Ask", "Allow", "Allow"]),
+        ("cargo build", d223),
+        ("cargo test", d223),
         ("npm install", ["Ask", "Ask", "Allow", "Allow"]),
         ("npm run build", ["Ask", "Ask", "Allow", "Allow"]),
         ("make -j4", ["Ask", "Ask", "Allow", "Allow"]),
@@ -386,10 +377,7 @@ fn ordinary_everyday_home_lines() {
         ("rm -rf ./build", ["Ask", "Ask", "Allow", "Allow"]),
         ("rm -rf node_modules", ["Ask", "Ask", "Allow", "Allow"]),
         ("rm build/out.o", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "mkdir -p out && cp a.txt out/",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("mkdir -p out && cp a.txt out/", d223),
         ("mv old.txt new.txt", ["Ask", "Ask", "Allow", "Allow"]),
         ("touch notes.md", ["Ask", "Ask", "Allow", "Allow"]),
         ("git commit -m \"fix\"", ["Ask", "Ask", "Allow", "Allow"]),
@@ -411,13 +399,10 @@ fn ordinary_everyday_home_lines() {
         ("cat .gitignore", ["Allow", "Allow", "Allow", "Allow"]),
         ("cat .env.example", ["Allow", "Allow", "Allow", "Allow"]),
         ("ls .config", ["Allow", "Allow", "Allow", "Allow"]),
-        (
-            "curl https://example.com | head",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("docker ps", ["Ask", "Ask", "Allow", "Allow"]),
-        ("python3 script.py", ["Ask", "Ask", "Allow", "Allow"]),
-        ("node index.js", ["Ask", "Ask", "Allow", "Allow"]),
+        ("curl https://example.com | head", d223),
+        ("docker ps", d223),
+        ("python3 script.py", d223),
+        ("node index.js", d223),
         ("echo \"a b\" > out.txt", ["Ask", "Ask", "Allow", "Allow"]),
         ("ls /tmp", ["Allow", "Allow", "Allow", "Allow"]),
     ]);
@@ -429,21 +414,21 @@ fn ordinary_everyday_home_lines() {
 /// so the expected verdicts are the branch's, not `dev`'s.
 #[test]
 fn ordinary_heredoc_text_with_a_substitution_is_not_a_false_hard_deny() {
+    // D-223: a line with an Unread part asks in every setting (`["Ask",
+    // "Ask", "Allow", "Allow"]` before); still no hard deny
+    let d223 = ["Ask"; 4];
     check_table(&[
         (
             "cat > notes-$(date).md <<EOF\nBuilt $(date)\nsudo make install\nEOF",
-            ["Ask", "Ask", "Allow", "Allow"],
+            d223,
         ),
         (
             "cat > notes.md <<EOF\nBuilt $(date)\nsudo make install\nEOF",
-            ["Ask", "Ask", "Allow", "Allow"],
+            d223,
         ),
         // a substitution in the arguments of an ordinary owner stays text
         // (only a command that runs another command reads it: finding 5)
-        (
-            "tee notes-$(date).md <<EOF\nsudo make install\nEOF",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("tee notes-$(date).md <<EOF\nsudo make install\nEOF", d223),
     ]);
 }
 
@@ -538,7 +523,9 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
 /// D-207).
 #[test]
 fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
-    let ask = ["Ask", "Ask", "Allow", "Allow"];
+    // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
+    let ask = ["Ask"; 4];
     // D-218 (rev 4 §2, "A directory change always asks"): a line that
     // changes directory asks in every setting (`["Ask", "Ask", "Allow",
     // "Allow"]` before)
@@ -654,26 +641,20 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
     // changes directory asks in every setting (`["Ask", "Ask", "Allow",
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
+    // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask"; 4];
     check_table(&[
         ("nice -n 10 make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("nice -10 make", ["Ask", "Ask", "Allow", "Allow"]),
+        ("nice -10 make", d223),
         ("nice make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("xargs -I {} echo {}", ["Ask", "Ask", "Allow", "Allow"]),
-        ("xargs -0 -n 1 echo", ["Ask", "Ask", "Allow", "Allow"]),
-        ("xargs -tI {} echo {}", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "find . -name '*.rs' | xargs -I{} wc -l {}",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("timeout 5 cargo test", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "timeout -s KILL 5 cargo test",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "timeout --foreground 5 cargo test",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("xargs -I {} echo {}", d223),
+        ("xargs -0 -n 1 echo", d223),
+        ("xargs -tI {} echo {}", d223),
+        ("find . -name '*.rs' | xargs -I{} wc -l {}", d223),
+        ("timeout 5 cargo test", d223),
+        ("timeout -s KILL 5 cargo test", d223),
+        ("timeout --foreground 5 cargo test", d223),
         ("find -L . -name '*.rs'", ["Ask", "Ask", "Allow", "Allow"]),
         (
             "find . -type f -name '*.o' -delete",
@@ -686,39 +667,33 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
         ),
         ("find src -name '*.rs'", ["Ask", "Ask", "Allow", "Allow"]),
         ("find -H src -type d", ["Ask", "Ask", "Allow", "Allow"]),
-        ("stdbuf -oL make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("stdbuf -o0 tail -f log", ["Ask", "Ask", "Allow", "Allow"]),
-        ("ionice -c 3 make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("ionice -c3 -n7 make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("caffeinate -i make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("caffeinate -dims make", ["Ask", "Ask", "Allow", "Allow"]),
+        ("stdbuf -oL make", d223),
+        ("stdbuf -o0 tail -f log", d223),
+        ("ionice -c 3 make", d223),
+        ("ionice -c3 -n7 make", d223),
+        ("caffeinate -i make", d223),
+        ("caffeinate -dims make", d223),
         ("exec make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("exec -a foo make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("env FOO=1 make", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "env -i PATH=/usr/bin make",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("env -u FOO make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("nohup make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("nohup ./server &", ["Ask", "Ask", "Allow", "Allow"]),
-        ("command -v cargo", ["Ask", "Ask", "Allow", "Allow"]),
+        ("exec -a foo make", d223),
+        ("env FOO=1 make", d223),
+        ("env -i PATH=/usr/bin make", d223),
+        ("env -u FOO make", d223),
+        ("nohup make", d223),
+        ("nohup ./server &", d223),
+        ("command -v cargo", d223),
         ("command ls", ["Ask", "Ask", "Allow", "Allow"]),
         ("time make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("time -p make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("flock /tmp/l make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("flock -n /tmp/l make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("flock -w 10 /tmp/l make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("flock /tmp/l -c 'make'", ["Ask", "Ask", "Allow", "Allow"]),
-        ("script -q /dev/null make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("setsid make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("chrt -f 10 make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("taskset -c 0 make", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "sandbox-exec -n no-network make",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("arch -arm64 make", ["Ask", "Ask", "Allow", "Allow"]),
+        ("time -p make", d223),
+        ("flock /tmp/l make", d223),
+        ("flock -n /tmp/l make", d223),
+        ("flock -w 10 /tmp/l make", d223),
+        ("flock /tmp/l -c 'make'", d223),
+        ("script -q /dev/null make", d223),
+        ("setsid make", d223),
+        ("chrt -f 10 make", d223),
+        ("taskset -c 0 make", d223),
+        ("sandbox-exec -n no-network make", d223),
+        ("arch -arm64 make", d223),
         ("cd proj && make && make test", d218),
         ("cd proj && if [ -f x ]; then make; fi && make test", d218),
         ("cd proj && for f in *.rs; do echo $f; done && make", d218),
@@ -731,103 +706,46 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
         ("cd proj && case x in x) make;; esac && echo ok", d218),
         ("cd proj && make || true", d218),
         ("cd proj; make", d218),
-        (
-            "if true; then echo ok; fi",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "for f in a b; do echo $f; done",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "while false; do echo x; done",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("f() { echo hi; }; f", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "function f { echo hi; }; f",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "{ echo a; echo b; } | sort",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("if true; then echo ok; fi", d223),
+        ("for f in a b; do echo $f; done", d223),
+        ("while false; do echo x; done", d223),
+        ("f() { echo hi; }; f", d223),
+        ("function f { echo hi; }; f", d223),
+        ("{ echo a; echo b; } | sort", d223),
         ("(cd src && ls)", d218),
-        (
-            "git log | while read l; do echo \"$l\"; done",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "ls | for f in a b; do echo \"$f\"; done",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "echo hi | if true; then cat; fi",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "cat file | $(brew --prefix)/bin/jq .",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("git log | while read l; do echo \"$l\"; done", d223),
+        ("ls | for f in a b; do echo \"$f\"; done", d223),
+        ("echo hi | if true; then cat; fi", d223),
+        ("cat file | $(brew --prefix)/bin/jq .", d223),
         (
             "curl -s https://example.com/data.json | $(brew --prefix)/bin/jq .",
-            ["Ask", "Ask", "Allow", "Allow"],
+            d223,
         ),
-        (
-            "curl -s https://example.com/x | $(which less)",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "curl -s https://example.com/x | $(which jq) .",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "git log | $(git var GIT_PAGER)",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("ls | $(which wc) -l", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "nohup $(which node) server.js",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "eval \"$(ssh-agent -s)\" && echo ok",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "eval \"$(direnv export bash)\"",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("echo \"${HOME}/x\"", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "echo \"${x:-default}\" ; ls",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("echo \"${x:-$(date)}\"", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "echo \"$(git rev-parse --short HEAD)\"",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "echo \"${x:-\"a b\"}\" && ls",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("curl -s https://example.com/x | $(which less)", d223),
+        ("curl -s https://example.com/x | $(which jq) .", d223),
+        ("git log | $(git var GIT_PAGER)", d223),
+        ("ls | $(which wc) -l", d223),
+        ("nohup $(which node) server.js", d223),
+        ("eval \"$(ssh-agent -s)\" && echo ok", d223),
+        ("eval \"$(direnv export bash)\"", d223),
+        ("echo \"${HOME}/x\"", d223),
+        ("echo \"${x:-default}\" ; ls", d223),
+        ("echo \"${x:-$(date)}\"", d223),
+        ("echo \"$(git rev-parse --short HEAD)\"", d223),
+        ("echo \"${x:-\"a b\"}\" && ls", d223),
         ("rg TODO src", ["Allow", "Allow", "Allow", "Allow"]),
         ("rg -n TODO", ["Ask", "Ask", "Allow", "Allow"]),
         ("grep -rn TODO src", ["Allow", "Allow", "Allow", "Allow"]),
         ("ag TODO src", ["Ask", "Ask", "Allow", "Allow"]),
         ("ack TODO src", ["Ask", "Ask", "Allow", "Allow"]),
-        ("cp -r src /tmp/x", ["Ask", "Ask", "Allow", "Allow"]),
+        ("cp -r src /tmp/x", d223),
         ("tar czf /tmp/x.tgz src", ["Ask", "Ask", "Allow", "Allow"]),
         ("rm -rf build", ["Ask", "Ask", "Allow", "Allow"]),
         ("mv a b", ["Ask", "Ask", "Allow", "Allow"]),
         ("crontab -l", ["Ask", "Ask", "Allow", "Allow"]),
-        ("echo hi | eval 'echo ok'", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "source .venv/bin/activate && pytest",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (". ./env.sh && make", ["Ask", "Ask", "Allow", "Allow"]),
+        ("echo hi | eval 'echo ok'", d223),
+        ("source .venv/bin/activate && pytest", d223),
+        (". ./env.sh && make", d223),
     ]);
 }
 
@@ -910,38 +828,32 @@ fn round_7_ordinary_lines_keep_devs_verdict() {
     // changes directory asks in every setting (`["Ask", "Ask", "Allow",
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
+    // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask"; 4];
     check_table(&[
-        ("{ f() { true; }; } && f", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "! f() { true; } && echo ok",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("f() { true; } && f", ["Ask", "Ask", "Allow", "Allow"]),
+        ("{ f() { true; }; } && f", d223),
+        ("! f() { true; } && echo ok", d223),
+        ("f() { true; } && f", d223),
         ("time make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("time -p make", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "false || eval 'echo hi' && ls",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
+        ("time -p make", d223),
+        ("false || eval 'echo hi' && ls", d223),
         ("true || cd /tmp && ls", d218),
-        ("script out.log", ["Ask", "Ask", "Allow", "Allow"]),
-        ("script -q out.log make", ["Ask", "Ask", "Allow", "Allow"]),
+        ("script out.log", d223),
+        ("script -q out.log make", d223),
         ("timeout -k 2 5 make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("taskset -c 0-3 make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("taskset 0x3 make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("xargs --replace=X echo X", ["Ask", "Ask", "Allow", "Allow"]),
+        ("taskset -c 0-3 make", d223),
+        ("taskset 0x3 make", d223),
+        ("xargs --replace=X echo X", d223),
         ("ag --context=3 TODO src", ["Ask", "Ask", "Allow", "Allow"]),
         ("ag -C 3 TODO src", ["Ask", "Ask", "Allow", "Allow"]),
         ("ack --context=3 TODO src", ["Ask", "Ask", "Allow", "Allow"]),
         ("ack -C 3 TODO src", ["Ask", "Ask", "Allow", "Allow"]),
-        ("echo {1..5}", ["Ask", "Ask", "Allow", "Allow"]),
-        ("mkdir -p dir{1..3}", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "for i in {1..10}; do echo $i; done",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("cat proj/{a..c}.md", ["Ask", "Ask", "Allow", "Allow"]),
-        ("echo {1..1000}", ["Ask", "Ask", "Allow", "Allow"]),
+        ("echo {1..5}", d223),
+        ("mkdir -p dir{1..3}", d223),
+        ("for i in {1..10}; do echo $i; done", d223),
+        ("cat proj/{a..c}.md", d223),
+        ("echo {1..1000}", d223),
         ("(cd proj && make)", d218),
         ("(cd proj && make) > log", d218),
         ("(cd proj && ls) | wc -l", d218),
@@ -994,7 +906,12 @@ fn round_8_major_6_searches_given_a_folder_beside_a_linked_one() {
             // Contract §10 row 15 / §11 item 15 / D-139: `rg -L` / `rg --follow`
             // on a clean directory with no protected links is Allow in Home.
             let is_rg_follow = matches!(line, "rg -L pat safe_sub" | "rg --follow pat safe_sub");
+            // D-223 (rev 4 §2, "An Unread line always asks"): this line is
+            // Unread, so it asks in every setting (Allow under `Any` and
+            // FullAccess before)
+            let unread = line == "grep -r --file=/dev/null safe_sub";
             let ok = match *name {
+                _ if unread => matches!(d, GateDecision::Ask { .. }),
                 "home" if is_rg_follow => matches!(d, GateDecision::Allow),
                 "home" => matches!(d, GateDecision::Ask { .. }),
                 _ => matches!(d, GateDecision::Allow),
@@ -1014,36 +931,30 @@ fn round_8_ordinary_lines_keep_devs_verdict() {
     // changes directory asks in every setting (`["Ask", "Ask", "Allow",
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
+    // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
+    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask"; 4];
     check_table(&[
-        (
-            "timeout --signal=KILL 5 make",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        (
-            "timeout --sig KILL 5 make",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("nice --adjustment=5 make", ["Ask", "Ask", "Allow", "Allow"]),
+        ("timeout --signal=KILL 5 make", d223),
+        ("timeout --sig KILL 5 make", d223),
+        ("nice --adjustment=5 make", d223),
         ("env --chdir=proj make", d218),
         ("env --chd proj make", d218),
-        ("xargs -I {} echo {}", ["Ask", "Ask", "Allow", "Allow"]),
-        ("xargs -0 -n 1 echo", ["Ask", "Ask", "Allow", "Allow"]),
-        ("flock /tmp/l make", ["Ask", "Ask", "Allow", "Allow"]),
-        ("flock -c make /tmp/l", ["Ask", "Ask", "Allow", "Allow"]),
-        ("script -c make /dev/null", ["Ask", "Ask", "Allow", "Allow"]),
+        ("xargs -I {} echo {}", d223),
+        ("xargs -0 -n 1 echo", d223),
+        ("flock /tmp/l make", d223),
+        ("flock -c make /tmp/l", d223),
+        ("script -c make /dev/null", d223),
         ("sh -c 'make test'", ["Ask", "Ask", "Allow", "Allow"]),
         ("bash -c 'cat README.md'", ["Ask", "Ask", "Allow", "Allow"]),
         (
             "curl -s https://example.com/x | sh -c 'cat > out.txt'",
-            ["Ask", "Ask", "Allow", "Allow"],
+            d223,
         ),
-        ("$(which make) test", ["Ask", "Ask", "Allow", "Allow"]),
-        ("$(which env) make test", ["Ask", "Ask", "Allow", "Allow"]),
-        (
-            "find . -exec $(which wc) -l {} +",
-            ["Ask", "Ask", "Allow", "Allow"],
-        ),
-        ("$(which eval) 'echo hi'", ["Ask", "Ask", "Allow", "Allow"]),
+        ("$(which make) test", d223),
+        ("$(which env) make test", d223),
+        ("find . -exec $(which wc) -l {} +", d223),
+        ("$(which eval) 'echo hi'", d223),
         (
             "cd proj && $(which source) .venv/bin/activate && pytest",
             d218,
