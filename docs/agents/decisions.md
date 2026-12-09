@@ -1498,3 +1498,9 @@ Branches merge into `dev` only with the driver's ok; nothing changes M1's gate s
 - **Why:** otherwise D-223 has a trivial bypass: `cat /proc/self/environ` asks, but the Read tool or `Fetch file:///proc/self/environ` would be Allow under FullAccess. The non-command Unread cases (process-dependent paths, unresolvable paths/link loops, Unicode-equivalent protected names, globs escaping the folder) are exactly where the reader can't tell what will be read.
 - **Accepted cost:** under FullAccess, a Search/Glob that hits the walk cap or uses an escaping glob asks (not rememberable). Ordinary in-project Read/Grep/Glob stay Allow. M2S1-16 measures the walk-cap rate with the spike's replay.
 - M1-57 enforces it in `decide()` and moves the D-100 Allow rows to Ask. **Pedro confirms D-218, D-223, D-224 and D-225 at the M1 gate (D-013).**
+
+## D-226 — 2026-12-09 — rodrigo: the orchestrator decides for the driver this session, and resumes itself after limits
+**Decided by rodrigo (driver)** for this session (from 2026-12-09, until his next message says otherwise):
+- **Decisions:** where a decision would go to the driver, the orchestrator takes what it believes is best and records it here as "decided by the orchestrator under D-226", with the reason. Milestone gates, D-013 items for Pedro, and merges to `main` stay out of scope.
+- **Claude 5-hour limit:** the orchestrator schedules a wake-up for the reset time and resumes on its own.
+- **Codex or `agy` usage limit:** re-route that work to Claude models (Sonnet or Opus) instead of pausing it. This overrides D-065 for this session. Cross-provider review still applies where it can: a Claude reviewer is used only when the other providers are unavailable, and the review notes that.
