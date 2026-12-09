@@ -572,6 +572,110 @@ function isSedPrefixSafe(args: readonly string[]): boolean {
 
 export type CommandRisk = { refuse: string } | { warn: string } | null;
 
+/** §4's wrappers (`tools.rs` `Wrapper` rows). */
+const WRAPPERS = new Set(["command", "exec", "nice", "timeout", "time", "env"]);
+/** `limits::MAX_WRAP`: a command behind this many wrappers is Unread (§4). */
+const MAX_WRAP = 8;
+
+const isSignedInteger = (w: string): boolean => /^[+-]?[0-9]+$/.test(w);
+const isTimeoutSignal = (w: string): boolean => /^[A-Za-z0-9_+][A-Za-z0-9_+-]*$/.test(w);
+const isTimeoutDuration = (w: string): boolean => /^(?:[0-9]+\.?[0-9]*|\.[0-9]+)[smhd]?$/.test(w);
+
+/**
+ * The words one §4 wrapper form takes at the front of `argv` (1-to-1 with `v4/rules.rs`
+ * `rule_wrapper_words`): `{ n }` when the wrapper and its options are `argv[0..n]` (all of `argv`
+ * when nothing follows them), `{ bad }` when `argv[bad]` is an option or form §4 doesn't model.
+ * `env` also takes its `NAME=VALUE` assignments.
+ */
+function wrapperWords(name: string, argv: readonly string[]): { n: number } | { bad: number } {
+  const opt = (w: string | undefined): boolean => w !== undefined && w.startsWith("-");
+  switch (name) {
+    case "command":
+      if (argv[1] === "--") return { n: 2 };
+      return opt(argv[1]) ? { bad: 1 } : { n: 1 };
+    case "exec":
+    case "time":
+      return opt(argv[1]) ? { bad: 1 } : { n: 1 };
+    case "env": {
+      let j = 1;
+      for (; j < argv.length; j++) {
+        const w = argv[j]!;
+        if (opt(w)) return { bad: j };
+        if (!w.includes("=")) break;
+      }
+      return { n: j };
+    }
+    case "nice":
+      if (argv[1] === "-n") {
+        const n = argv[2];
+        if (n === undefined) return { n: 2 };
+        return isSignedInteger(n) ? { n: 3 } : { bad: 2 };
+      }
+      return opt(argv[1]) ? { bad: 1 } : { n: 1 };
+    default: {
+      // timeout [-s SIG] [-k D] D
+      let j = 1;
+      let seenS = false;
+      let seenK = false;
+      while (j < argv.length && opt(argv[j])) {
+        const w = argv[j]!;
+        let valid: (v: string) => boolean;
+        if (w === "-s" && !seenS) {
+          seenS = true;
+          valid = isTimeoutSignal;
+        } else if (w === "-k" && !seenK) {
+          seenK = true;
+          valid = isTimeoutDuration;
+        } else {
+          return { bad: j };
+        }
+        const v = argv[j + 1];
+        if (v === undefined) return { n: j + 1 };
+        if (!valid(v)) return { bad: j + 1 };
+        j += 2;
+      }
+      const d = argv[j];
+      if (d === undefined) return { n: j };
+      return isTimeoutDuration(d) ? { n: j + 1 } : { bad: j };
+    }
+  }
+}
+
+/**
+ * Removes the §4 wrappers at the front of an Allow prefix rule (1-to-1 with `v4/rules.rs`
+ * `validate_allow_command_prefix`): the rule matches commands as written, wrappers included, so
+ * `env` alone would allow every command run through `env`. Refuses a rule with no wrapped command,
+ * a wrapper form the model doesn't read, or as many wrappers as make a command Unread.
+ */
+function unwrapRule(argv: readonly string[]): { rest: readonly string[] } | { refuse: string } {
+  let rest = argv;
+  let wrappers = 0;
+  for (;;) {
+    const first = rest[0];
+    if (first === undefined) return { rest };
+    const name = foldName(first);
+    if (!WRAPPERS.has(name)) return { rest };
+    wrappers++;
+    if (wrappers >= MAX_WRAP) {
+      return { refuse: `An Allow prefix rule can't have ${MAX_WRAP} wrappers in front of the command: Atrium doesn't read a command that deep.` };
+    }
+    const w = wrapperWords(name, rest);
+    if ("bad" in w) {
+      return {
+        refuse: `An Allow prefix rule can't use ${name} with ${rest[w.bad]}: Atrium reads only env, env NAME=VALUE, command [--], exec, time, nice [-n N] and timeout [-s SIG] [-k D] D in front of a command.`,
+      };
+    }
+    const words = rest.slice(0, w.n);
+    rest = rest.slice(w.n);
+    const next = rest[0];
+    if (next === undefined || next === "" || next.startsWith("-")) {
+      return {
+        refuse: `An Allow prefix rule can't end at ${words.join(" ")}: name the command it runs (e.g. env cargo test). A wrapper alone allows every command it runs.`,
+      };
+    }
+  }
+}
+
 /**
  * Checks an allow rule's argv against rev 4 §7's code-runner pinning rules and the frozen D-141
  * tool table (1-to-1 with `atrium_core::policy::validate_rule_matcher`).
@@ -582,9 +686,20 @@ export type CommandRisk = { refuse: string } | { warn: string } | null;
 export function commandRisk(argv: readonly string[], matcher: "command_prefix" | "command_exact" = "command_prefix"): CommandRisk {
   const first = argv[0];
   if (first === undefined) return null;
+  const prefix = matcher === "command_prefix";
+
+  // 0. §4 wrappers (`env`, `command`, `exec`, `time`, `nice`, `timeout`): a rule on one is checked
+  //    as the command it wraps (M1 gate round 2, finding 7). Core rejects only Allow prefix rules;
+  //    an exact rule in a form the model doesn't read keeps its own checks below.
+  const unwrapped = unwrapRule(argv);
+  if ("refuse" in unwrapped) {
+    if (prefix) return unwrapped;
+  } else if (unwrapped.rest !== argv) {
+    return commandRisk(unwrapped.rest, matcher);
+  }
+
   const name = foldName(first);
   const args = argv.slice(1);
-  const prefix = matcher === "command_prefix";
 
   // 1. Outside-model shells (`zsh`..`xonsh`) and outside-model wrappers (`nohup`..`arch`).
   if (OUTSIDE_SHELLS.has(name)) {
@@ -739,7 +854,7 @@ export function commandRisk(argv: readonly string[], matcher: "command_prefix" |
     return null;
   }
 
-  // Every other tool (HomeReadOnly, Search, §4 Wrapper, DerivedDestinationWriter,
+  // Every other tool (HomeReadOnly, Search, DerivedDestinationWriter,
   // UNKNOWN_BY_DESIGN, and unknown tools such as `deno`, `bun`, `php`, `lua`, `pwsh`)
   // is accepted by `atrium_core::policy::validate_rule_matcher`.
   return null;

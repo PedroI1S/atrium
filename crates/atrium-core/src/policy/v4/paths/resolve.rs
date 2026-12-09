@@ -52,6 +52,10 @@ pub(crate) fn is_process_dependent_path(path: &[u8]) -> bool {
     false
 }
 
+/// How many leading components [`is_process_dependent_path`] reads at most:
+/// the firmlink prefix `/System/Volumes/Data` (three) and two more.
+const PROCESS_PATH_DEPTH: usize = 5;
+
 /// Returns `true` iff `path` is macOS `/.vol` or `/.vol/...` (which bypasses
 /// path-based policy checks; `gate.rs` line 161).
 fn is_volfs_path(path: &[u8]) -> bool {
@@ -346,21 +350,32 @@ fn resolve_literal_inner(
                 existing_stack.pop();
                 final_meta = None;
             }
-            let cur_len = with_tail_len(&existing_stack, &missing_tail);
-            budget.charge_alloc(cur_len)?;
-            let cur = build_with_tail(&existing_stack, &missing_tail);
-            if is_process_dependent_path(&cur) {
-                return Ok(unread_target(
-                    origin,
-                    access,
-                    UnreadReason::ProcessDependentPath { path: cur },
-                ));
+            // Only a path's first `PROCESS_PATH_DEPTH` components decide
+            // `is_process_dependent_path`, and a pop changes them only at
+            // that depth or less: deeper, the check is skipped, so a long
+            // missing tail costs linear work, not quadratic (M1-60 round 5).
+            if existing_stack.len() + missing_tail.len() <= PROCESS_PATH_DEPTH {
+                let cur_len = with_tail_len(&existing_stack, &missing_tail);
+                budget.charge_alloc(cur_len)?;
+                let cur = build_with_tail(&existing_stack, &missing_tail);
+                if is_process_dependent_path(&cur) {
+                    return Ok(unread_target(
+                        origin,
+                        access,
+                        UnreadReason::ProcessDependentPath { path: cur },
+                    ));
+                }
             }
             continue;
         }
 
         if !missing_tail.is_empty() {
             push_charged(&mut missing_tail, seg, budget)?;
+            // A component pushed past `PROCESS_PATH_DEPTH` leaves the first
+            // ones, and so the check's answer, unchanged (see `..` above).
+            if existing_stack.len() + missing_tail.len() > PROCESS_PATH_DEPTH {
+                continue;
+            }
             let cur_len = with_tail_len(&existing_stack, &missing_tail);
             budget.charge_alloc(cur_len)?;
             let cur = build_with_tail(&existing_stack, &missing_tail);

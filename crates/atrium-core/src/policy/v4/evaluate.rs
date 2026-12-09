@@ -15,9 +15,10 @@ use serde_json::Value;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, BestEffortRecord, CallEvaluation, CallOutcome, Cap, CodeExecution, CommandUnit,
-    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCaps, LinkPolicy,
-    ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet, RuleCoverage,
-    RuleEvalContext, Target, TargetOrigin, TargetResolution, ToolEffects, UnitIndex, UnreadReason,
+    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCap, FsCaps,
+    LinkPolicy, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet,
+    ResolvedCallPaths, RuleCoverage, RuleEvalContext, Target, TargetOrigin, TargetResolution,
+    ToolEffects, UnitIndex, UnreadReason,
 };
 use crate::policy::tools::{self, ToolRowKind};
 use crate::policy::v4::lex::lex_best_effort;
@@ -29,7 +30,9 @@ use crate::policy::v4::paths::{
     PathResolver, resolve_command_targets_with_unread, resolve_literal, resolve_subject_paths,
     resolve_word_target, units_change_dir,
 };
-use crate::policy::v4::rules::{evaluate_rules, remember_matcher};
+use crate::policy::v4::rules::{
+    AllowRules, evaluate_rules, evaluate_rules_covering, remember_matcher,
+};
 use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
 use crate::policy::v4::units::{UnitReasonSink, build_units_with_hook};
 use crate::{PolicyInput, PolicyVerdict};
@@ -923,7 +926,14 @@ fn evaluate_command(
     }
 
     // 5. P3: evaluate rules (a winning Deny decides even past exhaustion,
-    //    §1 step 3 before step 5).
+    //    §1 step 3 before step 5). D-218: no Allow rule covers a call that
+    //    changes directory, so it never hides a lower-ranked Deny (M1 gate
+    //    round 2, finding 5), as an Unread part never does (D-223, D-225).
+    let allow = if changes_dir {
+        AllowRules::None
+    } else {
+        AllowRules::Cover
+    };
     let (rule_coverage, rules_exhausted) = {
         let rule_ctx = RuleEvalContext {
             check: input.check,
@@ -936,7 +946,7 @@ fn evaluate_command(
             outcomes: &outcome.parts,
             folds: &folds,
         };
-        evaluate_rules_reserving_deny(&rule_ctx, rules, budget)
+        evaluate_rules_reserving_deny_covering(&rule_ctx, rules, allow, budget)
     };
     if let Some(e) = rules_exhausted {
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
@@ -2593,39 +2603,56 @@ fn evaluate_fetch(
         return finalize_too_large(std::mem::take(outcome));
     }
     let mut targets: Vec<Target> = Vec::new();
-    if let Some(file_path) = strip_file_url(url)
-        && !budget.is_exhausted()
-    {
-        match resolve_subject_paths(
-            &[file_path],
-            None,
-            false,
-            AccessMode::Read,
-            protected,
-            resolver,
-            fs_caps,
-            budget,
-        ) {
-            Ok(resolved) => {
-                outcome.multiply_linked_file |= resolved.multiply_linked_file;
-                outcome.parts.extend(resolved.outcomes);
-                targets = resolved.targets;
-            }
-            Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+    // charged inside, before each pass (§8)
+    let mut file_url = match file_url_paths(url, budget) {
+        Ok(f) => f,
+        Err(e) => {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+            None
         }
-    }
-    // §2 best-effort: `dev`'s pseudo-use of a `file://` path (`deny.rs`).
-    if let Some(file_path) = strip_file_url(url)
-        && !budget.is_exhausted()
-        && let Err(e) = dev::check_path_strings(
-            &[file_path.as_str()],
-            input.check.kind,
-            protected,
-            budget,
-            &mut outcome.parts,
-        )
-    {
-        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    };
+    if let Some(file_url) = &mut file_url {
+        // a path a fetcher would read that Atrium can't decode is Unread
+        // (D-225: it asks in every setting); its raw spelling is still
+        // checked below
+        if let Some(raw) = file_url.undecodable.take() {
+            outcome.parts.push(PartResult {
+                part: PartId::SubjectPath { path_index: 0 },
+                outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath { path: raw }),
+            });
+        }
+        if !budget.is_exhausted() {
+            match resolve_subject_paths(
+                &file_url.paths,
+                None,
+                false,
+                AccessMode::Read,
+                protected,
+                resolver,
+                fs_caps,
+                budget,
+            ) {
+                Ok(resolved) => {
+                    outcome.multiply_linked_file |= resolved.multiply_linked_file;
+                    outcome.parts.extend(resolved.outcomes);
+                    targets = resolved.targets;
+                }
+                Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+            }
+        }
+        // §2 best-effort: `dev`'s pseudo-use of a `file://` path (`deny.rs`).
+        let strs: Vec<&str> = file_url.paths.iter().map(String::as_str).collect();
+        if !budget.is_exhausted()
+            && let Err(e) = dev::check_path_strings(
+                &strs,
+                input.check.kind,
+                protected,
+                budget,
+                &mut outcome.parts,
+            )
+        {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
     }
 
     let empty_be = BestEffortRecord::default();
@@ -2653,27 +2680,427 @@ fn evaluate_fetch(
     }
 }
 
-fn strip_file_url(url: &str) -> Option<String> {
+/// The paths a `file:` URL names, as a fetcher reads it (M1 gate round 2,
+/// finding 8).
+#[derive(Debug, PartialEq, Eq)]
+struct FileUrlPaths {
+    /// The path as written (without its query and fragment), then its
+    /// percent-decoded form when that differs. Both are checked.
+    paths: Vec<String>,
+    /// The path as written, when it can't be decoded: a malformed `%`
+    /// escape, `%00`, or decoded bytes that aren't UTF-8.
+    undecodable: Option<Vec<u8>>,
+}
+
+/// Linear passes over a `file:` URL in [`file_url_paths`], at most: the
+/// clean-up and scheme check, the `\` reading, the query cut and authority
+/// search for each, then for each of up to six readings (three per
+/// spelling) the copy, the `%` scan, the decode, the UTF-8 check and the
+/// comparison.
+const FILE_URL_PASSES: u64 = 40;
+/// Copies of a `file:` URL [`file_url_paths`] holds at most: the cleaned
+/// URL, its `\` reading, six readings, their six decoded forms and the
+/// undecodable spelling.
+const FILE_URL_COPIES: usize = 16;
+
+/// Reads a `file:` URL the way URL parsers do (WHATWG): leading and
+/// trailing spaces and control characters are trimmed and tabs and line
+/// breaks removed; the scheme matches in any case; `?…` and `#…` are
+/// dropped; and each path is percent-decoded (M1 gate round 2, finding 8).
+/// Readings (`file_url_readings`) are taken from the URL as written and,
+/// when it has a `\`, with each `\` read as `/` (WHATWG's special-scheme
+/// separator; M1-60 round 2, finding 4). `Ok(None)` when `url` isn't a
+/// `file:` URL. Every pass and copy is charged before it runs (§8).
+fn file_url_paths(
+    url: &str,
+    budget: &mut ComputeBudget,
+) -> Result<Option<FileUrlPaths>, Exhausted> {
+    // trim, the control-character scan, and a possible cleaned copy
+    budget.charge((url.len() as u64).saturating_mul(2).saturating_add(1))?;
+    budget.charge_alloc(url.len())?;
+    let trimmed = url.trim_matches(|c: char| c <= ' ');
+    let cleaned: std::borrow::Cow<'_, str> = if trimmed.contains(['\t', '\n', '\r']) {
+        trimmed.replace(['\t', '\n', '\r'], "").into()
+    } else {
+        trimmed.into()
+    };
     // prefixes compared on bytes, so a multibyte character right after one
     // is never split (integrated review 1, finding 4); each prefix is ASCII,
     // so the slice after a match starts on a char boundary
-    let has_prefix = |s: &str, p: &str| {
-        s.as_bytes()
-            .get(..p.len())
-            .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
-    };
-    let rest = if has_prefix(url, "file://") {
-        &url["file://".len()..]
-    } else {
-        return None;
-    };
-    let path =
-        if has_prefix(rest, "localhost") && matches!(rest.as_bytes().get(9), None | Some(b'/')) {
-            &rest["localhost".len()..]
+    if !has_prefix_ignore_case(&cleaned, "file:") {
+        return Ok(None);
+    }
+    budget.charge((cleaned.len() as u64).saturating_mul(FILE_URL_PASSES))?;
+    budget.charge_alloc(cleaned.len().saturating_mul(FILE_URL_COPIES))?;
+    let mut raw: Vec<String> = Vec::with_capacity(4);
+    file_url_readings(&cleaned["file:".len()..], &mut raw);
+    if cleaned.contains('\\') {
+        let slashed = cleaned.replace('\\', "/");
+        file_url_readings(&slashed["file:".len()..], &mut raw);
+    }
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut paths = Vec::with_capacity(raw.len() * 2);
+    let mut undecodable = None;
+    for r in raw {
+        match percent_decode(&r) {
+            Some(d) if d != r => {
+                paths.push(r);
+                paths.push(d);
+            }
+            Some(_) => paths.push(r),
+            None => {
+                if undecodable.is_none() {
+                    undecodable = Some(r.as_bytes().to_vec());
+                }
+                paths.push(r);
+            }
+        }
+    }
+    Ok(Some(FileUrlPaths { paths, undecodable }))
+}
+
+/// `s` starts with the ASCII `prefix`, in any case.
+fn has_prefix_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// The paths one spelling of a `file:` URL names, `rest` being what follows
+/// `file:`. The path ends at `?` or `#`.
+/// - `file://` alone names no path: `""`, which P2 reads as Unread, as on
+///   `883f5da`.
+/// - `file:///p` and `file://localhost/p` (`localhost` in any case) name
+///   `/p`; `file://localhost` names `""`, as on `883f5da`.
+/// - `file://x/p`, any other first segment `x`: a host to WHATWG (`/p`, or
+///   `/` without a path), and a path to `883f5da`'s reading (`x/p`, which
+///   P2 resolves at the cwd, or under the home folder for `~/p`). Both are
+///   checked, so neither is lost (M1-60 round 2, finding 1), and so is
+///   `/x/p`, a reader that drops the host's slashes only (`file:/\x\p`
+///   once `\` is read as `/`).
+/// - `file:/p` names `/p`; `file:p` names `/p` (WHATWG) and `p`.
+fn file_url_readings(rest: &str, out: &mut Vec<String>) {
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    if let Some(after) = rest.strip_prefix("//") {
+        if after.is_empty() || after.starts_with('/') {
+            out.push(after.to_owned());
+        } else if has_prefix_ignore_case(after, "localhost")
+            && matches!(after.as_bytes().get("localhost".len()), None | Some(b'/'))
+        {
+            out.push(after["localhost".len()..].to_owned());
         } else {
-            rest
-        };
-    Some(path.to_owned())
+            let host_path = &after[after.find('/').unwrap_or(after.len())..];
+            out.push(if host_path.is_empty() { "/" } else { host_path }.to_owned());
+            out.push(after.to_owned());
+            out.push(format!("/{after}"));
+        }
+    } else if rest.starts_with('/') {
+        out.push(rest.to_owned());
+    } else if !rest.is_empty() {
+        out.push(format!("/{rest}"));
+        out.push(rest.to_owned());
+    }
+}
+
+/// `%XX` escapes decoded; `None` on a malformed escape, `%00`, or bytes
+/// that aren't UTF-8 once decoded.
+fn percent_decode(s: &str) -> Option<String> {
+    if !s.contains('%') {
+        return Some(s.to_owned());
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = |c: u8| (c as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (
+                b.get(i + 1).copied().and_then(hex),
+                b.get(i + 2).copied().and_then(hex),
+            ) else {
+                return None;
+            };
+            let v = (hi * 16 + lo) as u8;
+            if v == 0 {
+                return None;
+            }
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Longest name, in Unicode scalar values, one path component can have on
+/// a mainstream file system (D-232). "Not a path" makes a call more
+/// permissive, so its limit is the most permissive count: ext4 and btrfs
+/// count 255 bytes, HFS+ 255 UTF-16 units, APFS 255 characters, and each
+/// of those is at least the character count.
+const MCP_COMPONENT_CHARS: usize = 255;
+/// Longest path the kernel takes (`PATH_MAX` on Linux, with its NUL;
+/// macOS's is lower): a normalized value this long or longer is refused
+/// (`ENAMETOOLONG`), whatever the cwd (D-232).
+const MCP_PATH_MAX: usize = 4096;
+/// Most distinct values tier 1 (path-shaped values outside `883f5da`'s
+/// set) resolves. Each costs about one `lstat` per level of the folder up
+/// to its first missing component; past the cap the call has an Unread
+/// part, so it asks (D-226).
+const MCP_SHAPED_MAX: usize = 512;
+/// Most distinct bare names (tier 2) an MCP call's input has resolved at
+/// the session's folder (M1-60 round 3, finding 1). Each costs about one
+/// `lstat` per level of the folder; at this cap even a folder 20 levels
+/// deep spends well under `FS_MAX_STATS` (16,384). Past it the call has an
+/// Unread part, so it asks (D-226).
+const MCP_BARE_NAMES_MAX: usize = 512;
+
+/// How an MCP input string is resolved as a path, if at all (D-226; M1-60
+/// round 5). Tier 0, `dev`'s `path_like` values (`883f5da`'s exact set),
+/// is picked out first, in `evaluate_mcp`; this sorts the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpCandidate {
+    /// Not a path: text (empty, or with a NUL or a line break; review 2,
+    /// finding 5), a tier 0 value (already resolved), or a value no
+    /// mainstream system opens ([`mcp_unopenable`]; D-232).
+    No,
+    /// Tier 1, path-shaped: a value with a `/`, or one that starts with
+    /// `~` or `.`. A path may contain spaces (M1 gate round 2, finding 4).
+    /// Resolved after tier 0 and before any bare name, up to
+    /// `MCP_SHAPED_MAX`.
+    Path,
+    /// Tier 1 too: a `~` followed by text with a space before any `/`
+    /// (`~5 minutes`, `~ a/…`). No shell or tool reads it as a home folder
+    /// (`~user` names have no space), so it is resolved literally at the
+    /// session's folder, as `./…`, never as an unsupported `~` form that
+    /// would ask (M1-60 round 2, finding 3).
+    Literal,
+    /// Tier 2, a bare name, which an MCP file tool reads at the session's
+    /// folder (M1-60 round 2, finding 2). Resolved after tier 1, up to
+    /// `MCP_BARE_NAMES_MAX`.
+    Bare,
+}
+
+/// Linear passes [`mcp_candidate`] makes over a string, at most: the text
+/// check, `dev`'s `path_like` (three), the `~` head's `/` search and
+/// whitespace scan ([`tilde_head`]), the `/` search, and
+/// [`mcp_unopenable`]'s six (the `%` and `\` scan, the scheme scan, the
+/// component pass, a character count and its own [`tilde_head`]).
+const MCP_CANDIDATE_PASSES: u64 = 13;
+
+/// The `~` head of an MCP value: the one definition both
+/// [`mcp_candidate`] and [`mcp_unopenable`] read (M1-60 round 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TildeHead {
+    /// No `~` head, or `~` alone or followed by `/` (a home folder).
+    NoneOrHome,
+    /// `~user`: a `~` followed by a head without whitespace before any
+    /// `/`. A server may expand it, and expansion may shrink the value
+    /// (`~systemd-coredump` → `/`); the resolver doesn't expand it, so it
+    /// asks (`UnsupportedTildeForm`).
+    User,
+    /// `~` prose: whitespace before any `/` (`~5 minutes`, `~ a/…`). No
+    /// shell or tool expands it (`~user` names have no space); it is read
+    /// literally, as `./…`, and never shrinks.
+    Prose,
+}
+
+/// [`TildeHead`] of `s`.
+fn tilde_head(s: &str) -> TildeHead {
+    let Some(after) = s.strip_prefix('~') else {
+        return TildeHead::NoneOrHome;
+    };
+    if after.is_empty() || after.starts_with('/') {
+        return TildeHead::NoneOrHome;
+    }
+    let head = &after[..after.find('/').unwrap_or(after.len())];
+    if head.contains(char::is_whitespace) {
+        TildeHead::Prose
+    } else {
+        TildeHead::User
+    }
+}
+
+/// Whether a value starts with a URI scheme, `name:` (RFC 3986: a letter,
+/// then letters, digits, `+`, `-` or `.`).
+fn starts_with_uri_scheme(s: &str) -> bool {
+    let mut chars = s.char_indices();
+    if !chars.next().is_some_and(|(_, c)| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    for (_, c) in chars {
+        if c == ':' {
+            return true;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a value can't be a path any mainstream system opens, so it adds
+/// no Unread (D-232; M1-60 round 6). It is measured as a path-normalizing
+/// server would open it: repeated `/` collapsed and `.` components dropped.
+/// It is not a path when the normalized value is `MCP_PATH_MAX` bytes or
+/// more, or a component has more than `MCP_COMPONENT_CHARS` characters.
+///
+/// The rule doesn't apply, and the value keeps its resolution and Unread,
+/// when the value has a `..` component, contains `%` or `\`, or starts
+/// with a URI scheme (a server may decode or translate those before it
+/// opens a file), or names macOS's `/.vol` (matched on the normalized
+/// form, ASCII-case-insensitively). Decided on the value alone, never on a
+/// resolved path.
+///
+/// Accepted risk (D-232): a file system that allows longer names (OpenZFS
+/// `longname`, some FUSE or NFS mounts) could open a value this treats as
+/// not a path. That needs a long-named folder or link to exist already,
+/// which an earlier, checked write would have had to create.
+fn mcp_unopenable(s: &str) -> bool {
+    if s.contains(['%', '\\']) || starts_with_uri_scheme(s) {
+        return false;
+    }
+    let absolute = s.starts_with('/');
+    let mut normalized_len = usize::from(absolute);
+    let mut first: Option<&str> = None;
+    let mut long_component = false;
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return false;
+        }
+        if first.is_some() {
+            normalized_len += 1;
+        } else {
+            first = Some(seg);
+        }
+        normalized_len += seg.len();
+        // 255 bytes or fewer can't be more than 255 characters
+        long_component |=
+            seg.len() > MCP_COMPONENT_CHARS && seg.chars().count() > MCP_COMPONENT_CHARS;
+    }
+    // A `~user` head (a `~` followed by anything but `/` or the end) can
+    // shrink when a server expands it (`~systemd-coredump` → `/`), so its
+    // total length decides nothing; expansion never shortens a component,
+    // so the component limit still applies (M1-60 round 7).
+    let tilde_user = tilde_head(s) == TildeHead::User;
+    let too_long = long_component || (normalized_len >= MCP_PATH_MAX && !tilde_user);
+    if !too_long {
+        return false;
+    }
+    let volfs = absolute && first.is_some_and(|f| f.eq_ignore_ascii_case(".vol"));
+    !volfs
+}
+
+/// Which MCP input strings tiers 1 and 2 resolve ([`McpCandidate`]).
+fn mcp_candidate(s: &str) -> McpCandidate {
+    if s.is_empty() || s.contains(['\0', '\n', '\r']) || dev::path_like(s) || mcp_unopenable(s) {
+        return McpCandidate::No;
+    }
+    if tilde_head(s) == TildeHead::Prose {
+        return McpCandidate::Literal;
+    }
+    if s.starts_with(['~', '.']) || s.contains('/') {
+        McpCandidate::Path
+    } else {
+        McpCandidate::Bare
+    }
+}
+
+/// One `resolve_subject_paths` call over a tier of MCP values, its values
+/// numbered from `first` so the tiers' parts stay distinct.
+fn resolve_mcp_tier(
+    values: &[String],
+    first: usize,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<ResolvedCallPaths, Exhausted> {
+    // An MCP tool may write what it names, and Atrium can't tell which
+    // tools do: every path is checked for reads and writes, as an Unknown
+    // subject's are (M1 gate round 2, finding 4: a write to Atrium's
+    // service file or `~/.ssh/authorized_keys`).
+    let mut resolved = resolve_subject_paths(
+        values,
+        None,
+        false,
+        AccessMode::ReadWrite,
+        protected,
+        resolver,
+        fs_caps,
+        budget,
+    )?;
+    if first > 0 {
+        // the pass over the parts and targets, charged first (§8); on
+        // exhaustion the parts keep their numbers, which only label them
+        if budget
+            .charge((resolved.outcomes.len() + resolved.targets.len() + 1) as u64)
+            .is_ok()
+        {
+            for o in &mut resolved.outcomes {
+                shift_subject_path(&mut o.part, first);
+                if let PartOutcome::HardDenyHit(hit) | PartOutcome::StoreHit(hit) = &mut o.outcome {
+                    shift_subject_path(&mut hit.part, first);
+                }
+            }
+            for t in &mut resolved.targets {
+                match &mut t.origin {
+                    TargetOrigin::SubjectPath { path_index } => *path_index += first,
+                    TargetOrigin::ExpandedFrom { source, .. }
+                    | TargetOrigin::Traversed { source } => {
+                        shift_subject_path(source, first);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// [`resolve_mcp_tier`], with its parts, targets and any exhaustion
+/// recorded on the call. Does nothing for no values or a spent budget.
+#[allow(clippy::too_many_arguments)]
+fn resolve_mcp_tier_into(
+    values: &[String],
+    first: usize,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcome: &mut CallOutcome,
+    targets: &mut Vec<Target>,
+) {
+    if values.is_empty() || budget.is_exhausted() {
+        return;
+    }
+    match resolve_mcp_tier(values, first, protected, resolver, fs_caps, budget) {
+        Ok(resolved) => {
+            outcome.multiply_linked_file |= resolved.multiply_linked_file;
+            outcome.parts.extend(resolved.outcomes);
+            if targets.is_empty() {
+                *targets = resolved.targets;
+            } else {
+                match budget.charge_alloc(resolved.targets.len() * std::mem::size_of::<Target>()) {
+                    Ok(()) => targets.extend(resolved.targets),
+                    Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+                }
+            }
+        }
+        Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+    }
+}
+
+fn shift_subject_path(part: &mut PartId, first: usize) {
+    if let PartId::SubjectPath { path_index } = part {
+        *path_index += first;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2705,13 +3132,24 @@ fn evaluate_mcp(
 
     let mut targets: Vec<Target> = Vec::new();
     if !budget.is_exhausted() {
-        let mut path_candidates: Vec<String> = Vec::new();
+        // Three tiers, each resolved after the one before (D-226; M1-60
+        // round 5), so a later tier never takes an earlier one's budget or
+        // file-system caps, and an earlier tier's verdict always stands:
+        // - tier 0: `dev`'s `path_like` values, `883f5da`'s exact candidate
+        //   set in its order, then `dev`'s best-effort pass on them;
+        // - tier 1: the other path-shaped values (a path may contain spaces;
+        //   M1 gate round 2, finding 4), at most `MCP_SHAPED_MAX`;
+        // - tier 2: bare names (M1-60 round 2, finding 2), at most
+        //   `MCP_BARE_NAMES_MAX`.
+        // Past a later tier's cap the call has an Unread part, and if the
+        // budget runs out there it is Exhausted: either way it asks.
+        let mut tier0: Vec<String> = Vec::new();
         let mut alloc_err = None;
         for &s in &strings {
             // `dev` read only strings that look like one path (`deny.rs:296`;
             // review 2, finding 5): free text is not a path.
-            if budget.charge(s.len().max(1) as u64).is_err() {
-                alloc_err = budget.exhausted_reason().map(|reason| Exhausted { reason });
+            if let Err(e) = budget.charge((s.len().max(1) as u64).saturating_mul(3)) {
+                alloc_err = Some(e);
                 break;
             }
             if dev::path_like(s) {
@@ -2722,31 +3160,22 @@ fn evaluate_mcp(
                     alloc_err = Some(e);
                     break;
                 }
-                path_candidates.push(s.to_owned());
+                tier0.push(s.to_owned());
             }
         }
         if let Some(e) = alloc_err {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
         }
-        if !path_candidates.is_empty() && !budget.is_exhausted() {
-            match resolve_subject_paths(
-                &path_candidates,
-                None,
-                false,
-                AccessMode::Read,
-                protected,
-                resolver,
-                fs_caps,
-                budget,
-            ) {
-                Ok(resolved) => {
-                    outcome.multiply_linked_file |= resolved.multiply_linked_file;
-                    outcome.parts.extend(resolved.outcomes);
-                    targets = resolved.targets;
-                }
-                Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
-            }
-        }
+        resolve_mcp_tier_into(
+            &tier0,
+            0,
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+            outcome,
+            &mut targets,
+        );
         // §2 best-effort: `dev`'s pseudo-uses of the `path_like` strings.
         if !budget.is_exhausted()
             && !strings.is_empty()
@@ -2759,6 +3188,126 @@ fn evaluate_mcp(
             )
         {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+
+        // Tiers 1 and 2: each distinct value once (M1-60 round 3,
+        // finding 1); the bare names' copies and lookups come after tier 1.
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut paths: Vec<String> = Vec::new();
+        let mut bare: Vec<&str> = Vec::new();
+        let mut shaped_over_cap = false;
+        let mut alloc_err = None;
+        for &s in &strings {
+            if budget.is_exhausted() {
+                break;
+            }
+            if let Err(e) =
+                budget.charge((s.len().max(1) as u64).saturating_mul(MCP_CANDIDATE_PASSES))
+            {
+                alloc_err = Some(e);
+                break;
+            }
+            let candidate = match mcp_candidate(s) {
+                McpCandidate::No => continue,
+                McpCandidate::Bare => {
+                    if let Err(e) = budget.charge_alloc(std::mem::size_of::<&str>()) {
+                        alloc_err = Some(e);
+                        break;
+                    }
+                    bare.push(s);
+                    continue;
+                }
+                c => c,
+            };
+            // the set's hash and comparison, and its slot, charged first
+            if let Err(e) = budget.charge(s.len() as u64 + 1).and_then(|()| {
+                budget.charge_alloc(std::mem::size_of::<&str>() + std::mem::size_of::<u64>())
+            }) {
+                alloc_err = Some(e);
+                break;
+            }
+            if !seen.insert(s) {
+                continue;
+            }
+            if paths.len() >= MCP_SHAPED_MAX {
+                shaped_over_cap = true;
+                continue;
+            }
+            if let Err(e) = budget
+                .charge(s.len() as u64 + 2)
+                .and_then(|()| budget.charge_alloc(s.len() + 2 + std::mem::size_of::<String>()))
+            {
+                alloc_err = Some(e);
+                break;
+            }
+            paths.push(if candidate == McpCandidate::Literal {
+                format!("./{s}")
+            } else {
+                s.to_owned()
+            });
+        }
+        if let Some(e) = alloc_err {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+        resolve_mcp_tier_into(
+            &paths,
+            tier0.len(),
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+            outcome,
+            &mut targets,
+        );
+        // Tier 2: the bare names, deduplicated and capped, after tier 1.
+        let mut names: Vec<String> = Vec::new();
+        let mut over_cap = false;
+        let mut alloc_err = None;
+        if !budget.is_exhausted() {
+            for &s in &bare {
+                // the set's hash and comparison, and its slot, charged first
+                if let Err(e) = budget.charge(s.len() as u64 + 1).and_then(|()| {
+                    budget.charge_alloc(std::mem::size_of::<&str>() + std::mem::size_of::<u64>())
+                }) {
+                    alloc_err = Some(e);
+                    break;
+                }
+                if !seen.insert(s) {
+                    continue;
+                }
+                if names.len() >= MCP_BARE_NAMES_MAX {
+                    over_cap = true;
+                    break;
+                }
+                if let Err(e) = budget
+                    .charge(s.len() as u64)
+                    .and_then(|()| budget.charge_alloc(s.len() + std::mem::size_of::<String>()))
+                {
+                    alloc_err = Some(e);
+                    break;
+                }
+                names.push(s.to_owned());
+            }
+        }
+        if let Some(e) = alloc_err {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+        resolve_mcp_tier_into(
+            &names,
+            tier0.len() + paths.len(),
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+            outcome,
+            &mut targets,
+        );
+        if shaped_over_cap || over_cap {
+            // more values than Atrium reads: the call asks (D-225)
+            outcome.parts.push(PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::Unread(UnreadReason::WalkCapReached(FsCap::Stats)),
+            });
         }
     }
 
@@ -3031,9 +3580,21 @@ fn evaluate_rules_reserving_deny(
     rules: &[Rule],
     budget: &mut ComputeBudget,
 ) -> (RuleCoverage, Option<Exhausted>) {
+    evaluate_rules_reserving_deny_covering(ctx, rules, AllowRules::Cover, budget)
+}
+
+/// [`evaluate_rules_reserving_deny`], with Allow coverage chosen by `allow`
+/// (`AllowRules::None` for a call that changes directory, D-218; M1 gate
+/// round 2, finding 5).
+fn evaluate_rules_reserving_deny_covering(
+    ctx: &RuleEvalContext<'_>,
+    rules: &[Rule],
+    allow: AllowRules,
+    budget: &mut ComputeBudget,
+) -> (RuleCoverage, Option<Exhausted>) {
     let mut caused = None;
     if !budget.is_exhausted() {
-        match evaluate_rules(ctx, rules, budget) {
+        match evaluate_rules_covering(ctx, rules, allow, budget) {
             Ok(cov) => return (cov, None),
             Err(e) => caused = Some(e),
         }
@@ -3041,7 +3602,7 @@ fn evaluate_rules_reserving_deny(
     // capacity set aside from the call's own budget at its start, not fresh
     // budgets (integrated review 1, finding 3)
     let (mut reserve, mut second) = budget.take_deny_reserve();
-    let deny = deny_past_exhaustion(ctx, rules, &mut reserve, &mut second);
+    let deny = deny_past_exhaustion_covering(ctx, rules, allow, &mut reserve, &mut second);
     (
         RuleCoverage {
             deny,
@@ -3065,8 +3626,20 @@ fn deny_past_exhaustion(
     reserve: &mut ComputeBudget,
     second: &mut ComputeBudget,
 ) -> Option<(String, atrium_protocol::policy::RuleId)> {
+    deny_past_exhaustion_covering(ctx, rules, AllowRules::Cover, reserve, second)
+}
+
+/// [`deny_past_exhaustion`], with Allow coverage on `reserve` chosen by
+/// `allow` (`AllowRules::None` for a call that changes directory, D-218).
+fn deny_past_exhaustion_covering(
+    ctx: &RuleEvalContext<'_>,
+    rules: &[Rule],
+    allow: AllowRules,
+    reserve: &mut ComputeBudget,
+    second: &mut ComputeBudget,
+) -> Option<(String, atrium_protocol::policy::RuleId)> {
     use atrium_protocol::policy::{RuleDecision, RuleScope};
-    if let Ok(cov) = evaluate_rules(ctx, rules, reserve) {
+    if let Ok(cov) = evaluate_rules_covering(ctx, rules, allow, reserve) {
         return cov.deny;
     }
     // `dev`'s precedence among Deny rules: thread over Home over global (§1

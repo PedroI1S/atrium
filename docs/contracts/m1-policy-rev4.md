@@ -260,7 +260,7 @@ How the table is used:
 
 ## 9. What the user sees
 
-- **Settings, under the hard-deny list:** "Always blocked for commands Atrium can read in full. Commands built at run time (variables, loops, `$(…)`, inline scripts) are checked on a best-effort basis under FullAccess and Any rules. What Atrium can't check: …" (§2's assumptions, in plain words). **[§11, item 3]**
+- **Settings, under the hard-deny list:** "Always blocked for commands Atrium can read in full. Commands built at run time (variables, loops, `$(…)`, inline scripts) are checked for what is always blocked on a best-effort basis, and otherwise always ask, even under FullAccess or Any rules. What Atrium can't check: …" (§2's assumptions, in plain words; D-223/D-225). **[§11, item 3]**
 - **Ask dialogs:** an Ask caused by Unread or Exhausted says so ("Atrium can't read this command in full"). "Always…" is not offered. This needs a reason field in `ApprovalRequested` and UI text (P4).
 
 ## 10. Examples

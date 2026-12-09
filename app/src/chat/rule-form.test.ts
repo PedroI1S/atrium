@@ -260,6 +260,50 @@ describe("rules editor: rev 4 §7 & D-141 parity with core", () => {
     const f = validateRule(form({ command: "find ." }), ctx);
     expect(!f.ok && f.errors.command).toMatch(/This exact command/);
   });
+
+  it("checks an Allow prefix rule on a §4 wrapper as the command it wraps (M1 gate round 2, finding 7)", () => {
+    for (const c of [
+      // a wrapper alone, or with only its options, allows every command it runs
+      "env", "nice", "timeout", "time", "command", "exec", "/usr/bin/env", "ENV",
+      "env X=1", "nice -n 5", "timeout 5", "timeout -s KILL 5", "command --", "time env",
+      // wrapped code runners without their pin
+      "env git", "env find", "env sed", "env python", "env X=1 python3", "timeout 5 nice git",
+      "nice -n 5 command -- python", "exec sh", "time bash -c ls", "command eval", "env xargs",
+      "timeout 30 cargo", "env nohup make", "env zsh",
+      // wrapper options the model doesn't read
+      "env -i ls", "env -u X ls", "env -S 'ls -l'", "env -- ls", "nice -5 ls", "nice -n x ls",
+      "timeout --foreground 5 ls", "timeout x ls", "command -v ls", "exec -a x ls", "time -p ls",
+      "timeout 5 -x",
+      // eight wrappers make the command Unread (§4)
+      "time time time time time time time time ls",
+    ]) {
+      expect(refused(c), c).toBe(true);
+    }
+    for (const c of [
+      "env cargo test", "env git status", "env X=1 git status", "timeout 5 cargo test",
+      "timeout -k 2 -s TERM 5m git status", "nice -n 10 git status", "nice -n -5 ls", "command -- ls",
+      "exec ls", "time cargo test", "time nice env ls", "env deno",
+      "time time time time time time time ls",
+    ]) {
+      expect(refused(c), c).toBe(false);
+    }
+    // the wrapped command's own warning is kept
+    const py = validateRule(form({ command: "env python3 scripts/x.py" }), ctx);
+    expect(py.ok && py.warnings.length).toBe(1);
+    const bare = validateRule(form({ command: "env" }), ctx);
+    expect(!bare.ok && bare.errors.command).toMatch(/can't end at env/);
+    const git = validateRule(form({ command: "env git" }), ctx);
+    expect(!git.ok && git.errors.command).toMatch(/non-code-running subcommand/);
+    // exact and deny rules are never refused here, as in core
+    for (const c of ["env", "env git", "nice -n 5", "env -i ls"]) {
+      expect(refused(c, "command_exact"), c).toBe(false);
+      const v = validateRule(form({ decision: "deny", command: c }), ctx);
+      expect(v.ok, c).toBe(true);
+    }
+    // a stored rule core now rejects is marked invalid
+    expect(checkStoredRule(storedRule({ matcher: { type: "command_prefix", argv: ["env"] } })).valid).toBe(false);
+    expect(checkStoredRule(storedRule({ matcher: { type: "command_prefix", argv: ["env", "git", "status"] } })).valid).toBe(true);
+  });
 });
 
 describe("rules editor: stored invalid rules (§11 item 5)", () => {
