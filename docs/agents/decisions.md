@@ -1503,6 +1503,10 @@ Branches merge into `dev` only with the driver's ok; nothing changes M1's gate s
 **Decided by rodrigo (driver)** for this session (from 2026-12-09, until his next message says otherwise):
 - **Decisions:** where a decision would go to the driver, the orchestrator takes what it believes is best and records it here as "decided by the orchestrator under D-226", with the reason. Milestone gates, D-013 items for Pedro, and merges to `main` stay out of scope.
 - **Claude 5-hour limit:** the orchestrator schedules a wake-up for the reset time and resumes on its own.
+  - **Method (2026-12-09, rodrigo):**
+    - A recurring session heartbeat (`CronCreate`, every 30 minutes at :17 and :47) checks for workers or reviews stopped by a limit and resumes them once the window has reset.
+    - When a limit notification gives the reset time, a one-shot wake-up is also scheduled a few minutes after it.
+    - The heartbeat lives only in the running Claude Code session; it ends with the session and expires after 30 days.
 - **Codex or `agy` usage limit:** re-route that work to Claude models (Sonnet or Opus) instead of pausing it. This overrides D-065 for this session. Cross-provider review still applies where it can: a Claude reviewer is used only when the other providers are unavailable, and the review notes that.
 
 ## D-227 — 2026-12-09 — orchestrator (under D-226): the M2S1-01 spike's driver decisions, as input to M2S1-16
