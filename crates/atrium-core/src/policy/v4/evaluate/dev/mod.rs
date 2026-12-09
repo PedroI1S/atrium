@@ -586,7 +586,7 @@ pub(super) fn check_path_strings(
         search: None,
         hooks: &hooks,
     };
-    let a = deny::analyze_path_strings(&picked, &cwd, &home, m);
+    let a = deny::analyze_path_strings(&picked, kind, &cwd, &home, m);
     let ids = deny::hard_deny(&facts, &a, &s, m);
     record(ids, out, m)?;
     finish(m)

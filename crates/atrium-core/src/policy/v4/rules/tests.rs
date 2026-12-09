@@ -1904,14 +1904,16 @@ fn d156_no_option_value_consumption_in_validation_and_coverage() {
 
     // D-156 closes Round 2's `git -Csrc` finding: a `c` in a short cluster
     // fires `-c`, so `git -Csrc status` is plain Unread and NOT covered by an
-    // exact Allow, whereas `git -C src status` has no `c` in any cluster and
-    // keeps exact Allow coverage.
+    // exact Allow. `git -C src status` has no `c` in any cluster, but `-C`
+    // moves the folder git resolves in, so it is Unread too
+    // (`UnsupportedBaseDirChange`) and not covered (M1 gate round 2, Neon
+    // finding 3; M1-59).
     for (cmd_line, words, expect_covered) in [
         ("git -Csrc status", &["git", "-Csrc", "status"][..], false),
         (
             "git -C src status",
             &["git", "-C", "src", "status"][..],
-            true,
+            false,
         ),
         ("git -cx=y status", &["git", "-cx=y", "status"][..], false),
         (

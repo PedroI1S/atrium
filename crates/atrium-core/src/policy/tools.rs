@@ -2513,6 +2513,155 @@ pub(crate) const UNKNOWN_BY_DESIGN: &[UnknownByDesignEntry] = &[
 ];
 
 // ---------------------------------------------------------------------------
+// Tree readers and base-folder options (M1-59; M1 gate round 2, Neon
+// findings 1 and 3)
+// ---------------------------------------------------------------------------
+
+/// When a [`TreeReaderRow`] tool reads its path operands as whole trees
+/// (§5 "Recursive reads").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeReadTrigger {
+    /// Always (`tar`, `bsdtar`, `gtar`, `rsync`).
+    Always,
+    /// When one of these flags is present: a short letter anywhere in a
+    /// short-option cluster, a long name exactly, with `=value`, or as a
+    /// GNU unique prefix (`cp -r`, `zip -r`, `diff -r`).
+    Flags(&'static [&'static str]),
+}
+
+/// Whether a [`TreeReaderRow`] tool follows symbolic links below its roots
+/// (§5 "Followed links"). A root given on the command line is always
+/// resolved through its links (§5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeLinkFollow {
+    /// Only when one of these flags is present (`tar -h`, `cp -L`,
+    /// `rsync -L`/`--copy-links`/`-k`), matched as in [`TreeReadTrigger`].
+    WithFlags(&'static [&'static str]),
+    /// By default, unless one of these flags is present (`zip` without
+    /// `-y`, `diff` without `--no-dereference`).
+    UnlessFlags(&'static [&'static str]),
+}
+
+/// A tool that reads whole trees: archivers, copiers and `diff -r` (Neon
+/// M1 gate round 2, finding 3). The unit's path operands are recursive
+/// roots, so P2's S8 protected-root policy, followed-link walk and
+/// hard-link walk run on them (§5); a root that is home, an ancestor of
+/// home or `~/.config` is Unread for these readers (they read hidden files
+/// in full, unlike a search). Every other property of the tool stays as its
+/// row (or the unknown-tool treatment) gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TreeReaderRow {
+    /// Folded tool name.
+    pub(crate) name: &'static str,
+    pub(crate) reads: TreeReadTrigger,
+    pub(crate) follows: TreeLinkFollow,
+    /// `argv[1]` may be an old-style key bundle without `-` (`tar chf a.tar
+    /// dir`), whose letters count as short flags.
+    pub(crate) key_bundle: bool,
+    /// Options that move the folder the tool resolves its operands in
+    /// (`tar -C`/`--directory`, also inside a key bundle): the unit is
+    /// `Unread(UnsupportedBaseDirChange)` (§5, §6).
+    pub(crate) base_dir_flags: &'static [&'static str],
+}
+
+/// `tar`'s link-following flags (`-h`/`--dereference`; `-L` is bsdtar's
+/// spelling, and `tar` is bsdtar on macOS).
+const TAR_FOLLOW: &[&str] = &["-h", "-L", "--dereference"];
+/// `tar`'s base-folder options (`--cd` is bsdtar's long alias).
+const TAR_BASE_DIR: &[&str] = &["-C", "--directory", "--cd"];
+
+pub(crate) const TREE_READERS: &[TreeReaderRow] = &[
+    TreeReaderRow {
+        name: "tar",
+        reads: TreeReadTrigger::Always,
+        follows: TreeLinkFollow::WithFlags(TAR_FOLLOW),
+        key_bundle: true,
+        base_dir_flags: TAR_BASE_DIR,
+    },
+    TreeReaderRow {
+        name: "bsdtar",
+        reads: TreeReadTrigger::Always,
+        follows: TreeLinkFollow::WithFlags(TAR_FOLLOW),
+        key_bundle: true,
+        base_dir_flags: TAR_BASE_DIR,
+    },
+    TreeReaderRow {
+        name: "gtar",
+        reads: TreeReadTrigger::Always,
+        follows: TreeLinkFollow::WithFlags(TAR_FOLLOW),
+        key_bundle: true,
+        base_dir_flags: TAR_BASE_DIR,
+    },
+    TreeReaderRow {
+        name: "zip",
+        reads: TreeReadTrigger::Flags(&["-r", "-R", "--recurse-paths", "--recurse-patterns"]),
+        follows: TreeLinkFollow::UnlessFlags(&["-y", "--symlinks"]),
+        key_bundle: false,
+        base_dir_flags: &[],
+    },
+    TreeReaderRow {
+        name: "cp",
+        reads: TreeReadTrigger::Flags(&["-r", "-R", "-a", "--recursive", "--archive"]),
+        follows: TreeLinkFollow::WithFlags(&["-L", "--dereference"]),
+        key_bundle: false,
+        base_dir_flags: &[],
+    },
+    TreeReaderRow {
+        name: "rsync",
+        reads: TreeReadTrigger::Always,
+        follows: TreeLinkFollow::WithFlags(&[
+            "-L",
+            "-k",
+            "--copy-links",
+            "--copy-dirlinks",
+            "--copy-unsafe-links",
+        ]),
+        key_bundle: false,
+        base_dir_flags: &[],
+    },
+    TreeReaderRow {
+        name: "diff",
+        reads: TreeReadTrigger::Flags(&["-r", "--recursive"]),
+        follows: TreeLinkFollow::UnlessFlags(&["--no-dereference"]),
+        key_bundle: false,
+        base_dir_flags: &[],
+    },
+];
+
+/// `git`'s global options that move the folder or repository its operands
+/// are read in (`git -C sub …`, `--git-dir`, `--work-tree`,
+/// `--super-prefix`): the unit is `Unread(UnsupportedBaseDirChange)`.
+pub(crate) const GIT_BASE_DIR_FLAGS: &[&str] =
+    &["-C", "--git-dir", "--work-tree", "--super-prefix"];
+
+/// `git`'s global options that take their value as the next word, so the
+/// leading options end at the first other word (the subcommand).
+pub(crate) const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+    "--attr-source",
+];
+
+/// `git`'s option that writes its output to a file (`--output=<file>` or
+/// `--output <file>`): the file is a path written to (§5), resolved where
+/// git runs; with a base-folder option the unit is already Unread.
+pub(crate) const GIT_OUTPUT_FLAG: &str = "--output";
+
+/// `git diff --no-index` compares two paths outside any repository, reading
+/// directory operands as trees (Neon finding 1).
+pub(crate) const GIT_NO_INDEX_FLAG: &str = "--no-index";
+
+/// Looks up a [`TreeReaderRow`] by its folded tool name.
+pub(crate) fn lookup_tree_reader(folded_name: &str) -> Option<&'static TreeReaderRow> {
+    TREE_READERS.iter().find(|r| r.name == folded_name)
+}
+
+// ---------------------------------------------------------------------------
 // Plain table-read accessors (signatures frozen for P1/P2; argv parsing is P3)
 // ---------------------------------------------------------------------------
 

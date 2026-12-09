@@ -1049,13 +1049,22 @@ pub(super) fn analyze_units(
 
 /// `dev`'s `analyze_with` for path strings named outside a command line: a
 /// `file://` fetch, and the `path_like` strings of an MCP call's input
-/// (`deny.rs:296`), each a pseudo-use read from the session's directory.
+/// (`deny.rs:296`), each a pseudo-use from the session's directory: read for
+/// a fetch, written for an MCP call, which may write any path it is given
+/// (M1 gate round 2, Neon finding 4), so the write-only hard denies
+/// (`~/.ssh/authorized_keys`, `~/.ssh/config`, Atrium's own paths) apply.
 pub(super) fn analyze_path_strings(
     strings: &[&str],
+    kind: ToolKind,
     cwd: &Path,
     home: &Path,
     m: &mut ComputeBudget,
 ) -> Analysis {
+    let role = if kind == ToolKind::Mcp {
+        Role::Write
+    } else {
+        Role::Read
+    };
     let mut a = Analysis {
         start: cwd.to_path_buf(),
         ..Analysis::default()
@@ -1070,7 +1079,7 @@ pub(super) fn analyze_path_strings(
         let paths = vec![resolve(s, cwd, home, m)];
         a.uses.push(Use {
             word: (*s).to_string(),
-            role: Role::Read,
+            role,
             unit: usize::MAX,
             paths,
             src: words::Src::Other,
@@ -2733,6 +2742,7 @@ fn force_push(eff: &[String], m: &mut ComputeBudget) -> bool {
     let mut force = false;
     let mut positional: Vec<&str> = vec![];
     let mut implicit = false;
+    let mut repo = false;
     let mut after_dd = false;
     let mut j = i + 1;
     while j < eff.len() {
@@ -2763,6 +2773,14 @@ fn force_push(eff: &[String], m: &mut ComputeBudget) -> bool {
                 .any(|f| pfx(f))
             {
                 implicit = true;
+            } else if name.len() >= 5 && "--repo".starts_with(name) {
+                // `--repo=<remote>` (or `--rep`, a unique prefix) names the
+                // remote, so every positional word is a refspec (M1 gate
+                // round 2, Neon finding 6)
+                repo = true;
+                if !w.contains('=') {
+                    j += 1;
+                }
             } else if matches!(name, "--push-option" | "--receive-pack" | "--exec")
                 && !w.contains('=')
             {
@@ -2778,7 +2796,9 @@ fn force_push(eff: &[String], m: &mut ComputeBudget) -> bool {
             }
         }
     }
-    let refspecs: &[&str] = if positional.len() > 1 {
+    let refspecs: &[&str] = if repo {
+        &positional
+    } else if positional.len() > 1 {
         &positional[1..]
     } else {
         &[]
@@ -4593,6 +4613,15 @@ impl Ctx<'_> {
                 && self.any_writes_device(i, eff, &mut seen_device, &mut seen_device_hooks, m)
             {
                 hits.push("disk-wipe", m);
+            } else if !matches!(&*b, "chmod" | "chown" | "chgrp")
+                && words::is_writer(eff, m)
+                && self.any_flag_value_device(i, eff, m)
+            {
+                // M1 gate round 2, Neon finding 2: a writer that is not a
+                // known one (`sort -o`, `tar -cf`) given a device as an
+                // option's value, `=`-joined or attached (`sort -odevlink`,
+                // `tar -cfdevlink`), as P2 resolved it
+                hits.push("disk-wipe", m);
             }
             if b == "diskutil"
                 && eff.get(1).is_some_and(|s| {
@@ -4823,6 +4852,29 @@ impl Ctx<'_> {
             }
             if let Some(h) = self.eff_hook(i, j)
                 && seen_hooks.insert(std::ptr::from_ref(h))
+            {
+                if spent(m, h.value_flag.len() + 1) {
+                    return false;
+                }
+                if Self::any_device(&h.value_flag, m) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether P2 resolved an option value of unit `i`'s words (`value_flag`:
+    /// `--output=…`, or a value attached to a short option) to a device.
+    /// Each position's hook is read once; its length is charged first.
+    fn any_flag_value_device(&self, i: usize, eff: &[String], m: &mut ComputeBudget) -> bool {
+        let mut seen: HashSet<*const WordHook> = HashSet::new();
+        for j in 1..eff.len() {
+            if spent(m, 1) || spent_alloc(m, std::mem::size_of::<*const WordHook>() + 16) {
+                return false;
+            }
+            if let Some(h) = self.eff_hook(i, j)
+                && seen.insert(std::ptr::from_ref(h))
             {
                 if spent(m, h.value_flag.len() + 1) {
                     return false;

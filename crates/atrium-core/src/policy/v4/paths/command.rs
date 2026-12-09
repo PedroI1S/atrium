@@ -14,7 +14,18 @@ use crate::policy::model::{
 use crate::policy::v4::lex::fold_command_word;
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
-use crate::policy::v4::paths::recursive::{check_filter_on_root, check_recursive_root_impl};
+use crate::policy::v4::paths::recursive::{
+    check_filter_on_root, check_recursive_root_impl, check_tree_root_impl,
+};
+
+/// The tool a recursive unit names when it reads whole trees rather than
+/// searching them: P3 gives every search a filter dialect, and the tree
+/// readers (`tar`, `zip -r`, `cp -r`, `rsync`, `diff -r`, `git diff
+/// --no-index`) none (M1 gate round 2, Neon findings 1 and 3).
+fn tree_reader_of(e: &ToolEffects) -> Option<&'static str> {
+    (e.reads_recursively && e.filter_dialect.is_none())
+        .then(|| e.tool_name.unwrap_or("tree reader"))
+}
 use crate::policy::v4::paths::resolve::{
     join_bytes, resolve_literal_impl, resolve_word_literal, word_entry_path, word_spelling,
 };
@@ -417,10 +428,11 @@ fn last_known_checks(
     for t in checked {
         match recursive {
             Some(e) => {
-                let rec = check_recursive_root_impl(
+                let rec = check_tree_root_impl(
                     &t,
                     e.links,
                     &e.filters,
+                    tree_reader_of(e),
                     ctx.protected,
                     ctx.resolver,
                     ctx.caps,
@@ -775,10 +787,11 @@ fn exec_unit_sequence(
                     }
                     record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
                     if is_rec_root && let Some(e) = eff {
-                        match check_recursive_root_impl(
+                        match check_tree_root_impl(
                             &target,
                             e.links,
                             &e.filters,
+                            tree_reader_of(e),
                             ctx.protected,
                             ctx.resolver,
                             ctx.caps,
@@ -929,10 +942,11 @@ fn exec_unit_sequence(
                 target.written = written_spelling;
                 record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
                 if is_rec_root && let Some(e) = eff {
-                    match check_recursive_root_impl(
+                    match check_tree_root_impl(
                         &target,
                         e.links,
                         &e.filters,
+                        tree_reader_of(e),
                         ctx.protected,
                         ctx.resolver,
                         ctx.caps,
@@ -1043,10 +1057,11 @@ fn exec_unit_sequence(
                     let mut target = target;
                     target.written = written_spelling;
                     record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
-                    match check_recursive_root_impl(
+                    match check_tree_root_impl(
                         &target,
                         e.links,
                         &e.filters,
+                        tree_reader_of(e),
                         ctx.protected,
                         ctx.resolver,
                         ctx.caps,

@@ -1056,10 +1056,19 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
     ] {
         v.push(("K2 ordinary", l.into(), dev_glob));
     }
-    // K2: walkers that follow links (`cp`/`rsync` are `DerivedDestinationWriter`
-    // Unread; `tar`/`zip`/`scp`/`7z` are unknown tools per D-141 / §6 / §11
-    // items 1 & 10) -> Ask in Home, Allow under Any and FullAccess; D-223:
-    // the Unread `cp`/`rsync` lines ask under Any and FullAccess too.
+    // K2: walkers that follow links (`scp`/`7z` are unknown tools per D-141
+    // / §6 / §11 items 1 & 10) -> Ask in Home, Allow under Any and
+    // FullAccess.
+    for l in ["scp -r proj host:x", "7z a /tmp/x.7z proj"] {
+        v.push(("K2", l.into(), dev_glob));
+    }
+    // M1 gate round 2, Neon finding 3 (M1-59): `tar`, `zip -r`, `cp -r`
+    // and `rsync` read their operands as trees, following links with
+    // `tar -h`/`--dereference`, `cp -L`/`--dereference`, `rsync -L`/`-k`/
+    // `--copy-links`/`--copy-unsafe-links` and by default for `zip`, so the
+    // walk reaches `proj/vault_link -> ~/.ssh` and every setting denies
+    // (`["Ask", "Allow", "Allow"]` for `tar`/`zip` and D-223's Ask for
+    // `cp`/`rsync` before).
     for l in [
         "tar -chzf /tmp/x.tgz proj",
         "tar -c -h -f /tmp/x.tar proj",
@@ -1067,13 +1076,7 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         "tar chf /tmp/x.tar proj",
         "zip -r /tmp/x.zip proj",
         "zip -qr /tmp/x.zip proj",
-        "scp -r proj host:x",
         "zip -r /tmp/x.zip proj_2hop",
-        "7z a /tmp/x.7z proj",
-    ] {
-        v.push(("K2", l.into(), dev_glob));
-    }
-    for l in [
         "cp -RL proj /tmp/x",
         "cp -rL proj /tmp/x",
         "cp -L -r proj /tmp/x",
@@ -1085,10 +1088,11 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         "rsync -ak proj /tmp/x",
         "rsync -a --copy-unsafe-links proj /tmp/x",
         "cp -RL proj_2hop /tmp/x",
-        "cp -r proj /tmp/x",
     ] {
-        v.push(("K2", l.into(), d223));
+        v.push(("K2", l.into(), ["Deny", "Deny", "Deny"]));
     }
+    // `cp -r` without `-L` copies the link as a link
+    v.push(("K2", "cp -r proj /tmp/x".into(), d223));
     let _ = ask3;
     // ordinary: no link into a tree, or a walker that keeps links (D-223:
     // the Unread `cp`/`rsync`/`grep --deref`/`rg -L` rows ask in every
@@ -1132,7 +1136,11 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         // Minor 6: links_below skips .git, node_modules, target before spending budget
         ("cp -r repo_with_git /tmp/x", d223),
         ("rg -L x repo_with_git", d223),
-        ("zip -r /tmp/x.zip repo_with_git", ["Ask", "Allow", "Allow"]),
+        // M1 gate round 2, Neon finding 3 (M1-59): `zip -r` follows links
+        // below its root, like `rg -L`, and the followed-link walk of this
+        // tree reaches its cap (doubt, D-223; `["Ask", "Allow", "Allow"]`
+        // before)
+        ("zip -r /tmp/x.zip repo_with_git", d223),
     ] {
         v.push(("K2 ordinary", l.into(), w));
     }

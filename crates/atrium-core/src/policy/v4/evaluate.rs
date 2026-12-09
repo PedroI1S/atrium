@@ -1807,6 +1807,10 @@ fn resolve_kv_hard_deny_aliases(
             .push((t, n >= at_cwd.len()));
     }
     let mut aliases = RootAliases::default();
+    // The attached values already resolved, by cwd, access and text (one
+    // charged cache for the call): a repeat is not resolved again (M1 gate
+    // round 2, finding 2).
+    let mut seen_attached: AttachedSeen<'_> = std::collections::HashMap::new();
     for (idx, u) in units.iter().enumerate() {
         let eff = effects.get(idx);
         for (argv_index, w) in u.argv.iter().enumerate().skip(1) {
@@ -1814,7 +1818,7 @@ fn resolve_kv_hard_deny_aliases(
                 .and_then(|e| e.roles.get(argv_index))
                 .copied()
                 .unwrap_or(OperandRole::Path);
-            if !matches!(
+            let path_role = matches!(
                 role,
                 OperandRole::Path
                     | OperandRole::DestinationRoot
@@ -1824,7 +1828,8 @@ fn resolve_kv_hard_deny_aliases(
                             | crate::policy::model::ValueRole::DestinationRoot
                             | crate::policy::model::ValueRole::ProgramFile
                     )
-            ) {
+            );
+            if !path_role && role != OperandRole::Flag {
                 continue;
             }
             let bytes = w.literal_bytes();
@@ -1836,6 +1841,39 @@ fn resolve_kv_hard_deny_aliases(
                 .and_then(|e| e.operand_access.get(argv_index))
                 .copied()
                 .unwrap_or(AccessMode::ReadWrite);
+            // M1 gate round 2, Neon finding 2: a short option's value
+            // attached without `=` (`-t<dir>`, `-o<file>`, `-X<file>`,
+            // `-cf<file>`, `-C<dir>`), at each place a value can start.
+            if bytes.len() > 2
+                && bytes[0] == b'-'
+                && bytes[1] != b'-'
+                && !globbed
+                && attached_may_be_path(eff.and_then(|e| e.tool_name), bytes, budget)?
+            {
+                attached_values(
+                    u,
+                    w,
+                    argv_index,
+                    operand_access,
+                    (&cwd_of, &last_known_of),
+                    start_cwd,
+                    &mut seen_attached,
+                    &mut KvSink {
+                        protected,
+                        resolver,
+                        fs_caps: &mut *fs_caps,
+                        aliases: &mut aliases,
+                        outcomes: &mut *outcomes,
+                        multiply_linked_file: &mut *multiply_linked_file,
+                        value_paths: &mut *value_paths,
+                        value_targets: &mut *value_targets,
+                    },
+                    budget,
+                )?;
+            }
+            if !path_role {
+                continue;
+            }
             // `of` opens for writing; any other key keeps the operand's access
             let access_of = |key: &[u8]| {
                 if key == b"of" {
@@ -2033,6 +2071,141 @@ fn literal_kv(
     )
 }
 
+/// Whether short-option word `word` of `tool` may carry a path attached
+/// (M1 gate round 2, finding 2). A tool with an option table in P3
+/// (`grep`, `rg`, `sed`, …) says it: only a value whose role is a path, a
+/// destination or a program file (`grep -f.npmrc`, not `grep -e.npmrc`),
+/// as `dev`'s hooks read the word. A tool without one (`cp`, `mv`, `tar`,
+/// `du`, `sort`, an unknown tool) may take a value after any letter.
+fn attached_may_be_path(
+    tool: Option<&'static str>,
+    word: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    use crate::policy::model::ValueRole;
+    budget.charge(1)?;
+    if tool
+        .and_then(tools::lookup)
+        .is_none_or(|s| s.flags().is_empty())
+    {
+        return Ok(true);
+    }
+    match attached_value_role(tool, word, budget) {
+        Ok(r) => Ok(matches!(
+            r,
+            Some(ValueRole::Path | ValueRole::DestinationRoot | ValueRole::ProgramFile)
+        )),
+        // the budget ran out in the lookup: report it
+        Err(()) => budget.charge(u64::MAX).map(|()| false),
+    }
+}
+
+/// The most option letters an attached value may follow in one word, as
+/// `dev`'s `raw_words_of` peels them (M1 gate round 2, finding 2).
+const ATTACHED_MAX_LETTERS: usize = 64;
+
+/// M1 gate round 2, Neon finding 2: the values a short-option word `w`
+/// (`-…`, not `--…`) may carry attached without `=`: `cp -t<dir>`,
+/// `sort -o<file>`, `tar -cf<file>`, `du -X<file>`. Without the tool's
+/// option arities (D-156), each place a value can start is read: after
+/// each of the first 64 letters of the cluster, as long as every byte
+/// before it is an option letter (ASCII alphanumeric), a leading `=` of
+/// the value dropped, as `dev`'s `raw_words_of` peels a cluster. Each value
+/// is resolved at the unit's cwd like a `key=value` value ([`literal_kv`],
+/// a `~` in it literal, as the shell leaves it) with the word's access.
+/// Only what can't come from an ordinary flag is kept: hard-deny hits, a
+/// walk cap reached (doubt), and a device path for `dev`'s `disk-wipe`
+/// check ([`KvSink::record_attached`]). A text already read at the same
+/// cwd, for the same access, is not resolved again: its records stand for
+/// both, and its device path, if any, is kept for this word too. The
+/// cache's growth is charged first.
+#[allow(clippy::too_many_arguments)]
+fn attached_values<'u>(
+    u: &CommandUnit,
+    w: &'u crate::policy::model::Word,
+    argv_index: usize,
+    access: AccessMode,
+    cwds: (&UnitCwdMap<'u>, &UnitCwdMap<'u>),
+    start_cwd: &'u [u8],
+    seen: &mut AttachedSeen<'u>,
+    sink: &mut KvSink<'_>,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    let (cwd_of, last_known_of) = cwds;
+    let bytes = w.literal_bytes();
+    let last = bytes.len().min(ATTACHED_MAX_LETTERS + 1);
+    for start in 2..=last {
+        // the letters before `start` are `bytes[1..start]`
+        if !bytes[start - 1].is_ascii_alphanumeric() {
+            break;
+        }
+        let from = if bytes.get(start) == Some(&b'=') {
+            start + 1
+        } else {
+            start
+        };
+        if from >= bytes.len() {
+            continue;
+        }
+        let val = &bytes[from..];
+        let mut at_last_known = false;
+        let (cwd, written_cwd) = match cwd_of.get(&u.index).copied() {
+            Some(c) => c,
+            None if val.starts_with(b"/") => (start_cwd, start_cwd),
+            None => match last_known_of.get(&u.index) {
+                Some(&c) => {
+                    at_last_known = true;
+                    c
+                }
+                None => return Ok(()),
+            },
+        };
+        // the key's hashing and the cache's growth, charged first
+        budget.charge((val.len() + cwd.len()) as u64 + 1)?;
+        budget.charge_alloc(std::mem::size_of::<(AttachedKey<'_>, Option<Vec<u8>>)>() + 16)?;
+        let key = (cwd, at_last_known, access, val);
+        if let Some(device) = seen.get(&key) {
+            if let Some(d) = device {
+                budget.charge(d.len() as u64 + 1)?;
+                budget.charge_alloc(d.len())?;
+                let copy = d.clone();
+                push_vec_charged(
+                    sink.value_paths,
+                    (u.index, argv_index, dev::ValueKey::Flag, copy),
+                    budget,
+                )?;
+            }
+            continue;
+        }
+        let value = crate::policy::v4::tools::slice_word_budgeted(w, from, budget)?;
+        let target = resolve_word_target(
+            &value,
+            cwd,
+            written_cwd,
+            &sink.protected.home,
+            TargetOrigin::Operand {
+                unit: u.index,
+                argv_index,
+            },
+            access,
+            sink.resolver,
+            sink.fs_caps,
+            budget,
+        )?;
+        let device = sink.record_attached(target, at_last_known, u.index, argv_index, budget)?;
+        seen.insert(key, device);
+    }
+    Ok(())
+}
+
+/// An attached value as [`attached_values`] resolves it: the cwd, whether
+/// it is the last known one, the access, and the value's text.
+type AttachedKey<'u> = (&'u [u8], bool, AccessMode, &'u [u8]);
+
+/// The attached values already resolved in a call, with the device path
+/// each gave, if any (`attached_values`).
+type AttachedSeen<'u> = std::collections::HashMap<AttachedKey<'u>, Option<Vec<u8>>>;
+
 /// Where `resolve_kv_hard_deny_aliases` keeps what one value's target gives.
 struct KvSink<'a> {
     protected: &'a ProtectedSet,
@@ -2143,6 +2316,72 @@ impl KvSink<'_> {
             push_vec_charged(self.value_targets, target, budget)?;
         }
         Ok(())
+    }
+
+    /// Keeps what one attached value's `target` ([`attached_values`]) gives
+    /// that no ordinary flag can: its hard-deny hits, a walk cap reached,
+    /// and its canonical path when it is under `/dev/` (for `dev`'s
+    /// `disk-wipe` check, as a flag's value; also returned, for a repeat).
+    /// The value is one reading among several of the word, so its Store
+    /// hits and other doubts are not kept, and it gives the rules no target
+    /// (M1 gate round 2, finding 2).
+    fn record_attached(
+        &mut self,
+        target: Target,
+        at_last_known: bool,
+        unit: UnitIndex,
+        argv_index: usize,
+        budget: &mut ComputeBudget,
+    ) -> Result<Option<Vec<u8>>, Exhausted> {
+        let mut device = None;
+        if let TargetResolution::Resolved { canonical, .. } = &target.resolution {
+            budget.charge(5)?;
+            if canonical.len() > 5 && canonical[..5].eq_ignore_ascii_case(b"/dev/") {
+                // two copies: the one kept here and the one returned
+                budget.charge(2 * canonical.len() as u64 + 1)?;
+                budget.charge_alloc(2 * canonical.len())?;
+                device = Some(canonical.clone());
+                push_vec_charged(
+                    self.value_paths,
+                    (unit, argv_index, dev::ValueKey::Flag, canonical.clone()),
+                    budget,
+                )?;
+            }
+        }
+        let mut found: Vec<PartResult> = Vec::new();
+        // a hit found before the budget ran out still stands (§8)
+        let checked = push_target_records(
+            &target,
+            self.protected,
+            self.resolver,
+            self.fs_caps,
+            budget,
+            self.aliases,
+            &mut found,
+            false,
+        );
+        let scan = budget.charge(found.len() as u64 + 1);
+        let mut pushed = Ok(());
+        for pr in found {
+            let kept = match &pr.outcome {
+                PartOutcome::HardDenyHit(_) => true,
+                PartOutcome::Unread(UnreadReason::WalkCapReached(_)) => !at_last_known,
+                _ => false,
+            };
+            if kept
+                && let Err(err) = push_charged(
+                    self.outcomes,
+                    PartResult {
+                        part: PartId::Operand { unit, argv_index },
+                        outcome: pr.outcome,
+                    },
+                    budget,
+                )
+            {
+                pushed = Err(err);
+            }
+        }
+        checked.and(scan).and(pushed).map(|()| device)
     }
 }
 

@@ -19,6 +19,7 @@ mod git;
 mod sed;
 #[cfg(test)]
 mod tests;
+mod trees;
 
 pub(super) use sed::{SedParseOutcome, inspect_sed_script};
 
@@ -497,6 +498,9 @@ pub(crate) fn classify_unit(
         if folded == "cd" {
             classify_cd(unit, redirect_writes, &mut effects, budget)?;
         }
+        // Unknown tree readers (`zip -r`, `bsdtar`, `gtar`, `diff -r`) read
+        // their operands as trees (M1 gate round 2, Neon finding 3).
+        trees::apply_tree_reader(unit, &folded, &mut effects, budget)?;
         return Ok(effects);
     };
 
@@ -556,6 +560,9 @@ pub(crate) fn classify_unit(
             classify_derived_destination_writer(unit, spec.name, row, 1, &mut effects, budget)?;
         }
     }
+    // Known tree readers (`tar`, `cp -r`, `rsync`) read their operands as
+    // trees (M1 gate round 2, Neon finding 3).
+    trees::apply_tree_reader(unit, spec.name, &mut effects, budget)?;
 
     Ok(effects)
 }
@@ -1714,7 +1721,7 @@ fn classify_conditional_runner(
 ) -> Result<(), Exhausted> {
     // Subcommand-bearing conditional runner (`git`).
     if !row.subcommands.is_empty() {
-        return classify_git(
+        classify_git(
             unit,
             spec,
             row,
@@ -1722,7 +1729,17 @@ fn classify_conditional_runner(
             redirect_writes,
             effects,
             budget,
-        );
+        )?;
+        // Base-folder options, `--output`, and `git diff` of trees (M1 gate
+        // round 2, Neon findings 1 and 3). `argv[1]` is the subcommand
+        // unless leading global options come first.
+        let sub_at = match unit.argv.get(1) {
+            Some(w) => word_as_str_budgeted(w, budget)?
+                .is_some_and(|s| !s.starts_with('-'))
+                .then_some(1),
+            None => None,
+        };
+        return trees::apply_git(unit, sub_at, effects, budget);
     }
 
     // Script-command / program-file conditional runner (`sed`).
