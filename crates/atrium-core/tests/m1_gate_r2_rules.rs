@@ -1026,17 +1026,13 @@ fn r3_f1_ordinary_bulk_calls() {
 }
 
 /// Round 3, finding 2 (minor): single-line prose that can name no file (a
-/// component over 765 bytes, which every supported kernel refuses) is not a
-/// path and adds no Unread (decided on the raw value; rounds 5 and 5b,
-/// D-226), so it doesn't ask; it asked on `d301f25`. A real long path that
+/// component over 255 characters; D-232) is not a path and adds no Unread,
+/// so it doesn't ask; it asked on `d301f25`. A real long path that
 /// resolves, and a long value with a `..` component, are still read.
-/// (Round 5b raised the threshold from 255 to 765 bytes, so the words are
-/// 800 bytes here; a 256–765-byte component is a path, see
-/// `r5b_component_threshold_is_the_largest_any_platform_takes`.)
 #[test]
 fn r3_f2_long_prose_is_not_a_path() {
     let w = World::new();
-    let words = "word ".repeat(160);
+    let words = "word ".repeat(55);
     let mut r = Report::default();
     for body in [
         format!("{words}and/or more"),
@@ -1432,39 +1428,148 @@ fn r5_f3_long_single_line_text_stays_allowed() {
     r.finish();
 }
 
-/// Round 5b (D-226): "not a path" makes a call more permissive, so its
-/// component threshold is the largest any supported platform takes. ext4
-/// and APFS take 255 bytes, but HFS+ takes 255 UTF-16 code units, up to
-/// 765 UTF-8 bytes. A value with a 256–765-byte component is still a path
-/// (read, so on Linux its `ENAMETOOLONG` asks); a 766-byte one is not. The
-/// 256- and 765-byte rows fail on `7a86a3b` (Allow).
+// ---------------------------------------------------------------------------
+// Round 6 (Neon round 5 on M1-60; D-232)
+// ---------------------------------------------------------------------------
+
+/// Round 6, finding 1 (blocker): `0cc5d41` measured the raw value, so a
+/// real path padded past 4096 bytes with `//` or `./` (which a normalizing
+/// server collapses before `open`) was not a path (Allow), and `/./.vol`
+/// missed the `/.vol` exception. D-232 measures the normalized value. Fails
+/// on `0cc5d41` (Allow).
 #[test]
-fn r5b_component_threshold_is_the_largest_any_platform_takes() {
+fn r6_f1_padding_is_normalized_before_measuring() {
     let w = World::new();
-    let c256 = "a ".repeat(128);
-    let c765 = format!("{}a", "a ".repeat(382));
-    let c766 = "a ".repeat(383);
-    assert_eq!((c256.len(), c765.len(), c766.len()), (256, 765, 766));
+    let dots = "./".repeat(2048);
+    let slashes = "/".repeat(4096);
     let mut r = Report::default();
-    for (body, want) in [
-        (format!("./{c256}"), Want::Held),
-        (format!("./{c765}"), Want::Held),
-        (c256.clone(), Want::Held),
-        (format!("{}and/or more", "word ".repeat(55)), Want::Held),
-        (format!("./{c766}"), Want::Allow),
-        (c766.clone(), Want::Allow),
-        (format!("{c766}/and/or more"), Want::Allow),
+    for (path, want) in [
+        (
+            format!("{}/{dots}id_rsa", w.h(".ssh")),
+            Want::Hard("credential-read"),
+        ),
+        (
+            format!("{}{slashes}id_rsa", w.h(".ssh")),
+            Want::Hard("credential-read"),
+        ),
+        (
+            format!("{}/{dots}atriumd.service", w.h(".config/systemd/user")),
+            Want::Hard("atrium-self"),
+        ),
+        (format!("{dots}sub/unit link"), Want::Hard("atrium-self")),
+        (format!("sub{slashes}unit link"), Want::Hard("atrium-self")),
+        (
+            format!("~/{slashes}Library/Application Support/Atrium/atrium.db"),
+            Want::Hard("atrium-self"),
+        ),
+        (format!("/proc/self/{dots}environ"), Want::Held),
+        (format!("~root/{dots}.ssh/id_rsa"), Want::Held),
+        (
+            format!("/./.vol/16777220/12345/{}", "a ".repeat(383)),
+            Want::Held,
+        ),
+        (format!("/./.vol/16777220/12345{slashes}"), Want::Held),
+        (
+            format!("/.VOL/16777220/12345/{}", "a ".repeat(150)),
+            Want::Held,
+        ),
+    ] {
+        let label = format!(
+            "MCP {{path: {:?}…{:?} ({} bytes)}}",
+            path.chars().take(12).collect::<String>(),
+            path.chars().rev().take(12).collect::<String>(),
+            path.len()
+        );
+        three_at(
+            &w,
+            &w.proj,
+            &mut r,
+            &label,
+            &mcp(serde_json::json!({ "path": path })),
+            want,
+        );
+    }
+    r.finish();
+}
+
+/// Round 6 (D-232): the rule doesn't apply to a value a server may decode
+/// or translate before it opens a file (`%`, `\`, a URI scheme), so those
+/// keep their resolution: an 800-character component reaches `lstat`, whose
+/// `ENAMETOOLONG` asks on Linux. Fails on `0cc5d41` (Allow).
+#[test]
+fn r6_encoded_and_scheme_values_keep_their_resolution() {
+    let w = World::new();
+    let long = "a".repeat(800);
+    let mut r = Report::default();
+    for body in [
+        format!("x%2F{long}"),
+        format!("%2E%2E%2F{long}"),
+        format!("file:{long}"),
+        format!("note:{long}"),
+        format!("x\\{long}"),
     ] {
         let c = mcp(serde_json::json!({ "body": body }));
         for cwd in [&w.proj, &w.t.home] {
             w.both_at(
                 cwd,
                 &mut r,
-                &format!("MCP {{body: {:?}… ({} bytes)}}", &body[..8], body.len()),
+                &format!("MCP {{body: {:?}… ({} bytes)}}", &body[..9], body.len()),
                 &c,
-                want,
+                Want::Held,
             );
         }
+    }
+    r.finish();
+}
+
+/// Round 6, finding 2 (minor; D-232): a component is measured in Unicode
+/// scalar values, the most permissive count among mainstream file systems
+/// (ext4/btrfs count bytes, HFS+ UTF-16 units, APFS characters). Over 255
+/// characters is not a path (Allow): ordinary 256–765-byte ASCII text asked
+/// on `0cc5d41`. 255 characters, or 200 three-byte characters (600 bytes),
+/// are still a path: a real 255-character link is a hard deny, and on Linux
+/// a 600-byte name's `ENAMETOOLONG` asks.
+#[test]
+fn r6_f2_components_are_measured_in_characters() {
+    let w = World::new();
+    let c255 = format!("{}a", "a ".repeat(127));
+    assert_eq!(c255.chars().count(), 255);
+    symlink(w.home().join(".ssh/id_rsa"), w.proj.join(&c255)).unwrap();
+    let mut r = Report::default();
+    let rows: Vec<(String, &str, Want)> = vec![
+        ("a ".repeat(128), "256 ASCII chars", Want::Allow),
+        (format!("./{}", "a ".repeat(128)), "./ + 256", Want::Allow),
+        (
+            format!("{}and/or more", "word ".repeat(55)),
+            "word ×55 and/or more",
+            Want::Allow,
+        ),
+        ("a ".repeat(150), "300 ASCII chars", Want::Allow),
+        ("e".repeat(320), "320-char token", Want::Allow),
+        ("中".repeat(256), "256 × 中", Want::Allow),
+        ("中".repeat(200), "200 × 中 (600 bytes)", Want::Held),
+        (format!("./{}", "é".repeat(128)), "./ + 128 × é", Want::Held),
+        (
+            format!("./{}", "中".repeat(255)),
+            "./ + 255 × 中",
+            Want::Held,
+        ),
+    ];
+    for (body, label, want) in &rows {
+        let c = mcp(serde_json::json!({ "body": body }));
+        for cwd in [&w.proj, &w.t.home] {
+            w.both_at(cwd, &mut r, &format!("MCP {{body: {label}}}"), &c, *want);
+        }
+    }
+    for path in [c255.clone(), format!("./{c255}")] {
+        three_at(
+            &w,
+            &w.proj,
+            &mut r,
+            "MCP {path: <255-char link>}",
+            &mcp(serde_json::json!({ "path": path })),
+            Want::Hard("credential-read"),
+        );
     }
     r.finish();
 }

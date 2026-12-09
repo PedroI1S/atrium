@@ -2836,16 +2836,15 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Longest name, in UTF-8 bytes, one path component can have on any
-/// supported platform (D-226; M1-60 round 5b). "Not a path" makes a call
-/// more permissive, so its threshold is the largest any platform accepts:
-/// ext4 and APFS take 255 bytes, but HFS+ takes 255 UTF-16 code units,
-/// which is up to 765 UTF-8 bytes. A longer component names no file
-/// anywhere.
-const MCP_COMPONENT_MAX: usize = 765;
-/// Longest path the kernel takes (`PATH_MAX` on Linux, with its NUL; 1024
-/// on macOS): a raw value this long or longer is refused (`ENAMETOOLONG`),
-/// whatever the cwd.
+/// Longest name, in Unicode scalar values, one path component can have on
+/// a mainstream file system (D-232). "Not a path" makes a call more
+/// permissive, so its limit is the most permissive count: ext4 and btrfs
+/// count 255 bytes, HFS+ 255 UTF-16 units, APFS 255 characters, and each
+/// of those is at least the character count.
+const MCP_COMPONENT_CHARS: usize = 255;
+/// Longest path the kernel takes (`PATH_MAX` on Linux, with its NUL;
+/// macOS's is lower): a normalized value this long or longer is refused
+/// (`ENAMETOOLONG`), whatever the cwd (D-232).
 const MCP_PATH_MAX: usize = 4096;
 /// Most distinct values tier 1 (path-shaped values outside `883f5da`'s
 /// set) resolves. Each costs about one `lstat` per level of the folder up
@@ -2865,8 +2864,8 @@ const MCP_BARE_NAMES_MAX: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum McpCandidate {
     /// Not a path: text (empty, or with a NUL or a line break; review 2,
-    /// finding 5), a tier 0 value (already resolved), or a raw value the
-    /// kernel can't open as given ([`mcp_unopenable`]).
+    /// finding 5), a tier 0 value (already resolved), or a value no
+    /// mainstream system opens ([`mcp_unopenable`]; D-232).
     No,
     /// Tier 1, path-shaped: a value with a `/`, or one that starts with
     /// `~` or `.`. A path may contain spaces (M1 gate round 2, finding 4).
@@ -2887,26 +2886,76 @@ enum McpCandidate {
 
 /// Linear passes [`mcp_candidate`] makes over a string, at most: the text
 /// check, `dev`'s `path_like` (three), the `~` head's `/` search and
-/// whitespace scan, the `/` search, and [`mcp_unopenable`]'s two.
-const MCP_CANDIDATE_PASSES: u64 = 9;
+/// whitespace scan, the `/` search, and [`mcp_unopenable`]'s four (the `%`
+/// and `\` scan, the scheme scan, the component pass and a character
+/// count).
+const MCP_CANDIDATE_PASSES: u64 = 11;
 
-/// Whether every supported kernel refuses a raw value as given, whatever
-/// the cwd and the links: a component over `MCP_COMPONENT_MAX` bytes or a
-/// whole of `MCP_PATH_MAX` bytes or more (`ENAMETOOLONG`; 4096 is Linux's
-/// `PATH_MAX`, above macOS's 1024). Such a value is not a path and adds no
-/// Unread (D-226; M1-60 round 5), unless it has a `..` component (a server
-/// that normalizes paths drops `long/..` before it opens one) or names
-/// macOS's `/.vol` (its names are read by identity), which keep their
-/// usual reading. Decided on the raw value only, never on a resolved path.
-fn mcp_unopenable(s: &str) -> bool {
-    if s.len() < MCP_PATH_MAX && !s.split('/').any(|seg| seg.len() > MCP_COMPONENT_MAX) {
+/// Whether a value starts with a URI scheme, `name:` (RFC 3986: a letter,
+/// then letters, digits, `+`, `-` or `.`).
+fn starts_with_uri_scheme(s: &str) -> bool {
+    let mut chars = s.char_indices();
+    if !chars.next().is_some_and(|(_, c)| c.is_ascii_alphabetic()) {
         return false;
     }
-    let volfs = s
-        .strip_prefix('/')
-        .and_then(|rest| rest.split('/').find(|seg| !seg.is_empty()))
-        .is_some_and(|first| first.eq_ignore_ascii_case(".vol"));
-    !volfs && !s.split('/').any(|seg| seg == "..")
+    for (_, c) in chars {
+        if c == ':' {
+            return true;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a value can't be a path any mainstream system opens, so it adds
+/// no Unread (D-232; M1-60 round 6). It is measured as a path-normalizing
+/// server would open it: repeated `/` collapsed and `.` components dropped.
+/// It is not a path when the normalized value is `MCP_PATH_MAX` bytes or
+/// more, or a component has more than `MCP_COMPONENT_CHARS` characters.
+///
+/// The rule doesn't apply, and the value keeps its resolution and Unread,
+/// when the value has a `..` component, contains `%` or `\`, or starts
+/// with a URI scheme (a server may decode or translate those before it
+/// opens a file), or names macOS's `/.vol` (matched on the normalized
+/// form, ASCII-case-insensitively). Decided on the value alone, never on a
+/// resolved path.
+///
+/// Accepted risk (D-232): a file system that allows longer names (OpenZFS
+/// `longname`, some FUSE or NFS mounts) could open a value this treats as
+/// not a path. That needs a long-named folder or link to exist already,
+/// which an earlier, checked write would have had to create.
+fn mcp_unopenable(s: &str) -> bool {
+    if s.contains(['%', '\\']) || starts_with_uri_scheme(s) {
+        return false;
+    }
+    let absolute = s.starts_with('/');
+    let mut normalized_len = usize::from(absolute);
+    let mut first: Option<&str> = None;
+    let mut long_component = false;
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return false;
+        }
+        if first.is_some() {
+            normalized_len += 1;
+        } else {
+            first = Some(seg);
+        }
+        normalized_len += seg.len();
+        // 255 bytes or fewer can't be more than 255 characters
+        long_component |=
+            seg.len() > MCP_COMPONENT_CHARS && seg.chars().count() > MCP_COMPONENT_CHARS;
+    }
+    if normalized_len < MCP_PATH_MAX && !long_component {
+        return false;
+    }
+    let volfs = absolute && first.is_some_and(|f| f.eq_ignore_ascii_case(".vol"));
+    !volfs
 }
 
 /// Which MCP input strings tiers 1 and 2 resolve ([`McpCandidate`]).

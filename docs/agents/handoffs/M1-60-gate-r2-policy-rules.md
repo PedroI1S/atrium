@@ -290,3 +290,48 @@ The coordinator decided my macOS open point under D-226. "Not a path" makes a ca
 - atrium-core: 838 passed, 0 failed (`m1_gate_r2_rules` 25/25).
 - fmt and clippy: clean.
 - Budget tests: 4/4 pass.
+
+## Round 6
+
+This round fixes Neon round 5 (`docs/agents/reviews/M1-60-gate-r2-policy-rules-round5.md`: 1 blocker, 1 minor) by implementing D-232 exactly. As before, I used only the Edit/Write tools and only `/home/rodrigo/.t60`, and ran no `cargo clean`.
+
+**`mcp_unopenable` in `evaluate.rs`:**
+- **Normalized before measuring.** One pass over the `/` split skips empty and `.` components, so repeated `/` collapse and `.` drops. `/.vol` is matched on the normalized form's first component, ASCII-case-insensitively, for absolute values.
+- **Where the rule doesn't apply**, so the value keeps its resolution and Unread handling:
+  - a value with a `..` component;
+  - a value containing `%` or `\`;
+  - a value starting with a URI scheme (`starts_with_uri_scheme`: RFC 3986 `ALPHA *(ALPHA / DIGIT / + / - / .)` then `:`).
+
+  The scheme check also matches prose that starts `word:`, such as `note:`, so such prose keeps resolution too.
+- **Limits:**
+  - the normalized length is 4096 bytes or more;
+  - or a component has more than 255 Unicode scalar values (`MCP_COMPONENT_CHARS`). This replaces round 5b's 765 bytes. A component of 255 bytes or fewer skips the count.
+- The accepted risk (OpenZFS `longname`, some FUSE/NFS mounts) is in the doc comment.
+- `MCP_CANDIDATE_PASSES` is now 11.
+
+**New tests.** I ran them against `0cc5d41`'s `src/`.
+- `r6_f1_padding_is_normalized_before_measuring` covers the review's padded paths. They all failed on `0cc5d41` (Allow), and now get HardDeny, or are held, under FullAccess, Home + Any and Home:
+  - `~/.ssh/` + `./`×2048 + `id_rsa`;
+  - `~/.ssh` + `/`×4096 + `id_rsa`;
+  - the systemd unit padded with `./`;
+  - `./`×2048 + `sub/unit link`;
+  - `sub` + `/`×4096 + `unit link`;
+  - `~/` + `/`×4096 + the Atrium db;
+  - `/proc/self/` + `./` + `environ` (held);
+  - `~root/` + `./` (held);
+  - `/./.vol/…` with a 766-character name (held);
+  - `/./.vol/…` + `/`×4096 (held);
+  - `/.VOL/…` (held).
+- `r6_encoded_and_scheme_values_keep_their_resolution`: `x%2F<800 a>`, `%2E%2E%2F<800 a>`, `file:<800 a>`, `note:<800 a>` and `x\<800 a>` are held. Each reaches `lstat`, and on Linux its ENAMETOOLONG asks. All were Allow on `0cc5d41`.
+- `r6_f2_components_are_measured_in_characters`:
+  - Allow, all of which asked on `0cc5d41`: 256 ASCII characters, bare and after `./`; `"word "×55 + "and/or more"`; 300 ASCII characters; a 320-character token.
+  - Allow, and also Allow on `0cc5d41`: 256 × `中`.
+  - Still paths, held as controls: 200 × `中` (600 bytes), `./` + 128 × `é`, `./` + 255 × `中`.
+  - A real 255-character link name, bare and after `./`, is HardDeny.
+- The round 5b test is replaced by the tests above. `r3_f2` is back to its 55-word prose, which is Allow under D-232.
+
+**Results** (toolchain 1.99.1, `.t60`):
+- atrium-core: 840 passed, 0 failed (`m1_gate_r2_rules` 27/27).
+- fmt and clippy: clean.
+- Budget tests: 4/4 pass.
+- App: not changed.
