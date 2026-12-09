@@ -1091,8 +1091,10 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
     ] {
         v.push(("K2", l.into(), ["Deny", "Deny", "Deny"]));
     }
-    // `cp -r` without `-L` copies the link as a link
-    v.push(("K2", "cp -r proj /tmp/x".into(), d223));
+    // `cp -R` without `-L` copies the link as a link; macOS's `cp -r`
+    // follows it (M1-59 round 4, finding 4)
+    v.push(("K2", "cp -R proj /tmp/x".into(), d223));
+    v.push(("K2", "cp -r proj /tmp/x".into(), ["Deny", "Deny", "Deny"]));
     let _ = ask3;
     // ordinary: no link into a tree, or a walker that keeps links (D-223:
     // the Unread `cp`/`rsync`/`grep --deref`/`rg -L` rows ask in every

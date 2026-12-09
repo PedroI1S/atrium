@@ -492,8 +492,17 @@ pub(crate) fn classify_unit(
         return Ok(effects);
     }
 
-    // 6. Lookup in normative TOOLS table.
-    let Some(spec) = lookup_tool_budgeted(&folded, budget)? else {
+    // 6. Lookup in normative TOOLS table. `bsdtar` and `gtar` are `tar`
+    //    (macOS's `tar` is bsdtar): they share its row, so extraction is
+    //    `Unread(DerivedDestinations)` for them too (M1-59 round 4,
+    //    finding 3).
+    budget.charge(folded.len() as u64 + 1)?;
+    let row_name = if folded.eq_ignore_ascii_case("bsdtar") || folded.eq_ignore_ascii_case("gtar") {
+        "tar"
+    } else {
+        &folded
+    };
+    let Some(spec) = lookup_tool_budgeted(row_name, budget)? else {
         // Unknown tool (§4, including UNKNOWN_BY_DESIGN).
         // `cd` is handled directly by P2's §5 cwd tracker via `cd_target_operand`.
         if folded == "cd" {

@@ -1487,3 +1487,205 @@ fn d231_options_left_out_ask() {
     }
     w.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 4: Neon's M1-59 round 3 review
+// (`docs/agents/reviews/M1-59-gate-r2-policy-tools-round3.md`)
+// ---------------------------------------------------------------------------
+
+/// Review finding 1: `tree` gives a value letter the next word even inside
+/// a cluster, and reads the letters after it as options (`tree -Lo 1 out`
+/// is `-L 1 -o out`). A cluster with a value letter before its last is
+/// Unread, its values are read in order, and `883f5da`'s `atrium-self` on
+/// `tree -Lo 1 …atriumd.service` is back.
+#[test]
+fn r4_1_tree_values_follow_the_cluster() {
+    let mut w = World::new();
+    w.link("/dev/sda", "sub/devlink");
+    let tree = rule_settings(&["tree"]);
+    for line in [
+        "tree -Lo 1 /dev/sda",
+        "tree -Lo 1 sub/devlink",
+        "tree -Po '*' /dev/sda",
+        "tree -Io '*' /dev/sda",
+        "tree -To title /dev/sda",
+    ] {
+        w.cmd(&tree, line, Want::Hard("disk-wipe"));
+    }
+    let at_home = "$HOME/.config/systemd/user/atriumd.service";
+    for line in [
+        format!("tree -Lo 1 {at_home}"),
+        "tree -Lo 1 \"$HOME\"/.config/systemd/user/atriumd.service".to_string(),
+        format!("if true; then tree -Lo 1 {at_home}; fi"),
+    ] {
+        w.cmd(&all_settings(&["tree"]), &line, Want::Hard("atrium-self"));
+    }
+    w.cmd(&all_settings(&["tree"]), "tree -Ll 1", Want::AskOrHard);
+    w.finish();
+    for target in [".ssh", ".config/systemd/user/atriumd.service.d"] {
+        let mut w = World::new();
+        w.link(w.home().join(target), "lsub");
+        w.cmd(&tree, "tree -LRHlo 1 . index.html", Want::AskOrHard);
+        w.finish();
+    }
+}
+
+/// Review finding 2: `cp --parents` writes `DEST/SRC`, and a backup
+/// (`-b`, `--backup`, `--suffix`; `patch -b`, `-B`, `-Y`, `-z`) renames the
+/// file replaced to a name the line does not hold: not listed, Unread.
+#[test]
+fn r4_2_parents_and_backups_are_unread() {
+    let mut w = World::new();
+    w.file(".ssh/authorized_keys", "k");
+    w.file(".config/systemd/user/atriumd.service", "[Service]");
+    w.file("dummy", "x");
+    w.file("service", "x");
+    w.file("x.patch", "");
+    let h = w.home().to_path_buf();
+    let units = h.join(".config/systemd/user");
+    std::fs::write(units.join("atriumd"), "[Service]").unwrap();
+    std::fs::write(units.join("service"), "x").unwrap();
+    std::fs::write(h.join(".npm"), "x").unwrap();
+    let (h, u) = (h.display(), units.display());
+    for (tool, line) in [
+        ("cp", format!("cp --parents .ssh/authorized_keys {h}")),
+        (
+            "cp",
+            format!("cp --parents .config/systemd/user/atriumd.service {h}"),
+        ),
+        ("cp", format!("cp --parents -t {h} .ssh/authorized_keys")),
+        (
+            "cp",
+            format!("cp --parents -t {h} .config/systemd/user/atriumd.service"),
+        ),
+        ("cp", format!("cp -b --suffix=.service dummy {u}/atriumd")),
+        ("mv", format!("mv -b --suffix=.service dummy {u}/atriumd")),
+        (
+            "ln",
+            format!("ln -sf -b --suffix=.service dummy {u}/atriumd"),
+        ),
+        (
+            "install",
+            format!("install -b --suffix=.service dummy {u}/atriumd"),
+        ),
+        ("cp", format!("cp -b --suffix=rc dummy {h}/.npm")),
+        ("cp", format!("cp --backup=simple dummy {h}/.npm")),
+        ("patch", format!("patch -b -z .service {u}/atriumd x.patch")),
+        (
+            "patch",
+            format!("patch -b -B {u}/atriumd. -i x.patch service"),
+        ),
+        ("patch", format!("patch -b -Y atriumd. {u}/service x.patch")),
+    ] {
+        w.cmd(&rule_settings(&[tool]), &line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Review finding 3: `bsdtar` and `gtar` share `tar`'s row, so extraction
+/// is `Unread(DerivedDestinations)` for them too; `-P` is not listed.
+#[test]
+fn r4_3_bsdtar_and_gtar_extract_as_tar_does() {
+    let mut w = World::new();
+    w.file("evil.tar", "");
+    w.file("src/x.rs", "fn main() {}");
+    for (tool, line) in [
+        ("bsdtar", "bsdtar -xf evil.tar"),
+        ("bsdtar", "bsdtar -xPf evil.tar"),
+        ("bsdtar", "bsdtar xPf evil.tar"),
+        ("bsdtar", "bsdtar xf evil.tar"),
+        ("gtar", "gtar -xf evil.tar"),
+        ("gtar", "gtar -xPf evil.tar"),
+        ("gtar", "gtar --extract -f evil.tar"),
+        ("tar", "tar -cPf out.tar src"),
+        ("bsdtar", "bsdtar -cPf out.tar src"),
+    ] {
+        w.cmd(&rule_settings(&[tool]), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Review finding 4: macOS's `cp -r` follows every link below the root, so
+/// `-r` is one of `cp`'s link-following options.
+#[test]
+fn r4_4_cp_r_follows_links_below_the_root() {
+    let mut w = World::new();
+    w.hsub();
+    w.cmd(
+        &all_settings(&["cp"]),
+        "cp -r hsub dst",
+        Want::Hard("credential-read"),
+    );
+    w.finish();
+}
+
+/// Review finding 5: `wc --total` takes a value (GNU: `--total=WHEN` or
+/// `--total WHEN`), so the word after it is its value, even one spelled as
+/// an option (getopt takes it whole; GNU then rejects the value and runs
+/// nothing; the others reject `--total`).
+#[test]
+fn r4_5_wc_total_takes_a_value() {
+    let mut w = World::new();
+    w.file("f", "x\n");
+    for s in [full_access(), home_prefix(&["wc"])] {
+        w.cmd(&[s], "wc --total --files0-from=f f", Want::Allow);
+    }
+    w.finish();
+}
+
+/// Round 4: verdicts next to the findings' rows that 6b75338 already had
+/// and that must not change (they pass on both).
+#[test]
+fn r4_kept_verdicts() {
+    let mut w = World::new();
+    w.file("f", "x\n");
+    w.file("src/x.rs", "fn main() {}");
+    let unit = w.home().join(".config/systemd/user/atriumd.service");
+    let unit = unit.display();
+    for line in [
+        format!("tree -Lo 1 {unit}"),
+        format!("if true; then tree -Lo 1 {unit}; fi"),
+    ] {
+        w.cmd(&all_settings(&["tree"]), &line, Want::Hard("atrium-self"));
+    }
+    // a value letter last, its value the next word
+    w.cmd(&all_settings(&["tree"]), "tree -dL 2", Want::Allow);
+    // creating an archive
+    for tool in ["bsdtar", "gtar"] {
+        w.cmd(
+            &[full_access()],
+            &format!("{tool} -czf out.tgz src"),
+            Want::Allow,
+        );
+    }
+    for s in [full_access(), home_prefix(&["wc"])] {
+        w.cmd(&[s], "wc --total never f", Want::Allow);
+    }
+    w.finish();
+}
+
+/// The round 4 audit (handoff): entries that could not be justified in one
+/// line came off the lists; GNU tar reads `-f host:file` as remote.
+#[test]
+fn r4_6_audit_removals_ask() {
+    let mut w = World::new();
+    std::fs::create_dir_all(w.proj.join(".git")).unwrap();
+    w.file("a", "1");
+    w.file("b", "2");
+    w.file("src/x.rs", "fn main() {}");
+    for (tool, line) in [
+        ("tar", "tar -cf host:out.tar src"),
+        ("tar", "tar -cfhost:out.tar src"),
+        ("tar", "tar cf host:out.tar src"),
+        ("git", "git -p diff"),
+        ("git", "git --paginate diff"),
+        ("git", "git --bare diff"),
+        ("diff", "diff --color a b"),
+        ("du", "du -S src"),
+        ("patch", "patch --merge -i a"),
+        ("mv", "mv --exchange a b"),
+    ] {
+        w.cmd(&rule_settings(&[tool]), line, Want::AskOrHard);
+    }
+    w.finish();
+}

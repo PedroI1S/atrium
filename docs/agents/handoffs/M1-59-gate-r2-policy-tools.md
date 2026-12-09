@@ -348,3 +348,462 @@ All in my own target dirs (`/home/rodrigo/.t59-pad-*`, 28 characters each, one p
 - Worktree: `cargo test -p atrium-core --no-fail-fast` 848 passed, 0 failed; `cargo fmt` clean; `cargo clippy -p atrium-core --all-targets -- -D warnings` clean.
 - Merged with dev 4200dd2: 848 passed, including the 4 budget tests. bb04255 at the same length fails `r10_f3`.
 - The new rows fail on 1b29324 (an extracted copy).
+
+## Round 4
+
+This round answers Neon's round 3 review (`docs/agents/reviews/M1-59-gate-r2-policy-tools-round3.md`: 3 blockers, 1 major, 1 nit). D-231 was applied strictly: when in doubt, an entry came off.
+
+### Findings
+
+1. **`tree` clusters.** tree's own parser gives each value letter the next word, even inside a cluster, and reads the letters after it as more options. `ModeledOptions` has a new field, `values_follow`, which is true only for tree.
+   - Under it, `options::read_token` never reads an attached value. A cluster with a value letter before its last letter is Unread (`UnsupportedFlagEffect`).
+   - `read_words` queues one value per value letter, in order. So `tree -Lo 1 X` reads `1` as text and `X` as a write: `disk-wipe` on `/dev/sda`, and `atrium-self` on `$HOME/…/atriumd.service`, which restores 883f5da's verdict.
+   - `-Ll` and `-LRHlo` stop at the unlisted `l`/`R`, so they are Unread. `tree -L 2` and `tree -dL 2` are unchanged.
+2. **Off the lists:**
+   - `cp --parents`.
+   - `-b`, `--backup` and `--suffix` in `cp`, `mv`, `ln` and `install`.
+   - In `patch`: `-b`/`--backup`, `--backup-if-mismatch`, `-B`, `-Y`, `-z` and `-V`.
+3. **`bsdtar` and `gtar` share `tar`'s row.** `v4::tools::classify_unit` looks them up as `tar` (ASCII-case-insensitively). This gives them `DerivedDestinationWriter` on `-x`/`--extract`/`--get`, the old-style key, the `tar` tree reader and the `tar` list. `-P` is off the list.
+4. **`cp -r`:** `-r` is now in `cp`'s `follows` (`TREE_READERS`), and it stays listed. Ordinary `cp -r dir dir2` inside the project keeps its verdict: it already asked through `DerivedDestinations`, and the walk finds no link. A link below the root is now followed, so `cp -r hsub dst` with `hsub/k -> ~/.ssh/id_rsa` is `credential-read`.
+5. **`wc --total`** is Required (`lv`).
+
+The audit also added one rule (`options::remote_archive`): GNU tar reads `-f host:file` (a `:` before any `/`) as a remote archive and runs `rsh` for it. A `tar -f` value of that form makes the unit Unread, whether it comes as the next word, attached, or from a key bundle.
+
+### Rows (`tests/m1_gate_r2_tools.rs`)
+
+- Tests `r4_1` … `r4_5` hold one test per finding, and `r4_6_audit_removals_ask` holds the audit's removals.
+- Every row in these six tests fails on 6b75338 (in an extracted copy, with its own target dir) and passes now. For `r4_1`, the rows after its first `finish` were checked separately.
+- `r4_kept_verdicts` holds the neighbouring rows that pass on both and must not change:
+  - `tree -Lo 1 <absolute …atriumd.service>`, which was already `atrium-self` on 6b75338;
+  - `tree -dL 2`;
+  - `bsdtar`/`gtar -czf`;
+  - `wc --total never f`.
+
+### Commands that newly ask, and changed expectations
+
+**Newly asking.** Each of these is now a non-rememberable Ask:
+- every command that uses an entry removed in the audit (the list follows the table);
+- `tar -cf host:file`;
+- `bsdtar -x…`/`gtar -x…`, as `tar -x…` already did;
+- `tree -Ll`;
+- tree clusters with a value letter before the last.
+
+**Changed expectations:**
+- `tests/adversarial_m1_18.rs` K2 (outside my owned paths; test expectation only): `cp -r proj /tmp/x` is now `["Deny"; 3]` (credential-read through `proj`'s link, as `cp -rL`). I added `cp -R proj /tmp/x` with the old `d223` to keep the non-following case pinned.
+- `src/policy/v4/tools/tests.rs`:
+  - The D-156 `cp --suffix .old` row is now `cp --sparse always`.
+  - In `d156_git_trigger_detection_never_consumes_option_values`, `git --attr-source HEAD status` now expects `UnsupportedFlagEffect`.
+
+### Audit of every D-230 list
+
+How to read the table:
+- "—" means the implementation has no such tool or no such option, so it rejects the option and runs nothing (D-231).
+- Info-ZIP applies only to `zip` and `unzip`, and only Info-ZIP applies to them: macOS ships Info-ZIP, and busybox `unzip` is noted where it exists.
+- "Value" gives the `OptValue` when the option takes one.
+- Every long name is matched whole (`long_prefixes: false`), except in git's subcommand lists.
+
+**tar / bsdtar / gtar** (GNU tar, bsdtar = macOS `tar`, busybox tar)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-c`/`--create` | create | create | create | writes only the `-f` archive (`creates`) |
+| `-r`/`--append` | append | append | — | writes only the `-f` archive (`creates`) |
+| `-t`/`--list` | list | list | list | reads the archive |
+| `-u`/`--update` | update | update | — | writes only the `-f` archive (`creates`) |
+| `-x`/`--extract` | extract | extract | extract | `tar`'s row: `Unread(DerivedDestinations)` |
+| `--delete` | delete from archive | — | — | rewrites only the `-f` archive (`creates`) |
+| `-z`/`--gzip` | gzip | gzip | gzip | fixed compressor of the stream; no program from the line |
+| `-j`/`--bzip2` | bzip2 | bzip2 | bzip2 | fixed compressor of the stream; no program from the line |
+| `-J`/`--xz` | xz | xz | xz | fixed compressor of the stream; no program from the line |
+| `-v`/`--verbose` | verbose | verbose | verbose | output only |
+| `-k`/`--keep-old-files` | don't overwrite | don't overwrite | don't overwrite | writes less |
+| `--keep-newer-files` | keep newer | keep newer | — | writes less |
+| `-m` | don't restore mtime | same | same | metadata of files already written |
+| `-p`/`--preserve-permissions` | restore modes | restore modes | same | metadata of files already written |
+| `--same-owner` | restore owner | restore owner | — | metadata of files already written |
+| `--no-same-owner` | don't restore owner | same | — | metadata of files already written |
+| `--numeric-owner` | numeric ids | numeric ids | — | metadata only |
+| `-O`/`--to-stdout` | extract to stdout | same | same | writes no file |
+| `--no-recursion` | no recursion | no recursion | — | reads less |
+| `--one-file-system` | stay on fs | stay on fs | — | reads less |
+| `--exclude-vcs` | skip VCS dirs | skip VCS dirs | — | reads less |
+| `--help`, `--version` | print | print | print | output only |
+| `-f`/`--file` | archive | archive | archive | Value RwP; GNU's `host:file` is Unread (`remote_archive`) |
+| `-C`/`--directory` | change dir | change dir | change dir | Value BaseDir: the unit is Unread |
+| `-b` | blocking factor | blocking factor | — | Value Text |
+| `-X`/`--exclude-from` | exclude patterns file | same | same | Value RdP (patterns, not a file list) |
+| `--exclude` | pattern | pattern | pattern | Value Text |
+| `--format` | archive format | archive format | — | Value Text |
+| `--strip-components` | strip N | strip N | — | Value Text (extraction is Unread) |
+
+**zip** (Info-ZIP, also macOS; busybox has none). No listed letter starts an Info-ZIP two-letter option.
+
+| Entry | Info-ZIP | Why inert |
+|---|---|---|
+| `-r`/`--recurse-paths` | recurse | tree reader (`TREE_READERS`) |
+| `-q`/`--quiet` | quiet | output only |
+| `--junk-paths` | store names only | archive contents only |
+| `-y`/`--symlinks` | store links as links | follows less (`UnlessProven`) |
+| `-X`/`--no-extra` | drop extra fields | archive contents only |
+| `-0` … `-9` (10 entries) | compression level | archive contents only |
+
+**unzip** (Info-ZIP, macOS; busybox unzip). The row is always `Unread(DerivedDestinations)`.
+
+| Entry | Info-ZIP | busybox | Why inert |
+|---|---|---|---|
+| `-l` | list | list | reads the archive |
+| `-t` | test | test | reads the archive |
+| `-v` | verbose list | verbose list | reads the archive |
+| `-q` | quiet | quiet | output only |
+| `-o` | overwrite | overwrite | extraction is Unread anyway |
+| `-n` | never overwrite | never overwrite | writes less |
+| `-j` | junk paths | junk paths | extraction is Unread anyway |
+| `-p` | extract to stdout | extract to stdout | writes no file |
+| `-d` | extraction dir | extraction dir | Value Dest |
+
+**diff** (GNU, BSD/macOS, busybox)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-a`/`--text` | text | text | text | output only |
+| `-b`/`--ignore-space-change` | ignore | ignore | ignore | output only |
+| `-B`/`--ignore-blank-lines` | ignore | ignore | ignore | output only |
+| `-c` | context output | context output | — | output only |
+| `-d`/`--minimal` | minimal | minimal | minimal | output only |
+| `-e`/`--ed` | print an ed script | same | — | prints; runs nothing |
+| `-E`/`--ignore-tab-expansion` | ignore | ignore | — | output only |
+| `-i`/`--ignore-case` | ignore | ignore | ignore | output only |
+| `-n`/`--rcs` | RCS output | RCS output | — | output only |
+| `-N`/`--new-file` | absent = empty | same | same | reads the named trees only |
+| `-p`/`--show-c-function` | show function | same | — | output only |
+| `-q`/`--brief` | brief | brief | brief | output only |
+| `-r`/`--recursive` | recurse | recurse | recurse | tree reader (`Always`) |
+| `-s`/`--report-identical-files` | report | report | report | output only |
+| `-t`/`--expand-tabs` | expand | expand | expand | output only |
+| `-T`/`--initial-tab` | tab | tab | tab | output only |
+| `-u` | unified | unified | unified | output only |
+| `-w`/`--ignore-all-space` | ignore | ignore | ignore | output only |
+| `-y`/`--side-by-side` | side by side | side by side | — | output only |
+| `--normal` | normal output | same | — | output only |
+| `--left-column` | with `-y` | same | — | output only |
+| `--suppress-common-lines` | with `-y` | same | — | output only |
+| `--suppress-blank-empty` | output form | — | — | output only |
+| `--no-dereference` | don't follow links | same | — | follows less (`UnlessProven`) |
+| `--unidirectional-new-file` | absent = empty | same | — | reads the named trees only |
+| `--ignore-file-name-case` | ignore | ignore | — | output only |
+| `--no-ignore-file-name-case` | don't ignore | same | — | output only |
+| `--strip-trailing-cr` | strip CR | strip CR | — | output only |
+| `--speed-large-files` | heuristic | heuristic | — | output only |
+| `--help`, `--version` | print | print | — | output only |
+| `--context[=N]` | context lines | context lines | — | optional Value Text; never takes a word |
+| `--unified[=N]` | unified lines | unified lines | — | optional Value Text; never takes a word |
+| `-C` | context N | context N | — | Value Text |
+| `-U` | unified N | unified N | unified N | Value Text |
+| `-D`/`--ifdef` | macro name | macro name | — | Value Text |
+| `-F`/`--show-function-line` | regex | regex | — | Value Text |
+| `-I`/`--ignore-matching-lines` | regex | regex | — | Value Text |
+| `-L`/`--label` | label | label | label | Value Text |
+| `-S`/`--starting-file` | name to start at | same | same | Value Text (a name compared, not opened) |
+| `-W`/`--width` | width | width | — | Value Text |
+| `-x`/`--exclude` | pattern | pattern | — | Value Text |
+| `-X`/`--exclude-from` | patterns file | patterns file | — | Value RdP |
+| `--tabsize` | N | N | — | Value Text |
+| `--horizon-lines` | N | N | — | Value Text |
+
+**du** (GNU, BSD/macOS, busybox)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-a`/`--all` | all files | all files | all files | output only |
+| `--apparent-size` | apparent | — | — | output only |
+| `-b`/`--bytes` | bytes | — | bytes | output only |
+| `-c`/`--total` | total | total | total | output only |
+| `-h`/`--human-readable` | human | human | human | output only |
+| `--si` | powers of 1000 | same | — | output only |
+| `--inodes` | count inodes | — | — | output only |
+| `-k` | KiB | KiB | KiB | output only |
+| `-m` | MiB | MiB | MiB | output only |
+| `-l`/`--count-links` | count hard links | same | same | output only |
+| `-P`/`--no-dereference` | don't follow | don't follow | — | follows less |
+| `-0`/`--null` | NUL lines | — | — | output only |
+| `-s`/`--summarize` | summary | summary | summary | output only |
+| `-x`/`--one-file-system` | stay on fs | stay on fs | stay on fs | reads less |
+| `-g` | — | GiB | — | output only |
+| `--help`, `--version` | print | — | — | output only |
+| `-d`/`--max-depth` | depth | depth | depth | Value Text |
+| `-t`/`--threshold` | size | size | — | Value Text |
+| `--exclude` | pattern | — | — | Value Text |
+| `-X`/`--exclude-from` | patterns file | — | — | Value RdP |
+
+**wc** (GNU, BSD/macOS, busybox)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-c`/`--bytes` | bytes | bytes | bytes | output only |
+| `-m`/`--chars` | chars | chars | chars | output only |
+| `-l`/`--lines` | lines | lines | lines | output only |
+| `-L`/`--max-line-length` | longest line | longest line | longest line | output only |
+| `-w`/`--words` | words | words | words | output only |
+| `--help`, `--version` | print | — | — | output only |
+| `--total` | WHEN (required) | — | — | Value Text |
+
+**cp** (GNU, BSD/macOS, busybox)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-a`/`--archive` | `-dR --preserve=all` | `-RpP` | same as GNU | tree reader; follows no link below the root |
+| `--attributes-only` | copy attributes only | — | — | writes the named destination only |
+| `-d` | `-P --preserve=links` | — | same | follows less |
+| `-f`/`--force` | force | force | force | same paths |
+| `-i`/`--interactive` | prompt | prompt | prompt | writes less |
+| `-l`/`--link` | hard-link instead | same | same | same paths |
+| `-n`/`--no-clobber` | don't overwrite | same | same | writes less |
+| `-P`/`--no-dereference` | don't follow | don't follow | don't follow | follows less |
+| `-p` | preserve mode, owner, times | same (+ flags, ACLs) | same | metadata only |
+| `-R`/`--recursive` | recurse, `-P` | recurse, `-P` | recurse | tree reader; follows no link below the root |
+| `-r` | = `-R` | recurse following every link | = `-R` | tree reader, in `follows` (finding 4) |
+| `--remove-destination` | unlink dest first | — | — | follows less (doesn't write through a link) |
+| `--strip-trailing-slashes` | strip `/` | — | — | follows less |
+| `-s`/`--symbolic-link` | symlink instead | symlink instead (FreeBSD) | same | same paths |
+| `-T`/`--no-target-directory` | dest is a file | — | same | names fewer paths |
+| `-u` | update | — | update | writes less |
+| `-v`/`--verbose` | verbose | verbose | verbose | output only |
+| `-x`/`--one-file-system` | stay on fs | stay on fs | stay on fs | reads less |
+| `--debug`, `--help`, `--version` | print | — | — | output only |
+| `--preserve[=L]` | preserve | — | — | metadata only; never takes a word |
+| `--reflink[=W]` | clone | — | — | same paths; never takes a word |
+| `--update[=U]` | update rule | — | — | writes less; never takes a word |
+| `--no-preserve` | list | — | — | Value Text |
+| `--sparse` | WHEN | — | — | Value Text |
+| `-t`/`--target-directory` | dest dir | — | dest dir | Value Dest |
+
+**mv** (GNU, BSD/macOS, busybox)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-f`/`--force` | force | force | force | same paths |
+| `-i`/`--interactive` | prompt | prompt | prompt | writes less |
+| `-n`/`--no-clobber` | don't overwrite | same | same | writes less |
+| `--no-copy` | fail across fs | — | — | writes less |
+| `--strip-trailing-slashes` | strip `/` | — | — | follows less |
+| `-T`/`--no-target-directory` | dest is a file | — | same | names fewer paths |
+| `-u` | update | — | — | writes less |
+| `-v`/`--verbose` | verbose | verbose | verbose | output only |
+| `--debug`, `--help`, `--version` | print | — | — | output only |
+| `--update[=U]` | update rule | — | — | writes less; never takes a word |
+| `-t`/`--target-directory` | dest dir | — | dest dir | Value Dest |
+
+**ln** (GNU, BSD/macOS, busybox)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-f`/`--force` | replace | replace | replace | same paths |
+| `-i`/`--interactive` | prompt | prompt | — | writes less |
+| `-n`/`--no-dereference` | don't follow dest link | same | same | follows less |
+| `-P`/`--physical` | hard-link the link itself | same | — | follows less |
+| `-r`/`--relative` | relative link text | — | — | same paths |
+| `-s`/`--symbolic` | symlink | symlink | symlink | same paths |
+| `-T`/`--no-target-directory` | dest is a file | — | same | names fewer paths |
+| `-v`/`--verbose` | verbose | verbose | verbose | output only |
+| `-h` | — | = `-n` | — | follows less |
+| `--help`, `--version` | print | — | — | output only |
+| `-t`/`--target-directory` | dest dir | — | — | Value Dest |
+
+**install** (GNU, BSD/macOS, busybox)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-C`/`--compare` | copy if different | same | — | writes less |
+| `-c` | ignored | copy (default) | ignored | same paths |
+| `-d`/`--directory` | make dirs | make dirs | make dirs | writes the named paths |
+| `-p`/`--preserve-timestamps` | keep mtime | keep mtime | keep mtime | metadata only |
+| `--no-target-directory` | dest is a file | — | — | names fewer paths |
+| `-v`/`--verbose` | verbose | verbose | — | output only |
+| `--debug`, `--help`, `--version` | print | — | — | output only |
+| `-g`/`--group` | group | group | group | Value Text |
+| `-m`/`--mode` | mode | mode | mode | Value Text |
+| `-o`/`--owner` | owner | owner | owner | Value Text |
+| `-t`/`--target-directory` | dest dir | — | dest dir | Value Dest |
+
+**sort** (GNU, BSD/macOS, busybox)
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `-b`/`--ignore-leading-blanks` | key option | same | same | output only |
+| `-d`/`--dictionary-order` | key option | same | same | output only |
+| `-f`/`--ignore-case` | key option | same | same | output only |
+| `-g`/`--general-numeric-sort` | key option | same | same | output only |
+| `-h`/`--human-numeric-sort` | key option | same | same | output only |
+| `-i`/`--ignore-nonprinting` | key option | same | same | output only |
+| `-M`/`--month-sort` | key option | same | same | output only |
+| `-n`/`--numeric-sort` | key option | same | same | output only |
+| `-R`/`--random-sort` | random | random | — | output only |
+| `-r`/`--reverse` | reverse | reverse | reverse | output only |
+| `-V`/`--version-sort` | version | version | version | output only |
+| `-c` | check | check | check | writes nothing |
+| `-C` | quiet check | same | same | writes nothing |
+| `-m`/`--merge` | merge | merge | merge | output only |
+| `-s`/`--stable` | stable | stable | stable | output only |
+| `-u`/`--unique` | unique | unique | unique | output only |
+| `-z`/`--zero-terminated` | NUL lines | same | same | output only |
+| `--debug`, `--help`, `--version` | print | print | — | output only |
+| `--check[=C]` | check | check | — | writes nothing; never takes a word |
+| `-k`/`--key` | key | key | key | Value Text |
+| `-t`/`--field-separator` | separator | separator | separator | Value Text |
+| `-o`/`--output` | output file | output file | output file | Value WrP |
+| `-S`/`--buffer-size` | size | size | — | Value Text |
+| `-T`/`--temporary-directory` | temp dir | temp dir | — | Value WrP |
+| `--sort` | kind | kind | — | Value Text |
+| `--batch-size` | N | N | — | Value Text |
+| `--parallel` | N | N | — | Value Text |
+| `--random-source` | file | file | — | Value RdP |
+
+**patch** (GNU, BSD/macOS, busybox). Not a `TOOLS` row: the files that the patch names are written as the unknown-tool rules allow.
+
+| Entry | GNU | BSD/macOS | busybox | Why inert |
+|---|---|---|---|---|
+| `--no-backup-if-mismatch` | no backups | — | — | writes less |
+| `-c`/`--context` | context diff | same | — | input format |
+| `--dry-run` | dry run | dry run | dry run | writes nothing |
+| `-E`/`--remove-empty-files` | remove empties | same | same | removes only patched files |
+| `-f`/`--force` | no questions | same | — | same paths |
+| `-l`/`--ignore-whitespace` | loose match | same | — | input matching |
+| `-n`/`--normal` | normal diff | same | — | input format |
+| `-N`/`--forward` | skip reversed | same | same | writes less |
+| `-R`/`--reverse` | reverse | reverse | reverse | same paths |
+| `-s`/`--quiet`, `--silent` | quiet | quiet | — | output only |
+| `-t`/`--batch` | no questions | same | — | same paths |
+| `-T`/`--set-time` | mtime from header | — | — | metadata only |
+| `-Z`/`--set-utc` | UTC mtime from header | — | — | metadata only |
+| `-u`/`--unified` | unified diff | same | — | input format |
+| `--verbose`, `--posix`, `--help` | print/mode | same | — | output only; `--posix` writes no backups |
+| `-v`/`--version` | version | version | — | output only |
+| `-d`/`--directory` | change dir | change dir | change dir | Value BaseDir: the unit is Unread |
+| `-D`/`--ifdef` | macro | macro | — | Value Text |
+| `-F`/`--fuzz` | N | N | — | Value Text |
+| `-i`/`--input` | patch file | patch file | patch file | Value RdP |
+| `-o`/`--output` | output file | output file | — | Value WrP |
+| `-p`/`--strip` | N | N | N | Value Text |
+| `-r`/`--reject-file` | rejects file | rejects file | — | Value WrP |
+
+**rsync** (rsync, macOS's openrsync). There is no busybox rsync. The row is always `Unread(DerivedDestinations)`.
+
+| Entry | rsync | openrsync | Why inert |
+|---|---|---|---|
+| `-v`, `-q` | verbose, quiet | same | output only |
+| `-c`/`--checksum` | checksum | — | compares only |
+| `-a`/`--archive` | `-rlptgoD` | same | links copied as links |
+| `-r`/`--recursive` | recurse | recurse | tree reader |
+| `-u`/`--update` | skip newer | — | writes less |
+| `-l`/`--links` | links as links | same | follows less |
+| `--safe-links` | skip unsafe links | — | follows less |
+| `-H`/`--hard-links` | keep hard links | — | same paths |
+| `-p`/`--perms` | perms | perms | metadata only |
+| `-o`/`--owner`, `-g`/`--group` | owner, group | same | metadata only |
+| `-D`, `--devices`, `--specials` | device/special files | same | same paths (part of `-a`) |
+| `-t`/`--times` | times | times | metadata only |
+| `-O`/`--omit-dir-times` | skip dir times | — | metadata only |
+| `-n`/`--dry-run` | dry run | dry run | writes nothing |
+| `-W`/`--whole-file` | no delta | — | same paths |
+| `-x`/`--one-file-system` | stay on fs | same | reads less |
+| `--existing`, `--ignore-existing` | skip new/existing | — | writes less |
+| `--delete` | delete extraneous in dest | same | inside the destination (Unread anyway) |
+| `-m`/`--prune-empty-dirs` | prune | — | writes less |
+| `--numeric-ids` | numeric ids | same | metadata only |
+| `-I`/`--ignore-times`, `--size-only` | compare mode | `--size-only` | same paths |
+| `-z`/`--compress` | compress stream | same | transport only |
+| `--stats`, `-h`, `--progress`, `-i` | output | some | output only |
+| `--partial`, `-P` | keep partial files | — | in the destination only |
+| `-S`/`--sparse` | sparse | — | same paths |
+| `--mkpath` | make dest parents | — | in the destination only |
+| `--no-perms`/`-owner`/`-group`/`-times`/`-links` | turn off | — | preserves or copies less |
+| `--help`, `-V`/`--version` | print | print | output only |
+| `--exclude`, `--include` | pattern | pattern | Value Text |
+| `--exclude-from`, `--include-from` | patterns file | same | Value RdP |
+| `--chmod`, `--max-size`, `--min-size`, `--bwlimit`, `--timeout`, `--compress-level`, `--info`, `--debug`, `--out-format` | settings | some | Value Text |
+| `--log-file` | log file (cwd-relative) | — | Value WrP |
+
+**tree** (Steve Baker's tree, the only implementation on Linux and Homebrew; `values_follow`)
+
+| Entry | tree | Why inert |
+|---|---|---|
+| `-o`/`--output` | output file | UnreadValue WrP: Unread, still a write |
+| `-a -d -f -i -x` | all, dirs only, full path, no indent, one fs | listing only |
+| `-p -s -h -u -g -D -F` | perms, size, human, user, group, date, type mark | listing only |
+| `-q -N -Q` | nonprintables as `?`, as is, quoted | listing only |
+| `-C -n -A -S` | colour, no colour, ANSI lines, CP437 lines | listing only |
+| `-J` | JSON output | listing only |
+| `-v -t -r -c -U` | version, mtime, reverse, ctime sort, unsorted | listing only |
+| `--noreport --inodes --device --dirsfirst --prune --matchdirs --ignore-case --du --si` | listing switches | listing only |
+| `--help`, `--version` | print | output only |
+| `-L`, `-P`, `-I`, `-T` | level, pattern, ignore pattern, title | Value Text, the next word |
+| `--charset`, `--filelimit`, `--timefmt`, `--sort` | settings | Value Text |
+
+**git** (one implementation, so the GNU, BSD, busybox and Info-ZIP columns don't apply).
+
+- **Global options:**
+  - **Listed:**
+    - `-P`/`--no-pager` and `-v`/`--version`: output only.
+    - `--no-replace-objects` and `--no-lazy-fetch`: read less.
+    - `--literal-`/`--glob-`/`--noglob-`/`--icase-pathspecs`: pathspec matching only.
+    - `--no-optional-locks` and `--no-advice`: change no paths.
+    - `--html-path`, `--man-path` and `--info-path`: print a path.
+    - `--namespace` and `--list-cmds`: Value Text.
+  - **Listed for arity, and the unit is Unread:**
+    - `-c`, `--config-env` and `--exec-path`: code-runner triggers too.
+    - `--attr-source`: it picks which attributes select the drivers.
+    - `-C`, `--git-dir`, `--work-tree` and `--super-prefix`: BaseDir.
+  - **Off:**
+    - `-p`/`--paginate`: runs the pager.
+    - `-h`/`--help`: runs `git help`, which may run a man viewer.
+    - `--bare`: reads the cwd as a repository.
+- **`git diff`:**
+  - **Output-format switches** change only what is printed: `-p`/`--patch`, `-u`, `-s`/`--no-patch`, `--raw`, `--patch-with-raw`, `--patch-with-stat`, `--numstat`, `--shortstat`, `--summary`, `--compact-summary`, `--cumulative`, `--name-only`, `--name-status`, `-z`, `--full-index`, `--binary`, `-a`/`--text`, `-W`, `--no-prefix`, `--default-prefix`, `--no-color`, `--no-color-moved`, `--no-stat`, `--combined-all-paths`, `-R`, `-1`/`-2`/`-3`/`-0`.
+  - **Comparison switches** also change only what is printed: `--minimal`, `--patience`, `--histogram`, the whitespace ignores, `--no-renames`, `--rename-empty`, `--no-rename-empty`, `-D`, `--find-copies-harder`, `--pickaxe-all`, `--pickaxe-regex`, `--indent-heuristic`/`--no-indent-heuristic`, `--ita-(in)visible-in-index`.
+  - **Exit status:** `--exit-code`, `--quiet`, `--check`.
+  - **Do less:** `--no-ext-diff` and `--no-textconv` turn drivers off.
+  - **What is compared:** `--cached`, `--staged`, `--merge-base`. `--no-index` is modeled by `trees::apply_git`.
+  - **Optional values, which never take a word:** `--stat`, `--unified`, `--word-diff`, `--color`, `--color-words`, `--color-moved`, `--relative`, `--abbrev`, `--ignore-submodules`, `--dirstat`, `-M`, `-C`, `-B`, `-X`, `-U`.
+  - **Text values:** `-G`, `-S`, `-l`, `-I`, `--diff-algorithm`, `--word-diff-regex`, `--color-moved-ws`, `--src-`/`--dst-`/`--line-prefix`, `--diff-filter`, `--output-indicator-*`, `--inter-hunk-context`, `--stat-*`, `--anchored`, `--rotate-to`, `--skip-to`.
+  - **Path values:** `-O` (RdP) and `--output` (WrP).
+  - **Off:** `--ext-diff`, `--textconv` and `--submodule`.
+- **`git push`:**
+  - **Listed:**
+    - Ref selection: `--all`, `--branches`, `--mirror`, `--tags`, `--follow-tags`, `--no-follow-tags`, `-d`, `--prune`. They act on the remote, and `force_push` reads them (`implicit`).
+    - Forcing: `-f`, `--force-with-lease[=]`, `--force-if-includes` and their `--no-` forms. `force_push` reads these too.
+    - Transport and output: `--atomic`/`--no-atomic`, `-n`, `--porcelain`, `-u`, `--thin`/`--no-thin`, `-q`, `-v`, `--progress`/`--no-progress`, `-4`, `-6`.
+    - `--verify`: the default, which runs the hook as plain `git push` does. `--no-verify` runs less.
+    - Turn something off: `--no-signed`, `--no-recurse-submodules`.
+    - Value Text: `--repo` and `-o`/`--push-option`.
+  - **Listed for arity, and the unit is Unread:** `--recurse-submodules`, which pushes the submodules too.
+  - **Off:** `--receive-pack`, `--exec` and `--signed`.
+
+**Removed in the audit.** Unless noted, any use of these now asks.
+- **tar:**
+  - Removed: `-P`, `-U`/`--unlink-first`, `-w`/`--interactive`, `-B`, `-Z`/`--compress`, `-a`/`--auto-compress`, `--zstd`, `--lzma`, `--same-permissions`, `--no-same-permissions`, `--xattrs`, `--no-xattrs`, `--acls`, `--no-acls`.
+  - The `-f host:file` rule is also new.
+- **zip:** `-R` (it was Unread already).
+- **diff:** `-Z`/`--ignore-trailing-space`, `--color`, `--palette`, and the eight `--*-format` options.
+- **du:** `-S`, `-B`/`--block-size`, `--time`, `--time-style`.
+- **cp:** `--parents`, `-b`, `--backup`, `--suffix`, `-Z`, `--context`.
+- **mv:** `-b`, `--backup`, `--suffix`, `--exchange`, `-Z`, `--context`.
+- **ln:** `-b`, `--backup`, `--suffix`.
+- **install:** `-b`, `--backup`, `--suffix`, `-Z`, `--context`, `--preserve-context`.
+- **patch:** `-b`/`--backup`, `--backup-if-mismatch`, `-B`, `-Y`, `-z`, `-V`, `--merge`, `--binary`, `--quoting-style`, `--reject-format`, `--read-only`.
+- **rsync:**
+  - Removed: `-R`/`--relative`, `-b`/`--backup`, `--suffix`, `--backup-dir`, `--inplace`, `--append`, `-T`/`--temp-dir`, `--partial-dir`, `--link-dest`, `--compare-dest`, `--copy-dest`, `-E`, `-A`, `-X`, and the five `--delete-*` variants.
+  - rsync was Unread already, so its verdicts are unchanged.
+- **git:** `-p`/`--paginate`, `-h`/`--help` and `--bare` were removed. `--attr-source` and push's `--recurse-submodules` are now Unread for arity; this keeps `force_push`'s HardDenies (`r2_7`, `r3_3`).
+
+**Not addressed, for the driver:**
+- GNU patch writes `.orig` backups when a patch does not match, and `SIMPLE_BACKUP_SUFFIX` and `VERSION_CONTROL` change that name.
+- Info-ZIP reads options from the `ZIPOPT` and `UNZIP` environment variables.
+
+These come from the environment, not from the line, so they are outside the option lists.
+
+### Verification (round 4)
+
+All runs used my own target dirs (`/home/rodrigo/.t59-pad-*`, 28 characters each, one per tree). `/home/rodrigo/atrium/target` was not touched, and no `cargo clean` was run.
+
+- Worktree: `cargo test -p atrium-core --no-fail-fast` gave 855 passed, 0 failed. This includes the 4 budget tests in `m1_gate_bypasses` (`r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`). `cargo fmt` and `cargo clippy -p atrium-core --all-targets -- -D warnings` are clean.
+- 6b75338, in an extracted copy with its own target dir: every row of `r4_1` … `r4_6` fails, and `r4_kept_verdicts` passes.

@@ -183,6 +183,13 @@ pub(crate) fn read_token(
                     return Ok(TokenRead::Unknown);
                 }
             }
+            // `tree`: the value is a following word (`read_words` queues
+            // one per value letter), and the letters after are options; a
+            // value letter before the last is Unread (round 4, finding 1)
+            OptArg::Required(_) | OptArg::UnreadValue(_) if spec.values_follow => {
+                unsupported |= has_rest || matches!(o.arg, OptArg::UnreadValue(_));
+            }
+            OptArg::Optional(_) if spec.values_follow => return Ok(TokenRead::Unknown),
             OptArg::Required(v) | OptArg::UnreadValue(v) => {
                 return Ok(plain(
                     has_rest.then_some((rest_at, v)),
@@ -301,6 +308,9 @@ fn read_words(
         out.words[i].1 = Some(spec);
         if let Some(v) = pending.pop_front() {
             budget.charge(1)?;
+            if v == OptValue::ReadWrite && remote_archive(tok, budget)? {
+                out.unsupported.get_or_insert(i);
+            }
             out.words[i].0 = WordRead::Value(v);
             i += 1;
             continue;
@@ -310,8 +320,13 @@ fn read_words(
             i += 1;
             continue;
         }
-        // at most one option per byte: their slots, charged first
-        budget.charge_alloc(tok.len().max(1) * std::mem::size_of::<&ModeledOpt>())?;
+        // at most one option per byte: their slots, and (`values_follow`)
+        // as many queued values, charged first
+        budget.charge_alloc(
+            tok.len().max(1)
+                * (std::mem::size_of::<&ModeledOpt>() + std::mem::size_of::<OptValue>()),
+        )?;
+        let before = out.seen.len();
         let seen = &mut out.seen;
         let read = read_token(spec, tok, &mut |o| seen.push(o), budget)?;
         match read {
@@ -347,14 +362,42 @@ fn read_words(
                 {
                     out.base_dir.get_or_insert(i);
                 }
-                if let Some(v) = next {
+                if spec.values_follow && !tok.starts_with(b"--") {
+                    // `tree -Lo 1 out`: each value letter takes the next
+                    // word, in order (round 4, finding 1)
+                    budget.charge(tok.len() as u64 + 1)?;
+                    for o in &out.seen[before..] {
+                        if let OptArg::Required(v) | OptArg::UnreadValue(v) = o.arg {
+                            if v == OptValue::BaseDir {
+                                out.base_dir.get_or_insert(i);
+                            }
+                            pending.push_back(v);
+                        }
+                    }
+                } else if let Some(v) = next {
                     pending.push_back(v);
+                }
+                // GNU tar reads an archive `host:file` (a `:` before any
+                // `/`) as remote, and runs `rsh` for it (round 4 audit)
+                if let Some((at, OptValue::ReadWrite)) = attached
+                    && remote_archive(&tok[at.min(tok.len())..], budget)?
+                {
+                    out.unsupported.get_or_insert(i);
                 }
             }
         }
         i += 1;
     }
     Ok(None)
+}
+
+/// Whether the archive name `v` is GNU tar's remote form `host:file` (a
+/// `:` before any `/`; `--force-local` is not listed).
+fn remote_archive(v: &[u8], budget: &mut ComputeBudget) -> Result<bool, Exhausted> {
+    budget.charge(v.len() as u64 + 1)?;
+    Ok(v.iter()
+        .position(|&b| b == b':')
+        .is_some_and(|c| !v[..c].contains(&b'/')))
 }
 
 /// Reads `argv` (the command word first) under `lists`.

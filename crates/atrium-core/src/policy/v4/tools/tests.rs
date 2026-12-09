@@ -1438,13 +1438,20 @@ fn d156_git_trigger_detection_never_consumes_option_values() {
     // A base-folder option (`-C`, `--git-dir`) is no trigger, but it moves
     // the folder git resolves in: the unit is Unread for it alone (M1 gate
     // round 2, Neon finding 3).
-    for (no_trig, base_dir) in [
-        (&["git", "-C", "src", "status"][..], Some("-C")),
+    // M1-59 round 4 audit: `--attr-source` picks the attributes that select
+    // drivers, so it is listed for its arity only: Unread, never a trigger.
+    for (no_trig, base_dir, unsupported) in [
+        (&["git", "-C", "src", "status"][..], Some("-C"), None),
         (
             &["git", "--git-dir=repo-git", "status"][..],
             Some("--git-dir=repo-git"),
+            None,
         ),
-        (&["git", "--attr-source", "HEAD", "status"][..], None),
+        (
+            &["git", "--attr-source", "HEAD", "status"][..],
+            None,
+            Some("--attr-source"),
+        ),
     ] {
         let e = classify(no_trig);
         assert_eq!(e.subcommand, Some("status"), "{no_trig:?}");
@@ -1454,6 +1461,10 @@ fn d156_git_trigger_detection_never_consumes_option_values() {
                 flag: flag.into(),
             })
             .into_iter()
+            .chain(unsupported.map(|flag| UnreadReason::UnsupportedFlagEffect {
+                tool: "git".into(),
+                flag: flag.into(),
+            }))
             .collect();
         assert_eq!(e.unread, want, "unexpected trigger on {no_trig:?}");
         assert!(!e.home_readonly_eligible, "{no_trig:?}");
@@ -1667,9 +1678,10 @@ fn d156_arities_stay_only_in_frozen_table_and_review3_findings_1_and_2() {
     //    clear, while any trigger word or short-option cluster containing `r`/`R`/`a` fires.
     for cp_no_trig in [
         &["cp", "-t", "archive", "a.txt"][..],
-        // D-231 (M1-59 round 3): `-S` is BSD `install`'s safe copy, so
-        // only the long `--suffix` is listed
-        &["cp", "--suffix", ".old", "a.txt", "b.txt"][..],
+        // D-231 (M1-59 rounds 3 and 4): `-S`/`--suffix` are not listed
+        // (BSD `install -S` is a safe copy; a backup suffix writes a name
+        // the line does not hold); `--sparse` takes the next word
+        &["cp", "--sparse", "always", "a.txt", "b.txt"][..],
         &["cp", "--target-directory=dir", "a.txt"][..],
         &["cp", "--", "-R", "a.txt", "b.txt"][..],
     ] {
