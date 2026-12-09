@@ -1109,7 +1109,9 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         ("cwd=clean|rg -L x", ["Ask", "Allow", "Allow"]),
         ("cp -RL clean /tmp/x", d223),
         ("cp -r clean /tmp/x", d223),
-        ("tar -chzf /tmp/x.tgz clean", ["Ask", "Allow", "Allow"]),
+        // D-231 (M1-59 round 3): `tar -h` follows links, so it is not on
+        // tar's option list: Unread, a non-rememberable Ask everywhere
+        ("tar -chzf /tmp/x.tgz clean", d223),
         ("zip -r /tmp/x.zip clean", ["Ask", "Allow", "Allow"]),
         ("rsync -aL clean /tmp/x", d223),
         ("tar czf /tmp/x.tgz proj", ["Ask", "Allow", "Allow"]),

@@ -194,12 +194,34 @@ fn home_readonly_guards_redirects_globs_and_wrappers() {
 
 #[test]
 fn home_readonly_forbidden_flags_and_only_never_emit_unread() {
-    // Forbidden flags remove Home eligibility ONLY (never Unread).
+    // Forbidden flags remove Home eligibility. D-231 (M1-59 round 3):
+    // `tree`'s are not inert (`-o` writes a file, `-R` a page in each
+    // folder), so its unit is Unread too: `-o`/`--output` as an effect not
+    // followed, an abbreviation or `-R` as an unlisted option.
+    for (cmd, flag) in [
+        (&["tree", "-o", "out.txt"][..], "-o"),
+        (&["tree", "--output=out.txt"][..], "--output=out.txt"),
+        (&["tree", "--out=out.txt"][..], "--out=out.txt"),
+        (&["tree", "-aR"][..], "-aR"),
+    ] {
+        let e = classify(cmd);
+        assert!(!e.home_readonly_eligible, "{cmd:?}");
+        assert!(e.writes, "{cmd:?}");
+        let tool = "tree".to_string();
+        let flag = flag.to_string();
+        assert!(
+            e.unread
+                == vec![UnreadReason::UnsupportedFlagEffect {
+                    tool: tool.clone(),
+                    flag: flag.clone()
+                }]
+                || e.unread == vec![UnreadReason::UnknownFlag { tool, flag }],
+            "{cmd:?}: {:?}",
+            e.unread
+        );
+    }
+    // The other forbidden flags remove Home eligibility only (never Unread).
     for cmd in [
-        &["tree", "-o", "out.txt"][..],
-        &["tree", "--output=out.txt"][..],
-        &["tree", "--out=out.txt"][..], // 3+ char long abbrev matching `forbidden_flag`
-        &["tree", "-aR"][..],           // short cluster
         &["date", "-s", "now"][..],
         &["date", "--file=/tmp/x"][..],
         &["file", "-Cf", "list"][..],
@@ -1645,7 +1667,9 @@ fn d156_arities_stay_only_in_frozen_table_and_review3_findings_1_and_2() {
     //    clear, while any trigger word or short-option cluster containing `r`/`R`/`a` fires.
     for cp_no_trig in [
         &["cp", "-t", "archive", "a.txt"][..],
-        &["cp", "-S", ".old", "a.txt", "b.txt"][..],
+        // D-231 (M1-59 round 3): `-S` is BSD `install`'s safe copy, so
+        // only the long `--suffix` is listed
+        &["cp", "--suffix", ".old", "a.txt", "b.txt"][..],
         &["cp", "--target-directory=dir", "a.txt"][..],
         &["cp", "--", "-R", "a.txt", "b.txt"][..],
     ] {

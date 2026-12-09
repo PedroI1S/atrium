@@ -241,3 +241,110 @@ All in my own target dir, `/home/rodrigo/.t59`. No `cargo clean` was run anywher
 ### For the driver
 
 The contract (`docs/contracts/m1-policy-rev4-tools.md`, §5/§6) does not describe D-230's lists. `render_markdown` is unchanged, so `tool_table_markdown_matches_doc` passes. A contract section is needed if the lists should be normative text.
+
+## Round 3
+
+Two parts: the `r10_f3` budget failure on the verify merge, and Neon's round 2 review (`reviews/M1-59-gate-r2-policy-tools-round2.md`) under D-231.
+
+### (a) `r10_f3`: the cost, not the budget
+
+- **Reproduced.** The verify merge `bb04255` (dev + 1b29324), extracted to the scratchpad, fails `r10_f3` with a 28-character target dir (`/home/rodrigo/.t59-pad-nnnnn`; `/home/rodrigo/atrium/target` is 27). The three 120-copy rows are `Ask(Exhausted)`. The binding limit is the allocation budget, not the units.
+- **What ate it.** Measured with a temporary trace of the remaining budget before P2's `key=value` pass, before `dev`, and after `dev` (removed before committing), against fee6e6d at the same path length:
+  - `options::read_words_of` (P2, every unit), `trees::apply_modeled` (P3) and `dev`'s `writes_by_options` (called by `is_known_writer` and `is_writer` for every unit not in `WRITERS`: `sh`, `sudo`, …) all folded the tool name and allocated an argv vector **before** checking whether the tool has a list at all.
+  - The speculative queue's entries were 72 bytes each: two `usize` and an optional glob spelling of three slices.
+- **Fix.** `options::lists_of` matches the command word's base name against the lists without allocating (ASCII-case-insensitively, D-231), and every reader calls it first: a tool without a list costs one charged comparison per listed name. The speculative queue entries are now 12 bytes (`u32` unit, argv index, spelling index), and the rare glob spellings sit in their own vector.
+- **Result** on the 120-copy row, allocation left after `dev`:
+  - 1b29324: 0 (Exhausted);
+  - fee6e6d: 20,866 bytes;
+  - now: 18,722 bytes. The remaining 2 KB is the speculative pass's queue and the rule target round 2 keeps for an attached value (round 1, finding 5).
+- **Proof.** This tree merged with dev 4200dd2 (`git merge-tree`, extracted to the scratchpad, target `/home/rodrigo/.t59-pad-mmmmm`, 28 characters):
+  - `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`: 4 passed;
+  - the whole atrium-core suite: 848 passed.
+
+  The budget is unchanged.
+
+### (b) D-231 and the review's findings
+
+Each finding has a test in `tests/m1_gate_r2_tools.rs` (`r3_1` … `r3_11`). All of them fail on 1b29324 and pass now.
+
+1. **tar `-W`/`-H`:** off the list. They read as unlisted options, so the words after them are read.
+2. **zip:** Info-ZIP's two-letter options (`-lf`, `-tt`, `-db`, `-sf`, `-nw`, `-DF`, `-jj`, …) win over clusters, so no letter that starts one is listed, and `-lf` is now an unlisted option (doubt: links below the root are followed). `-x`/`-i` (`-x@<list>`) are off. `zip` is a writer for `disk-wipe` only (`zip /dev/sda a`, `zip -lf /dev/sda out.zip a`), so its operands stay reads for the other checks.
+3. **`force_push`** reads through `options::read_strings` with `GIT_GLOBAL_OPTIONS` and `GIT_PUSH_OPTIONS`, as P3 does, and its own parser is deleted.
+   - `--m` is read as `--mirror`. `--push`, `-qo` and `--recurse-submodules` take their values.
+   - For an unlisted word, the old fallbacks stay: a short cluster containing `f`, and a prefix of a forcing, implicit or `--repo` option.
+   - `--exec` and `--receive-pack` may take the next word, so a refspec is checked in both readings.
+   - `-c` and `--config-env` keep their arity (see `UnreadValue` below).
+4. **git `-U`** is `Optional` (attached number only).
+5. **`exact_value`** reads a `~` right after the word's first `=` as `literal_kv` does (`value_home_tilde`: the raw text, `eq_tilde`). `word_cwd` falls back to the start for such a value, as for an absolute one.
+6. **`dev`'s long suffixes:** a suffix longer than `PATH_MAX` is still not read as a path. For `sed`/`awk` scripts, `push_long_suffix_tokens` gives the exact tokens that reading each skipped suffix gave on fee6e6d, in one charged pass over the word.
+   - The review's `w …/authorized_keys` row asks on fee6e6d as well, short or long, so it is pinned as a non-rememberable Ask.
+   - The `r`, `w atriumd.service` and `awk getline` rows are HardDeny again.
+7. **`tar --delete`** is in tar's `creates`, so `-f /dev/sda` is `disk-wipe`.
+   - Not taken: the review's second part, letters after an unlisted letter of a dash cluster (`tar -Gcf /dev/sda`). Those letters may be the unlisted option's value, so reading them as options would make a HardDeny from an over-approximation (§1). Such a cluster stays Unread (Ask), as on 883f5da.
+8. **patch `-e`/`--ed`, `-g`/`--get`, `--follow-symlinks`:** off. **tree `-l`, `-R`, `-H`:** off. **tree `-o`/`--output`:** listed with the new `OptArg::UnreadValue(Write)`: the unit is `Unread(UnsupportedFlagEffect)`, and its file is still a write, so `tree -o /dev/sda` stays `disk-wipe`.
+9. **Program names** match ASCII-case-insensitively: `lists_of`, `lookup_modeled_options`, git's `diff`/`push` subcommands, P2's `is_git` and `force_push`.
+10. **install `-S`:** off (only `--suffix`). `cp`, `mv` and `ln` also keep only `--suffix`.
+11. **The speculative step** sits behind the `path_role || Flag` guard, so a `grep -e` pattern is not peeled (D-210).
+
+**Further D-231 changes:**
+
+- **Whole long names.** Every list of a tool with more than one implementation takes long names whole (`long_prefixes: false`): which option an abbreviation names depends on the implementation's own list (`bsdtar --mod` is `--modification-time`, GNU's is `--mode`). git's lists keep abbreviations (one implementation).
+- **`OptArg::UnreadValue(kind)`.** It is a value-taking option whose effect is not followed: Unread, with only its arity used. It is used for git's `-c` and `--config-env`, and for tree's `-o`/`--output`. `--exec-path` is `Unread`.
+- **The single readers.** `dev`'s `is_writer` reads `sort`/`tree` through `options::may_write_by_options`, which replaces its own `-o`/`--output` match. `is_known_writer` uses the same reader.
+
+Each list's doc comment names what was left out and why. The whole audit, tool by tool (GNU / BSD-macOS / busybox / Info-ZIP):
+
+- **tar:** kept the letters the three read alike: `c r t u x z j J Z a v k m p P O U w B f C b X`. It also keeps the long names they share, plus `--delete`. Dropped:
+  - `-h`/`-L`/`--dereference`: follow links;
+  - `-H`, `-W`, `-n`, `-l`, `-o`, `-q`, `-I`, `-s`: their meaning differs between implementations;
+  - `-A`, `-d`, `-i`, `-N`, `-V`;
+  - `--newer`/`--mtime`: may name a file;
+  - the GNU-only exotica.
+- **zip:** `r R(Unread) q y X 0–9`, `--junk-paths`.
+- **unzip:** `l t v q o n j p d`.
+- **diff:** dropped `-l`/`--paginate` (runs `pr`) and short `-v`.
+- **du:** dropped `-H -L -D` and `--dereference*`.
+- **cp:** dropped `-H -L --dereference --keep-directory-symlink` (follow links), `--copy-contents` (reads devices), `-c` (a GNU context vs a macOS clone) and `-S`.
+- **ln:** dropped `-L`/`--logical`, `-F` (meanings differ), `-d` and `-S`.
+- **install:** dropped `-s`/`--strip` (runs `strip`), `-S`, `-D`, `-T` (`--no-target-directory` kept).
+- **rsync:** dropped `-L -k -K` and `--copy-*`/`--keep-dirlinks`.
+- **git diff:** dropped `--textconv` and `--submodule`.
+- **git push:** dropped `--signed` (runs the signing program).
+
+### Ordinary commands that start asking because of the shrink
+
+These get a non-rememberable Ask in every setting. Before, they were an Allow under a rule or in FullAccess. `d231_options_left_out_ask` pins a sample of them.
+
+- **tar:**
+  - `tar -chzf …` and `tar -cLf …` (follow links): `adversarial_m1_18`'s K2 row changed for this;
+  - `tar -H posix …`, `--owner=0`, `--group=0`, `--mode=…`, `--mtime=…`, `--sort=name`, `--transform`, `--wildcards`, `--checkpoint`, `--totals`, `--overwrite`, `--skip-old-files`, `--exclude-caches`, `--null`, `--posix`, `-S`/`--sparse`, `--absolute-names`, `--blocking-factor`, `--cd`, `-A`, `-d`, `-i`, `-n`, `-o`, `-q`, `-V`, `-W`/`--verify`.
+- **zip:** `zip -rj`, `-v`, `-u`, `-f`, `-d`, `-g`, `-o`, `-e`, `-D`, `-l`, `-n`, `-P`, `-Z`, `-t`, and `-x`/`-i` patterns (`zip -r out.zip src -x '*.o'`).
+- **cp, du, rsync, ln:**
+  - `cp -L`/`-H`/`-c`, `cp -S .bak` (use `--suffix`);
+  - `du -L`/`-H`/`-D`;
+  - `rsync -L`/`-k`/`-K`;
+  - `ln -L`/`-F`/`-d`.
+- **install, diff, patch, tree:**
+  - `install -s`, `install -D`, `install -S`;
+  - `diff -l`;
+  - `patch -e`, `patch -g N`, `patch --follow-symlinks`;
+  - `tree -o out.txt`, `tree -l`, `tree -R`, `tree -H`.
+- **git:** `git diff --textconv`, `git diff --submodule`, `git push --signed`. `git -c`, `--config-env` and `--exec-path` were code-runner triggers already, so their verdict is unchanged.
+- **Abbreviated long options** of every non-git listed tool (`sort --out=f`, `du --exclude-f=…`).
+
+Unchanged: everything in `d230_ordinary_commands_of_listed_tools` and `ordinary_in_project_commands_keep_their_verdicts`, which pass as before.
+
+### Existing expectations changed
+
+- **`tests/adversarial_m1_18.rs`** (outside my owned paths, test expectation only): K2's ordinary `tar -chzf /tmp/x.tgz clean` now wants `d223` (Ask in every setting), because `-h` follows links (D-231).
+- **`src/policy/v4/tools/tests.rs`:**
+  - `home_readonly_forbidden_flags_and_only_never_emit_unread`: tree's `-o`, `--output=`, `--out=` and `-aR` are now Unread as well as not Home-eligible. The other rows are unchanged.
+  - The D-156 test's `cp -S .old` row became `cp --suffix .old`.
+
+### Verification (round 3)
+
+All in my own target dirs (`/home/rodrigo/.t59-pad-*`, 28 characters each, one per tree). `/home/rodrigo/atrium/target` was not touched, and no `cargo clean` was run.
+
+- Worktree: `cargo test -p atrium-core --no-fail-fast` 848 passed, 0 failed; `cargo fmt` clean; `cargo clippy -p atrium-core --all-targets -- -D warnings` clean.
+- Merged with dev 4200dd2: 848 passed, including the 4 budget tests. bb04255 at the same length fails `r10_f3`.
+- The new rows fail on 1b29324 (an extracted copy).

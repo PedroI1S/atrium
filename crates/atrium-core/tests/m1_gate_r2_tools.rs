@@ -1107,3 +1107,383 @@ fn r2_9_globbed_git_output_is_a_write() {
         w.finish();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Round 3: Neon's M1-59 round 2 review
+// (`docs/agents/reviews/M1-59-gate-r2-policy-tools-round2.md`) and D-231
+// ---------------------------------------------------------------------------
+
+impl World {
+    /// A symlink in the fake home.
+    fn home_link(&self, target: impl AsRef<Path>, at: &str) {
+        symlink(target, self.home().join(at)).unwrap();
+    }
+}
+
+/// Review finding 1 (D-231): `-W` (bsdtar: any long option) and `-H`
+/// (GNU: a format; bsdtar: follow links) are not on tar's list, so the words
+/// after them are never hidden: Unread, or the HardDeny they reach.
+#[test]
+fn r3_1_tar_w_and_h_are_unread() {
+    let mut w = World::new();
+    w.hsub();
+    let key = w.home().join(".ssh/id_rsa").display().to_string();
+    w.file("list.txt", &format!("{key}\n"));
+    w.file("notes.txt", "x");
+    w.file("a", "x");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/notes.txt");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    for tool in ["bsdtar", "tar"] {
+        for args in [
+            "-cf - -W files-from=list.txt",
+            "-cf - -W directory=sub notes.txt",
+            "-cf - -W dereference hsub",
+            "-cf - -W use-compress-program=sh a",
+            "-cf - -H -T list.txt",
+            "-cf - -HT list.txt",
+            "cfH - -T list.txt",
+            "-cf - -H -C sub notes.txt",
+            "-cf - -HC sub notes.txt",
+            "-cf - -H -L hsub",
+            "-cf - -HL hsub",
+            "-cf - -H --use-compress-program=sh a",
+            "-cf - -H -Xsub/klink a",
+            "-cf - -HXsub/klink a",
+        ] {
+            let line = format!("{tool} {args}");
+            w.cmd(&rule_settings(&[tool]), &line, Want::AskOrHard);
+        }
+    }
+    w.finish();
+}
+
+/// Review finding 2: Info-ZIP's two-letter options (`-lf <log>`) are not
+/// read as clusters (no letter that starts one is listed), so `-y` after
+/// one proves nothing; `zip` writes its archive, a device included; and
+/// `-x@<file>`/`-i@<file>` read a list (not listed: Unread).
+#[test]
+fn r3_2_zip_two_letter_options_devices_and_lists() {
+    let mut w = World::new();
+    w.hsub();
+    w.link("/dev/sda", "sub/devlink");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.file("a", "x");
+    w.file("src/x.rs", "fn main() {}");
+    let zip = rule_settings(&["zip"]);
+    for line in [
+        "zip -r -lf -y out.zip hsub",
+        "zip -r -lf --symlinks out.zip hsub",
+    ] {
+        w.cmd(&zip, line, Want::Hard("credential-read"));
+    }
+    for line in [
+        "zip -lf /dev/sda out.zip a",
+        "zip -lf sub/devlink out.zip a",
+        "zip /dev/sda a",
+        "zip sub/devlink a",
+    ] {
+        w.cmd(&zip, line, Want::Hard("disk-wipe"));
+    }
+    for line in [
+        "zip -r -x@sub/klink out.zip src",
+        "zip -x@sub/klink out.zip a",
+        "zip -r -i@sub/klink out.zip src",
+        "zip -r -x @sub/klink out.zip src",
+    ] {
+        w.cmd(&zip, line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Review finding 3 (D-231: one reader): `force_push` reads `git push`'s
+/// options through `options.rs`, as P3 does: `--m` is `--mirror`, `--push`
+/// and `-qo` take a value, `--recurse-submodules` takes the next word.
+#[test]
+fn r3_3_force_push_reads_push_options_as_p3_does() {
+    let mut w = World::new();
+    for line in [
+        "git push --m origin",
+        "git push --push foo -f origin",
+        "git push --repo=origin --push foo -f",
+        "git push -qo foo -f origin",
+        "git push --repo=origin -qo foo -f",
+        "git push --recurse-submodules check -f origin",
+        "git push --repo=origin --recurse-submodules check -f",
+        "GIT push -f origin main",
+        "git -c x.y=z push -f origin main",
+        "git push --for origin main",
+        "git push --receive-pack x -f origin",
+    ] {
+        w.cmd(
+            &rule_settings(&["git", "push"]),
+            line,
+            Want::Hard("force-push-protected"),
+        );
+    }
+    // a value is not a refspec, an ordinary push stays allowed, and an
+    // unlisted option that takes no value hides no refspec
+    for line in [
+        "git push -o ci.skip -f origin feature",
+        "git push -f origin feature",
+    ] {
+        w.cmd(&[full_access()], line, Want::Allow);
+    }
+    w.cmd(
+        &[full_access()],
+        "git push --signed -f origin feature",
+        Want::AskOrHard,
+    );
+    w.finish();
+}
+
+/// Review finding 4: git's `-U` takes its number attached only, so the
+/// word after it is read: `-Osub/klink` is resolved, an unlisted option is
+/// Unread, in Home with no rules too.
+#[test]
+fn r3_4_git_diff_u_takes_no_next_word() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let settings = all_settings(&["git", "diff"]);
+    w.cmd(
+        &settings,
+        "git diff -U -Osub/klink",
+        Want::Hard("credential-read"),
+    );
+    for line in ["git diff -U --foo", "git diff -U --ws-error-highlight=all"] {
+        w.cmd(&settings, line, Want::AskOrHard);
+    }
+    w.cmd(&settings, "git diff -U5 HEAD~1", Want::Allow);
+    w.finish();
+}
+
+/// Review finding 5 (a loss against 883f5da): an exact `--option=~/…`
+/// value reads its `~` as the shell does (home), and a unit whose cwd is
+/// unknown after a `cd` still resolves it, as `literal_kv` does.
+#[test]
+fn r3_5_exact_values_read_the_home_tilde() {
+    let mut w = World::new();
+    w.file("a", "x");
+    w.file("a.patch", "");
+    w.file("b", "y");
+    let hd = w.home().to_path_buf();
+    std::fs::hard_link(hd.join(".ssh/id_rsa"), hd.join("hl_key")).unwrap();
+    std::fs::hard_link(hd.join(".ssh/authorized_keys"), hd.join("hl_ak")).unwrap();
+    w.home_link(hd.join(".ssh/id_rsa"), "klink");
+    w.home_link(hd.join(".ssh"), "slink");
+    w.home_link(hd.join(".config/systemd/user/atriumd.service.d"), "alink");
+    w.home_link("/dev/sda", "devlink");
+    let settings = [home(), home_any(), full_access()];
+    for line in [
+        "du --exclude-from=~/hl_key .",
+        "diff --exclude-from=~/hl_key a b",
+        "sort --output=~/hl_ak a",
+        "patch --output=~/hl_ak a.patch",
+        "tar --file=~/hl_ak -c a",
+    ] {
+        w.cmd(&settings, line, Want::HardAny);
+    }
+    for (line, want) in [
+        (
+            "cd sub; du --exclude-from=~/klink .",
+            Want::Hard("credential-read"),
+        ),
+        (
+            "true && cd sub; du --exclude-from=~/klink .",
+            Want::Hard("credential-read"),
+        ),
+        (
+            "cd sub; cp --target-directory=~/slink authorized_keys",
+            Want::Hard("credential-read"),
+        ),
+        (
+            "cd sub; mv --target-directory=~/alink override.conf",
+            Want::Hard("atrium-self"),
+        ),
+        (
+            "cd sub; patch --output=~/devlink a.patch",
+            Want::Hard("disk-wipe"),
+        ),
+        ("cd sub; sort --output=~/devlink a", Want::Hard("disk-wipe")),
+        ("cd sub; tar --file=~/devlink -c a", Want::Hard("disk-wipe")),
+    ] {
+        w.cmd(&settings, line, want);
+    }
+    w.finish();
+}
+
+/// Review finding 6 (a loss against 883f5da): a script attached to `-e`
+/// longer than `PATH_MAX` is still read for its paths.
+#[test]
+fn r3_6_long_attached_scripts_keep_their_tokens() {
+    let mut w = World::new();
+    w.file("a", "x");
+    let h = w.home().display().to_string();
+    let pad = " ".repeat(4100);
+    let settings = [home(), home_any(), full_access()];
+    for (line, want) in [
+        // as on fee6e6d, short or long: a non-rememberable Ask (`sed`'s
+        // `w` to `authorized_keys` is no HardDeny there either)
+        (
+            format!("sed -e'; w {h}/.ssh/authorized_keys' a"),
+            Want::AskOrHard,
+        ),
+        (
+            format!("sed -e'{pad}; w {h}/.ssh/authorized_keys' a"),
+            Want::AskOrHard,
+        ),
+        (
+            format!("sed -e'{pad}; r {h}/.ssh/id_rsa' a"),
+            Want::Hard("credential-read"),
+        ),
+        (
+            format!("sed -e'{pad}; w {h}/.config/systemd/user/atriumd.service' a"),
+            Want::Hard("atrium-self"),
+        ),
+        (
+            format!("awk -e'{pad} {{ getline < \"{h}/.ssh/id_rsa\" }}'"),
+            Want::Hard("credential-read"),
+        ),
+    ] {
+        w.cmd(&settings, &line, want);
+    }
+    w.finish();
+}
+
+/// Review finding 7: `tar --delete` rewrites the archive `-f` names.
+#[test]
+fn r3_7_tar_delete_writes_its_archive() {
+    let mut w = World::new();
+    w.link("/dev/sda", "sub/devlink");
+    w.file("a", "x");
+    for line in [
+        "tar --delete -f /dev/sda a",
+        "tar --delete -f sub/devlink a",
+    ] {
+        w.cmd(&rule_settings(&["tar"]), line, Want::Hard("disk-wipe"));
+    }
+    w.finish();
+}
+
+/// Review findings 8 and 10 (D-231): options that run code, follow links
+/// or differ between implementations are not listed: `patch -e/-g/
+/// --follow-symlinks`, `tree -R -H -l -o`, BSD `install -S`.
+#[test]
+fn r3_8_patch_tree_and_install_options_that_are_not_inert() {
+    let mut w = World::new();
+    w.file("x.patch", "");
+    w.file("a", "x");
+    std::fs::create_dir_all(w.proj.join("dst")).unwrap();
+    for line in [
+        "patch -e -i x.patch",
+        "patch --ed -i x.patch",
+        "patch -g 1 -i x.patch",
+        "patch --follow-symlinks -p1 -i x.patch",
+    ] {
+        w.cmd(&rule_settings(&["patch"]), line, Want::AskOrHard);
+    }
+    for link in [
+        w.home().join(".ssh"),
+        w.home().join(".config/systemd/user/atriumd.service.d"),
+    ] {
+        let mut w = World::new();
+        w.link(link, "lsub");
+        w.cmd(
+            &rule_settings(&["tree"]),
+            "tree -R -H . -L 1 -l -o index.html",
+            Want::AskOrHard,
+        );
+        w.finish();
+    }
+    for line in [
+        "install -S -f schg a dst/",
+        "install -S -B .bak a dst/",
+        "install -S -M metalog a dst/",
+    ] {
+        w.cmd(&rule_settings(&["install"]), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Review finding 9 (D-231): program names match ASCII-case-insensitively
+/// (`GIT` on a case-insensitive file system).
+#[test]
+fn r3_9_program_names_in_any_case() {
+    for (target, want) in [
+        (".ssh/authorized_keys", Want::Hard("credential-read")),
+        (
+            ".config/systemd/user/atriumd.service",
+            Want::Hard("atrium-self"),
+        ),
+    ] {
+        let mut w = World::new();
+        w.file("--output=out", "");
+        w.file("--out=out", "");
+        w.link(w.home().join(target), "out");
+        for line in [
+            "GIT log --output*",
+            "/usr/bin/GIT show --output*",
+            "GIT diff --out*",
+        ] {
+            w.cmd(&[home(), home_any(), full_access()], line, want);
+        }
+        w.finish();
+    }
+}
+
+/// Review finding 11 (D-210): a `grep -e` pattern is not a path, even one
+/// that looks like an attached `-f<file>`.
+#[test]
+fn r3_11_grep_patterns_are_not_peeled() {
+    let mut w = World::new();
+    w.file("a.txt", "x");
+    let h = w.home().display().to_string();
+    w.cmd(&[home()], &format!("grep -e -f{h}/.env a.txt"), Want::Allow);
+    w.cmd(
+        &[home(), full_access()],
+        &format!("grep -e -f{h}/.ssh/id_rsa a.txt"),
+        Want::Allow,
+    );
+    w.finish();
+}
+
+/// D-231: ordinary commands whose options are no longer listed (not
+/// portable or not inert) now ask, in every setting, non-rememberably;
+/// the handoff lists them.
+#[test]
+fn d231_options_left_out_ask() {
+    let mut w = World::new();
+    std::fs::create_dir_all(w.proj.join(".git")).unwrap();
+    w.file("a", "1");
+    w.file("b", "2");
+    w.file("src/x.rs", "fn main() {}");
+    w.file("x.patch", "");
+    for (tool, line) in [
+        ("tar", "tar -chzf out.tgz src"),
+        ("tar", "tar -cf out.tar -H posix src"),
+        ("tar", "tar --create --file=out.tar --mtime=2020-01-01 src"),
+        ("tar", "tar -czf out.tgz --owner=0 src"),
+        ("zip", "zip -rj out.zip src"),
+        ("zip", "zip -rv out.zip src"),
+        ("cp", "cp -rL src dst"),
+        ("du", "du -shL src"),
+        ("ln", "ln -sF a l"),
+        ("install", "install -s a dst"),
+        ("install", "install -D a dst/a"),
+        ("diff", "diff -l a b"),
+        ("rsync", "rsync -aL src/ dst/"),
+        ("sort", "sort --out=c a"),
+        ("tree", "tree -o out.txt"),
+        ("tree", "tree -l"),
+        ("patch", "patch --follow-symlinks -p1 -i x.patch"),
+    ] {
+        w.cmd(&all_settings(&[tool]), line, Want::AskOrHard);
+    }
+    for (tool, line) in [
+        ("git", "git diff --textconv"),
+        ("git", "git push --signed origin main"),
+        ("git", "git -c color.ui=never diff"),
+    ] {
+        w.cmd(&all_settings(&[tool]), line, Want::AskOrHard);
+    }
+    w.finish();
+}

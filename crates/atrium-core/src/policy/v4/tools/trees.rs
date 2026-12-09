@@ -116,10 +116,13 @@ pub(super) fn apply_modeled(
     effects: &mut ToolEffects,
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
-    let argv = argv_bytes(unit, budget)?;
-    let Some(read) = options::read_unit(&argv, folded, budget)? else {
+    // the list first: a tool without one costs no allocation (round 3)
+    budget.charge(tools::MODELED_OPTIONS.len() as u64 * 4 + 1)?;
+    let Some(spec) = tools::lookup_modeled_options(folded) else {
         return Ok(());
     };
+    let argv = argv_bytes(unit, budget)?;
+    let read = options::read_unit(&argv, options::Lists::Tool(spec), budget)?;
     push_reason(unit, folded, &read, effects, budget)?;
     widen_value_access(&read, effects, budget)?;
     budget.charge(tools::TREE_READERS.len() as u64 + 1)?;
@@ -175,9 +178,7 @@ pub(super) fn apply_git(
 ) -> Result<(), Exhausted> {
     let argv = &unit.argv;
     let bytes = argv_bytes(unit, budget)?;
-    let Some(read) = options::read_unit(&bytes, "git", budget)? else {
-        return Ok(());
-    };
+    let read = options::read_unit(&bytes, options::Lists::Git, budget)?;
     // 1. A base-folder option, an unlisted global option, or an unlisted
     //    `diff`/`push` option.
     push_reason(unit, "git", &read, effects, budget)?;
@@ -213,7 +214,7 @@ pub(super) fn apply_git(
     let Some(at) = read.git_sub else {
         return Ok(());
     };
-    if word_as_str_budgeted(&argv[at], budget)? != Some("diff") {
+    if !word_as_str_budgeted(&argv[at], budget)?.is_some_and(|s| s.eq_ignore_ascii_case("diff")) {
         return Ok(());
     }
     let mut no_index = false;

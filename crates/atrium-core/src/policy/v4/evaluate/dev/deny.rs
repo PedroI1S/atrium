@@ -2708,104 +2708,95 @@ fn contains_downloader(body: &str, m: &mut ComputeBudget) -> bool {
 }
 
 fn force_push(eff: &[String], m: &mut ComputeBudget) -> bool {
-    if eff.first().map(|f| base(f, m)).as_deref() != Some("git") {
+    use crate::policy::v4::tools::options::{self, Lists, WordRead};
+    // D-231 (M1-59 round 3, finding 3): one reader. git's global options,
+    // its subcommand and `push`'s options are read as P3 reads them
+    // (`options.rs`, `GIT_GLOBAL_OPTIONS` and `GIT_PUSH_OPTIONS`: their
+    // abbreviations, clusters and values), the program named in any case.
+    // Exhaustion is spent budget: the caller stops.
+    let Ok(Some((read, Lists::Git))) = options::read_strings(eff, m) else {
+        return false;
+    };
+    let Some(at) = read.git_sub else {
+        return false;
+    };
+    if !eff[at].eq_ignore_ascii_case("push") {
         return false;
     }
     // every word is read a bounded number of times below
-    if spent(m, strings_bytes(eff).saturating_mul(4)) {
+    if spent(m, strings_bytes(eff).saturating_mul(4))
+        || spent_alloc(m, eff.len().saturating_mul(2 * std::mem::size_of::<&str>()))
+    {
         return false;
     }
-    // skip git's own options up to the subcommand: the ones that take the
-    // next word are D-230's global list's (`--attr-source` included: M1-59
-    // round 2, finding 7), and `--exec-path` as before
-    let takes_next = |w: &str| {
-        w == "--exec-path"
-            || crate::policy::tools::GIT_GLOBAL_OPTIONS
-                .opts
-                .iter()
-                .any(|o| matches!(o.arg, crate::policy::tools::OptArg::Required(_)) && o.is(w))
-    };
-    let mut i = 1;
-    while i < eff.len() {
-        let w = eff[i].as_str();
-        if spent(m, crate::policy::tools::GIT_GLOBAL_OPTIONS.opts.len()) {
-            return false;
-        }
-        if takes_next(w) {
-            i += 2;
-        } else if w.starts_with('-') {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if eff.get(i).map(String::as_str) != Some("push") {
-        return false;
-    }
-    let mut force = false;
+    let mut force = read.has_any(&[
+        "--force",
+        "--force-with-lease",
+        "--force-if-includes",
+        "--mirror",
+    ]);
+    let mut implicit = read.has_any(&["--all", "--tags", "--branches", "--prune", "--mirror"]);
+    let mut repo = read.has_any(&["--repo"]);
+    // The operands, and those that are surely not the value of an unlisted
+    // option that takes the next word (`--receive-pack <program>`,
+    // `--exec <program>`, as before D-231): a refspec is checked in either
+    // reading, so the doubt only adds hits.
     let mut positional: Vec<&str> = vec![];
-    let mut implicit = false;
-    let mut repo = false;
-    let mut after_dd = false;
-    let mut j = i + 1;
-    while j < eff.len() {
+    let mut surely: Vec<&str> = vec![];
+    let mut after_unknown = false;
+    for (j, (r, _)) in read.words.iter().enumerate().skip(at + 1) {
         let w = eff[j].as_str();
-        j += 1;
-        if after_dd || !w.starts_with('-') || w == "-" {
-            positional.push(w);
-            continue;
-        }
-        if w == "--" {
-            after_dd = true;
-        } else if w.starts_with("--") {
-            let name = w.split('=').next().unwrap_or(w);
-            // git takes unique prefixes of long options (`--force-w`, `--mirr`)
-            let pfx = |full: &str| name.len() >= 4 && full.starts_with(name);
-            if [
-                "--force",
-                "--force-with-lease",
-                "--force-if-includes",
-                "--mirror",
-            ]
-            .iter()
-            .any(|f| pfx(f))
-            {
-                force = true;
-            } else if ["--all", "--tags", "--branches", "--prune"]
-                .iter()
-                .any(|f| pfx(f))
-            {
-                implicit = true;
-            } else if name.len() >= 5 && "--repo".starts_with(name) {
-                // `--repo=<remote>` (or `--rep`, a unique prefix) names the
-                // remote, so every positional word is a refspec (M1 gate
-                // round 2, Neon finding 6)
-                repo = true;
-                if !w.contains('=') {
-                    j += 1;
+        match r {
+            WordRead::Operand => {
+                positional.push(w);
+                if !after_unknown {
+                    surely.push(w);
                 }
-            } else if matches!(name, "--push-option" | "--receive-pack" | "--exec")
-                && !w.contains('=')
-            {
-                j += 1;
+                after_unknown = false;
             }
-        } else {
-            // `w` starts with the one-byte `-`, so `w[1..]` is a char boundary
-            if w[1..].contains('f') {
-                force = true;
+            WordRead::Unknown => {
+                // what an unlisted option may be, as before D-231: a short
+                // cluster with `f`, a prefix of a forcing, implicit or
+                // `--repo` option (`--for`, `--mirr`), or one that takes
+                // the next word
+                after_unknown = false;
+                if let Some(name) = w.strip_prefix("--") {
+                    let (name, joined) = match name.split_once('=') {
+                        Some((n, _)) => (n, true),
+                        None => (name, false),
+                    };
+                    let pfx = |full: &str| name.len() >= 2 && full.starts_with(name);
+                    force |= ["force", "force-with-lease", "force-if-includes", "mirror"]
+                        .iter()
+                        .any(|f| pfx(f));
+                    implicit |= ["all", "tags", "branches", "prune", "mirror"]
+                        .iter()
+                        .any(|f| pfx(f));
+                    repo |= name.len() >= 3 && "repo".starts_with(name);
+                    after_unknown = !joined
+                        && ((!name.is_empty() && "exec".starts_with(name))
+                            || (name.len() >= 4 && "receive-pack".starts_with(name)));
+                } else if w[1..].contains('f') {
+                    // `w` starts with the one-byte `-`: `w[1..]` is a boundary
+                    force = true;
+                }
             }
-            if w == "-o" {
-                j += 1;
-            }
+            _ => after_unknown = false,
         }
     }
-    let refspecs: &[&str] = if repo {
-        &positional
-    } else if positional.len() > 1 {
-        &positional[1..]
-    } else {
-        &[]
-    };
+    // `--repo` names the remote, so every operand is a refspec (M1 gate
+    // round 2, Neon finding 6); else the first one is the remote
+    fn refspecs_of<'p, 's>(p: &'p [&'s str], repo: bool) -> &'p [&'s str] {
+        if repo {
+            p
+        } else if p.len() > 1 {
+            &p[1..]
+        } else {
+            &[]
+        }
+    }
+    let refspecs = refspecs_of(&positional, repo);
+    let sure = refspecs_of(&surely, repo);
     let check = |spec: &str| -> bool {
         // true = blocked
         let s = spec.strip_prefix('+').unwrap_or(spec);
@@ -2825,7 +2816,10 @@ fn force_push(eff: &[String], m: &mut ComputeBudget) -> bool {
             || branch.starts_with("release/")
     };
     if force {
-        return implicit || refspecs.is_empty() || refspecs.iter().any(|s| check(s));
+        return implicit
+            || refspecs.is_empty()
+            || sure.is_empty()
+            || refspecs.iter().any(|s| check(s));
     }
     refspecs.iter().any(|s| s.starts_with('+') && check(s))
 }
@@ -4611,7 +4605,10 @@ impl Ctx<'_> {
             {
                 hits.push("disk-wipe", m);
             }
-            if words::is_known_writer(eff, m)
+            // `zip` writes its archive, a device included (M1-59 round 3,
+            // finding 2: `zip /dev/sda a`, `zip -lf /dev/sda out.zip a`);
+            // for this check only, so its operands stay read for the rest
+            if (words::is_known_writer(eff, m) || b == "zip")
                 && !matches!(&*b, "chmod" | "chown" | "chgrp")
                 && self.any_writes_device(i, eff, &mut seen_device, &mut seen_device_hooks, m)
             {

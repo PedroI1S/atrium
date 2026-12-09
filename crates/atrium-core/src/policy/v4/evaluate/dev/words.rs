@@ -259,6 +259,14 @@ pub(super) fn is_writer(eff: &[String], m: &mut ComputeBudget) -> bool {
         let n = a.split('=').next().unwrap_or(a);
         n.starts_with("--") && n.len() >= 3 && full.starts_with(n)
     };
+    // D-231 (M1-59 round 3): a tool with a D-230 list (`sort`, `tree`) is
+    // read through it, as P3 reads it: it may write when an option writes,
+    // or when an option can't be read
+    if matches!(&*b, "sort" | "tree")
+        && let Ok(Some(may)) = crate::policy::v4::tools::options::may_write_by_options(eff, m)
+    {
+        return may;
+    }
     match &*b {
         "sort" => args.iter().any(|a| flag(a, 'o') || long_is(a, "--output")),
         "uniq" => operands >= 2,
@@ -323,11 +331,12 @@ pub(super) fn is_known_writer(eff: &[String], m: &mut ComputeBudget) -> bool {
         return false;
     }
     // D-230's option lists, read as P3 reads them (M1-59 round 2, finding
-    // 4): `sort -o`, `tree -o`, `tar -c`/`-r`/`-u`, `git diff --output`, and
-    // `--output` of any git subcommand, so a device among their words, a
-    // separate value included (`sort -o /dev/sda`), is written to.
-    // Exhaustion is spent budget: the caller stops.
-    if crate::policy::v4::tools::options::writes_by_options(eff, &b, m).unwrap_or(false) {
+    // 4; round 3, finding 7): `sort -o`, `tree -o`, `tar -c`/`-r`/`-u`/
+    // `--delete`, `git diff --output`, and `--output` of any git
+    // subcommand, so a device among their words, a separate value included
+    // (`sort -o /dev/sda`), is written to. Exhaustion is spent budget: the
+    // caller stops.
+    if crate::policy::v4::tools::options::writes_by_options(eff, m).unwrap_or(false) {
         return true;
     }
     match &*b {
@@ -741,6 +750,85 @@ fn push_script_tokens(
     }
 }
 
+/// M1-59 round 3, finding 6: the script tokens of the suffixes of cluster
+/// `w` that start at the byte offsets `starts` (ascending, each too long to
+/// be a path: `sed -e'<4 KB of spaces>; w f'`), exactly as
+/// [`push_script_tokens`] on each suffix gives them (a leading `=` of a
+/// suffix dropped), in one pass over `w`: each suffix's first token when
+/// the suffix starts inside it, and every whole token of any suffix's first
+/// 64 once. The scan is charged first; nothing is copied but the tokens.
+fn push_long_suffix_tokens(
+    w: &str,
+    starts: &[usize],
+    role: Role,
+    literal: bool,
+    out: &mut Vec<PathWord>,
+    m: &mut ComputeBudget,
+) {
+    let (Some(&first), Some(&last)) = (starts.first(), starts.last()) else {
+        return;
+    };
+    if spent(m, w.len() - first) {
+        return;
+    }
+    // the tokens' byte spans from the first suffix on, as far as the last
+    // suffix's 64 tokens reach (at most 64 letters in, so a bounded count)
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut at_or_before_last = 0usize;
+    let mut open: Option<usize> = None;
+    for (i, c) in w[first..].char_indices() {
+        let i = first + i;
+        match (c.is_whitespace(), open) {
+            (false, None) => open = Some(i),
+            (true, Some(s)) => {
+                if spent_alloc(m, std::mem::size_of::<(usize, usize)>()) {
+                    return;
+                }
+                spans.push((s, i));
+                open = None;
+                if s <= last {
+                    at_or_before_last += 1;
+                }
+                if spans.len() >= at_or_before_last + 64 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = open
+        && spans.len() < at_or_before_last + 64
+    {
+        if spent_alloc(m, std::mem::size_of::<(usize, usize)>()) {
+            return;
+        }
+        spans.push((s, w.len()));
+    }
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for &p in starts {
+        if spent(m, spans.len() + 1) {
+            return;
+        }
+        let p = if w[p..].starts_with('=') { p + 1 } else { p };
+        let Some(i) = spans.iter().position(|&(_, e)| e > p) else {
+            continue;
+        };
+        let (s, e) = spans[i];
+        let whole_from = if s < p {
+            // the suffix starts inside this token: its own first token
+            push_script_tokens(&w[p..e], role, literal, out, m);
+            i + 1
+        } else {
+            i
+        };
+        lo = lo.min(whole_from);
+        hi = hi.max((i + 64).min(spans.len()));
+    }
+    for &(s, e) in spans.iter().take(hi).skip(lo) {
+        push_script_tokens(&w[s..e], role, literal, out, m);
+    }
+}
+
 /// The marks of a unit (`Unit::tilde`, ascending) at its argv words or at
 /// its redirect targets, read in order: `at(idx)` for ascending `idx` gives
 /// the mark there, each mark passed once (round 19).
@@ -888,6 +976,9 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
             }
             let total: usize = cs.iter().map(|c| c.len_utf8()).sum();
             let mut before = cs.first().map_or(0, |c| c.len_utf8());
+            // the starts of the suffixes too long to be paths: a script's
+            // tokens are still read from them (round 3, finding 6)
+            let mut long_starts: Vec<usize> = Vec::new();
             for k in 1..=cs.len().min(64) {
                 if k >= cs.len() {
                     break;
@@ -895,6 +986,12 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
                 let suffix_bytes = total - before;
                 before += cs[k].len_utf8();
                 if suffix_bytes > SUFFIX_MAX_BYTES {
+                    if script_cmd {
+                        if spent_alloc(m, std::mem::size_of::<usize>()) {
+                            return out;
+                        }
+                        long_starts.push(w.len() - suffix_bytes);
+                    }
                     continue;
                 }
                 if spent(m, cs.len() - k) || spent_alloc(m, (cs.len() - k).saturating_mul(4)) {
@@ -912,6 +1009,9 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
                         push_script_tokens(rest, role, literal, &mut out, m);
                     }
                 }
+            }
+            if !long_starts.is_empty() {
+                push_long_suffix_tokens(w, &long_starts, role, literal, &mut out, m);
             }
         } else {
             if super::grow(&mut out, m) {
