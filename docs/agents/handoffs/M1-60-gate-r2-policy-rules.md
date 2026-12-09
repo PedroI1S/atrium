@@ -335,3 +335,23 @@ This round fixes Neon round 5 (`docs/agents/reviews/M1-60-gate-r2-policy-rules-r
 - fmt and clippy: clean.
 - Budget tests: 4/4 pass.
 - App: not changed.
+
+## Round 7
+
+This round fixes Neon round 6 (`docs/agents/reviews/M1-60-gate-r2-policy-rules-round6.md`: 1 minor), using the review's fix as the coordinator directed. As before, I used only the Edit/Write tools and only `.t60`.
+
+**The problem:** a `~user` value can shrink when a server expands it (`~systemd-coredump` → `/`).
+
+**The fix, in `mcp_unopenable`:**
+- A value with a `~user` head is exempt from the shortcut that treats a value of 4096 bytes or more as not a path. A `~user` head is a `~` followed by anything other than `/` or the end.
+- Such a value still gets the rule for components over 255 characters, because expansion never shortens a component.
+- The resolver gives such a value `UnsupportedTildeForm`, so the call asks.
+
+**New test `r7_tilde_user_values_are_not_measured_by_total_length`:**
+- The review's `~systemd-coredump<proj>/` + (`<252 a>/`×16) + `r<home>/.ssh/id_rsa` case is held. The fixture links `<252 a> -> .` and `r -> /`, and the value is 4180 bytes. So is `~root/` + `a/`×2048 (4102 bytes). Both were Allow on `353667d`.
+- Controls: `~/` + `a/`×2048, and `~` prose of more than 4096 bytes with short components, stay Allow.
+
+**Results** (toolchain 1.99.1, `.t60`):
+- atrium-core: 841 passed, 0 failed (`m1_gate_r2_rules` 28/28).
+- fmt and clippy: clean.
+- Budget tests: 4/4 pass.

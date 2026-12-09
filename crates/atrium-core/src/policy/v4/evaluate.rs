@@ -2951,7 +2951,15 @@ fn mcp_unopenable(s: &str) -> bool {
         long_component |=
             seg.len() > MCP_COMPONENT_CHARS && seg.chars().count() > MCP_COMPONENT_CHARS;
     }
-    if normalized_len < MCP_PATH_MAX && !long_component {
+    // A `~user` head (a `~` followed by anything but `/` or the end) can
+    // shrink when a server expands it (`~systemd-coredump` → `/`), so its
+    // total length decides nothing; expansion never shortens a component,
+    // so the component limit still applies (M1-60 round 7).
+    let tilde_user = s
+        .strip_prefix('~')
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    let too_long = long_component || (normalized_len >= MCP_PATH_MAX && !tilde_user);
+    if !too_long {
         return false;
     }
     let volfs = absolute && first.is_some_and(|f| f.eq_ignore_ascii_case(".vol"));

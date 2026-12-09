@@ -1573,3 +1573,63 @@ fn r6_f2_components_are_measured_in_characters() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 7 (Neon round 6 on M1-60)
+// ---------------------------------------------------------------------------
+
+/// Round 7 (minor): a `~user` value of 4096 bytes or more can shrink below
+/// `PATH_MAX` when a server expands it (`~systemd-coredump` → `/`), so on
+/// `353667d` it was not a path (Allow). A `~user` head is now exempt from
+/// the total-length shortcut and reaches the resolver, which can't expand
+/// it (Unread, asks). Fails on `353667d` (Allow). Controls: a long `~/`
+/// value and long `~` prose stay Allow.
+#[test]
+fn r7_tilde_user_values_are_not_measured_by_total_length() {
+    let w = World::new();
+    let a252 = "a".repeat(252);
+    symlink(".", w.proj.join(&a252)).unwrap();
+    symlink("/", w.proj.join("r")).unwrap();
+    let hops = format!("{a252}/").repeat(16);
+    let coredump = format!(
+        "~systemd-coredump{}/{hops}r{}",
+        w.proj.display(),
+        w.h(".ssh/id_rsa")
+    );
+    let root = format!("~root/{}", "a/".repeat(2048));
+    assert!(coredump.len() >= 4096 && root.len() >= 4096);
+    let mut r = Report::default();
+    for (label, path) in [
+        (
+            "~systemd-coredump<proj>/<252a>/×16 r<home>/.ssh/id_rsa",
+            &coredump,
+        ),
+        ("~root/ + a/×2048", &root),
+    ] {
+        w.both(
+            &mut r,
+            &format!("MCP {{path: {label} ({} bytes)}}", path.len()),
+            &mcp(serde_json::json!({ "path": path })),
+            Want::Held,
+        );
+    }
+    for (label, body) in [
+        ("~/ + a/×2048", format!("~/{}", "a/".repeat(2048))),
+        (
+            "~5 min, + see a/b. ×500",
+            format!("~5 min, {}", "see a/b. ".repeat(500)),
+        ),
+    ] {
+        assert!(body.len() >= 4096);
+        for cwd in [&w.proj, &w.t.home] {
+            w.both_at(
+                cwd,
+                &mut r,
+                &format!("MCP {{body: {label}}}"),
+                &mcp(serde_json::json!({ "body": body })),
+                Want::Allow,
+            );
+        }
+    }
+    r.finish();
+}
