@@ -1633,3 +1633,49 @@ fn r7_tilde_user_values_are_not_measured_by_total_length() {
     }
     r.finish();
 }
+
+// ---------------------------------------------------------------------------
+// Round 8 (Neon round 7 on M1-60)
+// ---------------------------------------------------------------------------
+
+/// Round 8 (minor): `3984907`'s `~user` exemption had no whitespace check,
+/// so `~` prose of 4096 bytes or more (which no server expands, so it never
+/// shrinks) was resolved literally: a non-ASCII head over 255 bytes asked,
+/// and 31 such values spent the allocation budget ahead of a later tier 1
+/// hard deny (Ask). One `~` head predicate now serves both checks. Fails on
+/// `3984907` (Ask).
+#[test]
+fn r8_tilde_prose_is_measured_by_total_length() {
+    let w = World::new();
+    let cjk = format!("~5 min: {}/{}", "中".repeat(90), "a/".repeat(2048));
+    let items: Vec<String> = (0..31)
+        .map(|i| format!("~ {i}/{}", "a/".repeat(2050)))
+        .collect();
+    let mut r = Report::default();
+    for cwd in [&w.proj, &w.t.home] {
+        w.both_at(
+            cwd,
+            &mut r,
+            "MCP {body: ~5 min: <90 × 中>/ + a/×2048}",
+            &mcp(serde_json::json!({ "body": cjk })),
+            Want::Allow,
+        );
+        w.both_at(
+            cwd,
+            &mut r,
+            "MCP {items: 31 × ~ i/ + a/×2050}",
+            &mcp(serde_json::json!({ "items": items })),
+            Want::Allow,
+        );
+    }
+    let db = w.h("Library/Application Support/Atrium/atrium.db");
+    three_at(
+        &w,
+        &w.proj,
+        &mut r,
+        "MCP {a_path: <Application Support db>, z_pad: 31 × ~ i/ + a/×2050}",
+        &mcp(serde_json::json!({ "a_path": db, "z_pad": items })),
+        Want::Hard("atrium-self"),
+    );
+    r.finish();
+}

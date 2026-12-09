@@ -2886,10 +2886,43 @@ enum McpCandidate {
 
 /// Linear passes [`mcp_candidate`] makes over a string, at most: the text
 /// check, `dev`'s `path_like` (three), the `~` head's `/` search and
-/// whitespace scan, the `/` search, and [`mcp_unopenable`]'s four (the `%`
-/// and `\` scan, the scheme scan, the component pass and a character
-/// count).
-const MCP_CANDIDATE_PASSES: u64 = 11;
+/// whitespace scan ([`tilde_head`]), the `/` search, and
+/// [`mcp_unopenable`]'s six (the `%` and `\` scan, the scheme scan, the
+/// component pass, a character count and its own [`tilde_head`]).
+const MCP_CANDIDATE_PASSES: u64 = 13;
+
+/// The `~` head of an MCP value: the one definition both
+/// [`mcp_candidate`] and [`mcp_unopenable`] read (M1-60 round 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TildeHead {
+    /// No `~` head, or `~` alone or followed by `/` (a home folder).
+    NoneOrHome,
+    /// `~user`: a `~` followed by a head without whitespace before any
+    /// `/`. A server may expand it, and expansion may shrink the value
+    /// (`~systemd-coredump` → `/`); the resolver doesn't expand it, so it
+    /// asks (`UnsupportedTildeForm`).
+    User,
+    /// `~` prose: whitespace before any `/` (`~5 minutes`, `~ a/…`). No
+    /// shell or tool expands it (`~user` names have no space); it is read
+    /// literally, as `./…`, and never shrinks.
+    Prose,
+}
+
+/// [`TildeHead`] of `s`.
+fn tilde_head(s: &str) -> TildeHead {
+    let Some(after) = s.strip_prefix('~') else {
+        return TildeHead::NoneOrHome;
+    };
+    if after.is_empty() || after.starts_with('/') {
+        return TildeHead::NoneOrHome;
+    }
+    let head = &after[..after.find('/').unwrap_or(after.len())];
+    if head.contains(char::is_whitespace) {
+        TildeHead::Prose
+    } else {
+        TildeHead::User
+    }
+}
 
 /// Whether a value starts with a URI scheme, `name:` (RFC 3986: a letter,
 /// then letters, digits, `+`, `-` or `.`).
@@ -2955,9 +2988,7 @@ fn mcp_unopenable(s: &str) -> bool {
     // shrink when a server expands it (`~systemd-coredump` → `/`), so its
     // total length decides nothing; expansion never shortens a component,
     // so the component limit still applies (M1-60 round 7).
-    let tilde_user = s
-        .strip_prefix('~')
-        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    let tilde_user = tilde_head(s) == TildeHead::User;
     let too_long = long_component || (normalized_len >= MCP_PATH_MAX && !tilde_user);
     if !too_long {
         return false;
@@ -2971,14 +3002,8 @@ fn mcp_candidate(s: &str) -> McpCandidate {
     if s.is_empty() || s.contains(['\0', '\n', '\r']) || dev::path_like(s) || mcp_unopenable(s) {
         return McpCandidate::No;
     }
-    if let Some(after) = s.strip_prefix('~')
-        && !after.is_empty()
-        && !after.starts_with('/')
-    {
-        let head = &after[..after.find('/').unwrap_or(after.len())];
-        if head.contains(char::is_whitespace) {
-            return McpCandidate::Literal;
-        }
+    if tilde_head(s) == TildeHead::Prose {
+        return McpCandidate::Literal;
     }
     if s.starts_with(['~', '.']) || s.contains('/') {
         McpCandidate::Path

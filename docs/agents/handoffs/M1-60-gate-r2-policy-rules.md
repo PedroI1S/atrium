@@ -355,3 +355,25 @@ This round fixes Neon round 6 (`docs/agents/reviews/M1-60-gate-r2-policy-rules-r
 - atrium-core: 841 passed, 0 failed (`m1_gate_r2_rules` 28/28).
 - fmt and clippy: clean.
 - Budget tests: 4/4 pass.
+
+## Round 8
+
+This round fixes Neon round 7 (`docs/agents/reviews/M1-60-gate-r2-policy-rules-round7.md`: 1 minor). As before, I used only the Edit/Write tools and only `.t60`.
+
+**The bug:** round 7's `~user` exemption in `mcp_unopenable` had no whitespace check. So `~` prose of 4096 bytes or more was resolved literally, though no server expands it and it never shrinks.
+
+**The fix:** one predicate, `tilde_head(s) -> TildeHead { NoneOrHome, User, Prose }`, now serves both checks:
+- `mcp_candidate` reads `Prose` as `Literal` (resolved as `./…`);
+- `mcp_unopenable` exempts only `User` from the total-length shortcut.
+
+No second definition remains. `MCP_CANDIDATE_PASSES` is now 13, because `tilde_head` can run twice.
+
+**New test `r8_tilde_prose_is_measured_by_total_length`.** All of these failed on `3984907` (Ask):
+- `~5 min: <90 × 中>/` + `a/`×2048 is Allow in project and Home threads.
+- 31 values of `~ i/` + `a/`×2050 are Allow.
+- The same 31 values ahead of the `Application Support` db give HardDeny (atrium-self) under FullAccess, Home + Any and Home.
+
+**Results** (toolchain 1.99.1, `.t60`):
+- atrium-core: 842 passed, 0 failed (`m1_gate_r2_rules` 29/29).
+- fmt and clippy: clean.
+- Budget tests: 4/4 pass.
