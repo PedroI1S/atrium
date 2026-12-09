@@ -1,0 +1,22 @@
+{"tool":"Bash","input":{"command":"cargo test -p atrium-core"}}
+{"tool":"Bash","input":{"command":"cargo test -p atrium-core --test policy -- --nocapture"}}
+{"tool":"Bash","input":{"command":"cargo clippy -p atrium-core --tests -- -D warnings"}}
+{"tool":"Bash","input":{"command":"cargo fmt --all"}}
+{"tool":"Bash","input":{"command":"cargo fmt --all -- --check"}}
+{"tool":"Bash","input":{"command":"cargo check -p atrium-core"}}
+{"tool":"Bash","input":{"command":"cargo build --release --manifest-path spikes/m2s1-orchestrator/Cargo.toml"}}
+{"tool":"Bash","input":{"command":"cargo test -p atrium-core 2>&1"}}
+{"tool":"Bash","input":{"command":"cargo test -p atrium-core > /dev/null 2>&1"}}
+{"tool":"Bash","input":{"command":"cargo test -p atrium-core 2>&1 | tail -20"}}
+{"tool":"Bash","input":{"command":"env CARGO_TARGET_DIR=/home/rodrigo/.t-x cargo test -p atrium-core"}}
+{"tool":"Bash","input":{"command":"CARGO_TARGET_DIR=/home/rodrigo/.t-x cargo test -p atrium-core"}}
+{"tool":"Bash","input":{"command":"cargo run -p atrium-daemon"}}
+{"tool":"Bash","input":{"command":"pnpm -C app test"}}
+{"tool":"Bash","input":{"command":"pnpm -C app build"}}
+{"tool":"Bash","input":{"command":"scripts/handoff status"}}
+{"tool":"Bash","input":{"command":"bash scripts/handoff status"}}
+{"tool":"Bash","input":{"command":"scripts/verify-M1-52.sh"}}
+{"tool":"Bash","input":{"command":"python3 scripts/check_links.py"}}
+{"tool":"Bash","input":{"command":"python3 -I /home/rodrigo/.t-x/fix.py"}}
+{"tool":"Bash","input":{"command":"python3 -I /home/rodrigo/.t-x/run.py"}}
+{"tool":"Bash","input":{"command":"git add docs/x.md && cargo fmt --all"}}

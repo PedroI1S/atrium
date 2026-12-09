@@ -669,18 +669,19 @@ fn s_name(s: S) -> &'static str {
     }
 }
 const NL: usize = 10;
-/// L0–L3 hold under D-223 as written. L4–L6 need a CR amending D-223 (a
-/// program rule does not authorize an Unread line today). C1–C2 are the
-/// alternative under unchanged D-223: builds and tests through Atrium
-/// Checks instead of Bash.
+/// L0–L3 hold under D-223. L4–L6 hold under D-223 + D-224 (a prefix or
+/// exact rule naming the program covers its Unread (program) part); the
+/// probes show `cargo fmt` is Unread for another reason, so no rule covers
+/// it. C1–C3 are the alternative without program rules: builds and tests
+/// through Atrium Checks instead of Bash.
 const LEVELS: [&str; NL] = [
     "L0 as recorded",
     "L1 no leading `cd DIR &&`",
     "L2 + reads through file tools, sed -i through Edit, orchestration tools with a subject",
     "L3 + shell syntax rewritten as literal calls",
-    "L4 (needs a CR amending D-223) + a rule naming the program authorizes Unread (program)",
-    "L5 (needs the L4 CR) + inline scripts written to files and run as programs",
-    "L6 bound (needs the L4 CR): + remaining `cd` lines split into cd-free calls that L1-L5 allow",
+    "L4 (D-224) + thread rules naming the programs cover Unread (program), except `cargo fmt`",
+    "L5 (D-224) + inline scripts written to a fixed, rule-pinned script file and run as a program",
+    "L6 bound (D-224): + remaining `cd` lines split into cd-free calls that L1-L5 allow",
     "C1 (unchanged D-223) L3 + builds, tests, lints and verify scripts run as Atrium Checks",
     "C2 bound (unchanged D-223): C1 + remaining `cd` lines split into cd-free calls that L1-L3/C1 allow",
     "C3 bound (unchanged D-223): C2 + no inline scripts at all (the work done with file tools and literal commands instead)",
@@ -731,6 +732,8 @@ struct Lv {
     exh_category: Option<&'static str>,
     /// A program line that Atrium Checks could run instead (C1).
     checkable: bool,
+    /// The line runs `cargo fmt`, which no program rule covers (probes).
+    fmt: bool,
 }
 
 /// D-223: a command line with an Unread part asks in every setting.
@@ -950,6 +953,7 @@ async fn main() {
             l1_d218: false,
             exh_category: None,
             checkable: false,
+            fmt: false,
         };
         let mut l1 = l0;
         let mut line_l1: Option<String> = None;
@@ -1057,8 +1061,13 @@ async fn main() {
             l3 = [V::Ask, V::Allow, V::Allow];
         }
         // Level 4: a pinned program rule authorizes Unread (program).
+        if let Some(l) = &line_l1 {
+            lv.fmt = units(l)
+                .iter()
+                .any(|u| base(&u[0]) == "cargo" && u.get(1).map(String::as_str) == Some("fmt"));
+        }
         let mut l4 = l3;
-        if lv.category == Some("program (build, test, script file)") && !l1_d218 {
+        if lv.category == Some("program (build, test, script file)") && !l1_d218 && !lv.fmt {
             l4 = [V::Allow; 3];
         }
         // Level 5: inline scripts (and the oversized ones that exhaust the
@@ -1100,6 +1109,7 @@ async fn main() {
             && lv
                 .category
                 .is_none_or(|c| L3_FIXED.contains(&c) || L5_FIXED.contains(&c))
+            && !(lv.fmt && lv.category == Some("program (build, test, script file)"))
         {
             l6 = [l5[0], V::Allow, V::Allow];
         }

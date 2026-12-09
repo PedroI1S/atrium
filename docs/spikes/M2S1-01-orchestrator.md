@@ -5,17 +5,25 @@ Spike for contract `docs/contracts/m2-stage1.md` §8 ("M2S1-01 must") and §6 it
 **Round 2** (after Codex's round 1 review and the driver's **D-223**). The round 1 numbers are kept as **pre-D-223 measurements**. §3b adds the D-223 columns and the workflow levels, and the verdict, forecast, preset recommendation and change list are revised. The evidence is now committed (`spikes/m2s1-orchestrator/evidence/`).
 
 **Round 3** (after Codex's round 2 review). Three corrections:
-- **D-223 is read as written:** a program rule does **not** authorize an Unread line. L4–L6 are therefore conditional on a CR amending D-223, and change 15 is now a driver decision plus that CR.
+- **D-223 is read as written:** a program rule does **not** authorize an Unread line. L4–L6 are therefore conditional on a CR amending D-223, and change 15 is now a driver decision plus that CR. (Superseded the same day by D-224; see below.)
 - **New C levels** estimate the alternative under unchanged D-223: builds and tests through Atrium Checks.
 - **The delayed-approval acceptance can no longer pass vacuously.** It reports "inconclusive" (exit 4) when the run did not exercise the bug.
 
+**Round 3, D-224** (the driver amended D-223). A prefix or exact rule that names the program behind an Unread (program) part still authorizes that part; Any and FullAccess still ask. This decides change 15: L4–L6 hold under D-223 + D-224, and no CR is needed for them.
+- **New probes** (`probes/programs*.jsonl` with `probes/rules-*.txt`) ran thread rules through the real gate. A rule covers the program only on a single simple command. `cargo fmt` is not covered by any rule. So L4 now leaves `cargo fmt` lines asking (+26 asks), and L4–L6 are recomputed.
+- **The Checks route** (C1–C3) stays as the alternative.
+
 ## Verdict
 
-**No-go today. Under D-218 + D-223 as written, no measured or estimated workflow brings the thread to ≤ 20 asks/h with Claude subagents in it.** The closest routes both depend on things that don't exist yet:
-- **A CR amending D-223** (change 15): program rules may authorize Unread (program). This is L4–L6, which reaches 5–22/h.
-- **Under unchanged D-223:** builds and tests run as Atrium Checks, and agents stop writing inline scripts. This is C3, a speculative bound: 12/h asks, plus about 22 check runs per hour that a person starts.
+**No-go today.** Under D-218 + D-223 + D-224, the thread reaches ≤ 20 asks/h only at the optimistic L6 bound: **10.1/h** median, p90 22.1, with S1 Trusted. L6 needs all of the following:
+- thread rules for the programs (D-224, listed in change 15);
+- the full workflow change (11): no `cd`, file tools for reads, one literal simple command per call, `CARGO_TARGET_DIR` outside the line;
+- inline scripts written to **one rule-pinned scratch script**. The rule allows whatever an agent writes there; that is the driver's choice (change 15);
+- every remaining `cd` line split.
 
-Either way, "go" also needs the code fixes (changes 1–5, 7) and the workflow change (11).
+Without the pinned scratch script, the rules give 47.3/h (L4). The Checks route without program rules needs the speculative C3: 12.1/h, plus about 22 check runs per hour that a person starts.
+
+"Go" also needs the code fixes (changes 1–5, 7).
 
 The loop's mechanics work:
 - **Question 1, yes:** background completions reach an idle `claude -p` stream-json session on their own, about 20 ms after the work ends.
@@ -28,18 +36,18 @@ Two things block the move-in:
 
 | Workflow level, cumulative (§3b) | S1 Trusted = FullAccess under D-223 | Orchestrator's own calls only | S1 Normal |
 |---|---|---|---|
-| **Under D-223 as written** | | | |
 | L0 as recorded | 148.5 / 257.8 | 31.9 / 61.4 | 158.9 / 286.5 |
 | L1 no leading `cd DIR &&` (measured through the gate) | 114.0 / 178.1 | 31.9 / 52.0 | 145.0 / 245.6 |
 | L2 + reads through Read/Grep/Glob, `sed -i` through Edit, orchestration tools get a subject (change 3) | 74.0 / 105.1 | 25.2 / 39.9 | 106.1 / 192.3 |
 | L3 + shell syntax rewritten as literal, split calls | 67.4 / 87.4 | **14.4** / 33.3 | 106.1 / 192.3 |
+| **With thread program rules (D-224)** | | | |
+| L4 = L3 + rules naming `cargo test/check/clippy/build`, the repo's scripts, script files (not `cargo fmt`) | 47.3 / 63.3 | 11.7 / 22.2 | 86.3 / 175.3 |
+| L5 + inline scripts run as one rule-pinned scratch script | 25.1 / 43.8 | 3.7 / 14.8 | 64.9 / 155.8 |
+| L6 bound: + the remaining `cd` lines that L5 can fix, as cd-free calls | **10.1** / 22.1 | 1.7 / 10.4 | 64.9 / 155.8 |
+| **Alternative without program rules: Atrium Checks** | | | |
 | C1 = L3 + builds, tests, lints and verify scripts as Atrium Checks (S2) | 54.2 / 63.1 | 11.7 / 26.6 | 106.1 / 192.3 |
 | C2 bound: + the remaining `cd` lines that C1 can fix, as cd-free calls | 38.6 / 55.3 | 11.7 / 23.7 | 106.1 / 192.3 |
 | C3 bound: + no inline scripts at all | **12.1** / 23.2 | 1.7 / 14.8 | 106.1 / 192.3 |
-| **Only with a CR amending D-223 (change 15)** | | | |
-| L4 = L3 + a program rule authorizes Unread (program) | 43.5 / 58.6 | 11.7 / 22.2 | 86.3 / 170.4 |
-| L5 + inline scripts become script files | 22.1 / 38.9 | 3.7 / 14.8 | 61.0 / 150.9 |
-| L6 bound: + the remaining `cd` lines that L5 can fix, as cd-free calls | **5.0** / 18.8 | 1.7 / 10.4 | 61.0 / 150.9 |
 
 C1–C3 also cost **check runs that a person starts**. M2 stage 1 gives agents no tool for `RunChecks` (it is a client request). The replay counts 21.8 per active hour (median; p90 43.8) at C2/C3.
 
@@ -47,14 +55,16 @@ What these numbers show:
 - **D-223 changes the forecast, not the recorded rate.** As recorded, FullAccess goes from 1,075 to 1,122 asks (145.1 → 148.5/h). The lines that D-223 makes ask were mostly D-218 asks already.
 - **It removes round 1's way out.** Round 1 forecast about 18/h under FullAccess once `cd` and inline scripts were gone. That relied on FullAccess allowing Unread. Under D-223, those same changes (L1 + L2) give **74/h**.
 - **Under D-223, S1 Trusted and FullAccess give identical asks on this sample** at every level: the only difference left is Store hits, and there were none. FullAccess buys nothing for the orchestrator thread.
-- **Scripts as files do not help.** `python3 x.py`, `bash scripts/handoff …` and `cargo test` are Unread (program) and ask under D-223 (probes, §3b). Under D-223 as written, a rule that names the program does not change that (change 15).
-- **The orchestrator's own calls** reach a median of 14.4/h at L3 under D-223 as written, but their p90 is 33.3. The thread's asks come mostly from the subagents.
+- **Scripts as files help only with a rule.** `python3 x.py`, `bash scripts/handoff …` and `cargo test` are Unread (program) and ask under D-223. Under D-224, a thread rule that names them allows them. The probes confirm this for `cargo test/check/clippy/build`, `python3 scripts/x.py` and `bash scripts/handoff`.
+- **The orchestrator's own calls** reach a median of 14.4/h at L3 without rules, but their p90 is 33.3. The thread's asks come mostly from the subagents.
 
 **Preset recommendation (driver decision, change 9):** **S1 Trusted** for the orchestrator thread. FullAccess adds nothing under D-223 here and keeps `bypassPermissions` in the CLI. S1 Normal stays above 60/h at every level, because the workers' Edits land in sibling worktrees that are not contained (change 10).
 
 **Acceptance for "go"** (the ≤ 20/h target is driver-approved; it is evaluated under D-223 as it stands when the check runs):
 - changes 1–5 and 7 are merged;
-- the driver has chosen a route to the target: either the change 15 CR is accepted and implemented in the policy engine, or builds and tests run through Atrium Checks with the workflow of C1–C3;
+- D-223 and D-224 are implemented (M1-57 round 4) and confirmed by Pedro at the M1 gate;
+- the orchestrator thread has the change 15 rules, and the driver has decided on the pinned scratch script (L5). Otherwise builds and tests go through Atrium Checks (C1–C3);
+- `cargo fmt` is either covered (a rev 4 §6 table entry, so that a rule can name it) or run as a check;
 - `live bg normal --idle 120 --approve-delay 25 --tag delay25` **passes** (exit 0). That needs a worker approval asked after the first parent turn and still pending when an orchestrator turn completed; that same request must then be redeemed, and `agent-done.txt` must be written. Exit 4 ("inconclusive") means the run did not exercise the bug: run it again, because it does not count as a pass;
 - `replay --accept 'S1 Trusted + D-218 + D-223'` (or the preset chosen) exits 0 on a fresh session recorded with the new workflow. That means a thread median of ≤ 20 asks per active hour, on a sample at least the minimum size (§3c).
 
@@ -253,11 +263,11 @@ Round 1's "652 Unread" is the 595 plus the 57 Unread lines that still hold a `cd
 | reads only (`sed -n`, `grep`, `cat`, `ls`, `git log/show/diff`, pipes into `head`) | 248 | Read, and Grep/Glob **with a path below the root** | Allow in every setting (probes: Read, scoped Grep and Glob are Allow). A Grep or Glob over the whole checkout is Unread and asks in every setting; Grep with no path asks too. |
 | in-place edit (`sed -i`) | 28 | the Edit tool | S1 Trusted and FullAccess allow it. S1 Normal asks (worker worktrees are not contained). |
 | shell syntax (`$VAR`, `$(…)`, loops, `!`, leading assignments, `;`-joined lines) | 71 | literal calls, one per command | assumed read in full; Clear → Allow under Trusted. Probe: `git add f && git commit -m x` is Unread, while `git add f` and `git commit -m x` alone are Clear. |
-| program (cargo, `scripts/*`, `python3 file.py`, `bash file`) | 195 | Within Bash, none. Moving to a file does **not** help: `python3 x.py`, `bash scripts/handoff`, `cargo test` and `env V=x cargo test` are Unread (program) in the probes. Outside Bash: builds, tests, lints and verify scripts can run as Atrium Checks (C1). | **Ask.** Under D-223 as written, a program rule does not authorize an Unread line; only a CR amending D-223 would (change 15, L4). |
-| inline script (here-document, `-c`, `awk`, `jq`) | 73 | as a file it becomes a program (L5, needs the CR), or none at all (C3) | **Ask** |
+| program (cargo, `scripts/*`, `python3 file.py`, `bash file`) | 195 | Within Bash, none. Moving to a file does **not** help: `python3 x.py`, `bash scripts/handoff`, `cargo test` and `env V=x cargo test` are Unread (program) in the probes. Outside Bash: builds, tests, lints and verify scripts can run as Atrium Checks (C1). | **Ask**, unless a thread rule names the program (D-224, L4). The probes show which forms a rule covers (change 15). |
+| inline script (here-document, `-c`, `awk`, `jq`) | 73 | written to the rule-pinned scratch script, it becomes a covered program (L5); or none at all (C3) | **Ask** without that rule |
 | other (Unread for reasons the categories don't name: globs, quoting) | 37 | not identified | Ask |
 
-**Levels.** Each level adds to the previous one, for all 1,433 calls. "Measured" means the rewritten call went through the gate; "assumed" means the level applies the rule in its row. **L0–L3 and C1–C3 hold under D-223 as written; L4–L6 hold only with a CR amending D-223.**
+**Levels.** Each level adds to the previous one, for all 1,433 calls. "Measured" means the rewritten call went through the gate; "assumed" means the level applies the rule in its row. **L0–L3 and C1–C3 hold under D-223; L4–L6 hold under D-223 + D-224 with the change 15 rules.**
 
 | Level | What changes | How | Asks, S1 Trusted / FullAccess (D-223) | Asks, S1 Normal |
 |---|---|---|---|---|
@@ -269,30 +279,33 @@ Round 1's "652 Unread" is the 595 plus the 57 Unread lines that still hold a `cd
 | C1 | L3 + every line whose programs are all build/test/lint tools (`cargo`, `pnpm`, `npm`, `make`, `just`) or repo verify scripts runs as an Atrium Check (S2) instead of Bash: 137 lines | assumed: a check never reaches the gate, and S1 Normal keeps an Ask for the rest of the line. Python scripts, `scripts/handoff` and inline scripts are not checks. | 336 | 898 |
 | C2 | bound: + the lines whose `cd` is not leading, split into cd-free calls, where the rest is one C1 allows (42 more lines go to Checks; 179 in all) | optimistic bound | 271 | 898 |
 | C3 | bound: + no inline scripts at all, the work done with file tools and literal commands instead (the 63 Unread and the 86 budget-Exhausted ones) | speculative: nothing measured shows agents can work without them | 104 | 898 |
-| **Only with a CR amending D-223** | | | | |
-| L4 | L3 + a rule naming the program authorizes Unread (program) | assumed, needs the CR | 304 | 729 |
-| L5 | + inline scripts (and the 86 budget-Exhausted ones) as files, run as programs | assumed, needs the CR | 155 | 580 |
-| L6 | bound: + the lines whose `cd` is not leading, split into cd-free calls, where the rest is one L1–L5 allows (90 of 99) | optimistic bound | 65 | 580 |
+| **With thread program rules (D-224)** | | | | |
+| L4 | L3 + the change 15 rules cover every program line except those running `cargo fmt` (26 lines) | the forms are probed (change 15); per line assumed: the line is in a form a rule covers, after L3's rewrite | 330 | 755 |
+| L5 | + inline scripts (and the 86 budget-Exhausted ones) written to the one rule-pinned scratch script | assumed; needs the pinned-script rule | 181 | 606 |
+| L6 | bound: + the lines whose `cd` is not leading, split into cd-free calls, where the rest is one L1–L5 allows | optimistic bound | 91 | 606 |
 
 **Check runs.** In M2 stage 1, `RunChecks` is a client request with no agent tool, so each check is a person's action rather than a permission ask. At C2/C3 that is **21.8 check runs per active hour** (median; p90 43.8, aggregate 24.2), on top of the asks. A future agent-facing Checks tool would remove them; S2 would decide whether starting a run asks.
 
 **What is left** (S1 Trusted):
 - **At C3:** 52 "other" Unread lines, 32 program lines that are not checks (Python script files, `scripts/handoff`, other scripts), 16 `cd` lines, 3 budget-Exhausted lines, and 1 `Monitor` call. The `Monitor` call maps to a command under change 3, and that command's verdict is unknown.
-- **At L6:** 52 "other", 9 `cd` lines, 3 budget-Exhausted lines and 1 `Monitor` call.
+- **At L6:** 52 "other" Unread lines, 26 `cargo fmt` lines, 9 `cd` lines, 3 budget-Exhausted lines and 1 `Monitor` call.
 
-**What brings the thread to ≤ 20 asks/h under D-218 + D-223,** on this sample:
-- **Under D-223 as written:**
-  1. All of L1–L3: workflow rules (change 11) plus change 3, giving 67.4/h.
-  2. Builds and tests as Checks (C1, 54.2/h).
-  3. The remaining `cd` lines as cd-free calls (C2, 38.6/h).
+**What brings the thread to ≤ 20 asks/h under D-218 + D-223 + D-224,** on this sample:
+- **With thread program rules (the main route):**
+  1. L1–L3: workflow rules (change 11) plus change 3, giving 67.4/h.
+  2. The change 15 rules (L4: 47.3/h).
+  3. The pinned scratch script for inline work (L5: 25.1/h).
+  4. Every remaining `cd` line split (L6 bound: **10.1/h**, p90 22.1).
 
-  Only the **speculative C3** (no inline scripts at all) gets below 20: **12.1/h** (p90 23.2), plus about 22 check runs per hour that a person starts. Nothing in this sample shows that agents can work without inline scripts.
-- **With a CR amending D-223** (change 15):
+  With `cargo fmt` also run as a check or covered by a rule, 26 more asks go.
+- **Without program rules (Checks):**
   1. L1–L3.
-  2. Program rules for `cargo`, the repo's scripts and pinned script files (L4, L5: 22.1/h).
-  3. The remaining `cd` lines (L6 bound: **5.0/h**, p90 18.8).
+  2. Builds and tests as Checks (C1, 54.2/h).
+  3. The remaining `cd` lines (C2, 38.6/h).
 
-The orchestrator's own calls, if workers became separate threads, reach a median of 14.4/h at L3 under D-223 as written; their p90 is 33.3.
+  Only the **speculative C3** (no inline scripts at all) gets below 20: **12.1/h** (p90 23.2), plus about 22 check runs per hour that a person starts.
+
+The orchestrator's own calls, if workers became separate threads, reach a median of 14.4/h at L3 without rules; their p90 is 33.3. With the L4 rules they reach 11.7/h, p90 22.2.
 
 ## 3c. Replay acceptance
 
@@ -318,7 +331,8 @@ The `replay` checks behave like this:
 - one orchestrator session, on one machine, from one driver (none of Pedro's);
 - 7 blocks, so the p90 is the highest block;
 - the Unread labels and categories are heuristics;
-- L2–L6 and C1–C3 apply assumptions per category, as marked; only L0 and L1 are measured line by line through the gate;
+- L2–L6 and C1–C3 apply assumptions per category, as marked; only L0 and L1 are measured line by line through the gate. L4's rule coverage is measured on synthetic forms (`probe --rules`), not on each replayed line;
+- the probes run on `dev`'s code, which has neither D-223 nor D-224; rule coverage of Unread (program) is rev 4 §7's, which D-224 keeps;
 - the Store-hit/Clear split in the derived Trusted column is not exact (0 store paths were named).
 
 ## Change list
@@ -341,7 +355,32 @@ The first column gives a suggested owner: **16** = M2S1-16 within its paths; **C
 | 12 | 16 (docs) | **Orchestrator rules for the move-in.** All worker approvals arrive in the orchestrator's inbox. Until change 1 merges, answer them before any other worker finishes. Worktree removal and `rm -rf` outside the folder are hard-denied (9 replayed calls): clean up from the App (S3) or with `git worktree remove` without `--force`. `sudo` and `pacman` stay the driver's. | `docs/agents/drivers/Rodrigo.md`, `docs/agents/drivers/Pedro.md`, `docs/agents/HANDOFF.md` |
 | 13 | 16 (optional) | **Map `system/task_started`, `task_notification` and `task_updated`** (today `Unmapped`) to visible events, so the thread shows which background workers are running and finishing. | `crates/atrium-agents/src/claude/normalizer.rs` |
 | 14 | D | **Acceptance re-run** (revised). After 1–5, 7, 11 and the route chosen under 15, run two checks. `live bg normal --idle 120 --approve-delay 25 --tag delay25` must **pass** (exit 0): the exercised worker approval is redeemed and `agent-done.txt` is written. On exit 4 (inconclusive), run it again. `replay --accept '<preset> + D-218 + D-223'` must exit 0 on a fresh session recorded with the new workflow, at least the minimum sample (§3c). | `spikes/m2s1-orchestrator/` |
-| 15 | D + CR | **The route to ≤ 20/h under D-223.** **Current answer: no.** Under D-223 as written, a program rule does **not** authorize an Unread line: "any Unread part → at least a non-rememberable Ask in every setting". That wins over rev 4 §1 step 6 and S1's "a rule that names the program authorizes Unread (program)". The driver picks a route: **(a)** or **(b)**. **(a)** A **CR amending D-223**, rev 4 §1/§2 and S1, so that a covering rule naming a program (`cargo`, `scripts/verify-*`, `scripts/handoff`, script files under a pinned path) authorizes **Unread (program)** and nothing else on the line. That relaxes D-223's promise for those programs, so Pedro confirms it at the M1 gate, as with D-223. L4–L6 (5–22/h) assume this CR. **(b)** Unchanged D-223: builds and tests go through Atrium Checks (S2), and the workflow drops inline scripts. That is C1–C3: ≤ 20/h only at the speculative C3 (12.1/h), plus about 22 check runs per hour that a person starts, unless a later stage gives agents a Checks tool. | `docs/agents/decisions.md` (D-223), `docs/contracts/m1-policy-rev4.md` §1 step 6 and §2, `docs/contracts/m2-stage1.md` S1 (and S2 for (b)) |
+| 15 | **Decided: D-224** (rules: D) | **Program rules under D-223.** D-224: a prefix or exact rule that names the program behind an Unread (program) part still authorizes that part; Any and FullAccess name no program, so they still ask. **No CR is needed for L4–L6.** See "Change 15 in detail" below for the rules the orchestrator thread needs (measured with `probe … --rules`), the conditions on each command and the driver's choices. The Checks route (C1–C3) stays the alternative for anything a rule can't cover. | `docs/agents/drivers/Rodrigo.md`, `docs/agents/drivers/Pedro.md` (thread rules and the command forms), `docs/agents/README.md` (worker command style); `docs/contracts/m1-policy-rev4.md` §6 for `cargo fmt` |
+
+### Change 15 in detail: the orchestrator thread's rules (D-224)
+
+**Rules, by program.** The probes ran each rule through the real gate (`probes/rules-orchestrator.txt`, `probes/programs*.jsonl`). This is rev 4's rule coverage on `dev`, which D-224 keeps. The rules are thread rules, created in the rules editor: "Always…" is not offered for an Unread unit (rev 4 §7).
+
+| Program | Rule | Probe result |
+|---|---|---|
+| cargo builds and tests | `prefix cargo test`, `prefix cargo check`, `prefix cargo clippy`, `prefix cargo build` | covered: Allow |
+| `cargo fmt` | `prefix cargo fmt` | **not covered**: still Unread for another reason. Run it as a check, or add it to rev 4 §6's table. |
+| repo scripts called directly (`scripts/handoff status`, `scripts/verify-*.sh`) | none needed | Clear: S1 Trusted allows them |
+| repo scripts through a shell (`bash scripts/handoff …`) | `prefix bash scripts/handoff` | covered. Calling the script directly is simpler. |
+| `pnpm -C app test/build` | none needed | Clear: S1 Trusted allows them |
+| a checked-in Python script | `prefix python3 scripts/<name>.py`, one rule per script | covered without `-I`. **`python3 -I …` is not covered**, even by an exact rule. |
+| inline scripts (L5) | `exact python3 <scratch>/run.py`: one fixed path that agents overwrite with each script | covered (without `-I`). **Driver decision:** the rule allows whatever an agent writes there, which makes it a standing allow for agent-written code. Without it, L5 does not apply (47.3/h at L4). |
+
+`prefix python3` alone, `prefix bash` or `prefix cargo` are invalid or too broad (rev 4 §7: a prefix that ends at a code runner with no pinned program).
+
+**Conditions on each command, measured.** A rule covers only a single simple command:
+- **covered:** `cargo test -p x`, `… 2>&1`, `… > /dev/null 2>&1`;
+- **not covered:**
+  - `… 2>&1 | tail -n 20` and `… | head -50`;
+  - two commands joined by `;` or `&&`;
+  - `env CARGO_TARGET_DIR=… cargo test` and `CARGO_TARGET_DIR=… cargo test`.
+
+So `CARGO_TARGET_DIR` and `CARGO_BUILD_JOBS` must come from the session's environment or `.cargo/config.toml`, not from the line. Output is read from the tool result or a file, not piped. Under D-223 + D-224, any other Unread part on the line still makes it ask.
 
 ### Change 3 in detail
 
@@ -409,12 +448,16 @@ Each rule, with the level it corresponds to and the asks it removes for S1 Trust
    - no `&&`/`;` chains, `$VAR`, `$(…)`, loops or `!`;
    - pass values literally;
    - `git add f` and `git commit -m …` as two calls.
-6. **Builds and tests through Atrium Checks (C1, −137; C2 with rule 2, −42 more).** Under D-223 as written, `cargo test`, `cargo clippy`, `pnpm …` and `scripts/verify-*` ask whenever they run in Bash. Each becomes a check run that a person starts, until agents get a Checks tool.
-7. **With the change 15 CR only:**
-   - **Programs (L4, −169):** run builds and tests as named programs that a thread rule covers.
-   - **Scripts as files (L5, −149):** write scripts with the Write tool to a pinned scratch path, then run them as programs. This already follows the README's rule against test data in heredocs.
-
-   Without the CR, a script file still asks. The only alternative is no inline scripts at all (C3, −167, speculative).
+6. **Programs under the thread rules (L4, −143; D-224).**
+   - Run each build or test as one simple command that a change 15 rule covers: `cargo test -p x` with at most `2>&1` or `>/dev/null`;
+   - no pipes and no `env VAR=`;
+   - `CARGO_TARGET_DIR` set in the environment;
+   - `python3` without `-I`;
+   - `cargo fmt` as a check, until a rule can cover it.
+7. **Inline scripts through the pinned scratch script (L5, −149; driver decision).** Write the script with the Write tool to the one pinned path, then run `python3 <scratch>/run.py`. This already follows the README's rule against test data in heredocs.
+8. **Alternative without program rules:**
+   - **Checks (C1, −137; C2 with rule 2, −42 more):** `cargo test`, `cargo clippy` and `cargo build` ask whenever they run in Bash without a rule. Each becomes a check run that a person starts, until agents get a Checks tool.
+   - **No inline scripts at all (C3, −167, speculative).**
 
 ## Evidence
 
@@ -449,6 +492,8 @@ env CARGO_TARGET_DIR=/home/rodrigo/.t-spike01/target CARGO_BUILD_JOBS=8 cargo bu
 /home/rodrigo/.t-spike01/target/release/live bg normal --idle 120 --approve-delay 25 --tag delay25
 /home/rodrigo/.t-spike01/target/release/replay --until 2026-12-08T18:44:00Z --exclude <own-agent-id> --accept 'S1 Trusted + D-218 + D-223' --json /home/rodrigo/.t-spike01/out/replay-r3.json ~/.claude/projects/-home-rodrigo-atrium/*.jsonl ~/.claude/projects/-home-rodrigo-atrium/*/subagents/*.jsonl
 /home/rodrigo/.t-spike01/target/release/probe /home/rodrigo/atrium spikes/m2s1-orchestrator/probes/commands.jsonl   # also: exhausted, unread, tools
+/home/rodrigo/.t-spike01/target/release/probe /home/rodrigo/atrium spikes/m2s1-orchestrator/probes/programs.jsonl --rules spikes/m2s1-orchestrator/probes/rules-orchestrator.txt
+/home/rodrigo/.t-spike01/target/release/probe /home/rodrigo/atrium spikes/m2s1-orchestrator/probes/programs2.jsonl --rules spikes/m2s1-orchestrator/probes/rules-variants.txt
 python3 -I spikes/m2s1-orchestrator/export_evidence.py /home/rodrigo/.t-spike01 spikes/m2s1-orchestrator/evidence
 /home/rodrigo/.t-spike01/target/release/live check /home/rodrigo/.t-spike01/live/bg-normal-delay25/summary.json   # exit 1 (fail)
 python3 -I spikes/m2s1-orchestrator/check_acceptance.py /home/rodrigo/.t-spike01/target/release/live <scratch-dir>

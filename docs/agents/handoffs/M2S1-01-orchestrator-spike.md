@@ -69,3 +69,13 @@ Codex round 2 (`docs/agents/reviews/M2S1-01-orchestrator-spike-round2.md`): 2 ma
    - `live check SUMMARY` re-checks a recorded run. `check_acceptance.py` runs 5 variants (fail, pass, 3 inconclusive), and Rust and Python agree. The recorded `bg-normal-delay25` exercised the bug (`req-3`) and fails.
 
 No live re-run.
+
+### Round 3: D-224
+
+The driver amended D-223 with D-224: a prefix or exact rule that names the program covers its Unread (program) part. Change 15 is decided, and L4–L6 hold without a CR.
+- **New probes:** `probe … --rules` (new `StaticRules` and `gate_with_rules` in `lib.rs`; `probes/programs*.jsonl`, `probes/rules-*.txt`).
+  - **Covered:** `cargo test/check/clippy/build` on a single simple command with `2>&1` or `>/dev/null`.
+  - **Not covered:** pipes, `;`/`&&` chains, `env VAR=…`/`VAR=…`, `python3 -I`, and `cargo fmt` whatever the form.
+  - **Clear (S1 Trusted allows them without rules):** `scripts/handoff`, `scripts/verify-*.sh` and `pnpm -C app`.
+- **Replay change:** L4 no longer covers `cargo fmt` lines (+26 asks). S1 Trusted is now L4 47.3/h, L5 25.1/h and L6 bound 10.1/h (p90 22.1); `evidence/replay-r3.json` is regenerated.
+- **Report:** the verdict, the "go" prerequisites and change 11 are updated. A new "Change 15 in detail" gives the rules by program. The pinned scratch script (L5) is flagged as a driver decision, because the rule allows any agent-written code. The Checks route stays as the alternative.

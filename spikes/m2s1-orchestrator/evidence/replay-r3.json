@@ -1204,15 +1204,15 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L4 (needs a CR amending D-223) + a rule naming the program authorizes Unread (program)": {
-    "asks": 729,
+   "L4 (D-224) + thread rules naming the programs cover Unread (program), except `cargo fmt`": {
+    "asks": 755,
     "asks_orchestrator_own_calls": 157,
     "rate": {
      "n_blocks": 7,
      "median": 86.3,
-     "p90_nearest_rank": 170.4,
-     "max": 170.4,
-     "aggregate": 98.7
+     "p90_nearest_rank": 175.3,
+     "max": 175.3,
+     "aggregate": 102.2
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1229,18 +1229,19 @@
      "Exhausted (budget): program with a long here-document": 35,
      "inline script (heredoc, -c, awk, jq)": 63,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L5 (needs the L4 CR) + inline scripts written to files and run as programs": {
-    "asks": 580,
+   "L5 (D-224) + inline scripts written to a fixed, rule-pinned script file and run as a program": {
+    "asks": 606,
     "asks_orchestrator_own_calls": 105,
     "rate": {
      "n_blocks": 7,
-     "median": 61.0,
-     "p90_nearest_rank": 150.9,
-     "max": 150.9,
-     "aggregate": 78.5
+     "median": 64.9,
+     "p90_nearest_rank": 155.8,
+     "max": 155.8,
+     "aggregate": 82.0
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1254,18 +1255,19 @@
      "D-218 (`cd` not leading: not removed by L1)": 99,
      "Exhausted (budget): other": 3,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L6 bound (needs the L4 CR): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
-    "asks": 580,
+   "L6 bound (D-224): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
+    "asks": 606,
     "asks_orchestrator_own_calls": 105,
     "rate": {
      "n_blocks": 7,
-     "median": 61.0,
-     "p90_nearest_rank": 150.9,
-     "max": 150.9,
-     "aggregate": 78.5
+     "median": 64.9,
+     "p90_nearest_rank": 155.8,
+     "max": 155.8,
+     "aggregate": 82.0
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1279,6 +1281,7 @@
      "D-218 (`cd` not leading: not removed by L1)": 99,
      "Exhausted (budget): other": 3,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },
@@ -1489,15 +1492,15 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L4 (needs a CR amending D-223) + a rule naming the program authorizes Unread (program)": {
-    "asks": 304,
+   "L4 (D-224) + thread rules naming the programs cover Unread (program), except `cargo fmt`": {
+    "asks": 330,
     "asks_orchestrator_own_calls": 107,
     "rate": {
      "n_blocks": 7,
-     "median": 43.5,
-     "p90_nearest_rank": 58.6,
-     "max": 58.6,
-     "aggregate": 41.2
+     "median": 47.3,
+     "p90_nearest_rank": 63.3,
+     "max": 63.3,
+     "aggregate": 44.7
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1513,18 +1516,19 @@
      "Exhausted (budget): program with a long here-document": 35,
      "inline script (heredoc, -c, awk, jq)": 63,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L5 (needs the L4 CR) + inline scripts written to files and run as programs": {
-    "asks": 155,
+   "L5 (D-224) + inline scripts written to a fixed, rule-pinned script file and run as a program": {
+    "asks": 181,
     "asks_orchestrator_own_calls": 55,
     "rate": {
      "n_blocks": 7,
-     "median": 22.1,
-     "p90_nearest_rank": 38.9,
-     "max": 38.9,
-     "aggregate": 21.0
+     "median": 25.1,
+     "p90_nearest_rank": 43.8,
+     "max": 43.8,
+     "aggregate": 24.5
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1537,18 +1541,19 @@
      "D-218 (`cd` not leading: not removed by L1)": 99,
      "Exhausted (budget): other": 3,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L6 bound (needs the L4 CR): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
-    "asks": 65,
+   "L6 bound (D-224): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
+    "asks": 91,
     "asks_orchestrator_own_calls": 33,
     "rate": {
      "n_blocks": 7,
-     "median": 5.0,
-     "p90_nearest_rank": 18.8,
-     "max": 18.8,
-     "aggregate": 8.8
+     "median": 10.1,
+     "p90_nearest_rank": 22.1,
+     "max": 22.1,
+     "aggregate": 12.3
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1561,6 +1566,7 @@
      "D-218 (`cd` not leading: not removed by L1)": 9,
      "Exhausted (budget): other": 3,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },
@@ -1765,15 +1771,15 @@
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L4 (needs a CR amending D-223) + a rule naming the program authorizes Unread (program)": {
-    "asks": 304,
+   "L4 (D-224) + thread rules naming the programs cover Unread (program), except `cargo fmt`": {
+    "asks": 330,
     "asks_orchestrator_own_calls": 107,
     "rate": {
      "n_blocks": 7,
-     "median": 43.5,
-     "p90_nearest_rank": 58.6,
-     "max": 58.6,
-     "aggregate": 41.2
+     "median": 47.3,
+     "p90_nearest_rank": 63.3,
+     "max": 63.3,
+     "aggregate": 44.7
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1789,18 +1795,19 @@
      "Exhausted (budget): program with a long here-document": 35,
      "inline script (heredoc, -c, awk, jq)": 63,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L5 (needs the L4 CR) + inline scripts written to files and run as programs": {
-    "asks": 155,
+   "L5 (D-224) + inline scripts written to a fixed, rule-pinned script file and run as a program": {
+    "asks": 181,
     "asks_orchestrator_own_calls": 55,
     "rate": {
      "n_blocks": 7,
-     "median": 22.1,
-     "p90_nearest_rank": 38.9,
-     "max": 38.9,
-     "aggregate": 21.0
+     "median": 25.1,
+     "p90_nearest_rank": 43.8,
+     "max": 43.8,
+     "aggregate": 24.5
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1813,18 +1820,19 @@
      "D-218 (`cd` not leading: not removed by L1)": 99,
      "Exhausted (budget): other": 3,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },
-   "L6 bound (needs the L4 CR): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
-    "asks": 65,
+   "L6 bound (D-224): + remaining `cd` lines split into cd-free calls that L1-L5 allow": {
+    "asks": 91,
     "asks_orchestrator_own_calls": 33,
     "rate": {
      "n_blocks": 7,
-     "median": 5.0,
-     "p90_nearest_rank": 18.8,
-     "max": 18.8,
-     "aggregate": 8.8
+     "median": 10.1,
+     "p90_nearest_rank": 22.1,
+     "max": 22.1,
+     "aggregate": 12.3
     },
     "rate_orchestrator_own_calls": {
      "n_blocks": 7,
@@ -1837,6 +1845,7 @@
      "D-218 (`cd` not leading: not removed by L1)": 9,
      "Exhausted (budget): other": 3,
      "other": 52,
+     "program (build, test, script file)": 26,
      "tool subject Unknown (Exhausted)": 1
     }
    },

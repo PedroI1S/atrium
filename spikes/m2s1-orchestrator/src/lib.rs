@@ -178,15 +178,6 @@ impl ApprovalLedger for MemLedger {
     }
 }
 
-/// No rules: the presets alone decide (the spike measures the presets).
-pub struct NoRules;
-
-impl RulesSource for NoRules {
-    fn snapshot(&self) -> BoxFuture<'_, Option<(u64, Vec<Rule>)>> {
-        Box::pin(async { Some((0, Vec::new())) })
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Gate
 // ---------------------------------------------------------------------------
@@ -222,6 +213,54 @@ fn atrium_paths(home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
 /// (`SessionGate::new` over a ledger and a rules source), with `cwd` as the
 /// thread folder.
 pub fn gate(preset: Preset, cwd: &Path, home: &Path, ledger: Arc<MemLedger>) -> Arc<SessionGate> {
+    gate_with_rules(preset, cwd, home, ledger, Vec::new())
+}
+
+/// Fixed thread rules for the gate (the round 3 D-224 probe).
+pub struct StaticRules(pub Vec<Rule>);
+
+impl RulesSource for StaticRules {
+    fn snapshot(&self) -> BoxFuture<'_, Option<(u64, Vec<Rule>)>> {
+        let rules = self.0.clone();
+        Box::pin(async move { Some((1, rules)) })
+    }
+}
+
+/// A thread Allow rule from `prefix ARGV...` or `exact ARGV...`.
+pub fn rule_from_spec(n: usize, spec: &str) -> Option<Rule> {
+    use atrium_protocol::agent::ToolKind;
+    use atrium_protocol::policy::{RuleDecision, RuleMatcher, RuleOrigin, RuleScope};
+    let mut w = spec.split_whitespace();
+    let kind = w.next()?;
+    let argv: Vec<String> = w.map(str::to_owned).collect();
+    let matcher = match kind {
+        "prefix" => RuleMatcher::CommandPrefix { argv },
+        "exact" => RuleMatcher::CommandExact { argv },
+        _ => return None,
+    };
+    Some(Rule {
+        id: RuleId(format!("probe-{n}")),
+        scope: RuleScope::Thread {
+            thread_id: ThreadId("spike".into()),
+        },
+        tool_kind: ToolKind::Execute,
+        tool_name: None,
+        matcher,
+        path_scope: None,
+        decision: RuleDecision::Allow,
+        origin: RuleOrigin::Settings,
+        created_at_ms: 0,
+    })
+}
+
+/// [`gate`] with thread rules.
+pub fn gate_with_rules(
+    preset: Preset,
+    cwd: &Path,
+    home: &Path,
+    ledger: Arc<MemLedger>,
+    rules: Vec<Rule>,
+) -> Arc<SessionGate> {
     let (data, protected) = atrium_paths(home);
     Arc::new(SessionGate::new(
         SessionGateConfig {
@@ -235,7 +274,7 @@ pub fn gate(preset: Preset, cwd: &Path, home: &Path, ledger: Arc<MemLedger>) -> 
             provider: Provider::Claude,
         },
         ledger,
-        Arc::new(NoRules),
+        Arc::new(StaticRules(rules)),
     ))
 }
 

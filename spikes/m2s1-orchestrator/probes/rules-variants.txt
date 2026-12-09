@@ -1,0 +1,6 @@
+# variant rules for probes/programs2.jsonl
+prefix cargo test
+prefix cargo clippy
+prefix cargo fmt
+exact python3 /home/rodrigo/.t-x/run.py
+exact python3 -I /home/rodrigo/.t-x/run.py
