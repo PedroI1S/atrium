@@ -558,11 +558,25 @@ const UNIT_PATHS_MAX_PATH_BYTES: usize = 4096;
 /// ([`UNIT_PATHS_TIMEOUT`], then the command is killed) and in output.
 /// An error when the command is missing, fails or times out.
 pub fn run_systemd_analyze_unit_paths() -> std::io::Result<Vec<u8>> {
+    run_unit_paths_command(
+        OsStr::new("systemd-analyze"),
+        &["--user", "unit-paths"],
+        UNIT_PATHS_TIMEOUT,
+    )
+}
+
+/// [`run_systemd_analyze_unit_paths`] with the command and the timeout given
+/// (a test seam: a fake command that outlasts a short timeout).
+pub fn run_unit_paths_command(
+    program: &OsStr,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("systemd-analyze")
-        .args(["--user", "unit-paths"])
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -578,7 +592,7 @@ pub fn run_systemd_analyze_unit_paths() -> std::io::Result<Vec<u8>> {
             .read_to_end(&mut out);
         out
     });
-    let deadline = std::time::Instant::now() + UNIT_PATHS_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -1032,6 +1046,57 @@ fn remove_keep_running_files(files: &KeepRunningFiles) -> std::io::Result<()> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    /// The one test that runs the real `systemd-analyze` (skipped when it is
+    /// missing or the host has no user manager to ask).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_systemd_analyze_lists_absolute_unit_paths() {
+        match run_systemd_analyze_unit_paths() {
+            Ok(output) => {
+                let paths = parse_unit_paths(&output);
+                assert!(!paths.is_empty(), "{}", String::from_utf8_lossy(&output));
+                assert!(paths.iter().all(|p| p.is_absolute()));
+            }
+            Err(e) => eprintln!("skipped: systemd-analyze can't be run here: {e}"),
+        }
+    }
+
+    /// A command that outlasts the timeout is killed and reported as timed
+    /// out, within the bound.
+    #[test]
+    fn a_unit_paths_command_that_outlasts_the_timeout_is_killed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("atrium-unit-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let script = dir.join("slow.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let result = run_unit_paths_command(
+            script.as_os_str(),
+            &[],
+            std::time::Duration::from_millis(300),
+        );
+        let took = started.elapsed();
+        let error = result.expect_err("a timeout");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(
+            !Path::new("/proc").join(pid.trim()).exists(),
+            "the child {pid} is still running"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unit_paths_output_keeps_bounded_absolute_paths() {

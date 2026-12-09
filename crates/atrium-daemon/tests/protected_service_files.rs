@@ -697,3 +697,37 @@ async fn a_failing_unit_paths_command_keeps_the_defaults() {
     assert_self_denied(&script, &writes(&path, &path), "default").await;
     rig.stop(true).await;
 }
+
+/// A unit-paths command that outlasts its timeout (a fake that sleeps) does
+/// not hold the daemon up past the bound, and the defaults stay protected.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_slow_unit_paths_command_does_not_hold_the_daemon_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    let script = rig.folder.path().join("slow.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let started = std::time::Instant::now();
+    rig.boot(|options| {
+        options.xdg_config_home = None;
+        options.unit_paths_runner = Some(std::sync::Arc::new(move || {
+            atrium_host::lifecycle::run_unit_paths_command(
+                script.as_os_str(),
+                &[],
+                std::time::Duration::from_millis(300),
+            )
+        }));
+    })
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let path = text(&home.join(".config/systemd/user/atriumd.service.d/override.conf"));
+    assert_self_denied(&script, &writes(&path, &path), "default").await;
+    rig.stop(true).await;
+}
