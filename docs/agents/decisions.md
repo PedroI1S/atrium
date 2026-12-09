@@ -1555,3 +1555,13 @@ Neon reviews M1-59 and M1-60; Codex Sol reviews M1-61. After the three merge, Ne
 **M3's residual is deferred (exception to D-120).** Codex MCP server *arguments* still reach argv; environment values no longer do. M1 passes no MCP servers (`sessions.rs`: `mcp_servers: Vec::new()`), so the residual is unreachable in M1. It must be resolved before any milestone lets a user or a workspace configure MCP servers for Codex: a secret-safe channel for arguments, or a refusal of arguments with a visible reason. Pedro may overrule this at the gate.
 
 **M6's missing §14 rows** (keystroke→paint p95, first launch after reboot) are measurements on Pedro's macOS. They stay a gate item for Pedro (D-200).
+
+## D-230 — 2026-12-09 — orchestrator (under D-226): modeled path tools take only the options they model; anything else is Unread
+**Decided by the orchestrator under D-226**, after Neon's M1-59 round 1 review (`reviews/M1-59-gate-r2-policy-tools-round1.md`: 6 blockers, 3 majors, 1 nit). Most of those findings are options nobody modeled: `tar -T`/`--files-from`/`-I`/`--checkpoint-action`, `zip -@`, `du`/`wc --files0-from`, `diff --from-file`, `git --attr-source`, abbreviations of `--target-directory`. The tool rows list the options to **forbid**, so every option nobody thought of is allowed. That is the same open-ended loop D-223 closed for parsing.
+- **Rule:** for the tools whose options can name, list or write paths, or run code, the row lists the options it **models**, as a closed list:
+  - tools: `tar`/`bsdtar`/`gtar`, `zip`/`unzip`, `diff`, `du`, `wc`, `cp`, `mv`, `ln`, `install`, `sort`, `patch`, `rsync`, `tree`;
+  - `git`'s global options, plus the `diff` and `push` subcommands.
+
+  An option in such a tool that isn't on its list, or an abbreviation that isn't unique among the listed long options, makes the unit **Unread**. Under D-223/D-225 it is therefore a non-rememberable Ask in every setting. HardDeny checks still run first.
+- **Ordinary use keeps working:** each row lists the common options (`cp -r/-a/-p/-v`, `tar -c/-x/-t/-z/-j/-f/-v/-C`, `git diff --stat/--name-only/--cached`, `du -s/-h`, …). M1-59 reports in its handoff which ordinary commands start asking.
+- **Other modeled tools stay as they are for M1;** extending this to them is a post-M1 task. Pedro confirms D-230 at the M1 gate with D-218 to D-225.
