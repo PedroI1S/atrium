@@ -130,5 +130,7 @@ Four new tests in `m1_gate_r2_rules.rs` (`r2_f1` … `r2_f4`). All four failed o
 |---|---|
 | `env CARGO_TARGET_DIR=/home/rodrigo/.t60 CARGO_BUILD_JOBS=8 cargo test -p atrium-core` | 827 passed, 0 failed (`m1_gate_r2_rules` 14/14) |
 | `cargo fmt --all`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
-| Budget tests after `cargo clean -p atrium-core` (`/home/rodrigo/atrium/target`): `r4_f1_f2 r9_f4 r10_f3 r11_f5` | 4/4 pass |
+| Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5` in my own target dir (`env CARGO_TARGET_DIR=/home/rodrigo/.t60 CARGO_BUILD_JOBS=8 cargo test -p atrium-core --test m1_gate_bypasses -- r4_f1_f2 r9_f4 r10_f3 r11_f5`) | 4/4 pass |
 | `pnpm typecheck`; `pnpm test` (in `app/`, no app change this round) | clean; 384 passed, 41 todo |
+
+Before the orchestrator's instruction to stop building in `/home/rodrigo/atrium/target` reached me, this round had already run `cargo clean -p atrium-core` there once, followed by the 4 budget tests, which passed. From then on the budget tests run only in my own target dir (above). The orchestrator's verification may need to rebuild atrium-core there.
