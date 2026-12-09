@@ -1615,3 +1615,13 @@ The new findings are the same class as before: a tool or subcommand whose file e
   - Finding 10 (status wording) was already fixed in `e905baf`.
 - After all three merge, Neon re-reviews the gate (round 4). Astra re-reviews only if the rework changes architecture or scope.
 - **Ordinary commands that start asking** because of the closed world are accepted, as under D-231. M1-62 lists them. Pedro confirms D-233 at the gate with D-218 to D-232.
+
+## D-234 — 2026-12-09 — orchestrator (under D-226): Linux systemd unit folders are protected whole, by resolved path, without listing
+**Decided by the orchestrator under D-226**, after Codex's M1-64 round 1 review (`reviews/M1-64-gate-r3-daemon-adapters-round1.md`: 3 majors, 2 minors). Deciding at startup which unit folders to drop, or how many to list, can be gamed. A same-user process can change permissions, pad a folder, or rely on a 65th path. Listing also breaks ordinary writes on large hosts.
+- **On Linux, every systemd user unit search folder is protected as a whole tree by resolved path prefix**, with no directory listing and no folded-spelling discovery. That covers the defaults, the XDG dirs and every `UnitPath` entry the manager reports. A write that resolves inside one is HardDeny `atrium-self`.
+  - Systemd and Linux file systems are case-sensitive, so exact resolved paths are enough.
+  - No writability filter and no per-folder listing budget.
+  - `UnitPath` is accepted up to 1024 entries. Beyond that, startup records a gap that fails closed, as today.
+- **Accepted risk:** a unit folder on a case-insensitive Linux file system (ext4 `casefold`, vfat) could be reached through another spelling of an ancestor. Pedro may overrule this at the M1 gate.
+- **Cost:** agents can't write systemd user units at all. Ordinary project writes never list unit folders.
+- The `rustix` `fs` feature in `crates/atrium-daemon/Cargo.toml` is allowed for M1-64, if it is still needed.
