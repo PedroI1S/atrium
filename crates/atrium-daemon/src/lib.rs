@@ -537,6 +537,16 @@ pub struct Options {
     /// daemon's environment doesn't show. `None` asks nothing.
     #[allow(clippy::type_complexity)]
     pub unit_paths_runner: Option<Arc<dyn Fn() -> io::Result<Vec<u8>> + Send + Sync>>,
+    /// Whether the daemon's user can write in a folder (its deepest existing
+    /// ancestor, for one that is missing). The unit folders the user manager
+    /// or `XDG_*_DIRS` report that it can't write (root-owned
+    /// `/usr/lib/systemd/user`, `/etc/systemd/user`, `/nix/store`) are left
+    /// out of the protected set at start: an agent running as the user can't
+    /// plant a unit there, and listing them would spend the gate's listing
+    /// budget (M1 gate round 3, finding 8). [`Options::new`] checks access;
+    /// a test seam, so tests can simulate root-owned folders.
+    #[allow(clippy::type_complexity)]
+    pub unit_dir_writable: Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
 }
 
 /// Connections without a place (all `MAX_CONNECTIONS` taken) that are
@@ -569,6 +579,7 @@ impl Options {
                 Arc::new(atrium_host::lifecycle::run_systemctl_unit_paths)
                     as Arc<dyn Fn() -> io::Result<Vec<u8>> + Send + Sync>
             }),
+            unit_dir_writable: None,
         }
     }
 }
@@ -976,6 +987,64 @@ fn extra_unit_dirs(
     out
 }
 
+/// Whether the daemon's user can write in `folder`, or, when it is missing,
+/// in its deepest existing ancestor (where a unit would be created from).
+fn user_can_write(folder: &Path) -> bool {
+    let mut current = folder;
+    loop {
+        if std::fs::symlink_metadata(current).is_ok() || current.parent().is_none() {
+            return rustix::fs::access(current, rustix::fs::Access::WRITE_OK).is_ok();
+        }
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+}
+
+/// The most unit folders kept beyond the fixed user ones.
+const UNIT_DIRS_MAX: usize = 16;
+
+/// Bounds the unit folders the user manager and `XDG_*_DIRS` report so that
+/// they can't use the gate's listing budget up (M1 gate round 3, finding 8):
+/// folders the daemon's user can't write are dropped (an agent running as
+/// the user can't plant a unit there, and the gate would list them on every
+/// call, failing on a `0700 root` one), and so are the folders past
+/// [`UNIT_DIRS_MAX`] or whose listing would take the total past
+/// [`APP_FOLDER_MAX_ENTRIES`] (the folder that is listed for a missing one
+/// is its deepest existing ancestor). The fixed user places are not touched.
+fn bound_unit_dirs(dirs: Vec<PathBuf>, writable: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut kept = Vec::new();
+    let mut spent = 0usize;
+    for dir in dirs {
+        if !writable(&dir) {
+            continue;
+        }
+        let mut listed = dir.as_path();
+        while std::fs::symlink_metadata(listed).is_err() {
+            match listed.parent() {
+                Some(parent) => listed = parent,
+                None => break,
+            }
+        }
+        let remaining = APP_FOLDER_MAX_ENTRIES - spent;
+        let cost = match std::fs::read_dir(listed) {
+            Ok(entries) => entries.take(remaining + 1).count(),
+            Err(_) => remaining + 1,
+        };
+        if kept.len() >= UNIT_DIRS_MAX || cost > remaining {
+            eprintln!(
+                "atriumd: the unit folder {} is left out of the protected paths (too many folders or entries)",
+                dir.display()
+            );
+            continue;
+        }
+        spent += cost;
+        kept.push(dir);
+    }
+    kept
+}
+
 /// The most entries the daemon's folder may hold for a missing app beside
 /// it to be protected (review round 1, finding 2). Well under the gate's
 /// listing budget (`FS_MAX_ENTRIES_READ`, 16,384 entries per protected-set
@@ -1068,6 +1137,10 @@ impl Daemon {
             options.xdg_config_dirs.as_deref(),
             options.xdg_data_dirs.as_deref(),
         );
+        let extra_unit_dirs = match options.unit_dir_writable.clone() {
+            Some(writable) => bound_unit_dirs(extra_unit_dirs, &*writable),
+            None => bound_unit_dirs(extra_unit_dirs, &user_can_write),
+        };
         let protected_paths = protected_paths(
             &paths,
             &home,
@@ -1497,6 +1570,43 @@ mod tests {
     // -----------------------------------------------------------------------
     // Protected paths (gate review N4 / O1.1: D-050, contract §9)
     // -----------------------------------------------------------------------
+
+    /// M1 gate round 3, finding 8: the real writability check follows the
+    /// deepest existing ancestor, and the bound drops what can't be written,
+    /// what is too big and what is past the count.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit_folders_are_bounded_by_writability_size_and_count() {
+        use super::{APP_FOLDER_MAX_ENTRIES, UNIT_DIRS_MAX, bound_unit_dirs, user_can_write};
+        let folder = tempfile::tempdir().expect("tempdir");
+        assert!(user_can_write(&folder.path().join("missing/deeper")));
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        assert!(!user_can_write(Path::new("/usr/lib/systemd/user")));
+        assert!(!user_can_write(Path::new("/proc/no-such-unit-dir")));
+        let big = folder.path().join("big");
+        std::fs::create_dir_all(&big).expect("big");
+        for k in 0..(APP_FOLDER_MAX_ENTRIES + 1) {
+            std::fs::File::create(big.join(format!("f{k}"))).expect("file");
+        }
+        let small = folder.path().join("small");
+        std::fs::create_dir_all(&small).expect("small");
+        let kept = bound_unit_dirs(
+            vec![
+                PathBuf::from("/usr/lib/systemd/user"),
+                big.clone(),
+                big.join("missing"),
+                small.clone(),
+            ],
+            &user_can_write,
+        );
+        assert_eq!(kept, vec![small.clone()]);
+        let many: Vec<PathBuf> = (0..UNIT_DIRS_MAX + 5)
+            .map(|k| folder.path().join(format!("none{k}")))
+            .collect();
+        assert_eq!(bound_unit_dirs(many, &|_: &Path| true).len(), UNIT_DIRS_MAX);
+    }
 
     /// The bounded count behind the missing-app rule (review round 1,
     /// finding 2): at most `limit` entries, counted up to `limit + 1`.

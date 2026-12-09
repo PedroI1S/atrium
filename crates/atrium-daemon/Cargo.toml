@@ -24,7 +24,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 sha2 = "0.10"
 libc = "0.2"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 atrium-client.workspace = true
