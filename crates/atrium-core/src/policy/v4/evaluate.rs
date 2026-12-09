@@ -29,7 +29,9 @@ use crate::policy::v4::paths::{
     PathResolver, resolve_command_targets_with_unread, resolve_literal, resolve_subject_paths,
     resolve_word_target, units_change_dir,
 };
-use crate::policy::v4::rules::{evaluate_rules, remember_matcher};
+use crate::policy::v4::rules::{
+    AllowRules, evaluate_rules, evaluate_rules_covering, remember_matcher,
+};
 use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
 use crate::policy::v4::units::{UnitReasonSink, build_units_with_hook};
 use crate::{PolicyInput, PolicyVerdict};
@@ -923,7 +925,14 @@ fn evaluate_command(
     }
 
     // 5. P3: evaluate rules (a winning Deny decides even past exhaustion,
-    //    §1 step 3 before step 5).
+    //    §1 step 3 before step 5). D-218: no Allow rule covers a call that
+    //    changes directory, so it never hides a lower-ranked Deny (M1 gate
+    //    round 2, finding 5), as an Unread part never does (D-223, D-225).
+    let allow = if changes_dir {
+        AllowRules::None
+    } else {
+        AllowRules::Cover
+    };
     let (rule_coverage, rules_exhausted) = {
         let rule_ctx = RuleEvalContext {
             check: input.check,
@@ -936,7 +945,7 @@ fn evaluate_command(
             outcomes: &outcome.parts,
             folds: &folds,
         };
-        evaluate_rules_reserving_deny(&rule_ctx, rules, budget)
+        evaluate_rules_reserving_deny_covering(&rule_ctx, rules, allow, budget)
     };
     if let Some(e) = rules_exhausted {
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
@@ -2593,39 +2602,62 @@ fn evaluate_fetch(
         return finalize_too_large(std::mem::take(outcome));
     }
     let mut targets: Vec<Target> = Vec::new();
-    if let Some(file_path) = strip_file_url(url)
-        && !budget.is_exhausted()
+    // The URL is read in a few linear passes, with at most four copies of
+    // it kept (§8), charged before it is read.
+    let file_url = match budget
+        .charge((url.len() as u64).saturating_mul(4).max(1))
+        .and_then(|()| budget.charge_alloc(url.len().saturating_mul(4)))
     {
-        match resolve_subject_paths(
-            &[file_path],
-            None,
-            false,
-            AccessMode::Read,
-            protected,
-            resolver,
-            fs_caps,
-            budget,
-        ) {
-            Ok(resolved) => {
-                outcome.multiply_linked_file |= resolved.multiply_linked_file;
-                outcome.parts.extend(resolved.outcomes);
-                targets = resolved.targets;
-            }
-            Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+        Ok(()) => file_url_paths(url),
+        Err(e) => {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+            None
         }
-    }
-    // §2 best-effort: `dev`'s pseudo-use of a `file://` path (`deny.rs`).
-    if let Some(file_path) = strip_file_url(url)
-        && !budget.is_exhausted()
-        && let Err(e) = dev::check_path_strings(
-            &[file_path.as_str()],
-            input.check.kind,
-            protected,
-            budget,
-            &mut outcome.parts,
-        )
-    {
-        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    };
+    if let Some(file_url) = &file_url {
+        // a path a fetcher would read that Atrium can't decode is Unread
+        // (D-225: it asks in every setting); its raw spelling is still
+        // checked below
+        if let Some(raw) = &file_url.undecodable {
+            outcome.parts.push(PartResult {
+                part: PartId::SubjectPath { path_index: 0 },
+                outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath {
+                    path: raw.as_bytes().to_vec(),
+                }),
+            });
+        }
+        if !budget.is_exhausted() {
+            match resolve_subject_paths(
+                &file_url.paths,
+                None,
+                false,
+                AccessMode::Read,
+                protected,
+                resolver,
+                fs_caps,
+                budget,
+            ) {
+                Ok(resolved) => {
+                    outcome.multiply_linked_file |= resolved.multiply_linked_file;
+                    outcome.parts.extend(resolved.outcomes);
+                    targets = resolved.targets;
+                }
+                Err(e) => record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason),
+            }
+        }
+        // §2 best-effort: `dev`'s pseudo-use of a `file://` path (`deny.rs`).
+        let strs: Vec<&str> = file_url.paths.iter().map(String::as_str).collect();
+        if !budget.is_exhausted()
+            && let Err(e) = dev::check_path_strings(
+                &strs,
+                input.check.kind,
+                protected,
+                budget,
+                &mut outcome.parts,
+            )
+        {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
     }
 
     let empty_be = BestEffortRecord::default();
@@ -2653,7 +2685,32 @@ fn evaluate_fetch(
     }
 }
 
-fn strip_file_url(url: &str) -> Option<String> {
+/// The paths a `file:` URL names, as a fetcher reads it (M1 gate round 2,
+/// finding 8).
+#[derive(Debug, PartialEq, Eq)]
+struct FileUrlPaths {
+    /// The path as written (without its query and fragment), then its
+    /// percent-decoded form when that differs. Both are checked.
+    paths: Vec<String>,
+    /// The path as written, when it can't be decoded: a malformed `%`
+    /// escape, `%00`, or decoded bytes that aren't UTF-8.
+    undecodable: Option<String>,
+}
+
+/// Reads a `file:` URL the way URL parsers do (WHATWG): leading and
+/// trailing spaces and control characters are trimmed and tabs and line
+/// breaks removed; the scheme matches in any case; `file://[localhost]/p`,
+/// `file:///p` and `file:/p` name `/p` (another host's `file://host/p`, and
+/// `file:p`, are read as `/p` too, the stricter reading; `file:p` also as
+/// `p`); `?…` and `#…` are dropped; and the path is percent-decoded.
+/// `None` when `url` isn't a `file:` URL. The caller charges the passes.
+fn file_url_paths(url: &str) -> Option<FileUrlPaths> {
+    let trimmed = url.trim_matches(|c: char| c <= ' ');
+    let cleaned: std::borrow::Cow<'_, str> = if trimmed.contains(['\t', '\n', '\r']) {
+        trimmed.replace(['\t', '\n', '\r'], "").into()
+    } else {
+        trimmed.into()
+    };
     // prefixes compared on bytes, so a multibyte character right after one
     // is never split (integrated review 1, finding 4); each prefix is ASCII,
     // so the slice after a match starts on a char boundary
@@ -2662,18 +2719,85 @@ fn strip_file_url(url: &str) -> Option<String> {
             .get(..p.len())
             .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
     };
-    let rest = if has_prefix(url, "file://") {
-        &url["file://".len()..]
+    if !has_prefix(&cleaned, "file:") {
+        return None;
+    }
+    let rest = &cleaned["file:".len()..];
+    // the path ends at the query or the fragment
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let mut raw: Vec<String> = Vec::with_capacity(2);
+    if let Some(after) = rest.strip_prefix("//") {
+        // the authority (`localhost`, empty, or another host) is not part
+        // of the path
+        let path = &after[after.find('/').unwrap_or(after.len())..];
+        raw.push(if path.is_empty() { "/" } else { path }.to_owned());
+    } else if rest.starts_with('/') {
+        raw.push(rest.to_owned());
+    } else if !rest.is_empty() {
+        raw.push(format!("/{rest}"));
+        raw.push(rest.to_owned());
     } else {
         return None;
-    };
-    let path =
-        if has_prefix(rest, "localhost") && matches!(rest.as_bytes().get(9), None | Some(b'/')) {
-            &rest["localhost".len()..]
+    }
+    let mut paths = Vec::with_capacity(raw.len() * 2);
+    let mut undecodable = None;
+    for r in raw {
+        match percent_decode(&r) {
+            Some(d) if d != r => {
+                paths.push(r);
+                paths.push(d);
+            }
+            Some(_) => paths.push(r),
+            None => {
+                undecodable.get_or_insert_with(|| r.clone());
+                paths.push(r);
+            }
+        }
+    }
+    Some(FileUrlPaths { paths, undecodable })
+}
+
+/// `%XX` escapes decoded; `None` on a malformed escape, `%00`, or bytes
+/// that aren't UTF-8 once decoded.
+fn percent_decode(s: &str) -> Option<String> {
+    if !s.contains('%') {
+        return Some(s.to_owned());
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = |c: u8| (c as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (
+                b.get(i + 1).copied().and_then(hex),
+                b.get(i + 2).copied().and_then(hex),
+            ) else {
+                return None;
+            };
+            let v = (hi * 16 + lo) as u8;
+            if v == 0 {
+                return None;
+            }
+            out.push(v);
+            i += 3;
         } else {
-            rest
-        };
-    Some(path.to_owned())
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// An MCP input string that looks like one path: `dev`'s `path_like`
+/// (`deny.rs`), except that a path may contain spaces (M1 gate round 2,
+/// finding 4). A line break or NUL still makes it text.
+fn mcp_path_like(s: &str) -> bool {
+    dev::path_like(s)
+        || (!s.is_empty()
+            && s.len() < 4096
+            && !s.contains(['\0', '\n', '\r'])
+            && (s.starts_with(['/', '~', '$', '.']) || s.contains('/')))
 }
 
 // ---------------------------------------------------------------------------
@@ -2709,12 +2833,14 @@ fn evaluate_mcp(
         let mut alloc_err = None;
         for &s in &strings {
             // `dev` read only strings that look like one path (`deny.rs:296`;
-            // review 2, finding 5): free text is not a path.
+            // review 2, finding 5): free text is not a path. A path may
+            // contain spaces (M1 gate round 2, finding 4: `~/my link`,
+            // `~/Library/Application Support/…`).
             if budget.charge(s.len().max(1) as u64).is_err() {
                 alloc_err = budget.exhausted_reason().map(|reason| Exhausted { reason });
                 break;
             }
-            if dev::path_like(s) {
+            if mcp_path_like(s) {
                 if let Err(e) = budget
                     .charge(s.len() as u64)
                     .and_then(|()| budget.charge_alloc(s.len() + std::mem::size_of::<String>()))
@@ -2728,12 +2854,16 @@ fn evaluate_mcp(
         if let Some(e) = alloc_err {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
         }
+        // An MCP tool may write what it names, and Atrium can't tell which
+        // tools do: every path is checked for reads and writes, as an
+        // Unknown subject's are (M1 gate round 2, finding 4: a write to
+        // Atrium's service file or `~/.ssh/authorized_keys`).
         if !path_candidates.is_empty() && !budget.is_exhausted() {
             match resolve_subject_paths(
                 &path_candidates,
                 None,
                 false,
-                AccessMode::Read,
+                AccessMode::ReadWrite,
                 protected,
                 resolver,
                 fs_caps,
@@ -3031,9 +3161,21 @@ fn evaluate_rules_reserving_deny(
     rules: &[Rule],
     budget: &mut ComputeBudget,
 ) -> (RuleCoverage, Option<Exhausted>) {
+    evaluate_rules_reserving_deny_covering(ctx, rules, AllowRules::Cover, budget)
+}
+
+/// [`evaluate_rules_reserving_deny`], with Allow coverage chosen by `allow`
+/// (`AllowRules::None` for a call that changes directory, D-218; M1 gate
+/// round 2, finding 5).
+fn evaluate_rules_reserving_deny_covering(
+    ctx: &RuleEvalContext<'_>,
+    rules: &[Rule],
+    allow: AllowRules,
+    budget: &mut ComputeBudget,
+) -> (RuleCoverage, Option<Exhausted>) {
     let mut caused = None;
     if !budget.is_exhausted() {
-        match evaluate_rules(ctx, rules, budget) {
+        match evaluate_rules_covering(ctx, rules, allow, budget) {
             Ok(cov) => return (cov, None),
             Err(e) => caused = Some(e),
         }
@@ -3041,7 +3183,7 @@ fn evaluate_rules_reserving_deny(
     // capacity set aside from the call's own budget at its start, not fresh
     // budgets (integrated review 1, finding 3)
     let (mut reserve, mut second) = budget.take_deny_reserve();
-    let deny = deny_past_exhaustion(ctx, rules, &mut reserve, &mut second);
+    let deny = deny_past_exhaustion_covering(ctx, rules, allow, &mut reserve, &mut second);
     (
         RuleCoverage {
             deny,
@@ -3065,8 +3207,20 @@ fn deny_past_exhaustion(
     reserve: &mut ComputeBudget,
     second: &mut ComputeBudget,
 ) -> Option<(String, atrium_protocol::policy::RuleId)> {
+    deny_past_exhaustion_covering(ctx, rules, AllowRules::Cover, reserve, second)
+}
+
+/// [`deny_past_exhaustion`], with Allow coverage on `reserve` chosen by
+/// `allow` (`AllowRules::None` for a call that changes directory, D-218).
+fn deny_past_exhaustion_covering(
+    ctx: &RuleEvalContext<'_>,
+    rules: &[Rule],
+    allow: AllowRules,
+    reserve: &mut ComputeBudget,
+    second: &mut ComputeBudget,
+) -> Option<(String, atrium_protocol::policy::RuleId)> {
     use atrium_protocol::policy::{RuleDecision, RuleScope};
-    if let Ok(cov) = evaluate_rules(ctx, rules, reserve) {
+    if let Ok(cov) = evaluate_rules_covering(ctx, rules, allow, reserve) {
         return cov.deny;
     }
     // `dev`'s precedence among Deny rules: thread over Home over global (§1

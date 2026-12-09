@@ -9,6 +9,7 @@ use atrium_protocol::policy::{
 };
 use globset::{GlobBuilder, GlobMatcher};
 
+use crate::policy::limits;
 use crate::policy::model::{
     CallOutcome, CodeExecution, CommandUnit, ComputeBudget, Exhausted, FoldRules, PartId,
     PartOutcome, RuleCoverage, RuleEvalContext, RuleValidationError, Target, TargetOrigin,
@@ -113,7 +114,179 @@ fn validate_glob_syntax(glob: &str) -> Result<(), RuleValidationError> {
         })
 }
 
+/// An Allow prefix rule on a §4 wrapper is validated as the command it wraps
+/// (M1 gate round 2, finding 7): the rule matches the unit's argv as written,
+/// wrappers included, so `["env"]` would cover every command run through
+/// `env`, and `["env", "git"]` every `git` subcommand. The modeled wrapper
+/// words and their options (`rule_wrapper_words`) are removed, up to
+/// `MAX_WRAP`; a rule with no wrapped command, a wrapper form §4 doesn't
+/// model, or as many wrappers as make a unit Unread (§4) is rejected, and
+/// the wrapped command is validated as a rule of its own.
 fn validate_allow_command_prefix(
+    argv: &[String],
+    folds: &FoldRules,
+) -> Result<(), RuleValidationError> {
+    let mut rest = argv;
+    let mut wrappers = 0usize;
+    loop {
+        let Some(first) = rest.first() else {
+            return Err(RuleValidationError::EmptyArgv);
+        };
+        let folded = fold_command_str_pure(first, folds);
+        if tools::lookup_outside_model(&folded).is_some() {
+            break;
+        }
+        let Some(kind) = tools::lookup(&folded).and_then(tools::ToolSpec::wrapper) else {
+            break;
+        };
+        wrappers += 1;
+        if wrappers >= limits::MAX_WRAP {
+            return Err(RuleValidationError::UnpinnedCodeRunner {
+                tool: folded,
+                required_pin: "fewer wrappers in front of the command (Atrium doesn't read a command behind 8 wrappers)",
+            });
+        }
+        let n = match rule_wrapper_words(kind, rest) {
+            Ok(n) => n,
+            Err(at) => {
+                return Err(RuleValidationError::UnpinnedCodeRunner {
+                    tool: format!("{folded} {}", rest[at]),
+                    required_pin: "a wrapper form Atrium reads (`env`, `env NAME=VALUE`, `command [--]`, `exec`, `time`, `nice [-n N]`, `timeout [-s SIG] [-k D] D`) before the command",
+                });
+            }
+        };
+        let words = &rest[..n];
+        rest = &rest[n..];
+        match rest.first() {
+            None => {
+                return Err(RuleValidationError::UnpinnedCodeRunner {
+                    tool: words.join(" "),
+                    required_pin: "a command after it: a wrapper alone covers every command it runs (e.g. `env cargo test`)",
+                });
+            }
+            Some(w) if w.is_empty() || w.starts_with('-') => {
+                return Err(RuleValidationError::UnpinnedCodeRunner {
+                    tool: format!("{} {w}", words.join(" ")),
+                    required_pin: "a command after it: a wrapper alone covers every command it runs (e.g. `env cargo test`)",
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    validate_unwrapped_prefix(rest, folds)
+}
+
+/// The words one §4 wrapper form takes at the front of `argv`, read as
+/// `units.rs`' `parse_wrapper_prefix` reads them, except that `env` also
+/// takes its `NAME=VALUE` assignments (D-229; such a unit is Unread, so a
+/// rule naming one covers nothing, and its wrapped command is still
+/// validated). `Ok(n)`: the wrapper and its options are `argv[..n]` (all of
+/// `argv` when nothing follows them). `Err(i)`: `argv[i]` is an option or a
+/// form §4 doesn't model.
+fn rule_wrapper_words(
+    kind: crate::policy::model::WrapperKind,
+    argv: &[String],
+) -> Result<usize, usize> {
+    use crate::policy::model::WrapperKind;
+    let opt = |w: &str| w.starts_with('-');
+    match kind {
+        WrapperKind::Command => match argv.get(1) {
+            Some(w) if w == "--" => Ok(2),
+            Some(w) if opt(w) => Err(1),
+            _ => Ok(1),
+        },
+        WrapperKind::Exec | WrapperKind::Time => match argv.get(1) {
+            Some(w) if opt(w) => Err(1),
+            _ => Ok(1),
+        },
+        WrapperKind::Env => {
+            let mut j = 1;
+            while let Some(w) = argv.get(j) {
+                if opt(w) {
+                    return Err(j);
+                }
+                if !w.contains('=') {
+                    break;
+                }
+                j += 1;
+            }
+            Ok(j)
+        }
+        WrapperKind::Nice => match argv.get(1) {
+            Some(w) if w == "-n" => match argv.get(2) {
+                None => Ok(2),
+                Some(n) if is_signed_integer_str(n) => Ok(3),
+                Some(_) => Err(2),
+            },
+            Some(w) if opt(w) => Err(1),
+            _ => Ok(1),
+        },
+        WrapperKind::Timeout => {
+            let mut j = 1;
+            let (mut seen_s, mut seen_k) = (false, false);
+            while let Some(w) = argv.get(j) {
+                if !opt(w) {
+                    break;
+                }
+                let valid: fn(&str) -> bool = match w.as_str() {
+                    "-s" if !seen_s => {
+                        seen_s = true;
+                        is_timeout_signal_str
+                    }
+                    "-k" if !seen_k => {
+                        seen_k = true;
+                        is_timeout_duration_str
+                    }
+                    _ => return Err(j),
+                };
+                match argv.get(j + 1) {
+                    None => return Ok(j + 1),
+                    Some(v) if valid(v) => j += 2,
+                    Some(_) => return Err(j + 1),
+                }
+            }
+            match argv.get(j) {
+                None => Ok(j),
+                Some(d) if is_timeout_duration_str(d) => Ok(j + 1),
+                Some(_) => Err(j),
+            }
+        }
+    }
+}
+
+/// `nice -n N`'s `N` (`units.rs` `is_signed_integer`).
+fn is_signed_integer_str(w: &str) -> bool {
+    let digits = w.strip_prefix(['+', '-']).unwrap_or(w);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A `timeout -s` signal name or number (`units.rs` `is_timeout_signal`).
+fn is_timeout_signal_str(w: &str) -> bool {
+    !w.is_empty()
+        && !w.starts_with('-')
+        && w.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+}
+
+/// A `timeout` duration: `N` or `N.N`, with an optional `s`/`m`/`h`/`d`
+/// suffix (`units.rs` `is_timeout_duration`).
+fn is_timeout_duration_str(w: &str) -> bool {
+    let num = w.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(w);
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for b in num.bytes() {
+        match b {
+            b'.' => dots += 1,
+            b'0'..=b'9' => digits += 1,
+            _ => return false,
+        }
+    }
+    dots <= 1 && digits > 0
+}
+
+/// §7's pinning rules for an Allow prefix rule whose first word is not a §4
+/// wrapper.
+fn validate_unwrapped_prefix(
     argv: &[String],
     folds: &FoldRules,
 ) -> Result<(), RuleValidationError> {
@@ -503,6 +676,30 @@ pub(crate) fn evaluate_rules(
     rules: &[Rule],
     budget: &mut ComputeBudget,
 ) -> Result<RuleCoverage, Exhausted> {
+    evaluate_rules_covering(call, rules, AllowRules::Cover, budget)
+}
+
+/// Whether Allow rules may cover a call in [`evaluate_rules_covering`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AllowRules {
+    /// `dev`'s precedence: an Allow rule covers what it matches, and a call
+    /// covered in full at one rank stops lower-ranked rules.
+    Cover,
+    /// No Allow rule covers any part of the call, so it never stops a
+    /// lower-ranked Deny: a call that changes directory (D-218, "no rule
+    /// covers it"; M1 gate round 2, finding 5), as an Unread part is never
+    /// covered (D-223, D-225).
+    None,
+}
+
+/// [`evaluate_rules`], with Allow coverage chosen by `allow`. Deny rules run
+/// across every rank (thread, Home, global) either way.
+pub(crate) fn evaluate_rules_covering(
+    call: &RuleEvalContext<'_>,
+    rules: &[Rule],
+    allow: AllowRules,
+    budget: &mut ComputeBudget,
+) -> Result<RuleCoverage, Exhausted> {
     let is_command = matches!(call.check.subject, ToolSubject::Command { .. });
     let is_unknown = matches!(call.check.subject, ToolSubject::Unknown);
     let eff_kind = if is_command {
@@ -722,8 +919,9 @@ pub(crate) fn evaluate_rules(
             }
         }
 
-        // 2. Allow rules at this rank (never cover `ToolSubject::Unknown`).
-        if is_unknown {
+        // 2. Allow rules at this rank (never cover `ToolSubject::Unknown`,
+        //    nor a call no Allow rule covers: `AllowRules::None`).
+        if is_unknown || allow == AllowRules::None {
             continue;
         }
         for rule in rules {

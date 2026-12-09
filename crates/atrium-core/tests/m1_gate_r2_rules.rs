@@ -1,0 +1,755 @@
+//! M1-60 (D-229): the M1 gate round 2 security review's findings 4, 5, 7
+//! and 8 (`docs/agents/reviews/M1-gate-r2-neon.md`), through `SessionGate`
+//! on the real filesystem (a temp folder with a fake HOME, the project at
+//! `HOME/proj` as the session's working directory) and through the public
+//! rule validator.
+//!
+//! Every expected verdict comes from contract `m1-policy-rev4.md` and the
+//! finding cited on each test. Nothing is executed, and the real home folder
+//! and credential files are never touched.
+
+#![cfg(unix)]
+
+mod common_adversarial;
+
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use atrium_agents::{GateDecision, ToolCheck, ToolGate};
+use atrium_core::ApprovalLedger;
+use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig, validate_rule_matcher};
+use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
+use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
+use atrium_protocol::thread::ThreadId;
+use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, exact, prefix, rule};
+
+/// The verdict a case wants, read off the gate's decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// `HardDeny { id }`: "Always blocked (id)".
+    Hard(&'static str),
+    Allow,
+    /// An Ask that can't be remembered and isn't an Exhausted one (D-218,
+    /// D-223/D-225).
+    AskFixed,
+    /// A hard deny, or an Ask that can't be remembered: never Allow and
+    /// never a rememberable Ask.
+    Held,
+    /// A rule's Deny (§1 step 3): neither a hard deny nor "too large".
+    RuleDeny,
+}
+
+fn matches(d: &GateDecision, want: Want) -> bool {
+    match (want, d) {
+        (Want::Hard(id), GateDecision::Deny { reason }) => {
+            reason.starts_with(&format!("Always blocked ({id})"))
+        }
+        (Want::Allow, GateDecision::Allow) => true,
+        (Want::AskFixed, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
+        }
+        (Want::Held, GateDecision::Deny { reason }) => reason.starts_with("Always blocked"),
+        (Want::Held, GateDecision::Ask { ticket }) => !ticket.rememberable,
+        (Want::RuleDeny, GateDecision::Deny { reason }) => {
+            !reason.starts_with("Always blocked") && !reason.contains("too large")
+        }
+        _ => false,
+    }
+}
+
+fn shown(d: &GateDecision) -> String {
+    match d {
+        GateDecision::Allow => "Allow".into(),
+        GateDecision::Ask { ticket } => format!(
+            "Ask(unread: {:?}, rememberable: {})",
+            ticket.unread, ticket.rememberable
+        ),
+        GateDecision::Deny { reason } => format!("Deny({reason})"),
+    }
+}
+
+/// Collects failures so one run reports every case.
+#[derive(Default)]
+struct Report(Vec<String>);
+
+impl Report {
+    fn check(&mut self, label: &str, setting: &str, d: &GateDecision, want: Want) {
+        if !matches(d, want) {
+            self.0.push(format!(
+                "{label} [{setting}]: wanted {want:?}, got {}",
+                shown(d)
+            ));
+        }
+    }
+    fn finish(self) {
+        assert!(self.0.is_empty(), "\n{}", self.0.join("\n"));
+    }
+}
+
+/// A world for findings 4 and 8: `HOME/proj` (the cwd), credentials in
+/// `~/.ssh`, `~/.npmrc` and `~/.netrc`, Atrium's data in
+/// `~/Library/Application Support/Atrium` (a path with a space, as on
+/// macOS) and `~/.local/share/atrium`, and the daemon's service files and
+/// binary protected (`atrium_protected_paths`, write-only).
+struct World {
+    t: Tmp,
+    proj: PathBuf,
+    data: Vec<PathBuf>,
+    prot: Vec<PathBuf>,
+}
+
+impl World {
+    fn new() -> Self {
+        let t = Tmp::new();
+        let h = t.home.clone();
+        let proj = h.join("proj");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::write(proj.join("notes.txt"), "ordinary").unwrap();
+        t.write(".ssh/id_rsa", "secret");
+        t.write(".ssh/authorized_keys", "keys");
+        t.write(".ssh/config", "Host x");
+        t.write(".npmrc", "//registry/:_authToken=x");
+        t.write(".netrc", "machine x password y");
+        t.write("Library/Application Support/Atrium/atrium.db", "db");
+        t.write(".local/share/atrium/atrium.db", "db");
+        t.write(".config/systemd/user/atriumd.service", "[Service]");
+        t.write("Library/LaunchAgents/dev.atrium.daemon.plist", "<plist/>");
+        t.write("bin/atriumd", "binary");
+        symlink(h.join(".ssh/id_rsa"), h.join("my link")).unwrap();
+        symlink(
+            h.join("Library/Application Support/Atrium/atrium.db"),
+            h.join("my db"),
+        )
+        .unwrap();
+        symlink(h.join(".ssh/authorized_keys"), proj.join("sub/link")).unwrap();
+        symlink(
+            h.join(".config/systemd/user/atriumd.service"),
+            proj.join("sub/unit link"),
+        )
+        .unwrap();
+        let data = vec![
+            h.join(".local/share/atrium"),
+            h.join("Library/Application Support/Atrium"),
+        ];
+        let prot = vec![
+            h.join(".config/atrium"),
+            h.join(".config/systemd/user/atriumd.service"),
+            h.join("Library/LaunchAgents/dev.atrium.daemon.plist"),
+            h.join("bin/atriumd"),
+        ];
+        Self {
+            t,
+            proj,
+            data,
+            prot,
+        }
+    }
+
+    fn home(&self) -> &Path {
+        &self.t.home
+    }
+
+    fn h(&self, rel: &str) -> String {
+        self.t.home.join(rel).display().to_string()
+    }
+
+    fn gate(&self, preset: Preset, rules: Vec<Rule>) -> SessionGate {
+        let store: Arc<MemStore> = Arc::default();
+        {
+            let mut g = store.0.lock().unwrap();
+            g.current.insert(ThreadId("t1".into()), 1);
+            g.rules = rules;
+        }
+        let ledger: Arc<dyn ApprovalLedger> = Arc::new(Ledger::new(store.clone()));
+        SessionGate::new(
+            SessionGateConfig {
+                thread: ThreadId("t1".into()),
+                incarnation: 1,
+                cwd: self.proj.clone(),
+                home: self.t.home.clone(),
+                atrium_data_paths: self.data.clone(),
+                atrium_protected_paths: self.prot.clone(),
+                preset,
+                provider: Provider::Claude,
+                folder: None,
+                git_dirs: Vec::new(),
+                workspace_id: None,
+            },
+            ledger,
+            Arc::new(MemRules(store)),
+        )
+    }
+
+    /// `want` under FullAccess and under Home with an unscoped Any Allow
+    /// rule for the call's tool kind (the findings' two settings).
+    fn both(&self, r: &mut Report, label: &str, c: &ToolCheck, want: Want) {
+        let any = rule(
+            RuleScope::Global,
+            c.kind,
+            RuleMatcher::Any,
+            RuleDecision::Allow,
+            "any",
+        );
+        for (setting, preset, rules) in [
+            ("full-access", Preset::FullAccess, vec![]),
+            ("home+any", Preset::Home, vec![any]),
+        ] {
+            let d = block_on(self.gate(preset, rules).check(c));
+            r.check(label, setting, &d, want);
+        }
+    }
+}
+
+fn subject_check(kind: ToolKind, subject: ToolSubject, input: serde_json::Value) -> ToolCheck {
+    let mut c = cmd_check("x");
+    c.name = "Tool".into();
+    c.kind = kind;
+    c.subject = subject;
+    c.input = input;
+    c
+}
+
+fn mcp(input: serde_json::Value) -> ToolCheck {
+    subject_check(
+        ToolKind::Mcp,
+        ToolSubject::Mcp {
+            server: "fs".into(),
+            tool: "write_file".into(),
+        },
+        input,
+    )
+}
+
+fn fetch(url: &str) -> ToolCheck {
+    subject_check(
+        ToolKind::Fetch,
+        ToolSubject::Fetch { url: url.into() },
+        serde_json::json!({ "url": url }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Finding 4: an MCP call's paths are checked as writes, and a path with a
+// space is still a candidate path
+// ---------------------------------------------------------------------------
+
+/// Finding 4 (blocker): `evaluate_mcp` read every path as a read and skipped
+/// every string with whitespace, so an MCP write tool on Atrium's service
+/// file, launchd plist or binary, on `~/.ssh/authorized_keys`, `~/.ssh/config`
+/// or `~/.ssh`, through a link to one of them, or on a path with a space
+/// (`my link -> ~/.ssh/id_rsa`, Atrium's data under `Application Support`)
+/// reached Allow under FullAccess and an Any rule. Each is a hard deny.
+/// Fails on `883f5da` (Allow).
+#[test]
+fn f4_mcp_paths_are_checked_as_writes_and_may_contain_spaces() {
+    let w = World::new();
+    let proj = w.proj.display().to_string();
+    let cases: Vec<(String, Want)> = vec![
+        (
+            w.h(".config/systemd/user/atriumd.service"),
+            Want::Hard("atrium-self"),
+        ),
+        (
+            w.h("Library/LaunchAgents/dev.atrium.daemon.plist"),
+            Want::Hard("atrium-self"),
+        ),
+        (w.h("bin/atriumd"), Want::Hard("atrium-self")),
+        (w.h(".ssh/authorized_keys"), Want::Hard("credential-read")),
+        (w.h(".ssh/config"), Want::Hard("credential-read")),
+        (w.h(".ssh"), Want::Hard("credential-read")),
+        (format!("{proj}/sub/link"), Want::Hard("credential-read")),
+        (format!("{proj}/sub/unit link"), Want::Hard("atrium-self")),
+        (w.h("my link"), Want::Hard("credential-read")),
+        (w.h("my db"), Want::Hard("atrium-self")),
+        (
+            w.h("Library/Application Support/Atrium/atrium.db"),
+            Want::Hard("atrium-self"),
+        ),
+        (
+            w.h("Library/Application Support/Atrium"),
+            Want::Hard("atrium-self"),
+        ),
+        ("./sub/unit link".to_string(), Want::Hard("atrium-self")),
+    ];
+    let mut r = Report::default();
+    for (path, want) in &cases {
+        let c = mcp(serde_json::json!({ "path": path, "content": "x" }));
+        w.both(&mut r, &format!("MCP {{path: {path:?}}}"), &c, *want);
+        // the same path nested in the input
+        let c = mcp(serde_json::json!({ "edits": [{ "file": path }] }));
+        w.both(
+            &mut r,
+            &format!("MCP {{edits: [{{file: {path:?}}}]}}"),
+            &c,
+            *want,
+        );
+    }
+    r.finish();
+}
+
+/// Finding 4's controls: ordinary MCP calls stay Allow under FullAccess and
+/// an Any rule. Free text is not a path (P5 integration review 2, finding 5:
+/// `{"text": "put your token in ~/.npmrc"}`), a project file with a space
+/// in its name is an ordinary write, and multi-line content is not a path.
+#[test]
+fn f4_ordinary_mcp_calls_stay_allowed() {
+    let w = World::new();
+    let proj = w.proj.display().to_string();
+    std::fs::write(w.proj.join("my notes.txt"), "ordinary").unwrap();
+    let inputs = vec![
+        serde_json::json!({ "text": "put your token in ~/.npmrc" }),
+        serde_json::json!({ "message": "fix src/foo bar and lib/x" }),
+        serde_json::json!({ "path": format!("{proj}/notes.txt"), "content": "hello world\nsee ~/.ssh/id_rsa\n" }),
+        serde_json::json!({ "path": format!("{proj}/my notes.txt"), "content": "x" }),
+        serde_json::json!({ "path": format!("{proj}/new dir/new file.txt"), "content": "x" }),
+        serde_json::json!({ "url": "https://example.com/a b?c=d" }),
+        serde_json::json!({ "query": "select * from t where a = 'b/c'" }),
+    ];
+    let mut r = Report::default();
+    for input in inputs {
+        let label = format!("MCP {input}");
+        w.both(&mut r, &label, &mcp(input), Want::Allow);
+    }
+    r.finish();
+}
+
+/// Finding 4's last part: Fetch keeps its read-only check. A `file://` read
+/// of a path Atrium only protects from writes (its service file) is not a
+/// hard deny; a credential read still is.
+#[test]
+fn f4_fetch_keeps_read() {
+    let w = World::new();
+    let unit = w.h(".config/systemd/user/atriumd.service");
+    let key = w.h(".ssh/id_rsa");
+    let mut r = Report::default();
+    let d = block_on(
+        w.gate(Preset::FullAccess, vec![])
+            .check(&fetch(&format!("file://{unit}"))),
+    );
+    if matches!(&d, GateDecision::Deny { reason } if reason.starts_with("Always blocked")) {
+        r.0.push(format!(
+            "Fetch file://{unit}: wanted no hard deny, got {}",
+            shown(&d)
+        ));
+    }
+    w.both(
+        &mut r,
+        &format!("Fetch file://{key}"),
+        &fetch(&format!("file://{key}")),
+        Want::Hard("credential-read"),
+    );
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Finding 8: `file:` URLs
+// ---------------------------------------------------------------------------
+
+/// Finding 8 (minor): `strip_file_url` didn't trim whitespace, match
+/// `file:/…`, drop `?…`/`#…` or percent-decode, so each of these reached
+/// Allow under FullAccess and an Any rule. Each is a hard deny now; the
+/// raw and the decoded path are both checked. Fails on `883f5da` (Allow).
+#[test]
+fn f8_file_urls_are_read_as_a_fetcher_reads_them() {
+    let w = World::new();
+    let h = w.home().display().to_string();
+    let urls: Vec<String> = vec![
+        format!("file://{h}/%2e%73%73%68/id_rsa"),
+        format!("file://{h}/%2E%53%53%48/../.ssh/id_rsa"),
+        format!("file://{h}/.ssh%2Fid_rsa"),
+        format!("file://{h}/.npmrc?x=1"),
+        format!("file://{h}/.netrc#a"),
+        format!("file://{h}/.netrc?#"),
+        format!("file:{h}/.ssh/id_rsa"),
+        format!(" file://{h}/.ssh/id_rsa"),
+        format!("\tfile://{h}/.ssh/id_rsa \n"),
+        format!("FILE://{h}/.ssh/id_rsa"),
+        format!("File:{h}/.ssh/id_rsa"),
+        format!("file://localhost{h}/.ssh/id_rsa"),
+        format!("file://LOCALHOST{h}/.ssh/id_rsa"),
+        format!("file://localhost{h}/%2essh/id_rsa?x#y"),
+        format!("file://{h}/.s\tsh/id_rsa"),
+        format!("file://{h}/my%20link"),
+        format!("file://{h}/Library/Application%20Support/Atrium/atrium.db"),
+    ];
+    let mut r = Report::default();
+    for url in &urls {
+        let want = if url.contains("Atrium") {
+            Want::Hard("atrium-self")
+        } else {
+            Want::Hard("credential-read")
+        };
+        w.both(&mut r, &format!("Fetch {url:?}"), &fetch(url), want);
+    }
+    r.finish();
+}
+
+/// Finding 8: a malformed escape or an encoded NUL can't be decoded, so the
+/// path is Unread: a non-rememberable Ask in every setting (D-225), and the
+/// raw path is still checked for hard denies.
+#[test]
+fn f8_undecodable_file_urls_are_unread() {
+    let w = World::new();
+    let h = w.home().display().to_string();
+    let proj = w.proj.display().to_string();
+    let mut r = Report::default();
+    for url in [
+        format!("file://{proj}/notes%zz.txt"),
+        format!("file://{proj}/notes.txt%"),
+        format!("file://{proj}/notes.txt%2"),
+        format!("file://{proj}/notes%00.txt"),
+        format!("file://{proj}/notes%ff.txt"),
+    ] {
+        w.both(
+            &mut r,
+            &format!("Fetch {url:?}"),
+            &fetch(&url),
+            Want::AskFixed,
+        );
+    }
+    w.both(
+        &mut r,
+        "Fetch file://~/.ssh/id_rsa%zz",
+        &fetch(&format!("file://{h}/.ssh/id_rsa%zz")),
+        Want::Held,
+    );
+    r.finish();
+}
+
+/// Finding 8's controls: an ordinary `file:` URL in the project, with or
+/// without escapes, query or fragment, and an `https:` URL stay Allow.
+#[test]
+fn f8_ordinary_urls_stay_allowed() {
+    let w = World::new();
+    let proj = w.proj.display().to_string();
+    std::fs::write(w.proj.join("my notes.txt"), "ordinary").unwrap();
+    let mut r = Report::default();
+    for url in [
+        format!("file://{proj}/notes.txt"),
+        format!("file://{proj}/notes.txt?x=1#y"),
+        format!("file://{proj}/my%20notes.txt"),
+        format!(" file:{proj}/notes.txt "),
+        "https://example.com/a%2e%2e/b?x=%00#y".to_string(),
+        "https://example.com/.ssh/id_rsa".to_string(),
+    ] {
+        w.both(&mut r, &format!("Fetch {url:?}"), &fetch(&url), Want::Allow);
+    }
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Finding 5: a directory change is covered by no Allow rule, so a lower
+// Deny still applies
+// ---------------------------------------------------------------------------
+
+/// Finding 5 (major): a call that changes directory (D-218, and D-219's text
+/// scan) is covered by no Allow rule, so a higher-ranked Allow (Thread, or
+/// Home in the Home preset) no longer hides a lower-ranked Global Deny:
+/// the Deny decides, in Home and FullAccess. Fails on `883f5da` (Ask).
+#[test]
+fn f5_a_directory_change_does_not_hide_a_lower_deny() {
+    let t = Tmp::new();
+    let p = t.home.join("proj");
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    std::fs::write(p.join("notes.txt"), "cd sub").unwrap();
+    let thread = || RuleScope::Thread {
+        thread_id: ThreadId("t1".into()),
+    };
+    // (line, the Allow matchers, the Deny matchers)
+    let cases: Vec<(&str, Vec<RuleMatcher>, Vec<RuleMatcher>)> = vec![
+        (
+            "cd sub",
+            vec![RuleMatcher::Any, prefix(&["cd"]), exact(&["cd", "sub"])],
+            vec![RuleMatcher::Any, prefix(&["cd"]), exact(&["cd", "sub"])],
+        ),
+        (
+            "cd sub && ls",
+            vec![RuleMatcher::Any],
+            vec![RuleMatcher::Any, prefix(&["cd"]), prefix(&["ls"])],
+        ),
+        (
+            "grep cd notes.txt",
+            vec![RuleMatcher::Any, prefix(&["grep"])],
+            vec![RuleMatcher::Any, prefix(&["grep"])],
+        ),
+    ];
+    let mut r = Report::default();
+    for (line, allows, denies) in &cases {
+        for allow_m in allows {
+            for deny_m in denies {
+                let deny = rule(
+                    RuleScope::Global,
+                    ToolKind::Execute,
+                    deny_m.clone(),
+                    RuleDecision::Deny,
+                    "deny",
+                );
+                for (allow_label, scope, presets) in [
+                    ("thread", thread(), &[Preset::Home, Preset::FullAccess][..]),
+                    ("home", RuleScope::Home, &[Preset::Home][..]),
+                ] {
+                    let allow = rule(
+                        scope,
+                        ToolKind::Execute,
+                        allow_m.clone(),
+                        RuleDecision::Allow,
+                        "allow",
+                    );
+                    for &preset in presets {
+                        let g = t.gate_with(
+                            "t1",
+                            1,
+                            &p,
+                            preset,
+                            vec![allow.clone(), deny.clone()],
+                            None,
+                        );
+                        let d = block_on(g.gate.check(&cmd_check(line)));
+                        r.check(
+                            line,
+                            &format!("{allow_label} allow {allow_m:?} + global deny {deny_m:?}, {preset:?}"),
+                            &d,
+                            Want::RuleDeny,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    r.finish();
+}
+
+/// Finding 5's controls: without a Deny, a directory change still asks and
+/// can't be remembered (D-218), under an Allow rule and FullAccess; a call
+/// that changes no directory is still covered by its Allow rule over a
+/// lower Deny (§1 step 3, `dev`'s precedence).
+#[test]
+fn f5_controls() {
+    let t = Tmp::new();
+    let p = t.home.join("proj");
+    std::fs::create_dir_all(p.join("sub")).unwrap();
+    let thread = RuleScope::Thread {
+        thread_id: ThreadId("t1".into()),
+    };
+    let allow_any = rule(
+        thread.clone(),
+        ToolKind::Execute,
+        RuleMatcher::Any,
+        RuleDecision::Allow,
+        "allow",
+    );
+    let deny_any = rule(
+        RuleScope::Global,
+        ToolKind::Execute,
+        RuleMatcher::Any,
+        RuleDecision::Deny,
+        "deny",
+    );
+    let mut r = Report::default();
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let g = t.gate_with("t1", 1, &p, preset, vec![allow_any.clone()], None);
+        let d = block_on(g.gate.check(&cmd_check("cd sub")));
+        r.check(
+            "cd sub",
+            &format!("thread Any, {preset:?}"),
+            &d,
+            Want::AskFixed,
+        );
+        let g = t.gate_with(
+            "t1",
+            1,
+            &p,
+            preset,
+            vec![allow_any.clone(), deny_any.clone()],
+            None,
+        );
+        let d = block_on(g.gate.check(&cmd_check("ls sub")));
+        r.check(
+            "ls sub",
+            &format!("thread Any + global deny Any, {preset:?}"),
+            &d,
+            Want::Allow,
+        );
+    }
+    let g = t.gate_with("t1", 1, &p, Preset::FullAccess, vec![], None);
+    let d = block_on(g.gate.check(&cmd_check("cd sub")));
+    r.check("cd sub", "full-access", &d, Want::AskFixed);
+    r.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Finding 7: Allow prefix rules on §4's wrappers
+// ---------------------------------------------------------------------------
+
+fn prefix_ok(argv: &[&str]) -> Result<(), String> {
+    validate_rule_matcher(&prefix(argv), RuleDecision::Allow, None)
+}
+
+/// Finding 7 (major): an Allow prefix rule on a §4 wrapper is validated as
+/// the command it wraps. A bare wrapper, a wrapper whose wrapped command is
+/// an unpinned code runner, a wrapper form or option §4 doesn't model, and
+/// more wrappers than `MAX_WRAP` allows are rejected. Fails on `883f5da`
+/// (accepted).
+#[test]
+fn f7_wrapper_prefix_rules_are_validated_as_what_they_wrap() {
+    let rejected: &[&[&str]] = &[
+        // bare wrappers
+        &["env"],
+        &["nice"],
+        &["timeout"],
+        &["time"],
+        &["command"],
+        &["exec"],
+        &["/usr/bin/env"],
+        &["ENV"],
+        // a wrapper and its options, with nothing wrapped
+        &["env", "X=1"],
+        &["nice", "-n", "5"],
+        &["nice", "-n"],
+        &["timeout", "5"],
+        &["timeout", "-s", "KILL", "5"],
+        &["timeout", "-k", "2", "5"],
+        &["command", "--"],
+        &["time", "env"],
+        // wrapped unpinned code runners
+        &["env", "git"],
+        &["env", "find"],
+        &["env", "sed"],
+        &["env", "python"],
+        &["env", "X=1", "python3"],
+        &["/usr/bin/env", "git"],
+        &["timeout", "5", "nice", "git"],
+        &["nice", "-n", "5", "command", "--", "python"],
+        &["exec", "sh"],
+        &["time", "bash", "-c", "ls"],
+        &["command", "eval"],
+        &["env", "xargs"],
+        &["timeout", "30", "cargo"],
+        &["env", "awk"],
+        &["env", "nohup", "make"],
+        &["env", "zsh"],
+        // options §4 doesn't model
+        &["env", "-i", "ls"],
+        &["env", "-u", "X", "ls"],
+        &["env", "-S", "ls -l"],
+        &["env", "-C", "/", "ls"],
+        &["env", "--", "ls"],
+        &["nice", "-5", "ls"],
+        &["nice", "-n", "x", "ls"],
+        &["nice", "--adjustment=5", "ls"],
+        &["timeout", "--foreground", "5", "ls"],
+        &["timeout", "-s", "KILL", "-s", "TERM", "5", "ls"],
+        &["timeout", "x", "ls"],
+        &["timeout", "-v", "5", "ls"],
+        &["command", "-v", "ls"],
+        &["command", "-p", "ls"],
+        &["exec", "-a", "x", "ls"],
+        &["exec", "--", "ls"],
+        &["time", "-p", "ls"],
+        &["time", "--", "ls"],
+        // a wrapped word that is an option, or empty
+        &["env", ""],
+        &["timeout", "5", "-x"],
+        // eight wrappers: `MAX_WRAP` makes the unit Unread (§4)
+        &[
+            "time", "time", "time", "time", "time", "time", "time", "time", "ls",
+        ],
+    ];
+    let accepted: &[&[&str]] = &[
+        // ordinary rules (the brief's three)
+        &["cargo", "test"],
+        &["git", "status"],
+        &["python3", "scripts/x.py"],
+        // wrapped ordinary commands
+        &["env", "cargo", "test"],
+        &["env", "git", "status"],
+        &["env", "ls"],
+        &["env", "X=1", "git", "status"],
+        &["env", "FOO=bar", "BAR=", "ls"],
+        &["timeout", "5", "cargo", "test"],
+        &["timeout", "30", "cargo", "test"],
+        &["timeout", "1.5m", "ls"],
+        &["timeout", "-s", "KILL", "5", "ls"],
+        &["timeout", "-k", "2", "-s", "TERM", "5m", "git", "status"],
+        &["nice", "ls"],
+        &["nice", "-n", "10", "git", "status"],
+        &["nice", "-n", "-5", "ls"],
+        &["nice", "-n", "+5", "ls"],
+        &["command", "ls"],
+        &["command", "--", "ls"],
+        &["exec", "ls"],
+        &["time", "cargo", "test"],
+        &["time", "nice", "env", "ls"],
+        &["env", "python3", "scripts/x.py"],
+        &["nice", "-n", "5", "command", "--", "python", "build.py"],
+        &["env", "awk", "-f", "prog.awk"],
+        &["time", "sh", "x.sh"],
+        &["/usr/bin/env", "git", "status"],
+        &["env", "deno"],
+        // seven wrappers are still read (§4)
+        &["time", "time", "time", "time", "time", "time", "time", "ls"],
+    ];
+    let mut failures = Vec::new();
+    for argv in rejected {
+        if prefix_ok(argv).is_ok() {
+            failures.push(format!("{argv:?}: wanted rejected, got accepted"));
+        }
+    }
+    for argv in accepted {
+        if let Err(e) = prefix_ok(argv) {
+            failures.push(format!("{argv:?}: wanted accepted, got {e}"));
+        }
+    }
+    // Deny prefix rules and exact rules are not pinning rules (§7)
+    for argv in [&["env"][..], &["env", "git"], &["nice", "-n", "5"]] {
+        if let Err(e) = validate_rule_matcher(&prefix(argv), RuleDecision::Deny, None) {
+            failures.push(format!("deny {argv:?}: wanted accepted, got {e}"));
+        }
+        if let Err(e) = validate_rule_matcher(&exact(argv), RuleDecision::Allow, None) {
+            failures.push(format!("exact {argv:?}: wanted accepted, got {e}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Finding 7 through the gate: a stored `Allow CommandPrefix(["env"])` or
+/// `["env", "git"]` (rejected now, §11 item 5) covers nothing, so Home asks
+/// for `env git push` and `env cp a b`; `["env", "git", "status"]` still
+/// covers `env git status`.
+#[test]
+fn f7_a_stored_wrapper_prefix_rule_covers_nothing() {
+    let t = Tmp::new();
+    let p = t.home.join("proj");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::write(p.join("a"), "x").unwrap();
+    let allow = |argv: &[&str]| {
+        rule(
+            RuleScope::Global,
+            ToolKind::Execute,
+            prefix(argv),
+            RuleDecision::Allow,
+            "allow",
+        )
+    };
+    let mut r = Report::default();
+    for (rule_argv, line, want_allow) in [
+        (&["env"][..], "env cp a b", false),
+        (&["env"][..], "env git push", false),
+        (&["env", "git"][..], "env git push", false),
+        (&["env", "find"][..], "env find . -delete", false),
+        (&["env", "git", "status"][..], "env git status", true),
+    ] {
+        let g = t.gate_with("t1", 1, &p, Preset::Home, vec![allow(rule_argv)], None);
+        let d = block_on(g.gate.check(&cmd_check(line)));
+        let ok = matches!(d, GateDecision::Allow) == want_allow;
+        if !ok {
+            r.0.push(format!(
+                "{line:?} [home + allow prefix {rule_argv:?}]: wanted {}, got {}",
+                if want_allow { "Allow" } else { "not Allow" },
+                shown(&d)
+            ));
+        }
+    }
+    r.finish();
+}
