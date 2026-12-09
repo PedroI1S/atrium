@@ -1504,3 +1504,16 @@ Branches merge into `dev` only with the driver's ok; nothing changes M1's gate s
 - **Decisions:** where a decision would go to the driver, the orchestrator takes what it believes is best and records it here as "decided by the orchestrator under D-226", with the reason. Milestone gates, D-013 items for Pedro, and merges to `main` stay out of scope.
 - **Claude 5-hour limit:** the orchestrator schedules a wake-up for the reset time and resumes on its own.
 - **Codex or `agy` usage limit:** re-route that work to Claude models (Sonnet or Opus) instead of pausing it. This overrides D-065 for this session. Cross-provider review still applies where it can: a Claude reviewer is used only when the other providers are unavailable, and the review notes that.
+
+## D-227 — 2026-12-09 — orchestrator (under D-226): the M2S1-01 spike's driver decisions, as input to M2S1-16
+**Decided by the orchestrator under D-226**, from `docs/spikes/M2S1-01-orchestrator.md`'s change list (Codex approved, merged `fbcced8`). These are inputs to M2S1-16, which starts after the M2 stage 1 freeze; Pedro or rodrigo can revise them before then.
+- **Change 9: the orchestrator thread uses S1 Trusted.** Under D-223/D-225, FullAccess gives the same asks on the sample and also turns on the CLI's `bypassPermissions`. S1 Normal stays above 60/h because workers' edits land in sibling worktrees.
+- **Change 10: no CR for worktree containment now.** Trusted covers the workers' edits in `../atrium-wt/*`. Whether a workspace's discovered worktrees (S18) count as inside the main checkout's folder is reconsidered once M2S1-16 measures Normal.
+- **Change 8: D-218 stays as it is, so (a) applies: the workflow change only.** Agents stop writing `cd <dir> &&`. No CR on rev 4 §2: following a literal `cd` would relax a rule Pedro has yet to confirm at the M1 gate, and under D-223 it would help only 260 of the 913 lines.
+- **Change 15: no pinned scratch script (L5 is rejected).** An `exact python3 <scratch>/run.py` rule allows whatever an agent writes there, a standing allow for agent-written code. That empties D-223/D-225 for agents. Use these instead:
+  - per-program thread rules under D-224 (`prefix cargo test/check/clippy/build`, one rule per checked-in script);
+  - build and test lines rewritten as single simple commands (environment from the session or `.cargo/config.toml`, no pipes or chains);
+  - recurring inline scripts moved into checked-in scripts, each with its own rule;
+  - Atrium Checks for whatever a rule can't cover.
+- **`cargo fmt`** (not coverable today): M2S1-16 either runs it as a check or proposes a CR adding it to rev 4 §6's table.
+- **Accepted consequence:** the ≤ 20 asks/h target is not reachable on the recorded workflow without L5. The forecast is L4 at 47.3/h; the C routes with Checks could go lower. M2S1-16's acceptance re-run (change 14) measures the new workflow. If it stays well above 20/h, the target or these choices are revisited with the driver, not loosened silently.
