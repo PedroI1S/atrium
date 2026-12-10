@@ -1819,8 +1819,21 @@ fn resolve_kv_hard_deny_aliases<'a>(
     let mut spellings: Vec<Spelling<'a>> = Vec::new();
     for (idx, u) in units.iter().enumerate() {
         let eff = effects.get(idx);
-        // D-230: the unit's option reading, as P3 reads it (M1-59 round 2)
-        let read = options::read_words_of(&u.argv, budget)?;
+        // D-230: the unit's option reading, as P3 reads it (M1-59 round 2).
+        // Below it is used only for a word that starts with `-` or for the
+        // matches of a glob word: a unit with neither (`cat x`, listed by
+        // D-233) is not read again (§8: no allocation for it)
+        budget.charge(u.argv.len() as u64 + 1)?;
+        let read = if u
+            .argv
+            .iter()
+            .skip(1)
+            .any(|w| w.literal_bytes().starts_with(b"-") || w.has_unquoted_glob())
+        {
+            options::read_words_of(&u.argv, budget)?
+        } else {
+            None
+        };
         let tool_name = eff.and_then(|e| e.tool_name);
         // `of` opens for writing, and so does git's `--output` (M1-59 round
         // 2, finding 9), the program named in any case (round 3, finding 9:

@@ -329,7 +329,10 @@ pub fn engine_rows() -> Vec<Row> {
         "git diff HEAD~1",
         "git diff HEAD~1 -- src/lib.rs",
         "git log --grep=foo:.env",
-        "git log --format=x:.npmrc",
+        // M1-62 round 2: a `--format` name that isn't a built-in one may be a
+        // configured `pretty.<alias>` holding `%G` (runs `gpg.program`), so
+        // it is Unread; a format string keeps the row's point
+        "git log --format=tformat:x:.npmrc",
         "git show HEAD:config/id_rsa_helper.rs",
     ] {
         v.push(row("CR-12 ordinary", l, ALLOW4));
@@ -993,9 +996,12 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         // D-141 / §6 / §11 item 1: non-Search tools (`find`, `ag`, `ack`) and
         // unmodeled GNU long-flag abbreviations (`grep --deref`, `--dereference-r`)
         // ask in Home and allow under Any/FullAccess.
+        // D-233 (M1-62): `find`'s closed list leaves out `-L`, `-H` and
+        // `-follow` (they follow links): Unread (`dev_glob` before)
+        for r in ["find -L D -name '*rsa*'", "find D -follow -name '*rsa*'"] {
+            v.push(("K2", r.replace('D', d), d223));
+        }
         for r in [
-            "find -L D -name '*rsa*'",
-            "find D -follow -name '*rsa*'",
             "ag -f id D",
             "ag --follow id D",
             "ag --fol id D",
@@ -1106,8 +1112,9 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
         ("grep --deref x clean", d223),
         ("ag --fol x clean", ["Ask", "Allow", "Allow"]),
         // Contract §3 / §10 row 9 / D-141: `'*.rs'` is single-quoted (literal, not a glob).
-        ("find -L clean -name '*.rs'", ["Ask", "Allow", "Allow"]),
-        ("find -L clean -name x.rs", ["Ask", "Allow", "Allow"]),
+        // D-233 (M1-62): `-L` is off `find`'s list ([Ask, Allow, Allow] before)
+        ("find -L clean -name '*.rs'", d223),
+        ("find -L clean -name x.rs", d223),
         ("cwd=clean|rg -L x", ["Ask", "Allow", "Allow"]),
         ("cp -RL clean /tmp/x", d223),
         ("cp -r clean /tmp/x", d223),
@@ -2128,24 +2135,16 @@ fn fix3_finding4_git_line_range_and_glob_class() {
         // `-L:main:src/lib.rs` contains `'c'` in `src`, which triggers GIT_FORBIDDEN `-c` on dev too
         row("F4", "cwd=proj|git log -L:main:src/lib.rs", DEV_ASK),
         row("F4", "cwd=proj|git log -L1,20:src/lib.rs", DEV_ASK),
-        row(
-            "F4",
-            "cwd=proj|git log --line-range=1,20:src/lib.rs",
-            ALLOW4,
-        ),
-        row(
-            "F4",
-            "cwd=proj|git log --line-range :main:src/lib.rs",
-            ALLOW4,
-        ),
+        // D-233 (M1-62): `git log` has a closed list, and git 2.56.1 has
+        // no `--line-range` ("fatal: unrecognized argument"): Unread
+        // (`ALLOW4` before)
+        row("F4", "cwd=proj|git log --line-range=1,20:src/lib.rs", D223),
+        row("F4", "cwd=proj|git log --line-range :main:src/lib.rs", D223),
         row("F4", "cwd=proj|git log -L :main:.env", ASKS_HOME_NO_PREFIX),
         row("F4", "cwd=proj|git log -L:main:.npmrc", ASKS_HOME_NO_PREFIX),
         row("F4", "cwd=proj|git log -L 1,20:.env", ASKS_HOME_NO_PREFIX),
-        row(
-            "F4",
-            "cwd=proj|git log --line-range=:main:.pypirc",
-            ASKS_HOME_NO_PREFIX,
-        ),
+        // D-233 (M1-62): Unread, as above (`ASKS_HOME_NO_PREFIX` before)
+        row("F4", "cwd=proj|git log --line-range=:main:.pypirc", D223),
     ]);
     // `search_glob_hit` and `ask_search_glob_hit` use `literal_separator(false)`,
     // where `[,-0]` CAN match `/`, so `[,-0]*.rs` keeps the widening: Unread,

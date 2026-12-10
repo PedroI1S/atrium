@@ -1,6 +1,6 @@
 //! D-230/D-231: reading the options of the tools with a closed option list
 //! (`policy::tools::MODELED_OPTIONS`, and `git`'s global options and its
-//! `diff` and `push` subcommands). One reader, used by P3 (an unlisted
+//! subcommands' lists, `GIT_SUB_ROWS`: D-233). One reader, used by P3 (an unlisted
 //! option makes the unit Unread; the options found drive the tree readers),
 //! by P2 (the value of an option, attached or `=`-joined, is resolved with
 //! the access its kind says) and by `dev` (known writers, `force_push`), so
@@ -14,8 +14,7 @@
 
 use crate::policy::model::{ComputeBudget, Exhausted};
 use crate::policy::tools::{
-    self, GIT_DIFF_OPTIONS, GIT_GLOBAL_OPTIONS, GIT_PUSH_OPTIONS, ModeledOpt, ModeledOptions,
-    OptArg, OptValue,
+    self, GIT_GLOBAL_OPTIONS, GitSubModel, GitSubRow, ModeledOpt, ModeledOptions, OptArg, OptValue,
 };
 
 /// Which lists read a unit.
@@ -80,11 +79,13 @@ pub(crate) enum TokenRead {
     /// Listed options. `attached`: the value inside the token; `next`: the
     /// following word is a value of this kind; `unsupported`: a listed
     /// option whose effect is not followed (`OptArg::Unread`,
-    /// `OptArg::UnreadValue`).
+    /// `OptArg::UnreadValue`, `OptArg::UnreadOptional`); `doubt_next`: a
+    /// bare `OptArg::UnreadOptional`, whose value may be the following word.
     Options {
         attached: Option<(usize, OptValue)>,
         next: Option<OptValue>,
         unsupported: bool,
+        doubt_next: bool,
     },
     /// An unlisted option, or a cluster with an unlisted letter: the
     /// letters after it may be its value, so they are not read (§1).
@@ -97,14 +98,20 @@ fn find_long(spec: &'static ModeledOptions, name: &str) -> Option<&'static Model
     if name.is_empty() {
         return None;
     }
-    if let Some(o) = spec.opts.iter().find(|o| o.long == Some(name)) {
+    if let Some(o) = spec.all().find(|o| o.long == Some(name)) {
         return Some(o);
     }
     if !spec.long_prefixes {
         return None;
     }
     let mut found = None;
-    for o in spec.opts {
+    // `git log`: only the diff options take prefixes
+    let whole: &[ModeledOpt] = if spec.prefixes_in_more_only {
+        &[]
+    } else {
+        spec.opts
+    };
+    for o in whole.iter().chain(spec.more) {
         if o.long.is_some_and(|l| l.starts_with(name)) {
             if found.is_some() {
                 return None;
@@ -116,7 +123,7 @@ fn find_long(spec: &'static ModeledOptions, name: &str) -> Option<&'static Model
 }
 
 fn find_short(spec: &'static ModeledOptions, c: char) -> Option<&'static ModeledOpt> {
-    spec.opts.iter().find(|o| o.short == Some(c))
+    spec.all().find(|o| o.short == Some(c))
 }
 
 /// Reads one token under `spec`, calling `seen` with each listed option
@@ -128,7 +135,7 @@ pub(crate) fn read_token(
     seen: &mut dyn FnMut(&'static ModeledOpt),
     budget: &mut ComputeBudget,
 ) -> Result<TokenRead, Exhausted> {
-    budget.charge((tok.len().max(1) as u64).saturating_mul(spec.opts.len() as u64 + 1))?;
+    budget.charge((tok.len().max(1) as u64).saturating_mul(spec.len() as u64 + 1))?;
     if tok == b"--" {
         return Ok(TokenRead::EndOfOptions);
     }
@@ -142,6 +149,7 @@ pub(crate) fn read_token(
         attached,
         next,
         unsupported,
+        doubt_next: false,
     };
     if let Some(rest) = s.strip_prefix("--") {
         let (name, eq) = match rest.find('=') {
@@ -160,10 +168,19 @@ pub(crate) fn read_token(
             (OptArg::Required(v) | OptArg::Optional(v), Some(at)) => {
                 plain(Some((at, v)), None, false)
             }
-            (OptArg::UnreadValue(v), Some(at)) => plain(Some((at, v)), None, true),
+            (OptArg::UnreadValue(v) | OptArg::UnreadOptional(v), Some(at)) => {
+                plain(Some((at, v)), None, true)
+            }
             (OptArg::Required(v), None) => plain(None, Some(v), false),
             (OptArg::UnreadValue(v), None) => plain(None, Some(v), true),
             (OptArg::Optional(_), None) => plain(None, None, false),
+            // M1 gate round 3, finding 7: the next word may be its value
+            (OptArg::UnreadOptional(_), None) => TokenRead::Options {
+                attached: None,
+                next: None,
+                unsupported: true,
+                doubt_next: true,
+            },
         });
     }
     // a short option, or a cluster of them
@@ -189,7 +206,9 @@ pub(crate) fn read_token(
             OptArg::Required(_) | OptArg::UnreadValue(_) if spec.values_follow => {
                 unsupported |= has_rest || matches!(o.arg, OptArg::UnreadValue(_));
             }
-            OptArg::Optional(_) if spec.values_follow => return Ok(TokenRead::Unknown),
+            OptArg::Optional(_) | OptArg::UnreadOptional(_) if spec.values_follow => {
+                return Ok(TokenRead::Unknown);
+            }
             OptArg::Required(v) | OptArg::UnreadValue(v) => {
                 return Ok(plain(
                     has_rest.then_some((rest_at, v)),
@@ -199,6 +218,14 @@ pub(crate) fn read_token(
             }
             OptArg::Optional(v) => {
                 return Ok(plain(has_rest.then_some((rest_at, v)), None, unsupported));
+            }
+            OptArg::UnreadOptional(v) => {
+                return Ok(TokenRead::Options {
+                    attached: has_rest.then_some((rest_at, v)),
+                    next: None,
+                    unsupported: true,
+                    doubt_next: !has_rest,
+                });
             }
         }
     }
@@ -220,6 +247,13 @@ pub(crate) struct UnitOptions {
     pub(crate) base_dir: Option<usize>,
     /// For `git`: the subcommand's index.
     pub(crate) git_sub: Option<usize>,
+    /// For `git`: the subcommand's row (D-233), if it has one.
+    pub(crate) git_row: Option<&'static GitSubRow>,
+    /// The words that may be the value of a bare `OptArg::UnreadOptional`
+    /// option before them (`git push --recurse-submodules origin`; M1 gate
+    /// round 3, finding 7): read as operands, and in `dev`'s `force_push`
+    /// as perhaps not.
+    pub(crate) doubt_next: Vec<usize>,
 }
 
 impl UnitOptions {
@@ -233,21 +267,52 @@ impl UnitOptions {
     /// written (`sort -o`, `cp -t`, `git diff --output`, `tree -o`), or a
     /// mode that writes the archive (`tar -c`, `tar --delete`).
     pub(crate) fn writes(&self, spec: Option<&ModeledOptions>) -> bool {
-        self.seen.iter().any(|o| {
-            matches!(
-                o.arg,
-                OptArg::Required(OptValue::Write | OptValue::Dest)
-                    | OptArg::Optional(OptValue::Write | OptValue::Dest)
-                    | OptArg::UnreadValue(OptValue::Write | OptValue::Dest)
-            )
-        }) || spec.is_some_and(|s| self.has_any(s.creates))
+        self.seen.iter().any(|o| writes_arg(o.arg)) || spec.is_some_and(|s| self.has_any(s.creates))
+    }
+}
+
+/// Whether an option taking `arg` writes its value.
+fn writes_arg(arg: OptArg) -> bool {
+    matches!(
+        arg,
+        OptArg::Required(OptValue::Write | OptValue::Dest)
+            | OptArg::Optional(OptValue::Write | OptValue::Dest)
+            | OptArg::UnreadValue(OptValue::Write | OptValue::Dest)
+            | OptArg::UnreadOptional(OptValue::Write | OptValue::Dest)
+    )
+}
+
+/// An argv the reader takes in place, with no copy of its word list (§8:
+/// D-233 lists ordinary tools such as `cat`, read on every line).
+pub(crate) trait ArgvBytes {
+    /// The number of words.
+    fn argc(&self) -> usize;
+    /// Word `i`'s bytes (`i < argc()`).
+    fn word(&self, i: usize) -> &[u8];
+}
+
+impl<A: AsRef<[u8]>> ArgvBytes for [A] {
+    fn argc(&self) -> usize {
+        self.len()
+    }
+    fn word(&self, i: usize) -> &[u8] {
+        self[i].as_ref()
+    }
+}
+
+impl ArgvBytes for [crate::policy::model::Word] {
+    fn argc(&self) -> usize {
+        self.len()
+    }
+    fn word(&self, i: usize) -> &[u8] {
+        self[i].literal_bytes()
     }
 }
 
 /// Reads the words `argv[from..to]` under `spec` into `out`.
-fn read_words(
+fn read_words<V: ArgvBytes + ?Sized>(
     spec: &'static ModeledOptions,
-    argv: &[&[u8]],
+    argv: &V,
     from: usize,
     to: usize,
     stop_at_operand: bool,
@@ -259,12 +324,13 @@ fn read_words(
     let mut i = from;
     // an old-style key bundle (`tar cfC - sub x`)
     if spec.key_bundle
-        && let Some(first) = argv.get(from)
+        && from < argv.argc()
+        && let first = argv.word(from)
         && !first.is_empty()
         && !first.starts_with(b"-")
         && from < to
     {
-        budget.charge((first.len() as u64).saturating_mul(spec.opts.len() as u64 + 1))?;
+        budget.charge((first.len() as u64).saturating_mul(spec.len() as u64 + 1))?;
         let mut ok = true;
         if let Ok(s) = std::str::from_utf8(first) {
             for c in s.chars() {
@@ -282,7 +348,7 @@ fn read_words(
                         pending.push_back(v);
                         out.unsupported.get_or_insert(from);
                     }
-                    OptArg::Unread => {
+                    OptArg::Unread | OptArg::UnreadOptional(_) => {
                         out.unsupported.get_or_insert(from);
                     }
                     OptArg::Bool | OptArg::Optional(_) => {}
@@ -304,7 +370,7 @@ fn read_words(
         i += 1;
     }
     while i < to {
-        let tok = argv[i];
+        let tok = argv.word(i);
         out.words[i].1 = Some(spec);
         if let Some(v) = pending.pop_front() {
             budget.charge(1)?;
@@ -352,10 +418,15 @@ fn read_words(
                 attached,
                 next,
                 unsupported,
+                doubt_next,
             } => {
                 out.words[i].0 = WordRead::Options { attached };
                 if unsupported {
                     out.unsupported.get_or_insert(i);
+                }
+                if doubt_next && i + 1 < to {
+                    budget.charge_alloc(std::mem::size_of::<usize>())?;
+                    out.doubt_next.push(i + 1);
                 }
                 if matches!(attached, Some((_, OptValue::BaseDir)))
                     || next == Some(OptValue::BaseDir)
@@ -401,18 +472,18 @@ fn remote_archive(v: &[u8], budget: &mut ComputeBudget) -> Result<bool, Exhauste
 }
 
 /// Reads `argv` (the command word first) under `lists`.
-pub(crate) fn read_unit(
-    argv: &[&[u8]],
+pub(crate) fn read_unit<V: ArgvBytes + ?Sized>(
+    argv: &V,
     lists: Lists,
     budget: &mut ComputeBudget,
 ) -> Result<UnitOptions, Exhausted> {
-    budget.charge(argv.len() as u64 + 1)?;
+    let argc = argv.argc();
+    budget.charge(argc as u64 + 1)?;
     budget.charge_alloc(
-        argv.len()
-            .saturating_mul(std::mem::size_of::<(WordRead, Option<&ModeledOptions>)>()),
+        argc.saturating_mul(std::mem::size_of::<(WordRead, Option<&ModeledOptions>)>()),
     )?;
     let mut out = UnitOptions {
-        words: vec![(WordRead::Unmodeled, None); argv.len()],
+        words: vec![(WordRead::Unmodeled, None); argc],
         ..UnitOptions::default()
     };
     if let Some(first) = out.words.first_mut() {
@@ -420,35 +491,28 @@ pub(crate) fn read_unit(
     }
     let Lists::Tool(spec) = lists else {
         // git: the global options, the subcommand, then its own list
-        let sub = read_words(
-            &GIT_GLOBAL_OPTIONS,
-            argv,
-            1,
-            argv.len(),
-            true,
-            &mut out,
-            budget,
-        )?;
+        let sub = read_words(&GIT_GLOBAL_OPTIONS, argv, 1, argc, true, &mut out, budget)?;
         out.git_sub = sub;
         if let Some(at) = sub {
             out.words[at] = (WordRead::Command, None);
-            budget.charge(argv[at].len() as u64 + 1)?;
             // matched as the program names are (D-231): reading more words
-            // never reads fewer
-            let sub_spec = if argv[at].eq_ignore_ascii_case(b"diff") {
-                Some(&GIT_DIFF_OPTIONS)
-            } else if argv[at].eq_ignore_ascii_case(b"push") {
-                Some(&GIT_PUSH_OPTIONS)
-            } else {
-                None
-            };
-            if let Some(s) = sub_spec {
-                read_words(s, argv, at + 1, argv.len(), false, &mut out, budget)?;
+            // never reads fewer. D-233: every row's list (`GIT_SUB_ROWS`).
+            budget.charge(
+                (argv.word(at).len() as u64 + 1)
+                    .saturating_mul(tools::GIT_SUB_ROWS.len() as u64 + 1),
+            )?;
+            out.git_row = tools::lookup_git_sub(argv.word(at));
+            if let Some(GitSubRow {
+                model: GitSubModel::Options(s) | GitSubModel::TreeReader(s),
+                ..
+            }) = out.git_row
+            {
+                read_words(s, argv, at + 1, argc, false, &mut out, budget)?;
             }
         }
         return Ok(out);
     };
-    read_words(spec, argv, 1, argv.len(), false, &mut out, budget)?;
+    read_words(spec, argv, 1, argc, false, &mut out, budget)?;
     Ok(out)
 }
 
@@ -464,10 +528,8 @@ pub(crate) fn read_words_of(
     let Some(lists) = lists_of(first.literal_bytes(), budget)? else {
         return Ok(None);
     };
-    budget.charge(argv.len() as u64 + 1)?;
-    budget.charge_alloc(argv.len() * std::mem::size_of::<&[u8]>())?;
-    let words: Vec<&[u8]> = argv.iter().map(|w| w.literal_bytes()).collect();
-    read_unit(&words, lists, budget).map(Some)
+    // read in place (no copy of the word list)
+    read_unit(argv, lists, budget).map(Some)
 }
 
 /// The access a value of kind `v` is resolved with (§5): read, written, or
@@ -495,10 +557,8 @@ pub(crate) fn read_strings(
     let Some(lists) = lists_of(first.as_bytes(), budget)? else {
         return Ok(None);
     };
-    budget.charge(argv.len() as u64 + 1)?;
-    budget.charge_alloc(argv.len().saturating_mul(std::mem::size_of::<&[u8]>()))?;
-    let words: Vec<&[u8]> = argv.iter().map(|s| s.as_bytes()).collect();
-    Ok(Some((read_unit(&words, lists, budget)?, lists)))
+    // read in place (no copy of the word list)
+    Ok(Some((read_unit(argv, lists, budget)?, lists)))
 }
 
 /// Whether git's word `w` is `--output` (or an abbreviation of it from
@@ -518,6 +578,17 @@ pub(crate) fn writes_by_options(
     argv: &[String],
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
+    // a list with no writing option and nothing it creates never writes:
+    // no reading (and no allocation) needed
+    let Some(first) = argv.first() else {
+        return Ok(false);
+    };
+    if let Some(Lists::Tool(spec)) = lists_of(first.as_bytes(), budget)? {
+        budget.charge(spec.len() as u64 + spec.creates.len() as u64 + 1)?;
+        if spec.creates.is_empty() && !spec.all().any(|o| writes_arg(o.arg)) {
+            return Ok(false);
+        }
+    }
     let Some((read, lists)) = read_strings(argv, budget)? else {
         return Ok(false);
     };

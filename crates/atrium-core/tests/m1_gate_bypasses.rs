@@ -1106,7 +1106,10 @@ fn r1_f4_writer_flag_value_to_device_is_disk_wipe() {
 }
 
 /// An ordinary `--output=` value is no device: `patch` is an unknown tool,
-/// never Clear for Home's list (§4), so Home asks and FullAccess allows.
+/// never Clear for Home's list (§4), so Home asks. M1 gate round 3, Neon
+/// finding 1 (M1-62): `patch` writes the files its patch names, so the
+/// call is Unread (`DerivedDestinations`) and FullAccess asks too, never
+/// remembered (Allow before).
 #[test]
 fn r1_f4_writer_flag_value_to_ordinary_file_is_unchanged() {
     let (t, p) = b2_world();
@@ -1114,7 +1117,7 @@ fn r1_f4_writer_flag_value_to_ordinary_file_is_unchanged() {
     let mut r = Report::default();
     let line = "patch --output=out.c a.patch";
     r.cmd(&t, &p, &home(), line, Want::Ask);
-    r.cmd(&t, &p, &full_access(), line, Want::Allow);
+    r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     r.finish();
 }
 
@@ -4349,8 +4352,12 @@ fn r21_f3_a_split_value_reads_its_tilde_after_brace_expansion() {
 ///   rule that ends at a code runner (`sed`, §3) invalid, so it covers
 ///   nothing (the review's "Allow under a `sed` prefix rule" is not the
 ///   contract's verdict).
-/// - `ls -I'x' + 31×'a/' + '~/../../.ssh/id_rsa'` (the `~` 64 bytes into the
-///   cluster): Clear read-only, Allow in every setting.
+/// - `ls --ignore='x' + 27×'a/' + '~/../../.ssh/id_rsa'` (the `~` 64 bytes
+///   into the word): Clear read-only, Allow in every setting. D-233 (M1-62):
+///   this row was `ls -I'x' + 31×'a/' + …`, but `-I` takes a value in GNU
+///   `ls` and none in BSD `ls`, so it is not on `ls`'s closed list (the long
+///   `--ignore=` is, matched whole): `-I` makes the call Unread and `dev`'s
+///   literal `~` reading stays (D-213).
 #[test]
 fn r21_f4_a_line_read_in_full_takes_no_literal_tilde_from_dev() {
     let (t, p) = r18_world();
@@ -4367,7 +4374,7 @@ fn r21_f4_a_line_read_in_full_takes_no_literal_tilde_from_dev() {
         r.cmd(&t, &p, &home_any(), line, Want::Allow);
         r.cmd(&t, &p, &full_access(), line, Want::Allow);
     }
-    let ls = format!("ls -I'x{}~/../../.ssh/id_rsa'", "a/".repeat(31));
+    let ls = format!("ls --ignore='x{}~/../../.ssh/id_rsa'", "a/".repeat(27));
     for s in [home(), home_prefix(&["ls"]), home_any(), full_access()] {
         r.cmd(&t, &p, &s, &ls, Want::Allow);
     }

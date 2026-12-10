@@ -220,11 +220,24 @@ fn home_readonly_forbidden_flags_and_only_never_emit_unread() {
             e.unread
         );
     }
-    // The other forbidden flags remove Home eligibility only (never Unread).
+    // D-233 (M1-62): `date` and `file` have closed lists, and their
+    // forbidden flags are not on them (`-s` sets the clock, `--file` and
+    // `-f` read a list, `-C` writes a magic file): Unread now.
     for cmd in [
         &["date", "-s", "now"][..],
         &["date", "--file=/tmp/x"][..],
         &["file", "-Cf", "list"][..],
+    ] {
+        let e = classify(cmd);
+        assert!(!e.home_readonly_eligible, "{cmd:?}");
+        assert!(
+            matches!(e.unread.as_slice(), [UnreadReason::UnknownFlag { .. }]),
+            "{cmd:?}: {:?}",
+            e.unread
+        );
+    }
+    // The other forbidden flags remove Home eligibility only (never Unread).
+    for cmd in [
         &["git", "log", "--output=out.txt"][..],
         &["git", "branch", "new-branch"][..], // violates `only`
     ] {
@@ -845,7 +858,9 @@ fn conditional_runner_git_triggers_and_subcommands() {
         assert!(e.writes, "{trig_cmd:?}");
     }
 
-    // Near misses (non-trigger subargs or flags after `--`).
+    // Near misses (non-trigger subargs or flags after `--`). D-233
+    // (M1-62): `bisect`, `submodule` and `rebase` have no row, so they are
+    // `OutsideToolModel`, never a code-runner trigger.
     for safe_cmd in [
         &["git", "bisect", "start"][..],
         &["git", "submodule", "status"][..],
@@ -853,8 +868,19 @@ fn conditional_runner_git_triggers_and_subcommands() {
         &["git", "diff", "--", "--ext-diff"][..],
     ] {
         let e = classify(safe_cmd);
-        assert!(e.unread.is_empty(), "unexpected Unread on {safe_cmd:?}");
+        assert!(
+            e.unread
+                .iter()
+                .all(|r| matches!(r, UnreadReason::OutsideToolModel { .. })),
+            "unexpected Unread on {safe_cmd:?}: {:?}",
+            e.unread
+        );
     }
+    assert!(
+        classify(&["git", "diff", "--", "--ext-diff"])
+            .unread
+            .is_empty()
+    );
 
     // DerivedDestinationWriter subcommands (`git clone`, `git checkout`).
     for ddw in [
@@ -1089,9 +1115,10 @@ fn outside_model_unknown_by_design_and_cd() {
 
     // UNKNOWN_BY_DESIGN: unknown-tool treatment (every word Path/ReadWrite, writes = true,
     // not Home-eligible, no Unread).
+    // (`patch` writes the files its patch names: `DerivedDestinations`, M1
+    // gate round 3, Neon finding 1; checked below)
     for unk in [
         &["rm", "-rf", "build"][..],
-        &["patch", "-p1"][..],
         &["curl", "https://example.com"][..],
         &["diff", "a", "b"][..],
         &["ln", "-s", "~/.ssh/id_rsa", "link"][..],
@@ -1110,6 +1137,17 @@ fn outside_model_unknown_by_design_and_cd() {
             );
         }
     }
+    let patch = classify(&["patch", "-p1"]);
+    assert_eq!(patch.tool_name, None);
+    assert!(patch.writes);
+    assert_eq!(
+        patch.unread,
+        vec![UnreadReason::DerivedDestinations {
+            tool: "patch".into()
+        }]
+    );
+    assert_eq!(patch.roles[1], OperandRole::Path);
+    assert_eq!(patch.operand_access[1], AccessMode::ReadWrite);
 
     // `cd`: cwd tracker handoff to P2 via `cd_target_operand`.
     let cd_ok = classify(&["cd", "proj"]);
@@ -1534,8 +1572,12 @@ fn d156_git_trigger_detection_never_consumes_option_values() {
         &["git", "push", "-u", "origin", "main"][..],
     ] {
         let e = classify(sub_safe);
+        // D-233 (M1-62): `rebase`, `difftool` and `mergetool` have no row
+        // (`OutsideToolModel`); none of these is a code-runner trigger
         assert!(
-            e.unread.is_empty(),
+            e.unread
+                .iter()
+                .all(|r| matches!(r, UnreadReason::OutsideToolModel { .. })),
             "unexpected trigger on {sub_safe:?}: {:?}",
             e.unread
         );
