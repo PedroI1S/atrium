@@ -5102,6 +5102,238 @@ fn fmt_derived_trigger(trigger: DerivedDestinationTrigger) -> String {
     }
 }
 
+fn fmt_opt_value(v: OptValue) -> &'static str {
+    match v {
+        OptValue::Text => "Text",
+        OptValue::Read => "Read path",
+        OptValue::Write => "Write path",
+        OptValue::ReadWrite => "ReadWrite path",
+        OptValue::Dest => "Dest folder",
+        OptValue::BaseDir => "BaseDir (Unread)",
+    }
+}
+
+fn fmt_opt_arg(a: OptArg) -> String {
+    match a {
+        OptArg::Bool => "flag".to_string(),
+        OptArg::Required(v) => format!("value: {}", fmt_opt_value(v)),
+        OptArg::Optional(v) => format!(
+            "optional value, attached or after `=` only: {}",
+            fmt_opt_value(v)
+        ),
+        OptArg::Unread => "listed, makes the unit Unread".to_string(),
+        OptArg::UnreadValue(v) => format!("value: {}; makes the unit Unread", fmt_opt_value(v)),
+        OptArg::UnreadOptional(v) => format!(
+            "optional value ({}): with a value the unit is Unread; bare, the next word may be its value",
+            fmt_opt_value(v)
+        ),
+    }
+}
+
+fn fmt_opt_name(o: &ModeledOpt) -> (String, String) {
+    (
+        o.short.map_or_else(|| "—".into(), |c| format!("`-{c}`")),
+        o.long.map_or_else(|| "—".into(), |l| format!("`--{l}`")),
+    )
+}
+
+fn fmt_derived_by_options(d: DerivedByOptions) -> String {
+    match d {
+        DerivedByOptions::Never => "—".to_string(),
+        DerivedByOptions::Always => "always".to_string(),
+        DerivedByOptions::UnlessAny(fs) => format!(
+            "unless {}",
+            fs.iter()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// One closed option list: its reading rules, then one line per option.
+fn write_option_list(out: &mut String, heading: &str, spec: &ModeledOptions) {
+    let _ = writeln!(out, "\n### {heading} ({} listed options)\n", spec.len());
+    let mut rules = vec![
+        if spec.clusters {
+            "short options cluster"
+        } else {
+            "no clusters"
+        },
+        if spec.long_prefixes && spec.prefixes_in_more_only {
+            "long names whole, except the diff options (prefixes, as git takes them)"
+        } else if spec.long_prefixes {
+            "long names by unique prefix (as git takes them)"
+        } else {
+            "long names whole"
+        },
+    ];
+    if spec.key_bundle {
+        rules.push("old-style key bundle");
+    }
+    if spec.values_follow {
+        rules.push("each value letter takes the next word");
+    }
+    let _ = write!(out, "Reading: {}.", rules.join("; "));
+    if !spec.creates.is_empty() {
+        let _ = write!(
+            out,
+            " Writes its archive with: {}.",
+            spec.creates
+                .iter()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if spec.derived != DerivedByOptions::Never {
+        let _ = write!(
+            out,
+            " `DerivedDestinations`: {}.",
+            fmt_derived_by_options(spec.derived)
+        );
+    }
+    out.push_str(" Any other option is Unread.\n\n");
+    out.push_str("| Short | Long | Takes |\n");
+    out.push_str("|---|---|---|\n");
+    for o in spec.all() {
+        let (short, long) = fmt_opt_name(o);
+        let _ = writeln!(out, "| {short} | {long} | {} |", fmt_opt_arg(o.arg));
+    }
+}
+
+/// D-230, D-231 and D-233: every closed option list, `git`'s subcommand
+/// rows and `find`'s primaries.
+fn write_closed_lists(out: &mut String) {
+    out.push_str("\n## 7. Closed option lists (D-230, D-231, D-233)\n\n");
+    out.push_str(
+        "Every program row has a closed list of portable, inert options (D-231): an option \
+         that is not listed (or that a list marks Unread) makes its unit `Unread`, a \
+         non-rememberable Ask in every setting (D-223). P3, P2 and `dev` read the same lists \
+         (`v4/tools/options.rs`). The `Search`, `Wrapper` and `NestedShell` rows keep their \
+         flag tables (below); a `CodeRunner` is always `Unread`.\n",
+    );
+    for spec in MODELED_OPTIONS {
+        let heading = spec
+            .names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        write_option_list(out, &heading, spec);
+    }
+
+    out.push_str("\n### `git`\n\n");
+    out.push_str(
+        "**A `git` subcommand without a row below is Unread (`OutsideToolModel`).** The \
+         global options come first; the subcommand is the first operand after them, matched \
+         ASCII-case-insensitively. A `Derived` subcommand is `Unread(DerivedDestinations)`; a \
+         `TreeReader` reads its operands (or the cwd) recursively, following links at the root.\n\n",
+    );
+    out.push_str("| Subcommand | Model | Option list |\n");
+    out.push_str("|---|---|---|\n");
+    let mut lists: Vec<(&'static str, &'static ModeledOptions)> = Vec::new();
+    for row in GIT_SUB_ROWS {
+        let (model, spec) = match row.model {
+            GitSubModel::Options(s) => ("options", Some(s)),
+            GitSubModel::TreeReader(s) => ("tree reader", Some(s)),
+            GitSubModel::Derived => ("`Unread(DerivedDestinations)`", None),
+        };
+        let list = match spec {
+            Some(s) => match lists.iter().find(|(_, l)| std::ptr::eq(*l, s)) {
+                Some((first, _)) => format!("`git {first}`'s"),
+                None => {
+                    lists.push((row.name, s));
+                    format!("`git {}` below", row.name)
+                }
+            },
+            None => "—".to_string(),
+        };
+        let _ = writeln!(out, "| `{}` | {model} | {list} |", row.name);
+    }
+    write_option_list(out, "`git` global options", &GIT_GLOBAL_OPTIONS);
+    for (name, spec) in lists {
+        write_option_list(out, &format!("`git {name}`"), spec);
+    }
+
+    out.push_str("\n### `find` primaries\n\n");
+    out.push_str(
+        "Every word after the roots is a listed primary, the value of one, or an operator; \
+         any other word is Unread (`-H`, `-L` and `-follow` follow links). `-exec`, \
+         `-execdir`, `-ok` and `-okdir` stay `ConditionalRunner` triggers.\n\n",
+    );
+    out.push_str("| Primary | Takes |\n");
+    out.push_str("|---|---|\n");
+    for (p, arg) in FIND_PRIMARIES {
+        let takes = match arg {
+            FindArg::None => "nothing",
+            FindArg::Text => "a value: Text",
+            FindArg::Read => "a value: Read path",
+        };
+        let _ = writeln!(out, "| `{p}` | {takes} |");
+    }
+}
+
+/// D-233: every way a command becomes `Unread(DerivedDestinations)`.
+fn write_derived_destinations(out: &mut String) {
+    out.push_str("\n## 8. `DerivedDestinations` (D-233; M1 gate round 3, findings 1, 2 and 6)\n\n");
+    out.push_str(
+        "A command that writes files whose names come from data (a patch, a URL, an archive) \
+         is `Unread(DerivedDestinations)`: a non-rememberable Ask in every setting. HardDeny \
+         checks on its explicit operands and values still run.\n\n",
+    );
+    out.push_str("| Command | When |\n");
+    out.push_str("|---|---|\n");
+    // `git` subcommands already listed by a `TOOLS` row
+    let mut git_listed: Vec<&'static str> = Vec::new();
+    for t in TOOLS {
+        if let ToolRowKind::DerivedDestinationWriter(r) = t.kind {
+            let _ = writeln!(out, "| `{}` | {} |", t.name, fmt_derived_trigger(r.trigger));
+        }
+        for s in t.subcommands() {
+            if let SubcommandKind::DerivedDestinationWriter(r) = s.kind {
+                if t.name == "git" {
+                    git_listed.push(s.name);
+                }
+                let _ = writeln!(
+                    out,
+                    "| `{} {}` | {} |",
+                    t.name,
+                    s.name,
+                    fmt_derived_trigger(r.trigger)
+                );
+            }
+        }
+    }
+    for spec in MODELED_OPTIONS {
+        if spec.derived != DerivedByOptions::Never {
+            let _ = writeln!(
+                out,
+                "| `{}` | {} |",
+                spec.names.join("` / `"),
+                fmt_derived_by_options(spec.derived)
+            );
+        }
+    }
+    out.push_str(
+        "| `curl` | `-O`/`--remote-name` (listed Unread), or an `-o`/`--output` value holding `#` (a URL-glob template) without `-g`/`--globoff` |\n",
+    );
+    for row in GIT_SUB_ROWS {
+        if row.model == GitSubModel::Derived && !git_listed.contains(&row.name) {
+            let _ = writeln!(out, "| `git {}` | always |", row.name);
+        }
+    }
+    out.push_str(
+        "\n`cp`/`install` into a folder and `ln -s` are not `DerivedDestinations` when the name \
+         can be read: P2 and `dev` resolve each `<folder>/<basename(source)>` as a Write \
+         (`cp`, `install`), and each relative `ln -s` target against the link's folder. The \
+         folder is the `-t` value, else the last operand when there are more than two \
+         operands, it ends in `/`, or it is (or may be) a folder. A glob in the folder or a \
+         source, or a source without a base name, makes the unit `Unread(DerivedDestinations)`; \
+         `ln -r`/`--relative` is listed Unread.\n",
+    );
+}
+
 fn write_flag_table(out: &mut String, heading: &str, flags: &[FlagSpec]) {
     let _ = writeln!(out, "\n### `{heading}` ({} listed flags)\n", flags.len());
     out.push_str("| Short | Long | Kind | Effects |\n");
@@ -5145,10 +5377,14 @@ pub(crate) fn render_markdown() -> String {
          - **`CodeRunner`:** always `Unread`, naming its inline-code location or pinned program (`Unread (program)`, \
            §11 item 8), with `code_runner_no_pin` per §7 / §11 item 4.\n\
          - **`ConditionalRunner`:** unknown-tool treatment unless a listed trigger fires (`find`, `git`, `sed`), \
-           making the unit `Unread` (or pinnable `Unread (program)` for `sed -f`/`--file`). No flag arities or operand roles.\n\
+           making the unit `Unread` (or pinnable `Unread (program)` for `sed -f`/`--file`). Under D-233 `find` and `git` \
+           also have closed lists (§7): an unlisted primary, option or `git` subcommand is `Unread`.\n\
          - **`DerivedDestinationWriter`:** `cp` (`-R`/`-r`/`-a`), `mv`, `rsync`, `tar` (`-x`), `unzip`, `git clone`, \
            `git checkout`. When triggered, the writer itself is `Unread(DerivedDestinations)` (§11 item 10) while every \
-           word stays a candidate `Path` (`ReadWrite`). Without a trigger, the unit receives unknown-tool treatment.\n\
+           word stays a candidate `Path` (`ReadWrite`). Without a trigger, the unit receives unknown-tool treatment. \
+           D-233 adds `patch`, `wget`, `curl -O`, `git apply`/`am`/`restore`/`switch`/`worktree` (§8).\n\
+         - **Closed option lists (D-230, D-231, D-233):** every program row's options are listed (§7); anything \
+           else makes the unit `Unread`.\n\
          - **Every other tool** (including **Unknown tools by design** below) is an **unknown tool** (§4): every word \
            is a candidate `Path` (`ReadWrite`) for hard-deny, store, and self-protection checks, the unit is a possible \
            writer (§5), and it is never Home-eligible.\n\
@@ -5412,7 +5648,11 @@ pub(crate) fn render_markdown() -> String {
         }
     }
 
-    // 7. Detailed flag tables (Search, Wrapper, NestedShell only)
+    // 7. Closed option lists; 8. DerivedDestinations (D-233)
+    write_closed_lists(&mut out);
+    write_derived_destinations(&mut out);
+
+    // Detailed flag tables (Search, Wrapper, NestedShell only)
     out.push_str("\n## Detailed flag tables\n");
     write_flag_table(&mut out, "rg", RG_FLAGS);
     write_flag_table(

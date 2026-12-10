@@ -585,7 +585,12 @@ Each of these is a non-rememberable Ask in every setting, unless a HardDeny appl
 
 ## Not done / for the driver
 
-- **Contract doc gap.** `docs/contracts/m1-policy-rev4-tools.md` is rendered from `TOOLS`, `GIT_SUBCOMMANDS` and `UNKNOWN_BY_DESIGN`, which are unchanged. The new closed lists (`MODELED_OPTIONS` additions, `GIT_SUB_ROWS`, `FIND_PRIMARIES`) are not rendered. A doc update or renderer change is needed (not an owned path).
+- **Contract doc (done in round 1b).** The renderer (`tools.rs::render_markdown`) now adds two sections to `docs/contracts/m1-policy-rev4-tools.md`, the generated annex to §6:
+  - §7, "Closed option lists". It gives every `MODELED_OPTIONS` list, with its reading rules and one line per option. Then come the `git` subcommand table, with the rule "a `git` subcommand without a row is Unread (`OutsideToolModel`)", the global options, each subcommand's list, and `FIND_PRIMARIES`.
+  - §8, "`DerivedDestinations`". It lists every derived row: `TOOLS` writers, `patch`, `wget`, `curl`, `git apply`/`am`/`restore`/`switch`/`checkout`/`worktree`/`clone`, and the `cp`/`ln` name rule.
+  - The intro bullets mention both sections.
+  - `tool_table_markdown_matches_doc` stays green after regenerating (`UPDATE_TOOL_TABLE=1`).
+  - `m1-policy-rev4.md` itself is hand-written and has no generated table, so it is unchanged.
 - **Outside the line.** Hooks, pager, editor, diff and textconv drivers, credential helpers and `core.fsmonitor` all come from git config or the repository, not from the command line. `git commit` runs hooks, and `git log`/`diff` may use a configured pager or driver. The policy reads the line only, so this is unchanged by D-233.
 - **Conservative `cp` scan.** The existing P3 D-156 scan treats `a`/`r`/`R` inside `cp -t<dir>` as cluster letters, so it may over-ask. This predates M1-62 and is left alone.
 - `command.rs::derived_names` resolves each derived name through `resolve_literal_impl` and `push_checked`. Each one costs as an operand does.
