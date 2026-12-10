@@ -1,6 +1,6 @@
 # Pedro: o que falta para o gate do M1
 
-> **Estado (2026-12-10, orquestrador do rodrigo):** este documento só fica final depois que a M1-64 for mesclada e a revisão de segurança do gate (rodada 4) aprovar. Enquanto isso, a seção 1 já pode ser lida e os comandos da seção 2 já valem.
+> **Estado (2026-12-10, orquestrador do rodrigo): final.** O retrabalho do gate está todo no `dev` (`3717566`). A revisão de segurança da rodada 4 (`reviews/M1-gate-r4-sol.md`) **aprovou com condições, sem nenhum achado novo**. A revisão de arquitetura da rodada 3 (Astra) também aprovou com condições. As condições que sobram são todas suas e estão abaixo.
 
 O gate do M1 precisa de três coisas que só você pode fazer:
 - as rodadas no macOS (seção 2);
@@ -15,8 +15,8 @@ Tudo o que dava para fazer no Linux está feito: verificação completa, revisõ
 |---|---|---|---|
 | 1 (2026-12-02) | condições | reprovou | M1-52 a M1-58 |
 | 2 (`4d4783f`) | aprovou com condições | Neon reprovou: 4 bloqueadores | M1-59, M1-60, M1-61 (D-229), todas mescladas |
-| 3 (`e4df8b6`) | aprovou com condições, sem achados novos | Neon reprovou: 4 bloqueadores, 4 majors | M1-62 e M1-63 mescladas, M1-64 em andamento (D-233) |
-| 4 | (só se a arquitetura mudar) | pendente, Codex Sol (D-235: o agy está sem cota até cerca de 14/12) | — |
+| 3 (`e4df8b6`) | aprovou com condições, sem achados novos | Neon reprovou: 4 bloqueadores, 4 majors | M1-62, M1-63 e M1-64, todas mescladas (D-233) |
+| 4 (`3717566`) | (a arquitetura não mudou, então vale a rodada 3) | **Codex Sol aprovou com condições, sem achados novos** (D-235: o agy está sem cota até cerca de 14/12) | — |
 
 **Por que tantas rodadas:** cada rodada de segurança achou ferramentas ou opções cujos efeitos em arquivos ninguém tinha modelado. As decisões D-230, D-231 e D-233 fecham essa classe de vez. Toda ferramenta conhecida e todo subcomando do `git` passam a ter uma lista fechada de opções portáveis e inertes, e qualquer outra coisa pede confirmação.
 
@@ -50,7 +50,7 @@ pnpm --dir app build
 cargo run --profile perf -p atrium-daemon --example perf
 ```
 
-No Linux, a última verificação deu 1564 testes Rust e 384 vitest, sem falhas. Os testes com `#[ignore = "M2S1-xx"]` são do contrato do M2 e ficam ignorados.
+No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem falhas. Os testes com `#[ignore = "M2S1-xx"]` são do contrato do M2 e ficam ignorados.
 
 **Roteiro com os provedores reais** (`docs/demos/M1-demo.md`, com dados de teste isolados), no Claude Code e no Codex:
 - streaming, Allow once, Deny, perguntas onde houver, stop/end/resume, recuperação do daemon, export e probes de provedor;
@@ -67,7 +67,7 @@ No Linux, a última verificação deu 1564 testes Rust e 384 vitest, sem falhas.
 
 ## 3. Decisões para confirmar
 
-As decisões D-218 a D-225 são do rodrigo. A partir da D-226, o orquestrador decidiu por ele (D-226), sempre registrando o motivo. Todas mudam padrões de segurança, então são suas para confirmar ou derrubar. O texto completo está em `docs/agents/decisions.md`.
+As decisões D-218 a D-225 são do rodrigo, e vão até a D-239. A partir da D-226, o orquestrador decidiu por ele (D-226), sempre registrando o motivo. Todas mudam padrões de segurança, então são suas para confirmar ou derrubar. O texto completo está em `docs/agents/decisions.md`.
 
 | Decisão | O que muda |
 |---|---|
@@ -80,6 +80,7 @@ As decisões D-218 a D-225 são do rodrigo. A partir da D-226, o orquestrador de
 | D-232 | MCP: um valor só deixa de ser "caminho" pelos limites do kernel, medidos no valor normalizado. Risco aceito: sistemas de arquivos com nomes acima de 255 caracteres |
 | D-234, D-237 | Linux: as pastas de unidades do systemd do usuário são protegidas inteiras, sem listagem, e o que a descoberta usa também fica protegido. Custo: agentes não escrevem unidades do systemd do usuário. Risco aceito: sistemas de arquivos Linux que não diferenciam maiúsculas de minúsculas |
 | D-236 | MCP: `file:` é checado, `http(s)`/`ws(s)` não, e qualquer outro esquema de URI pede confirmação |
+| D-239 | Também ficam protegidos o primeiro trecho que falta de um caminho de unidade e os links de configuração do próprio `atriumd` em toda pasta de unidades. Links para unidades de outros serviços ficam fora |
 | D-238 | Efeitos implícitos de programas sem linha na tabela ficam fora da promessa, exceto quem controla o gerenciador de serviços (`systemctl`, `launchctl`, `dbus-*`…), que sempre pede confirmação |
 
 ## 4. Assinatura
