@@ -75,6 +75,7 @@ Each part of a call (a unit, a path, a filter) gets one outcome. The call's outc
 - **Other processes:** see "Time" below.
 - **Hard links inside recursive roots,** beyond `dev`'s bounded walk (§5).
 - **Inherited file descriptors** other than 0, 1 and 2. They are outside the model anyway (§3).
+- **Programs without a §6 row (D-238):** their effects on paths they don't name in argv or redirects, such as a package manager writing its config, are outside the promise. For such a program, the hard-deny promise covers the paths it names. The service-manager controls (`systemctl`, `systemd-run`, `busctl`, `dbus-send`, `gdbus`, `qdbus`, `launchctl`, `dbus-*`) are the exception: they are Unread (program), because they load `atriumd`'s configuration.
 
 **Time.** Classification reads the filesystem with non-atomic observations. Changes made by other processes after any observation, including during the check, are outside the promise. Approved calls are re-evaluated at `redeem` (as `m1.md` §9 says). Automatic Allows are not. Changes made by **the same call** are inside the promise (§5, "Effects within one call").
 

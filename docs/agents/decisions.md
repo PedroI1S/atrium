@@ -1652,3 +1652,17 @@ The new findings are the same class as before: a tool or subcommand whose file e
   - There is no ownership exception and no gap.
   - Only if the blocker can't be identified is the gap raised.
 - **Pedro confirms D-237** at the M1 gate, with D-218 to D-236.
+
+## D-238 — 2026-12-09 — orchestrator (under D-226): unknown programs' implicit effects are outside the promise; service-manager controls are Unread; links on a unit path are protected
+**Decided by the orchestrator under D-226**, after Codex's M1-64 round 5 review (`reviews/M1-64-gate-r3-daemon-adapters-round5.md`: 2 majors).
+- **The contract makes explicit what §2 and line 23 already imply.** A program with no §6 row may get Allow under FullAccess or Any when its argv is Clear. Its effects on paths it doesn't name in argv are outside the promise, like the user's shell and repository configuration. The hard-deny promise for such a program covers the paths in its argv and redirects.
+  - Asking for every unknown program would make FullAccess useless, as §1 measured.
+  - Reviews don't count implicit effects of unknown programs as findings, with one exception (next point).
+  - Added to `m1-policy-rev4.md` §2 "Assumptions".
+- **Exception, for `atrium-self`:** the service manager is what loads `atriumd`'s configuration, so the programs that control it are **Unread (program)**. That is a non-rememberable Ask in every setting, and a rule naming the program covers it (D-224). The list:
+  - `systemctl`, `systemd-run`, `busctl`, `dbus-send`, `gdbus`, `qdbus`;
+  - `launchctl`, and `dbus-*` by prefix.
+
+  It goes in the explicit outside-model table, folded by name.
+- **Links on a unit path:** every symbolic link met while resolving a protected unit path is itself protected as an exact `atrium-self` path. That covers each ancestor link and each link in a target chain, so a gated `rm`, `mv`, `ln -sf` or write on it is HardDeny. It closes the ancestor-link redirect.
+- Pedro confirms D-238 at the M1 gate, with D-218 to D-237.
