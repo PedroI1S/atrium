@@ -67,7 +67,7 @@ No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem 
 
 ## 3. Decisões para confirmar
 
-As decisões D-218 a D-225 são do rodrigo, e vão até a D-239. A partir da D-226, o orquestrador decidiu por ele (D-226), sempre registrando o motivo. Todas mudam padrões de segurança, então são suas para confirmar ou derrubar. O texto completo está em `docs/agents/decisions.md`.
+A tabela vai da D-218 à D-239. As decisões D-218 a D-225 são do rodrigo. A partir da D-226, o orquestrador decidiu por ele (D-226), sempre registrando o motivo. Todas mudam padrões de segurança, então são suas para confirmar ou derrubar. O texto completo está em `docs/agents/decisions.md`.
 
 | Decisão | O que muda |
 |---|---|
@@ -80,8 +80,8 @@ As decisões D-218 a D-225 são do rodrigo, e vão até a D-239. A partir da D-2
 | D-232 | MCP: um valor só deixa de ser "caminho" pelos limites do kernel, medidos no valor normalizado. Risco aceito: sistemas de arquivos com nomes acima de 255 caracteres |
 | D-234, D-237 | Linux: as pastas de unidades do systemd do usuário são protegidas inteiras, sem listagem, e o que a descoberta usa também fica protegido. Custo: agentes não escrevem unidades do systemd do usuário. Risco aceito: sistemas de arquivos Linux que não diferenciam maiúsculas de minúsculas |
 | D-236 | MCP: `file:` é checado, `http(s)`/`ws(s)` não, e qualquer outro esquema de URI pede confirmação |
-| D-239 | Também ficam protegidos o primeiro trecho que falta de um caminho de unidade e os links de configuração do próprio `atriumd` em toda pasta de unidades. Links para unidades de outros serviços ficam fora |
 | D-238 | Efeitos implícitos de programas sem linha na tabela ficam fora da promessa, exceto quem controla o gerenciador de serviços (`systemctl`, `launchctl`, `dbus-*`…), que sempre pede confirmação |
+| D-239 | Também ficam protegidos o primeiro trecho que falta de um caminho de unidade e os links de configuração do próprio `atriumd` em toda pasta de unidades. Links para unidades de outros serviços ficam fora |
 
 ## 4. Assinatura
 
