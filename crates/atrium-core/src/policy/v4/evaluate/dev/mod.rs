@@ -572,6 +572,39 @@ pub(super) fn check_path_strings(
         .copied()
         .filter(|s| !spent(m, s.len()) && deny::path_like(s))
         .collect();
+    check_picked_paths(&picked, kind, protected, m, out)
+}
+
+/// [`check_path_strings`] for values the caller already read as paths, so
+/// `path_like`'s whitespace rule doesn't drop them: the paths an MCP call's
+/// `file:` URIs name, and its `$HOME`, `${HOME}` and `~/` values with a
+/// space, expanded (M1 gate round 3, finding 4). An empty value, or one
+/// with a NUL, names no file.
+pub(super) fn check_path_values(
+    values: &[&str],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    if m.is_exhausted() {
+        return Err(exhausted(m));
+    }
+    let picked: Vec<&str> = values
+        .iter()
+        .copied()
+        .filter(|s| !spent(m, s.len()) && !s.is_empty() && !s.contains('\0'))
+        .collect();
+    check_picked_paths(&picked, kind, protected, m, out)
+}
+
+fn check_picked_paths(
+    picked: &[&str],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
     if picked.is_empty() {
         return finish(m);
     }
@@ -586,7 +619,7 @@ pub(super) fn check_path_strings(
         search: None,
         hooks: &hooks,
     };
-    let a = deny::analyze_path_strings(&picked, kind, &cwd, &home, m);
+    let a = deny::analyze_path_strings(picked, kind, &cwd, &home, m);
     let ids = deny::hard_deny(&facts, &a, &s, m);
     record(ids, out, m)?;
     finish(m)
