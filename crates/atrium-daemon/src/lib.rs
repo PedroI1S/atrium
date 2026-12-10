@@ -966,22 +966,42 @@ const CONFIG_FOLDER_MAX_ENTRIES: usize = 1024;
 /// established (an unreadable or oversized folder, a target the gate's
 /// resolver can't establish): the caller fails closed with the gap.
 fn config_link_targets(folder: &Path, found: &mut Vec<PathBuf>) -> bool {
+    // Nothing to read in a path that isn't a folder (the bus socket among the
+    // runtime paths) or doesn't exist; a folder that can't be inspected is
+    // a failure.
+    match std::fs::metadata(folder) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
     let mut complete = true;
     // `false` when a link's target can't be established.
     let add = |entry: &Path, found: &mut Vec<PathBuf>| -> bool {
-        let is_link = std::fs::symlink_metadata(entry)
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false);
+        // Only NotFound is an acceptable absence; any other failure to
+        // inspect the entry (EACCES, ...) can't be told from a link.
+        let is_link = match std::fs::symlink_metadata(entry) {
+            Ok(meta) => meta.file_type().is_symlink(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return false,
+        };
         if !is_link {
             return true;
         }
         found.extend(atrium_core::policy::unit_path_links(entry));
+        // The first component missing on the way to the target, as for
+        // the unit paths themselves (D-239).
+        let missing = atrium_core::policy::first_missing_component(entry);
+        let covered = missing.is_some();
+        found.extend(missing);
         match atrium_core::policy::resolve_protected_prefix(entry) {
             Some(target) => {
                 found.push(target);
                 true
             }
-            None => false,
+            // The resolver can't go past a missing folder, but the missing
+            // component is a prefix of the target: protected whole.
+            None => covered,
         }
     };
     complete &= add(&folder.join("atriumd.service"), found);
@@ -1186,7 +1206,6 @@ impl Daemon {
         );
         // A folder the gate's resolver couldn't establish fails closed too.
         unit_discovery_failed |= unresolved;
-
         let adapters = options
             .adapters
             .iter()

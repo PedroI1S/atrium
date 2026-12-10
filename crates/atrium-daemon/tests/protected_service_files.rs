@@ -1158,6 +1158,75 @@ async fn atriumd_config_links_in_any_unit_folder_are_protected_with_their_target
     rig.stop(true).await;
 }
 
+/// M1-64 round 8 (Codex round 7 finding 1): a config link whose target has a
+/// missing component (`proj/new` here) protects that component too, so
+/// `ln -s /alternate proj/new` and a later write under it are HardDeny.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_missing_component_on_a_config_links_target_cannot_be_created() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let root = rig.folder.path().to_owned();
+    std::fs::create_dir_all(root.join("alternate")).expect("alternate");
+    let units = root.join("manager-only/units");
+    std::fs::create_dir_all(units.join("atriumd.service.d")).expect("drop-ins");
+    std::os::unix::fs::symlink(
+        home.join("proj/new/override.conf"),
+        units.join("atriumd.service.d/override.conf"),
+    )
+    .expect("dangling link");
+    let answer = format!("{}\n", units.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let new = text(&home.join("proj/new"));
+    let alternate = text(&root.join("alternate"));
+    let checks = vec![
+        shell(&format!("ln -s {alternate} {new}")),
+        shell(&format!("mkdir {new}")),
+        file_tool("Write", &text(&home.join("proj/new/override.conf"))),
+    ];
+    assert_self_denied(&script, &checks, "a config target's missing component").await;
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    rig.stop(true).await;
+}
+
+/// Round 8, finding 2: an entry whose metadata can't be read (a readable but
+/// unsearchable drop-in folder) is not "no link": it raises the gap.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn entries_that_cannot_be_inspected_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let units = rig.folder.path().join("manager-only/units");
+    let dropins = units.join("atriumd.service.d");
+    std::fs::create_dir_all(&dropins).expect("drop-ins");
+    std::os::unix::fs::symlink(home.join("proj/a.txt"), dropins.join("override.conf"))
+        .expect("link");
+    // Readable (names can be listed) but not searchable (entries can't be
+    // inspected).
+    std::fs::set_permissions(&dropins, std::fs::Permissions::from_mode(0o444)).expect("mode");
+    let answer = format!("{}\n", units.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    assert_write_gap(&script, &home).await;
+    std::fs::set_permissions(&dropins, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    rig.stop(true).await;
+}
+
 /// The config entries that can't be read fail closed with the gap: an
 /// unreadable `service.d/`, and one with too many entries.
 #[cfg(target_os = "linux")]
