@@ -160,6 +160,79 @@ pub fn resolve_protected_prefix(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The first folder on the way to an absolute `path` that denies the user
+/// the search permission (`EACCES`), found component by component with the
+/// gate's resolver primitives (`lstat`, `readlink`), following symlink
+/// targets (a link's target is walked from where the link is, or from `/`).
+/// For a unit folder [`resolve_protected_prefix`] couldn't establish: that
+/// folder is protected too, so a gated chmod, rename or write on it is
+/// refused (D-237). `None` when no such folder is found (a loop, too deep a
+/// chain, a missing component, another error): the caller fails closed.
+pub fn find_traversal_blocker(path: &Path) -> Option<PathBuf> {
+    use super::model::{FileType, FsIoError, ResolveError};
+    use std::collections::VecDeque;
+    use v4::paths::{FsResolver, PathResolver};
+    let resolver = FsResolver::new();
+    let mut caps = FsCaps::with_default_limits();
+    let mut budget = ComputeBudget::with_default_limits();
+    let split = |bytes: &[u8]| -> VecDeque<Vec<u8>> {
+        bytes
+            .split(|&b| b == b'/')
+            .filter(|s| !s.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let mut queue = split(&path_to_bytes(path));
+    let mut current: Vec<u8> = b"/".to_vec();
+    let mut hops = 0u8;
+    while let Some(segment) = queue.pop_front() {
+        if segment == b"." {
+            continue;
+        }
+        if segment == b".." {
+            while current.len() > 1 && current.last() != Some(&b'/') {
+                current.pop();
+            }
+            if current.len() > 1 {
+                current.pop();
+            }
+            continue;
+        }
+        let mut next = current.clone();
+        if next.last() != Some(&b'/') {
+            next.push(b'/');
+        }
+        next.extend_from_slice(&segment);
+        match resolver.lstat(&next, &mut caps, &mut budget) {
+            Ok(meta) if meta.file_type == FileType::Symlink => {
+                hops += 1;
+                if hops > MAX_HOPS {
+                    return None;
+                }
+                let target = resolver.read_link(&next, &mut caps, &mut budget).ok()?;
+                if target.first() == Some(&b'/') {
+                    current = b"/".to_vec();
+                }
+                let mut rest = split(&target);
+                rest.extend(queue);
+                queue = rest;
+            }
+            Ok(_) => current = next,
+            Err(ResolveError::Io(FsIoError::PermissionDenied)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt;
+                    return Some(PathBuf::from(OsString::from_vec(current)));
+                }
+                #[cfg(not(unix))]
+                return String::from_utf8(current).ok().map(PathBuf::from);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn resolve_fs(p: &Path, hops: u8) -> PathBuf {
     let mut head = p.to_path_buf();
     let mut tail: Vec<OsString> = vec![];

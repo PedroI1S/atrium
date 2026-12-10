@@ -896,30 +896,40 @@ async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
     }
 }
 
-/// M1-64 round 4b: a unit folder behind an untraversable ancestor that the
-/// user doesn't own (a root-owned `0700` folder, simulated here by the owner
-/// check, as the test's user owns what it creates) can't be reached by the
-/// agent either, so it needs no prefix and raises no gap: ordinary writes
-/// stay allowed. (The user-owned case, which fails closed, is below.)
+/// Every gated way of changing `path` itself, beyond [`writes`]: a mode
+/// change, a rename away, a recursive removal.
+fn changes(path: &str) -> Vec<ToolCheck> {
+    let mut checks = writes(path, path);
+    checks.push(shell(&format!("chmod 755 {path}")));
+    checks.push(shell(&format!("chmod -R u+rwx {path}")));
+    checks.push(shell(&format!("mv {path} {path}.moved")));
+    // (`rm` is in `writes`; `rm -rf` is refused too, by another rule first.)
+    checks
+}
+
+/// M1-64 round 5 (D-237): a unit folder behind a folder that denies the
+/// search (a root-owned `0700` one, or here a `0000` one) is protected
+/// without listing and without a gap: its normalized spelling and the
+/// blocking folder are prefixes. A gated write under the spelling, and a
+/// chmod, rename or removal of the blocker, are HardDeny; ordinary writes
+/// stay Allow (FullAccess) and rememberable (Home).
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_root_owned_0700_ancestor_needs_no_prefix_and_no_gap() {
+async fn a_unit_folder_behind_a_blocking_folder_is_protected_without_a_gap() {
     use std::os::unix::fs::PermissionsExt;
     for preset in [Preset::FullAccess, Preset::Home] {
         let mut rig = Rig::in_folder(common::folder());
         let home = rig.home.clone();
         std::fs::create_dir_all(home.join("proj")).expect("proj");
         std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
-        let locked = rig.folder.path().join("rootish");
-        std::fs::create_dir_all(locked.join("systemd/user")).expect("locked");
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("mode");
-        let answer = format!("{}/systemd/user\n", locked.display());
-        let foreign = locked.clone();
+        let container = rig.folder.path().join("container");
+        let blocker = container.join("foreign");
+        std::fs::create_dir_all(blocker.join("units")).expect("units");
+        std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o000)).expect("mode");
+        let answer = format!("{}/./foreign/../foreign/units\n", container.display());
         rig.boot(|options| {
             options.unit_paths_runner =
                 Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
-            options.owned_by_user =
-                Some(std::sync::Arc::new(move |folder: &Path| folder != foreign));
         })
         .await;
         let script = session(&mut rig, preset).await;
@@ -927,28 +937,67 @@ async fn a_root_owned_0700_ancestor_needs_no_prefix_and_no_gap() {
         if preset == Preset::FullAccess {
             assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
         } else {
-            assert_rememberable(&script, &home, "root-owned 0700 ancestor").await;
+            assert_rememberable(&script, &home, "a blocked unit folder").await;
         }
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        for path in [
+            text(&blocker),
+            text(&blocker.join("units/atriumd.service")),
+            text(&blocker.join("units/other.service")),
+        ] {
+            assert_self_denied(&script, &changes(&path), &path).await;
+        }
+        std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o755)).expect("mode");
         rig.stop(true).await;
     }
 }
 
-/// M1-64 round 4: a unit folder the gate's resolver can't establish (here
-/// behind a `0000` folder the user owns, which the user could open, so the
-/// agent could too) isn't silently left out: it fails closed.
+/// The review's link case: the walk follows the link, so the blocker is the
+/// real `0000` folder the link leads to, not the folder the link is in.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_unit_folder_that_cannot_be_resolved_fails_closed() {
+async fn the_blocker_behind_a_link_is_the_real_folder() {
     use std::os::unix::fs::PermissionsExt;
     let mut rig = Rig::in_folder(common::folder());
     let home = rig.home.clone();
     std::fs::create_dir_all(home.join("proj")).expect("proj");
     std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
-    let locked = rig.folder.path().join("locked");
-    std::fs::create_dir_all(locked.join("systemd/user")).expect("locked");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("mode");
-    let answer = format!("{}/systemd/user\n", locked.display());
+    let root = rig.folder.path().to_owned();
+    let real = root.join("other/real0000");
+    std::fs::create_dir_all(real.join("units")).expect("real");
+    std::fs::create_dir_all(root.join("base")).expect("base");
+    std::os::unix::fs::symlink(&real, root.join("base/link")).expect("link");
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o000)).expect("mode");
+    let answer = format!("{}/base/link/units\n", root.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    for path in [
+        text(&real),
+        text(&root.join("base/link/units/atriumd.service")),
+    ] {
+        assert_self_denied(&script, &changes(&path), &path).await;
+    }
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    rig.stop(true).await;
+}
+
+/// A blocker that can't be identified (a link loop) is the only unresolvable
+/// case that raises the gap.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_link_loop_in_a_unit_path_fails_closed() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let root = rig.folder.path().to_owned();
+    std::os::unix::fs::symlink(root.join("loop"), root.join("loop")).expect("loop");
+    let answer = format!("{}/loop/units\n", root.display());
     rig.boot(|options| {
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
@@ -956,7 +1005,27 @@ async fn a_unit_folder_that_cannot_be_resolved_fails_closed() {
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
     assert_write_gap(&script, &home).await;
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    rig.stop(true).await;
+}
+
+/// D-237: what discovery depends on is protected: the user manager's runtime
+/// folder and its bus socket, whether or not they exist here.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_managers_runtime_folder_and_bus_are_protected() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    rig.boot(|_| {}).await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    let uid = rustix::process::geteuid().as_raw();
+    for rel in ["systemd", "bus", "systemd/private"] {
+        let path = format!("/run/user/{uid}/{rel}");
+        assert_self_denied(&script, &changes(&path), &path).await;
+    }
     rig.stop(true).await;
 }
 
