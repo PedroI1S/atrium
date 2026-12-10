@@ -728,6 +728,114 @@ async fn a_slow_unit_paths_command_does_not_hold_the_daemon_up() {
     let script = session(&mut rig, Preset::FullAccess).await;
     let path = text(&home.join(".config/systemd/user/atriumd.service.d/override.conf"));
     assert_self_denied(&script, &writes(&path, &path), "default").await;
+    // The manager was there but didn't answer in time: fail closed (round 3).
+    assert_write_gap(&script, &home).await;
+    rig.stop(true).await;
+}
+
+/// Every non-Read target is a non-rememberable Ask (an `AnyTarget` write gap).
+async fn assert_write_gap(script: &Script, home: &Path) {
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    match script.config.gate.check(&a).await {
+        GateDecision::Ask { ticket } => {
+            assert!(!ticket.rememberable, "{ticket:?}");
+            assert!(ticket.unread.is_some(), "{ticket:?}");
+        }
+        other => panic!("a gap should ask, got {other:?}"),
+    }
+}
+
+/// M1-64 round 3, finding 1: a manager whose answer is over the output cap
+/// (1 MiB) fails closed, and its manager-only folder isn't silently left
+/// unprotected: every non-Read target is a non-rememberable Ask until a
+/// discovery succeeds.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_oversized_manager_answer_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let script = rig.folder.path().join("big.sh");
+    let manager_only = rig.folder.path().join("manager-only/systemd/user");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '{} '\nyes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 2000000\n",
+            manager_only.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    rig.boot(|options| {
+        options.unit_paths_runner = Some(std::sync::Arc::new(move || {
+            atrium_host::lifecycle::run_unit_paths_command(
+                script.as_os_str(),
+                &[],
+                std::time::Duration::from_secs(10),
+            )
+        }));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    assert_write_gap(&script, &home).await;
+    rig.stop(true).await;
+}
+
+/// No user manager (no `systemctl`, no bus, nothing said) is not a failure:
+/// nothing can load a unit, and ordinary writes are unchanged.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn no_user_manager_is_not_a_gap() {
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::NotConnected,
+    ] {
+        let mut rig = Rig::in_folder(common::folder());
+        let home = rig.home.clone();
+        std::fs::create_dir_all(home.join("proj")).expect("proj");
+        std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+        rig.boot(|options| {
+            options.unit_paths_runner =
+                Some(std::sync::Arc::new(move || Err(std::io::Error::from(kind))));
+        })
+        .await;
+        let script = session(&mut rig, Preset::FullAccess).await;
+        let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+        assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+        rig.stop(true).await;
+    }
+}
+
+/// M1-64 round 3, finding 2: a prefix with `..` in a part that is missing at
+/// startup is normalized the way the gate resolves a write, so a write once
+/// the folders exist (`/base/units/..`) matches.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_unit_folder_with_dot_dot_that_is_missing_at_startup_is_protected() {
+    let mut rig = Rig::in_folder(common::folder());
+    let root = rig.folder.path().to_owned();
+    let base = root.join("base");
+    std::fs::create_dir_all(&base).expect("base");
+    // `base/new` is missing, so `base/new/../units` can't be canonicalized.
+    let answer = format!("{}/new/../units\n", base.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    std::fs::create_dir_all(base.join("new")).expect("new");
+    std::fs::create_dir_all(base.join("units")).expect("units");
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for rel in [
+        "units/atriumd.service",
+        "units/other.service",
+        "new/../units/atriumd.service.d/x.conf",
+    ] {
+        let path = text(&base.join(rel));
+        assert_self_denied(&script, &writes(&path, &path), rel).await;
+    }
     rig.stop(true).await;
 }
 

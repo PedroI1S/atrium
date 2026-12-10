@@ -654,6 +654,9 @@ pub(crate) struct Inner {
     /// Folders protected whole by resolved path prefix, never listed (D-234):
     /// every systemd user unit search folder, on Linux.
     pub(crate) protected_prefixes: Vec<PathBuf>,
+    /// The manager answered, but its unit folders couldn't be had: fail
+    /// closed (every non-Read target is a non-rememberable Ask).
+    pub(crate) unit_discovery_failed: bool,
     /// Dropped last: it removes the socket.
     _lock: InstanceLock,
 }
@@ -732,21 +735,43 @@ pub struct Daemon {
 /// written: the spelling the session gate resolves a not-yet-created target
 /// to (contract §9, "deepest existing ancestor canonicalized"). A path with
 /// no readable ancestor stays as given.
+///
+/// A missing rest is applied lexically, `..` included (a `..` removes the
+/// name before it, as the gate's resolver does), so `/base/new/../units`
+/// with `/base/new` missing is `/base/units`, the spelling a write resolves
+/// to once the folders exist. On the part that exists links are followed.
 fn resolved(path: &Path) -> PathBuf {
+    use std::path::Component;
     if let Ok(found) = std::fs::canonicalize(path) {
         return found;
     }
-    let mut missing = Vec::new();
-    let mut current = path;
-    while let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
-        missing.push(name);
-        if let Ok(mut found) = std::fs::canonicalize(parent) {
-            found.extend(missing.iter().rev());
-            return found;
-        }
-        current = parent;
+    if !path.is_absolute() {
+        return path.to_path_buf();
     }
-    path.to_path_buf()
+    let mut existing = PathBuf::from("/");
+    let mut missing: Vec<&OsStr> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if missing.pop().is_none() {
+                    existing.pop();
+                }
+            }
+            Component::Normal(name) => {
+                if missing.is_empty() {
+                    let next = existing.join(name);
+                    if std::fs::symlink_metadata(&next).is_ok() {
+                        existing = std::fs::canonicalize(&next).unwrap_or(next);
+                        continue;
+                    }
+                }
+                missing.push(name);
+            }
+        }
+    }
+    existing.extend(missing);
+    existing
 }
 
 /// What the daemon's app is (D-050, contract §9): the whole `X.app` when the
@@ -920,7 +945,7 @@ fn extra_unit_dirs(
     manager_output: &[u8],
     xdg_config_dirs: Option<&OsStr>,
     xdg_data_dirs: Option<&OsStr>,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, usize) {
     let parsed = atrium_host::lifecycle::parse_unit_paths(manager_output);
     if parsed.skipped > 0 {
         eprintln!(
@@ -943,7 +968,7 @@ fn extra_unit_dirs(
             out.push(dir.join("systemd/user"));
         }
     }
-    out
+    (out, parsed.skipped)
 }
 
 /// The most entries the daemon's folder may hold for a missing app beside
@@ -1018,26 +1043,37 @@ impl Daemon {
         };
         // The user manager's real unit search path (it may differ from this
         // process's environment), asked of systemd at start; the defaults stay
-        // protected when it can't answer.
+        // protected when there is no manager to ask (no `systemctl`, no user
+        // bus: nothing can load a unit). A manager that was there but whose
+        // answer couldn't be had (timeout, output too long, a failed read, a
+        // word that isn't a path) fails closed: every non-Read target is a
+        // non-rememberable Ask (M1-64 round 3).
+        let mut unit_discovery_failed = false;
         let manager_output = match options.unit_paths_runner.clone() {
             Some(run) => match tokio::task::spawn_blocking(move || run()).await {
                 Ok(Ok(output)) => output,
                 Ok(Err(error)) => {
                     eprintln!("atriumd: the user manager's unit paths are unknown: {error}");
+                    unit_discovery_failed = !matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotConnected
+                    );
                     Vec::new()
                 }
                 Err(error) => {
                     eprintln!("atriumd: the user manager's unit paths are unknown: {error}");
+                    unit_discovery_failed = true;
                     Vec::new()
                 }
             },
             None => Vec::new(),
         };
-        let extra_unit_dirs = extra_unit_dirs(
+        let (extra_unit_dirs, skipped) = extra_unit_dirs(
             &manager_output,
             options.xdg_config_dirs.as_deref(),
             options.xdg_data_dirs.as_deref(),
         );
+        unit_discovery_failed |= skipped > 0;
         let protected_paths = protected_paths(
             &paths,
             &home,
@@ -1079,6 +1115,7 @@ impl Daemon {
             data_paths,
             protected_paths,
             protected_prefixes,
+            unit_discovery_failed,
             _lock: lock,
         });
 

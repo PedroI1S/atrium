@@ -575,8 +575,10 @@ pub fn trusted_executable(candidates: &[&Path]) -> Option<PathBuf> {
 /// paths), with the trusted `systemctl` ([`SYSTEMCTL_CANDIDATES`]). The
 /// manager's `XDG_CONFIG_DIRS`, `XDG_DATA_DIRS` and `SYSTEMD_UNIT_PATH` may
 /// differ from the daemon's environment. An error when there is no trusted
-/// `systemctl`, the manager can't be reached (it exits non-zero) or says
-/// nothing, or the query times out.
+/// `systemctl` (`NotFound`), the manager can't be reached (it exits
+/// non-zero) or says nothing (`NotConnected`): no manager, so nothing can load
+/// a unit. Any other error (a timeout, output too long, a failed start or
+/// read) is a failed discovery, which the daemon fails closed on.
 pub fn run_systemctl_unit_paths() -> std::io::Result<Vec<u8>> {
     let candidates: Vec<&Path> = SYSTEMCTL_CANDIDATES.iter().map(Path::new).collect();
     query_unit_paths(&candidates, UNIT_PATHS_TIMEOUT)
@@ -599,7 +601,8 @@ pub fn query_unit_paths(
         timeout,
     )?;
     if output.iter().all(u8::is_ascii_whitespace) {
-        return Err(std::io::Error::other(
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
             "the user manager reported no unit paths",
         ));
     }
@@ -613,7 +616,8 @@ pub fn query_unit_paths(
 /// can't have been reused, and only then is the child reaped (`Group`'s
 /// drop does it on every early return). A descendant holding stdout open
 /// therefore can't hold the caller up. Output past [`UNIT_PATHS_MAX_OUTPUT`]
-/// bytes is an error, as is a non-zero exit.
+/// bytes is an error (`Other`), as is a non-zero exit (`NotConnected`) and a
+/// timeout (`TimedOut`).
 pub fn run_unit_paths_command(
     program: &OsStr,
     args: &[&str],
@@ -693,7 +697,13 @@ pub fn run_unit_paths_command(
     }
     let status = group.finish()?;
     if !status.success() {
-        return Err(Error::other(format!("the command exited with {status}")));
+        // `systemctl --user` exits non-zero when there is no user manager or
+        // bus to ask (WSL often has none): `NotConnected`, which the daemon
+        // reads as "no manager", unlike a timeout or too long an output.
+        return Err(Error::new(
+            ErrorKind::NotConnected,
+            format!("the command exited with {status}"),
+        ));
     }
     Ok(out)
 }

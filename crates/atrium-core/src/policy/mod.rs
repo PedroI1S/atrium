@@ -302,4 +302,7 @@ pub struct SessionGate {
     /// Folders protected whole, by resolved path prefix, never listed
     /// (D-234; [`SessionGate::with_protected_prefixes`]).
     protected_prefixes: Vec<PathBuf>,
+    /// The prefixes could not all be found: every non-Read target is a
+    /// non-rememberable Ask (an `AnyTarget` write gap).
+    protected_prefixes_incomplete: bool,
 }

@@ -220,6 +220,7 @@ fn evaluate_sync(
     preset: Preset,
     budget_limits: Option<(u64, usize)>,
     protected_prefixes: &[PathBuf],
+    prefixes_incomplete: bool,
 ) -> Result<Evaluated, String> {
     if precheck_too_large(check) {
         return Ok(Evaluated {
@@ -324,6 +325,17 @@ fn evaluate_sync(
         }
     };
 
+    if prefixes_incomplete {
+        // The folders couldn't all be found (D-234, M1-64 round 3): any
+        // write could be into one, so every non-Read target is Unread.
+        protected.identity_gaps.push(super::model::IdentityGap {
+            reason: super::model::UnreadReason::UnresolvablePath {
+                path: b"systemd user unit folders".to_vec(),
+            },
+            scope: super::model::GapScope::AnyTarget,
+            write_only: true,
+        });
+    }
     protected.atrium_prefix_count = prefix_bytes.len();
     protected.atrium_protected_paths.extend(prefix_bytes);
     let eval =
@@ -359,6 +371,7 @@ impl SessionGate {
             opened: Mutex::new(HashMap::new()),
             budget_limits: None,
             protected_prefixes: Vec::new(),
+            protected_prefixes_incomplete: false,
         }
     }
 
@@ -370,6 +383,15 @@ impl SessionGate {
     #[must_use]
     pub fn with_protected_prefixes(mut self, prefixes: Vec<PathBuf>) -> Self {
         self.protected_prefixes = prefixes;
+        self
+    }
+
+    /// The prefixes are incomplete (the unit folders could not be discovered,
+    /// as opposed to there being none): every non-Read target is a
+    /// non-rememberable Ask.
+    #[must_use]
+    pub fn with_protected_prefixes_incomplete(mut self, incomplete: bool) -> Self {
+        self.protected_prefixes_incomplete = incomplete;
         self
     }
 
@@ -416,9 +438,10 @@ impl SessionGate {
         let rules = rules.to_vec();
         let limits = self.budget_limits;
         let prefixes = self.protected_prefixes.clone();
+        let incomplete = self.protected_prefixes_incomplete;
         tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                evaluate_sync(&cfg, &check, &rules, preset, limits, &prefixes)
+                evaluate_sync(&cfg, &check, &rules, preset, limits, &prefixes, incomplete)
             }))
             .map_err(|_| "internal error while checking".to_string())?
         })

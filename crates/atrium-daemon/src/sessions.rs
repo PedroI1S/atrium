@@ -315,7 +315,8 @@ impl Inner {
                 self.ledger.clone(),
                 Arc::new(StoreRules(self.store.clone())),
             )
-            .with_protected_prefixes(self.protected_prefixes.clone()),
+            .with_protected_prefixes(self.protected_prefixes.clone())
+            .with_protected_prefixes_incomplete(self.unit_discovery_failed),
         )
     }
 
