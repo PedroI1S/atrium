@@ -423,7 +423,8 @@ const GIT_PRETTY_BUILTINS: &[&str] = &[
 /// M1-62 round 2 (finding 5's re-audit, "selects a configured command"):
 /// a format that runs `gpg.program`. For `git log`/`show`, a
 /// `--pretty=`/`--format=` value (the revision options are matched whole)
-/// that is a format string with a `%G` placeholder (signature checks), or
+/// that is a format string with a `%G` placeholder (signature checks; any
+/// `+`, `-` or space between `%` and `G` too: `%+GS`), or
 /// a name other than a built-in one (`pretty.<alias>` from the config,
 /// which may hold `%G`; git also takes a prefix of a name). For `git
 /// branch`, a `--format`/`--sort` value (abbreviations too) naming the
@@ -477,7 +478,16 @@ fn git_format_runs_command<'u>(
             let format_string =
                 v.starts_with(b"format:") || v.starts_with(b"tformat:") || v.contains(&b'%');
             let runs = if format_string {
-                v.windows(2).any(|s| s == b"%G")
+                // M1-62 round 3: pretty.c's `format_commit_item` takes one
+                // `+`, `-` or space between `%` and the placeholder
+                // (`%+GS`); read lexically, any run of them
+                v.iter().enumerate().any(|(k, &c)| {
+                    c == b'%'
+                        && v[k + 1..]
+                            .iter()
+                            .find(|&&b| !matches!(b, b'+' | b'-' | b' '))
+                            == Some(&b'G')
+                })
             } else {
                 !GIT_PRETTY_BUILTINS
                     .iter()

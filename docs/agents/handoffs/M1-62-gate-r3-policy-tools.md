@@ -639,6 +639,17 @@ Each of these is a non-rememberable Ask in every setting, unless a HardDeny appl
 
 **Existing expectation changed (round 2):** `tests/adversarial_m1_18.rs`, `cr_12_ordinary_lines_keep_devs_verdict`. The row `git log --format=x:.npmrc` became `git log --format=tformat:x:.npmrc`. git reads a name without `%` as a `pretty.<alias>`, which may hold `%G`, so the old row is now Unread. The new row keeps the test's point (`.npmrc` inside a format is not a path) and still Allows.
 
+## Round 3 (Codex Sol round 2, `docs/agents/reviews/M1-62-gate-r3-policy-tools-round2.md`: 1 major)
+
+**Fix.** The `%G` guard is now lexical: in a user format, any `%` followed by any run of `+`, `-` and spaces, then `G`, is Unread. That covers `%+GS`, `%-GS`, `% GS` and `%+- GF`. The guard is `trees.rs::git_format_runs_command`, and the scan is linear: each scan stops at the next non-modifier.
+
+**What git's `pretty.c` does.** `format_commit_item` takes one magic byte (`+`, `-` or space) and then the placeholder.
+- A padding item (`%<(N)`, `%>(N)`, `%><(N)`, `%<|(N)`) pads the next `%` item. That item keeps its own `%`, so `%<(10)%-GK` is caught.
+- `%xNN` and `%%` produce literal output, not placeholders. `%%G…` is flagged anyway, which is conservative.
+- Branch `%(…signature…)` atoms were already matched by a case-insensitive substring, so `*signature` and `-signature` are covered.
+
+**Tests.** `r2_f5_…` has 6 new rows in all four settings: `%+GS`, `format:%-GS`, `% GS`, `tformat:%+G?x`, `%<(10)%-GK` and `%+- GF`. Before the fix, five of the rows were Allow in all four settings. The sixth, `tformat:%+G?x`, was run unquoted then: the glob `?` made it ask in Home and under the prefix rule, but it was Allow under Any and FullAccess. It is quoted now. After the fix, all six are a non-rememberable Ask in every setting.
+
 **Scope notes (coordinator):** D-238 makes service-manager controls `Unread (program)`. M1-64 makes that table change and may touch a file of this branch; on rebase, keep both sides.
 
 ## Not done / for the driver
@@ -660,6 +671,7 @@ All commands used `CARGO_TARGET_DIR=/home/rodrigo/.t62-target-dir-x`, `RUSTUP_TO
   - on `294eb04`: 903 passed, 0 failed, 27 ignored;
   - rebased onto `dev` @ `0839737` (M1-63 merged; clean rebase): 913 passed, 0 failed, 27 ignored.
   - round 2: 919 passed, 0 failed, 27 ignored. The first run had 918 passed and 1 failed (the `cr_12` row above). After the fix, `adversarial_m1_18` was re-run alone and all 41 passed.
+  - round 3: 919 passed, 0 failed, 27 ignored. The new rows are in an existing test. The 4 budget tests, `d208`, fmt and clippy are clean.
   - In round 2 the 4 budget tests, `d208`, `cargo fmt --all -- --check` and `clippy -D warnings` are clean too. The tool doc was regenerated with `UPDATE_TOOL_TABLE=1`.
 - The 4 budget tests pass: `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`. So does `d208_a_deep_cd_chain_fits_the_budget`.
 - `cargo fmt --all -- --check` and `cargo clippy -p atrium-core --all-targets -- -D warnings`: clean, both before and after the rebase.

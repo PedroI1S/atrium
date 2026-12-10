@@ -1037,6 +1037,18 @@ fn r2_f5_options_selecting_configured_commands_never_allow() {
     ] {
         w.cmd(&all_settings(&["git", sub]), line, Want::AskOrHard);
     }
+    // M1-62 round 3 (`…-round2.md`, finding 1): git's `+`, `-` and space
+    // modifiers between `%` and the placeholder still reach `G`
+    for (sub, line) in [
+        ("log", "git log --format=%+GS"),
+        ("show", "git show --pretty=format:%-GS"),
+        ("log", "git log '--format=% GS'"),
+        ("log", "git log '--pretty=tformat:%+G?x'"),
+        ("show", "git show '--format=%<(10)%-GK'"),
+        ("log", "git log '--format=%+- GF'"),
+    ] {
+        w.cmd(&all_settings(&["git", sub]), line, Want::AskOrHard);
+    }
     // the ordinary forms keep their verdicts
     let a = Want::Allow;
     for (sub, line) in [
