@@ -986,6 +986,82 @@ async fn the_blocker_behind_a_link_is_the_real_folder() {
     rig.stop(true).await;
 }
 
+/// M1-64 round 6 (D-238, Codex round 5 finding 1): every symbolic link met
+/// while resolving a unit path is protected, so replacing an ancestor link
+/// can't redirect the folder. The review's sequence: `link -> /real`,
+/// `/real/locked` untraversable, the manager reports `base/link/locked/units`;
+/// `rm base/link`, `mv`, `ln -sf` and a write on the link are HardDeny.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_ancestor_link_of_a_blocked_unit_path_is_protected() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let root = rig.folder.path().to_owned();
+    let real = root.join("other/real");
+    std::fs::create_dir_all(real.join("locked/units")).expect("real");
+    std::fs::create_dir_all(root.join("base")).expect("base");
+    std::os::unix::fs::symlink(&real, root.join("base/link")).expect("link");
+    std::fs::set_permissions(real.join("locked"), std::fs::Permissions::from_mode(0o000))
+        .expect("mode");
+    let answer = format!("{}/base/link/locked/units\n", root.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    let link = text(&root.join("base/link"));
+    assert_self_denied(&script, &changes(&link), &link).await;
+    std::fs::set_permissions(real.join("locked"), std::fs::Permissions::from_mode(0o755))
+        .expect("mode");
+    rig.stop(true).await;
+}
+
+/// The same for resolvable paths: an ancestor link, and each link of a
+/// target chain (`chain -> link1 -> real/units`), are protected; ordinary
+/// writes stay Allow.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn every_link_on_a_resolved_unit_path_is_protected() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let root = rig.folder.path().to_owned();
+    let (base, other) = (root.join("base"), root.join("other"));
+    std::fs::create_dir_all(other.join("real/units")).expect("real");
+    std::fs::create_dir_all(other.join("real2/units2")).expect("real2");
+    std::fs::create_dir_all(&base).expect("base");
+    std::os::unix::fs::symlink(other.join("real"), base.join("link")).expect("link");
+    std::os::unix::fs::symlink(other.join("real2"), base.join("link1")).expect("link1");
+    std::os::unix::fs::symlink(base.join("link1"), base.join("chain")).expect("chain");
+    // The unit folder itself is a link to a link.
+    std::os::unix::fs::symlink(other.join("real2/units2"), base.join("leaf")).expect("leaf");
+    std::os::unix::fs::symlink(base.join("leaf"), base.join("leaf2")).expect("leaf2");
+    let answer = format!(
+        "{0}/link/units\n{0}/chain/units2\n{0}/leaf2\n",
+        base.display()
+    );
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    for name in ["link", "chain", "link1", "leaf", "leaf2"] {
+        let link = text(&base.join(name));
+        assert_self_denied(&script, &changes(&link), name).await;
+    }
+    rig.stop(true).await;
+}
+
 /// A blocker that can't be identified (a link loop) is the only unresolvable
 /// case that raises the gap.
 #[cfg(target_os = "linux")]

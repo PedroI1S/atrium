@@ -920,6 +920,9 @@ fn systemd_user_paths(
     let mut unresolved = false;
     let mut found: Vec<PathBuf> = Vec::new();
     for dir in &unit_dirs {
+        // Every link met on the way is protected too (D-238): replacing one
+        // could redirect the folder. Found by the same walk, link by link.
+        found.extend(atrium_core::policy::unit_path_links(dir));
         match atrium_core::policy::resolve_protected_prefix(dir) {
             Some(path) => found.push(path),
             // Unresolvable (a folder on the way denies the search, ...): no

@@ -483,6 +483,26 @@ pub(crate) fn classify_unit(
 
     // 5. Explicit OUTSIDE_MODEL entries are always Unread (§6).
     if let Some(entry) = lookup_outside_budgeted(&folded, budget)? {
+        // D-238: a service-manager control is Unread (program), so a rule
+        // naming the program covers it (D-224).
+        if tools::is_manager_control(entry) {
+            let mut code_words = vec_with_exact_budgeted::<String>(1, budget)?;
+            code_words.push(charge_str_clone(&folded, budget)?);
+            let mut unread_words = vec_with_exact_budgeted::<String>(1, budget)?;
+            unread_words.push(charge_str_clone(&folded, budget)?);
+            effects.code = CodeExecution::Program {
+                program_operand: None,
+                program_words: code_words,
+            };
+            vec_push_budgeted(
+                &mut effects.unread,
+                UnreadReason::Program {
+                    program_words: unread_words,
+                },
+                budget,
+            )?;
+            return Ok(effects);
+        }
         let tool = charge_str_clone(entry.name, budget)?;
         vec_push_budgeted(
             &mut effects.unread,

@@ -169,6 +169,21 @@ pub fn resolve_protected_prefix(path: &Path) -> Option<PathBuf> {
 /// refused (D-237). `None` when no such folder is found (a loop, too deep a
 /// chain, a missing component, another error): the caller fails closed.
 pub fn find_traversal_blocker(path: &Path) -> Option<PathBuf> {
+    walk_unit_path(path).0
+}
+
+/// Every symbolic link met while walking an absolute `path` (D-238), each at
+/// its real location, from the same walk as [`find_traversal_blocker`]: an
+/// ancestor link, and each link in a link's target chain. The walk stops
+/// where it can't go on (a folder denying the search, a missing component, a
+/// loop), keeping the links found so far. A gated `rm`, `mv`, `ln -sf` or
+/// write on one could redirect the unit folder, so each is protected as an
+/// exact `atrium-self` path.
+pub fn unit_path_links(path: &Path) -> Vec<PathBuf> {
+    walk_unit_path(path).1
+}
+
+fn walk_unit_path(path: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
     use super::model::{FileType, FsIoError, ResolveError};
     use std::collections::VecDeque;
     use v4::paths::{FsResolver, PathResolver};
@@ -185,6 +200,16 @@ pub fn find_traversal_blocker(path: &Path) -> Option<PathBuf> {
     let mut queue = split(&path_to_bytes(path));
     let mut current: Vec<u8> = b"/".to_vec();
     let mut hops = 0u8;
+    let to_path = |bytes: Vec<u8>| -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(OsString::from_vec(bytes))
+        }
+        #[cfg(not(unix))]
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let mut links: Vec<PathBuf> = Vec::new();
     while let Some(segment) = queue.pop_front() {
         if segment == b"." {
             continue;
@@ -205,11 +230,14 @@ pub fn find_traversal_blocker(path: &Path) -> Option<PathBuf> {
         next.extend_from_slice(&segment);
         match resolver.lstat(&next, &mut caps, &mut budget) {
             Ok(meta) if meta.file_type == FileType::Symlink => {
+                links.push(to_path(next.clone()));
                 hops += 1;
                 if hops > MAX_HOPS {
-                    return None;
+                    return (None, links);
                 }
-                let target = resolver.read_link(&next, &mut caps, &mut budget).ok()?;
+                let Ok(target) = resolver.read_link(&next, &mut caps, &mut budget) else {
+                    return (None, links);
+                };
                 if target.first() == Some(&b'/') {
                     current = b"/".to_vec();
                 }
@@ -219,18 +247,12 @@ pub fn find_traversal_blocker(path: &Path) -> Option<PathBuf> {
             }
             Ok(_) => current = next,
             Err(ResolveError::Io(FsIoError::PermissionDenied)) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::ffi::OsStringExt;
-                    return Some(PathBuf::from(OsString::from_vec(current)));
-                }
-                #[cfg(not(unix))]
-                return String::from_utf8(current).ok().map(PathBuf::from);
+                return (Some(to_path(current)), links);
             }
-            Err(_) => return None,
+            Err(_) => return (None, links),
         }
     }
-    None
+    (None, links)
 }
 
 fn resolve_fs(p: &Path, hops: u8) -> PathBuf {
