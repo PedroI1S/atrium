@@ -3729,6 +3729,430 @@ fn shift_subject_path(part: &mut PartId, first: usize) {
     }
 }
 
+/// Most paths tier 0b ([`mcp_derived_paths`]) resolves: the paths `file:`
+/// URIs name and the home folder forms expanded. Each costs about one
+/// `lstat` per level of the folder up to its first missing component, as
+/// a tier 1 value does; past the cap the call has an Unread part, so it
+/// asks (D-225).
+const MCP_DERIVED_MAX: usize = 512;
+/// Linear passes over one tier 0b value, at most: the NUL scan,
+/// [`mcp_unopenable`]'s six, the [`home_var`] head check and
+/// [`tilde_head`]'s two.
+const MCP_DERIVED_VALUE_PASSES: u64 = 10;
+
+/// A value's home folder head, as a server that expands `$HOME` the way a
+/// shell does reads it (M1 gate round 3, finding 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeVar<'a> {
+    /// No `$HOME` or `${HOME}` head. `$HOMEDIR` and `${HOMEDIR}` name
+    /// another variable.
+    No,
+    /// `$HOME` followed by the end or a character that can't continue a
+    /// variable name, or `${HOME}`: the home folder, then `rest`.
+    Expanded { rest: &'a str },
+    /// `${HOME` followed by anything else (`${HOME:-…}`, `${HOME%/}`): a
+    /// form Atrium doesn't expand, so the value is Unread.
+    Unexpandable,
+}
+
+/// [`HomeVar`] of `s`.
+fn home_var(s: &str) -> HomeVar<'_> {
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if let Some(rest) = s.strip_prefix("${HOME") {
+        return match rest.strip_prefix('}') {
+            Some(rest) => HomeVar::Expanded { rest },
+            None if rest.starts_with(name_char) => HomeVar::No,
+            None => HomeVar::Unexpandable,
+        };
+    }
+    match s.strip_prefix("$HOME") {
+        Some(rest) if !rest.starts_with(name_char) => HomeVar::Expanded { rest },
+        _ => HomeVar::No,
+    }
+}
+
+/// How an MCP value's URI scheme head is read (D-236).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UriHead {
+    /// No URI head: no `scheme:` followed by `/` (prose such as
+    /// `note: see a/b`), and not `file:`.
+    None,
+    /// `file:`, with or without a `/` after it: decoded and checked
+    /// ([`file_url_paths`]).
+    File,
+    /// `http:`, `https:`, `ws:` or `wss:` followed by `/`: network, so no
+    /// path check.
+    Network,
+    /// Any other scheme followed by `/` (`vscode-file:`, `x-foo:`), or a
+    /// scheme followed by another scheme head (`jar:file:…`): a server may
+    /// map it to a local file Atrium can't name, so the call is Unread.
+    Other,
+}
+
+/// [`UriHead`] of `s`, read as a URL parser reads it: after leading
+/// spaces and control characters, with tabs and line breaks skipped
+/// ([`file_url_paths`]'s clean-up). Schemes are RFC 3986's (a letter,
+/// then letters, digits, `+`, `-` or `.`) and match in any case. One pass
+/// at most, with no allocation.
+fn uri_head(s: &str) -> UriHead {
+    let mut chars = s
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .peekable();
+    let mut schemes = 0usize;
+    let mut first = UriHead::Other;
+    loop {
+        // one `scheme:`, its name kept (lowercased) only while it could be
+        // one of the five named schemes
+        if !chars.peek().is_some_and(char::is_ascii_alphabetic) {
+            return UriHead::None;
+        }
+        let mut name = [0u8; 5];
+        let mut len = 0usize;
+        loop {
+            match chars.next() {
+                Some(':') => break,
+                Some(c) if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') => {
+                    if len < name.len() {
+                        name[len] = c.to_ascii_lowercase() as u8;
+                    }
+                    len += 1;
+                }
+                _ => return UriHead::None,
+            }
+        }
+        let kind = match name.get(..len) {
+            Some(b"file") => UriHead::File,
+            Some(b"http" | b"https" | b"ws" | b"wss") => UriHead::Network,
+            _ => UriHead::Other,
+        };
+        if schemes == 0 {
+            first = kind;
+        }
+        schemes += 1;
+        if chars.peek() == Some(&'/') || kind == UriHead::File {
+            return if schemes == 1 { first } else { UriHead::Other };
+        }
+        // a scheme not followed by `/`: a URI only if another scheme head
+        // follows (`jar:file:…`)
+    }
+}
+
+/// [`UriHead`] of a value's percent-decoded head (M1-63 round 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EncodedHead {
+    /// No `%` in the head, or the decoded head is no URI head.
+    None,
+    /// The decoded head is `file:`: the value with its head decoded, for
+    /// [`file_url_paths`].
+    File(String),
+    /// The decoded head is a network scheme: no path check (D-236).
+    Network,
+    /// The decoded head is another scheme, or the head can't be decoded or
+    /// decodes to more escapes while its raw form could be a scheme head:
+    /// Unread (D-236).
+    Other,
+}
+
+/// Linear passes [`encoded_uri_head`] makes over the head, at most: the
+/// `/` search, the `%` scan, the decode, the UTF-8 check, the `%` scan of
+/// the decoded head, [`uri_head`], and [`encoded_scheme_shape`].
+const ENCODED_HEAD_PASSES: u64 = 8;
+
+/// A server that percent-decodes a value before it dispatches on the
+/// scheme reads `%66ile:` as `file:` (M1-63 round 3, finding 1). So a
+/// value whose raw head has no URI head ([`uri_head`] is `None`) is read
+/// again with its head (up to its first `/`) decoded once:
+/// - a decoded `file:` head gives the value with that head decoded, which
+///   is read and checked as a `file:` URI;
+/// - a decoded network scheme gets no path check, and any other scheme is
+///   Unread (D-236);
+/// - a head that can't be decoded (a malformed escape, `%00`, not UTF-8)
+///   or that decodes to more escapes is Unread only when its raw form
+///   could be a scheme head ([`encoded_scheme_shape`]), so prose with `%`
+///   (`100% done`) doesn't ask.
+///
+/// Only the head is decoded, so the work is bounded by its length; the
+/// passes and copies are charged first (§8).
+fn encoded_uri_head(s: &str, budget: &mut ComputeBudget) -> Result<EncodedHead, Exhausted> {
+    let cut = s.find('/').unwrap_or(s.len());
+    budget.charge(cut as u64 + 1)?;
+    let (head, tail) = s.split_at(cut);
+    if !head.contains('%') {
+        return Ok(EncodedHead::None);
+    }
+    budget.charge((head.len() as u64).saturating_mul(ENCODED_HEAD_PASSES))?;
+    // the decoded head, its probe and the shape check's copy
+    budget.charge_alloc(head.len().saturating_mul(3) + 2)?;
+    let decoded = percent_decode(head).filter(|d| !d.contains('%'));
+    let Some(decoded) = decoded else {
+        return Ok(if encoded_scheme_shape(head) {
+            EncodedHead::Other
+        } else {
+            EncodedHead::None
+        });
+    };
+    // the `/` that ended the head, if any, decides as it would raw
+    let probe = if tail.is_empty() {
+        decoded.clone()
+    } else {
+        format!("{decoded}/")
+    };
+    Ok(match uri_head(&probe) {
+        UriHead::None => EncodedHead::None,
+        UriHead::Network => EncodedHead::Network,
+        UriHead::Other => EncodedHead::Other,
+        UriHead::File => {
+            budget.charge(s.len() as u64 + 1)?;
+            budget.charge_alloc(decoded.len() + tail.len())?;
+            EncodedHead::File(format!("{decoded}{tail}"))
+        }
+    })
+}
+
+/// Whether a raw head could be an encoded scheme head: after leading
+/// spaces and control characters, with tabs and line breaks skipped, a
+/// letter or a `%XX` escape, then letters, digits, `+`, `-`, `.` or `%XX`
+/// escapes, up to a `:` (or its escape `%3A`). One pass.
+fn encoded_scheme_shape(head: &str) -> bool {
+    let b: Vec<u8> = head
+        .trim_start_matches(|c: char| c <= ' ')
+        .bytes()
+        .filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'))
+        .collect();
+    let mut i = 0;
+    let mut first = true;
+    while i < b.len() {
+        let c = b[i];
+        if c == b':' {
+            return !first;
+        }
+        if c == b'%' {
+            let (Some(hi), Some(lo)) = (b.get(i + 1), b.get(i + 2)) else {
+                return false;
+            };
+            if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                return false;
+            }
+            if !first && hi == &b'3' && lo.eq_ignore_ascii_case(&b'a') {
+                return true;
+            }
+            i += 3;
+        } else if (first && c.is_ascii_alphabetic())
+            || (!first && (c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')))
+        {
+            i += 1;
+        } else {
+            return false;
+        }
+        first = false;
+    }
+    false
+}
+
+/// Tier 0b's values, and whether it stopped at `MCP_DERIVED_MAX`.
+#[derive(Default)]
+struct McpDerived {
+    paths: Vec<String>,
+    over_cap: bool,
+}
+
+impl McpDerived {
+    /// Adds `value` unless it names no file a server opens: a NUL, or
+    /// [`mcp_unopenable`] (D-232, measured on the value as opened). A `~`
+    /// prose head is read literally, as `./…`, as tier 1 reads it
+    /// ([`McpCandidate::Literal`]). Past the cap, marks the call over it
+    /// instead. Charged first (§8).
+    fn push(&mut self, value: String, budget: &mut ComputeBudget) -> Result<(), Exhausted> {
+        budget.charge(
+            (value.len().max(1) as u64)
+                .saturating_mul(MCP_DERIVED_VALUE_PASSES)
+                .saturating_add(1),
+        )?;
+        if value.is_empty() || value.contains('\0') || mcp_unopenable(&value) {
+            return Ok(());
+        }
+        if self.paths.len() >= MCP_DERIVED_MAX {
+            self.over_cap = true;
+            return Ok(());
+        }
+        let value = if tilde_head(&value) == TildeHead::Prose {
+            budget.charge_alloc(value.len() + 2)?;
+            format!("./{value}")
+        } else {
+            value
+        };
+        budget.charge_alloc(std::mem::size_of::<String>())?;
+        self.paths.push(value);
+        Ok(())
+    }
+
+    /// Adds `value`'s home folder expansion ([`home_var`]), if it has one.
+    /// A `${HOME…}` form Atrium doesn't expand, or a home folder that isn't
+    /// UTF-8, is recorded in `unread` (the first one is enough to ask).
+    fn push_home_expansion(
+        &mut self,
+        value: &str,
+        home: &[u8],
+        budget: &mut ComputeBudget,
+        unread: &mut Option<Vec<u8>>,
+    ) -> Result<(), Exhausted> {
+        let rest = match home_var(value) {
+            HomeVar::No => return Ok(()),
+            HomeVar::Expanded { rest } => rest,
+            HomeVar::Unexpandable => {
+                if unread.is_none() {
+                    budget.charge_alloc(value.len())?;
+                    *unread = Some(value.as_bytes().to_vec());
+                }
+                return Ok(());
+            }
+        };
+        let Ok(home) = std::str::from_utf8(home) else {
+            if unread.is_none() {
+                budget.charge_alloc(value.len())?;
+                *unread = Some(value.as_bytes().to_vec());
+            }
+            return Ok(());
+        };
+        budget.charge((home.len() + rest.len()) as u64 + 1)?;
+        budget.charge_alloc(home.len() + rest.len())?;
+        self.push(format!("{home}{rest}"), budget)
+    }
+}
+
+/// Tier 0b of an MCP call's values (M1 gate round 3, finding 4): the paths
+/// a server opens once it reads a value as a `file:` URI or expands its
+/// home folder head, which tiers 0 and 1 read only as written.
+/// - A `file:` URI (after [`file_url_paths`]'s trimming): each raw,
+///   percent-decoded and `\`-as-`/` reading, as for Fetch, and a reading's
+///   `$HOME` head expanded. One Atrium can't decode is Unread
+///   (`UnresolvablePath`), its raw spelling still checked.
+/// - Another URI scheme head ([`uri_head`]; D-236): `http`, `https`, `ws`
+///   and `wss` get no path check; any other scheme makes the call Unread.
+/// - `$HOME…` and `${HOME}…` ([`home_var`]), with or without a space: the
+///   home folder joined to the rest. P2 reads `$` literally, and `dev`
+///   skipped a value with a space and never follows links. `${HOME…}`
+///   forms Atrium doesn't expand are Unread.
+/// - `~/…` with a space, a tier 1 path ([`mcp_candidate`]): moved here, so
+///   `dev` checks it too and it comes before tier 1's other values.
+///
+/// Text (a NUL or a line break) is not a home folder form (review 2,
+/// finding 5); a `file:` URI drops its tabs and line breaks as a URL
+/// parser does. Each distinct value is read once, and values past
+/// `MCP_DERIVED_MAX` paths make the call Unread. Charged first (§8).
+fn mcp_derived_paths<'s>(
+    strings: &[&'s str],
+    home: &[u8],
+    budget: &mut ComputeBudget,
+    tier1_seen: &mut HashSet<&'s str>,
+    parts: &mut Vec<PartResult>,
+) -> McpDerived {
+    let mut out = McpDerived::default();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut unread: Option<Vec<u8>> = None;
+    let mut step = |s: &'s str,
+                    out: &mut McpDerived,
+                    seen: &mut HashSet<&'s str>,
+                    unread: &mut Option<Vec<u8>>,
+                    budget: &mut ComputeBudget|
+     -> Result<(), Exhausted> {
+        // the head checks and the text scan
+        budget.charge((s.len() as u64).saturating_mul(3).saturating_add(1))?;
+        // a head with `%`, decoded once, classified too (round 3)
+        let mut decoded_url: Option<String> = None;
+        let head = match uri_head(s) {
+            UriHead::None => match encoded_uri_head(s, budget)? {
+                EncodedHead::None => UriHead::None,
+                EncodedHead::File(url) => {
+                    decoded_url = Some(url);
+                    UriHead::File
+                }
+                EncodedHead::Network => UriHead::Network,
+                EncodedHead::Other => UriHead::Other,
+            },
+            h => h,
+        };
+        let file_url = match head {
+            UriHead::File => true,
+            UriHead::None => false,
+            // network: no path check (D-236)
+            UriHead::Network => return Ok(()),
+            // a scheme Atrium doesn't read: Unread (D-236), the first one
+            // is enough to ask
+            UriHead::Other => {
+                if unread.is_none() {
+                    budget.charge_alloc(s.len())?;
+                    *unread = Some(s.as_bytes().to_vec());
+                }
+                return Ok(());
+            }
+        };
+        if !file_url && s.contains(['\0', '\n', '\r']) {
+            return Ok(());
+        }
+        let tilde = !file_url && s.starts_with("~/") && s.contains(char::is_whitespace);
+        if !file_url && !tilde && home_var(s) == HomeVar::No {
+            return Ok(());
+        }
+        // the set's hash and comparison, and its slot, charged first
+        budget.charge(s.len() as u64 + 1)?;
+        budget.charge_alloc(std::mem::size_of::<&str>() + std::mem::size_of::<u64>())?;
+        if !seen.insert(s) {
+            return Ok(());
+        }
+        if out.paths.len() >= MCP_DERIVED_MAX {
+            out.over_cap = true;
+            return Ok(());
+        }
+        if file_url {
+            if let Some(f) = file_url_paths(decoded_url.as_deref().unwrap_or(s), budget)? {
+                if let Some(raw) = f.undecodable
+                    && unread.is_none()
+                {
+                    *unread = Some(raw);
+                }
+                for p in f.paths {
+                    out.push_home_expansion(&p, home, budget, unread)?;
+                    out.push(p, budget)?;
+                }
+            }
+        } else if tilde {
+            budget.charge((s.len() as u64).saturating_mul(MCP_CANDIDATE_PASSES))?;
+            if mcp_candidate(s) == McpCandidate::Path {
+                budget.charge(s.len() as u64 + 1)?;
+                budget.charge_alloc(
+                    s.len() + std::mem::size_of::<&str>() + std::mem::size_of::<u64>(),
+                )?;
+                tier1_seen.insert(s);
+                out.push(s.to_owned(), budget)?;
+            }
+        } else {
+            out.push_home_expansion(s, home, budget, unread)?;
+        }
+        Ok(())
+    };
+    for &s in strings {
+        if budget.is_exhausted() || out.over_cap {
+            break;
+        }
+        if let Err(e) = step(s, &mut out, &mut seen, &mut unread, budget) {
+            record_exhausted(parts, PartId::WholeCall, e.reason);
+            break;
+        }
+    }
+    if let Some(raw) = unread {
+        // a path a server would open that Atrium can't read is Unread
+        // (D-225: it asks in every setting)
+        parts.push(PartResult {
+            part: PartId::WholeCall,
+            outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath { path: raw }),
+        });
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // 4. `ToolSubject::Mcp`
 // ---------------------------------------------------------------------------
@@ -3763,6 +4187,10 @@ fn evaluate_mcp(
         // file-system caps, and an earlier tier's verdict always stands:
         // - tier 0: `dev`'s `path_like` values, `883f5da`'s exact candidate
         //   set in its order, then `dev`'s best-effort pass on them;
+        // - tier 0b: the paths `file:` URIs name and the `$HOME`, `${HOME}`
+        //   and `~/` forms (M1 gate round 3, finding 4), at most
+        //   `MCP_DERIVED_MAX`, then `dev`'s pass on them; any other URI
+        //   scheme but `http(s)`/`ws(s)` is Unread (D-236);
         // - tier 1: the other path-shaped values (a path may contain spaces;
         //   M1 gate round 2, finding 4), at most `MCP_SHAPED_MAX`;
         // - tier 2: bare names (M1-60 round 2, finding 2), at most
@@ -3816,9 +4244,52 @@ fn evaluate_mcp(
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
         }
 
+        // Tier 0b, after tier 0's checks so it never takes their budget:
+        // the paths `file:` URIs name and the home folder forms expanded
+        // (M1 gate round 3, finding 4), resolved by P2 and then checked by
+        // `dev`, which reads them whatever their spaces.
+        let mut seen: HashSet<&str> = HashSet::new();
+        let derived = if budget.is_exhausted() {
+            McpDerived::default()
+        } else {
+            mcp_derived_paths(
+                &strings,
+                &protected.home,
+                budget,
+                &mut seen,
+                &mut outcome.parts,
+            )
+        };
+        resolve_mcp_tier_into(
+            &derived.paths,
+            tier0.len(),
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+            outcome,
+            &mut targets,
+        );
+        if !budget.is_exhausted() && !derived.paths.is_empty() {
+            let values: Result<Vec<&str>, Exhausted> = budget
+                .charge_alloc(derived.paths.len() * std::mem::size_of::<&str>())
+                .map(|()| derived.paths.iter().map(String::as_str).collect());
+            if let Err(e) = values.and_then(|values| {
+                dev::check_path_values(
+                    &values,
+                    input.check.kind,
+                    protected,
+                    budget,
+                    &mut outcome.parts,
+                )
+            }) {
+                record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+            }
+        }
+        let tier1_first = tier0.len() + derived.paths.len();
+
         // Tiers 1 and 2: each distinct value once (M1-60 round 3,
         // finding 1); the bare names' copies and lookups come after tier 1.
-        let mut seen: HashSet<&str> = HashSet::new();
         let mut paths: Vec<String> = Vec::new();
         let mut bare: Vec<&str> = Vec::new();
         let mut shaped_over_cap = false;
@@ -3877,7 +4348,7 @@ fn evaluate_mcp(
         }
         resolve_mcp_tier_into(
             &paths,
-            tier0.len(),
+            tier1_first,
             protected,
             resolver,
             fs_caps,
@@ -3920,7 +4391,7 @@ fn evaluate_mcp(
         }
         resolve_mcp_tier_into(
             &names,
-            tier0.len() + paths.len(),
+            tier1_first + paths.len(),
             protected,
             resolver,
             fs_caps,
@@ -3928,7 +4399,7 @@ fn evaluate_mcp(
             outcome,
             &mut targets,
         );
-        if shaped_over_cap || over_cap {
+        if derived.over_cap || shaped_over_cap || over_cap {
             // more values than Atrium reads: the call asks (D-225)
             outcome.parts.push(PartResult {
                 part: PartId::WholeCall,
