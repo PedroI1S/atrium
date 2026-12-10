@@ -1666,3 +1666,10 @@ The new findings are the same class as before: a tool or subcommand whose file e
   It goes in the explicit outside-model table, folded by name.
 - **Links on a unit path:** every symbolic link met while resolving a protected unit path is itself protected as an exact `atrium-self` path. That covers each ancestor link and each link in a target chain, so a gated `rm`, `mv`, `ln -sf` or write on it is HardDeny. It closes the ancestor-link redirect.
 - Pedro confirms D-238 at the M1 gate, with D-218 to D-237.
+
+## D-239 — 2026-12-10 — orchestrator (under D-226): missing unit-path components and `atriumd`'s own config links
+**Decided by the orchestrator under D-226**, after Codex's M1-64 round 6 review (`reviews/M1-64-gate-r3-daemon-adapters-round6.md`: 2 majors).
+- **Missing components:** for a unit path with a missing part, the first missing component's lexical path is protected as an exact `atrium-self` path, along with the prefix. A gated `mkdir`, `ln -s` or write that would create it is then HardDeny. Without that, an agent could create it as a link elsewhere.
+- **Links inside unit folders:** only what configures `atriumd` is `atrium-self`. In every unit folder, not just the defaults, the daemon reads three names at startup: `atriumd.service`, the entries of `atriumd.service.d/`, and the entries of `service.d/`. The read is bounded, with no recursive listing. Every link target among them is protected, as `entry_and_target` already does for the default folders. If those entries can't be read, it fails closed with the gap.
+- **Outside the promise:** links to other services' units, which aren't `atrium-self`. Configuration links the user or a process outside Atrium creates after startup are also outside (D-237).
+- Pedro confirms D-239 with D-218 to D-238.
