@@ -896,8 +896,47 @@ async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
     }
 }
 
+/// M1-64 round 4b: a unit folder behind an untraversable ancestor that the
+/// user doesn't own (a root-owned `0700` folder, simulated here by the owner
+/// check, as the test's user owns what it creates) can't be reached by the
+/// agent either, so it needs no prefix and raises no gap: ordinary writes
+/// stay allowed. (The user-owned case, which fails closed, is below.)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_root_owned_0700_ancestor_needs_no_prefix_and_no_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    for preset in [Preset::FullAccess, Preset::Home] {
+        let mut rig = Rig::in_folder(common::folder());
+        let home = rig.home.clone();
+        std::fs::create_dir_all(home.join("proj")).expect("proj");
+        std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+        let locked = rig.folder.path().join("rootish");
+        std::fs::create_dir_all(locked.join("systemd/user")).expect("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("mode");
+        let answer = format!("{}/systemd/user\n", locked.display());
+        let foreign = locked.clone();
+        rig.boot(|options| {
+            options.unit_paths_runner =
+                Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+            options.owned_by_user =
+                Some(std::sync::Arc::new(move |folder: &Path| folder != foreign));
+        })
+        .await;
+        let script = session(&mut rig, preset).await;
+        let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+        if preset == Preset::FullAccess {
+            assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+        } else {
+            assert_rememberable(&script, &home, "root-owned 0700 ancestor").await;
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        rig.stop(true).await;
+    }
+}
+
 /// M1-64 round 4: a unit folder the gate's resolver can't establish (here
-/// behind a `0000` folder) isn't silently left out: it fails closed.
+/// behind a `0000` folder the user owns, which the user could open, so the
+/// agent could too) isn't silently left out: it fails closed.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_unit_folder_that_cannot_be_resolved_fails_closed() {

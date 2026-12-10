@@ -537,6 +537,13 @@ pub struct Options {
     /// daemon's environment doesn't show. `None` asks nothing.
     #[allow(clippy::type_complexity)]
     pub unit_paths_runner: Option<Arc<dyn Fn() -> io::Result<Vec<u8>> + Send + Sync>>,
+    /// Whether a folder is owned by the daemon's user (`None`: its owner is
+    /// the effective uid). Decides whether a unit folder behind an
+    /// untraversable ancestor can be left out: only if the user doesn't own
+    /// the ancestor (an agent running as the user can't change its mode
+    /// either). A test seam, to simulate a root-owned `0700` folder.
+    #[allow(clippy::type_complexity)]
+    pub owned_by_user: Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
 }
 
 /// Connections without a place (all `MAX_CONNECTIONS` taken) that are
@@ -569,6 +576,7 @@ impl Options {
                 Arc::new(atrium_host::lifecycle::run_systemctl_unit_paths)
                     as Arc<dyn Fn() -> io::Result<Vec<u8>> + Send + Sync>
             }),
+            owned_by_user: None,
         }
     }
 }
@@ -867,6 +875,7 @@ fn systemd_user_paths(
     xdg_data_home: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
     extra_unit_dirs: &[PathBuf],
+    owned_by_user: &dyn Fn(&Path) -> bool,
 ) -> (Vec<PathBuf>, bool) {
     if !cfg!(target_os = "linux") {
         return (Vec::new(), false);
@@ -912,15 +921,58 @@ fn systemd_user_paths(
     let mut unresolved = false;
     let found = unit_dirs
         .iter()
-        .map(|dir| {
-            atrium_core::policy::resolve_protected_prefix(dir).unwrap_or_else(|| {
-                unresolved = true;
-                dir.clone()
-            })
-        })
+        .filter_map(
+            |dir| match atrium_core::policy::resolve_protected_prefix(dir) {
+                Some(found) => Some(found),
+                // Behind an ancestor of someone else's that can't be traversed:
+                // the agent can't reach it either, so nothing to protect.
+                None if blocked_by_foreign_ancestor(dir, owned_by_user) => None,
+                None => {
+                    unresolved = true;
+                    Some(dir.clone())
+                }
+            },
+        )
         .filter(|dir| seen.insert(dir.clone()))
         .collect();
     (found, unresolved)
+}
+
+/// Whether `path` can't be reached because an ancestor (found walking down
+/// from `/`, links followed) refuses the daemon's user with EACCES and isn't
+/// owned by that user (`owned_by_user`): only its owner can change its mode,
+/// so the agent, running as the same user, can't reach `path` either. Any
+/// other failure (ELOOP, an ancestor the user owns, another error) is not.
+fn blocked_by_foreign_ancestor(path: &Path, owned_by_user: &dyn Fn(&Path) -> bool) -> bool {
+    use std::path::Component;
+    let mut current = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => {
+                let next = current.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(&next)
+                    {
+                        Ok(found) => current = found,
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                            return !owned_by_user(&current);
+                        }
+                        Err(_) => return false,
+                    },
+                    Ok(_) => current = next,
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        return !owned_by_user(&current);
+                    }
+                    Err(_) => return false,
+                }
+            }
+            Component::ParentDir => {
+                current.pop();
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The unit folders to protect beyond the fixed ones: every absolute path
@@ -1067,12 +1119,21 @@ impl Daemon {
             daemon_executable.as_deref(),
             options.xdg_config_home.as_deref(),
         );
+        let owned: Arc<dyn Fn(&Path) -> bool + Send + Sync> = match options.owned_by_user.clone() {
+            Some(owned) => owned,
+            None => Arc::new(|folder: &Path| {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::symlink_metadata(folder)
+                    .is_ok_and(|m| m.uid() == rustix::process::geteuid().as_raw())
+            }),
+        };
         let (protected_prefixes, unresolved) = systemd_user_paths(
             &home,
             options.xdg_config_home.as_deref(),
             options.xdg_data_home.as_deref(),
             options.xdg_runtime_dir.as_deref(),
             &extra_unit_dirs,
+            &*owned,
         );
         // A folder the gate's resolver couldn't establish fails closed too.
         unit_discovery_failed |= unresolved;
@@ -1510,7 +1571,8 @@ mod tests {
         let extra: Vec<PathBuf> = std::iter::once(PathBuf::from("/usr/lib/systemd/user"))
             .chain((0..1500).map(|k| folder.path().join(format!("u{k}/systemd/user"))))
             .collect();
-        let (found, unresolved) = systemd_user_paths(&home, None, None, None, &extra);
+        let (found, unresolved) =
+            systemd_user_paths(&home, None, None, None, &extra, &|_: &Path| true);
         assert!(!unresolved);
         for want in [
             home.join(".config/systemd/user"),
