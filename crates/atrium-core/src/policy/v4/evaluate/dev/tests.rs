@@ -137,6 +137,55 @@ fn command_words_and_payloads_hit() {
     assert_eq!(hits("cat ~/.ssh/id_rsa"), vec!["credential-read"]);
 }
 
+/// `hits`, with Atrium's unit file protected (`atrium-self`).
+fn hits_unit_protected(line: &str) -> Vec<&'static str> {
+    let mut out = vec![];
+    let p = ProtectedSet {
+        atrium_protected_paths: vec![b"/h/u/.config/systemd/user/atriumd.service".to_vec()],
+        ..protected()
+    };
+    let mut b = budget();
+    let _ = check_command(
+        &[line.to_string()],
+        &[],
+        b"/h/u",
+        ToolKind::Execute,
+        &p,
+        &Hooks::default(),
+        &mut b,
+        &mut out,
+    );
+    out.iter()
+        .filter_map(|p| match &p.outcome {
+            PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+            _ => None,
+        })
+        .collect()
+}
+
+/// M1-62 round 2, finding 2: `ln` into a folder (symbolic or hard, `-f`,
+/// `-t`, or the cwd) writes `<folder>/<basename(target)>`.
+#[test]
+fn ln_into_a_folder_writes_the_derived_name() {
+    for line in [
+        "ln -sf /tmp/atriumd.service ~/.config/systemd/user",
+        "ln -f /tmp/atriumd.service ~/.config/systemd/user",
+        "ln /tmp/atriumd.service ~/.config/systemd/user/",
+        "ln -f -t ~/.config/systemd/user /tmp/atriumd.service",
+        "ln -sft ~/.config/systemd/user /tmp/atriumd.service",
+        "cd ~/.config/systemd/user && ln -sf /tmp/atriumd.service",
+        "cd ~/.config/systemd/user && ln /tmp/atriumd.service",
+    ] {
+        assert!(
+            hits_unit_protected(line).contains(&"atrium-self"),
+            "{line}: {:?}",
+            hits_unit_protected(line)
+        );
+    }
+    // another name in the folder is not the unit file
+    assert!(hits_unit_protected("ln -sf /tmp/other ~/.config/systemd/user").is_empty());
+}
+
 #[test]
 fn ordinary_lines_keep_devs_miss() {
     // review 2, finding 2: `-c` code isn't stdin, a substituted program word

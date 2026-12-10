@@ -655,7 +655,9 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
         ("timeout 5 cargo test", d223),
         ("timeout -s KILL 5 cargo test", d223),
         ("timeout --foreground 5 cargo test", d223),
-        ("find -L . -name '*.rs'", ["Ask", "Ask", "Allow", "Allow"]),
+        // D-233 (M1-62): `-L` and `-H` follow links and are off `find`'s
+        // closed list: Unread (`["Ask", "Ask", "Allow", "Allow"]` before)
+        ("find -L . -name '*.rs'", d223),
         (
             "find . -type f -name '*.o' -delete",
             [
@@ -666,7 +668,7 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
             ],
         ),
         ("find src -name '*.rs'", ["Ask", "Ask", "Allow", "Allow"]),
-        ("find -H src -type d", ["Ask", "Ask", "Allow", "Allow"]),
+        ("find -H src -type d", d223),
         ("stdbuf -oL make", d223),
         ("stdbuf -o0 tail -f log", d223),
         ("ionice -c 3 make", d223),

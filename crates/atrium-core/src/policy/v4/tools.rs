@@ -1782,8 +1782,9 @@ fn classify_conditional_runner(
     }
 
     // No trigger fired: unknown-tool treatment (possible writer, every word
-    // Path/ReadWrite, never Home-eligible).
-    Ok(())
+    // Path/ReadWrite, never Home-eligible), with D-233's closed list of
+    // primaries.
+    trees::apply_find(unit, effects, budget)
 }
 
 /// Applies `GIT_TRIGGERS`, `GIT_SUBCOMMANDS`, and `cat-file` CR-12 name

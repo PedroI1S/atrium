@@ -7,8 +7,9 @@ Generated from `crates/atrium-core/src/policy/tools.rs`. Do not edit by hand; re
 - **`Search`:** `rg` and the `grep` family, keeping `dev`'s flag tables (listed flags only), the pattern operand (§11 item 9), modeled filter dialects and case rules, unsupported filters as `Unread`, and recursion / link-following flags with the §11 item 15 toggle.
 - **`Wrapper` and `NestedShell`:** §4's closed wrapper forms and `sh`/`bash`/`dash` nested shells.
 - **`CodeRunner`:** always `Unread`, naming its inline-code location or pinned program (`Unread (program)`, §11 item 8), with `code_runner_no_pin` per §7 / §11 item 4.
-- **`ConditionalRunner`:** unknown-tool treatment unless a listed trigger fires (`find`, `git`, `sed`), making the unit `Unread` (or pinnable `Unread (program)` for `sed -f`/`--file`). No flag arities or operand roles.
-- **`DerivedDestinationWriter`:** `cp` (`-R`/`-r`/`-a`), `mv`, `rsync`, `tar` (`-x`), `unzip`, `git clone`, `git checkout`. When triggered, the writer itself is `Unread(DerivedDestinations)` (§11 item 10) while every word stays a candidate `Path` (`ReadWrite`). Without a trigger, the unit receives unknown-tool treatment.
+- **`ConditionalRunner`:** unknown-tool treatment unless a listed trigger fires (`find`, `git`, `sed`), making the unit `Unread` (or pinnable `Unread (program)` for `sed -f`/`--file`). Under D-233 `find` and `git` also have closed lists (§7): an unlisted primary, option or `git` subcommand is `Unread`.
+- **`DerivedDestinationWriter`:** `cp` (`-R`/`-r`/`-a`), `mv`, `rsync`, `tar` (`-x`), `unzip`, `git clone`, `git checkout`. When triggered, the writer itself is `Unread(DerivedDestinations)` (§11 item 10) while every word stays a candidate `Path` (`ReadWrite`). Without a trigger, the unit receives unknown-tool treatment. D-233 adds `patch`, `wget`, `curl -O`, `git apply`/`am`/`restore`/`switch`/`worktree` (§8).
+- **Closed option lists (D-230, D-231, D-233):** every program row's options are listed (§7); anything else makes the unit `Unread`.
 - **Every other tool** (including **Unknown tools by design** below) is an **unknown tool** (§4): every word is a candidate `Path` (`ReadWrite`) for hard-deny, store, and self-protection checks, the unit is a possible writer (§5), and it is never Home-eligible.
 - **Outside the model (`OUTSIDE_MODEL`):** non-§4 shells, non-§4 wrappers, shell reserved words, and `pushd`/`popd` always make their unit `Unread`.
 
@@ -148,6 +149,1667 @@ Generated from `crates/atrium-core/src/policy/tools.rs`. Do not edit by hand; re
 | `rsync` | `DerivedDestinationWriter` | Linux, macOS | always | §11 item 10 |
 | `tar` | `DerivedDestinationWriter` | Linux, macOS | `-x`, `--extract`, `--get` | §11 item 10 |
 | `unzip` | `DerivedDestinationWriter` | Linux, macOS | always | §11 item 10 |
+
+## 7. Closed option lists (D-230, D-231, D-233)
+
+Every program row has a closed list of portable, inert options (D-231): an option that is not listed (or that a list marks Unread) makes its unit `Unread`, a non-rememberable Ask in every setting (D-223). P3, P2 and `dev` read the same lists (`v4/tools/options.rs`). The `Search`, `Wrapper` and `NestedShell` rows keep their flag tables (below); a `CodeRunner` is always `Unread`.
+
+### `tar` / `bsdtar` / `gtar` (30 listed options)
+
+Reading: short options cluster; long names whole; old-style key bundle. Writes its archive with: `-c`, `-r`, `-u`, `--delete`. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-c` | `--create` | flag |
+| `-r` | `--append` | flag |
+| `-t` | `--list` | flag |
+| `-u` | `--update` | flag |
+| `-x` | `--extract` | flag |
+| — | `--delete` | flag |
+| `-z` | `--gzip` | flag |
+| `-j` | `--bzip2` | flag |
+| `-J` | `--xz` | flag |
+| `-v` | `--verbose` | flag |
+| `-k` | `--keep-old-files` | flag |
+| — | `--keep-newer-files` | flag |
+| `-m` | — | flag |
+| `-p` | `--preserve-permissions` | flag |
+| — | `--same-owner` | flag |
+| — | `--no-same-owner` | flag |
+| — | `--numeric-owner` | flag |
+| `-O` | `--to-stdout` | flag |
+| — | `--no-recursion` | flag |
+| — | `--one-file-system` | flag |
+| — | `--exclude-vcs` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| `-f` | `--file` | value: ReadWrite path |
+| `-C` | `--directory` | value: BaseDir (Unread) |
+| `-b` | — | value: Text |
+| `-X` | `--exclude-from` | value: Read path |
+| — | `--exclude` | value: Text |
+| — | `--format` | value: Text |
+| — | `--strip-components` | value: Text |
+
+### `zip` (15 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-r` | `--recurse-paths` | flag |
+| `-q` | `--quiet` | flag |
+| — | `--junk-paths` | flag |
+| `-y` | `--symlinks` | flag |
+| `-X` | `--no-extra` | flag |
+| `-0` | — | flag |
+| `-1` | — | flag |
+| `-2` | — | flag |
+| `-3` | — | flag |
+| `-4` | — | flag |
+| `-5` | — | flag |
+| `-6` | — | flag |
+| `-7` | — | flag |
+| `-8` | — | flag |
+| `-9` | — | flag |
+
+### `unzip` (9 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-l` | — | flag |
+| `-t` | — | flag |
+| `-v` | — | flag |
+| `-q` | — | flag |
+| `-o` | — | flag |
+| `-n` | — | flag |
+| `-j` | — | flag |
+| `-p` | — | flag |
+| `-d` | — | value: Dest folder |
+
+### `diff` (45 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | `--text` | flag |
+| `-b` | `--ignore-space-change` | flag |
+| `-B` | `--ignore-blank-lines` | flag |
+| `-c` | — | flag |
+| `-d` | `--minimal` | flag |
+| `-e` | `--ed` | flag |
+| `-E` | `--ignore-tab-expansion` | flag |
+| `-i` | `--ignore-case` | flag |
+| `-n` | `--rcs` | flag |
+| `-N` | `--new-file` | flag |
+| `-p` | `--show-c-function` | flag |
+| `-q` | `--brief` | flag |
+| `-r` | `--recursive` | flag |
+| `-s` | `--report-identical-files` | flag |
+| `-t` | `--expand-tabs` | flag |
+| `-T` | `--initial-tab` | flag |
+| `-u` | — | flag |
+| `-w` | `--ignore-all-space` | flag |
+| `-y` | `--side-by-side` | flag |
+| — | `--normal` | flag |
+| — | `--left-column` | flag |
+| — | `--suppress-common-lines` | flag |
+| — | `--suppress-blank-empty` | flag |
+| — | `--no-dereference` | flag |
+| — | `--unidirectional-new-file` | flag |
+| — | `--ignore-file-name-case` | flag |
+| — | `--no-ignore-file-name-case` | flag |
+| — | `--strip-trailing-cr` | flag |
+| — | `--speed-large-files` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| — | `--context` | optional value, attached or after `=` only: Text |
+| — | `--unified` | optional value, attached or after `=` only: Text |
+| `-C` | — | value: Text |
+| `-U` | — | value: Text |
+| `-D` | `--ifdef` | value: Text |
+| `-F` | `--show-function-line` | value: Text |
+| `-I` | `--ignore-matching-lines` | value: Text |
+| `-L` | `--label` | value: Text |
+| `-S` | `--starting-file` | value: Text |
+| `-W` | `--width` | value: Text |
+| `-x` | `--exclude` | value: Text |
+| `-X` | `--exclude-from` | value: Read path |
+| — | `--tabsize` | value: Text |
+| — | `--horizon-lines` | value: Text |
+
+### `du` (21 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | `--all` | flag |
+| — | `--apparent-size` | flag |
+| `-b` | `--bytes` | flag |
+| `-c` | `--total` | flag |
+| `-h` | `--human-readable` | flag |
+| — | `--si` | flag |
+| — | `--inodes` | flag |
+| `-k` | — | flag |
+| `-m` | — | flag |
+| `-l` | `--count-links` | flag |
+| `-P` | `--no-dereference` | flag |
+| `-0` | `--null` | flag |
+| `-s` | `--summarize` | flag |
+| `-x` | `--one-file-system` | flag |
+| `-g` | — | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| `-d` | `--max-depth` | value: Text |
+| `-t` | `--threshold` | value: Text |
+| — | `--exclude` | value: Text |
+| `-X` | `--exclude-from` | value: Read path |
+
+### `wc` (8 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-c` | `--bytes` | flag |
+| `-m` | `--chars` | flag |
+| `-l` | `--lines` | flag |
+| `-L` | `--max-line-length` | flag |
+| `-w` | `--words` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| — | `--total` | value: Text |
+
+### `cp` (26 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | `--archive` | flag |
+| — | `--attributes-only` | flag |
+| `-d` | — | flag |
+| `-f` | `--force` | flag |
+| `-i` | `--interactive` | flag |
+| `-l` | `--link` | flag |
+| `-n` | `--no-clobber` | flag |
+| `-P` | `--no-dereference` | flag |
+| `-p` | — | flag |
+| `-R` | `--recursive` | flag |
+| `-r` | — | flag |
+| — | `--remove-destination` | flag |
+| — | `--strip-trailing-slashes` | flag |
+| `-T` | `--no-target-directory` | flag |
+| `-u` | — | flag |
+| `-v` | `--verbose` | flag |
+| `-x` | `--one-file-system` | flag |
+| — | `--debug` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| — | `--preserve` | optional value, attached or after `=` only: Text |
+| — | `--reflink` | optional value, attached or after `=` only: Text |
+| — | `--update` | optional value, attached or after `=` only: Text |
+| — | `--no-preserve` | value: Text |
+| — | `--sparse` | value: Text |
+| `-t` | `--target-directory` | value: Dest folder |
+
+### `mv` (13 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-f` | `--force` | flag |
+| `-i` | `--interactive` | flag |
+| `-n` | `--no-clobber` | flag |
+| — | `--no-copy` | flag |
+| — | `--strip-trailing-slashes` | flag |
+| `-T` | `--no-target-directory` | flag |
+| `-u` | — | flag |
+| `-v` | `--verbose` | flag |
+| — | `--debug` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| — | `--update` | optional value, attached or after `=` only: Text |
+| `-t` | `--target-directory` | value: Dest folder |
+
+### `ln` (12 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-f` | `--force` | flag |
+| `-i` | `--interactive` | flag |
+| `-n` | `--no-dereference` | flag |
+| `-P` | `--physical` | flag |
+| `-r` | `--relative` | listed, makes the unit Unread |
+| `-s` | `--symbolic` | flag |
+| `-T` | `--no-target-directory` | flag |
+| `-v` | `--verbose` | flag |
+| `-h` | — | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| `-t` | `--target-directory` | value: Dest folder |
+
+### `install` (13 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-C` | `--compare` | flag |
+| `-c` | — | flag |
+| `-d` | `--directory` | flag |
+| `-p` | `--preserve-timestamps` | flag |
+| — | `--no-target-directory` | flag |
+| `-v` | `--verbose` | flag |
+| — | `--debug` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| `-g` | `--group` | value: Text |
+| `-m` | `--mode` | value: Text |
+| `-o` | `--owner` | value: Text |
+| `-t` | `--target-directory` | value: Dest folder |
+
+### `sort` (30 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-b` | `--ignore-leading-blanks` | flag |
+| `-d` | `--dictionary-order` | flag |
+| `-f` | `--ignore-case` | flag |
+| `-g` | `--general-numeric-sort` | flag |
+| `-h` | `--human-numeric-sort` | flag |
+| `-i` | `--ignore-nonprinting` | flag |
+| `-M` | `--month-sort` | flag |
+| `-n` | `--numeric-sort` | flag |
+| `-R` | `--random-sort` | flag |
+| `-r` | `--reverse` | flag |
+| `-V` | `--version-sort` | flag |
+| `-c` | — | flag |
+| `-C` | — | flag |
+| `-m` | `--merge` | flag |
+| `-s` | `--stable` | flag |
+| `-u` | `--unique` | flag |
+| `-z` | `--zero-terminated` | flag |
+| — | `--debug` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| — | `--check` | optional value, attached or after `=` only: Text |
+| `-k` | `--key` | value: Text |
+| `-t` | `--field-separator` | value: Text |
+| `-o` | `--output` | value: Write path |
+| `-S` | `--buffer-size` | value: Text |
+| `-T` | `--temporary-directory` | value: Write path |
+| — | `--sort` | value: Text |
+| — | `--batch-size` | value: Text |
+| — | `--parallel` | value: Text |
+| — | `--random-source` | value: Read path |
+
+### `patch` (26 listed options)
+
+Reading: short options cluster; long names whole. `DerivedDestinations`: always. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| — | `--no-backup-if-mismatch` | flag |
+| `-c` | `--context` | flag |
+| — | `--dry-run` | flag |
+| `-E` | `--remove-empty-files` | flag |
+| `-f` | `--force` | flag |
+| `-l` | `--ignore-whitespace` | flag |
+| `-n` | `--normal` | flag |
+| `-N` | `--forward` | flag |
+| `-R` | `--reverse` | flag |
+| `-s` | `--quiet` | flag |
+| — | `--silent` | flag |
+| `-t` | `--batch` | flag |
+| `-T` | `--set-time` | flag |
+| `-Z` | `--set-utc` | flag |
+| `-u` | `--unified` | flag |
+| — | `--verbose` | flag |
+| — | `--posix` | flag |
+| — | `--help` | flag |
+| `-v` | `--version` | flag |
+| `-d` | `--directory` | value: BaseDir (Unread) |
+| `-D` | `--ifdef` | value: Text |
+| `-F` | `--fuzz` | value: Text |
+| `-i` | `--input` | value: Read path |
+| `-o` | `--output` | value: Write path |
+| `-p` | `--strip` | value: Text |
+| `-r` | `--reject-file` | value: Write path |
+
+### `rsync` (57 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-v` | `--verbose` | flag |
+| `-q` | `--quiet` | flag |
+| `-c` | `--checksum` | flag |
+| `-a` | `--archive` | flag |
+| `-r` | `--recursive` | flag |
+| `-u` | `--update` | flag |
+| `-l` | `--links` | flag |
+| — | `--safe-links` | flag |
+| `-H` | `--hard-links` | flag |
+| `-p` | `--perms` | flag |
+| `-o` | `--owner` | flag |
+| `-g` | `--group` | flag |
+| `-D` | — | flag |
+| — | `--devices` | flag |
+| — | `--specials` | flag |
+| `-t` | `--times` | flag |
+| `-O` | `--omit-dir-times` | flag |
+| `-n` | `--dry-run` | flag |
+| `-W` | `--whole-file` | flag |
+| `-x` | `--one-file-system` | flag |
+| — | `--existing` | flag |
+| — | `--ignore-existing` | flag |
+| — | `--delete` | flag |
+| `-m` | `--prune-empty-dirs` | flag |
+| — | `--numeric-ids` | flag |
+| `-I` | `--ignore-times` | flag |
+| — | `--size-only` | flag |
+| `-z` | `--compress` | flag |
+| — | `--stats` | flag |
+| `-h` | `--human-readable` | flag |
+| — | `--progress` | flag |
+| — | `--partial` | flag |
+| `-P` | — | flag |
+| `-i` | `--itemize-changes` | flag |
+| `-S` | `--sparse` | flag |
+| — | `--mkpath` | flag |
+| — | `--no-perms` | flag |
+| — | `--no-owner` | flag |
+| — | `--no-group` | flag |
+| — | `--no-times` | flag |
+| — | `--no-links` | flag |
+| — | `--help` | flag |
+| `-V` | `--version` | flag |
+| — | `--exclude` | value: Text |
+| — | `--include` | value: Text |
+| — | `--exclude-from` | value: Read path |
+| — | `--include-from` | value: Read path |
+| — | `--chmod` | value: Text |
+| — | `--max-size` | value: Text |
+| — | `--min-size` | value: Text |
+| — | `--bwlimit` | value: Text |
+| — | `--timeout` | value: Text |
+| — | `--compress-level` | value: Text |
+| — | `--info` | value: Text |
+| — | `--debug` | value: Text |
+| — | `--out-format` | value: Text |
+| — | `--log-file` | value: Write path |
+
+### `tree` (46 listed options)
+
+Reading: short options cluster; long names whole; each value letter takes the next word. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-o` | — | value: Write path; makes the unit Unread |
+| — | `--output` | value: Write path; makes the unit Unread |
+| `-a` | — | flag |
+| `-d` | — | flag |
+| `-f` | — | flag |
+| `-i` | — | flag |
+| `-x` | — | flag |
+| `-p` | — | flag |
+| `-s` | — | flag |
+| `-h` | — | flag |
+| `-u` | — | flag |
+| `-g` | — | flag |
+| `-D` | — | flag |
+| `-F` | — | flag |
+| `-q` | — | flag |
+| `-N` | — | flag |
+| `-Q` | — | flag |
+| `-C` | — | flag |
+| `-n` | — | flag |
+| `-A` | — | flag |
+| `-S` | — | flag |
+| `-J` | — | flag |
+| `-v` | — | flag |
+| `-t` | — | flag |
+| `-r` | — | flag |
+| `-c` | — | flag |
+| `-U` | — | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| — | `--noreport` | flag |
+| — | `--inodes` | flag |
+| — | `--device` | flag |
+| — | `--dirsfirst` | flag |
+| — | `--prune` | flag |
+| — | `--matchdirs` | flag |
+| — | `--ignore-case` | flag |
+| — | `--du` | flag |
+| — | `--si` | flag |
+| `-L` | — | value: Text |
+| `-P` | — | value: Text |
+| `-I` | — | value: Text |
+| `-T` | — | value: Text |
+| — | `--charset` | value: Text |
+| — | `--filelimit` | value: Text |
+| — | `--timefmt` | value: Text |
+| — | `--sort` | value: Text |
+
+### `ls` (48 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | `--all` | flag |
+| `-A` | `--almost-all` | flag |
+| `-b` | `--escape` | flag |
+| `-C` | — | flag |
+| `-c` | — | flag |
+| `-d` | `--directory` | flag |
+| `-f` | — | flag |
+| `-F` | — | flag |
+| `-h` | `--human-readable` | flag |
+| `-i` | `--inode` | flag |
+| `-k` | `--kibibytes` | flag |
+| `-l` | — | flag |
+| `-m` | — | flag |
+| `-n` | `--numeric-uid-gid` | flag |
+| `-p` | `--file-type` | flag |
+| `-q` | `--hide-control-chars` | flag |
+| `-R` | `--recursive` | flag |
+| `-r` | `--reverse` | flag |
+| `-S` | `--size` | flag |
+| `-s` | — | flag |
+| `-t` | — | flag |
+| `-u` | — | flag |
+| `-x` | — | flag |
+| `-1` | — | flag |
+| — | `--author` | flag |
+| — | `--full-time` | flag |
+| — | `--group-directories-first` | flag |
+| — | `--ignore-backups` | flag |
+| — | `--literal` | flag |
+| — | `--show-control-chars` | flag |
+| — | `--si` | flag |
+| — | `--zero` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| — | `--classify` | optional value, attached or after `=` only: Text |
+| — | `--color` | optional value, attached or after `=` only: Text |
+| — | `--hyperlink` | optional value, attached or after `=` only: Text |
+| — | `--block-size` | value: Text |
+| — | `--format` | value: Text |
+| — | `--hide` | value: Text |
+| — | `--ignore` | value: Text |
+| — | `--indicator-style` | value: Text |
+| — | `--quoting-style` | value: Text |
+| — | `--sort` | value: Text |
+| — | `--tabsize` | value: Text |
+| — | `--time` | value: Text |
+| — | `--time-style` | value: Text |
+| — | `--width` | value: Text |
+
+### `pwd` (4 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-L` | — | flag |
+| `-P` | — | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+
+### `cat` (12 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-A` | `--show-all` | flag |
+| `-b` | `--number-nonblank` | flag |
+| `-e` | — | flag |
+| `-E` | `--show-ends` | flag |
+| `-n` | `--number` | flag |
+| `-s` | `--squeeze-blank` | flag |
+| `-t` | — | flag |
+| `-T` | `--show-tabs` | flag |
+| `-u` | — | flag |
+| `-v` | `--show-nonprinting` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+
+### `head` (18 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-n` | `--lines` | value: Text |
+| `-c` | `--bytes` | value: Text |
+| `-q` | `--quiet` | flag |
+| — | `--silent` | flag |
+| `-v` | `--verbose` | flag |
+| `-z` | `--zero-terminated` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| `-0` | — | flag |
+| `-1` | — | flag |
+| `-2` | — | flag |
+| `-3` | — | flag |
+| `-4` | — | flag |
+| `-5` | — | flag |
+| `-6` | — | flag |
+| `-7` | — | flag |
+| `-8` | — | flag |
+| `-9` | — | flag |
+
+### `tail` (19 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-n` | `--lines` | value: Text |
+| `-c` | `--bytes` | value: Text |
+| `-f` | — | flag |
+| `-q` | `--quiet` | flag |
+| — | `--silent` | flag |
+| `-v` | `--verbose` | flag |
+| `-z` | `--zero-terminated` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| `-0` | — | flag |
+| `-1` | — | flag |
+| `-2` | — | flag |
+| `-3` | — | flag |
+| `-4` | — | flag |
+| `-5` | — | flag |
+| `-6` | — | flag |
+| `-7` | — | flag |
+| `-8` | — | flag |
+| `-9` | — | flag |
+
+### `file` (8 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-b` | `--brief` | flag |
+| `-h` | `--no-dereference` | flag |
+| `-k` | `--keep-going` | flag |
+| — | `--mime` | flag |
+| — | `--mime-type` | flag |
+| — | `--mime-encoding` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+
+### `stat` (7 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-c` | — | value: Text |
+| — | `--format` | value: Text |
+| — | `--printf` | value: Text |
+| — | `--terse` | flag |
+| — | `--file-system` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+
+### `df` (18 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | `--all` | flag |
+| `-h` | `--human-readable` | flag |
+| `-H` | — | flag |
+| — | `--si` | flag |
+| `-i` | `--inodes` | flag |
+| `-k` | — | flag |
+| `-l` | `--local` | flag |
+| `-P` | `--portability` | flag |
+| — | `--print-type` | flag |
+| — | `--total` | flag |
+| — | `--sync` | flag |
+| — | `--no-sync` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+| `-t` | `--type` | value: Text |
+| — | `--exclude-type` | value: Text |
+| — | `--block-size` | value: Text |
+| — | `--output` | optional value, attached or after `=` only: Text |
+
+### `which` (1 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | — | flag |
+
+### `uname` (11 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | `--all` | flag |
+| `-s` | `--kernel-name` | flag |
+| `-n` | `--nodename` | flag |
+| `-r` | `--kernel-release` | flag |
+| `-v` | `--kernel-version` | flag |
+| `-m` | `--machine` | flag |
+| `-p` | `--processor` | flag |
+| `-i` | `--hardware-platform` | flag |
+| `-o` | `--operating-system` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+
+### `date` (11 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-u` | `--utc` | flag |
+| — | `--universal` | flag |
+| `-R` | `--rfc-email` | flag |
+| `-j` | — | flag |
+| `-I` | — | optional value, attached or after `=` only: Text |
+| — | `--iso-8601` | optional value, attached or after `=` only: Text |
+| — | `--rfc-3339` | value: Text |
+| — | `--date` | value: Text |
+| — | `--debug` | flag |
+| — | `--help` | flag |
+| — | `--version` | flag |
+
+### `whoami` (2 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| — | `--help` | flag |
+| — | `--version` | flag |
+
+### `curl` (48 listed options)
+
+Reading: short options cluster; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-s` | `--silent` | flag |
+| `-S` | `--show-error` | flag |
+| `-L` | `--location` | flag |
+| `-f` | `--fail` | flag |
+| — | `--fail-with-body` | flag |
+| — | `--fail-early` | flag |
+| `-I` | `--head` | flag |
+| `-i` | `--include` | flag |
+| `-k` | `--insecure` | flag |
+| `-v` | `--verbose` | flag |
+| `-#` | `--progress-bar` | flag |
+| — | `--no-progress-meter` | flag |
+| — | `--compressed` | flag |
+| `-g` | `--globoff` | flag |
+| `-G` | `--get` | flag |
+| `-N` | `--no-buffer` | flag |
+| `-4` | `--ipv4` | flag |
+| `-6` | `--ipv6` | flag |
+| — | `--http1.1` | flag |
+| — | `--http2` | flag |
+| `-R` | `--remote-time` | flag |
+| — | `--path-as-is` | flag |
+| — | `--retry-connrefused` | flag |
+| — | `--retry-all-errors` | flag |
+| — | `--ssl-reqd` | flag |
+| — | `--help` | flag |
+| `-V` | `--version` | flag |
+| `-O` | `--remote-name` | listed, makes the unit Unread |
+| `-X` | `--request` | value: Text |
+| `-A` | `--user-agent` | value: Text |
+| `-e` | `--referer` | value: Text |
+| `-m` | `--max-time` | value: Text |
+| — | `--connect-timeout` | value: Text |
+| — | `--retry` | value: Text |
+| — | `--retry-delay` | value: Text |
+| — | `--retry-max-time` | value: Text |
+| `-r` | `--range` | value: Text |
+| — | `--limit-rate` | value: Text |
+| `-x` | `--proxy` | value: Text |
+| `-u` | `--user` | value: Text |
+| — | `--data-raw` | value: Text |
+| — | `--form-string` | value: Text |
+| `-o` | `--output` | value: Write path |
+| `-D` | `--dump-header` | value: Write path |
+| `-c` | `--cookie-jar` | value: Write path |
+| — | `--trace` | value: Write path |
+| — | `--trace-ascii` | value: Write path |
+| — | `--stderr` | value: Write path |
+
+### `wget` (31 listed options)
+
+Reading: short options cluster; long names whole. `DerivedDestinations`: unless `-O`, `--output-document`, `--spider`. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-q` | `--quiet` | flag |
+| `-v` | `--verbose` | flag |
+| — | `--no-verbose` | flag |
+| `-n` | — | value: Text |
+| `-c` | `--continue` | flag |
+| — | `--spider` | flag |
+| `-S` | `--server-response` | flag |
+| — | `--no-check-certificate` | flag |
+| — | `--https-only` | flag |
+| `-4` | `--inet4-only` | flag |
+| `-6` | `--inet6-only` | flag |
+| — | `--show-progress` | flag |
+| — | `--no-config` | flag |
+| `-h` | `--help` | flag |
+| `-V` | `--version` | flag |
+| `-O` | `--output-document` | value: Write path |
+| `-o` | `--output-file` | value: Write path |
+| `-a` | `--append-output` | value: Write path |
+| `-t` | `--tries` | value: Text |
+| `-T` | `--timeout` | value: Text |
+| `-U` | `--user-agent` | value: Text |
+| `-w` | `--wait` | value: Text |
+| — | `--header` | value: Text |
+| — | `--post-data` | value: Text |
+| — | `--body-data` | value: Text |
+| — | `--method` | value: Text |
+| — | `--limit-rate` | value: Text |
+| — | `--max-redirect` | value: Text |
+| — | `--progress` | value: Text |
+| — | `--user` | value: Text |
+| — | `--password` | value: Text |
+
+### `git`
+
+**A `git` subcommand without a row below is Unread (`OutsideToolModel`).** The global options come first; the subcommand is the first operand after them, matched ASCII-case-insensitively. A `Derived` subcommand is `Unread(DerivedDestinations)`; a `TreeReader` reads its operands (or the cwd) recursively, following links at the root.
+
+| Subcommand | Model | Option list |
+|---|---|---|
+| `status` | options | `git status` below |
+| `log` | options | `git log` below |
+| `show` | options | `git log`'s |
+| `diff` | options | `git diff` below |
+| `branch` | options | `git branch` below |
+| `rev-parse` | options | `git rev-parse` below |
+| `ls-files` | options | `git ls-files` below |
+| `cat-file` | options | `git cat-file` below |
+| `push` | options | `git push` below |
+| `add` | options | `git add` below |
+| `commit` | options | `git commit` below |
+| `fetch` | options | `git fetch` below |
+| `archive` | options | `git archive` below |
+| `grep` | tree reader | `git grep` below |
+| `apply` | `Unread(DerivedDestinations)` | — |
+| `am` | `Unread(DerivedDestinations)` | — |
+| `restore` | `Unread(DerivedDestinations)` | — |
+| `switch` | `Unread(DerivedDestinations)` | — |
+| `checkout` | `Unread(DerivedDestinations)` | — |
+| `worktree` | `Unread(DerivedDestinations)` | — |
+| `clone` | `Unread(DerivedDestinations)` | — |
+
+### `git` global options (23 listed options)
+
+Reading: no clusters; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-P` | `--no-pager` | flag |
+| `-v` | `--version` | flag |
+| — | `--no-replace-objects` | flag |
+| — | `--no-lazy-fetch` | flag |
+| — | `--literal-pathspecs` | flag |
+| — | `--glob-pathspecs` | flag |
+| — | `--noglob-pathspecs` | flag |
+| — | `--icase-pathspecs` | flag |
+| — | `--no-optional-locks` | flag |
+| — | `--no-advice` | flag |
+| — | `--html-path` | flag |
+| — | `--man-path` | flag |
+| — | `--info-path` | flag |
+| — | `--exec-path` | listed, makes the unit Unread |
+| `-c` | — | value: Text; makes the unit Unread |
+| — | `--config-env` | value: Text; makes the unit Unread |
+| `-C` | — | value: BaseDir (Unread) |
+| — | `--git-dir` | value: BaseDir (Unread) |
+| — | `--work-tree` | value: BaseDir (Unread) |
+| — | `--super-prefix` | value: BaseDir (Unread) |
+| — | `--namespace` | value: Text |
+| — | `--list-cmds` | optional value, attached or after `=` only: Text |
+| — | `--attr-source` | value: Text; makes the unit Unread |
+
+### `git status` (18 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-s` | `--short` | flag |
+| `-b` | `--branch` | flag |
+| — | `--show-stash` | flag |
+| — | `--long` | flag |
+| `-v` | `--verbose` | flag |
+| `-z` | — | flag |
+| — | `--ahead-behind` | flag |
+| — | `--no-ahead-behind` | flag |
+| — | `--renames` | flag |
+| — | `--no-renames` | flag |
+| — | `--no-column` | flag |
+| — | `--porcelain` | optional value, attached or after `=` only: Text |
+| `-u` | — | optional value, attached or after `=` only: Text |
+| — | `--untracked-files` | optional value, attached or after `=` only: Text |
+| — | `--ignored` | optional value, attached or after `=` only: Text |
+| — | `--ignore-submodules` | optional value, attached or after `=` only: Text |
+| — | `--column` | optional value, attached or after `=` only: Text |
+| — | `--find-renames` | optional value, attached or after `=` only: Text |
+
+### `git log` (200 listed options)
+
+Reading: short options cluster; long names whole, except the diff options (prefixes, as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| — | `--oneline` | flag |
+| — | `--all` | flag |
+| — | `--reflog` | flag |
+| — | `--first-parent` | flag |
+| — | `--merges` | flag |
+| — | `--no-merges` | flag |
+| — | `--do-walk` | flag |
+| — | `--topo-order` | flag |
+| — | `--date-order` | flag |
+| — | `--author-date-order` | flag |
+| — | `--reverse` | flag |
+| — | `--graph` | flag |
+| — | `--no-decorate` | flag |
+| — | `--clear-decorations` | flag |
+| — | `--source` | flag |
+| — | `--abbrev-commit` | flag |
+| — | `--no-abbrev-commit` | flag |
+| — | `--full-history` | flag |
+| — | `--simplify-merges` | flag |
+| — | `--simplify-by-decoration` | flag |
+| — | `--dense` | flag |
+| — | `--sparse` | flag |
+| — | `--boundary` | flag |
+| — | `--left-right` | flag |
+| — | `--left-only` | flag |
+| — | `--right-only` | flag |
+| — | `--cherry` | flag |
+| — | `--cherry-mark` | flag |
+| — | `--cherry-pick` | flag |
+| — | `--parents` | flag |
+| — | `--children` | flag |
+| — | `--relative-date` | flag |
+| — | `--log-size` | flag |
+| — | `--follow` | flag |
+| `-i` | `--regexp-ignore-case` | flag |
+| `-E` | `--extended-regexp` | flag |
+| `-F` | `--fixed-strings` | flag |
+| `-P` | `--perl-regexp` | flag |
+| — | `--basic-regexp` | flag |
+| — | `--invert-grep` | flag |
+| — | `--all-match` | flag |
+| — | `--remove-empty` | flag |
+| — | `--no-min-parents` | flag |
+| — | `--no-max-parents` | flag |
+| — | `--use-mailmap` | flag |
+| — | `--no-use-mailmap` | flag |
+| — | `--mailmap` | flag |
+| — | `--no-mailmap` | flag |
+| — | `--no-expand-tabs` | flag |
+| — | `--no-notes` | flag |
+| — | `--standard-notes` | flag |
+| — | `--no-standard-notes` | flag |
+| — | `--full-diff` | flag |
+| — | `--no-diff-merges` | flag |
+| — | `--remerge-diff` | flag |
+| `-m` | — | flag |
+| `-c` | — | flag |
+| — | `--cc` | flag |
+| — | `--dd` | flag |
+| `-t` | — | flag |
+| `-r` | — | flag |
+| — | `--root` | flag |
+| — | `--not` | flag |
+| — | `--ignore-missing` | flag |
+| — | `--in-commit-order` | flag |
+| — | `--show-pulls` | flag |
+| — | `--single-worktree` | flag |
+| `-g` | `--walk-reflogs` | flag |
+| `-4` | — | flag |
+| `-5` | — | flag |
+| `-6` | — | flag |
+| `-7` | — | flag |
+| `-8` | — | flag |
+| `-9` | — | flag |
+| — | `--pretty` | optional value, attached or after `=` only: Text |
+| — | `--format` | optional value, attached or after `=` only: Text |
+| — | `--branches` | optional value, attached or after `=` only: Text |
+| — | `--tags` | optional value, attached or after `=` only: Text |
+| — | `--remotes` | optional value, attached or after `=` only: Text |
+| — | `--no-walk` | optional value, attached or after `=` only: Text |
+| — | `--decorate` | optional value, attached or after `=` only: Text |
+| — | `--ancestry-path` | optional value, attached or after `=` only: Text |
+| — | `--expand-tabs` | optional value, attached or after `=` only: Text |
+| — | `--notes` | optional value, attached or after `=` only: Text |
+| — | `--show-notes` | optional value, attached or after `=` only: Text |
+| — | `--show-linear-break` | optional value, attached or after `=` only: Text |
+| — | `--min-parents` | optional value, attached or after `=` only: Text |
+| — | `--max-parents` | optional value, attached or after `=` only: Text |
+| `-n` | — | value: Text |
+| `-L` | — | value: Text |
+| — | `--max-count` | value: Text |
+| — | `--skip` | value: Text |
+| — | `--since` | value: Text |
+| — | `--after` | value: Text |
+| — | `--until` | value: Text |
+| — | `--before` | value: Text |
+| — | `--max-age` | value: Text |
+| — | `--min-age` | value: Text |
+| — | `--author` | value: Text |
+| — | `--committer` | value: Text |
+| — | `--grep` | value: Text |
+| — | `--date` | value: Text |
+| — | `--decorate-refs` | value: Text |
+| — | `--decorate-refs-exclude` | value: Text |
+| `-p` | `--patch` | flag |
+| `-u` | — | flag |
+| `-s` | `--no-patch` | flag |
+| — | `--raw` | flag |
+| — | `--patch-with-raw` | flag |
+| — | `--patch-with-stat` | flag |
+| — | `--minimal` | flag |
+| — | `--patience` | flag |
+| — | `--histogram` | flag |
+| — | `--numstat` | flag |
+| — | `--shortstat` | flag |
+| — | `--summary` | flag |
+| — | `--compact-summary` | flag |
+| — | `--cumulative` | flag |
+| — | `--name-only` | flag |
+| — | `--name-status` | flag |
+| `-z` | — | flag |
+| — | `--full-index` | flag |
+| — | `--binary` | flag |
+| `-a` | `--text` | flag |
+| — | `--ignore-cr-at-eol` | flag |
+| — | `--ignore-space-at-eol` | flag |
+| `-b` | `--ignore-space-change` | flag |
+| `-w` | `--ignore-all-space` | flag |
+| — | `--ignore-blank-lines` | flag |
+| `-W` | `--function-context` | flag |
+| — | `--exit-code` | flag |
+| — | `--quiet` | flag |
+| — | `--no-ext-diff` | flag |
+| — | `--no-textconv` | flag |
+| — | `--check` | flag |
+| — | `--no-renames` | flag |
+| — | `--rename-empty` | flag |
+| — | `--no-rename-empty` | flag |
+| `-D` | `--irreversible-delete` | flag |
+| — | `--find-copies-harder` | flag |
+| — | `--pickaxe-all` | flag |
+| — | `--pickaxe-regex` | flag |
+| — | `--no-prefix` | flag |
+| — | `--default-prefix` | flag |
+| — | `--ita-invisible-in-index` | flag |
+| — | `--ita-visible-in-index` | flag |
+| — | `--cached` | flag |
+| — | `--staged` | flag |
+| — | `--merge-base` | flag |
+| — | `--no-index` | flag |
+| — | `--indent-heuristic` | flag |
+| — | `--no-indent-heuristic` | flag |
+| — | `--no-color` | flag |
+| — | `--no-color-moved` | flag |
+| — | `--no-stat` | flag |
+| — | `--combined-all-paths` | flag |
+| `-R` | `--reverse` | flag |
+| `-1` | `--base` | flag |
+| `-2` | `--ours` | flag |
+| `-3` | `--theirs` | flag |
+| `-0` | — | flag |
+| — | `--stat` | optional value, attached or after `=` only: Text |
+| — | `--unified` | optional value, attached or after `=` only: Text |
+| — | `--word-diff` | optional value, attached or after `=` only: Text |
+| — | `--color` | optional value, attached or after `=` only: Text |
+| — | `--color-words` | optional value, attached or after `=` only: Text |
+| — | `--color-moved` | optional value, attached or after `=` only: Text |
+| — | `--relative` | optional value, attached or after `=` only: Text |
+| — | `--abbrev` | optional value, attached or after `=` only: Text |
+| — | `--ignore-submodules` | optional value, attached or after `=` only: Text |
+| — | `--dirstat` | optional value, attached or after `=` only: Text |
+| `-M` | `--find-renames` | optional value, attached or after `=` only: Text |
+| `-C` | `--find-copies` | optional value, attached or after `=` only: Text |
+| `-B` | `--break-rewrites` | optional value, attached or after `=` only: Text |
+| `-X` | — | optional value, attached or after `=` only: Text |
+| `-U` | — | optional value, attached or after `=` only: Text |
+| `-G` | — | value: Text |
+| `-S` | — | value: Text |
+| `-O` | — | value: Read path |
+| `-l` | — | value: Text |
+| `-I` | `--ignore-matching-lines` | value: Text |
+| — | `--diff-algorithm` | value: Text |
+| — | `--word-diff-regex` | value: Text |
+| — | `--color-moved-ws` | value: Text |
+| — | `--src-prefix` | value: Text |
+| — | `--dst-prefix` | value: Text |
+| — | `--line-prefix` | value: Text |
+| — | `--diff-filter` | value: Text |
+| — | `--output` | value: Write path |
+| — | `--output-indicator-new` | value: Text |
+| — | `--output-indicator-old` | value: Text |
+| — | `--output-indicator-context` | value: Text |
+| — | `--inter-hunk-context` | value: Text |
+| — | `--stat-width` | value: Text |
+| — | `--stat-name-width` | value: Text |
+| — | `--stat-count` | value: Text |
+| — | `--stat-graph-width` | value: Text |
+| — | `--anchored` | value: Text |
+| — | `--rotate-to` | value: Text |
+| — | `--skip-to` | value: Text |
+
+### `git diff` (96 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-p` | `--patch` | flag |
+| `-u` | — | flag |
+| `-s` | `--no-patch` | flag |
+| — | `--raw` | flag |
+| — | `--patch-with-raw` | flag |
+| — | `--patch-with-stat` | flag |
+| — | `--minimal` | flag |
+| — | `--patience` | flag |
+| — | `--histogram` | flag |
+| — | `--numstat` | flag |
+| — | `--shortstat` | flag |
+| — | `--summary` | flag |
+| — | `--compact-summary` | flag |
+| — | `--cumulative` | flag |
+| — | `--name-only` | flag |
+| — | `--name-status` | flag |
+| `-z` | — | flag |
+| — | `--full-index` | flag |
+| — | `--binary` | flag |
+| `-a` | `--text` | flag |
+| — | `--ignore-cr-at-eol` | flag |
+| — | `--ignore-space-at-eol` | flag |
+| `-b` | `--ignore-space-change` | flag |
+| `-w` | `--ignore-all-space` | flag |
+| — | `--ignore-blank-lines` | flag |
+| `-W` | `--function-context` | flag |
+| — | `--exit-code` | flag |
+| — | `--quiet` | flag |
+| — | `--no-ext-diff` | flag |
+| — | `--no-textconv` | flag |
+| — | `--check` | flag |
+| — | `--no-renames` | flag |
+| — | `--rename-empty` | flag |
+| — | `--no-rename-empty` | flag |
+| `-D` | `--irreversible-delete` | flag |
+| — | `--find-copies-harder` | flag |
+| — | `--pickaxe-all` | flag |
+| — | `--pickaxe-regex` | flag |
+| — | `--no-prefix` | flag |
+| — | `--default-prefix` | flag |
+| — | `--ita-invisible-in-index` | flag |
+| — | `--ita-visible-in-index` | flag |
+| — | `--cached` | flag |
+| — | `--staged` | flag |
+| — | `--merge-base` | flag |
+| — | `--no-index` | flag |
+| — | `--indent-heuristic` | flag |
+| — | `--no-indent-heuristic` | flag |
+| — | `--no-color` | flag |
+| — | `--no-color-moved` | flag |
+| — | `--no-stat` | flag |
+| — | `--combined-all-paths` | flag |
+| `-R` | `--reverse` | flag |
+| `-1` | `--base` | flag |
+| `-2` | `--ours` | flag |
+| `-3` | `--theirs` | flag |
+| `-0` | — | flag |
+| — | `--stat` | optional value, attached or after `=` only: Text |
+| — | `--unified` | optional value, attached or after `=` only: Text |
+| — | `--word-diff` | optional value, attached or after `=` only: Text |
+| — | `--color` | optional value, attached or after `=` only: Text |
+| — | `--color-words` | optional value, attached or after `=` only: Text |
+| — | `--color-moved` | optional value, attached or after `=` only: Text |
+| — | `--relative` | optional value, attached or after `=` only: Text |
+| — | `--abbrev` | optional value, attached or after `=` only: Text |
+| — | `--ignore-submodules` | optional value, attached or after `=` only: Text |
+| — | `--dirstat` | optional value, attached or after `=` only: Text |
+| `-M` | `--find-renames` | optional value, attached or after `=` only: Text |
+| `-C` | `--find-copies` | optional value, attached or after `=` only: Text |
+| `-B` | `--break-rewrites` | optional value, attached or after `=` only: Text |
+| `-X` | — | optional value, attached or after `=` only: Text |
+| `-U` | — | optional value, attached or after `=` only: Text |
+| `-G` | — | value: Text |
+| `-S` | — | value: Text |
+| `-O` | — | value: Read path |
+| `-l` | — | value: Text |
+| `-I` | `--ignore-matching-lines` | value: Text |
+| — | `--diff-algorithm` | value: Text |
+| — | `--word-diff-regex` | value: Text |
+| — | `--color-moved-ws` | value: Text |
+| — | `--src-prefix` | value: Text |
+| — | `--dst-prefix` | value: Text |
+| — | `--line-prefix` | value: Text |
+| — | `--diff-filter` | value: Text |
+| — | `--output` | value: Write path |
+| — | `--output-indicator-new` | value: Text |
+| — | `--output-indicator-old` | value: Text |
+| — | `--output-indicator-context` | value: Text |
+| — | `--inter-hunk-context` | value: Text |
+| — | `--stat-width` | value: Text |
+| — | `--stat-name-width` | value: Text |
+| — | `--stat-count` | value: Text |
+| — | `--stat-graph-width` | value: Text |
+| — | `--anchored` | value: Text |
+| — | `--rotate-to` | value: Text |
+| — | `--skip-to` | value: Text |
+
+### `git branch` (37 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | `--all` | flag |
+| `-r` | `--remotes` | flag |
+| `-v` | `--verbose` | flag |
+| `-l` | `--list` | flag |
+| — | `--show-current` | flag |
+| `-q` | `--quiet` | flag |
+| `-i` | `--ignore-case` | flag |
+| — | `--omit-empty` | flag |
+| — | `--no-color` | flag |
+| — | `--no-column` | flag |
+| — | `--no-abbrev` | flag |
+| `-d` | — | flag |
+| `-D` | — | flag |
+| — | `--delete` | flag |
+| `-m` | — | flag |
+| `-M` | — | flag |
+| — | `--move` | flag |
+| `-c` | — | flag |
+| `-C` | — | flag |
+| — | `--copy` | flag |
+| `-f` | `--force` | flag |
+| — | `--no-track` | flag |
+| — | `--unset-upstream` | flag |
+| — | `--create-reflog` | flag |
+| — | `--color` | optional value, attached or after `=` only: Text |
+| — | `--column` | optional value, attached or after `=` only: Text |
+| — | `--abbrev` | optional value, attached or after `=` only: Text |
+| `-t` | — | optional value, attached or after `=` only: Text |
+| — | `--track` | optional value, attached or after `=` only: Text |
+| — | `--contains` | value: Text |
+| — | `--no-contains` | value: Text |
+| — | `--merged` | value: Text |
+| — | `--no-merged` | value: Text |
+| — | `--points-at` | value: Text |
+| — | `--sort` | value: Text |
+| — | `--format` | value: Text |
+| `-u` | `--set-upstream-to` | value: Text |
+
+### `git rev-parse` (38 listed options)
+
+Reading: no clusters; long names whole. Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| — | `--show-toplevel` | flag |
+| — | `--show-prefix` | flag |
+| — | `--show-cdup` | flag |
+| — | `--git-dir` | flag |
+| — | `--git-common-dir` | flag |
+| — | `--absolute-git-dir` | flag |
+| — | `--is-inside-work-tree` | flag |
+| — | `--is-inside-git-dir` | flag |
+| — | `--is-bare-repository` | flag |
+| — | `--is-shallow-repository` | flag |
+| — | `--show-superproject-working-tree` | flag |
+| — | `--shared-index-path` | flag |
+| — | `--local-env-vars` | flag |
+| — | `--verify` | flag |
+| `-q` | `--quiet` | flag |
+| — | `--symbolic` | flag |
+| — | `--symbolic-full-name` | flag |
+| — | `--all` | flag |
+| — | `--sq` | flag |
+| — | `--not` | flag |
+| — | `--revs-only` | flag |
+| — | `--no-revs` | flag |
+| — | `--flags` | flag |
+| — | `--no-flags` | flag |
+| — | `--short` | optional value, attached or after `=` only: Text |
+| — | `--abbrev-ref` | optional value, attached or after `=` only: Text |
+| — | `--branches` | optional value, attached or after `=` only: Text |
+| — | `--tags` | optional value, attached or after `=` only: Text |
+| — | `--remotes` | optional value, attached or after `=` only: Text |
+| — | `--path-format` | optional value, attached or after `=` only: Text |
+| — | `--since` | optional value, attached or after `=` only: Text |
+| — | `--after` | optional value, attached or after `=` only: Text |
+| — | `--until` | optional value, attached or after `=` only: Text |
+| — | `--before` | optional value, attached or after `=` only: Text |
+| — | `--disambiguate` | optional value, attached or after `=` only: Text |
+| — | `--show-object-format` | optional value, attached or after `=` only: Text |
+| — | `--default` | value: Text |
+| — | `--git-path` | value: Text |
+
+### `git ls-files` (26 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-c` | `--cached` | flag |
+| `-d` | `--deleted` | flag |
+| `-m` | `--modified` | flag |
+| `-o` | `--others` | flag |
+| `-i` | `--ignored` | flag |
+| `-s` | `--stage` | flag |
+| `-u` | `--unmerged` | flag |
+| `-k` | `--killed` | flag |
+| `-z` | — | flag |
+| `-t` | — | flag |
+| `-v` | — | flag |
+| `-f` | — | flag |
+| — | `--directory` | flag |
+| — | `--no-empty-directory` | flag |
+| — | `--eol` | flag |
+| — | `--deduplicate` | flag |
+| — | `--exclude-standard` | flag |
+| — | `--error-unmatch` | flag |
+| — | `--full-name` | flag |
+| — | `--debug` | flag |
+| — | `--sparse` | flag |
+| — | `--resolve-undo` | flag |
+| — | `--abbrev` | optional value, attached or after `=` only: Text |
+| `-x` | `--exclude` | value: Text |
+| — | `--with-tree` | value: Text |
+| — | `--format` | value: Text |
+
+### `git cat-file` (16 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-t` | — | flag |
+| `-s` | — | flag |
+| `-e` | — | flag |
+| `-p` | — | flag |
+| `-Z` | — | flag |
+| — | `--batch-all-objects` | flag |
+| — | `--buffer` | flag |
+| — | `--unordered` | flag |
+| — | `--allow-unknown-type` | flag |
+| — | `--use-mailmap` | flag |
+| — | `--no-use-mailmap` | flag |
+| — | `--mailmap` | flag |
+| — | `--no-mailmap` | flag |
+| — | `--batch` | optional value, attached or after `=` only: Text |
+| — | `--batch-check` | optional value, attached or after `=` only: Text |
+| — | `--batch-command` | optional value, attached or after `=` only: Text |
+
+### `git push` (33 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| — | `--all` | flag |
+| — | `--branches` | flag |
+| — | `--mirror` | flag |
+| — | `--tags` | flag |
+| — | `--follow-tags` | flag |
+| — | `--no-follow-tags` | flag |
+| — | `--atomic` | flag |
+| — | `--no-atomic` | flag |
+| `-n` | `--dry-run` | flag |
+| — | `--porcelain` | flag |
+| `-d` | `--delete` | flag |
+| — | `--prune` | flag |
+| `-f` | `--force` | flag |
+| — | `--no-force-with-lease` | flag |
+| — | `--force-if-includes` | flag |
+| — | `--no-force-if-includes` | flag |
+| `-u` | `--set-upstream` | flag |
+| — | `--thin` | flag |
+| — | `--no-thin` | flag |
+| `-q` | `--quiet` | flag |
+| `-v` | `--verbose` | flag |
+| — | `--progress` | flag |
+| — | `--no-progress` | flag |
+| — | `--no-recurse-submodules` | flag |
+| — | `--verify` | flag |
+| — | `--no-verify` | flag |
+| — | `--no-signed` | flag |
+| `-4` | `--ipv4` | flag |
+| `-6` | `--ipv6` | flag |
+| — | `--force-with-lease` | optional value, attached or after `=` only: Text |
+| — | `--repo` | value: Text |
+| — | `--recurse-submodules` | optional value (Text): with a value the unit is Unread; bare, the next word may be its value |
+| `-o` | `--push-option` | value: Text |
+
+### `git add` (14 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-n` | `--dry-run` | flag |
+| `-v` | `--verbose` | flag |
+| `-f` | `--force` | flag |
+| `-u` | `--update` | flag |
+| `-A` | `--all` | flag |
+| — | `--no-all` | flag |
+| — | `--ignore-removal` | flag |
+| — | `--no-ignore-removal` | flag |
+| `-N` | `--intent-to-add` | flag |
+| — | `--refresh` | flag |
+| — | `--ignore-errors` | flag |
+| — | `--ignore-missing` | flag |
+| — | `--sparse` | flag |
+| — | `--chmod` | value: Text |
+
+### `git commit` (32 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-a` | `--all` | flag |
+| — | `--reset-author` | flag |
+| — | `--short` | flag |
+| — | `--branch` | flag |
+| — | `--porcelain` | flag |
+| — | `--long` | flag |
+| `-z` | `--null` | flag |
+| `-s` | `--signoff` | flag |
+| — | `--no-signoff` | flag |
+| `-n` | `--no-verify` | flag |
+| — | `--verify` | flag |
+| — | `--allow-empty` | flag |
+| — | `--allow-empty-message` | flag |
+| — | `--no-edit` | flag |
+| — | `--amend` | flag |
+| — | `--no-post-rewrite` | flag |
+| `-i` | `--include` | flag |
+| `-o` | `--only` | flag |
+| `-v` | `--verbose` | flag |
+| `-q` | `--quiet` | flag |
+| — | `--dry-run` | flag |
+| — | `--status` | flag |
+| — | `--no-status` | flag |
+| — | `--no-gpg-sign` | flag |
+| `-u` | — | optional value, attached or after `=` only: Text |
+| — | `--untracked-files` | optional value, attached or after `=` only: Text |
+| `-m` | `--message` | value: Text |
+| `-F` | `--file` | value: Read path |
+| `-C` | `--reuse-message` | value: Text |
+| — | `--cleanup` | value: Text |
+| — | `--author` | value: Text |
+| — | `--date` | value: Text |
+
+### `git fetch` (38 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| — | `--all` | flag |
+| `-a` | `--append` | flag |
+| — | `--atomic` | flag |
+| — | `--unshallow` | flag |
+| — | `--update-shallow` | flag |
+| `-f` | `--force` | flag |
+| `-k` | `--keep` | flag |
+| — | `--multiple` | flag |
+| — | `--prefetch` | flag |
+| `-p` | `--prune` | flag |
+| `-P` | `--prune-tags` | flag |
+| `-n` | `--no-tags` | flag |
+| `-t` | `--tags` | flag |
+| — | `--refetch` | flag |
+| — | `--no-recurse-submodules` | flag |
+| — | `--set-upstream` | flag |
+| `-q` | `--quiet` | flag |
+| `-v` | `--verbose` | flag |
+| — | `--progress` | flag |
+| — | `--no-progress` | flag |
+| `-4` | `--ipv4` | flag |
+| `-6` | `--ipv6` | flag |
+| — | `--dry-run` | flag |
+| — | `--porcelain` | flag |
+| — | `--write-fetch-head` | flag |
+| — | `--no-write-fetch-head` | flag |
+| — | `--negotiate-only` | flag |
+| — | `--show-forced-updates` | flag |
+| — | `--no-show-forced-updates` | flag |
+| — | `--depth` | value: Text |
+| — | `--deepen` | value: Text |
+| — | `--shallow-since` | value: Text |
+| — | `--shallow-exclude` | value: Text |
+| — | `--refmap` | value: Text |
+| `-j` | `--jobs` | value: Text |
+| — | `--negotiation-tip` | value: Text |
+| — | `--filter` | value: Text |
+| `-o` | `--server-option` | value: Text |
+
+### `git archive` (18 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| `-l` | `--list` | flag |
+| `-v` | `--verbose` | flag |
+| — | `--worktree-attributes` | flag |
+| — | `--prefix` | value: Text |
+| `-o` | `--output` | value: Write path |
+| — | `--add-file` | value: Read path |
+| — | `--add-virtual-file` | value: Text |
+| — | `--mtime` | value: Text |
+| `-0` | — | flag |
+| `-1` | — | flag |
+| `-2` | — | flag |
+| `-3` | — | flag |
+| `-4` | — | flag |
+| `-5` | — | flag |
+| `-6` | — | flag |
+| `-7` | — | flag |
+| `-8` | — | flag |
+| `-9` | — | flag |
+
+### `git grep` (56 listed options)
+
+Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
+
+| Short | Long | Takes |
+|---|---|---|
+| — | `--cached` | flag |
+| — | `--no-index` | flag |
+| — | `--untracked` | flag |
+| — | `--no-exclude-standard` | flag |
+| — | `--exclude-standard` | flag |
+| `-a` | `--text` | flag |
+| — | `--no-textconv` | flag |
+| `-i` | `--ignore-case` | flag |
+| `-I` | — | flag |
+| `-w` | `--word-regexp` | flag |
+| `-v` | `--invert-match` | flag |
+| `-h` | — | flag |
+| `-H` | — | flag |
+| — | `--full-name` | flag |
+| `-E` | `--extended-regexp` | flag |
+| `-G` | `--basic-regexp` | flag |
+| `-F` | `--fixed-strings` | flag |
+| `-P` | `--perl-regexp` | flag |
+| `-n` | `--line-number` | flag |
+| — | `--column` | flag |
+| `-l` | `--files-with-matches` | flag |
+| — | `--name-only` | flag |
+| `-L` | `--files-without-match` | flag |
+| `-z` | `--null` | flag |
+| `-o` | `--only-matching` | flag |
+| `-c` | `--count` | flag |
+| — | `--no-color` | flag |
+| — | `--break` | flag |
+| — | `--heading` | flag |
+| `-p` | `--show-function` | flag |
+| `-W` | `--function-context` | flag |
+| `-q` | `--quiet` | flag |
+| — | `--all-match` | flag |
+| — | `--and` | flag |
+| — | `--or` | flag |
+| — | `--not` | flag |
+| `-r` | `--recursive` | flag |
+| — | `--no-recursive` | flag |
+| — | `--color` | optional value, attached or after `=` only: Text |
+| `-e` | — | value: Text |
+| — | `--max-depth` | value: Text |
+| `-m` | `--max-count` | value: Text |
+| — | `--threads` | value: Text |
+| `-A` | `--after-context` | value: Text |
+| `-B` | `--before-context` | value: Text |
+| `-C` | `--context` | value: Text |
+| `-0` | — | flag |
+| `-1` | — | flag |
+| `-2` | — | flag |
+| `-3` | — | flag |
+| `-4` | — | flag |
+| `-5` | — | flag |
+| `-6` | — | flag |
+| `-7` | — | flag |
+| `-8` | — | flag |
+| `-9` | — | flag |
+
+### `find` primaries
+
+Every word after the roots is a listed primary, the value of one, or an operator; any other word is Unread (`-H`, `-L` and `-follow` follow links). `-exec`, `-execdir`, `-ok` and `-okdir` stay `ConditionalRunner` triggers.
+
+| Primary | Takes |
+|---|---|
+| `-P` | nothing |
+| `!` | nothing |
+| `(` | nothing |
+| `)` | nothing |
+| `,` | nothing |
+| `-not` | nothing |
+| `-a` | nothing |
+| `-and` | nothing |
+| `-o` | nothing |
+| `-or` | nothing |
+| `-delete` | nothing |
+| `-print` | nothing |
+| `-print0` | nothing |
+| `-prune` | nothing |
+| `-depth` | nothing |
+| `-true` | nothing |
+| `-false` | nothing |
+| `-empty` | nothing |
+| `-ls` | nothing |
+| `-quit` | nothing |
+| `-xdev` | nothing |
+| `-mount` | nothing |
+| `-nouser` | nothing |
+| `-nogroup` | nothing |
+| `-readable` | nothing |
+| `-writable` | nothing |
+| `-executable` | nothing |
+| `-noleaf` | nothing |
+| `-daystart` | nothing |
+| `-ignore_readdir_race` | nothing |
+| `-noignore_readdir_race` | nothing |
+| `-help` | nothing |
+| `--help` | nothing |
+| `-version` | nothing |
+| `--version` | nothing |
+| `-name` | a value: Text |
+| `-iname` | a value: Text |
+| `-path` | a value: Text |
+| `-ipath` | a value: Text |
+| `-wholename` | a value: Text |
+| `-iwholename` | a value: Text |
+| `-regex` | a value: Text |
+| `-iregex` | a value: Text |
+| `-regextype` | a value: Text |
+| `-lname` | a value: Text |
+| `-ilname` | a value: Text |
+| `-type` | a value: Text |
+| `-perm` | a value: Text |
+| `-user` | a value: Text |
+| `-group` | a value: Text |
+| `-uid` | a value: Text |
+| `-gid` | a value: Text |
+| `-size` | a value: Text |
+| `-mtime` | a value: Text |
+| `-atime` | a value: Text |
+| `-ctime` | a value: Text |
+| `-mmin` | a value: Text |
+| `-amin` | a value: Text |
+| `-cmin` | a value: Text |
+| `-used` | a value: Text |
+| `-maxdepth` | a value: Text |
+| `-mindepth` | a value: Text |
+| `-links` | a value: Text |
+| `-inum` | a value: Text |
+| `-fstype` | a value: Text |
+| `-printf` | a value: Text |
+| `-newer` | a value: Read path |
+| `-anewer` | a value: Read path |
+| `-cnewer` | a value: Read path |
+| `-samefile` | a value: Read path |
+
+## 8. `DerivedDestinations` (D-233; M1 gate round 3, findings 1, 2 and 6)
+
+A command that writes files whose names come from data (a patch, a URL, an archive) is `Unread(DerivedDestinations)`: a non-rememberable Ask in every setting. HardDeny checks on its explicit operands and values still run.
+
+| Command | When |
+|---|---|
+| `git clone` | always |
+| `git checkout` | always |
+| `cp` | `-R`, `-r`, `-a`, `--recursive`, `--archive` |
+| `mv` | when source is a directory |
+| `rsync` | always |
+| `tar` | `-x`, `--extract`, `--get` |
+| `unzip` | always |
+| `patch` | always |
+| `wget` | unless `-O`, `--output-document`, `--spider` |
+| `curl` | `-O`/`--remote-name` (listed Unread), or an `-o`/`--output` value holding `#` (a URL-glob template) without `-g`/`--globoff` |
+| `git apply` | always |
+| `git am` | always |
+| `git restore` | always |
+| `git switch` | always |
+| `git worktree` | always |
+
+`cp`/`install` into a folder and `ln -s` are not `DerivedDestinations` when the name can be read: P2 and `dev` resolve each `<folder>/<basename(source)>` as a Write (`cp`, `install`), and each relative `ln -s` target against the link's folder. The folder is the `-t` value, else the last operand when there are more than two operands, it ends in `/`, or it is (or may be) a folder. A glob in the folder or a source, or a source without a base name, makes the unit `Unread(DerivedDestinations)`; `ln -r`/`--relative` is listed Unread.
 
 ## Detailed flag tables
 
