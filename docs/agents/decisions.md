@@ -1638,3 +1638,17 @@ The new findings are the same class as before: a tool or subcommand whose file e
   - **Any other scheme** (`vscode-file:`, `vscode-resource:`, `jar:`, `s3:`, `git+ssh:`, custom ones) makes the call **Unread**: a non-rememberable Ask.
 - Prose such as `note: …` isn't a URI under this rule, because no `/` follows the colon.
 - **Accepted cost:** ordinary MCP calls that pass other URIs ask. Pedro confirms D-236 with D-218 to D-235.
+
+## D-237 — 2026-12-09 — orchestrator (under D-226): systemd discovery is judged against gated agent calls, and every path it depends on is itself protected
+**Decided by the orchestrator under D-226**, after Codex's M1-64 round 4 review (`reviews/M1-64-gate-r3-daemon-adapters-round4.md`: 3 majors). Each round found a new way for "a same-user process" to steer discovery. Examples: renaming `/run/user/<uid>/systemd`, replacing a foreign ancestor through a writable parent, or chmod on a blocker behind a link.
+- **Threat model.** The adversary is the agent acting through calls the gate sees. A same-user process outside Atrium can already rewrite `~/.config/systemd/user/atriumd.service` directly, so steering discovery gains it nothing. Defending against it is out of scope, as it is for every other `atrium-self` path.
+  - The question for each case is: can a call the gate would Allow change what discovery sees, or plant a unit where protection was dropped?
+  - Unmodeled calls are already non-rememberable Asks (D-225).
+- **Protect what discovery depends on:** `/run/user/<euid>/systemd` and `/run/user/<euid>/bus` become `atrium-self` prefixes. A gated rename, replace, chmod or write there is HardDeny.
+- **An unresolvable unit path keeps protection without listing:**
+  - Its normalized lexical spelling is stored as a prefix.
+  - So is the path of the first component that blocks traversal, found by walking the path, symlink targets included, through the gate's resolver.
+  - Then any gated chmod, rename, replace or write on the blocker, or on anything under the spelling, is HardDeny.
+  - There is no ownership exception and no gap.
+  - Only if the blocker can't be identified is the gap raised.
+- **Pedro confirms D-237** at the M1 gate, with D-218 to D-236.
