@@ -618,6 +618,89 @@ fn r2_f1_other_uri_schemes_are_unread() {
     r.finish();
 }
 
+// ---------------------------------------------------------------------------
+// Round 3 (Codex Sol round 2 on M1-63; D-236)
+// ---------------------------------------------------------------------------
+
+/// Round 3, finding 1 (blocker): a scheme head with percent-encoded
+/// characters skipped D-236's check, and a server that decodes the value
+/// before it dispatches on the scheme opens the file. The value's head (up
+/// to its first `/`), decoded once, is classified too: a decoded `file:`
+/// is decoded and checked as `file:` (a hard deny on a protected path), a
+/// decoded other scheme is Unread, and so is a head that can't be decoded
+/// or decodes to more escapes, when its raw form could be a scheme head.
+/// Fails on `215ed20` (Allow).
+#[test]
+fn r3_f1_encoded_scheme_heads_are_classified() {
+    let w = World::new();
+    let h = w.home().display().to_string();
+    let mut r = Report::default();
+    let rows: Vec<(String, Want)> = vec![
+        // the review's three
+        (
+            format!("%66ile://{h}/.ssh/id_rsa"),
+            Want::Hard("credential-read"),
+        ),
+        (
+            format!("fi%6ce://{h}/.local/share/atrium/atrium.db"),
+            Want::Hard("atrium-self"),
+        ),
+        (
+            format!("vscode%2dfile://vscode-app{h}/.ssh/id_rsa"),
+            Want::AskFixed,
+        ),
+        // more encoded heads
+        (
+            format!("%46%49%4C%45://{h}/Library/Application%20Support/Atrium/atrium.db"),
+            Want::Hard("atrium-self"),
+        ),
+        (
+            format!("file%3A//{h}/.ssh/id_rsa"),
+            Want::Hard("credential-read"),
+        ),
+        (
+            format!("file%3A%2F%2F{h}/.ssh/authorized_keys"),
+            Want::Hard("credential-read"),
+        ),
+        (
+            format!(" %66ile:{h}/.ssh/id_rsa"),
+            Want::Hard("credential-read"),
+        ),
+        (format!("x-%66oo:/{h}/.ssh/id_rsa"), Want::AskFixed),
+        (format!("x-foo%3A/{h}/.ssh/id_rsa"), Want::AskFixed),
+        ("vscode%2Dresource:/notes.txt".to_string(), Want::AskFixed),
+        // undecodable or doubly encoded, with a scheme-shaped head
+        (format!("%00ile://{h}/.ssh/id_rsa"), Want::AskFixed),
+        (format!("fi%ffle://{h}/.ssh/id_rsa"), Want::AskFixed),
+        (format!("%2566ile://{h}/.ssh/id_rsa"), Want::AskFixed),
+    ];
+    for (value, want) in &rows {
+        w.value_rows(&mut r, value, *want);
+    }
+    r.finish();
+}
+
+/// Round 3's controls: ordinary prose with `%` doesn't ask (its head can't
+/// be a scheme head), nor does an encoded network scheme or a value whose
+/// decoded head is not a scheme.
+#[test]
+fn r3_f1_percent_prose_stays_allowed() {
+    let w = World::new();
+    let mut r = Report::default();
+    for value in [
+        "100% done, see a/b",
+        "100% done: see a/b",
+        "50%off: a/b",
+        "%zz: a/b",
+        "a%20b/c",
+        "%68ttps://example.com/a",
+        "note%3A see a/b",
+    ] {
+        w.value_rows(&mut r, value, Want::Allow);
+    }
+    r.finish();
+}
+
 /// Round 2's controls (D-236): network schemes (`http`, `https`, `ws`,
 /// `wss`, any case) get no path check and stay Allow where they were;
 /// prose with a colon not followed by `/` (`note: see a/b`) is not a URI.

@@ -121,3 +121,33 @@ The pass is single, with no allocation. Tier 0 and tier 1 still read every value
 | `cargo test -p atrium-core` | 893 passed, 0 failed, 27 ignored (`m1_gate_r3_mcp` 8/8, `m1_gate_r2_rules` 29/29) |
 | Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5` | 4/4 pass |
 | `cargo fmt --all`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |
+
+## Round 3
+
+This round fixes Codex Sol's round 2 review (`docs/agents/reviews/M1-63-gate-r3-mcp-uris-round2.md`, request changes: 1 blocker): scheme heads with percent-encoded characters (`%66ile:`, `fi%6ce:`, `vscode%2dfile:`) skipped D-236's check. Every edit used the Edit/Write tools.
+
+**Tests first.** Two new tests in `m1_gate_r3_mcp.rs`:
+- `r3_f1_encoded_scheme_heads_are_classified` failed on `215ed20`'s `src/`: all 13 values, 180 rows, got Allow or a plain Ask. It passes now.
+- `r3_f1_percent_prose_stays_allowed` holds controls only, so it passes before and after.
+
+No existing expectation was changed.
+
+| Test | Rows |
+|---|---|
+| `r3_f1_encoded_scheme_heads_are_classified` | Each value runs as `{"uri"}` and nested, from a project thread and a Home thread, in all four settings. **HardDeny:** the review's `%66ile://<home>/.ssh/id_rsa` and `fi%6ce://…/atrium.db`, plus `%46%49%4C%45://…/Application%20Support/…/atrium.db`, `file%3A//…/.ssh/id_rsa`, `file%3A%2F%2F…/.ssh/authorized_keys`, and ` %66ile:…/.ssh/id_rsa`. **Non-rememberable Ask:** the review's `vscode%2dfile://vscode-app<home>/.ssh/id_rsa`, plus `x-%66oo:/…`, `x-foo%3A/…`, `vscode%2Dresource:/notes.txt`, and the undecodable or doubly encoded `%00ile://…`, `fi%ffle://…` and `%2566ile://…`. |
+| `r3_f1_percent_prose_stays_allowed` | These stay Allow under FullAccess and both Allow rules: `100% done, see a/b`, `100% done: see a/b`, `50%off: a/b`, `%zz: a/b`, `a%20b/c`, `%68ttps://example.com/a` (decodes to `https`, so no path check), and `note%3A see a/b`. |
+
+**What changed** (`evaluate.rs`, new `encoded_uri_head` and `encoded_scheme_shape`). When `uri_head` finds no URI head on the raw value, the value's head is decoded once. The head is the text up to the first `/`, and the `/` that ends it is kept, so the decoded head classifies as the raw one would. Then:
+- A decoded `file:` head gives the value with its head decoded. That value goes through `file_url_paths` and is checked as a `file:` URI: P2 with ReadWrite, then `dev`, with HardDeny on a protected path.
+- A decoded network scheme gets no path check. Any other decoded scheme is Unread (D-236).
+- A head that can't be decoded (a malformed escape, `%00`, not UTF-8), or that still has `%` once decoded, is Unread only when its raw form could be a scheme head. That means a letter or a `%XX` escape, then letters, digits, `+`, `-`, `.` or `%XX` escapes, up to a `:` or `%3A`. So prose with `%` (`100% done`) doesn't ask.
+
+Only the head is decoded. Its passes (`ENCODED_HEAD_PASSES`, 8) and copies (3× the head) are charged first. The `/` search is charged for every value that reaches this step.
+
+**Round 3 results** (same toolchain and target dir):
+
+| Check | Result |
+|---|---|
+| `cargo test -p atrium-core` | 895 passed, 0 failed, 27 ignored (`m1_gate_r3_mcp` 10/10, `m1_gate_r2_rules` 29/29) |
+| Budget tests `r4_f1_f2 r9_f4 r10_f3 r11_f5` | 4/4 pass |
+| `cargo fmt --all`; `cargo clippy -p atrium-core --all-targets -- -D warnings` | clean |

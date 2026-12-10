@@ -3839,6 +3839,118 @@ fn uri_head(s: &str) -> UriHead {
     }
 }
 
+/// [`UriHead`] of a value's percent-decoded head (M1-63 round 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EncodedHead {
+    /// No `%` in the head, or the decoded head is no URI head.
+    None,
+    /// The decoded head is `file:`: the value with its head decoded, for
+    /// [`file_url_paths`].
+    File(String),
+    /// The decoded head is a network scheme: no path check (D-236).
+    Network,
+    /// The decoded head is another scheme, or the head can't be decoded or
+    /// decodes to more escapes while its raw form could be a scheme head:
+    /// Unread (D-236).
+    Other,
+}
+
+/// Linear passes [`encoded_uri_head`] makes over the head, at most: the
+/// `/` search, the `%` scan, the decode, the UTF-8 check, the `%` scan of
+/// the decoded head, [`uri_head`], and [`encoded_scheme_shape`].
+const ENCODED_HEAD_PASSES: u64 = 8;
+
+/// A server that percent-decodes a value before it dispatches on the
+/// scheme reads `%66ile:` as `file:` (M1-63 round 3, finding 1). So a
+/// value whose raw head has no URI head ([`uri_head`] is `None`) is read
+/// again with its head (up to its first `/`) decoded once:
+/// - a decoded `file:` head gives the value with that head decoded, which
+///   is read and checked as a `file:` URI;
+/// - a decoded network scheme gets no path check, and any other scheme is
+///   Unread (D-236);
+/// - a head that can't be decoded (a malformed escape, `%00`, not UTF-8)
+///   or that decodes to more escapes is Unread only when its raw form
+///   could be a scheme head ([`encoded_scheme_shape`]), so prose with `%`
+///   (`100% done`) doesn't ask.
+///
+/// Only the head is decoded, so the work is bounded by its length; the
+/// passes and copies are charged first (§8).
+fn encoded_uri_head(s: &str, budget: &mut ComputeBudget) -> Result<EncodedHead, Exhausted> {
+    let cut = s.find('/').unwrap_or(s.len());
+    budget.charge(cut as u64 + 1)?;
+    let (head, tail) = s.split_at(cut);
+    if !head.contains('%') {
+        return Ok(EncodedHead::None);
+    }
+    budget.charge((head.len() as u64).saturating_mul(ENCODED_HEAD_PASSES))?;
+    // the decoded head, its probe and the shape check's copy
+    budget.charge_alloc(head.len().saturating_mul(3) + 2)?;
+    let decoded = percent_decode(head).filter(|d| !d.contains('%'));
+    let Some(decoded) = decoded else {
+        return Ok(if encoded_scheme_shape(head) {
+            EncodedHead::Other
+        } else {
+            EncodedHead::None
+        });
+    };
+    // the `/` that ended the head, if any, decides as it would raw
+    let probe = if tail.is_empty() {
+        decoded.clone()
+    } else {
+        format!("{decoded}/")
+    };
+    Ok(match uri_head(&probe) {
+        UriHead::None => EncodedHead::None,
+        UriHead::Network => EncodedHead::Network,
+        UriHead::Other => EncodedHead::Other,
+        UriHead::File => {
+            budget.charge(s.len() as u64 + 1)?;
+            budget.charge_alloc(decoded.len() + tail.len())?;
+            EncodedHead::File(format!("{decoded}{tail}"))
+        }
+    })
+}
+
+/// Whether a raw head could be an encoded scheme head: after leading
+/// spaces and control characters, with tabs and line breaks skipped, a
+/// letter or a `%XX` escape, then letters, digits, `+`, `-`, `.` or `%XX`
+/// escapes, up to a `:` (or its escape `%3A`). One pass.
+fn encoded_scheme_shape(head: &str) -> bool {
+    let b: Vec<u8> = head
+        .trim_start_matches(|c: char| c <= ' ')
+        .bytes()
+        .filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'))
+        .collect();
+    let mut i = 0;
+    let mut first = true;
+    while i < b.len() {
+        let c = b[i];
+        if c == b':' {
+            return !first;
+        }
+        if c == b'%' {
+            let (Some(hi), Some(lo)) = (b.get(i + 1), b.get(i + 2)) else {
+                return false;
+            };
+            if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                return false;
+            }
+            if !first && hi == &b'3' && lo.eq_ignore_ascii_case(&b'a') {
+                return true;
+            }
+            i += 3;
+        } else if (first && c.is_ascii_alphabetic())
+            || (!first && (c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')))
+        {
+            i += 1;
+        } else {
+            return false;
+        }
+        first = false;
+    }
+    false
+}
+
 /// Tier 0b's values, and whether it stopped at `MCP_DERIVED_MAX`.
 #[derive(Default)]
 struct McpDerived {
@@ -3948,7 +4060,21 @@ fn mcp_derived_paths<'s>(
      -> Result<(), Exhausted> {
         // the head checks and the text scan
         budget.charge((s.len() as u64).saturating_mul(3).saturating_add(1))?;
-        let file_url = match uri_head(s) {
+        // a head with `%`, decoded once, classified too (round 3)
+        let mut decoded_url: Option<String> = None;
+        let head = match uri_head(s) {
+            UriHead::None => match encoded_uri_head(s, budget)? {
+                EncodedHead::None => UriHead::None,
+                EncodedHead::File(url) => {
+                    decoded_url = Some(url);
+                    UriHead::File
+                }
+                EncodedHead::Network => UriHead::Network,
+                EncodedHead::Other => UriHead::Other,
+            },
+            h => h,
+        };
+        let file_url = match head {
             UriHead::File => true,
             UriHead::None => false,
             // network: no path check (D-236)
@@ -3981,7 +4107,7 @@ fn mcp_derived_paths<'s>(
             return Ok(());
         }
         if file_url {
-            if let Some(f) = file_url_paths(s, budget)? {
+            if let Some(f) = file_url_paths(decoded_url.as_deref().unwrap_or(s), budget)? {
                 if let Some(raw) = f.undecodable
                     && unread.is_none()
                 {
