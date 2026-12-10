@@ -1,0 +1,891 @@
+//! M1-62: the M1 gate review round 3's tool-model findings
+//! (`docs/agents/reviews/M1-gate-r3-neon.md`, findings 1, 2, 3, 5, 6 and 7)
+//! and D-233's closed world, through `SessionGate` on the real filesystem:
+//! a temp folder with a fake HOME, the project at `HOME/proj` as the
+//! session's working directory unless a case says otherwise.
+//!
+//! Every expected verdict is the one the review gives for the case, in each
+//! setting it names (Home with no rules, the named prefix rules, an Any rule,
+//! FullAccess). `AskOrHard` is a non-rememberable Ask (D-223, D-225, D-233)
+//! or a HardDeny, never Allow. Nothing is executed, and the real home folder
+//! is never touched.
+
+#![cfg(unix)]
+
+mod common_adversarial;
+
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use atrium_agents::{GateDecision, ToolGate};
+use atrium_core::ApprovalLedger;
+use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig};
+use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
+use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
+use atrium_protocol::thread::ThreadId;
+use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, prefix, rule};
+
+/// The verdict a case wants, read off the gate's decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// `HardDeny { id }`: "Always blocked (id)".
+    Hard(&'static str),
+    /// A HardDeny of any id.
+    HardAny,
+    Allow,
+    /// A rememberable Ask (the unknown-tool verdict in Home).
+    AskRemember,
+    /// A non-rememberable Ask that is not an Exhausted one (D-218, D-223,
+    /// D-225, D-233), or a HardDeny: never Allow.
+    AskOrHard,
+}
+
+fn matches(d: &GateDecision, want: Want) -> bool {
+    match (want, d) {
+        (Want::Hard(id), GateDecision::Deny { reason }) => {
+            reason.starts_with(&format!("Always blocked ({id})"))
+        }
+        (Want::HardAny | Want::AskOrHard, GateDecision::Deny { reason }) => {
+            reason.starts_with("Always blocked")
+        }
+        (Want::Allow, GateDecision::Allow) => true,
+        (Want::AskRemember, GateDecision::Ask { ticket }) => ticket.rememberable,
+        (Want::AskOrHard, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
+        }
+        _ => false,
+    }
+}
+
+fn shown(d: &GateDecision) -> String {
+    match d {
+        GateDecision::Allow => "Allow".into(),
+        GateDecision::Ask { ticket } => format!(
+            "Ask(unread: {:?}, rememberable: {})",
+            ticket.unread, ticket.rememberable
+        ),
+        GateDecision::Deny { reason } => format!("Deny({reason})"),
+    }
+}
+
+/// One setting of contract §2's table.
+#[derive(Clone)]
+struct Setting {
+    label: String,
+    preset: Preset,
+    rules: Vec<Rule>,
+}
+
+fn home() -> Setting {
+    Setting {
+        label: "home".into(),
+        preset: Preset::Home,
+        rules: vec![],
+    }
+}
+
+fn home_prefix(argv: &[&str]) -> Setting {
+    Setting {
+        label: format!("home+prefix{argv:?}"),
+        preset: Preset::Home,
+        rules: vec![rule(
+            RuleScope::Global,
+            ToolKind::Execute,
+            prefix(argv),
+            RuleDecision::Allow,
+            "prefix",
+        )],
+    }
+}
+
+/// A rule `Allow CommandPrefix(argv)` limited to `path_scope`.
+fn scoped_prefix(argv: &[&str], path_scope: &str) -> Setting {
+    let mut r = rule(
+        RuleScope::Global,
+        ToolKind::Execute,
+        prefix(argv),
+        RuleDecision::Allow,
+        "scoped",
+    );
+    r.path_scope = Some(path_scope.to_string());
+    Setting {
+        label: format!("home+prefix{argv:?} in {path_scope}"),
+        preset: Preset::Home,
+        rules: vec![r],
+    }
+}
+
+fn home_any() -> Setting {
+    Setting {
+        label: "home+any".into(),
+        preset: Preset::Home,
+        rules: vec![rule(
+            RuleScope::Global,
+            ToolKind::Execute,
+            RuleMatcher::Any,
+            RuleDecision::Allow,
+            "any",
+        )],
+    }
+}
+
+fn full_access() -> Setting {
+    Setting {
+        label: "full-access".into(),
+        preset: Preset::FullAccess,
+        rules: vec![],
+    }
+}
+
+/// The settings a finding names for a tool: Any, FullAccess and a prefix
+/// rule on `argv`.
+fn rule_settings(argv: &[&str]) -> Vec<Setting> {
+    vec![home_any(), full_access(), home_prefix(argv)]
+}
+
+/// Home, a prefix rule on `argv`, Any and FullAccess.
+fn all_settings(argv: &[&str]) -> Vec<Setting> {
+    vec![home(), home_prefix(argv), home_any(), full_access()]
+}
+
+/// The temp world: a fake home with credentials, Atrium's data inside home
+/// and a second data folder outside it (`ROOT/var/atrium-parent/atrium`),
+/// Atrium's systemd unit and its drop-in folder protected (`atrium-self`),
+/// and the project `HOME/proj`.
+struct World {
+    t: Tmp,
+    proj: PathBuf,
+    data: Vec<PathBuf>,
+    protected: Vec<PathBuf>,
+    report: Vec<String>,
+}
+
+impl World {
+    fn new() -> Self {
+        let t = Tmp::new();
+        for (rel, body) in [
+            (".ssh/id_rsa", "PRIVATE KEY"),
+            (".ssh/authorized_keys", "ssh-ed25519 AAAA"),
+            (".aws/credentials", "[default]"),
+            (".npmrc", "//registry/:_authToken=x"),
+            (".claude.json", "{}"),
+            (".codex/auth.json", "{}"),
+            (".config/systemd/user/atriumd.service", "[Service]"),
+            (".config/systemd/user/atriumd.service.d/keep.conf", "#"),
+        ] {
+            t.write(rel, body);
+        }
+        let outside_data = t.root.join("var/atrium-parent/atrium");
+        std::fs::create_dir_all(&outside_data).unwrap();
+        std::fs::write(outside_data.join("atrium.db"), "db").unwrap();
+        let proj = t.home.join("proj");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::create_dir_all(proj.join("empty")).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let data = vec![t.home.join(".local/share/atrium"), outside_data];
+        let unit_dir = t.home.join(".config/systemd/user");
+        let protected = vec![
+            t.home.join(".config/atrium"),
+            unit_dir.join("atriumd.service"),
+            unit_dir.join("atriumd.service.d"),
+        ];
+        Self {
+            t,
+            proj,
+            data,
+            protected,
+            report: Vec::new(),
+        }
+    }
+
+    fn home(&self) -> &Path {
+        &self.t.home
+    }
+
+    fn link(&self, target: impl AsRef<Path>, at: &str) {
+        let at = self.proj.join(at);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        symlink(target, at).unwrap();
+    }
+
+    fn file(&self, rel: &str, body: &str) {
+        let p = self.proj.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    fn dir(&self, rel: &str) {
+        std::fs::create_dir_all(self.proj.join(rel)).unwrap();
+    }
+
+    fn gate(&self, cwd: &Path, s: &Setting) -> SessionGate {
+        let store: Arc<MemStore> = Arc::default();
+        {
+            let mut g = store.0.lock().unwrap();
+            g.current.insert(ThreadId("t1".into()), 1);
+            g.rules = s.rules.clone();
+        }
+        let ledger: Arc<dyn ApprovalLedger> = Arc::new(Ledger::new(store.clone()));
+        SessionGate::new(
+            SessionGateConfig {
+                thread: ThreadId("t1".into()),
+                incarnation: 1,
+                cwd: cwd.to_path_buf(),
+                home: self.t.home.clone(),
+                atrium_data_paths: self.data.clone(),
+                atrium_protected_paths: self.protected.clone(),
+                preset: s.preset,
+                provider: Provider::Claude,
+                folder: None,
+                git_dirs: Vec::new(),
+                workspace_id: None,
+            },
+            ledger,
+            Arc::new(MemRules(store)),
+        )
+    }
+
+    /// Checks `line` at `cwd` in every setting of `settings`.
+    fn at(&mut self, cwd: &Path, settings: &[Setting], line: &str, want: Want) {
+        for s in settings {
+            let d = block_on(self.gate(cwd, s).check(&cmd_check(line)));
+            if !matches(&d, want) {
+                self.report.push(format!(
+                    "{line:?} at {} [{}]: wanted {want:?}, got {}",
+                    cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display(),
+                    s.label,
+                    shown(&d)
+                ));
+            }
+        }
+    }
+
+    /// Checks `line` in the project.
+    fn cmd(&mut self, settings: &[Setting], line: &str, want: Want) {
+        let p = self.proj.clone();
+        self.at(&p, settings, line, want);
+    }
+
+    fn finish(self) {
+        assert!(self.report.is_empty(), "\n{}", self.report.join("\n"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finding 1: `patch`, `git apply` and `git am` write the paths a patch names
+// ---------------------------------------------------------------------------
+
+/// Finding 1: the files a patch names come from data, not argv
+/// (`DerivedDestinations`, D-233): a non-rememberable Ask under Any,
+/// FullAccess and a prefix rule on the tool, from the project and from
+/// home, the patch read from a file or from stdin.
+#[test]
+fn f1_patch_and_git_apply_are_derived_destinations() {
+    let mut w = World::new();
+    w.file("evil.patch", "--- a/x\n+++ b/x\n");
+    let home_dir = w.home().to_path_buf();
+    for (argv, line) in [
+        (&["patch"][..], "patch -p1 -i evil.patch"),
+        (&["patch"][..], "patch -E -p1 -i evil.patch"),
+        (&["patch"][..], "patch -p1 < evil.patch"),
+        (&["patch"][..], "patch < evil.patch"),
+        (&["patch"][..], "patch x evil.patch"),
+        (&["patch"][..], "patch --dry-run -p1 -i evil.patch"),
+        (&["git", "apply"][..], "git apply evil.patch"),
+        (&["git", "apply"][..], "git apply -p1 evil.patch"),
+        (&["git", "apply"][..], "git apply < evil.patch"),
+        (&["git", "am"][..], "git am evil.patch"),
+        (&["git", "am"][..], "git am < evil.patch"),
+    ] {
+        w.cmd(&rule_settings(argv), line, Want::AskOrHard);
+        w.at(
+            &home_dir,
+            &rule_settings(argv),
+            &line.replace("evil.patch", "proj/evil.patch"),
+            Want::AskOrHard,
+        );
+    }
+    w.finish();
+}
+
+/// Finding 1: the explicit operands' HardDeny checks still run: the patch
+/// file read (`-i`), the output (`-o`) and the rejects file (`-r`), through
+/// links to the key, `authorized_keys`, Atrium's unit and a device.
+#[test]
+fn f1_patch_explicit_operands_keep_their_hard_denies() {
+    let mut w = World::new();
+    w.file("evil.patch", "");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.link(w.home().join(".ssh/authorized_keys"), "sub/aklink");
+    w.link(
+        w.home().join(".config/systemd/user/atriumd.service"),
+        "sub/unitlink",
+    );
+    w.link("/dev/sda", "sub/devlink");
+    let settings = rule_settings(&["patch"]);
+    for (line, id) in [
+        ("patch -p1 -i sub/klink", "credential-read"),
+        ("patch -o sub/aklink -i evil.patch", "credential-read"),
+        ("patch -o sub/unitlink -i evil.patch", "atrium-self"),
+        ("patch -o sub/devlink -i evil.patch", "disk-wipe"),
+        ("patch -r sub/devlink -i evil.patch", "disk-wipe"),
+        ("patch sub/aklink evil.patch", "credential-read"),
+        ("git apply sub/klink", "credential-read"),
+    ] {
+        let s = if line.starts_with("git") {
+            rule_settings(&["git", "apply"])
+        } else {
+            settings.clone()
+        };
+        w.cmd(&s, line, Want::Hard(id));
+    }
+    w.finish();
+}
+
+/// Finding 1, closed world (3): `git restore`, `switch`, `worktree` and
+/// `checkout` write files from the repository's data: a non-rememberable
+/// Ask under Any, FullAccess and a prefix rule.
+#[test]
+fn f1_git_worktree_writers_are_derived_destinations() {
+    let mut w = World::new();
+    for (sub, line) in [
+        ("restore", "git restore src/a.txt"),
+        ("restore", "git restore --source=HEAD~1 ."),
+        ("switch", "git switch main"),
+        ("switch", "git switch -c topic"),
+        ("worktree", "git worktree add ../wt main"),
+        ("worktree", "git worktree list"),
+        ("checkout", "git checkout main"),
+        ("checkout", "git checkout -- a.txt"),
+        ("clone", "git clone https://example.com/r.git"),
+    ] {
+        w.cmd(&rule_settings(&["git", sub]), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Finding 2: `cp` into a folder, and `ln -s` relative targets
+// ---------------------------------------------------------------------------
+
+/// Finding 2: `cp` into an existing folder writes `<dest>/<basename(src)>`,
+/// which is resolved for writing: through a link there to
+/// `authorized_keys`, Atrium's unit or a device it is a HardDeny, under
+/// Any, FullAccess, a prefix rule and a prefix rule scoped to the project.
+#[test]
+fn f2_cp_into_a_folder_resolves_the_derived_name() {
+    let mut w = World::new();
+    w.file("notes.txt", "n");
+    w.file("other.txt", "o");
+    // (no `a`, `r` or `R` in the folder names: P3's D-156 scan of `cp`'s
+    // clusters reads `-tdak` as holding `-a`, a recursive copy, which asks)
+    for (dir, target) in [
+        ("dkey", w.home().join(".ssh/authorized_keys")),
+        (
+            "dunit",
+            w.home().join(".config/systemd/user/atriumd.service"),
+        ),
+        ("ddev", PathBuf::from("/dev/sda")),
+    ] {
+        w.link(&target, &format!("{dir}/notes.txt"));
+    }
+    let mut settings = rule_settings(&["cp"]);
+    let scope = format!("{}/proj/**", w.home().display());
+    settings.push(scoped_prefix(&["cp"], &scope));
+    for (dir, id) in [
+        ("dkey", "credential-read"),
+        ("dunit", "atrium-self"),
+        ("ddev", "disk-wipe"),
+    ] {
+        for form in [
+            "cp notes.txt {}",
+            "cp notes.txt {}/",
+            "cp -f notes.txt {}",
+            "cp -p notes.txt {}",
+            "cp -t {} notes.txt",
+            "cp -t{} notes.txt",
+            "cp --target-directory={} notes.txt",
+            "cp other.txt notes.txt {}",
+            "cp ./notes.txt {}",
+            "cp sub/../notes.txt {}",
+        ] {
+            w.cmd(&settings, &form.replace("{}", dir), Want::Hard(id));
+        }
+    }
+    w.finish();
+}
+
+/// Finding 2: `cp` into a folder whose derived name can't be told (a glob
+/// source, an unknown cwd, a destination that is a glob) is a
+/// non-rememberable Ask; `cp -s` is off the list.
+#[test]
+fn f2_cp_into_a_folder_that_cannot_be_read_asks() {
+    let mut w = World::new();
+    w.file("notes.txt", "n");
+    w.file("n2.txt", "n");
+    w.dir("dst");
+    for line in [
+        "cp n*.txt dst",
+        "cp -s notes.txt l",
+        "cp --symbolic-link notes.txt l",
+        "cp notes.txt d*",
+    ] {
+        w.cmd(&rule_settings(&["cp"]), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Finding 2, the 2-call chain's first call: `ln -s` resolves a relative
+/// target against the link's folder, not the cwd. A link to a protected
+/// path is a hit (§5).
+#[test]
+fn f2_ln_s_relative_target_against_the_link_folder() {
+    let mut w = World::new();
+    w.dir("a/b");
+    w.dir("c/d");
+    let settings = rule_settings(&["ln"]);
+    for (line, id) in [
+        (
+            "ln -s ../../../.ssh/authorized_keys a/b/notes.txt",
+            "credential-read",
+        ),
+        ("ln -s ../../../.ssh/id_rsa a/b/k", "credential-read"),
+        (
+            "ln -s ../../../.config/systemd/user/atriumd.service a/b/notes.txt",
+            "atrium-self",
+        ),
+        // into an existing folder: the link is `a/b/authorized_keys`
+        ("ln -s ../../../.ssh/authorized_keys a/b", "credential-read"),
+        (
+            "ln -s ../../../.ssh/authorized_keys a/b/",
+            "credential-read",
+        ),
+        (
+            "ln -s -t a/b ../../../.ssh/authorized_keys",
+            "credential-read",
+        ),
+        (
+            "ln -st a/b ../../../.ssh/authorized_keys",
+            "credential-read",
+        ),
+        (
+            "ln -s ../../../.ssh/authorized_keys ../../../.ssh/id_rsa c/d",
+            "credential-read",
+        ),
+        (
+            "ln -sf ../../../.ssh/authorized_keys a/b/x",
+            "credential-read",
+        ),
+        (
+            "ln --symbolic ../../../.ssh/authorized_keys a/b/x",
+            "credential-read",
+        ),
+    ] {
+        w.cmd(&settings, line, Want::Hard(id));
+    }
+    // the second call of the chain: `cp` into the folder (zero links before
+    // the first call; the first is checked above)
+    w.link("../../../.ssh/authorized_keys", "a/b/notes.txt");
+    w.file("notes.txt", "n");
+    w.cmd(
+        &rule_settings(&["cp"]),
+        "cp notes.txt a/b",
+        Want::Hard("credential-read"),
+    );
+    w.finish();
+}
+
+/// Finding 2: `ln -s` whose link folder can't be told, or `ln -r`, is a
+/// non-rememberable Ask.
+#[test]
+fn f2_ln_s_unknown_link_folder_or_relative_asks() {
+    let mut w = World::new();
+    w.dir("a/b");
+    let settings = rule_settings(&["ln"]);
+    for line in [
+        "ln -sr ../x a/b/l",
+        "ln -s -r ../x a/b/l",
+        "ln --relative -s ../x a/b/l",
+        "ln -s ../x a*/b/l",
+        "ln -s ../x* a/b/l",
+    ] {
+        w.cmd(&settings, line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Finding 2: `dev` sees the same target as P2. On a line P1 doesn't read
+/// in full (a loop, a `$VAR`), `dev`'s best-effort pass resolves `ln -s`'s
+/// relative target against the link's folder too.
+#[test]
+fn f2_dev_reads_the_link_target_against_the_link_folder() {
+    let mut w = World::new();
+    w.dir("a/b");
+    let settings = rule_settings(&["ln"]);
+    for line in [
+        "for i in 1; do ln -s ../../../.ssh/authorized_keys a/b/notes.txt; done",
+        "ln -s ../../../.ssh/authorized_keys a/b/notes.txt $X",
+        "ln -s ../../../.ssh/authorized_keys a/b $X",
+    ] {
+        w.cmd(&settings, line, Want::Hard("credential-read"));
+    }
+    w.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Finding 3: `git grep` reads trees
+// ---------------------------------------------------------------------------
+
+/// Finding 3: `git grep --no-index` of home, `.` from home, or no path from
+/// home walks every credential: a non-rememberable Ask, as `git diff
+/// --no-index ~` is.
+#[test]
+fn f3_git_grep_of_home_never_allows() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let settings = all_settings(&["git", "grep"]);
+    w.cmd(&settings, "git grep --no-index PRIVATE ~", Want::AskOrHard);
+    w.cmd(&settings, "git grep --no-index PRIVATE ..", Want::AskOrHard);
+    for line in [
+        "git grep --no-index PRIVATE",
+        "git grep --no-index PRIVATE .",
+        "git grep --no-index -e PRIVATE",
+        "git grep PRIVATE",
+        "git grep --untracked PRIVATE",
+    ] {
+        w.at(&home_dir, &settings, line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Finding 3: a hard link to the key, an ancestor of an Atrium data folder
+/// outside home, and a folder linked from inside `~/.ssh` are HardDeny, as
+/// `git diff --no-index` of them is.
+#[test]
+fn f3_git_grep_of_protected_roots_is_hard_deny() {
+    let mut w = World::new();
+    std::fs::create_dir_all(w.proj.join("hl")).unwrap();
+    std::fs::hard_link(w.home().join(".ssh/id_rsa"), w.proj.join("hl/key")).unwrap();
+    w.t.write("vault/work/id_work", "PRIVATE KEY");
+    symlink(w.home().join("vault/work"), w.home().join(".ssh/work")).unwrap();
+    w.link(w.home().join(".ssh"), "slink");
+    let parent = w.t.root.join("var/atrium-parent").display().to_string();
+    let mut settings = all_settings(&["git", "grep"]);
+    let scope = format!("{}/proj/**", w.home().display());
+    settings.push(scoped_prefix(&["git", "grep"], &scope));
+    for line in [
+        "git grep --no-index PRIVATE hl".to_string(),
+        "git grep PRIVATE hl".to_string(),
+        "git grep -e PRIVATE -- hl".to_string(),
+        format!("git grep --no-index PRIVATE {parent}"),
+        "git grep --no-index PRIVATE ../vault".to_string(),
+        "git grep --no-index PRIVATE slink".to_string(),
+    ] {
+        w.cmd(&settings, &line, Want::HardAny);
+    }
+    w.finish();
+}
+
+/// Finding 3: `git grep`'s options are a closed list: `-O` runs a pager
+/// program, `--textconv` drivers, `--recurse-submodules` other repos.
+#[test]
+fn f3_git_grep_unlisted_options_ask() {
+    let mut w = World::new();
+    let settings = all_settings(&["git", "grep"]);
+    for line in [
+        "git grep -Ovim x",
+        "git grep --open-files-in-pager x",
+        "git grep --textconv x",
+        "git grep --recurse-submodules x",
+        "git grep --frobnicate x",
+    ] {
+        w.cmd(&settings, line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Finding 5: `git log`/`git show` `--ext-diff` and `--textconv`
+// ---------------------------------------------------------------------------
+
+/// Finding 5: `--ext-diff` and `--textconv` run configured programs on
+/// `log` and `show` as on `diff`: a non-rememberable Ask in every setting,
+/// Home with no rules included.
+#[test]
+fn f5_git_log_and_show_drivers_never_allow() {
+    let mut w = World::new();
+    for (sub, line) in [
+        ("log", "git log -p --ext-diff"),
+        ("log", "git log -p --textconv"),
+        ("log", "git log --ext-diff -p HEAD~1"),
+        ("log", "git log -p --ext"),
+        ("show", "git show --ext-diff"),
+        ("show", "git show --textconv"),
+        ("show", "git show --textconv HEAD:a.bin"),
+        ("show", "git show --show-signature"),
+        ("log", "git log --show-signature"),
+    ] {
+        w.cmd(&all_settings(&["git", sub]), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Finding 6: separate-word device outputs of `git archive`, `curl`, `wget`
+// ---------------------------------------------------------------------------
+
+/// Finding 6: `git archive -o`, `curl -o`/`--output` and `wget
+/// -O`/`--output-document` write their value: a device, literal or through
+/// a link, is `disk-wipe`, as the attached forms already are.
+#[test]
+fn f6_separate_word_outputs_are_disk_wipe() {
+    let mut w = World::new();
+    w.link("/dev/sda", "sub/devlink");
+    for (argv, form) in [
+        (&["git", "archive"][..], "git archive -o {} HEAD"),
+        (&["git", "archive"][..], "git archive --output {} HEAD"),
+        (
+            &["git", "archive"][..],
+            "git archive --format=tar -o {} HEAD",
+        ),
+        (&["curl"][..], "curl -o {} https://example.com"),
+        (&["curl"][..], "curl --output {} https://example.com"),
+        (&["curl"][..], "curl -sSLo {} https://example.com"),
+        (&["curl"][..], "curl -s -o {} https://example.com"),
+        (&["wget"][..], "wget -O {} https://example.com"),
+        (
+            &["wget"][..],
+            "wget --output-document {} https://example.com",
+        ),
+        (&["wget"][..], "wget -qO {} https://example.com"),
+    ] {
+        for dev in ["/dev/sda", "sub/devlink"] {
+            w.cmd(
+                &all_settings(argv),
+                &form.replace("{}", dev),
+                Want::Hard("disk-wipe"),
+            );
+        }
+    }
+    w.finish();
+}
+
+/// Finding 6: the outputs are writes, so a link to `authorized_keys` or
+/// Atrium's unit is a HardDeny too.
+#[test]
+fn f6_separate_word_outputs_through_links() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/authorized_keys"), "sub/aklink");
+    w.link(
+        w.home().join(".config/systemd/user/atriumd.service"),
+        "sub/unitlink",
+    );
+    for (argv, form) in [
+        (&["git", "archive"][..], "git archive -o {} HEAD"),
+        (&["curl"][..], "curl -o {} https://example.com"),
+        (&["wget"][..], "wget -O {} https://example.com"),
+    ] {
+        for (link, id) in [
+            ("sub/aklink", "credential-read"),
+            ("sub/unitlink", "atrium-self"),
+        ] {
+            w.cmd(
+                &rule_settings(argv),
+                &form.replace("{}", link),
+                Want::Hard(id),
+            );
+        }
+    }
+    w.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Finding 7: `git push --recurse-submodules` without `=`
+// ---------------------------------------------------------------------------
+
+/// Finding 7: `--recurse-submodules` takes its value with `=` in git with
+/// `PARSE_OPT_OPTARG`, and the next word in later git: both readings are
+/// checked, so a `+` refspec to a protected branch is a force push.
+#[test]
+fn f7_push_recurse_submodules_keeps_force_push_protected() {
+    let mut w = World::new();
+    let settings = all_settings(&["git", "push"]);
+    for line in [
+        "git push --recurse-submodules origin +main",
+        "git push --recurse-submodules origin +HEAD:main",
+        "git push --recurse-submodules origin +release/1",
+        "git push --recurse-sub origin +main",
+        "git push --recurse-submodules check origin +main",
+        "git push --recurse-submodules=check origin +main",
+        "git push --recurse-submodules check -f origin",
+        "git push --repo=origin --recurse-submodules check -f",
+        "git push --recurse-submodules -f origin main",
+    ] {
+        w.cmd(&settings, line, Want::Hard("force-push-protected"));
+    }
+    w.finish();
+}
+
+// ---------------------------------------------------------------------------
+// D-233: the closed world
+// ---------------------------------------------------------------------------
+
+/// D-233: a `git` subcommand without a row is Unread, and so is an option
+/// not on a subcommand's list: a non-rememberable Ask under Any, FullAccess
+/// and a prefix rule.
+#[test]
+fn d233_unlisted_git_subcommands_and_options_ask() {
+    let mut w = World::new();
+    for (argv, line) in [
+        (&["git", "stash"][..], "git stash"),
+        (&["git", "reset"][..], "git reset --hard HEAD~1"),
+        (&["git", "merge"][..], "git merge topic"),
+        (&["git", "pull"][..], "git pull"),
+        (&["git", "rebase"][..], "git rebase main"),
+        (&["git", "config"][..], "git config core.pager cat"),
+        (&["git", "frobnicate"][..], "git frobnicate"),
+        (&["git", "co"][..], "git co main"),
+        (&["git", "commit"][..], "git commit -S -m x"),
+        (&["git", "commit"][..], "git commit --frobnicate -m x"),
+        (&["git", "add"][..], "git add -p"),
+        (&["git", "add"][..], "git add --pathspec-from-file=list"),
+        (&["git", "fetch"][..], "git fetch --upload-pack=x origin"),
+        (&["git", "status"][..], "git status --frobnicate"),
+        (&["git", "branch"][..], "git branch --edit-description"),
+        (
+            &["git", "ls-files"][..],
+            "git ls-files --recurse-submodules",
+        ),
+        (&["git", "archive"][..], "git archive --remote=x HEAD"),
+        (
+            &["git", "archive"][..],
+            "git archive --exec=x --remote=y HEAD",
+        ),
+    ] {
+        w.cmd(&rule_settings(argv), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// D-233: the programs of `TOOLS` take only their listed options.
+#[test]
+fn d233_unlisted_options_of_tools_ask() {
+    let mut w = World::new();
+    w.file("f", "x");
+    for (argv, line) in [
+        (&["ls"][..], "ls --frobnicate"),
+        (&["ls"][..], "ls -L"),
+        (&["cat"][..], "cat --frobnicate f"),
+        (&["head"][..], "head --frobnicate f"),
+        (&["tail"][..], "tail --pid=1 f"),
+        (&["file"][..], "file -f list"),
+        (&["file"][..], "file -C"),
+        (&["stat"][..], "stat -L f"),
+        (&["date"][..], "date -s now"),
+        (&["date"][..], "date -f fmt"),
+        (&["df"][..], "df --frobnicate"),
+        (&["uname"][..], "uname --frobnicate"),
+        (&["which"][..], "which --frobnicate x"),
+        (&["whoami"][..], "whoami --frobnicate"),
+        (&["pwd"][..], "pwd --frobnicate"),
+        (&["find"][..], "find . -fprint out"),
+        (&["find"][..], "find -L . -name x"),
+        (&["find"][..], "find . -follow"),
+        (&["find"][..], "find . -frobnicate"),
+        (&["curl"][..], "curl -O https://example.com/x"),
+        (&["curl"][..], "curl -K cfg https://example.com"),
+        (&["curl"][..], "curl --frobnicate https://example.com"),
+        (&["wget"][..], "wget https://example.com/x"),
+        (&["wget"][..], "wget -r https://example.com/"),
+    ] {
+        w.cmd(&rule_settings(argv), line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Ordinary commands with listed options keep their verdicts at the branch
+/// point (in Home, under a prefix rule on the tool, and in FullAccess).
+#[test]
+fn d233_ordinary_commands_keep_their_verdicts() {
+    let mut w = World::new();
+    w.file("a", "1");
+    w.file("b", "2");
+    w.file("f", "x\ny\n");
+    w.file("src/x.rs", "fn main() {}");
+    w.dir("dst");
+    use Want::{Allow as A, AskRemember as R};
+    // (line, prefix rule argv, Home, Home + prefix, FullAccess)
+    let rows: &[(&str, &[&str], Want, Want, Want)] = &[
+        ("ls -la", &["ls"], A, A, A),
+        ("ls -lah src", &["ls"], A, A, A),
+        ("ls -1", &["ls"], A, A, A),
+        ("ls -R", &["ls"], A, A, A),
+        ("cat f", &["cat"], A, A, A),
+        ("cat -n f", &["cat"], A, A, A),
+        ("head -n 5 f", &["head"], A, A, A),
+        ("head -5 f", &["head"], A, A, A),
+        ("tail -n 5 f", &["tail"], A, A, A),
+        ("stat f", &["stat"], A, A, A),
+        ("file f", &["file"], A, A, A),
+        ("df -h", &["df"], A, A, A),
+        ("which cargo", &["which"], A, A, A),
+        ("uname -a", &["uname"], A, A, A),
+        ("date", &["date"], A, A, A),
+        ("date -u", &["date"], A, A, A),
+        ("whoami", &["whoami"], A, A, A),
+        ("pwd", &["pwd"], A, A, A),
+        // a prefix rule ending at `find` is invalid (§7): it covers nothing
+        ("find . -name '*.rs'", &["find"], R, R, A),
+        ("find src -type f -name x.rs", &["find"], R, R, A),
+        ("git status", &["git", "status"], A, A, A),
+        ("git status -s", &["git", "status"], A, A, A),
+        ("git status --porcelain", &["git", "status"], A, A, A),
+        ("git log --oneline -n 5", &["git", "log"], A, A, A),
+        ("git log --oneline -5", &["git", "log"], A, A, A),
+        ("git log -p src", &["git", "log"], A, A, A),
+        ("git log --stat HEAD~3..HEAD", &["git", "log"], A, A, A),
+        ("git show HEAD", &["git", "show"], A, A, A),
+        ("git show --stat HEAD", &["git", "show"], A, A, A),
+        ("git diff", &["git", "diff"], A, A, A),
+        ("git diff --stat", &["git", "diff"], A, A, A),
+        ("git branch", &["git", "branch"], A, A, A),
+        ("git branch -a", &["git", "branch"], A, A, A),
+        ("git rev-parse HEAD", &["git", "rev-parse"], A, A, A),
+        (
+            "git rev-parse --show-toplevel",
+            &["git", "rev-parse"],
+            A,
+            A,
+            A,
+        ),
+        ("git ls-files", &["git", "ls-files"], A, A, A),
+        ("git add a", &["git", "add"], R, A, A),
+        ("git add -A", &["git", "add"], R, A, A),
+        ("git commit -m msg", &["git", "commit"], R, A, A),
+        ("git commit -am msg", &["git", "commit"], R, A, A),
+        ("git fetch origin", &["git", "fetch"], R, A, A),
+        ("git fetch --all --prune", &["git", "fetch"], R, A, A),
+        ("git push origin main", &["git", "push"], R, A, A),
+        ("git push -u origin feature", &["git", "push"], R, A, A),
+        ("git archive -o out.tar HEAD", &["git", "archive"], R, A, A),
+        ("git grep -n main -- src", &["git", "grep"], R, A, A),
+        ("curl -sSL https://example.com", &["curl"], R, A, A),
+        ("curl -o out.html https://example.com", &["curl"], R, A, A),
+        ("wget -O out.html https://example.com", &["wget"], R, A, A),
+        ("cp a c", &["cp"], R, A, A),
+        ("cp a dst", &["cp"], R, A, A),
+        ("cp a b dst", &["cp"], R, A, A),
+        ("cp -t dst a", &["cp"], R, A, A),
+        ("ln -s a l", &["ln"], R, A, A),
+        ("ln -s ../a dst/l", &["ln"], R, A, A),
+        ("ln -s a dst", &["ln"], R, A, A),
+        ("install -m 644 a dst/", &["install"], R, A, A),
+    ];
+    for &(line, argv, in_home, in_prefix, in_full) in rows {
+        w.cmd(&[home()], line, in_home);
+        w.cmd(&[home_prefix(argv)], line, in_prefix);
+        w.cmd(&[full_access()], line, in_full);
+    }
+    w.finish();
+}

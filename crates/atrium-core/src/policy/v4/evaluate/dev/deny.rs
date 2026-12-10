@@ -2713,7 +2713,14 @@ fn force_push(eff: &[String], m: &mut ComputeBudget) -> bool {
     // its subcommand and `push`'s options are read as P3 reads them
     // (`options.rs`, `GIT_GLOBAL_OPTIONS` and `GIT_PUSH_OPTIONS`: their
     // abbreviations, clusters and values), the program named in any case.
-    // Exhaustion is spent budget: the caller stops.
+    // Exhaustion is spent budget: the caller stops. Only git is read (§8:
+    // no allocation for the other listed tools, D-233's `cat x`).
+    let Some(first) = eff.first() else {
+        return false;
+    };
+    if !matches!(options::lists_of(first.as_bytes(), m), Ok(Some(Lists::Git))) {
+        return false;
+    }
     let Ok(Some((read, Lists::Git))) = options::read_strings(eff, m) else {
         return false;
     };
@@ -2749,7 +2756,10 @@ fn force_push(eff: &[String], m: &mut ComputeBudget) -> bool {
         match r {
             WordRead::Operand => {
                 positional.push(w);
-                if !after_unknown {
+                // M1 gate round 3, finding 7: the word after a bare
+                // `--recurse-submodules` is its value in git 2.56 and an
+                // operand in older git: read both ways
+                if !after_unknown && !read.doubt_next.contains(&j) {
                     surely.push(w);
                 }
                 after_unknown = false;

@@ -703,7 +703,9 @@ fn d230_ordinary_commands_of_listed_tools() {
         ("ln -s a l", &["ln"], Q, A, A),
         ("mv -v a c", &["mv"], Q, A, A),
         ("install -m 644 a dst/", &["install"], Q, A, A),
-        ("patch -p1 -i x.patch", &["patch"], Q, A, A),
+        // M1 gate round 3, Neon finding 1 (M1-62): `patch` writes the
+        // files its patch names (`DerivedDestinations`): (Q, A, A) before
+        ("patch -p1 -i x.patch", &["patch"], Q, N, N),
         ("tree -L 2", &["tree"], A, A, A),
     ];
     for &(line, argv, in_home, in_prefix, in_full) in rows {

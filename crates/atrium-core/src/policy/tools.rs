@@ -2668,6 +2668,30 @@ pub(crate) enum OptArg {
     /// after it are read right (`git -c k=v push`), and a written value is
     /// still a write (`tree -o /dev/sda` is `disk-wipe`).
     UnreadValue(OptValue),
+    /// An optional value that some versions take only attached or after
+    /// `=`, and others take from the next word too (`git push
+    /// --recurse-submodules`: `PARSE_OPT_OPTARG` in older git, a required
+    /// value in git 2.56; M1 gate round 3, Neon finding 7). Read as
+    /// `Optional`, the unit `Unread(UnsupportedFlagEffect)`, and the word
+    /// after a bare one is read both ways (`UnitOptions::doubt_next`).
+    UnreadOptional(OptValue),
+}
+
+/// When a tool with a closed option list writes files whose names come from
+/// data, not from its argv (D-233, contract §5): the unit is then
+/// `Unread(DerivedDestinations)`, while its explicit operands' checks still
+/// run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DerivedByOptions {
+    /// Never (its files are named on the line).
+    Never,
+    /// Always (`patch`: the files a patch names; M1 gate round 3, Neon
+    /// finding 1).
+    Always,
+    /// Unless one of these options is given (`wget` names its file after
+    /// the URL unless `-O`/`--output-document` names it, or `--spider`
+    /// writes none).
+    UnlessAny(&'static [&'static str]),
 }
 
 /// One modeled option: its short letter, its long name (without `--`), or
@@ -2711,16 +2735,24 @@ impl ModeledOpt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ModeledOptions {
     /// The folded tool names the list is for (empty for `git`'s lists,
-    /// which `GIT_GLOBAL_OPTIONS`, `GIT_DIFF_OPTIONS` and
-    /// `GIT_PUSH_OPTIONS` name).
+    /// which `GIT_GLOBAL_OPTIONS` and `GIT_SUB_ROWS` name).
     pub(crate) names: &'static [&'static str],
     pub(crate) opts: &'static [ModeledOpt],
+    /// More options of the same list, read after `opts` (a list shared by
+    /// several: `git log` and `git show` take `git diff`'s options too).
+    pub(crate) more: &'static [ModeledOpt],
     /// Short options may be clustered (`-czf`); otherwise a short option is
     /// one letter, with an attached value only when it takes one.
     pub(crate) clusters: bool,
     /// Long names may be abbreviated to a unique prefix (GNU
     /// `getopt_long`, git's parse-options); `git`'s global options may not.
     pub(crate) long_prefixes: bool,
+    /// With `long_prefixes`, only `more`'s names may be abbreviated: `git
+    /// log` matches its revision options whole and hands any other word to
+    /// the diff options' parse-options, which take prefixes (`git log
+    /// --ext` is `--ext-diff`, never `--extended-regexp`: M1 gate round 3,
+    /// Neon finding 5).
+    pub(crate) prefixes_in_more_only: bool,
     /// `argv[1]` may be an old-style key bundle without `-` (`tar cfC a.tar
     /// dir x`): its letters are short options, and the value letters take
     /// the following words in order.
@@ -2734,7 +2766,44 @@ pub(crate) struct ModeledOptions {
     /// Options whose presence makes the tool write its operands or an
     /// archive (`tar -c`/`-r`/`-u`/`-A`), for `dev`'s known writers.
     pub(crate) creates: &'static [&'static str],
+    /// When the tool writes files named by data (D-233).
+    pub(crate) derived: DerivedByOptions,
 }
+
+impl ModeledOptions {
+    /// Every listed option: `opts`, then `more`.
+    pub(crate) fn all(&self) -> impl Iterator<Item = &'static ModeledOpt> + use<> {
+        let (a, b): (&'static [ModeledOpt], &'static [ModeledOpt]) = (self.opts, self.more);
+        a.iter().chain(b.iter())
+    }
+
+    /// How many options are listed.
+    pub(crate) fn len(&self) -> usize {
+        self.opts.len() + self.more.len()
+    }
+}
+
+/// The defaults of a tool's list: clusters, whole long names (D-231), no
+/// key bundle, values attached or in the next word, nothing derived.
+const TOOL: ModeledOptions = ModeledOptions {
+    names: &[],
+    opts: &[],
+    more: &[],
+    clusters: true,
+    long_prefixes: false,
+    prefixes_in_more_only: false,
+    key_bundle: false,
+    values_follow: false,
+    creates: &[],
+    derived: DerivedByOptions::Never,
+};
+
+/// The defaults of a `git` subcommand's list (git's parse-options: clusters
+/// and unique abbreviations).
+const GIT_SUB: ModeledOptions = ModeledOptions {
+    long_prefixes: true,
+    ..TOOL
+};
 
 const fn sb(c: char) -> ModeledOpt {
     ModeledOpt {
@@ -2820,6 +2889,34 @@ const fn lx(l: &'static str, v: OptValue) -> ModeledOpt {
         arg: OptArg::UnreadValue(v),
     }
 }
+const fn lou(l: &'static str, v: OptValue) -> ModeledOpt {
+    ModeledOpt {
+        short: None,
+        long: Some(l),
+        arg: OptArg::UnreadOptional(v),
+    }
+}
+const fn su(c: char) -> ModeledOpt {
+    ModeledOpt {
+        short: Some(c),
+        long: None,
+        arg: OptArg::Unread,
+    }
+}
+/// The ten digits as options without a value (`head -5`, `git log -3`,
+/// `zip -9`).
+const DIGITS: [ModeledOpt; 10] = [
+    sb('0'),
+    sb('1'),
+    sb('2'),
+    sb('3'),
+    sb('4'),
+    sb('5'),
+    sb('6'),
+    sb('7'),
+    sb('8'),
+    sb('9'),
+];
 
 use OptValue::{BaseDir, Dest, Read as RdP, ReadWrite as RwP, Text as Tx, Write as WrP};
 
@@ -3007,8 +3104,12 @@ const WC_OPTS: &[ModeledOpt] = &[
 /// `--copy-contents` (reads devices and FIFOs), `-c` (GNU: a context;
 /// macOS: clone), `--parents` (writes `DEST/SRC`), `-b`, `--backup`,
 /// `-S`/`--suffix` (rename the file replaced to a name the line does not
-/// hold: round 4, finding 2), `-Z`, `--context`, and every other option.
-/// `-r` follows links below the root on macOS: `TREE_READERS`.
+/// hold: round 4, finding 2), `-Z`, `--context`, `-s`/`--symbolic-link`
+/// (makes links whose relative targets read against the link's folder: M1
+/// gate round 3, Neon finding 2), and every other option.
+/// `-r` follows links below the root on macOS: `TREE_READERS`. Into a
+/// folder, `cp` writes `<dest>/<basename(src)>`: P2 resolves that name
+/// (`v4::paths::command`, finding 2).
 const CP_OPTS: &[ModeledOpt] = &[
     bb('a', "archive"),
     lb("attributes-only"),
@@ -3023,7 +3124,6 @@ const CP_OPTS: &[ModeledOpt] = &[
     sb('r'),
     lb("remove-destination"),
     lb("strip-trailing-slashes"),
-    bb('s', "symbolic-link"),
     bb('T', "no-target-directory"),
     sb('u'),
     bb('v', "verbose"),
@@ -3061,13 +3161,15 @@ const MV_OPTS: &[ModeledOpt] = &[
 /// `ln` (GNU, BSD/macOS, busybox). Left out: `-L`/`--logical` (follows
 /// links), `-F` (GNU: link folders; BSD: remove a folder in the way), `-d`,
 /// `-b`, `--backup`, `-S`/`--suffix` (round 4, finding 2), and every other
-/// option.
+/// option. `-r`/`--relative` rewrites the target relative to the link's
+/// folder: listed `Unread` (M1 gate round 3, Neon finding 2). A relative
+/// target of `-s` is read against the link's folder by P2 and `dev`.
 const LN_OPTS: &[ModeledOpt] = &[
     bb('f', "force"),
     bb('i', "interactive"),
     bb('n', "no-dereference"),
     bb('P', "physical"),
-    bb('r', "relative"),
+    bu('r', "relative"),
     bb('s', "symbolic"),
     bb('T', "no-target-directory"),
     bb('v', "verbose"),
@@ -3296,134 +3398,464 @@ const TREE_OPTS: &[ModeledOpt] = &[
     lv("sort", Tx),
 ];
 
-/// D-230's tools and their closed option lists.
+// D-233 (M1 gate round 3): the closed lists of the other `TOOLS` rows and
+// of `curl`/`wget`. The rule is D-231's: portable (GNU coreutils, BSD/macOS,
+// busybox; an implementation that rejects an option runs nothing) and inert
+// (runs no code, follows no link, reads no file list, names a path only as
+// its `OptValue` says). Long names are taken whole (`long_prefixes:
+// false`): BSD and busybox take none, GNU's abbreviations depend on its own
+// list.
+
+/// `ls`. Left out: `-L`, `-H`, `--dereference*` (follow links), and the
+/// letters whose meaning or arity differ between GNU and BSD: `-B`, `-D`,
+/// `-G`, `-I`, `-N`, `-O`, `-P`, `-T`, `-U`, `-W`, `-X`, `-Z`, `-e`, `-g`,
+/// `-o`, `-v`, `-w`; `--context`, `--dired`, and every other option.
+const LS_OPTS: &[ModeledOpt] = &[
+    bb('a', "all"),
+    bb('A', "almost-all"),
+    bb('b', "escape"),
+    sb('C'),
+    sb('c'),
+    bb('d', "directory"),
+    sb('f'),
+    sb('F'),
+    bb('h', "human-readable"),
+    bb('i', "inode"),
+    bb('k', "kibibytes"),
+    sb('l'),
+    sb('m'),
+    bb('n', "numeric-uid-gid"),
+    bb('p', "file-type"),
+    bb('q', "hide-control-chars"),
+    bb('R', "recursive"),
+    bb('r', "reverse"),
+    bb('S', "size"),
+    sb('s'),
+    sb('t'),
+    sb('u'),
+    sb('x'),
+    sb('1'),
+    lb("author"),
+    lb("full-time"),
+    lb("group-directories-first"),
+    lb("ignore-backups"),
+    lb("literal"),
+    lb("show-control-chars"),
+    lb("si"),
+    lb("zero"),
+    lb("help"),
+    lb("version"),
+    lo("classify", Tx),
+    lo("color", Tx),
+    lo("hyperlink", Tx),
+    lv("block-size", Tx),
+    lv("format", Tx),
+    lv("hide", Tx),
+    lv("ignore", Tx),
+    lv("indicator-style", Tx),
+    lv("quoting-style", Tx),
+    lv("sort", Tx),
+    lv("tabsize", Tx),
+    lv("time", Tx),
+    lv("time-style", Tx),
+    lv("width", Tx),
+];
+
+/// `pwd` (the shells' and coreutils'): `-L`, `-P`.
+const PWD_OPTS: &[ModeledOpt] = &[sb('L'), sb('P'), lb("help"), lb("version")];
+
+/// `cat`. Left out: BSD's `-l` (locks the output), and every other option.
+const CAT_OPTS: &[ModeledOpt] = &[
+    bb('A', "show-all"),
+    bb('b', "number-nonblank"),
+    sb('e'),
+    bb('E', "show-ends"),
+    bb('n', "number"),
+    bb('s', "squeeze-blank"),
+    sb('t'),
+    bb('T', "show-tabs"),
+    sb('u'),
+    bb('v', "show-nonprinting"),
+    lb("help"),
+    lb("version"),
+];
+
+/// `head`. `-5` is `-n 5`.
+const HEAD_OPTS: &[ModeledOpt] = &[
+    bv('n', "lines", Tx),
+    bv('c', "bytes", Tx),
+    bb('q', "quiet"),
+    lb("silent"),
+    bb('v', "verbose"),
+    bb('z', "zero-terminated"),
+    lb("help"),
+    lb("version"),
+];
+
+/// `tail`. Left out: `-F`, `--follow`, `--retry`, `--pid`, `-s` (BSD has
+/// none of `-s`'s arity), `-r`, and every other option.
+const TAIL_OPTS: &[ModeledOpt] = &[
+    bv('n', "lines", Tx),
+    bv('c', "bytes", Tx),
+    sb('f'),
+    bb('q', "quiet"),
+    lb("silent"),
+    bb('v', "verbose"),
+    bb('z', "zero-terminated"),
+    lb("help"),
+    lb("version"),
+];
+
+/// `file`. Left out: `-C`/`--compile` (writes a magic file),
+/// `-m`/`--magic-file` and `-f`/`--files-from` (read a file or a list),
+/// `-L`/`--dereference` (follows links), `-z`/`-Z` (decompress, maybe with
+/// a program), `-s` (reads devices), `-i` (GNU: MIME; macOS: skip
+/// regular files), and every other option.
+const FILE_OPTS: &[ModeledOpt] = &[
+    bb('b', "brief"),
+    bb('h', "no-dereference"),
+    bb('k', "keep-going"),
+    lb("mime"),
+    lb("mime-type"),
+    lb("mime-encoding"),
+    lb("help"),
+    lb("version"),
+];
+
+/// `stat`. Left out: `-L`/`--dereference` (follows links), `-f` (GNU: the
+/// file system; BSD: a format), `-t` (GNU: terse; BSD: a time format), `-x`,
+/// `-n`, `-r`, `-s`, and every other option.
+const STAT_OPTS: &[ModeledOpt] = &[
+    sv('c', Tx),
+    lv("format", Tx),
+    lv("printf", Tx),
+    lb("terse"),
+    lb("file-system"),
+    lb("help"),
+    lb("version"),
+];
+
+/// `df`. Left out: `-T` (GNU: print types; BSD: a type list), `-x`, `-m`,
+/// `-g`, `-b`, `-n`, and every other option.
+const DF_OPTS: &[ModeledOpt] = &[
+    bb('a', "all"),
+    bb('h', "human-readable"),
+    sb('H'),
+    lb("si"),
+    bb('i', "inodes"),
+    sb('k'),
+    bb('l', "local"),
+    bb('P', "portability"),
+    lb("print-type"),
+    lb("total"),
+    lb("sync"),
+    lb("no-sync"),
+    lb("help"),
+    lb("version"),
+    bv('t', "type", Tx),
+    lv("exclude-type", Tx),
+    lv("block-size", Tx),
+    lo("output", Tx),
+];
+
+/// `which`. Left out: `-s` and every GNU `which` option (`--read-alias`,
+/// `--read-functions` read their input as shell code).
+const WHICH_OPTS: &[ModeledOpt] = &[sb('a')];
+
+/// `uname`.
+const UNAME_OPTS: &[ModeledOpt] = &[
+    bb('a', "all"),
+    bb('s', "kernel-name"),
+    bb('n', "nodename"),
+    bb('r', "kernel-release"),
+    bb('v', "kernel-version"),
+    bb('m', "machine"),
+    bb('p', "processor"),
+    bb('i', "hardware-platform"),
+    bb('o', "operating-system"),
+    lb("help"),
+    lb("version"),
+];
+
+/// `date`. Left out: `-s`/`--set` (sets the clock), `-f`/`--file` (reads
+/// a file of dates; BSD: an input format), `-r`/`--reference` (GNU: a file;
+/// BSD: seconds), `-d` (GNU: a date; BSD: sets the kernel's DST), `-v`,
+/// `-n`, and every other option. `--date` is GNU's only.
+const DATE_OPTS: &[ModeledOpt] = &[
+    bb('u', "utc"),
+    lb("universal"),
+    bb('R', "rfc-email"),
+    sb('j'),
+    so('I', Tx),
+    lo("iso-8601", Tx),
+    lv("rfc-3339", Tx),
+    lv("date", Tx),
+    lb("debug"),
+    lb("help"),
+    lb("version"),
+];
+
+/// `whoami`.
+const WHOAMI_OPTS: &[ModeledOpt] = &[lb("help"), lb("version")];
+
+/// `curl` (one implementation; long names whole, as curl takes them).
+/// `-o`, `--output`, `-D`, `-c`, `--trace`, `--trace-ascii` and `--stderr`
+/// write their file: `dev`'s known writers check a device among them (M1
+/// gate round 3, Neon finding 6). `-O`/`--remote-name` names the file after
+/// the URL: listed `Unread`. Left out: `-K`/`--config` (reads options from
+/// a file), `-n`/`--netrc*` (read `~/.netrc`), `-d`/`--data`,
+/// `--data-binary`, `--data-urlencode`, `--json`, `-F`/`--form`,
+/// `-H`/`--header`, `-w`/`--write-out`, `-b`/`--cookie` (an `@file` or a
+/// plain name reads a file), `-T`/`--upload-file`, `-J`,
+/// `--remote-name-all`, `--output-dir`, `--create-dirs`, `-E`/`--cert`,
+/// `--key`, `--cacert`, `--capath`, and every other option.
+const CURL_OPTS: &[ModeledOpt] = &[
+    bb('s', "silent"),
+    bb('S', "show-error"),
+    bb('L', "location"),
+    bb('f', "fail"),
+    lb("fail-with-body"),
+    lb("fail-early"),
+    bb('I', "head"),
+    bb('i', "include"),
+    bb('k', "insecure"),
+    bb('v', "verbose"),
+    bb('#', "progress-bar"),
+    lb("no-progress-meter"),
+    lb("compressed"),
+    bb('g', "globoff"),
+    bb('G', "get"),
+    bb('N', "no-buffer"),
+    bb('4', "ipv4"),
+    bb('6', "ipv6"),
+    lb("http1.1"),
+    lb("http2"),
+    bb('R', "remote-time"),
+    lb("path-as-is"),
+    lb("retry-connrefused"),
+    lb("retry-all-errors"),
+    lb("ssl-reqd"),
+    lb("help"),
+    bb('V', "version"),
+    bu('O', "remote-name"),
+    bv('X', "request", Tx),
+    bv('A', "user-agent", Tx),
+    bv('e', "referer", Tx),
+    bv('m', "max-time", Tx),
+    lv("connect-timeout", Tx),
+    lv("retry", Tx),
+    lv("retry-delay", Tx),
+    lv("retry-max-time", Tx),
+    bv('r', "range", Tx),
+    lv("limit-rate", Tx),
+    bv('x', "proxy", Tx),
+    bv('u', "user", Tx),
+    lv("data-raw", Tx),
+    lv("form-string", Tx),
+    lv("url", Tx),
+    bv('o', "output", WrP),
+    bv('D', "dump-header", WrP),
+    bv('c', "cookie-jar", WrP),
+    lv("trace", WrP),
+    lv("trace-ascii", WrP),
+    lv("stderr", WrP),
+];
+
+/// `wget` (GNU's and busybox's; long names whole). Without
+/// `-O`/`--output-document` (or `--spider`) it names its file after the URL:
+/// `Unread(DerivedDestinations)`. `-O` writes its file, `-o`/`-a` the log:
+/// `dev`'s known writers check a device among them (M1 gate round 3, Neon
+/// finding 6). `-n` takes its letter (`-nv`, `-nc`, `-nd`, `-nH`, `-np`).
+/// Left out: `-e`/`--execute` (runs a wgetrc command), `--config`, `-i`
+/// (reads a URL list), `-r`, `-m`, `-p`, `-k`, `-x`, `-N`, `-P`, `-b`
+/// (background, writes `wget-log`), `-B`, `-F`, `-E`, `-l`, `-A`, `-R`,
+/// `-D`, `--content-disposition`, `--trust-server-names`, `--post-file`,
+/// `--body-file`, and every other option.
+const WGET_OPTS: &[ModeledOpt] = &[
+    bb('q', "quiet"),
+    bb('v', "verbose"),
+    lb("no-verbose"),
+    sv('n', Tx),
+    bb('c', "continue"),
+    lb("spider"),
+    bb('S', "server-response"),
+    lb("no-check-certificate"),
+    lb("https-only"),
+    bb('4', "inet4-only"),
+    bb('6', "inet6-only"),
+    lb("show-progress"),
+    lb("no-config"),
+    bb('h', "help"),
+    bb('V', "version"),
+    bv('O', "output-document", WrP),
+    bv('o', "output-file", WrP),
+    bv('a', "append-output", WrP),
+    bv('t', "tries", Tx),
+    bv('T', "timeout", Tx),
+    bv('U', "user-agent", Tx),
+    bv('w', "wait", Tx),
+    lv("header", Tx),
+    lv("post-data", Tx),
+    lv("body-data", Tx),
+    lv("method", Tx),
+    lv("limit-rate", Tx),
+    lv("max-redirect", Tx),
+    lv("progress", Tx),
+    lv("user", Tx),
+    lv("password", Tx),
+];
+
+/// D-230's tools and their closed option lists (D-233: every `TOOLS` row
+/// with options of its own, `curl` and `wget`).
 pub(crate) const MODELED_OPTIONS: &[ModeledOptions] = &[
     ModeledOptions {
         names: &["tar", "bsdtar", "gtar"],
         opts: TAR_OPTS,
-        clusters: true,
-        long_prefixes: false,
         key_bundle: true,
-        values_follow: false,
         // `--delete` rewrites the archive in place (round 3, finding 7)
         creates: &["-c", "-r", "-u", "--delete"],
+        ..TOOL
     },
     ModeledOptions {
         names: &["zip"],
         opts: ZIP_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["unzip"],
         opts: UNZIP_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["diff"],
         opts: DIFF_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["du"],
         opts: DU_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["wc"],
         opts: WC_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["cp"],
         opts: CP_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["mv"],
         opts: MV_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["ln"],
         opts: LN_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["install"],
         opts: INSTALL_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["sort"],
         opts: SORT_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["patch"],
         opts: PATCH_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        // the files a patch names (M1 gate round 3, Neon finding 1)
+        derived: DerivedByOptions::Always,
+        ..TOOL
     },
     ModeledOptions {
         names: &["rsync"],
         opts: RSYNC_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
-        values_follow: false,
-        creates: &[],
+        ..TOOL
     },
     ModeledOptions {
         names: &["tree"],
         opts: TREE_OPTS,
-        clusters: true,
-        long_prefixes: false,
-        key_bundle: false,
         values_follow: true,
-        creates: &[],
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["ls"],
+        opts: LS_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["pwd"],
+        opts: PWD_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["cat"],
+        opts: CAT_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["head"],
+        opts: HEAD_OPTS,
+        more: &DIGITS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["tail"],
+        opts: TAIL_OPTS,
+        more: &DIGITS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["file"],
+        opts: FILE_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["stat"],
+        opts: STAT_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["df"],
+        opts: DF_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["which"],
+        opts: WHICH_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["uname"],
+        opts: UNAME_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["date"],
+        opts: DATE_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["whoami"],
+        opts: WHOAMI_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["curl"],
+        opts: CURL_OPTS,
+        ..TOOL
+    },
+    ModeledOptions {
+        names: &["wget"],
+        opts: WGET_OPTS,
+        derived: DerivedByOptions::UnlessAny(&["-O", "--output-document", "--spider"]),
+        ..TOOL
     },
 ];
 
@@ -3468,10 +3900,7 @@ pub(crate) const GIT_GLOBAL_OPTIONS: ModeledOptions = ModeledOptions {
         lx("attr-source", Tx),
     ],
     clusters: false,
-    long_prefixes: false,
-    key_bundle: false,
-    values_follow: false,
-    creates: &[],
+    ..TOOL
 };
 
 /// `git diff`'s options. Left out: `--ext-diff` (a code-runner trigger
@@ -3479,130 +3908,128 @@ pub(crate) const GIT_GLOBAL_OPTIONS: ModeledOptions = ModeledOptions {
 /// repositories), and every other option. `-U` takes its number attached
 /// only (round 3, finding 4).
 pub(crate) const GIT_DIFF_OPTIONS: ModeledOptions = ModeledOptions {
-    names: &[],
-    opts: &[
-        bb('p', "patch"),
-        sb('u'),
-        bb('s', "no-patch"),
-        lb("raw"),
-        lb("patch-with-raw"),
-        lb("patch-with-stat"),
-        lb("minimal"),
-        lb("patience"),
-        lb("histogram"),
-        lb("numstat"),
-        lb("shortstat"),
-        lb("summary"),
-        lb("compact-summary"),
-        lb("cumulative"),
-        lb("name-only"),
-        lb("name-status"),
-        sb('z'),
-        lb("full-index"),
-        lb("binary"),
-        bb('a', "text"),
-        lb("ignore-cr-at-eol"),
-        lb("ignore-space-at-eol"),
-        bb('b', "ignore-space-change"),
-        bb('w', "ignore-all-space"),
-        lb("ignore-blank-lines"),
-        bb('W', "function-context"),
-        lb("exit-code"),
-        lb("quiet"),
-        lb("no-ext-diff"),
-        lb("no-textconv"),
-        lb("check"),
-        lb("no-renames"),
-        lb("rename-empty"),
-        lb("no-rename-empty"),
-        bb('D', "irreversible-delete"),
-        lb("find-copies-harder"),
-        lb("pickaxe-all"),
-        lb("pickaxe-regex"),
-        lb("no-prefix"),
-        lb("default-prefix"),
-        lb("ita-invisible-in-index"),
-        lb("ita-visible-in-index"),
-        lb("cached"),
-        lb("staged"),
-        lb("merge-base"),
-        lb("no-index"),
-        lb("indent-heuristic"),
-        lb("no-indent-heuristic"),
-        lb("no-color"),
-        lb("no-color-moved"),
-        lb("no-stat"),
-        lb("combined-all-paths"),
-        bb('R', "reverse"),
-        bb('1', "base"),
-        bb('2', "ours"),
-        bb('3', "theirs"),
-        sb('0'),
-        lo("stat", Tx),
-        lo("unified", Tx),
-        lo("word-diff", Tx),
-        lo("color", Tx),
-        lo("color-words", Tx),
-        lo("color-moved", Tx),
-        lo("relative", Tx),
-        lo("abbrev", Tx),
-        lo("ignore-submodules", Tx),
-        lo("dirstat", Tx),
-        ModeledOpt {
-            short: Some('M'),
-            long: Some("find-renames"),
-            arg: OptArg::Optional(Tx),
-        },
-        ModeledOpt {
-            short: Some('C'),
-            long: Some("find-copies"),
-            arg: OptArg::Optional(Tx),
-        },
-        ModeledOpt {
-            short: Some('B'),
-            long: Some("break-rewrites"),
-            arg: OptArg::Optional(Tx),
-        },
-        so('X', Tx),
-        so('U', Tx),
-        sv('G', Tx),
-        sv('S', Tx),
-        sv('O', RdP),
-        sv('l', Tx),
-        bv('I', "ignore-matching-lines", Tx),
-        lv("diff-algorithm", Tx),
-        lv("word-diff-regex", Tx),
-        lv("color-moved-ws", Tx),
-        lv("src-prefix", Tx),
-        lv("dst-prefix", Tx),
-        lv("line-prefix", Tx),
-        lv("diff-filter", Tx),
-        lv("output", WrP),
-        lv("output-indicator-new", Tx),
-        lv("output-indicator-old", Tx),
-        lv("output-indicator-context", Tx),
-        lv("inter-hunk-context", Tx),
-        lv("stat-width", Tx),
-        lv("stat-name-width", Tx),
-        lv("stat-count", Tx),
-        lv("stat-graph-width", Tx),
-        lv("anchored", Tx),
-        lv("rotate-to", Tx),
-        lv("skip-to", Tx),
-    ],
-    clusters: true,
-    long_prefixes: true,
-    key_bundle: false,
-    values_follow: false,
-    creates: &[],
+    opts: GIT_DIFF_OPTS,
+    ..GIT_SUB
 };
+
+const GIT_DIFF_OPTS: &[ModeledOpt] = &[
+    bb('p', "patch"),
+    sb('u'),
+    bb('s', "no-patch"),
+    lb("raw"),
+    lb("patch-with-raw"),
+    lb("patch-with-stat"),
+    lb("minimal"),
+    lb("patience"),
+    lb("histogram"),
+    lb("numstat"),
+    lb("shortstat"),
+    lb("summary"),
+    lb("compact-summary"),
+    lb("cumulative"),
+    lb("name-only"),
+    lb("name-status"),
+    sb('z'),
+    lb("full-index"),
+    lb("binary"),
+    bb('a', "text"),
+    lb("ignore-cr-at-eol"),
+    lb("ignore-space-at-eol"),
+    bb('b', "ignore-space-change"),
+    bb('w', "ignore-all-space"),
+    lb("ignore-blank-lines"),
+    bb('W', "function-context"),
+    lb("exit-code"),
+    lb("quiet"),
+    lb("no-ext-diff"),
+    lb("no-textconv"),
+    lb("check"),
+    lb("no-renames"),
+    lb("rename-empty"),
+    lb("no-rename-empty"),
+    bb('D', "irreversible-delete"),
+    lb("find-copies-harder"),
+    lb("pickaxe-all"),
+    lb("pickaxe-regex"),
+    lb("no-prefix"),
+    lb("default-prefix"),
+    lb("ita-invisible-in-index"),
+    lb("ita-visible-in-index"),
+    lb("cached"),
+    lb("staged"),
+    lb("merge-base"),
+    lb("no-index"),
+    lb("indent-heuristic"),
+    lb("no-indent-heuristic"),
+    lb("no-color"),
+    lb("no-color-moved"),
+    lb("no-stat"),
+    lb("combined-all-paths"),
+    bb('R', "reverse"),
+    bb('1', "base"),
+    bb('2', "ours"),
+    bb('3', "theirs"),
+    sb('0'),
+    lo("stat", Tx),
+    lo("unified", Tx),
+    lo("word-diff", Tx),
+    lo("color", Tx),
+    lo("color-words", Tx),
+    lo("color-moved", Tx),
+    lo("relative", Tx),
+    lo("abbrev", Tx),
+    lo("ignore-submodules", Tx),
+    lo("dirstat", Tx),
+    ModeledOpt {
+        short: Some('M'),
+        long: Some("find-renames"),
+        arg: OptArg::Optional(Tx),
+    },
+    ModeledOpt {
+        short: Some('C'),
+        long: Some("find-copies"),
+        arg: OptArg::Optional(Tx),
+    },
+    ModeledOpt {
+        short: Some('B'),
+        long: Some("break-rewrites"),
+        arg: OptArg::Optional(Tx),
+    },
+    so('X', Tx),
+    so('U', Tx),
+    sv('G', Tx),
+    sv('S', Tx),
+    sv('O', RdP),
+    sv('l', Tx),
+    bv('I', "ignore-matching-lines", Tx),
+    lv("diff-algorithm", Tx),
+    lv("word-diff-regex", Tx),
+    lv("color-moved-ws", Tx),
+    lv("src-prefix", Tx),
+    lv("dst-prefix", Tx),
+    lv("line-prefix", Tx),
+    lv("diff-filter", Tx),
+    lv("output", WrP),
+    lv("output-indicator-new", Tx),
+    lv("output-indicator-old", Tx),
+    lv("output-indicator-context", Tx),
+    lv("inter-hunk-context", Tx),
+    lv("stat-width", Tx),
+    lv("stat-name-width", Tx),
+    lv("stat-count", Tx),
+    lv("stat-graph-width", Tx),
+    lv("anchored", Tx),
+    lv("rotate-to", Tx),
+    lv("skip-to", Tx),
+];
 
 /// `git push`'s options. Left out: `--receive-pack`, `--exec`, `--signed`
 /// (runs the signing program), and every other option.
 /// `--recurse-submodules` pushes the submodules too: listed for its arity
 /// only (Unread; round 4 audit), so `force_push` reads the words after it.
+/// Its value is `PARSE_OPT_OPTARG` (`=` only) in older git and the next
+/// word in git 2.56: read both ways (M1 gate round 3, Neon finding 7).
 pub(crate) const GIT_PUSH_OPTIONS: ModeledOptions = ModeledOptions {
-    names: &[],
     opts: &[
         lb("all"),
         lb("branches"),
@@ -3635,15 +4062,738 @@ pub(crate) const GIT_PUSH_OPTIONS: ModeledOptions = ModeledOptions {
         bb('6', "ipv6"),
         lo("force-with-lease", Tx),
         lv("repo", Tx),
-        lx("recurse-submodules", Tx),
+        lou("recurse-submodules", Tx),
         bv('o', "push-option", Tx),
     ],
-    clusters: true,
-    long_prefixes: true,
-    key_bundle: false,
-    values_follow: false,
-    creates: &[],
+    ..GIT_SUB
 };
+
+// D-233 (M1 gate round 3): every `git` subcommand has a row in
+// `GIT_SUB_ROWS`, or is `Unread(OutsideToolModel)`. A row's list is closed
+// as D-231's are. Hooks, the pager, the editor and the filters and drivers
+// that git's config names run from the config, not from the line, as
+// `push`'s pre-push hook does: they are outside the line's model, as on
+// `dev` @ `e4df8b6`. Each `=`-only (`lo`) value below was checked against
+// git 2.56.1 (`git <sub> --opt word` reads `word` as an operand).
+
+/// `git status`. Left out: `--pathspec-from-file` (reads a list), and
+/// every other option.
+const GIT_STATUS_OPTS: &[ModeledOpt] = &[
+    bb('s', "short"),
+    bb('b', "branch"),
+    lb("show-stash"),
+    lb("long"),
+    bb('v', "verbose"),
+    sb('z'),
+    lb("ahead-behind"),
+    lb("no-ahead-behind"),
+    lb("renames"),
+    lb("no-renames"),
+    lb("no-column"),
+    lo("porcelain", Tx),
+    so('u', Tx),
+    lo("untracked-files", Tx),
+    lo("ignored", Tx),
+    lo("ignore-submodules", Tx),
+    lo("column", Tx),
+    lo("find-renames", Tx),
+];
+
+/// `git log` and `git show`: the revision options, then `git diff`'s
+/// (`more`). Left out: `--ext-diff`, `--textconv` (run the drivers the
+/// config names: M1 gate round 3, Neon finding 5), `--show-signature` (runs
+/// the verifying program), `--stdin`, `--bisect`, `--diff-merges`,
+/// `--exclude-hidden`, `--encoding`, `--glob`, `--exclude`, and every other
+/// option. `-<n>` is `-n <n>`.
+const GIT_LOG_OPTS: &[ModeledOpt] = &[
+    lb("oneline"),
+    lb("all"),
+    lb("reflog"),
+    lb("first-parent"),
+    lb("merges"),
+    lb("no-merges"),
+    lb("do-walk"),
+    lb("topo-order"),
+    lb("date-order"),
+    lb("author-date-order"),
+    lb("reverse"),
+    lb("graph"),
+    lb("no-decorate"),
+    lb("clear-decorations"),
+    lb("source"),
+    lb("abbrev-commit"),
+    lb("no-abbrev-commit"),
+    lb("full-history"),
+    lb("simplify-merges"),
+    lb("simplify-by-decoration"),
+    lb("dense"),
+    lb("sparse"),
+    lb("boundary"),
+    lb("left-right"),
+    lb("left-only"),
+    lb("right-only"),
+    lb("cherry"),
+    lb("cherry-mark"),
+    lb("cherry-pick"),
+    lb("parents"),
+    lb("children"),
+    lb("relative-date"),
+    lb("log-size"),
+    lb("follow"),
+    bb('i', "regexp-ignore-case"),
+    bb('E', "extended-regexp"),
+    bb('F', "fixed-strings"),
+    bb('P', "perl-regexp"),
+    lb("basic-regexp"),
+    lb("invert-grep"),
+    lb("all-match"),
+    lb("remove-empty"),
+    lb("no-min-parents"),
+    lb("no-max-parents"),
+    lb("use-mailmap"),
+    lb("no-use-mailmap"),
+    lb("mailmap"),
+    lb("no-mailmap"),
+    lb("no-expand-tabs"),
+    lb("no-notes"),
+    lb("standard-notes"),
+    lb("no-standard-notes"),
+    lb("full-diff"),
+    lb("no-diff-merges"),
+    lb("remerge-diff"),
+    sb('m'),
+    sb('c'),
+    lb("cc"),
+    lb("dd"),
+    sb('t'),
+    sb('r'),
+    lb("root"),
+    lb("not"),
+    lb("ignore-missing"),
+    lb("in-commit-order"),
+    lb("show-pulls"),
+    lb("single-worktree"),
+    lb("alternate-refs"),
+    bb('g', "walk-reflogs"),
+    sb('4'),
+    sb('5'),
+    sb('6'),
+    sb('7'),
+    sb('8'),
+    sb('9'),
+    lo("pretty", Tx),
+    lo("format", Tx),
+    lo("branches", Tx),
+    lo("tags", Tx),
+    lo("remotes", Tx),
+    lo("no-walk", Tx),
+    lo("decorate", Tx),
+    lo("ancestry-path", Tx),
+    lo("expand-tabs", Tx),
+    lo("notes", Tx),
+    lo("show-notes", Tx),
+    lo("show-linear-break", Tx),
+    lo("min-parents", Tx),
+    lo("max-parents", Tx),
+    sv('n', Tx),
+    // a line range or function of a file in the history (`1,20:f`,
+    // `:main:f`): read from the repository, never opened in the work tree
+    sv('L', Tx),
+    lv("max-count", Tx),
+    lv("skip", Tx),
+    lv("since", Tx),
+    lv("after", Tx),
+    lv("until", Tx),
+    lv("before", Tx),
+    lv("max-age", Tx),
+    lv("min-age", Tx),
+    lv("author", Tx),
+    lv("committer", Tx),
+    lv("grep", Tx),
+    lv("date", Tx),
+    lv("decorate-refs", Tx),
+    lv("decorate-refs-exclude", Tx),
+];
+
+/// `git branch`. Left out: `--edit-description` (runs the editor),
+/// `--recurse-submodules`, and every other option.
+const GIT_BRANCH_OPTS: &[ModeledOpt] = &[
+    bb('a', "all"),
+    bb('r', "remotes"),
+    bb('v', "verbose"),
+    bb('l', "list"),
+    lb("show-current"),
+    bb('q', "quiet"),
+    bb('i', "ignore-case"),
+    lb("omit-empty"),
+    lb("no-color"),
+    lb("no-column"),
+    lb("no-abbrev"),
+    sb('d'),
+    sb('D'),
+    lb("delete"),
+    sb('m'),
+    sb('M'),
+    lb("move"),
+    sb('c'),
+    sb('C'),
+    lb("copy"),
+    bb('f', "force"),
+    lb("no-track"),
+    lb("unset-upstream"),
+    lb("create-reflog"),
+    lo("color", Tx),
+    lo("column", Tx),
+    lo("abbrev", Tx),
+    so('t', Tx),
+    lo("track", Tx),
+    lv("contains", Tx),
+    lv("no-contains", Tx),
+    lv("merged", Tx),
+    lv("no-merged", Tx),
+    lv("points-at", Tx),
+    lv("sort", Tx),
+    lv("format", Tx),
+    bv('u', "set-upstream-to", Tx),
+];
+
+/// `git rev-parse` (its own parser: whole names, no clusters). Left out:
+/// `--parseopt`, `--sq-quote` (read the rest as data), `--resolve-git-dir`,
+/// and every other option.
+const GIT_REV_PARSE_OPTS: &[ModeledOpt] = &[
+    lb("show-toplevel"),
+    lb("show-prefix"),
+    lb("show-cdup"),
+    lb("git-dir"),
+    lb("git-common-dir"),
+    lb("absolute-git-dir"),
+    lb("is-inside-work-tree"),
+    lb("is-inside-git-dir"),
+    lb("is-bare-repository"),
+    lb("is-shallow-repository"),
+    lb("show-superproject-working-tree"),
+    lb("shared-index-path"),
+    lb("local-env-vars"),
+    lb("verify"),
+    bb('q', "quiet"),
+    lb("symbolic"),
+    lb("symbolic-full-name"),
+    lb("all"),
+    lb("sq"),
+    lb("not"),
+    lb("revs-only"),
+    lb("no-revs"),
+    lb("flags"),
+    lb("no-flags"),
+    lo("short", Tx),
+    lo("abbrev-ref", Tx),
+    lo("branches", Tx),
+    lo("tags", Tx),
+    lo("remotes", Tx),
+    lo("path-format", Tx),
+    lo("since", Tx),
+    lo("after", Tx),
+    lo("until", Tx),
+    lo("before", Tx),
+    lo("disambiguate", Tx),
+    lo("show-object-format", Tx),
+    lv("default", Tx),
+    lv("prefix", Tx),
+    lv("git-path", Tx),
+];
+
+/// `git ls-files`. Left out: `--recurse-submodules`, and every other
+/// option.
+const GIT_LS_FILES_OPTS: &[ModeledOpt] = &[
+    bb('c', "cached"),
+    bb('d', "deleted"),
+    bb('m', "modified"),
+    bb('o', "others"),
+    bb('i', "ignored"),
+    bb('s', "stage"),
+    bb('u', "unmerged"),
+    bb('k', "killed"),
+    sb('z'),
+    sb('t'),
+    sb('v'),
+    sb('f'),
+    lb("directory"),
+    lb("no-empty-directory"),
+    lb("eol"),
+    lb("deduplicate"),
+    lb("exclude-standard"),
+    lb("error-unmatch"),
+    lb("full-name"),
+    lb("debug"),
+    lb("sparse"),
+    lb("resolve-undo"),
+    lo("abbrev", Tx),
+    bv('x', "exclude", Tx),
+    bv('X', "exclude-from", RdP),
+    lv("exclude-per-directory", Tx),
+    lv("with-tree", Tx),
+    lv("format", Tx),
+];
+
+/// `git cat-file` (CR-12 reads its object names). Left out: `--textconv`,
+/// `--filters` (run drivers), `--follow-symlinks`, and every other option.
+const GIT_CAT_FILE_OPTS: &[ModeledOpt] = &[
+    sb('t'),
+    sb('s'),
+    sb('e'),
+    sb('p'),
+    sb('Z'),
+    lb("batch-all-objects"),
+    lb("buffer"),
+    lb("unordered"),
+    lb("allow-unknown-type"),
+    lb("use-mailmap"),
+    lb("no-use-mailmap"),
+    lb("mailmap"),
+    lb("no-mailmap"),
+    lo("batch", Tx),
+    lo("batch-check", Tx),
+    lo("batch-command", Tx),
+];
+
+/// `git add`. Left out: `-i`/`--interactive`, `-p`/`--patch`, `-e`/`--edit`
+/// (run the editor or a prompt loop), `--pathspec-from-file` (reads a
+/// list), and every other option.
+const GIT_ADD_OPTS: &[ModeledOpt] = &[
+    bb('n', "dry-run"),
+    bb('v', "verbose"),
+    bb('f', "force"),
+    bb('u', "update"),
+    bb('A', "all"),
+    lb("no-all"),
+    lb("ignore-removal"),
+    lb("no-ignore-removal"),
+    bb('N', "intent-to-add"),
+    lb("refresh"),
+    lb("ignore-errors"),
+    lb("ignore-missing"),
+    lb("sparse"),
+    lb("renormalize"),
+    lv("chmod", Tx),
+];
+
+/// `git commit`. `-F` reads its message file. Left out: `-e`/`--edit`,
+/// `-c`/`--reedit-message`, `-t`/`--template` (run the editor),
+/// `-p`/`--patch`, `--interactive`, `-S`/`--gpg-sign` (runs the signing
+/// program), `--pathspec-from-file`, and every other option.
+const GIT_COMMIT_OPTS: &[ModeledOpt] = &[
+    bb('a', "all"),
+    lb("reset-author"),
+    lb("short"),
+    lb("branch"),
+    lb("porcelain"),
+    lb("long"),
+    bb('z', "null"),
+    bb('s', "signoff"),
+    lb("no-signoff"),
+    bb('n', "no-verify"),
+    lb("verify"),
+    lb("allow-empty"),
+    lb("allow-empty-message"),
+    lb("no-edit"),
+    lb("amend"),
+    lb("no-post-rewrite"),
+    bb('i', "include"),
+    bb('o', "only"),
+    bb('v', "verbose"),
+    bb('q', "quiet"),
+    lb("dry-run"),
+    lb("status"),
+    lb("no-status"),
+    lb("no-gpg-sign"),
+    so('u', Tx),
+    lo("untracked-files", Tx),
+    bv('m', "message", Tx),
+    bv('F', "file", RdP),
+    bv('C', "reuse-message", Tx),
+    lv("fixup", Tx),
+    lv("squash", Tx),
+    lv("cleanup", Tx),
+    lv("author", Tx),
+    lv("date", Tx),
+    lv("trailer", Tx),
+];
+
+/// `git fetch`. Left out: `--upload-pack` (runs a program),
+/// `--recurse-submodules`, `--recurse-submodules-default`,
+/// `-u`/`--update-head-ok`, `--auto-maintenance`/`--auto-gc` (run
+/// maintenance), and every other option.
+const GIT_FETCH_OPTS: &[ModeledOpt] = &[
+    lb("all"),
+    bb('a', "append"),
+    lb("atomic"),
+    lb("unshallow"),
+    lb("update-shallow"),
+    bb('f', "force"),
+    bb('k', "keep"),
+    lb("multiple"),
+    lb("prefetch"),
+    bb('p', "prune"),
+    bb('P', "prune-tags"),
+    bb('n', "no-tags"),
+    bb('t', "tags"),
+    lb("refetch"),
+    lb("no-recurse-submodules"),
+    lb("set-upstream"),
+    bb('q', "quiet"),
+    bb('v', "verbose"),
+    lb("progress"),
+    lb("no-progress"),
+    bb('4', "ipv4"),
+    bb('6', "ipv6"),
+    lb("dry-run"),
+    lb("porcelain"),
+    lb("write-fetch-head"),
+    lb("no-write-fetch-head"),
+    lb("negotiate-only"),
+    lb("show-forced-updates"),
+    lb("no-show-forced-updates"),
+    lv("depth", Tx),
+    lv("deepen", Tx),
+    lv("shallow-since", Tx),
+    lv("shallow-exclude", Tx),
+    lv("refmap", Tx),
+    bv('j', "jobs", Tx),
+    lv("negotiation-tip", Tx),
+    lv("filter", Tx),
+    bv('o', "server-option", Tx),
+];
+
+/// `git grep`: reads its path operands, or the cwd, as trees (M1 gate
+/// round 3, Neon finding 3; `v4::tools::trees`). Left out:
+/// `-O`/`--open-files-in-pager` (runs a pager program), `--textconv` (runs
+/// drivers), `--recurse-submodules`, `-f`/`--file` (reads patterns from a
+/// file), and every other option. `-<n>` is `-C <n>`.
+const GIT_GREP_OPTS: &[ModeledOpt] = &[
+    lb("cached"),
+    lb("no-index"),
+    lb("untracked"),
+    lb("no-exclude-standard"),
+    lb("exclude-standard"),
+    bb('a', "text"),
+    lb("no-textconv"),
+    bb('i', "ignore-case"),
+    sb('I'),
+    bb('w', "word-regexp"),
+    bb('v', "invert-match"),
+    sb('h'),
+    sb('H'),
+    lb("full-name"),
+    bb('E', "extended-regexp"),
+    bb('G', "basic-regexp"),
+    bb('F', "fixed-strings"),
+    bb('P', "perl-regexp"),
+    bb('n', "line-number"),
+    lb("column"),
+    bb('l', "files-with-matches"),
+    lb("name-only"),
+    bb('L', "files-without-match"),
+    bb('z', "null"),
+    bb('o', "only-matching"),
+    bb('c', "count"),
+    lb("no-color"),
+    lb("break"),
+    lb("heading"),
+    bb('p', "show-function"),
+    bb('W', "function-context"),
+    bb('q', "quiet"),
+    lb("all-match"),
+    lb("and"),
+    lb("or"),
+    lb("not"),
+    bb('r', "recursive"),
+    lb("no-recursive"),
+    lo("color", Tx),
+    sv('e', Tx),
+    lv("max-depth", Tx),
+    bv('m', "max-count", Tx),
+    lv("threads", Tx),
+    bv('A', "after-context", Tx),
+    bv('B', "before-context", Tx),
+    bv('C', "context", Tx),
+];
+
+/// `git archive`. `-o`/`--output` writes its file (M1 gate round 3, Neon
+/// finding 6), `--add-file` reads one. Left out: `--remote` and `--exec`
+/// (run a program, read another repository), and every other option.
+const GIT_ARCHIVE_OPTS: &[ModeledOpt] = &[
+    bb('l', "list"),
+    bb('v', "verbose"),
+    lb("worktree-attributes"),
+    lv("format", Tx),
+    lv("prefix", Tx),
+    bv('o', "output", WrP),
+    lv("add-file", RdP),
+    lv("add-virtual-file", Tx),
+    lv("mtime", Tx),
+];
+
+const GIT_STATUS_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_STATUS_OPTS,
+    ..GIT_SUB
+};
+const GIT_LOG_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_LOG_OPTS,
+    more: GIT_DIFF_OPTS,
+    prefixes_in_more_only: true,
+    ..GIT_SUB
+};
+const GIT_BRANCH_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_BRANCH_OPTS,
+    ..GIT_SUB
+};
+const GIT_REV_PARSE_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_REV_PARSE_OPTS,
+    clusters: false,
+    long_prefixes: false,
+    ..GIT_SUB
+};
+const GIT_LS_FILES_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_LS_FILES_OPTS,
+    ..GIT_SUB
+};
+const GIT_CAT_FILE_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_CAT_FILE_OPTS,
+    ..GIT_SUB
+};
+const GIT_ADD_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_ADD_OPTS,
+    ..GIT_SUB
+};
+const GIT_COMMIT_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_COMMIT_OPTS,
+    ..GIT_SUB
+};
+const GIT_FETCH_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_FETCH_OPTS,
+    ..GIT_SUB
+};
+const GIT_GREP_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_GREP_OPTS,
+    more: &DIGITS,
+    ..GIT_SUB
+};
+const GIT_ARCHIVE_OPTIONS: ModeledOptions = ModeledOptions {
+    opts: GIT_ARCHIVE_OPTS,
+    more: &DIGITS,
+    ..GIT_SUB
+};
+
+/// How a `git` subcommand with a row is read (D-233).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GitSubModel {
+    /// Its closed option list.
+    Options(&'static ModeledOptions),
+    /// Its options read by its list, and its path operands (or the cwd)
+    /// read as trees, the root through its links (`git grep`: M1 gate round
+    /// 3, Neon finding 3).
+    TreeReader(&'static ModeledOptions),
+    /// It writes files named by the repository's or a patch's data (M1
+    /// gate round 3, Neon finding 1): `Unread(DerivedDestinations)`.
+    Derived,
+}
+
+/// One `git` subcommand's row (D-233).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GitSubRow {
+    pub(crate) name: &'static str,
+    pub(crate) model: GitSubModel,
+}
+
+/// D-233's `git` subcommands. Any other is `Unread(OutsideToolModel)`.
+pub(crate) const GIT_SUB_ROWS: &[GitSubRow] = &[
+    GitSubRow {
+        name: "status",
+        model: GitSubModel::Options(&GIT_STATUS_OPTIONS),
+    },
+    GitSubRow {
+        name: "log",
+        model: GitSubModel::Options(&GIT_LOG_OPTIONS),
+    },
+    GitSubRow {
+        name: "show",
+        model: GitSubModel::Options(&GIT_LOG_OPTIONS),
+    },
+    GitSubRow {
+        name: "diff",
+        model: GitSubModel::Options(&GIT_DIFF_OPTIONS),
+    },
+    GitSubRow {
+        name: "branch",
+        model: GitSubModel::Options(&GIT_BRANCH_OPTIONS),
+    },
+    GitSubRow {
+        name: "rev-parse",
+        model: GitSubModel::Options(&GIT_REV_PARSE_OPTIONS),
+    },
+    GitSubRow {
+        name: "ls-files",
+        model: GitSubModel::Options(&GIT_LS_FILES_OPTIONS),
+    },
+    GitSubRow {
+        name: "cat-file",
+        model: GitSubModel::Options(&GIT_CAT_FILE_OPTIONS),
+    },
+    GitSubRow {
+        name: "push",
+        model: GitSubModel::Options(&GIT_PUSH_OPTIONS),
+    },
+    GitSubRow {
+        name: "add",
+        model: GitSubModel::Options(&GIT_ADD_OPTIONS),
+    },
+    GitSubRow {
+        name: "commit",
+        model: GitSubModel::Options(&GIT_COMMIT_OPTIONS),
+    },
+    GitSubRow {
+        name: "fetch",
+        model: GitSubModel::Options(&GIT_FETCH_OPTIONS),
+    },
+    GitSubRow {
+        name: "archive",
+        model: GitSubModel::Options(&GIT_ARCHIVE_OPTIONS),
+    },
+    GitSubRow {
+        name: "grep",
+        model: GitSubModel::TreeReader(&GIT_GREP_OPTIONS),
+    },
+    GitSubRow {
+        name: "apply",
+        model: GitSubModel::Derived,
+    },
+    GitSubRow {
+        name: "am",
+        model: GitSubModel::Derived,
+    },
+    GitSubRow {
+        name: "restore",
+        model: GitSubModel::Derived,
+    },
+    GitSubRow {
+        name: "switch",
+        model: GitSubModel::Derived,
+    },
+    GitSubRow {
+        name: "checkout",
+        model: GitSubModel::Derived,
+    },
+    GitSubRow {
+        name: "worktree",
+        model: GitSubModel::Derived,
+    },
+    GitSubRow {
+        name: "clone",
+        model: GitSubModel::Derived,
+    },
+];
+
+/// Looks up a `git` subcommand's row by name, ASCII-case-insensitively, as
+/// the program names are (D-231): on a case-insensitive file system `git
+/// DIFF` may run `git-diff`.
+pub(crate) fn lookup_git_sub(name: &[u8]) -> Option<&'static GitSubRow> {
+    GIT_SUB_ROWS
+        .iter()
+        .find(|r| name.eq_ignore_ascii_case(r.name.as_bytes()))
+}
+
+/// `find`'s leading options and primaries (D-233; GNU, BSD/macOS and
+/// busybox): how many words each takes, and whether a value is a path it
+/// reads. Anything else is `Unread`. `-delete` deletes below the roots,
+/// which are checked as written (every `find` word is `ReadWrite`) and by
+/// `dev`'s recursive-delete check (`find_delete`), as before D-233. Left
+/// out: `-H`, `-L`, `-follow` (follow links), `-fprint`, `-fprint0`,
+/// `-fprintf`, `-fls` (write a file), `-newerXY` (`Y` says whether the value is a file), `-xtype`
+/// (stats link targets), `-context`, BSD's `-E`, `-X`, `-d`, `-s`, `-x`,
+/// `-f`; `-exec`, `-execdir`, `-ok`, `-okdir` are code-runner triggers
+/// (`FIND_TRIGGERS`).
+pub(crate) const FIND_PRIMARIES: &[(&str, FindArg)] = &[
+    ("-P", FindArg::None),
+    ("!", FindArg::None),
+    ("(", FindArg::None),
+    (")", FindArg::None),
+    (",", FindArg::None),
+    ("-not", FindArg::None),
+    ("-a", FindArg::None),
+    ("-and", FindArg::None),
+    ("-o", FindArg::None),
+    ("-or", FindArg::None),
+    ("-delete", FindArg::None),
+    ("-print", FindArg::None),
+    ("-print0", FindArg::None),
+    ("-prune", FindArg::None),
+    ("-depth", FindArg::None),
+    ("-true", FindArg::None),
+    ("-false", FindArg::None),
+    ("-empty", FindArg::None),
+    ("-ls", FindArg::None),
+    ("-quit", FindArg::None),
+    ("-xdev", FindArg::None),
+    ("-mount", FindArg::None),
+    ("-nouser", FindArg::None),
+    ("-nogroup", FindArg::None),
+    ("-readable", FindArg::None),
+    ("-writable", FindArg::None),
+    ("-executable", FindArg::None),
+    ("-noleaf", FindArg::None),
+    ("-daystart", FindArg::None),
+    ("-ignore_readdir_race", FindArg::None),
+    ("-noignore_readdir_race", FindArg::None),
+    ("-help", FindArg::None),
+    ("--help", FindArg::None),
+    ("-version", FindArg::None),
+    ("--version", FindArg::None),
+    ("-name", FindArg::Text),
+    ("-iname", FindArg::Text),
+    ("-path", FindArg::Text),
+    ("-ipath", FindArg::Text),
+    ("-wholename", FindArg::Text),
+    ("-iwholename", FindArg::Text),
+    ("-regex", FindArg::Text),
+    ("-iregex", FindArg::Text),
+    ("-regextype", FindArg::Text),
+    ("-lname", FindArg::Text),
+    ("-ilname", FindArg::Text),
+    ("-type", FindArg::Text),
+    ("-perm", FindArg::Text),
+    ("-user", FindArg::Text),
+    ("-group", FindArg::Text),
+    ("-uid", FindArg::Text),
+    ("-gid", FindArg::Text),
+    ("-size", FindArg::Text),
+    ("-mtime", FindArg::Text),
+    ("-atime", FindArg::Text),
+    ("-ctime", FindArg::Text),
+    ("-mmin", FindArg::Text),
+    ("-amin", FindArg::Text),
+    ("-cmin", FindArg::Text),
+    ("-used", FindArg::Text),
+    ("-maxdepth", FindArg::Text),
+    ("-mindepth", FindArg::Text),
+    ("-links", FindArg::Text),
+    ("-inum", FindArg::Text),
+    ("-fstype", FindArg::Text),
+    ("-printf", FindArg::Text),
+    ("-newer", FindArg::Read),
+    ("-anewer", FindArg::Read),
+    ("-cnewer", FindArg::Read),
+    ("-samefile", FindArg::Read),
+];
+
+/// What a `find` primary takes (`FIND_PRIMARIES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FindArg {
+    None,
+    /// A word that is not a path.
+    Text,
+    /// A path whose metadata it reads.
+    Read,
+}
 
 /// Looks up D-230's option list of a tool by its name, ASCII-case-
 /// insensitively (D-231) (not `git`, whose lists depend on the position:

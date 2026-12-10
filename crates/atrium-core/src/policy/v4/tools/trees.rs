@@ -21,26 +21,18 @@
 //! access and tree reading. One reason is enough: a unit already Unread
 //! asks the same way, so a second reason is not added.
 
+use crate::policy::model::ValueRole;
 use crate::policy::model::{
     AccessMode, CommandUnit, ComputeBudget, Exhausted, LinkPolicy, OperandRole, ToolEffects,
     UnreadReason,
 };
 use crate::policy::tools::{
-    self, GIT_NO_INDEX_FLAG, GIT_OUTPUT_FLAG, TreeLinkFollow, TreeReadTrigger,
+    self, DerivedByOptions, FindArg, GIT_NO_INDEX_FLAG, GIT_OUTPUT_FLAG, GitSubModel, OptValue,
+    TreeLinkFollow, TreeReadTrigger,
 };
 
 use super::options::{self, UnitOptions, WordRead};
-use super::{charge_str_clone, vec_push_budgeted, word_as_str_budgeted};
-
-/// The argv as byte slices, its slots charged first.
-fn argv_bytes<'u>(
-    unit: &'u CommandUnit,
-    budget: &mut ComputeBudget,
-) -> Result<Vec<&'u [u8]>, Exhausted> {
-    budget.charge(unit.argv.len() as u64 + 1)?;
-    budget.charge_alloc(unit.argv.len() * std::mem::size_of::<&[u8]>())?;
-    Ok(unit.argv.iter().map(|w| w.literal_bytes()).collect())
-}
+use super::{charge_str_clone, charge_str_join2, vec_push_budgeted, word_as_str_budgeted};
 
 /// `bytes` as text for a reason, charged first: a lossy decode may grow
 /// each invalid byte to three (M1-59 round 2, finding 10).
@@ -121,10 +113,43 @@ pub(super) fn apply_modeled(
     let Some(spec) = tools::lookup_modeled_options(folded) else {
         return Ok(());
     };
-    let argv = argv_bytes(unit, budget)?;
-    let read = options::read_unit(&argv, options::Lists::Tool(spec), budget)?;
+    let argv = &unit.argv[..];
+    // with no word that starts with `-` (and no key bundle) every word is an
+    // operand and no option is seen: nothing below depends on the words
+    // then, so they are not read (§8: no allocation for `cat x`, listed by
+    // D-233)
+    budget.charge(argv.len() as u64 + 1)?;
+    let read = if spec.key_bundle
+        || argv
+            .iter()
+            .skip(1)
+            .any(|w| w.literal_bytes().starts_with(b"-"))
+    {
+        options::read_unit(argv, options::Lists::Tool(spec), budget)?
+    } else {
+        UnitOptions::default()
+    };
     push_reason(unit, folded, &read, effects, budget)?;
     widen_value_access(&read, effects, budget)?;
+    // D-233: files named by data (`patch`, `wget` without `-O`; M1 gate
+    // round 3, Neon finding 1), and `curl -o` with a `#` template, whose
+    // name comes from the URL's glob (`-o 'f_#1'`) unless `-g` is given
+    budget.charge(read.seen.len() as u64 * 4 + 1)?;
+    let derived = match spec.derived {
+        DerivedByOptions::Never => false,
+        DerivedByOptions::Always => true,
+        DerivedByOptions::UnlessAny(f) => !read.has_any(f),
+    } || (folded.eq_ignore_ascii_case("curl")
+        && !read.has_any(&["-g", "--globoff"])
+        && curl_output_template(argv, &read, budget)?);
+    if derived && effects.unread.is_empty() {
+        let tool = charge_str_clone(folded, budget)?;
+        vec_push_budgeted(
+            &mut effects.unread,
+            UnreadReason::DerivedDestinations { tool },
+            budget,
+        )?;
+    }
     budget.charge(tools::TREE_READERS.len() as u64 + 1)?;
     let Some(row) = tools::lookup_tree_reader(folded) else {
         return Ok(());
@@ -148,6 +173,31 @@ pub(super) fn apply_modeled(
         };
     }
     Ok(())
+}
+
+/// Whether a value `curl` writes to (`-o f`, `-of`, `--output=f`) holds a
+/// `#`: curl's template for a name taken from the URL's glob. Each word is
+/// scanned once, charged first.
+fn curl_output_template(
+    argv: &[crate::policy::model::Word],
+    read: &UnitOptions,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    for (i, (w, _)) in read.words.iter().enumerate() {
+        let word = argv[i].literal_bytes();
+        let value = match w {
+            WordRead::Value(OptValue::Write) => word,
+            WordRead::Options {
+                attached: Some((at, OptValue::Write)),
+            } => &word[(*at).min(word.len())..],
+            _ => continue,
+        };
+        budget.charge(value.len() as u64 + 1)?;
+        if value.contains(&b'#') {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `tok` is `git`'s `--output` (`--output=f`, or a prefix of at
@@ -177,12 +227,43 @@ pub(super) fn apply_git(
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
     let argv = &unit.argv;
-    let bytes = argv_bytes(unit, budget)?;
-    let read = options::read_unit(&bytes, options::Lists::Git, budget)?;
-    // 1. A base-folder option, an unlisted global option, or an unlisted
-    //    `diff`/`push` option.
+    // read in place (no copy of the word list)
+    let read = options::read_unit(&argv[..], options::Lists::Git, budget)?;
+    // 1. A base-folder option, an unlisted global option, or an option not
+    //    on its subcommand's list.
     push_reason(unit, "git", &read, effects, budget)?;
     widen_value_access(&read, effects, budget)?;
+
+    // 1b. D-233: a subcommand without a row is outside the model; one that
+    //     writes files named by data is `DerivedDestinations` (M1 gate round
+    //     3, Neon finding 1); `git grep` reads trees (finding 3).
+    if let Some(at) = read.git_sub {
+        match read.git_row.map(|r| (r.name, r.model)) {
+            None => {
+                if effects.unread.is_empty() {
+                    let sub = lossy_charged(argv[at].literal_bytes(), budget)?;
+                    let tool = charge_str_join2("git", " ", &sub, budget)?;
+                    vec_push_budgeted(
+                        &mut effects.unread,
+                        UnreadReason::OutsideToolModel { tool },
+                        budget,
+                    )?;
+                }
+            }
+            Some((name, GitSubModel::Derived)) => {
+                if effects.unread.is_empty() {
+                    let tool = charge_str_join2("git", " ", name, budget)?;
+                    vec_push_budgeted(
+                        &mut effects.unread,
+                        UnreadReason::DerivedDestinations { tool },
+                        budget,
+                    )?;
+                }
+            }
+            Some((_, GitSubModel::TreeReader(_))) => git_grep(&read, at, effects, budget)?,
+            Some((_, GitSubModel::Options(_))) => {}
+        }
+    }
 
     // 2. `--output=<file>` (or `--output <file>`) anywhere after the
     //    command word writes that file, whatever the subcommand: the word
@@ -241,4 +322,107 @@ pub(super) fn apply_git(
         };
     }
     Ok(())
+}
+
+/// `git grep` (M1 gate round 3, Neon finding 3): its path operands, or the
+/// cwd when it has none, are read as trees, each root through its links
+/// (`--no-index` walks the folder as `git diff --no-index` does; in a
+/// repository it reads the tracked or `--untracked` files under them).
+/// Its options and their values are not roots, nor is its pattern (the
+/// first operand before `--`, when no `-e` gives one), so `git grep -n
+/// PRIVATE` reads the cwd.
+fn git_grep(
+    read: &UnitOptions,
+    at: usize,
+    effects: &mut ToolEffects,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    budget.charge(read.words.len() as u64 + read.seen.len() as u64 + 1)?;
+    let mut pattern_given = read.has_any(&["-e"]);
+    let mut after_dd = false;
+    for (j, (w, _)) in read.words.iter().enumerate().skip(1) {
+        let (role, access) = match w {
+            // the subcommand; git's own options before it keep their roles
+            // (`git -C dir` is Unread, its folder still checked)
+            _ if j == at => (OperandRole::Command, AccessMode::Read),
+            _ if j < at => continue,
+            WordRead::EndOfOptions => {
+                after_dd = true;
+                (OperandRole::Flag, AccessMode::Read)
+            }
+            WordRead::Options { .. } | WordRead::Unknown => (OperandRole::Flag, AccessMode::Read),
+            WordRead::Value(_) => (OperandRole::FlagValue(ValueRole::Text), AccessMode::Read),
+            WordRead::Operand if !pattern_given && !after_dd => {
+                pattern_given = true;
+                (OperandRole::Pattern, AccessMode::Read)
+            }
+            WordRead::Operand => (OperandRole::Path, AccessMode::Read),
+            WordRead::Command | WordRead::Unmodeled => continue,
+        };
+        if let (Some(r), Some(a)) = (effects.roles.get_mut(j), effects.operand_access.get_mut(j)) {
+            *r = role;
+            *a = access;
+        }
+    }
+    effects.reads_recursively = true;
+    effects.links = LinkPolicy {
+        at_root: true,
+        below_root: false,
+    };
+    Ok(())
+}
+
+/// D-233: `find`'s closed list of leading options and primaries
+/// (`tools::FIND_PRIMARIES`). A word that starts with `-` (or is `!`, `(`,
+/// `)`, `,`) and is not on it is `Unread(UnknownFlag)`; `-H`, `-L` and
+/// `-follow` follow links: `Unread(UnsupportedFlagEffect)`. A primary's
+/// values are not read as primaries (`-name -x`). The code-runner
+/// triggers (`-exec`, `-ok`, …) are read before this (`FIND_TRIGGERS`).
+/// Every word keeps its role (D-156).
+pub(super) fn apply_find(
+    unit: &CommandUnit,
+    effects: &mut ToolEffects,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    let mut pending = 0usize;
+    let mut found: Option<(usize, bool)> = None;
+    for (i, w) in unit.argv.iter().enumerate().skip(1) {
+        let b = w.literal_bytes();
+        budget
+            .charge((b.len() as u64 + 1).saturating_mul(tools::FIND_PRIMARIES.len() as u64 + 1))?;
+        if pending > 0 {
+            pending -= 1;
+            continue;
+        }
+        let expression =
+            (b.starts_with(b"-") && b.len() > 1) || matches!(b, b"!" | b"(" | b")" | b",");
+        if !expression {
+            continue;
+        }
+        match tools::FIND_PRIMARIES
+            .iter()
+            .find(|(n, _)| n.as_bytes() == b)
+        {
+            Some((_, FindArg::None)) => {}
+            Some((_, FindArg::Text | FindArg::Read)) => pending = 1,
+            None => {
+                let follows = matches!(b, b"-H" | b"-L" | b"-follow");
+                found.get_or_insert((i, follows));
+            }
+        }
+    }
+    let Some((i, follows)) = found else {
+        return Ok(());
+    };
+    if !effects.unread.is_empty() {
+        return Ok(());
+    }
+    let tool = charge_str_clone("find", budget)?;
+    let flag = lossy_charged(unit.argv[i].literal_bytes(), budget)?;
+    let reason = if follows {
+        UnreadReason::UnsupportedFlagEffect { tool, flag }
+    } else {
+        UnreadReason::UnknownFlag { tool, flag }
+    };
+    vec_push_budgeted(&mut effects.unread, reason, budget)
 }
