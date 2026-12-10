@@ -293,3 +293,11 @@ Non-blocking; a gap in the wire.
 ## CR-25 — M1-47-codex-live-fixes (the worker's CR-3) — 2026-12-02
 
 **Logged, not decided** (D-200 m16). **Async questions.** To show Codex's `delivery: "async"` questions as cards, the contract needs a question that isn't tied to a provider request and survives the turn's end, answered by a user message, plus live evidence of how Codex takes the answer (a next turn or `turn/steer`). Today they stay as text. **Affected:** `atrium-protocol`, the Codex adapter, the app. Not needed for M1.
+
+## CR-26 — M1-64-gate-r3-daemon-adapters — 2026-12-09
+
+**Approved by the orchestrator under D-226 (D-234).** Implemented in M1-64 round 2b as `SessionGate::with_protected_prefixes` (a builder on the gate, not a `SessionGateConfig` field, so the ~27 config literals in tests stay untouched) plus `ProtectedSet::atrium_prefix_count`.
+
+**Needs a decision (blocks D-234).** **A prefix-only protected path in the session gate.** D-234 asks for Linux systemd unit folders to be protected as trees by resolved path prefix, with no listing. The gate can't do that today: every entry of `SessionGateConfig::atrium_protected_paths` (and `atrium_data_paths`) goes through `build_protected_set` → `Collector::folded_spellings`, which lists every ancestor from `/` on each check (`crates/atrium-core/src/policy/v4/paths/sensitive.rs`, `folded_spellings`, step 5), and a folder that is missing, huge or unreadable raises the `AnyTarget` write gap that finding 8 describes. Nothing in the daemon can avoid that, and a daemon-side wrapper can't see the paths inside a shell line (that is P1's job).
+
+**Proposal:** a new `SessionGateConfig::atrium_protected_prefixes: Vec<PathBuf>` (resolved, absolute, case-sensitive). `ProtectedSet` keeps them as raw prefixes: a write target whose resolved path starts with one is HardDeny `atrium-self`, in the same place the names of `atrium_protected_paths` are matched (the `spelled` roots, write-only), with no listing, no identity and no gap. `atriumd` fills it with every systemd user unit search folder (D-234). **Affected:** `atrium-core` policy (`gate.rs`, `model.rs`, `sensitive.rs`, `evaluate`), `SessionGateConfig` literals (daemon `sessions.rs`, tests). M1-64 stops at the daemon part until this is decided; round 1b's code (tree protection for the folders that don't fit) stays in place meanwhile.

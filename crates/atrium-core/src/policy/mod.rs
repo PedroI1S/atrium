@@ -2,6 +2,7 @@
 //! **Owned by M1-03.** Public items named in `lib.rs` are contract.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +24,10 @@ mod model;
 mod tools;
 mod v4;
 
-pub use gate::{RulesSource, SessionGateConfig, StoreRules, fs_resolve};
+pub use gate::{
+    RulesSource, SessionGateConfig, StoreRules, find_traversal_blocker, first_missing_component,
+    fs_resolve, resolve_protected_prefix, unit_path_links,
+};
 
 /// Validates a rule matcher (and optional `path_scope`) against policy rev 4
 /// §7's code-runner pinning and glob syntax rules (contract §7, §11 items 4–5,
@@ -298,4 +302,10 @@ pub struct SessionGate {
     /// call (D-177 item 1); `None` in production, which uses the frozen
     /// `limits` values.
     budget_limits: Option<(u64, usize)>,
+    /// Folders protected whole, by resolved path prefix, never listed
+    /// (D-234; [`SessionGate::with_protected_prefixes`]).
+    protected_prefixes: Vec<PathBuf>,
+    /// The prefixes could not all be found: every non-Read target is a
+    /// non-rememberable Ask (an `AnyTarget` write gap).
+    protected_prefixes_incomplete: bool,
 }

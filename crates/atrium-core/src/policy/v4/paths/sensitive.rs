@@ -1893,7 +1893,11 @@ impl RootAliases {
             );
             push_charged(&mut spelled, r, budget)?;
         }
-        for d in &protected.atrium_protected_paths {
+        // Not the prefix-only folders (D-234): rooting them would stat them,
+        // and a missing, huge or unreadable one would make the table
+        // incomplete. They are matched by name alone.
+        let listed = protected.atrium_protected_paths.len() - protected.atrium_prefix_count;
+        for d in &protected.atrium_protected_paths[..listed] {
             let r = (
                 d.clone(),
                 Some("atrium-self"),
@@ -3440,6 +3444,7 @@ pub(crate) fn build_protected_set(
         store_identities: lists.store,
         ssh_linked_dirs,
         folds,
+        atrium_prefix_count: 0,
     })
 }
 

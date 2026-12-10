@@ -560,3 +560,46 @@ async fn a_rule_on_the_recorded_mcp_tool_matches_its_approval() {
     );
     assert!(matches!(gate.check(&check).await, GateDecision::Ask { .. }));
 }
+
+/// M1-64 round 2, minor 4: an array `command` with an apostrophe is quoted in
+/// a form P1 accepts, so it parses (argv round-trips) and an ordinary string
+/// is not Unread.
+#[tokio::test]
+async fn an_array_command_with_an_apostrophe_is_parsed_by_p1() {
+    let layout = Layout::new("array-apostrophe");
+    // FullAccess allows an ordinary write outright, so an Unread one shows.
+    let gate = layout.gate(Preset::FullAccess);
+    let cwd = layout.cwd.display().to_string();
+    let check = |argv: Value| {
+        tools::tool_check(
+            None,
+            "commandExecution".into(),
+            &json!({ "command": argv, "cwd": cwd }),
+            &cwd,
+            1,
+        )
+    };
+    // An ordinary string with an apostrophe and a space: not Unread.
+    let ordinary = check(json!(["touch", "it's a file.txt"]));
+
+    assert_eq!(
+        gate.check(&ordinary).await,
+        GateDecision::Allow,
+        "{ordinary:?}"
+    );
+    // The apostrophe stays inside its word: the credential path that follows
+    // it is one argument, read as the credential it is.
+    let cred = layout.home.join(".ssh").join("it's");
+    let denied = check(json!(["cat", cred.display().to_string()]));
+    match gate.check(&denied).await {
+        GateDecision::Deny { .. } => {}
+        other => panic!("{denied:?} should be denied, got {other:?}"),
+    }
+    // The apostrophe in the middle of a name does not hide the next word.
+    let cred = layout.home.join(".ssh").join("id_ed25519");
+    let denied = check(json!(["cat", "it's", cred.display().to_string()]));
+    match gate.check(&denied).await {
+        GateDecision::Deny { .. } => {}
+        other => panic!("{denied:?} should be denied, got {other:?}"),
+    }
+}

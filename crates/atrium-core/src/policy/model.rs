@@ -1350,6 +1350,10 @@ pub(crate) struct ProtectedSet {
     pub(crate) ssh_linked_dirs: Vec<Vec<u8>>,
     /// Shared CR-19 / `deny.rs` fold rules.
     pub(crate) folds: FoldRules,
+    /// D-234: how many of the last `atrium_protected_paths` are folders
+    /// protected whole by resolved path prefix. They are matched by name
+    /// like the others, but never listed, stat'ed or given an identity.
+    pub(crate) atrium_prefix_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -1855,6 +1859,7 @@ mod tests {
             store_identities: Vec::new(),
             ssh_linked_dirs: Vec::new(),
             folds: FoldRules::REV4,
+            atrium_prefix_count: 0,
         };
 
         assert_eq!(

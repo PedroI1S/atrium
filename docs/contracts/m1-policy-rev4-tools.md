@@ -1988,6 +1988,13 @@ A command that writes files whose names come from data (a patch, a URL, an archi
 
 | Name | Platforms | Unpinned prefix invalid | Contract | Changes default (§11) | Reason |
 |---|---|---|---|---|---|
+| `systemctl` | Linux | No | §2 | — | Controls the service manager, which loads atriumd's configuration (D-238) |
+| `systemd-run` | Linux | No | §2 | — | Controls the service manager, which loads atriumd's configuration (D-238) |
+| `busctl` | Linux | No | §2 | — | Controls the service manager, which loads atriumd's configuration (D-238) |
+| `dbus-send` | Linux, macOS | No | §2 | — | Controls the service manager, which loads atriumd's configuration (D-238) |
+| `gdbus` | Linux, macOS | No | §2 | — | Controls the service manager, which loads atriumd's configuration (D-238) |
+| `qdbus` | Linux, macOS | No | §2 | — | Controls the service manager, which loads atriumd's configuration (D-238) |
+| `launchctl` | macOS | No | §2 | — | Controls the service manager, which loads atriumd's configuration (D-238) |
 | `zsh` | Linux, macOS | Yes | §4 | §11 item 4 | zsh glob qualifiers and `=cmd` run code; outside §4's nested-shell model |
 | `ksh` | Linux, macOS | Yes | §4 | §11 item 4 | Shell outside §4's modeled sh/bash/dash subset; makes the unit Unread |
 | `fish` | Linux, macOS | Yes | §4 | §11 item 4 | Shell outside §4's modeled sh/bash/dash subset; makes the unit Unread |

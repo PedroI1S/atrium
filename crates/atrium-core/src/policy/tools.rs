@@ -2060,7 +2060,40 @@ const fn outside_reserved(name: &'static str) -> OutsideModelEntry {
     }
 }
 
+/// A program that controls the service manager, which loads `atriumd`'s
+/// configuration (D-238): Unread, and an Allow prefix rule naming it covers it.
+const fn outside_manager_control(name: &'static str, platforms: Platforms) -> OutsideModelEntry {
+    OutsideModelEntry {
+        name,
+        platforms,
+        code_runner_no_pin: false,
+        reason: MANAGER_CONTROL_REASON,
+        contract_section: "§2",
+        changes_default: None,
+    }
+}
+
+const MANAGER_CONTROL_REASON: &str =
+    "Controls the service manager, which loads atriumd's configuration (D-238)";
+
+/// Whether `entry` is one of the service-manager controls (D-238).
+pub(crate) fn is_manager_control(entry: &OutsideModelEntry) -> bool {
+    entry.reason == MANAGER_CONTROL_REASON
+}
+
+/// Every name starting `dbus-` (D-238), matched by prefix in
+/// [`lookup_outside_model`].
+const DBUS_PREFIXED: OutsideModelEntry = outside_manager_control("dbus-*", Platforms::Both);
+
 pub(crate) const OUTSIDE_MODEL: &[OutsideModelEntry] = &[
+    // Service-manager controls (D-238)
+    outside_manager_control("systemctl", Platforms::Linux),
+    outside_manager_control("systemd-run", Platforms::Linux),
+    outside_manager_control("busctl", Platforms::Linux),
+    outside_manager_control("dbus-send", Platforms::Both),
+    outside_manager_control("gdbus", Platforms::Both),
+    outside_manager_control("qdbus", Platforms::Both),
+    outside_manager_control("launchctl", Platforms::MacOs),
     // Shells in `shell::SHELLS` other than sh/bash/dash (§4)
     OutsideModelEntry {
         name: "zsh",
@@ -4825,7 +4858,10 @@ pub(crate) fn lookup(folded_name: &str) -> Option<&'static ToolSpec> {
 
 /// Looks up an explicit `OUTSIDE_MODEL` entry by its folded name.
 pub(crate) fn lookup_outside_model(folded_name: &str) -> Option<&'static OutsideModelEntry> {
-    OUTSIDE_MODEL.iter().find(|e| e.name == folded_name)
+    OUTSIDE_MODEL
+        .iter()
+        .find(|e| e.name == folded_name)
+        .or_else(|| folded_name.starts_with("dbus-").then_some(&DBUS_PREFIXED))
 }
 
 /// Looks up an explicit `UNKNOWN_BY_DESIGN` entry by its folded name.
@@ -5794,8 +5830,10 @@ mod tests {
                 "duplicate OUTSIDE_MODEL name `{}`",
                 e.name
             );
+            // D-238: `systemd-run` keeps its `TOOLS` row, but the explicit
+            // entry is looked up first, so the row is never reached.
             assert!(
-                !names.contains(e.name),
+                !names.contains(e.name) || is_manager_control(e),
                 "`{}` appears in both TOOLS and OUTSIDE_MODEL",
                 e.name
             );

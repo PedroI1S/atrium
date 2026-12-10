@@ -1,6 +1,6 @@
 //! Daemon lifecycle (PLAN §3.1, contract §10).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Held for the daemon's whole life. Taken *before* a stale socket is removed.
@@ -547,9 +547,9 @@ pub fn keep_running_files(home: &Path, xdg_config_home: Option<&OsStr>) -> KeepR
 /// reading its output and its exit.
 pub const UNIT_PATHS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most output read from it, in bytes.
-const UNIT_PATHS_MAX_OUTPUT: usize = 64 * 1024;
-/// The most paths kept, and the longest one, in bytes.
-pub const UNIT_PATHS_MAX_PATHS: usize = 64;
+const UNIT_PATHS_MAX_OUTPUT: usize = 1024 * 1024;
+/// The longest path, in bytes. There is no cap on how many are kept (D-234:
+/// every one is protected); the output cap above bounds them.
 const UNIT_PATHS_MAX_PATH_BYTES: usize = 4096;
 
 /// Where `systemctl` may be: the first of these that [`trusted_executable`]
@@ -574,34 +574,80 @@ pub fn trusted_executable(candidates: &[&Path]) -> Option<PathBuf> {
 /// (`systemctl --user show -p UnitPath --value`: one line of space-separated
 /// paths), with the trusted `systemctl` ([`SYSTEMCTL_CANDIDATES`]). The
 /// manager's `XDG_CONFIG_DIRS`, `XDG_DATA_DIRS` and `SYSTEMD_UNIT_PATH` may
-/// differ from the daemon's environment. An error when there is no trusted
-/// `systemctl`, the manager can't be reached (it exits non-zero) or says
-/// nothing, or the query times out.
+/// differ from the daemon's environment.
+///
+/// The endpoint is chosen here, never inherited: the query runs with a
+/// cleared environment and only `XDG_RUNTIME_DIR=/run/user/<euid>`,
+/// `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<euid>/bus` and `LANG=C`,
+/// so a redirected bus address can't steer it to another manager (or none).
+/// `NotConnected` means there is no manager: `/run/user/<euid>/systemd` isn't
+/// a directory of the user's. Once it is there, every failure (no trusted
+/// `systemctl`, a non-zero exit, nothing said, a timeout, output too long) is
+/// an error of another kind, a failed discovery, which the daemon fails
+/// closed on.
 pub fn run_systemctl_unit_paths() -> std::io::Result<Vec<u8>> {
     let candidates: Vec<&Path> = SYSTEMCTL_CANDIDATES.iter().map(Path::new).collect();
-    query_unit_paths(&candidates, UNIT_PATHS_TIMEOUT)
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    query_user_manager(
+        Path::new("/run/user"),
+        euid,
+        trusted_executable(&candidates).as_deref(),
+        UNIT_PATHS_TIMEOUT,
+    )
 }
 
-/// [`run_systemctl_unit_paths`] with the candidates and the timeout given.
-pub fn query_unit_paths(
-    candidates: &[&Path],
+/// Whether user `uid` has a running manager's runtime folder under
+/// `run_root` (`/run/user`): `<run_root>/<uid>/systemd`, a directory (lstat)
+/// owned by `uid`.
+pub fn user_manager_present(run_root: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(run_root.join(uid.to_string()).join("systemd"))
+        .is_ok_and(|m| m.is_dir() && m.uid() == uid)
+}
+
+/// [`run_systemctl_unit_paths`] with the runtime root, the user, the
+/// `systemctl` to run (`None`: there is no trusted one) and the timeout given.
+pub fn query_user_manager(
+    run_root: &Path,
+    uid: u32,
+    systemctl: Option<&Path>,
     timeout: std::time::Duration,
 ) -> std::io::Result<Vec<u8>> {
-    let Some(systemctl) = trusted_executable(candidates) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "no trusted systemctl (root-owned, not group or world writable)",
+    use std::io::{Error, ErrorKind};
+    if !user_manager_present(run_root, uid) {
+        return Err(Error::new(
+            ErrorKind::NotConnected,
+            "no user manager runtime folder",
+        ));
+    }
+    // The manager is there: nothing below may read as "no manager".
+    let failed = |e: Error| match e.kind() {
+        ErrorKind::NotFound | ErrorKind::NotConnected => Error::other(e.to_string()),
+        _ => e,
+    };
+    let Some(systemctl) = systemctl else {
+        return Err(Error::other(
+            "a user manager is running but there is no trusted systemctl (root-owned, not group or world writable)",
         ));
     };
-    let output = run_unit_paths_command(
+    let runtime = run_root.join(uid.to_string());
+    let mut bus = OsString::from("unix:path=");
+    bus.push(runtime.join("bus"));
+    let env: [(&str, OsString); 3] = [
+        ("XDG_RUNTIME_DIR", runtime.into_os_string()),
+        ("DBUS_SESSION_BUS_ADDRESS", bus),
+        ("LANG", OsString::from("C")),
+    ];
+    let output = run_unit_paths_command_env(
         systemctl.as_os_str(),
         &["--user", "show", "-p", "UnitPath", "--value"],
+        Some(&env),
         timeout,
-    )?;
+    )
+    .map_err(failed)?;
     if output.iter().all(u8::is_ascii_whitespace) {
-        return Err(std::io::Error::other(
-            "the user manager reported no unit paths",
-        ));
+        return Err(Error::other("the user manager reported no unit paths"));
     }
     Ok(output)
 }
@@ -613,10 +659,22 @@ pub fn query_unit_paths(
 /// can't have been reused, and only then is the child reaped (`Group`'s
 /// drop does it on every early return). A descendant holding stdout open
 /// therefore can't hold the caller up. Output past [`UNIT_PATHS_MAX_OUTPUT`]
-/// bytes is an error, as is a non-zero exit.
+/// bytes is an error (`Other`), as is a non-zero exit (`NotConnected`) and a
+/// timeout (`TimedOut`).
 pub fn run_unit_paths_command(
     program: &OsStr,
     args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
+    run_unit_paths_command_env(program, args, None, timeout)
+}
+
+/// [`run_unit_paths_command`] with the child's environment given: `Some`
+/// clears the inherited one and sets only these, `None` inherits.
+pub fn run_unit_paths_command_env(
+    program: &OsStr,
+    args: &[&str],
+    env: Option<&[(&str, OsString)]>,
     timeout: std::time::Duration,
 ) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
@@ -626,8 +684,15 @@ pub fn run_unit_paths_command(
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command.args(args);
+    if let Some(env) = env {
+        command.env_clear();
+        for (name, value) in env {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -693,7 +758,13 @@ pub fn run_unit_paths_command(
     }
     let status = group.finish()?;
     if !status.success() {
-        return Err(Error::other(format!("the command exited with {status}")));
+        // `systemctl --user` exits non-zero when there is no user manager or
+        // bus to ask (WSL often has none): `NotConnected`, which the daemon
+        // reads as "no manager", unlike a timeout or too long an output.
+        return Err(Error::new(
+            ErrorKind::NotConnected,
+            format!("the command exited with {status}"),
+        ));
     }
     Ok(out)
 }
@@ -760,15 +831,15 @@ impl Drop for Group {
 /// `\n \t \\ \' \" \xHH \NNN`), a backslash outside quotes escaping the next
 /// character. A word that doesn't decode (an unterminated quote) or isn't an
 /// absolute path of at most 4096 bytes with no NUL is skipped, counted in
-/// `skipped`. At most [`UNIT_PATHS_MAX_PATHS`] paths are kept; the ones past
-/// it are counted in `dropped`.
+/// `skipped`. Every path is kept, once (the output is read up to
+/// [`UNIT_PATHS_MAX_OUTPUT`] bytes, which bounds their number).
 pub fn parse_unit_paths(output: &[u8]) -> ParsedUnitPaths {
     use std::os::unix::ffi::OsStrExt;
     let mut parsed = ParsedUnitPaths {
         paths: Vec::new(),
         skipped: 0,
-        dropped: 0,
     };
+    let mut seen = std::collections::HashSet::new();
     for readings in shell_words(output) {
         let mut any = false;
         for reading in readings {
@@ -780,13 +851,8 @@ pub fn parse_unit_paths(output: &[u8]) -> ParsedUnitPaths {
             }
             any = true;
             let path = PathBuf::from(OsStr::from_bytes(&reading));
-            if parsed.paths.contains(&path) {
-                continue;
-            }
-            if parsed.paths.len() < UNIT_PATHS_MAX_PATHS {
+            if seen.insert(path.clone()) {
                 parsed.paths.push(path);
-            } else {
-                parsed.dropped += 1;
             }
         }
         if !any {
@@ -802,8 +868,6 @@ pub struct ParsedUnitPaths {
     pub paths: Vec<PathBuf>,
     /// Words that didn't decode or weren't an absolute path.
     pub skipped: usize,
-    /// Paths past [`UNIT_PATHS_MAX_PATHS`], left out.
-    pub dropped: usize,
 }
 
 /// The readings of a word: normally one; an escape that isn't known doubles
@@ -1568,6 +1632,72 @@ mod unit_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M1-64 round 4, finding 1: the manager endpoint is chosen, not
+    /// inherited. With a manager runtime folder, the (fake) `systemctl` runs
+    /// with a cleared environment and exactly the chosen endpoint; without
+    /// one there is no manager (`NotConnected`); with one, every failure is
+    /// a failed discovery, never `NotConnected` or `NotFound`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_manager_endpoint_is_chosen_and_failures_with_a_manager_are_failures() {
+        use std::io::ErrorKind;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let timeout = std::time::Duration::from_secs(5);
+        let root = temp_dir("endpoint");
+        // No runtime folder: no manager, whatever is passed.
+        let absent = query_user_manager(&root, uid, None, timeout).unwrap_err();
+        assert_eq!(absent.kind(), ErrorKind::NotConnected);
+        assert!(!user_manager_present(&root, uid));
+        // A file named `systemd` is not a manager's folder either.
+        std::fs::create_dir_all(root.join(uid.to_string())).unwrap();
+        std::fs::write(root.join(uid.to_string()).join("systemd"), "").unwrap();
+        assert!(!user_manager_present(&root, uid));
+        std::fs::remove_file(root.join(uid.to_string()).join("systemd")).unwrap();
+        std::fs::create_dir_all(root.join(uid.to_string()).join("systemd")).unwrap();
+        assert!(user_manager_present(&root, uid));
+        // Present, no trusted systemctl: a failure.
+        let none = query_user_manager(&root, uid, None, timeout).unwrap_err();
+        assert!(!matches!(
+            none.kind(),
+            ErrorKind::NotFound | ErrorKind::NotConnected
+        ));
+        // Present: the environment is the chosen one alone.
+        let fake = script(
+            &root,
+            "systemctl",
+            "echo \"[$XDG_RUNTIME_DIR][$DBUS_SESSION_BUS_ADDRESS][$LANG][$HOME][$USER]\"",
+        );
+        let output = loop {
+            match query_user_manager(&root, uid, Some(&fake), timeout) {
+                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => break other.unwrap(),
+            }
+        };
+        let runtime = root.join(uid.to_string());
+        assert_eq!(
+            String::from_utf8_lossy(&output).trim(),
+            format!("[{0}][unix:path={0}/bus][C][][]", runtime.display())
+        );
+        // Present, the command fails: a failure, not "no manager".
+        let bad = script(&root, "bad", "exit 1");
+        let failed = loop {
+            match query_user_manager(&root, uid, Some(&bad), timeout) {
+                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => break other.unwrap_err(),
+            }
+        };
+        assert!(!matches!(
+            failed.kind(),
+            ErrorKind::NotFound | ErrorKind::NotConnected
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Round 3, finding 2: only a root-owned, not group or world writable
     /// regular file is run. A file of the test's user is refused (skipped as
     /// root, who owns it).
@@ -1578,7 +1708,6 @@ mod unit_tests {
         let mine = script(&dir, "systemctl", "echo /a");
         if std::fs::metadata(&mine).unwrap().uid() != 0 {
             assert_eq!(trusted_executable(&[&mine]), None);
-            assert!(query_unit_paths(&[&mine], std::time::Duration::from_secs(1)).is_err());
         }
         assert_eq!(
             trusted_executable(&[Path::new("/nonexistent/systemctl")]),
@@ -1604,7 +1733,12 @@ mod unit_tests {
         const DIR: &str = "ATRIUM_PATH_TEST_DIR";
         if let Some(dir) = std::env::var_os(DIR) {
             // The subprocess: both queries, then the marker check.
-            let none = query_unit_paths(&[], std::time::Duration::from_secs(1));
+            let none = query_user_manager(
+                Path::new("/nonexistent"),
+                0,
+                None,
+                std::time::Duration::from_secs(1),
+            );
             assert!(none.is_err());
             if let Ok(output) = run_systemctl_unit_paths() {
                 assert!(!String::from_utf8_lossy(&output).contains("/evil"));
@@ -1718,12 +1852,11 @@ mod unit_tests {
     }
 
     #[test]
-    fn unit_paths_past_the_limit_are_counted_not_lost_silently() {
-        let many: String = (0..200).map(|k| format!("/p{k} ")).collect();
+    fn every_unit_path_is_kept_however_many() {
+        let many: String = (0..1500).map(|k| format!("/p{k} ")).collect();
         let got = paths(&many);
-        assert_eq!(got.paths.len(), UNIT_PATHS_MAX_PATHS);
-        assert_eq!(got.dropped, 200 - UNIT_PATHS_MAX_PATHS);
-        // Repeats don't use the limit up.
+        assert_eq!(got.paths.len(), 1500);
+        // Repeats are one.
         let repeated: String = (0..500).map(|_| "/same ".to_owned()).collect();
         assert_eq!(paths(&repeated).paths, [p("/same")]);
     }
