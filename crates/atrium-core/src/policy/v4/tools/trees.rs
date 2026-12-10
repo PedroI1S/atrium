@@ -150,6 +150,23 @@ pub(super) fn apply_modeled(
             budget,
         )?;
     }
+    // M1-62 round 2, finding 3: a `file:` URL reads a local file the model
+    // doesn't resolve (the scheme is taken in any case, and a glob in the
+    // scheme can spell it: `{file,x}://…`, `fil[e-e]:…`)
+    if folded.eq_ignore_ascii_case("curl")
+        && effects.unread.is_empty()
+        && let Some(url) = curl_local_url(argv, &read, !read.has_any(&["-g", "--globoff"]), budget)?
+    {
+        let flag = lossy_charged(url, budget)?;
+        vec_push_budgeted(
+            &mut effects.unread,
+            UnreadReason::UnsupportedFlagEffect {
+                tool: "curl".into(),
+                flag,
+            },
+            budget,
+        )?;
+    }
     budget.charge(tools::TREE_READERS.len() as u64 + 1)?;
     let Some(row) = tools::lookup_tree_reader(folded) else {
         return Ok(());
@@ -173,6 +190,36 @@ pub(super) fn apply_modeled(
         };
     }
     Ok(())
+}
+
+/// A `curl` URL operand that may read a local file: one that holds `file:`
+/// (any case), or, with URL globbing on, a `{` or `[` before its `://` (or
+/// with no `://`), which can spell the scheme. A word not yet read (no
+/// option word: `read.words` is empty) is an operand.
+fn curl_local_url<'u>(
+    argv: &'u [crate::policy::model::Word],
+    read: &UnitOptions,
+    globbing: bool,
+    budget: &mut ComputeBudget,
+) -> Result<Option<&'u [u8]>, Exhausted> {
+    for (i, w) in argv.iter().enumerate().skip(1) {
+        if read
+            .words
+            .get(i)
+            .is_some_and(|(r, _)| *r != WordRead::Operand)
+        {
+            continue;
+        }
+        let b = w.literal_bytes();
+        budget.charge(b.len() as u64 * 2 + 1)?;
+        let file = b.windows(5).any(|s| s.eq_ignore_ascii_case(b"file:"));
+        let scheme_end = b.windows(3).position(|s| s == b"://").unwrap_or(b.len());
+        let glob_scheme = globbing && b[..scheme_end].iter().any(|&c| c == b'{' || c == b'[');
+        if file || glob_scheme {
+            return Ok(Some(b));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a value `curl` writes to (`-o f`, `-of`, `--output=f`) holds a
@@ -260,7 +307,35 @@ pub(super) fn apply_git(
                     )?;
                 }
             }
-            Some((_, GitSubModel::TreeReader(_))) => git_grep(&read, at, effects, budget)?,
+            Some((_, GitSubModel::TreeReader(_))) => git_grep(unit, &read, at, effects, budget)?,
+            Some((name @ ("log" | "show" | "branch"), GitSubModel::Options(_))) => {
+                if effects.unread.is_empty()
+                    && let Some(v) = git_format_runs_command(unit, at, name, budget)?
+                {
+                    let flag = lossy_charged(v, budget)?;
+                    let tool = charge_str_join2("git", " ", name, budget)?;
+                    vec_push_budgeted(
+                        &mut effects.unread,
+                        UnreadReason::UnsupportedFlagEffect { tool, flag },
+                        budget,
+                    )?;
+                }
+            }
+            Some(("archive", GitSubModel::Options(_))) => {
+                if effects.unread.is_empty()
+                    && let Some(name) = archive_configured_output(unit, &read, budget)?
+                {
+                    let flag = lossy_charged(name, budget)?;
+                    vec_push_budgeted(
+                        &mut effects.unread,
+                        UnreadReason::UnsupportedFlagEffect {
+                            tool: "git archive".into(),
+                            flag,
+                        },
+                        budget,
+                    )?;
+                }
+            }
             Some((_, GitSubModel::Options(_))) => {}
         }
     }
@@ -331,30 +406,164 @@ pub(super) fn apply_git(
 /// Its options and their values are not roots, nor is its pattern (the
 /// first operand before `--`, when no `-e` gives one), so `git grep -n
 /// PRIVATE` reads the cwd.
+/// The built-in `--pretty`/`--format` names of `git log`/`show` (git
+/// ignores an alias named as one of them).
+const GIT_PRETTY_BUILTINS: &[&str] = &[
+    "oneline",
+    "short",
+    "medium",
+    "full",
+    "fuller",
+    "reference",
+    "email",
+    "mboxrd",
+    "raw",
+];
+
+/// M1-62 round 2 (finding 5's re-audit, "selects a configured command"):
+/// a format that runs `gpg.program`. For `git log`/`show`, a
+/// `--pretty=`/`--format=` value (the revision options are matched whole)
+/// that is a format string with a `%G` placeholder (signature checks), or
+/// a name other than a built-in one (`pretty.<alias>` from the config,
+/// which may hold `%G`; git also takes a prefix of a name). For `git
+/// branch`, a `--format`/`--sort` value (abbreviations too) naming the
+/// `signature` atom. The value, if any.
+fn git_format_runs_command<'u>(
+    unit: &'u CommandUnit,
+    at: usize,
+    sub: &str,
+    budget: &mut ComputeBudget,
+) -> Result<Option<&'u [u8]>, Exhausted> {
+    let argv = &unit.argv;
+    let mut i = at + 1;
+    while i < argv.len() {
+        let w = argv[i].literal_bytes();
+        budget.charge(w.len() as u64 + 1)?;
+        if w == b"--" {
+            break;
+        }
+        let Some(rest) = w.strip_prefix(b"--") else {
+            i += 1;
+            continue;
+        };
+        let (name, eq) = match rest.iter().position(|&b| b == b'=') {
+            Some(p) => (&rest[..p], Some(&rest[p + 1..])),
+            None => (rest, None),
+        };
+        if sub == "branch" {
+            let picks =
+                !name.is_empty() && (b"format".starts_with(name) || b"sort".starts_with(name));
+            if picks {
+                let value = match eq {
+                    Some(v) => Some(v),
+                    None => {
+                        i += 1;
+                        argv.get(i).map(|v| v.literal_bytes())
+                    }
+                };
+                if let Some(v) = value {
+                    budget.charge(v.len() as u64 + 1)?;
+                    if v.windows(b"signature".len())
+                        .any(|s| s.eq_ignore_ascii_case(b"signature"))
+                    {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+        } else if (name == b"pretty" || name == b"format")
+            && let Some(v) = eq
+        {
+            budget.charge(v.len() as u64 * 2 + 1)?;
+            let format_string =
+                v.starts_with(b"format:") || v.starts_with(b"tformat:") || v.contains(&b'%');
+            let runs = if format_string {
+                v.windows(2).any(|s| s == b"%G")
+            } else {
+                !GIT_PRETTY_BUILTINS
+                    .iter()
+                    .any(|b| v.eq_ignore_ascii_case(b.as_bytes()))
+            };
+            if runs {
+                return Ok(Some(v));
+            }
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+/// `git archive -o <name>` without `--format` (which is off the list:
+/// M1-62 round 2, finding 5) takes its format from the name's extension,
+/// and a format other than the built-in `tar` may be `tar.<format>.command`,
+/// a shell command from the config (`tgz` and `tar.gz` included: their
+/// command can be set). git tries `tar` first, then the configured filters,
+/// then `zip`, so a filter named `zip` (or `x.zip`) wins over `zip`: only
+/// `.tar` is safe. The output value whose name has a `.` and doesn't end in
+/// `.tar` (git matches it exactly), if any.
+fn archive_configured_output<'u>(
+    unit: &'u CommandUnit,
+    read: &UnitOptions,
+    budget: &mut ComputeBudget,
+) -> Result<Option<&'u [u8]>, Exhausted> {
+    for (i, (w, _)) in read.words.iter().enumerate() {
+        let Some(word) = unit.argv.get(i) else {
+            continue;
+        };
+        let word = word.literal_bytes();
+        let value = match w {
+            WordRead::Value(OptValue::Write) => word,
+            WordRead::Options {
+                attached: Some((at, OptValue::Write)),
+            } => &word[(*at).min(word.len())..],
+            _ => continue,
+        };
+        budget.charge(value.len() as u64 + 1)?;
+        let name = value.rsplit(|&b| b == b'/').next().unwrap_or(value);
+        if name.contains(&b'.') && !name.ends_with(b".tar") {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
 fn git_grep(
+    unit: &CommandUnit,
     read: &UnitOptions,
     at: usize,
     effects: &mut ToolEffects,
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
     budget.charge(read.words.len() as u64 + read.seen.len() as u64 + 1)?;
+    // As `builtin/grep.c` reads them (M1-62 round 2, finding 1): with no
+    // `-e`, a `--` before any operand is skipped and the first operand is
+    // the pattern, even after it (`git grep --no-index -- PAT` searches the
+    // cwd). After the pattern, the first `--` separates revisions from
+    // paths; every other word is a path (or a revision, read as a path).
     let mut pattern_given = read.has_any(&["-e"]);
-    let mut after_dd = false;
+    let mut paths_started = false;
     for (j, (w, _)) in read.words.iter().enumerate().skip(1) {
+        let is_dd = unit.argv.get(j).is_some_and(|a| a.literal_bytes() == b"--");
         let (role, access) = match w {
             // the subcommand; git's own options before it keep their roles
             // (`git -C dir` is Unread, its folder still checked)
             _ if j == at => (OperandRole::Command, AccessMode::Read),
             _ if j < at => continue,
             WordRead::EndOfOptions => {
-                after_dd = true;
+                // skipped before the pattern; the separator after it
+                if pattern_given {
+                    paths_started = true;
+                }
                 (OperandRole::Flag, AccessMode::Read)
             }
             WordRead::Options { .. } | WordRead::Unknown => (OperandRole::Flag, AccessMode::Read),
             WordRead::Value(_) => (OperandRole::FlagValue(ValueRole::Text), AccessMode::Read),
-            WordRead::Operand if !pattern_given && !after_dd => {
+            WordRead::Operand if !pattern_given => {
                 pattern_given = true;
                 (OperandRole::Pattern, AccessMode::Read)
+            }
+            WordRead::Operand if is_dd && !paths_started => {
+                paths_started = true;
+                (OperandRole::Flag, AccessMode::Read)
             }
             WordRead::Operand => (OperandRole::Path, AccessMode::Read),
             WordRead::Command | WordRead::Unmodeled => continue,

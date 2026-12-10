@@ -292,7 +292,7 @@ The rule is D-231's. An option is portable when GNU coreutils, BSD/macOS and bus
 | `-x`/`--proxy` | value | proxy URL |
 | `-u`/`--user` | value | credentials text (no file) |
 | `--data-raw`, `--form-string` | value | literal body (no `@file`) |
-| `--url` | value | URL |
+| ~~`--url`~~ | removed in round 2 | `@file` reads a URL list and names outputs after it (curl 8.13) |
 | `-o`/`--output` | value WrP | known writer; a `#` template without `-g` is `DerivedDestinations` |
 | `-D`/`--dump-header` | value WrP | known writer |
 | `-c`/`--cookie-jar` | value WrP | known writer |
@@ -387,7 +387,7 @@ These rows have an option list: `status`, `log`, `show` (log's list), `diff`, `b
 | Entry | Arity | Why inert |
 |---|---|---|
 | `--oneline`, `--graph`, `--no-decorate`, `--clear-decorations`, `--source`, `--abbrev-commit`, `--no-abbrev-commit`, `--relative-date`, `--log-size`, `--parents`, `--children`, `--left-right` | flag | output format |
-| `--all`, `--reflog`, `--first-parent`, `--merges`, `--no-merges`, `--do-walk`, `--not`, `--ignore-missing`, `--single-worktree`, `--alternate-refs`, `--root` | flag | revision selection |
+| `--all`, `--reflog`, `--first-parent`, `--merges`, `--no-merges`, `--do-walk`, `--not`, `--ignore-missing`, `--single-worktree`, `--root` | flag | revision selection (`--alternate-refs` removed in round 2: runs `core.alternateRefsCommand`) |
 | `--topo-order`, `--date-order`, `--author-date-order`, `--reverse`, `--in-commit-order` | flag | order |
 | `--full-history`, `--simplify-merges`, `--simplify-by-decoration`, `--dense`, `--sparse`, `--boundary`, `--show-pulls`, `--remove-empty` | flag | history simplification |
 | `--left-only`, `--right-only`, `--cherry`, `--cherry-mark`, `--cherry-pick` | flag | symmetric difference |
@@ -429,7 +429,7 @@ These rows have an option list: `status`, `log`, `show` (log's list), `diff`, `b
 | `--show-toplevel`, `--show-prefix`, `--show-cdup`, `--git-dir`, `--git-common-dir`, `--absolute-git-dir`, `--is-inside-work-tree`, `--is-inside-git-dir`, `--is-bare-repository`, `--is-shallow-repository`, `--show-superproject-working-tree`, `--shared-index-path`, `--local-env-vars` | flag | prints repository facts |
 | `--verify`, `-q`/`--quiet`, `--symbolic`, `--symbolic-full-name`, `--all`, `--sq`, `--not`, `--revs-only`, `--no-revs`, `--flags`, `--no-flags` | flag | output |
 | `--short`, `--abbrev-ref`, `--branches`, `--tags`, `--remotes`, `--path-format`, `--since`, `--after`, `--until`, `--before`, `--disambiguate`, `--show-object-format` | `=`opt | output |
-| `--default`, `--prefix`, `--git-path` | value | text (`--git-path` prints a path, opens none) |
+| `--default`, `--git-path` | value | text (`--git-path` prints a path, opens none; `--prefix` removed in round 2: the paths after it are read from another folder) |
 
 **git ls-files**: `--recurse-submodules` and every other option are left out.
 
@@ -440,8 +440,8 @@ These rows have an option list: `status`, `log`, `show` (log's list), `diff`, `b
 | `--exclude-standard`, `--error-unmatch` | flag | selection |
 | `--abbrev` | `=`opt | output |
 | `-x`/`--exclude` | value | pattern |
-| `-X`/`--exclude-from` | value RdP | reads a pattern file |
-| `--exclude-per-directory` | value | file name |
+| ~~`-X`/`--exclude-from`~~ | removed in round 2 | read at the top of the work tree, not the cwd (probed) |
+| ~~`--exclude-per-directory`~~ | removed in round 2 | a file read in every folder visited |
 | `--with-tree` | value | tree-ish |
 | `--format` | value | output |
 
@@ -465,7 +465,7 @@ These rows have an option list: `status`, `log`, `show` (log's list), `diff`, `b
 |---|---|---|
 | `-n`/`--dry-run`, `-v`/`--verbose`, `-f`/`--force` | flag | index only |
 | `-u`/`--update`, `-A`/`--all`, `--no-all`, `--ignore-removal`, `--no-ignore-removal`, `-N`/`--intent-to-add` | flag | index only |
-| `--refresh`, `--ignore-errors`, `--ignore-missing`, `--sparse`, `--renormalize` | flag | index only |
+| `--refresh`, `--ignore-errors`, `--ignore-missing`, `--sparse` | flag | index only (`--renormalize` removed in round 2: runs the clean filters on every tracked file) |
 | `--chmod` | value | index mode |
 
 **git commit**: these are left out:
@@ -488,8 +488,8 @@ Hooks, which config selects, are outside the line (below).
 | `--untracked-files` | `=`opt | untracked mode |
 | `-m`/`--message` | value | message |
 | `-F`/`--file` | value RdP | reads the message file |
-| `-C`/`--reuse-message`, `--fixup`, `--squash` | value | commit |
-| `--cleanup`, `--author`, `--date`, `--trailer` | value | commit object |
+| `-C`/`--reuse-message` | value | commit (`--fixup` with `amend:`/`reword:`, and `--squash`, removed in round 2: they run the editor) |
+| `--cleanup`, `--author`, `--date` | value | commit object (`--trailer` removed in round 2: runs `trailer.<key>.cmd`) |
 
 **git fetch**: these are left out:
 - `--upload-pack` (runs a program);
@@ -539,7 +539,7 @@ Hooks, which config selects, are outside the line (below).
 | Entry | Arity | Why inert |
 |---|---|---|
 | `-l`/`--list`, `-v`/`--verbose`, `--worktree-attributes` | flag | output |
-| `--format`, `--prefix`, `--mtime` | value | archive contents |
+| `--prefix`, `--mtime` | value | archive contents (`--format` removed in round 2: may select `tar.<name>.command`) |
 | `-o`/`--output` | value WrP | known writer (finding 6) |
 | `--add-file` | value RdP | reads that file into the archive |
 | `--add-virtual-file` | value | `path:content` text |
@@ -583,6 +583,64 @@ Each of these is a non-rememberable Ask in every setting, unless a HardDeny appl
 
 `find -delete` and `git log -L` were regressions in my first full run. Listing them fixed both, and their rows were not changed.
 
+## Round 2 (Codex Sol review, `docs/agents/reviews/M1-62-gate-r3-policy-tools-round1.md`)
+
+| Finding | Fix | Where |
+|---|---|---|
+| 1. `git grep --no-index -- PATTERN` | The first operand is the pattern even after a leading `--` (unless `-e` gave one). A later `--` starts the paths. So with no path, the implicit cwd root is read. | `trees.rs::git_grep` |
+| 2. `ln` into a folder | `ln`, symbolic **and hard**, into a folder (`-t`, attached or separate, a trailing `/`, an existing folder, more than 2 operands) writes `<dest>/<basename(target)>`, resolved as a Write in P2. With one operand and no `-T`, the folder is the cwd. The relative-target check of `ln -s` is kept separately. `dev`'s `derived_words` adds the same names (`.` for the cwd case). | `command.rs::derived_names`, `push_derived_name`; `dev/words.rs::derived_words` |
+| 3. `curl --url` | `--url` is off `CURL_OPTS`. A URL operand holding `file:` (any case), or, without `-g`, a `{`/`[` before its `://` (a glob can spell the scheme), is `Unread` (`UnsupportedFlagEffect`). | `CURL_OPTS`, `trees.rs::curl_local_url` |
+| 4. `ls-files --exclude-per-directory` | Off the list. `-X`/`--exclude-from` is off too: probed, it is read at the top of the work tree, not the cwd. | `GIT_LS_FILES_OPTS` |
+| 5. `--alternate-refs`, archive `--format` | Both off their lists. Probed on git 2.56.1: `git archive -o x.zip` ran `tar.zip.command`, while `x.tar`, `x.my.tar` and a name without a dot ran nothing. So an `-o` name with a `.` that doesn't end in `.tar` is `Unread`. | `GIT_LOG_OPTS`, `GIT_ARCHIVE_OPTS`, `trees.rs::archive_configured_output` |
+
+**Re-audit (the three questions), more removals:**
+- `git commit --trailer`: runs `trailer.<key>.cmd`.
+- `git commit --fixup` and `--squash`: `amend:`/`reword:` run the editor, as `-e` does.
+- `git add --renormalize`: runs the clean filters on every tracked file.
+- `git rev-parse --prefix`: the paths after it are read from another folder.
+- `git log`/`show`: `--pretty=`/`--format=` are kept, but a value that runs `gpg.program` is `Unread` (`trees.rs::git_format_runs_command`). That means a format string with `%G`, or a name that isn't a built-in one, since a `pretty.<alias>` may hold `%G` and git takes prefixes. For `git branch`, a `--format`/`--sort` value naming the `signature` atom is `Unread`.
+- Kept, and checked or probed:
+  - cwd-relative: `git diff -O`/`--output`, `git commit -F`, `git archive --add-file`, `tar -X` (even after `-C`), `diff`/`du -X`, `rsync --exclude-from`/`--include-from`/`--log-file`, `sort -T`/`--random-source`;
+  - no `@file`: `curl -u`/`-e`/`-A`/`-x`/`--data-raw`/`--form-string`, `wget --header`/`--post-data`/`--body-data`;
+  - text only: `git fetch --filter`/`-o`, `git status --ignore-submodules`, `git cat-file --batch-command`, `ls --hide`/`--ignore`, `date --date`, `stat --printf`.
+
+**Repository configuration (coordinator: outside the promise, `m1-policy-rev4.md` §2 "Assumptions", and contract `m1.md`'s "known limit: a repository's own git config can run programs during git reads"):**
+- These run on a listed subcommand with no option, and the current rows Allow them under a prefix rule and FullAccess, as before M1-62. Probed through the gate: `git status`, `git diff`, `git log -p`, `git add a`, `git commit -m x` and `git fetch origin` are Allow.
+  - `git status`/`diff`/`ls-files`/`add`/`commit`: `core.fsmonitor`.
+  - `git log`/`diff`: `core.pager`.
+  - `git diff`: `diff.external`.
+  - `log -p`/`show`/`diff`: textconv by default.
+  - `git add`/`commit -a`: clean filters.
+  - `git commit`: hooks, and the editor when there is no `-m`/`-F`/`-C`.
+  - `git log`: `log.showSignature`.
+  - `git fetch`/`push`: credential helpers and remote helpers.
+- Config put **on the line** is covered: `git -c core.fsmonitor=x status`, `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor … git status`, `GIT_EXTERNAL_DIFF=x git diff`, `GIT_PAGER=x git log`, `GIT_DIR=…`, `--git-dir=…` and `-C …` are all a non-rememberable `Unread` Ask under a prefix rule and FullAccess.
+- Likewise `curl` reads `~/.curlrc`, and `wget` reads `~/.wgetrc`.
+- Nothing changed for these.
+
+**Ordinary commands that now ask (round 2):**
+- `git archive --format=…` (even `tar`), and `git archive -o x.zip` / `-o x.tar.gz`;
+- `git log --alternate-refs`, and a custom or `%G` `--pretty`/`--format`;
+- `git commit --trailer`/`--fixup`/`--squash`;
+- `git add --renormalize`;
+- `git ls-files -X`;
+- `git rev-parse --prefix`;
+- `curl --url`, `curl file:…`, and `curl '{a,b}.example.com'`-style scheme-position globs without `-g`. Globs after `://` still Allow.
+- `ln` into a protected folder is now a HardDeny where it was an Allow.
+
+**Tests (failing first):**
+- `tests/m1_gate_r3_tools.rs`: `r2_f1_…` to `r2_f5_…`, 5 tests.
+- `src/policy/v4/evaluate/dev/tests.rs`: `ln_into_a_folder_writes_the_derived_name`, which tests `dev` alone with the unit file protected.
+- On `697cf25`, in a temporary worktree built with `RUSTFLAGS=--cfg tmpdbg_base` so no stale binary was reused, all 6 failed.
+  - Every new Ask/Hard row failed there, usually as Allow under Any/prefix/FullAccess.
+  - Two `git grep … -- PRIVATE -- <path>` rows are controls and passed there: a path after a second `--` was already read.
+  - The `--fixup`/`--squash` rows were added after that run. Before their removal, the gate probe showed `git commit --fixup=amend:HEAD` as Allow.
+- All pass now.
+
+**Existing expectation changed (round 2):** `tests/adversarial_m1_18.rs`, `cr_12_ordinary_lines_keep_devs_verdict`. The row `git log --format=x:.npmrc` became `git log --format=tformat:x:.npmrc`. git reads a name without `%` as a `pretty.<alias>`, which may hold `%G`, so the old row is now Unread. The new row keeps the test's point (`.npmrc` inside a format is not a path) and still Allows.
+
+**Scope notes (coordinator):** D-238 makes service-manager controls `Unread (program)`. M1-64 makes that table change and may touch a file of this branch; on rebase, keep both sides.
+
 ## Not done / for the driver
 
 - **Contract doc (done in round 1b).** The renderer (`tools.rs::render_markdown`) now adds two sections to `docs/contracts/m1-policy-rev4-tools.md`, the generated annex to §6:
@@ -601,5 +659,7 @@ All commands used `CARGO_TARGET_DIR=/home/rodrigo/.t62-target-dir-x`, `RUSTUP_TO
 - `cargo test -p atrium-core --no-fail-fast`:
   - on `294eb04`: 903 passed, 0 failed, 27 ignored;
   - rebased onto `dev` @ `0839737` (M1-63 merged; clean rebase): 913 passed, 0 failed, 27 ignored.
+  - round 2: 919 passed, 0 failed, 27 ignored. The first run had 918 passed and 1 failed (the `cr_12` row above). After the fix, `adversarial_m1_18` was re-run alone and all 41 passed.
+  - In round 2 the 4 budget tests, `d208`, `cargo fmt --all -- --check` and `clippy -D warnings` are clean too. The tool doc was regenerated with `UPDATE_TOOL_TABLE=1`.
 - The 4 budget tests pass: `r4_f1_f2`, `r9_f4`, `r10_f3`, `r11_f5`. So does `d208_a_deep_cd_chain_fits_the_budget`.
 - `cargo fmt --all -- --check` and `cargo clippy -p atrium-core --all-targets -- -D warnings`: clean, both before and after the rebase.

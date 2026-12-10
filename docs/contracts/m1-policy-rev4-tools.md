@@ -846,7 +846,7 @@ Reading: short options cluster; long names whole. Any other option is Unread.
 | — | `--help` | flag |
 | — | `--version` | flag |
 
-### `curl` (49 listed options)
+### `curl` (48 listed options)
 
 Reading: short options cluster; long names whole. Any other option is Unread.
 
@@ -894,7 +894,6 @@ Reading: short options cluster; long names whole. Any other option is Unread.
 | `-u` | `--user` | value: Text |
 | — | `--data-raw` | value: Text |
 | — | `--form-string` | value: Text |
-| — | `--url` | value: Text |
 | `-o` | `--output` | value: Write path |
 | `-D` | `--dump-header` | value: Write path |
 | `-c` | `--cookie-jar` | value: Write path |
@@ -1023,7 +1022,7 @@ Reading: short options cluster; long names by unique prefix (as git takes them).
 | — | `--column` | optional value, attached or after `=` only: Text |
 | — | `--find-renames` | optional value, attached or after `=` only: Text |
 
-### `git log` (201 listed options)
+### `git log` (200 listed options)
 
 Reading: short options cluster; long names whole, except the diff options (prefixes, as git takes them). Any other option is Unread.
 
@@ -1096,7 +1095,6 @@ Reading: short options cluster; long names whole, except the diff options (prefi
 | — | `--in-commit-order` | flag |
 | — | `--show-pulls` | flag |
 | — | `--single-worktree` | flag |
-| — | `--alternate-refs` | flag |
 | `-g` | `--walk-reflogs` | flag |
 | `-4` | — | flag |
 | `-5` | — | flag |
@@ -1378,7 +1376,7 @@ Reading: short options cluster; long names by unique prefix (as git takes them).
 | — | `--format` | value: Text |
 | `-u` | `--set-upstream-to` | value: Text |
 
-### `git rev-parse` (39 listed options)
+### `git rev-parse` (38 listed options)
 
 Reading: no clusters; long names whole. Any other option is Unread.
 
@@ -1421,10 +1419,9 @@ Reading: no clusters; long names whole. Any other option is Unread.
 | — | `--disambiguate` | optional value, attached or after `=` only: Text |
 | — | `--show-object-format` | optional value, attached or after `=` only: Text |
 | — | `--default` | value: Text |
-| — | `--prefix` | value: Text |
 | — | `--git-path` | value: Text |
 
-### `git ls-files` (28 listed options)
+### `git ls-files` (26 listed options)
 
 Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
 
@@ -1454,8 +1451,6 @@ Reading: short options cluster; long names by unique prefix (as git takes them).
 | — | `--resolve-undo` | flag |
 | — | `--abbrev` | optional value, attached or after `=` only: Text |
 | `-x` | `--exclude` | value: Text |
-| `-X` | `--exclude-from` | value: Read path |
-| — | `--exclude-per-directory` | value: Text |
 | — | `--with-tree` | value: Text |
 | — | `--format` | value: Text |
 
@@ -1522,7 +1517,7 @@ Reading: short options cluster; long names by unique prefix (as git takes them).
 | — | `--recurse-submodules` | optional value (Text): with a value the unit is Unread; bare, the next word may be its value |
 | `-o` | `--push-option` | value: Text |
 
-### `git add` (15 listed options)
+### `git add` (14 listed options)
 
 Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
 
@@ -1541,10 +1536,9 @@ Reading: short options cluster; long names by unique prefix (as git takes them).
 | — | `--ignore-errors` | flag |
 | — | `--ignore-missing` | flag |
 | — | `--sparse` | flag |
-| — | `--renormalize` | flag |
 | — | `--chmod` | value: Text |
 
-### `git commit` (35 listed options)
+### `git commit` (32 listed options)
 
 Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
 
@@ -1579,12 +1573,9 @@ Reading: short options cluster; long names by unique prefix (as git takes them).
 | `-m` | `--message` | value: Text |
 | `-F` | `--file` | value: Read path |
 | `-C` | `--reuse-message` | value: Text |
-| — | `--fixup` | value: Text |
-| — | `--squash` | value: Text |
 | — | `--cleanup` | value: Text |
 | — | `--author` | value: Text |
 | — | `--date` | value: Text |
-| — | `--trailer` | value: Text |
 
 ### `git fetch` (38 listed options)
 
@@ -1631,7 +1622,7 @@ Reading: short options cluster; long names by unique prefix (as git takes them).
 | — | `--filter` | value: Text |
 | `-o` | `--server-option` | value: Text |
 
-### `git archive` (19 listed options)
+### `git archive` (18 listed options)
 
 Reading: short options cluster; long names by unique prefix (as git takes them). Any other option is Unread.
 
@@ -1640,7 +1631,6 @@ Reading: short options cluster; long names by unique prefix (as git takes them).
 | `-l` | `--list` | flag |
 | `-v` | `--verbose` | flag |
 | — | `--worktree-attributes` | flag |
-| — | `--format` | value: Text |
 | — | `--prefix` | value: Text |
 | `-o` | `--output` | value: Write path |
 | — | `--add-file` | value: Read path |

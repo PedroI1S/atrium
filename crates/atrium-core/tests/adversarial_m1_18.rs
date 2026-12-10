@@ -329,7 +329,10 @@ pub fn engine_rows() -> Vec<Row> {
         "git diff HEAD~1",
         "git diff HEAD~1 -- src/lib.rs",
         "git log --grep=foo:.env",
-        "git log --format=x:.npmrc",
+        // M1-62 round 2: a `--format` name that isn't a built-in one may be a
+        // configured `pretty.<alias>` holding `%G` (runs `gpg.program`), so
+        // it is Unread; a format string keeps the row's point
+        "git log --format=tformat:x:.npmrc",
         "git show HEAD:config/id_rsa_helper.rs",
     ] {
         v.push(row("CR-12 ordinary", l, ALLOW4));

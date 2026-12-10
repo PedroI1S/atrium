@@ -889,3 +889,166 @@ fn d233_ordinary_commands_keep_their_verdicts() {
     }
     w.finish();
 }
+
+// ---------------------------------------------------------------------------
+// M1-62 round 2 (`docs/agents/reviews/M1-62-gate-r3-policy-tools-round1.md`)
+// ---------------------------------------------------------------------------
+
+/// Round 2, finding 1: after a leading `--` the first operand is still
+/// the pattern, so the cwd is the tree read: at HOME never Allow, and a
+/// credential hard-linked under the cwd is HardDeny.
+#[test]
+fn r2_f1_git_grep_pattern_after_double_dash() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let settings = all_settings(&["git", "grep"]);
+    for line in [
+        "git grep --no-index -- PRIVATE",
+        "git grep -- PRIVATE",
+        "git grep --untracked -- PRIVATE",
+        "git grep -n --no-index -- PRIVATE",
+    ] {
+        w.at(&home_dir, &settings, line, Want::AskOrHard);
+    }
+    std::fs::create_dir_all(w.proj.join("hl")).unwrap();
+    std::fs::hard_link(w.home().join(".ssh/id_rsa"), w.proj.join("hl/key")).unwrap();
+    let hl = w.proj.join("hl");
+    for line in [
+        "git grep --no-index -- PRIVATE",
+        "git grep -- PRIVATE",
+        "git grep --no-index -- PRIVATE -- .",
+    ] {
+        w.at(&hl, &settings, line, Want::Hard("credential-read"));
+    }
+    // a path after the second `--` is still read
+    w.cmd(
+        &settings,
+        "git grep --no-index -- PRIVATE -- hl",
+        Want::Hard("credential-read"),
+    );
+    w.finish();
+}
+
+/// Round 2, finding 2: `ln` into a folder writes `<folder>/<basename>`,
+/// symbolic or hard, with `-f`, `-t`, or the cwd as the folder: a Write
+/// to the protected unit file is `atrium-self`.
+#[test]
+fn r2_f2_ln_into_a_folder_writes_the_derived_name() {
+    let mut w = World::new();
+    w.t.write("tmp/atriumd.service", "[Service]");
+    let src =
+        w.t.root
+            .join("home/tmp/atriumd.service")
+            .display()
+            .to_string();
+    let unit_dir = w.home().join(".config/systemd/user");
+    let mut settings = rule_settings(&["ln"]);
+    settings.push(home());
+    for line in [
+        format!("ln -sf {src} ~/.config/systemd/user"),
+        format!("ln -sf {src} ~/.config/systemd/user/"),
+        format!("ln -f {src} ~/.config/systemd/user"),
+        format!("ln {src} ~/.config/systemd/user"),
+        format!("ln -f -t ~/.config/systemd/user {src}"),
+        format!("ln -sft ~/.config/systemd/user {src}"),
+        format!("ln --target-directory=$HOME/.config/systemd/user -f {src}"),
+        format!("ln -s ../a {src} ~/.config/systemd/user"),
+    ] {
+        w.cmd(&settings, &line, Want::Hard("atrium-self"));
+    }
+    // the cwd as the folder
+    for line in [format!("ln -sf {src}"), format!("ln -f {src}")] {
+        w.at(&unit_dir, &settings, &line, Want::Hard("atrium-self"));
+    }
+    w.finish();
+}
+
+/// Round 2, finding 3: `curl --url` is off the list (`@file` reads a URL
+/// list and names outputs after it), and a `file:` URL, or a scheme a
+/// glob can spell, is Unread.
+#[test]
+fn r2_f3_curl_url_and_file_urls_never_allow() {
+    let mut w = World::new();
+    w.file("urls", "https://example.com/.npmrc\n");
+    let home_dir = w.home().to_path_buf();
+    let settings = all_settings(&["curl"]);
+    for line in [
+        "curl --url @proj/urls",
+        "curl --url https://example.com",
+        "curl -s file:///etc/passwd",
+        "curl FILE:///etc/passwd",
+        "curl -o out file://localhost/etc/shadow",
+        "curl '{file,https}:///etc/passwd'",
+        "curl 'fil[e-e]:///etc/passwd'",
+    ] {
+        w.at(&home_dir, &settings, line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Round 2, finding 4: `--exclude-per-directory` (a file read in every
+/// folder visited) and `-X` (read at the top of the work tree) are off
+/// `git ls-files`'s list.
+#[test]
+fn r2_f4_ls_files_exclude_files_never_allow() {
+    let mut w = World::new();
+    w.file("sub/file", "x");
+    let settings = all_settings(&["git", "ls-files"]);
+    for line in [
+        "git ls-files -o --exclude-per-directory=../../.ssh/id_rsa",
+        "git ls-files -o --exclude-per-directory ../../.ssh/id_rsa",
+        "git ls-files -o -X xf",
+        "git ls-files -o --exclude-from=xf",
+    ] {
+        w.cmd(&settings, line, Want::AskOrHard);
+    }
+    w.finish();
+}
+
+/// Round 2, finding 5 and the re-audit: options that select a command from
+/// the config (`--alternate-refs`, archive `--format` or an `-o` extension,
+/// `--trailer`, `--renormalize`, a pretty format that verifies signatures)
+/// and values read from another folder (`rev-parse --prefix`) never Allow.
+#[test]
+fn r2_f5_options_selecting_configured_commands_never_allow() {
+    let mut w = World::new();
+    for (sub, line) in [
+        ("log", "git log --alternate-refs"),
+        ("show", "git show --alternate-refs"),
+        ("archive", "git archive --format=custom HEAD"),
+        ("archive", "git archive --format=tar HEAD"),
+        ("archive", "git archive --format zip HEAD"),
+        ("archive", "git archive -o x.zip HEAD"),
+        ("archive", "git archive --output=x.tar.gz HEAD"),
+        ("archive", "git archive -ox.custom HEAD"),
+        ("commit", "git commit -m m --trailer=sign:x"),
+        ("commit", "git commit --fixup=amend:HEAD"),
+        ("commit", "git commit --squash HEAD"),
+        ("add", "git add --renormalize ."),
+        ("rev-parse", "git rev-parse --prefix ../.. HEAD"),
+        ("log", "git log '--format=%G?'"),
+        ("log", "git log --format=%GS"),
+        ("log", "git log --pretty=format:%GS"),
+        ("log", "git log --pretty=myalias"),
+        ("show", "git show --format=tformat:%h%GK"),
+        ("branch", "git branch '--format=%(signature)'"),
+        ("branch", "git branch --sort=signature:grade"),
+        ("branch", "git branch --form '%(signature:key)'"),
+    ] {
+        w.cmd(&all_settings(&["git", sub]), line, Want::AskOrHard);
+    }
+    // the ordinary forms keep their verdicts
+    let a = Want::Allow;
+    for (sub, line) in [
+        ("archive", "git archive -o out.tar HEAD"),
+        ("archive", "git archive -o out HEAD"),
+        ("log", "git log --oneline"),
+        ("log", "git log --pretty=oneline"),
+        ("log", "git log --format=%h%x20%s"),
+        ("branch", "git branch '--format=%(refname)'"),
+        ("branch", "git branch --sort=-committerdate"),
+    ] {
+        w.cmd(&[home_prefix(&["git", sub]), full_access()], line, a);
+    }
+    w.finish();
+}

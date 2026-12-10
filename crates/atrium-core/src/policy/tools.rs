@@ -3608,7 +3608,10 @@ const WHOAMI_OPTS: &[ModeledOpt] = &[lb("help"), lb("version")];
 /// `-H`/`--header`, `-w`/`--write-out`, `-b`/`--cookie` (an `@file` or a
 /// plain name reads a file), `-T`/`--upload-file`, `-J`,
 /// `--remote-name-all`, `--output-dir`, `--create-dirs`, `-E`/`--cert`,
-/// `--key`, `--cacert`, `--capath`, and every other option.
+/// `--key`, `--cacert`, `--capath`, `--url` (`@file` reads a URL list and
+/// names each file after its URL, curl 8.13; M1-62 round 2, finding 3), and
+/// every other option. A `file:` URL operand (or a globbed scheme) is
+/// Unread (`trees.rs::curl_local_url`).
 const CURL_OPTS: &[ModeledOpt] = &[
     bb('s', "silent"),
     bb('S', "show-error"),
@@ -3652,7 +3655,6 @@ const CURL_OPTS: &[ModeledOpt] = &[
     bv('u', "user", Tx),
     lv("data-raw", Tx),
     lv("form-string", Tx),
-    lv("url", Tx),
     bv('o', "output", WrP),
     bv('D', "dump-header", WrP),
     bv('c', "cookie-jar", WrP),
@@ -4102,9 +4104,13 @@ const GIT_STATUS_OPTS: &[ModeledOpt] = &[
 /// `git log` and `git show`: the revision options, then `git diff`'s
 /// (`more`). Left out: `--ext-diff`, `--textconv` (run the drivers the
 /// config names: M1 gate round 3, Neon finding 5), `--show-signature` (runs
-/// the verifying program), `--stdin`, `--bisect`, `--diff-merges`,
-/// `--exclude-hidden`, `--encoding`, `--glob`, `--exclude`, and every other
-/// option. `-<n>` is `-n <n>`.
+/// the verifying program), `--alternate-refs` (runs
+/// `core.alternateRefsCommand`; M1-62 round 2, finding 5), `--stdin`,
+/// `--bisect`, `--diff-merges`, `--exclude-hidden`, `--encoding`, `--glob`,
+/// `--exclude`, and every other option. `-<n>` is `-n <n>`. A
+/// `--pretty`/`--format` value that runs `gpg.program` (`%G…`, or a name
+/// that may be a configured alias) is Unread
+/// (`trees.rs::git_format_runs_command`).
 const GIT_LOG_OPTS: &[ModeledOpt] = &[
     lb("oneline"),
     lb("all"),
@@ -4173,7 +4179,6 @@ const GIT_LOG_OPTS: &[ModeledOpt] = &[
     lb("in-commit-order"),
     lb("show-pulls"),
     lb("single-worktree"),
-    lb("alternate-refs"),
     bb('g', "walk-reflogs"),
     sb('4'),
     sb('5'),
@@ -4216,7 +4221,9 @@ const GIT_LOG_OPTS: &[ModeledOpt] = &[
 ];
 
 /// `git branch`. Left out: `--edit-description` (runs the editor),
-/// `--recurse-submodules`, and every other option.
+/// `--recurse-submodules`, and every other option. A `--format`/`--sort`
+/// value naming the `signature` atom (runs `gpg.program`) is Unread
+/// (`trees.rs::git_format_runs_command`; M1-62 round 2).
 const GIT_BRANCH_OPTS: &[ModeledOpt] = &[
     bb('a', "all"),
     bb('r', "remotes"),
@@ -4259,7 +4266,8 @@ const GIT_BRANCH_OPTS: &[ModeledOpt] = &[
 
 /// `git rev-parse` (its own parser: whole names, no clusters). Left out:
 /// `--parseopt`, `--sq-quote` (read the rest as data), `--resolve-git-dir`,
-/// and every other option.
+/// `--prefix` (reads the paths after it from another folder; M1-62 round
+/// 2), and every other option.
 const GIT_REV_PARSE_OPTS: &[ModeledOpt] = &[
     lb("show-toplevel"),
     lb("show-prefix"),
@@ -4298,12 +4306,13 @@ const GIT_REV_PARSE_OPTS: &[ModeledOpt] = &[
     lo("disambiguate", Tx),
     lo("show-object-format", Tx),
     lv("default", Tx),
-    lv("prefix", Tx),
     lv("git-path", Tx),
 ];
 
-/// `git ls-files`. Left out: `--recurse-submodules`, and every other
-/// option.
+/// `git ls-files`. Left out: `--recurse-submodules`; `-X`/`--exclude-from`
+/// (read at the top of the work tree, not the cwd) and
+/// `--exclude-per-directory` (a file read in every folder visited; M1-62
+/// round 2, finding 4); and every other option.
 const GIT_LS_FILES_OPTS: &[ModeledOpt] = &[
     bb('c', "cached"),
     bb('d', "deleted"),
@@ -4329,8 +4338,6 @@ const GIT_LS_FILES_OPTS: &[ModeledOpt] = &[
     lb("resolve-undo"),
     lo("abbrev", Tx),
     bv('x', "exclude", Tx),
-    bv('X', "exclude-from", RdP),
-    lv("exclude-per-directory", Tx),
     lv("with-tree", Tx),
     lv("format", Tx),
 ];
@@ -4358,7 +4365,8 @@ const GIT_CAT_FILE_OPTS: &[ModeledOpt] = &[
 
 /// `git add`. Left out: `-i`/`--interactive`, `-p`/`--patch`, `-e`/`--edit`
 /// (run the editor or a prompt loop), `--pathspec-from-file` (reads a
-/// list), and every other option.
+/// list), `--renormalize` (runs the configured clean filters on every
+/// tracked file; M1-62 round 2), and every other option.
 const GIT_ADD_OPTS: &[ModeledOpt] = &[
     bb('n', "dry-run"),
     bb('v', "verbose"),
@@ -4373,14 +4381,16 @@ const GIT_ADD_OPTS: &[ModeledOpt] = &[
     lb("ignore-errors"),
     lb("ignore-missing"),
     lb("sparse"),
-    lb("renormalize"),
     lv("chmod", Tx),
 ];
 
 /// `git commit`. `-F` reads its message file. Left out: `-e`/`--edit`,
-/// `-c`/`--reedit-message`, `-t`/`--template` (run the editor),
+/// `-c`/`--reedit-message`, `-t`/`--template`, `--fixup` (`amend:` and
+/// `reword:`), `--squash` (run the editor; M1-62 round 2),
 /// `-p`/`--patch`, `--interactive`, `-S`/`--gpg-sign` (runs the signing
-/// program), `--pathspec-from-file`, and every other option.
+/// program), `--pathspec-from-file`, `--trailer` (runs
+/// `trailer.<key>.cmd` from the config; M1-62 round 2), and every other
+/// option.
 const GIT_COMMIT_OPTS: &[ModeledOpt] = &[
     bb('a', "all"),
     lb("reset-author"),
@@ -4411,12 +4421,9 @@ const GIT_COMMIT_OPTS: &[ModeledOpt] = &[
     bv('m', "message", Tx),
     bv('F', "file", RdP),
     bv('C', "reuse-message", Tx),
-    lv("fixup", Tx),
-    lv("squash", Tx),
     lv("cleanup", Tx),
     lv("author", Tx),
     lv("date", Tx),
-    lv("trailer", Tx),
 ];
 
 /// `git fetch`. Left out: `--upload-pack` (runs a program),
@@ -4519,13 +4526,16 @@ const GIT_GREP_OPTS: &[ModeledOpt] = &[
 ];
 
 /// `git archive`. `-o`/`--output` writes its file (M1 gate round 3, Neon
-/// finding 6), `--add-file` reads one. Left out: `--remote` and `--exec`
-/// (run a program, read another repository), and every other option.
+/// finding 6), `--add-file` reads one (at the cwd). Left out: `--remote`
+/// and `--exec` (run a program, read another repository), `--format` (a
+/// name other than `tar` may select `tar.<name>.command`, a shell command
+/// from the config; M1-62 round 2, finding 5: an `-o` name's extension
+/// selects it too, `trees.rs::archive_configured_output`), and every other
+/// option.
 const GIT_ARCHIVE_OPTS: &[ModeledOpt] = &[
     bb('l', "list"),
     bb('v', "verbose"),
     lb("worktree-attributes"),
-    lv("format", Tx),
     lv("prefix", Tx),
     bv('o', "output", WrP),
     lv("add-file", RdP),

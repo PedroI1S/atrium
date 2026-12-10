@@ -1940,17 +1940,18 @@ fn is_dir_or_unknown(
     }
 }
 
-/// M1 gate round 3, Neon finding 2: the paths `cp`, `install` and `ln -s`
+/// M1 gate round 3, Neon finding 2: the paths `cp`, `install` and `ln`
 /// name from their operands, not as written.
 ///
-/// - `cp`/`install` into a folder (`-t`, more than two operands, a last
-///   operand that ends in `/` or is a folder, or can't be told) writes
-///   `<dest>/<basename(src)>` for each source: resolved as a Write, so a
-///   link there to a protected file or a device is a hit (`dev` reads the
-///   device through the destination word's resolutions). A glob, or a
-///   source without a name of its own, makes the unit
-///   `Unread(DerivedDestinations)`. `cp -r` is already that; `install -d`
-///   writes no file.
+/// - `cp`/`install`/`ln` (symbolic or hard) into a folder (`-t`, more than
+///   two operands, a last operand that ends in `/` or is a folder, or can't
+///   be told; for `ln` with one operand and no `-T`, the cwd: M1-62 round
+///   2, finding 2) writes `<dest>/<basename(src)>` for each source:
+///   resolved as a Write, so a link there to a protected file or a device
+///   is a hit (`dev` reads the device through the destination word's
+///   resolutions). A glob, or a source without a name of its own, makes the
+///   unit `Unread(DerivedDestinations)`. `cp -r` is already that;
+///   `install -d` writes no file.
 /// - `ln -s`'s relative targets are read against the link's folder (the
 ///   `-t` folder, the last operand when it is a folder, else its parent),
 ///   checked as `ReadWrite` (a link to a protected path is a hit, §5), next
@@ -1991,15 +1992,13 @@ fn derived_names(
         return Ok(());
     }
     ctx.budget.charge(read.seen.len() as u64 * 8 + 1)?;
-    match deriver {
-        NameDeriver::Copy
-            if read.has_any(&["-d", "--directory"]) && !base.eq_ignore_ascii_case(b"cp") =>
-        {
-            return Ok(());
-        }
-        NameDeriver::Link if !read.has_any(&["-s", "--symbolic"]) => return Ok(()),
-        _ => {}
+    if deriver == NameDeriver::Copy
+        && read.has_any(&["-d", "--directory"])
+        && !base.eq_ignore_ascii_case(b"cp")
+    {
+        return Ok(());
     }
+    let symbolic = read.has_any(&["-s", "--symbolic"]);
     let no_target = read.has_any(&["-T", "--no-target-directory"]);
     let no_follow = read.has_any(&["-n", "-h", "--no-dereference"]);
 
@@ -2032,11 +2031,15 @@ fn derived_names(
         }
     }
 
-    // the folders and the sources
-    let (dirs, sources): (Vec<Folder>, &[usize]) = if !targets.is_empty() {
-        (targets, &operands[..])
+    // the folders, the sources, and whether a name is made in the folder
+    let (dirs, sources, into): (Vec<Folder>, &[usize], bool) = if !targets.is_empty() {
+        (targets, &operands[..], true)
+    } else if deriver == NameDeriver::Link && operands.len() == 1 && !no_target {
+        // `ln t`, `ln -s t`: the link is `./basename(t)` in the cwd (M1-62
+        // round 2, finding 2), where a relative `t` is already read
+        ctx.budget.charge_alloc(1)?;
+        (vec![(b".".to_vec(), false)], &operands[..], true)
     } else if operands.len() < 2 {
-        // `ln -s t`: the link is in the cwd, where `t` is already read
         return Ok(());
     } else {
         let (last, rest) = operands.split_last().expect("two operands or more");
@@ -2053,20 +2056,25 @@ fn derived_names(
                 || glob
                 || is_dir_or_unknown(&raw, cwd, no_follow && deriver == NameDeriver::Link, ctx)?);
         match (into, deriver) {
-            (true, _) => (vec![(raw, glob)], rest),
-            // `cp a b`, `install a b`: `b` is the file written, read above
+            (true, _) => (vec![(raw, glob)], rest, true),
+            // `cp a b`, `install a b`, `ln a b`: `b` is the file written,
+            // read above
             (false, NameDeriver::Copy) => return Ok(()),
+            (false, NameDeriver::Link) if !symbolic => return Ok(()),
             (false, NameDeriver::Link) => {
                 let parent = dir_name(&raw).to_vec();
                 ctx.budget.charge_alloc(parent.len())?;
-                (vec![(parent, glob)], rest)
+                (vec![(parent, glob)], rest, false)
             }
         }
     };
 
     // Each name is the source word's target (a whole word, whose resolutions
     // `dev` reads by position: `cp -tdir src` has its folder inside a flag
-    // word), written for `cp`, linked to for `ln -s`.
+    // word). Into a folder, `cp`, `install` and `ln` (symbolic or hard)
+    // write `<folder>/<basename(source)>` (M1-62 round 2, finding 2: GNU
+    // `ln` names the link after its target); `ln -s` also links to a
+    // relative target read against the link's folder.
     let mut unread = false;
     for (dir, dir_glob) in &dirs {
         for &s in sources {
@@ -2077,60 +2085,33 @@ fn derived_names(
                 unread = true;
                 continue;
             }
-            let (path, access) = match deriver {
-                NameDeriver::Copy => {
-                    let Some(name) = base_name(sb) else {
-                        unread = true;
-                        continue;
-                    };
-                    (joined(dir, name, ctx.budget)?, AccessMode::Write)
-                }
-                NameDeriver::Link => {
-                    // an absolute target (or `~/…`) reads the same anywhere
-                    if sb.starts_with(b"/") || sw.starts_with_unquoted_tilde() {
-                        continue;
-                    }
-                    (joined(dir, sb, ctx.budget)?, AccessMode::ReadWrite)
-                }
-            };
-            if ctx.out.targets.len() >= limits::MAX_PATHS {
-                push_charged(
-                    &mut ctx.out.outcomes,
-                    PartResult {
-                        part: PartId::WholeCall,
-                        outcome: PartOutcome::TooLarge(Cap::Paths),
-                    },
-                    ctx.budget,
-                )?;
-                ctx.stopped_too_large = true;
-                return Ok(());
+            let mut names: Vec<(Vec<u8>, AccessMode)> = Vec::new();
+            if into {
+                let Some(name) = base_name(sb) else {
+                    unread = true;
+                    continue;
+                };
+                ctx.budget
+                    .charge_alloc(std::mem::size_of::<(Vec<u8>, AccessMode)>() * 2)?;
+                names.push((joined(dir, name, ctx.budget)?, AccessMode::Write));
             }
-            let origin = TargetOrigin::Operand {
-                unit: unit.index,
-                argv_index: s,
-            };
-            let mut target = resolve_literal_impl(
-                &path,
-                cwd,
-                &ctx.protected.home,
-                origin,
-                access,
-                ctx.resolver,
-                ctx.caps,
-                ctx.budget,
-            )?;
-            target.written = lexical_spelling(&path, cwd_written, &ctx.protected.home, ctx.budget)?;
-            record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
-            push_checked(
-                &target,
-                ctx.protected,
-                ctx.resolver,
-                ctx.caps,
-                ctx.budget,
-                ctx.aliases,
-                &mut ctx.out.outcomes,
-            )?;
-            push_charged(&mut ctx.out.targets, target, ctx.budget)?;
+            // an absolute target (or `~/…`) reads the same anywhere, and at
+            // the cwd a relative one is already read as written
+            if deriver == NameDeriver::Link
+                && symbolic
+                && !sb.starts_with(b"/")
+                && !sw.starts_with_unquoted_tilde()
+                && dir.as_slice() != b"."
+            {
+                ctx.budget
+                    .charge_alloc(std::mem::size_of::<(Vec<u8>, AccessMode)>() * 2)?;
+                names.push((joined(dir, sb, ctx.budget)?, AccessMode::ReadWrite));
+            }
+            for (path, access) in names {
+                if !push_derived_name(unit, s, &path, access, cwd, cwd_written, ctx)? {
+                    return Ok(());
+                }
+            }
         }
     }
     if unread {
@@ -2152,6 +2133,58 @@ fn derived_names(
         )?;
     }
     Ok(())
+}
+
+/// Resolves and checks one name [`derived_names`] derived for source word
+/// `s`; `false` once the call is too large (the caller stops).
+fn push_derived_name(
+    unit: &CommandUnit,
+    s: usize,
+    path: &[u8],
+    access: AccessMode,
+    cwd: &[u8],
+    cwd_written: &[u8],
+    ctx: &mut ExecCtx<'_>,
+) -> Result<bool, Exhausted> {
+    if ctx.out.targets.len() >= limits::MAX_PATHS {
+        push_charged(
+            &mut ctx.out.outcomes,
+            PartResult {
+                part: PartId::WholeCall,
+                outcome: PartOutcome::TooLarge(Cap::Paths),
+            },
+            ctx.budget,
+        )?;
+        ctx.stopped_too_large = true;
+        return Ok(false);
+    }
+    let origin = TargetOrigin::Operand {
+        unit: unit.index,
+        argv_index: s,
+    };
+    let mut target = resolve_literal_impl(
+        path,
+        cwd,
+        &ctx.protected.home,
+        origin,
+        access,
+        ctx.resolver,
+        ctx.caps,
+        ctx.budget,
+    )?;
+    target.written = lexical_spelling(path, cwd_written, &ctx.protected.home, ctx.budget)?;
+    record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
+    push_checked(
+        &target,
+        ctx.protected,
+        ctx.resolver,
+        ctx.caps,
+        ctx.budget,
+        ctx.aliases,
+        &mut ctx.out.outcomes,
+    )?;
+    push_charged(&mut ctx.out.targets, target, ctx.budget)?;
+    Ok(true)
 }
 
 /// D-205's closed list (folded, CR-19): within the model, the cwd becomes

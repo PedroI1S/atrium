@@ -1059,8 +1059,9 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
 /// The most operands [`derived_words`] pairs (each with each later one).
 const DERIVED_OPERANDS_MAX: usize = 32;
 
-/// M1 gate round 3, Neon finding 2: the paths `cp`/`install` write into a
-/// folder (`<dest>/<basename(src)>`) and the targets of `ln -s` read
+/// M1 gate round 3, Neon finding 2: the paths `cp`/`install`/`ln` write
+/// into a folder (`<dest>/<basename(src)>`; for `ln` with one operand, the
+/// cwd: M1-62 round 2, finding 2) and the targets of `ln -s` read
 /// against the link's folder, as P2 reads them (`v4::paths::command`'s
 /// `derived_names`), from `dev`'s words, so a line P1 doesn't read in full
 /// (`for …; do ln -s ../../.ssh/authorized_keys a/b/x; done`, a `$X`
@@ -1088,11 +1089,10 @@ fn derived_words(eff: &[String], m: &mut ComputeBudget) -> Vec<String> {
     if read.unknown.is_some() || read.unsupported.is_some() || spent(m, read.seen.len() * 8 + 1) {
         return out;
     }
-    if (link && !read.has_any(&["-s", "--symbolic"]))
-        || (&*b == "install" && read.has_any(&["-d", "--directory"]))
-    {
+    if &*b == "install" && read.has_any(&["-d", "--directory"]) {
         return out;
     }
+    let symbolic = link && read.has_any(&["-s", "--symbolic"]);
     let no_target = read.has_any(&["-T", "--no-target-directory"]);
     let mut operands: Vec<&str> = Vec::new();
     let mut dirs: Vec<&str> = Vec::new();
@@ -1110,13 +1110,16 @@ fn derived_words(eff: &[String], m: &mut ComputeBudget) -> Vec<String> {
         }
     }
     operands.truncate(DERIVED_OPERANDS_MAX);
-    // (folder, source) pairs
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    // (folder, source, whole source): into a folder `cp`, `install` and
+    // `ln` (symbolic or hard; M1-62 round 2, finding 2) write
+    // `<folder>/<basename(source)>`; `ln -s` also links to a relative
+    // source read against the link's folder (the whole source)
+    let mut pairs: Vec<(&str, &str, bool)> = Vec::new();
     let n = operands.len();
-    if spent(m, n * (n + dirs.len()) + 1)
+    if spent(m, n * (n + dirs.len()) * 2 + 2)
         || spent_alloc(
             m,
-            (n * (n + dirs.len()) + 1) * 2 * std::mem::size_of::<(&str, &str)>(),
+            (n * (n + dirs.len()) * 2 + 2) * std::mem::size_of::<(&str, &str, bool)>(),
         )
     {
         return out;
@@ -1124,27 +1127,36 @@ fn derived_words(eff: &[String], m: &mut ComputeBudget) -> Vec<String> {
     if !dirs.is_empty() {
         for d in &dirs {
             for s in &operands {
-                pairs.push((d, s));
+                pairs.push((d, s, false));
+                if symbolic {
+                    pairs.push((d, s, true));
+                }
             }
         }
+    } else if link && n == 1 && !no_target {
+        // `ln t`: the link is `./basename(t)`
+        pairs.push((".", operands[0], false));
     } else {
         for (k, s) in operands.iter().enumerate() {
             for d in &operands[k + 1..] {
                 if !no_target {
-                    pairs.push((d, s));
+                    pairs.push((d, s, false));
+                    if symbolic {
+                        pairs.push((d, s, true));
+                    }
                 }
-                if link {
-                    pairs.push((dir_of(d), s));
+                if symbolic {
+                    pairs.push((dir_of(d), s, true));
                 }
             }
         }
     }
-    for (d, s) in pairs {
+    for (d, s, whole) in pairs {
         if d.is_empty() || spent(m, d.len() + s.len() + 2) || spent_alloc(m, d.len() + s.len() + 2)
         {
             continue;
         }
-        let tail = if link {
+        let tail = if whole {
             // an absolute target reads the same anywhere
             if s.starts_with('/') || s.starts_with('~') || s.is_empty() {
                 continue;
