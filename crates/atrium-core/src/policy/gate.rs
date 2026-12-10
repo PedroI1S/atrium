@@ -123,6 +123,43 @@ pub fn fs_resolve(word: &str, cwd: &Path, home: &Path) -> PathBuf {
     resolve_fs(&abs, 0)
 }
 
+/// An absolute `path` resolved exactly as the gate resolves the target of a
+/// write (the rev 4 resolver: links followed, dangling ones expanded, `..`
+/// applied, the missing rest appended), for the folders that are protected
+/// whole by prefix (D-234, CR-26): a write that resolves inside one then
+/// can't spell it differently. `None` when the resolver can't establish it
+/// (an error, a link chain too deep, a budget): the caller fails closed.
+pub fn resolve_protected_prefix(path: &Path) -> Option<PathBuf> {
+    let raw = path_to_bytes(path);
+    let mut caps = FsCaps::with_default_limits();
+    let mut budget = ComputeBudget::with_default_limits();
+    let target = v4::paths::resolve_literal(
+        &raw,
+        b"/",
+        b"/",
+        super::model::TargetOrigin::SubjectPath { path_index: 0 },
+        super::model::AccessMode::Write,
+        &v4::paths::FsResolver::new(),
+        &mut caps,
+        &mut budget,
+    )
+    .ok()?;
+    match target.resolution {
+        super::model::TargetResolution::Resolved { canonical, .. } => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                Some(PathBuf::from(OsString::from_vec(canonical)))
+            }
+            #[cfg(not(unix))]
+            {
+                String::from_utf8(canonical).ok().map(PathBuf::from)
+            }
+        }
+        super::model::TargetResolution::Unread(_) => None,
+    }
+}
+
 fn resolve_fs(p: &Path, hops: u8) -> PathBuf {
     let mut head = p.to_path_buf();
     let mut tail: Vec<OsString> = vec![];

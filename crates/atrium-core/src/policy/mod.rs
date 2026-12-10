@@ -24,7 +24,7 @@ mod model;
 mod tools;
 mod v4;
 
-pub use gate::{RulesSource, SessionGateConfig, StoreRules, fs_resolve};
+pub use gate::{RulesSource, SessionGateConfig, StoreRules, fs_resolve, resolve_protected_prefix};
 
 /// Validates a rule matcher (and optional `path_scope`) against policy rev 4
 /// §7's code-runner pinning and glob syntax rules (contract §7, §11 items 4–5,

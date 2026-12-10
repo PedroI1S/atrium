@@ -735,43 +735,21 @@ pub struct Daemon {
 /// written: the spelling the session gate resolves a not-yet-created target
 /// to (contract §9, "deepest existing ancestor canonicalized"). A path with
 /// no readable ancestor stays as given.
-///
-/// A missing rest is applied lexically, `..` included (a `..` removes the
-/// name before it, as the gate's resolver does), so `/base/new/../units`
-/// with `/base/new` missing is `/base/units`, the spelling a write resolves
-/// to once the folders exist. On the part that exists links are followed.
 fn resolved(path: &Path) -> PathBuf {
-    use std::path::Component;
     if let Ok(found) = std::fs::canonicalize(path) {
         return found;
     }
-    if !path.is_absolute() {
-        return path.to_path_buf();
-    }
-    let mut existing = PathBuf::from("/");
-    let mut missing: Vec<&OsStr> = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                if missing.pop().is_none() {
-                    existing.pop();
-                }
-            }
-            Component::Normal(name) => {
-                if missing.is_empty() {
-                    let next = existing.join(name);
-                    if std::fs::symlink_metadata(&next).is_ok() {
-                        existing = std::fs::canonicalize(&next).unwrap_or(next);
-                        continue;
-                    }
-                }
-                missing.push(name);
-            }
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let (Some(parent), Some(name)) = (current.parent(), current.file_name()) {
+        missing.push(name);
+        if let Ok(mut found) = std::fs::canonicalize(parent) {
+            found.extend(missing.iter().rev());
+            return found;
         }
+        current = parent;
     }
-    existing.extend(missing);
-    existing
+    path.to_path_buf()
 }
 
 /// What the daemon's app is (D-050, contract §9): the whole `X.app` when the
@@ -889,9 +867,9 @@ fn systemd_user_paths(
     xdg_data_home: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
     extra_unit_dirs: &[PathBuf],
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, bool) {
     if !cfg!(target_os = "linux") {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let absolute = |value: Option<&OsStr>| {
         value
@@ -928,12 +906,21 @@ fn systemd_user_paths(
     // differ from the daemon's: every entry, writable or not (D-234).
     unit_dirs.extend(extra_unit_dirs.iter().cloned());
     // Each is protected whole, by resolved path prefix, and never listed.
+    // Resolved by the gate's own resolver, so a write and its prefix can't
+    // disagree; one it can't establish stays as written and fails closed.
     let mut seen = HashSet::new();
-    unit_dirs
+    let mut unresolved = false;
+    let found = unit_dirs
         .iter()
-        .map(|dir| resolved(dir))
+        .map(|dir| {
+            atrium_core::policy::resolve_protected_prefix(dir).unwrap_or_else(|| {
+                unresolved = true;
+                dir.clone()
+            })
+        })
         .filter(|dir| seen.insert(dir.clone()))
-        .collect()
+        .collect();
+    (found, unresolved)
 }
 
 /// The unit folders to protect beyond the fixed ones: every absolute path
@@ -1080,13 +1067,15 @@ impl Daemon {
             daemon_executable.as_deref(),
             options.xdg_config_home.as_deref(),
         );
-        let protected_prefixes = systemd_user_paths(
+        let (protected_prefixes, unresolved) = systemd_user_paths(
             &home,
             options.xdg_config_home.as_deref(),
             options.xdg_data_home.as_deref(),
             options.xdg_runtime_dir.as_deref(),
             &extra_unit_dirs,
         );
+        // A folder the gate's resolver couldn't establish fails closed too.
+        unit_discovery_failed |= unresolved;
 
         let adapters = options
             .adapters
@@ -1521,7 +1510,8 @@ mod tests {
         let extra: Vec<PathBuf> = std::iter::once(PathBuf::from("/usr/lib/systemd/user"))
             .chain((0..1500).map(|k| folder.path().join(format!("u{k}/systemd/user"))))
             .collect();
-        let found = systemd_user_paths(&home, None, None, None, &extra);
+        let (found, unresolved) = systemd_user_paths(&home, None, None, None, &extra);
+        assert!(!unresolved);
         for want in [
             home.join(".config/systemd/user"),
             home.join(".config/systemd/user.control"),

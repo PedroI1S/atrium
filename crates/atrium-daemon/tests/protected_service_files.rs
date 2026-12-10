@@ -842,12 +842,13 @@ async fn a_unit_folder_with_dot_dot_that_is_missing_at_startup_is_protected() {
 /// M1 gate round 3, finding 8: the user manager's system unit folders
 /// (root-owned `/usr/lib/systemd/user`, `/etc/systemd/user`, `/nix/store`)
 /// are protected whole by path prefix and never listed (D-234), so they can't
-/// make every write in every thread an unreadable gap. Here a folder the user
-/// can't even enter (`0000`, as a `0700 root` one is for the user) stands in
-/// for a root-owned one.
+/// make every write in every thread an unreadable gap. Here a read-only
+/// folder (`0555`, as a root-owned one is for the user) stands in for one,
+/// with a `0000` one inside whose own folders can't be resolved: that one
+/// can't be established, so it fails closed (below).
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn unreadable_system_unit_folders_do_not_break_ordinary_writes() {
+async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
     use std::os::unix::fs::PermissionsExt;
     for preset in [Preset::FullAccess, Preset::Home] {
         let mut rig = Rig::in_folder(common::folder());
@@ -857,7 +858,7 @@ async fn unreadable_system_unit_folders_do_not_break_ordinary_writes() {
         let root = rig.folder.path().join("sys");
         let locked = root.join("locked");
         std::fs::create_dir_all(locked.join("systemd/user")).expect("locked");
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("mode");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("mode");
         let answer = format!(
             "{0}/locked/systemd/user\n{0}/missing-in-locked/systemd/user\n",
             root.display()
@@ -893,6 +894,31 @@ async fn unreadable_system_unit_folders_do_not_break_ordinary_writes() {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
         rig.stop(true).await;
     }
+}
+
+/// M1-64 round 4: a unit folder the gate's resolver can't establish (here
+/// behind a `0000` folder) isn't silently left out: it fails closed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_unit_folder_that_cannot_be_resolved_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let locked = rig.folder.path().join("locked");
+    std::fs::create_dir_all(locked.join("systemd/user")).expect("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("mode");
+    let answer = format!("{}/systemd/user\n", locked.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    assert_write_gap(&script, &home).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    rig.stop(true).await;
 }
 
 /// The same with a unit folder holding 17 000 entries (more than the gate's
@@ -1082,6 +1108,123 @@ async fn a_unit_folder_under_a_huge_ancestor_does_not_break_ordinary_writes() {
         ] {
             let path = text(&root.join(rel));
             assert_self_denied(&script, &writes(&path, &path), rel).await;
+        }
+        rig.stop(true).await;
+    }
+}
+
+/// M1-64 round 4, finding 2: the stored prefix is what the gate's own
+/// resolver makes of the reported path, so a write resolved later matches,
+/// whatever links and `..` the path had. Folders are created after startup.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prefixes_through_dangling_links_match_writes_resolved_later() {
+    let mut rig = Rig::in_folder(common::folder());
+    let root = rig.folder.path().to_owned();
+    let (base, other) = (root.join("base"), root.join("other"));
+    std::fs::create_dir_all(&base).expect("base");
+    std::fs::create_dir_all(&other).expect("other");
+    // `base/link` dangles to `other/missing`; `base/link2` to `other/missing2`.
+    std::os::unix::fs::symlink(other.join("missing"), base.join("link")).expect("link");
+    std::os::unix::fs::symlink(other.join("missing2"), base.join("link2")).expect("link2");
+    // A link that works, to a folder whose `units` is missing.
+    std::fs::create_dir_all(other.join("real")).expect("real");
+    std::os::unix::fs::symlink(other.join("real"), base.join("good")).expect("good");
+    let answer = format!(
+        "{0}/link/units\n{0}/link2/../units2\n{0}/good/units3\n",
+        base.display()
+    );
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    // Created later.
+    std::fs::create_dir_all(other.join("missing/units")).expect("units");
+    std::fs::create_dir_all(other.join("missing2")).expect("missing2");
+    std::fs::create_dir_all(other.join("units2")).expect("units2");
+    std::fs::create_dir_all(other.join("real/units3")).expect("units3");
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for rel in [
+        // direct, through the link, and `..` after the link
+        "other/missing/units/atriumd.service",
+        "base/link/units/atriumd.service",
+        "other/units2/atriumd.service",
+        "other/real/units3/atriumd.service",
+        "base/good/units3/atriumd.service",
+    ] {
+        let path = text(&root.join(rel));
+        assert_self_denied(&script, &writes(&path, &path), rel).await;
+    }
+    rig.stop(true).await;
+}
+
+/// A manager runtime folder present: the fake `systemctl` is asked with the
+/// chosen endpoint and its answer protects a manager-only folder; when it
+/// fails, every non-Read target is a non-rememberable Ask. Absent, there is
+/// no manager and no gap (round 4, finding 1).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_manager_endpoint_is_chosen_and_a_failing_present_manager_is_a_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    let uid = rustix::process::geteuid().as_raw();
+    for case in ["answers", "fails", "absent"] {
+        let mut rig = Rig::in_folder(common::folder());
+        let home = rig.home.clone();
+        std::fs::create_dir_all(home.join("proj")).expect("proj");
+        std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+        let root = rig.folder.path().to_owned();
+        let run_root = root.join("run-user");
+        std::fs::create_dir_all(run_root.join(uid.to_string())).expect("run");
+        if case != "absent" {
+            std::fs::create_dir_all(run_root.join(uid.to_string()).join("systemd"))
+                .expect("manager folder");
+        }
+        let manager_only = root.join("manager-only/systemd/user");
+        let body = if case == "fails" {
+            "#!/bin/sh\nexit 1\n".to_owned()
+        } else {
+            // Answers only when asked at the chosen endpoint.
+            format!(
+                "#!/bin/sh\nif [ \"$DBUS_SESSION_BUS_ADDRESS\" = \"unix:path={}/bus\" ]; then echo {}; else exit 1; fi\n",
+                run_root.join(uid.to_string()).display(),
+                manager_only.display()
+            )
+        };
+        let fake = root.join("systemctl");
+        std::fs::write(&fake, body).expect("script");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        rig.boot(|options| {
+            options.unit_paths_runner = Some(std::sync::Arc::new(move || {
+                loop {
+                    match atrium_host::lifecycle::query_user_manager(
+                        &run_root,
+                        uid,
+                        Some(&fake),
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        other => break other,
+                    }
+                }
+            }));
+        })
+        .await;
+        let script = session(&mut rig, Preset::FullAccess).await;
+        match case {
+            "answers" => {
+                let path = text(&manager_only.join("atriumd.service"));
+                assert_self_denied(&script, &writes(&path, &path), case).await;
+                let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+                assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+            }
+            "fails" => assert_write_gap(&script, &home).await,
+            _ => {
+                let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+                assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+            }
         }
         rig.stop(true).await;
     }
