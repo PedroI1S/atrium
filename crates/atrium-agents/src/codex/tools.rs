@@ -211,6 +211,14 @@ pub fn file_change_paths(v: &Value) -> Vec<String> {
     paths
 }
 
+/// `word` as one POSIX shell word: single-quoted, each `'` as `'"'"'` (a
+/// double-quoted apostrophe between single-quoted parts), the form the
+/// policy's lexer accepts; `'\''` is valid POSIX but its unquoted escape is
+/// Unread there.
+fn posix_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\"'\"'"))
+}
+
 /// Extracts the command line string from a `commandExecution` item or approval payload.
 pub fn extract_command_line(v: &Value) -> Option<String> {
     for val in [v.get("command"), v.pointer("/item/command")]
@@ -223,10 +231,14 @@ pub fn extract_command_line(v: &Value) -> Option<String> {
             return Some(s.to_owned());
         }
         if let Some(arr) = val.as_array() {
-            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-            if !joined.is_empty() {
-                return Some(joined.join(" "));
-            }
+            // Fails closed: an empty array or any non-string element is no
+            // command line (the subject is `Unknown`), and every element is
+            // POSIX single-quoted so it stays one word when the line is split.
+            let words: Option<Vec<String>> = arr
+                .iter()
+                .map(|word| word.as_str().map(posix_quote))
+                .collect();
+            return words.filter(|words| !words.is_empty()).map(|w| w.join(" "));
         }
     }
     None
@@ -404,6 +416,57 @@ fn str_field(v: &Value, pointers: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// M1 gate round 3, finding 9: an array `command` is POSIX-quoted per
+    /// element, so a space or a quote inside one element stays one word.
+    #[test]
+    fn an_array_command_is_single_quoted_per_element() {
+        let subject =
+            |command: Value| tool_subject("commandExecution", &command_payload(command), "/w");
+        fn command_payload(command: Value) -> Value {
+            json!({ "command": command, "cwd": "/work" })
+        }
+        assert_eq!(
+            subject(json!([
+                "cat",
+                "/home/u/Library/Application Support/Atrium/atrium.db"
+            ])),
+            ToolSubject::Command {
+                line: "'cat' '/home/u/Library/Application Support/Atrium/atrium.db'".into(),
+                cwd: Some("/work".into()),
+            }
+        );
+        assert_eq!(
+            subject(json!(["echo", "it's", ""])),
+            ToolSubject::Command {
+                line: "'echo' 'it'\"'\"'s' ''".into(),
+                cwd: Some("/work".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_or_non_string_array_command_is_unknown() {
+        for command in [
+            json!([]),
+            json!(["cat", 1]),
+            json!(["cat", null, "x"]),
+            json!([["cat"]]),
+            json!([{"a": "b"}]),
+        ] {
+            for payload in [
+                json!({ "command": command }),
+                json!({ "item": { "command": command } }),
+            ] {
+                assert_eq!(extract_command_line(&payload), None, "{payload}");
+                assert_eq!(
+                    tool_subject("commandExecution", &payload, "/w"),
+                    ToolSubject::Unknown,
+                    "{payload}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn command_execution_with_read_action_is_always_execute_command() {

@@ -108,6 +108,7 @@ impl PolicyEngine for DefaultPolicy {
             store_identities: Vec::new(),
             ssh_linked_dirs: Vec::new(),
             folds: FoldRules::REV4,
+            atrium_prefix_count: 0,
         };
         v4::evaluate::evaluate_call(input, rules, &protected, &VirtualResolver).verdict
     }

@@ -296,24 +296,28 @@ impl Inner {
         preset: Preset,
         provider: Provider,
     ) -> Arc<dyn atrium_agents::ToolGate> {
-        Arc::new(SessionGate::new(
-            SessionGateConfig {
-                thread: thread.clone(),
-                incarnation,
-                cwd: self.home.clone(),
-                home: self.home.clone(),
-                atrium_data_paths: self.data_paths.clone(),
-                atrium_protected_paths: self.protected_paths.clone(),
-                preset,
-                provider,
-                // M2S1-07a: set for workspace threads (S1).
-                folder: None,
-                git_dirs: Vec::new(),
-                workspace_id: None,
-            },
-            self.ledger.clone(),
-            Arc::new(StoreRules(self.store.clone())),
-        ))
+        Arc::new(
+            SessionGate::new(
+                SessionGateConfig {
+                    thread: thread.clone(),
+                    incarnation,
+                    cwd: self.home.clone(),
+                    home: self.home.clone(),
+                    atrium_data_paths: self.data_paths.clone(),
+                    atrium_protected_paths: self.protected_paths.clone(),
+                    preset,
+                    provider,
+                    // M2S1-07a: set for workspace threads (S1).
+                    folder: None,
+                    git_dirs: Vec::new(),
+                    workspace_id: None,
+                },
+                self.ledger.clone(),
+                Arc::new(StoreRules(self.store.clone())),
+            )
+            .with_protected_prefixes(self.protected_prefixes.clone())
+            .with_protected_prefixes_incomplete(self.unit_discovery_failed),
+        )
     }
 
     fn session_config(

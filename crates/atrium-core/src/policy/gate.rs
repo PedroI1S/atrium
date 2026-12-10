@@ -123,6 +123,151 @@ pub fn fs_resolve(word: &str, cwd: &Path, home: &Path) -> PathBuf {
     resolve_fs(&abs, 0)
 }
 
+/// An absolute `path` resolved exactly as the gate resolves the target of a
+/// write (the rev 4 resolver: links followed, dangling ones expanded, `..`
+/// applied, the missing rest appended), for the folders that are protected
+/// whole by prefix (D-234, CR-26): a write that resolves inside one then
+/// can't spell it differently. `None` when the resolver can't establish it
+/// (an error, a link chain too deep, a budget): the caller fails closed.
+pub fn resolve_protected_prefix(path: &Path) -> Option<PathBuf> {
+    let raw = path_to_bytes(path);
+    let mut caps = FsCaps::with_default_limits();
+    let mut budget = ComputeBudget::with_default_limits();
+    let target = v4::paths::resolve_literal(
+        &raw,
+        b"/",
+        b"/",
+        super::model::TargetOrigin::SubjectPath { path_index: 0 },
+        super::model::AccessMode::Write,
+        &v4::paths::FsResolver::new(),
+        &mut caps,
+        &mut budget,
+    )
+    .ok()?;
+    match target.resolution {
+        super::model::TargetResolution::Resolved { canonical, .. } => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                Some(PathBuf::from(OsString::from_vec(canonical)))
+            }
+            #[cfg(not(unix))]
+            {
+                String::from_utf8(canonical).ok().map(PathBuf::from)
+            }
+        }
+        super::model::TargetResolution::Unread(_) => None,
+    }
+}
+
+/// The first folder on the way to an absolute `path` that denies the user
+/// the search permission (`EACCES`), found component by component with the
+/// gate's resolver primitives (`lstat`, `readlink`), following symlink
+/// targets (a link's target is walked from where the link is, or from `/`).
+/// For a unit folder [`resolve_protected_prefix`] couldn't establish: that
+/// folder is protected too, so a gated chmod, rename or write on it is
+/// refused (D-237). `None` when no such folder is found (a loop, too deep a
+/// chain, a missing component, another error): the caller fails closed.
+pub fn find_traversal_blocker(path: &Path) -> Option<PathBuf> {
+    walk_unit_path(path).0
+}
+
+/// Every symbolic link met while walking an absolute `path` (D-238), each at
+/// its real location, from the same walk as [`find_traversal_blocker`]: an
+/// ancestor link, and each link in a link's target chain. The walk stops
+/// where it can't go on (a folder denying the search, a missing component, a
+/// loop), keeping the links found so far. A gated `rm`, `mv`, `ln -sf` or
+/// write on one could redirect the unit folder, so each is protected as an
+/// exact `atrium-self` path.
+pub fn unit_path_links(path: &Path) -> Vec<PathBuf> {
+    walk_unit_path(path).1
+}
+
+/// The first component of an absolute `path` that doesn't exist (D-239), at
+/// its real location (links met on the way followed). A gated `mkdir`,
+/// `ln -s` or write that creates it could make it a link elsewhere and
+/// redirect the unit folder, so it is protected as an `atrium-self` path.
+/// `None` when every component exists, or the walk stopped earlier.
+pub fn first_missing_component(path: &Path) -> Option<PathBuf> {
+    walk_unit_path(path).2
+}
+
+/// (blocking folder, links met, first missing component) of a walk.
+type UnitWalk = (Option<PathBuf>, Vec<PathBuf>, Option<PathBuf>);
+
+fn walk_unit_path(path: &Path) -> UnitWalk {
+    use super::model::{FileType, FsIoError, ResolveError};
+    use std::collections::VecDeque;
+    use v4::paths::{FsResolver, PathResolver};
+    let resolver = FsResolver::new();
+    let mut caps = FsCaps::with_default_limits();
+    let mut budget = ComputeBudget::with_default_limits();
+    let split = |bytes: &[u8]| -> VecDeque<Vec<u8>> {
+        bytes
+            .split(|&b| b == b'/')
+            .filter(|s| !s.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let mut queue = split(&path_to_bytes(path));
+    let mut current: Vec<u8> = b"/".to_vec();
+    let mut hops = 0u8;
+    let to_path = |bytes: Vec<u8>| -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(OsString::from_vec(bytes))
+        }
+        #[cfg(not(unix))]
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let mut links: Vec<PathBuf> = Vec::new();
+    while let Some(segment) = queue.pop_front() {
+        if segment == b"." {
+            continue;
+        }
+        if segment == b".." {
+            while current.len() > 1 && current.last() != Some(&b'/') {
+                current.pop();
+            }
+            if current.len() > 1 {
+                current.pop();
+            }
+            continue;
+        }
+        let mut next = current.clone();
+        if next.last() != Some(&b'/') {
+            next.push(b'/');
+        }
+        next.extend_from_slice(&segment);
+        match resolver.lstat(&next, &mut caps, &mut budget) {
+            Ok(meta) if meta.file_type == FileType::Symlink => {
+                links.push(to_path(next.clone()));
+                hops += 1;
+                if hops > MAX_HOPS {
+                    return (None, links, None);
+                }
+                let Ok(target) = resolver.read_link(&next, &mut caps, &mut budget) else {
+                    return (None, links, None);
+                };
+                if target.first() == Some(&b'/') {
+                    current = b"/".to_vec();
+                }
+                let mut rest = split(&target);
+                rest.extend(queue);
+                queue = rest;
+            }
+            Ok(_) => current = next,
+            Err(ResolveError::Io(FsIoError::PermissionDenied)) => {
+                return (Some(to_path(current)), links, None);
+            }
+            Err(ResolveError::NotFound) => return (None, links, Some(to_path(next))),
+            Err(_) => return (None, links, None),
+        }
+    }
+    (None, links, None)
+}
+
 fn resolve_fs(p: &Path, hops: u8) -> PathBuf {
     let mut head = p.to_path_buf();
     let mut tail: Vec<OsString> = vec![];
@@ -219,6 +364,8 @@ fn evaluate_sync(
     rules: &[Rule],
     preset: Preset,
     budget_limits: Option<(u64, usize)>,
+    protected_prefixes: &[PathBuf],
+    prefixes_incomplete: bool,
 ) -> Result<Evaluated, String> {
     if precheck_too_large(check) {
         return Ok(Evaluated {
@@ -272,7 +419,14 @@ fn evaluate_sync(
         .map(|p| path_to_bytes(p))
         .collect();
 
-    let protected = match v4::paths::sensitive::build_protected_set(
+    // D-234: folders protected whole by resolved prefix. They join the
+    // protected names after the set is built, so the builder never lists them
+    // or their ancestors: no identity, no gap, only the name match.
+    let prefix_bytes: Vec<Vec<u8>> = protected_prefixes
+        .iter()
+        .map(|p| path_to_bytes(p))
+        .collect();
+    let mut protected = match v4::paths::sensitive::build_protected_set(
         &home_bytes,
         &cwd_bytes,
         data_bytes.clone(),
@@ -295,8 +449,9 @@ fn evaluate_sync(
                 home: home_bytes,
                 cwd: cwd_bytes,
                 atrium_data_paths: data_bytes,
-                atrium_protected_paths: prot_bytes,
+                atrium_protected_paths: prot_bytes.into_iter().chain(prefix_bytes).collect(),
                 folds: FoldRules::REV4,
+                atrium_prefix_count: protected_prefixes.len(),
                 ..ProtectedSet::default()
             };
             let eval = v4::evaluate::evaluate_call_exhausted(
@@ -315,6 +470,19 @@ fn evaluate_sync(
         }
     };
 
+    if prefixes_incomplete {
+        // The folders couldn't all be found (D-234, M1-64 round 3): any
+        // write could be into one, so every non-Read target is Unread.
+        protected.identity_gaps.push(super::model::IdentityGap {
+            reason: super::model::UnreadReason::UnresolvablePath {
+                path: b"systemd user unit folders".to_vec(),
+            },
+            scope: super::model::GapScope::AnyTarget,
+            write_only: true,
+        });
+    }
+    protected.atrium_prefix_count = prefix_bytes.len();
+    protected.atrium_protected_paths.extend(prefix_bytes);
     let eval =
         v4::evaluate::evaluate_call_with_budget(&input, rules, &protected, &resolver, &mut budget);
     let unread = v4::evaluate::unread_notice_for_outcome(&eval.outcome);
@@ -347,7 +515,29 @@ impl SessionGate {
             rules,
             opened: Mutex::new(HashMap::new()),
             budget_limits: None,
+            protected_prefixes: Vec::new(),
+            protected_prefixes_incomplete: false,
         }
+    }
+
+    /// D-234: protects each folder in `prefixes` whole, by resolved path
+    /// prefix: a write that resolves inside one is HardDeny `atrium-self`.
+    /// The folders are never listed, and neither are their ancestors, so a
+    /// missing, huge or unreadable one costs ordinary calls nothing. Paths are
+    /// absolute and resolved, and compared as written (case-sensitive).
+    #[must_use]
+    pub fn with_protected_prefixes(mut self, prefixes: Vec<PathBuf>) -> Self {
+        self.protected_prefixes = prefixes;
+        self
+    }
+
+    /// The prefixes are incomplete (the unit folders could not be discovered,
+    /// as opposed to there being none): every non-Read target is a
+    /// non-rememberable Ask.
+    #[must_use]
+    pub fn with_protected_prefixes_incomplete(mut self, incomplete: bool) -> Self {
+        self.protected_prefixes_incomplete = incomplete;
+        self
     }
 
     /// Test only (D-177 item 1): a gate whose calls run on a compute budget
@@ -392,9 +582,11 @@ impl SessionGate {
         let check = check.clone();
         let rules = rules.to_vec();
         let limits = self.budget_limits;
+        let prefixes = self.protected_prefixes.clone();
+        let incomplete = self.protected_prefixes_incomplete;
         tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                evaluate_sync(&cfg, &check, &rules, preset, limits)
+                evaluate_sync(&cfg, &check, &rules, preset, limits, &prefixes, incomplete)
             }))
             .map_err(|_| "internal error while checking".to_string())?
         })
