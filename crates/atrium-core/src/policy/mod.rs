@@ -25,8 +25,8 @@ mod tools;
 mod v4;
 
 pub use gate::{
-    RulesSource, SessionGateConfig, StoreRules, find_traversal_blocker, fs_resolve,
-    resolve_protected_prefix, unit_path_links,
+    RulesSource, SessionGateConfig, StoreRules, find_traversal_blocker, first_missing_component,
+    fs_resolve, resolve_protected_prefix, unit_path_links,
 };
 
 /// Validates a rule matcher (and optional `path_scope`) against policy rev 4

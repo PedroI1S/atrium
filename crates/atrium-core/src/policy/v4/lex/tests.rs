@@ -2744,7 +2744,10 @@ fn r8_exact_too_large_beats_exhaustion() {
             &line,
             0,
             None,
-            &mut ComputeBudget::new(31_347, 128 * 1024 * 1024)
+            // Still the exact edge (34,822 is not enough): it was 31,347
+            // before D-238 added 7 outside-model rows, and every word's
+            // table scan is charged per row.
+            &mut ComputeBudget::new(34_823, 128 * 1024 * 1024)
         ),
         Err(PartOutcome::TooLarge(Cap::Units))
     );

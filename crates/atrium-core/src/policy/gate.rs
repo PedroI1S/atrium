@@ -183,7 +183,19 @@ pub fn unit_path_links(path: &Path) -> Vec<PathBuf> {
     walk_unit_path(path).1
 }
 
-fn walk_unit_path(path: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+/// The first component of an absolute `path` that doesn't exist (D-239), at
+/// its real location (links met on the way followed). A gated `mkdir`,
+/// `ln -s` or write that creates it could make it a link elsewhere and
+/// redirect the unit folder, so it is protected as an `atrium-self` path.
+/// `None` when every component exists, or the walk stopped earlier.
+pub fn first_missing_component(path: &Path) -> Option<PathBuf> {
+    walk_unit_path(path).2
+}
+
+/// (blocking folder, links met, first missing component) of a walk.
+type UnitWalk = (Option<PathBuf>, Vec<PathBuf>, Option<PathBuf>);
+
+fn walk_unit_path(path: &Path) -> UnitWalk {
     use super::model::{FileType, FsIoError, ResolveError};
     use std::collections::VecDeque;
     use v4::paths::{FsResolver, PathResolver};
@@ -233,10 +245,10 @@ fn walk_unit_path(path: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
                 links.push(to_path(next.clone()));
                 hops += 1;
                 if hops > MAX_HOPS {
-                    return (None, links);
+                    return (None, links, None);
                 }
                 let Ok(target) = resolver.read_link(&next, &mut caps, &mut budget) else {
-                    return (None, links);
+                    return (None, links, None);
                 };
                 if target.first() == Some(&b'/') {
                     current = b"/".to_vec();
@@ -247,12 +259,13 @@ fn walk_unit_path(path: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
             }
             Ok(_) => current = next,
             Err(ResolveError::Io(FsIoError::PermissionDenied)) => {
-                return (Some(to_path(current)), links);
+                return (Some(to_path(current)), links, None);
             }
-            Err(_) => return (None, links),
+            Err(ResolveError::NotFound) => return (None, links, Some(to_path(next))),
+            Err(_) => return (None, links, None),
         }
     }
-    (None, links)
+    (None, links, None)
 }
 
 fn resolve_fs(p: &Path, hops: u8) -> PathBuf {

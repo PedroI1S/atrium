@@ -1062,6 +1062,137 @@ async fn every_link_on_a_resolved_unit_path_is_protected() {
     rig.stop(true).await;
 }
 
+/// M1-64 round 7 (D-239, Codex round 6 finding 1): the first missing
+/// component of a unit path is protected too, so an agent can't create it as
+/// a link elsewhere: `ln -s /alternate base/new`, `mkdir base/new` and a
+/// write are HardDeny. Ordinary writes stay Allow.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_first_missing_component_of_a_unit_path_cannot_be_created() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    let root = rig.folder.path().to_owned();
+    std::fs::create_dir_all(root.join("base")).expect("base");
+    std::fs::create_dir_all(root.join("alternate")).expect("alternate");
+    let answer = format!("{}/base/new/deeper/units\n", root.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    let new = text(&root.join("base/new"));
+    let alternate = text(&root.join("alternate"));
+    let checks = vec![
+        shell(&format!("ln -s {alternate} {new}")),
+        shell(&format!("ln -sfn {alternate} {new}")),
+        shell(&format!("mkdir {new}")),
+        shell(&format!("mkdir -p {new}/deeper/units")),
+        shell(&format!("mv x {new}")),
+        file_tool("Write", &new),
+    ];
+    assert_self_denied(&script, &checks, "the first missing component").await;
+    // A sibling in the same folder is an ordinary path.
+    let sibling = file_tool("Write", &text(&root.join("base/other.txt")));
+    assert_eq!(
+        script.config.gate.check(&sibling).await,
+        GateDecision::Allow
+    );
+    rig.stop(true).await;
+}
+
+/// M1-64 round 7 (D-239, finding 2): in a manager-only unit folder, links
+/// among `atriumd.service`, the entries of `atriumd.service.d/` and of
+/// `service.d/` are protected with their targets, as the default folders'
+/// are. A link to another service's unit is out of scope (Allow).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn atriumd_config_links_in_any_unit_folder_are_protected_with_their_targets() {
+    let mut rig = Rig::in_folder(common::folder());
+    let home = rig.home.clone();
+    std::fs::create_dir_all(home.join("proj")).expect("proj");
+    std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+    for name in [
+        "override.conf",
+        "other.conf",
+        "type.conf",
+        "main.service",
+        "x.service",
+    ] {
+        std::fs::write(home.join("proj").join(name), "x").expect("target");
+    }
+    let units = rig.folder.path().join("manager-only/units");
+    std::fs::create_dir_all(units.join("atriumd.service.d")).expect("drop-ins");
+    std::fs::create_dir_all(units.join("service.d")).expect("type drop-ins");
+    let link = |target: &str, at: PathBuf| {
+        std::os::unix::fs::symlink(home.join("proj").join(target), at).expect("link");
+    };
+    link(
+        "override.conf",
+        units.join("atriumd.service.d/override.conf"),
+    );
+    link("other.conf", units.join("atriumd.service.d/zz.conf"));
+    link("type.conf", units.join("service.d/type.conf"));
+    link("main.service", units.join("atriumd.service"));
+    link("x.service", units.join("x.service"));
+    let answer = format!("{}\n", units.display());
+    rig.boot(|options| {
+        options.unit_paths_runner =
+            Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+    })
+    .await;
+    let script = session(&mut rig, Preset::FullAccess).await;
+    for name in ["override.conf", "other.conf", "type.conf", "main.service"] {
+        let target = text(&home.join("proj").join(name));
+        assert_self_denied(&script, &writes(&target, &target), name).await;
+    }
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    // Another service's unit is outside the promise.
+    let x = file_tool("Write", &text(&home.join("proj/x.service")));
+    assert_eq!(script.config.gate.check(&x).await, GateDecision::Allow);
+    rig.stop(true).await;
+}
+
+/// The config entries that can't be read fail closed with the gap: an
+/// unreadable `service.d/`, and one with too many entries.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unreadable_or_oversized_config_folders_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    for oversized in [false, true] {
+        let mut rig = Rig::in_folder(common::folder());
+        let home = rig.home.clone();
+        std::fs::create_dir_all(home.join("proj")).expect("proj");
+        std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
+        let units = rig.folder.path().join("manager-only/units");
+        let dropins = units.join("service.d");
+        std::fs::create_dir_all(&dropins).expect("drop-ins");
+        if oversized {
+            for i in 0..1100 {
+                std::fs::write(dropins.join(format!("{i}.conf")), "").expect("entry");
+            }
+        } else {
+            std::fs::set_permissions(&dropins, std::fs::Permissions::from_mode(0o000))
+                .expect("mode");
+        }
+        let answer = format!("{}\n", units.display());
+        rig.boot(|options| {
+            options.unit_paths_runner =
+                Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
+        })
+        .await;
+        let script = session(&mut rig, Preset::FullAccess).await;
+        assert_write_gap(&script, &home).await;
+        std::fs::set_permissions(&dropins, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        rig.stop(true).await;
+    }
+}
+
 /// A blocker that can't be identified (a link loop) is the only unresolvable
 /// case that raises the gap.
 #[cfg(target_os = "linux")]

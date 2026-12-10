@@ -5830,8 +5830,10 @@ mod tests {
                 "duplicate OUTSIDE_MODEL name `{}`",
                 e.name
             );
+            // D-238: `systemd-run` keeps its `TOOLS` row, but the explicit
+            // entry is looked up first, so the row is never reached.
             assert!(
-                !names.contains(e.name),
+                !names.contains(e.name) || is_manager_control(e),
                 "`{}` appears in both TOOLS and OUTSIDE_MODEL",
                 e.name
             );

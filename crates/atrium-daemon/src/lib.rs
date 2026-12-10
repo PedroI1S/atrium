@@ -923,8 +923,18 @@ fn systemd_user_paths(
         // Every link met on the way is protected too (D-238): replacing one
         // could redirect the folder. Found by the same walk, link by link.
         found.extend(atrium_core::policy::unit_path_links(dir));
+        // The first component that doesn't exist yet, so it can't be created
+        // as a link elsewhere (D-239).
+        found.extend(atrium_core::policy::first_missing_component(dir));
         match atrium_core::policy::resolve_protected_prefix(dir) {
-            Some(path) => found.push(path),
+            Some(path) => {
+                // What configures `atriumd` here may be a link out of the
+                // folder (D-239).
+                if !config_link_targets(&path, &mut found) {
+                    unresolved = true;
+                }
+                found.push(path);
+            }
             // Unresolvable (a folder on the way denies the search, ...): no
             // listing, no gap. Both the normalized spelling as written and
             // the first folder that blocks the walk are prefixes, so a gated
@@ -941,6 +951,68 @@ fn systemd_user_paths(
     }
     found.retain(|path| seen.insert(path.clone()));
     (found, unresolved)
+}
+
+/// The most entries read from a unit folder's `atriumd.service.d/` or
+/// `service.d/`; more fails closed.
+const CONFIG_FOLDER_MAX_ENTRIES: usize = 1024;
+
+/// In the unit folder `folder`, only what configures `atriumd` is read
+/// (D-239): `atriumd.service`, the entries of `atriumd.service.d/` and the
+/// entries of `service.d/`, bounded, with no recursive listing. For each that
+/// is a link, the link (with the links on its way) and what it leads to are
+/// added to `found`, as `entry_and_target` does for the default folders; a
+/// link folder's target is protected whole. `false` when something can't be
+/// established (an unreadable or oversized folder, a target the gate's
+/// resolver can't establish): the caller fails closed with the gap.
+fn config_link_targets(folder: &Path, found: &mut Vec<PathBuf>) -> bool {
+    let mut complete = true;
+    // `false` when a link's target can't be established.
+    let add = |entry: &Path, found: &mut Vec<PathBuf>| -> bool {
+        let is_link = std::fs::symlink_metadata(entry)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_link {
+            return true;
+        }
+        found.extend(atrium_core::policy::unit_path_links(entry));
+        match atrium_core::policy::resolve_protected_prefix(entry) {
+            Some(target) => {
+                found.push(target);
+                true
+            }
+            None => false,
+        }
+    };
+    complete &= add(&folder.join("atriumd.service"), found);
+    for name in ["atriumd.service.d", "service.d"] {
+        let dropins = folder.join(name);
+        complete &= add(&dropins, found);
+        match std::fs::read_dir(&dropins) {
+            Ok(entries) => {
+                let mut count = 0;
+                for entry in entries {
+                    count += 1;
+                    if count > CONFIG_FOLDER_MAX_ENTRIES {
+                        complete = false;
+                        break;
+                    }
+                    match entry {
+                        Ok(entry) => complete &= add(&entry.path(), found),
+                        Err(_) => complete = false,
+                    }
+                }
+            }
+            // Absent (or not a folder): nothing configures `atriumd` there.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => complete = false,
+        }
+    }
+    complete
 }
 
 /// `path` with `.` and `..` applied lexically (no filesystem access).
@@ -1559,8 +1631,12 @@ mod tests {
         ] {
             assert!(found.contains(&want), "{want:?}");
         }
-        // Also the manager's runtime folder and bus (D-237).
-        assert_eq!(found.len(), 5 + extra.len());
+        // Also the manager's runtime folder and bus (D-237), and the first
+        // component missing from each path (D-239: `u<k>` here, and the
+        // `home` folder for the defaults), which is protected too.
+        assert!(found.contains(&folder.path().join("u1499")));
+        assert!(found.contains(&home));
+        assert_eq!(found.len(), 5 + extra.len() + 1500 + 1);
     }
 
     /// The bounded count behind the missing-app rule (review round 1,
