@@ -353,3 +353,9 @@ All work independent of these decisions continues under the frozen interfaces: C
 **Change:** `atrium_host::supervise::spawn_recorded`, which is `spawn_group` with a `SpawnFailure { error, cleanup }`. `spawn_group` keeps its signature and behaviour for M1. M2S1-02 and M2S1-03 use the new function: `clear` only after `Verified`, otherwise `unverified`.
 
 **Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2 and §3.5, and the process runners of `atrium-git` and `atrium-checks`.
+
+## CR-34 — M2S1-05-store — 2026-12-13 — `threads.reply_since_ms`
+
+**Accepted by the orchestrator (D-250).** While a failed-checks flag outranks an unread reply, `attention_since_ms` shows the flag's time and the reply's own start is lost; when the flag clears the reply came back with a reconstructed time (review round 1, finding 3). Added `reply_since_ms INTEGER` (nullable) to `threads` in `schema/0002_workspaces.sql`: set when an unread reply begins (including while a flag is set), kept while it stays unread, cleared by MarkRead, and used as `attention_since_ms` whenever the reply is the shown reason.
+
+**Affected:** `schema/0002_workspaces.sql`, contract §3.6's list of new `threads` columns, `store/writer.rs`.

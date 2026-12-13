@@ -213,12 +213,17 @@ async fn failed_closure_in_recovery_fails_start_and_next_start_closes_it() {
             version: 1,
             sql: "",
         },
+        // The real 0002 has its place; the fake one is 3 (M2S1-05).
         Migration {
             version: 2,
+            sql: include_str!("../../atrium-core/schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "CREATE TRIGGER fail_recovery_signal BEFORE UPDATE OF state ON threads \
                   BEGIN SELECT RAISE(ABORT, 'simulated recovery signal failure'); END; \
-                  CREATE TEMP TRIGGER keep_v1 AFTER INSERT ON main.schema_migrations \
-                  BEGIN DELETE FROM schema_migrations WHERE version > 1; END;",
+                  CREATE TEMP TRIGGER keep_v2 AFTER INSERT ON main.schema_migrations \
+                  BEGIN DELETE FROM schema_migrations WHERE version > 2; END;",
         },
     ];
     let temp_store = SqliteStore::open_with(&paths.store, StoreOptions::default(), FAIL_SIGNAL_SQL)
@@ -257,11 +262,15 @@ async fn failed_closure_in_recovery_fails_start_and_next_start_closes_it() {
         },
         Migration {
             version: 2,
+            sql: include_str!("../../atrium-core/schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "DROP TRIGGER fail_recovery_signal; \
                   CREATE TRIGGER fail_recovery_append BEFORE INSERT ON events \
                   BEGIN SELECT RAISE(ABORT, 'simulated recovery append failure'); END; \
-                  CREATE TEMP TRIGGER keep_v1 AFTER INSERT ON main.schema_migrations \
-                  BEGIN DELETE FROM schema_migrations WHERE version > 1; END;",
+                  CREATE TEMP TRIGGER keep_v2 AFTER INSERT ON main.schema_migrations \
+                  BEGIN DELETE FROM schema_migrations WHERE version > 2; END;",
         },
     ];
     let temp_store = SqliteStore::open_with(
@@ -288,9 +297,13 @@ async fn failed_closure_in_recovery_fails_start_and_next_start_closes_it() {
         },
         Migration {
             version: 2,
+            sql: include_str!("../../atrium-core/schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "DROP TRIGGER fail_recovery_append; \
-                  CREATE TEMP TRIGGER keep_v1 AFTER INSERT ON main.schema_migrations \
-                  BEGIN DELETE FROM schema_migrations WHERE version > 1; END;",
+                  CREATE TEMP TRIGGER keep_v2 AFTER INSERT ON main.schema_migrations \
+                  BEGIN DELETE FROM schema_migrations WHERE version > 2; END;",
         },
     ];
     let temp_store =
