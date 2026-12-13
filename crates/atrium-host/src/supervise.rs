@@ -151,6 +151,96 @@ pub fn terminate_blocking(child: &mut SupervisedChild, grace: Duration) -> io::R
     finish_termination(pgid, macos_zombie_eperm, status, exited_in_grace)
 }
 
+/// How the leader of a supervised group exited (M2 stage 1 contract §3.5,
+/// CR-29). Both `None`: it exited, in a way the system didn't report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeaderExit {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+/// The longest pause between two looks at a running leader.
+const EXIT_POLL_MAX: Duration = Duration::from_millis(50);
+
+/// Waits for the leader to exit **without reaping it**, so its pid and group id
+/// stay pinned and [`terminate`] must still follow (S13). Safe to drop at any
+/// point: select it against a deadline, a cancel or the output.
+///
+/// Descendants may outlive the leader, and output ending says nothing about
+/// either.
+pub async fn wait_exited(child: &SupervisedChild) -> io::Result<LeaderExit> {
+    let (pid, _) = check_unreaped_leader(child)?;
+    let mut step = Duration::from_millis(1);
+    loop {
+        if let Some(exit) = peek_exit(pid)? {
+            return Ok(exit);
+        }
+        tokio::time::sleep(step).await;
+        step = (step * 2).min(EXIT_POLL_MAX);
+    }
+}
+
+/// Asks the whole group to stop with `SIGTERM`, while the leader is unreaped.
+/// It kills nothing: [`terminate`] must still follow. A group that has already
+/// exited is not an error.
+///
+/// To give the whole group a grace period, wait for [`wait_group_exited`] with
+/// that deadline and then call `terminate` with none. `terminate`'s own grace
+/// is the leader's only: once the leader has exited it kills the rest at once.
+pub fn request_stop(child: &SupervisedChild) -> io::Result<()> {
+    let (_, pgid) = check_unreaped_leader(child)?;
+    match signal_group(pgid, libc::SIGTERM) {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        // XNU answers `EPERM` for a group with only exiting or unreaped members,
+        // also for a moment before `WNOWAIT` sees the exit (see
+        // `try_kill_group`). Nothing is lost if it meant anything else: this
+        // only asks, and `terminate` reports a group it can't kill.
+        Err(err) if cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EPERM) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Waits until no member of the group is alive, the leader included, **without
+/// reaping the leader**: [`terminate`] must still follow (S13). Safe to drop at
+/// any point.
+///
+/// It never returns early: a look that can't rule out a living member (a member
+/// may fork and exit while being looked for) counts as one. On a system that
+/// starts processes all the time it can therefore return late, so always give
+/// it a deadline.
+pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
+    let (_, pgid) = check_unreaped_leader(child)?;
+    wait_exited(child).await?;
+    let mut step = Duration::from_millis(1);
+    loop {
+        // Looking reads every process's entry on Linux: not on a runtime thread.
+        let look = tokio::task::spawn_blocking(move || platform_look_at_group(pgid));
+        match look.await.map_err(io::Error::other)?? {
+            GroupLook::Dead => return Ok(()),
+            GroupLook::Alive => {
+                tokio::time::sleep(step).await;
+                step = (step * 2).min(EXIT_POLL_MAX);
+            }
+            // Nobody was seen: look again soon, for a quiet moment.
+            #[cfg(target_os = "linux")]
+            GroupLook::Unsure => tokio::time::sleep(Duration::from_millis(1)).await,
+        }
+    }
+}
+
+/// What one look at a process group proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupLook {
+    /// Every member has exited.
+    Dead,
+    /// A member is alive.
+    Alive,
+    /// None was seen, but one could have been missed.
+    #[cfg(target_os = "linux")]
+    Unsure,
+}
+
 fn check_unreaped_leader(child: &SupervisedChild) -> io::Result<(u32, u32)> {
     if child.child.id().is_none() {
         return Err(io::Error::new(
@@ -481,6 +571,12 @@ fn reap_leader_blocking(
 
 /// Checks whether child `pid` has exited without reaping it (`WNOWAIT`).
 fn peek_exited(pid: u32) -> io::Result<bool> {
+    Ok(peek_exit(pid)?.is_some())
+}
+
+/// How child `pid` exited, or `None` while it runs, without reaping it
+/// (`WNOWAIT`). A child someone else reaped has exited, in an unknown way.
+fn peek_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
     let raw_pid = parse_raw_pid(pid)?;
     loop {
         // SAFETY: `siginfo_t` is a C POD struct/union valid when all-bits-zero.
@@ -491,8 +587,9 @@ fn peek_exited(pid: u32) -> io::Result<bool> {
         // `rc == 0` is sound because `waitid(WEXITED | WNOHANG | WNOWAIT)`
         // either populates the `SIGCHLD` union variant with the child's
         // non-zero PID or (when `WNOHANG` finds the child still running) leaves
-        // `info` zero-initialized so `si_pid` reads `0`.
-        let (rc, si_pid) = unsafe {
+        // `info` zero-initialized so `si_pid` reads `0`. `si_status()` reads the
+        // same variant under the same condition.
+        let (rc, si_pid, si_code, si_status) = unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             let rc = libc::waitid(
                 libc::P_PID,
@@ -500,27 +597,40 @@ fn peek_exited(pid: u32) -> io::Result<bool> {
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             );
-            let si_pid = if rc == 0 {
+            let (si_pid, si_status) = if rc == 0 {
                 #[cfg(target_os = "macos")]
                 {
-                    info.si_pid
+                    (info.si_pid, info.si_status)
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    info.si_pid()
+                    (info.si_pid(), info.si_status())
                 }
             } else {
-                0
+                (0, 0)
             };
-            (rc, si_pid)
+            (rc, si_pid, info.si_code, si_status)
         };
         if rc == 0 {
-            return Ok(si_pid != 0);
+            if si_pid == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(match si_code {
+                libc::CLD_EXITED => LeaderExit {
+                    exit_code: Some(si_status),
+                    signal: None,
+                },
+                libc::CLD_KILLED | libc::CLD_DUMPED => LeaderExit {
+                    exit_code: None,
+                    signal: Some(si_status),
+                },
+                _ => LeaderExit::default(),
+            }));
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
             Some(libc::EINTR) => continue,
-            Some(libc::ECHILD) => return Ok(true),
+            Some(libc::ECHILD) => return Ok(Some(LeaderExit::default())),
             _ => return Err(err),
         }
     }
@@ -727,6 +837,41 @@ fn platform_identify(pid: u32, raw_pid: i32) -> io::Result<Option<ProcessIdentit
             }
         }
     }
+}
+
+/// Looks for living members of group `pgid`, whose leader has exited. The unreaped leader pins the group id, so it can't be another
+/// group's.
+///
+/// XNU builds the list in one hold of the process list lock, zombies included,
+/// and a forked child is in it before its parent can exit. So a list with only
+/// the leader is proof. Looking at the listed processes one by one wouldn't be:
+/// one could fork and exit in between. Another member's zombie counts as alive
+/// until its parent reaps it.
+#[cfg(target_os = "macos")]
+fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
+    /// `PROC_PGRP_ONLY` (`sys/proc_info.h`), which libc doesn't define.
+    const PROC_PGRP_ONLY: u32 = 2;
+    // The leader and one more are enough to tell.
+    let mut pids = [0 as libc::pid_t; 64];
+    let size = std::mem::size_of_val(&pids);
+    // SAFETY: `pids` is a writable buffer of exactly `size` bytes for the whole
+    // call, `pid_t` has no invalid bit patterns, and the kernel writes at most
+    // `size` bytes.
+    let written =
+        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), size as i32) };
+    if written <= 0 {
+        // The unreaped leader is always listed.
+        return Err(io::Error::last_os_error());
+    }
+    let listed = (written as usize / std::mem::size_of::<libc::pid_t>()).min(pids.len());
+    let only_leader = pids[..listed]
+        .iter()
+        .all(|&pid| pid == 0 || pid == pgid as libc::pid_t);
+    Ok(if only_leader {
+        GroupLook::Dead
+    } else {
+        GroupLook::Alive
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -962,6 +1107,85 @@ fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdenti
     }
 }
 
+/// Looks for living members of group `pgid`. The unreaped leader pins the group
+/// id, so it can't be another group's.
+#[cfg(target_os = "linux")]
+fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
+    look_between_counts(linux_processes_started, || {
+        for entry in std::fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if is_living_member(&stat, pgid)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// Whether a `/proc/<pid>/stat`, of any process on the machine, is that of a
+/// living member of group `pgid`. Its name can be any bytes, and its group is
+/// -1 once the kernel has let go of it.
+#[cfg(target_os = "linux")]
+fn is_living_member(stat: &[u8], pgid: u32) -> io::Result<bool> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed /proc/pid/stat");
+    let name_end = stat.iter().rposition(|&b| b == b')').ok_or_else(bad)?;
+    let rest = std::str::from_utf8(&stat[name_end + 1..]).map_err(|_| bad())?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // Fields 3, 5 and 20.
+    let (Some(&state), Some(group), Some(threads)) =
+        (fields.first(), fields.get(2), fields.get(17))
+    else {
+        return Err(bad());
+    };
+    if group.parse::<i64>().map_err(|_| bad())? != i64::from(pgid) {
+        return Ok(false);
+    }
+    // As `LinuxStat::is_dead`: a zombie leader's other threads may still run.
+    let threads: u64 = threads.parse().map_err(|_| bad())?;
+    Ok(!(matches!(state, "X" | "x") || (state == "Z" && threads <= 1)))
+}
+
+/// Reading `/proc` isn't atomic: a member can fork and exit before it is read,
+/// and its child can be missed too. But if the system started no process during
+/// the scan, a member alive at the end was there all along, and the scan saw it.
+#[cfg(target_os = "linux")]
+fn look_between_counts(
+    mut started: impl FnMut() -> io::Result<u64>,
+    sees_living_member: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<GroupLook> {
+    let before = started()?;
+    Ok(if sees_living_member()? {
+        GroupLook::Alive
+    } else if started()? == before {
+        GroupLook::Dead
+    } else {
+        GroupLook::Unsure
+    })
+}
+
+/// Processes and threads started since boot (`processes` in `/proc/stat`). The
+/// kernel counts one in the same critical section that makes it visible.
+#[cfg(target_os = "linux")]
+fn linux_processes_started() -> io::Result<u64> {
+    std::fs::read_to_string("/proc/stat")?
+        .lines()
+        .find_map(|line| line.strip_prefix("processes ")?.trim().parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no `processes` in /proc/stat"))
+}
+
 #[cfg(target_os = "linux")]
 fn platform_zombie_timings(raw_pid: i32) -> io::Result<(u32, u64)> {
     let pid = u32::try_from(raw_pid)
@@ -1099,6 +1323,57 @@ pub trait ProcessRecorder: Send + Sync {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    /// CR-29: a member that forks and exits between the listing and the look at
+    /// it hides its child. The scan sees nobody, and that must not be proof.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scan_during_which_something_started_proves_nothing() {
+        let quiet = || Ok(7);
+        let look = look_between_counts(quiet, || Ok(false)).unwrap();
+        assert_eq!(look, GroupLook::Dead);
+        let look = look_between_counts(quiet, || Ok(true)).unwrap();
+        assert_eq!(look, GroupLook::Alive);
+
+        let forks_and_exits = || {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .status()?;
+            Ok(false)
+        };
+        let look = look_between_counts(linux_processes_started, forks_and_exits).unwrap();
+        assert_eq!(look, GroupLook::Unsure);
+    }
+
+    /// CR-29: the look reads every process on the machine, so no name and no
+    /// half-gone process may stop it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn living_members_are_told_apart_in_any_stat() {
+        let stat = |name: &[u8], state: &str, group: &str, threads: u32| {
+            let mut stat = b"9 (".to_vec();
+            stat.extend_from_slice(name);
+            stat.extend_from_slice(
+                format!(") {state} 1 {group} 9 0 -1 4 0 0 0 0 0 0 0 0 20 0 {threads} 0 77 0\n")
+                    .as_bytes(),
+            );
+            stat
+        };
+        for (name, state, group, threads, living) in [
+            (&b"sh"[..], "S", "42", 1, true),
+            (b"\xff\xfe) Z 1 7", "R", "42", 1, true),
+            (b"\xff", "S", "43", 1, false),
+            (b"sh", "Z", "42", 1, false),
+            (b"sh", "Z", "42", 2, true),
+            (b"sh", "X", "42", 1, false),
+            (b"sh", "X", "-1", 0, false),
+        ] {
+            let stat = stat(name, state, group, threads);
+            let shown = String::from_utf8_lossy(&stat).into_owned();
+            assert_eq!(is_living_member(&stat, 42).unwrap(), living, "{shown}");
+        }
+        assert!(is_living_member(b"9 (sh) S 1", 42).is_err());
+    }
 
     #[test]
     fn linux_stat_parser_handles_spaces_and_parens_in_comm() {
