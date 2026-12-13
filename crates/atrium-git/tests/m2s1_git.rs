@@ -604,9 +604,7 @@ async fn s9_automatic_safe_methods_run_no_program() {
         f.hook(hook, &script);
     }
     let executable = f.path().join("hooks/filter");
-    std::fs::write(&executable, &script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    support::executable(&executable, &script);
     for key in [
         "core.fsmonitor",
         "diff.external",

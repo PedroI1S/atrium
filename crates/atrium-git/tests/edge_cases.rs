@@ -154,18 +154,15 @@ async fn pr_limits_and_exact_argv_with_fake_gh() {
         f.git.create_pr(&f.ctx, f.path(), &big).await,
         Err(GitError::Invalid(_))
     ));
-    use std::os::unix::fs::PermissionsExt;
     let executable = f.path().join("hooks/gh");
     let log = f.path().join("hooks/gh-args");
-    std::fs::write(
+    support::executable(
         &executable,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'https://example.invalid/pull/1\\n'\n",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let path = std::env::join_paths(
         std::iter::once(f.path().join("hooks"))
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -196,10 +193,12 @@ async fn pr_limits_and_exact_argv_with_fake_gh() {
 async fn old_git_is_refused_and_non_repository_is_reported() {
     let f = Fixture::new();
     let git = f.program("#!/bin/sh\nprintf 'git version 2.38.5\\n'\n");
-    assert!(matches!(
-        git.discover(&f.ctx, f.path()).await,
-        Err(GitError::VersionTooOld((2, 38, 5)))
-    ));
+    let old = git.discover(&f.ctx, f.path()).await;
+    assert!(
+        matches!(old, Err(GitError::VersionTooOld((2, 38, 5)))),
+        "{:?}",
+        old.err()
+    );
     let empty = tempfile::tempdir().unwrap();
     assert!(matches!(
         f.git.discover(&f.ctx, empty.path()).await,
@@ -338,15 +337,21 @@ async fn read_deadline_cancels_large_repository_work() {
     let mut f = Fixture::new();
     let file = std::fs::File::create(f.path().join("large")).unwrap();
     file.set_len(1_000_000_000).unwrap();
-    f.ctx.deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
-    let result = f
-        .git
-        .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
-        .await;
-    assert!(matches!(
-        result,
-        Err(GitError::Deadline) | Err(GitError::Timeout { .. })
-    ));
+    // Under load the first deadline can pass before anything was started.
+    for millis in [30, 300, 3000] {
+        f.ctx.deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+        let result = f
+            .git
+            .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
+            .await;
+        assert!(matches!(
+            result,
+            Err(GitError::Deadline) | Err(GitError::Timeout { .. })
+        ));
+        if !f.recorder.0.lock().unwrap().is_empty() {
+            break;
+        }
+    }
     assert_eq!(
         f.recorder.0.lock().unwrap().last().map(String::as_str),
         Some("clear")

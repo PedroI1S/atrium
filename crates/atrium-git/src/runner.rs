@@ -25,6 +25,11 @@ struct Guard(Option<SupervisedChild>);
 // S13 inherits M1's five-second shutdown grace. This covers the entire
 // group, including a hook still unwinding after git's leader has exited.
 const GIT_STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long the output may stay open once the group is gone. A process this
+/// program starts at the same moment holds a copy of the pipe until its `exec`,
+/// which takes a while on a busy machine; one that left the group may hold it
+/// for good.
+const OUTPUT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -240,7 +245,7 @@ impl Git {
             // response open forever by retaining a pipe descriptor.
             let pipes = match pipes {
                 Some(pipes) => Some(pipes),
-                None => tokio::time::timeout(Duration::from_millis(200), &mut drains)
+                None => tokio::time::timeout(OUTPUT_CLOSE_TIMEOUT, &mut drains)
                     .await
                     .ok(),
             };
@@ -352,14 +357,16 @@ mod tests {
         let argv = args(&["30"]);
         let operation = git.run(&ctx, dir.path(), &argv, true, None, &[]);
         let trigger = async {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            while !recorder.0.lock().unwrap().contains(&"confirm") {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             cancel.cancel();
         };
         let (result, ()) = tokio::join!(operation, trigger);
         assert!(matches!(result, Err(GitError::Cancelled { .. })));
         assert_eq!(*recorder.0.lock().unwrap(), ["intent", "confirm", "clear"]);
         ctx.cancel = CancelToken::default();
-        ctx.deadline = Instant::now() + Duration::from_millis(30);
+        ctx.deadline = Instant::now() + Duration::from_secs(1);
         assert!(matches!(
             git.run(&ctx, dir.path(), &args(&["30"]), true, None, &[])
                 .await,
@@ -370,6 +377,20 @@ mod tests {
             git.run(&ctx, dir.path(), &[], true, None, &[]).await,
             Err(GitError::Deadline)
         ));
+    }
+
+    /// Writes an executable through a child process, as the integration tests'
+    /// `support::executable` does: no write descriptor is left to inherit.
+    #[cfg(target_os = "linux")]
+    fn executable(path: &Path, body: &str) {
+        let source = path.with_extension("source");
+        std::fs::write(&source, body).unwrap();
+        let status = std::process::Command::new("install")
+            .args(["-m", "700"])
+            .args([&source, path])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     /// CR-33: a program that can't be started leaves no process, so its record
@@ -453,10 +474,43 @@ mod tests {
         }
     }
 
+    /// A process that left the group and keeps the output open can't hold the
+    /// answer for ever. What git wrote may be incomplete, so it isn't a success.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_detached_process_holding_the_output_does_not_hold_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("leader");
+        std::fs::write(dir.path().join("hold"), "").unwrap();
+        // The holder ends once `hold` is gone, with the folder at the latest.
+        executable(
+            &script,
+            "#!/bin/sh\nsetsid sh -c ': > held; while [ -e hold ]; do sleep 0.05; done' &\nwhile [ ! -e held ]; do sleep 0.01; done\n",
+        );
+        let recorder = Arc::new(Recorder::default());
+        let git = Git::new(Some(script), vec![], dir.path().into(), recorder.clone());
+        let ctx = GitCtx {
+            owner: ProcessOwner::Git {
+                op: None,
+                root: None,
+                worktree: None,
+                path: dir.path().into(),
+            },
+            deadline: Instant::now() + Duration::from_secs(60),
+            cancel: CancelToken::default(),
+        };
+        let run = git.run(&ctx, dir.path(), &[], true, None, &[]);
+        let result = tokio::time::timeout(Duration::from_secs(40), run)
+            .await
+            .expect("the answer comes while the output is open");
+        assert!(dir.path().join("hold").exists());
+        assert!(matches!(result, Err(GitError::Unknown(_))));
+        assert_eq!(*recorder.0.lock().unwrap(), ["intent", "confirm", "clear"]);
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn leader_exit_still_terminates_descendants_before_clear() {
-        use std::os::unix::fs::PermissionsExt;
         struct Adoption(Option<rustix::process::Pid>);
         impl Drop for Adoption {
             fn drop(&mut self) {
@@ -469,17 +523,16 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join("leader");
             let descendant = dir.path().join("descendant-script");
-            std::fs::write(
+            // It waits without a child: only its own pid is reaped below, and
+            // another zombie would keep the group from emptying.
+            executable(
                 &descendant,
-                "#!/bin/sh\ntrap 'sleep 0.15; rm -f group.lock; exit 0' TERM\nprintf ready > group.lock\nwhile :; do sleep 0.02; done\n",
-            ).unwrap();
-            std::fs::set_permissions(&descendant, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::write(
+                "#!/bin/sh\ntrap 'rm -f group.lock; exit 0' TERM\nmkfifo pipe\nexec 3<>pipe\nprintf ready > group.lock\nwhile :; do read -r _ <&3; done\n",
+            );
+            executable(
                 &script,
                 "#!/bin/sh\n./descendant-script &\npid=$!\nwhile [ ! -e group.lock ]; do sleep 0.01; done\nprintf '%s' \"$pid\" > descendant\nexit 0\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            );
             let recorder = Arc::new(Recorder::default());
             let git = Git::new(Some(script), vec![], dir.path().into(), recorder.clone());
             let ctx = GitCtx {

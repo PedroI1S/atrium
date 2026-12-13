@@ -23,16 +23,20 @@ Rust **1.99.1**, git **2.56.1**, Linux. Offline builds, four jobs, /tmp/atrium-m
 
 | Target | Passed | Failed | Ignored |
 |---|---:|---:|---:|
-| Unit tests | 13 | 0 | 0 |
+| Unit tests | 14 | 0 | 0 |
 | tests/m2s1_git.rs (original stubs) | 40 | 0 | 0 |
 | tests/edge_cases.rs | 21 | 0 | 0 |
 | tests/audit.rs (this continuation) | 10 | 0 | 0 |
-| **Total** | **84** | **0** | **0** |
+| **Total** | **85** | **0** | **0** |
 | Doctests | 0 | 0 | 0 |
 
 CR-32 continuation verification: fmt and offline clippy with `-D warnings` passed; the full suite passed **three consecutive times**, each with **83 passed, 0 failed, 0 ignored** (249 successful test executions total), plus 0 doctests. Counts are unchanged: this continuation replaces syscall bindings without adding or removing tests. Cargo.lock changed only in atrium-git's own entry. Final diff whitespace checks passed; all foreground commands completed with no test process left running.
 
-Afterwards the orchestrator merged host primitives round 6, moved the runner to `spawn_recorded` (one new unit test, so 84 tests) and limited the grace period to cancels and timeouts.
+Afterwards the orchestrator merged host primitives round 6, moved the runner to `spawn_recorded` (CR-33) and limited the grace period to cancels and timeouts. Two new unit tests: 85 in all. Running 24 copies of every test binary at once then showed two more problems, both fixed:
+- **In the runner:** the output had 200 ms to close after git ended. A process started elsewhere in the program holds a copy of the pipe until its `exec`, so on a busy machine a git command that had worked was answered `Unknown` (11 of 768 runs). It is five seconds now.
+- **In the tests:** they wrote a script and ran it, which fails with `ETXTBSY` if another test forks in between. `support::executable` writes it through a child process. Three tests no longer depend on short fixed times.
+
+After that, 576 of 576 runs passed under the same load.
 
 Passed commands (fish-compatible):
 
@@ -159,7 +163,7 @@ E commit_info_reports_local_identity_and_unborn_head covers author/head/branch/o
 
 ## Decisions where implementation choices were left open
 
-1. Private git group grace is five seconds, matching M1's inherited S13 shutdown grace; no public declaration/constant changed. Request TERM, wait with a deadline, then zero-grace terminate. Escaped pipe holders get at most 200 ms of drain after termination; an unverified group never clears its record.
+1. Private git group grace is five seconds, matching M1's inherited S13 shutdown grace; no public declaration/constant changed. Request TERM, wait with a deadline, then zero-grace terminate. The output gets up to five seconds to close once the group is gone (`OUTPUT_CLOSE_TIMEOUT`); if a detached process still holds it, the result is `Unknown`; an unverified group never clears its record.
 2. Commit cleanup compares entries and persistent assume-unchanged/skip-worktree/intent-to-add flags, excluding transient stat cache. Fingerprint has the stronger byte-identical index guarantee. Hooks can change files/index; cleanup is measured rather than inferred from exit status.
 3. Snapshots copy the current index, preserving mtime, before add -A: ignored-but-tracked and split-index behavior stay intact; untracked ignored files remain excluded. Rename selection uses the complete bounded snapshot name-status result; overflow refuses instead of guessing.
 4. Runtime worktree/conflict lists retain items for daemon omission accounting, bounded by subprocess output rather than wire collection caps. File identity is lossless FileId; path labels use lossy UTF-8 for display. Non-UTF-8 branches are refused rather than silently renamed.
@@ -171,8 +175,8 @@ S7 check-to-use review (D-251): each component is opened relative to its held pa
 
 ## Remaining external gates
 
-- **Actual git 2.39:** no alternate binary found under git2.39/git-2.39/git239; none downloaded. Run all 84 tests and clippy with that git's bin directory prepended to PATH and the commands above. Wrappers and fixture commands inherit PATH. The minimum-version test's name does not mean two binaries ran here.
-- **macOS:** run fmt/clippy/full suite on 1.99.1 with current git and 2.39. The Linux-only subreaper test is cfg-excluded, leaving **83 applicable tests** in these sources. Verify CR-29 stop/wait/terminate, hook cancellation/lock removal, non-UTF-8/symlink diffs, no-follow owner/mode traversal, full worktree add/remove and both merge modes. No macOS result is claimed.
+- **Actual git 2.39:** no alternate binary found under git2.39/git-2.39/git239; none downloaded. Run all 85 tests and clippy with that git's bin directory prepended to PATH and the commands above. Wrappers and fixture commands inherit PATH. The minimum-version test's name does not mean two binaries ran here.
+- **macOS:** run fmt/clippy/full suite on 1.99.1 with current git and 2.39. The Linux-only subreaper test is cfg-excluded, leaving **84 applicable tests** in these sources. Verify CR-29 stop/wait/terminate, hook cancellation/lock removal, non-UTF-8/symlink diffs, no-follow owner/mode traversal, full worktree add/remove and both merge modes. No macOS result is claimed.
 - **Owner-safe host:** run G s7_remove_worktree_validates_path_and_ancestors where all absolute ancestors are root/user owned and not writable by group/world, so its success branch executes. Sandbox refusal is not full add/remove success evidence.
 - **Cross-task integration:** M2S1-07a verifies App authorization, one-use preview TTL/root locking, stored LeafId/ownership journal/recovery, runtime-list wire omission counters, MergeResidue/CleanupUnverified blocks and outer deadline budgeting. This is the frozen task split, not a replacement for missing library bodies.
 

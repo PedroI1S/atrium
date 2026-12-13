@@ -4,7 +4,7 @@
 //! **Declarations are the contract's; bodies (and private fields) are
 //! M2S1-02's.** Changes go through `docs/agents/change-requests.md`.
 //!
-//! - Every process: `ProcessRecorder::intent(ctx.owner)` → `spawn_group` →
+//! - Every process: `ProcessRecorder::intent(ctx.owner)` → `spawn_recorded` →
 //!   `confirm` → `terminate` (S13); never a direct reap.
 //! - The caller (the daemon) holds the root write lock (S3) for every method
 //!   marked **W**.

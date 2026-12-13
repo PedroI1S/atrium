@@ -34,6 +34,20 @@ impl ProcessRecorder for Recorder {
         })
     }
 }
+/// Writes an executable through a child process. A write descriptor held here
+/// could be inherited by a process another test starts at that moment, and
+/// running the file would fail with `ETXTBSY`.
+pub fn executable(path: &Path, body: impl AsRef<[u8]>) {
+    let source = path.with_extension("source");
+    std::fs::write(&source, body).unwrap();
+    let status = std::process::Command::new("install")
+        .args(["-m", "700"])
+        .args([&source, path])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(source).unwrap();
+}
 pub struct Fixture {
     pub dir: tempfile::TempDir,
     pub git: Git,
@@ -88,10 +102,8 @@ impl Fixture {
         self.dir.path()
     }
     pub fn program(&self, body: &str) -> Git {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.path().join("hooks/git-wrapper");
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable(&path, body);
         Git::new(
             Some(path),
             vec![
@@ -144,9 +156,6 @@ impl Fixture {
         )
     }
     pub fn hook(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let path = self.path().join(".git/hooks").join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable(&self.path().join(".git/hooks").join(name), body);
     }
 }
