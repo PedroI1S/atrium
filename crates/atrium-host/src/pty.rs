@@ -37,7 +37,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -117,7 +117,11 @@ impl Pty {
         }
         let (master, terminal) = open_terminal(spec.cols, spec.rows)?;
         set_nonblocking(&master)?;
-        let master: Master = Arc::new(AsyncFd::new(master)?);
+        // SAFETY: the `File` is moved in and owns an open descriptor. Only
+        // shared references to it are handed out, through which it can't be
+        // closed or replaced, so `as_raw_fd` returns the same open descriptor
+        // until the `AsyncFd` is dropped.
+        let master: Master = Arc::new(unsafe { AsyncFd::register(master) }?);
 
         let mut command = Command::new(&spec.program);
         command
@@ -616,7 +620,7 @@ fn signal_member(sid: u32, member: &Member, signals: &[libc::c_int]) {
     // SAFETY: `pidfd_open` takes a positive pid and no flags, and returns a
     // new descriptor or -1.
     let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0) };
-    let Ok(raw_fd) = RawFd::try_from(raw_fd) else {
+    let Ok(raw_fd) = libc::c_int::try_from(raw_fd) else {
         return;
     };
     if raw_fd < 0 {
@@ -746,7 +750,7 @@ fn signal_member(sid: u32, member: &Member, signals: &[libc::c_int]) {
 // The pseudo-terminal
 // ---------------------------------------------------------------------------
 
-// `portable-pty` isn't used (change request CR-28). It marks the terminal's
+// `portable-pty` isn't used (change request CR-31). It marks the terminal's
 // descriptors close-on-exec only after opening them, so a process started
 // meanwhile on another thread (an agent, a check) could inherit the user's
 // terminal. Its spawn also closes the pipe that reports a failed `exec`.
@@ -1021,7 +1025,7 @@ mod tests {
         assert_eq!(stat("Z", "9", "1").unwrap(), (9, member(true)));
         assert_eq!(stat("Z", "9", "2").unwrap(), (9, member(false)));
         assert_eq!(stat("X", "-1", "1").unwrap(), (-1, member(true)));
-        assert!(stat("S", "", "1").is_err());
+        assert!(stat("S", "x", "1").is_err());
         assert!(parse_member(42, b"42 no name").is_err());
         assert!(parse_member(42, b"42 (short) S 1 7").is_err());
     }

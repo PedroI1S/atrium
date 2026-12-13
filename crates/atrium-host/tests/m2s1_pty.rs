@@ -245,7 +245,7 @@ impl Terminal {
             .await;
         let stopped = self.read_pid_after("STOPPED:").await;
         self.type_line("sleep 600 | sleep 600 | sleep 600 &").await;
-        self.type_line("(trap '' HUP; exec sleep 600) & echo IGNO''RES:$!")
+        self.type_line("trap '' HUP; sleep 600 & trap - HUP; echo IGNO''RES:$!")
             .await;
         let ignoring = self.read_pid_after("IGNORES:").await;
         (stopped, ignoring)
@@ -364,6 +364,8 @@ async fn s10_close_hangs_up_before_killing() {
 async fn s10_setsid_leaves_the_session_and_verified_means_empty() {
     const NAME: &str = "s10_setsid_leaves_the_session_and_verified_means_empty";
     if std::env::var_os("ATRIUM_PTY_SETSID_HELPER").is_some() {
+        // Never reaped: that is what this helper is for.
+        #[allow(clippy::zombie_processes)]
         let child = Command::new("sleep").arg("600").spawn().expect("sleep");
         // SAFETY: `setsid` has no memory-safety preconditions.
         let sid = unsafe { libc::setsid() };
@@ -501,7 +503,8 @@ async fn s13_recorded_session_without_its_leader_is_unverified_and_untouched() {
     run_as_daemon_helper().await;
     let (recorded, jobs) = terminal_of_a_killed_daemon(
         "s13_recorded_session_without_its_leader_is_unverified_and_untouched",
-        "(trap '' HUP; exec sleep 600) & echo JOBS:$!; while :; do sleep 0.05; done",
+        // Ignored from the fork on, so that the daemon's death can't come first.
+        "trap '' HUP; sleep 600 & trap - HUP; echo JOBS:$!; while :; do sleep 0.05; done",
     );
     let guard = KillOnDrop::pids(&jobs);
     assert_eq!(guard.0.len(), 1);
@@ -714,8 +717,13 @@ async fn req2_no_fd_above_2_leaks_into_the_shell() {
         assert_eq!(flags & libc::FD_CLOEXEC, 0);
     }
 
-    let mut first = Terminal::open(spec("/bin/cat", &[]));
-    let mut second = Terminal::open(spec("/bin/cat", &[]));
+    // A shell that has finished starting and opens nothing itself (some `cat`s
+    // make a pipe). The second one is started while the first is open.
+    let shell = ["-c", "echo READY:; read line"];
+    let mut first = Terminal::open(spec("/bin/sh", &shell));
+    let mut second = Terminal::open(spec("/bin/sh", &shell));
+    first.read_line_after("READY:").await;
+    second.read_line_after("READY:").await;
     assert_eq!(open_fds(first.sid()), [0, 1, 2]);
     assert_eq!(open_fds(second.sid()), [0, 1, 2]);
     assert_eq!(first.pty.close(LONG).await, Cleanup::Verified);
@@ -723,7 +731,9 @@ async fn req2_no_fd_above_2_leaks_into_the_shell() {
 }
 
 /// The other direction: a process Atrium starts elsewhere (an agent, a check)
-/// doesn't inherit a terminal, where it could type or read.
+/// doesn't inherit a terminal, where it could type or read. Linux only, for
+/// the descriptors' paths; `pty.rs` tests the flag itself on both systems.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_terminal_doesnt_leak_into_other_processes() {
     let mut terminal = Terminal::open(spec("/bin/cat", &[]));
@@ -734,13 +744,8 @@ async fn a_terminal_doesnt_leak_into_other_processes() {
         .spawn()
         .expect("spawn other");
     let target = |fd: i32| {
-        if cfg!(target_os = "linux") {
-            let link = std::fs::read_link(format!("/proc/{}/fd/{fd}", other.id()));
-            link.unwrap_or_default().to_string_lossy().into_owned()
-        } else {
-            // No paths here: any inherited descriptor above 2 is reported.
-            "/dev/pts/unknown".to_owned()
-        }
+        let link = std::fs::read_link(format!("/proc/{}/fd/{fd}", other.id()));
+        link.unwrap_or_default().to_string_lossy().into_owned()
     };
     let leaked: Vec<String> = open_fds(other.id())
         .into_iter()
@@ -774,10 +779,21 @@ async fn the_shell_leads_its_session_with_the_given_environment_and_folder() {
     terminal.read_line_after("END:").await;
     let output = terminal.output.clone();
     assert!(output.contains(home.to_str().unwrap()), "{output}");
-    // Nothing of this process's environment, which cargo has filled.
-    assert!(std::env::vars_os().any(|(name, _)| name == "CARGO_PKG_NAME"));
-    assert!(!output.contains("CARGO_"), "{output}");
-    assert!(output.contains("TERM=dumb"), "{output}");
+    // What was given and what a shell sets itself, and nothing inherited.
+    let (_, env) = output.split_once("ENV:").expect("ENV");
+    let (env, _) = env.split_once("END:").expect("END");
+    let names: std::collections::BTreeSet<&str> = env
+        .lines()
+        .filter_map(|line| Some(line.split_once('=')?.0))
+        .collect();
+    for given in ["PATH", "HOME", "TERM", "PS1"] {
+        assert!(names.contains(given), "{given} is missing: {env}");
+    }
+    let shells_own = ["PATH", "HOME", "TERM", "PS1", "PWD", "OLDPWD", "SHLVL", "_"];
+    assert!(
+        names.iter().all(|name| shells_own.contains(name)),
+        "inherited: {names:?}"
+    );
     assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
 }
 
