@@ -342,80 +342,274 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Found by the M1 live run (2026-12-13): `turn/interrupt` went out without
-/// the turn's id, Codex refused it, and Stop killed the session after the
-/// grace period. `id_delay_ms`: how long Codex takes to name the turn;
-/// `stop_after_ms`: when the user clicks Stop.
-async fn stop_ends_only_the_turn(name: &str, id_delay_ms: u64, stop_after_ms: u64) {
-    let dir = scratch(name);
-    let mut cfg = config(&dir, "delayed-turn", allow());
-    cfg.env.push(("FAKE_TURN_DELAY_MS".into(), "60000".into()));
-    cfg.env
-        .push(("FAKE_TURN_ID_DELAY_MS".into(), id_delay_ms.to_string()));
-    let mut session = CodexAdapter::with_options(opts(&dir))
-        .start(cfg, Transport::Local)
-        .await
-        .unwrap();
+/// What the adapter exchanged, in order: `stdin <method>`, `stdout <method>`
+/// (or the id of a response) and `command <name>`.
+type Wire = Arc<Mutex<Vec<String>>>;
 
-    // Twice: the session is still usable after the first stop.
-    for _ in 0..2 {
-        session.commands.send(say("write")).await.unwrap();
-        next_matching(&mut session, 10, |e| {
-            matches!(e, AgentEvent::TurnStarted { .. })
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(stop_after_ms)).await;
-        session
-            .commands
-            .send(SessionCommand::Interrupt)
-            .await
-            .unwrap();
-        let evs = next_matching(&mut session, 10, |e| {
-            matches!(e, AgentEvent::TurnCompleted { .. }) || ended(e)
-        })
-        .await;
+fn tapped(dir: &Path) -> (CodexOptions, Wire) {
+    let wire: Wire = Arc::default();
+    let log = wire.clone();
+    let label = |line: &str| {
+        let v: Value = serde_json::from_str(line).unwrap_or_default();
+        let name = v["method"].as_str().or(v["id"].as_str());
+        name.unwrap_or_default().to_owned()
+    };
+    let options = CodexOptions {
+        tap: Some(Arc::new(move |input: &AdapterInput| {
+            let entry = match input {
+                AdapterInput::Stdin { line } => format!("stdin {}", label(line)),
+                AdapterInput::Stdout { line } => format!("stdout {}", label(line)),
+                AdapterInput::Command { command } => match command {
+                    SessionCommand::Interrupt => "command interrupt".to_owned(),
+                    SessionCommand::Shutdown => "command shutdown".to_owned(),
+                    _ => return,
+                },
+                _ => return,
+            };
+            log.lock().unwrap().push(entry);
+        })),
+        ..opts(dir)
+    };
+    (options, wire)
+}
+
+/// Where each entry equal to `entry` is in the log.
+fn seen_at(wire: &Wire, entry: &str) -> Vec<usize> {
+    let log = wire.lock().unwrap();
+    (0..log.len()).filter(|i| log[*i] == entry).collect()
+}
+
+async fn wait_wire(wire: &Wire, entry: &str, count: usize) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while seen_at(wire, entry).len() < count {
         assert!(
-            matches!(
-                evs.last(),
-                Some(AgentEvent::TurnCompleted {
-                    outcome: TurnOutcome::Interrupted,
-                    ..
-                })
-            ),
-            "{evs:#?}"
+            Instant::now() < end,
+            "no {entry} #{count} in {:?}",
+            wire.lock().unwrap()
         );
-        assert!(
-            !evs.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
-            "{evs:#?}"
-        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    shutdown(session).await;
+}
 
-    let sent: Vec<Value> = fs::read_to_string(dir.join("responses.jsonl"))
+fn interrupts_sent(dir: &Path) -> Vec<Value> {
+    fs::read_to_string(dir.join("responses.jsonl"))
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|v| v["method"] == "turn/interrupt")
         .map(|v| v["params"].clone())
-        .collect();
+        .collect()
+}
+
+fn open_gate(dir: &Path, turn: u32) {
+    fs::write(dir.join(format!("turn-gate-{turn}")), "").unwrap();
+}
+
+fn over(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::TurnCompleted { .. }) || ended(e)
+}
+
+async fn expect_turn_end(session: &mut Session, want: TurnOutcome) -> Vec<AgentEvent> {
+    let evs = next_matching(session, 10, over).await;
+    assert!(
+        matches!(evs.last(), Some(AgentEvent::TurnCompleted { outcome, .. }) if *outcome == want),
+        "wanted {want:?}: {evs:#?}"
+    );
+    evs
+}
+
+/// The session still works: a message gets its answer.
+async fn expect_echo(session: &mut Session, text: &str) {
+    session.commands.send(say(text)).await.unwrap();
+    let evs = expect_turn_end(session, TurnOutcome::Completed).await;
+    assert!(
+        evs.iter().any(|e| matches!(e, AgentEvent::MessageDelta { text: t, .. } if *t == format!("echo:{text}"))),
+        "{evs:#?}"
+    );
+}
+
+/// Found by the M1 live run (2026-12-13): `turn/interrupt` went out without
+/// the turn's id, Codex refused it, and Stop killed the session after the
+/// grace period.
+#[tokio::test]
+async fn stop_names_the_turn_and_keeps_the_session() {
+    let dir = scratch("stop");
+    let (options, wire) = tapped(&dir);
+    let mut session = CodexAdapter::with_options(options)
+        .start(config(&dir, "delayed-turn", allow()), Transport::Local)
+        .await
+        .unwrap();
+    session.commands.send(say("hold")).await.unwrap();
+    wait_wire(&wire, "stdout turn/started", 1).await;
+    session
+        .commands
+        .send(SessionCommand::Interrupt)
+        .await
+        .unwrap();
+    let evs = expect_turn_end(&mut session, TurnOutcome::Interrupted).await;
+    assert!(
+        !evs.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "{evs:#?}"
+    );
+    expect_echo(&mut session, "after").await;
+    shutdown(session).await;
     assert_eq!(
-        sent,
-        [
-            serde_json::json!({ "threadId": "thread-fake", "turnId": "turn-1" }),
-            serde_json::json!({ "threadId": "thread-fake", "turnId": "turn-2" }),
-        ]
+        interrupts_sent(&dir),
+        [serde_json::json!({ "threadId": "thread-fake", "turnId": "turn-1" })]
     );
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn stop_names_the_turn_and_keeps_the_session() {
-    stop_ends_only_the_turn("stop", 0, 300).await;
-}
-
+/// A stop that comes before Codex answered `turn/start` waits for the id.
 #[tokio::test]
 async fn stop_before_codex_named_the_turn_waits_for_its_id() {
-    stop_ends_only_the_turn("stop-early", 500, 0).await;
+    let dir = scratch("stop-early");
+    let (options, wire) = tapped(&dir);
+    let mut cfg = config(&dir, "delayed-turn", allow());
+    cfg.env.push(("FAKE_TURN_GATE".into(), "1".into()));
+    let mut session = CodexAdapter::with_options(options)
+        .start(cfg, Transport::Local)
+        .await
+        .unwrap();
+    session.commands.send(say("hold")).await.unwrap();
+    wait_wire(&wire, "stdin turn/start", 1).await;
+    // Twice: still one request.
+    for n in 1..=2 {
+        session
+            .commands
+            .send(SessionCommand::Interrupt)
+            .await
+            .unwrap();
+        wait_wire(&wire, "command interrupt", n).await;
+    }
+    open_gate(&dir, 1);
+    expect_turn_end(&mut session, TurnOutcome::Interrupted).await;
+
+    let stop = seen_at(&wire, "command interrupt")[1];
+    let named = seen_at(&wire, "stdout atrium-turn-1")[0];
+    let sent = seen_at(&wire, "stdin turn/interrupt");
+    assert!(
+        stop < named && sent.len() == 1 && named < sent[0],
+        "{:?}",
+        wire.lock().unwrap()
+    );
+    open_gate(&dir, 2);
+    expect_echo(&mut session, "after").await;
+    shutdown(session).await;
+    assert_eq!(
+        interrupts_sent(&dir),
+        [serde_json::json!({ "threadId": "thread-fake", "turnId": "turn-1" })]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Neon's M1-66 round 1, finding 1: the turn the user stopped never started,
+/// and the stop's grace period then killed the idle session.
+#[tokio::test]
+async fn stop_of_a_turn_codex_refuses_keeps_the_session() {
+    let dir = scratch("stop-refused");
+    let (options, wire) = tapped(&dir);
+    let mut cfg = config(&dir, "delayed-turn", allow());
+    cfg.env.push(("FAKE_TURN_GATE".into(), "1".into()));
+    cfg.env.push(("FAKE_REFUSE_TURN".into(), "1".into()));
+    let mut session = CodexAdapter::with_options(options)
+        .start(cfg, Transport::Local)
+        .await
+        .unwrap();
+    session.commands.send(say("hold")).await.unwrap();
+    session
+        .commands
+        .send(SessionCommand::Interrupt)
+        .await
+        .unwrap();
+    wait_wire(&wire, "command interrupt", 1).await;
+    open_gate(&dir, 1);
+    expect_turn_end(&mut session, TurnOutcome::Failed).await;
+
+    // Longer than the adapter's grace period (5 s).
+    let late = tokio::time::timeout(Duration::from_secs(6), session.events.recv()).await;
+    assert!(late.is_err(), "the idle session said {late:?}");
+    open_gate(&dir, 2);
+    expect_echo(&mut session, "after").await;
+    shutdown(session).await;
+    assert!(interrupts_sent(&dir).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Neon's M1-66 round 1, finding 3: a held stop must not be sent, or a new
+/// one taken, once the session is shutting down.
+#[tokio::test]
+async fn a_held_stop_is_dropped_at_shutdown() {
+    let dir = scratch("stop-shutdown");
+    let (options, wire) = tapped(&dir);
+    let mut cfg = config(&dir, "delayed-turn", allow());
+    cfg.env.push(("FAKE_TURN_GATE".into(), "1".into()));
+    let mut session = CodexAdapter::with_options(options)
+        .start(cfg, Transport::Local)
+        .await
+        .unwrap();
+    session.commands.send(say("hold")).await.unwrap();
+    for command in [
+        SessionCommand::Interrupt,
+        SessionCommand::Shutdown,
+        SessionCommand::Interrupt,
+    ] {
+        session.commands.send(command).await.unwrap();
+    }
+    wait_wire(&wire, "command interrupt", 2).await;
+    open_gate(&dir, 1);
+    next_matching(&mut session, 10, ended).await;
+
+    let down = seen_at(&wire, "command shutdown")[0];
+    let named = seen_at(&wire, "stdout atrium-turn-1");
+    assert!(
+        named.len() == 1 && down < named[0],
+        "{:?}",
+        wire.lock().unwrap()
+    );
+    assert!(seen_at(&wire, "stdin turn/interrupt").is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Neon's M1-66 round 1, finding 2: with the event buffer full, stdout was
+/// paused and Codex's answer to the stop was never read.
+#[tokio::test]
+async fn stop_works_while_events_go_unread() {
+    let dir = scratch("stop-unread");
+    let (options, wire) = tapped(&dir);
+    let mut session = CodexAdapter::with_options(options)
+        .start(config(&dir, "flood", allow()), Transport::Local)
+        .await
+        .unwrap();
+    session.commands.send(say("flood")).await.unwrap();
+    // Until the adapter stops reading: the buffer is full.
+    let mut read = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = wire.lock().unwrap().len();
+        if now > 1000 && now == read {
+            break;
+        }
+        read = now;
+    }
+    assert!(seen_at(&wire, "stdout turn/completed").is_empty());
+    session
+        .commands
+        .send(SessionCommand::Interrupt)
+        .await
+        .unwrap();
+    wait_wire(&wire, "stdout turn/completed", 1).await;
+
+    expect_turn_end(&mut session, TurnOutcome::Interrupted).await;
+    let late = tokio::time::timeout(Duration::from_secs(6), async {
+        while let Some(env) = session.events.recv().await {
+            assert!(!ended(&env.event), "{:?}", env.event);
+        }
+    })
+    .await;
+    assert!(late.is_err(), "the session ended");
+    shutdown(session).await;
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Found by the M1 live run (2026-12-13): envelopes carried the time since the

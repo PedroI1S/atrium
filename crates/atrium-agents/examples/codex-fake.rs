@@ -101,7 +101,7 @@ fn main() {
         }
     });
 
-    let interrupted = Arc::new(AtomicBool::new(false));
+    let mut interrupted = Arc::new(AtomicBool::new(false));
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let mut turn_num: u64 = 0;
@@ -205,11 +205,27 @@ fn main() {
             "turn/start" => {
                 turn_num += 1;
                 let turn_id = format!("turn-{turn_num}");
-                if let Some(ms) = env::var("FAKE_TURN_ID_DELAY_MS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
+                interrupted = Arc::new(AtomicBool::new(false));
+                // `FAKE_TURN_GATE=1`: doesn't answer turn N before the test
+                // writes `turn-gate-N`.
+                if env::var("FAKE_TURN_GATE").as_deref() == Ok("1")
+                    && let Some(d) = dir_path
                 {
-                    thread::sleep(Duration::from_millis(ms));
+                    let gate = d.join(format!("turn-gate-{turn_num}"));
+                    while !gate.exists() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                // `FAKE_REFUSE_TURN=N`: refuses to start turn N.
+                if env::var("FAKE_REFUSE_TURN").is_ok_and(|n| n == turn_num.to_string()) {
+                    emit(
+                        &out_tx,
+                        json!({
+                            "id": id,
+                            "error": { "code": -32603, "message": "turn refused by the fake" }
+                        }),
+                    );
+                    continue;
                 }
                 emit(
                     &out_tx,
@@ -370,6 +386,10 @@ fn main() {
                             .unwrap_or("")
                             .to_owned();
                         thread::spawn(move || {
+                            // "hold" runs until it is interrupted.
+                            if text == "hold" {
+                                return;
+                            }
                             thread::sleep(Duration::from_millis(delay_ms));
                             if flag.load(Ordering::Acquire) {
                                 return;

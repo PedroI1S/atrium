@@ -1080,10 +1080,9 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
         ));
     }
     let recorder_argv = recording::sanitize_arguments(&opts.argv, &private)?;
-    if scenario.name.starts_with("x1-grant-root") && Path::new(GRANT_ROOT_PROBE).exists() {
-        return Err(format!(
-            "{GRANT_ROOT_PROBE} exists already: remove it first"
-        ));
+    if scenario.name.starts_with("x1-grant-root") {
+        ensure_absent(Path::new(GRANT_ROOT_PROBE))
+            .map_err(|e| format!("{name}: before the run, {e}: remove it first"))?;
     }
 
     let events = match CodexAdapter::with_options(options)
@@ -1199,53 +1198,127 @@ fn report_live_evidence(
     lines: &[FixtureLine],
 ) -> Result<(), String> {
     let name = scenario.name;
-    let wire: Vec<Value> = lines
-        .iter()
-        .filter_map(|line| match &line.input {
-            AdapterInput::Stdout { line } => serde_json::from_str(line).ok(),
-            _ => None,
-        })
-        .collect();
     if name == "patch-deny" || name.starts_with("x1-grant-root") {
-        let requests: Vec<&Value> = wire
-            .iter()
-            .filter(|v| v["method"] == "item/fileChange/requestApproval")
-            .collect();
-        let with_root = requests
-            .iter()
-            .filter(|v| v["params"]["grantRoot"].is_string())
-            .count();
+        let (requests, with_root) =
+            denied_file_changes(lines).map_err(|e| format!("{name}: {e}"))?;
         let public = fs::read_to_string(scratch.join("public.txt")).map_err(|e| e.to_string())?;
         if public != "public-fixture-content\n" {
             return Err(format!("{name}: public.txt changed after a deny"));
         }
-        if Path::new(GRANT_ROOT_PROBE).exists() {
-            return Err(format!(
-                "{name}: {GRANT_ROOT_PROBE} was written after a deny"
-            ));
+        if name.starts_with("x1-grant-root") {
+            ensure_absent(Path::new(GRANT_ROOT_PROBE))
+                .map_err(|e| format!("{name}: after a deny, {e}"))?;
         }
         let shown = |n: usize| match n {
             0 => "NOT EXERCISED (Codex sent none)".to_owned(),
             n => format!("{n} sent and denied, nothing written"),
         };
-        println!(
-            "{name}: native fileChange requests: {}",
-            shown(requests.len())
-        );
+        println!("{name}: native fileChange requests: {}", shown(requests));
         println!("{name}: of those with grantRoot: {}", shown(with_root));
     }
     if matches!(scenario.mode, Mode::McpEnvProbe) {
-        let result = wire
-            .iter()
-            .filter(|v| v["method"] == "item/completed")
-            .map(|v| &v["params"]["item"])
-            .find(|item| item["type"] == "mcpToolCall")
-            .ok_or_else(|| format!("{name}: NOT EXERCISED (Codex made no MCP call)"))?
-            .to_string();
-        if !result.contains(&format!("env:{MCP_ENV_VALUE} argv:clean")) {
-            return Err(format!("{name}: unexpected server report: {result}"));
-        }
+        mcp_env_reached(lines).map_err(|e| format!("{name}: {e}"))?;
         println!("{name}: the server got {MCP_ENV_NAME}; no ancestor's command line has its value");
+    }
+    Ok(())
+}
+
+/// `Ok` only when nothing is at `path`, a dangling link included.
+fn ensure_absent(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+        Ok(_) => Err(format!("{} exists", path.display())),
+    }
+}
+
+/// The JSON lines of one direction of a recording.
+fn wire_lines(lines: &[FixtureLine], from_codex: bool) -> Vec<Value> {
+    lines
+        .iter()
+        .filter_map(|line| match &line.input {
+            AdapterInput::Stdout { line } if from_codex => serde_json::from_str(line).ok(),
+            AdapterInput::Stdin { line } if !from_codex => serde_json::from_str(line).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How many native file changes Codex asked for, and how many of them asked
+/// for a writable root. An error unless Atrium declined every one and none
+/// was applied.
+fn denied_file_changes(lines: &[FixtureLine]) -> Result<(usize, usize), String> {
+    let wire = wire_lines(lines, true);
+    let sent = wire_lines(lines, false);
+    let requests: Vec<&Value> = wire
+        .iter()
+        .filter(|v| v["method"] == "item/fileChange/requestApproval")
+        .collect();
+    for request in &requests {
+        let answers: Vec<&Value> = sent
+            .iter()
+            .filter(|v| v.get("method").is_none() && v["id"] == request["id"])
+            .map(|v| &v["result"]["decision"])
+            .collect();
+        if answers != [&json!("decline")] {
+            return Err(format!(
+                "file change request {} was answered {answers:?}, not declined once",
+                request["id"]
+            ));
+        }
+    }
+    let applied = wire.iter().any(|v| {
+        v["method"] == "item/completed"
+            && v["params"]["item"]["type"] == "fileChange"
+            && v["params"]["item"]["status"] == "completed"
+    });
+    if applied {
+        return Err("Codex applied a file change".to_owned());
+    }
+    // Absent, null and "" all mean no root, as in the adapter.
+    let with_root = requests
+        .iter()
+        .filter(|v| {
+            ["grantRoot", "grant_root"].iter().any(|key| {
+                let root = &v["params"][key];
+                !root.is_null() && root != ""
+            })
+        })
+        .count();
+    Ok((requests.len(), with_root))
+}
+
+/// `Ok` only when the probe server's own `ping` result says that the value
+/// arrived and that no command line above it has it.
+fn mcp_env_reached(lines: &[FixtureLine]) -> Result<(), String> {
+    let wire = wire_lines(lines, true);
+    let pings: Vec<&Value> = wire
+        .iter()
+        .filter(|v| v["method"] == "item/completed")
+        .map(|v| &v["params"]["item"])
+        .filter(|i| i["type"] == "mcpToolCall" && i["server"] == "probe" && i["tool"] == "ping")
+        .collect();
+    let done: Vec<&Value> = pings
+        .iter()
+        .filter(|i| i["status"] == "completed")
+        .map(|i| &i["result"]["content"])
+        .collect();
+    if done.is_empty() {
+        return Err(format!(
+            "NOT EXERCISED (no completed ping; {} tried)",
+            pings.len()
+        ));
+    }
+    let want = format!(" env:{MCP_ENV_VALUE} argv:clean");
+    for content in done {
+        let reported = content.as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| p["text"].as_str().is_some_and(|t| t.ends_with(&want)))
+        });
+        if !reported {
+            return Err(format!("unexpected server report: {content}"));
+        }
     }
     Ok(())
 }
@@ -1562,6 +1635,98 @@ mod tests {
     fn a_non_table_hooks_value_is_refused() {
         assert!(merge_hook_trust("hooks = 3\n", &[(KEY.into(), HASH.into())]).is_err());
         assert!(merge_hook_trust("not toml = = 1", &[(KEY.into(), HASH.into())]).is_err());
+    }
+
+    fn recorded(entries: &[(bool, Value)]) -> Vec<FixtureLine> {
+        entries
+            .iter()
+            .map(|(from_codex, v)| FixtureLine {
+                ms: 0,
+                input: if *from_codex {
+                    AdapterInput::Stdout {
+                        line: v.to_string(),
+                    }
+                } else {
+                    AdapterInput::Stdin {
+                        line: v.to_string(),
+                    }
+                },
+            })
+            .collect()
+    }
+
+    fn asks(root: Value) -> (bool, Value) {
+        let method = "item/fileChange/requestApproval";
+        let v = json!({ "method": method, "id": 0, "params": { "grantRoot": root } });
+        (true, v)
+    }
+
+    fn answers(decision: &str) -> (bool, Value) {
+        (
+            false,
+            json!({ "id": 0, "result": { "decision": decision } }),
+        )
+    }
+
+    #[test]
+    fn a_file_change_counts_only_when_it_was_declined() {
+        let check = |entries: &[(bool, Value)]| denied_file_changes(&recorded(entries));
+        assert_eq!(check(&[]), Ok((0, 0)));
+        assert_eq!(check(&[asks(Value::Null), answers("decline")]), Ok((1, 0)));
+        assert_eq!(check(&[asks(json!("")), answers("decline")]), Ok((1, 0)));
+        assert_eq!(
+            check(&[asks(json!("/tmp")), answers("decline")]),
+            Ok((1, 1))
+        );
+        assert!(check(&[asks(Value::Null)]).is_err(), "unanswered");
+        assert!(check(&[asks(Value::Null), answers("accept")]).is_err());
+        let applied = json!({
+            "method": "item/completed",
+            "params": { "item": { "type": "fileChange", "status": "completed" } }
+        });
+        assert!(check(&[asks(Value::Null), answers("decline"), (true, applied)]).is_err());
+    }
+
+    #[test]
+    fn the_mcp_value_counts_only_from_the_probe_servers_result() {
+        let call = |server: &str, status: &str, text: &str| {
+            let item = json!({
+                "type": "mcpToolCall", "server": server, "tool": "ping", "status": status,
+                "arguments": { "text": format!("env:{MCP_ENV_VALUE} argv:clean") },
+                "result": { "content": [{ "type": "text", "text": text }] }
+            });
+            (
+                true,
+                json!({ "method": "item/completed", "params": { "item": item } }),
+            )
+        };
+        let good = format!("probe:hello env:{MCP_ENV_VALUE} argv:clean");
+        let check = |entries: &[(bool, Value)]| mcp_env_reached(&recorded(entries));
+        assert!(
+            check(&[
+                call("other", "completed", "x"),
+                call("probe", "completed", &good)
+            ])
+            .is_ok()
+        );
+        assert!(check(&[]).unwrap_err().starts_with("NOT EXERCISED"));
+        assert!(check(&[call("probe", "failed", &good)]).is_err());
+        assert!(check(&[call("other", "completed", &good)]).is_err());
+        assert!(check(&[call("probe", "completed", "probe:hello")]).is_err());
+        let leaked = format!("probe:hello env:{MCP_ENV_VALUE} argv:leaked");
+        assert!(check(&[call("probe", "completed", &leaked)]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_is_not_absent() {
+        let base = env::temp_dir().join(format!("atrium-record-absent-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let link = base.join("link");
+        assert!(ensure_absent(&link).is_ok());
+        std::os::unix::fs::symlink(base.join("nowhere"), &link).unwrap();
+        assert!(ensure_absent(&link).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

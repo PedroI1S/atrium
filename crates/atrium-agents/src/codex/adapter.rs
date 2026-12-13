@@ -1465,7 +1465,11 @@ impl Driver {
                 break;
             }
 
-            let paused_stdout = self.is_pending_saturated() && !self.shutting_down;
+            // A stop needs Codex's answers even when nobody reads the events:
+            // the turn's id, then `turn/completed`. The grace period bounds it.
+            let paused_stdout = self.is_pending_saturated()
+                && !self.shutting_down
+                && self.interrupt_deadline.is_none();
             let has_pending = !self.pending.is_empty() || !self.closing_tail.is_empty();
             let events_tx = self.events_tx.clone();
             let next_deadline = earliest_deadline(self.interrupt_deadline, self.shutdown_deadline);
@@ -1507,6 +1511,11 @@ impl Driver {
                     }
                 }
 
+                // Before stdout, so steady output can't hold a deadline back.
+                _ = wait_until(next_deadline), if next_deadline.is_some() => {
+                    self.on_deadline().await;
+                }
+
                 out = recv_out(&mut self.out_rx), if !paused_stdout => {
                     match out {
                         Some(msg) => self.on_out(msg),
@@ -1517,10 +1526,6 @@ impl Driver {
                             self.feed(AdapterInput::Exit { code });
                         }
                     }
-                }
-
-                _ = wait_until(next_deadline), if next_deadline.is_some() => {
-                    self.on_deadline().await;
                 }
 
                 _ = tokio::time::sleep(ALIVE_POLL), if self.eof_reached && self.proc.is_some() => {
@@ -1603,8 +1608,12 @@ impl Driver {
             Out::Stdout(line) => {
                 let parsed = serde_json::from_str::<Value>(&line).ok();
                 self.feed(AdapterInput::Stdout { line });
-                // Before the next queued message can start another turn.
-                if self.interrupt_waiting {
+                // Before the next queued message can start another turn: the
+                // turn's id may have come, or the turn may be over.
+                if !self.norm.turn_in_flight() {
+                    self.interrupt_waiting = false;
+                    self.interrupt_deadline = None;
+                } else if self.interrupt_waiting {
                     self.send_interrupt();
                 }
                 if let Some(v) = parsed {
@@ -2196,7 +2205,7 @@ impl Driver {
                 }));
             }
             SessionCommand::Interrupt => {
-                if self.norm.turn_in_flight() {
+                if self.norm.turn_in_flight() && !self.shutting_down {
                     self.send_interrupt();
                     self.interrupt_deadline = Some(TokioInstant::now() + INTERRUPT_GRACE);
                 }
@@ -2212,9 +2221,6 @@ impl Driver {
     /// `turn/start` waits for that answer (or for the turn to end).
     fn send_interrupt(&mut self) {
         self.interrupt_waiting = false;
-        if !self.norm.turn_in_flight() {
-            return;
-        }
         let (Some(thread_id), Some(turn_id)) =
             (self.norm.native_session_id(), self.norm.provider_turn_id())
         else {
@@ -2287,6 +2293,7 @@ impl Driver {
 
     async fn begin_shutdown(&mut self, grace: Duration) {
         self.shutting_down = true;
+        self.interrupt_waiting = false;
         self.interrupt_deadline = None;
         self.shutdown_deadline = None;
         if let Some(proc) = &mut self.proc {
