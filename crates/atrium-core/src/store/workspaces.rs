@@ -32,7 +32,7 @@ use atrium_protocol::workspace::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::codec::{enum_str, from_json, str_enum, to_json};
-use super::writer::Writer;
+use super::writer::{Writer, clear_checks_flags, set_checks_flag};
 use super::{Shared, now_ms, sql_err};
 use crate::{
     LeafId, ProcessRecord, RootRecord, RunRecord, StoreError, StoreResult, TerminalRecord,
@@ -481,12 +481,9 @@ fn worktree_ids_of_root(tx: &Connection, root: &str) -> StoreResult<Vec<String>>
 fn delete_runs(tx: &Connection, checks_dir: &Path, ids: &[String]) -> StoreResult<Vec<PathBuf>> {
     let mut dirs = Vec::with_capacity(ids.len());
     for id in ids {
-        tx.prepare_cached(
-            "UPDATE threads SET checks_failed_run = NULL WHERE checks_failed_run = ?1",
-        )
-        .map_err(sql_err)?
-        .execute([id])
-        .map_err(sql_err)?;
+        // Clears the flag and recomputes the thread's attention, while the
+        // run row still exists to find the thread by.
+        clear_checks_flags(tx, "t.checks_failed_run = ?1", &[id], now_ms())?;
         tx.prepare_cached("DELETE FROM check_results WHERE run_id = ?1")
             .map_err(sql_err)?
             .execute([id])
@@ -514,7 +511,7 @@ fn delete_worktree(tx: &Connection, checks_dir: &Path, wt: &str) -> StoreResult<
     for sql in [
         "DELETE FROM git_ops WHERE worktree_id = ?1",
         "DELETE FROM terminals WHERE worktree_id = ?1",
-        "UPDATE threads SET archived = 1, checks_failed_run = NULL WHERE worktree_id = ?1",
+        "UPDATE threads SET archived = 1 WHERE worktree_id = ?1",
         "DELETE FROM worktrees WHERE worktree_id = ?1",
     ] {
         tx.prepare_cached(sql)
@@ -950,12 +947,12 @@ impl Writer {
                 params![worktree, seq],
             )
             .map_err(sql_err)?;
-            tx.execute(
-                "UPDATE threads SET checks_failed_run = NULL WHERE worktree_id = ?1 \
-                 AND checks_failed_run IN (SELECT run_id FROM check_runs WHERE seq < ?2)",
-                params![worktree, seq],
-            )
-            .map_err(sql_err)?;
+            clear_checks_flags(
+                &tx,
+                "t.worktree_id = ?1 AND r.seq < ?2",
+                &[&worktree, &seq],
+                now_ms(),
+            )?;
             if matches!(outcome, RunOutcome::Failed)
                 && let CheckTrigger::AfterTurn {
                     thread_id,
@@ -964,11 +961,7 @@ impl Writer {
                 } = &trigger
                 && is_latest_completed_turn(&tx, &worktree, thread_id, *incarnation, *turn)?
             {
-                tx.execute(
-                    "UPDATE threads SET checks_failed_run = ?2 WHERE thread_id = ?1",
-                    params![thread_id.0, run.run_id.0],
-                )
-                .map_err(sql_err)?;
+                set_checks_flag(&tx, thread_id, Some(&run.run_id.0), now_ms())?;
             }
         }
 

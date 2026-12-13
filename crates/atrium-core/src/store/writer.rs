@@ -43,14 +43,17 @@ struct ThreadRow {
     detail: Option<String>,
     last_event_id: Option<u64>,
     updated_ms: u64,
+    /// `threads.checks_failed_run` (S12). Only read here: the flag's own
+    /// writers set the column and call `refresh_attention`.
+    checks_failed: Option<String>,
 }
 
 fn load_row(conn: &Connection, thread: &ThreadId) -> StoreResult<ThreadRow> {
     let r = conn
         .prepare_cached(
             "SELECT state, incarnation, unread, pending_approvals, pending_questions, \
-             attention_since_ms, attention_detail, last_event_id, updated_ms \
-             FROM threads WHERE thread_id = ?1",
+             attention_since_ms, attention_detail, last_event_id, updated_ms, \
+             checks_failed_run FROM threads WHERE thread_id = ?1",
         )
         .map_err(sql_err)?
         .query_row([&thread.0], |r| {
@@ -64,6 +67,7 @@ fn load_row(conn: &Connection, thread: &ThreadId) -> StoreResult<ThreadRow> {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, i64>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })
         .optional()
@@ -79,6 +83,7 @@ fn load_row(conn: &Connection, thread: &ThreadId) -> StoreResult<ThreadRow> {
         detail: r.6,
         last_event_id: r.7.map(|v| v as u64),
         updated_ms: r.8 as u64,
+        checks_failed: r.9,
     })
 }
 
@@ -110,6 +115,8 @@ enum Reason {
     Question,
     Failed,
     Cleanup,
+    /// S12: below `Cleanup`, above `Reply`.
+    Checks,
     Reply,
 }
 
@@ -127,6 +134,8 @@ fn reason_of(row: &ThreadRow, fatal: Option<&str>) -> Option<Reason> {
         }
     ) {
         Some(Reason::Cleanup)
+    } else if row.checks_failed.is_some() {
+        Some(Reason::Checks)
     } else if row.unread {
         Some(Reason::Reply)
     } else {
@@ -182,10 +191,115 @@ fn refresh_attention(
             });
             (keep(prev), msg.or_else(|| prev.detail.clone()))
         }
+        // The checks reason overwrote the reply's time: rebuild it from the
+        // thread's latest assistant output.
+        Some(Reason::Reply) if old == Some(Reason::Checks) => {
+            (Some(reply_since(conn, thread, at)?), None)
+        }
         Some(Reason::Cleanup) | Some(Reason::Reply) => (keep(prev), None),
+        // From the flagged run itself, so a newer failed run replaces both
+        // and the values come back unchanged after a higher reason clears.
+        Some(Reason::Checks) => checks_attention(conn, row.checks_failed.as_deref(), at)?,
     };
     row.since = since;
     row.detail = detail;
+    Ok(())
+}
+
+/// When the thread's latest assistant message completed.
+fn reply_since(conn: &Connection, thread: &ThreadId, at: u64) -> StoreResult<u64> {
+    let since: Option<i64> = conn
+        .prepare_cached(
+            "SELECT MAX(at_ms) FROM events WHERE thread_id = ?1 AND kind = 'message_completed' \
+             AND json_extract(payload, '$.event.kind') = 'assistant'",
+        )
+        .map_err(sql_err)?
+        .query_row([&thread.0], |r| r.get(0))
+        .map_err(sql_err)?;
+    Ok(since.map_or(at, |v| v as u64))
+}
+
+/// `(attention_since_ms, attention_detail)` for a thread flagged for `run`:
+/// when the run finished, and "Checks failed: " plus its failed checks'
+/// names in run order, cut at a char boundary with `…` (S14).
+fn checks_attention(
+    conn: &Connection,
+    run: Option<&str>,
+    at: u64,
+) -> StoreResult<(Option<u64>, Option<String>)> {
+    let Some(run) = run else {
+        return Ok((Some(at), None));
+    };
+    let since: Option<i64> = conn
+        .prepare_cached("SELECT finished_ms FROM check_runs WHERE run_id = ?1")
+        .map_err(sql_err)?
+        .query_row([run], |r| r.get(0))
+        .optional()
+        .map_err(sql_err)?
+        .flatten();
+    let names: Vec<String> = conn
+        .prepare_cached(
+            "SELECT name FROM check_results WHERE run_id = ?1 \
+             AND json_extract(status, '$.type') IN ('failed', 'timed_out') ORDER BY position",
+        )
+        .map_err(sql_err)?
+        .query_map([run], |r| r.get::<_, String>(0))
+        .map_err(sql_err)?
+        .collect::<Result<_, _>>()
+        .map_err(sql_err)?;
+    let mut text = format!("Checks failed: {}", names.join(", "));
+    if text.len() > limits::MAX_TEXT_BYTES {
+        let mut end = limits::MAX_TEXT_BYTES - '…'.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push('…');
+    }
+    Ok((Some(since.map_or(at, |v| v as u64)), Some(text)))
+}
+
+/// Sets or clears a thread's failed-checks flag and recomputes its
+/// attention fields, in the caller's transaction (S12).
+pub(super) fn set_checks_flag(
+    conn: &Connection,
+    thread: &ThreadId,
+    flag: Option<&str>,
+    at: u64,
+) -> StoreResult<()> {
+    let prev = load_row(conn, thread)?;
+    let mut row = prev.clone();
+    row.checks_failed = flag.map(str::to_owned);
+    conn.execute(
+        "UPDATE threads SET checks_failed_run = ?2 WHERE thread_id = ?1",
+        params![thread.0, flag],
+    )
+    .map_err(sql_err)?;
+    refresh_attention(conn, thread, &mut row, &prev, None, at)?;
+    save_row(conn, thread, &row)
+}
+
+/// Clears the flag of every thread whose flagged run satisfies `which`
+/// (a SQL condition on `threads` as `t` and `check_runs` as `r`).
+pub(super) fn clear_checks_flags(
+    conn: &Connection,
+    which: &str,
+    param: &[&dyn rusqlite::ToSql],
+    at: u64,
+) -> StoreResult<()> {
+    let threads: Vec<String> = conn
+        .prepare(&format!(
+            "SELECT t.thread_id FROM threads t JOIN check_runs r ON r.run_id = t.checks_failed_run \
+             WHERE {which}"
+        ))
+        .map_err(sql_err)?
+        .query_map(param, |r| r.get::<_, String>(0))
+        .map_err(sql_err)?
+        .collect::<Result<_, _>>()
+        .map_err(sql_err)?;
+    for t in threads {
+        set_checks_flag(conn, &ThreadId(t), None, at)?;
+    }
     Ok(())
 }
 
@@ -599,14 +713,15 @@ impl Writer {
         let prev = load_row(&tx, thread)?;
         let mut row = prev.clone();
         row.unread = false;
-        refresh_attention(&tx, thread, &mut row, &prev, None, now_ms())?;
-        save_row(&tx, thread, &row)?;
         // S12: looking at the thread clears its failed-checks flag.
+        row.checks_failed = None;
         tx.execute(
             "UPDATE threads SET checks_failed_run = NULL WHERE thread_id = ?1",
             [&thread.0],
         )
         .map_err(sql_err)?;
+        refresh_attention(&tx, thread, &mut row, &prev, None, now_ms())?;
+        save_row(&tx, thread, &row)?;
         tx.commit().map_err(sql_err)
     }
 
@@ -799,6 +914,8 @@ fn apply(
                 .map_err(sql_err)?
                 .execute([t])
                 .map_err(sql_err)?;
+            // `refresh_attention` runs once the batch is applied.
+            cx.row.checks_failed = None;
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO turns (thread_id, incarnation, turn, started_ms) \
                  VALUES (?1, ?2, ?3, ?4)",

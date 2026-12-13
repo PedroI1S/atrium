@@ -6,18 +6,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use atrium_core::store::{Migration, SqliteStore, StoreOptions};
+use atrium_core::{Binding, RequestKey};
 use atrium_core::{
     LeafId, NewThread, RootRecord, RunRecord, Store, StoreError, TerminalRecord, WorkspaceRecord,
     WorkspaceStore, WorktreeOp, WorktreeRecord,
 };
 use atrium_host::supervise::{ProcessIdentity, ProcessOwner};
-use atrium_protocol::agent::{AgentEvent, AgentEventEnvelope, Provider, TurnOutcome};
+use atrium_protocol::agent::{
+    AgentEvent, AgentEventEnvelope, MessageBody, MessageKind, Provider, RequestOutcome, ToolKind,
+    TurnOutcome,
+};
 use atrium_protocol::checks::{
     CheckDef, CheckResult, CheckRunId, CheckRunState, CheckRunSummary, CheckStatus, CheckTrigger,
     RunConfig, RunOutcome,
 };
 use atrium_protocol::git::{GitOpId, GitOpKind, GitOpOutcome, GitOpState, GitOpSummary};
 use atrium_protocol::limits;
+use atrium_protocol::policy::PolicyContext;
 use atrium_protocol::policy::Preset;
 use atrium_protocol::terminal::{TerminalEnd, TerminalId, TerminalState};
 use atrium_protocol::thread::{Cleanup, Location, ThreadId};
@@ -1933,4 +1938,328 @@ async fn worktree_paths_are_unique() {
         [b"/w/main-wt".to_vec()],
     );
     assert!(dup.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// S12: attention fields (`attention_since_ms`, `attention_detail`)
+// ---------------------------------------------------------------------------
+
+type Attn = (Option<u64>, Option<String>);
+
+async fn attn(store: &SqliteStore, t: &ThreadId) -> Attn {
+    let s = store.thread(t).await.unwrap().unwrap();
+    (s.attention_since_ms, s.attention_detail)
+}
+
+/// A run failing `lint`, passing `fmt` and timing out `test`, ended at `at`.
+fn failed_checks(run: &RunRecord, at: u64) -> CheckRunSummary {
+    let mut s = failed(run);
+    let mk = |name: &str, status: CheckStatus| CheckResult {
+        name: name.into(),
+        status,
+        duration_ms: Some(1),
+        output_bytes: 0,
+        dropped_bytes: 0,
+        log_error: false,
+    };
+    s.results = vec![
+        mk(
+            "lint",
+            CheckStatus::Failed {
+                exit_code: Some(1),
+                signal: None,
+            },
+        ),
+        mk("fmt", CheckStatus::Passed),
+        mk("test", CheckStatus::TimedOut),
+    ];
+    s.finished_at_ms = Some(at);
+    s
+}
+
+const REPLY_AT: u64 = 10_050;
+
+/// A thread in `wt_1` with turn 1 completed and an unread reply.
+async fn replied_thread(store: &SqliteStore) -> (ThreadId, u32) {
+    seed(store).await;
+    let (t, inc) = thread_in_worktree(store).await;
+    start_turn(store, &t, inc, 1).await;
+    store
+        .append(
+            &t,
+            inc,
+            vec![envelope(
+                50,
+                AgentEvent::MessageCompleted {
+                    message_id: "m1".into(),
+                    kind: MessageKind::Assistant,
+                    body: MessageBody::Inline { text: "hi".into() },
+                    elapsed_ms: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    complete_turn(store, &t, inc, 1).await;
+    assert_eq!(attn(store, &t).await, (Some(REPLY_AT), None));
+    (t, inc)
+}
+
+fn names_detail(names: &str) -> Option<String> {
+    Some(format!("Checks failed: {names}"))
+}
+
+/// S12: the flag sets `attention_since_ms` and `attention_detail`, and every
+/// way of clearing it brings back the next reason's own values.
+#[tokio::test]
+async fn s12_flag_sets_and_clears_attention_fields() {
+    // Set; a newer failed run replaces both; persisted across a reopen.
+    let fx = Fx::new();
+    {
+        let store = fx.open().await;
+        let (t, inc) = replied_thread(&store).await;
+        let ws = store.workspaces();
+        let r1 = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+        queue(&ws, &r1).await;
+        ws.finish_run(&failed_checks(&r1, 5_000)).await.unwrap();
+        assert_eq!(
+            attn(&store, &t).await,
+            (Some(5_000), names_detail("lint, test"))
+        );
+        let r2 = run_rec(2, "wt_1", after_turn(&t, inc, 1));
+        queue(&ws, &r2).await;
+        let mut only_build = failed(&r2);
+        only_build.results[0].name = "build".into();
+        only_build.results[0].status = CheckStatus::Failed {
+            exit_code: None,
+            signal: Some(9),
+        };
+        only_build.finished_at_ms = Some(6_000);
+        ws.finish_run(&only_build).await.unwrap();
+        assert_eq!(attn(&store, &t).await, (Some(6_000), names_detail("build")));
+    }
+    {
+        let store = fx.open().await;
+        let t = store.threads().await.unwrap()[0].thread_id.clone();
+        assert_eq!(attn(&store, &t).await, (Some(6_000), names_detail("build")));
+    }
+
+    // TurnStarted clears it; the unread reply comes back with its own time.
+    let fx = Fx::new();
+    let (t, inc, store) = {
+        let store = fx.open().await;
+        let (t, inc) = replied_thread(&store).await;
+        let ws = store.workspaces();
+        let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+        queue(&ws, &r).await;
+        ws.finish_run(&failed_checks(&r, 5_000)).await.unwrap();
+        assert_eq!(flagged(&store, &t).await, Some(run_id(1)));
+        start_turn(&store, &t, inc, 2).await;
+        assert_eq!(flagged(&store, &t).await, None);
+        assert_eq!(attn(&store, &t).await, (Some(REPLY_AT), None));
+        (t, inc, store)
+    };
+    let _ = (inc, store);
+    let store = fx.open().await;
+    assert_eq!(attn(&store, &t).await, (Some(REPLY_AT), None));
+
+    // MarkRead clears the flag and the reply together.
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = replied_thread(&store).await;
+    let ws = store.workspaces();
+    let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+    queue(&ws, &r).await;
+    ws.finish_run(&failed_checks(&r, 5_000)).await.unwrap();
+    store.mark_read(&t).await.unwrap();
+    assert_eq!(attn(&store, &t).await, (None, None));
+
+    // A later verdict clears it (verdict clear).
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = replied_thread(&store).await;
+    let ws = store.workspaces();
+    let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+    queue(&ws, &r).await;
+    ws.finish_run(&failed_checks(&r, 5_000)).await.unwrap();
+    let pass = run_rec(2, "wt_1", CheckTrigger::Manual);
+    queue(&ws, &pass).await;
+    ws.finish_run(&passed(&pass)).await.unwrap();
+    assert_eq!(flagged(&store, &t).await, None);
+    assert_eq!(attn(&store, &t).await, (Some(REPLY_AT), None));
+    drop(ws);
+    drop(store);
+    let store = fx.open().await;
+    assert_eq!(attn(&store, &t).await, (Some(REPLY_AT), None));
+
+    // A non-verdict changes neither field.
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = replied_thread(&store).await;
+    let ws = store.workspaces();
+    let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+    queue(&ws, &r).await;
+    ws.finish_run(&failed_checks(&r, 5_000)).await.unwrap();
+    let c = run_rec(2, "wt_1", CheckTrigger::Manual);
+    queue(&ws, &c).await;
+    ws.finish_run(&ended(&c, RunOutcome::Cancelled, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        attn(&store, &t).await,
+        (Some(5_000), names_detail("lint, test"))
+    );
+
+    // Pruning the referenced run clears it.
+    let kept = limits::CHECK_RUNS_KEPT_PER_WORKTREE as u32;
+    for n in 3..=kept {
+        let c = run_rec(n, "wt_1", CheckTrigger::Manual);
+        queue(&ws, &c).await;
+        ws.finish_run(&ended(&c, RunOutcome::Cancelled, true))
+            .await
+            .unwrap();
+        assert_eq!(
+            attn(&store, &t).await,
+            (Some(5_000), names_detail("lint, test")),
+            "run {n}"
+        );
+    }
+    let last = run_rec(kept + 1, "wt_1", CheckTrigger::Manual);
+    queue(&ws, &last).await;
+    ws.finish_run(&ended(&last, RunOutcome::Cancelled, true))
+        .await
+        .unwrap();
+    assert_eq!(flagged(&store, &t).await, None);
+    assert_eq!(attn(&store, &t).await, (Some(REPLY_AT), None));
+
+    // Removing the root clears it (and archives the thread).
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = replied_thread(&store).await;
+    let ws = store.workspaces();
+    let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+    queue(&ws, &r).await;
+    ws.finish_run(&failed_checks(&r, 5_000)).await.unwrap();
+    ws.remove_root(&WorkspaceId("ws_1".into()), &RootId("rt_1".into()))
+        .await
+        .unwrap();
+    assert_eq!(flagged(&store, &t).await, None);
+    assert_eq!(attn(&store, &t).await, (Some(REPLY_AT), None));
+
+    // Removing just the worktree record does the same.
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = replied_thread(&store).await;
+    let ws = store.workspaces();
+    let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+    queue(&ws, &r).await;
+    ws.finish_run(&failed_checks(&r, 5_000)).await.unwrap();
+    ws.remove_worktree_record(&WorktreeId("wt_1".into()))
+        .await
+        .unwrap();
+    assert_eq!(attn(&store, &t).await, (Some(REPLY_AT), None));
+}
+
+/// S12: a pending approval outranks the flag and keeps its own values; the
+/// flag shows again once it is resolved, and a long list of names is cut.
+#[tokio::test]
+async fn s12_approval_outranks_the_flag_and_names_are_cut() {
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = replied_thread(&store).await;
+    let ws = store.workspaces();
+
+    let key = RequestKey {
+        thread: t.clone(),
+        incarnation: inc,
+        request_id: "a1".into(),
+    };
+    store
+        .requests()
+        .open_approval(
+            &key,
+            &Binding {
+                turn: 1,
+                tool_name: "Bash".into(),
+                tool_kind: ToolKind::Execute,
+                input_sha256: "ab".repeat(32),
+                context: PolicyContext {
+                    rules_revision: 0,
+                    preset: Preset::Normal,
+                },
+                title: Some("Run ls".into()),
+                remember_matcher: None,
+                unread: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .append(
+            &t,
+            inc,
+            vec![envelope(
+                20,
+                AgentEvent::ApprovalRequested {
+                    request_id: "a1".into(),
+                    call_id: None,
+                    name: "Bash".into(),
+                    kind: ToolKind::Execute,
+                    title: Some("Run ls".into()),
+                    input: serde_json::json!({}),
+                    reason: None,
+                    rememberable: false,
+                    unread: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    let approval_attn = attn(&store, &t).await;
+    assert_eq!(approval_attn.1.as_deref(), Some("Run ls"));
+
+    // A failure arrives while the approval is pending: its fields stay.
+    let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+    queue(&ws, &r).await;
+    let mut f = failed_checks(&r, 5_000);
+    // Many long names: the detail is cut at a char boundary with `…`.
+    f.results = (0..200)
+        .map(|i| CheckResult {
+            name: format!("é-check-{i}-{}", "x".repeat(40)),
+            status: CheckStatus::Failed {
+                exit_code: Some(1),
+                signal: None,
+            },
+            duration_ms: None,
+            output_bytes: 0,
+            dropped_bytes: 0,
+            log_error: false,
+        })
+        .collect();
+    ws.finish_run(&f).await.unwrap();
+    assert_eq!(flagged(&store, &t).await, Some(run_id(1)));
+    assert_eq!(attn(&store, &t).await, approval_attn);
+
+    // Resolving it brings the flag's values back, cut to the display cap.
+    store
+        .append(
+            &t,
+            inc,
+            vec![envelope(
+                21,
+                AgentEvent::RequestResolved {
+                    request_id: "a1".into(),
+                    outcome: RequestOutcome::Denied,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    let (since, detail) = attn(&store, &t).await;
+    assert_eq!(since, Some(5_000));
+    let detail = detail.unwrap();
+    assert!(detail.starts_with("Checks failed: é-check-0-"));
+    assert!(detail.ends_with('…'));
+    assert!(detail.len() <= limits::MAX_TEXT_BYTES);
+    assert!(detail.len() > limits::MAX_TEXT_BYTES - 4);
 }
