@@ -3,7 +3,7 @@
 Only one person drives at a time: runs the orchestrator, dispatches workers, merges.
 Managed by `scripts/handoff`. Don't edit by hand.
 
-state: free
-driver: rodrigo
-since: 2026-12-11T00:10Z
-machine: DESKTOP-OE85FIL
+state: active
+driver: Pedro Mariano
+since: 2026-12-13T03:53Z
+machine: Pedros-MacBook-Air
