@@ -82,6 +82,37 @@ fn req2_env_references_and_refused_keys() {
 }
 
 #[test]
+fn parser_rejects_invalid_process_strings() {
+    for input in [
+        "[checks.env]\n\"PATH=/evil\" = 'x'",
+        "[checks.env]\n\"HOME=/evil\" = 'x'",
+        "[checks.env]\n\"\" = 'x'",
+        "[checks.env]\n\"A\\u0000B\" = 'x'",
+        "[checks.env]\nOK = \"a\\u0000b\"",
+        "[checks]\ntest = \"a\\u0000b\"",
+    ] {
+        assert!(atrium_checks::parse(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn parser_error_lines_follow_toml_spans() {
+    for (input, line) in [
+        ("[checks]\nbase = 'true'\n\n[worktree]\nbase = 5", 5),
+        ("[checks]\ntest = 'true'\n[checks.env]\ntest = '${BAD}'", 4),
+        ("[checks.prepare]\ncommand = 'true'\ntimeout = 'bad'", 3),
+        ("[checks.test]\ncommand = 5\ntimeout = '1s'", 2),
+        (
+            "[checks.test]\ncommand = 'true'\ntimeout = '1s'\nextra = 1",
+            4,
+        ),
+    ] {
+        let errors = atrium_checks::parse(input).unwrap_err();
+        assert_eq!(errors[0].line, Some(line), "{input}: {errors:?}");
+    }
+}
+
+#[test]
 fn parser_defaults_and_strict_tables() {
     let defaults = atrium_checks::parse("").unwrap();
     assert!(defaults.checks.is_empty());
@@ -381,6 +412,11 @@ struct Sink {
     fingerprints: Mutex<VecDeque<Result<String, String>>>,
     fail: Mutex<Option<usize>>,
     block_fingerprint: Mutex<bool>,
+    fail_run_once: Mutex<Option<u64>>,
+    yield_gate: Mutex<bool>,
+    slow_output: Mutex<bool>,
+    cleanup_complete: Arc<std::sync::atomic::AtomicBool>,
+    drained_bytes: std::sync::atomic::AtomicUsize,
 }
 impl RunSink for Sink {
     fn may_start(
@@ -392,6 +428,10 @@ impl RunSink for Sink {
     ) -> BoxFuture<'_, StartDecision> {
         Box::pin(async {
             self.events.lock().unwrap().push("gate".into());
+            let yield_gate = *self.yield_gate.lock().unwrap();
+            if yield_gate {
+                tokio::task::yield_now().await;
+            }
             self.decision
                 .lock()
                 .unwrap()
@@ -403,6 +443,13 @@ impl RunSink for Sink {
         let row = row.clone();
         Box::pin(async move {
             let mut rows = self.rows.lock().unwrap();
+            let mut fail_run = self.fail_run_once.lock().unwrap();
+            if *fail_run == Some(row.seq)
+                && row.results.iter().any(|r| r.status == CheckStatus::Passed)
+            {
+                *fail_run = None;
+                return Err("single run write failed".into());
+            }
             if *self.fail.lock().unwrap() == Some(rows.len()) {
                 return Err("store unavailable".into());
             }
@@ -429,6 +476,16 @@ impl RunSink for Sink {
         })
     }
     fn output(&self, _: &CheckRunId, _: u32, bytes: &[u8]) {
+        if self
+            .cleanup_complete
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.drained_bytes
+                .fetch_add(bytes.len(), std::sync::atomic::Ordering::SeqCst);
+        }
+        if *self.slow_output.lock().unwrap() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         self.events.lock().unwrap().push("output".into());
         self.output.lock().unwrap().extend(bytes);
     }
@@ -454,10 +511,22 @@ struct Recorder {
     by_id: Mutex<std::collections::HashMap<i64, ProcessIdentity>>,
     fail_intent: Mutex<bool>,
     long_errors: Mutex<bool>,
+    confirm_delay: Mutex<bool>,
+    blocked_intent: Mutex<Option<CheckRunId>>,
+    intent_waiting: std::sync::atomic::AtomicBool,
+    cleanup_complete: Arc<std::sync::atomic::AtomicBool>,
 }
 impl ProcessRecorder for Recorder {
-    fn intent(&self, _: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
-        Box::pin(async {
+    fn intent(&self, owner: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
+        let owner = owner.clone();
+        Box::pin(async move {
+            if let ProcessOwner::CheckRun { run, .. } = owner {
+                while self.blocked_intent.lock().unwrap().as_ref() == Some(&run) {
+                    self.intent_waiting
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
             let mut events = self.events.lock().unwrap();
             events.push("intent".into());
             if *self.fail_intent.lock().unwrap() {
@@ -479,6 +548,10 @@ impl ProcessRecorder for Recorder {
         self.identities.lock().unwrap().push(identity.clone());
         self.by_id.lock().unwrap().insert(id.0, identity.clone());
         Box::pin(async {
+            let delayed = *self.confirm_delay.lock().unwrap();
+            if delayed {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             self.events.lock().unwrap().push("confirm".into());
             if *self.fail_confirm.lock().unwrap() {
                 Err(if *self.long_errors.lock().unwrap() {
@@ -498,6 +571,8 @@ impl ProcessRecorder for Recorder {
                 assert!(!Path::new(&format!("/proc/{}", i.pid)).exists());
             }
             self.events.lock().unwrap().push("clear".into());
+            self.cleanup_complete
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         })
     }
     fn unverified(&self, _: ProcessId, _: &str) -> BoxFuture<'_, ()> {
@@ -526,7 +601,7 @@ impl Drop for Temp {
 }
 struct Harness {
     temp: Temp,
-    runner: Runner,
+    runner: Arc<Runner>,
     sink: Arc<Sink>,
     recorder: Arc<Recorder>,
     config: RunnerConfig,
@@ -539,9 +614,16 @@ impl Harness {
             slots_root: temp.0.join("slots"),
         };
         std::fs::create_dir(&config.data_dir).unwrap();
-        let sink = Arc::new(Sink::default());
-        let recorder = Arc::new(Recorder::default());
-        let runner = Runner::new(config.clone(), sink.clone(), recorder.clone());
+        let cleanup_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Arc::new(Sink {
+            cleanup_complete: cleanup_complete.clone(),
+            ..Sink::default()
+        });
+        let recorder = Arc::new(Recorder {
+            cleanup_complete,
+            ..Recorder::default()
+        });
+        let runner = Arc::new(Runner::new(config.clone(), sink.clone(), recorder.clone()));
         Self {
             temp,
             runner,
@@ -808,6 +890,260 @@ async fn recorder_intent_confirm_and_spawn_failures() {
 }
 
 #[tokio::test]
+async fn failed_write_preserves_other_active_run_until_wake_cancel_or_shutdown() {
+    for action in ["wake", "cancel", "shutdown"] {
+        let h = Harness::new();
+        h.runner.set_slots(&WorkspaceId("ws_test".into()), 2);
+        *h.sink.fail_run_once.lock().unwrap() = Some(1);
+        let mut req = h.req(2, "sleep 0.15");
+        req.config.checks.push(CheckDef {
+            name: "second".into(),
+            command: "touch second".into(),
+            timeout_s: 10,
+        });
+        h.runner.enqueue(req).unwrap();
+        h.running(1).await;
+        h.runner.enqueue(h.req(1, "true")).unwrap();
+        h.running(2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!h.temp.0.join("second").exists());
+        if action != "wake" {
+            if action == "cancel" {
+                assert!(h.runner.cancel(&h.req(2, "").run_id));
+            } else {
+                h.runner.shutdown(Duration::ZERO).await;
+            }
+            assert_eq!(
+                h.done(2).await.state,
+                CheckRunState::Finished {
+                    outcome: RunOutcome::Cancelled
+                }
+            );
+        } else {
+            h.runner.wake();
+            passed(&h.done(2).await);
+            assert!(h.temp.0.join("second").exists());
+        }
+        h.runner.shutdown(Duration::ZERO).await;
+    }
+}
+
+#[tokio::test]
+async fn pause_during_recorder_intent_prevents_spawn_until_wake() {
+    let h = Harness::new();
+    h.runner.set_slots(&WorkspaceId("ws_test".into()), 2);
+    *h.recorder.blocked_intent.lock().unwrap() = Some(h.req(2, "").run_id);
+    h.runner.enqueue(h.req(2, "touch second")).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !h
+            .recorder
+            .intent_waiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    *h.sink.fail_run_once.lock().unwrap() = Some(1);
+    h.runner.enqueue(h.req(1, "true")).unwrap();
+    h.running(1).await;
+    while h.sink.fail_run_once.lock().unwrap().is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    *h.recorder.blocked_intent.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!h.temp.0.join("second").exists());
+    assert_eq!(h.recorder.identities.lock().unwrap().len(), 1);
+    h.runner.wake();
+    passed(&h.done(2).await);
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hold_cancel_shutdown_supersede_and_wake_stress() {
+    for iteration in 0..256 {
+        let h = Harness::new();
+        *h.sink.decision.lock().unwrap() = Some(StartDecision::Hold);
+        *h.sink.yield_gate.lock().unwrap() = true;
+        let mut req = h.req(1, "touch MUST_NOT_RUN");
+        req.trigger = CheckTrigger::AfterTurn {
+            thread_id: ThreadId("th_test".into()),
+            incarnation: 0,
+            turn: 1,
+        };
+        h.runner.enqueue(req.clone()).unwrap();
+        if iteration % 2 == 0 {
+            tokio::task::yield_now().await;
+        }
+        if iteration % 3 == 0 {
+            req.run_id = h.req(2, "").run_id;
+            req.seq = 2;
+            h.runner.enqueue(req).unwrap();
+        }
+        let runner = h.runner.clone();
+        let id = h.req(if iteration % 3 == 0 { 2 } else { 1 }, "").run_id;
+        let canceller = tokio::spawn(async move { runner.cancel(&id) });
+        if iteration % 4 == 0 {
+            h.runner.wake();
+        }
+        tokio::time::timeout(Duration::from_secs(2), h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish every reserved/queued run");
+        {
+            let rows = h.sink.rows.lock().unwrap();
+            for seq in 1..=if iteration % 3 == 0 { 2 } else { 1 } {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.seq == seq && matches!(r.state, CheckRunState::Finished { .. })),
+                    "iteration {iteration}, run {seq}"
+                );
+            }
+        }
+        canceller.await.unwrap();
+        assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
+    }
+}
+
+#[tokio::test]
+async fn shutdown_shortens_existing_stop() {
+    stop_failure_scenario(false).await;
+}
+
+#[tokio::test]
+async fn confirm_failure_skips_grace_for_sigterm_ignoring_command() {
+    stop_failure_scenario(true).await;
+}
+
+async fn stop_failure_scenario(confirm: bool) {
+    let h = Harness::new();
+    *h.recorder.fail_confirm.lock().unwrap() = confirm;
+    *h.recorder.confirm_delay.lock().unwrap() = confirm;
+    h.runner
+        .enqueue(h.req(1, "trap '' TERM; touch ready; while :; do sleep 0.02; done"))
+        .unwrap();
+    h.running(1).await;
+    if !confirm {
+        while !h.temp.0.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.runner.cancel(&h.req(1, "").run_id);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(1), h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown shortens in-progress grace");
+    } else {
+        tokio::time::timeout(Duration::from_secs(1), h.done(1))
+            .await
+            .expect("confirm failure kills immediately");
+        h.runner.shutdown(Duration::ZERO).await;
+    }
+    assert!(h.recorder.by_id.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn missing_slot_parents_are_private_and_symlink_parents_are_refused() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let h = Harness::new();
+    let root = h.temp.0.join("fresh/cache/Atrium/atrium");
+    let runner = Runner::new(
+        RunnerConfig {
+            data_dir: h.config.data_dir.clone(),
+            slots_root: root.clone(),
+        },
+        h.sink.clone(),
+        h.recorder.clone(),
+    );
+    runner.enqueue(h.req(1, "true")).unwrap();
+    passed(&h.done(1).await);
+    for path in [
+        h.temp.0.join("fresh"),
+        h.temp.0.join("fresh/cache"),
+        root.parent().unwrap().to_owned(),
+        root,
+    ] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    runner.shutdown(Duration::ZERO).await;
+    symlink(h.temp.0.join("fresh"), h.temp.0.join("link")).unwrap();
+    let runner = Runner::new(
+        RunnerConfig {
+            data_dir: h.config.data_dir.clone(),
+            slots_root: h.temp.0.join("link/unsafe/slots"),
+        },
+        h.sink.clone(),
+        h.recorder.clone(),
+    );
+    runner.enqueue(h.req(2, "true")).unwrap();
+    assert!(matches!(
+        h.done(2).await.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Error { .. }
+        }
+    ));
+    assert!(!h.temp.0.join("fresh/unsafe").exists());
+    runner.shutdown(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn non_utf8_shared_directory_is_passed_without_loss() {
+    use std::os::unix::ffi::OsStringExt;
+    let h = Harness::new();
+    let root = h
+        .temp
+        .0
+        .join(std::ffi::OsString::from_vec(b"cache-\xff".to_vec()));
+    let runner = Runner::new(
+        RunnerConfig {
+            data_dir: h.config.data_dir.clone(),
+            slots_root: root.clone(),
+        },
+        h.sink.clone(),
+        h.recorder.clone(),
+    );
+    let mut req = h.req(
+        1,
+        "test -d \"$ATRIUM_SHARED_DIR\" && test \"$EXPANDED\" = \"$ATRIUM_SHARED_DIR/x\"",
+    );
+    req.config
+        .env
+        .push(("EXPANDED".into(), "${ATRIUM_SHARED_DIR}/x".into()));
+    runner.enqueue(req).unwrap();
+    passed(&h.done(1).await);
+    assert!(root.is_dir());
+    runner.shutdown(Duration::ZERO).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detached_continuous_output_has_bounded_final_drain() {
+    let h = Harness::new();
+    *h.sink.slow_output.lock().unwrap() = true;
+    // Each writer leaves the supervised group, deliberately retaining the
+    // output pipe. A test-owned timeout kills it even if an assertion fails.
+    let command = "for n in 1 2 3 4; do setsid timeout -s KILL 2s sh -c 'echo ready > writer-$1; exec cat /dev/zero' sh $n & done; while [ ! -e writer-4 ]; do sleep 0.01; done";
+    h.runner.enqueue(h.req(1, command)).unwrap();
+    let finished = tokio::time::timeout(Duration::from_millis(800), h.done(1)).await;
+    // Let the independently bounded fixtures exit before dropping the temp.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(
+        finished.is_ok(),
+        "detached ready writers must not keep a run active"
+    );
+    passed(&finished.unwrap());
+    assert!(
+        h.sink
+            .drained_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+            <= 65536
+    );
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+#[tokio::test]
 async fn closed_output_does_not_mean_exit_and_signals_are_reported() {
     let h = Harness::new();
     h.runner
@@ -858,11 +1194,15 @@ async fn shutdown_stops_active_checks_and_finishes_queued_runs() {
 #[tokio::test]
 async fn workspace_queues_have_independent_slots() {
     let h = Harness::new();
-    h.runner.enqueue(h.req(1, "sleep 0.3")).unwrap();
-    let mut req = h.req(2, "sleep 0.3");
+    h.runner
+        .enqueue(h.req(1, "while [ ! -e release ]; do sleep 0.01; done"))
+        .unwrap();
+    let mut req = h.req(2, "while [ ! -e release ]; do sleep 0.01; done");
     req.workspace_id = WorkspaceId("ws_other".into());
     h.runner.enqueue(req).unwrap();
     h.running(2).await;
+    assert_eq!(h.recorder.by_id.lock().unwrap().len(), 2);
+    std::fs::write(h.temp.0.join("release"), b"").unwrap();
     passed(&h.done(1).await);
     passed(&h.done(2).await);
     assert_eq!(h.done(1).await.slot, Some(0));
@@ -1292,11 +1632,18 @@ async fn scenario_async(which: &str) {
         }
         "resize" => {
             h.runner.set_slots(&WorkspaceId("ws_test".into()), 2);
-            h.runner.enqueue(h.req(1, "sleep 0.3")).unwrap();
-            h.runner.enqueue(h.req(2, "sleep 0.3")).unwrap();
+            h.runner
+                .enqueue(h.req(1, "while [ ! -e release ]; do sleep 0.01; done"))
+                .unwrap();
+            h.running(1).await;
+            h.runner.enqueue(h.req(2, "true")).unwrap();
             h.running(2).await;
             h.runner.set_slots(&WorkspaceId("ws_test".into()), 1);
             h.runner.enqueue(h.req(3, "true")).unwrap();
+            passed(&h.done(2).await);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(h.recorder.identities.lock().unwrap().len(), 2);
+            std::fs::write(h.temp.0.join("release"), b"").unwrap();
             passed(&h.done(3).await);
             assert_eq!(h.done(3).await.slot, Some(0));
             assert!(h.slot(1).is_dir());
@@ -1316,6 +1663,24 @@ async fn scenario_async(which: &str) {
             h.runner.enqueue(h.req(1, "printf first")).unwrap();
             other.enqueue(h.req(1, "printf second")).unwrap();
             passed(&h.done(1).await);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let finished = sink
+                        .rows
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|r| matches!(r.state, CheckRunState::Finished { .. }))
+                        .cloned();
+                    if let Some(row) = finished {
+                        passed(&row);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("second runner completes independently");
             other.shutdown(Duration::from_secs(1)).await;
             assert_eq!(
                 std::fs::read(data.join("checks/run_0000000000000001/0.log")).unwrap(),

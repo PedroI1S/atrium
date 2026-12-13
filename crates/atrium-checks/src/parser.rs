@@ -4,6 +4,8 @@ use toml::Value;
 
 struct Parser<'a> {
     text: &'a str,
+    spans: std::collections::HashMap<Vec<String>, usize>,
+    scope: Vec<String>,
     errors: Vec<ConfigError>,
 }
 impl Parser<'_> {
@@ -23,15 +25,11 @@ impl Parser<'_> {
         let line = if key.is_empty() {
             None
         } else {
-            self.text
-                .lines()
-                .position(|line| {
-                    let line = line.trim_start();
-                    line.split_once('=')
-                        .is_some_and(|(k, _)| k.trim().trim_matches(['\'', '"']) == key)
-                        || line == format!("[{key}]")
-                })
-                .map(|n| n as u32 + 1)
+            let mut path = self.scope.clone();
+            path.push(key.to_owned());
+            self.spans
+                .get(&path)
+                .map(|start| self.text[..*start].bytes().filter(|b| *b == b'\n').count() as u32 + 1)
         };
         self.errors.push(ConfigError { line, message });
     }
@@ -57,14 +55,17 @@ impl Parser<'_> {
         let command = if !prepare && value.is_str() {
             self.string(name, value)
         } else if let Some(t) = value.as_table() {
+            self.scope.push(name.to_owned());
             for key in t.keys() {
                 if key != "command" && key != "timeout" {
-                    self.error(name, format!("unknown key {key}"));
+                    self.error(key, format!("unknown key {key}"));
                 }
             }
-            let command = t.get("command").and_then(|v| self.string(name, v));
-            if command.is_none() {
+            let command = t.get("command").and_then(|v| self.string("command", v));
+            if !t.contains_key("command") {
+                self.scope.pop();
                 self.error(name, format!("{name} requires command"));
+                self.scope.push(name.to_owned());
             }
             if let Some(v) = t.get("timeout").and_then(Value::as_str) {
                 let parsed = v
@@ -83,19 +84,36 @@ impl Parser<'_> {
                     Some(n) if n > 0 && u64::from(n) <= CHECK_MAX_TIMEOUT.as_secs() => {
                         timeout_s = n
                     }
-                    _ => self.error(name, "invalid timeout"),
+                    _ => self.error("timeout", "invalid timeout"),
                 }
             } else {
-                self.error(name, "missing or invalid timeout");
+                if t.contains_key("timeout") {
+                    self.error("timeout", "missing or invalid timeout");
+                } else {
+                    self.scope.pop();
+                    self.error(name, "missing or invalid timeout");
+                    self.scope.push(name.to_owned());
+                }
             }
+            self.scope.pop();
             command
         } else {
             self.error(name, format!("{name} must be a check table"));
             None
         };
         command.map(|command| {
+            if value.is_table() {
+                self.scope.push(name.to_owned());
+            }
+            let location = if value.is_table() { "command" } else { name };
+            if command.contains('\0') {
+                self.error(location, "command contains NUL");
+            }
             if command.len() > MAX_CHECK_COMMAND_BYTES {
-                self.error(name, "command exceeds byte limit");
+                self.error(location, "command exceeds byte limit");
+            }
+            if value.is_table() {
+                self.scope.pop();
             }
             CheckDef {
                 name: name.to_owned(),
@@ -126,8 +144,26 @@ pub(super) fn parse(text: &str) -> Result<AtriumToml, Vec<ConfigError>> {
     })?;
     let mut p = Parser {
         text,
+        spans: std::collections::HashMap::new(),
+        scope: vec![],
         errors: vec![],
     };
+    fn collect(
+        table: &toml::de::DeTable<'_>,
+        path: &mut Vec<String>,
+        spans: &mut std::collections::HashMap<Vec<String>, usize>,
+    ) {
+        for (key, value) in table {
+            path.push(key.get_ref().to_string());
+            spans.insert(path.clone(), key.span().start);
+            if let Some(table) = value.get_ref().as_table() {
+                collect(table, path, spans);
+            }
+            path.pop();
+        }
+    }
+    let spanned = toml::de::DeTable::parse(text).expect("already parsed TOML");
+    collect(spanned.get_ref(), &mut vec![], &mut p.spans);
     let mut out = AtriumToml {
         checks: vec![],
         run_after: RunAfter::Manual,
@@ -143,6 +179,7 @@ pub(super) fn parse(text: &str) -> Result<AtriumToml, Vec<ConfigError>> {
         notices: vec![],
     };
     for (section, value) in value.as_table().expect("TOML document is a table") {
+        p.scope.clear();
         if !matches!(section.as_str(), "checks" | "worktree" | "merge") {
             if value.is_table()
                 || value
@@ -160,10 +197,12 @@ pub(super) fn parse(text: &str) -> Result<AtriumToml, Vec<ConfigError>> {
             continue;
         };
         for (key, value) in table {
+            p.scope = vec![section.clone()];
             match (section.as_str(), key.as_str()) {
                 ("checks", "policy") => {
                     if let Some(policy) = value.as_table() {
                         for (key, value) in policy {
+                            p.scope = vec![section.clone(), "policy".into()];
                             match key.as_str() {
                                 "run_after" => match value.as_str() {
                                     Some("manual") => out.run_after = RunAfter::Manual,
@@ -190,7 +229,10 @@ pub(super) fn parse(text: &str) -> Result<AtriumToml, Vec<ConfigError>> {
                             p.error("", "too many env variables");
                         }
                         for (key, value) in env {
-                            if matches!(key.as_str(), "PATH" | "HOME" | "SHELL")
+                            p.scope = vec![section.clone(), "env".into()];
+                            if key.is_empty()
+                                || key.contains(['=', '\0'])
+                                || matches!(key.as_str(), "PATH" | "HOME" | "SHELL")
                                 || ["LD_", "DYLD_", "ATRIUM_"]
                                     .iter()
                                     .any(|prefix| key.starts_with(prefix))
@@ -201,6 +243,9 @@ pub(super) fn parse(text: &str) -> Result<AtriumToml, Vec<ConfigError>> {
                                 p.error(key, "env key exceeds byte limit");
                             }
                             if let Some(value) = p.string(key, value) {
+                                if value.contains('\0') {
+                                    p.error(key, "env value contains NUL");
+                                }
                                 if value.len() > MAX_TEXT_BYTES {
                                     p.error(key, "env value exceeds byte limit");
                                 }
@@ -259,6 +304,7 @@ pub(super) fn parse(text: &str) -> Result<AtriumToml, Vec<ConfigError>> {
         ),
     ] {
         if value.is_some_and(|s| s.len() > limit) {
+            p.scope = vec!["worktree".into()];
             p.error(key, format!("{key} exceeds byte limit"));
         }
     }
