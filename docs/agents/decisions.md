@@ -1736,5 +1736,6 @@ The new findings are the same class as before: a tool or subcommand whose file e
 ## D-247 — 2026-12-13 — orchestrator (under D-226): CR-29 accepted; the shared process primitives merge first
 **Decided by the orchestrator**, as a technical gap, not a security default. M2S1-03 can't meet requirement 7 (SIGTERM, then SIGKILL) and S13 with the frozen `atrium-host` API.
 - **Change:** `wait_exited` (sees the leader's exit without reaping it) and `request_stop` (SIGTERM to the group) in `atrium_host::supervise`.
+- **Added after Codex's round 1:** `wait_group_exited`. `terminate`'s grace covers only the leader, so a descendant still cleaning up would be killed at once. Checks now use `request_stop`, then `wait_group_exited` for at most `CHECK_KILL_GRACE`, then `terminate` with no grace.
 - **Own branch:** together with `CancelToken`'s bodies (D-246) they go to `agent/orchestrator/M2S1-host-primitives`, reviewed by Codex on its own. It merges before M2S1-02, 03 and 04, which replaces D-246's order.
 - **macOS:** the code has macOS branches that have not run on a Mac.
