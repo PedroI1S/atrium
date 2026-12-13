@@ -80,9 +80,9 @@ No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem 
 | Allow once, Deny | ✅ | ✅ |
 | Always in Home e repetição sem pergunta | ✅ | não feito |
 | Pergunta: responder e recusar | ✅ | não feito |
-| Stop | falta | ✅ depois da correção (M1-66) |
-| End session e continuar com memória | falta | ✅ |
-| Matar o daemon: Interrupted, texto parcial mantido, Resume | falta | ✅ |
+| Stop | ✅ | ✅ depois da correção (M1-66) |
+| End session e continuar com memória | ✅ | ✅ |
+| Matar o daemon: Interrupted, texto parcial mantido | ✅ (2633 caracteres) | ✅ (779 caracteres) |
 | Notificação | não feito | ✅ aparece; o clique abre o Script Editor (D-241, depois do M1) |
 | Export em Markdown e JSONL | não feito | ✅ |
 
@@ -90,7 +90,12 @@ A rodada achou dois defeitos no adaptador do Codex. Os dois estão corrigidos, c
 - `473bb07d`: os eventos levavam o tempo desde o início da sessão em vez da hora Unix, então as conversas do Codex ficavam com data de 1970;
 - `5f7d895d`: o `turn/interrupt` ia sem o `turnId`, o Codex recusava e o Stop encerrava a sessão inteira.
 
-**Evidências que faltam dos provedores:**
+**Probes do Codex (Pedro, 2026-12-13, Codex 0.166.0, `gpt-6-luna`; gravações em `/tmp/codex-live`, fora do repositório):**
+- **Alteração de arquivo nativa negada:** ✅ em `x1-grant-root-patch`: um `item/fileChange/requestApproval` recusado, e o arquivo não foi criado. Em `patch-deny` o Codex pediu um comando de leitura, que foi negado, e parou sem chegar ao patch.
+- **`grantRoot`:** não exercitado (o Codex mandou `grantRoot: null`).
+- **MCP `env`:** ainda não exercitado. O Codex 0.166.0 não manda `_meta.tool_name` no pedido de aprovação de ferramenta MCP (o 0.167.2 manda), então o Atrium recusa o pedido sem perguntar. Falha fechada, mas nessa versão as ferramentas MCP do Codex que pedem aprovação não funcionam no Atrium.
+
+**Evidências pedidas aos provedores:**
 - **Codex:** peça uma alteração de arquivo nativa (não shell), negue e confira que o arquivo não mudou.
 - **`grantRoot`:** se o provedor mandar, recuse e confira. Se não mandar, registre "não exercitado", e não "passou".
 - **MCP `env_vars`:** confira que um valor de teste, como `ATRIUM_MCP_PROBE=atrium-m1-r3-canary`, chega ao servidor e não aparece na linha de comando do provedor. Ainda falta um fixture para isso.
