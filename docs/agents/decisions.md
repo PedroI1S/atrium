@@ -1673,3 +1673,10 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **Links inside unit folders:** only what configures `atriumd` is `atrium-self`. In every unit folder, not just the defaults, the daemon reads three names at startup: `atriumd.service`, the entries of `atriumd.service.d/`, and the entries of `service.d/`. The read is bounded, with no recursive listing. Every link target among them is protected, as `entry_and_target` already does for the default folders. If those entries can't be read, it fails closed with the gap.
 - **Outside the promise:** links to other services' units, which aren't `atrium-self`. Configuration links the user or a process outside Atrium creates after startup are also outside (D-237).
 - Pedro confirms D-239 with D-218 to D-238.
+
+## D-240 — 2026-12-13 — Pedro: ask for now; a list of auto-approved commands comes later
+**Decided by Pedro (driver):** "yeah i dont like that, can we change that later? we go with ask for now then we populate a list of auto aproved stuff". He was shown the D-218 to D-239 summary, with the ask rate of D-223 to D-225 (about 148 asks/h median on the replayed orchestrator sessions) called out.
+- **Confirmed for the M1 gate (D-013), as the interim behaviour:** the decisions that make more calls ask: D-218, D-219, D-223, D-224, D-225, D-230, D-231, D-233, D-236 and D-238.
+- **Direction:** Pedro doesn't want this ask rate to stay. A later task adds a list of auto-approved commands. Its contents and whether anything ships on by default are Pedro's to decide (D-013). It isn't M1 work and hasn't been started.
+- **What the list can cover under today's contract (rev 4 §7):** simple commands whose program a rule names, such as `cargo test`. It can't cover a directory change (D-218), pipes or loops that Atrium doesn't read in full, or lines with assignments or file redirects. Covering those needs a contract change.
+- **Not settled by this answer:** D-220 (M1-52 exception), D-229 (Codex MCP arguments deferred), D-232, D-234, D-237 and D-239 (path rules and their accepted risks). They still need Pedro's yes before the gate.
