@@ -334,3 +334,11 @@ S14 requires a test that builds "the largest legal instance of every new respons
 **Change:** three safe functions and a struct in `atrium_host::supervise`: `wait_exited(&SupervisedChild) -> LeaderExit`, `request_stop(&SupervisedChild)` and `wait_group_exited(&SupervisedChild)`. The last one came from Codex's review: `terminate`'s grace covers only the leader, so a descendant still cleaning up after the leader exits would be killed at once. M1's items keep their behaviour. The orchestrator wrote them, with `CancelToken`'s bodies, in `agent/orchestrator/M2S1-host-primitives`, which merges before M2S1-02, 03 and 04. **macOS:** not run there yet; it goes on the list for the next macOS verification.
 
 **Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2, §3.5 and M2S1-03's requirement 7.
+
+## CR-33 — orchestrator, from M2S1-03's review — 2026-12-13 — a failed spawn doesn't say whether a process is left
+
+**Accepted by the orchestrator under D-226 (D-251).** `spawn_group` can fail after the process exists (its identity can't be read, or Tokio can't register its pipes). The caller can't tell this from a process that never started, so it clears the record of S13 although something may still run.
+
+**Change:** `atrium_host::supervise::spawn_recorded`, which is `spawn_group` with a `SpawnFailure { error, cleanup }`. `spawn_group` keeps its signature and behaviour for M1. M2S1-02 and M2S1-03 use the new function: `clear` only after `Verified`, otherwise `unverified`.
+
+**Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2 and §3.5, and the process runners of `atrium-git` and `atrium-checks`.
