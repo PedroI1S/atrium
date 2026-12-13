@@ -1692,3 +1692,12 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **Why it doesn't weaken the gate:** contract `m1.md` §14 lists both under "Reported, not gated", so neither has a limit. Every gated number was measured on macOS on 2026-12-13 and is within its limit (`m1-gate-for-pedro.md`).
 - **Not measured, and not to be reported as measured.** Keystroke → paint has no harness. The orchestrator suggests building one in M2, when the editor arrives; that isn't decided.
 - This closes what D-200 and the gate reviews left open about these rows (M6).
+
+## D-243 — 2026-12-13 — Pedro: the models' thinking shows in the transcript, in M2 stage 1
+**Decided by Pedro (driver):** "Yes, add to M2". During the M1 live run he noticed that the models' thinking doesn't show, and it wasn't in the plan. PLAN §5, M2 stage 1 now lists it.
+- **What:** a collapsible "Thinking" section with the time spent. It shows the text or summary the agent exposes, or only the time when it exposes none.
+- **Today:** the protocol has `MessageKind::Reasoning`, both normalizers map it and the transcript draws it, but the live run recorded no reasoning message from either agent.
+  - **Codex 0.166.0:** `turn/start` takes a `summary` setting (`auto`, `concise`, `detailed`, `none`). Atrium doesn't send it.
+  - **Claude Code:** thinking blocks in the recordings (`fixtures/agents/claude`) have empty text. Whether the CLI can send it isn't known; that's the first thing to find out.
+- **Not started.** It's only planned: the M2 stage 1 contract doesn't cover it yet, so it needs a change request there, and work waits for the go on M2.
+- **Interface polish:** Pedro also said the interface still needs touches. The orchestrator offered to collect them in a list for him to choose from early in M2; nothing is listed yet.

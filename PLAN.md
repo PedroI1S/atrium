@@ -783,6 +783,7 @@ An agent that knows it runs inside Atrium can use what Atrium gives it: the appr
 - Checks: `atrium.toml` and the automatic runner, able to run a project's definition of done one task at a time in one shared build folder (D-123).
 - Diff view and terminal.
 - Commit and push. PRs through `gh` are optional; merges are local.
+- The models' thinking in the transcript (D-243): a collapsible "Thinking" section with the time spent, showing the text or summary the agent exposes, or only the time when it exposes none.
 
 *Stage 2: from inside Atrium.*
 - Checkpoints and revert.
