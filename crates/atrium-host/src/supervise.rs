@@ -994,17 +994,61 @@ impl Default for CancelToken {
 
 impl CancelToken {
     pub fn cancel(&self) {
-        let _ = &self.0;
-        unimplemented!("M2S1-04")
+        // Not `send`, which changes nothing while nobody waits.
+        self.0.send_replace(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        unimplemented!("M2S1-04")
+        *self.0.borrow()
     }
 
     /// Completes once `cancel` was called (at once if it already was).
     pub async fn cancelled(&self) {
-        unimplemented!("M2S1-04")
+        // Can't fail: `self` keeps the sender alive.
+        let _ = self.0.subscribe().wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+#[cfg(test)]
+mod cancel_token_tests {
+    use std::time::Duration;
+
+    use super::CancelToken;
+
+    #[tokio::test]
+    async fn a_cancel_nobody_waited_for_is_kept_and_shared_with_clones() {
+        let token = CancelToken::default();
+        let clone = token.clone();
+        assert!(!clone.is_cancelled());
+        token.cancel();
+        token.cancel();
+        assert!(clone.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), clone.cancelled())
+            .await
+            .expect("already cancelled");
+    }
+
+    #[tokio::test]
+    async fn every_waiter_wakes_and_none_before_the_cancel() {
+        let token = CancelToken::default();
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let token = token.clone();
+                tokio::spawn(async move { token.cancelled().await })
+            })
+            .collect();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), token.cancelled())
+                .await
+                .is_err()
+        );
+        token.cancel();
+        for waiter in waiters {
+            tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("woken")
+                .unwrap();
+        }
     }
 }
 
