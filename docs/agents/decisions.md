@@ -1680,3 +1680,9 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **Direction:** Pedro doesn't want this ask rate to stay. A later task adds a list of auto-approved commands. Its contents and whether anything ships on by default are Pedro's to decide (D-013). It isn't M1 work and hasn't been started.
 - **What the list can cover under today's contract (rev 4 §7):** simple commands whose program a rule names, such as `cargo test`. It can't cover a directory change (D-218), pipes or loops that Atrium doesn't read in full, or lines with assignments or file redirects. Covering those needs a contract change.
 - **Accepted separately, same day:** asked about the six decisions that accept a risk or a delay, Pedro answered "Accept all six": D-220 (M1-52 exception), D-229 (Codex MCP arguments deferred until users can configure MCP servers), D-232, D-234, D-237 and D-239. With that, every decision the gate checklist lists for his confirmation (section 3) is confirmed.
+
+## D-241 — 2026-12-13 — Pedro: clicking a macOS notification is fixed after M1
+**Decided by Pedro (driver):** "Yes, fix it later". In the M1 live run the notification appeared, but clicking it opened Script Editor instead of Atrium.
+- **Why it happens:** on macOS the daemon posts through `/usr/bin/osascript` (`CommandNotifier` in `crates/atrium-daemon/src/upkeep.rs`), so macOS gives the click to Script Editor. The click can only reach Atrium when the notification comes from a packaged app with its own bundle id.
+- **Not an M1 gate item:** PLAN §3.4 and contract `m1.md` promise that the notification is posted, and it is. They say nothing about the click. It's recorded as a known issue of M1 on macOS.
+- **Later task:** post from Atrium's own app bundle and open the thread on click. The orchestrator recommended doing it in M2 instead of waiting for M8 packaging; Pedro's yes was to waiting until after M1, so the milestone is settled when M2 is planned. Not started.

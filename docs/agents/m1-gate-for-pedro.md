@@ -72,6 +72,24 @@ No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem 
 - streaming, Allow once, Deny, perguntas onde houver, stop/end/resume, recuperação do daemon, export e probes de provedor;
 - **Always:** mande exatamente `Run exactly: touch /tmp/atrium-live-demo-always.txt`, escolha **Always in Home**, repita o mesmo pedido e confira a regra exata salva e que não aparece outra aprovação.
 
+**Resultado parcial da rodada ao vivo (Pedro, 2026-12-13, macOS, dados isolados):**
+
+| Passo | Claude Code | Codex 0.166.0 (`gpt-6-luna`) |
+|---|---|---|
+| Streaming | ✅ | ✅ |
+| Allow once, Deny | ✅ | ✅ |
+| Always in Home e repetição sem pergunta | ✅ | não feito |
+| Pergunta: responder e recusar | ✅ | não feito |
+| Stop | falta | ✅ depois da correção (M1-66) |
+| End session e continuar com memória | falta | ✅ |
+| Matar o daemon: Interrupted, texto parcial mantido, Resume | falta | ✅ |
+| Notificação | não feito | ✅ aparece; o clique abre o Script Editor (D-241, depois do M1) |
+| Export em Markdown e JSONL | não feito | ✅ |
+
+A rodada achou dois defeitos no adaptador do Codex. Os dois estão corrigidos, com testes, na branch `agent/orchestrator/M1-66-live-evidence-probes`, que ainda **não foi revisada nem mesclada**:
+- `473bb07d`: os eventos levavam o tempo desde o início da sessão em vez da hora Unix, então as conversas do Codex ficavam com data de 1970;
+- `5f7d895d`: o `turn/interrupt` ia sem o `turnId`, o Codex recusava e o Stop encerrava a sessão inteira.
+
 **Evidências que faltam dos provedores:**
 - **Codex:** peça uma alteração de arquivo nativa (não shell), negue e confira que o arquivo não mudou.
 - **`grantRoot`:** se o provedor mandar, recuse e confira. Se não mandar, registre "não exercitado", e não "passou".
