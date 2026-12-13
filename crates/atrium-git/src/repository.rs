@@ -203,9 +203,8 @@ impl Git {
                 if let Some(entry) = current.take() {
                     entries.push(entry);
                 }
-                if path.len() > MAX_PATH_BYTES {
-                    return Err(GitError::Precondition("worktree path too large".into()));
-                }
+                // Runtime entries are not wire responses. Preserve oversized
+                // fields so discovery can omit the entry and count it (S14).
                 current = Some(WorktreeEntry {
                     path: PathBuf::from(OsString::from_vec(path.to_vec())),
                     head: None,
@@ -221,8 +220,8 @@ impl Git {
                     e.head = Some(String::from_utf8_lossy(head).into_owned());
                 }
                 if let Some(branch) = field.strip_prefix(b"branch refs/heads/") {
-                    let branch = String::from_utf8_lossy(branch).into_owned();
-                    semantic(&branch)?;
+                    let branch = String::from_utf8(branch.to_vec())
+                        .map_err(|_| GitError::Precondition("non UTF-8 worktree branch".into()))?;
                     e.branch = Some(branch);
                 }
                 e.bare |= field == b"bare";

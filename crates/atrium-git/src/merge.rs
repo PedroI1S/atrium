@@ -3,10 +3,7 @@ use crate::{
     commit::{cleaned, cleanup_ctx},
     runner::args,
 };
-use atrium_protocol::{
-    git::MergeMode,
-    limits::{MAX_BLOCKERS, MAX_CONFLICT_PATHS, MAX_PATH_BYTES, MAX_TEXT_BYTES},
-};
+use atrium_protocol::{git::MergeMode, limits::MAX_BLOCKERS};
 use std::path::Path;
 impl Git {
     pub(crate) async fn clean_status(&self, ctx: &GitCtx, wt: &Path) -> Result<bool, GitError> {
@@ -117,9 +114,10 @@ impl Git {
         conflicts.sort();
         let paths = conflicts
             .into_iter()
-            .filter(|p| p.len() <= MAX_PATH_BYTES)
-            .take(MAX_CONFLICT_PATHS)
-            .map(|p| crate::changes::cut(&String::from_utf8_lossy(&p), MAX_TEXT_BYTES))
+            // Keep runtime paths complete. The daemon owns the wire limit and
+            // needs every item to compute Conflict.omitted; paths aren't display
+            // fields and must never be cut with an ellipsis (S14).
+            .map(|p| String::from_utf8_lossy(&p).into_owned())
             .collect::<Vec<_>>();
         let abort = if self.operation(&cleanup, main).await.ok().flatten()
             == Some(atrium_protocol::git::GitOperation::Merge)

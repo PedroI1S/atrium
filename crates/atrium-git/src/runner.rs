@@ -1,5 +1,8 @@
 use crate::{Git, GitCtx, GitError};
-use atrium_host::supervise::{SupervisedChild, spawn_group, terminate, terminate_blocking};
+use atrium_host::supervise::{
+    SupervisedChild, request_stop, spawn_group, terminate, terminate_blocking, wait_exited,
+    wait_group_exited,
+};
 use atrium_protocol::limits::{
     COMMAND_DEADLINE, GH_TIMEOUT, GIT_COMMIT_TIMEOUT, GIT_MERGE_TIMEOUT, GIT_PUSH_TIMEOUT,
     GIT_STDERR_TAIL_BYTES, GIT_WORKTREE_TIMEOUT, MAX_GIT_OUTPUT_BYTES,
@@ -18,6 +21,9 @@ pub(crate) struct Output {
     pub patch_lines: u64,
 }
 struct Guard(Option<SupervisedChild>);
+// S13 inherits M1's five-second shutdown grace. This covers the entire
+// group, including a hook still unwinding after git's leader has exited.
+const GIT_STOP_GRACE: Duration = Duration::from_secs(5);
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -77,28 +83,6 @@ async fn drain(
         overflow,
         patch_lines,
     })
-}
-#[allow(unsafe_code)]
-fn exited(pid: u32) -> std::io::Result<bool> {
-    // SAFETY: siginfo_t is POD; waitid receives a valid pointer and our live
-    // child pid. WNOWAIT pins that pid until supervise::terminate signals it.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        if libc::waitid(
-            libc::P_PID,
-            pid,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        ) != 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        #[cfg(target_os = "linux")]
-        let pid = info.si_pid();
-        #[cfg(target_os = "macos")]
-        let pid = info.si_pid;
-        Ok(pid != 0)
-    }
 }
 impl Git {
     pub(crate) async fn run(
@@ -225,21 +209,18 @@ impl Git {
                 let reason = if let Err(e) = confirm {
                     Some(e)
                 } else {
-                    loop {
-                        if ctx.cancel.is_cancelled() {
-                            break Some(GitError::Cancelled { cleaned: false });
-                        }
-                        if Instant::now() >= ctx.deadline {
-                            break Some(GitError::Timeout { cleaned: false });
-                        }
-                        match exited(child.identity.pid) {
-                            Ok(true) => break None,
-                            Ok(false) => (),
-                            Err(e) => break Some(GitError::Spawn(e)),
-                        }
-                        tokio::select! { _ = ctx.cancel.cancelled() => (), _ = tokio::time::sleep(Duration::from_millis(2)) => () }
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancel.cancelled() => Some(GitError::Cancelled { cleaned: false }),
+                        _ = tokio::time::sleep_until(ctx.deadline.into()) => Some(GitError::Timeout { cleaned: false }),
+                        exit = wait_exited(child) => exit.err().map(GitError::Spawn),
                     }
                 };
+                // Always stop descendants, including on natural leader exit.
+                // terminate's grace is only for the leader, so wait separately.
+                if request_stop(child).is_ok() {
+                    let _ = tokio::time::timeout(GIT_STOP_GRACE, wait_group_exited(child)).await;
+                }
                 let ended = terminate(child, Duration::ZERO).await;
                 (reason, ended)
             };
@@ -458,9 +439,15 @@ mod tests {
         for delayed_reap in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join("leader");
+            let descendant = dir.path().join("descendant-script");
+            std::fs::write(
+                &descendant,
+                "#!/bin/sh\ntrap 'sleep 0.15; rm -f group.lock; exit 0' TERM\nprintf ready > group.lock\nwhile :; do sleep 0.02; done\n",
+            ).unwrap();
+            std::fs::set_permissions(&descendant, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(
                 &script,
-                "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > descendant\nexit 0\n",
+                "#!/bin/sh\n./descendant-script &\npid=$!\nwhile [ ! -e group.lock ]; do sleep 0.01; done\nprintf '%s' \"$pid\" > descendant\nexit 0\n",
             )
             .unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -500,6 +487,10 @@ mod tests {
                 pid as u32
             };
             let (result, pid) = tokio::join!(git.run(&ctx, dir.path(), &[], true, None, &[]), reap);
+            assert!(
+                !dir.path().join("group.lock").exists(),
+                "descendant must get its cleanup grace after leader exit"
+            );
             if delayed_reap {
                 assert!(matches!(result, Err(GitError::Unknown(_))));
             } else {

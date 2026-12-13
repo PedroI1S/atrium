@@ -1,50 +1,174 @@
-# M2S1-02-git — partial
+# M2S1-02-git — final implementation and audit handoff
 
-Status: **partial; not ready for review or merge**. No commit, merge or push was performed. Frozen declarations and files outside the owned paths were not edited.
+2026-12-13. This replaces the obsolete partial handoff. Implementation, all original acceptance tests, and independent audit fixes are finished. **Linux verification is green; merge readiness is blocked by pending CR-32 and external verification below.** CR-32 concerns existing unsafe filesystem/test code and the already-locked tempfile dependency, not unfinished method bodies. Green tests do not approve those contract exceptions.
 
-## Implemented
+No commit, merge or push was performed by this continuation. Frozen declarations in lib.rs and shared supervision functions were unchanged. Edits are in the owned crate and handoff, plus the explicitly authorized CR-32 append to docs/agents/change-requests.md.
 
-- `Git::new` retains its supplied program, environment, empty-hooks path and recorder.
-- Private `src/validation.rs`: lowercase hexadecimal `FileId` decoding, preserving non-UTF-8 bytes; refuses empty/odd/malformed encodings, NUL, absolute paths, empty components, dot/dot-dot components and `.git` components (case-insensitively). Enforces `MAX_PATH_BYTES` on decoded bytes without truncation.
-- `commit` now validates selection count, message byte limit and encoded paths before its remaining stub. `file_diff` validates encoded paths and the 100-line context limit before its remaining stub. Valid requests still reach `unimplemented!`.
+## Delivered
 
-## Dependency preventing full verification
+- Discovery/version checks, lossless porcelain worktree paths, ref resolution, exclusive branch creation, expected-tip/merged/checked-out branch deletion checks.
+- Descriptor-relative no-follow traversal, owner/mode checks, private leaf creation and linked-worktree registration validation. The unsafe boundary needs CR-32; stored ownership/LeafId checks remain the daemon's.
+- Status, both diff scopes, private-index working-tree snapshots, unborn HEAD, merge-base refusal, renames, binary files, symlink target text, tracked deletions, ignored-but-tracked files and conflicts without hunks. Raw, line, collection and serialized response budgets.
+- Fingerprints leave the real index byte-identical, including split/unborn indexes. The private copy retains the original index mtime so git's racy-entry checks detect same-size edits.
+- Selected-file commits, literal FileIds, both rename ids required, intent-to-add, HEAD preconditions and honest post-failure HEAD/index/flags checks. Excluded staged files/deletions/renames stay staged; selected partially staged paths use working-tree content. Hooks run.
+- Safe push previews, fixed-point rewriting, exact frozen push argv, locked-caller spec revalidation, success-time tracking installation, Unknown for interrupted/signal-killed pushes, no retry.
+- Main-checkout merge preview/blockers, both-tip validation, cleanliness/operation/FF checks, abort and verified cleanup. Bounded supervised gh PR argv/output and input limits.
+- Every process follows intent → spawn_group → confirm → terminate → clear only after verified cleanup; uncertain cleanup calls unverified. Concurrent bounded stdout/stderr drains count omitted patch lines.
+- CR-29 shutdown: wait_exited without reaping; request_stop for the whole group; wait_group_exited under a five-second deadline; terminate with zero grace. This also handles natural leader exit. The private unsafe waitid probe was removed. Git now has time to remove its own index locks; Atrium never deletes git lock files.
+- Complete runtime worktree/conflict lists let the daemon omit oversized wire items and calculate omission counts, without cutting semantic paths.
 
-`crates/atrium-host/src/supervise.rs` has `unimplemented!("M2S1-04")` bodies for `CancelToken::{cancel,is_cancelled,cancelled}`. An implementation using the required cancellation API cannot execute normally against those bodies, and cancellation tests cannot pass. This file is outside this worker's ownership. No workaround or cancellation bypass was introduced. This dependency does not account for all unfinished implementation: most git bodies have not been implemented in this partial delivery.
+## Verification and exact counts
 
-## Exactly what remains
+Rust **1.99.1**, git **2.56.1**, Linux. Offline builds, four jobs, /tmp/atrium-m2s1-02-target-dir, foreground execution. No main-checkout target use.
 
-All 40 original acceptance stubs in `tests/m2s1_git.rs` remain unchanged and ignored. None of the numbered requirements is complete. Implement every remaining public method body, including:
+| Target | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| Unit tests | 12 | 0 | 0 |
+| tests/m2s1_git.rs (original stubs) | 40 | 0 | 0 |
+| tests/edge_cases.rs | 21 | 0 | 0 |
+| tests/audit.rs (this continuation) | 10 | 0 | 0 |
+| **Total** | **83** | **0** | **0** |
+| Doctests | 0 | 0 | 0 |
 
-1. Supervised, recorded process execution: intent/spawn/confirm/terminate/clear, failed-confirm cleanup, unverified cleanup, bounded concurrent pipe drains, deadlines and cancellation (including leader exit with descendants).
-2. Discovery/version validation, worktree porcelain parsing, ref resolution, branch creation and tip-bound deletion; automatic-safe hook suppression.
-3. S7 ancestor/ownership/mode/no-follow validation, worktree registration and safe creation/removal. Filesystem checks for decoded FileIds, gitlink/directory rejection and tracked-deletion acceptance are still absent.
-4. Status, both diff scopes, merge-base refusal, unborn HEAD, untracked paths, symlink text, conflicts without hunks, binary/rename handling, all line/file/serialized response limits and omission counts.
-5. Temporary-index fingerprinting that leaves the real index unchanged; commit-info lookup.
-6. S5 selected-path commit, literal pathspec environment, intent-to-add tracking/removal, HEAD precondition and verified failure/cancel cleanup.
-7. S4 push spec: remote validation, single expanded URL, fixed-point rewrites, mirror refusal; exact bounded argv, Unknown after interrupted spawn, branch revalidation and upstream installation.
-8. S6 merge preview/blockers/tip checks, exact merge command, abort and honest cleanup verification; PR creation and its input/output bounds.
-9. Replace and un-ignore every acceptance stub only after adding its real assertions. Add isolated temporary-repository tests for missing coverage using fixed identity, null global config, no system config and no network. Run every required S3–S7, S9, S13, S14 and S18 test. No full promise is covered by this partial delivery.
+Passed commands (fish-compatible):
 
-## Tests and promise mapping
+```text
+cargo fmt --all
+env CARGO_TARGET_DIR=/tmp/atrium-m2s1-02-target-dir CARGO_BUILD_JOBS=4 cargo clippy --offline -p atrium-git --all-targets -- -D warnings
+env CARGO_TARGET_DIR=/tmp/atrium-m2s1-02-target-dir CARGO_BUILD_JOBS=4 cargo test --offline -p atrium-git
+git diff --check
+```
 
-Six unit tests in `src/validation.rs` cover only input-validation portions of requirement 2 and S14:
+All 40 original test names remain, every body has real behavioral assertions, and none is ignored. No unimplemented!, todo!, or ignored test remains. New regressions ran red for rename selection, oversized enumeration, killed push, conflict omission accounting and racy-index handling, then green. The final full run includes the index fix; an earlier full run caught its intermittent failure.
 
-- `literal_and_non_utf8_names_round_trip`
-- `malformed_encodings_are_invalid`
-- `escaping_and_git_metadata_paths_are_invalid`
-- `path_limit_is_in_decoded_bytes_and_never_truncates`
-- `commit_selection_and_message_limits_are_refused`
-- `context_limit_is_refused_without_truncation`
+Fixtures create repositories and fake HOME, fixed identity, GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1. Pushes use local file repositories; gh is faked. No network, credentials or real user configuration is needed. All launched commands completed and fixtures were removed. Process tests verify recorded pid disappearance, descendant reaping and clear/unverified ordering. No task subprocess is intentionally left running.
 
-The latter two tests were run red (missing helper functions), then implemented and run green. The original acceptance tests were not weakened or renamed. These unit tests never invoke git or touch home/configuration/credentials.
+## Numbered requirement audit
 
-## Verification
+Exact test names below: **G** = tests/m2s1_git.rs; **E** = tests/edge_cases.rs; **A** = tests/audit.rs. Unit tests name their module.
 
-Toolchain: Rust 1.99.1. Installed git: 2.56.1. All cargo builds used `/tmp/atrium-m2s1-02-target-dir` with four jobs and offline mode.
+| §8 requirement | Code checked | Tests |
+|---|---|---|
+| 1: S4–S7/S9, minimum/current git | push, commit, merge, worktree, repository, runner | All promise rows below; G req1_git_2_39_and_current; E old_git_is_refused_and_non_repository_is_reported. Current git passed; actual 2.39 run outstanding. S7 boundary needs CR-32. |
+| 2: every client FileId/literal pathspec | validation; changes validate_file_at; commit; runner execute | G req2_literal_pathspecs_for_client_paths, s5_pathspec_shaped_and_non_utf8_names, s5_directory_and_gitlink_ids_are_refused; E symlink_parent_and_over_limit_context_refused; all six validation unit tests. Commit/file_diff are the only FileId inputs; both decode/check before use. |
+| 3a: SinceBase/S18 | changes comparison_commit | G s18_since_base_lists_committed_work_of_external_worktree, s18_no_merge_base_is_precondition. |
+| 3b: Uncommitted HEAD/empty tree | changes comparison_commit/diff_args/snapshot | G req3_uncommitted_against_head_or_empty_tree; E staged_deletion_and_committed_deletion_can_be_diffed, tracked_ignored_addition_is_in_the_snapshot; A snapshot_preserves_racy_index_detection. |
+| 3c: symlink target | changes file_diff_impl | G req3_symlinks_show_target_text. |
+| 3d: capped Full context | changes file_diff_impl; runner drain | G req3_full_context_is_capped, s14_file_diff_cut_by_serialized_size, s14_long_line_is_cut; E display_lines_obey_serialized_limits_with_control_characters. |
+| 4: conflicts listed/no hunks | changes conflicts/diff_summary_impl/file_diff_impl | G req4_conflicted_files_listed_without_hunks. |
+| 5: real index untouched | changes snapshot; lib tree_fingerprint body | G req5_tree_fingerprint_leaves_index_untouched; A fingerprint_keeps_split_index_and_unborn_index_untouched, snapshot_preserves_racy_index_detection. |
+| 6: deadline/cancel/S13 | runner execute/Guard | G req6_deadline_and_cancel_leave_no_process; E read_deadline_cancels_large_repository_work, push_cancel_after_spawn_is_unknown_and_does_not_install_upstream; runner units below; A stop_grace_allows_descendant_cleanup_before_group_kill. |
 
-- `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-02-target-dir CARGO_BUILD_JOBS=4 cargo clippy --offline -p atrium-git --all-targets -- -D warnings`: passed.
-- `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-02-target-dir CARGO_BUILD_JOBS=4 cargo test --offline -p atrium-git`: **6 passed, 0 failed, 40 ignored**; 0 doctests. Exit success does **not** satisfy the task gate.
-- Formatting applied with `cargo fmt --all`.
+## §4 promise → Test audit
 
-The git behavior suite has not run on either git 2.39 or 2.56.1 because it remains stubbed. After implementation, run the full suite against both versions; no alternate git was downloaded. No subprocesses were launched by the tests, and all launched cargo/fmt commands completed.
+### S3 — authorization, previews, write domain
+
+The daemon owns App-only dispatch, preview id expiry/single use, root locks and locked recomputation. The crate revalidates push/merge specs and HEAD, and schedules no automatic writes. G s6_moved_tip_is_refused tests both sides. E mirror_remote_and_moved_push_are_refused tests moved push. E commit_head_precondition_and_unborn_head tests two commits with one expected HEAD (second refused) and successful unborn commit. Socket assertions for absent argv on reused/expired previews belong to M2S1-07a; not claimed run here.
+
+### S4 — bounded push effects
+
+- G s4_push_argv_is_bounded: exact argv, commit:refs/heads/branch, no force.
+- G s4_two_url_remote_is_refused: multiple push URLs refused.
+- G s4_push_insteadof_rewrite_is_previewed_and_contacted: expanded local destination receives the commit; original local destination remains empty.
+- G s4_chained_rewrite_is_refused: a→b→c refusal.
+- G s4_explicit_pushurl_is_used: actual push reaches only pushurl's local repository, leaving the read repository empty.
+- G s4_option_shaped_and_ext_urls_are_refused: dash-shaped, ext, fd and control-character transports.
+- G s4_new_branch_gets_its_upstream: remote/merge config and tracking ref match pushed tip.
+- G s4_hook_rejected_push_fails_without_upstream: Failed, no tracking installation.
+- E mirror_remote_and_moved_push_are_refused, trailing_newline_and_unicode_controls_in_push_urls_are_refused, over_limit_refs_remotes_paths_and_pr_bases_are_invalid, push_cancel_after_spawn_is_unknown_and_does_not_install_upstream; A killed_push_has_unknown_outcome_without_upstream extend these promises. Tracking installation returns false on revalidation/update failure; no retry.
+
+### S5 — exact selected-file commit
+
+- G s5_excluded_prestaged_file_stays_staged.
+- G s5_staged_deletion_and_rename_are_excluded.
+- G s5_partially_staged_selected_file_commits_worktree_content.
+- G s5_pathspec_shaped_and_non_utf8_names: -n, *, :(glob)x, non-UTF-8.
+- G s5_directory_and_gitlink_ids_are_refused.
+- G s5_hook_failure_reports_cleaned: failed hook removes new intent-to-add entries; HEAD unchanged.
+- G s5_cancel_during_hook_reports_cleaned: now asserts cleaned true, no index.lock, no lingering intent-to-add and unchanged HEAD.
+- E tracked_deletion_is_committable, hook_index_mutation_is_not_reported_clean, hook_intent_to_add_flag_mutation_is_detected: deletion acceptance and honest false cleanup after hook index/flag mutation.
+- A rename_selection_requires_both_ids: either half refused with byte-identical index, then both successfully committed.
+
+### S6 — main checkout merge, verified cleanup
+
+- G s6_conflict_aborts_and_is_cleaned: conflict/abort, starting HEAD, clean status.
+- G s6_abort_failure_is_not_cleaned: forced abort failure leaves MERGE_HEAD and cleaned false. Persisting MergeResidue belongs to the daemon.
+- G s6_untracked_file_blocks_merge: blocker and execution refusal.
+- G s6_moved_tip_is_refused: movement on either side refused.
+- E merge_fast_forward_and_no_ff_succeed: both modes and resulting content/tip.
+- A non_fast_forward_and_operation_block_merge: FF refusal and in-progress cherry-pick blocker.
+- A conflict_paths_are_complete_for_daemon_omission_accounting: all 101 runtime paths survive for the daemon's 100-path wire cap and omitted counter.
+
+### S7 — worktrees and branches
+
+- G s7_unsafe_ancestors_are_refused: symlink, dot-dot and writable ancestry.
+- G s7_remove_worktree_validates_path_and_ancestors: main/unregistered removal refused; owner-safe hosts also assert add/remove success.
+- G s7_create_branch_fails_if_it_exists.
+- G s7_delete_branch_is_bound_to_tip.
+- G s7_never_prunes: discovery/ref creation retain a stale worktree registration.
+- worktree unit nofollow_walk_creates_private_directories_and_refuses_symlinks: descriptor walk, 0700 creation, symlink/mode rejection from a held owned directory.
+- worktree unit foreign_owner_and_writable_modes_are_refused: user/root accepted, other owner and unsafe modes refused.
+- A branch_delete_refuses_checked_out_or_unmerged_tip.
+
+**Sandbox qualification:** / and /home map to uid 65534 while the worker is uid 1000. S7 correctly refuses all such absolute ancestry. The removal test makes actual refusal assertions and returns on that condition; it does not weaken owner checks. Full add/remove success must run on an owner-safe host. The directory-walk unit test exercises creation/no-follow behavior here from a held owned directory. Unsafe-boundary work stops pending CR-32.
+
+The daemon owns Owned/Discovered classification, stored LeafId comparison, live-resource exclusion, intent/branch_created journaling and crash-at-each-step recovery. The frozen remove_worktree API has no ownership record/stored LeafId: the caller must enforce those before entering it. Folder-replacement and crash recovery tests belong to M2S1-07a, not the library's registration test.
+
+### S9 — action-gated reads and suppressed implicit programs
+
+- G s9_automatic_safe_methods_run_no_program: filter clean/smudge, fsmonitor, textconv, external diff and standard applypatch/commit/merge/rebase/receive/index hook markers, reference-transaction included; discovery/worktrees/resolve/create/delete produce no marker.
+- G s9_reads_add_no_ext_diff_no_textconv_and_no_optional_locks: actual argv/environment, literal pathspecs included.
+- A reads_disable_external_diff_textconv_and_fsmonitor_markers: real status/diff with marker drivers, none run.
+
+Runner suppresses hooks/fsmonitor except frozen hook-enabled verbs. Discovery performs no content scan/status/diff/fingerprint. No event loop, polling or automatic refresh exists here. Daemon startup, 100 agent events, interrupted-operation recovery and App gesture provenance require daemon/UI tests, not simulated library events.
+
+### S13 — recording and verified process cleanup
+
+- runner unit supervised_cancellation_deadline_and_record_order: running cancellation/deadline, pre-spawn expired deadline, intent/confirm/clear ordering.
+- runner unit failed_confirm_terminates_and_clears_the_process: Record result and recorded pid gone.
+- runner unit leader_exit_still_terminates_descendants_before_clear (Linux): leader exits first; descendant removes a marker during grace. Prompt reaping gives clear. Delayed zombie reaping gives Unknown/unverified rather than a false verified cleanup. The exact orphan is reaped in both cases.
+- runner unit drains_keep_bounded_head_and_tail_while_consuming_every_byte: bounded head/tail drains consume all bytes.
+- A stop_grace_allows_descendant_cleanup_before_group_kill: real commit hook delays after TERM to remove its lock, git removes index.lock, result is Cancelled cleaned true, recorder ends clear.
+- G req6_deadline_and_cancel_leave_no_process: already-cancelled/expired context spawns nothing.
+- E read_deadline_cancels_large_repository_work: real deadline on a 1 GB sparse input ends recorder clear.
+
+Recovery kill_recorded, durable blocks, acknowledgements, resource-removal exclusions and block-count behavior are daemon/store responsibilities and require restart/socket tests. This crate reports unverified rather than persisting/acknowledging blocks. The daemon must budget shutdown grace and host group-drain time as well as useful git work in its outer command deadline.
+
+### S14 — limits and deadlines
+
+- Six validation units: literal_and_non_utf8_names_round_trip; malformed_encodings_are_invalid; escaping_and_git_metadata_paths_are_invalid; path_limit_is_in_decoded_bytes_and_never_truncates; commit_selection_and_message_limits_are_refused; context_limit_is_refused_without_truncation.
+- G s14_file_diff_cut_by_serialized_size, s14_long_line_is_cut, s14_status_overflow, s14_diff_summary_omits_and_counts: serialized budgets, cut flags, counted omissions, MAX_DIFF_FILES and MAX_GIT_OUTPUT_BYTES.
+- E long_output_path_is_omitted_and_counted, summary_serialized_budget_counts_escaped_paths, display_lines_obey_serialized_limits_with_control_characters: oversized output paths, worst-case JSON escaping and exact collection accounting.
+- E over_limit_refs_remotes_paths_and_pr_bases_are_invalid, pr_limits_and_exact_argv_with_fake_gh: oversized semantic inputs never truncated; PR argv/output URL.
+- A oversized_worktree_fields_are_preserved_for_daemon_omission_counts, conflict_paths_are_complete_for_daemon_omission_accounting: runtime-to-wire count preservation.
+- Deadline/process coverage is under requirement 6/S13; the 1 GB row is E read_deadline_cancels_large_repository_work.
+
+Daemon caps runtime worktrees/conflict paths before recording/sending and fills omitted_worktrees/omitted. Protocol-wide largest-message tests belong to M2S1-13a/13b; control floods/terminal/replay fairness belong to M2S1-07b. Here FileDiff and DiffSummary are checked by actual serialized bytes.
+
+### S18 — external committed changes
+
+G s18_since_base_lists_committed_work_of_external_worktree creates an external linked worktree, commits, chooses a base and asserts exactly the committed file. G s18_no_merge_base_is_precondition covers unrelated history. Base persistence/defaults/re-resolution and UI selection belong to daemon/UI. E linked_discovery_and_porcelain_keep_non_utf8_paths_losslessly checks linked discovery and newline/non-UTF-8 paths.
+
+### Other coverage / §5
+
+E commit_info_reports_local_identity_and_unborn_head covers author/head/branch/operation. E rename_binary_and_missing_newline covers rename ids, binary marking and no-newline markers. The crate uses §5's process/output/line/response constants directly. Performance harnesses/measurements belong to M2S1-14; no benchmark numbers are claimed. S1, S2, S8, S10–S12 and S15–S17 have no implementation in these owned paths.
+
+## Decisions where implementation choices were left open
+
+1. Private git group grace is five seconds, matching M1's inherited S13 shutdown grace; no public declaration/constant changed. Request TERM, wait with a deadline, then zero-grace terminate. Escaped pipe holders get at most 200 ms of drain after termination; an unverified group never clears its record.
+2. Commit cleanup compares entries and persistent assume-unchanged/skip-worktree/intent-to-add flags, excluding transient stat cache. Fingerprint has the stronger byte-identical index guarantee. Hooks can change files/index; cleanup is measured rather than inferred from exit status.
+3. Snapshots copy the current index, preserving mtime, before add -A: ignored-but-tracked and split-index behavior stay intact; untracked ignored files remain excluded. Rename selection uses the complete bounded snapshot name-status result; overflow refuses instead of guessing.
+4. Runtime worktree/conflict lists retain items for daemon omission accounting, bounded by subprocess output rather than wire collection caps. File identity is lossless FileId; path labels use lossy UTF-8 for display. Non-UTF-8 branches are refused rather than silently renamed.
+5. Default remote is the branch's configured remote, otherwise origin. Mirror config other than explicit false/no/off/0/empty is refused conservatively. Success with failed local tracking installation returns upstream_set false, without retrying the push.
+6. gh must return a bounded HTTPS URL. Tests fake gh; no hosting service is contacted.
+7. Dropping a running Rust future invokes the synchronous group-kill guard. Application cancellation uses CancelToken for recording callbacks and graceful cleanup. A dropped future may leave its durable row for recovery instead of clearing uncertain cleanup.
+
+## Remaining external gates
+
+- **CR-32:** orchestrator supplies safe host filesystem/test helpers, or explicitly approves narrow unsafe exceptions after security review; permits existing locked tempfile or agrees a replacement. This worker changed no host file/frozen declaration to bypass that boundary.
+- **Actual git 2.39:** no alternate binary found under git2.39/git-2.39/git239; none downloaded. Run all 83 tests and clippy with that git's bin directory prepended to PATH and the commands above. Wrappers and fixture commands inherit PATH. The minimum-version test's name does not mean two binaries ran here.
+- **macOS:** run fmt/clippy/full suite on 1.99.1 with current git and 2.39. The Linux-only subreaper test is cfg-excluded, leaving **82 applicable tests** in these sources. Verify CR-29 stop/wait/terminate, hook cancellation/lock removal, non-UTF-8/symlink diffs, no-follow owner/mode traversal, full worktree add/remove and both merge modes. No macOS result is claimed.
+- **Owner-safe host:** run G s7_remove_worktree_validates_path_and_ancestors where all absolute ancestors are root/user owned and not writable by group/world, so its success branch executes. Sandbox refusal is not full add/remove success evidence.
+- **Cross-task integration:** M2S1-07a verifies App authorization, one-use preview TTL/root locking, stored LeafId/ownership journal/recovery, runtime-list wire omission counters, MergeResidue/CleanupUnverified blocks and outer deadline budgeting. This is the frozen task split, not a replacement for missing library bodies.
+
+No independent implementation item or ignored stub remains for another continuation. Pending contract decisions and the explicitly required external runs remain gates.

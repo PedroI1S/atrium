@@ -59,8 +59,20 @@ impl Git {
             bytes.pop();
         }
         let location = std::path::PathBuf::from(OsString::from_vec(bytes));
-        match std::fs::copy(location, dir.path().join("index")) {
-            Ok(_) => (),
+        match std::fs::File::open(location) {
+            Ok(mut source) => {
+                // Git treats cached entries whose mtime matches the index's
+                // timestamp as racy and rehashes them. A fresh copy timestamp
+                // can incorrectly make those entries look clean.
+                let modified = source
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map_err(GitError::Spawn)?;
+                let mut target =
+                    std::fs::File::create(dir.path().join("index")).map_err(GitError::Spawn)?;
+                std::io::copy(&mut source, &mut target).map_err(GitError::Spawn)?;
+                target.set_modified(modified).map_err(GitError::Spawn)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.run(ctx, wt, &args(&["read-tree", "--empty"]), false, None, &env)
                     .await?;

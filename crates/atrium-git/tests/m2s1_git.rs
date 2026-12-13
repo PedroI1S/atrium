@@ -63,11 +63,14 @@ async fn s4_two_url_remote_is_refused() {
 #[tokio::test]
 async fn s4_push_insteadof_rewrite_is_previewed_and_contacted() {
     let f = Fixture::new();
+    let original = tempfile::tempdir().unwrap();
+    f.at(original.path(), &["init", "--bare"]);
     let remote = tempfile::tempdir().unwrap();
     f.at(remote.path(), &["init", "--bare"]);
     let url = format!("file://{}", remote.path().display());
-    f.cmd(&["remote", "add", "origin", "alias:"]);
-    f.cmd(&["config", &format!("url.{url}.pushInsteadOf"), "alias:"]);
+    let original_url = format!("file://{}", original.path().display());
+    f.cmd(&["remote", "add", "origin", &original_url]);
+    f.cmd(&["config", &format!("url.{url}.pushInsteadOf"), &original_url]);
     let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
     assert_eq!(spec.url, url);
     assert!(f.git.push(&f.ctx, f.path(), &spec).await.unwrap());
@@ -75,6 +78,7 @@ async fn s4_push_insteadof_rewrite_is_previewed_and_contacted() {
         f.at(remote.path(), &["rev-parse", "refs/heads/main"]),
         spec.commit
     );
+    assert!(f.at(original.path(), &["for-each-ref"]).is_empty());
 }
 
 /// S4: `a:` -> `b:` -> `c:` (the expanded URL isn't a fixed point) is refused.
@@ -94,10 +98,26 @@ async fn s4_chained_rewrite_is_refused() {
 #[tokio::test]
 async fn s4_explicit_pushurl_is_used() {
     let f = Fixture::new();
-    f.cmd(&["remote", "add", "origin", "file:///read-only"]);
-    f.cmd(&["config", "remote.origin.pushurl", "file:///push-only"]);
+    let read = tempfile::tempdir().unwrap();
+    let write = tempfile::tempdir().unwrap();
+    f.at(read.path(), &["init", "--bare"]);
+    f.at(write.path(), &["init", "--bare"]);
+    f.cmd(&[
+        "remote",
+        "add",
+        "origin",
+        &format!("file://{}", read.path().display()),
+    ]);
+    let url = format!("file://{}", write.path().display());
+    f.cmd(&["config", "remote.origin.pushurl", &url]);
     let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
-    assert_eq!(spec.url, "file:///push-only");
+    assert_eq!(spec.url, url);
+    assert!(f.git.push(&f.ctx, f.path(), &spec).await.unwrap());
+    assert_eq!(
+        f.at(write.path(), &["rev-parse", "refs/heads/main"]),
+        spec.commit
+    );
+    assert!(f.at(read.path(), &["for-each-ref"]).is_empty());
 }
 
 /// S4: `-oProxyCommand=...`, control characters, `ext::` and `fd::` URLs are refused.
@@ -323,10 +343,11 @@ async fn s5_cancel_during_hook_reports_cleaned() {
     };
     let (result, ()) = tokio::join!(f.git.commit(&f.ctx, f.path(), &req), cancel);
     assert!(
-        matches!(result, Err(GitError::Cancelled { cleaned: false })),
+        matches!(result, Err(GitError::Cancelled { cleaned: true })),
         "{result:?}"
     );
-    assert!(f.path().join(".git/index.lock").exists());
+    assert!(!f.path().join(".git/index.lock").exists());
+    assert!(f.cmd(&["ls-files", "selected"]).is_empty());
     assert_eq!(f.cmd(&["rev-parse", "HEAD"]), req.expected_head.unwrap());
 }
 
@@ -556,6 +577,24 @@ async fn s9_automatic_safe_methods_run_no_program() {
     let marker = f.path().join("hooks/marker");
     let script = format!("#!/bin/sh\nprintf ran >> '{}'\n", marker.display());
     for hook in [
+        "applypatch-msg",
+        "pre-applypatch",
+        "post-applypatch",
+        "prepare-commit-msg",
+        "commit-msg",
+        "pre-merge-commit",
+        "post-merge",
+        "pre-rebase",
+        "post-rewrite",
+        "pre-receive",
+        "update",
+        "proc-receive",
+        "post-receive",
+        "post-update",
+        "push-to-checkout",
+        "pre-auto-gc",
+        "post-index-change",
+        "sendemail-validate",
         "reference-transaction",
         "post-checkout",
         "post-commit",
@@ -573,6 +612,7 @@ async fn s9_automatic_safe_methods_run_no_program() {
         "diff.external",
         "diff.test.textconv",
         "filter.test.clean",
+        "filter.test.smudge",
     ] {
         f.cmd(&["config", key, executable.to_str().unwrap()]);
     }

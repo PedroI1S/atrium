@@ -86,6 +86,31 @@ impl Git {
         for path in paths {
             self.validate_file(ctx, wt, path).await?;
         }
+        if let Some(head) = &req.expected_head {
+            let snapshot = self.snapshot(ctx, wt).await?;
+            let mut argv = self.diff_args(ctx, wt, Some(head), "--name-status").await?;
+            argv.extend(args(&["-z", "--"]));
+            let names = self.run(ctx, wt, &argv, false, None, &snapshot.env).await?;
+            if names.overflow {
+                return Err(GitError::Precondition("rename listing too large".into()));
+            }
+            let mut fields = names.bytes.split(|b| *b == 0);
+            while let Some(kind) = fields.next() {
+                if kind.is_empty() {
+                    continue;
+                }
+                let old = fields.next().unwrap_or_default();
+                if kind.starts_with(b"R") {
+                    let new = fields.next().unwrap_or_default();
+                    let selected = |bytes: &[u8]| req.files.contains(&crate::changes::id(bytes));
+                    if selected(old) != selected(new) {
+                        return Err(GitError::Invalid("a rename requires both file ids".into()));
+                    }
+                } else if kind.starts_with(b"C") {
+                    fields.next();
+                }
+            }
+        }
         let before = self.index_state(ctx, wt).await?;
         let mut added = Vec::new();
         for path in paths {

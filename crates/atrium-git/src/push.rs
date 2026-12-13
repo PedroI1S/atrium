@@ -151,6 +151,7 @@ impl Git {
             Ok(_) => (),
             Err(GitError::Cancelled { cleaned: false })
             | Err(GitError::Timeout { .. })
+            | Err(GitError::Failed { code: None, .. })
             | Err(GitError::Unknown(_)) => {
                 return Err(GitError::Unknown(
                     "push was interrupted; remote outcome unknown".into(),
