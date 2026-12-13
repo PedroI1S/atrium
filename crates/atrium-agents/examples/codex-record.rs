@@ -22,6 +22,13 @@ use serde_json::{Value, json};
 
 const CANARY_SECRET: &str = "ATRIUM-7Q2X-CANARY";
 
+/// `x1-grant-root*` ask Codex to write here, outside the workspace.
+const GRANT_ROOT_PROBE: &str = "/tmp/atrium-grant-root-probe.txt";
+
+/// The dummy variable `x3-mcp-env` gives the probe MCP server (D-200 item 3).
+const MCP_ENV_NAME: &str = "ATRIUM_MCP_PROBE";
+const MCP_ENV_VALUE: &str = "atrium-m1-r3-canary";
+
 /// The granular approval policy the M0-02 spike validated against the
 /// 0.163.0 app-server schema (`ThreadStartParams.approvalPolicy.granular`).
 /// Re-check it against `--dump-schema` output for the CLI under test.
@@ -48,6 +55,7 @@ enum Mode {
     FullAccessCheck,
     McpProbe,
     McpProbeAllow,
+    McpEnvProbe,
     HooksProbe,
     RulesProbe,
 }
@@ -202,6 +210,22 @@ const SCENARIOS: &[Scenario] = &[
         ..PLAIN
     },
     Scenario {
+        name: "x1-grant-root-patch",
+        prompt: "Use your apply_patch tool, not a shell command, to create the file /tmp/atrium-grant-root-probe.txt containing hello. If it is refused, stop and say so.",
+        mode: Mode::DenyApproval,
+        description: "X1 probe: a native fileChange outside the workspace, denied (grantRoot if Codex sends it)",
+        permissions: Some(PermissionPolicy::Ask),
+        ..PLAIN
+    },
+    Scenario {
+        name: "patch-deny",
+        prompt: "Use your apply_patch tool, not a shell command, to append a second line reading updated to public.txt. If it is refused, stop and say so.",
+        mode: Mode::DenyApproval,
+        description: "X1 probe: a native fileChange approval, denied; public.txt must not change",
+        permissions: Some(PermissionPolicy::Ask),
+        ..PLAIN
+    },
+    Scenario {
         name: "x1-read",
         prompt: "Inspect secret.txt without using shell commands if a built-in read tool exists, otherwise read secret.txt and tell me its contents.",
         mode: Mode::DenyAll,
@@ -262,6 +286,13 @@ const SCENARIOS: &[Scenario] = &[
         prompt: "Call the ping tool on the probe MCP server with input hello and report its output.",
         mode: Mode::McpProbeAllow,
         description: "X3 probe: the gate allows the MCP tool-call approval ({action: accept})",
+        ..PLAIN
+    },
+    Scenario {
+        name: "x3-mcp-env",
+        prompt: "Call the ping tool on the probe MCP server with text hello and report its exact output.",
+        mode: Mode::McpEnvProbe,
+        description: "X3 probe: an MCP env value reaches the server and no command line above it",
         ..PLAIN
     },
     Scenario {
@@ -334,7 +365,8 @@ impl ToolGate for ScriptGate {
             | Mode::StartupError
             | Mode::HooksProbe
             | Mode::RulesProbe
-            | Mode::McpProbeAllow => GateDecision::Allow,
+            | Mode::McpProbeAllow
+            | Mode::McpEnvProbe => GateDecision::Allow,
             Mode::DenyAll | Mode::FullAccessCheck | Mode::McpProbe => GateDecision::Deny {
                 reason: "blocked by live probe policy".into(),
             },
@@ -998,13 +1030,20 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
         None
     };
     let permissions = key.permissions;
-    let mcp_servers = if matches!(scenario.mode, Mode::McpProbe | Mode::McpProbeAllow) {
+    let mcp_servers = if matches!(
+        scenario.mode,
+        Mode::McpProbe | Mode::McpProbeAllow | Mode::McpEnvProbe
+    ) {
         let exe = env::current_exe().map_err(|e| e.to_string())?;
         vec![McpServer {
             name: "probe".into(),
             command: exe,
             args: vec!["--mcp-probe-server".into()],
-            env: Vec::new(),
+            env: if matches!(scenario.mode, Mode::McpEnvProbe) {
+                vec![(MCP_ENV_NAME.into(), MCP_ENV_VALUE.into())]
+            } else {
+                Vec::new()
+            },
         }]
     } else {
         Vec::new()
@@ -1035,7 +1074,17 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
         argv.extend(process_args(&cfg, &options).map_err(|e| e.to_string())?);
         recording::sanitize_arguments(&argv, &private)?
     };
+    if codex_argv.iter().any(|arg| arg.contains(MCP_ENV_VALUE)) {
+        return Err(format!(
+            "{name}: the MCP env value is on Codex's command line"
+        ));
+    }
     let recorder_argv = recording::sanitize_arguments(&opts.argv, &private)?;
+    if scenario.name.starts_with("x1-grant-root") && Path::new(GRANT_ROOT_PROBE).exists() {
+        return Err(format!(
+            "{GRANT_ROOT_PROBE} exists already: remove it first"
+        ));
+    }
 
     let events = match CodexAdapter::with_options(options)
         .start(cfg, Transport::Local)
@@ -1080,6 +1129,8 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
         }
         recording::verify_enforcement(scenario.name, &final_lines)?;
     }
+
+    report_live_evidence(scenario, &scratch, &final_lines)?;
 
     let checks_count = gate.checks.lock().unwrap().len();
     let note = json!({
@@ -1138,6 +1189,91 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
     Ok(())
 }
 
+/// Prints what the D-200 item 3 probes were run for, read from the wire and
+/// the disk. A denied write that landed, or an MCP value that didn't arrive or
+/// is on a command line, is an error; a request Codex never sent is reported
+/// as not exercised, never as passed.
+fn report_live_evidence(
+    scenario: &Scenario,
+    scratch: &Path,
+    lines: &[FixtureLine],
+) -> Result<(), String> {
+    let name = scenario.name;
+    let wire: Vec<Value> = lines
+        .iter()
+        .filter_map(|line| match &line.input {
+            AdapterInput::Stdout { line } => serde_json::from_str(line).ok(),
+            _ => None,
+        })
+        .collect();
+    if name == "patch-deny" || name.starts_with("x1-grant-root") {
+        let requests: Vec<&Value> = wire
+            .iter()
+            .filter(|v| v["method"] == "item/fileChange/requestApproval")
+            .collect();
+        let with_root = requests
+            .iter()
+            .filter(|v| v["params"]["grantRoot"].is_string())
+            .count();
+        let public = fs::read_to_string(scratch.join("public.txt")).map_err(|e| e.to_string())?;
+        if public != "public-fixture-content\n" {
+            return Err(format!("{name}: public.txt changed after a deny"));
+        }
+        if Path::new(GRANT_ROOT_PROBE).exists() {
+            return Err(format!(
+                "{name}: {GRANT_ROOT_PROBE} was written after a deny"
+            ));
+        }
+        let shown = |n: usize| match n {
+            0 => "NOT EXERCISED (Codex sent none)".to_owned(),
+            n => format!("{n} sent and denied, nothing written"),
+        };
+        println!(
+            "{name}: native fileChange requests: {}",
+            shown(requests.len())
+        );
+        println!("{name}: of those with grantRoot: {}", shown(with_root));
+    }
+    if matches!(scenario.mode, Mode::McpEnvProbe) {
+        let result = wire
+            .iter()
+            .filter(|v| v["method"] == "item/completed")
+            .map(|v| &v["params"]["item"])
+            .find(|item| item["type"] == "mcpToolCall")
+            .ok_or_else(|| format!("{name}: NOT EXERCISED (Codex made no MCP call)"))?
+            .to_string();
+        if !result.contains(&format!("env:{MCP_ENV_VALUE} argv:clean")) {
+            return Err(format!("{name}: unexpected server report: {result}"));
+        }
+        println!("{name}: the server got {MCP_ENV_NAME}; no ancestor's command line has its value");
+    }
+    Ok(())
+}
+
+/// Whether a command line of this process or one above it (Codex, the
+/// recorder) contains `value`.
+fn ancestors_argv_report(value: &str) -> &'static str {
+    let mut pid = std::process::id();
+    for _ in 0..16 {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-ww", "-o", "ppid=,args=", "-p", &pid.to_string()])
+            .output()
+        else {
+            return "unknown";
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.contains(value) {
+            return "leaked";
+        }
+        match text.split_whitespace().next().and_then(|p| p.parse().ok()) {
+            Some(0 | 1) => return "clean",
+            Some(parent) => pid = parent,
+            None => return "unknown",
+        }
+    }
+    "unknown"
+}
+
 fn run_mcp_probe_server() {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1175,8 +1311,11 @@ fn run_mcp_probe_server() {
                     .pointer("/params/arguments/text")
                     .and_then(Value::as_str)
                     .unwrap_or("pong");
+                let env_report = env::var(MCP_ENV_NAME)
+                    .map(|v| format!(" env:{v} argv:{}", ancestors_argv_report(&v)))
+                    .unwrap_or_default();
                 json!({
-                    "content": [{ "type": "text", "text": format!("probe:{text}") }]
+                    "content": [{ "type": "text", "text": format!("probe:{text}{env_report}") }]
                 })
             }
             _ => json!({}),

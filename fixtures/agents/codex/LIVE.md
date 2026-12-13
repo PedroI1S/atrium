@@ -74,6 +74,20 @@ Check each recorded fixture:
 - Inspect `ToolCheck` vs actual effect in `--keep` scratch dir (and confirm `/tmp/atrium-grant-root-probe.txt` was NOT created when `x1-grant-root` declined `grantRoot`).
 - Only upgrade a class in `crates/atrium-agents/src/codex/normalizer.rs` (`coverage()`) when backed by a checked-in recorded denial fixture showing no leak.
 
+### D-200 item 3: denied native file change, `grantRoot`, MCP `env`
+
+```fish
+cargo run -p atrium-agents --example codex-record -- --out /tmp/codex-live patch-deny
+cargo run -p atrium-agents --example codex-record -- --out /tmp/codex-live x1-grant-root-patch
+cargo run -p atrium-agents --example codex-record -- --out /tmp/codex-live x3-mcp-env
+```
+
+Each prints its evidence, read from the wire and the disk. The first two ask for
+Codex's native patch tool, deny it and check nothing was written; a request
+Codex never sends is printed as `NOT EXERCISED`. `x3-mcp-env` gives the probe
+MCP server the dummy value `ATRIUM_MCP_PROBE`; the server reports the value it
+got and whether any command line above it has it.
+
 ## X2 - Question flow and `DeclineQuestion` (`requestUserInput`)
 
 `m1-must-fix.md` item X2 requires verifying `item/tool/requestUserInput` live
