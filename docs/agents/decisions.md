@@ -1701,3 +1701,18 @@ The new findings are the same class as before: a tool or subcommand whose file e
   - **Claude Code:** thinking blocks in the recordings (`fixtures/agents/claude`) have empty text. Whether the CLI can send it isn't known; that's the first thing to find out.
 - **Not started.** It's only planned: the M2 stage 1 contract doesn't cover it yet, so it needs a change request there, and work waits for the go on M2.
 - **Interface polish:** Pedro also said the interface still needs touches. The orchestrator offered to collect them in a list for him to choose from early in M2; nothing is listed yet.
+
+## D-244 — 2026-12-13 — M1 gate signed off by Pedro; `dev` merged to `main`
+**Signed off by Pedro (owner, driver):** "Yes, sign off M1". He was shown the macOS results, what wasn't tested and the known issues below. `dev` and all M1 code are pushed, and `main` moves to `dev`.
+- **Basis:** the gate reviews (Astra round 3 and Codex Sol round 4, both pass with conditions and no new findings), D-240 to D-242, the macOS runs and the live run with the real Claude Code and Codex. Results: `m1-gate-for-pedro.md`.
+- **Not tested, and not to be reported as tested:**
+  - Linux after M1-65 and M1-66 (the last Linux run, 1594 tests, is from before them).
+  - Live with Codex: "Always" and questions. Live with Claude Code: notifications and export.
+  - `grantRoot` (Codex sent null) and the MCP env probe in the default permission mode.
+- **Known issues M1 ships with:**
+  - Clicking a macOS notification opens Script Editor (D-241).
+  - Codex 0.166.0 omits `_meta.tool_name` from its MCP tool approvals, so Atrium declines them without asking. 0.167.2 sends it.
+  - After a graceful daemon stop the app can take about 20 s to reconnect: its first start attempt meets the old daemon's lock, and it retries starting only every 20 attempts. After a crash it takes about a second.
+  - In the Claude Code adapter the 5 s stop grace period keeps running while reading is paused by a full event buffer, so Stop can end the session (resumable, nothing lost). The Codex adapter pauses it (M1-66).
+- **Deferred before M1 closed:** M3 (D-229), M4 to M8 and m12 to the M2S1 gate (D-200).
+- **M2 isn't started.** Its stage 1 freeze needs S1, S2 and S16 (D-013, D-222) and an explicit go from the driver.
