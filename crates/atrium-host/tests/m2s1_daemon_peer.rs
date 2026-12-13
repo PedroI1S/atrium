@@ -1,7 +1,8 @@
 //! M2 stage 1 test stubs (contract `docs/contracts/m2-stage1.md`): atrium-host peer: S16 (Linux and macOS).
 //!
 //! The orchestrator wrote these stubs; their bodies are M2S1-09's, which
-//! un-ignores each one as it implements it (contract §8).
+//! un-ignores each one as it implements it (contract §8). The `s16_macos_*`
+//! ones, and the others' macOS rows, are M2S1-18's (D-245).
 
 /// S16.
 #[test]
@@ -54,16 +55,16 @@ fn s16_peer_exiting_before_inspection_is_refused() {
 
 /// S16 (macOS): steps 2 and 6 bracket the bare-pid inspections.
 #[test]
-#[ignore = "M2S1-09"]
+#[ignore = "M2S1-18"]
 fn s16_macos_pid_reuse_between_security_lookup_and_region_is_refused() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-18")
 }
 
 /// S16 (macOS).
 #[test]
-#[ignore = "M2S1-09"]
+#[ignore = "M2S1-18"]
 fn s16_macos_missing_or_wrong_region_is_refused() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-18")
 }
 
 /// S16: `pidfd_send_signal` after exit and pid reuse gives `ESRCH`; the reused process is untouched.

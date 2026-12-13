@@ -78,7 +78,7 @@ Status: **draft 8, not frozen.** Draft 7 was approved by rodrigo on 2026-12-08 (
 | `app/scripts/{startup_bench,linuxmem,stream_bench}.py` (workspace load), new `app/scripts/{terminal_bench,diff_bench,worktree_bench,checks_bench}.py` and their `test_*.py`, `app/scripts/test_m2s1_perf_rows.py`, `app/src/{stream-bench,m2s1-bench}.ts`, `crates/atrium-daemon/examples/{perf,m2s1_perf}.rs`, `docs/spikes/M2S1-perf.md` | M2S1-14 |
 | `atrium.toml`, `scripts/install-stable`, `app/scripts/{m2s1_demo,test_m2s1_demo,test_install_stable}.py`, `app/src/m2s1-demo.ts`, `docs/demos/M2S1-demo.md` | M2S1-15 |
 | paths named in M2S1-01's accepted report (assigned by the orchestrator before "go"; a contract change there is a CR) | M2S1-16 |
-| `crates/atrium-agents/**` (except paths assigned to M2S1-16, which starts after this task merges), `app/src/chat/transcript.ts`, `app/src/ui/Transcript.tsx` and their tests, `fixtures/agents/**` additions | M2S1-17 |
+| `crates/atrium-agents/**` (except paths assigned to M2S1-16, which starts after this task merges), `app/src/chat/transcript.ts`, `app/src/ui/Transcript.tsx` and their tests, `fixtures/agents/**` additions, `crates/atrium-agents/tests/m2s1_thinking.rs`, `app/src/chat/m2s1_thinking.test.ts` | M2S1-17 |
 | `crates/atrium-host/src/peer.rs`: the macOS body of `verify_daemon_peer`, the macOS half of `crates/atrium-host/tests/m2s1_daemon_peer.rs`, the macOS switch in `app/src-tauri/src/upgrade.rs` (S16) | M2S1-18, after M2S1-09 merges |
 | `spikes/m2s1-orchestrator/**`, `docs/spikes/M2S1-01-orchestrator.md` | M2S1-01 |
 

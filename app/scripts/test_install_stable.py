@@ -33,6 +33,10 @@ class M2S1Stubs(unittest.TestCase):
         """S17: socket, lock, identity, database and slots stay apart."""
         raise NotImplementedError("M2S1-15")
 
+    def test_refuses_on_macos_until_m2s1_18(self):
+        """S16, S17 (D-245): removed with M2S1-18."""
+        raise NotImplementedError("M2S1-15")
+
 
 if __name__ == "__main__":
     unittest.main()

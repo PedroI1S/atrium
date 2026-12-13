@@ -137,7 +137,8 @@ impl VerifiedDaemon {
 
 /// S16: pins the connected process exactly as [`verify_app_peer`] does, then
 /// checks the executable path's shape, its folders and the executable itself
-/// through the pin. Any failure is an error.
+/// through the pin. Any failure is an error. On macOS it answers
+/// [`PeerError::Unsupported`] until M2S1-18 (D-245).
 pub fn verify_daemon_peer(
     stream: &tokio::net::UnixStream,
     install: &DaemonInstall,
