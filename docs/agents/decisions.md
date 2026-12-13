@@ -1739,3 +1739,9 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **Added after Codex's round 1:** `wait_group_exited`. `terminate`'s grace covers only the leader, so a descendant still cleaning up would be killed at once. Checks now use `request_stop`, then `wait_group_exited` for at most `CHECK_KILL_GRACE`, then `terminate` with no grace.
 - **Own branch:** together with `CancelToken`'s bodies (D-246) they go to `agent/orchestrator/M2S1-host-primitives`, reviewed by Codex on its own. It merges before M2S1-02, 03 and 04, which replaces D-246's order.
 - **macOS:** the code has macOS branches that have not run on a Mac.
+
+## D-248 — 2026-12-13 — orchestrator (under D-226): CR-30 and CR-31 accepted (terminal exit, login shell, no `portable-pty`)
+**Decided by the orchestrator**, as technical gaps M2S1-04 found; the requests are on its branch.
+- **CR-30:** `Pty::wait_exited` (CR-29's `LeaderExit`, without reaping; `close` must still follow) and `atrium_host::pty::login_shell()` from the passwd entry. S10 and `TerminalState::Exited.code` need both, and §2 allows the `unsafe` only in `atrium-host`.
+- **CR-31:** `portable-pty` is dropped from the root and `atrium-host` manifests, the lock file, contract §2 and PLAN's diagram. The task calls the system directly, because the crate can leak the user's terminal to a process started at the same moment and reports a failed `exec` as a success.
+- **Known consequence, unchanged:** S13 compares the executable. If a login shell replaces itself (`exec fish` in a profile), recovery after a daemon crash answers `Unverified` and blocks the worktree until the user clears it. Nothing is killed on a guess.
