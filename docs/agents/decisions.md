@@ -1759,3 +1759,9 @@ Codex's review of M2S1-05 found that a failed-checks flag overwrites the time an
 ## D-251 — 2026-12-13 — orchestrator (under D-226): CR-32 and CR-33 accepted
 - **CR-32 (M2S1-02):** `atrium-git` may use `rustix` and `tempfile`. Both are already in the lock file. S7's no-follow folder walk needs `openat`, `mkdirat` and owner checks; `rustix` offers them safely, so **the rule stands: no `unsafe` outside `atrium-host` and the macOS app module**, tests included. `tempfile` holds the private index of S5 and requirement 5.
 - **CR-33 (from M2S1-03's review):** `atrium_host::supervise::spawn_group` can fail after the process exists, and its caller can't tell. A caller would then clear the process record (S13) although something may still run. A new function says which case it was; `spawn_group` keeps its behaviour for M1. It goes into `agent/orchestrator/M2S1-host-primitives`.
+
+## D-252 — 2026-12-13 — orchestrator (under D-226): CR-36 accepted (git: push target, hooks' environment, worktree folder)
+**Decided by the orchestrator** from M2S1-02's first review. Nothing here relaxes a security default: two changes refuse or remove more than before, and the rest settles contradictions.
+- **Push:** a URL that is also the name of a configured remote is refused. Git would use that remote's URL, so the commit could land in a repository the preview didn't show. Every error after the push has started is `Unknown`.
+- **Environment:** git never gets repository variables (`GIT_DIR` and the like) from the daemon's environment. The four commands whose hooks run (`commit`, `merge`, `push`, `worktree add`) get none of Atrium's variables that change how a hook's own git works; paths are made literal in the argument instead.
+- **Worktree folder:** a separate call creates it, so its identity is stored before git runs and recovery can remove it if it is still empty.

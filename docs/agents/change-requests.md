@@ -359,3 +359,16 @@ All work independent of these decisions continues under the frozen interfaces: C
 **Accepted by the orchestrator (D-250).** While a failed-checks flag outranks an unread reply, `attention_since_ms` shows the flag's time and the reply's own start is lost; when the flag clears the reply came back with a reconstructed time (review round 1, finding 3). Added `reply_since_ms INTEGER` (nullable) to `threads` in `schema/0002_workspaces.sql`: set when an unread reply begins (including while a flag is set), kept while it stays unread, cleared by MarkRead, and used as `attention_since_ms` whenever the reply is the shown reason.
 
 **Affected:** `schema/0002_workspaces.sql`, contract §3.6's list of new `threads` columns, `store/writer.rs`.
+
+## CR-36 — orchestrator, from M2S1-02's review — 2026-12-13 — git: the push's target, hooks' environment, and the worktree's folder
+
+(CR-35 is kept for M2S1-04.) **Accepted by the orchestrator under D-226 (D-252).** The Claude review of M2S1-02 (round 1) found five places where the contract can't be followed as written, or where following it breaks one of its own promises:
+1. **S4:** `git push -- <url>` first looks for a remote *named* `<url>`. The fixed-point rule misses that, so a push could land in a repository the preview didn't show (reproduced).
+2. **S4 and S13** disagree about a push whose `confirm` fails. The remote may have changed, so it is `Unknown`.
+3. **S5 and S9:** `GIT_LITERAL_PATHSPECS=1` on `git commit` also reaches the user's hooks and changes what their git commands match. The other variables Atrium sets do the same on push, merge and `worktree add`.
+4. **S9** says nothing about repository variables inherited by the daemon: with `GIT_DIR` set, every command acts on another repository (reproduced).
+5. **S7:** `add_worktree` created the folder itself, so the daemon couldn't store its `LeafId` before git ran, and recovery after a crash could never claim it.
+
+**Change:** S4, S5, S7, S9, S13 and requirement 2 of M2S1-02 say so; two new functions, `create_leaf` and `remove_empty_leaf`, in `atrium-git`. `WorktreeEntry.branch` is `None` for a name that isn't UTF-8.
+
+**Affected:** contract §3.5, §4 and §8; `atrium-git` (M2S1-02); the daemon's worktree creation and recovery (M2S1-07a), which calls the two functions.
