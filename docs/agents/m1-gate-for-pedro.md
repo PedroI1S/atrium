@@ -93,7 +93,7 @@ A rodada achou dois defeitos no adaptador do Codex. Os dois estão corrigidos, c
 **Probes do Codex (Pedro, 2026-12-13, Codex 0.166.0, `gpt-6-luna`; gravações em `/tmp/codex-live`, fora do repositório):**
 - **Alteração de arquivo nativa negada:** ✅ em `x1-grant-root-patch`: um `item/fileChange/requestApproval` recusado, e o arquivo não foi criado. Em `patch-deny` o Codex pediu um comando de leitura, que foi negado, e parou sem chegar ao patch.
 - **`grantRoot`:** não exercitado (o Codex mandou `grantRoot: null`).
-- **MCP `env`:** ainda não exercitado. O Codex 0.166.0 não manda `_meta.tool_name` no pedido de aprovação de ferramenta MCP (o 0.167.2 manda), então o Atrium recusa o pedido sem perguntar. Falha fechada, mas nessa versão as ferramentas MCP do Codex que pedem aprovação não funcionam no Atrium.
+- **MCP `env`:** ✅ com `--permissions full-access`: o valor chegou ao servidor e não apareceu em nenhuma linha de comando acima dele (`env:atrium-m1-r3-canary argv:clean`). No modo padrão não foi exercitado. O Codex 0.166.0 não manda `_meta.tool_name` no pedido de aprovação de ferramenta MCP (o 0.167.2 manda), então o Atrium recusa o pedido sem perguntar. Falha fechada, mas nessa versão as ferramentas MCP do Codex que pedem aprovação não funcionam no Atrium.
 
 **Evidências pedidas aos provedores:**
 - **Codex:** peça uma alteração de arquivo nativa (não shell), negue e confira que o arquivo não mudou.
