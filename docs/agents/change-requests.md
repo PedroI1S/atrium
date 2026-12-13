@@ -304,7 +304,7 @@ Non-blocking; a gap in the wire.
 
 ## CR-27 — orchestrator — 2026-12-13 — thinking in the transcript (D-243)
 
-**In the M2 stage 1 amendment (draft 8), pending Astra's review.** D-243 wants a collapsible "Thinking" section with the time spent, with the text when the agent exposes it and only the time when it doesn't. Today neither agent's reasoning shows.
+**Accepted: in the frozen M2 stage 1 contract (draft 8, D-245), with the clock, unknown-time and Markdown export rules Astra's review added.** D-243 wants a collapsible "Thinking" section with the time spent, with the text when the agent exposes it and only the time when it doesn't. Today neither agent's reasoning shows.
 
 **Evidence (2026-12-13, rodrigo's machine):**
 - **Claude Code 2.1.346:** `claude -p` streams `thinking_delta` records with empty text by default. With `--thinking-display summarized` they carry text (Sonnet 5.5, one prompt at `--effort high`: 271 characters with the flag, 0 without). The flag is accepted but isn't in `--help`. Opus 5.5 didn't think on that prompt, so it is unconfirmed there.

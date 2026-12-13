@@ -1,0 +1,35 @@
+# M2S1-13a-serde: TypeScript generation and serde shapes
+
+Model: Claude Sonnet 5.5 subagent (the contract names Hydrogen or Neon; agy is out of quota, D-235) · Reviewer: GPT-6.1 Sol via Codex, read-only
+Go: D-245 (rodrigo), once the contract is frozen · Branch: `agent/sonnet/M2S1-13a-serde`, from `dev` · Worktree: `../atrium-wt/M2S1-13a-serde` · Merges into `dev` after a clean review (D-120)
+
+## Read first
+- `docs/contracts/m2-stage1.md` (frozen): §1, §2, §2's note on `protocol.ts`, and §3.1–§3.4, and this task's requirements in §8. The contract is the specification. This brief adds only what the contract leaves to the orchestrator.
+- `docs/agents/README.md`, the rules for workers.
+
+## Goal
+Implement every numbered requirement of **M2S1-13a** in §8, and every §4 promise that your owned paths implement, each with that promise's **Test**.
+
+## Owned paths
+- `crates/atrium-protocol/bindings/protocol.ts` (generated only)
+- `crates/atrium-protocol/examples/export-ts.rs`
+- `crates/atrium-protocol/tests/**`
+- `docs/agents/handoffs/M2S1-13a-serde.md`
+
+Anything else is another task's. If the contract has to change, append a request to `docs/agents/change-requests.md` and stop on that point.
+
+## Notes
+- The types in `src/**` are frozen. If a shape looks wrong, write a change request and stop on that point.
+- `scripts/check-protocol-ts` and `pnpm typecheck` in `app/` must pass.
+
+## Rules
+- **Tests first.** Un-ignore each `M2S1-13a` stub as you implement it; none may remain ignored at the end. Don't weaken or rename a stub. Add tests for the requirements that have none.
+- Never write test data, files or scripts through a shell heredoc, `python3 -c`, `sh -c` or `sed -i`: use your file tools. No test touches the real home folder, real credentials or the user's configuration.
+- Toolchain 1.99.1. Use `CARGO_TARGET_DIR=/home/rodrigo/.t-m2s1-13a-target-dir` and `CARGO_BUILD_JOBS=4`. Never build in, or `cargo clean`, `/home/rodrigo/atrium/target`.
+- You may run `cargo fmt --all` and `cargo check`, `clippy` and `test` for `atrium-protocol` (this replaces README rule 4 on this machine, D-211). Run them in the foreground.
+- Commit on your branch (`M2S1-13a: …`). Never push or merge.
+
+## Done
+- Clippy passes with `-D warnings`, the crate's full test suite passes, and no process is left running.
+- The handoff says what is done, what isn't, and which promises' tests are where, with exact test counts.
+- Final message: at most 8 lines.

@@ -1,6 +1,6 @@
 # M2 stage 1 contracts (move-in)
 
-Status: **draft 8, not frozen.** Draft 7 was approved by rodrigo on 2026-12-08 (D-222); draft 8 applies D-245 and CR-27 (Appendix B) and waits for Astra's review. Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221). Amended at contract-code review round 1 (`docs/agents/reviews/M2S1-contract-code-round1.md`): workspace policy scopes and `PolicyInput` fields frozen with fail-closed handling, `ConfigFile`/`StreamOpened`/update payload names and four limits recorded, `protocol.ts` regenerated at freeze, stub ownership for UI, installer and bridge tests (§2, §3.4, §3.7, §5, §8).
+Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-requests.md`. Draft 7 was approved by rodrigo on 2026-12-08 (D-222); draft 8 applies D-245 and CR-27 (Appendix B), and Astra approved it in round 3 with no findings. Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221). Amended at contract-code review round 1 (`docs/agents/reviews/M2S1-contract-code-round1.md`): workspace policy scopes and `PolicyInput` fields frozen with fail-closed handling, `ConfigFile`/`StreamOpened`/update payload names and four limits recorded, `protocol.ts` regenerated at freeze, stub ownership for UI, installer and bridge tests (§2, §3.4, §3.7, §5, §8).
 - **Reviews:** Astra reviewed drafts 1 to 7 (`reviews/M2-stage1-contract-round{1,…,7}.md`): rework four times (25, 25, 14 and 5 findings), approve with fixes twice (1 finding each), then **approve, no findings** (round 7).
 - **Method (since draft 3).** The contract freezes only four things:
   - (a) interfaces that cross task boundaries;
@@ -10,7 +10,7 @@ Status: **draft 8, not frozen.** Draft 7 was approved by rodrigo on 2026-12-08 (
 
   Behaviour inside one task's paths is no longer described in prose. It is a numbered acceptance requirement in that task (§8). Conveniences that the move-in doesn't need were cut further.
 - Appendix A maps the round 6 finding to its resolution (earlier maps: drafts 3–6, `b114e02`, `4479cb2`, `3e8bc23`, `1d267d2`).
-- **Before the freeze (§8):** Astra approves draft 8 and the contract code. The items marked **[D-013]** (S1, S2, S16) were adopted by rodrigo (D-245); Pedro has not confirmed them yet. S16's macOS demonstration gates M2S1-18, not the freeze. After the freeze, changes go through `change-requests.md`.
+- **Freeze conditions (§8), met:** Astra approved draft 8 and the contract code. The items marked **[D-013]** (S1, S2, S16) were adopted by rodrigo (D-245); Pedro has not confirmed them yet. S16's macOS demonstration gates M2S1-18, not the freeze. After the freeze, changes go through `change-requests.md`.
 
 **Builds on:** D-011, D-012/D-044, D-045, D-046, D-120, D-123/D-211, D-195, D-200/D-202, D-218 to D-220, rev 4 (`m1-policy-rev4.md`) and M1's process supervision (`atrium_host::supervise`, `m1.md` §10). **(proposal)** marks a choice PLAN doesn't make.
 
