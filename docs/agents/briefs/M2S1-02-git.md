@@ -23,9 +23,9 @@ Anything else is another task's. If the contract has to change, append a request
 ## Rules
 - **Tests first.** Un-ignore each `M2S1-02` stub as you implement it; none may remain ignored at the end. Don't weaken or rename a stub. Add tests for the requirements that have none.
 - Never write test data, files or scripts through a shell heredoc, `python3 -c`, `sh -c` or `sed -i`: use your file tools. No test touches the real home folder, real credentials or the user's configuration.
-- Toolchain 1.99.1. Use `CARGO_TARGET_DIR=/home/rodrigo/.t-m2s1-02-target-dir` and `CARGO_BUILD_JOBS=4`. Never build in, or `cargo clean`, `/home/rodrigo/atrium/target`.
+- Toolchain 1.99.1. Use `CARGO_TARGET_DIR=/tmp/atrium-m2s1-02-target-dir` and `CARGO_BUILD_JOBS=4`. Never build in, or `cargo clean`, `/home/rodrigo/atrium/target`.
 - You may run `cargo fmt --all` and `cargo check`, `clippy` and `test` for `atrium-git` (this replaces README rule 4 on this machine, D-211). Run them in the foreground.
-- Commit on your branch (`M2S1-02: …`). Never push or merge.
+- Codex's sandbox can't write git metadata or `~/.cargo`: don't commit (the orchestrator does), and use `--offline` if a command tries to download. Never push or merge.
 
 ## Done
 - Clippy passes with `-D warnings`, the crate's full test suite passes, and no process is left running.
