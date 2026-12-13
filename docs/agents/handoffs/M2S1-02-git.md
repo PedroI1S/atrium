@@ -14,7 +14,7 @@ No commit, merge or push was performed by this continuation. Frozen declarations
 - Safe push previews, fixed-point rewriting, exact frozen push argv, locked-caller spec revalidation, success-time tracking installation, Unknown for interrupted/signal-killed pushes, no retry.
 - Main-checkout merge preview/blockers, both-tip validation, cleanliness/operation/FF checks, abort and verified cleanup. Bounded supervised gh PR argv/output and input limits.
 - Every process follows intent → spawn_recorded (CR-33: a failed spawn clears the record only if no process was started) → confirm → terminate → clear only after verified cleanup; uncertain cleanup calls unverified. Concurrent bounded stdout/stderr drains count omitted patch lines.
-- CR-29 shutdown: wait_exited without reaping; request_stop for the whole group; wait_group_exited under a five-second deadline; terminate with zero grace. This also handles natural leader exit. The private unsafe waitid probe was removed. Git now has time to remove its own index locks; Atrium never deletes git lock files.
+- CR-29 shutdown: wait_exited without reaping; request_stop for the whole group; wait_group_exited under a five-second deadline; terminate with zero grace. This is for a cancel or a timeout only: after a natural exit or a failed confirm, the rest of the group is killed at once by `terminate`, as M2S1-03's runner does, so an ordinary git command never waits for a group. The private unsafe waitid probe was removed. Git now has time to remove its own index locks; Atrium never deletes git lock files.
 - Complete runtime worktree/conflict lists let the daemon omit oversized wire items and calculate omission counts, without cutting semantic paths.
 
 ## Verification and exact counts
@@ -23,14 +23,16 @@ Rust **1.99.1**, git **2.56.1**, Linux. Offline builds, four jobs, /tmp/atrium-m
 
 | Target | Passed | Failed | Ignored |
 |---|---:|---:|---:|
-| Unit tests | 12 | 0 | 0 |
+| Unit tests | 13 | 0 | 0 |
 | tests/m2s1_git.rs (original stubs) | 40 | 0 | 0 |
 | tests/edge_cases.rs | 21 | 0 | 0 |
 | tests/audit.rs (this continuation) | 10 | 0 | 0 |
-| **Total** | **83** | **0** | **0** |
+| **Total** | **84** | **0** | **0** |
 | Doctests | 0 | 0 | 0 |
 
 CR-32 continuation verification: fmt and offline clippy with `-D warnings` passed; the full suite passed **three consecutive times**, each with **83 passed, 0 failed, 0 ignored** (249 successful test executions total), plus 0 doctests. Counts are unchanged: this continuation replaces syscall bindings without adding or removing tests. Cargo.lock changed only in atrium-git's own entry. Final diff whitespace checks passed; all foreground commands completed with no test process left running.
+
+Afterwards the orchestrator merged host primitives round 6, moved the runner to `spawn_recorded` (one new unit test, so 84 tests) and limited the grace period to cancels and timeouts.
 
 Passed commands (fish-compatible):
 
@@ -128,7 +130,7 @@ Runner suppresses hooks/fsmonitor except frozen hook-enabled verbs. Discovery pe
 
 - runner unit supervised_cancellation_deadline_and_record_order: running cancellation/deadline, pre-spawn expired deadline, intent/confirm/clear ordering.
 - runner unit failed_confirm_terminates_and_clears_the_process: Record result and recorded pid gone.
-- runner unit leader_exit_still_terminates_descendants_before_clear (Linux): leader exits first; descendant removes a marker during grace. Prompt reaping gives clear. Delayed zombie reaping gives Unknown/unverified rather than a false verified cleanup. The exact orphan is reaped in both cases.
+- runner unit leader_exit_still_terminates_descendants_before_clear (Linux): leader exits first; its descendant is killed at once. Prompt reaping gives clear. Delayed zombie reaping gives Unknown/unverified rather than a false verified cleanup. The exact orphan is reaped in both cases.
 - runner unit drains_keep_bounded_head_and_tail_while_consuming_every_byte: bounded head/tail drains consume all bytes.
 - A stop_grace_allows_descendant_cleanup_before_group_kill: real commit hook delays after TERM to remove its lock, git removes index.lock, result is Cancelled cleaned true, recorder ends clear.
 - G req6_deadline_and_cancel_leave_no_process: already-cancelled/expired context spawns nothing.
@@ -169,8 +171,8 @@ S7 check-to-use review (D-251): each component is opened relative to its held pa
 
 ## Remaining external gates
 
-- **Actual git 2.39:** no alternate binary found under git2.39/git-2.39/git239; none downloaded. Run all 83 tests and clippy with that git's bin directory prepended to PATH and the commands above. Wrappers and fixture commands inherit PATH. The minimum-version test's name does not mean two binaries ran here.
-- **macOS:** run fmt/clippy/full suite on 1.99.1 with current git and 2.39. The Linux-only subreaper test is cfg-excluded, leaving **82 applicable tests** in these sources. Verify CR-29 stop/wait/terminate, hook cancellation/lock removal, non-UTF-8/symlink diffs, no-follow owner/mode traversal, full worktree add/remove and both merge modes. No macOS result is claimed.
+- **Actual git 2.39:** no alternate binary found under git2.39/git-2.39/git239; none downloaded. Run all 84 tests and clippy with that git's bin directory prepended to PATH and the commands above. Wrappers and fixture commands inherit PATH. The minimum-version test's name does not mean two binaries ran here.
+- **macOS:** run fmt/clippy/full suite on 1.99.1 with current git and 2.39. The Linux-only subreaper test is cfg-excluded, leaving **83 applicable tests** in these sources. Verify CR-29 stop/wait/terminate, hook cancellation/lock removal, non-UTF-8/symlink diffs, no-follow owner/mode traversal, full worktree add/remove and both merge modes. No macOS result is claimed.
 - **Owner-safe host:** run G s7_remove_worktree_validates_path_and_ancestors where all absolute ancestors are root/user owned and not writable by group/world, so its success branch executes. Sandbox refusal is not full add/remove success evidence.
 - **Cross-task integration:** M2S1-07a verifies App authorization, one-use preview TTL/root locking, stored LeafId/ownership journal/recovery, runtime-list wire omission counters, MergeResidue/CleanupUnverified blocks and outer deadline budgeting. This is the frozen task split, not a replacement for missing library bodies.
 

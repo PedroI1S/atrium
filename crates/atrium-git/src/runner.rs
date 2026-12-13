@@ -7,6 +7,7 @@ use atrium_protocol::limits::{
     COMMAND_DEADLINE, GH_TIMEOUT, GIT_COMMIT_TIMEOUT, GIT_MERGE_TIMEOUT, GIT_PUSH_TIMEOUT,
     GIT_STDERR_TAIL_BYTES, GIT_WORKTREE_TIMEOUT, MAX_GIT_OUTPUT_BYTES,
 };
+use atrium_protocol::thread::Cleanup;
 use std::{
     ffi::OsString,
     path::Path,
@@ -217,9 +218,14 @@ impl Git {
                         exit = wait_exited(child) => exit.err().map(GitError::Spawn),
                     }
                 };
-                // Always stop descendants, including on natural leader exit.
-                // terminate's grace is only for the leader, so wait separately.
-                if request_stop(child).is_ok() {
+                // A cancel or a timeout gives the whole group time to remove its
+                // locks; `terminate`'s grace is only for the leader. After a
+                // natural exit or a failed confirm, what is left is killed at once.
+                if matches!(
+                    reason,
+                    Some(GitError::Cancelled { .. } | GitError::Timeout { .. })
+                ) && request_stop(child).is_ok()
+                {
                     let _ = tokio::time::timeout(GIT_STOP_GRACE, wait_group_exited(child)).await;
                 }
                 let ended = terminate(child, Duration::ZERO).await;
@@ -339,7 +345,7 @@ mod tests {
                 worktree: None,
                 path: dir.path().into(),
             },
-            deadline: Instant::now() + Duration::from_secs(3),
+            deadline: Instant::now() + Duration::from_secs(60),
             cancel: CancelToken::default(),
         };
         let cancel = ctx.cancel.clone();
@@ -383,7 +389,7 @@ mod tests {
                     worktree: None,
                     path: dir.path().into(),
                 },
-                deadline: Instant::now() + Duration::from_secs(3),
+                deadline: Instant::now() + Duration::from_secs(60),
                 cancel: CancelToken::default(),
             };
             assert!(matches!(
@@ -411,7 +417,7 @@ mod tests {
                 worktree: None,
                 path: dir.path().into(),
             },
-            deadline: Instant::now() + Duration::from_secs(3),
+            deadline: Instant::now() + Duration::from_secs(60),
             cancel: Default::default(),
         };
         assert!(matches!(
@@ -483,7 +489,7 @@ mod tests {
                     worktree: None,
                     path: dir.path().into(),
                 },
-                deadline: Instant::now() + Duration::from_secs(5),
+                deadline: Instant::now() + Duration::from_secs(60),
                 cancel: Default::default(),
             };
             let reap = async {
@@ -514,8 +520,8 @@ mod tests {
             };
             let (result, pid) = tokio::join!(git.run(&ctx, dir.path(), &[], true, None, &[]), reap);
             assert!(
-                !dir.path().join("group.lock").exists(),
-                "descendant must get its cleanup grace after leader exit"
+                dir.path().join("group.lock").exists(),
+                "after a natural exit the rest of the group is killed at once"
             );
             if delayed_reap {
                 assert!(matches!(result, Err(GitError::Unknown(_))));

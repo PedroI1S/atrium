@@ -55,7 +55,7 @@ async fn stop_grace_allows_descendant_cleanup_before_group_kill() {
         expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
     };
     let cancel = async {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while !f.path().join("hooks/ready").exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             }

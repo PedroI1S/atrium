@@ -1726,3 +1726,36 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **S16's macOS demonstration no longer blocks the freeze.** Only the macOS half of S16 waits for it, as a separate task (M2S1-18). Until that task merges, the app on macOS checks its daemon no more than M1 does, on `dev` only. The stage gate and the macOS stable install need M2S1-18 merged.
 - **Go:** once Astra approves the amendment and the contract code, the orchestrator freezes the contract and dispatches the first wave: M2S1-02, 03, 04, 05, 08 and 13a.
 - **D-243 (thinking):** enters the contract through CR-27, as task M2S1-17.
+
+## D-246 — 2026-12-13 — orchestrator (under D-226): CR-28 accepted; check error messages are cut at 256 bytes
+**Decided by the orchestrator**, as rodrigo's standing instruction in D-226 allows: a technical limit, not a security default. M2S1-13a found that the frozen contract contradicts itself. The largest legal `CheckRunList` is 47.9 MB of JSON, and S14 allows 8 MiB.
+- **Change:** `MAX_CHECK_ERROR_BYTES` = 256 for `CheckStatus::Error.message` and `RunOutcome::Error.message`, as `ConfigError.message` already has. The largest list then fits, and the run's log (S15) keeps the full output.
+- **Who cuts:** whoever creates the message, M2S1-03 and M2S1-07a.
+- **Dependency the contract missed:** M2S1-02 and M2S1-03 call `CancelToken`, whose bodies were M2S1-04's. The orchestrator wrote them (`d1bd926`, with tests) and gave the commit to the three branches. It is reviewed in M2S1-04, which merges before 02 and 03.
+
+## D-247 — 2026-12-13 — orchestrator (under D-226): CR-29 accepted; the shared process primitives merge first
+**Decided by the orchestrator**, as a technical gap, not a security default. M2S1-03 can't meet requirement 7 (SIGTERM, then SIGKILL) and S13 with the frozen `atrium-host` API.
+- **Change:** `wait_exited` (sees the leader's exit without reaping it) and `request_stop` (SIGTERM to the group) in `atrium_host::supervise`.
+- **Added after Codex's round 1:** `wait_group_exited`. `terminate`'s grace covers only the leader, so a descendant still cleaning up would be killed at once. Checks now use `request_stop`, then `wait_group_exited` for at most `CHECK_KILL_GRACE`, then `terminate` with no grace.
+- **Own branch:** together with `CancelToken`'s bodies (D-246) they go to `agent/orchestrator/M2S1-host-primitives`, reviewed by Codex on its own. It merges before M2S1-02, 03 and 04, which replaces D-246's order.
+- **macOS:** the code has macOS branches that have not run on a Mac.
+
+## D-248 — 2026-12-13 — orchestrator (under D-226): CR-30 and CR-31 accepted (terminal exit, login shell, no `portable-pty`)
+**Decided by the orchestrator**, as technical gaps M2S1-04 found; the requests are on its branch.
+- **CR-30:** `Pty::wait_exited` (CR-29's `LeaderExit`, without reaping; `close` must still follow) and `atrium_host::pty::login_shell()` from the passwd entry. S10 and `TerminalState::Exited.code` need both, and §2 allows the `unsafe` only in `atrium-host`.
+- **CR-31:** `portable-pty` is dropped from the root and `atrium-host` manifests, the lock file, contract §2 and PLAN's diagram. The task calls the system directly, because the crate can leak the user's terminal to a process started at the same moment and reports a failed `exec` as a success.
+- **Known consequence, unchanged:** S13 compares the executable. If a login shell replaces itself (`exec fish` in a profile), recovery after a daemon crash answers `Unverified` and blocks the worktree until the user clears it. Nothing is killed on a guess.
+
+## D-249 — 2026-12-13 — orchestrator: Codex out of usage until 19:46; its first-wave work moves to Claude
+Follows rodrigo's standing instruction (if Codex or `agy` reach their limits, use the Claude models), which replaces D-065's "paused, not re-routed" on this workspace.
+- **M2S1-02** and **M2S1-03** are finished by Claude workers on the same branches, from Codex's committed work.
+- **Reviews** that Codex would have done go to a fresh, read-only Claude Opus session that took no part in the code. Each review file names its reviewer. For these rounds the review isn't cross-provider; the M2 gate review by Codex still covers the code.
+
+## D-250 — 2026-12-13 — orchestrator (under D-226): CR-34 accepted (`threads.reply_since_ms` in migration 0002)
+Codex's review of M2S1-05 found that a failed-checks flag overwrites the time an unread reply has been waiting, so the thread moves in the oldest-first inbox when the flag clears.
+- **Change:** migration 0002 adds `threads.reply_since_ms` (nullable), the time attention started for the current unread reply. The store restores it when the flag clears.
+- **Why this is safe:** no build has ever applied 0002: `dev` doesn't register it yet.
+
+## D-251 — 2026-12-13 — orchestrator (under D-226): CR-32 and CR-33 accepted
+- **CR-32 (M2S1-02):** `atrium-git` may use `rustix` and `tempfile`. Both are already in the lock file. S7's no-follow folder walk needs `openat`, `mkdirat` and owner checks; `rustix` offers them safely, so **the rule stands: no `unsafe` outside `atrium-host` and the macOS app module**, tests included. `tempfile` holds the private index of S5 and requirement 5.
+- **CR-33 (from M2S1-03's review):** `atrium_host::supervise::spawn_group` can fail after the process exists, and its caller can't tell. A caller would then clear the process record (S13) although something may still run. A new function says which case it was; `spawn_group` keeps its behaviour for M1. It goes into `agent/orchestrator/M2S1-host-primitives`.
