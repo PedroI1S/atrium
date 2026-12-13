@@ -64,6 +64,12 @@ cargo build --profile perf -p atrium-daemon --bin atriumd --example perf && targ
 
 As rodadas com janela foram no `dev` local `82423c03`, na bateria, sem modo de pouca energia.
 
+**Repetição no `dev` local `6d6ad919`, já com a M1-66 (2026-12-13):**
+- ✅ doctor, fmt, clippy, protocolo, typecheck, 384 vitest e build;
+- ✅ `cargo test --workspace`: 1563 passaram, 0 falharam, 202 ignorados;
+- ✅ benchmark `perf`: reconexão p95 6,14 ms; RSS ocioso mediana 13,5 MiB;
+- ⏳ as rodadas com janela ainda não foram repetidas nesse código.
+
 O `perf` precisa do `atriumd` do mesmo código: o comando antigo não o compilava e podia usar um binário velho.
 
 No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem falhas. Os testes com `#[ignore = "M2S1-xx"]` são do contrato do M2 e ficam ignorados.
@@ -80,13 +86,13 @@ No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem 
 | Allow once, Deny | ✅ | ✅ |
 | Always in Home e repetição sem pergunta | ✅ | não feito |
 | Pergunta: responder e recusar | ✅ | não feito |
-| Stop | ✅ | ✅ depois da correção (M1-66) |
+| Stop | ✅ | ✅ depois da correção `5f7d895d`; ⏳ falta repetir na versão final da M1-66 |
 | End session e continuar com memória | ✅ | ✅ |
 | Matar o daemon: Interrupted, texto parcial mantido | ✅ (2633 caracteres) | ✅ (779 caracteres) |
 | Notificação | não feito | ✅ aparece; o clique abre o Script Editor (D-241, depois do M1) |
 | Export em Markdown e JSONL | não feito | ✅ |
 
-A rodada achou dois defeitos no adaptador do Codex. Os dois estão corrigidos, com testes, na branch `agent/orchestrator/M1-66-live-evidence-probes`, que ainda **não foi revisada nem mesclada**:
+A rodada achou dois defeitos no adaptador do Codex. Os dois estão corrigidos, com testes, e mesclados no `dev` local pela M1-66 (Neon aprovou na rodada 4, sem achados; revisões: `reviews/M1-66-live-evidence-probes-round1.md` a `-round4.md`):
 - `473bb07d`: os eventos levavam o tempo desde o início da sessão em vez da hora Unix, então as conversas do Codex ficavam com data de 1970;
 - `5f7d895d`: o `turn/interrupt` ia sem o `turnId`, o Codex recusava e o Stop encerrava a sessão inteira.
 
