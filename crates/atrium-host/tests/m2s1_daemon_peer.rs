@@ -9,7 +9,7 @@
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_sibling_daemon_is_accepted() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16.
@@ -17,7 +17,7 @@ fn s16_sibling_daemon_is_accepted() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_older_stable_daemon_in_another_commit_folder_is_accepted() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16: a copy outside the root and `<stable root>/foo/atriumd`; nothing killed.
@@ -25,7 +25,7 @@ fn s16_older_stable_daemon_in_another_commit_folder_is_accepted() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_copy_outside_root_and_wrong_shape_are_refused() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16.
@@ -33,7 +33,7 @@ fn s16_copy_outside_root_and_wrong_shape_are_refused() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_group_writable_root_is_refused() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16: group-writable, world-writable and foreign-owned `atriumd` in an otherwise valid tree.
@@ -41,7 +41,7 @@ fn s16_group_writable_root_is_refused() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_writable_or_foreign_executable_is_refused() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16: accepted on Linux (` (deleted)`), refused on macOS.
@@ -49,7 +49,7 @@ fn s16_writable_or_foreign_executable_is_refused() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_rebuilt_dev_daemon() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16: pid reused between accept and inspection.
@@ -57,7 +57,7 @@ fn s16_rebuilt_dev_daemon() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_peer_exiting_before_inspection_is_refused() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16 (macOS): steps 2 and 6 bracket the bare-pid inspections.

@@ -43,7 +43,7 @@ fn workspace_updates_reach_every_window() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_replace_through_upgrade_path() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16: Linux signals through the pidfd (`VerifiedDaemon::signal`); macOS sends nothing and names the daemon.
@@ -51,7 +51,7 @@ fn s16_replace_through_upgrade_path() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_protocol_2_daemon_replacement() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16: the window says "Atrium couldn't verify its daemon (<path>)".
@@ -59,7 +59,7 @@ fn s16_protocol_2_daemon_replacement() {
 #[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_failed_check_names_the_path() {
-    unimplemented!("M2S1-09")
+    unimplemented!("M2S1-09; on macOS, M2S1-18")
 }
 
 /// S16, the interim rule: only `Unsupported` connects; any other error is refused. Removed by M2S1-18.

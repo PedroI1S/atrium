@@ -63,7 +63,7 @@ Status: **draft 8, not frozen.** Draft 7 was approved by rodrigo on 2026-12-08 (
 | `crates/atrium-protocol/src/{workspace,git,checks,terminal}.rs` (new), `thread.rs`, `policy.rs`, `wire.rs`, `limits.rs`, `lib.rs`; `crates/atrium-git/src/lib.rs` and `crates/atrium-checks/src/lib.rs` declarations; `crates/atrium-host/src/{lib.rs (mod pty), pty.rs declarations, supervise.rs and peer.rs new items' declarations}`; `crates/atrium-checks/tests/fixtures/**` (§3.7); `crates/atrium-core/src/lib.rs`; `crates/atrium-core/src/policy/gate.rs` `SessionGateConfig` fields and the `PolicyInput` wiring only; in `policy/**`, the fail-closed arms for the new `RuleScope`/`RememberScope` variants and `PolicyInput`'s Home defaults at existing construction sites (behaviour is M2S1-06's); `crates/atrium-protocol/bindings/protocol.ts` regenerated at freeze (*); `crates/atrium-core/schema/0002_workspaces.sql` (the DDL; applying and testing it is M2S1-05's); daemon skeleton: `commands.rs` arms, `lib.rs` init/recovery call sites, `hub.rs` notification kind; root `Cargo.toml`/`Cargo.lock`, the daemon's dependencies on the new crates; `app/package.json`/`pnpm-lock.yaml`; mechanical `app/src` updates for new enum variants; every `m2s1_*` test stub (Rust `#[ignore = "M2S1-xx"]`, vitest `test.todo`, Python `unittest.skip("M2S1-xx")`) | orchestrator (contract) |
 | `crates/atrium-git/**` (bodies, tests) | M2S1-02 |
 | `crates/atrium-checks/**` (bodies, tests; not the fixtures) | M2S1-03 |
-| `crates/atrium-host/src/pty.rs` bodies, `supervise.rs` new items' bodies, `crates/atrium-host/tests/m2s1_*.rs` | M2S1-04 |
+| `crates/atrium-host/src/pty.rs` bodies, `supervise.rs` new items' bodies, `crates/atrium-host/tests/m2s1_{pty,supervise}.rs` | M2S1-04 |
 | `crates/atrium-core/src/store/**` (including the migration's registration), `tests/m2s1_store*.rs` | M2S1-05 |
 | `crates/atrium-core/src/policy/**` (except `SessionGateConfig` fields), `tests/m2s1_policy*.rs` | M2S1-06 |
 | `crates/atrium-core/src/attention/**`, `tests/m2s1_attention.rs` | M2S1-08 |
@@ -1103,8 +1103,9 @@ The views:
 
 **M2S1-18** must:
 1. implement S16's macOS steps 1–6 and set `MACOS_DAEMON_CHECK`, removing the interim rule's branches and tests;
-2. pass the Test's macOS rows on a Mac, and write their hostile versions;
-3. check on a Mac that the Security page and `install-stable` changed with the constant, with no edit to either.
+2. pass the Test's macOS rows on a Mac, and write their hostile versions.
+
+It doesn't wait for 10 or 15: the stage gate checks that the Security page and `install-stable` followed the constant.
 
 **Gate review plan.**
 1. **Before dispatch:**
@@ -1118,6 +1119,7 @@ The views:
    - `dev` is green on both platforms, with `m1_demo.py` at 27/27 and `m2s1_demo.py` passing;
    - §5's performance rows are met on both platforms;
    - M2S1-18 is merged: no platform ships stage 1 without S16;
+   - on a Mac, with 10, 15 and 18 merged, the orchestrator checks that the Security page shows S16's active text, that `install-stable` installs the current commit, and that it refuses a commit from before M2S1-18;
    - the §6 move-in rehearsal is recorded.
 4. **Reviews:**
    - Astra: architecture;
@@ -1139,4 +1141,4 @@ The views:
 | S16's macOS half moved to M2S1-18, gated by the demonstration; until then macOS on `dev` follows the interim rule, and `install-stable` refuses any commit without the check | §2, §3.5, S16, S17, §8 |
 | `MessageCompleted.elapsed_ms` and the thinking section (M2S1-17) | §1, §2, §3.4, §8 |
 
-Review round 1 of draft 8 (10 findings, all applied): `docs/agents/reviews/M2-stage1-contract-draft8-round1.md`.
+Reviews of draft 8, all findings applied: `docs/agents/reviews/M2-stage1-contract-draft8-round1.md` (10) and `-round2.md` (3).
