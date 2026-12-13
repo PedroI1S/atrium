@@ -883,6 +883,7 @@ async fn start_session(
         gate_in_flight: Arc::new(AtomicUsize::new(0)),
         gate_settled: Arc::new(Notify::new()),
         turn_seq: 0,
+        interrupt_waiting: false,
         interrupt_deadline: None,
         shutdown_deadline: None,
         shutting_down: false,
@@ -1061,6 +1062,8 @@ struct Driver {
     gate_in_flight: Arc<AtomicUsize>,
     gate_settled: Arc<Notify>,
     turn_seq: u32,
+    /// The user asked to stop a turn whose Codex id isn't known yet.
+    interrupt_waiting: bool,
     interrupt_deadline: Option<TokioInstant>,
     shutdown_deadline: Option<TokioInstant>,
     shutting_down: bool,
@@ -1600,6 +1603,10 @@ impl Driver {
             Out::Stdout(line) => {
                 let parsed = serde_json::from_str::<Value>(&line).ok();
                 self.feed(AdapterInput::Stdout { line });
+                // Before the next queued message can start another turn.
+                if self.interrupt_waiting {
+                    self.send_interrupt();
+                }
                 if let Some(v) = parsed {
                     self.handle_provider_json(&v);
                 }
@@ -2190,16 +2197,7 @@ impl Driver {
             }
             SessionCommand::Interrupt => {
                 if self.norm.turn_in_flight() {
-                    if let Some(tid) = self.norm.native_session_id().map(str::to_owned) {
-                        self.turn_seq += 1;
-                        self.write_value(&json!({
-                            "id": format!("atrium-interrupt-{}", self.turn_seq),
-                            "method": "turn/interrupt",
-                            "params": {
-                                "threadId": tid,
-                            }
-                        }));
-                    }
+                    self.send_interrupt();
                     self.interrupt_deadline = Some(TokioInstant::now() + INTERRUPT_GRACE);
                 }
             }
@@ -2207,6 +2205,29 @@ impl Driver {
                 self.begin_shutdown(SHUTDOWN_GRACE).await;
             }
         }
+    }
+
+    /// Asks Codex to stop the open turn. `turn/interrupt` needs both the
+    /// thread's and the turn's id, so a stop that comes before Codex answered
+    /// `turn/start` waits for that answer (or for the turn to end).
+    fn send_interrupt(&mut self) {
+        self.interrupt_waiting = false;
+        if !self.norm.turn_in_flight() {
+            return;
+        }
+        let (Some(thread_id), Some(turn_id)) =
+            (self.norm.native_session_id(), self.norm.provider_turn_id())
+        else {
+            self.interrupt_waiting = true;
+            return;
+        };
+        let params = json!({ "threadId": thread_id, "turnId": turn_id });
+        self.turn_seq += 1;
+        self.write_value(&json!({
+            "id": format!("atrium-interrupt-{}", self.turn_seq),
+            "method": "turn/interrupt",
+            "params": params,
+        }));
     }
 
     fn dispatch_next(&mut self) {

@@ -205,6 +205,12 @@ fn main() {
             "turn/start" => {
                 turn_num += 1;
                 let turn_id = format!("turn-{turn_num}");
+                if let Some(ms) = env::var("FAKE_TURN_ID_DELAY_MS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                {
+                    thread::sleep(Duration::from_millis(ms));
+                }
                 emit(
                     &out_tx,
                     json!({
@@ -610,6 +616,24 @@ fn main() {
             }
             "turn/interrupt" => {
                 if mode == "stuck" {
+                    continue;
+                }
+                // As Codex 0.166.0 does: both ids are required.
+                if let Some(missing) = ["threadId", "turnId"].iter().find(|k| {
+                    req.pointer(&format!("/params/{k}"))
+                        .and_then(Value::as_str)
+                        .is_none()
+                }) {
+                    emit(
+                        &out_tx,
+                        json!({
+                            "id": id,
+                            "error": {
+                                "code": -32600,
+                                "message": format!("Invalid request: missing field `{missing}`")
+                            }
+                        }),
+                    );
                     continue;
                 }
                 interrupted.store(true, Ordering::Release);

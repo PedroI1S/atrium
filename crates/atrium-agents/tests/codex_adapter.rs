@@ -342,6 +342,82 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Found by the M1 live run (2026-12-13): `turn/interrupt` went out without
+/// the turn's id, Codex refused it, and Stop killed the session after the
+/// grace period. `id_delay_ms`: how long Codex takes to name the turn;
+/// `stop_after_ms`: when the user clicks Stop.
+async fn stop_ends_only_the_turn(name: &str, id_delay_ms: u64, stop_after_ms: u64) {
+    let dir = scratch(name);
+    let mut cfg = config(&dir, "delayed-turn", allow());
+    cfg.env.push(("FAKE_TURN_DELAY_MS".into(), "60000".into()));
+    cfg.env
+        .push(("FAKE_TURN_ID_DELAY_MS".into(), id_delay_ms.to_string()));
+    let mut session = CodexAdapter::with_options(opts(&dir))
+        .start(cfg, Transport::Local)
+        .await
+        .unwrap();
+
+    // Twice: the session is still usable after the first stop.
+    for _ in 0..2 {
+        session.commands.send(say("write")).await.unwrap();
+        next_matching(&mut session, 10, |e| {
+            matches!(e, AgentEvent::TurnStarted { .. })
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(stop_after_ms)).await;
+        session
+            .commands
+            .send(SessionCommand::Interrupt)
+            .await
+            .unwrap();
+        let evs = next_matching(&mut session, 10, |e| {
+            matches!(e, AgentEvent::TurnCompleted { .. }) || ended(e)
+        })
+        .await;
+        assert!(
+            matches!(
+                evs.last(),
+                Some(AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Interrupted,
+                    ..
+                })
+            ),
+            "{evs:#?}"
+        );
+        assert!(
+            !evs.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+            "{evs:#?}"
+        );
+    }
+    shutdown(session).await;
+
+    let sent: Vec<Value> = fs::read_to_string(dir.join("responses.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["method"] == "turn/interrupt")
+        .map(|v| v["params"].clone())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            serde_json::json!({ "threadId": "thread-fake", "turnId": "turn-1" }),
+            serde_json::json!({ "threadId": "thread-fake", "turnId": "turn-2" }),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stop_names_the_turn_and_keeps_the_session() {
+    stop_ends_only_the_turn("stop", 0, 300).await;
+}
+
+#[tokio::test]
+async fn stop_before_codex_named_the_turn_waits_for_its_id() {
+    stop_ends_only_the_turn("stop-early", 500, 0).await;
+}
+
 /// Found by the M1 live run (2026-12-13): envelopes carried the time since the
 /// session started, so Codex chats sorted and exported as if from 1970.
 #[tokio::test]
