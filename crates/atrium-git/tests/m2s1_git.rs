@@ -2,283 +2,944 @@
 //!
 //! The orchestrator wrote these stubs; their bodies are M2S1-02's, which
 //! un-ignores each one as it implements it (contract §8).
+mod support;
+use atrium_git::GitError;
+use atrium_protocol::{git::*, limits::*};
+use support::Fixture;
+fn merge_conflict_fixture() -> Fixture {
+    let f = Fixture::new();
+    f.cmd(&["checkout", "-b", "worker"]);
+    f.write("initial", "worker\n");
+    f.cmd(&["commit", "-am", "worker"]);
+    f.cmd(&["checkout", "main"]);
+    f.write("initial", "main\n");
+    f.cmd(&["commit", "-am", "main"]);
+    f
+}
 
 /// S4: the exact argv (`-c push.pushOption=`, `--porcelain --no-follow-tags --recurse-submodules=no -- <url> <commit>:refs/heads/<branch>`).
-#[test]
-#[ignore = "M2S1-02"]
-fn s4_push_argv_is_bounded() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s4_push_argv_is_bounded() {
+    let f = Fixture::new();
+    let remote = tempfile::tempdir().unwrap();
+    f.at(remote.path(), &["init", "--bare"]);
+    f.cmd(&[
+        "remote",
+        "add",
+        "origin",
+        &format!("file://{}", remote.path().display()),
+    ]);
+    let log = f.path().join("hooks/argv");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nexec git \"$@\"\n",
+        log.display()
+    );
+    let git = f.program(&script);
+    let spec = git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    git.push(&f.ctx, f.path(), &spec).await.unwrap();
+    let log = std::fs::read_to_string(log).unwrap();
+    let expected = format!(
+        "-c\npush.pushOption=\npush\n--porcelain\n--no-follow-tags\n--recurse-submodules=no\n--\n{}\n{}:refs/heads/main\n",
+        spec.url, spec.commit
+    );
+    assert!(log.contains(&expected));
+    assert!(!log.contains("--force"));
 }
 
 /// S4: a remote with two push URLs gives `Precondition`.
-#[test]
-#[ignore = "M2S1-02"]
-fn s4_two_url_remote_is_refused() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s4_two_url_remote_is_refused() {
+    let f = Fixture::new();
+    f.cmd(&["remote", "add", "origin", "file:///unused"]);
+    f.cmd(&["config", "--add", "remote.origin.pushurl", "file:///one"]);
+    f.cmd(&["config", "--add", "remote.origin.pushurl", "file:///two"]);
+    assert!(matches!(
+        f.git.push_spec(&f.ctx, f.path(), None).await,
+        Err(GitError::Precondition(_))
+    ));
 }
 
 /// S4: one `pushInsteadOf` rewrite shows in the preview, and the commit lands in that file:// repository and no other.
-#[test]
-#[ignore = "M2S1-02"]
-fn s4_push_insteadof_rewrite_is_previewed_and_contacted() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s4_push_insteadof_rewrite_is_previewed_and_contacted() {
+    let f = Fixture::new();
+    let remote = tempfile::tempdir().unwrap();
+    f.at(remote.path(), &["init", "--bare"]);
+    let url = format!("file://{}", remote.path().display());
+    f.cmd(&["remote", "add", "origin", "alias:"]);
+    f.cmd(&["config", &format!("url.{url}.pushInsteadOf"), "alias:"]);
+    let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    assert_eq!(spec.url, url);
+    assert!(f.git.push(&f.ctx, f.path(), &spec).await.unwrap());
+    assert_eq!(
+        f.at(remote.path(), &["rev-parse", "refs/heads/main"]),
+        spec.commit
+    );
 }
 
 /// S4: `a:` -> `b:` -> `c:` (the expanded URL isn't a fixed point) is refused.
-#[test]
-#[ignore = "M2S1-02"]
-fn s4_chained_rewrite_is_refused() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s4_chained_rewrite_is_refused() {
+    let f = Fixture::new();
+    f.cmd(&["remote", "add", "origin", "a:repo"]);
+    f.cmd(&["config", "url.b:.pushInsteadOf", "a:"]);
+    f.cmd(&["config", "url.c:.insteadOf", "b:"]);
+    assert!(matches!(
+        f.git.push_spec(&f.ctx, f.path(), None).await,
+        Err(GitError::Precondition(_))
+    ));
 }
 
 /// S4: `remote.<r>.pushurl` is the URL pushed to.
-#[test]
-#[ignore = "M2S1-02"]
-fn s4_explicit_pushurl_is_used() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s4_explicit_pushurl_is_used() {
+    let f = Fixture::new();
+    f.cmd(&["remote", "add", "origin", "file:///read-only"]);
+    f.cmd(&["config", "remote.origin.pushurl", "file:///push-only"]);
+    let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    assert_eq!(spec.url, "file:///push-only");
 }
 
 /// S4: `-oProxyCommand=...`, control characters, `ext::` and `fd::` URLs are refused.
-#[test]
-#[ignore = "M2S1-02"]
-fn s4_option_shaped_and_ext_urls_are_refused() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s4_option_shaped_and_ext_urls_are_refused() {
+    for url in [
+        "-oProxyCommand=bad",
+        "ext::bad",
+        "fd::3",
+        "file:///bad\nurl",
+    ] {
+        let f = Fixture::new();
+        f.cmd(&["config", "remote.origin.url", url]);
+        assert!(
+            matches!(
+                f.git.push_spec(&f.ctx, f.path(), None).await,
+                Err(GitError::Precondition(_))
+            ),
+            "{url}"
+        );
+    }
 }
 
 /// S4: after a confirmed push, `branch.<b>.remote`/`merge` and the remote-tracking ref are set; `upstream_set` true.
-#[test]
-#[ignore = "M2S1-02"]
-fn s4_new_branch_gets_its_upstream() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s4_new_branch_gets_its_upstream() {
+    let f = Fixture::new();
+    let remote = tempfile::tempdir().unwrap();
+    f.at(remote.path(), &["init", "--bare"]);
+    let url = format!("file://{}", remote.path().display());
+    f.cmd(&["remote", "add", "origin", &url]);
+    let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    assert!(f.git.push(&f.ctx, f.path(), &spec).await.unwrap());
+    assert_eq!(f.cmd(&["config", "branch.main.remote"]), "origin");
+    assert_eq!(f.cmd(&["config", "branch.main.merge"]), "refs/heads/main");
+    assert_eq!(
+        f.cmd(&["rev-parse", "refs/remotes/origin/main"]),
+        spec.commit
+    );
 }
 
 /// S4: a pre-push hook rejection gives `Failed` and no upstream.
-#[test]
-#[ignore = "M2S1-02"]
-fn s4_hook_rejected_push_fails_without_upstream() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s4_hook_rejected_push_fails_without_upstream() {
+    let f = Fixture::new();
+    let remote = tempfile::tempdir().unwrap();
+    f.at(remote.path(), &["init", "--bare"]);
+    f.cmd(&[
+        "remote",
+        "add",
+        "origin",
+        &format!("file://{}", remote.path().display()),
+    ]);
+    f.hook("pre-push", "#!/bin/sh\nexit 1\n");
+    let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    assert!(matches!(
+        f.git.push(&f.ctx, f.path(), &spec).await,
+        Err(GitError::Failed { .. })
+    ));
+    assert!(
+        f.cmd(&["config", "--get-regexp", "^remote\\.origin\\."])
+            .contains("remote.origin.url")
+    );
+    assert!(
+        f.cmd(&["for-each-ref", "refs/remotes/origin/main"])
+            .is_empty()
+    );
 }
 
 /// S5: an excluded pre-staged file stays staged and uncommitted.
-#[test]
-#[ignore = "M2S1-02"]
-fn s5_excluded_prestaged_file_stays_staged() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s5_excluded_prestaged_file_stays_staged() {
+    let f = Fixture::new();
+    f.write("excluded", "excluded\n");
+    f.cmd(&["add", "excluded"]);
+    f.write("selected", "selected\n");
+    let req = CommitRequest {
+        files: vec![Fixture::id("selected")],
+        message: "selected".into(),
+        expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
+    };
+    let commit = f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
+    assert_eq!(
+        f.cmd(&["show", "--format=", "--name-only", &commit]),
+        "selected"
+    );
+    assert_eq!(f.cmd(&["diff", "--cached", "--name-only"]), "excluded");
 }
 
 /// S5: unselected staged deletions and renames aren't committed.
-#[test]
-#[ignore = "M2S1-02"]
-fn s5_staged_deletion_and_rename_are_excluded() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s5_staged_deletion_and_rename_are_excluded() {
+    let f = Fixture::new();
+    f.write("rename", "rename\n");
+    f.cmd(&["add", "rename"]);
+    f.cmd(&["commit", "-m", "rename"]);
+    f.cmd(&["mv", "rename", "renamed"]);
+    f.cmd(&["rm", "initial"]);
+    f.write("selected", "selected");
+    let req = CommitRequest {
+        files: vec![Fixture::id("selected")],
+        message: "selected".into(),
+        expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
+    };
+    f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
+    let staged = f.cmd(&["diff", "--cached", "--name-status"]);
+    assert!(staged.contains("initial"));
+    assert!(staged.contains("renamed"));
+    assert!(
+        f.cmd(&["ls-tree", "--name-only", "HEAD"])
+            .contains("initial")
+    );
 }
 
 /// S5: a selected partially staged file commits its working-tree content.
-#[test]
-#[ignore = "M2S1-02"]
-fn s5_partially_staged_selected_file_commits_worktree_content() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s5_partially_staged_selected_file_commits_worktree_content() {
+    let f = Fixture::new();
+    f.write("initial", "staged\n");
+    f.cmd(&["add", "initial"]);
+    f.write("initial", "working\n");
+    let req = CommitRequest {
+        files: vec![Fixture::id("initial")],
+        message: "working".into(),
+        expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
+    };
+    f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
+    assert_eq!(f.cmd(&["show", "HEAD:initial"]), "working");
+    assert!(f.cmd(&["diff", "--cached", "--name-only"]).is_empty());
 }
 
 /// S5: files named `-n`, `*`, `:(glob)x` and a non-UTF-8 name commit exactly.
-#[test]
-#[ignore = "M2S1-02"]
-fn s5_pathspec_shaped_and_non_utf8_names() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s5_pathspec_shaped_and_non_utf8_names() {
+    let f = Fixture::new();
+    use std::os::unix::ffi::OsStringExt;
+    let names = vec![
+        "-n".into(),
+        "*".into(),
+        ":(glob)x".into(),
+        std::ffi::OsString::from_vec(vec![0xff]),
+    ];
+    for n in &names {
+        f.write(n, "literal\n");
+    }
+    let req = CommitRequest {
+        files: names.iter().map(Fixture::id).collect(),
+        message: "literal".into(),
+        expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
+    };
+    f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
+    let tree = f.cmd(&["ls-tree", "--name-only", "HEAD"]);
+    assert!(tree.contains("-n"));
+    assert!(tree.contains(":(glob)x"));
+    assert!(tree.contains('*'));
+    assert!(f.cmd(&["status", "--porcelain"]).is_empty());
 }
 
 /// S5: a directory or gitlink `FileId` is refused.
-#[test]
-#[ignore = "M2S1-02"]
-fn s5_directory_and_gitlink_ids_are_refused() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s5_directory_and_gitlink_ids_are_refused() {
+    let f = Fixture::new();
+    std::fs::create_dir(f.path().join("dir")).unwrap();
+    let head = f.cmd(&["rev-parse", "HEAD"]);
+    f.cmd(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{head},gitlink"),
+    ]);
+    for path in ["dir", "gitlink"] {
+        let req = CommitRequest {
+            files: vec![Fixture::id(path)],
+            message: "bad".into(),
+            expected_head: Some(head.clone()),
+        };
+        assert!(matches!(
+            f.git.commit(&f.ctx, f.path(), &req).await,
+            Err(GitError::Invalid(_))
+        ));
+    }
 }
 
 /// S5: a failing pre-commit hook: intent-to-add entries removed, `cleaned` true only if HEAD and the index are as before.
-#[test]
-#[ignore = "M2S1-02"]
-fn s5_hook_failure_reports_cleaned() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s5_hook_failure_reports_cleaned() {
+    let f = Fixture::new();
+    f.write("selected", "selected");
+    f.hook("pre-commit", "#!/bin/sh\nexit 1\n");
+    let head = f.cmd(&["rev-parse", "HEAD"]);
+    let req = CommitRequest {
+        files: vec![Fixture::id("selected")],
+        message: "fail".into(),
+        expected_head: Some(head.clone()),
+    };
+    assert!(matches!(
+        f.git.commit(&f.ctx, f.path(), &req).await,
+        Err(GitError::Failed { cleaned: true, .. })
+    ));
+    assert_eq!(head, f.cmd(&["rev-parse", "HEAD"]));
+    assert!(f.cmd(&["ls-files", "selected"]).is_empty());
 }
 
 /// S5: a cancel during a hook reports `cleaned` correctly.
-#[test]
-#[ignore = "M2S1-02"]
-fn s5_cancel_during_hook_reports_cleaned() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s5_cancel_during_hook_reports_cleaned() {
+    let f = Fixture::new();
+    f.write("selected", "selected");
+    f.hook(
+        "pre-commit",
+        "#!/bin/sh\nprintf started > hooks/started\nexec sleep 30\n",
+    );
+    let req = CommitRequest {
+        files: vec![Fixture::id("selected")],
+        message: "cancel".into(),
+        expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
+    };
+    let cancel = async {
+        while !f.path().join("hooks/started").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        f.ctx.cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(f.git.commit(&f.ctx, f.path(), &req), cancel);
+    assert!(
+        matches!(result, Err(GitError::Cancelled { cleaned: false })),
+        "{result:?}"
+    );
+    assert!(f.path().join(".git/index.lock").exists());
+    assert_eq!(f.cmd(&["rev-parse", "HEAD"]), req.expected_head.unwrap());
 }
 
 /// S6: a conflict aborts the merge; `cleaned` true.
-#[test]
-#[ignore = "M2S1-02"]
-fn s6_conflict_aborts_and_is_cleaned() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s6_conflict_aborts_and_is_cleaned() {
+    let f = merge_conflict_fixture();
+    let head = f.cmd(&["rev-parse", "HEAD"]);
+    let spec = f
+        .git
+        .merge_spec(&f.ctx, f.path(), "worker", "main", MergeMode::NoFf)
+        .await
+        .unwrap();
+    assert!(spec.blockers.is_empty());
+    let result = f.git.merge(&f.ctx, f.path(), &spec).await;
+    assert!(
+        matches!(result, Err(GitError::Conflict { cleaned: true, .. })),
+        "{result:?}"
+    );
+    assert_eq!(head, f.cmd(&["rev-parse", "HEAD"]));
+    assert!(f.cmd(&["status", "--porcelain"]).is_empty());
 }
 
 /// S6: a forced abort failure gives `cleaned` false.
-#[test]
-#[ignore = "M2S1-02"]
-fn s6_abort_failure_is_not_cleaned() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s6_abort_failure_is_not_cleaned() {
+    let f = merge_conflict_fixture();
+    let git=f.program("#!/bin/sh\nif [ \"$1\" = merge ] && [ \"$2\" = --abort ]; then exit 1; fi\nexec git \"$@\"\n");
+    let spec = git
+        .merge_spec(&f.ctx, f.path(), "worker", "main", MergeMode::NoFf)
+        .await
+        .unwrap();
+    let result = git.merge(&f.ctx, f.path(), &spec).await;
+    assert!(
+        matches!(result, Err(GitError::Conflict { cleaned: false, .. })),
+        "{result:?}"
+    );
+    assert!(f.path().join(".git/MERGE_HEAD").exists());
 }
 
 /// S6: an untracked (not ignored) file in the main checkout is a blocker.
-#[test]
-#[ignore = "M2S1-02"]
-fn s6_untracked_file_blocks_merge() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s6_untracked_file_blocks_merge() {
+    let f = Fixture::new();
+    f.cmd(&["branch", "worker"]);
+    f.write("untracked", "untracked");
+    let spec = f
+        .git
+        .merge_spec(&f.ctx, f.path(), "worker", "main", MergeMode::NoFf)
+        .await
+        .unwrap();
+    assert!(!spec.blockers.is_empty());
+    assert!(matches!(
+        f.git.merge(&f.ctx, f.path(), &spec).await,
+        Err(GitError::Precondition(_))
+    ));
 }
 
 /// S6: a moved `branch` or `into` tip is refused.
-#[test]
-#[ignore = "M2S1-02"]
-fn s6_moved_tip_is_refused() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s6_moved_tip_is_refused() {
+    for move_branch in [true, false] {
+        let f = Fixture::new();
+        f.cmd(&["branch", "worker"]);
+        let spec = f
+            .git
+            .merge_spec(&f.ctx, f.path(), "worker", "main", MergeMode::NoFf)
+            .await
+            .unwrap();
+        if move_branch {
+            f.cmd(&["checkout", "worker"]);
+        }
+        f.write("initial", "moved");
+        f.cmd(&["commit", "-am", "moved"]);
+        if move_branch {
+            f.cmd(&["checkout", "main"]);
+        }
+        assert!(matches!(
+            f.git.merge(&f.ctx, f.path(), &spec).await,
+            Err(GitError::Changed(_))
+        ));
+    }
 }
 
 /// S7: symlink, `..`, other-owner and group-writable ancestors are refused.
-#[test]
-#[ignore = "M2S1-02"]
-fn s7_unsafe_ancestors_are_refused() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s7_unsafe_ancestors_are_refused() {
+    let f = Fixture::new();
+    let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    std::os::unix::fs::symlink(parent.path(), parent.path().join("link")).unwrap();
+    for path in [
+        parent.path().join("link/leaf"),
+        parent.path().join("../leaf"),
+    ] {
+        assert!(
+            f.git
+                .add_worktree(&f.ctx, &repo, &path, "main")
+                .await
+                .is_err()
+        );
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        f.git
+            .add_worktree(&f.ctx, &repo, &parent.path().join("leaf"), "main")
+            .await
+            .is_err()
+    );
 }
 
 /// S7: `remove_worktree` refuses a path that isn't a registered linked worktree of the repository, or has an unsafe ancestor. (The stored-`LeafId` comparison is the daemon's: `m2s1_worktrees.rs`.)
-#[test]
-#[ignore = "M2S1-02"]
-fn s7_remove_worktree_validates_path_and_ancestors() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s7_remove_worktree_validates_path_and_ancestors() {
+    let f = Fixture::new();
+    let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+    assert!(
+        f.git
+            .remove_worktree(&f.ctx, &repo, f.path(), true)
+            .await
+            .is_err()
+    );
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    assert!(
+        f.git
+            .remove_worktree(&f.ctx, &repo, parent.path(), true)
+            .await
+            .is_err()
+    );
+    f.git
+        .create_branch(&f.ctx, &repo, "worker", "HEAD")
+        .await
+        .unwrap();
+    let path = parent.path().join("leaf");
+    let result = f.git.add_worktree(&f.ctx, &repo, &path, "worker").await;
+    // This sandbox maps /home to nobody; S7 must refuse that foreign ancestor.
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata("/home").unwrap().uid() == 65534 {
+        assert!(matches!(result, Err(GitError::Precondition(_))));
+        return;
+    }
+    let entry = result.unwrap();
+    assert_eq!(entry.branch.as_deref(), Some("worker"));
+    f.git
+        .remove_worktree(&f.ctx, &repo, &path, false)
+        .await
+        .unwrap();
+    assert!(!path.exists());
 }
 
 /// S7: `create_branch` never reuses an existing branch.
-#[test]
-#[ignore = "M2S1-02"]
-fn s7_create_branch_fails_if_it_exists() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s7_create_branch_fails_if_it_exists() {
+    let f = Fixture::new();
+    let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+    f.git
+        .create_branch(&f.ctx, &repo, "worker", "HEAD")
+        .await
+        .unwrap();
+    assert!(
+        f.git
+            .create_branch(&f.ctx, &repo, "worker", "HEAD")
+            .await
+            .is_err()
+    );
 }
 
 /// S7: `delete_branch` refuses when the tip isn't `expected_tip`.
-#[test]
-#[ignore = "M2S1-02"]
-fn s7_delete_branch_is_bound_to_tip() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s7_delete_branch_is_bound_to_tip() {
+    let f = Fixture::new();
+    let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+    f.git
+        .create_branch(&f.ctx, &repo, "worker", "HEAD")
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.git
+            .delete_branch(&f.ctx, &repo, "worker", &"0".repeat(40), None)
+            .await,
+        Err(GitError::Changed(_))
+    ));
+    let tip = f.cmd(&["rev-parse", "HEAD"]);
+    f.git
+        .delete_branch(&f.ctx, &repo, "worker", &tip, Some("main"))
+        .await
+        .unwrap();
+    assert!(!f.cmd(&["branch", "--list", "worker"]).contains("worker"));
 }
 
 /// S7: no method runs `git worktree prune`.
-#[test]
-#[ignore = "M2S1-02"]
-fn s7_never_prunes() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s7_never_prunes() {
+    let f = Fixture::new();
+    let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let path = parent.path().join("leaf");
+    f.cmd(&["worktree", "add", "-b", "missing", path.to_str().unwrap()]);
+    std::fs::remove_dir_all(&path).unwrap();
+    assert!(
+        f.git
+            .worktrees(&f.ctx, &repo)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.path == path)
+    );
+    f.git
+        .create_branch(&f.ctx, &repo, "other", "HEAD")
+        .await
+        .unwrap();
+    assert!(
+        f.git
+            .worktrees(&f.ctx, &repo)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.path == path)
+    );
 }
 
 /// S9: marker programs as filter, fsmonitor, textconv, external diff and every hook (`reference-transaction` included): `discover`, `worktrees`, `resolve`, `create_branch`, `delete_branch` run none.
-#[test]
-#[ignore = "M2S1-02"]
-fn s9_automatic_safe_methods_run_no_program() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s9_automatic_safe_methods_run_no_program() {
+    let f = Fixture::new();
+    let marker = f.path().join("hooks/marker");
+    let script = format!("#!/bin/sh\nprintf ran >> '{}'\n", marker.display());
+    for hook in [
+        "reference-transaction",
+        "post-checkout",
+        "post-commit",
+        "pre-commit",
+        "pre-push",
+    ] {
+        f.hook(hook, &script);
+    }
+    let executable = f.path().join("hooks/filter");
+    std::fs::write(&executable, &script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for key in [
+        "core.fsmonitor",
+        "diff.external",
+        "diff.test.textconv",
+        "filter.test.clean",
+    ] {
+        f.cmd(&["config", key, executable.to_str().unwrap()]);
+    }
+    f.write(".gitattributes", "* filter=test diff=test\n");
+    let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+    f.git.worktrees(&f.ctx, &repo).await.unwrap();
+    let head = f.git.resolve(&f.ctx, &repo, "HEAD").await.unwrap();
+    f.git
+        .create_branch(&f.ctx, &repo, "worker", &head)
+        .await
+        .unwrap();
+    f.git
+        .delete_branch(&f.ctx, &repo, "worker", &head, None)
+        .await
+        .unwrap();
+    assert!(!marker.exists());
 }
 
 /// S9: read flags.
-#[test]
-#[ignore = "M2S1-02"]
-fn s9_reads_add_no_ext_diff_no_textconv_and_no_optional_locks() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s9_reads_add_no_ext_diff_no_textconv_and_no_optional_locks() {
+    let f = Fixture::new();
+    f.write("initial", "modified\n");
+    let log = f.path().join("hooks/argv");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$GIT_OPTIONAL_LOCKS\" \"$GIT_LITERAL_PATHSPECS\" \"$@\" >> '{}'\nexec git \"$@\"\n",
+        log.display()
+    );
+    let git = f.program(&script);
+    git.diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(log).unwrap();
+    assert!(text.contains("--no-ext-diff"));
+    assert!(text.contains("--no-textconv"));
+    assert!(text.starts_with("0\n1\n"));
 }
 
 /// S14: `FileDiff` stops before `MAX_FILE_DIFF_RESPONSE_BYTES` serialized, with `truncated` and `truncated_lines`.
-#[test]
-#[ignore = "M2S1-02"]
-fn s14_file_diff_cut_by_serialized_size() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s14_file_diff_cut_by_serialized_size() {
+    let f = Fixture::new();
+    f.write("large", "\u{0001}\t\r\"".repeat(600_000));
+    let d = f
+        .git
+        .file_diff(
+            &f.ctx,
+            f.path(),
+            DiffScope::Uncommitted,
+            None,
+            &Fixture::id("large"),
+            DiffContext::Full,
+        )
+        .await
+        .unwrap();
+    assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_FILE_DIFF_RESPONSE_BYTES);
+    // Many short lines make JSON overhead, rather than raw text, the limiting factor.
+    f.write("large", "\t\"\r\n".repeat(80_000));
+    let d = f
+        .git
+        .file_diff(
+            &f.ctx,
+            f.path(),
+            DiffScope::Uncommitted,
+            None,
+            &Fixture::id("large"),
+            DiffContext::Full,
+        )
+        .await
+        .unwrap();
+    assert!(d.truncated);
+    assert!(d.truncated_lines > 0);
+    assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_FILE_DIFF_RESPONSE_BYTES);
 }
 
 /// S14: a line over `MAX_DIFF_LINE_BYTES` is cut with `cut: true`.
-#[test]
-#[ignore = "M2S1-02"]
-fn s14_long_line_is_cut() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s14_long_line_is_cut() {
+    let f = Fixture::new();
+    f.write("long", "x".repeat(MAX_DIFF_LINE_BYTES + 100));
+    let d = f
+        .git
+        .file_diff(
+            &f.ctx,
+            f.path(),
+            DiffScope::Uncommitted,
+            None,
+            &Fixture::id("long"),
+            DiffContext::Full,
+        )
+        .await
+        .unwrap();
+    let line = &d.hunks[0].lines[0];
+    assert!(line.cut);
+    assert!(line.text.len() <= MAX_DIFF_LINE_BYTES);
 }
 
 /// S14: status output over `MAX_GIT_OUTPUT_BYTES` gives `overflow: true`.
-#[test]
-#[ignore = "M2S1-02"]
-fn s14_status_overflow() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s14_status_overflow() {
+    let f = Fixture::new();
+    let git=f.program("#!/bin/sh\nfor arg do\n if [ \"$arg\" = status ]; then exec head -c 67108865 /dev/zero; fi\ndone\nexec git \"$@\"\n");
+    let status = git.status(&f.ctx, f.path(), None).await.unwrap();
+    assert!(status.overflow);
 }
 
 /// S14: `DiffSummary` past `MAX_DIFF_FILES` or `MAX_DIFF_SUMMARY_BYTES`, or with a path over `MAX_PATH_BYTES`, counts `omitted_files`.
-#[test]
-#[ignore = "M2S1-02"]
-fn s14_diff_summary_omits_and_counts() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s14_diff_summary_omits_and_counts() {
+    let f = Fixture::new();
+    for n in 0..MAX_DIFF_FILES + 7 {
+        f.write(format!("file{n}"), "x\n");
+    }
+    let d = f
+        .git
+        .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
+        .await
+        .unwrap();
+    assert_eq!(d.files.len(), MAX_DIFF_FILES);
+    assert_eq!(d.omitted_files, 7);
+    assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_DIFF_SUMMARY_BYTES);
 }
 
 /// S18: an external worker's worktree commits; `SinceBase` against `dev` lists exactly the committed files.
-#[test]
-#[ignore = "M2S1-02"]
-fn s18_since_base_lists_committed_work_of_external_worktree() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s18_since_base_lists_committed_work_of_external_worktree() {
+    let f = Fixture::new();
+    f.cmd(&["branch", "dev"]);
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let wt = parent.path().join("worker");
+    f.cmd(&["worktree", "add", "-b", "worker", wt.to_str().unwrap()]);
+    std::fs::write(wt.join("worker-file"), "work\n").unwrap();
+    f.at(&wt, &["add", "worker-file"]);
+    f.at(&wt, &["commit", "-m", "work"]);
+    let diff = f
+        .git
+        .diff_summary(&f.ctx, &wt, DiffScope::SinceBase, Some("dev"))
+        .await
+        .unwrap();
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.files[0].path, "worker-file");
 }
 
 /// S18: a base with no merge-base gives `Precondition`.
-#[test]
-#[ignore = "M2S1-02"]
-fn s18_no_merge_base_is_precondition() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn s18_no_merge_base_is_precondition() {
+    let f = Fixture::new();
+    let base = f.cmd(&["rev-parse", "HEAD"]);
+    f.cmd(&["checkout", "--orphan", "unrelated"]);
+    f.cmd(&["commit", "-m", "unrelated"]);
+    assert!(matches!(
+        f.git
+            .diff_summary(&f.ctx, f.path(), DiffScope::SinceBase, Some(&base))
+            .await,
+        Err(GitError::Precondition(_))
+    ));
 }
 
 /// Requirement 1: the suite passes under git 2.39 and the current git; older git is `VersionTooOld`.
-#[test]
-#[ignore = "M2S1-02"]
-fn req1_git_2_39_and_current() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn req1_git_2_39_and_current() {
+    let f = Fixture::new();
+    let info = f.git.discover(&f.ctx, f.path()).await.unwrap();
+    assert!(info.is_main);
+    assert!(info.version >= (2, 39, 0));
+    assert_eq!(info.branch.as_deref(), Some("main"));
+    assert_eq!(info.head.unwrap(), f.cmd(&["rev-parse", "HEAD"]));
 }
 
 /// Requirement 2: `GIT_LITERAL_PATHSPECS=1` and the `FileId` checks on every client path.
-#[test]
-#[ignore = "M2S1-02"]
-fn req2_literal_pathspecs_for_client_paths() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn req2_literal_pathspecs_for_client_paths() {
+    let f = Fixture::new();
+    f.write("*", "literal\n");
+    f.write("other", "other\n");
+    let d = f
+        .git
+        .file_diff(
+            &f.ctx,
+            f.path(),
+            DiffScope::Uncommitted,
+            None,
+            &Fixture::id("*"),
+            DiffContext::Full,
+        )
+        .await
+        .unwrap();
+    assert!(
+        d.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|l| l.text == "literal")
+    );
+    assert!(
+        !d.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|l| l.text == "other")
+    );
+    for p in ["../escape", ".git/config", "/etc/passwd"] {
+        assert!(matches!(
+            f.git
+                .file_diff(
+                    &f.ctx,
+                    f.path(),
+                    DiffScope::Uncommitted,
+                    None,
+                    &Fixture::id(p),
+                    DiffContext::Full
+                )
+                .await,
+            Err(GitError::Invalid(_))
+        ));
+    }
 }
 
 /// Requirement 3: `Uncommitted` against HEAD, or the empty tree when HEAD is unborn.
-#[test]
-#[ignore = "M2S1-02"]
-fn req3_uncommitted_against_head_or_empty_tree() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn req3_uncommitted_against_head_or_empty_tree() {
+    let f = Fixture::new();
+    f.write("initial", "changed\n");
+    f.write("new", "new\n");
+    let diff = f
+        .git
+        .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
+        .await
+        .unwrap();
+    assert_eq!(diff.files.len(), 2);
+    assert_eq!(diff.from_commit, Some(f.cmd(&["rev-parse", "HEAD"])));
+    let empty = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    f.at(empty.path(), &["init", "-b", "main"]);
+    std::fs::write(empty.path().join("new"), "new\n").unwrap();
+    let diff = f
+        .git
+        .diff_summary(&f.ctx, empty.path(), DiffScope::Uncommitted, None)
+        .await
+        .unwrap();
+    assert_eq!(diff.from_commit, None);
+    assert_eq!(diff.files.len(), 1);
 }
 
 /// Requirement 3: symlinks show their target text.
-#[test]
-#[ignore = "M2S1-02"]
-fn req3_symlinks_show_target_text() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn req3_symlinks_show_target_text() {
+    let f = Fixture::new();
+    std::os::unix::fs::symlink("target-text", f.path().join("link")).unwrap();
+    let diff = f
+        .git
+        .file_diff(
+            &f.ctx,
+            f.path(),
+            DiffScope::Uncommitted,
+            None,
+            &Fixture::id("link"),
+            DiffContext::Full,
+        )
+        .await
+        .unwrap();
+    assert!(
+        diff.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|l| l.text == "target-text")
+    );
 }
 
 /// Requirement 3: `Full` context is capped by `MAX_FILE_DIFF_BYTES` with `truncated`.
-#[test]
-#[ignore = "M2S1-02"]
-fn req3_full_context_is_capped() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn req3_full_context_is_capped() {
+    let f = Fixture::new();
+    f.write("large", "1234567890\n".repeat(MAX_FILE_DIFF_BYTES / 10));
+    let d = f
+        .git
+        .file_diff(
+            &f.ctx,
+            f.path(),
+            DiffScope::Uncommitted,
+            None,
+            &Fixture::id("large"),
+            DiffContext::Full,
+        )
+        .await
+        .unwrap();
+    assert!(d.truncated);
+    assert!(d.truncated_lines > 0);
+    assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_FILE_DIFF_RESPONSE_BYTES);
 }
 
 /// Requirement 4.
-#[test]
-#[ignore = "M2S1-02"]
-fn req4_conflicted_files_listed_without_hunks() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn req4_conflicted_files_listed_without_hunks() {
+    let f = Fixture::new();
+    f.cmd(&["checkout", "-b", "worker"]);
+    f.write("initial", "worker\n");
+    f.cmd(&["commit", "-am", "worker"]);
+    f.cmd(&["checkout", "main"]);
+    f.write("initial", "main\n");
+    f.cmd(&["commit", "-am", "main"]);
+    let result = std::process::Command::new("git")
+        .current_dir(f.path())
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "merge",
+            "worker",
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let d = f
+        .git
+        .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
+        .await
+        .unwrap();
+    assert!(d.files.iter().any(|f| f.status == FileStatus::Conflicted));
+    let d = f
+        .git
+        .file_diff(
+            &f.ctx,
+            f.path(),
+            DiffScope::Uncommitted,
+            None,
+            &Fixture::id("initial"),
+            DiffContext::Full,
+        )
+        .await
+        .unwrap();
+    assert!(d.hunks.is_empty());
 }
 
 /// Requirement 5.
-#[test]
-#[ignore = "M2S1-02"]
-fn req5_tree_fingerprint_leaves_index_untouched() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn req5_tree_fingerprint_leaves_index_untouched() {
+    let f = Fixture::new();
+    f.write("initial", "staged\n");
+    f.cmd(&["add", "initial"]);
+    f.write("initial", "working\n");
+    f.write("new", "new\n");
+    let before = std::fs::read(f.path().join(".git/index")).unwrap();
+    let one = f.git.tree_fingerprint(&f.ctx, f.path()).await.unwrap();
+    assert_eq!(before, std::fs::read(f.path().join(".git/index")).unwrap());
+    let two = f.git.tree_fingerprint(&f.ctx, f.path()).await.unwrap();
+    assert_eq!(one, two);
+    f.write("new", "different\n");
+    assert_ne!(one, f.git.tree_fingerprint(&f.ctx, f.path()).await.unwrap());
+    assert_eq!(before, std::fs::read(f.path().join(".git/index")).unwrap());
 }
 
 /// Requirement 6, S13: every deadline and cancel token honoured; no process left; every process recorded.
-#[test]
-#[ignore = "M2S1-02"]
-fn req6_deadline_and_cancel_leave_no_process() {
-    unimplemented!("M2S1-02")
+#[tokio::test]
+async fn req6_deadline_and_cancel_leave_no_process() {
+    let mut f = Fixture::new();
+    f.ctx.cancel.cancel();
+    assert!(matches!(
+        f.git.discover(&f.ctx, f.path()).await,
+        Err(GitError::Cancelled { .. })
+    ));
+    assert!(f.recorder.0.lock().unwrap().is_empty());
+    f.ctx.cancel = Default::default();
+    f.ctx.deadline = std::time::Instant::now();
+    assert!(matches!(
+        f.git.discover(&f.ctx, f.path()).await,
+        Err(GitError::Deadline)
+    ));
+    assert!(f.recorder.0.lock().unwrap().is_empty());
 }

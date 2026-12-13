@@ -1,0 +1,155 @@
+use crate::{
+    Git, GitCtx, GitError, MergeSpec,
+    commit::{cleaned, cleanup_ctx},
+    runner::args,
+};
+use atrium_protocol::{
+    git::MergeMode,
+    limits::{MAX_BLOCKERS, MAX_CONFLICT_PATHS, MAX_PATH_BYTES, MAX_TEXT_BYTES},
+};
+use std::path::Path;
+impl Git {
+    pub(crate) async fn clean_status(&self, ctx: &GitCtx, wt: &Path) -> Result<bool, GitError> {
+        let out = self
+            .run(
+                ctx,
+                wt,
+                &args(&["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+                false,
+                None,
+                &[],
+            )
+            .await?;
+        Ok(!out.overflow && out.bytes.is_empty())
+    }
+    pub(crate) async fn merge_spec_impl(
+        &self,
+        ctx: &GitCtx,
+        main: &Path,
+        branch: &str,
+        into: &str,
+        mode: MergeMode,
+    ) -> Result<MergeSpec, GitError> {
+        self.check_branch(ctx, main, branch).await?;
+        self.check_branch(ctx, main, into).await?;
+        let info = self.discover(ctx, main).await?;
+        if !info.is_main {
+            return Err(GitError::NotMainWorktree);
+        }
+        let branch_commit = self
+            .resolve_at(ctx, main, &format!("refs/heads/{branch}"))
+            .await?;
+        let into_commit = self
+            .resolve_at(ctx, main, &format!("refs/heads/{into}"))
+            .await?;
+        let mut blockers = vec![];
+        if info.branch.as_deref() != Some(into) || info.head.as_deref() != Some(&into_commit) {
+            blockers.push("main checkout is not on the target branch".into());
+        }
+        if !self.clean_status(ctx, main).await? {
+            blockers.push("main checkout has staged, unstaged or untracked changes".into());
+        }
+        if self.operation(ctx, main).await?.is_some() {
+            blockers.push("an operation is in progress".into());
+        }
+        if mode == MergeMode::FfOnly
+            && self
+                .optional(
+                    ctx,
+                    main,
+                    &["merge-base", "--is-ancestor", &into_commit, &branch_commit],
+                )
+                .await?
+                .is_none()
+        {
+            blockers.push("merge is not a fast-forward".into());
+        }
+        blockers.truncate(MAX_BLOCKERS);
+        Ok(MergeSpec {
+            branch: branch.into(),
+            branch_commit,
+            into: into.into(),
+            into_commit,
+            mode,
+            blockers,
+        })
+    }
+    pub(crate) async fn merge_impl(
+        &self,
+        ctx: &GitCtx,
+        main: &Path,
+        spec: &MergeSpec,
+    ) -> Result<String, GitError> {
+        let current = self
+            .merge_spec(ctx, main, &spec.branch, &spec.into, spec.mode)
+            .await?;
+        if current != *spec {
+            return Err(GitError::Changed("merge"));
+        }
+        if !current.blockers.is_empty() {
+            return Err(GitError::Precondition(current.blockers.join("; ")));
+        }
+        let argv = match spec.mode {
+            MergeMode::FfOnly => args(&["merge", "--ff-only", &spec.branch_commit]),
+            MergeMode::NoFf => args(&[
+                "merge",
+                "--no-ff",
+                "-m",
+                &format!("Merge branch '{}' into {}", spec.branch, spec.into),
+                &spec.branch_commit,
+            ]),
+        };
+        let result = self.run(ctx, main, &argv, true, None, &[]).await;
+        if result.is_ok() {
+            return self
+                .head(ctx, main)
+                .await?
+                .ok_or_else(|| GitError::Unknown("merge succeeded without HEAD".into()));
+        }
+        let error = result.err().expect("failed");
+        let cleanup = cleanup_ctx(ctx);
+        let mut conflicts = self
+            .conflicts(&cleanup, main)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>();
+        conflicts.sort();
+        let paths = conflicts
+            .into_iter()
+            .filter(|p| p.len() <= MAX_PATH_BYTES)
+            .take(MAX_CONFLICT_PATHS)
+            .map(|p| crate::changes::cut(&String::from_utf8_lossy(&p), MAX_TEXT_BYTES))
+            .collect::<Vec<_>>();
+        let abort = if self.operation(&cleanup, main).await.ok().flatten()
+            == Some(atrium_protocol::git::GitOperation::Merge)
+        {
+            self.run(
+                &cleanup,
+                main,
+                &args(&["merge", "--abort"]),
+                true,
+                None,
+                &[],
+            )
+            .await
+            .is_ok()
+        } else {
+            true
+        };
+        let clean = abort
+            && self
+                .head(&cleanup, main)
+                .await
+                .is_ok_and(|h| h.as_deref() == Some(&spec.into_commit))
+            && self.clean_status(&cleanup, main).await.unwrap_or(false)
+            && self.operation(&cleanup, main).await.ok() == Some(None);
+        if !paths.is_empty() {
+            return Err(GitError::Conflict {
+                paths,
+                cleaned: clean,
+            });
+        }
+        Err(cleaned(error, clean))
+    }
+}

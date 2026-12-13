@@ -1,0 +1,519 @@
+use crate::{Git, GitCtx, GitError};
+use atrium_host::supervise::{SupervisedChild, spawn_group, terminate, terminate_blocking};
+use atrium_protocol::limits::{
+    COMMAND_DEADLINE, GH_TIMEOUT, GIT_COMMIT_TIMEOUT, GIT_MERGE_TIMEOUT, GIT_PUSH_TIMEOUT,
+    GIT_STDERR_TAIL_BYTES, GIT_WORKTREE_TIMEOUT, MAX_GIT_OUTPUT_BYTES,
+};
+use std::{
+    ffi::OsString,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+pub(crate) struct Output {
+    pub bytes: Vec<u8>,
+    pub overflow: bool,
+    pub patch_lines: u64,
+}
+struct Guard(Option<SupervisedChild>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = terminate_blocking(&mut child, Duration::ZERO);
+        }
+    }
+}
+async fn drain(
+    mut pipe: impl AsyncRead + Unpin,
+    cap: usize,
+    tail: bool,
+) -> std::io::Result<Output> {
+    let mut bytes = Vec::new();
+    let mut overflow = false;
+    let mut chunk = [0; 8192];
+    let mut patch_lines = 0;
+    let mut in_hunk = false;
+    let mut prefix = Vec::with_capacity(5);
+    let finish_line = |prefix: &[u8], in_hunk: &mut bool, count: &mut u64| {
+        if prefix.starts_with(b"@@ ") {
+            *in_hunk = true;
+        } else if prefix.starts_with(b"diff ") {
+            *in_hunk = false;
+        } else if *in_hunk && prefix.first().is_some_and(|b| b" +-\\".contains(b)) {
+            *count += 1;
+        }
+    };
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            if !prefix.is_empty() {
+                finish_line(&prefix, &mut in_hunk, &mut patch_lines);
+            }
+            break;
+        }
+        for byte in &chunk[..n] {
+            if *byte == b'\n' {
+                finish_line(&prefix, &mut in_hunk, &mut patch_lines);
+                prefix.clear();
+            } else if prefix.len() < 5 {
+                prefix.push(*byte);
+            }
+        }
+        overflow |= bytes.len() + n > cap;
+        if tail {
+            bytes.extend_from_slice(&chunk[..n]);
+            if bytes.len() > cap {
+                bytes.drain(..bytes.len() - cap);
+            }
+        } else {
+            let keep = n.min(cap.saturating_sub(bytes.len()));
+            bytes.extend_from_slice(&chunk[..keep]);
+        }
+    }
+    Ok(Output {
+        bytes,
+        overflow,
+        patch_lines,
+    })
+}
+#[allow(unsafe_code)]
+fn exited(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: siginfo_t is POD; waitid receives a valid pointer and our live
+    // child pid. WNOWAIT pins that pid until supervise::terminate signals it.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        let pid = info.si_pid();
+        #[cfg(target_os = "macos")]
+        let pid = info.si_pid;
+        Ok(pid != 0)
+    }
+}
+impl Git {
+    pub(crate) async fn run(
+        &self,
+        ctx: &GitCtx,
+        cwd: &Path,
+        args: &[OsString],
+        hooks: bool,
+        input: Option<Vec<u8>>,
+        env: &[(OsString, OsString)],
+    ) -> Result<Output, GitError> {
+        let mut command =
+            tokio::process::Command::new(self.program.as_deref().unwrap_or(Path::new("git")));
+        if !hooks {
+            let mut hooks_path = OsString::from("core.hooksPath=");
+            hooks_path.push(&self.empty_hooks);
+            command
+                .arg("-c")
+                .arg(hooks_path)
+                .args(["-c", "core.fsmonitor=false"]);
+        }
+        command.args(args);
+        let mut command_index = 0;
+        while args.get(command_index).is_some_and(|s| s == "-c") {
+            command_index += 2;
+        }
+        let verb = args.get(command_index);
+        let limit = match verb.and_then(|v| v.to_str()) {
+            Some("commit") => GIT_COMMIT_TIMEOUT,
+            Some("push") => GIT_PUSH_TIMEOUT,
+            Some("merge") => GIT_MERGE_TIMEOUT,
+            Some("worktree") if args.iter().any(|s| s == "add" || s == "remove") => {
+                GIT_WORKTREE_TIMEOUT
+            }
+            _ => COMMAND_DEADLINE,
+        };
+        let mut bounded = ctx.clone();
+        bounded.deadline = bounded.deadline.min(Instant::now() + limit);
+        self.execute(&bounded, cwd, command, input, env).await
+    }
+    pub(crate) async fn execute(
+        &self,
+        ctx: &GitCtx,
+        cwd: &Path,
+        mut command: tokio::process::Command,
+        input: Option<Vec<u8>>,
+        env: &[(OsString, OsString)],
+    ) -> Result<Output, GitError> {
+        let mut bounded = ctx.clone();
+        if command.as_std().get_program() == "gh" {
+            bounded.deadline = bounded.deadline.min(Instant::now() + GH_TIMEOUT);
+        }
+        let ctx = &bounded;
+        if Instant::now() >= ctx.deadline {
+            return Err(GitError::Deadline);
+        }
+        if ctx.cancel.is_cancelled() {
+            return Err(GitError::Cancelled { cleaned: true });
+        }
+        command
+            .current_dir(cwd)
+            .envs(self.base_env.iter().cloned())
+            .envs(env.iter().cloned())
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("LC_ALL", "C")
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let id = tokio::time::timeout_at(ctx.deadline.into(), self.recorder.intent(&ctx.owner))
+            .await
+            .map_err(|_| GitError::Deadline)?
+            .map_err(GitError::Record)?;
+        if ctx.cancel.is_cancelled() || Instant::now() >= ctx.deadline {
+            self.recorder.clear(id).await;
+            return Err(if ctx.cancel.is_cancelled() {
+                GitError::Cancelled { cleaned: true }
+            } else {
+                GitError::Deadline
+            });
+        }
+        let child = match spawn_group(command) {
+            Ok(c) => c,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.recorder.clear(id).await;
+                } else {
+                    self.recorder
+                        .unverified(id, "spawn failed before identity could be verified")
+                        .await;
+                }
+                return Err(GitError::Spawn(e));
+            }
+        };
+        let mut guard = Guard(Some(child));
+        let (reason, ended, pipes) = {
+            let child = guard.0.as_mut().expect("child");
+            let confirm = tokio::select! {
+                result=self.recorder.confirm(id, &child.identity) => result.map_err(GitError::Record),
+                _=ctx.cancel.cancelled()=>Err(GitError::Cancelled{cleaned:false}),
+                _=tokio::time::sleep_until(ctx.deadline.into())=>Err(GitError::Timeout{cleaned:false}),
+            };
+            let out = child.child.stdout.take().expect("stdout");
+            let err = child.child.stderr.take().expect("stderr");
+            let stdin = child.child.stdin.take();
+            let drains = async move {
+                let writer = async move {
+                    if let (Some(mut pipe), Some(data)) = (stdin, input) {
+                        let _ = pipe.write_all(&data).await;
+                    }
+                };
+                let (out, err, ()) = tokio::join!(
+                    drain(out, MAX_GIT_OUTPUT_BYTES, false),
+                    drain(err, GIT_STDERR_TAIL_BYTES, true),
+                    writer
+                );
+                (out, err)
+            };
+            let monitor = async {
+                let reason = if let Err(e) = confirm {
+                    Some(e)
+                } else {
+                    loop {
+                        if ctx.cancel.is_cancelled() {
+                            break Some(GitError::Cancelled { cleaned: false });
+                        }
+                        if Instant::now() >= ctx.deadline {
+                            break Some(GitError::Timeout { cleaned: false });
+                        }
+                        match exited(child.identity.pid) {
+                            Ok(true) => break None,
+                            Ok(false) => (),
+                            Err(e) => break Some(GitError::Spawn(e)),
+                        }
+                        tokio::select! { _ = ctx.cancel.cancelled() => (), _ = tokio::time::sleep(Duration::from_millis(2)) => () }
+                    }
+                };
+                let ended = terminate(child, Duration::ZERO).await;
+                (reason, ended)
+            };
+            tokio::pin!(drains, monitor);
+            let (reason, ended, pipes) = tokio::select! {
+                (reason,ended)=&mut monitor => (reason,ended,None),
+                pipes=&mut drains => { let (reason,ended)=monitor.await; (reason,ended,Some(pipes)) }
+            };
+            // Detached descendants are outside process groups, but cannot hold our
+            // response open forever by retaining a pipe descriptor.
+            let pipes = match pipes {
+                Some(pipes) => Some(pipes),
+                None => tokio::time::timeout(Duration::from_millis(200), &mut drains)
+                    .await
+                    .ok(),
+            };
+            (reason, ended, pipes)
+        };
+        guard.0.take();
+        let ended = match ended {
+            Ok(end) => {
+                self.recorder.clear(id).await;
+                end
+            }
+            Err(e) => {
+                self.recorder.unverified(id, &e.to_string()).await;
+                return Err(GitError::Unknown("process cleanup unverified".into()));
+            }
+        };
+        if let Some(reason) = reason {
+            return Err(reason);
+        }
+        let (out, err) = pipes.ok_or_else(|| {
+            GitError::Unknown("output pipe remained open after process exit".into())
+        })?;
+        let out = out.map_err(GitError::Spawn)?;
+        let err = err.map_err(GitError::Spawn)?;
+        if ended.exit_code != Some(0) {
+            return Err(GitError::Failed {
+                code: ended.exit_code,
+                stderr_tail: crate::changes::cut(
+                    &String::from_utf8_lossy(&err.bytes),
+                    GIT_STDERR_TAIL_BYTES,
+                ),
+                cleaned: false,
+            });
+        }
+        Ok(out)
+    }
+}
+pub(crate) fn args(values: &[&str]) -> Vec<OsString> {
+    values.iter().map(OsString::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atrium_host::supervise::{
+        CancelToken, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder,
+    };
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<&'static str>>, Mutex<Vec<u32>>, bool);
+    impl ProcessRecorder for Recorder {
+        fn intent(
+            &self,
+            _: &ProcessOwner,
+        ) -> atrium_host::BoxFuture<'_, Result<ProcessId, String>> {
+            Box::pin(async {
+                self.0.lock().unwrap().push("intent");
+                Ok(ProcessId(1))
+            })
+        }
+        fn confirm(
+            &self,
+            _: ProcessId,
+            identity: &ProcessIdentity,
+        ) -> atrium_host::BoxFuture<'_, Result<(), String>> {
+            let pid = identity.pid;
+            Box::pin(async move {
+                self.0.lock().unwrap().push("confirm");
+                self.1.lock().unwrap().push(pid);
+                if self.2 {
+                    Err("forced confirm failure".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn clear(&self, _: ProcessId) -> atrium_host::BoxFuture<'_, ()> {
+            Box::pin(async {
+                self.0.lock().unwrap().push("clear");
+            })
+        }
+        fn unverified(&self, _: ProcessId, _: &str) -> atrium_host::BoxFuture<'_, ()> {
+            Box::pin(async {
+                self.0.lock().unwrap().push("unverified");
+            })
+        }
+    }
+    #[tokio::test]
+    async fn supervised_cancellation_deadline_and_record_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let git = Git::new(
+            Some("/bin/sleep".into()),
+            vec![],
+            dir.path().into(),
+            recorder.clone(),
+        );
+        let mut ctx = GitCtx {
+            owner: ProcessOwner::Git {
+                op: None,
+                root: None,
+                worktree: None,
+                path: dir.path().into(),
+            },
+            deadline: Instant::now() + Duration::from_secs(3),
+            cancel: CancelToken::default(),
+        };
+        let cancel = ctx.cancel.clone();
+        let argv = args(&["30"]);
+        let operation = git.run(&ctx, dir.path(), &argv, true, None, &[]);
+        let trigger = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(operation, trigger);
+        assert!(matches!(result, Err(GitError::Cancelled { .. })));
+        assert_eq!(*recorder.0.lock().unwrap(), ["intent", "confirm", "clear"]);
+        ctx.cancel = CancelToken::default();
+        ctx.deadline = Instant::now() + Duration::from_millis(30);
+        assert!(matches!(
+            git.run(&ctx, dir.path(), &args(&["30"]), true, None, &[])
+                .await,
+            Err(GitError::Timeout { .. })
+        ));
+        ctx.deadline = Instant::now();
+        assert!(matches!(
+            git.run(&ctx, dir.path(), &[], true, None, &[]).await,
+            Err(GitError::Deadline)
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_confirm_terminates_and_clears_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(Recorder(Mutex::new(vec![]), Mutex::new(vec![]), true));
+        let git = Git::new(
+            Some("/bin/sleep".into()),
+            vec![],
+            dir.path().into(),
+            recorder.clone(),
+        );
+        let ctx = GitCtx {
+            owner: ProcessOwner::Git {
+                op: None,
+                root: None,
+                worktree: None,
+                path: dir.path().into(),
+            },
+            deadline: Instant::now() + Duration::from_secs(3),
+            cancel: Default::default(),
+        };
+        assert!(matches!(
+            git.run(&ctx, dir.path(), &args(&["30"]), true, None, &[])
+                .await,
+            Err(GitError::Record(_))
+        ));
+        assert_eq!(*recorder.0.lock().unwrap(), ["intent", "confirm", "clear"]);
+        let pid = recorder.1.lock().unwrap()[0];
+        assert!(atrium_host::supervise::identify(pid).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn drains_keep_bounded_head_and_tail_while_consuming_every_byte() {
+        for tail in [false, true] {
+            let (mut writer, reader) = tokio::io::duplex(64);
+            let data: Vec<_> = (0..1000).map(|n| (n % 251) as u8).collect();
+            let write = async {
+                writer.write_all(&data).await.unwrap();
+                drop(writer);
+            };
+            let (out, ()) = tokio::join!(drain(reader, 100, tail), write);
+            let out = out.unwrap();
+            assert!(out.overflow);
+            assert_eq!(
+                out.bytes,
+                if tail {
+                    data[900..].to_vec()
+                } else {
+                    data[..100].to_vec()
+                }
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    #[tokio::test]
+    async fn leader_exit_still_terminates_descendants_before_clear() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Adoption;
+        impl Drop for Adoption {
+            fn drop(&mut self) {
+                // SAFETY: resets this test process's child-subreaper flag.
+                unsafe {
+                    libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 0);
+                }
+            }
+        }
+        // SAFETY: this test adopts its orphaned grandchild to reap it; no
+        // unrelated pid is waited for or signalled.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+        let _adoption = Adoption;
+        for delayed_reap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("leader");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > descendant\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let recorder = Arc::new(Recorder::default());
+            let git = Git::new(Some(script), vec![], dir.path().into(), recorder.clone());
+            let ctx = GitCtx {
+                owner: ProcessOwner::Git {
+                    op: None,
+                    root: None,
+                    worktree: None,
+                    path: dir.path().into(),
+                },
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancel: Default::default(),
+            };
+            let reap = async {
+                let pid = loop {
+                    if let Ok(text) = std::fs::read_to_string(dir.path().join("descendant"))
+                        && let Ok(pid) = text.parse::<i32>()
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                };
+                if delayed_reap {
+                    tokio::time::sleep(Duration::from_millis(2400)).await;
+                }
+                loop {
+                    let mut status = 0;
+                    // SAFETY: waitpid can reap only our explicitly named child;
+                    // WNOHANG avoids blocking the runner on this runtime thread.
+                    if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                pid as u32
+            };
+            let (result, pid) = tokio::join!(git.run(&ctx, dir.path(), &[], true, None, &[]), reap);
+            if delayed_reap {
+                assert!(matches!(result, Err(GitError::Unknown(_))));
+            } else {
+                result.unwrap();
+            }
+            assert!(atrium_host::supervise::identify(pid).unwrap().is_none());
+            assert_eq!(
+                *recorder.0.lock().unwrap(),
+                [
+                    "intent",
+                    "confirm",
+                    if delayed_reap { "unverified" } else { "clear" }
+                ]
+            );
+        }
+    }
+}

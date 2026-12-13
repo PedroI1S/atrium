@@ -26,7 +26,15 @@ use atrium_protocol::git::{
     MergeMode, PullRequestRequest,
 };
 
+mod changes;
+mod commit;
+mod merge;
+mod pr;
+mod push;
+mod repository;
+mod runner;
 mod validation;
+mod worktree;
 
 /// Older git is refused when a root is added.
 pub const GIT_MIN_VERSION: (u32, u32) = (2, 39);
@@ -160,8 +168,7 @@ impl Git {
 
     /// Automatic-safe (S9).
     pub async fn discover(&self, ctx: &GitCtx, path: &Path) -> Result<RepoInfo, GitError> {
-        let _ = (ctx, path);
-        unimplemented!("M2S1-02")
+        self.discover_impl(ctx, path).await
     }
 
     /// Automatic-safe.
@@ -170,14 +177,12 @@ impl Git {
         ctx: &GitCtx,
         repo: &Repo,
     ) -> Result<Vec<WorktreeEntry>, GitError> {
-        let _ = (ctx, repo);
-        unimplemented!("M2S1-02")
+        self.worktrees_impl(ctx, repo).await
     }
 
     /// Automatic-safe. A commit.
     pub async fn resolve(&self, ctx: &GitCtx, repo: &Repo, name: &str) -> Result<String, GitError> {
-        let _ = (ctx, repo, name);
-        unimplemented!("M2S1-02")
+        self.resolve_at(ctx, &repo.main, name).await
     }
 
     /// **W**, automatic-safe. Fails if the branch exists.
@@ -188,8 +193,11 @@ impl Git {
         branch: &str,
         at: &str,
     ) -> Result<(), GitError> {
-        let _ = (ctx, repo, branch, at);
-        unimplemented!("M2S1-02")
+        self.check_branch(ctx, &repo.main, branch).await?;
+        let commit = self.resolve(ctx, repo, at).await?;
+        self.text(ctx, &repo.main, &["branch", "--", branch, &commit])
+            .await?;
+        Ok(())
     }
 
     /// **W**, automatic-safe. Bound to `expected_tip` (S7).
@@ -201,8 +209,47 @@ impl Git {
         expected_tip: &str,
         merged_into: Option<&str>,
     ) -> Result<(), GitError> {
-        let _ = (ctx, repo, branch, expected_tip, merged_into);
-        unimplemented!("M2S1-02")
+        self.check_branch(ctx, &repo.main, branch).await?;
+        repository::semantic(expected_tip)?;
+        let reference = format!("refs/heads/{branch}");
+        if self.resolve(ctx, repo, &reference).await? != expected_tip {
+            return Err(GitError::Changed("branch"));
+        }
+        if self
+            .worktrees(ctx, repo)
+            .await?
+            .iter()
+            .any(|w| w.branch.as_deref() == Some(branch))
+        {
+            return Err(GitError::Precondition("branch is checked out".into()));
+        }
+        if let Some(into) = merged_into {
+            let into = self.resolve(ctx, repo, into).await?;
+            let merged = self
+                .text(
+                    ctx,
+                    &repo.main,
+                    &[
+                        "branch",
+                        "--format=%(refname)",
+                        "--merged",
+                        &into,
+                        "--list",
+                        branch,
+                    ],
+                )
+                .await?;
+            if !merged.lines().any(|line| line == reference) {
+                return Err(GitError::Precondition("branch is not merged".into()));
+            }
+        }
+        self.text(
+            ctx,
+            &repo.main,
+            &["update-ref", "-d", &reference, expected_tip],
+        )
+        .await?;
+        Ok(())
     }
 
     /// **W**.
@@ -213,8 +260,7 @@ impl Git {
         path: &Path,
         branch: &str,
     ) -> Result<WorktreeEntry, GitError> {
-        let _ = (ctx, repo, path, branch);
-        unimplemented!("M2S1-02")
+        self.add_worktree_impl(ctx, repo, path, branch).await
     }
 
     /// **W**.
@@ -225,8 +271,8 @@ impl Git {
         path: &Path,
         discard_changes: bool,
     ) -> Result<(), GitError> {
-        let _ = (ctx, repo, path, discard_changes);
-        unimplemented!("M2S1-02")
+        self.remove_worktree_impl(ctx, repo, path, discard_changes)
+            .await
     }
 
     pub async fn status(
@@ -235,8 +281,7 @@ impl Git {
         wt: &Path,
         base_commit: Option<&str>,
     ) -> Result<GitSummary, GitError> {
-        let _ = (ctx, wt, base_commit);
-        unimplemented!("M2S1-02")
+        self.status_impl(ctx, wt, base_commit).await
     }
 
     pub async fn diff_summary(
@@ -246,8 +291,7 @@ impl Git {
         scope: DiffScope,
         base_commit: Option<&str>,
     ) -> Result<DiffSummary, GitError> {
-        let _ = (ctx, wt, scope, base_commit);
-        unimplemented!("M2S1-02")
+        self.diff_summary_impl(ctx, wt, scope, base_commit).await
     }
 
     pub async fn file_diff(
@@ -259,21 +303,53 @@ impl Git {
         file: &FileId,
         context: DiffContext,
     ) -> Result<FileDiff, GitError> {
-        let _path = validation::file_path(file)?;
+        let path = validation::file_path(file)?;
         validation::diff_context(context)?;
-        let _ = (ctx, wt, scope, base_commit, file, context);
-        unimplemented!("M2S1-02")
+        self.file_diff_impl(ctx, wt, scope, base_commit, &path, context)
+            .await
     }
 
     /// Leaves the real index untouched.
     pub async fn tree_fingerprint(&self, ctx: &GitCtx, wt: &Path) -> Result<String, GitError> {
-        let _ = (ctx, wt);
-        unimplemented!("M2S1-02")
+        let snapshot = self.snapshot(ctx, wt).await?;
+        let output = self
+            .run(
+                ctx,
+                wt,
+                &runner::args(&["write-tree"]),
+                false,
+                None,
+                &snapshot.env,
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&output.bytes).trim().to_owned())
     }
 
     pub async fn commit_info(&self, ctx: &GitCtx, wt: &Path) -> Result<CommitInfo, GitError> {
-        let _ = (ctx, wt);
-        unimplemented!("M2S1-02")
+        let author = self
+            .optional(ctx, wt, &["var", "GIT_AUTHOR_IDENT"])
+            .await?
+            .unwrap_or_default();
+        use std::os::unix::fs::PermissionsExt;
+        let search_path = self
+            .base_env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let gh_installed = std::env::split_paths(&search_path).any(|dir| {
+            std::fs::metadata(dir.join("gh"))
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        });
+        Ok(CommitInfo {
+            author: changes::cut(&author, atrium_protocol::limits::MAX_TEXT_BYTES),
+            head: self.head(ctx, wt).await?,
+            branch: self.branch(ctx, wt).await?,
+            operation: self.operation(ctx, wt).await?,
+            gh_installed,
+        })
     }
 
     /// **W**. S5.
@@ -283,9 +359,8 @@ impl Git {
         wt: &Path,
         req: &CommitRequest,
     ) -> Result<String, GitError> {
-        let _paths = validation::commit_paths(req)?;
-        let _ = (ctx, wt, req);
-        unimplemented!("M2S1-02")
+        let paths = validation::commit_paths(req)?;
+        self.commit_impl(ctx, wt, req, &paths).await
     }
 
     /// Daemon-held, unredacted (S4).
@@ -295,14 +370,12 @@ impl Git {
         wt: &Path,
         remote: Option<&str>,
     ) -> Result<PushSpec, GitError> {
-        let _ = (ctx, wt, remote);
-        unimplemented!("M2S1-02")
+        self.push_spec_impl(ctx, wt, remote).await
     }
 
     /// **W**. S4. `Ok(upstream_set)`.
     pub async fn push(&self, ctx: &GitCtx, wt: &Path, spec: &PushSpec) -> Result<bool, GitError> {
-        let _ = (ctx, wt, spec);
-        unimplemented!("M2S1-02")
+        self.push_impl(ctx, wt, spec).await
     }
 
     pub async fn merge_spec(
@@ -313,8 +386,7 @@ impl Git {
         into: &str,
         mode: MergeMode,
     ) -> Result<MergeSpec, GitError> {
-        let _ = (ctx, main, branch, into, mode);
-        unimplemented!("M2S1-02")
+        self.merge_spec_impl(ctx, main, branch, into, mode).await
     }
 
     /// **W**. S6.
@@ -324,8 +396,7 @@ impl Git {
         main: &Path,
         spec: &MergeSpec,
     ) -> Result<String, GitError> {
-        let _ = (ctx, main, spec);
-        unimplemented!("M2S1-02")
+        self.merge_impl(ctx, main, spec).await
     }
 
     pub async fn create_pr(
@@ -334,7 +405,6 @@ impl Git {
         wt: &Path,
         req: &PullRequestRequest,
     ) -> Result<String, GitError> {
-        let _ = (ctx, wt, req);
-        unimplemented!("M2S1-02")
+        self.create_pr_impl(ctx, wt, req).await
     }
 }
