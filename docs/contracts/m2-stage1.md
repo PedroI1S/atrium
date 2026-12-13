@@ -293,7 +293,7 @@ impl CancelToken { pub fn cancel(&self); pub fn is_cancelled(&self) -> bool; pub
 pub struct LeaderExit { pub exit_code: Option<i32>, pub signal: Option<i32> }   // both None: exited in a way the system didn't report
 pub async fn wait_exited(child: &SupervisedChild) -> io::Result<LeaderExit>;     // safe to drop; select it against a deadline, a cancel or the output
 pub fn request_stop(child: &SupervisedChild) -> io::Result<()>;                  // SIGTERM to the group; an exited group isn't an error
-pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()>;       // no member alive; never early, maybe late (doubt counts as alive), so give it a deadline; safe to drop. `terminate`'s grace covers only the leader
+pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()>;       // no member alive; never early; late or never when it can't be sure (doubt counts as alive), so always give it a deadline; safe to drop. `terminate`'s grace covers only the leader
 pub enum ProcessOwner { Git { op: Option<GitOpId>, root: Option<RootId> /* None: probe of `path` before registration */, worktree: Option<WorktreeId>, path: PathBuf }, CheckRun { run: CheckRunId, worktree: WorktreeId, slot: u32 }, Terminal { terminal: TerminalId, worktree: WorktreeId } }
 pub trait ProcessRecorder: Send + Sync {
     /// Durable before return. Called BEFORE spawn: a crash after it and before `confirm` leaves a row with no identity (S13).
