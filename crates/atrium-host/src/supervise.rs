@@ -1388,6 +1388,13 @@ pub(crate) fn shell_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
     peek_exit(pid)
 }
 
+/// For [`crate::pty`]: whether a pid means the same process in `/proc` as in
+/// this process's system calls.
+#[cfg(target_os = "linux")]
+pub(crate) fn proc_has_our_pids() -> io::Result<bool> {
+    Ok(proc_shows_our_pids(&std::fs::read("/proc/self/status")?))
+}
+
 /// For [`crate::pty`]: the start time of a running process, as in
 /// [`ProcessIdentity`]. `None` if it has exited.
 #[cfg(target_os = "macos")]

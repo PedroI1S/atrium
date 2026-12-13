@@ -654,6 +654,8 @@ impl Session<'_> {
                 })
             }
         };
+        // Not if `/proc` is another pid namespace's, with other pids.
+        let reused = reused && crate::supervise::proc_has_our_pids()?;
         if reused {
             members.clear();
         }
@@ -918,13 +920,17 @@ fn look_at_all(
     })
 }
 
-/// The session and state of process `pid`, or `None` if there is none.
+/// The session and state of process `pid`, or `None` if there is none or
+/// `/proc` refuses to show it (`hidepid=1`).
 #[cfg(target_os = "linux")]
 fn read_member(pid: u32) -> io::Result<Option<(i64, Member)>> {
     match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => parse_member(pid, &stat).map(Some),
         Err(err)
-            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) =>
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) || err.raw_os_error() == Some(libc::ESRCH) =>
         {
             Ok(None)
         }
