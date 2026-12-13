@@ -316,6 +316,18 @@ Non-blocking; a gap in the wire.
 
 **Affected:** `atrium-protocol` (`agent.rs`), every `MessageCompleted` literal (mechanical, contract code), `atrium-agents`, `app/src/chat/transcript.ts`, `app/src/ui/Transcript.tsx`.
 
+## CR-28 — M2S1-13a-serde — 2026-12-13 — `CheckRunList` can't fit `MAX_RESPONSE_BYTES` (S14)
+
+**Accepted by the orchestrator under D-226 (D-246), as proposed:** `MAX_CHECK_ERROR_BYTES` = 256, cut by whoever creates the message (M2S1-03 and M2S1-07a). Implemented in M2S1-13a's branch.
+
+S14 requires a test that builds "the largest legal instance of every new response and message type, with worst-case JSON escaping" and asserts it is at most `MAX_RESPONSE_BYTES` (8 MiB). Every other new type fits, but `ListCheckRuns`'s `CheckRunList` doesn't, by a wide margin.
+
+**Evidence** (`crates/atrium-protocol/tests/m2s1_serde.rs`, `big_run` and `s14_check_run_list_fits_max_response_bytes`): the list may hold `CHECK_RUNS_KEPT_PER_WORKTREE + MAX_QUEUED_RUNS_PER_WORKSPACE + MAX_RUNNER_SLOTS` = 56 runs. Each run may hold `MAX_CHECKS_PER_ROOT + 1` = 33 results. Each `CheckResult` may hold a 64-byte name and a `CheckStatus::Error { message }` of `MAX_TEXT_BYTES` (4096), which is 24,576 bytes once every character is a control character (`\u0001`). The largest legal instance is 47,875,729 bytes serialized, 5.7 times the limit. One `CheckRunSummary` is about 855 KB, which is fine alone (`CheckRunUpdated`, `RunChecks`).
+
+**Proposal (smallest change):** give the two free-text error fields in check results their own cap, `MAX_CHECK_ERROR_BYTES` = 256 (as `ConfigError.message` has `MAX_CONFIG_ERROR_BYTES`): `CheckStatus::Error.message` and `RunOutcome::Error.message`. The largest list is then about 3.9 MB. Alternatives: cap `CheckRunList` by serialized bytes (like `DiffSummary`), adding an `omitted` count; or lower the list's run count.
+
+**Affected:** `atrium-protocol` (`limits.rs`, a doc line in `checks.rs`), S14's size-limit list, the daemon's cutting of those messages (M2S1-07a).
+
 ## CR-29 — M2S1-03-checks — 2026-12-13 — safe process supervision primitives
 
 **Accepted by the orchestrator under D-226 (D-247).** (The worker filed it as CR-28, a number M2S1-13a had already taken.) M2S1-03 must send SIGTERM and then SIGKILL after `CHECK_KILL_GRACE`, and S13 requires every process to end through `terminate`, whose precondition is an unreaped leader. The frozen API has no SIGTERM, and no way to see that the leader exited without reaping it. §2 allows `unsafe` only in `atrium-host`, so the checks runner can't do either itself. Output ending proves nothing: a process can close its output and go on, and descendants can keep it open.
@@ -357,3 +369,9 @@ Non-blocking; a gap in the wire.
 **Change:** `atrium_host::supervise::spawn_recorded`, which is `spawn_group` with a `SpawnFailure { error, cleanup }`. `spawn_group` keeps its signature and behaviour for M1. M2S1-02 and M2S1-03 use the new function: `clear` only after `Verified`, otherwise `unverified`.
 
 **Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2 and §3.5, and the process runners of `atrium-git` and `atrium-checks`.
+
+## CR-34 — M2S1-05-store — 2026-12-13 — `threads.reply_since_ms`
+
+**Accepted by the orchestrator (D-250).** While a failed-checks flag outranks an unread reply, `attention_since_ms` shows the flag's time and the reply's own start is lost; when the flag clears the reply came back with a reconstructed time (review round 1, finding 3). Added `reply_since_ms INTEGER` (nullable) to `threads` in `schema/0002_workspaces.sql`: set when an unread reply begins (including while a flag is set), kept while it stays unread, cleared by MarkRead, and used as `attention_since_ms` whenever the reply is the shown reason.
+
+**Affected:** `schema/0002_workspaces.sql`, contract §3.6's list of new `threads` columns, `store/writer.rs`.

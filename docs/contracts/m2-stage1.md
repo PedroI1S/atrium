@@ -90,6 +90,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 - Added at freeze:
   - Rust: `toml` with `preserve_order` (MIT/Apache-2.0). `portable-pty` was dropped (CR-31): `atrium_host::pty` calls the system directly;
   - npm: `@xterm/xterm`, `@xterm/addon-webgl`, `@xterm/addon-fit`, and `@codemirror/{view,state,language,lang-rust,lang-javascript,lang-markdown,lang-json}` (all MIT).
+- Added by CR-32 (D-251), both already in the lock file: `rustix` (MIT/Apache-2.0; features `fs` and `process`) and `tempfile` (MIT/Apache-2.0), for `atrium-git`.
 - Anything else is a CR. `unsafe` stays limited to `atrium-host` and `app/src-tauri/src/macos.rs`.
 
 ## 3. Frozen interfaces
@@ -457,7 +458,7 @@ pub trait WorkspaceStore: Send + Sync {
 
 **Schema.** `0002_workspaces.sql`, a new migration (never an edit to `0001`):
 - one table per record above: `workspaces`, `roots`, `worktrees`, `check_runs` (`seq INTEGER PRIMARY KEY AUTOINCREMENT`, `run_id UNIQUE`), `check_results`, `git_ops`, `terminals`, `processes` and `blocks`;
-- two new columns on `threads`: `worktree_id` and `checks_failed_run`; `worktrees.verdict_seq INTEGER NOT NULL DEFAULT 0`;
+- three new columns on `threads`: `worktree_id`, `checks_failed_run` and `reply_since_ms` (CR-34); `worktrees.verdict_seq INTEGER NOT NULL DEFAULT 0`;
 - unique live paths for `roots` and `worktrees`.
 
 The exact DDL is in the file at freeze. Check logs are files under `data_dir/checks/<run_id>/<position>.log` (S15). **Transient, never stored:**
@@ -760,7 +761,7 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
 - **Size limits (counted in serialized bytes):**
   - **identifiers and semantic inputs are never truncated.** Over its cap, an input is refused with `Invalid`; an output item (a worktree, diff file or conflict path) is left out and counted (`omitted_worktrees`, `omitted_files`, `omitted`). They are: ids, `FileId`, paths and URLs (`MAX_PATH_BYTES`), ref, branch, base and remote names (`MAX_REF_BYTES`), commit hashes, check names (64), commands (`MAX_CHECK_COMMAND_BYTES`), env keys and values (`MAX_TEXT_BYTES`), names (`MAX_NAME_CHARS`), commit messages, PR titles and bodies, `sha256` values and `GetConfig.text`. A worktree whose path or branch is over its cap isn't recorded;
   - **`GetConfig.text`** is the complete file, returned only when it is UTF-8 and ≤ `ATRIUM_TOML_MAX_BYTES`, with the `sha256` of exactly those bytes. `TrustConfig` takes that `sha256`, so trust always covers what was shown;
-  - **display fields** are cut at a char boundary with `…`: every `message`, `ConfigError.message` (256 bytes), `notices` and `blockers` entries, `Hunk.header`, `DiffLine.text` (with `cut`), `CommitInfo.author`, `url_display`, `attention_detail`, stderr tails (`GIT_STDERR_TAIL_BYTES`); all at most `MAX_TEXT_BYTES` unless given another cap;
+  - **display fields** are cut at a char boundary with `…`: every `message`, `ConfigError.message` (256 bytes), `CheckStatus::Error.message` and `RunOutcome::Error.message` (`MAX_CHECK_ERROR_BYTES`, cut by whoever creates them), `notices` and `blockers` entries, `Hunk.header`, `DiffLine.text` (with `cut`), `CommitInfo.author`, `url_display`, `attention_detail`, stderr tails (`GIT_STDERR_TAIL_BYTES`); all at most `MAX_TEXT_BYTES` unless given another cap;
   - **collections:** `roots` ≤ `MAX_ROOTS_PER_WORKSPACE`; `ConfigState.errors` ≤ `MAX_CONFIG_ERRORS`; `ConfigState.checks`, `RunChecks.checks`, `RunConfig.checks` ≤ `MAX_CHECKS_PER_ROOT`; `CheckRunSummary.results` ≤ `MAX_CHECKS_PER_ROOT` + 1; `RunConfig.env` ≤ `MAX_ENV_VARS`; `notices` ≤ `MAX_NOTICES`; `WorktreeSummary.threads` ≤ `MAX_THREADS_LISTED_PER_WORKTREE`; `DiffSummary.files` ≤ `MAX_DIFF_FILES`; `CommitRequest.files` ≤ `MAX_COMMIT_FILES`; `MergePreview.blockers` ≤ `MAX_BLOCKERS` (`omitted_blockers`); `Conflict.paths` ≤ `MAX_CONFLICT_PATHS`; `FileDiff.hunks` and `Hunk.lines` by the byte rule below;
   - `FileDiff` takes lines until the next would push its JSON past `MAX_FILE_DIFF_RESPONSE_BYTES`, then sets `truncated` and counts `truncated_lines`; `DiffSummary` likewise with `MAX_DIFF_SUMMARY_BYTES` and `omitted_files`; a long line is cut with `cut: true`;
   - status output past `MAX_GIT_OUTPUT_BYTES` gives `overflow: true`;
@@ -892,7 +893,7 @@ Development runs keep the default paths; the stable socket, lock, identity, data
 | `MAX_FILE_DIFF_RESPONSE_BYTES` / `MAX_DIFF_SUMMARY_BYTES` | 4 MiB / 4 MiB (serialized) | | `MAX_CONFLICT_PATHS` / `MAX_NOTICES` | 100 / 20 |
 | `MAX_BLOCKERS` / `MAX_ENV_VARS` | 20 / 32 | | `MAX_REF_BYTES` | 255 |
 | `MAX_PR_TITLE_BYTES` / `MAX_PR_BODY_BYTES` | 256 / 64 KiB | | `MAX_REMOTE_NAME_BYTES` / `MAX_CHECK_NAME_BYTES` | 64 / 64 |
-| `MAX_CONFIG_ERROR_BYTES` | 256 | | `CHECK_OUTPUT_HEAD_BYTES` | 1 MiB (the head of `MAX_CHECK_OUTPUT_BYTES`) |
+| `MAX_CONFIG_ERROR_BYTES` / `MAX_CHECK_ERROR_BYTES` (CR-28) | 256 / 256 | | `CHECK_OUTPUT_HEAD_BYTES` | 1 MiB (the head of `MAX_CHECK_OUTPUT_BYTES`) |
 
 **Performance.**
 - **Where:** on the stage candidate (§6), with committed commands. Linux runs are M2S1-14's; macOS runs are Pedro's. D-111's conditions apply, and frames are read by D-111/D-196's rule.

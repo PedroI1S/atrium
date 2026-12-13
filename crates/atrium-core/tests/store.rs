@@ -715,8 +715,13 @@ async fn failed_migration_rolls_back_and_refuses_to_open() {
             version: 1,
             sql: include_str!("../schema/0001_init.sql"),
         },
+        // M2S1-05: the production list now has 0002, so the bad one is the third.
         Migration {
             version: 2,
+            sql: include_str!("../schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "CREATE TABLE extra (a); INSERT INTO extra VALUES (1); INSERT INTO nope VALUES (1);",
         },
     ];
@@ -724,7 +729,7 @@ async fn failed_migration_rolls_back_and_refuses_to_open() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StoreError::Migration { version: 2, .. }),
+        matches!(err, StoreError::Migration { version: 3, .. }),
         "{err:?}"
     );
     assert_eq!(std::fs::read(fx.path()).unwrap(), before);

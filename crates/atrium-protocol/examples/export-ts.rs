@@ -6,9 +6,13 @@ fn main() {
     use std::path::{Path, PathBuf};
 
     use atrium_protocol::agent::*;
+    use atrium_protocol::checks::*;
+    use atrium_protocol::git::*;
     use atrium_protocol::policy::*;
+    use atrium_protocol::terminal::*;
     use atrium_protocol::thread::*;
     use atrium_protocol::wire::*;
+    use atrium_protocol::workspace::*;
 
     let types = specta::Types::default()
         // agent
@@ -73,7 +77,75 @@ fn main() {
         .register::<AgentLaunch>()
         .register::<ServerMessage>()
         .register::<CommandResult>()
-        .register::<ErrorCode>();
+        .register::<ErrorCode>()
+        .register::<LocationRequest>()
+        .register::<StopMode>()
+        // workspace
+        .register::<WorkspaceId>()
+        .register::<RootId>()
+        .register::<WorktreeId>()
+        .register::<BlockId>()
+        .register::<WorkspaceSummary>()
+        .register::<RootSummary>()
+        .register::<ConfigState>()
+        .register::<ConfigError>()
+        .register::<RunAfter>()
+        .register::<WorkspaceSettings>()
+        .register::<WorktreeSummary>()
+        .register::<WorktreeKind>()
+        .register::<BaseRef>()
+        .register::<WorktreeState>()
+        .register::<BranchDeletion>()
+        .register::<Block>()
+        .register::<BlockedResource>()
+        .register::<BlockKind>()
+        .register::<ConfigFile>()
+        // git
+        .register::<GitOpId>()
+        .register::<PreviewId>()
+        .register::<FileId>()
+        .register::<GitSummary>()
+        .register::<UpstreamStatus>()
+        .register::<GitOperation>()
+        .register::<DiffScope>()
+        .register::<DiffContext>()
+        .register::<DiffSummary>()
+        .register::<DiffFile>()
+        .register::<FileStatus>()
+        .register::<FileDiff>()
+        .register::<Hunk>()
+        .register::<DiffLine>()
+        .register::<LineKind>()
+        .register::<CommitInfo>()
+        .register::<CommitRequest>()
+        .register::<PushPreview>()
+        .register::<MergeMode>()
+        .register::<MergePreview>()
+        .register::<PullRequestRequest>()
+        .register::<GitOpKind>()
+        .register::<GitOpSummary>()
+        .register::<GitOpState>()
+        .register::<GitOpOutcome>()
+        .register::<GitRefusal>()
+        // checks
+        .register::<CheckRunId>()
+        .register::<CheckDef>()
+        .register::<RunConfig>()
+        .register::<CheckTrigger>()
+        .register::<CheckRunState>()
+        .register::<RunOutcome>()
+        .register::<CheckRunSummary>()
+        .register::<CheckResult>()
+        .register::<CheckStatus>()
+        .register::<CheckRunList>()
+        .register::<ChecksSummary>()
+        // terminal
+        .register::<TerminalId>()
+        .register::<TerminalSummary>()
+        .register::<TerminalState>()
+        .register::<TerminalEnd>()
+        .register::<StreamEnd>()
+        .register::<StreamOpened>();
 
     // Export u64 (and other integer types) as number: Atrium's ids and counters stay below 2^53 (Number.MAX_SAFE_INTEGER).
     // In Specta v2 with tauri-specta, this mirrors BigIntExportBehavior::Number via Remapper rules.
