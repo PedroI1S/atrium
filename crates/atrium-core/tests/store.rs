@@ -2273,3 +2273,32 @@ async fn pending_approval_with_unread_notice_survives_restart() {
         "ordinary binding context must omit unread: {plain_ctx}"
     );
 }
+
+/// M2 stage 1 contract §3.4 `agent.rs` (CR-27): a reasoning block's time
+/// survives a reopened store, and an event stored without one reads as `None`.
+#[tokio::test]
+async fn reasoning_time_survives_a_reopened_store() {
+    let fx = Fixture::new();
+    let store = fx.open().await;
+    let (t, inc) = started_thread(&store).await;
+    let block = |id: &str, elapsed_ms| AgentEvent::MessageCompleted {
+        message_id: id.into(),
+        kind: MessageKind::Reasoning,
+        body: MessageBody::Inline {
+            text: String::new(),
+        },
+        elapsed_ms,
+    };
+    let events = [block("timed", Some(900)), block("old", None)];
+    let batch = events.iter().cloned().zip(1u64..);
+    store
+        .append(&t, inc, batch.map(|(e, seq)| env(seq, e)).collect())
+        .await
+        .unwrap();
+    drop(store);
+
+    let store = fx.open().await;
+    let page = store.events_after(&t, None, 10).await.unwrap();
+    let read: Vec<AgentEvent> = page.into_iter().map(|e| e.envelope.event).collect();
+    assert_eq!(read, events);
+}

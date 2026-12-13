@@ -19,21 +19,24 @@ fn workspace_updates_are_delivered() {
 
 /// S16: a `Welcome` or `Incompatible` whose `daemon_pid` differs from the verified peer drops the connection; no command is sent and nothing is signalled.
 #[test]
-#[ignore = "M2S1-09"]
+#[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
+#[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_fabricated_handshake_pid_is_dropped() {
     unimplemented!("M2S1-09")
 }
 
 /// S16: the lock file only corroborates; one naming another process never stands in for a failed check.
 #[test]
-#[ignore = "M2S1-09"]
+#[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
+#[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_lock_file_naming_another_process_doesnt_help() {
     unimplemented!("M2S1-09")
 }
 
 /// S16: on a failed check no command is sent and `Incompatible` isn't acted on.
 #[test]
-#[ignore = "M2S1-09"]
+#[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
+#[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 fn s16_unverified_daemon_gets_no_command() {
     unimplemented!("M2S1-09")
 }

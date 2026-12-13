@@ -56,7 +56,8 @@ pub enum PeerError {
     NotApp(String),
     #[error("peer couldn't be inspected: {0}")]
     Inspect(String),
-    /// [`verify_daemon_peer`] on macOS until M2S1-18 (contract S16).
+    /// [`verify_daemon_peer`] on macOS while [`MACOS_DAEMON_CHECK`] is `false`
+    /// (contract S16's interim rule). A failure anywhere else.
     #[error("this system can't verify the daemon yet")]
     Unsupported,
 }
@@ -100,6 +101,23 @@ pub fn current_app_identity() -> std::io::Result<AppIdentity> {
 // Declarations are the contract's; bodies (and private fields) are M2S1-09's.
 // ---------------------------------------------------------------------------
 
+/// Whether [`verify_daemon_peer`] checks the daemon on Linux. M2S1-09 sets it.
+/// `scripts/install-stable` reads this line at the commit it installs (S17):
+/// keep it on one line, in this form.
+pub const LINUX_DAEMON_CHECK: bool = false;
+/// The same for macOS. M2S1-18 sets it; until then S16's interim rule applies
+/// (D-245).
+pub const MACOS_DAEMON_CHECK: bool = false;
+
+/// Whether this system's app checks its daemon (S16).
+pub const fn daemon_check_active() -> bool {
+    if cfg!(target_os = "macos") {
+        MACOS_DAEMON_CHECK
+    } else {
+        LINUX_DAEMON_CHECK
+    }
+}
+
 /// Where this app's own daemon must live (S16, S17).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonInstall {
@@ -138,7 +156,7 @@ impl VerifiedDaemon {
 /// S16: pins the connected process exactly as [`verify_app_peer`] does, then
 /// checks the executable path's shape, its folders and the executable itself
 /// through the pin. Any failure is an error. On macOS it answers
-/// [`PeerError::Unsupported`] until M2S1-18 (D-245).
+/// [`PeerError::Unsupported`] while [`MACOS_DAEMON_CHECK`] is `false`.
 pub fn verify_daemon_peer(
     stream: &tokio::net::UnixStream,
     install: &DaemonInstall,

@@ -78,8 +78,8 @@ Status: **draft 8, not frozen.** Draft 7 was approved by rodrigo on 2026-12-08 (
 | `app/scripts/{startup_bench,linuxmem,stream_bench}.py` (workspace load), new `app/scripts/{terminal_bench,diff_bench,worktree_bench,checks_bench}.py` and their `test_*.py`, `app/scripts/test_m2s1_perf_rows.py`, `app/src/{stream-bench,m2s1-bench}.ts`, `crates/atrium-daemon/examples/{perf,m2s1_perf}.rs`, `docs/spikes/M2S1-perf.md` | M2S1-14 |
 | `atrium.toml`, `scripts/install-stable`, `app/scripts/{m2s1_demo,test_m2s1_demo,test_install_stable}.py`, `app/src/m2s1-demo.ts`, `docs/demos/M2S1-demo.md` | M2S1-15 |
 | paths named in M2S1-01's accepted report (assigned by the orchestrator before "go"; a contract change there is a CR) | M2S1-16 |
-| `crates/atrium-agents/**` (except paths assigned to M2S1-16, which starts after this task merges), `app/src/chat/transcript.ts`, `app/src/ui/Transcript.tsx` and their tests, `fixtures/agents/**` additions, `crates/atrium-agents/tests/m2s1_thinking.rs`, `app/src/chat/m2s1_thinking.test.ts` | M2S1-17 |
-| `crates/atrium-host/src/peer.rs`: the macOS body of `verify_daemon_peer`, the macOS half of `crates/atrium-host/tests/m2s1_daemon_peer.rs`, the macOS switch in `app/src-tauri/src/upgrade.rs` (S16) | M2S1-18, after M2S1-09 merges |
+| `crates/atrium-agents/**` (including the `Normalizer` trait, `fixture.rs` and `tests/m2s1_thinking.rs`); `fixtures/agents/**`: new recordings, and existing `*.events.json` expected outputs (requirement 6); `app/src/chat/{transcript.ts,transcript.test.ts,m2s1_thinking.test.ts}`, `app/src/ui/Transcript.tsx` and its styles. The agent paths assigned to M2S1-16 transfer to it when this task merges | M2S1-17 |
+| S16 on macOS, **transferred from M2S1-09 when it merges:** `MACOS_DAEMON_CHECK`, the macOS arms of `peer.rs`'s new items (including the private `DaemonPin`) and of `crates/atrium-client/src/connection.rs` and `app/src-tauri/src/{bridge,upgrade}.rs`, and the macOS rows of `crates/atrium-host/tests/m2s1_daemon_peer.rs`, `crates/atrium-client/tests/m2s1_client.rs` and `app/src-tauri/tests/m2s1_bridge.rs`; new `crates/atrium-host/tests/m2s1_daemon_peer_hostile_macos.rs` | M2S1-18 |
 | `spikes/m2s1-orchestrator/**`, `docs/spikes/M2S1-01-orchestrator.md` | M2S1-01 |
 
 (*) **`protocol.ts` at freeze** (D-222, contract code review round 1, finding 9): the contract code regenerates `bindings/protocol.ts` from the frozen declarations, so `scripts/check-protocol-ts` passes from the freeze on. M2S1-13a keeps the file afterwards: the comprehensive exports (types no command or message names yet, such as `ConfigFile` and `StreamOpened`) and the serde-shape tests.
@@ -224,9 +224,14 @@ pub enum StreamEnd { Detached, TerminalExited, OutputEnded, Lagged, Error { mess
   - `ThreadState` and `Signal` don't change.
 - **`policy.rs`:** `RuleScope::Workspace { workspace_id }` and `RememberScope::Workspace`. Precedence: thread, then workspace or Home, then global. Home threads are offered Home, workspace threads Workspace; any other pairing is `Invalid`. Until M2S1-06, a Workspace rule never matches, and the daemon refuses to create one or to remember with `RememberScope::Workspace` (fail closed).
 - **`agent.rs`** (CR-27): `AgentEvent::MessageCompleted` gains `#[serde(default, skip_serializing_if = "Option::is_none")] elapsed_ms: Option<u64>`.
-  - It is the time from the block's start to its end as the adapter saw it, and is set only for `MessageKind::Reasoning`.
+  - It is set only for `MessageKind::Reasoning`, as the block's end minus its start.
+  - **Clock:** both are observation times, taken once when the adapter reads the provider's record, monotonic within an incarnation, and handed to the normalizer with the record. A normalizer never reads a clock. Replaying a recording uses the recorded times, so it always gives the same events.
+  - **Start:** the first record that names the block. **End:** the record that completes it, or the turn's or session's end, whichever comes first.
+  - **Interleaved blocks** are timed separately, by `message_id`. A new incarnation starts with no open block.
+  - **Unknown:** when no record before the completion named the block, or when the daemon closes an open message after a crash, `elapsed_ms` is `None`. It is never guessed and never 0 in place of unknown.
   - A reasoning block whose text the provider doesn't expose is one `MessageCompleted` with `Inline { text: "" }` and `elapsed_ms` set, with no delta before it. A reasoning message with neither text nor time is never emitted.
   - The store, the client cache and the JSONL export keep the field. Events stored before this change read back as `None`.
+  - The Markdown export writes the time in the heading, `### Reasoning (4.2 s)`, also for a block with no text. Without a time the heading is M1's.
 - **`wire.rs`:** `PROTOCOL_VERSION = 3`.
   - `StartThread` gains `#[serde(default)] location: LocationRequest`.
   - `Hello` gains `#[serde(default)] replace: Option<StopMode>` (`StopMode { WhenIdle, Now }`, S16). From protocol 3 on, `Hello`'s `protocol_version`, `role` and `replace` and all of `Incompatible` keep their shape in every later version.
@@ -314,6 +319,8 @@ pub struct VerifiedDaemon { pub pid: u32, pub executable: PathBuf, pub identity:
 #[cfg(target_os = "linux")]
 impl VerifiedDaemon { pub fn signal(&self, sig: i32) -> io::Result<()>; }   // pidfd_send_signal only; ESRCH once it has exited. No macOS signal (S16)
 pub fn verify_daemon_peer(stream: &tokio::net::UnixStream, install: &DaemonInstall) -> Result<VerifiedDaemon, PeerError>;
+pub const LINUX_DAEMON_CHECK: bool; pub const MACOS_DAEMON_CHECK: bool; pub const fn daemon_check_active() -> bool; // S16's interim rule
+// PeerError gains Unsupported: macOS only, while MACOS_DAEMON_CHECK is false
 pub fn own_install() -> io::Result<DaemonInstall>;
 
 // atrium-git. Every process: ProcessRecorder.intent(ctx.owner) → spawn_group → confirm → terminate (S13); never a direct reap.
@@ -784,7 +791,7 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
     5. the main executable mapping is the lowest-addressed file-backed executable region found by walking `PROC_PIDREGIONPATHINFO` from address 0. Its `vip_path` must equal the path, and its `vst_dev`/`vst_ino` must equal the **same descriptor's** device and inode. A missing region, or one with other metadata, is refused;
     6. `PROC_PIDUNIQIDENTIFIERINFO` again must give the same `p_uniqueid` and `p_idversion`, so an exit, a pid reuse or an `exec` between steps 2 and 6 is refused.
 
-    Until M2S1-18 merges, macOS has no verification: `verify_daemon_peer` returns `Unsupported` there, and the app connects as M1 does. This holds on `dev` only; the Security page says the check isn't active on macOS, and `install-stable` refuses to run there (S17).
+    Until M2S1-18 merges, macOS follows **the interim rule** below instead of these steps.
 
     The steps that take a bare pid (2, 5, 6) are bracketed by 2 and 6, so they are tied to the audit token's process generation. Why not a simpler `SecCode` comparison: Security's static-code APIs take a path, not a descriptor, so they can't bind the owner and mode check to the file that was hashed. **Demonstrated on macOS before M2S1-18 starts (§8).**
 - a replaced binary: Linux's ` (deleted)` suffix is accepted on a path of that shape (the kernel reports it; it is not a claim), and the executable check still applies to the deleted file the process runs. On macOS, a binary replaced at the same path fails step 5 and is refused; the window asks the user to quit that daemon. The stable install never replaces in place (S17).
@@ -797,7 +804,22 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
 
 **On failure:** no command is sent, `Incompatible` is not acted on (nothing is killed), and the window says "Atrium couldn't verify its daemon (<path>)". This doesn't protect against a same-user process that rewrites files inside the root (`m1.md` §4); it stops a stray process on the socket from driving the UI and its previews.
 
-**Test (Linux and macOS):**
+**The interim rule on macOS (D-245), `dev` only.** `atrium_host::peer` holds two constants, each on a line of its own, and `daemon_check_active()`, which reads the one for the running system:
+- `pub const LINUX_DAEMON_CHECK: bool`, `false` until M2S1-09 sets it;
+- `pub const MACOS_DAEMON_CHECK: bool`, `false` until M2S1-18 sets it.
+
+While `MACOS_DAEMON_CHECK` is `false`, `verify_daemon_peer` on macOS answers `Unsupported` and nothing else, and the app does this:
+- **Handshake:** it connects as M1 does. There is no verified pid to compare with `Welcome.daemon_pid`, so that comparison is skipped; M1's checks stay.
+- **Replacing, protocol ≥ 3:** it opens a fresh connection, skips only the verification, and sends `Hello { replace }`. The daemon still verifies the app before it stops itself.
+- **Replacing, protocol 2:** as in the final rule: nothing is sent, and the window names the daemon and asks the user to quit it. M1's pid-directed signal on macOS is removed by M2S1-09.
+- **Only `Unsupported` on macOS takes this path.** Every other error, and `Unsupported` on Linux, is a failure as described above.
+
+Everything that depends on the rule reads the constants, so no other task has to edit its work when M2S1-18 lands:
+- the bridge exposes `daemon_check_active()`, and the Security page (M2S1-10) has a text for each value;
+- `install-stable` reads the constant at the commit it installs (S17).
+
+**Test (Linux and macOS; the macOS rows are M2S1-18's, except the interim rule's, which are M2S1-09's):**
+- interim rule, macOS: `Unsupported` connects; `replace` is sent on protocol ≥ 3 and nothing on protocol 2; any other error is refused; no pid signal in any case;
 - the sibling daemon is accepted;
 - an older stable daemon in another commit folder is accepted and replaced through `replace`, only from a verified App connection;
 - a copy outside the root, and `<stable root>/foo/atriumd`, are refused and nothing is killed;
@@ -819,11 +841,11 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
 - keeps the 3 newest commits, and never deletes the folder of a running daemon (checked through the lock file);
 - installs a launcher, `~/.local/bin/atrium-stable` (a script; it is not part of the trust check), that sets `ATRIUM_HOME` to `~/.local/share/atrium-stable` (macOS: `~/Library/Application Support/Atrium Stable Data`) and runs the newest commit's app.
 
-Until M2S1-18 merges, `install-stable` refuses to run on macOS (S16).
+**It installs only a commit that checks its daemon (S16).** After resolving `<ref>`, it reads `crates/atrium-host/src/peer.rs` **at that commit** and requires the running system's line, exactly `pub const LINUX_DAEMON_CHECK: bool = true;` or `pub const MACOS_DAEMON_CHECK: bool = true;`. If the file or the line is missing, or the value is `false`, it refuses before building anything. The installer's own revision doesn't matter.
 
 Development runs keep the default paths; the stable socket, lock, identity, database and slots (S8) never meet them. "Keep agents running" stays off for the stable install.
 
-**Test:** idempotent installs; two retained versions; upgrade then pruning to 3 with the running one kept; an unrelated folder in the stable root is ignored by S16; a development run alongside the stable one changes no file under the stable home.
+**Test:** idempotent installs; two retained versions; upgrade then pruning to 3 with the running one kept; an unrelated folder in the stable root is ignored by S16; a development run alongside the stable one changes no file under the stable home; on each system, a commit whose constant is `false` or missing is refused, also when a newer checkout runs the installer.
 
 **S18. Changes can show committed work in any worktree.** `DiffScope::SinceBase` works for every kind of worktree that has a `base`. It compares against `merge-base(HEAD, base.commit)`, or gives `Precondition` when there is none.
 - `Owned`: the base recorded at creation.
@@ -948,7 +970,7 @@ Settled in the text (proposals):
 | M2S1-13b | Adversarial suite (every §4 Test, hostile) | Argon / Neon high | Opus | 06, 07a, 07b, 09 |
 | M2S1-14 | Performance harnesses, Linux runs | Sonnet 5.5 | Codex | 12 |
 | M2S1-15 | `atrium.toml`, `install-stable`, demo | Sonnet 5.5 | Codex | 12, 13b |
-| M2S1-16 | Follow-ups from M2S1-01 (empty with a note if none) | per its paths | cross-provider | 01 |
+| M2S1-16 | Follow-ups from M2S1-01 (empty with a note if none) | per its paths | cross-provider | 01, 17 |
 | M2S1-17 | Thinking in the transcript (CR-27) | Sonnet 5.5 | Codex + screenshots | freeze |
 | M2S1-18 | Daemon identity on macOS (S16) | on Pedro's machine; model per PLAN §8.2 | cross-provider | 09, S16's macOS demonstration |
 
@@ -1028,7 +1050,7 @@ That makes **20 tasks**.
 2. keep a terminal attached across `needs_resync`;
 3. carry binary data over the Tauri channel;
 4. register its commands in `src-tauri/src/lib.rs`;
-5. implement S16 on Linux (`verify_daemon_peer` and the handshake and upgrade binding) and its Test's Linux rows; on macOS, return `Unsupported` and keep M1's connection behaviour, in one place that M2S1-18 replaces.
+5. implement S16 on Linux (`verify_daemon_peer` and the handshake and upgrade binding) and its Test's Linux rows; set `LINUX_DAEMON_CHECK`; on macOS, implement the interim rule and its Test rows. This machine can't run those: the handoff lists them, and they run on a Mac before M2S1-18 starts.
 
 **M2S1-10, 11, 12** must:
 1. build the views listed below, each with its loading, empty, error and blocked states, screenshotted light and dark;
@@ -1044,7 +1066,7 @@ The views:
   - **New thread** (`⌘N`): provider, preset, and location (new worktree with name and free-text base, existing worktree, or main checkout);
   - **Thread header:** branch, base, ahead count, preset, checks mode;
   - the rule editor's Workspace scope (`rule-form.ts`);
-  - the Security page's text for S9, S10 and S16;
+  - the Security page's text for S9, S10 and S16, S16's in both versions (`daemon_check_active()`);
   - **Archive dialog:** keep (the default), remove, delete if merged.
 - **11:**
   - **Changes:** scope switch, a base picker (S18), file list (`j`/`k`), unified CodeMirror view (`n`/`p`), Refresh (`r`);
@@ -1059,7 +1081,7 @@ The views:
 
 **M2S1-13a** must: keep `protocol.ts` generated and checked, and add serde shapes for every new type, including `StartThread` without `location`.
 
-**M2S1-13b** must: write hostile versions of every §4 Test, including the rows of S1's table against hostile paths, S11 in `app/src/terminal/m2s1_adversarial.test.ts` and S17 in `app/scripts/test_m2s1_adversarial_install.py`.
+**M2S1-13b** must: write hostile versions of every §4 Test, including the rows of S1's table against hostile paths, S11 in `app/src/terminal/m2s1_adversarial.test.ts` and S17 in `app/scripts/test_m2s1_adversarial_install.py`. S16's macOS rows are not part of it: M2S1-18 writes their hostile versions, so this task doesn't wait for it.
 
 **M2S1-14** must: commit a command for every §5 performance row, extend the M1 harnesses with the workspace load, and record the Linux numbers in `docs/spikes/M2S1-perf.md`.
 
@@ -1074,11 +1096,15 @@ The views:
 **M2S1-17** must:
 1. **Claude Code:** pass `--thinking-display summarized` only to a CLI version shown to accept it. The flag isn't in `--help`, so an older or newer CLI that refuses it must not stop a session from starting; without the flag, thinking shows as time only.
 2. **Codex:** send `summary: "auto"` with `turn/start`, unless the user's Codex configuration sets a summary itself.
-3. set `elapsed_ms` from the block's start and end in both normalizers, including blocks with no text and blocks a stop cuts short;
-4. show a "Thinking" section with the time, closed by default. It expands only when there is text, works from the keyboard, and renders the text through the same sanitized markdown path as replies;
-5. record live fixtures for both agents, each with and without text, scrubbed as M1's are.
+3. set `elapsed_ms` in both normalizers as §3.4 says, with tests for interleaved blocks, a completion without a start, a stopped turn, a session that ends mid-block, a new incarnation, and two replays of one recording that give identical events;
+4. show a "Thinking" section with the time, closed by default. It expands only when there is text, works from the keyboard, and renders the text through the same sanitized markdown path as replies. When the time is unknown it shows no time; with neither text nor time it shows nothing;
+5. record live fixtures for both agents, each with and without text, scrubbed as M1's are. If a provider can't produce one of the four, say so in the handoff and cover that case with a synthetic fixture named as such;
+6. update existing expected outputs only where reasoning completions appear or gain a time. The recorded inputs stay byte-identical, and the handoff lists each changed file.
 
-**M2S1-18** must implement S16's macOS steps 1–6, pass the Test's macOS rows on a Mac, and remove the `Unsupported` path and its Security page text.
+**M2S1-18** must:
+1. implement S16's macOS steps 1–6 and set `MACOS_DAEMON_CHECK`, removing the interim rule's branches and tests;
+2. pass the Test's macOS rows on a Mac, and write their hostile versions;
+3. check on a Mac that the Security page and `install-stable` changed with the constant, with no edit to either.
 
 **Gate review plan.**
 1. **Before dispatch:**
@@ -1110,5 +1136,7 @@ The views:
 | Change | Where |
 |---|---|
 | S1, S2 and S16 adopted by rodrigo; Pedro's confirmation open | status, §7, §8 |
-| S16's macOS half moved to M2S1-18, gated by the demonstration; macOS on `dev` behaves as M1 until then | §2, S16, S17, §8 |
+| S16's macOS half moved to M2S1-18, gated by the demonstration; until then macOS on `dev` follows the interim rule, and `install-stable` refuses any commit without the check | §2, §3.5, S16, S17, §8 |
 | `MessageCompleted.elapsed_ms` and the thinking section (M2S1-17) | §1, §2, §3.4, §8 |
+
+Review round 1 of draft 8 (10 findings, all applied): `docs/agents/reviews/M2-stage1-contract-draft8-round1.md`.

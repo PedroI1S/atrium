@@ -7,5 +7,6 @@ describe("M2S1-17: thinking in the transcript", () => {
   it.todo("it opens only when there is text, also from the keyboard");
   it.todo("time-only reasoning shows no expander");
   it.todo("reasoning text goes through the sanitized markdown path");
-  it.todo("events stored without elapsed_ms still render");
+  it.todo("text without elapsed_ms shows no time, never 0");
+  it.todo("neither text nor time shows nothing");
 });

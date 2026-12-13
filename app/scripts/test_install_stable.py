@@ -33,8 +33,12 @@ class M2S1Stubs(unittest.TestCase):
         """S17: socket, lock, identity, database and slots stay apart."""
         raise NotImplementedError("M2S1-15")
 
-    def test_refuses_on_macos_until_m2s1_18(self):
-        """S16, S17 (D-245): removed with M2S1-18."""
+    def test_refuses_a_commit_that_does_not_check_its_daemon(self):
+        """S17, S16: the running system's constant is `false` or missing at the target commit; nothing is built."""
+        raise NotImplementedError("M2S1-15")
+
+    def test_reads_the_constant_at_the_target_commit_not_its_own(self):
+        """S17: an older ref is refused when a newer checkout runs the installer."""
         raise NotImplementedError("M2S1-15")
 
 
