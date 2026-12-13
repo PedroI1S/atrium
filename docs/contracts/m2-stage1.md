@@ -338,7 +338,7 @@ pub const GIT_MIN_VERSION: (u32, u32) = (2, 39);
 pub struct GitCtx { pub owner: ProcessOwner, pub deadline: Instant, pub cancel: CancelToken }
 pub struct Repo { pub main: PathBuf /* canonical main worktree */, pub common_dir: PathBuf }
 pub struct RepoInfo { pub repo: Repo, pub is_main: bool, pub version: (u32, u32, u32), pub head: Option<String>, pub branch: Option<String> }
-pub struct WorktreeEntry { pub path: PathBuf, pub head: Option<String>, pub branch: Option<String>, pub bare: bool, pub locked: bool, pub prunable: bool }
+pub struct WorktreeEntry { pub path: PathBuf, pub head: Option<String>, pub branch: Option<String> /* None: detached, or a name that isn't UTF-8 */, pub bare: bool, pub locked: bool, pub prunable: bool }
 impl Git {
     pub fn new(program: Option<PathBuf>, base_env: Vec<(OsString, OsString)>, empty_hooks: PathBuf, recorder: Arc<dyn ProcessRecorder>) -> Self;
     pub async fn discover(&self, ctx: &GitCtx, path: &Path) -> Result<RepoInfo, GitError>;                    // automatic-safe (S9)
@@ -346,7 +346,9 @@ impl Git {
     pub async fn resolve(&self, ctx: &GitCtx, repo: &Repo, name: &str) -> Result<String, GitError>;          // automatic-safe; a commit
     pub async fn create_branch(&self, ctx: &GitCtx, repo: &Repo, branch: &str, at: &str) -> Result<(), GitError>;  // W, automatic-safe; fails if it exists
     pub async fn delete_branch(&self, ctx: &GitCtx, repo: &Repo, branch: &str, expected_tip: &str, merged_into: Option<&str>) -> Result<(), GitError>; // W, automatic-safe
-    pub async fn add_worktree(&self, ctx: &GitCtx, repo: &Repo, path: &Path, branch: &str) -> Result<WorktreeEntry, GitError>; // W
+    pub fn create_leaf(&self, repo: &Repo, path: &Path) -> Result<(u64, u64) /* dev, ino: the daemon's LeafId */, GitError>;  // CR-36. W, automatic-safe (no git); S7's walk, missing parents, then the empty leaf; fails if it exists
+    pub fn remove_empty_leaf(&self, path: &Path, leaf: (u64, u64)) -> Result<bool /* removed */, GitError>;  // CR-36. W, automatic-safe (no git); only if it is still that folder and empty
+    pub async fn add_worktree(&self, ctx: &GitCtx, repo: &Repo, path: &Path, branch: &str) -> Result<WorktreeEntry, GitError>; // W; `path` is an empty leaf from `create_leaf`, `branch` an existing local branch
     pub async fn remove_worktree(&self, ctx: &GitCtx, repo: &Repo, path: &Path, discard_changes: bool) -> Result<(), GitError>; // W
     pub async fn status(&self, ctx: &GitCtx, wt: &Path, base_commit: Option<&str>) -> Result<GitSummary, GitError>;
     pub async fn diff_summary(&self, ctx: &GitCtx, wt: &Path, scope: DiffScope, base_commit: Option<&str>) -> Result<DiffSummary, GitError>;
@@ -569,7 +571,7 @@ Presets that can't be chosen:
 - be a configured name matching `[A-Za-z0-9._-]{1,64}` that doesn't start with `-`;
 - have **exactly one** push URL after git's rewriting (`git remote get-url --push --all`);
 - not have `mirror` set;
-- give an expanded URL that is a **fixed point**: no `url.<base>.insteadOf` or `url.<base>.pushInsteadOf` value in the worktree's effective config is a prefix of it (so git can't rewrite it a second time). The URL must also not start with `-`, contain no control character, be ≤ `MAX_PATH_BYTES`, and not use the `ext::` or `fd::` transports.
+- give an expanded URL that is a **fixed point**: no `url.<base>.insteadOf` or `url.<base>.pushInsteadOf` value in the worktree's effective config is a prefix of it (so git can't rewrite it a second time), and no remote in that config has the URL itself as its name (git looks for a remote of that name first, and would push to *its* URL; CR-36). The URL must also not start with `-`, contain no control character, be ≤ `MAX_PATH_BYTES`, and not use the `ext::` or `fd::` transports.
 
 Otherwise the result is `Precondition`.
 
@@ -582,13 +584,13 @@ After a confirmed success, the daemon:
 2. sets `branch.<b>.remote`, `branch.<b>.merge` and `refs/remotes/<remote>/<b>` (giving `Pushed { upstream_set: true }`);
 3. on failure in step 2, reports `upstream_set: false`.
 
-A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retries. Credentials are the user's own: Atrium never reads, stores or prompts for them.
+A cancel, a timeout, a kill or any other error after the spawn (a failed `confirm` included) gives `Unknown`, and nothing retries. Credentials are the user's own: Atrium never reads, stores or prompts for them (`GIT_TERMINAL_PROMPT=0`).
 
 **Test:**
 - argv asserted;
 - a two-URL remote is refused;
 - a single `pushInsteadOf` rewrite shows in the preview, and the commit lands in that (file://) repository and in no other;
-- a chained rewrite (`a:` → `b:` → `c:`) is refused;
+- a chained rewrite (`a:` → `b:` → `c:`) is refused, and so is a URL that is also a remote's name;
 - an explicit `pushurl` is used;
 - option-shaped (`-oProxyCommand=…`) and `ext::` URLs are refused;
 - a new branch gets its upstream;
@@ -596,7 +598,7 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
 
 **S5. Commit commits exactly the selected files.**
 - **Selection:** every `FileId` must decode to a regular file or symlink path, or to a tracked deletion, relative and inside the worktree, not inside `.git`. Directories and gitlinks are refused. Leading-dash names are accepted. A rename needs both ids.
-- **Command:** `GIT_LITERAL_PATHSPECS=1 git commit --only -F - -- <paths>`. Selected untracked paths are first added with `git add --intent-to-add`.
+- **Command:** `git commit --only -F - -- <paths>`, each path as `:(top,literal)<path>` (CR-36: `GIT_LITERAL_PATHSPECS` would reach the hooks). Selected untracked paths are first added with `git add --intent-to-add`.
 - **What gets committed:** the working-tree content of exactly those paths. Content already staged for a selected path is replaced by its working-tree content (the dialog says so). Content staged for other paths isn't committed and stays staged. The one exception: a hook that changes the index or files can widen the commit, and the dialog says that hooks run.
 - **On failure:** the intent-to-add entries Atrium added are removed, and `cleaned` means HEAD is unchanged and the index matches its state before the commit.
 - **Hooks run as git runs them; there is no skip option.**
@@ -637,7 +639,7 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
   - absolute, not inside the root, not inside Atrium's folders;
   - every existing ancestor is owned by the user or root and isn't group- or world-writable;
   - missing parts are created with an `openat(O_NOFOLLOW)` walk;
-  - the leaf is created empty by Atrium, and its `LeafId` is stored for the record's whole life.
+  - the leaf is created empty by Atrium (`create_leaf`), and its `LeafId` is stored, before git runs, for the record's whole life. A creation that fails or is recovered removes the leaf only if it is still that folder and empty (`remove_empty_leaf`; CR-36).
 - **Branch:** Atrium creates it explicitly (`create_branch`) and stores `branch_created = true` only after that succeeds. Then `add_worktree`.
 - **Removal** of `Owned` worktrees only:
   - requires the current folder's `LeafId` to equal the stored one ("the folder was replaced" otherwise), and no live session, terminal, run or operation there;
@@ -665,7 +667,8 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
 
 **S9. Atrium reads repository content only when the user acts.**
 - **Without a user action**, the daemon runs only the methods marked automatic-safe in §3.5 (`version`, `rev-parse`, `worktree list --porcelain`, `config --get`, `check-ref-format`, and `branch`/`update-ref` for recovery's ref operations). This covers daemon start, discovery, recovery and any agent event.
-- **Every** git command Atrium runs, automatic or not, adds `-c core.hooksPath=<empty dir> -c core.fsmonitor=false`, except `commit`, `merge`, `push` and `worktree add`, whose hooks run as the user's git runs them. The empty dir is `<data_dir>/empty-hooks`, created 0700 and checked empty at start.
+- **Every** git command Atrium runs, automatic or not, adds `-c core.hooksPath=<empty dir> -c core.fsmonitor=false`, except `commit`, `merge`, `push` and `worktree add`, whose hooks run as the user's git runs them: those four get no variable of Atrium's that changes what a hook's own git does (`GIT_LITERAL_PATHSPECS`, `GIT_OPTIONAL_LOCKS`, `LC_ALL`). The empty dir is `<data_dir>/empty-hooks`, created 0700 and checked empty at start.
+- **Inherited variables:** no git command gets the repository variables of the daemon's own environment (the list of `git rev-parse --local-env-vars`: `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS` and the rest), so it acts on the repository it was given (CR-36).
 - **On a user action** it may run status, diff, fingerprint, add, commit, merge and push. A user action is:
   - `RefreshWorktree`, which the app sends only for a click or shortcut, or when the user opens the Changes or Checks tab, or one of the commit, push or merge dialogs;
   - one of the commands named in §3.4;
@@ -724,7 +727,7 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
   4. completion **only** through `supervise::terminate` (or `Pty::close`), on natural exit as well as on cancel, never by reaping directly;
   5. `clear` after a verified-empty group or session.
 
-  A failing `confirm` kills the group, and the operation fails with `Record`.
+  A failing `confirm` kills the group, and the operation fails with `Record` (a push with `Unknown`, S4).
 - **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`).
 - **Disposition:** a process row exists only while its cleanup is pending. Once retired unverified, the uncertainty lives only in its blocks, one per affected resource, each acknowledged on its own. A restart never recreates a block that was acknowledged, and never claims a verified cleanup that didn't happen.
 - **What an unverified cleanup blocks** (persisted `CleanupUnverified` blocks):
@@ -996,7 +999,7 @@ That makes **20 tasks**.
 
 **M2S1-02** must:
 1. follow S4–S7 and S9 and their Tests, under git 2.39 and the current git;
-2. apply `GIT_LITERAL_PATHSPECS=1` and the `FileId` checks to every path the client gives;
+2. treat every path the client gives literally (`GIT_LITERAL_PATHSPECS=1`, or `:(top,literal)` in a command that runs hooks) and apply the `FileId` checks to it;
 3. diff:
    - `SinceBase` follows S18;
    - `Uncommitted` compares against HEAD, or against the empty tree when HEAD is unborn;
