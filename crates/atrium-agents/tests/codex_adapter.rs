@@ -571,45 +571,126 @@ async fn a_held_stop_is_dropped_at_shutdown() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Neon's M1-66 round 1, finding 2: with the event buffer full, stdout was
-/// paused and Codex's answer to the stop was never read.
-#[tokio::test]
-async fn stop_works_while_events_go_unread() {
-    let dir = scratch("stop-unread");
+/// Every streamed message's completion matches the deltas that came, and
+/// nothing was dropped.
+fn assert_whole(evs: &[AgentEvent]) {
+    let mut deltas: std::collections::HashMap<&str, (u64, u64)> = Default::default();
+    for ev in evs {
+        match ev {
+            AgentEvent::MessageDelta {
+                message_id, text, ..
+            } => {
+                let seen = deltas.entry(message_id).or_default();
+                seen.0 += 1;
+                seen.1 += text.chars().count() as u64;
+            }
+            AgentEvent::MessageCompleted {
+                message_id,
+                body:
+                    MessageBody::Streamed {
+                        chars, deltas: n, ..
+                    },
+                ..
+            } => assert_eq!(
+                deltas.get(message_id.as_str()),
+                Some(&(*n, *chars)),
+                "{message_id}"
+            ),
+            AgentEvent::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}
+
+/// Floods the first turn, stops it once `ready` says so, and queues another
+/// message; nothing is read before `unread` has passed. Then both turns must
+/// come out whole, in a session that is still open.
+async fn stop_under_back_pressure(
+    name: &str,
+    flood: usize,
+    ready: impl Fn(&Session, &Wire) -> bool,
+    unread: Duration,
+) {
+    let dir = scratch(name);
     let (options, wire) = tapped(&dir);
+    let mut cfg = config(&dir, "flood", allow());
+    cfg.env.push(("FAKE_FLOOD_COUNT".into(), flood.to_string()));
     let mut session = CodexAdapter::with_options(options)
-        .start(config(&dir, "flood", allow()), Transport::Local)
+        .start(cfg, Transport::Local)
         .await
         .unwrap();
     session.commands.send(say("flood")).await.unwrap();
-    // Until the adapter stops reading: the buffer is full.
-    let mut read = 0;
-    loop {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let now = wire.lock().unwrap().len();
-        if now > 1000 && now == read {
-            break;
-        }
-        read = now;
+    let end = Instant::now() + Duration::from_secs(10);
+    while !ready(&session, &wire) {
+        assert!(Instant::now() < end, "{flood}: the flood never got there");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(seen_at(&wire, "stdout turn/completed").is_empty());
     session
         .commands
         .send(SessionCommand::Interrupt)
         .await
         .unwrap();
-    wait_wire(&wire, "stdout turn/completed", 1).await;
+    session.commands.send(say("after")).await.unwrap();
+    // The stop reaches Codex although nobody reads the events.
+    wait_wire(&wire, "stdin turn/interrupt", 1).await;
+    tokio::time::sleep(unread).await;
 
-    expect_turn_end(&mut session, TurnOutcome::Interrupted).await;
-    let late = tokio::time::timeout(Duration::from_secs(6), async {
-        while let Some(env) = session.events.recv().await {
-            assert!(!ended(&env.event), "{:?}", env.event);
-        }
-    })
-    .await;
-    assert!(late.is_err(), "the session ended");
+    let first = expect_turn_end(&mut session, TurnOutcome::Interrupted).await;
+    assert_whole(&first);
+    let second = expect_turn_end(&mut session, TurnOutcome::Completed).await;
+    assert_whole(&second);
+    for wanted in [
+        second
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnStarted { turn: 2 })),
+        second.iter().any(|e| {
+            matches!(e, AgentEvent::MessageCompleted { kind: MessageKind::User, body: MessageBody::Inline { text }, .. } if text == "after")
+        }),
+    ] {
+        assert!(wanted, "{flood}: {second:#?}");
+    }
     shutdown(session).await;
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// What the adapter buffers before it stops reading Codex: the event channel
+/// and `PENDING_LIMIT`.
+const BUFFERED: usize = atrium_agents::EVENT_BUFFER + 4096;
+
+/// Neon's M1-66 round 1, finding 2, and round 2, findings 1 and 2: the buffer
+/// is full and stays unread for longer than the grace period (5 s).
+#[tokio::test]
+async fn stop_works_while_events_go_unread() {
+    stop_under_back_pressure(
+        "stop-unread",
+        20_000,
+        |session, wire| {
+            // The session's first events come before the deltas.
+            session.events.len() == session.events.max_capacity()
+                && seen_at(wire, "stdout item/agentMessage/delta").len() + 10 > BUFFERED
+        },
+        Duration::from_secs(6),
+    )
+    .await;
+}
+
+/// The same around the moment the buffer fills: the turn's own last events
+/// may be the ones that fill it.
+#[tokio::test]
+async fn stop_at_the_edge_of_a_full_buffer_loses_nothing() {
+    for flood in BUFFERED - 8..=BUFFERED + 2 {
+        stop_under_back_pressure(
+            "stop-edge",
+            flood,
+            move |session, wire| {
+                session.events.len() == session.events.max_capacity()
+                    && seen_at(wire, "stdout item/agentMessage/delta").len() + 10
+                        > flood.min(BUFFERED)
+            },
+            Duration::from_millis(100),
+        )
+        .await;
+    }
 }
 
 /// Found by the M1 live run (2026-12-13): envelopes carried the time since the

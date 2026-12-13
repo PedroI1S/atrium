@@ -243,7 +243,8 @@ fn main() {
                 );
 
                 match mode.as_str() {
-                    "flood" => {
+                    // Only the first turn: the next ones answer normally.
+                    "flood" if turn_num == 1 => {
                         let count: usize = env::var("FAKE_FLOOD_COUNT")
                             .ok()
                             .and_then(|s| s.parse().ok())
