@@ -52,6 +52,13 @@ pub async fn until(mut check: impl FnMut() -> bool) {
     .await;
 }
 
+/// Waits until a daemon accepts connections on `socket`. The file alone isn't
+/// enough: it exists from `bind`, just before `listen`, and a connection in
+/// between is refused.
+pub async fn listening(socket: &Path) {
+    until(|| std::os::unix::net::UnixStream::connect(socket).is_ok()).await;
+}
+
 pub fn paths(root: &Path) -> Paths {
     let (runtime_dir, data_dir) = (root.join("run"), root.join("data"));
     Paths {

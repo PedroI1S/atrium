@@ -100,7 +100,7 @@ async fn recovery_with_mismatched_recorded_start_time_is_unverified_and_spares_p
         .stdout(Stdio::null())
         .spawn()
         .expect("the daemon process starts");
-    until(|| paths.socket.exists()).await;
+    common::listening(&paths.socket).await;
 
     let mut wire = Wire::dev(&paths.socket).await;
     let thread = wire.start_thread(native(), Some("one")).await.thread_id;
@@ -188,7 +188,7 @@ async fn failed_closure_in_recovery_fails_start_and_next_start_closes_it() {
         .stdout(Stdio::null())
         .spawn()
         .expect("the daemon process starts");
-    until(|| paths.socket.exists()).await;
+    common::listening(&paths.socket).await;
 
     let mut wire = Wire::dev(&paths.socket).await;
     let thread = wire.start_thread(native(), Some("one")).await.thread_id;

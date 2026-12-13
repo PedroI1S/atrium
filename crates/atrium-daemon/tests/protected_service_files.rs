@@ -734,6 +734,7 @@ async fn a_slow_unit_paths_command_does_not_hold_the_daemon_up() {
 }
 
 /// Every non-Read target is a non-rememberable Ask (an `AnyTarget` write gap).
+#[cfg(target_os = "linux")]
 async fn assert_write_gap(script: &Script, home: &Path) {
     let a = file_tool("Write", &text(&home.join("proj/a.txt")));
     match script.config.gate.check(&a).await {
@@ -898,6 +899,7 @@ async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
 
 /// Every gated way of changing `path` itself, beyond [`writes`]: a mode
 /// change, a rename away, a recursive removal.
+#[cfg(target_os = "linux")]
 fn changes(path: &str) -> Vec<ToolCheck> {
     let mut checks = writes(path, path);
     checks.push(shell(&format!("chmod 755 {path}")));

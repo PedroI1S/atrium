@@ -341,7 +341,8 @@ async fn main() -> Result<(), Failure> {
     let pid = daemon.child.id();
     let socket = daemon.socket();
     let waited = Instant::now();
-    while !socket.exists() {
+    // The file exists from `bind`, before `listen`: wait for a connection.
+    while UnixStream::connect(&socket).await.is_err() {
         if waited.elapsed() > Duration::from_secs(10) {
             return Err("the daemon didn't start".into());
         }
