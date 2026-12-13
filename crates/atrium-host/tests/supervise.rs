@@ -1579,3 +1579,23 @@ async fn spawn_recorded_says_when_nothing_was_started() {
         .await
         .unwrap();
 }
+
+/// CR-33: Tokio refuses a process it has already started when its runtime is
+/// gone. Nothing is left to stop it with, so the failure must say so.
+#[test]
+fn spawn_recorded_says_when_a_process_may_be_left() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    drop(runtime);
+    let _guard = handle.enter();
+    let failure = spawn_recorded(shell("exit 0")).expect_err("the runtime is gone");
+    assert_eq!(
+        failure.cleanup,
+        atrium_protocol::thread::Cleanup::Unverified,
+        "{}",
+        failure.error
+    );
+}
