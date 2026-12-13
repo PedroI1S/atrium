@@ -380,6 +380,7 @@ struct Sink {
     decision: Mutex<Option<StartDecision>>,
     fingerprints: Mutex<VecDeque<Result<String, String>>>,
     fail: Mutex<Option<usize>>,
+    block_fingerprint: Mutex<bool>,
 }
 impl RunSink for Sink {
     fn may_start(
@@ -433,6 +434,9 @@ impl RunSink for Sink {
     }
     fn fingerprint(&self, _: &WorktreeId, _: &Path) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async {
+            while *self.block_fingerprint.lock().unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             self.events.lock().unwrap().push("fingerprint".into());
             self.fingerprints
                 .lock()
@@ -449,6 +453,7 @@ struct Recorder {
     fail_confirm: Mutex<bool>,
     by_id: Mutex<std::collections::HashMap<i64, ProcessIdentity>>,
     fail_intent: Mutex<bool>,
+    long_errors: Mutex<bool>,
 }
 impl ProcessRecorder for Recorder {
     fn intent(&self, _: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
@@ -456,7 +461,11 @@ impl ProcessRecorder for Recorder {
             let mut events = self.events.lock().unwrap();
             events.push("intent".into());
             if *self.fail_intent.lock().unwrap() {
-                Err("intent failed".into())
+                Err(if *self.long_errors.lock().unwrap() {
+                    "é".repeat(300)
+                } else {
+                    "intent failed".into()
+                })
             } else {
                 Ok(ProcessId(events.len() as i64))
             }
@@ -472,7 +481,11 @@ impl ProcessRecorder for Recorder {
         Box::pin(async {
             self.events.lock().unwrap().push("confirm".into());
             if *self.fail_confirm.lock().unwrap() {
-                Err("confirm failed".into())
+                Err(if *self.long_errors.lock().unwrap() {
+                    "é".repeat(300)
+                } else {
+                    "confirm failed".into()
+                })
             } else {
                 Ok(())
             }
@@ -686,6 +699,72 @@ async fn queue_capacity_and_queued_cancel() {
         h.done(2).await.state,
         CheckRunState::Finished {
             outcome: RunOutcome::Cancelled
+        }
+    );
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+/// Error messages, in a check result and in the run outcome, are cut at 256 bytes on a char boundary.
+#[tokio::test]
+async fn check_error_messages_are_bounded() {
+    for failure in ["intent", "confirm"] {
+        let h = Harness::new();
+        *h.recorder.long_errors.lock().unwrap() = true;
+        *h.recorder.fail_intent.lock().unwrap() = failure == "intent";
+        *h.recorder.fail_confirm.lock().unwrap() = failure == "confirm";
+        h.runner.enqueue(h.req(1, "true")).unwrap();
+        let row = h.done(1).await;
+        let CheckStatus::Error { message } = &row.results[0].status else {
+            panic!("{:?}", row.results[0].status)
+        };
+        let CheckRunState::Finished {
+            outcome: RunOutcome::Error { message: outcome },
+        } = &row.state
+        else {
+            panic!("{:?}", row.state)
+        };
+        for text in [message, outcome] {
+            assert!(text.len() <= 256, "{failure}: {}", text.len());
+            assert!(text.ends_with('…'));
+            assert!(text.is_char_boundary(text.len() - '…'.len_utf8()));
+        }
+        h.runner.shutdown(Duration::ZERO).await;
+    }
+}
+
+/// A refused run must not supersede the run it would have replaced.
+#[tokio::test]
+async fn refused_after_turn_run_supersedes_nothing() {
+    let h = Harness::new();
+    let after_turn = |id: u64| {
+        let mut req = h.req(id, "true");
+        req.trigger = CheckTrigger::AfterTurn {
+            thread_id: ThreadId("th_test".into()),
+            incarnation: 0,
+            turn: id as u32,
+        };
+        req
+    };
+    *h.sink.block_fingerprint.lock().unwrap() = true;
+    h.runner.enqueue(after_turn(1)).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Run 2 supersedes run 1, which is stuck in its fingerprint; then it is cancelled.
+    h.runner.enqueue(after_turn(2)).unwrap();
+    assert!(h.runner.cancel(&CheckRunId("run_0000000000000002".into())));
+    for id in 3..=34 {
+        h.runner.enqueue(h.req(id, "true")).unwrap();
+    }
+    assert_eq!(
+        h.runner.enqueue(after_turn(40)),
+        Err(atrium_checks::RunError::QueueFull)
+    );
+    *h.sink.block_fingerprint.lock().unwrap() = false;
+    assert_eq!(
+        h.done(1).await.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Superseded {
+                by: CheckRunId("run_0000000000000002".into())
+            }
         }
     );
     h.runner.shutdown(Duration::ZERO).await;

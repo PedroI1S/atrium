@@ -171,14 +171,35 @@ impl Inner {
             if s.closed {
                 return Err(RunError::QueueFull);
             }
-            if matches!(req.trigger, CheckTrigger::AfterTurn { .. }) {
+            // Decide the capacity before touching anything: a refused run
+            // must not supersede (or cancel) the run it would have replaced.
+            let after_turn = matches!(req.trigger, CheckTrigger::AfterTurn { .. });
+            let replaces = |old: &RunRequest| {
+                after_turn
+                    && old.worktree_id == req.worktree_id
+                    && matches!(old.trigger, CheckTrigger::AfterTurn { .. })
+            };
+            let counted = s
+                .queue
+                .iter()
+                .filter(|(r, _, _)| r.workspace_id == req.workspace_id && !replaces(r))
+                .count()
+                + s.starting
+                    .values()
+                    .filter(|r| {
+                        r.workspace_id == req.workspace_id
+                            && !replaces(r)
+                            && !s.superseded.contains_key(&r.run_id)
+                    })
+                    .count();
+            if counted >= MAX_QUEUED_RUNS_PER_WORKSPACE {
+                return Err(RunError::QueueFull);
+            }
+            if after_turn {
                 let replaced: Vec<_> = s
                     .starting
                     .values()
-                    .filter(|old| {
-                        old.worktree_id == req.worktree_id
-                            && matches!(old.trigger, CheckTrigger::AfterTurn { .. })
-                    })
+                    .filter(|old| replaces(old))
                     .map(|r| r.run_id.clone())
                     .collect();
                 for id in replaced {
@@ -204,20 +225,6 @@ impl Inner {
                         true
                     }
                 });
-            }
-            if s.queue
-                .iter()
-                .filter(|(r, _, _)| r.workspace_id == req.workspace_id)
-                .count()
-                + s.starting
-                    .values()
-                    .filter(|r| {
-                        r.workspace_id == req.workspace_id && !s.superseded.contains_key(&r.run_id)
-                    })
-                    .count()
-                >= MAX_QUEUED_RUNS_PER_WORKSPACE
-            {
-                return Err(RunError::QueueFull);
             }
             s.queue
                 .push_back((req, row.clone(), CancelToken::default()));
