@@ -106,7 +106,7 @@
 | M2S1-02-git | Sol 6.1 (Codex) · review: Opus | rodrigo | 🔄 code written; Codex stopped by its limit, an Opus worker is finishing it (D-249) | `../atrium-wt/M2S1-02-git`, `agent/sol/M2S1-02-git` | brief `M2S1-02-git.md` |
 | M2S1-03-checks | Sol 6.1 (Codex) · review: Sonnet | rodrigo | 🔄 complete after CR-29 (41 tests); updating to `wait_group_exited`, then review | `../atrium-wt/M2S1-03-checks`, `agent/sol/M2S1-03-checks` | brief `M2S1-03-checks.md` |
 | M2S1-04-pty | Opus 5.5 · review: Codex Sol | rodrigo | 🔄 done on Linux (25 tests); CR-30 and CR-31 being applied, then review | `../atrium-wt/M2S1-04-pty`, `agent/opus/M2S1-04-pty` | brief `M2S1-04-pty.md` |
-| M2S1-05-store | Sonnet 5.5 · review: Codex Sol | rodrigo | 🔄 done, round 2 (attention fields) added before review; Codex review round 1 running | `../atrium-wt/M2S1-05-store`, `agent/sonnet/M2S1-05-store` | brief `M2S1-05-store.md` |
+| M2S1-05-store | Sonnet 5.5 · review: Codex Sol | rodrigo | 🔄 round 3: Codex review round 1 request changes (2 majors, 1 minor), CR-34 (D-250) | `../atrium-wt/M2S1-05-store`, `agent/sonnet/M2S1-05-store` | brief `M2S1-05-store.md` |
 | M2S1-08-attention | Sonnet 5.5 · review: Codex Sol | rodrigo | ✅ **merged `7aacabe`** (round 1 approve, no findings; verified on Linux: 1609 Rust tests, 0 failed; 384 vitest) | `../atrium-wt/M2S1-08-attention`, `agent/sonnet/M2S1-08-attention` | brief `M2S1-08-attention.md` |
 | M2S1-13a-serde | Sonnet 5.5 · review: Codex Sol | rodrigo | ✅ **merged `04ddd0f`** (round 2 approve, no findings; verified on Linux: 1611 Rust tests, 0 failed; 384 vitest) | `../atrium-wt/M2S1-13a-serde`, `agent/sonnet/M2S1-13a-serde` | brief `M2S1-13a-serde.md` |
 
