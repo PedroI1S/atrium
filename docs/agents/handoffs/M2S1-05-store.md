@@ -12,7 +12,7 @@ Branch `agent/sonnet/M2S1-05-store`. Model: Claude Sonnet 5.5.
 - **S15** pruning in `finish_run`: only finished runs past `CHECK_RUNS_KEPT_PER_WORKTREE` (newest by `seq` kept), rows deleted first. Log dirs are `<db folder>/checks/<run_id>` (the daemon's data dir is the database's folder); the store never unlinks, the caller does after the call returns.
 - `put_git_op` prunes finished ops past `GIT_OPS_KEPT_PER_WORKTREE` per worktree; `put_terminal` prunes exited terminals past `TERMINALS_EXITED_KEPT` (global).
 
-## Tests (`crates/atrium-core/tests/m2s1_store.rs`, 19, none ignored)
+## Tests (`crates/atrium-core/tests/m2s1_store.rs`, 21, none ignored)
 
 | Promise | Tests |
 |---|---|
