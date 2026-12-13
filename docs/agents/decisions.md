@@ -1686,3 +1686,9 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **Why it happens:** on macOS the daemon posts through `/usr/bin/osascript` (`CommandNotifier` in `crates/atrium-daemon/src/upkeep.rs`), so macOS gives the click to Script Editor. The click can only reach Atrium when the notification comes from a packaged app with its own bundle id.
 - **Not an M1 gate item:** PLAN §3.4 and contract `m1.md` promise that the notification is posted, and it is. They say nothing about the click. It's recorded as a known issue of M1 on macOS.
 - **Later task:** post from Atrium's own app bundle and open the thread on click. The orchestrator recommended doing it in M2 instead of waiting for M8 packaging; Pedro's yes was to waiting until after M1, so the milestone is settled when M2 is planned. Not started.
+
+## D-242 — 2026-12-13 — Pedro: M1 closes without the two reported-only §14 measurements
+**Decided by Pedro (driver):** "Yes, skip both", on the orchestrator's recommendation. The two rows are the first launch after a reboot and the synthetic keystroke → paint p95.
+- **Why it doesn't weaken the gate:** contract `m1.md` §14 lists both under "Reported, not gated", so neither has a limit. Every gated number was measured on macOS on 2026-12-13 and is within its limit (`m1-gate-for-pedro.md`).
+- **Not measured, and not to be reported as measured.** Keystroke → paint has no harness. The orchestrator suggests building one in M2, when the editor arrives; that isn't decided.
+- This closes what D-200 and the gate reviews left open about these rows (M6).

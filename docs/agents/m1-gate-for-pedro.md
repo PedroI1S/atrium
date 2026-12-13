@@ -100,7 +100,7 @@ A rodada achou dois defeitos no adaptador do Codex. Os dois estão corrigidos, c
 - **`grantRoot`:** se o provedor mandar, recuse e confira. Se não mandar, registre "não exercitado", e não "passou".
 - **MCP `env_vars`:** confira que um valor de teste, como `ATRIUM_MCP_PROBE=atrium-m1-r3-canary`, chega ao servidor e não aparece na linha de comando do provedor. Ainda falta um fixture para isso.
 
-**As duas medições da §14 que faltam:** a primeira abertura depois de reiniciar a máquina, e o p95 de tecla até a tela. Meça e registre o procedimento, ou registre uma exceção.
+**As duas medições da §14 que faltavam** (a primeira abertura depois de reiniciar a máquina e o p95 de tecla até a tela): ✅ exceção registrada na D-242. Não foram medidas; o contrato só pede que sejam relatadas, sem limite.
 
 **Limpeza:** remova as fontes dos spikes do M0 previstas para remoção e mantenha a evidência do spike do M2S1.
 
