@@ -45,21 +45,27 @@ pub struct WorktreeConfig {
 
 /// §3.7. `Err` holds at most `MAX_CONFIG_ERRORS` errors.
 pub fn parse(text: &str) -> Result<AtriumToml, Vec<ConfigError>> {
-    let _ = text;
-    unimplemented!("M2S1-03")
+    parser::parse(text)
 }
 
 /// Lowercase hex SHA-256.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let _ = bytes;
-    unimplemented!("M2S1-03")
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// The frozen snapshot a run executes (S2).
 pub fn run_config(toml: &AtriumToml, sha256: &str) -> RunConfig {
-    let _ = (toml, sha256);
-    unimplemented!("M2S1-03")
+    RunConfig {
+        sha256: sha256.to_owned(),
+        checks: toml.checks.clone(),
+        prepare: toml.prepare.clone(),
+        fail_fast: toml.fail_fast,
+        env: toml.env.clone(),
+    }
 }
+
+mod parser;
 
 /// A run, already stored by the daemon (persist before enqueue).
 #[derive(Debug, Clone, PartialEq, Eq)]
