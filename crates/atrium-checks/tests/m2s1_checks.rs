@@ -209,6 +209,92 @@ fn req7_timeout_sigterm_then_sigkill() {
     scenario("timeout");
 }
 
+#[tokio::test]
+async fn timeout_allows_descendant_cleanup_after_shell_exit() {
+    descendant_stop(false, false).await;
+}
+
+#[tokio::test]
+async fn cancel_allows_descendant_cleanup_after_shell_exit() {
+    descendant_stop(true, false).await;
+}
+
+#[tokio::test]
+async fn timeout_gives_sigterm_ignoring_descendant_full_grace() {
+    descendant_stop(false, true).await;
+}
+
+#[tokio::test]
+async fn cancel_gives_sigterm_ignoring_descendant_full_grace() {
+    descendant_stop(true, true).await;
+}
+
+async fn descendant_stop(cancel: bool, ignore_term: bool) {
+    let h = Harness::new();
+    let trap = if ignore_term {
+        "trap '' TERM"
+    } else {
+        // More than a pipe buffer proves output is drained during the grace.
+        "trap 'sleep 0.5; head -c 131072 /dev/zero; printf done > cleaned; printf cleanup-last; exit 0' TERM"
+    };
+    std::fs::write(
+        h.temp.0.join("descendant.sh"),
+        format!("{trap}\nprintf ready > ready\nwhile :; do sleep 0.1; done\n"),
+    )
+    .unwrap();
+    let mut req = h.req(
+        1,
+        "trap 'exit 0' TERM; /bin/sh descendant.sh & printf '%s' $! > descendant.pid; wait",
+    );
+    req.config.checks[0].timeout_s = 1;
+    let id = req.run_id.clone();
+    let started = tokio::time::Instant::now();
+    h.runner.enqueue(req).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !h.temp.0.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let stopped = tokio::time::Instant::now();
+    if cancel {
+        assert!(h.runner.cancel(&id));
+    }
+    let row = h.done(1).await;
+    assert_eq!(
+        row.results[0].status,
+        if cancel {
+            CheckStatus::Cancelled
+        } else {
+            CheckStatus::TimedOut
+        }
+    );
+    if ignore_term {
+        let elapsed = if cancel {
+            stopped.elapsed()
+        } else {
+            started.elapsed() - Duration::from_secs(1)
+        };
+        assert!(
+            elapsed >= CHECK_KILL_GRACE,
+            "descendant killed after {elapsed:?}"
+        );
+    } else {
+        assert_eq!(std::fs::read(h.temp.0.join("cleaned")).unwrap(), b"done");
+        let log =
+            std::fs::read(h.config.data_dir.join("checks/run_0000000000000001/0.log")).unwrap();
+        assert!(log.ends_with(b"cleanup-last"));
+        assert!(h.sink.output.lock().unwrap().ends_with(b"cleanup-last"));
+    }
+    let pid = std::fs::read_to_string(h.temp.0.join("descendant.pid")).unwrap();
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        assert_eq!(stat.rsplit_once(") ").unwrap().1.as_bytes()[0], b'Z');
+    }
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
 /// Requirement 8: `None` when either fingerprint failed.
 #[test]
 fn req8_changed_during_run_from_fingerprints() {
@@ -277,6 +363,7 @@ fn s15_full_disk_sets_log_error() {
 
 use atrium_checks::{RunRequest, RunSink, Runner, RunnerConfig, StartDecision};
 use atrium_host::{BoxFuture, supervise::*};
+use atrium_protocol::limits::CHECK_KILL_GRACE;
 use atrium_protocol::{checks::*, thread::*, workspace::*};
 use std::{
     collections::VecDeque,

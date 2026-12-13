@@ -635,8 +635,25 @@ impl Inner {
                 .shutdown_grace
                 .unwrap_or(CHECK_KILL_GRACE)
                 .min(CHECK_KILL_GRACE);
-            let cleanup =
-                supervise::terminate(child, if stopping { grace } else { Duration::ZERO }).await;
+            if stopping {
+                let group = tokio::time::timeout(grace, supervise::wait_group_exited(child));
+                tokio::pin!(group);
+                let mut eof = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut group => break,
+                        bytes = output.read(&mut buf), if !eof => match bytes {
+                            Ok(0) | Err(_) => eof = true,
+                            Ok(n) => {
+                                log.push(&buf[..n]);
+                                self.sink.output(&req.run_id, position, &buf[..n]);
+                            }
+                        }
+                    }
+                }
+            }
+            let cleanup = supervise::terminate(child, Duration::ZERO).await;
             let verified = self.record_cleanup(id, cleanup).await;
             let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
             while let Ok(Ok(n)) =
