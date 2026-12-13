@@ -65,9 +65,14 @@ pub enum RunOutcome {
     Passed,
     Failed,
     Cancelled,
-    Superseded { by: CheckRunId },
+    Superseded {
+        by: CheckRunId,
+    },
     Interrupted,
-    Error { message: String },
+    /// Cut at `MAX_CHECK_ERROR_BYTES`.
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +124,7 @@ pub enum CheckStatus {
     TimedOut,
     Cancelled,
     Skipped,
+    /// Cut at `MAX_CHECK_ERROR_BYTES`.
     Error {
         message: String,
     },
