@@ -326,7 +326,7 @@ Non-blocking; a gap in the wire.
 
 ## CR-32 — M2S1-02-git — 2026-12-13 — filesystem safety boundary and temporary-index dependency
 
-**Pending; no contract declarations changed.** The final continuation audited the earlier committed implementation against §2. Two existing implementation choices need an explicit contract decision before this task can be called merge-ready:
+**Accepted by the orchestrator under D-226 (D-251): use rustix 1.1.5 (fs/process) and tempfile; no unsafe in atrium-git, including tests.**
 
 1. `crates/atrium-git/src/worktree.rs` implements S7's descriptor-relative `openat(O_NOFOLLOW)`/`mkdirat` walk and owner checks using narrowly scoped, SAFETY-commented unsafe libc calls. §2 permits unsafe only in `atrium-host` and the named macOS app module. CR-29 removes the need for the git runner's private unsafe wait probe (now removed), but provides no filesystem primitives. The Linux-only descendant test also uses unsafe `prctl`/`waitpid` to adopt and reap exactly its orphaned grandchild; it restores its subreaper flag.
    **Requested:** move these filesystem primitives and the test-only adoption helper behind safe `atrium-host` APIs, with orchestrator-owned declarations and host-task ownership of implementations. Alternatively, explicitly approve the existing worktree module and this one Linux test as narrow exceptions to §2 after security review. Do not broadly allow unsafe in atrium-git. Until the decision, work on this boundary stops; the existing implementation is retained for review, not claimed compliant.

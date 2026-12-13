@@ -1,13 +1,13 @@
 # M2S1-02-git — final implementation and audit handoff
 
-2026-12-13. This replaces the obsolete partial handoff. Implementation, all original acceptance tests, and independent audit fixes are finished. **Linux verification is green; merge readiness is blocked by pending CR-32 and external verification below.** CR-32 concerns existing unsafe filesystem/test code and the already-locked tempfile dependency, not unfinished method bodies. Green tests do not approve those contract exceptions.
+2026-12-13. Implementation, all original acceptance tests, independent audit fixes, and the CR-32 continuation are finished. **CR-32 is accepted under D-226 (D-251); external verification gates below remain.** The crate uses safe rustix 1.1.5 APIs (fs/process) and the permitted tempfile dependency; no unsafe code or unsafe-code lint exceptions remain, including tests.
 
-No commit, merge or push was performed by this continuation. Frozen declarations in lib.rs and shared supervision functions were unchanged. Edits are in the owned crate and handoff, plus the explicitly authorized CR-32 append to docs/agents/change-requests.md.
+No commit, merge or push was performed by this continuation. Frozen declarations in lib.rs and shared supervision functions were unchanged. Edits are in the owned crate and handoff, plus the explicitly authorized one-line CR-32 acceptance and only atrium-git's dependency entry in Cargo.lock (libc replaced by rustix). Builds were offline.
 
 ## Delivered
 
 - Discovery/version checks, lossless porcelain worktree paths, ref resolution, exclusive branch creation, expected-tip/merged/checked-out branch deletion checks.
-- Descriptor-relative no-follow traversal, owner/mode checks, private leaf creation and linked-worktree registration validation. The unsafe boundary needs CR-32; stored ownership/LeafId checks remain the daemon's.
+- Descriptor-relative no-follow traversal, owner/mode checks, private leaf creation and linked-worktree registration validation now use safe rustix openat/mkdirat/geteuid. Held descriptors and error messages are preserved; stored ownership/LeafId checks remain the daemon's. The Linux descendant test uses safe rustix subreaper/waitpid APIs and restores the previous subreaper setting.
 - Status, both diff scopes, private-index working-tree snapshots, unborn HEAD, merge-base refusal, renames, binary files, symlink target text, tracked deletions, ignored-but-tracked files and conflicts without hunks. Raw, line, collection and serialized response budgets.
 - Fingerprints leave the real index byte-identical, including split/unborn indexes. The private copy retains the original index mtime so git's racy-entry checks detect same-size edits.
 - Selected-file commits, literal FileIds, both rename ids required, intent-to-add, HEAD preconditions and honest post-failure HEAD/index/flags checks. Excluded staged files/deletions/renames stay staged; selected partially staged paths use working-tree content. Hooks run.
@@ -30,6 +30,8 @@ Rust **1.99.1**, git **2.56.1**, Linux. Offline builds, four jobs, /tmp/atrium-m
 | **Total** | **83** | **0** | **0** |
 | Doctests | 0 | 0 | 0 |
 
+CR-32 continuation verification: fmt and offline clippy with `-D warnings` passed; the full suite passed **three consecutive times**, each with **83 passed, 0 failed, 0 ignored** (249 successful test executions total), plus 0 doctests. Counts are unchanged: this continuation replaces syscall bindings without adding or removing tests. Cargo.lock changed only in atrium-git's own entry. Final diff whitespace checks passed; all foreground commands completed with no test process left running.
+
 Passed commands (fish-compatible):
 
 ```text
@@ -49,7 +51,7 @@ Exact test names below: **G** = tests/m2s1_git.rs; **E** = tests/edge_cases.rs; 
 
 | §8 requirement | Code checked | Tests |
 |---|---|---|
-| 1: S4–S7/S9, minimum/current git | push, commit, merge, worktree, repository, runner | All promise rows below; G req1_git_2_39_and_current; E old_git_is_refused_and_non_repository_is_reported. Current git passed; actual 2.39 run outstanding. S7 boundary needs CR-32. |
+| 1: S4–S7/S9, minimum/current git | push, commit, merge, worktree, repository, runner | All promise rows below; G req1_git_2_39_and_current; E old_git_is_refused_and_non_repository_is_reported. Current git passed; actual 2.39 run outstanding. CR-32 resolved under D-251. |
 | 2: every client FileId/literal pathspec | validation; changes validate_file_at; commit; runner execute | G req2_literal_pathspecs_for_client_paths, s5_pathspec_shaped_and_non_utf8_names, s5_directory_and_gitlink_ids_are_refused; E symlink_parent_and_over_limit_context_refused; all six validation unit tests. Commit/file_diff are the only FileId inputs; both decode/check before use. |
 | 3a: SinceBase/S18 | changes comparison_commit | G s18_since_base_lists_committed_work_of_external_worktree, s18_no_merge_base_is_precondition. |
 | 3b: Uncommitted HEAD/empty tree | changes comparison_commit/diff_args/snapshot | G req3_uncommitted_against_head_or_empty_tree; E staged_deletion_and_committed_deletion_can_be_diffed, tracked_ignored_addition_is_in_the_snapshot; A snapshot_preserves_racy_index_detection. |
@@ -110,7 +112,7 @@ The daemon owns App-only dispatch, preview id expiry/single use, root locks and 
 - worktree unit foreign_owner_and_writable_modes_are_refused: user/root accepted, other owner and unsafe modes refused.
 - A branch_delete_refuses_checked_out_or_unmerged_tip.
 
-**Sandbox qualification:** / and /home map to uid 65534 while the worker is uid 1000. S7 correctly refuses all such absolute ancestry. The removal test makes actual refusal assertions and returns on that condition; it does not weaken owner checks. Full add/remove success must run on an owner-safe host. The directory-walk unit test exercises creation/no-follow behavior here from a held owned directory. Unsafe-boundary work stops pending CR-32.
+**Sandbox qualification:** / and /home map to uid 65534 while the worker is uid 1000. S7 correctly refuses all such absolute ancestry. The removal test makes actual refusal assertions and returns on that condition; it does not weaken owner checks. Full add/remove success must run on an owner-safe host. The directory-walk unit test exercises creation/no-follow behavior here from a held owned directory. CR-32's safe rustix replacement is complete.
 
 The daemon owns Owned/Discovered classification, stored LeafId comparison, live-resource exclusion, intent/branch_created journaling and crash-at-each-step recovery. The frozen remove_worktree API has no ownership record/stored LeafId: the caller must enforce those before entering it. Folder-replacement and crash recovery tests belong to M2S1-07a, not the library's registration test.
 
@@ -163,12 +165,13 @@ E commit_info_reports_local_identity_and_unborn_head covers author/head/branch/o
 6. gh must return a bounded HTTPS URL. Tests fake gh; no hosting service is contacted.
 7. Dropping a running Rust future invokes the synchronous group-kill guard. Application cancellation uses CancelToken for recording callbacks and graceful cleanup. A dropped future may leave its durable row for recovery instead of clearing uncertain cleanup.
 
+S7 check-to-use review (D-251): each component is opened relative to its held parent with NOFOLLOW and DIRECTORY, then checked by descriptor for root/user ownership and no group/world write. Missing directories are created with mode 0700 and reopened with the same flags; all descriptors stay alive through git's call. This prevents symlink substitution during each open and keeps checked directory objects alive. Git nevertheless resolves the absolute path by name again. Holding descriptors does not pin directory names or stop rename/replacement, chmod, or a symlink inserted after a check. The owner/mode policy excludes mutation by other unprivileged users under the checked permissions; same-user/root mutation can still redirect git between validation and use. There is no atomic binding of git's name lookup to these descriptors, nor a final inode comparison in this crate. Registration/discovery checks on removal are additional prechecks, not a closure of that race; stored LeafId checks and operation locks remain daemon duties.
+
 ## Remaining external gates
 
-- **CR-32:** orchestrator supplies safe host filesystem/test helpers, or explicitly approves narrow unsafe exceptions after security review; permits existing locked tempfile or agrees a replacement. This worker changed no host file/frozen declaration to bypass that boundary.
 - **Actual git 2.39:** no alternate binary found under git2.39/git-2.39/git239; none downloaded. Run all 83 tests and clippy with that git's bin directory prepended to PATH and the commands above. Wrappers and fixture commands inherit PATH. The minimum-version test's name does not mean two binaries ran here.
 - **macOS:** run fmt/clippy/full suite on 1.99.1 with current git and 2.39. The Linux-only subreaper test is cfg-excluded, leaving **82 applicable tests** in these sources. Verify CR-29 stop/wait/terminate, hook cancellation/lock removal, non-UTF-8/symlink diffs, no-follow owner/mode traversal, full worktree add/remove and both merge modes. No macOS result is claimed.
 - **Owner-safe host:** run G s7_remove_worktree_validates_path_and_ancestors where all absolute ancestors are root/user owned and not writable by group/world, so its success branch executes. Sandbox refusal is not full add/remove success evidence.
 - **Cross-task integration:** M2S1-07a verifies App authorization, one-use preview TTL/root locking, stored LeafId/ownership journal/recovery, runtime-list wire omission counters, MergeResidue/CleanupUnverified blocks and outer deadline budgeting. This is the frozen task split, not a replacement for missing library bodies.
 
-No independent implementation item or ignored stub remains for another continuation. Pending contract decisions and the explicitly required external runs remain gates.
+No independent implementation item or ignored stub remains for another continuation. CR-32 is closed; the explicitly required external runs remain gates.

@@ -1,11 +1,9 @@
 use crate::{Git, GitCtx, GitError, Repo, WorktreeEntry, runner::args};
+use rustix::fs::{Mode, OFlags, mkdirat, openat};
 use std::{
     ffi::CString,
     fs::File,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path},
 };
 
@@ -13,18 +11,12 @@ fn refuse(message: &str) -> GitError {
     GitError::Precondition(message.into())
 }
 
-#[allow(unsafe_code)]
 fn create_leaf(parent: &File, name: &std::ffi::OsStr) -> Result<(), GitError> {
     let name = CString::new(name.as_bytes()).map_err(|_| refuse("NUL in leaf"))?;
-    // SAFETY: the parent is held open and the NUL-terminated name is a single
-    // leaf component. mkdirat exclusively creates it and never follows links.
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-        return Err(GitError::Spawn(std::io::Error::last_os_error()));
-    }
+    mkdirat(parent, name.as_c_str(), Mode::RWXU).map_err(|error| GitError::Spawn(error.into()))?;
     Ok(())
 }
 
-#[allow(unsafe_code)]
 pub(crate) fn safe_walk(path: &Path, create: bool) -> Result<Vec<File>, GitError> {
     if path.as_os_str().len() > atrium_protocol::limits::MAX_PATH_BYTES {
         return Err(GitError::Invalid("worktree path too large".into()));
@@ -46,11 +38,9 @@ fn owner_and_mode_allowed(owner: u32, uid: u32, mode: u32) -> bool {
     (owner == 0 || owner == uid) && mode & 0o022 == 0
 }
 
-#[allow(unsafe_code)]
 fn walk_from(start: File, path: &Path, create: bool) -> Result<Vec<File>, GitError> {
     let mut opened = vec![start];
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     let root = opened[0].metadata().map_err(GitError::Spawn)?;
     if !owner_and_mode_allowed(root.uid(), uid, root.mode()) {
         return Err(refuse("unsafe root ancestor"));
@@ -60,37 +50,15 @@ fn walk_from(start: File, path: &Path, create: bool) -> Result<Vec<File>, GitErr
             continue;
         };
         let name = CString::new(name.as_bytes()).map_err(|_| refuse("NUL in path"))?;
-        let parent = opened.last().expect("root").as_raw_fd();
-        // SAFETY: parent is held open; name is a NUL-terminated single component.
-        let mut fd = unsafe {
-            libc::openat(
-                parent,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0
-            && create
-            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
-        {
-            // SAFETY: same held directory and single component, no symlink traversal.
-            if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } != 0 {
-                return Err(GitError::Spawn(std::io::Error::last_os_error()));
-            }
-            // SAFETY: as above; O_NOFOLLOW refuses a raced replacement.
-            fd = unsafe {
-                libc::openat(
-                    parent,
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
+        let parent = opened.last().expect("root");
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut fd = openat(parent, name.as_c_str(), flags, Mode::empty());
+        if create && matches!(fd, Err(rustix::io::Errno::NOENT)) {
+            mkdirat(parent, name.as_c_str(), Mode::RWXU)
+                .map_err(|error| GitError::Spawn(error.into()))?;
+            fd = openat(parent, name.as_c_str(), flags, Mode::empty());
         }
-        if fd < 0 {
-            return Err(refuse("worktree ancestor is missing or unsafe"));
-        }
-        // SAFETY: successful openat returned an owned descriptor.
-        let file = unsafe { File::from_raw_fd(fd) };
+        let file = File::from(fd.map_err(|_| refuse("worktree ancestor is missing or unsafe"))?);
         let meta = file.metadata().map_err(GitError::Spawn)?;
         if !owner_and_mode_allowed(meta.uid(), uid, meta.mode()) {
             return Err(refuse("unsafe ancestor owner or permissions"));

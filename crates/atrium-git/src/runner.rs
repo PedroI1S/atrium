@@ -419,23 +419,17 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(unsafe_code)]
     #[tokio::test]
     async fn leader_exit_still_terminates_descendants_before_clear() {
         use std::os::unix::fs::PermissionsExt;
-        struct Adoption;
+        struct Adoption(Option<rustix::process::Pid>);
         impl Drop for Adoption {
             fn drop(&mut self) {
-                // SAFETY: resets this test process's child-subreaper flag.
-                unsafe {
-                    libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 0);
-                }
+                rustix::process::set_child_subreaper(self.0).unwrap();
             }
         }
-        // SAFETY: this test adopts its orphaned grandchild to reap it; no
-        // unrelated pid is waited for or signalled.
-        assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
-        let _adoption = Adoption;
+        let _adoption = Adoption(rustix::process::child_subreaper().unwrap());
+        rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT)).unwrap();
         for delayed_reap in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join("leader");
@@ -476,10 +470,13 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(2400)).await;
                 }
                 loop {
-                    let mut status = 0;
-                    // SAFETY: waitpid can reap only our explicitly named child;
-                    // WNOHANG avoids blocking the runner on this runtime thread.
-                    if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+                    // Reap only the recorded child without blocking the runtime.
+                    if rustix::process::waitpid(
+                        Some(rustix::process::Pid::from_raw(pid).unwrap()),
+                        rustix::process::WaitOptions::NOHANG,
+                    )
+                    .is_ok_and(|status| status.is_some())
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;

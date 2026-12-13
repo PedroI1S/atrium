@@ -195,7 +195,7 @@ version = "0.0.0"
 dependencies = [
  "atrium-host",
  "atrium-protocol",
- "libc",
+ "rustix",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
