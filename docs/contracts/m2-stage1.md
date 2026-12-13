@@ -302,7 +302,7 @@ pub trait ProcessRecorder: Send + Sync {
     /// Durable before return. Called BEFORE spawn: a crash after it and before `confirm` leaves a row with no identity (S13).
     fn intent(&self, owner: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>>;
     fn confirm(&self, id: ProcessId, identity: &ProcessIdentity) -> BoxFuture<'_, Result<(), String>>;
-    /// Only after `terminate` returned a verified-empty group (or session).
+    /// Only after `terminate` returned a verified-empty group (or session), or a failed `spawn_recorded` said `Verified` (CR-33).
     fn clear(&self, id: ProcessId) -> BoxFuture<'_, ()>;
     /// Cleanup couldn't be verified. One store transaction adds the S13 blocks and retires the row
     /// (`process_retire_unverified`): the blocks now carry the uncertainty, and nothing recreates it on restart.
@@ -335,7 +335,7 @@ pub const LINUX_DAEMON_CHECK: bool; pub const MACOS_DAEMON_CHECK: bool; pub cons
 // PeerError gains Unsupported: macOS only, while MACOS_DAEMON_CHECK is false
 pub fn own_install() -> io::Result<DaemonInstall>;
 
-// atrium-git. Every process: ProcessRecorder.intent(ctx.owner) → spawn_group → confirm → terminate (S13); never a direct reap.
+// atrium-git. Every process: ProcessRecorder.intent(ctx.owner) → spawn_recorded → confirm → terminate (S13); never a direct reap.
 // The caller (the daemon) holds the root write lock (S3) for every method marked W.
 pub const GIT_MIN_VERSION: (u32, u32) = (2, 39);
 pub struct GitCtx { pub owner: ProcessOwner, pub deadline: Instant, pub cancel: CancelToken }
@@ -722,7 +722,7 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
 **S13. Every process is cleaned up as M1 cleans up, and an unverified one blocks what it could touch.**
 - **Recording:** every git, check and terminal process (reads included) goes through `ProcessRecorder`:
   1. `intent` (durable);
-  2. `spawn_group` (or `Pty::spawn`);
+  2. `spawn_recorded` (or `Pty::spawn`); if it fails, `clear` only when its `cleanup` is `Verified`, otherwise `unverified` (CR-33);
   3. `confirm`;
   4. completion **only** through `supervise::terminate` (or `Pty::close`), on natural exit as well as on cancel, never by reaping directly;
   5. `clear` after a verified-empty group or session.
