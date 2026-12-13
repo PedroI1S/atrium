@@ -2237,15 +2237,22 @@ impl Driver {
         if self.shutting_down || self.norm.turn_in_flight() || self.is_pending_saturated() {
             return;
         }
-        let Some(text) = self.queued_msgs.pop_front() else {
+        if self.queued_msgs.is_empty() {
             return;
-        };
+        }
         let Some(thread_id) = self.norm.native_session_id().map(str::to_owned) else {
             return;
         };
         // A config, `hooks.json`, `.rules` file or plugin may have changed
         // since the last turn (gate finding N6).
         self.refresh_enforcement();
+        // That report may have taken the last room: the message stays queued.
+        if self.is_pending_saturated() {
+            return;
+        }
+        let Some(text) = self.queued_msgs.pop_front() else {
+            return;
+        };
         self.turn_seq += 1;
         let model = self
             .config

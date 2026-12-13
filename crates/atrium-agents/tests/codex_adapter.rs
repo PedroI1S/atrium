@@ -604,10 +604,12 @@ fn assert_whole(evs: &[AgentEvent]) {
 
 /// Floods the first turn, stops it once `ready` says so, and queues another
 /// message; nothing is read before `unread` has passed. Then both turns must
-/// come out whole, in a session that is still open.
+/// come out whole, in a session that is still open. `add_hooks`: the hooks
+/// change in between, which is reported before the second turn starts.
 async fn stop_under_back_pressure(
     name: &str,
     flood: usize,
+    add_hooks: bool,
     ready: impl Fn(&Session, &Wire) -> bool,
     unread: Duration,
 ) {
@@ -625,6 +627,9 @@ async fn stop_under_back_pressure(
         assert!(Instant::now() < end, "{flood}: the flood never got there");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    if add_hooks {
+        write_hooks_file(&dir);
+    }
     session
         .commands
         .send(SessionCommand::Interrupt)
@@ -639,16 +644,19 @@ async fn stop_under_back_pressure(
     assert_whole(&first);
     let second = expect_turn_end(&mut session, TurnOutcome::Completed).await;
     assert_whole(&second);
-    for wanted in [
-        second
-            .iter()
-            .any(|e| matches!(e, AgentEvent::TurnStarted { turn: 2 })),
+    let started = second
+        .iter()
+        .position(|e| matches!(e, AgentEvent::TurnStarted { turn: 2 }));
+    assert!(started.is_some(), "{flood}: {second:#?}");
+    assert!(
         second.iter().any(|e| {
             matches!(e, AgentEvent::MessageCompleted { kind: MessageKind::User, body: MessageBody::Inline { text }, .. } if text == "after")
         }),
-    ] {
-        assert!(wanted, "{flood}: {second:#?}");
-    }
+        "{flood}: {second:#?}"
+    );
+    let reported = second.iter().position(hooks_change);
+    assert_eq!(reported.is_some(), add_hooks, "{flood}: {second:#?}");
+    assert!(reported < started, "{flood}: {second:#?}");
     shutdown(session).await;
     let _ = fs::remove_dir_all(&dir);
 }
@@ -664,6 +672,7 @@ async fn stop_works_while_events_go_unread() {
     stop_under_back_pressure(
         "stop-unread",
         20_000,
+        false,
         |session, wire| {
             // The session's first events come before the deltas.
             session.events.len() == session.events.max_capacity()
@@ -675,13 +684,17 @@ async fn stop_works_while_events_go_unread() {
 }
 
 /// The same around the moment the buffer fills: the turn's own last events
-/// may be the ones that fill it.
+/// may be the ones that fill it, or the report of changed hooks that comes
+/// before the next turn (round 3, finding 1).
 #[tokio::test]
 async fn stop_at_the_edge_of_a_full_buffer_loses_nothing() {
-    for flood in BUFFERED - 8..=BUFFERED + 2 {
+    for (flood, add_hooks) in
+        (BUFFERED - 8..=BUFFERED + 2).flat_map(|flood| [(flood, false), (flood, true)])
+    {
         stop_under_back_pressure(
             "stop-edge",
             flood,
+            add_hooks,
             move |session, wire| {
                 session.events.len() == session.events.max_capacity()
                     && seen_at(wire, "stdout item/agentMessage/delta").len() + 10
@@ -1628,6 +1641,15 @@ fn hooks_change(e: &AgentEvent) -> bool {
     )
 }
 
+/// The shape the x3-hooks probe wrote to `$CODEX_HOME/hooks.json`.
+fn write_hooks_file(dir: &Path) {
+    fs::write(
+        dir.join("empty-codex-home").join("hooks.json"),
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
+    )
+    .unwrap();
+}
+
 /// Gate finding N6: Codex re-reads its hooks for each turn, so a hooks file
 /// added between two turns is reported before the second turn starts.
 #[tokio::test]
@@ -1653,12 +1675,7 @@ async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
     // (round 1, finding 4).
     assert!(!first.iter().any(enforcement_changed), "{first:#?}");
 
-    // The shape the x3-hooks probe wrote to `$CODEX_HOME/hooks.json`.
-    fs::write(
-        dir.join("empty-codex-home").join("hooks.json"),
-        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}"#,
-    )
-    .unwrap();
+    write_hooks_file(&dir);
     session.commands.send(say("again")).await.unwrap();
     let second = next_matching(&mut session, 5, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
