@@ -115,7 +115,6 @@ Non-blocking; it needs the driver's approval because it adds a method to the fro
 
 **Change proposed:** `Store::launch(&ThreadId) -> StoreResult<Option<NewThread>>` (the row as it was created, with the current title), implemented in `SqliteStore`'s reader. Affects `crates/atrium-core/src/lib.rs`, `store/`, and one function in the daemon.
 
-
 ## CR-09 — M1-05-daemon (orchestrator, from the Codex review) — 2026-11-11
 
 **Decided (D-082, Pedro): approved.** `Recovered { cleanup: Unverified }` moves `Ended` and `Interrupted { Verified }` to `Interrupted { cleanup: Unverified }`.
@@ -327,6 +326,22 @@ S14 requires a test that builds "the largest legal instance of every new respons
 **Proposal (smallest change):** give the two free-text error fields in check results their own cap, `MAX_CHECK_ERROR_BYTES` = 256 (as `ConfigError.message` has `MAX_CONFIG_ERROR_BYTES`): `CheckStatus::Error.message` and `RunOutcome::Error.message`. The largest list is then about 3.9 MB. Alternatives: cap `CheckRunList` by serialized bytes (like `DiffSummary`), adding an `omitted` count; or lower the list's run count.
 
 **Affected:** `atrium-protocol` (`limits.rs`, a doc line in `checks.rs`), S14's size-limit list, the daemon's cutting of those messages (M2S1-07a).
+
+## CR-29 — M2S1-03-checks — 2026-12-13 — safe process supervision primitives
+
+**Accepted by the orchestrator under D-226 (D-247).** (The worker filed it as CR-28, a number M2S1-13a had already taken.) M2S1-03 must send SIGTERM and then SIGKILL after `CHECK_KILL_GRACE`, and S13 requires every process to end through `terminate`, whose precondition is an unreaped leader. The frozen API has no SIGTERM, and no way to see that the leader exited without reaping it. §2 allows `unsafe` only in `atrium-host`, so the checks runner can't do either itself. Output ending proves nothing: a process can close its output and go on, and descendants can keep it open.
+
+**Change:** three safe functions and a struct in `atrium_host::supervise`: `wait_exited(&SupervisedChild) -> LeaderExit`, `request_stop(&SupervisedChild)` and `wait_group_exited(&SupervisedChild)`. The last one came from Codex's review: `terminate`'s grace covers only the leader, so a descendant still cleaning up after the leader exits would be killed at once. M1's items keep their behaviour. The orchestrator wrote them, with `CancelToken`'s bodies, in `agent/orchestrator/M2S1-host-primitives`, which merges before M2S1-02, 03 and 04. **macOS:** not run there yet; it goes on the list for the next macOS verification.
+
+**Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2, §3.5 and M2S1-03's requirement 7.
+
+## CR-33 — orchestrator, from M2S1-03's review — 2026-12-13 — a failed spawn doesn't say whether a process is left
+
+**Accepted by the orchestrator under D-226 (D-251).** `spawn_group` can fail after the process exists (its identity can't be read, or Tokio can't register its pipes). The caller can't tell this from a process that never started, so it clears the record of S13 although something may still run.
+
+**Change:** `atrium_host::supervise::spawn_recorded`, which is `spawn_group` with a `SpawnFailure { error, cleanup }`. `spawn_group` keeps its signature and behaviour for M1. M2S1-02 and M2S1-03 use the new function: `clear` only after `Verified`, otherwise `unverified`.
+
+**Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2 and §3.5, and the process runners of `atrium-git` and `atrium-checks`.
 
 ## CR-34 — M2S1-05-store — 2026-12-13 — `threads.reply_since_ms`
 
