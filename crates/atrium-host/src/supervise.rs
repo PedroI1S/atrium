@@ -181,17 +181,47 @@ pub async fn wait_exited(child: &SupervisedChild) -> io::Result<LeaderExit> {
 }
 
 /// Asks the whole group to stop with `SIGTERM`, while the leader is unreaped.
-/// It kills nothing: [`terminate`] must still follow, with the grace period.
-/// A group that has already exited is not an error.
+/// It kills nothing: [`terminate`] must still follow. A group that has already
+/// exited is not an error.
+///
+/// To give the whole group a grace period, wait for [`wait_group_exited`] with
+/// that deadline and then call `terminate` with none. `terminate`'s own grace
+/// is the leader's only: once the leader has exited it kills the rest at once.
 pub fn request_stop(child: &SupervisedChild) -> io::Result<()> {
-    let (pid, pgid) = check_unreaped_leader(child)?;
+    let (_, pgid) = check_unreaped_leader(child)?;
     match signal_group(pgid, libc::SIGTERM) {
         Ok(()) => Ok(()),
         Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-        // XNU answers `EPERM` for a group with only exiting members (see
-        // `try_kill_group`); `terminate` settles it either way.
-        Err(err) if err.raw_os_error() == Some(libc::EPERM) && peek_exited(pid)? => Ok(()),
+        // XNU answers `EPERM` for a group with only exiting or unreaped members,
+        // also for a moment before `WNOWAIT` sees the exit (see
+        // `try_kill_group`). Nothing is lost if it meant anything else: this
+        // only asks, and `terminate` reports a group it can't kill.
+        Err(err) if cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EPERM) => Ok(()),
         Err(err) => Err(err),
+    }
+}
+
+/// Waits until no member of the group is alive, the leader included, **without
+/// reaping the leader**: [`terminate`] must still follow (S13). Safe to drop at
+/// any point.
+pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
+    let (_, pgid) = check_unreaped_leader(child)?;
+    wait_exited(child).await?;
+    let mut step = Duration::from_millis(1);
+    let mut empty_looks = 0;
+    loop {
+        // Twice in a row: a member that forks and exits during one look could
+        // hide its child from it.
+        empty_looks = if platform_group_has_living_member(pgid)? {
+            0
+        } else {
+            empty_looks + 1
+        };
+        if empty_looks == 2 {
+            return Ok(());
+        }
+        tokio::time::sleep(step).await;
+        step = (step * 2).min(EXIT_POLL_MAX);
     }
 }
 
@@ -793,6 +823,38 @@ fn platform_identify(pid: u32, raw_pid: i32) -> io::Result<Option<ProcessIdentit
     }
 }
 
+/// Whether a process that hasn't exited is in group `pgid`. The unreaped leader
+/// pins the group id, so it can't be another group's.
+#[cfg(target_os = "macos")]
+fn platform_group_has_living_member(pgid: u32) -> io::Result<bool> {
+    /// `PROC_PGRP_ONLY` (`sys/proc_info.h`), which libc doesn't define.
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids = [0 as libc::pid_t; 1024];
+    let size = std::mem::size_of_val(&pids);
+    // SAFETY: `pids` is a writable buffer of exactly `size` bytes for the whole
+    // call, `pid_t` has no invalid bit patterns, and the kernel writes at most
+    // `size` bytes.
+    let written =
+        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), size as i32) };
+    let Ok(written) = usize::try_from(written) else {
+        return Err(io::Error::last_os_error());
+    };
+    if written >= size {
+        // More members than fit: some are alive, or it is safe to wait.
+        return Ok(true);
+    }
+    for &pid in &pids[..written / std::mem::size_of::<libc::pid_t>()] {
+        if pid > 0
+            && let Some(info) = proc_bsd_info(pid)?
+            && info.pbi_pgid == pgid
+            && info.pbi_status != MACOS_SZOMB
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(target_os = "macos")]
 fn platform_zombie_timings(raw_pid: i32) -> io::Result<(u32, u64)> {
     let info = proc_bsd_info(raw_pid)?
@@ -1024,6 +1086,24 @@ fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdenti
             "pid {pid} changed while its identity was being read"
         ))),
     }
+}
+
+/// Whether a process that hasn't exited is in group `pgid`. The unreaped leader
+/// pins the group id, so it can't be another group's.
+#[cfg(target_os = "linux")]
+fn platform_group_has_living_member(pgid: u32) -> io::Result<bool> {
+    for entry in std::fs::read_dir("/proc")? {
+        let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        if let Some(stat) = read_linux_stat(pid)?
+            && stat.pgid == pgid
+            && !stat.is_dead()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
