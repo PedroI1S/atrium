@@ -28,17 +28,19 @@
 //!   the session id, from being reused while members are looked up and
 //!   signalled.
 //! - **`Verified` is proven.** A member could start another process and exit
-//!   while every process is being looked at, hiding both. So seeing nobody
-//!   counts only if no process started anywhere during the look; otherwise
-//!   the look is repeated. A system that never pauses starting processes can
-//!   therefore delay the answer, or turn it into `Unverified`.
+//!   while every process is being looked at, hiding both. So processes that
+//!   vanished before they were looked at mean another round over whoever is
+//!   new (`look_at_all` has the proof). Other processes starting and exiting
+//!   all the time, as in a build, don't prevent an answer.
 //! - **Signals hit only members.** Each process is looked up again right
 //!   before it is signalled. On Linux this goes through a pidfd, which closes
 //!   the race with pid reuse. macOS has no such handle, so a pid reused in
 //!   the few instructions between that check and `kill` would be hit.
-//! - **If processes can't be listed reliably** (no `/proc`, or one mounted
-//!   with `hidepid`), the cleanup is `Unverified`.
+//! - **If processes can't be listed reliably** the cleanup is `Unverified`.
+//!   With a `/proc` mounted with `hidepid`, the members that can be seen are
+//!   ended all the same.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -572,14 +574,17 @@ struct Member {
     dead: bool,
 }
 
+/// The start time of a member that the system doesn't tell. It matches no
+/// process, so such a member isn't signalled.
+const UNKNOWN_START: u64 = 0;
+
 /// One look at a session. Looking at every process isn't atomic.
 #[derive(Debug)]
 struct Look {
     /// Whoever was seen, the leader first: once it is dead it starts nothing
     /// new.
     members: Vec<Member>,
-    /// No process started during the look, anywhere. Otherwise a member may
-    /// have started another and exited before it was looked at, hiding both.
+    /// Nobody can have been missed: see [`look_at_all`].
     complete: bool,
 }
 
@@ -590,6 +595,95 @@ impl Look {
     }
 }
 
+/// What looking at one process says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// In the session.
+    Member(Member),
+    /// Not in the session.
+    Other,
+    /// Gone, or on its way: whose it was can't be told any more.
+    Vanished,
+    /// The same, but it stays listed until its parent reaps it. It starts
+    /// nothing from now on, so one look at it is enough.
+    #[cfg(any(target_os = "macos", test))]
+    Exited,
+    /// There, but the system won't say whose it is. Looking again won't help.
+    Refused,
+}
+
+/// The pids of all processes.
+struct Listing {
+    pids: Vec<u32>,
+    /// Every process that was there when the list was finished is in it.
+    whole: bool,
+}
+
+/// Looks at every process until no member can have been missed. `except` is
+/// the pid of a shell that is known to have exited.
+///
+/// **Why a round with a whole list in which nothing had vanished is proof**,
+/// if nobody was seen: take the moment at which that list was finished.
+/// Every process there was at that moment is in the list, and each of them
+/// was looked at, in this round or an earlier one, and wasn't a member. (Once
+/// outside, always outside: no process can join an existing session.) So at
+/// that moment the session had no member, and without one it gets no new one.
+///
+/// Where a process had gone before it was looked at, it may have been a
+/// member that left a child behind. The next round lists again and looks only
+/// at those it doesn't know. That takes far less time than the first, so few
+/// vanish during it or none, however many processes others start. (It relies
+/// on a pid not being reused within one look, a few milliseconds: both
+/// systems hand them out in order.)
+///
+/// Linux also says "gone" of a living process for the instant in which a
+/// thread other than its first one calls `exec`. It isn't known then, so the
+/// next round looks at it again.
+fn look_at_all(
+    except: Option<u32>,
+    mut list: impl FnMut() -> io::Result<Listing>,
+    mut look_at: impl FnMut(u32) -> io::Result<Seen>,
+) -> io::Result<Look> {
+    /// Then the caller decides whether there is time to start again.
+    const ROUNDS: usize = 64;
+    let mut known: HashSet<u32> = except.into_iter().collect();
+    let mut members = Vec::new();
+    let mut refused = false;
+    for _ in 0..ROUNDS {
+        let listing = list()?;
+        let mut missed = !listing.whole;
+        for pid in listing.pids {
+            if known.contains(&pid) {
+                continue;
+            }
+            match look_at(pid)? {
+                Seen::Vanished => {
+                    missed = true;
+                    continue;
+                }
+                #[cfg(any(target_os = "macos", test))]
+                Seen::Exited => missed = true,
+                Seen::Refused => refused = true,
+                Seen::Member(member) => members.push(member),
+                Seen::Other => {}
+            }
+            known.insert(pid);
+        }
+        // Whoever was seen answers the question already, and so does a
+        // refusal.
+        if !missed || refused || !members.is_empty() {
+            return Ok(Look {
+                members,
+                complete: !missed && !refused,
+            });
+        }
+    }
+    Ok(Look {
+        members,
+        complete: false,
+    })
+}
+
 impl Session<'_> {
     /// Whoever is left. An unreaped shell that has exited isn't counted.
     fn look(&self) -> io::Result<Look> {
@@ -598,17 +692,15 @@ impl Session<'_> {
                 // Asked before listing: a shell that had exited by then can't
                 // start a process that the listing would miss.
                 let exited = shell_exit(self.sid)?.is_some();
-                let mut look = look_at_session(self.sid)?;
-                let members = &mut look.members;
-                if exited {
-                    members.retain(|member| member.pid != self.sid);
-                } else if members.first().is_none_or(|first| first.pid != self.sid) {
+                let mut look = look_at_session(self.sid, exited.then_some(self.sid))?;
+                let first = look.members.first();
+                if !exited && first.is_none_or(|first| first.pid != self.sid) {
                     // Exiting: no longer listed, but not gone.
-                    members.insert(
+                    look.members.insert(
                         0,
                         Member {
                             pid: self.sid,
-                            start_time: 0,
+                            start_time: UNKNOWN_START,
                             dead: true,
                         },
                     );
@@ -616,11 +708,12 @@ impl Session<'_> {
                 Ok(look)
             }
             Leader::Recorded { start_time } => {
-                let look = look_at_session(self.sid)?;
-                let reused = look
-                    .members
-                    .first()
-                    .is_some_and(|first| first.pid == self.sid && first.start_time != start_time);
+                let look = look_at_session(self.sid, None)?;
+                let reused = look.members.first().is_some_and(|first| {
+                    first.pid == self.sid
+                        && first.start_time != UNKNOWN_START
+                        && first.start_time != start_time
+                });
                 Ok(if reused {
                     Look {
                         members: Vec::new(),
@@ -645,8 +738,7 @@ impl Session<'_> {
     /// Waits up to `wait` for the session to empty, and says whether it did.
     /// With `kill`, every member found on the way gets `SIGKILL`.
     ///
-    /// It never says so without proof. On a system that starts processes all
-    /// the time it can therefore take longer, or miss the deadline.
+    /// It never says so without proof ([`look_at_all`]).
     fn wait_until_empty(&self, wait: Duration, kill: bool) -> io::Result<bool> {
         const LONGEST_PAUSE: Duration = Duration::from_millis(50);
         let deadline = Instant::now() + wait;
@@ -667,7 +759,7 @@ impl Session<'_> {
                 return Ok(false);
             }
             if look.members.is_empty() {
-                // Nobody was seen: look again soon, for a quiet moment.
+                // Nobody was seen, only without proof: look again soon.
                 pause = Duration::from_millis(1);
             }
             std::thread::sleep(pause.min(deadline - now));
@@ -697,41 +789,71 @@ impl Session<'_> {
     fn discard_output(&self) {}
 }
 
-/// Every process whose session is `sid`, the leader first. An error if the
-/// list can't be trusted.
+/// Looks for the members of session `sid`. `except`: see [`look_at_all`].
+/// If the system hides processes, the look has the visible members, but it
+/// isn't complete.
+fn look_at_session(sid: u32, except: Option<u32>) -> io::Result<Look> {
+    let mut look = look_at_all(except, all_pids, |pid| look_at_process(pid, sid))?;
+    look.members.sort_by_key(|member| member.pid != sid);
+    #[cfg(target_os = "linux")]
+    if look.complete && hides_processes(&std::fs::read("/proc/self/mountinfo")?) {
+        look.complete = false;
+    }
+    Ok(look)
+}
+
+/// Whether `/proc` may hide other users' processes (`hidepid`, proc(5)), such
+/// as a `sudo` in the session. That process 1 is listed doesn't rule it out:
+/// in a container it can be this user's. `mountinfo` is
+/// `/proc/self/mountinfo`. Without a line for `/proc` the answer is yes. It
+/// is also yes for users whom the mount exempts (`gid=`).
 #[cfg(target_os = "linux")]
-fn look_at_session(sid: u32) -> io::Result<Look> {
+fn hides_processes(mountinfo: &[u8]) -> bool {
+    // Mounts are listed in order, and the last one on `/proc` is in use.
+    let Some(proc_mount) = mountinfo
+        .split(|byte| *byte == b'\n')
+        .rfind(|line| line.split(|byte| *byte == b' ').nth(4) == Some(b"/proc"))
+    else {
+        return true;
+    };
+    // The file system's own options are the last field.
+    let options = proc_mount.rsplit(|byte| *byte == b' ').next();
+    options
+        .unwrap_or_default()
+        .split(|byte| *byte == b',')
+        .filter_map(|option| option.strip_prefix(b"hidepid="))
+        .any(|value| value != b"0" && value != b"off")
+}
+
+/// The kernel reads `/proc` in pid order from the live process table. A
+/// process could therefore start another with a lower pid (they start again
+/// from the bottom some time) behind the reader's back and exit before its
+/// own turn, so that neither is listed. If no process started meanwhile, the
+/// list is whole.
+#[cfg(target_os = "linux")]
+fn all_pids() -> io::Result<Listing> {
     let started = crate::supervise::processes_started()?;
-    let members = session_members(sid)?;
-    Ok(Look {
-        members,
-        complete: crate::supervise::processes_started()? == started,
-    })
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        pids.extend(name.to_str().and_then(|name| name.parse::<u32>().ok()));
+    }
+    let whole = crate::supervise::processes_started()? == started;
+    Ok(Listing { pids, whole })
 }
 
 #[cfg(target_os = "linux")]
-fn session_members(sid: u32) -> io::Result<Vec<Member>> {
-    let mut members = Vec::new();
-    let mut init_seen = false;
-    for entry in std::fs::read_dir("/proc")? {
-        let name = entry?.file_name();
-        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
-            continue;
-        };
-        init_seen |= pid == 1;
-        if let Some((session, member)) = read_member(pid)?
-            && session == i64::from(sid)
-        {
-            members.push(member);
-        }
-    }
-    // Every pid namespace has a process 1. If it isn't listed, `/proc` hides
-    // other users' processes (`hidepid`), and the session may have some.
-    if !init_seen {
-        return Err(io::Error::other("/proc doesn't list every process"));
-    }
-    members.sort_by_key(|member| member.pid != sid);
-    Ok(members)
+fn look_at_process(pid: u32, sid: u32) -> io::Result<Seen> {
+    Ok(match read_member(pid) {
+        // `hidepid=1`.
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Seen::Refused,
+        Err(err) => return Err(err),
+        // -1: the kernel has let go of it, or it is in the middle of an
+        // `exec` (see `look_at_all`).
+        Ok(None | Some((-1, _))) => Seen::Vanished,
+        Ok(Some((session, member))) if session == i64::from(sid) => Seen::Member(member),
+        Ok(Some(_)) => Seen::Other,
+    })
 }
 
 /// The session and state of process `pid`, or `None` if there is none.
@@ -750,7 +872,7 @@ fn read_member(pid: u32) -> io::Result<Option<(i64, Member)>> {
 
 /// Parses `/proc/<pid>/stat`. Unlike the parser in [`crate::supervise`], it
 /// reads every process on the machine, so it takes bytes (a process name can
-/// be any) and a session of -1 (the kernel's answer for one being reaped).
+/// be any) and a session of -1 (see [`look_at_process`]).
 #[cfg(target_os = "linux")]
 fn parse_member(pid: u32, stat: &[u8]) -> io::Result<(i64, Member)> {
     fn bad() -> io::Error {
@@ -831,42 +953,54 @@ fn signal_member(sid: u32, member: &Member, signals: &[libc::c_int]) {
     }
 }
 
-/// Every process whose session is `sid`, the leader first. Exited processes
-/// have no session here, so none is `dead`.
+/// Exited processes have no session here, so no member is `dead`.
 #[cfg(target_os = "macos")]
-fn look_at_session(sid: u32) -> io::Result<Look> {
-    let mut before = macos_pids()?;
-    before.sort_unstable();
-    let members = macos_members(sid, &before)?;
-    // Each list is one moment's. Without a new pid in the second one, whoever
-    // runs then was in the first one too, and was looked at while running.
-    let complete = macos_pids()?
-        .iter()
-        .all(|pid| before.binary_search(pid).is_ok());
-    Ok(Look { members, complete })
-}
-
-#[cfg(target_os = "macos")]
-fn macos_members(sid: u32, pids: &[libc::pid_t]) -> io::Result<Vec<Member>> {
-    let mut members = Vec::new();
-    for &raw_pid in pids {
-        // 0 is the kernel, and `getsid(0)` would be about this process.
-        let Some(pid) = u32::try_from(raw_pid).ok().filter(|pid| *pid > 0) else {
-            continue;
-        };
-        if macos_session(raw_pid)? != Some(sid) {
-            continue;
+fn look_at_process(pid: u32, sid: u32) -> io::Result<Seen> {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return Ok(Seen::Other);
+    };
+    let session = match macos_session(raw_pid) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(Seen::Refused),
+        session => session?,
+    };
+    match session {
+        Some(session) if session != sid => return Ok(Seen::Other),
+        Some(_) => {
+            let start_time = match crate::supervise::macos_start_time(raw_pid) {
+                // Another user's, such as a `sudo`: a member all the same.
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Some(UNKNOWN_START),
+                start_time => start_time?,
+            };
+            if let Some(start_time) = start_time {
+                return Ok(Seen::Member(Member {
+                    pid,
+                    start_time,
+                    dead: false,
+                }));
+            }
         }
-        if let Some(start_time) = crate::supervise::macos_start_time(raw_pid)? {
-            members.push(Member {
-                pid,
-                start_time,
-                dead: false,
-            });
+        None => {
+            if crate::supervise::macos_is_past_exit(raw_pid)? {
+                return Ok(Seen::Exited);
+            }
         }
     }
-    members.sort_by_key(|member| member.pid != sid);
-    Ok(members)
+    Ok(Seen::Vanished)
+}
+
+/// The kernel makes the list in one go, under the lock that also covers
+/// starting and reaping (XNU's `proc_listpids`), so it is one moment's. But it
+/// chooses the list's size just before, and the newest come first: if many
+/// start in between, the oldest are cut off. launchd is the oldest of all.
+#[cfg(target_os = "macos")]
+fn all_pids() -> io::Result<Listing> {
+    let pids: Vec<u32> = macos_pids()?
+        .into_iter()
+        // 0 is the kernel, and `getsid(0)` would be about this process.
+        .filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0))
+        .collect();
+    let whole = pids.contains(&1);
+    Ok(Listing { pids, whole })
 }
 
 #[cfg(target_os = "macos")]
@@ -1228,7 +1362,7 @@ mod tests {
         let own = identify(std::process::id())
             .expect("identify")
             .expect("running");
-        let members = look_at_session(sid).expect("look").members;
+        let members = look_at_session(sid, None).expect("look").members;
         assert!(members.contains(&Member {
             pid: own.pid,
             start_time: own.start_time,
@@ -1272,7 +1406,7 @@ mod tests {
     fn a_reused_session_id_means_the_recorded_session_is_empty() {
         // SAFETY: `getsid(0)` only reads this process's session id.
         let sid = u32::try_from(unsafe { libc::getsid(0) }).expect("session id");
-        let Some(leader) = look_at_session(sid)
+        let Some(leader) = look_at_session(sid, None)
             .expect("look")
             .members
             .into_iter()
@@ -1295,29 +1429,230 @@ mod tests {
         );
     }
 
-    /// Seeing nobody is proof only if nothing started meanwhile.
-    #[test]
-    fn an_incomplete_look_proves_nothing() {
-        let look = |members: &[Member], complete| Look {
-            members: members.to_vec(),
-            complete,
-        };
-        let dead = Member {
-            pid: 42,
-            start_time: 1,
-            dead: true,
-        };
-        assert!(look(&[], true).proves_empty());
-        assert!(!look(&[], false).proves_empty());
-        assert!(!look(&[dead], true).proves_empty());
+    /// Runs [`look_at_all`] over scripted lists (the last one repeats), and
+    /// returns the look, the pids looked at, and how many lists it took.
+    fn scripted(
+        except: Option<u32>,
+        lists: &[&[u32]],
+        seen: impl Fn(u32) -> Seen,
+    ) -> (Look, Vec<u32>, usize) {
+        let (mut rounds, mut looked_at) = (0, Vec::new());
+        let look = look_at_all(
+            except,
+            || {
+                let list = lists[rounds.min(lists.len() - 1)];
+                rounds += 1;
+                // A list without process 1 stands for one that isn't whole.
+                Ok(Listing {
+                    pids: list.to_vec(),
+                    whole: list.contains(&1),
+                })
+            },
+            |pid| {
+                looked_at.push(pid);
+                Ok(seen(pid))
+            },
+        )
+        .expect("look");
+        (look, looked_at, rounds)
+    }
 
-        // On a real system: a quiet look succeeds sooner or later.
-        // SAFETY: `getsid(0)` only reads this process's session id.
-        let sid = u32::try_from(unsafe { libc::getsid(0) }).expect("session id");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !look_at_session(sid).expect("look").complete {
-            assert!(Instant::now() < deadline, "no look was complete");
+    fn member(pid: u32, dead: bool) -> Seen {
+        Seen::Member(Member {
+            pid,
+            start_time: 1,
+            dead,
+        })
+    }
+
+    /// A member starts another process and exits before it is looked at: the
+    /// first list has only the parent, and the look at it finds nothing.
+    #[test]
+    fn a_member_that_hides_its_child_is_found_out() {
+        for gone in [Seen::Vanished, Seen::Exited] {
+            let (look, ..) = scripted(None, &[&[1, 50], &[1, 50, 51]], |pid| match pid {
+                50 => gone,
+                51 => member(51, false),
+                _ => Seen::Other,
+            });
+            assert!(!look.proves_empty());
+            assert_eq!(look.members.len(), 1, "{gone:?}");
         }
+        // The child did the same: one round more.
+        let (look, ..) = scripted(None, &[&[1, 50], &[1, 51], &[1, 52]], |pid| match pid {
+            50 | 51 => Seen::Vanished,
+            52 => member(52, false),
+            _ => Seen::Other,
+        });
+        assert_eq!(look.members.len(), 1);
+    }
+
+    /// Processes of others that start all the time don't prevent the proof,
+    /// and nobody is looked at twice.
+    #[test]
+    fn others_starting_and_exiting_dont_prevent_the_proof() {
+        // New ones in the only list that matters, all of them identified.
+        let (look, _, rounds) = scripted(None, &[&[1, 2, 60, 61]], |_| Seen::Other);
+        assert!(look.proves_empty());
+        assert_eq!(rounds, 1);
+
+        // 60 had gone; by the second round 62 is new and is identified.
+        let (look, looked_at, rounds) =
+            scripted(None, &[&[1, 60, 61], &[1, 61, 62]], |pid| match pid {
+                60 => Seen::Vanished,
+                _ => Seen::Other,
+            });
+        assert!(look.proves_empty());
+        assert_eq!((looked_at, rounds), (vec![1, 60, 61, 62], 2));
+
+        // A zombie that stays listed takes one more round, not all of them.
+        let (look, looked_at, _) = scripted(None, &[&[1, 60]], |pid| match pid {
+            60 => Seen::Exited,
+            _ => Seen::Other,
+        });
+        assert!(look.proves_empty());
+        assert_eq!(looked_at, [1, 60]);
+    }
+
+    /// Without proof the answer is "not empty", and a process that is dead
+    /// but not reaped still counts, except for the shell itself.
+    #[test]
+    fn a_look_without_proof_or_with_a_zombie_isnt_empty() {
+        let (look, ..) = scripted(None, &[&[1, 60]], |_| Seen::Vanished);
+        assert!(look.members.is_empty() && !look.proves_empty());
+
+        let zombies = |pid| {
+            if pid == 1 {
+                Seen::Other
+            } else {
+                member(pid, true)
+            }
+        };
+        assert!(!scripted(None, &[&[1, 70]], zombies).0.proves_empty());
+        assert!(scripted(Some(70), &[&[1, 70]], zombies).0.proves_empty());
+    }
+
+    /// A list that isn't whole proves nothing, and the next one is used. A
+    /// refused answer proves nothing either, but doesn't hide the others.
+    #[test]
+    fn a_partial_list_or_a_refusal_proves_nothing() {
+        let (look, _, rounds) = scripted(None, &[&[60], &[1, 60, 61]], |pid| match pid {
+            61 => member(61, false),
+            _ => Seen::Other,
+        });
+        assert_eq!((look.members.len(), rounds), (1, 2));
+        assert!(!scripted(None, &[&[60]], |_| Seen::Other).0.proves_empty());
+
+        let refusing = |pid| match pid {
+            60 => Seen::Refused,
+            61 => member(61, false),
+            _ => Seen::Other,
+        };
+        let (look, _, rounds) = scripted(None, &[&[1, 60]], refusing);
+        assert!(!look.proves_empty());
+        assert_eq!(rounds, 1, "asking again doesn't help");
+        assert_eq!(scripted(None, &[&[1, 60, 61]], refusing).0.members.len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_that_hides_processes_is_recognised() {
+        let root = "85 1 8:32 / / rw,relatime shared:1 - ext4 /dev/sdc rw,discard\n";
+        let mount = |options: &str| {
+            format!("117 85 0:61 / /proc rw,nosuid shared:16 - proc proc {options}\n")
+        };
+        for (mountinfo, hides) in [
+            (format!("{root}{}", mount("rw")), false),
+            (mount("rw,hidepid=0"), false),
+            (mount("rw,hidepid=off"), false),
+            (mount("rw,gid=10,hidepid=1"), true),
+            (mount("rw,hidepid=2"), true),
+            (mount("rw,hidepid=invisible"), true),
+            (mount("rw,hidepid=ptraceable"), true),
+            // The last mount is the one in use.
+            (format!("{}{}", mount("rw,hidepid=2"), mount("rw")), false),
+            (format!("{}{}", mount("rw"), mount("rw,hidepid=2")), true),
+            // No `/proc`, or only one elsewhere.
+            (root.to_owned(), true),
+            (mount("rw").replace(" /proc ", " /mnt/proc "), true),
+        ] {
+            assert_eq!(hides_processes(mountinfo.as_bytes()), hides, "{mountinfo}");
+        }
+    }
+
+    /// Set for [`exec_from_a_thread`] when it runs as a process of its own.
+    #[cfg(target_os = "linux")]
+    const EXEC_FROM_A_THREAD: &str = "ATRIUM_TEST_EXEC_FROM_A_THREAD";
+
+    /// Not a test: the process that the next one starts. A thread that isn't
+    /// the first one replaces the process with a new copy of it, forever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_from_a_thread() {
+        if std::env::var_os(EXEC_FROM_A_THREAD).is_none() {
+            return;
+        }
+        let failed = std::thread::spawn(|| {
+            Command::new(std::env::current_exe().expect("test program"))
+                .args(["--exact", "pty::tests::exec_from_a_thread"])
+                .exec()
+        });
+        panic!("exec: {:?}", failed.join());
+    }
+
+    /// While a thread other than the first calls `exec`, Linux reports no
+    /// session for the living process. It must not count as gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_member_in_the_middle_of_an_exec_isnt_missed() {
+        let mut command = Command::new(std::env::current_exe().expect("test program"));
+        command
+            .args(["--exact", "pty::tests::exec_from_a_thread"])
+            .env(EXEC_FROM_A_THREAD, "1")
+            .stdout(std::process::Stdio::null());
+        // SAFETY: `setsid` is async-signal-safe and touches no memory.
+        unsafe {
+            command.pre_exec(|| check(libc::setsid()).map(drop));
+        }
+        let mut child = command.spawn().expect("spawn");
+        let sid = child.id();
+        let (mut without_session, mut proofs) = (0, 0);
+        let end = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < end {
+            for _ in 0..200 {
+                without_session += u32::from(matches!(read_member(sid), Ok(Some((-1, _)))));
+            }
+            proofs += u32::from(look_at_session(sid, None).expect("look").proves_empty());
+        }
+        let running = child.try_wait().expect("try_wait").is_none();
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        println!("seen without a session: {without_session} times");
+        assert!(running, "the process ended early");
+        assert_eq!(proofs, 0, "a living session counted as empty");
+    }
+
+    /// On the real system, with others starting processes all the time, as in
+    /// a build: every look at a session that nobody is in is proof.
+    #[test]
+    fn a_real_look_is_proof_while_processes_start_and_exit() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let incomplete = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = Command::new("true").status();
+                    }
+                });
+            }
+            // Beyond any pid, so nobody's session.
+            let looks = (0..200).map(|_| look_at_session(i32::MAX as u32, None));
+            let incomplete = looks.filter(|look| !look.as_ref().is_ok_and(Look::proves_empty));
+            let incomplete = incomplete.count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            incomplete
+        });
+        assert_eq!(incomplete, 0, "of 200 looks");
     }
 
     #[test]

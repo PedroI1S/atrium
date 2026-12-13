@@ -1218,7 +1218,18 @@ pub(crate) fn identify_shell(
 /// For [`crate::pty`]: how the shell, an unreaped child of this process,
 /// exited, or `None` while it runs. Doesn't reap it.
 pub(crate) fn shell_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
-    peek_exit(pid)
+    Ok(peek_exit(pid)?.map(as_wait_reports))
+}
+
+/// The exit as `wait` reports it, and so the same before and after reaping.
+/// macOS gives `waitid` more bits: 24 of the exit code, and on top of either
+/// value 8 that are gone at the next look (`p_xhighbits` in XNU's
+/// `waitid_nocancel`).
+fn as_wait_reports(exit: LeaderExit) -> LeaderExit {
+    LeaderExit {
+        exit_code: exit.exit_code.map(|code| code & 0xff),
+        signal: exit.signal.map(|signal| signal & 0x7f),
+    }
 }
 
 /// For [`crate::pty`]: a number that changes whenever a process starts.
@@ -1234,6 +1245,45 @@ pub(crate) fn macos_start_time(raw_pid: i32) -> io::Result<Option<u64>> {
     Ok(proc_bsd_info(raw_pid)?
         .filter(|info| info.pbi_status != MACOS_SZOMB)
         .map(|info| bsd_start_time(&info)))
+}
+
+/// For [`crate::pty`]: whether the process is there but can't start another
+/// any more: a zombie, or one that is being torn down.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_is_past_exit(raw_pid: i32) -> io::Result<bool> {
+    /// `PROC_FLAG_INEXIT` (`sys/proc_info.h`), which libc doesn't define.
+    const PROC_FLAG_INEXIT: u32 = 4;
+    // The short form also answers about other users' processes, and a
+    // non-zero argument makes it look among zombies. `proc_bsd_info` does
+    // neither.
+    const INCLUDE_ZOMBIES: u64 = 1;
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>();
+    // SAFETY: `proc_bsdshortinfo` holds only integers and an array of them,
+    // so zero is a valid value, and `proc_pidinfo` writes at most `size`
+    // bytes to it.
+    let (written, info) = unsafe {
+        let mut info: libc::proc_bsdshortinfo = std::mem::zeroed();
+        let written = libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            INCLUDE_ZOMBIES,
+            (&raw mut info).cast::<libc::c_void>(),
+            size as libc::c_int,
+        );
+        (written, info)
+    };
+    if written <= 0 {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(err)
+        };
+    }
+    if (written as usize) < size {
+        return Err(io::Error::other("short proc_bsdshortinfo response"));
+    }
+    Ok(info.pbsi_status == MACOS_SZOMB || info.pbsi_flags & PROC_FLAG_INEXIT != 0)
 }
 
 /// A `processes` row (S13). Persisted.

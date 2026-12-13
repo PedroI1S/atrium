@@ -617,6 +617,39 @@ async fn s10_non_reading_shell_doesnt_block_output() {
     assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
 }
 
+/// S10: a close is verified while other processes start and exit all the time.
+/// That is Atrium's normal use (builds in other worktrees), and a false
+/// `Unverified` would block the worktree.
+#[tokio::test]
+async fn s10_close_is_verified_during_a_build() {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stop = std::sync::Arc::new(stop);
+    let builders: Vec<_> = (0..8)
+        .map(|_| {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = Command::new("true").status();
+                }
+            })
+        })
+        .collect();
+    let mut cleanups = Vec::new();
+    for _ in 0..10 {
+        let mut terminal = Terminal::open(spec(
+            "/bin/sh",
+            &["-c", "trap '' HUP; sleep 600 & echo READY:; wait"],
+        ));
+        terminal.read_line_after("READY:").await;
+        cleanups.push(terminal.pty.close(Duration::from_millis(20)).await);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for builder in builders {
+        builder.join().expect("builder");
+    }
+    assert_eq!(cleanups, [Cleanup::Verified; 10]);
+}
+
 /// S10: a shell stuck on output that nobody reads, or with input stuck, is
 /// still closed.
 #[tokio::test]
