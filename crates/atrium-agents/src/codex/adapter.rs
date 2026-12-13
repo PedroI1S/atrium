@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atrium_host::supervise::{self, ProcessIdentity, SupervisedChild};
 use atrium_protocol::agent::{
@@ -860,7 +860,6 @@ async fn start_session(
         cli_version: initial_version,
         descriptor: initial_descriptor.clone(),
         norm: CodexNormalizer::new(),
-        start: Instant::now(),
         seq: 0,
         pending: VecDeque::new(),
         closing_tail: VecDeque::new(),
@@ -1039,7 +1038,6 @@ struct Driver {
     cli_version: Option<String>,
     descriptor: EnforcementDescriptor,
     norm: CodexNormalizer,
-    start: Instant,
     seq: u64,
     pending: VecDeque<AgentEventEnvelope>,
     closing_tail: VecDeque<AgentEventEnvelope>,
@@ -1120,7 +1118,7 @@ impl Driver {
     }
 
     fn emit_saturation_error(&mut self, message: String) {
-        let at_ms = self.start.elapsed().as_millis() as u64;
+        let at_ms = unix_now_ms();
         let ev = AgentEvent::Error {
             message,
             fatal: false,
@@ -1176,7 +1174,7 @@ impl Driver {
     }
 
     fn enqueue_events(&mut self, events: Vec<AgentEvent>) {
-        let at_ms = self.start.elapsed().as_millis() as u64;
+        let at_ms = unix_now_ms();
         let mut overflow_requests: Vec<(String, bool)> = Vec::new();
         for ev in events {
             if !self.is_pending_saturated() {
@@ -1548,7 +1546,7 @@ impl Driver {
                 && self.closing_tail.is_empty()
                 && let Some(err) = self.take_dropped_error()
             {
-                let at_ms = self.start.elapsed().as_millis() as u64;
+                let at_ms = unix_now_ms();
                 self.pending.push_back(AgentEventEnvelope {
                     incarnation: 0,
                     seq: self.seq,
@@ -1585,7 +1583,7 @@ impl Driver {
             }
         }
         if let Some(err) = self.take_dropped_error() {
-            let at_ms = self.start.elapsed().as_millis() as u64;
+            let at_ms = unix_now_ms();
             let env = AgentEventEnvelope {
                 incarnation: 0,
                 seq: self.seq,
@@ -2611,6 +2609,13 @@ fn is_closing_event(ev: &AgentEvent) -> bool {
             | AgentEvent::TurnCompleted { .. }
             | AgentEvent::SessionEnded { .. }
     )
+}
+
+/// `AgentEventEnvelope::at_ms`: Unix time, not time since the session started.
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn earliest_deadline(a: Option<TokioInstant>, b: Option<TokioInstant>) -> Option<TokioInstant> {

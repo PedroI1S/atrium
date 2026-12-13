@@ -342,6 +342,55 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Found by the M1 live run (2026-12-13): envelopes carried the time since the
+/// session started, so Codex chats sorted and exported as if from 1970.
+#[tokio::test]
+async fn events_carry_unix_time() {
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let dir = scratch("unix-time");
+    let before = now_ms();
+    let mut session = CodexAdapter::with_options(opts(&dir))
+        .start(config(&dir, "stuck", allow()), Transport::Local)
+        .await
+        .unwrap();
+    session.commands.send(say("hang")).await.unwrap();
+    let mut seen = Vec::new();
+    let mut asked_to_end = false;
+    loop {
+        let env = tokio::time::timeout(Duration::from_secs(15), session.events.recv())
+            .await
+            .expect("an event in time")
+            .expect("the session ends with SessionEnded");
+        let last = ended(&env.event);
+        if matches!(env.event, AgentEvent::TurnStarted { .. }) && !asked_to_end {
+            asked_to_end = true;
+            session
+                .commands
+                .send(SessionCommand::Shutdown)
+                .await
+                .unwrap();
+        }
+        seen.push((env.at_ms, env.event));
+        if last {
+            break;
+        }
+    }
+    let after = now_ms();
+    assert!(asked_to_end, "a turn started");
+    for (at_ms, event) in &seen {
+        assert!(
+            (before..=after).contains(at_ms),
+            "{at_ms} outside {before}..={after}: {event:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn an_interrupt_the_child_ignores_ends_the_session() {
     let dir = scratch("stuck");
