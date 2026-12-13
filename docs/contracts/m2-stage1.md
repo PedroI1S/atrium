@@ -446,7 +446,7 @@ pub trait WorkspaceStore: Send + Sync {
 
 **Schema.** `0002_workspaces.sql`, a new migration (never an edit to `0001`):
 - one table per record above: `workspaces`, `roots`, `worktrees`, `check_runs` (`seq INTEGER PRIMARY KEY AUTOINCREMENT`, `run_id UNIQUE`), `check_results`, `git_ops`, `terminals`, `processes` and `blocks`;
-- two new columns on `threads`: `worktree_id` and `checks_failed_run`; `worktrees.verdict_seq INTEGER NOT NULL DEFAULT 0`;
+- three new columns on `threads`: `worktree_id`, `checks_failed_run` and `reply_since_ms` (CR-34); `worktrees.verdict_seq INTEGER NOT NULL DEFAULT 0`;
 - unique live paths for `roots` and `worktrees`.
 
 The exact DDL is in the file at freeze. Check logs are files under `data_dir/checks/<run_id>/<position>.log` (S15). **Transient, never stored:**

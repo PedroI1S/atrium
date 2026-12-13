@@ -270,12 +270,17 @@ async fn assert_recorded_processes_count(store_path: &std::path::Path, expected:
             version: 1,
             sql: "",
         },
+        // The real 0002 has its place; the fake one is 3 (M2S1-05).
         Migration {
             version: 2,
+            sql: include_str!("../../atrium-core/schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "CREATE TEMP TABLE _check_proc (x INTEGER CHECK (x = 0)); \
                   INSERT INTO _check_proc VALUES ((SELECT COUNT(*) FROM sessions WHERE process IS NOT NULL)); \
-                  CREATE TEMP TRIGGER keep_v1 AFTER INSERT ON main.schema_migrations \
-                  BEGIN DELETE FROM schema_migrations WHERE version > 1; END;",
+                  CREATE TEMP TRIGGER keep_v2 AFTER INSERT ON main.schema_migrations \
+                  BEGIN DELETE FROM schema_migrations WHERE version > 2; END;",
         },
     ];
     const CHECK_ONE: &[Migration] = &[
@@ -285,10 +290,14 @@ async fn assert_recorded_processes_count(store_path: &std::path::Path, expected:
         },
         Migration {
             version: 2,
+            sql: include_str!("../../atrium-core/schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "CREATE TEMP TABLE _check_proc (x INTEGER CHECK (x = 1)); \
                   INSERT INTO _check_proc VALUES ((SELECT COUNT(*) FROM sessions WHERE process IS NOT NULL)); \
-                  CREATE TEMP TRIGGER keep_v1 AFTER INSERT ON main.schema_migrations \
-                  BEGIN DELETE FROM schema_migrations WHERE version > 1; END;",
+                  CREATE TEMP TRIGGER keep_v2 AFTER INSERT ON main.schema_migrations \
+                  BEGIN DELETE FROM schema_migrations WHERE version > 2; END;",
         },
     ];
     let migrations = match expected {
@@ -537,10 +546,14 @@ async fn failed_recovery_closure_retries_and_clears_process_record() {
         },
         Migration {
             version: 2,
+            sql: include_str!("../../atrium-core/schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "CREATE TRIGGER fail_recovery_append BEFORE INSERT ON events \
                   BEGIN SELECT RAISE(ABORT, 'simulated recovery append failure'); END; \
-                  CREATE TEMP TRIGGER keep_v1 AFTER INSERT ON main.schema_migrations \
-                  BEGIN DELETE FROM schema_migrations WHERE version > 1; END;",
+                  CREATE TEMP TRIGGER keep_v2 AFTER INSERT ON main.schema_migrations \
+                  BEGIN DELETE FROM schema_migrations WHERE version > 2; END;",
         },
     ];
     let temp = SqliteStore::open_with(&paths.store, StoreOptions::default(), FAIL_APPEND_SQL)
@@ -579,9 +592,13 @@ async fn failed_recovery_closure_retries_and_clears_process_record() {
         },
         Migration {
             version: 2,
+            sql: include_str!("../../atrium-core/schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "DROP TRIGGER fail_recovery_append; \
-                  CREATE TEMP TRIGGER keep_v1 AFTER INSERT ON main.schema_migrations \
-                  BEGIN DELETE FROM schema_migrations WHERE version > 1; END;",
+                  CREATE TEMP TRIGGER keep_v2 AFTER INSERT ON main.schema_migrations \
+                  BEGIN DELETE FROM schema_migrations WHERE version > 2; END;",
         },
     ];
     let temp = SqliteStore::open_with(&rig.paths.store, StoreOptions::default(), DROP_TRIGGER_SQL)

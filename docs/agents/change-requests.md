@@ -327,3 +327,9 @@ S14 requires a test that builds "the largest legal instance of every new respons
 **Proposal (smallest change):** give the two free-text error fields in check results their own cap, `MAX_CHECK_ERROR_BYTES` = 256 (as `ConfigError.message` has `MAX_CONFIG_ERROR_BYTES`): `CheckStatus::Error.message` and `RunOutcome::Error.message`. The largest list is then about 3.9 MB. Alternatives: cap `CheckRunList` by serialized bytes (like `DiffSummary`), adding an `omitted` count; or lower the list's run count.
 
 **Affected:** `atrium-protocol` (`limits.rs`, a doc line in `checks.rs`), S14's size-limit list, the daemon's cutting of those messages (M2S1-07a).
+
+## CR-34 — M2S1-05-store — 2026-12-13 — `threads.reply_since_ms`
+
+**Accepted by the orchestrator (D-250).** While a failed-checks flag outranks an unread reply, `attention_since_ms` shows the flag's time and the reply's own start is lost; when the flag clears the reply came back with a reconstructed time (review round 1, finding 3). Added `reply_since_ms INTEGER` (nullable) to `threads` in `schema/0002_workspaces.sql`: set when an unread reply begins (including while a flag is set), kept while it stays unread, cleared by MarkRead, and used as `attention_since_ms` whenever the reply is the shown reason.
+
+**Affected:** `schema/0002_workspaces.sql`, contract §3.6's list of new `threads` columns, `store/writer.rs`.

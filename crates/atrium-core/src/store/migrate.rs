@@ -12,10 +12,17 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("../../schema/0001_init.sql"),
-}];
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../../schema/0001_init.sql"),
+    },
+    // M2 stage 1 (M2S1-05): workspaces, worktrees, runs, terminals, processes, blocks.
+    Migration {
+        version: 2,
+        sql: include_str!("../../schema/0002_workspaces.sql"),
+    },
+];
 
 fn current_version(conn: &Connection) -> Result<u32, rusqlite::Error> {
     let has: bool = conn.query_row(

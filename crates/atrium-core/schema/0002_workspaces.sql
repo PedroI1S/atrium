@@ -10,6 +10,9 @@
 -- worktree record, and pruning clears `checks_failed_run`.
 ALTER TABLE threads ADD COLUMN worktree_id TEXT;
 ALTER TABLE threads ADD COLUMN checks_failed_run TEXT;
+-- When the current unread reply began (CR-34): kept while it stays unread,
+-- cleared on MarkRead, so a checks flag that outranks the reply never loses it.
+ALTER TABLE threads ADD COLUMN reply_since_ms INTEGER;
 CREATE INDEX threads_by_worktree ON threads (worktree_id) WHERE worktree_id IS NOT NULL;
 
 CREATE TABLE workspaces (
