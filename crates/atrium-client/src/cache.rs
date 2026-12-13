@@ -541,6 +541,7 @@ pub(crate) mod tests {
                 deltas: 0,
                 sha256: String::new(),
             },
+            elapsed_ms: None,
         }
     }
 

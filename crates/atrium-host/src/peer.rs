@@ -56,6 +56,9 @@ pub enum PeerError {
     NotApp(String),
     #[error("peer couldn't be inspected: {0}")]
     Inspect(String),
+    /// [`verify_daemon_peer`] on macOS until M2S1-18 (contract S16).
+    #[error("this system can't verify the daemon yet")]
+    Unsupported,
 }
 
 /// Verifies the peer of a connected unix socket against `expected`. Any

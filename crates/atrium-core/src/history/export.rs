@@ -328,6 +328,7 @@ impl Fold {
                 message_id,
                 kind,
                 body,
+                elapsed_ms,
             } => {
                 let (first_id, text, deltas) = match self.message(incarnation, &message_id) {
                     Some(at) => {
@@ -341,6 +342,7 @@ impl Fold {
                         message_id,
                         kind,
                         body: MessageBody::Inline { text },
+                        elapsed_ms,
                     }))),
                     Err(reason) => emit(Folded::Damaged(DamagedMessage {
                         head,

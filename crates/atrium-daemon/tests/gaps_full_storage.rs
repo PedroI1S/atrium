@@ -110,6 +110,7 @@ async fn full_storage_closes_open_message_from_store_not_refused_batch() {
                 deltas: 1,
                 sha256: sha256_hex("hello"),
             },
+            elapsed_ms: None
         }
     );
     assert_eq!(

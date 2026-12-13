@@ -1076,8 +1076,7 @@ The views:
 2. **Codex:** send `summary: "auto"` with `turn/start`, unless the user's Codex configuration sets a summary itself.
 3. set `elapsed_ms` from the block's start and end in both normalizers, including blocks with no text and blocks a stop cuts short;
 4. show a "Thinking" section with the time, closed by default. It expands only when there is text, works from the keyboard, and renders the text through the same sanitized markdown path as replies;
-5. record live fixtures for both agents, each with and without text, scrubbed as M1's are;
-6. keep reasoning out of `unread`, notifications and the reply shown on a thread card.
+5. record live fixtures for both agents, each with and without text, scrubbed as M1's are.
 
 **M2S1-18** must implement S16's macOS steps 1–6, pass the Test's macOS rows on a Mac, and remove the `Unsupported` path and its Security page text.
 

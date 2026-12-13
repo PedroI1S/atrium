@@ -126,6 +126,12 @@ pub enum AgentEvent {
         message_id: String,
         kind: MessageKind,
         body: MessageBody,
+        /// How long the block took, from its start to its end as the adapter
+        /// saw it. Only for [`MessageKind::Reasoning`] (CR-27). A reasoning
+        /// block whose text the provider doesn't expose is one completion with
+        /// an empty `Inline` body and this set, with no delta before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
     },
     ToolCallStarted {
         call_id: String,

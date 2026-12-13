@@ -158,6 +158,7 @@ fn completed(id: &str, kind: MessageKind, text: &str, deltas: u64) -> AgentEvent
             deltas,
             sha256: sha_hex(text),
         },
+        elapsed_ms: None,
     }
 }
 
@@ -1387,6 +1388,7 @@ async fn user_messages_never_set_unread() {
                         body: MessageBody::Inline {
                             text: "inline".into(),
                         },
+                        elapsed_ms: None,
                     },
                 ),
             ],
@@ -1614,6 +1616,7 @@ async fn three_million_token_stream_appends_and_closes() {
                             deltas: m.deltas,
                             sha256: m.sha256.clone(),
                         },
+                        elapsed_ms: None,
                     },
                 ),
                 env(

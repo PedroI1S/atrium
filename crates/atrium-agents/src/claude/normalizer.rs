@@ -1530,6 +1530,7 @@ fn streamed_completion(m: OpenMsg) -> AgentEvent {
             deltas: m.deltas,
             sha256: sha256_hex(&m.text),
         },
+        elapsed_ms: None,
     }
 }
 
@@ -1541,6 +1542,7 @@ fn whole_message(id: String, kind: MessageKind, text: String) -> Vec<AgentEvent>
             message_id: id,
             kind,
             body: MessageBody::Inline { text },
+            elapsed_ms: None,
         }];
     }
     let mut events = Vec::new();
@@ -1564,6 +1566,7 @@ fn whole_message(id: String, kind: MessageKind, text: String) -> Vec<AgentEvent>
             deltas,
             sha256: sha256_hex(&text),
         },
+        elapsed_ms: None,
     });
     events
 }

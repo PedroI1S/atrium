@@ -506,6 +506,7 @@ impl Inner {
                     deltas: message.deltas,
                     sha256: message.sha256,
                 },
+                elapsed_ms: None,
             });
         }
         for call_id in open.tool_calls {
