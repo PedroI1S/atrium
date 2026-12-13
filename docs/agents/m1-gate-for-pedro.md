@@ -47,8 +47,20 @@ pnpm --dir app build
 /usr/bin/lockf -k /tmp/atrium-gui-measure.lock python3 app/scripts/chat_check.py
 /usr/bin/lockf -k /tmp/atrium-gui-measure.lock python3 app/scripts/startup_bench.py
 /usr/bin/lockf -k /tmp/atrium-gui-measure.lock python3 app/scripts/stream_bench.py --runs 3
-cargo run --profile perf -p atrium-daemon --example perf
+cargo build --profile perf -p atrium-daemon --bin atriumd --example perf && target/perf/examples/perf
 ```
+
+**Resultados no Mac do Pedro (2026-12-13), com as correções de teste da M1-65** (revisões: `reviews/M1-65-macos-gate-tests-round1.md` e `-round2.md`, aprovada):
+
+| Rodada | Resultado |
+|---|---|
+| doctor, fmt, clippy, protocolo | ✅ |
+| `cargo test --workspace` | ✅ 1556 passaram, 0 falharam, 202 ignorados (201 do M2S1 e 1 do M1-13) |
+| typecheck, vitest, build | ✅ 384 vitest |
+| benchmark `perf` do daemon | ✅ reconexão p95 6,25 ms (limite 100 ms); RSS ocioso mediana 20,9 MiB (limite 50 MB) |
+| `m1_demo`, `live_check`, `chat_check`, `startup_bench`, `stream_bench` | pendente |
+
+O `perf` precisa do `atriumd` do mesmo código: o comando antigo não o compilava e podia usar um binário velho.
 
 No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem falhas. Os testes com `#[ignore = "M2S1-xx"]` são do contrato do M2 e ficam ignorados.
 
@@ -66,6 +78,8 @@ No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem 
 **Limpeza:** remova as fontes dos spikes do M0 previstas para remoção e mantenha a evidência do spike do M2S1.
 
 ## 3. Decisões para confirmar
+
+> ✅ **Todas confirmadas pelo Pedro em 2026-12-13 (D-240).** Ele aceita "perguntar por enquanto"; uma lista de comandos aprovados automaticamente vem depois.
 
 A tabela vai da D-218 à D-239. As decisões D-218 a D-225 são do rodrigo. A partir da D-226, o orquestrador decidiu por ele (D-226), sempre registrando o motivo. Todas mudam padrões de segurança, então são suas para confirmar ou derrubar. O texto completo está em `docs/agents/decisions.md`.
 
