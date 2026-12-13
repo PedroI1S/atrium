@@ -20,7 +20,8 @@ Branch `agent/sonnet/M2S1-05-store`. Model: Claude Sonnet 5.5.
 | Req 2 | `req2_workspace_and_root_round_trip`, `req2_worktree_records_round_trip`, `req2_runs_and_results_round_trip`, `req2_git_ops_terminals_processes_and_blocks_round_trip`, `req2_thread_worktree_and_checks_failed_columns` |
 | Req 3 | `req3_closing_writes_while_read_only` |
 | S12 | `s12_slow_early_failure_after_later_pass_sets_nothing`, `s12_late_result_for_old_turn_sets_nothing`, `s12_non_verdicts_neither_set_nor_clear`, `s12_restart_and_pruning_keep_the_watermark`, `s12_pruning_the_referenced_run_clears`, `s12_flag_sets_and_clears_attention_fields` (both fields on set, replace, TurnStarted, MarkRead, verdict clear, non-verdict, pruning, root and worktree removal, with reopens), `s12_approval_outranks_the_flag_and_names_are_cut` (TurnStarted and MarkRead flag clearing are also in the thread-columns test) |
-| S13 | `s13_retire_unverified_adds_blocks_and_deletes_row` (includes more than `BLOCKS_STOP_ALL` blocks, ack leaves others, restart doesn't bring a retired row back), `s13_remove_root_refused_while_active_or_blocked`, `s13_remove_root_with_finished_history_only` |
+| S13 | `s13_retire_unverified_adds_blocks_and_deletes_row` (includes more than `BLOCKS_STOP_ALL` blocks, ack leaves others, restart doesn't bring a retired row back), `s13_remove_root_refused_while_active_or_blocked`, `s13_remove_root_with_finished_history_only`, `s13_removal_refused_while_a_session_is_live` |
+| Review round 1 | `s12_store_reason_matches_the_inbox_reason`, `s12_reply_time_survives_the_flag` |
 | S15 | `s15_only_finished_runs_are_pruned_rows_first` |
 | §3.6 | `git_ops_and_terminals_are_pruned_past_their_caps`, `worktree_paths_are_unique` |
 
