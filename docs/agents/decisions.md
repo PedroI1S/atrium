@@ -1716,3 +1716,13 @@ The new findings are the same class as before: a tool or subcommand whose file e
   - In the Claude Code adapter the 5 s stop grace period keeps running while reading is paused by a full event buffer, so Stop can end the session (resumable, nothing lost). The Codex adapter pauses it (M1-66).
 - **Deferred before M1 closed:** M3 (D-229), M4 to M8 and m12 to the M2S1 gate (D-200).
 - **M2 isn't started.** Its stage 1 freeze needs S1, S2 and S16 (D-013, D-222) and an explicit go from the driver.
+
+## D-245 — 2026-12-13 — rodrigo: S1, S2 and S16 adopted; M2 stage 1 freezes without the macOS demo; go for the first wave
+**Decided by rodrigo (driver)** in four answers to the orchestrator's questions, each time the recommended option.
+- **Authority:** S1, S2 and S16 are security defaults, which D-013 and `HANDOFF.md` reserve for Pedro. rodrigo was told they were waiting for Pedro and answered: "pode me perguntar o que o pedro precisaria confirmar, eu tenho autonomia para tomar essas decisões". **Pedro has not confirmed this in the repo.** D-013 itself is unchanged. The next session log puts these items first, so Pedro can object before the stage gate.
+- **S1, presets:** the contract's table as written. Normal is the default. It does not settle Pedro's complaint about the ask rate; that is the auto-approve list (D-240), still not started.
+- **S2, checks:** as written. Only the main checkout's `atrium.toml`, trusted by the hash of its exact bytes. Automatic checks are off by default, per workspace.
+- **S16, daemon identity:** stays in stage 1.
+- **S16's macOS demonstration no longer blocks the freeze.** Only the macOS half of S16 waits for it, as a separate task (M2S1-18). Until that task merges, the app on macOS checks its daemon no more than M1 does, on `dev` only. The stage gate and the macOS stable install need M2S1-18 merged.
+- **Go:** once Astra approves the amendment and the contract code, the orchestrator freezes the contract and dispatches the first wave: M2S1-02, 03, 04, 05, 08 and 13a.
+- **D-243 (thinking):** enters the contract through CR-27, as task M2S1-17.

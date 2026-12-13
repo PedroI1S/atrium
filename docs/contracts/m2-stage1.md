@@ -1,6 +1,6 @@
 # M2 stage 1 contracts (move-in)
 
-Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221). Amended at contract-code review round 1 (`docs/agents/reviews/M2S1-contract-code-round1.md`): workspace policy scopes and `PolicyInput` fields frozen with fail-closed handling, `ConfigFile`/`StreamOpened`/update payload names and four limits recorded, `protocol.ts` regenerated at freeze, stub ownership for UI, installer and bridge tests (§2, §3.4, §3.7, §5, §8).
+Status: **draft 8, not frozen.** Draft 7 was approved by rodrigo on 2026-12-08 (D-222); draft 8 applies D-245 and CR-27 (Appendix B) and waits for Astra's review. Written by an Opus 5.5 orchestrator subagent under rodrigo's go (D-221). Amended at contract-code review round 1 (`docs/agents/reviews/M2S1-contract-code-round1.md`): workspace policy scopes and `PolicyInput` fields frozen with fail-closed handling, `ConfigFile`/`StreamOpened`/update payload names and four limits recorded, `protocol.ts` regenerated at freeze, stub ownership for UI, installer and bridge tests (§2, §3.4, §3.7, §5, §8).
 - **Reviews:** Astra reviewed drafts 1 to 7 (`reviews/M2-stage1-contract-round{1,…,7}.md`): rework four times (25, 25, 14 and 5 findings), approve with fixes twice (1 finding each), then **approve, no findings** (round 7).
 - **Method (since draft 3).** The contract freezes only four things:
   - (a) interfaces that cross task boundaries;
@@ -10,7 +10,7 @@ Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written
 
   Behaviour inside one task's paths is no longer described in prose. It is a numbered acceptance requirement in that task (§8). Conveniences that the move-in doesn't need were cut further.
 - Appendix A maps the round 6 finding to its resolution (earlier maps: drafts 3–6, `b114e02`, `4479cb2`, `3e8bc23`, `1d267d2`).
-- **Before the freeze (§8):** Pedro confirms each item marked **[D-013]** (S1, S2, S16) before the task that implements it starts; Pedro demonstrates S16's macOS mechanism; Astra reviews the generated contract code. M2S1-01 may start now (approved). After the freeze, changes go through `change-requests.md`.
+- **Before the freeze (§8):** Astra approves draft 8 and the contract code. The items marked **[D-013]** (S1, S2, S16) were adopted by rodrigo (D-245); Pedro has not confirmed them yet. S16's macOS demonstration gates M2S1-18, not the freeze. After the freeze, changes go through `change-requests.md`.
 
 **Builds on:** D-011, D-012/D-044, D-045, D-046, D-120, D-123/D-211, D-195, D-200/D-202, D-218 to D-220, rev 4 (`m1-policy-rev4.md`) and M1's process supervision (`atrium_host::supervise`, `m1.md` §10). **(proposal)** marks a choice PLAN doesn't make.
 
@@ -23,6 +23,7 @@ Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written
 4. A changes view and a terminal.
 5. Commit of selected files, push of the current branch, an optional `gh` PR, and a local merge into the main checkout.
 6. M1's inbox, approvals and rules for all of the above.
+7. The models' thinking in the transcript (D-243, CR-27).
 
 **Not in stage 1:**
 - **Stage 2 (D-195):**
@@ -77,6 +78,8 @@ Status: **draft 7, approved by rodrigo 2026-12-08 (D-222); not frozen.** Written
 | `app/scripts/{startup_bench,linuxmem,stream_bench}.py` (workspace load), new `app/scripts/{terminal_bench,diff_bench,worktree_bench,checks_bench}.py` and their `test_*.py`, `app/scripts/test_m2s1_perf_rows.py`, `app/src/{stream-bench,m2s1-bench}.ts`, `crates/atrium-daemon/examples/{perf,m2s1_perf}.rs`, `docs/spikes/M2S1-perf.md` | M2S1-14 |
 | `atrium.toml`, `scripts/install-stable`, `app/scripts/{m2s1_demo,test_m2s1_demo,test_install_stable}.py`, `app/src/m2s1-demo.ts`, `docs/demos/M2S1-demo.md` | M2S1-15 |
 | paths named in M2S1-01's accepted report (assigned by the orchestrator before "go"; a contract change there is a CR) | M2S1-16 |
+| `crates/atrium-agents/**` (except paths assigned to M2S1-16, which starts after this task merges), `app/src/chat/transcript.ts`, `app/src/ui/Transcript.tsx` and their tests, `fixtures/agents/**` additions | M2S1-17 |
+| `crates/atrium-host/src/peer.rs`: the macOS body of `verify_daemon_peer`, the macOS half of `crates/atrium-host/tests/m2s1_daemon_peer.rs`, the macOS switch in `app/src-tauri/src/upgrade.rs` (S16) | M2S1-18, after M2S1-09 merges |
 | `spikes/m2s1-orchestrator/**`, `docs/spikes/M2S1-01-orchestrator.md` | M2S1-01 |
 
 (*) **`protocol.ts` at freeze** (D-222, contract code review round 1, finding 9): the contract code regenerates `bindings/protocol.ts` from the frozen declarations, so `scripts/check-protocol-ts` passes from the freeze on. M2S1-13a keeps the file afterwards: the comprehensive exports (types no command or message names yet, such as `ConfigFile` and `StreamOpened`) and the serde-shape tests.
@@ -220,6 +223,10 @@ pub enum StreamEnd { Detached, TerminalExited, OutputEnded, Lagged, Error { mess
   - `ThreadSummary.checks_failed: Option<CheckRunId>` (S12). The existing `attention_detail` carries "Checks failed: <names>".
   - `ThreadState` and `Signal` don't change.
 - **`policy.rs`:** `RuleScope::Workspace { workspace_id }` and `RememberScope::Workspace`. Precedence: thread, then workspace or Home, then global. Home threads are offered Home, workspace threads Workspace; any other pairing is `Invalid`. Until M2S1-06, a Workspace rule never matches, and the daemon refuses to create one or to remember with `RememberScope::Workspace` (fail closed).
+- **`agent.rs`** (CR-27): `AgentEvent::MessageCompleted` gains `#[serde(default, skip_serializing_if = "Option::is_none")] elapsed_ms: Option<u64>`.
+  - It is the time from the block's start to its end as the adapter saw it, and is set only for `MessageKind::Reasoning`.
+  - A reasoning block whose text the provider doesn't expose is one `MessageCompleted` with `Inline { text: "" }` and `elapsed_ms` set, with no delta before it. A reasoning message with neither text nor time is never emitted.
+  - The store, the client cache and the JSONL export keep the field. Events stored before this change read back as `None`.
 - **`wire.rs`:** `PROTOCOL_VERSION = 3`.
   - `StartThread` gains `#[serde(default)] location: LocationRequest`.
   - `Hello` gains `#[serde(default)] replace: Option<StopMode>` (`StopMode { WhenIdle, Now }`, S16). From protocol 3 on, `Hello`'s `protocol_version`, `role` and `replace` and all of `Incompatible` keep their shape in every later version.
@@ -777,7 +784,9 @@ A cancel, a timeout, or a kill after the spawn gives `Unknown`, and nothing retr
     5. the main executable mapping is the lowest-addressed file-backed executable region found by walking `PROC_PIDREGIONPATHINFO` from address 0. Its `vip_path` must equal the path, and its `vst_dev`/`vst_ino` must equal the **same descriptor's** device and inode. A missing region, or one with other metadata, is refused;
     6. `PROC_PIDUNIQIDENTIFIERINFO` again must give the same `p_uniqueid` and `p_idversion`, so an exit, a pid reuse or an `exec` between steps 2 and 6 is refused.
 
-    The steps that take a bare pid (2, 5, 6) are bracketed by 2 and 6, so they are tied to the audit token's process generation. Why not a simpler `SecCode` comparison: Security's static-code APIs take a path, not a descriptor, so they can't bind the owner and mode check to the file that was hashed. **Demonstrated on macOS before the freeze (§8).**
+    Until M2S1-18 merges, macOS has no verification: `verify_daemon_peer` returns `Unsupported` there, and the app connects as M1 does. This holds on `dev` only; the Security page says the check isn't active on macOS, and `install-stable` refuses to run there (S17).
+
+    The steps that take a bare pid (2, 5, 6) are bracketed by 2 and 6, so they are tied to the audit token's process generation. Why not a simpler `SecCode` comparison: Security's static-code APIs take a path, not a descriptor, so they can't bind the owner and mode check to the file that was hashed. **Demonstrated on macOS before M2S1-18 starts (§8).**
 - a replaced binary: Linux's ` (deleted)` suffix is accepted on a path of that shape (the kernel reports it; it is not a claim), and the executable check still applies to the deleted file the process runs. On macOS, a binary replaced at the same path fails step 5 and is refused; the window asks the user to quit that daemon. The stable install never replaces in place (S17).
 
 Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal the verified pid, or the connection is dropped. The lock file only corroborates (its identity must match too); it never stands in for a failed check, and there is no other fallback.
@@ -809,6 +818,8 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
   - macOS: `~/Library/Application Support/Atrium Stable/<commit>/Atrium.app` (both binaries in `Contents/MacOS`);
 - keeps the 3 newest commits, and never deletes the folder of a running daemon (checked through the lock file);
 - installs a launcher, `~/.local/bin/atrium-stable` (a script; it is not part of the trust check), that sets `ATRIUM_HOME` to `~/.local/share/atrium-stable` (macOS: `~/Library/Application Support/Atrium Stable Data`) and runs the newest commit's app.
+
+Until M2S1-18 merges, `install-stable` refuses to run on macOS (S16).
 
 Development runs keep the default paths; the stable socket, lock, identity, database and slots (S8) never meet them. "Keep agents running" stays off for the stable install.
 
@@ -893,6 +904,8 @@ Claude Code on its own, `scripts/handoff`, `scripts/agent-run` and the `agy` hoo
 2. **S2, trust and opt-in automatic checks [D-013, Pedro].** Recommendation: adopt.
 3. **S16, daemon identity [D-013, Pedro].** Recommendation: keep it in stage 1, as Astra asked, pinned to the connection as M1's peer check is. Replacement uses no pid signal on macOS, so no residual signal race is left to accept. The alternative is to defer it to M8, which would need an explicit security exception: until then a stray process on the socket could fabricate UI state and previews.
 
+**All three were adopted by rodrigo on 2026-12-13 (D-245).** Pedro has not confirmed them yet.
+
 Settled in the text (proposals):
 - one root per thread;
 - worktree and branch defaults;
@@ -923,11 +936,11 @@ Settled in the text (proposals):
 | M2S1-03 | `atrium-checks` | Sol 6.1 | Sonnet | freeze |
 | M2S1-04 | `atrium-host`: PTY, `ProcessRecorder` support | Argon (rodrigo: Neon high) | Codex + Opus | freeze |
 | M2S1-05 | Store: 0002, `WorkspaceStore` | Sonnet 5.5 | Neon / Argon | freeze |
-| M2S1-06 | Policy (S1) | Opus 5.5 | Neon high + Codex | freeze, Pedro on S1 |
+| M2S1-06 | Policy (S1) | Opus 5.5 | Neon high + Codex | freeze |
 | M2S1-07a | Daemon: workspaces, worktrees, git ops, checks, blocks, sessions, recovery | Sol 6.1 | Sonnet / Opus | 02, 03, 04, 05, 06, 08 |
 | M2S1-07b | Daemon: streams, lanes, terminals | Sol 6.1 | Neon / Argon | 04, 05 |
 | M2S1-08 | Attention: `ChecksFailed` | Sonnet 5.5 | Neon medium | freeze |
-| M2S1-09 | Client, bridge, daemon identity (S16) | Sonnet 5.5 | Codex | freeze; 07b for live tests |
+| M2S1-09 | Client, bridge, daemon identity (S16, Linux) | Sonnet 5.5 | Codex | freeze; 07b for live tests |
 | M2S1-10 | UI: wiring, sidebar, settings, new thread, header, rule scope, archive | Opus 5.5 | Codex + screenshots | 07a, 09 |
 | M2S1-11 | UI: Changes, commit, push, PR, merge | Opus 5.5 | Codex + screenshots | 10 |
 | M2S1-12 | UI: Terminal, Checks, inbox card | Opus 5.5 | Codex + screenshots | 11, 07b |
@@ -936,10 +949,12 @@ Settled in the text (proposals):
 | M2S1-14 | Performance harnesses, Linux runs | Sonnet 5.5 | Codex | 12 |
 | M2S1-15 | `atrium.toml`, `install-stable`, demo | Sonnet 5.5 | Codex | 12, 13b |
 | M2S1-16 | Follow-ups from M2S1-01 (empty with a note if none) | per its paths | cross-provider | 01 |
+| M2S1-17 | Thinking in the transcript (CR-27) | Sonnet 5.5 | Codex + screenshots | freeze |
+| M2S1-18 | Daemon identity on macOS (S16) | on Pedro's machine; model per PLAN §8.2 | cross-provider | 09, S16's macOS demonstration |
 
-That makes **18 tasks**.
+That makes **20 tasks**.
 - **First wave after the freeze:** 02, 03, 04, 05, 08 and 13a. M2S1-01 starts once the contract is approved.
-- **Then:** 06, 07a, 07b and 09; then 10 → 11 → 12; then 13b, 14 and 15.
+- **Then:** 06, 07a, 07b, 09 and 17; then 10 → 11 → 12; then 13b, 14 and 15. M2S1-18 runs on a Mac any time after 09 and the demonstration, and before the stage gate.
 
 **M2S1-01** must:
 1. report "go" or "no-go" with recorded evidence on:
@@ -1013,7 +1028,7 @@ That makes **18 tasks**.
 2. keep a terminal attached across `needs_resync`;
 3. carry binary data over the Tauri channel;
 4. register its commands in `src-tauri/src/lib.rs`;
-5. implement S16 (`verify_daemon_peer` and the handshake and upgrade binding) and its Test.
+5. implement S16 on Linux (`verify_daemon_peer` and the handshake and upgrade binding) and its Test's Linux rows; on macOS, return `Unsupported` and keep M1's connection behaviour, in one place that M2S1-18 replaces.
 
 **M2S1-10, 11, 12** must:
 1. build the views listed below, each with its loading, empty, error and blocked states, screenshotted light and dark;
@@ -1056,17 +1071,28 @@ The views:
 
 **M2S1-16** must make the changes M2S1-01 listed, with fixtures and tests.
 
+**M2S1-17** must:
+1. **Claude Code:** pass `--thinking-display summarized` only to a CLI version shown to accept it. The flag isn't in `--help`, so an older or newer CLI that refuses it must not stop a session from starting; without the flag, thinking shows as time only.
+2. **Codex:** send `summary: "auto"` with `turn/start`, unless the user's Codex configuration sets a summary itself.
+3. set `elapsed_ms` from the block's start and end in both normalizers, including blocks with no text and blocks a stop cuts short;
+4. show a "Thinking" section with the time, closed by default. It expands only when there is text, works from the keyboard, and renders the text through the same sanitized markdown path as replies;
+5. record live fixtures for both agents, each with and without text, scrubbed as M1's are;
+6. keep reasoning out of `unread`, notifications and the reply shown on a thread card.
+
+**M2S1-18** must implement S16's macOS steps 1–6, pass the Test's macOS rows on a Mac, and remove the `Unsupported` path and its Security page text.
+
 **Gate review plan.**
 1. **Before dispatch:**
    - Astra approves this contract;
    - rodrigo approves;
-   - Pedro confirms S1, S2 and S16;
-   - **S16's macOS mechanism is demonstrated on macOS (Pedro) before the freeze:** a spike runs steps 1–6 against a sibling daemon, a replaced binary and a pid-reuse case. If a step isn't available as written, S16 is amended (with Astra's review) before the freeze;
+   - S1, S2 and S16 are decided (rodrigo, D-245; Pedro's confirmation is open);
+   - **S16's macOS mechanism is demonstrated on macOS (Pedro) before M2S1-18 starts:** a spike runs steps 1–6 against a sibling daemon, a replaced binary and a pid-reuse case. If a step isn't available as written, S16 is amended (with Astra's review) before M2S1-18 starts;
    - Astra reviews the generated contract code (`lib.rs` files, the schema, the protocol, `peer.rs`/`supervise.rs` declarations, the §3.7 fixtures) before the freeze is declared.
 2. **Each task:** the D-120 task gate.
 3. **Stage gate:**
    - `dev` is green on both platforms, with `m1_demo.py` at 27/27 and `m2s1_demo.py` passing;
    - §5's performance rows are met on both platforms;
+   - M2S1-18 is merged: no platform ships stage 1 without S16;
    - the §6 move-in rehearsal is recorded.
 4. **Reviews:**
    - Astra: architecture;
@@ -1079,3 +1105,11 @@ The views:
 | # | Resolution |
 |---|---|
 | 1 | S16's macOS step is rewritten. Every bare-pid inspection is bracketed by `PROC_PIDUNIQIDENTIFIERINFO` checks tied to the audit token's `pidversion`, and the token's `p_uniqueid` is kept. The main executable mapping is identified explicitly, and its device and inode are compared with the same open descriptor whose owner and mode are checked. "Never by reopening the path" becomes "pathname metadata alone is never trusted". Tests cover pid reuse between the Security lookup and the region inspection, a binary replaced at the same path, and missing or wrong-region metadata. A pre-freeze item has Pedro demonstrate the mechanism on macOS. A `SecCode`-only comparison was considered and rejected: the static-code APIs take a path, not a descriptor. |
+
+## Appendix B. Draft 7 → draft 8 (D-245, CR-27)
+
+| Change | Where |
+|---|---|
+| S1, S2 and S16 adopted by rodrigo; Pedro's confirmation open | status, §7, §8 |
+| S16's macOS half moved to M2S1-18, gated by the demonstration; macOS on `dev` behaves as M1 until then | §2, S16, S17, §8 |
+| `MessageCompleted.elapsed_ms` and the thinking section (M2S1-17) | §1, §2, §3.4, §8 |

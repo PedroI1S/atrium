@@ -301,3 +301,17 @@ Non-blocking; a gap in the wire.
 **Needs a decision (blocks D-234).** **A prefix-only protected path in the session gate.** D-234 asks for Linux systemd unit folders to be protected as trees by resolved path prefix, with no listing. The gate can't do that today: every entry of `SessionGateConfig::atrium_protected_paths` (and `atrium_data_paths`) goes through `build_protected_set` → `Collector::folded_spellings`, which lists every ancestor from `/` on each check (`crates/atrium-core/src/policy/v4/paths/sensitive.rs`, `folded_spellings`, step 5), and a folder that is missing, huge or unreadable raises the `AnyTarget` write gap that finding 8 describes. Nothing in the daemon can avoid that, and a daemon-side wrapper can't see the paths inside a shell line (that is P1's job).
 
 **Proposal:** a new `SessionGateConfig::atrium_protected_prefixes: Vec<PathBuf>` (resolved, absolute, case-sensitive). `ProtectedSet` keeps them as raw prefixes: a write target whose resolved path starts with one is HardDeny `atrium-self`, in the same place the names of `atrium_protected_paths` are matched (the `spelled` roots, write-only), with no listing, no identity and no gap. `atriumd` fills it with every systemd user unit search folder (D-234). **Affected:** `atrium-core` policy (`gate.rs`, `model.rs`, `sensitive.rs`, `evaluate`), `SessionGateConfig` literals (daemon `sessions.rs`, tests). M1-64 stops at the daemon part until this is decided; round 1b's code (tree protection for the folders that don't fit) stays in place meanwhile.
+
+## CR-27 — orchestrator — 2026-12-13 — thinking in the transcript (D-243)
+
+**In the M2 stage 1 amendment (draft 8), pending Astra's review.** D-243 wants a collapsible "Thinking" section with the time spent, with the text when the agent exposes it and only the time when it doesn't. Today neither agent's reasoning shows.
+
+**Evidence (2026-12-13, rodrigo's machine):**
+- **Claude Code 2.1.346:** `claude -p` streams `thinking_delta` records with empty text by default. With `--thinking-display summarized` they carry text (Sonnet 5.5, one prompt at `--effort high`: 271 characters with the flag, 0 without). The flag is accepted but isn't in `--help`. Opus 5.5 didn't think on that prompt, so it is unconfirmed there.
+- **Codex 0.173.0:** `turn/start` takes `summary: auto | concise | detailed | none` (generated schema). Atrium doesn't send it. No live run yet.
+
+**Proposal:**
+1. `AgentEvent::MessageCompleted` gains `#[serde(default, skip_serializing_if = "Option::is_none")] elapsed_ms: Option<u64>`, set only for `MessageKind::Reasoning`. A reasoning block without text is a completion with an empty `Inline` body and `elapsed_ms` set.
+2. A new task, M2S1-17, owns both adapters' changes and the transcript's section.
+
+**Affected:** `atrium-protocol` (`agent.rs`), every `MessageCompleted` literal (mechanical, contract code), `atrium-agents`, `app/src/chat/transcript.ts`, `app/src/ui/Transcript.tsx`.
