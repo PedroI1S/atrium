@@ -163,133 +163,1002 @@ fn parser_bounds_worktree_fields_and_notices() {
 
 /// Requirement 3: the `RunSink` call order of §3.5.
 #[test]
-#[ignore = "M2S1-03"]
 fn req3_run_sink_order() {
-    unimplemented!("M2S1-03")
+    scenario("order");
 }
 
 /// Requirement 3: cancel during `prepare`.
 #[test]
-#[ignore = "M2S1-03"]
 fn req3_cancel_during_prepare() {
-    unimplemented!("M2S1-03")
+    scenario("cancel");
 }
 
 /// Requirement 3: `updated` failing mid-run stops the run's processes and starts nothing until `wake`.
 #[test]
-#[ignore = "M2S1-03"]
 fn req3_store_failure_mid_run_stops_and_holds() {
-    unimplemented!("M2S1-03")
+    scenario("store");
 }
 
 /// Requirement 4: FIFO per workspace; a queued AfterTurn run is `Superseded` by a newer AfterTurn run of the same worktree.
 #[test]
-#[ignore = "M2S1-03"]
 fn req4_fifo_and_after_turn_supersede() {
-    unimplemented!("M2S1-03")
+    scenario("supersede");
 }
 
 /// Requirement 4.
 #[test]
-#[ignore = "M2S1-03"]
 fn req4_manual_runs_never_superseded() {
-    unimplemented!("M2S1-03")
+    scenario("manual");
 }
 
 /// Requirement 5.
 #[test]
-#[ignore = "M2S1-03"]
 fn req5_prepare_is_result_zero() {
-    unimplemented!("M2S1-03")
+    scenario("prepare");
 }
 
 /// Requirement 6: `/bin/sh -c`, stdin `/dev/null`, one output pipe, the daemon's environment without `ATRIUM_*`, plus the run variables and the config's `env`.
 #[test]
-#[ignore = "M2S1-03"]
 fn req6_check_process_environment() {
-    unimplemented!("M2S1-03")
+    scenario("environment");
 }
 
 /// Requirement 7: SIGTERM, then SIGKILL after `CHECK_KILL_GRACE`.
 #[test]
-#[ignore = "M2S1-03"]
 fn req7_timeout_sigterm_then_sigkill() {
-    unimplemented!("M2S1-03")
+    scenario("timeout");
 }
 
 /// Requirement 8: `None` when either fingerprint failed.
 #[test]
-#[ignore = "M2S1-03"]
 fn req8_changed_during_run_from_fingerprints() {
-    unimplemented!("M2S1-03")
+    scenario("fingerprint");
 }
 
 /// Requirement 10, S8, S15: logs, slot folders and markers stay apart.
 #[test]
-#[ignore = "M2S1-03"]
 fn req10_two_runners_with_distinct_data_dirs() {
-    unimplemented!("M2S1-03")
+    scenario("two");
 }
 
 /// S2: a queued run executes its stored `RunConfig`, whatever the file says now.
 #[test]
-#[ignore = "M2S1-03"]
 fn s2_run_executes_its_snapshot() {
-    unimplemented!("M2S1-03")
+    scenario("snapshot");
 }
 
 /// S2: `Hold` keeps the run queued until `wake`; `Reject` finishes it `Error`.
 #[test]
-#[ignore = "M2S1-03"]
 fn s2_hold_and_reject() {
-    unimplemented!("M2S1-03")
+    scenario("gate");
 }
 
 /// S8.
 #[test]
-#[ignore = "M2S1-03"]
 fn s8_marker_mismatch_is_rejected() {
-    unimplemented!("M2S1-03")
+    scenario("marker");
 }
 
 /// S8.
 #[test]
-#[ignore = "M2S1-03"]
 fn s8_symlinked_or_foreign_slot_is_rejected() {
-    unimplemented!("M2S1-03")
+    scenario("symlink");
 }
 
 /// S8: slots past `runner_slots` are no longer assigned and are kept on disk.
 #[test]
-#[ignore = "M2S1-03"]
 fn s8_resize_while_running() {
-    unimplemented!("M2S1-03")
+    scenario("resize");
 }
 
 /// S13: intent, spawn_group, confirm, terminate (natural exit included), clear.
 #[test]
-#[ignore = "M2S1-03"]
 fn s13_check_processes_recorded_and_terminated() {
-    unimplemented!("M2S1-03")
+    scenario("recorder");
 }
 
 /// S15: the first 1 MiB and last 7 MiB, `dropped_bytes` counted.
 #[test]
-#[ignore = "M2S1-03"]
 fn s15_head_and_tail_kept_with_dropped_bytes() {
-    unimplemented!("M2S1-03")
+    scenario("headtail");
 }
 
 /// S15.
 #[test]
-#[ignore = "M2S1-03"]
 fn s15_log_files_0600_nofollow() {
-    unimplemented!("M2S1-03")
+    scenario("logmode");
 }
 
 /// S15: a failed write sets `log_error`; the check continues.
 #[test]
-#[ignore = "M2S1-03"]
 fn s15_full_disk_sets_log_error() {
-    unimplemented!("M2S1-03")
+    scenario("disk");
+}
+
+use atrium_checks::{RunRequest, RunSink, Runner, RunnerConfig, StartDecision};
+use atrium_host::{BoxFuture, supervise::*};
+use atrium_protocol::{checks::*, thread::*, workspace::*};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+#[derive(Default)]
+struct Sink {
+    events: Mutex<Vec<String>>,
+    rows: Mutex<Vec<CheckRunSummary>>,
+    output: Mutex<Vec<u8>>,
+    decision: Mutex<Option<StartDecision>>,
+    fingerprints: Mutex<VecDeque<Result<String, String>>>,
+    fail: Mutex<Option<usize>>,
+}
+impl RunSink for Sink {
+    fn may_start(
+        &self,
+        _: &CheckRunId,
+        _: &WorktreeId,
+        _: u32,
+        _: &str,
+    ) -> BoxFuture<'_, StartDecision> {
+        Box::pin(async {
+            self.events.lock().unwrap().push("gate".into());
+            self.decision
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(StartDecision::Start)
+        })
+    }
+    fn updated(&self, row: &CheckRunSummary) -> BoxFuture<'_, Result<(), String>> {
+        let row = row.clone();
+        Box::pin(async move {
+            let mut rows = self.rows.lock().unwrap();
+            if *self.fail.lock().unwrap() == Some(rows.len()) {
+                return Err("store unavailable".into());
+            }
+            self.events.lock().unwrap().push(
+                match &row.state {
+                    CheckRunState::Running { .. }
+                        if row.results.iter().any(|r| r.status == CheckStatus::Running) =>
+                    {
+                        "check-running"
+                    }
+                    CheckRunState::Running { .. }
+                        if row.results.iter().all(|r| r.status == CheckStatus::Pending) =>
+                    {
+                        "running"
+                    }
+                    CheckRunState::Running { .. } => "check-done",
+                    CheckRunState::Finished { .. } => "finished",
+                    _ => "queued",
+                }
+                .into(),
+            );
+            rows.push(row);
+            Ok(())
+        })
+    }
+    fn output(&self, _: &CheckRunId, _: u32, bytes: &[u8]) {
+        self.events.lock().unwrap().push("output".into());
+        self.output.lock().unwrap().extend(bytes);
+    }
+    fn fingerprint(&self, _: &WorktreeId, _: &Path) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async {
+            self.events.lock().unwrap().push("fingerprint".into());
+            self.fingerprints
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok("same".into()))
+        })
+    }
+}
+#[derive(Default)]
+struct Recorder {
+    events: Mutex<Vec<String>>,
+    identities: Mutex<Vec<ProcessIdentity>>,
+    fail_confirm: Mutex<bool>,
+    by_id: Mutex<std::collections::HashMap<i64, ProcessIdentity>>,
+    fail_intent: Mutex<bool>,
+}
+impl ProcessRecorder for Recorder {
+    fn intent(&self, _: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
+        Box::pin(async {
+            let mut events = self.events.lock().unwrap();
+            events.push("intent".into());
+            if *self.fail_intent.lock().unwrap() {
+                Err("intent failed".into())
+            } else {
+                Ok(ProcessId(events.len() as i64))
+            }
+        })
+    }
+    fn confirm(
+        &self,
+        id: ProcessId,
+        identity: &ProcessIdentity,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        self.identities.lock().unwrap().push(identity.clone());
+        self.by_id.lock().unwrap().insert(id.0, identity.clone());
+        Box::pin(async {
+            self.events.lock().unwrap().push("confirm".into());
+            if *self.fail_confirm.lock().unwrap() {
+                Err("confirm failed".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn clear(&self, id: ProcessId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(i) = self.by_id.lock().unwrap().remove(&id.0) {
+                #[cfg(target_os = "linux")]
+                assert!(!Path::new(&format!("/proc/{}", i.pid)).exists());
+            }
+            self.events.lock().unwrap().push("clear".into());
+        })
+    }
+    fn unverified(&self, _: ProcessId, _: &str) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            self.events.lock().unwrap().push("unverified".into());
+        })
+    }
+}
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "atrium-M2S1-03-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+struct Harness {
+    temp: Temp,
+    runner: Runner,
+    sink: Arc<Sink>,
+    recorder: Arc<Recorder>,
+    config: RunnerConfig,
+}
+impl Harness {
+    fn new() -> Self {
+        let temp = Temp::new();
+        let config = RunnerConfig {
+            data_dir: temp.0.join("data"),
+            slots_root: temp.0.join("slots"),
+        };
+        std::fs::create_dir(&config.data_dir).unwrap();
+        let sink = Arc::new(Sink::default());
+        let recorder = Arc::new(Recorder::default());
+        let runner = Runner::new(config.clone(), sink.clone(), recorder.clone());
+        Self {
+            temp,
+            runner,
+            sink,
+            recorder,
+            config,
+        }
+    }
+    fn req(&self, id: u64, command: &str) -> RunRequest {
+        RunRequest {
+            run_id: CheckRunId(format!("run_{id:016x}")),
+            seq: id,
+            workspace_id: WorkspaceId("ws_test".into()),
+            worktree_id: WorktreeId("wt_test".into()),
+            thread_id: None,
+            worktree_path: self.temp.0.clone(),
+            root_path: self.temp.0.clone(),
+            trigger: CheckTrigger::Manual,
+            selected: vec![],
+            complete: true,
+            config: RunConfig {
+                sha256: "snapshot".into(),
+                checks: vec![CheckDef {
+                    name: "test".into(),
+                    command: command.into(),
+                    timeout_s: 10,
+                }],
+                prepare: None,
+                env: vec![],
+                fail_fast: false,
+            },
+        }
+    }
+    async fn done(&self, id: u64) -> CheckRunSummary {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(row) = self
+                    .sink
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|r| r.seq == id && matches!(r.state, CheckRunState::Finished { .. }))
+                    .cloned()
+                {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("run finished")
+    }
+    async fn running(&self, n: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.recorder.identities.lock().unwrap().len() < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    fn slot(&self, n: u32) -> PathBuf {
+        let hash = atrium_checks::sha256_hex(
+            &[
+                self.config.data_dir.as_os_str().as_encoded_bytes(),
+                b"ws_test",
+            ]
+            .concat(),
+        );
+        self.config.slots_root.join(&hash[..12]).join(n.to_string())
+    }
+}
+fn passed(row: &CheckRunSummary) {
+    assert_eq!(
+        row.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Passed
+        }
+    );
+}
+
+#[tokio::test]
+async fn selection_file_order_fail_fast_and_prepare_failure() {
+    let h = Harness::new();
+    let mut req = h.req(1, "printf first; exit 7");
+    req.config.checks.push(CheckDef {
+        name: "second".into(),
+        command: "printf second".into(),
+        timeout_s: 10,
+    });
+    req.config.checks.push(CheckDef {
+        name: "third".into(),
+        command: "printf third".into(),
+        timeout_s: 10,
+    });
+    req.selected = vec!["third".into(), "test".into()];
+    h.runner.enqueue(req.clone()).unwrap();
+    let row = h.done(1).await;
+    assert_eq!(
+        row.results
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["test", "third"]
+    );
+    assert_eq!(
+        row.results[0].status,
+        CheckStatus::Failed {
+            exit_code: Some(7),
+            signal: None
+        }
+    );
+    assert_eq!(row.results[1].status, CheckStatus::Passed);
+    req.seq = 2;
+    req.run_id = CheckRunId("run_0000000000000002".into());
+    req.config.fail_fast = true;
+    h.runner.enqueue(req.clone()).unwrap();
+    assert_eq!(h.done(2).await.results[1].status, CheckStatus::Skipped);
+    req.seq = 3;
+    req.run_id = CheckRunId("run_0000000000000003".into());
+    req.config.fail_fast = false;
+    req.config.prepare = Some(CheckDef {
+        name: "prepare".into(),
+        command: "exit 8".into(),
+        timeout_s: 10,
+    });
+    h.runner.enqueue(req).unwrap();
+    let row = h.done(3).await;
+    assert_eq!(row.results[0].name, "prepare");
+    assert!(
+        row.results[1..]
+            .iter()
+            .all(|r| r.status == CheckStatus::Skipped)
+    );
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn queue_capacity_and_queued_cancel() {
+    let h = Harness::new();
+    *h.sink.decision.lock().unwrap() = Some(StartDecision::Hold);
+    h.runner.enqueue(h.req(1, "true")).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for id in 2..=32 {
+        h.runner.enqueue(h.req(id, "true")).unwrap();
+    }
+    assert_eq!(
+        h.runner.enqueue(h.req(33, "true")),
+        Err(atrium_checks::RunError::QueueFull)
+    );
+    assert!(h.runner.cancel(&CheckRunId("run_0000000000000002".into())));
+    assert_eq!(
+        h.done(2).await.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Cancelled
+        }
+    );
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn recorder_intent_confirm_and_spawn_failures() {
+    for failure in ["intent", "confirm", "spawn"] {
+        let h = Harness::new();
+        let mut req = h.req(1, "while :; do :; done");
+        if failure == "intent" {
+            *h.recorder.fail_intent.lock().unwrap() = true;
+        }
+        if failure == "confirm" {
+            *h.recorder.fail_confirm.lock().unwrap() = true;
+        }
+        if failure == "spawn" {
+            req.worktree_path = h.temp.0.join("absent");
+        }
+        h.runner.enqueue(req).unwrap();
+        let row = h.done(1).await;
+        assert!(matches!(
+            row.state,
+            CheckRunState::Finished {
+                outcome: RunOutcome::Error { .. }
+            }
+        ));
+        assert!(matches!(row.results[0].status, CheckStatus::Error { .. }));
+        assert!(h.recorder.by_id.lock().unwrap().is_empty());
+        let events = h.recorder.events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            match failure {
+                "intent" => vec!["intent"],
+                "spawn" => vec!["intent", "clear"],
+                _ => vec!["intent", "confirm", "clear"],
+            }
+        );
+        h.runner.shutdown(Duration::ZERO).await;
+    }
+}
+
+#[tokio::test]
+async fn closed_output_does_not_mean_exit_and_signals_are_reported() {
+    let h = Harness::new();
+    h.runner
+        .enqueue(h.req(1, "exec 1>&- 2>&-; sleep 0.2"))
+        .unwrap();
+    let row = h.done(1).await;
+    passed(&row);
+    assert!(row.results[0].duration_ms.unwrap() >= 190);
+    h.runner.enqueue(h.req(2, "kill -TERM $$")).unwrap();
+    let row = h.done(2).await;
+    assert_eq!(
+        row.results[0].status,
+        CheckStatus::Failed {
+            exit_code: None,
+            signal: Some(15)
+        }
+    );
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn shutdown_stops_active_checks_and_finishes_queued_runs() {
+    let h = Harness::new();
+    h.runner
+        .enqueue(h.req(1, "trap '' TERM; while :; do :; done"))
+        .unwrap();
+    h.running(1).await;
+    h.runner.enqueue(h.req(2, "touch MUST_NOT_RUN")).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), h.runner.shutdown(Duration::ZERO))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.done(1).await.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Cancelled
+        }
+    );
+    assert_eq!(
+        h.done(2).await.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Cancelled
+        }
+    );
+    assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
+    assert!(!h.runner.cancel(&CheckRunId("run_absent".into())));
+}
+
+#[tokio::test]
+async fn workspace_queues_have_independent_slots() {
+    let h = Harness::new();
+    h.runner.enqueue(h.req(1, "sleep 0.3")).unwrap();
+    let mut req = h.req(2, "sleep 0.3");
+    req.workspace_id = WorkspaceId("ws_other".into());
+    h.runner.enqueue(req).unwrap();
+    h.running(2).await;
+    passed(&h.done(1).await);
+    passed(&h.done(2).await);
+    assert_eq!(h.done(1).await.slot, Some(0));
+    assert_eq!(h.done(2).await.slot, Some(0));
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+#[test]
+fn inherited_environment_is_filtered_in_an_isolated_process() {
+    const CHILD: &str = "ATRIUM_CHECKS_ENV_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = Temp::new();
+        let home = temp.0.join("fake-home");
+        std::fs::create_dir(&home).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "inherited_environment_is_filtered_in_an_isolated_process",
+            ])
+            .env(CHILD, "yes")
+            .env("HOME", &home)
+            .env("FAKE_HOME", &home)
+            .env("INHERITED_TEST_VALUE", "kept")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let h = Harness::new();
+        let mut req = h.req(1,"test -z \"$ATRIUM_CHECKS_ENV_TEST_CHILD\" && test \"$INHERITED_TEST_VALUE\" = kept && test \"$HOME\" = \"$FAKE_HOME\" && test \"$EXPANDED_HOME\" = \"$HOME\"");
+        req.config.env.push(("EXPANDED_HOME".into(),"${HOME}".into()));
+        h.runner.enqueue(req).unwrap(); passed(&h.done(1).await); h.runner.shutdown(Duration::ZERO).await;
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dropped_runtime_terminates_child_and_keeps_recovery_record() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let h = Harness::new();
+    runtime.block_on(async {
+        h.runner.enqueue(h.req(1, "while :; do :; done")).unwrap();
+        h.running(1).await;
+    });
+    drop(runtime);
+    for identity in h.recorder.identities.lock().unwrap().iter() {
+        assert!(!Path::new(&format!("/proc/{}", identity.pid)).exists());
+    }
+    assert_eq!(
+        *h.recorder.events.lock().unwrap(),
+        vec!["intent", "confirm"]
+    );
+    assert_eq!(h.recorder.by_id.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn held_runs_need_wake_and_supersede_even_before_gate_runs() {
+    let h = Harness::new();
+    *h.sink.decision.lock().unwrap() = Some(StartDecision::Hold);
+    for id in [1, 2] {
+        let mut req = h.req(id, "true");
+        req.trigger = CheckTrigger::AfterTurn {
+            thread_id: ThreadId("th_test".into()),
+            incarnation: 0,
+            turn: id as u32,
+        };
+        h.runner.enqueue(req).unwrap();
+    }
+    assert_eq!(
+        h.done(1).await.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Superseded {
+                by: CheckRunId("run_0000000000000002".into())
+            }
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let calls = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.as_str() == "gate")
+        .count();
+    h.runner.enqueue(h.req(3, "true")).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        h.sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.as_str() == "gate")
+            .count(),
+        calls + 1
+    );
+    *h.sink.decision.lock().unwrap() = None;
+    h.runner.wake();
+    passed(&h.done(2).await);
+    passed(&h.done(3).await);
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn natural_leader_exit_kills_remaining_group_members() {
+    let h = Harness::new();
+    h.runner
+        .enqueue(h.req(1, "sleep 30 & printf '%s' $!"))
+        .unwrap();
+    let row = h.done(1).await;
+    let pid = String::from_utf8(h.sink.output.lock().unwrap().clone())
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        assert_eq!(
+            stat.rsplit_once(") ").unwrap().1.as_bytes()[0],
+            b'Z',
+            "descendant still running"
+        );
+    }
+    match row.cleanup.unwrap() {
+        Cleanup::Verified => assert_eq!(h.recorder.events.lock().unwrap().last().unwrap(), "clear"),
+        Cleanup::Unverified => assert_eq!(
+            h.recorder.events.lock().unwrap().last().unwrap(),
+            "unverified"
+        ),
+    }
+    h.runner.shutdown(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn slot_modes_marker_symlinks_and_foreign_ownership() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let h = Harness::new();
+    h.runner.enqueue(h.req(1, "true")).unwrap();
+    passed(&h.done(1).await);
+    let slot = h.slot(0);
+    assert_eq!(
+        std::fs::metadata(&slot).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let marker = slot.join(".atrium-slot");
+    let target = h.temp.0.join("marker-target");
+    std::fs::rename(&marker, &target).unwrap();
+    symlink(&target, &marker).unwrap();
+    h.runner.enqueue(h.req(2, "touch MUST_NOT_RUN")).unwrap();
+    assert!(matches!(
+        h.done(2).await.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Error { .. }
+        }
+    ));
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::rename(&target, &marker).unwrap();
+    // Exercise a real foreign owner when running with chown authority. The
+    // portable metadata validation also has a deterministic unit test.
+    let uid = std::fs::metadata(&slot).unwrap().uid();
+    if std::os::unix::fs::chown(&slot, Some(uid.wrapping_add(1)), None).is_ok() {
+        h.runner.enqueue(h.req(3, "touch MUST_NOT_RUN")).unwrap();
+        assert!(matches!(
+            h.done(3).await.state,
+            CheckRunState::Finished {
+                outcome: RunOutcome::Error { .. }
+            }
+        ));
+        std::os::unix::fs::chown(&slot, Some(uid), None).unwrap();
+    }
+    assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
+    h.runner.shutdown(Duration::ZERO).await;
+}
+fn scenario(which: &str) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(scenario_async(which));
+}
+async fn scenario_async(which: &str) {
+    let h = Harness::new();
+    match which {
+        "environment" => {
+            let mut req = h.req(1,"test -z \"$(cat)\" && test \"$OK\" = \"$ATRIUM_ROOT/$ATRIUM_WORKTREE/$ATRIUM_SHARED_DIR\" && test -d \"$ATRIUM_SHARED_DIR\" && printf out && printf err >&2");
+            req.config.env.push((
+                "OK".into(),
+                "${ATRIUM_ROOT}/${ATRIUM_WORKTREE}/${ATRIUM_SHARED_DIR}".into(),
+            ));
+            h.runner.enqueue(req).unwrap();
+            passed(&h.done(1).await);
+            assert_eq!(*h.sink.output.lock().unwrap(), b"outerr");
+        }
+        "cancel" | "timeout" => {
+            let mut req = h.req(1, "trap '' TERM; printf ready; while :; do :; done");
+            if which == "cancel" {
+                req.config.prepare = Some(req.config.checks[0].clone());
+            } else {
+                req.config.checks[0].timeout_s = 1;
+                req.config.checks[0].command =
+                    "trap 'printf term-received' TERM; printf ready; while :; do :; done".into();
+            }
+            let id = req.run_id.clone();
+            h.runner.enqueue(req).unwrap();
+            h.running(1).await;
+            if which == "cancel" {
+                assert!(h.runner.cancel(&id));
+            }
+            let row = h.done(1).await;
+            if which == "timeout" {
+                assert!(row.results[0].duration_ms.unwrap() >= 5_900);
+                assert!(
+                    h.sink
+                        .output
+                        .lock()
+                        .unwrap()
+                        .windows(b"term-received".len())
+                        .any(|w| w == b"term-received")
+                );
+            }
+            assert_eq!(
+                row.results[0].status,
+                if which == "cancel" {
+                    CheckStatus::Cancelled
+                } else {
+                    CheckStatus::TimedOut
+                }
+            );
+            if which == "cancel" {
+                assert_eq!(row.results[1].status, CheckStatus::Skipped);
+            }
+            assert_eq!(row.cleanup, Some(Cleanup::Verified));
+        }
+        "headtail" => {
+            h.runner
+                .enqueue(h.req(1, "printf HEAD; head -c 10000000 /dev/zero; printf TAIL"))
+                .unwrap();
+            let row = h.done(1).await;
+            passed(&row);
+            assert_eq!(row.results[0].output_bytes, 10_000_008);
+            assert_eq!(row.results[0].dropped_bytes, 10_000_008 - 8 * 1024 * 1024);
+            let bytes =
+                std::fs::read(h.config.data_dir.join("checks/run_0000000000000001/0.log")).unwrap();
+            assert_eq!(bytes.len(), 8 * 1024 * 1024);
+            assert!(bytes.starts_with(b"HEAD"));
+            assert!(bytes.ends_with(b"TAIL"));
+        }
+        "logmode" | "disk" => {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            if which == "disk" {
+                let dir = h.config.data_dir.join("checks/run_0000000000000001");
+                std::fs::create_dir_all(&dir).unwrap();
+                symlink("/dev/full", dir.join("0.log")).unwrap();
+            }
+            h.runner.enqueue(h.req(1, "printf output")).unwrap();
+            let row = h.done(1).await;
+            passed(&row);
+            assert_eq!(row.results[0].log_error, which == "disk");
+            if which == "logmode" {
+                assert_eq!(
+                    std::fs::metadata(h.config.data_dir.join("checks/run_0000000000000001/0.log"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+        }
+        "prepare" | "snapshot" | "order" | "recorder" => {
+            let mut req = h.req(1, "printf check");
+            if which == "prepare" {
+                req.config.prepare = Some(CheckDef {
+                    name: "prepare".into(),
+                    command: "printf prepare".into(),
+                    timeout_s: 10,
+                });
+            }
+            if which == "snapshot" {
+                std::fs::write(h.temp.0.join("atrium.toml"), "[checks]\ntest = 'exit 99'").unwrap();
+            }
+            h.runner.enqueue(req).unwrap();
+            let row = h.done(1).await;
+            passed(&row);
+            if which == "prepare" {
+                assert_eq!(row.results[0].name, "prepare");
+                assert_eq!(*h.sink.output.lock().unwrap(), b"preparecheck");
+            }
+            if which == "order" {
+                assert_eq!(
+                    *h.sink.events.lock().unwrap(),
+                    [
+                        "gate",
+                        "fingerprint",
+                        "running",
+                        "check-running",
+                        "output",
+                        "check-done",
+                        "fingerprint",
+                        "finished"
+                    ]
+                );
+            }
+            if which == "recorder" {
+                assert_eq!(
+                    *h.recorder.events.lock().unwrap(),
+                    ["intent", "confirm", "clear"]
+                );
+                assert_eq!(row.cleanup, Some(Cleanup::Verified));
+            }
+        }
+        "marker" | "symlink" => {
+            let slot = h.slot(0);
+            std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
+            if which == "marker" {
+                std::fs::create_dir(&slot).unwrap();
+                std::fs::write(slot.join(".atrium-slot"), "wrong").unwrap();
+            } else {
+                std::os::unix::fs::symlink(&h.temp.0, &slot).unwrap();
+            }
+            h.runner.enqueue(h.req(1, "touch MUST_NOT_RUN")).unwrap();
+            let row = h.done(1).await;
+            assert!(matches!(
+                row.state,
+                CheckRunState::Finished {
+                    outcome: RunOutcome::Error { .. }
+                }
+            ));
+            assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
+        }
+        "gate" => {
+            *h.sink.decision.lock().unwrap() = Some(StartDecision::Hold);
+            h.runner.enqueue(h.req(1, "true")).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(h.sink.rows.lock().unwrap().is_empty());
+            *h.sink.decision.lock().unwrap() = Some(StartDecision::Reject {
+                message: "é".repeat(300),
+            });
+            h.runner.wake();
+            let row = h.done(1).await;
+            let CheckRunState::Finished {
+                outcome: RunOutcome::Error { message },
+            } = row.state
+            else {
+                panic!()
+            };
+            assert!(message.len() <= 256);
+            assert!(message.ends_with('…'));
+        }
+        "fingerprint" => {
+            for (id, before, after, wanted) in [
+                (1, Ok("a".into()), Ok("b".into()), Some(true)),
+                (2, Err("fail".into()), Ok("b".into()), None),
+                (3, Ok("a".into()), Err("fail".into()), None),
+                (4, Ok("a".into()), Ok("a".into()), Some(false)),
+            ] {
+                *h.sink.fingerprints.lock().unwrap() = VecDeque::from([before, after]);
+                h.runner.enqueue(h.req(id, "true")).unwrap();
+                assert_eq!(h.done(id).await.changed_during_run, wanted);
+            }
+        }
+        "store" => {
+            *h.sink.fail.lock().unwrap() = Some(2);
+            let mut req = h.req(1, "true");
+            req.config.checks.push(CheckDef {
+                name: "later".into(),
+                command: "touch MUST_NOT_RUN".into(),
+                timeout_s: 10,
+            });
+            h.runner.enqueue(req).unwrap();
+            h.running(1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            h.runner.enqueue(h.req(2, "printf next")).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(h.recorder.identities.lock().unwrap().len(), 1);
+            assert_eq!(h.sink.rows.lock().unwrap().len(), 2);
+            assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
+            *h.sink.fail.lock().unwrap() = None;
+            h.runner.wake();
+            passed(&h.done(2).await);
+        }
+        "manual" | "supersede" => {
+            h.runner.enqueue(h.req(1, "sleep 0.3")).unwrap();
+            h.running(1).await;
+            for id in [2, 3] {
+                let mut req = h.req(id, "true");
+                if which == "supersede" {
+                    req.trigger = CheckTrigger::AfterTurn {
+                        thread_id: ThreadId("th_test".into()),
+                        incarnation: 0,
+                        turn: id as u32,
+                    };
+                }
+                h.runner.enqueue(req).unwrap();
+            }
+            let second = h.done(2).await;
+            passed(&h.done(3).await);
+            if which == "manual" {
+                passed(&second);
+                let rows = h.sink.rows.lock().unwrap();
+                let ids: Vec<_> = rows
+                    .iter()
+                    .filter(|r| matches!(r.state, CheckRunState::Finished { .. }))
+                    .map(|r| r.seq)
+                    .collect();
+                assert_eq!(ids, vec![1, 2, 3]);
+            } else {
+                assert_eq!(
+                    second.state,
+                    CheckRunState::Finished {
+                        outcome: RunOutcome::Superseded {
+                            by: CheckRunId("run_0000000000000003".into())
+                        }
+                    }
+                );
+            }
+        }
+        "resize" => {
+            h.runner.set_slots(&WorkspaceId("ws_test".into()), 2);
+            h.runner.enqueue(h.req(1, "sleep 0.3")).unwrap();
+            h.runner.enqueue(h.req(2, "sleep 0.3")).unwrap();
+            h.running(2).await;
+            h.runner.set_slots(&WorkspaceId("ws_test".into()), 1);
+            h.runner.enqueue(h.req(3, "true")).unwrap();
+            passed(&h.done(3).await);
+            assert_eq!(h.done(3).await.slot, Some(0));
+            assert!(h.slot(1).is_dir());
+        }
+        "two" => {
+            let data = h.temp.0.join("other-data");
+            std::fs::create_dir(&data).unwrap();
+            let sink = Arc::new(Sink::default());
+            let other = Runner::new(
+                RunnerConfig {
+                    data_dir: data.clone(),
+                    slots_root: h.config.slots_root.clone(),
+                },
+                sink.clone(),
+                Arc::new(Recorder::default()),
+            );
+            h.runner.enqueue(h.req(1, "printf first")).unwrap();
+            other.enqueue(h.req(1, "printf second")).unwrap();
+            passed(&h.done(1).await);
+            other.shutdown(Duration::from_secs(1)).await;
+            assert_eq!(
+                std::fs::read(data.join("checks/run_0000000000000001/0.log")).unwrap(),
+                b"second"
+            );
+            assert_eq!(*h.sink.output.lock().unwrap(), b"first");
+            assert_eq!(std::fs::read_dir(&h.config.slots_root).unwrap().count(), 2);
+        }
+        _ => unreachable!(),
+    }
+    h.runner.shutdown(Duration::from_secs(1)).await;
 }

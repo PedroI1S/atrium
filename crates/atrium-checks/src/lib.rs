@@ -66,6 +66,7 @@ pub fn run_config(toml: &AtriumToml, sha256: &str) -> RunConfig {
 }
 
 mod parser;
+mod runner;
 
 /// A run, already stored by the daemon (persist before enqueue).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +145,7 @@ pub struct Runner {
     sink: Arc<dyn RunSink>,
     #[allow(dead_code)]
     recorder: Arc<dyn ProcessRecorder>,
+    inner: Arc<runner::Inner>,
 }
 
 impl Runner {
@@ -152,34 +154,35 @@ impl Runner {
         sink: Arc<dyn RunSink>,
         recorder: Arc<dyn ProcessRecorder>,
     ) -> Self {
-        let _ = (config, sink, recorder);
-        unimplemented!("M2S1-03")
+        let inner = runner::Inner::new(config.clone(), sink.clone(), recorder.clone());
+        Self {
+            config,
+            sink,
+            recorder,
+            inner,
+        }
     }
 
     pub fn set_slots(&self, workspace: &WorkspaceId, slots: u32) {
-        let _ = (workspace, slots);
-        unimplemented!("M2S1-03")
+        self.inner.set_slots(workspace, slots);
     }
 
     /// Re-asks `may_start` for held runs. The daemon calls it on block
     /// removal, when the store is writable again, and after `set_slots`.
     pub fn wake(&self) {
-        unimplemented!("M2S1-03")
+        self.inner.wake();
     }
 
     /// `req` is already stored (persist before enqueue).
     pub fn enqueue(&self, req: RunRequest) -> Result<CheckRunSummary, RunError> {
-        let _ = req;
-        unimplemented!("M2S1-03")
+        self.inner.enqueue(req)
     }
 
     pub fn cancel(&self, run: &CheckRunId) -> bool {
-        let _ = run;
-        unimplemented!("M2S1-03")
+        self.inner.cancel(run)
     }
 
     pub fn shutdown(&self, grace: Duration) -> BoxFuture<'_, ()> {
-        let _ = grace;
-        unimplemented!("M2S1-03")
+        Box::pin(self.inner.shutdown(grace))
     }
 }

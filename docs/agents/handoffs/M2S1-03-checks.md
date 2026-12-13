@@ -1,41 +1,54 @@
-# M2S1-03-checks — partial
+# M2S1-03-checks — complete
 
-Status: **partial**, 2026-12-13. The runner is blocked on **CR-28** in `docs/agents/change-requests.md`. No commit, push or merge was made. Frozen declarations and fixtures are unchanged.
+Status: **complete**, 2026-12-13. CR-29 resolved the earlier supervision blocker. Requirements 1–10 are implemented. All 19 original runner stubs are implemented and unignored, with their names preserved. Public declarations, frozen fixtures, dependencies and contracts are unchanged. No commit, push or merge was made.
 
-Implemented `parse`, `sha256_hex` and `run_config`. Parsing preserves check and environment file order, applies defaults, validates string/table checks and timeouts, handles stage-2 notices and unknown top-level tables (including arrays of tables), rejects refused environment keys and unsupported variable references, and bounds errors and notices. Worktree semantic strings and environment entries are refused over their byte/count limits. `run_config` copies the executable configuration into its snapshot without expansion or disk reads.
+## Delivered
 
-The parser tests were added/unignored before implementing the parser; the two fixture tests initially failed on the original stubs. The later worktree/notices limit test also failed before its implementation. A discarded runner draft attempted direct libc calls; compilation caught the workspace's `unsafe_code` denial. That draft and its dependency were removed. Cargo briefly added `libc` to the `atrium-checks` lock entry; that generated change was reversed, leaving `Cargo.lock` and `crates/atrium-checks/Cargo.toml` unchanged. No unsafe override was introduced.
+The earlier parser, SHA-256 utility and snapshot constructor remain intact. `src/runner.rs` now implements the runner behind the frozen `Runner` methods:
 
-## Blocker and remaining work
+- Stored snapshots, selected checks in file order, prepare at result zero, prepare failure and fail-fast skipping, bounded error messages, and before/after fingerprints.
+- `/bin/sh -c`, null stdin, one actual Unix pipe shared by stdout and stderr, inherited environment with `ATRIUM_*` removed, explicit root/worktree/shared-dir variables, and single-pass configuration environment expansion.
+- Non-reaping exit observation, exit-code/signal reporting, timeout and cancellation through SIGTERM followed by `terminate`, recorder intent/confirm/clear/unverified handling, and shutdown. A drop guard calls `terminate_blocking` if the execution future disappears; its durable process row remains for recovery rather than claiming an uncompleted clear.
+- Secure log creation, 0600 files with no-follow behavior, bounded first-1-MiB/last-7-MiB retention, byte/drop counts, live output callbacks, and nonfatal log failures.
+- User-owned 0700 slot directories, canonical data-dir/workspace hashing, exact markers, rejection of symlinks, foreign ownership, unsafe writable directories and invalid markers, and slot resizing without deleting old folders.
+- Awaited sink ordering, global pause after a failed `updated`, wake-driven retries of held runs, bounded FIFO queues, AfterTurn superseding (including reserved runs still awaiting their start gate), immediate queued cancellation, workspace concurrency, and isolation of two runners sharing a slots root.
 
-The contract's §2 permits unsafe code only in the host/platform boundary. The safe frozen supervision API does not expose SIGTERM or non-reaping natural-exit observation. `terminate` waits, then sends SIGKILL; calling `Child::wait`/`try_wait` beforehand violates its unreaped-leader precondition. Output EOF does not prove process exit. CR-28 requests safe host primitives or an equivalent combined supervision API; the runner work stopped on this contract point as instructed.
+The expanded tests caught and fixed cancellation being stuck behind a held run and queue capacity failing to count requests reserved for a start decision. Held decisions are remembered per run/slot until wake; another unblocked slot or worktree can still proceed.
 
-All `Runner` methods remain their original `unimplemented!("M2S1-03")` bodies. Requirements 3–10 remain: RunSink ordering and store-error pause/wake; FIFO, superseding and queue capacity; prepare execution and selection; shell, stdin and merged output pipe; filtered/expanded environment; timeout/cancel cleanup and shutdown; fingerprints; slots and runner separation. S2's execution and gate decisions, S8's markers/ownership/symlinks/resize, S13's recorder lifecycle and verified/unverified cleanup, and S15's bounded secure logs and disk failures are **not implemented or verified**. After CR-28 is resolved, implement these tests first, unignore all 19 runner stubs without renaming/weakening them, and add coverage where numbered requirements have no stub. Do not treat this partial suite's success as the task's Definition of Done.
+## Promise and requirement tests
 
-## Tests and promise mapping
+Integration tests are in `crates/atrium-checks/tests/m2s1_checks.rs`; private fault-injection tests are in `src/runner.rs::tests`.
 
-All tests are in `crates/atrium-checks/tests/m2s1_checks.rs`:
+| Requirement / promise | Tests |
+|---|---|
+| 1, §3.7 parser | `fixtures_valid_parse_as_expected`, `fixtures_invalid_report_expected_errors`, `parser_defaults_and_strict_tables`, `parser_bounds_errors_and_environment`, `parser_bounds_worktree_fields_and_notices` |
+| 2, environment grammar | `req2_env_references_and_refused_keys` |
+| 3, sink order and failed writes | `req3_run_sink_order`, `req3_cancel_during_prepare`, `req3_store_failure_mid_run_stops_and_holds` |
+| 4, FIFO, superseding, queue cap | `req4_fifo_and_after_turn_supersede`, `req4_manual_runs_never_superseded`, `queue_capacity_and_queued_cancel`, `held_runs_need_wake_and_supersede_even_before_gate_runs`, `workspace_queues_have_independent_slots` |
+| 5, prepare and selection | `req5_prepare_is_result_zero`, `selection_file_order_fail_fast_and_prepare_failure` |
+| 6, shell/stdin/pipe/environment | `req6_check_process_environment`, `inherited_environment_is_filtered_in_an_isolated_process`; unit `environment_substitutions_do_not_expand_inserted_paths` |
+| 7, timeout/exit/cancel | `req7_timeout_sigterm_then_sigkill` (observes the TERM trap and the five-second grace), `req3_cancel_during_prepare`, `closed_output_does_not_mean_exit_and_signals_are_reported`, `shutdown_stops_active_checks_and_finishes_queued_runs` |
+| 8, fingerprints | `req8_changed_during_run_from_fingerprints` (equal, changed, before failure and after failure) |
+| 10, runner isolation | `req10_two_runners_with_distinct_data_dirs` |
+| S2, frozen execution and gate | `snapshot_and_sha256_are_exact`, `s2_run_executes_its_snapshot`, `s2_hold_and_reject`, `held_runs_need_wake_and_supersede_even_before_gate_runs` |
+| S8, markers/ownership/symlinks/resize | `s8_marker_mismatch_is_rejected`, `s8_symlinked_or_foreign_slot_is_rejected`, `s8_resize_while_running`, `slot_modes_marker_symlinks_and_foreign_ownership`; unit `directory_validation_refuses_foreign_owner` |
+| S13, process lifecycle/cleanup | `s13_check_processes_recorded_and_terminated`, `recorder_intent_confirm_and_spawn_failures`, `natural_leader_exit_kills_remaining_group_members`, `dropped_runtime_terminates_child_and_keeps_recovery_record`; unit `unverified_cleanup_retires_without_claiming_clear` |
+| S15, bounded secure logs and disk errors | `s15_head_and_tail_kept_with_dropped_bytes`, `s15_log_files_0600_nofollow`, `s15_full_disk_sets_log_error`; unit `real_failed_log_write_sets_error_and_retains_counting` |
 
-| Requirement / promise | Test | Coverage |
-|---|---|---|
-| §3.7 / requirement 1 | `fixtures_valid_parse_as_expected` | All 6 valid fixtures compared to complete expected JSON |
-| §3.7 / requirement 1 | `fixtures_invalid_report_expected_errors` | All 15 invalid fixtures: 14 parse-error cases with expected line/substrings, plus byte-level non-UTF-8 rejection |
-| Requirement 2 | `req2_env_references_and_refused_keys` | Refused key families, all four allowed references, unknown/malformed references |
-| §3.7 defaults and types | `parser_defaults_and_strict_tables` | Defaults, reserved tables, required fields, timeout syntax/overflow, policies, worktree dir and unknown scalar keys |
-| §3.7 / bounded config diagnostics | `parser_bounds_errors_and_environment` | Error count/bytes, env count/value limits |
-| Semantic input/display caps | `parser_bounds_worktree_fields_and_notices` | Worktree path/ref byte caps; notice count/UTF-8-safe display cap |
-| S2 snapshot construction, hash utility | `snapshot_and_sha256_are_exact` | SHA-256 known vector and exact config copy; execution promise still pending |
-| S2, S8, S13, S15 runner promises | Original 19 runner stubs | Still ignored and unimplemented; no process/log promises claimed |
-
-The byte loader's oversized/non-UTF-8 configuration handling belongs to the daemon; `parse` accepts `&str`. Store pruning, orphan sweeping and streams remain other tasks' responsibilities under the contract.
+The foreign-owner integration branch uses actual `chown` only if the test process has authority; deterministic metadata validation covers refusal without that privilege. The unverified unit test injects a supervision error and verifies retirement without clear. The natural-leader-exit test also accepts host-reported unverified cleanup, verifying that the descendant is no longer running and the appropriate recorder callback was used.
 
 ## Verification
 
-Toolchain: repository-pinned Rust **1.99.1**. Commands ran offline, with four build jobs and `/tmp/atrium-m2s1-03-target-dir`; no build or clean used the main checkout's target folder.
+Rust **1.99.1**, Linux, offline, four build jobs, temporary target directory only:
 
 - `cargo fmt -p atrium-checks` — passed.
 - `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-03-target-dir CARGO_BUILD_JOBS=4 cargo clippy --offline -p atrium-checks --all-targets -- -D warnings` — passed.
-- `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-03-target-dir CARGO_BUILD_JOBS=4 cargo test --offline -p atrium-checks` — **26 integration tests: 7 passed, 0 failed, 19 ignored**; **0 unit tests**, **0 doc tests**.
-- `git diff --check` — passed before handoff creation.
+- `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-03-target-dir CARGO_BUILD_JOBS=4 cargo test --offline -p atrium-checks` — **41 tests passed: 4 unit + 37 integration; 0 failed, 0 ignored; 0 doc tests**.
+- `git diff --check` — passed.
+- Process inspection after tests found no running task children. Recorder tests additionally verify leader disappearance before `clear`; the descendant cleanup test verifies no live descendant, and the runtime-drop test verifies cleanup when a future is abandoned.
 
-No check child processes were spawned, and all cargo commands finished. A final process inspection showed only the command's sandbox wrapper and `ps`; no task process was left running. No tests read/write home, credentials or user configuration. A concurrent change to `crates/atrium-host/src/supervise.rs` appeared during this session; this worker did not edit it or include it in its owned changes.
+No tests touch real home contents, credentials or user configuration. Environment inheritance is tested in a separate test process with a fake home. macOS was not run on this machine; `/dev/full` and runtime-drop process assertions have Linux-specific tests.
+
+## Remaining work / integration boundary
+
+No remaining implementation work or frozen-API blocker for this task. Trust decisions, durable enqueue, store recovery and S13 block transactions, agent access restrictions, output rendering, pruning and orphan-log sweeping remain their contractually assigned daemon/store/gate tasks. The runner records cleanup uncertainty through `ProcessRecorder::unverified` and never claims verified cleanup on that path.
