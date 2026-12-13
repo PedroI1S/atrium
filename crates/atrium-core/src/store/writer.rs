@@ -27,6 +27,8 @@ pub(crate) struct Writer {
     hashers: HashMap<MsgKey, Sha256>,
     integrity: Arc<AtomicU64>,
     counter: u64,
+    /// `<data_dir>/checks`: check logs live in `<run_id>/` folders (S15).
+    pub(super) checks_dir: std::path::PathBuf,
 }
 
 /// The `threads` columns an append or signal changes.
@@ -250,13 +252,19 @@ struct Ctx {
 }
 
 impl Writer {
-    pub(super) fn new(conn: Connection, opts: StoreOptions, integrity: Arc<AtomicU64>) -> Self {
+    pub(super) fn new(
+        conn: Connection,
+        opts: StoreOptions,
+        integrity: Arc<AtomicU64>,
+        checks_dir: std::path::PathBuf,
+    ) -> Self {
         Self {
             conn,
             opts,
             hashers: HashMap::new(),
             integrity,
             counter: 0,
+            checks_dir,
         }
     }
 
@@ -298,7 +306,7 @@ impl Writer {
         tx.execute(
             "INSERT INTO threads (thread_id, title, provider, model, effort, preset, location, \
              state, incarnation, unread, pending_approvals, pending_questions, archived, \
-             created_ms, updated_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,0,0,0,0,?9,?9)",
+             created_ms, updated_ms, worktree_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,0,0,0,0,?9,?9,?10)",
             params![
                 id.0,
                 new.title,
@@ -309,6 +317,10 @@ impl Writer {
                 to_json::<Location>(&new.location)?,
                 to_json(&ThreadState::Starting)?,
                 now,
+                match &new.location {
+                    Location::Home => None,
+                    Location::Worktree { worktree_id, .. } => Some(worktree_id.0.clone()),
+                },
             ],
         )
         .map_err(sql_err)?;
@@ -589,6 +601,12 @@ impl Writer {
         row.unread = false;
         refresh_attention(&tx, thread, &mut row, &prev, None, now_ms())?;
         save_row(&tx, thread, &row)?;
+        // S12: looking at the thread clears its failed-checks flag.
+        tx.execute(
+            "UPDATE threads SET checks_failed_run = NULL WHERE thread_id = ?1",
+            [&thread.0],
+        )
+        .map_err(sql_err)?;
         tx.commit().map_err(sql_err)
     }
 
@@ -776,6 +794,11 @@ fn apply(
             .map_err(sql_err)?;
         }
         AgentEvent::TurnStarted { turn } => {
+            // S12: a new turn clears the thread's failed-checks flag.
+            tx.prepare_cached("UPDATE threads SET checks_failed_run = NULL WHERE thread_id = ?1")
+                .map_err(sql_err)?
+                .execute([t])
+                .map_err(sql_err)?;
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO turns (thread_id, incarnation, turn, started_ms) \
                  VALUES (?1, ?2, ?3, ?4)",

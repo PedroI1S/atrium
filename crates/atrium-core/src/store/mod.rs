@@ -10,6 +10,7 @@ mod migrate;
 mod reader;
 mod requests;
 mod snapshot;
+mod workspaces;
 mod writer;
 
 use std::os::unix::fs::OpenOptionsExt;
@@ -233,7 +234,7 @@ impl SqliteStore {
 
         let readers = Arc::new(ReaderPool::open(&path, limits::STORE_READERS)?);
         let integrity = Arc::new(AtomicU64::new(0));
-        let writer = Writer::new(conn, options.clone(), integrity.clone());
+        let writer = Writer::new(conn, options.clone(), integrity.clone(), dir.join("checks"));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(WRITER_QUEUE);
         let handle = std::thread::Builder::new()
             .name("atrium-store-writer".into())
@@ -428,6 +429,12 @@ impl Store for SqliteStore {
 
     fn requests(&self) -> Arc<dyn RequestStore> {
         Arc::new(requests::Requests {
+            shared: self.shared.clone(),
+        })
+    }
+
+    fn workspaces(&self) -> Arc<dyn crate::WorkspaceStore> {
+        Arc::new(workspaces::Workspaces {
             shared: self.shared.clone(),
         })
     }
