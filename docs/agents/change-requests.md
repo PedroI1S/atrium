@@ -115,7 +115,6 @@ Non-blocking; it needs the driver's approval because it adds a method to the fro
 
 **Change proposed:** `Store::launch(&ThreadId) -> StoreResult<Option<NewThread>>` (the row as it was created, with the current title), implemented in `SqliteStore`'s reader. Affects `crates/atrium-core/src/lib.rs`, `store/`, and one function in the daemon.
 
-
 ## CR-09 — M1-05-daemon (orchestrator, from the Codex review) — 2026-11-11
 
 **Decided (D-082, Pedro): approved.** `Recovered { cleanup: Unverified }` moves `Ended` and `Interrupted { Verified }` to `Interrupted { cleanup: Unverified }`.
@@ -334,3 +333,11 @@ Non-blocking; a gap in the wire.
    **Requested:** permit the existing locked `tempfile` dependency for atrium-git (production snapshot lifetime and dev fixtures). Removing it requires a replacement secure temporary-directory lifetime implementation; substituting predictable shared filenames would weaken S5 and requirement 5.
 
 All work independent of these decisions continues under the frozen interfaces: CR-29 group shutdown with grace; missing rename validation; bounded push outcomes; complete runtime worktree/conflict lists for the daemon's wire omission counters; tests and the complete audit handoff. S7's stored LeafId, ownership classification, write locks, and crash-recovery journal remain the daemon's responsibility under its existing frozen API, not a proposed transfer to this crate.
+
+## CR-33 — orchestrator, from M2S1-03's review — 2026-12-13 — a failed spawn doesn't say whether a process is left
+
+**Accepted by the orchestrator under D-226 (D-251).** `spawn_group` can fail after the process exists (its identity can't be read, or Tokio can't register its pipes). The caller can't tell this from a process that never started, so it clears the record of S13 although something may still run.
+
+**Change:** `atrium_host::supervise::spawn_recorded`, which is `spawn_group` with a `SpawnFailure { error, cleanup }`. `spawn_group` keeps its signature and behaviour for M1. M2S1-02 and M2S1-03 use the new function: `clear` only after `Verified`, otherwise `unverified`.
+
+**Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2 and §3.5, and the process runners of `atrium-git` and `atrium-checks`.

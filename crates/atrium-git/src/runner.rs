@@ -1,6 +1,6 @@
 use crate::{Git, GitCtx, GitError};
 use atrium_host::supervise::{
-    SupervisedChild, request_stop, spawn_group, terminate, terminate_blocking, wait_exited,
+    SupervisedChild, request_stop, spawn_recorded, terminate, terminate_blocking, wait_exited,
     wait_group_exited,
 };
 use atrium_protocol::limits::{
@@ -168,17 +168,18 @@ impl Git {
                 GitError::Deadline
             });
         }
-        let child = match spawn_group(command) {
+        let child = match spawn_recorded(command) {
             Ok(c) => c,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    self.recorder.clear(id).await;
-                } else {
-                    self.recorder
-                        .unverified(id, "spawn failed before identity could be verified")
-                        .await;
+            Err(failure) => {
+                match failure.cleanup {
+                    Cleanup::Verified => self.recorder.clear(id).await,
+                    Cleanup::Unverified => {
+                        self.recorder
+                            .unverified(id, "the process could not be identified after it started")
+                            .await;
+                    }
                 }
-                return Err(GitError::Spawn(e));
+                return Err(GitError::Spawn(failure.error));
             }
         };
         let mut guard = Guard(Some(child));
@@ -363,6 +364,34 @@ mod tests {
             git.run(&ctx, dir.path(), &[], true, None, &[]).await,
             Err(GitError::Deadline)
         ));
+    }
+
+    /// CR-33: a program that can't be started leaves no process, so its record
+    /// is cleared, whatever the reason.
+    #[tokio::test]
+    async fn a_program_that_cannot_start_clears_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_executable = dir.path().join("git");
+        std::fs::write(&not_executable, "").unwrap();
+        for program in [dir.path().join("missing"), not_executable] {
+            let recorder = Arc::new(Recorder::default());
+            let git = Git::new(Some(program), vec![], dir.path().into(), recorder.clone());
+            let ctx = GitCtx {
+                owner: ProcessOwner::Git {
+                    op: None,
+                    root: None,
+                    worktree: None,
+                    path: dir.path().into(),
+                },
+                deadline: Instant::now() + Duration::from_secs(3),
+                cancel: CancelToken::default(),
+            };
+            assert!(matches!(
+                git.run(&ctx, dir.path(), &[], true, None, &[]).await,
+                Err(GitError::Spawn(_))
+            ));
+            assert_eq!(*recorder.0.lock().unwrap(), ["intent", "clear"]);
+        }
     }
 
     #[tokio::test]

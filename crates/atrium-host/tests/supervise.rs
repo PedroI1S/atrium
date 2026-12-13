@@ -4,8 +4,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use atrium_host::supervise::{
-    LeaderExit, ProcessIdentity, identify, kill_recorded, request_stop, spawn_group, terminate,
-    terminate_blocking, wait_exited, wait_group_exited,
+    LeaderExit, ProcessIdentity, identify, kill_recorded, request_stop, spawn_group,
+    spawn_recorded, terminate, terminate_blocking, wait_exited, wait_group_exited,
 };
 use atrium_protocol::thread::Cleanup;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1335,7 +1335,11 @@ struct Script {
 
 impl Script {
     fn spawn(script: &str) -> Self {
-        let mut child = spawn_group(shell(script)).unwrap();
+        Self::start(shell(script))
+    }
+
+    fn start(command: Command) -> Self {
+        let mut child = spawn_group(command).unwrap();
         let stdout = child.child.stdout.take().expect("piped stdout");
         Self {
             child,
@@ -1511,4 +1515,67 @@ async fn a_chain_of_short_lived_descendants_is_waited_for_to_its_end() {
     assert!(done.exists(), "the last link had finished");
     drop(wait);
     terminate(&mut run.child, Duration::ZERO).await.unwrap();
+}
+
+const EXIT_HELPER_ENV: &str = "ATRIUM_TEST_EXIT_HELPER";
+
+/// Not a test of its own: the leader of the next one. It calls `exit` itself,
+/// because a shell cuts the value.
+#[test]
+fn helper_exits_with_a_wide_status() {
+    if let Ok(code) = std::env::var(EXIT_HELPER_ENV) {
+        std::process::exit(code.parse().expect("helper: an exit code"));
+    }
+}
+
+/// CR-29: the code is the 8 bits every other API gives, each time it is asked.
+#[tokio::test]
+async fn wait_exited_gives_the_same_exit_code_as_terminate() {
+    for (wide, code) in [(-1, 255), (0x0100_0000, 0), (0x0203, 3)] {
+        let mut command = Command::new(std::env::current_exe().expect("current_exe"));
+        command
+            .args(["--exact", "helper_exits_with_a_wide_status", "--quiet"])
+            .env(EXIT_HELPER_ENV, wide.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut run = Script::start(command);
+        for _ in 0..2 {
+            assert_eq!(run.exited().await.exit_code, Some(code), "{wide}");
+        }
+        let ended = terminate(&mut run.child, Duration::ZERO).await.unwrap();
+        assert_eq!(ended.exit_code, Some(code), "{wide}");
+    }
+}
+
+/// CR-29: a leader that left its group before it exited leaves it empty, which
+/// isn't an error.
+#[tokio::test]
+async fn wait_group_exited_accepts_a_leader_that_left_its_group() {
+    let mut sup = spawn_group(leave_group_command()).expect("spawn_group");
+    wait_until_left(&mut sup).await;
+    let pid = i32::try_from(sup.identity.pid).expect("pid fits i32");
+    // SAFETY: `kill` has no memory-safety preconditions, and `pid` is this
+    // test's own unreaped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    tokio::time::timeout(Duration::from_secs(60), wait_group_exited(&sup))
+        .await
+        .expect("the group is empty")
+        .expect("an empty group isn't an error");
+    assert!(pid_exists(sup.identity.pid), "not reaped");
+    terminate(&mut sup, Duration::ZERO).await.unwrap();
+}
+
+/// CR-33: a program that can't be started leaves nothing behind, and says so.
+#[tokio::test]
+async fn spawn_recorded_says_when_nothing_was_started() {
+    let failure = spawn_recorded(Command::new("/nonexistent/atrium-no-such-program"))
+        .expect_err("it can't start");
+    assert_eq!(failure.error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(failure.cleanup, atrium_protocol::thread::Cleanup::Verified);
+
+    let mut child = spawn_recorded(shell("exit 0")).expect("it starts");
+    terminate(&mut child, Duration::from_secs(10))
+        .await
+        .unwrap();
 }

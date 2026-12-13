@@ -13,7 +13,7 @@ No commit, merge or push was performed by this continuation. Frozen declarations
 - Selected-file commits, literal FileIds, both rename ids required, intent-to-add, HEAD preconditions and honest post-failure HEAD/index/flags checks. Excluded staged files/deletions/renames stay staged; selected partially staged paths use working-tree content. Hooks run.
 - Safe push previews, fixed-point rewriting, exact frozen push argv, locked-caller spec revalidation, success-time tracking installation, Unknown for interrupted/signal-killed pushes, no retry.
 - Main-checkout merge preview/blockers, both-tip validation, cleanliness/operation/FF checks, abort and verified cleanup. Bounded supervised gh PR argv/output and input limits.
-- Every process follows intent → spawn_group → confirm → terminate → clear only after verified cleanup; uncertain cleanup calls unverified. Concurrent bounded stdout/stderr drains count omitted patch lines.
+- Every process follows intent → spawn_recorded (CR-33: a failed spawn clears the record only if no process was started) → confirm → terminate → clear only after verified cleanup; uncertain cleanup calls unverified. Concurrent bounded stdout/stderr drains count omitted patch lines.
 - CR-29 shutdown: wait_exited without reaping; request_stop for the whole group; wait_group_exited under a five-second deadline; terminate with zero grace. This also handles natural leader exit. The private unsafe waitid probe was removed. Git now has time to remove its own index locks; Atrium never deletes git lock files.
 - Complete runtime worktree/conflict lists let the daemon omit oversized wire items and calculate omission counts, without cutting semantic paths.
 

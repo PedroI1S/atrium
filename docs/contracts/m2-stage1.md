@@ -63,7 +63,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 | `crates/atrium-protocol/src/{workspace,git,checks,terminal}.rs` (new), `thread.rs`, `policy.rs`, `wire.rs`, `limits.rs`, `lib.rs`; `crates/atrium-git/src/lib.rs` and `crates/atrium-checks/src/lib.rs` declarations; `crates/atrium-host/src/{lib.rs (mod pty), pty.rs declarations, supervise.rs and peer.rs new items' declarations}`; `crates/atrium-checks/tests/fixtures/**` (§3.7); `crates/atrium-core/src/lib.rs`; `crates/atrium-core/src/policy/gate.rs` `SessionGateConfig` fields and the `PolicyInput` wiring only; in `policy/**`, the fail-closed arms for the new `RuleScope`/`RememberScope` variants and `PolicyInput`'s Home defaults at existing construction sites (behaviour is M2S1-06's); `crates/atrium-protocol/bindings/protocol.ts` regenerated at freeze (*); `crates/atrium-core/schema/0002_workspaces.sql` (the DDL; applying and testing it is M2S1-05's); daemon skeleton: `commands.rs` arms, `lib.rs` init/recovery call sites, `hub.rs` notification kind; root `Cargo.toml`/`Cargo.lock`, the daemon's dependencies on the new crates; `app/package.json`/`pnpm-lock.yaml`; mechanical `app/src` updates for new enum variants; every `m2s1_*` test stub (Rust `#[ignore = "M2S1-xx"]`, vitest `test.todo`, Python `unittest.skip("M2S1-xx")`) | orchestrator (contract) |
 | `crates/atrium-git/**` (bodies, tests) | M2S1-02 |
 | `crates/atrium-checks/**` (bodies, tests; not the fixtures) | M2S1-03 |
-| `crates/atrium-host/src/pty.rs` bodies, `supervise.rs` new items' bodies (except `CancelToken`, `wait_exited`, `request_stop` and `wait_group_exited`: contract code, CR-29), `crates/atrium-host/tests/m2s1_{pty,supervise}.rs` | M2S1-04 |
+| `crates/atrium-host/src/pty.rs` bodies, `supervise.rs` new items' bodies (except `CancelToken`, `wait_exited`, `request_stop`, `wait_group_exited` and `spawn_recorded`: contract code, CR-29 and CR-33), `crates/atrium-host/tests/m2s1_{pty,supervise}.rs` | M2S1-04 |
 | `crates/atrium-core/src/store/**` (including the migration's registration), `tests/m2s1_store*.rs` | M2S1-05 |
 | `crates/atrium-core/src/policy/**` (except `SessionGateConfig` fields), `tests/m2s1_policy*.rs` | M2S1-06 |
 | `crates/atrium-core/src/attention/**`, `tests/m2s1_attention.rs` | M2S1-08 |
@@ -293,7 +293,10 @@ impl CancelToken { pub fn cancel(&self); pub fn is_cancelled(&self) -> bool; pub
 pub struct LeaderExit { pub exit_code: Option<i32>, pub signal: Option<i32> }   // both None: exited in a way the system didn't report
 pub async fn wait_exited(child: &SupervisedChild) -> io::Result<LeaderExit>;     // safe to drop; select it against a deadline, a cancel or the output
 pub fn request_stop(child: &SupervisedChild) -> io::Result<()>;                  // SIGTERM to the group; an exited group isn't an error
-pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()>;       // no member alive; never early, maybe late (doubt counts as alive), so give it a deadline; safe to drop. `terminate`'s grace covers only the leader
+// CR-33: `spawn_group` for a caller with a recorded intent. Clear the record only if `cleanup` is `Verified` (no process was started); otherwise `unverified`.
+pub struct SpawnFailure { pub error: io::Error, pub cleanup: Cleanup }
+pub fn spawn_recorded(command: tokio::process::Command) -> Result<SupervisedChild, SpawnFailure>;
+pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()>;       // no member alive; never early; late or never when it can't be sure (doubt counts as alive), so always give it a deadline; safe to drop. `terminate`'s grace covers only the leader
 pub enum ProcessOwner { Git { op: Option<GitOpId>, root: Option<RootId> /* None: probe of `path` before registration */, worktree: Option<WorktreeId>, path: PathBuf }, CheckRun { run: CheckRunId, worktree: WorktreeId, slot: u32 }, Terminal { terminal: TerminalId, worktree: WorktreeId } }
 pub trait ProcessRecorder: Send + Sync {
     /// Durable before return. Called BEFORE spawn: a crash after it and before `confirm` leaves a row with no identity (S13).
