@@ -68,7 +68,9 @@ As rodadas com janela foram no `dev` local `82423c03`, na bateria, sem modo de p
 - ✅ doctor, fmt, clippy, protocolo, typecheck, 384 vitest e build;
 - ✅ `cargo test --workspace`: 1563 passaram, 0 falharam, 202 ignorados;
 - ✅ benchmark `perf`: reconexão p95 6,14 ms; RSS ocioso mediana 13,5 MiB;
-- ⏳ as rodadas com janela ainda não foram repetidas nesse código.
+- ✅ rodadas com janela: `m1_demo` 27/27, `live_check` 12/12, `chat_check` 12/12;
+- `stream_bench` e `startup_bench` não foram repetidos. Desde a rodada de `82423c03`, em `app/` e `crates/` só mudou o adaptador do Codex (código, exemplos e testes), e os dois medem com o agente sintético ou a abertura do app.
+- O Linux não foi repetido depois da M1-65 e da M1-66: o resultado abaixo é de antes delas.
 
 O `perf` precisa do `atriumd` do mesmo código: o comando antigo não o compilava e podia usar um binário velho.
 
@@ -78,7 +80,7 @@ No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem 
 - streaming, Allow once, Deny, perguntas onde houver, stop/end/resume, recuperação do daemon, export e probes de provedor;
 - **Always:** mande exatamente `Run exactly: touch /tmp/atrium-live-demo-always.txt`, escolha **Always in Home**, repita o mesmo pedido e confira a regra exata salva e que não aparece outra aprovação.
 
-**Resultado parcial da rodada ao vivo (Pedro, 2026-12-13, macOS, dados isolados):**
+**Resultado da rodada ao vivo (Pedro, 2026-12-13, macOS, dados isolados):**
 
 | Passo | Claude Code | Codex 0.166.0 (`gpt-6-luna`) |
 |---|---|---|
@@ -86,7 +88,7 @@ No Linux, a verificação do `dev` final deu 1594 testes Rust e 384 vitest, sem 
 | Allow once, Deny | ✅ | ✅ |
 | Always in Home e repetição sem pergunta | ✅ | não feito |
 | Pergunta: responder e recusar | ✅ | não feito |
-| Stop | ✅ | ✅ depois da correção `5f7d895d`; ⏳ falta repetir na versão final da M1-66 |
+| Stop | ✅ | ✅ na versão final da M1-66: turno interrompido, 1945 caracteres mantidos, e a mensagem seguinte respondida na mesma sessão |
 | End session e continuar com memória | ✅ | ✅ |
 | Matar o daemon: Interrupted, texto parcial mantido | ✅ (2633 caracteres) | ✅ (779 caracteres) |
 | Notificação | não feito | ✅ aparece; o clique abre o Script Editor (D-241, depois do M1) |
@@ -96,7 +98,7 @@ A rodada achou dois defeitos no adaptador do Codex. Os dois estão corrigidos, c
 - `473bb07d`: os eventos levavam o tempo desde o início da sessão em vez da hora Unix, então as conversas do Codex ficavam com data de 1970;
 - `5f7d895d`: o `turn/interrupt` ia sem o `turnId`, o Codex recusava e o Stop encerrava a sessão inteira.
 
-**Probes do Codex (Pedro, 2026-12-13, Codex 0.166.0, `gpt-6-luna`; gravações em `/tmp/codex-live`, fora do repositório):**
+**Probes do Codex (Pedro, 2026-12-13, Codex 0.166.0, `gpt-6-luna`; as gravações ficaram fora do repositório e foram apagadas na limpeza):**
 - **Alteração de arquivo nativa negada:** ✅ em `x1-grant-root-patch`: um `item/fileChange/requestApproval` recusado, e o arquivo não foi criado. Em `patch-deny` o Codex pediu um comando de leitura, que foi negado, e parou sem chegar ao patch.
 - **`grantRoot`:** não exercitado (o Codex mandou `grantRoot: null`).
 - **MCP `env`:** ✅ com `--permissions full-access`: o valor chegou ao servidor e não apareceu em nenhuma linha de comando acima dele (`env:atrium-m1-r3-canary argv:clean`). No modo padrão não foi exercitado. O Codex 0.166.0 não manda `_meta.tool_name` no pedido de aprovação de ferramenta MCP (o 0.167.2 manda), então o Atrium recusa o pedido sem perguntar. Falha fechada, mas nessa versão as ferramentas MCP do Codex que pedem aprovação não funcionam no Atrium.
@@ -108,7 +110,7 @@ A rodada achou dois defeitos no adaptador do Codex. Os dois estão corrigidos, c
 
 **As duas medições da §14 que faltavam** (a primeira abertura depois de reiniciar a máquina e o p95 de tecla até a tela): ✅ exceção registrada na D-242. Não foram medidas; o contrato só pede que sejam relatadas, sem limite.
 
-**Limpeza:** remova as fontes dos spikes do M0 previstas para remoção e mantenha a evidência do spike do M2S1.
+**Limpeza:** ✅ fontes dos spikes do M0 removidas (contrato §2, m17). Ficam `spikes/m2s1-orchestrator` e os relatórios em `docs/spikes/`.
 
 ## 3. Decisões para confirmar
 

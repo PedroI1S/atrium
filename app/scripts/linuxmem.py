@@ -20,7 +20,7 @@ library mapping left out) is `private_pss - lib_dirty`; both are reported.
 
 GPU memory comes from each process's DRM fdinfo, summed over memory regions and deduplicated by
 client (an fd passed between processes shows the same client), never added to PSS. Code adapted
-from the M0 spike's `spikes/linuxproc.py` (same project).
+from the M0 spike's `spikes/linuxproc.py` (same project, deleted at the M1 gate).
 
 Pure functions take text so they are tested on fixtures (`test_linuxmem.py`).
 """

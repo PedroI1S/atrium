@@ -1,9 +1,8 @@
 [workspace]
 resolver = "3"
 # M1 (docs/contracts/m1.md §2): crates/ are production code; ownership per
-# module is in the contract. The M0 spikes under spikes/ are kept as
-# reference until the M1 gate but are no longer built: they target the M0
-# contract (revision 2), not M1's revision 3.
+# module is in the contract. The M0 spikes were deleted at the M1 gate; their
+# reports are in docs/spikes/. Nothing under spikes/ is a workspace member.
 members = [
     "crates/atrium-protocol",
     "crates/atrium-agents",
