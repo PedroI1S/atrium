@@ -1,6 +1,6 @@
 # M2S1-04 handoff: PTY and recorded sessions in `atrium-host`
 
-Worker: Claude Opus 5.5 · Branch `agent/opus/M2S1-04-pty` (from `dev` @ `aec228f`, with `agent/orchestrator/M2S1-host-primitives` @ `35ce6b6`, round 6, merged) · Status: **done on Linux (round 2, before the outside review); the macOS code is type-checked but has never run**
+Worker: Claude Opus 5.5 · Branch `agent/opus/M2S1-04-pty` (from `dev` @ `aec228f`, with `agent/orchestrator/M2S1-host-primitives` @ `52b36eb`, round 7, merged) · Status: **done on Linux (round 2, before the outside review); the macOS code is type-checked but has never run**
 
 ## Done
 
@@ -38,7 +38,7 @@ The orchestrator's functions in `supervise.rs` are untouched.
 
 ## Tests (Linux, 2026-12-13)
 
-`cargo test -p atrium-host`: **121 passed, 0 failed, 8 ignored** (the 8 are M2S1-09's). By target: unit tests 47, `adversarial_supervise` 9, `lifecycle` 5, `m2s1_pty` 25, `m2s1_supervise` 2, `peer` 3, `supervise` 30. Clippy passes with `-D warnings`, and so does `cargo check --workspace --all-targets`.
+`cargo test -p atrium-host`: **126 passed, 0 failed, 8 ignored** with round 7 merged (the 8 are M2S1-09's); the breakdown is from round 6, with 121. By target: unit tests 47, `adversarial_supervise` 9, `lifecycle` 5, `m2s1_pty` 25, `m2s1_supervise` 2, `peer` 3, `supervise` 30. Clippy passes with `-D warnings`, and so does `cargo check --workspace --all-targets`.
 
 **Repeated, the whole suite, no failure:** 60 of 60 six at a time (load 60 to 90 on 24 cores, about 6,000 processes starting per second), 36 of 36 twelve at a time (load 150), 6 of 6 one at a time. Also the terminal tests (3 times) and `pty.rs`'s unit tests (5 times) in a pid namespace with only 2,000 pids, where numbers are reused all the time.
 
@@ -101,7 +101,7 @@ S10's "a stream from a non-App role is refused" and the input queue are the daem
 ## The shared primitives
 
 - Round 5's `wait_group_exited` had the same weakness as my scan: under the load above, `a_descendant_that_outlives_the_leader_gets_the_grace_period` (2 of 54 suites) and `wait_group_exited_accepts_a_leader_that_left_its_group` (1 of 54) timed out. With round 6 neither failed in 102 suites.
-- **To check in round 6:** it takes the last pid from `/proc/loadavg`. As I remember it (not checked), lxcfs can replace that file in containers with a value it computes now and then. A stale value would look like "no new pid", which counts as proof.
+- Round 7 takes the last pid from `/proc/sys/kernel/ns_last_pid`, so a file that a container mounts over `/proc/loadavg` can't mislead it.
 
 ## Change requests
 
