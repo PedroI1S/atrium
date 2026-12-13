@@ -1456,19 +1456,59 @@ async fn a_group_that_ignores_request_stop_lives_until_terminate() {
         .expect("terminate killed it");
 }
 
+/// A folder of this test's own, removed on drop.
+struct ScriptDir(std::path::PathBuf);
+
+impl ScriptDir {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("atrium-group-chain-{}-{nanos}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ScriptDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// CR-29: members that each fork the next one and exit never look like an empty
-/// group, however the looks fall between them.
+/// group. The wait is watched for the whole chain, and while the last link is
+/// held alive; when it ends, that link has finished.
 #[tokio::test]
 async fn a_chain_of_short_lived_descendants_is_waited_for_to_its_end() {
-    let mut run = Script::spawn(
-        r#"link='if [ "$1" -gt 0 ]; then sh -c "$0" "$0" $(($1 - 1)) & else echo end; fi'
+    let dir = ScriptDir::new();
+    let (gate, done) = (dir.0.join("gate"), dir.0.join("done"));
+    let mut run = Script::spawn(&format!(
+        r#"link='if [ "$1" -gt 0 ]; then sh -c "$0" "$0" $(($1 - 1)) & else
+               echo held; while [ ! -e "{}" ]; do sleep 0.02; done; : > "{}"; fi'
            sh -c "$link" "$link" 400 &"#,
-    );
-    tokio::time::timeout(Duration::from_secs(60), wait_group_exited(&run.child))
+        gate.display(),
+        done.display(),
+    ));
+    let mut wait = Box::pin(wait_group_exited(&run.child));
+    tokio::select! {
+        ended = &mut wait => panic!("ended in the middle of the chain: {ended:?}"),
+        line = tokio::time::timeout(Duration::from_secs(60), run.lines.next_line()) => {
+            let line = line.expect("the chain reaches its last link").unwrap();
+            assert_eq!(line.as_deref(), Some("held"));
+        }
+    }
+    let held = tokio::time::timeout(Duration::from_millis(500), &mut wait).await;
+    assert!(held.is_err(), "the last link is alive: {held:?}");
+    assert!(!done.exists());
+    std::fs::write(&gate, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(60), &mut wait)
         .await
         .expect("the chain ends")
         .unwrap();
-    let line = tokio::time::timeout(Duration::from_secs(1), run.line()).await;
-    assert_eq!(line.expect("the last link has run"), "end");
+    assert!(done.exists(), "the last link had finished");
+    drop(wait);
     terminate(&mut run.child, Duration::ZERO).await.unwrap();
 }
