@@ -792,11 +792,16 @@ async fn failing_store_read_during_replay_closes_the_subscriber_connection() {
             version: 1,
             sql: "",
         },
+        // The real 0002 has its place; the fake one is 3 (M2S1-05).
         Migration {
             version: 2,
+            sql: include_str!("../../atrium-core/schema/0002_workspaces.sql"),
+        },
+        Migration {
+            version: 3,
             sql: "UPDATE events SET payload = '{not-valid-json' WHERE event_id = 2; \
-                  CREATE TEMP TRIGGER keep_v1 AFTER INSERT ON main.schema_migrations \
-                  BEGIN DELETE FROM schema_migrations WHERE version > 1; END;",
+                  CREATE TEMP TRIGGER keep_v2 AFTER INSERT ON main.schema_migrations \
+                  BEGIN DELETE FROM schema_migrations WHERE version > 2; END;",
         },
     ];
     let temp_store = SqliteStore::open_with(&rig.paths.store, StoreOptions::default(), CORRUPT_SQL)

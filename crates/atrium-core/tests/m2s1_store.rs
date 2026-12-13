@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use atrium_core::store::{Migration, SqliteStore, StoreOptions};
-use atrium_core::{Binding, RequestKey};
+use atrium_core::{Binding, RequestKey, Signal};
 use atrium_core::{
     LeafId, NewThread, RootRecord, RunRecord, Store, StoreError, TerminalRecord, WorkspaceRecord,
     WorkspaceStore, WorktreeOp, WorktreeRecord,
@@ -282,6 +282,14 @@ async fn complete_turn(store: &SqliteStore, t: &ThreadId, inc: u32, turn: u32) {
                 },
             )],
         )
+        .await
+        .unwrap();
+}
+
+/// The thread's provider process exited: its `sessions` row is finished.
+async fn end_session(store: &SqliteStore, t: &ThreadId) {
+    store
+        .signal(t, Signal::Exited { code: Some(0) })
         .await
         .unwrap();
 }
@@ -1670,6 +1678,8 @@ async fn s13_remove_root_with_finished_history_only() {
     .await
     .unwrap();
 
+    // The thread's agent session has ended (a live one refuses removal).
+    end_session(&store, &thread).await;
     let mut dirs = ws
         .remove_root(&WorkspaceId("ws_1".into()), &RootId("rt_1".into()))
         .await
@@ -2140,6 +2150,7 @@ async fn s12_flag_sets_and_clears_attention_fields() {
     let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
     queue(&ws, &r).await;
     ws.finish_run(&failed_checks(&r, 5_000)).await.unwrap();
+    end_session(&store, &t).await;
     ws.remove_root(&WorkspaceId("ws_1".into()), &RootId("rt_1".into()))
         .await
         .unwrap();
@@ -2154,6 +2165,7 @@ async fn s12_flag_sets_and_clears_attention_fields() {
     let r = run_rec(1, "wt_1", after_turn(&t, inc, 1));
     queue(&ws, &r).await;
     ws.finish_run(&failed_checks(&r, 5_000)).await.unwrap();
+    end_session(&store, &t).await;
     ws.remove_worktree_record(&WorktreeId("wt_1".into()))
         .await
         .unwrap();
@@ -2262,4 +2274,374 @@ async fn s12_approval_outranks_the_flag_and_names_are_cut() {
     assert!(detail.ends_with('…'));
     assert!(detail.len() <= limits::MAX_TEXT_BYTES);
     assert!(detail.len() > limits::MAX_TEXT_BYTES - 4);
+}
+
+// ---------------------------------------------------------------------------
+// Review round 1: live sessions, the inbox's reason, the reply's time
+// ---------------------------------------------------------------------------
+
+/// S13: a live agent session (an unfinished `sessions` row) refuses removal
+/// for a root, a workspace and a worktree, until it ends.
+#[tokio::test]
+async fn s13_removal_refused_while_a_session_is_live() {
+    let fx = Fx::new();
+    let store = fx.open().await;
+    seed(&store).await;
+    let ws = store.workspaces();
+    let (t, _) = thread_in_worktree(&store).await;
+    let ws_id = WorkspaceId("ws_1".into());
+    let root = RootId("rt_1".into());
+    let wt = WorktreeId("wt_1".into());
+
+    let before = (
+        ws.workspaces().await.unwrap(),
+        ws.worktrees().await.unwrap(),
+    );
+    for res in [
+        ws.remove_root(&ws_id, &root).await,
+        ws.remove_workspace(&ws_id).await,
+        ws.remove_worktree_record(&wt).await,
+    ] {
+        assert!(matches!(res, Err(StoreError::Busy(_))), "{res:?}");
+    }
+    assert_eq!(
+        before,
+        (
+            ws.workspaces().await.unwrap(),
+            ws.worktrees().await.unwrap()
+        )
+    );
+    // Not archived either: it is still in the list.
+    assert_eq!(store.threads().await.unwrap().len(), 1);
+
+    // An archived thread's unfinished session still counts.
+    store.archive(&t).await.unwrap();
+    assert!(matches!(
+        ws.remove_root(&ws_id, &root).await,
+        Err(StoreError::Busy(_))
+    ));
+
+    end_session(&store, &t).await;
+    ws.remove_worktree_record(&wt).await.unwrap();
+    ws.remove_root(&ws_id, &root).await.unwrap();
+    ws.remove_workspace(&ws_id).await.unwrap();
+}
+
+/// Opens an approval or a question and its event, at `seq`.
+async fn open_request(store: &SqliteStore, t: &ThreadId, inc: u32, seq: u64, question: bool) {
+    let key = RequestKey {
+        thread: t.clone(),
+        incarnation: inc,
+        request_id: format!("r{seq}"),
+    };
+    if question {
+        store.requests().open_question(&key, Some(1)).await.unwrap();
+        store
+            .append(
+                t,
+                inc,
+                vec![envelope(
+                    seq,
+                    AgentEvent::QuestionAsked {
+                        request_id: key.request_id.clone(),
+                        questions: vec![atrium_protocol::agent::Question {
+                            id: "q1".into(),
+                            prompt: "Which one?".into(),
+                            options: vec![],
+                            multi_select: false,
+                            allow_text: true,
+                        }],
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+    } else {
+        store
+            .requests()
+            .open_approval(
+                &key,
+                &Binding {
+                    turn: 1,
+                    tool_name: "Bash".into(),
+                    tool_kind: ToolKind::Execute,
+                    input_sha256: "ab".repeat(32),
+                    context: PolicyContext {
+                        rules_revision: 0,
+                        preset: Preset::Normal,
+                    },
+                    title: Some("Run ls".into()),
+                    remember_matcher: None,
+                    unread: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                t,
+                inc,
+                vec![envelope(
+                    seq,
+                    AgentEvent::ApprovalRequested {
+                        request_id: key.request_id.clone(),
+                        call_id: None,
+                        name: "Bash".into(),
+                        kind: ToolKind::Execute,
+                        title: Some("Run ls".into()),
+                        input: serde_json::json!({}),
+                        reason: None,
+                        rememberable: false,
+                        unread: None,
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn fatal_error(store: &SqliteStore, t: &ThreadId, inc: u32, seq: u64) {
+    store
+        .append(
+            t,
+            inc,
+            vec![envelope(
+                seq,
+                AgentEvent::Error {
+                    message: "boom".into(),
+                    fatal: true,
+                    details: vec![],
+                },
+            )],
+        )
+        .await
+        .unwrap();
+}
+
+/// What the merged inbox makes of the thread, against the stored fields.
+async fn inbox_agrees(
+    store: &SqliteStore,
+    t: &ThreadId,
+    want: atrium_protocol::thread::InboxReason,
+    detail: Option<&str>,
+) -> atrium_protocol::thread::ThreadSummary {
+    let s = store.thread(t).await.unwrap().unwrap();
+    let items = atrium_core::attention::rank_inbox(std::slice::from_ref(&s), None);
+    assert_eq!(items.len(), 1, "{s:?}");
+    assert_eq!(items[0].reason, want, "{s:?}");
+    assert_eq!(Some(items[0].since_ms), s.attention_since_ms, "{s:?}");
+    assert_eq!(items[0].detail, s.attention_detail, "{s:?}");
+    assert_eq!(s.attention_detail.as_deref(), detail, "{s:?}");
+    s
+}
+
+/// The store's reason is the inbox's: by thread state, not by counters.
+#[tokio::test]
+async fn s12_store_reason_matches_the_inbox_reason() {
+    use atrium_protocol::thread::InboxReason as R;
+
+    // A pending approval, a pending question.
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = thread_in_worktree(&store).await;
+    start_turn(&store, &t, inc, 1).await;
+    open_request(&store, &t, inc, 100, false).await;
+    inbox_agrees(&store, &t, R::Approval, Some("Run ls")).await;
+
+    // A fatal error with the approval still unresolved: Failed, with the
+    // error's own message and time, not the approval's.
+    fatal_error(&store, &t, inc, 101).await;
+    let s = inbox_agrees(&store, &t, R::Failed, Some("boom")).await;
+    assert_eq!(s.attention_since_ms, Some(10_101));
+    assert_eq!(s.pending_approvals, 1);
+
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = thread_in_worktree(&store).await;
+    start_turn(&store, &t, inc, 1).await;
+    open_request(&store, &t, inc, 100, true).await;
+    inbox_agrees(&store, &t, R::Question, Some("Which one?")).await;
+    fatal_error(&store, &t, inc, 101).await;
+    let s = inbox_agrees(&store, &t, R::Failed, Some("boom")).await;
+    assert_eq!(s.attention_since_ms, Some(10_101));
+
+    // An unverified interruption with a request pending: cleanup, no detail.
+    for question in [false, true] {
+        let fx = Fx::new();
+        let store = fx.open().await;
+        let (t, inc) = thread_in_worktree(&store).await;
+        start_turn(&store, &t, inc, 1).await;
+        open_request(&store, &t, inc, 100, question).await;
+        store
+            .signal(
+                &t,
+                Signal::Recovered {
+                    cleanup: Cleanup::Unverified,
+                },
+            )
+            .await
+            .unwrap();
+        let s = inbox_agrees(&store, &t, R::CleanupUnverified, None).await;
+        assert!(s.attention_since_ms.is_some());
+        // Reopened: the same.
+        drop(store);
+        let store = fx.open().await;
+        inbox_agrees(&store, &t, R::CleanupUnverified, None).await;
+    }
+
+    // A request resolved while Failed changes nothing about the failure.
+    let fx = Fx::new();
+    let store = fx.open().await;
+    let (t, inc) = thread_in_worktree(&store).await;
+    start_turn(&store, &t, inc, 1).await;
+    open_request(&store, &t, inc, 100, false).await;
+    fatal_error(&store, &t, inc, 101).await;
+    store
+        .append(
+            &t,
+            inc,
+            vec![envelope(
+                102,
+                AgentEvent::RequestResolved {
+                    request_id: "r100".into(),
+                    outcome: RequestOutcome::Cancelled,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    let s = inbox_agrees(&store, &t, R::Failed, Some("boom")).await;
+    assert_eq!(s.attention_since_ms, Some(10_101));
+}
+
+fn inline_message(id: &str, text: &str) -> AgentEvent {
+    AgentEvent::MessageCompleted {
+        message_id: id.into(),
+        kind: MessageKind::Assistant,
+        body: MessageBody::Inline { text: text.into() },
+        elapsed_ms: None,
+    }
+}
+
+async fn reply_since_column(fx: &Fx, t: &ThreadId) -> Option<i64> {
+    raw(&fx.db())
+        .query_row(
+            "SELECT reply_since_ms FROM threads WHERE thread_id = ?1",
+            [&t.0],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// CR-34: the reply's own start survives a checks flag that outranks it.
+#[tokio::test]
+async fn s12_reply_time_survives_the_flag() {
+    use sha2::{Digest, Sha256};
+    let fx = Fx::new();
+    let store = fx.open().await;
+    seed(&store).await;
+    let ws = store.workspaces();
+    let (t, inc) = thread_in_worktree(&store).await;
+    start_turn(&store, &t, inc, 1).await;
+
+    // Streamed output begins at its first delta (10_010), not its completion.
+    let delta = |seq: u64, text: &str| {
+        envelope(
+            seq,
+            AgentEvent::MessageDelta {
+                message_id: "s".into(),
+                kind: MessageKind::Assistant,
+                text: text.into(),
+            },
+        )
+    };
+    store
+        .append(&t, inc, vec![delta(10, "hel"), delta(11, "lo")])
+        .await
+        .unwrap();
+    assert_eq!(attn(&store, &t).await, (Some(10_010), None));
+    store
+        .append(
+            &t,
+            inc,
+            vec![envelope(
+                12,
+                AgentEvent::MessageCompleted {
+                    message_id: "s".into(),
+                    kind: MessageKind::Assistant,
+                    body: MessageBody::Streamed {
+                        chars: 5,
+                        deltas: 2,
+                        sha256: Sha256::digest(b"hello")
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect(),
+                    },
+                    elapsed_ms: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    // Several unread messages: the oldest start stays.
+    store
+        .append(&t, inc, vec![envelope(13, inline_message("m2", "two"))])
+        .await
+        .unwrap();
+    complete_turn(&store, &t, inc, 1).await;
+    assert_eq!(attn(&store, &t).await, (Some(10_010), None));
+    assert_eq!(reply_since_column(&fx, &t).await, Some(10_010));
+
+    // The flag outranks the reply; more output arrives meanwhile.
+    let r1 = run_rec(1, "wt_1", after_turn(&t, inc, 1));
+    queue(&ws, &r1).await;
+    ws.finish_run(&failed_checks(&r1, 5_000)).await.unwrap();
+    assert_eq!(
+        attn(&store, &t).await,
+        (Some(5_000), names_detail("lint, test"))
+    );
+    store
+        .append(&t, inc, vec![envelope(14, inline_message("m3", "three"))])
+        .await
+        .unwrap();
+    assert_eq!(reply_since_column(&fx, &t).await, Some(10_010));
+
+    // A reopen before the flag clears.
+    drop(ws);
+    drop(store);
+    let store = fx.open().await;
+    let ws = store.workspaces();
+    assert_eq!(reply_since_column(&fx, &t).await, Some(10_010));
+    let pass = run_rec(2, "wt_1", CheckTrigger::Manual);
+    queue(&ws, &pass).await;
+    ws.finish_run(&passed(&pass)).await.unwrap();
+    assert_eq!(attn(&store, &t).await, (Some(10_010), None));
+
+    // Reading clears it.
+    store.mark_read(&t).await.unwrap();
+    assert_eq!(attn(&store, &t).await, (None, None));
+    assert_eq!(reply_since_column(&fx, &t).await, None);
+
+    // A reply that first arrives while a flag is set has its own start.
+    let r3 = run_rec(3, "wt_1", after_turn(&t, inc, 1));
+    queue(&ws, &r3).await;
+    ws.finish_run(&failed_checks(&r3, 7_000)).await.unwrap();
+    assert_eq!(
+        attn(&store, &t).await,
+        (Some(7_000), names_detail("lint, test"))
+    );
+    store
+        .append(&t, inc, vec![envelope(20, inline_message("m4", "four"))])
+        .await
+        .unwrap();
+    store
+        .append(&t, inc, vec![envelope(21, inline_message("m5", "five"))])
+        .await
+        .unwrap();
+    assert_eq!(reply_since_column(&fx, &t).await, Some(10_020));
+    let pass2 = run_rec(4, "wt_1", CheckTrigger::Manual);
+    queue(&ws, &pass2).await;
+    ws.finish_run(&passed(&pass2)).await.unwrap();
+    assert_eq!(attn(&store, &t).await, (Some(10_020), None));
 }

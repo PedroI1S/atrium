@@ -420,6 +420,16 @@ fn ensure_idle(
         )? {
             return busy("a terminal is running");
         }
+        // A live agent session (an unfinished `sessions` row) of a thread
+        // in the worktree, archived or not.
+        if exists(
+            tx,
+            "SELECT 1 FROM sessions s JOIN threads t ON t.thread_id = s.thread_id \
+             WHERE t.worktree_id = ?1 AND s.ended_ms IS NULL",
+            [wt],
+        )? {
+            return busy("an agent session is live");
+        }
         if exists(
             tx,
             "SELECT 1 FROM processes WHERE json_extract(owner, '$.worktree') = ?1",
