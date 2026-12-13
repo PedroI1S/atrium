@@ -315,3 +315,11 @@ Non-blocking; a gap in the wire.
 2. A new task, M2S1-17, owns both adapters' changes and the transcript's section.
 
 **Affected:** `atrium-protocol` (`agent.rs`), every `MessageCompleted` literal (mechanical, contract code), `atrium-agents`, `app/src/chat/transcript.ts`, `app/src/ui/Transcript.tsx`.
+
+## CR-29 — M2S1-03-checks — 2026-12-13 — safe process supervision primitives
+
+**Accepted by the orchestrator under D-226 (D-247).** (The worker filed it as CR-28, a number M2S1-13a had already taken.) M2S1-03 must send SIGTERM and then SIGKILL after `CHECK_KILL_GRACE`, and S13 requires every process to end through `terminate`, whose precondition is an unreaped leader. The frozen API has no SIGTERM, and no way to see that the leader exited without reaping it. §2 allows `unsafe` only in `atrium-host`, so the checks runner can't do either itself. Output ending proves nothing: a process can close its output and go on, and descendants can keep it open.
+
+**Change:** two safe functions and a struct in `atrium_host::supervise`: `wait_exited(&SupervisedChild) -> LeaderExit` and `request_stop(&SupervisedChild)`. M1's items keep their behaviour. The orchestrator wrote them, with `CancelToken`'s bodies, in `agent/orchestrator/M2S1-host-primitives`, which merges before M2S1-02, 03 and 04. **macOS:** not run there yet; it goes on the list for the next macOS verification.
+
+**Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2, §3.5 and M2S1-03's requirement 7.

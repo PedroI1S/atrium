@@ -151,6 +151,50 @@ pub fn terminate_blocking(child: &mut SupervisedChild, grace: Duration) -> io::R
     finish_termination(pgid, macos_zombie_eperm, status, exited_in_grace)
 }
 
+/// How the leader of a supervised group exited (M2 stage 1 contract §3.5,
+/// CR-29). Both `None`: it exited, in a way the system didn't report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeaderExit {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+/// The longest pause between two looks at a running leader.
+const EXIT_POLL_MAX: Duration = Duration::from_millis(50);
+
+/// Waits for the leader to exit **without reaping it**, so its pid and group id
+/// stay pinned and [`terminate`] must still follow (S13). Safe to drop at any
+/// point: select it against a deadline, a cancel or the output.
+///
+/// Descendants may outlive the leader, and output ending says nothing about
+/// either.
+pub async fn wait_exited(child: &SupervisedChild) -> io::Result<LeaderExit> {
+    let (pid, _) = check_unreaped_leader(child)?;
+    let mut step = Duration::from_millis(1);
+    loop {
+        if let Some(exit) = peek_exit(pid)? {
+            return Ok(exit);
+        }
+        tokio::time::sleep(step).await;
+        step = (step * 2).min(EXIT_POLL_MAX);
+    }
+}
+
+/// Asks the whole group to stop with `SIGTERM`, while the leader is unreaped.
+/// It kills nothing: [`terminate`] must still follow, with the grace period.
+/// A group that has already exited is not an error.
+pub fn request_stop(child: &SupervisedChild) -> io::Result<()> {
+    let (pid, pgid) = check_unreaped_leader(child)?;
+    match signal_group(pgid, libc::SIGTERM) {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        // XNU answers `EPERM` for a group with only exiting members (see
+        // `try_kill_group`); `terminate` settles it either way.
+        Err(err) if err.raw_os_error() == Some(libc::EPERM) && peek_exited(pid)? => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn check_unreaped_leader(child: &SupervisedChild) -> io::Result<(u32, u32)> {
     if child.child.id().is_none() {
         return Err(io::Error::new(
@@ -481,6 +525,12 @@ fn reap_leader_blocking(
 
 /// Checks whether child `pid` has exited without reaping it (`WNOWAIT`).
 fn peek_exited(pid: u32) -> io::Result<bool> {
+    Ok(peek_exit(pid)?.is_some())
+}
+
+/// How child `pid` exited, or `None` while it runs, without reaping it
+/// (`WNOWAIT`). A child someone else reaped has exited, in an unknown way.
+fn peek_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
     let raw_pid = parse_raw_pid(pid)?;
     loop {
         // SAFETY: `siginfo_t` is a C POD struct/union valid when all-bits-zero.
@@ -491,8 +541,9 @@ fn peek_exited(pid: u32) -> io::Result<bool> {
         // `rc == 0` is sound because `waitid(WEXITED | WNOHANG | WNOWAIT)`
         // either populates the `SIGCHLD` union variant with the child's
         // non-zero PID or (when `WNOHANG` finds the child still running) leaves
-        // `info` zero-initialized so `si_pid` reads `0`.
-        let (rc, si_pid) = unsafe {
+        // `info` zero-initialized so `si_pid` reads `0`. `si_status()` reads the
+        // same variant under the same condition.
+        let (rc, si_pid, si_code, si_status) = unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             let rc = libc::waitid(
                 libc::P_PID,
@@ -500,27 +551,40 @@ fn peek_exited(pid: u32) -> io::Result<bool> {
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             );
-            let si_pid = if rc == 0 {
+            let (si_pid, si_status) = if rc == 0 {
                 #[cfg(target_os = "macos")]
                 {
-                    info.si_pid
+                    (info.si_pid, info.si_status)
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    info.si_pid()
+                    (info.si_pid(), info.si_status())
                 }
             } else {
-                0
+                (0, 0)
             };
-            (rc, si_pid)
+            (rc, si_pid, info.si_code, si_status)
         };
         if rc == 0 {
-            return Ok(si_pid != 0);
+            if si_pid == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(match si_code {
+                libc::CLD_EXITED => LeaderExit {
+                    exit_code: Some(si_status),
+                    signal: None,
+                },
+                libc::CLD_KILLED | libc::CLD_DUMPED => LeaderExit {
+                    exit_code: None,
+                    signal: Some(si_status),
+                },
+                _ => LeaderExit::default(),
+            }));
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
             Some(libc::EINTR) => continue,
-            Some(libc::ECHILD) => return Ok(true),
+            Some(libc::ECHILD) => return Ok(Some(LeaderExit::default())),
             _ => return Err(err),
         }
     }
