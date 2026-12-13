@@ -1858,7 +1858,7 @@ fn big_git_summary() -> GitSummary {
 
 fn big_check_status() -> CheckStatus {
     CheckStatus::Error {
-        message: ctl(MAX_TEXT_BYTES),
+        message: ctl(MAX_CHECK_ERROR_BYTES),
     }
 }
 
@@ -1887,7 +1887,7 @@ fn big_run() -> CheckRunSummary {
         },
         state: CheckRunState::Finished {
             outcome: RunOutcome::Error {
-                message: ctl(MAX_TEXT_BYTES),
+                message: ctl(MAX_CHECK_ERROR_BYTES),
             },
         },
         results: (0..=MAX_CHECKS_PER_ROOT)
@@ -1924,7 +1924,7 @@ fn big_worktree() -> WorktreeSummary {
         checks: Some(ChecksSummary {
             run_id: CheckRunId(hex('r')),
             outcome: Some(RunOutcome::Error {
-                message: ctl(MAX_TEXT_BYTES),
+                message: ctl(MAX_CHECK_ERROR_BYTES),
             }),
             complete: true,
             changed_during_run: Some(true),
@@ -2313,8 +2313,7 @@ fn s14_largest_instances_fit_max_response_bytes() {
             },
         ),
     ];
-    // `Response(CheckRunList)` is `s14_check_run_list_fits_max_response_bytes`
-    // (CR-28).
+    // `Response(CheckRunList)` is `s14_check_run_list_fits_max_response_bytes`.
     for (name, message) in &cases {
         assert_fits(name, message);
     }
@@ -2327,12 +2326,8 @@ fn s14_largest_instances_fit_max_response_bytes() {
     const { assert!(MAX_FILE_DIFF_RESPONSE_BYTES < MAX_RESPONSE_BYTES) };
 }
 
-/// S14, `ListCheckRuns`: the largest legal `CheckRunList` is 47.9 MB with
-/// worst-case escaping, 5.7 times `MAX_RESPONSE_BYTES`. The contract can't be
-/// met as written; change request CR-28 proposes a cap on the error messages
-/// in check results. Un-ignore when CR-28 is decided and its limit is in.
+/// S14, `ListCheckRuns`: it fits because of `MAX_CHECK_ERROR_BYTES` (CR-28).
 #[test]
-#[ignore = "CR-28"]
 fn s14_check_run_list_fits_max_response_bytes() {
     let list = CheckRunList {
         runs: (0..CHECK_RUNS_KEPT_PER_WORKTREE

@@ -226,7 +226,9 @@ export type CheckRunSummary = {
 	finished_at_ms: number | null,
 };
 
-export type CheckStatus = { type: "pending" } | { type: "running" } | { type: "passed" } | { type: "failed"; exit_code: number | null; signal: number | null } | { type: "timed_out" } | { type: "cancelled" } | { type: "skipped" } | { type: "error"; message: string };
+export type CheckStatus = { type: "pending" } | { type: "running" } | { type: "passed" } | { type: "failed"; exit_code: number | null; signal: number | null } | { type: "timed_out" } | { type: "cancelled" } | { type: "skipped" } | 
+/**  Cut at `MAX_CHECK_ERROR_BYTES`. */
+{ type: "error"; message: string };
 
 export type CheckTrigger = { type: "manual" } | { type: "after_turn"; thread_id: ThreadId; incarnation: number; turn: number };
 
@@ -957,7 +959,9 @@ export type RunConfig = {
 	env: ([string, string])[],
 };
 
-export type RunOutcome = { type: "passed" } | { type: "failed" } | { type: "cancelled" } | { type: "superseded"; by: CheckRunId } | { type: "interrupted" } | { type: "error"; message: string };
+export type RunOutcome = { type: "passed" } | { type: "failed" } | { type: "cancelled" } | { type: "superseded"; by: CheckRunId } | { type: "interrupted" } | 
+/**  Cut at `MAX_CHECK_ERROR_BYTES`. */
+{ type: "error"; message: string };
 
 export type ServerMessage = { type: "welcome"; protocol_version: number; daemon_version: string; daemon_pid: number; 
 /**  The role granted (always the one asked for; otherwise `Incompatible`). */
