@@ -106,7 +106,7 @@
 | M2S1-03-checks | Sol 6.1 (Codex) · review: Sonnet | rodrigo | 🔄 round 1 running (first wave, D-245) | `../atrium-wt/M2S1-03-checks`, `agent/sol/M2S1-03-checks` | brief `M2S1-03-checks.md` |
 | M2S1-04-pty | Opus 5.5 · review: Codex Sol | rodrigo | 🔄 round 1 running (first wave, D-245) | `../atrium-wt/M2S1-04-pty`, `agent/opus/M2S1-04-pty` | brief `M2S1-04-pty.md` |
 | M2S1-05-store | Sonnet 5.5 · review: Codex Sol | rodrigo | 🔄 round 1 running (first wave, D-245) | `../atrium-wt/M2S1-05-store`, `agent/sonnet/M2S1-05-store` | brief `M2S1-05-store.md` |
-| M2S1-08-attention | Sonnet 5.5 · review: Codex Sol | rodrigo | 🔄 round 1 running (first wave, D-245) | `../atrium-wt/M2S1-08-attention`, `agent/sonnet/M2S1-08-attention` | brief `M2S1-08-attention.md` |
+| M2S1-08-attention | Sonnet 5.5 · review: Codex Sol | rodrigo | ✅ **merged `7aacabe`** (round 1 approve, no findings; verified on Linux: 1609 Rust tests, 0 failed; 384 vitest) | `../atrium-wt/M2S1-08-attention`, `agent/sonnet/M2S1-08-attention` | brief `M2S1-08-attention.md` |
 | M2S1-13a-serde | Sonnet 5.5 · review: Codex Sol | rodrigo | 🔄 round 1 running (first wave, D-245) | `../atrium-wt/M2S1-13a-serde`, `agent/sonnet/M2S1-13a-serde` | brief `M2S1-13a-serde.md` |
 
 **Pre-existing, separate task after M1 (D-210):** `grep '~/.npmrc' f` is HardDeny credential-read on `dev` before M1-52; under §6 / §11 item 9 a pattern operand isn't a path, so it's a false block.
