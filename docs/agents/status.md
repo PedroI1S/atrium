@@ -106,7 +106,7 @@
 | M2S1-02-git | Sol 6.1 (Codex) · review: Opus | rodrigo | 🔄 complete (83 tests); CR-32 accepted (D-251): replacing `unsafe` with `rustix`, then Claude review | `../atrium-wt/M2S1-02-git`, `agent/sol/M2S1-02-git` | brief `M2S1-02-git.md` |
 | M2S1-03-checks | Sol 6.1 (Codex) · review: Sonnet | rodrigo | 🔄 round 2: Claude review round 1 request changes (3 majors, 9 minors, 4 nits) | `../atrium-wt/M2S1-03-checks`, `agent/sol/M2S1-03-checks` | brief `M2S1-03-checks.md` |
 | M2S1-04-pty | Opus 5.5 · review: Codex Sol | rodrigo | 🔄 done on Linux (25 tests); CR-30 and CR-31 being applied, then review | `../atrium-wt/M2S1-04-pty`, `agent/opus/M2S1-04-pty` | brief `M2S1-04-pty.md` |
-| M2S1-05-store | Sonnet 5.5 · review: Codex Sol | rodrigo | 🔄 round 4: Codex review round 2 found one nit, in the handoff | `../atrium-wt/M2S1-05-store`, `agent/sonnet/M2S1-05-store` | brief `M2S1-05-store.md` |
+| M2S1-05-store | Sonnet 5.5 · review: Codex Sol | rodrigo | ✅ **merged `5c8df55`** (round 3 approve, no findings; verified on Linux: 1638 Rust tests, 0 failed; 384 vitest). CR-34 (D-250) | `../atrium-wt/M2S1-05-store`, `agent/sonnet/M2S1-05-store` | brief `M2S1-05-store.md` |
 | M2S1-08-attention | Sonnet 5.5 · review: Codex Sol | rodrigo | ✅ **merged `7aacabe`** (round 1 approve, no findings; verified on Linux: 1609 Rust tests, 0 failed; 384 vitest) | `../atrium-wt/M2S1-08-attention`, `agent/sonnet/M2S1-08-attention` | brief `M2S1-08-attention.md` |
 | M2S1-13a-serde | Sonnet 5.5 · review: Codex Sol | rodrigo | ✅ **merged `04ddd0f`** (round 2 approve, no findings; verified on Linux: 1611 Rust tests, 0 failed; 384 vitest) | `../atrium-wt/M2S1-13a-serde`, `agent/sonnet/M2S1-13a-serde` | brief `M2S1-13a-serde.md` |
 
