@@ -115,7 +115,6 @@ Non-blocking; it needs the driver's approval because it adds a method to the fro
 
 **Change proposed:** `Store::launch(&ThreadId) -> StoreResult<Option<NewThread>>` (the row as it was created, with the current title), implemented in `SqliteStore`'s reader. Affects `crates/atrium-core/src/lib.rs`, `store/`, and one function in the daemon.
 
-
 ## CR-09 — M1-05-daemon (orchestrator, from the Codex review) — 2026-11-11
 
 **Decided (D-082, Pedro): approved.** `Recovered { cleanup: Unverified }` moves `Ended` and `Interrupted { Verified }` to `Interrupted { cleanup: Unverified }`.
@@ -315,6 +314,18 @@ Non-blocking; a gap in the wire.
 2. A new task, M2S1-17, owns both adapters' changes and the transcript's section.
 
 **Affected:** `atrium-protocol` (`agent.rs`), every `MessageCompleted` literal (mechanical, contract code), `atrium-agents`, `app/src/chat/transcript.ts`, `app/src/ui/Transcript.tsx`.
+
+## CR-28 — M2S1-13a-serde — 2026-12-13 — `CheckRunList` can't fit `MAX_RESPONSE_BYTES` (S14)
+
+**Accepted by the orchestrator under D-226 (D-246), as proposed:** `MAX_CHECK_ERROR_BYTES` = 256, cut by whoever creates the message (M2S1-03 and M2S1-07a). Implemented in M2S1-13a's branch.
+
+S14 requires a test that builds "the largest legal instance of every new response and message type, with worst-case JSON escaping" and asserts it is at most `MAX_RESPONSE_BYTES` (8 MiB). Every other new type fits, but `ListCheckRuns`'s `CheckRunList` doesn't, by a wide margin.
+
+**Evidence** (`crates/atrium-protocol/tests/m2s1_serde.rs`, `big_run` and `s14_check_run_list_fits_max_response_bytes`): the list may hold `CHECK_RUNS_KEPT_PER_WORKTREE + MAX_QUEUED_RUNS_PER_WORKSPACE + MAX_RUNNER_SLOTS` = 56 runs. Each run may hold `MAX_CHECKS_PER_ROOT + 1` = 33 results. Each `CheckResult` may hold a 64-byte name and a `CheckStatus::Error { message }` of `MAX_TEXT_BYTES` (4096), which is 24,576 bytes once every character is a control character (`\u0001`). The largest legal instance is 47,875,729 bytes serialized, 5.7 times the limit. One `CheckRunSummary` is about 855 KB, which is fine alone (`CheckRunUpdated`, `RunChecks`).
+
+**Proposal (smallest change):** give the two free-text error fields in check results their own cap, `MAX_CHECK_ERROR_BYTES` = 256 (as `ConfigError.message` has `MAX_CONFIG_ERROR_BYTES`): `CheckStatus::Error.message` and `RunOutcome::Error.message`. The largest list is then about 3.9 MB. Alternatives: cap `CheckRunList` by serialized bytes (like `DiffSummary`), adding an `omitted` count; or lower the list's run count.
+
+**Affected:** `atrium-protocol` (`limits.rs`, a doc line in `checks.rs`), S14's size-limit list, the daemon's cutting of those messages (M2S1-07a).
 
 ## CR-29 — M2S1-03-checks — 2026-12-13 — safe process supervision primitives
 

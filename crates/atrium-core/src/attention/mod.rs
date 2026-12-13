@@ -2,6 +2,7 @@
 //! **Owned by M1-04.** Public items named in `lib.rs` are contract. All pure.
 
 use atrium_protocol::agent::AgentEvent;
+use atrium_protocol::checks::CheckRunId;
 use atrium_protocol::limits::NOTIFY_MIN_INTERVAL;
 use atrium_protocol::thread::{
     Cleanup, InboxItem, InboxReason, ThreadId, ThreadState, ThreadSummary,
@@ -162,6 +163,8 @@ fn reason_of(thread: &ThreadSummary) -> Option<InboxReason> {
         ThreadState::Interrupted {
             cleanup: Cleanup::Unverified,
         } => Some(InboxReason::CleanupUnverified),
+        // S12: below CleanupUnverified, above an unread reply.
+        _ if thread.checks_failed.is_some() => Some(InboxReason::ChecksFailed),
         _ if thread.unread => Some(InboxReason::Reply),
         _ => None,
     }
@@ -220,6 +223,28 @@ pub fn should_notify(
         next,
         ThreadState::NeedsApproval | ThreadState::NeedsInput | ThreadState::Failed { .. }
     ) {
+        return false;
+    }
+    match last_notified_ms {
+        Some(last) => now_ms.saturating_sub(last) >= NOTIFY_MIN_INTERVAL.as_millis() as u64,
+        None => true,
+    }
+}
+
+/// Whether a thread newly flagged for a failed check run posts a
+/// notification (M2 stage 1, S12): M1's rules (not focused, the minimum
+/// interval since the last one), gated by the workspace's
+/// `notify_checks_failed`. Only a change to a new run notifies; a flag that
+/// is cleared or unchanged does not.
+pub fn should_notify_checks_failed(
+    previous: Option<&CheckRunId>,
+    next: Option<&CheckRunId>,
+    notify_checks_failed: bool,
+    focused: bool,
+    last_notified_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    if !notify_checks_failed || focused || next.is_none() || previous == next {
         return false;
     }
     match last_notified_ms {
