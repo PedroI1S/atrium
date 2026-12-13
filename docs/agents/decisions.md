@@ -1745,3 +1745,8 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **CR-30:** `Pty::wait_exited` (CR-29's `LeaderExit`, without reaping; `close` must still follow) and `atrium_host::pty::login_shell()` from the passwd entry. S10 and `TerminalState::Exited.code` need both, and §2 allows the `unsafe` only in `atrium-host`.
 - **CR-31:** `portable-pty` is dropped from the root and `atrium-host` manifests, the lock file, contract §2 and PLAN's diagram. The task calls the system directly, because the crate can leak the user's terminal to a process started at the same moment and reports a failed `exec` as a success.
 - **Known consequence, unchanged:** S13 compares the executable. If a login shell replaces itself (`exec fish` in a profile), recovery after a daemon crash answers `Unverified` and blocks the worktree until the user clears it. Nothing is killed on a guess.
+
+## D-249 — 2026-12-13 — orchestrator: Codex out of usage until 19:46; its first-wave work moves to Claude
+Follows rodrigo's standing instruction (if Codex or `agy` reach their limits, use the Claude models), which replaces D-065's "paused, not re-routed" on this workspace.
+- **M2S1-02** and **M2S1-03** are finished by Claude workers on the same branches, from Codex's committed work.
+- **Reviews** that Codex would have done go to a fresh, read-only Claude Opus session that took no part in the code. Each review file names its reviewer. For these rounds the review isn't cross-provider; the M2 gate review by Codex still covers the code.
