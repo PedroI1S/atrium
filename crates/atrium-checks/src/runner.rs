@@ -627,7 +627,7 @@ impl Inner {
                     } else if s.paused {
                         None
                     } else {
-                        Some(Some(supervise::spawn_group(command.take().unwrap())))
+                        Some(Some(supervise::spawn_recorded(command.take().unwrap())))
                     }
                 };
                 if let Some(spawned) = ready {
@@ -640,10 +640,7 @@ impl Inner {
             };
             let mut guard = match spawned {
                 Ok(c) => ChildGuard(c),
-                Err(e) => {
-                    self.recorder.clear(id).await;
-                    return Err(e.to_string());
-                }
+                Err(failure) => return Ok(self.record_failed_spawn(id, failure).await),
             };
             let child = &mut guard.0;
             let confirmed = self.recorder.confirm(id, &child.identity).await;
@@ -726,7 +723,7 @@ impl Inner {
             }
             Ok((status, verified))
         };
-        let execution = execution.await;
+        let execution: Result<_, String> = execution.await;
         let cleanup = match execution {
             Ok((status, cleanup)) => {
                 result.status = status;
@@ -745,6 +742,20 @@ impl Inner {
         result.log_error = log.error;
         result.duration_ms = Some(start.elapsed().as_millis() as u64);
         (result, cleanup)
+    }
+    /// A failed spawn can leave a process that nothing can stop any more
+    /// (CR-33): then the record stays, as after any unverified cleanup.
+    async fn record_failed_spawn(
+        &self,
+        id: supervise::ProcessId,
+        failure: supervise::SpawnFailure,
+    ) -> (CheckStatus, Cleanup) {
+        let message = bounded(failure.error);
+        match failure.cleanup {
+            Cleanup::Verified => self.recorder.clear(id).await,
+            Cleanup::Unverified => self.recorder.unverified(id, &message).await,
+        }
+        (CheckStatus::Error { message }, failure.cleanup)
     }
     async fn record_cleanup(
         &self,
@@ -1159,6 +1170,21 @@ mod tests {
                 .await,
             Cleanup::Verified
         );
+        assert_eq!(*recorder.0.lock().unwrap(), vec!["unverified", "clear"]);
+
+        // CR-33: a failed spawn clears the record only if nothing was started.
+        recorder.0.lock().unwrap().clear();
+        for cleanup in [Cleanup::Unverified, Cleanup::Verified] {
+            let failure = supervise::SpawnFailure {
+                error: io::Error::other("é".repeat(400)),
+                cleanup,
+            };
+            let (status, reported) = inner
+                .record_failed_spawn(supervise::ProcessId(3), failure)
+                .await;
+            assert!(matches!(status, CheckStatus::Error { .. }));
+            assert_eq!(reported, cleanup);
+        }
         assert_eq!(*recorder.0.lock().unwrap(), vec!["unverified", "clear"]);
     }
 }

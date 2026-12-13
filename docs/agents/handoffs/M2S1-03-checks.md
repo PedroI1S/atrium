@@ -1,6 +1,6 @@
 # M2S1-03-checks — round 2 handoff
 
-Status: **round 2 fixes implemented**, 2026-12-13. Findings 1–11 and 13–16 are addressed; finding 12 is explicitly left to the orchestrator's CR-33, as instructed. All **22 original stubs: 2 parser-fixture, 1 environment-validation and 19 runner stubs**, remain implemented, unignored and named as frozen. Public declarations, frozen fixtures and contracts are unchanged. Added the contract-permitted `libc = "0.2"` dependency in the owned crate manifest. No commit, push or merge in this round.
+Status: **round 2 fixes implemented**, 2026-12-13. All 16 findings are addressed; the orchestrator did finding 12 (CR-33). All **22 original stubs: 2 parser-fixture, 1 environment-validation and 19 runner stubs**, remain implemented, unignored and named as frozen. Public declarations, frozen fixtures and contracts are unchanged. Added the contract-permitted `libc = "0.2"` dependency in the owned crate manifest. No commit, push or merge in this round.
 
 ## Delivered
 
@@ -83,6 +83,6 @@ Review round fixes: the group grace for requirement 7 (`request_stop`, `wait_gro
 
 ## Remaining work / integration boundary
 
-**Finding 12 remains intentionally unchanged:** the existing `spawn_group` error arm still calls `clear`. The runner cannot distinguish never-spawned from spawned-but-unverified errors with the frozen host API. The orchestrator is adding that distinction in `atrium-host` under **CR-33**. Neither the host path nor this error arm was changed in round 2; this remains an integration dependency, not a claim that finding 12 is fixed.
+**Finding 12 (CR-33), done by the orchestrator after the merge of the host primitives:** the runner uses `supervise::spawn_recorded`. A failed spawn clears the record only if it says that nothing was started; otherwise the record is `unverified`, and the check's error carries `Cleanup::Unverified` like any other unverified cleanup (`record_failed_spawn`, tested in `unverified_cleanup_retires_without_claiming_clear`).
 
-Also refresh the root lockfile for libc as described above. Trust decisions, durable enqueue, store recovery and S13 block transactions, agent access restrictions, output rendering, pruning and orphan-log sweeping remain their contractually assigned daemon/store/gate tasks.
+The root lockfile has `libc` for this crate. Trust decisions, durable enqueue, store recovery and S13 block transactions, agent access restrictions, output rendering, pruning and orphan-log sweeping remain their contractually assigned daemon/store/gate tasks.

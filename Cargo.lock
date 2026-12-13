@@ -129,6 +129,7 @@ version = "0.0.0"
 dependencies = [
  "atrium-host",
  "atrium-protocol",
+ "libc",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",

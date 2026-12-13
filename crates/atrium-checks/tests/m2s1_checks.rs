@@ -368,7 +368,7 @@ fn s8_resize_while_running() {
     scenario("resize");
 }
 
-/// S13: intent, spawn_group, confirm, terminate (natural exit included), clear.
+/// S13: intent, spawn_recorded, confirm, terminate (natural exit included), clear.
 #[test]
 fn s13_check_processes_recorded_and_terminated() {
     scenario("recorder");
