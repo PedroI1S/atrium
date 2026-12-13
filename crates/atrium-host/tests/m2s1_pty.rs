@@ -127,9 +127,12 @@ impl KillOnDrop {
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         for identity in &self.0 {
-            if matches!(identify(identity.pid), Ok(Some(live)) if live == *identity) {
+            // Not the executable: a job may not have run its program yet when
+            // the guard was made.
+            if matches!(identify(identity.pid), Ok(Some(live)) if live.start_time == identity.start_time)
+            {
                 // SAFETY: a process this test started, recognised by its
-                // start time and executable just above.
+                // start time just above.
                 unsafe { libc::kill(raw(identity.pid), libc::SIGKILL) };
             }
         }
@@ -764,7 +767,11 @@ async fn a_terminal_doesnt_leak_into_other_processes() {
 /// shell leads its session and group.
 #[tokio::test]
 async fn the_shell_leads_its_session_with_the_given_environment_and_folder() {
-    let spec = spec("/bin/sh", &["-c", "pwd; echo ENV:; env; echo END:; cat"]);
+    // Ends in a builtin: a shell may replace itself with its last command.
+    let spec = spec(
+        "/bin/sh",
+        &["-c", "pwd; echo ENV:; env; echo END:; read line"],
+    );
     let home = spec.cwd.clone();
     let mut terminal = Terminal::open(spec);
     let identity = terminal.pty.identity.clone();
@@ -786,7 +793,8 @@ async fn the_shell_leads_its_session_with_the_given_environment_and_folder() {
         .lines()
         .filter_map(|line| Some(line.split_once('=')?.0))
         .collect();
-    for given in ["PATH", "HOME", "TERM", "PS1"] {
+    // Not `PS1`: a shell that isn't interactive may unset it.
+    for given in ["PATH", "HOME", "TERM"] {
         assert!(names.contains(given), "{given} is missing: {env}");
     }
     let shells_own = ["PATH", "HOME", "TERM", "PS1", "PWD", "OLDPWD", "SHLVL", "_"];

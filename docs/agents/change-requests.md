@@ -323,3 +323,29 @@ Non-blocking; a gap in the wire.
 **Change:** three safe functions and a struct in `atrium_host::supervise`: `wait_exited(&SupervisedChild) -> LeaderExit`, `request_stop(&SupervisedChild)` and `wait_group_exited(&SupervisedChild)`. The last one came from Codex's review: `terminate`'s grace covers only the leader, so a descendant still cleaning up after the leader exits would be killed at once. M1's items keep their behaviour. The orchestrator wrote them, with `CancelToken`'s bodies, in `agent/orchestrator/M2S1-host-primitives`, which merges before M2S1-02, 03 and 04. **macOS:** not run there yet; it goes on the list for the next macOS verification.
 
 **Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2, §3.5 and M2S1-03's requirement 7.
+
+## CR-30 — M2S1-04-pty — 2026-12-13 — the daemon can't see a terminal's shell exit, nor find the login shell
+
+**Needs a decision (blocks part of M2S1-07b, not M2S1-04).** Two things that S10 and §3.3 ask of the daemon need code that §2 allows only in `atrium-host`, and §3.5 doesn't offer them:
+
+1. **The shell's exit and its code.** S10 runs `Pty::close` on "a natural shell exit", and `TerminalState::Exited` carries `code`. `Pty` has only `resize` and `close`, and `close` returns only a `Cleanup`.
+   - The reader's end of file isn't the shell's exit: a background job keeps the terminal open after the shell has gone.
+   - Polling `supervise::identify(pid)` until it answers `None` would show the exit, but not the code.
+   - **Proposal:** `pub fn wait_exited(&self) -> BoxFuture<'static, io::Result<LeaderExit>>` on `Pty`, CR-29's `wait_exited` for a terminal: it doesn't reap the shell, can be dropped at any point, and doesn't borrow the `Pty`, so `close(&mut self)` can be called while it is pending. `close` must still follow.
+2. **The login shell.** S10 wants "the login shell from the passwd entry". Nothing in the workspace reads it (M1 uses `$SHELL`), and `getpwuid_r` needs `unsafe`. Parsing `/etc/passwd` doesn't work on macOS, where accounts are in Open Directory.
+   - **Proposal:** `pub fn login_shell() -> io::Result<PathBuf>` in `atrium_host::pty`.
+
+**Affected:** contract §3.5, `crates/atrium-host/src/pty.rs` and its tests; used by M2S1-07b.
+
+## CR-31 — M2S1-04-pty — 2026-12-13 — `portable-pty` isn't used
+
+**Needs a decision (nothing waits for it).** Contract §2 adds `portable-pty` for this task and PLAN's diagram names it. `atrium_host::pty` calls the system directly instead, for these reasons, from reading version 0.9.0's `unix.rs`:
+
+- **It can leak the user's terminal.** `openpty` opens both descriptors and only then sets close-on-exec. A process that another thread starts in between (an agent, a check) inherits the terminal and can read it and type into it. Atrium's own code opens them with `O_CLOEXEC`.
+- **A failed start looks like a success.** Its child closes every descriptor above 2, the standard library's error pipe included, so `spawn` returns `Ok` when `exec` fails (a missing interpreter, the wrong architecture; it does look for the program itself first). For the same reason `spawn` can return before `exec`, when the recorded identity (S13) would be the daemon's own executable.
+- **A missing folder is replaced silently** by the home folder, where S10 says cwd = the worktree.
+- **It allocates between `fork` and `exec`** to list the descriptors, in a multithreaded daemon.
+
+**Proposal:** drop `portable-pty` from the root `Cargo.toml`, `crates/atrium-host/Cargo.toml` and `Cargo.lock` (contract files, so this task left them alone; the crate is compiled but unused), and from contract §2 and PLAN's diagram. If it has to stay, `atrium_host::pty` needs rewriting around the four points above.
+
+**Affected:** the files named above.
