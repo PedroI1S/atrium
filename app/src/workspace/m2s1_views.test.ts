@@ -11,6 +11,7 @@ describe("M2S1-10", () => {
   test.todo("thread header: branch, base, ahead count, preset, checks mode; loading, empty, error and blocked states, screenshotted light and dark");
   test.todo("rule editor: the Workspace scope only for workspace threads, Home only for Home threads (rule-form.ts, §3.4)");
   test.todo("Security page: the text for S9, S10 and S16");
+  test.todo("Security page: S16 says whether this system checks its daemon, for both values");
   test.todo("archive dialog: keep (the default), remove, delete if merged; loading, empty, error and blocked states, screenshotted light and dark");
   test.todo("refresh: sends `RefreshWorktree` only on S9's gestures (a click or shortcut, opening the Changes or Checks tab or a commit, push or merge dialog), never on a timer, focus change or agent event");
   test.todo("shortcuts: ⌘⇧O and ⌘N go through the palette and collide with no existing shortcut");

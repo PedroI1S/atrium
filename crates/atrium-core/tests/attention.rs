@@ -321,6 +321,7 @@ fn table() -> Vec<Row> {
                 message_id: "m".into(),
                 kind: MessageKind::Assistant,
                 body: msg_body,
+                elapsed_ms: None,
             },
         ),
         (

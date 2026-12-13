@@ -452,6 +452,7 @@ async fn a_session_that_dies_is_closed_in_order() {
                 deltas: 2,
                 sha256: sha256_hex("hello"),
             },
+            elapsed_ms: None
         }
     );
     assert!(matches!(
@@ -1397,6 +1398,7 @@ async fn the_synthetic_agent_runs_turns_and_stops() {
                     deltas: 2,
                     sha256: sha256_hex(&text),
                 },
+                elapsed_ms: None,
             }
     }));
     rig.stop(true).await;

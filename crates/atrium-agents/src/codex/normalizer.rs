@@ -1867,6 +1867,7 @@ fn whole_message(id: String, kind: MessageKind, text: String) -> Vec<AgentEvent>
             message_id: id,
             kind,
             body: MessageBody::Inline { text },
+            elapsed_ms: None,
         }];
     }
     let mut events = Vec::new();
@@ -1888,6 +1889,7 @@ fn whole_message(id: String, kind: MessageKind, text: String) -> Vec<AgentEvent>
         message_id: id,
         kind,
         body,
+        elapsed_ms: None,
     });
     events
 }
@@ -1902,6 +1904,7 @@ fn streamed_completion(msg: OpenMsg) -> AgentEvent {
         message_id: msg.id,
         kind: msg.kind,
         body,
+        elapsed_ms: None,
     }
 }
 

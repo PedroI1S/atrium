@@ -46,6 +46,7 @@ fn m1_25_export_with_damaged_and_still_open_message() {
             body: MessageBody::Inline {
                 text: "Hello".into(),
             },
+            elapsed_ms: None,
         }),
         push(AgentEvent::MessageDelta {
             message_id: "m-damaged".into(),
@@ -61,6 +62,7 @@ fn m1_25_export_with_damaged_and_still_open_message() {
             message_id: "m-damaged".into(),
             kind: MessageKind::Assistant,
             body: damaged_body,
+            elapsed_ms: None,
         }),
         push(AgentEvent::MessageDelta {
             message_id: "m-open".into(),

@@ -189,6 +189,7 @@ fn streamed_text_completes_with_chars_deltas_and_sha() {
                 deltas,
                 sha256,
             },
+        elapsed_ms: _,
     } = evs.last().unwrap()
     else {
         panic!("{evs:?}")
@@ -221,7 +222,7 @@ fn thinking_text_is_reasoning() {
     ));
     assert!(matches!(
         evs.last().unwrap(),
-        AgentEvent::MessageCompleted { kind: MessageKind::Reasoning, message_id, body: MessageBody::Streamed { chars: 6, deltas: 2, sha256 } }
+        AgentEvent::MessageCompleted { kind: MessageKind::Reasoning, message_id, body: MessageBody::Streamed { chars: 6, deltas: 2, sha256 }, elapsed_ms: _ }
             if message_id == "m1:0" && *sha256 == sha("hmm ok")
     ));
 }
@@ -307,7 +308,7 @@ fn the_user_message_follows_turn_started_and_long_ones_are_split() {
     );
     assert!(matches!(
         evs.last().unwrap(),
-        AgentEvent::MessageCompleted { kind: MessageKind::User, body: MessageBody::Streamed { sha256, .. }, message_id }
+        AgentEvent::MessageCompleted { kind: MessageKind::User, body: MessageBody::Streamed { sha256, .. }, message_id, elapsed_ms: _ }
             if *sha256 == sha(&text) && message_id == "user:1"
     ));
 }
@@ -322,7 +323,7 @@ fn the_second_turn_gets_its_own_user_message() {
             &evs[..],
             [
                 AgentEvent::TurnStarted { turn: 2 },
-                AgentEvent::MessageCompleted { kind: MessageKind::User, body: MessageBody::Inline { text }, message_id }
+                AgentEvent::MessageCompleted { kind: MessageKind::User, body: MessageBody::Inline { text }, message_id, elapsed_ms: _ }
             ] if text == "again" && message_id == "user:2"
         ),
         "{evs:?}"

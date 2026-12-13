@@ -155,6 +155,7 @@ impl Thread {
             message_id: id.into(),
             kind,
             body: streamed(parts),
+            elapsed_ms: None,
         })
     }
 
@@ -163,6 +164,7 @@ impl Thread {
             message_id: id.into(),
             kind,
             body: MessageBody::Inline { text: text.into() },
+            elapsed_ms: None,
         })
     }
 
@@ -331,6 +333,7 @@ fn damaged_message_fails_reconstruct_but_exports_as_placeholder() {
             message_id: "m1".into(),
             kind: MessageKind::Assistant,
             body,
+            elapsed_ms: None,
         });
     for format in BOTH {
         let mut out = Vec::new();
@@ -1126,6 +1129,7 @@ fn jsonl_is_the_folded_event_stream() {
             body: MessageBody::Inline {
                 text: "I'll look.".into()
             },
+            elapsed_ms: None
         }
     );
     assert_eq!(
@@ -1238,6 +1242,7 @@ fn a_session_that_ends_closes_what_it_left_open() {
             body: MessageBody::Inline {
                 text: "second session".into()
             },
+            elapsed_ms: None
         }
     );
     assert_eq!(events[4].envelope.incarnation, 2);
@@ -1452,6 +1457,7 @@ fn export_writes_placeholder_for_damaged_message_and_keeps_other_messages() {
             message_id: "m2".into(),
             kind: MessageKind::Assistant,
             body: streamed(&["other ", "words"]),
+            elapsed_ms: None,
         })
         .message(
             "m3",
@@ -1573,6 +1579,7 @@ fn export_never_writes_any_fragment_of_a_damaged_message() {
             message_id: "d1".into(),
             kind: MessageKind::Assistant,
             body: bad_hash,
+            elapsed_ms: None,
         })
         // 2. char count mismatch
         .deltas("d2", MessageKind::Assistant, &[FRAG_A, FRAG_B])
@@ -1580,6 +1587,7 @@ fn export_never_writes_any_fragment_of_a_damaged_message() {
             message_id: "d2".into(),
             kind: MessageKind::Assistant,
             body: bad_chars,
+            elapsed_ms: None,
         })
         // 3. delta count mismatch
         .deltas("d3", MessageKind::Assistant, &[FRAG_A, CANARY])
@@ -1587,6 +1595,7 @@ fn export_never_writes_any_fragment_of_a_damaged_message() {
             message_id: "d3".into(),
             kind: MessageKind::Assistant,
             body: streamed(&[FRAG_A]),
+            elapsed_ms: None,
         })
         // 4. inline body after deltas
         .deltas("d4", MessageKind::Assistant, &[FRAG_A])
@@ -1596,12 +1605,14 @@ fn export_never_writes_any_fragment_of_a_damaged_message() {
             body: MessageBody::Inline {
                 text: FRAG_INLINE.into(),
             },
+            elapsed_ms: None,
         })
         // 5. streamed completion with no deltas, plus sensitive message_id
         .push(AgentEvent::MessageCompleted {
             message_id: bad_id,
             kind: MessageKind::Assistant,
             body: streamed(&[FRAG_B]),
+            elapsed_ms: None,
         })
         .end();
 

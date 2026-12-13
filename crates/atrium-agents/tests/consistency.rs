@@ -604,6 +604,7 @@ mod tests {
                     sha256: "0000000000000000000000000000000000000000000000000000000000000000"
                         .into(),
                 },
+                elapsed_ms: None,
             },
             AgentEvent::TurnCompleted {
                 turn: 1,
@@ -656,6 +657,7 @@ mod tests {
                     sha256: "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
                         .into(),
                 },
+                elapsed_ms: None,
             },
             AgentEvent::TurnCompleted {
                 turn: 1,
@@ -703,6 +705,7 @@ mod tests {
                     sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
                         .into(),
                 },
+                elapsed_ms: None,
             },
             AgentEvent::TurnCompleted {
                 turn: 1,
@@ -981,6 +984,7 @@ mod tests {
                     sha256: "8805f635676755ec50eeb557348eebf995804368a4d70da67285a225674c3e80"
                         .into(),
                 },
+                elapsed_ms: None,
             },
             AgentEvent::TurnCompleted {
                 turn: 1,
@@ -1036,6 +1040,7 @@ mod tests {
                 body: MessageBody::Inline {
                     text: "Closing message".into(),
                 },
+                elapsed_ms: None,
             },
             AgentEvent::TurnCompleted {
                 turn: 1,

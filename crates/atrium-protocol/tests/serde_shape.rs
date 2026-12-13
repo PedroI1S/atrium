@@ -191,12 +191,32 @@ fn agent_all_event_variants() {
             message_id: "m1".into(),
             kind: MessageKind::User,
             body: MessageBody::Inline { text: "hi".into() },
+            elapsed_ms: None,
         },
         json!({
             "type": "message_completed",
             "message_id": "m1",
             "kind": "user",
             "body": {"type": "inline", "text": "hi"}
+        }),
+    );
+
+    // CR-27: a reasoning block the provider gives no text for, time only.
+    round_trip(
+        &AgentEvent::MessageCompleted {
+            message_id: "r1".into(),
+            kind: MessageKind::Reasoning,
+            body: MessageBody::Inline {
+                text: String::new(),
+            },
+            elapsed_ms: Some(1_234),
+        },
+        json!({
+            "type": "message_completed",
+            "message_id": "r1",
+            "kind": "reasoning",
+            "body": {"type": "inline", "text": ""},
+            "elapsed_ms": 1234
         }),
     );
 

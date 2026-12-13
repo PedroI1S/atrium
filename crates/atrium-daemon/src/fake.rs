@@ -222,6 +222,7 @@ impl Agent {
                     body: MessageBody::Inline {
                         text: text.to_owned(),
                     },
+                    elapsed_ms: None,
                 })
                 .await;
         }
@@ -245,6 +246,7 @@ impl Agent {
                 deltas,
                 sha256: hex(&Sha256::digest(text.as_bytes())),
             },
+            elapsed_ms: None,
         })
         .await
     }
@@ -355,6 +357,7 @@ impl Agent {
                     deltas,
                     sha256: hex(&hash.finalize()),
                 },
+                elapsed_ms: None,
             })
             .await?;
         }

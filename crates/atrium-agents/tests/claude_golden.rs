@@ -316,6 +316,7 @@ fn messages(evs: &[AgentEvent], wanted: MessageKind) -> Vec<String> {
                 message_id,
                 kind,
                 body,
+                elapsed_ms: _,
             } if *kind == wanted => out.push(match body {
                 MessageBody::Inline { text } => text.clone(),
                 MessageBody::Streamed { .. } => deltas.remove(message_id.as_str()).unwrap(),

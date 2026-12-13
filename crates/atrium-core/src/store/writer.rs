@@ -807,6 +807,7 @@ fn apply(
             message_id,
             kind,
             body,
+            elapsed_ms: _,
         } => {
             let key = (t.to_owned(), inc, message_id.clone());
             let open: Option<(i64, i64)> = tx

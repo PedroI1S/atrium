@@ -17,7 +17,14 @@ enforcement: EnforcementDescriptor } |
  *  A user message was accepted and the agent is working on it. The
  *  message itself follows as a `MessageKind::User` message.
  */
-{ type: "turn_started"; turn: number } | { type: "message_delta"; message_id: string; kind: MessageKind; text: string } | { type: "message_completed"; message_id: string; kind: MessageKind; body: MessageBody } | { type: "tool_call_started"; call_id: string; 
+{ type: "turn_started"; turn: number } | { type: "message_delta"; message_id: string; kind: MessageKind; text: string } | { type: "message_completed"; message_id: string; kind: MessageKind; body: MessageBody; 
+/**
+ *  How long the block took, from its start to its end as the adapter
+ *  saw it. Only for [`MessageKind::Reasoning`] (CR-27). A reasoning
+ *  block whose text the provider doesn't expose is one completion with
+ *  an empty `Inline` body and this set, with no delta before it.
+ */
+elapsed_ms?: number | null } | { type: "tool_call_started"; call_id: string; 
 /**  The provider's own tool name, e.g. `Bash`, `run_command`, `shell`. */
 name: string; kind: ToolKind; 
 /**  Short human-readable summary, e.g. the command line or file path. */

@@ -328,6 +328,7 @@ impl Fold {
                 message_id,
                 kind,
                 body,
+                elapsed_ms,
             } => {
                 let (first_id, text, deltas) = match self.message(incarnation, &message_id) {
                     Some(at) => {
@@ -341,6 +342,7 @@ impl Fold {
                         message_id,
                         kind,
                         body: MessageBody::Inline { text },
+                        elapsed_ms,
                     }))),
                     Err(reason) => emit(Folded::Damaged(DamagedMessage {
                         head,
@@ -578,10 +580,18 @@ impl<'a> Markdown<'a> {
             AgentEvent::MessageCompleted {
                 kind,
                 body: MessageBody::Inline { text },
+                elapsed_ms,
                 ..
             } => {
-                if !text.is_empty() {
-                    md.raw(message_heading(*kind)).raw("\n\n").body(text);
+                if !text.is_empty() || elapsed_ms.is_some() {
+                    md.raw(message_heading(*kind));
+                    if let Some(ms) = elapsed_ms {
+                        md.raw(" (").seconds(*ms).raw(" s)");
+                    }
+                    md.raw("\n\n");
+                    if !text.is_empty() {
+                        md.body(text);
+                    }
                 }
             }
             // The fold only passes a delta on for a message that never completed.
@@ -884,6 +894,13 @@ impl<'a> Block<'a> {
         let text = self.redactor.text(text);
         self.text.push_str(text.trim_end_matches('\n'));
         self.text.push_str("\n\n");
+        self
+    }
+
+    /// Milliseconds as seconds, in tenths, rounded down.
+    fn seconds(&mut self, ms: u64) -> &mut Self {
+        self.text
+            .push_str(&format!("{}.{}", ms / 1_000, ms % 1_000 / 100));
         self
     }
 

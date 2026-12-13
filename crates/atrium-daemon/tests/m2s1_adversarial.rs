@@ -94,7 +94,9 @@ fn hostile_s15_logs() {
     unimplemented!("M2S1-13b")
 }
 
-/// S16.
+/// S16. On macOS the hostile rows are M2S1-18's
+/// (`atrium-host/tests/m2s1_daemon_peer_hostile_macos.rs`).
+#[cfg(not(target_os = "macos"))]
 #[test]
 #[ignore = "M2S1-13b"]
 fn hostile_s16_daemon_identity() {

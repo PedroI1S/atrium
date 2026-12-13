@@ -541,6 +541,7 @@ pub(crate) mod tests {
                 deltas: 0,
                 sha256: String::new(),
             },
+            elapsed_ms: None,
         }
     }
 
@@ -740,6 +741,22 @@ pub(crate) mod tests {
         assert!(!cache.append(stored(1, turn(1)), 10));
         assert_eq!(all(&cache)[1].envelope.event, delta("m1", "a"));
         assert_eq!(cache.bytes(), 20);
+    }
+
+    /// Contract §3.4 `agent.rs` (CR-27).
+    #[test]
+    fn a_reasoning_block_keeps_its_time() {
+        let mut cache = ThreadCache::new(usize::MAX);
+        let time_only = AgentEvent::MessageCompleted {
+            message_id: "r1".into(),
+            kind: MessageKind::Reasoning,
+            body: MessageBody::Inline {
+                text: String::new(),
+            },
+            elapsed_ms: Some(900),
+        };
+        fill(&mut cache, 1, vec![turn(1), time_only.clone()]);
+        assert_eq!(all(&cache)[1].envelope.event, time_only);
     }
 
     #[test]

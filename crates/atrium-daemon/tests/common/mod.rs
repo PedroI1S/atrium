@@ -254,6 +254,7 @@ impl Script {
                 deltas: deltas.len() as u64,
                 sha256: sha256_hex(&text),
             },
+            elapsed_ms: None,
         })
         .await;
     }
