@@ -346,6 +346,14 @@ Non-blocking; a gap in the wire.
 - **A missing folder is replaced silently** by the home folder, where S10 says cwd = the worktree.
 - **It allocates between `fork` and `exec`** to list the descriptors, in a multithreaded daemon.
 
-**Proposal:** drop `portable-pty` from the root `Cargo.toml`, `crates/atrium-host/Cargo.toml` and `Cargo.lock` (contract files, so this task left them alone; the crate is compiled but unused), and from contract §2 and PLAN's diagram. If it has to stay, `atrium_host::pty` needs rewriting around the four points above.
+**Proposal:** drop `portable-pty` from the root `Cargo.toml`, `crates/atrium-host/Cargo.toml` and `Cargo.lock`, and from contract §2 and PLAN's diagram.
 
 **Affected:** the files named above.
+
+## CR-33 — orchestrator, from M2S1-03's review — 2026-12-13 — a failed spawn doesn't say whether a process is left
+
+**Accepted by the orchestrator under D-226 (D-251).** `spawn_group` can fail after the process exists (its identity can't be read, or Tokio can't register its pipes). The caller can't tell this from a process that never started, so it clears the record of S13 although something may still run.
+
+**Change:** `atrium_host::supervise::spawn_recorded`, which is `spawn_group` with a `SpawnFailure { error, cleanup }`. `spawn_group` keeps its signature and behaviour for M1. M2S1-02 and M2S1-03 use the new function: `clear` only after `Verified`, otherwise `unverified`.
+
+**Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2 and §3.5, and the process runners of `atrium-git` and `atrium-checks`.

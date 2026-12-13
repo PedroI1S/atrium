@@ -49,7 +49,28 @@ const MACOS_EPERM_EXIT_POLL: Duration = Duration::from_millis(50);
 
 /// Spawns `command` as the leader of a new process group, with
 /// `kill_on_drop`, and records its identity.
-pub fn spawn_group(mut command: tokio::process::Command) -> io::Result<SupervisedChild> {
+pub fn spawn_group(command: tokio::process::Command) -> io::Result<SupervisedChild> {
+    spawn_recorded(command).map_err(|failure| failure.error)
+}
+
+/// Why [`spawn_recorded`] gave no process, and whether one is left (CR-33).
+#[derive(Debug)]
+pub struct SpawnFailure {
+    pub error: io::Error,
+    /// `Verified`: no process was started. `Unverified`: one was, or may have
+    /// been. It was killed if its pid is known, and not seen to be gone.
+    pub cleanup: Cleanup,
+}
+
+/// [`spawn_group`] for a caller that has recorded its intent (S13): after a
+/// failure it may clear the record only if `cleanup` is `Verified`.
+pub fn spawn_recorded(
+    mut command: tokio::process::Command,
+) -> Result<SupervisedChild, SpawnFailure> {
+    let left = |error| SpawnFailure {
+        error,
+        cleanup: Cleanup::Unverified,
+    };
     let raw_program = PathBuf::from(command.as_std().get_program());
     let raw_cwd = command.as_std().get_current_dir().map(PathBuf::from);
     let path_override = command
@@ -61,9 +82,12 @@ pub fn spawn_group(mut command: tokio::process::Command) -> io::Result<Supervise
     command.kill_on_drop(true);
     command.process_group(0);
 
-    let mut child = command.spawn()?;
+    let mut child = command.spawn().map_err(|error| SpawnFailure {
+        cleanup: cleanup_after_spawn_error(&error),
+        error,
+    })?;
     let Some(pid) = child.id() else {
-        return Err(io::Error::other("spawned child has no pid"));
+        return Err(left(io::Error::other("spawned child has no pid")));
     };
 
     match identify_spawned(
@@ -76,16 +100,26 @@ pub fn spawn_group(mut command: tokio::process::Command) -> io::Result<Supervise
         Ok(identity) => {
             let _ = signal_group(pid, libc::SIGKILL);
             let _ = child.start_kill();
-            Err(io::Error::other(format!(
+            Err(left(io::Error::other(format!(
                 "spawned child {pid} has pgid {}, expected {pid}",
                 identity.pgid
-            )))
+            ))))
         }
         Err(err) => {
             let _ = signal_group(pid, libc::SIGKILL);
             let _ = child.start_kill();
-            Err(err)
+            Err(left(err))
         }
+    }
+}
+
+/// Tokio's `spawn` starts the process and then registers its pipes with the
+/// event loop. If that fails, the process runs on and its pid is lost; only
+/// the loop's own errors (no memory, too many watches) can mean that.
+fn cleanup_after_spawn_error(error: &io::Error) -> Cleanup {
+    match error.raw_os_error() {
+        Some(libc::ENOMEM | libc::ENOSPC) => Cleanup::Unverified,
+        _ => Cleanup::Verified,
     }
 }
 
@@ -206,9 +240,8 @@ pub fn request_stop(child: &SupervisedChild) -> io::Result<()> {
 /// any point.
 ///
 /// It never returns early: a look that can't rule out a living member counts as
-/// one. So it can return late on a system that starts processes all the time,
-/// and may never return where other processes can't be seen (Linux `hidepid`):
-/// always give it a deadline.
+/// one. So it can return late, and never where other processes can't be seen
+/// (Linux `hidepid`): always give it a deadline.
 pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
     let (_, pgid) = check_unreaped_leader(child)?;
     wait_exited(child).await?;
@@ -222,7 +255,7 @@ pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
                 tokio::time::sleep(step).await;
                 step = (step * 2).min(EXIT_POLL_MAX);
             }
-            // Nobody was seen, but something started: look again soon.
+            // Nobody was seen: look again soon.
             #[cfg(target_os = "linux")]
             GroupLook::Unsure => tokio::time::sleep(Duration::from_millis(1)).await,
         }
@@ -236,7 +269,7 @@ enum GroupLook {
     Dead,
     /// A member is alive, or the look can't rule it out.
     Alive,
-    /// None was seen, but a process started meanwhile.
+    /// None was seen, but processes kept starting meanwhile.
     #[cfg(target_os = "linux")]
     Unsure,
 }
@@ -1121,35 +1154,150 @@ fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdenti
 /// error: the caller's deadline settles it.
 #[cfg(target_os = "linux")]
 fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
-    let look = look_between_counts(linux_processes_started, || linux_may_have_member(pgid));
-    Ok(look.unwrap_or(GroupLook::Alive))
+    Ok(linux_look_at_group(pgid).unwrap_or(GroupLook::Alive))
 }
 
-/// Whether a scan of `/proc` sees a living member of group `pgid`, or a process
-/// that could be one. An error means that it couldn't tell.
 #[cfg(target_os = "linux")]
-fn linux_may_have_member(pgid: u32) -> io::Result<bool> {
-    if hides_processes(&std::fs::read("/proc/self/mountinfo")?) {
-        return Ok(true);
+fn linux_look_at_group(pgid: u32) -> io::Result<GroupLook> {
+    if hides_processes(&std::fs::read("/proc/self/mountinfo")?)
+        || !proc_shows_our_pids(&std::fs::read("/proc/self/status")?)
+    {
+        return Ok(GroupLook::Alive);
     }
-    for entry in std::fs::read_dir("/proc")? {
-        let name = entry?.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-            continue;
-        };
-        match std::fs::read(format!("/proc/{pid}/stat")) {
-            Ok(stat) => {
-                if may_be_living_member(&stat, pgid)? {
-                    return Ok(true);
+    // `look_for_living` compares pids, which wrap around at `pid_max`.
+    let pid_max: u64 = std::fs::read_to_string("/proc/sys/kernel/pid_max")?
+        .trim()
+        .parse()
+        .map_err(io::Error::other)?;
+    let before = linux_processes_started()?;
+    let look = look_for_living(&mut LinuxGroup { pgid })?;
+    let started = linux_processes_started()?.wrapping_sub(before);
+    if look == GroupLook::Dead && started >= pid_max / 2 {
+        return Ok(GroupLook::Unsure);
+    }
+    Ok(look)
+}
+
+/// What [`look_for_living`] asks about a process group.
+#[cfg(target_os = "linux")]
+trait GroupView {
+    /// The last pid the kernel gave out, to a process or a thread.
+    fn last_pid(&mut self) -> io::Result<u32>;
+    /// Whether any process listed now is, or could be, a living member.
+    fn any_living(&mut self) -> io::Result<bool>;
+    /// Whether `pid` is now, or could be, a living member.
+    fn is_living(&mut self, pid: u32) -> io::Result<bool>;
+}
+
+/// How many times [`look_for_living`] follows up on new pids.
+#[cfg(target_os = "linux")]
+const FOLLOW_UPS: usize = 1000;
+
+/// Looking isn't atomic: a member can fork and exit before it is looked at, and
+/// its child can be missed too. So after two scans this follows the pids given
+/// out meanwhile, in rising order, until a pass over them ends and no new one
+/// was given out.
+///
+/// That is proof, because of a rule that holds after the scans and after each
+/// pass: a member with a pid up to `done` that is still alive has been seen.
+/// Say it hasn't, and take the oldest such member `A`. It was looked at before
+/// it was visible, so its parent `B`, also a member, was alive and visible then,
+/// inside `fork` since before `A` got its pid:
+/// - **`A` is from a pass.** If `B` is from the same pass, it was looked at just
+///   before `A`, when `A` already had its pid, so it was seen. If `B` is older,
+///   the rule holds for it: it was seen.
+/// - **`A` had its pid before the scans.** It wasn't visible when the second
+///   began, so `B` was alive for the whole first scan. `B` was seen there, or
+///   wasn't visible yet when it began, and then `B`'s parent was seen.
+///
+/// At the end no pid is above `done`, so nobody is alive.
+///
+/// A process allowed to choose its own pid (`CAP_CHECKPOINT_RESTORE`) is outside
+/// this.
+#[cfg(target_os = "linux")]
+fn look_for_living(group: &mut impl GroupView) -> io::Result<GroupLook> {
+    let mut done = group.last_pid()?;
+    if group.any_living()? || group.any_living()? {
+        return Ok(GroupLook::Alive);
+    }
+    for _ in 0..FOLLOW_UPS {
+        let last = group.last_pid()?;
+        if last == done {
+            return Ok(GroupLook::Dead);
+        }
+        if last < done {
+            // The pids wrapped around.
+            return Ok(GroupLook::Unsure);
+        }
+        for pid in done + 1..=last {
+            if group.is_living(pid)? {
+                return Ok(GroupLook::Alive);
+            }
+        }
+        done = last;
+    }
+    Ok(GroupLook::Unsure)
+}
+
+/// Process group `pgid`, as `/proc` shows it.
+#[cfg(target_os = "linux")]
+struct LinuxGroup {
+    pgid: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupView for LinuxGroup {
+    fn last_pid(&mut self) -> io::Result<u32> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed /proc/loadavg");
+        let loadavg = std::fs::read_to_string("/proc/loadavg")?;
+        let last = loadavg.split_whitespace().nth(4).ok_or_else(bad)?;
+        last.parse().map_err(|_| bad())
+    }
+
+    fn any_living(&mut self) -> io::Result<bool> {
+        for entry in std::fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            if let Some(pid) = name.to_str().and_then(|n| n.parse().ok())
+                && self.is_living(pid)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// While a thread other than the first calls `exec`, its process can seem
+    /// to be gone. The process has one thread after that, so it can't happen
+    /// again before a new thread gets a pid: gone twice, with no new pid, is
+    /// gone.
+    fn is_living(&mut self, pid: u32) -> io::Result<bool> {
+        for _ in 0..8 {
+            let last = self.last_pid()?;
+            for _ in 0..2 {
+                match std::fs::read(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => return may_be_living_member(&stat, self.pgid),
+                    Err(err)
+                        if err.kind() == io::ErrorKind::NotFound
+                            || err.raw_os_error() == Some(libc::ESRCH) => {}
+                    Err(err) => return Err(err),
                 }
             }
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound
-                    || err.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(err) => return Err(err),
+            if self.last_pid()? == last {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
-    Ok(false)
+}
+
+/// Whether `/proc` numbers processes as this process's own pid namespace does,
+/// given `/proc/self/status`: then `NSpid` has one number.
+#[cfg(target_os = "linux")]
+fn proc_shows_our_pids(status: &[u8]) -> bool {
+    String::from_utf8_lossy(status)
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))
+        .is_some_and(|pids| pids.split_whitespace().count() == 1)
 }
 
 /// Whether `/proc` is mounted with `hidepid`, given `/proc/self/mountinfo`: then
@@ -1171,9 +1319,9 @@ fn hides_processes(mountinfo: &[u8]) -> bool {
 /// Whether a `/proc/<pid>/stat`, of any process on the machine, is or could be
 /// that of a living member of group `pgid`. Its name can be any bytes.
 ///
-/// Group -1 is doubt: the kernel has let go of the task that was read. That is a
-/// process being reaped, or one alive in which another thread has just called
-/// `exec` and taken over the pid, which starts no process.
+/// State `X` and group -1 are doubt: the kernel is letting go of the task that
+/// was read. That is a process being reaped, or one alive in which another
+/// thread has just called `exec` and taken over the pid.
 #[cfg(target_os = "linux")]
 fn may_be_living_member(stat: &[u8], pgid: u32) -> io::Result<bool> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed /proc/pid/stat");
@@ -1191,32 +1339,12 @@ fn may_be_living_member(stat: &[u8], pgid: u32) -> io::Result<bool> {
         group if group != i64::from(pgid) => return Ok(false),
         _ => {}
     }
-    // As `LinuxStat::is_dead`: a zombie leader's other threads may still run.
+    // A zombie's other threads may still run.
     let threads: u64 = threads.parse().map_err(|_| bad())?;
-    Ok(!(matches!(state, "X" | "x") || (state == "Z" && threads <= 1)))
+    Ok(state != "Z" || threads > 1)
 }
 
-/// Reading `/proc` isn't atomic: a member can fork and exit before it is read,
-/// and its child can be missed too. But if the system started no process during
-/// the scan, a member alive at the end was there all along, and the scan saw it
-/// or had a doubt about its pid.
-#[cfg(target_os = "linux")]
-fn look_between_counts(
-    mut started: impl FnMut() -> io::Result<u64>,
-    sees_living_member: impl FnOnce() -> io::Result<bool>,
-) -> io::Result<GroupLook> {
-    let before = started()?;
-    Ok(if sees_living_member()? {
-        GroupLook::Alive
-    } else if started()? == before {
-        GroupLook::Dead
-    } else {
-        GroupLook::Unsure
-    })
-}
-
-/// Processes and threads started since boot (`processes` in `/proc/stat`). The
-/// kernel counts one in the same critical section that makes it visible.
+/// Processes and threads started since boot (`processes` in `/proc/stat`).
 #[cfg(target_os = "linux")]
 fn linux_processes_started() -> io::Result<u64> {
     std::fs::read_to_string("/proc/stat")?
@@ -1432,25 +1560,195 @@ pub trait ProcessRecorder: Send + Sync {
 mod unit_tests {
     use super::*;
 
-    /// CR-29: a member that forks and exits between the listing and the look at
-    /// it hides its child. The scan sees nobody, and that must not be proof.
+    /// A kernel in which a group is one lineage without end: its member gets a
+    /// pid for a child, the child becomes visible, the member exits, and so on.
+    /// `schedule` says how many of these events happen before each step of the
+    /// look.
+    #[cfg(target_os = "linux")]
+    struct Lineage<'a> {
+        member: u32,
+        unborn: Option<u32>,
+        newborn: Option<u32>,
+        last_pid: u32,
+        schedule: &'a mut Vec<u8>,
+        step: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Lineage<'_> {
+        fn run(&mut self) {
+            if self.step == self.schedule.len() {
+                self.schedule.push(0);
+            }
+            for _ in 0..self.schedule[self.step] {
+                if let Some(child) = self.newborn.take() {
+                    self.member = child;
+                } else if let Some(child) = self.unborn.take() {
+                    self.newborn = Some(child);
+                } else {
+                    self.last_pid += 1;
+                    self.unborn = Some(self.last_pid);
+                }
+            }
+            self.step += 1;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl GroupView for Lineage<'_> {
+        fn last_pid(&mut self) -> io::Result<u32> {
+            self.run();
+            Ok(self.last_pid)
+        }
+
+        /// The entries are read in one batch and looked at one by one after it.
+        fn any_living(&mut self) -> io::Result<bool> {
+            self.run();
+            for pid in [Some(self.member), self.newborn].into_iter().flatten() {
+                if self.is_living(pid)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        fn is_living(&mut self, pid: u32) -> io::Result<bool> {
+            self.run();
+            Ok(self.member == pid || self.newborn == Some(pid))
+        }
+    }
+
+    /// CR-29: a living group is never taken for a dead one. This tries every
+    /// way to place up to `EVENTS` forks, births and exits between the steps of
+    /// a look, from every stage of a fork, also when a child's pid is lower than
+    /// its parent's (pids wrap around).
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_scan_during_which_something_started_proves_nothing() {
-        let quiet = || Ok(7);
-        let look = look_between_counts(quiet, || Ok(false)).unwrap();
-        assert_eq!(look, GroupLook::Dead);
-        let look = look_between_counts(quiet, || Ok(true)).unwrap();
-        assert_eq!(look, GroupLook::Alive);
+    fn a_lineage_that_hides_is_never_taken_for_dead() {
+        const EVENTS: u32 = 15;
+        const EVENTS_PER_STEP: u8 = 4;
+        let starts = [
+            (None, None),
+            (Some(9), None),
+            (Some(23), None),
+            (None, Some(9)),
+            (None, Some(23)),
+        ];
+        let mut looks = 0_u64;
+        for (unborn, newborn) in starts {
+            let mut schedule = Vec::new();
+            loop {
+                let look = look_for_living(&mut Lineage {
+                    member: 17,
+                    unborn,
+                    newborn,
+                    last_pid: 23,
+                    schedule: &mut schedule,
+                    step: 0,
+                })
+                .unwrap();
+                looks += 1;
+                assert_ne!(look, GroupLook::Dead, "{unborn:?} {newborn:?} {schedule:?}");
+                // The next schedule, as an odometer whose last wheel is the last
+                // step the look took.
+                while let Some(last) = schedule.last_mut() {
+                    *last += 1;
+                    let in_bounds = *last <= EVENTS_PER_STEP;
+                    if in_bounds && schedule.iter().map(|&n| u32::from(n)).sum::<u32>() <= EVENTS {
+                        break;
+                    }
+                    schedule.pop();
+                }
+                if schedule.is_empty() {
+                    break;
+                }
+            }
+        }
+        assert!(looks > 10_000, "{looks}");
+    }
 
-        let forks_and_exits = || {
-            std::process::Command::new("/bin/sh")
-                .args(["-c", "exit 0"])
-                .status()?;
-            Ok(false)
-        };
-        let look = look_between_counts(linux_processes_started, forks_and_exits).unwrap();
+    /// CR-29: once a group is dead, a look says so, also when other processes
+    /// started meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dead_group_is_taken_for_dead() {
+        struct Dead {
+            last_pid: u32,
+            others: u32,
+        }
+        impl GroupView for Dead {
+            fn last_pid(&mut self) -> io::Result<u32> {
+                if self.others > 0 {
+                    self.others -= 1;
+                    self.last_pid += 3;
+                }
+                Ok(self.last_pid)
+            }
+            fn any_living(&mut self) -> io::Result<bool> {
+                Ok(false)
+            }
+            fn is_living(&mut self, _: u32) -> io::Result<bool> {
+                Ok(false)
+            }
+        }
+        for (others, look) in [
+            (0, GroupLook::Dead),
+            (20, GroupLook::Dead),
+            (u32::MAX, GroupLook::Unsure),
+        ] {
+            let mut group = Dead {
+                last_pid: 50,
+                others,
+            };
+            assert_eq!(look_for_living(&mut group).unwrap(), look, "{others}");
+        }
+    }
+
+    /// CR-29: pids wrap around at `pid_max`; then they can't be followed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_across_a_pid_wrap_proves_nothing() {
+        struct Wraps(u32);
+        impl GroupView for Wraps {
+            fn last_pid(&mut self) -> io::Result<u32> {
+                self.0 -= 1;
+                Ok(self.0)
+            }
+            fn any_living(&mut self) -> io::Result<bool> {
+                Ok(false)
+            }
+            fn is_living(&mut self, _: u32) -> io::Result<bool> {
+                Ok(false)
+            }
+        }
+        let look = look_for_living(&mut Wraps(500)).unwrap();
         assert_eq!(look, GroupLook::Unsure);
+    }
+
+    /// CR-29: pids of another namespace can't be compared with the last one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_of_another_pid_namespace_is_recognised() {
+        assert!(proc_shows_our_pids(b"Name:\t\xff\nPid:\t7\nNSpid:\t7\n"));
+        assert!(!proc_shows_our_pids(b"Pid:\t7\nNSpid:\t7\t2\n"));
+        assert!(!proc_shows_our_pids(b"Pid:\t7\n"));
+    }
+
+    /// CR-33: only an error that can come after the process has started leaves
+    /// doubt about it.
+    #[test]
+    fn a_spawn_error_says_whether_a_process_may_be_left() {
+        for (errno, cleanup) in [
+            (libc::ENOENT, Cleanup::Verified),
+            (libc::EACCES, Cleanup::Verified),
+            (libc::EAGAIN, Cleanup::Verified),
+            (libc::EMFILE, Cleanup::Verified),
+            (libc::ENOSPC, Cleanup::Unverified),
+            (libc::ENOMEM, Cleanup::Unverified),
+        ] {
+            let error = io::Error::from_raw_os_error(errno);
+            assert_eq!(cleanup_after_spawn_error(&error), cleanup, "{error}");
+        }
     }
 
     /// CR-29: the look reads every process on the machine, so no name and no
@@ -1473,7 +1771,8 @@ mod unit_tests {
             (b"\xff", "S", "43", 1, false),
             (b"sh", "Z", "42", 1, false),
             (b"sh", "Z", "42", 2, true),
-            (b"sh", "X", "42", 1, false),
+            (b"sh", "X", "42", 1, true),
+            (b"sh", "X", "43", 1, false),
             (b"sh", "X", "-1", 0, true),
             (b"sh", "Z", "-1", 0, true),
         ] {

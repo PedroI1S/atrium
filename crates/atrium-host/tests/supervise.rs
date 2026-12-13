@@ -4,8 +4,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use atrium_host::supervise::{
-    LeaderExit, ProcessIdentity, identify, kill_recorded, request_stop, spawn_group, terminate,
-    terminate_blocking, wait_exited, wait_group_exited,
+    LeaderExit, ProcessIdentity, identify, kill_recorded, request_stop, spawn_group,
+    spawn_recorded, terminate, terminate_blocking, wait_exited, wait_group_exited,
 };
 use atrium_protocol::thread::Cleanup;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1564,4 +1564,18 @@ async fn wait_group_exited_accepts_a_leader_that_left_its_group() {
         .expect("an empty group isn't an error");
     assert!(pid_exists(sup.identity.pid), "not reaped");
     terminate(&mut sup, Duration::ZERO).await.unwrap();
+}
+
+/// CR-33: a program that can't be started leaves nothing behind, and says so.
+#[tokio::test]
+async fn spawn_recorded_says_when_nothing_was_started() {
+    let failure = spawn_recorded(Command::new("/nonexistent/atrium-no-such-program"))
+        .expect_err("it can't start");
+    assert_eq!(failure.error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(failure.cleanup, atrium_protocol::thread::Cleanup::Verified);
+
+    let mut child = spawn_recorded(shell("exit 0")).expect("it starts");
+    terminate(&mut child, Duration::from_secs(10))
+        .await
+        .unwrap();
 }
