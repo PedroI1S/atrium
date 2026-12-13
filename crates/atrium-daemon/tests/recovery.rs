@@ -16,7 +16,7 @@ use atrium_protocol::agent::{
 use atrium_protocol::policy::Preset;
 use atrium_protocol::thread::{Cleanup, Location, ThreadId, ThreadState};
 use atrium_protocol::wire::{DaemonCommand, ErrorCode};
-use common::{Rig, Scripted, Start, Wire, kinds, native, soon, until};
+use common::{Rig, Scripted, Start, Wire, kinds, native, soon};
 
 /// Set for the daemon process that the test kills.
 const CHILD_HOME: &str = "ATRIUM_TEST_CRASH_HOME";
@@ -110,7 +110,7 @@ async fn a_killed_daemon_is_recovered_at_the_next_start() {
         .stdout(Stdio::null())
         .spawn()
         .expect("the daemon process starts");
-    until(|| paths.socket.exists()).await;
+    common::listening(&paths.socket).await;
 
     let mut wire = Wire::dev(&paths.socket).await;
     let with_process = wire.start_thread(native(), Some("one")).await.thread_id;
@@ -313,7 +313,7 @@ async fn an_archived_unfinished_thread_is_closed_on_next_start() {
         .stdout(Stdio::null())
         .spawn()
         .expect("the daemon process starts");
-    until(|| paths.socket.exists()).await;
+    common::listening(&paths.socket).await;
 
     let mut wire = Wire::dev(&paths.socket).await;
     let first = wire.start_thread(native(), Some("one")).await.thread_id;
@@ -512,7 +512,7 @@ async fn failed_recovery_closure_retries_and_clears_process_record() {
         .stdout(Stdio::null())
         .spawn()
         .expect("the daemon process starts");
-    until(|| paths.socket.exists()).await;
+    common::listening(&paths.socket).await;
 
     let mut wire = Wire::dev(&paths.socket).await;
     let thread = wire.start_thread(native(), Some("one")).await.thread_id;

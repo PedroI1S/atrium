@@ -1528,10 +1528,17 @@ fn r6_encoded_and_scheme_values_keep_their_resolution() {
 /// characters is not a path (Allow): ordinary 256–765-byte ASCII text asked
 /// on `0cc5d41`. 255 characters, or 200 three-byte characters (600 bytes),
 /// are still a path: a real 255-character link is a hard deny, and on Linux
-/// a 600-byte name's `ENAMETOOLONG` asks.
+/// a 600-byte name's `ENAMETOOLONG` asks. macOS takes names of up to 255
+/// characters whatever their bytes: there a missing one names nothing (Allow),
+/// and a real link with such a name is a hard deny.
 #[test]
 fn r6_f2_components_are_measured_in_characters() {
     let w = World::new();
+    let long_name = if cfg!(target_os = "macos") {
+        Want::Allow
+    } else {
+        Want::Held
+    };
     let c255 = format!("{}a", "a ".repeat(127));
     assert_eq!(c255.chars().count(), 255);
     symlink(w.home().join(".ssh/id_rsa"), w.proj.join(&c255)).unwrap();
@@ -1547,12 +1554,12 @@ fn r6_f2_components_are_measured_in_characters() {
         ("a ".repeat(150), "300 ASCII chars", Want::Allow),
         ("e".repeat(320), "320-char token", Want::Allow),
         ("中".repeat(256), "256 × 中", Want::Allow),
-        ("中".repeat(200), "200 × 中 (600 bytes)", Want::Held),
-        (format!("./{}", "é".repeat(128)), "./ + 128 × é", Want::Held),
+        ("中".repeat(200), "200 × 中 (600 bytes)", long_name),
+        (format!("./{}", "é".repeat(128)), "./ + 128 × é", long_name),
         (
             format!("./{}", "中".repeat(255)),
             "./ + 255 × 中",
-            Want::Held,
+            long_name,
         ),
     ];
     for (body, label, want) in &rows {
@@ -1570,6 +1577,20 @@ fn r6_f2_components_are_measured_in_characters() {
             &mcp(serde_json::json!({ "path": path })),
             Want::Hard("credential-read"),
         );
+    }
+    #[cfg(target_os = "macos")]
+    for name in ["中".repeat(200), "é".repeat(128), "中".repeat(255)] {
+        symlink(w.home().join(".ssh/id_rsa"), w.proj.join(&name)).unwrap();
+        for path in [name.clone(), format!("./{name}")] {
+            three_at(
+                &w,
+                &w.proj,
+                &mut r,
+                &format!("MCP {{path: <{}-byte link>}}", name.len()),
+                &mcp(serde_json::json!({ "path": path })),
+                Want::Hard("credential-read"),
+            );
+        }
     }
     r.finish();
 }
