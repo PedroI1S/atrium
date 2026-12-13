@@ -90,6 +90,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 - Added at freeze:
   - Rust: `portable-pty` (MIT) and `toml` with `preserve_order` (MIT/Apache-2.0);
   - npm: `@xterm/xterm`, `@xterm/addon-webgl`, `@xterm/addon-fit`, and `@codemirror/{view,state,language,lang-rust,lang-javascript,lang-markdown,lang-json}` (all MIT).
+- Added by CR-32 (D-251), both already in the lock file: `rustix` (MIT/Apache-2.0; features `fs` and `process`) and `tempfile` (MIT/Apache-2.0), for `atrium-git`.
 - Anything else is a CR. `unsafe` stays limited to `atrium-host` and `app/src-tauri/src/macos.rs`.
 
 ## 3. Frozen interfaces
@@ -453,7 +454,7 @@ pub trait WorkspaceStore: Send + Sync {
 
 **Schema.** `0002_workspaces.sql`, a new migration (never an edit to `0001`):
 - one table per record above: `workspaces`, `roots`, `worktrees`, `check_runs` (`seq INTEGER PRIMARY KEY AUTOINCREMENT`, `run_id UNIQUE`), `check_results`, `git_ops`, `terminals`, `processes` and `blocks`;
-- two new columns on `threads`: `worktree_id` and `checks_failed_run`; `worktrees.verdict_seq INTEGER NOT NULL DEFAULT 0`;
+- three new columns on `threads`: `worktree_id`, `checks_failed_run` and `reply_since_ms` (CR-34); `worktrees.verdict_seq INTEGER NOT NULL DEFAULT 0`;
 - unique live paths for `roots` and `worktrees`.
 
 The exact DDL is in the file at freeze. Check logs are files under `data_dir/checks/<run_id>/<position>.log` (S15). **Transient, never stored:**

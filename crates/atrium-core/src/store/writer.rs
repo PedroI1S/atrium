@@ -27,6 +27,8 @@ pub(crate) struct Writer {
     hashers: HashMap<MsgKey, Sha256>,
     integrity: Arc<AtomicU64>,
     counter: u64,
+    /// `<data_dir>/checks`: check logs live in `<run_id>/` folders (S15).
+    pub(super) checks_dir: std::path::PathBuf,
 }
 
 /// The `threads` columns an append or signal changes.
@@ -41,14 +43,30 @@ struct ThreadRow {
     detail: Option<String>,
     last_event_id: Option<u64>,
     updated_ms: u64,
+    /// `threads.checks_failed_run` (S12). Only read here: the flag's own
+    /// writers set the column and call `refresh_attention`.
+    checks_failed: Option<String>,
+    /// `threads.reply_since_ms`: when the current unread reply began. Kept
+    /// while it stays unread, whatever the attention reason shows (CR-34).
+    reply_since: Option<u64>,
+}
+
+impl ThreadRow {
+    /// New assistant output: a reply that is already unread keeps its start.
+    fn mark_unread(&mut self, at_ms: u64) {
+        if !self.unread {
+            self.reply_since = Some(at_ms);
+        }
+        self.unread = true;
+    }
 }
 
 fn load_row(conn: &Connection, thread: &ThreadId) -> StoreResult<ThreadRow> {
     let r = conn
         .prepare_cached(
             "SELECT state, incarnation, unread, pending_approvals, pending_questions, \
-             attention_since_ms, attention_detail, last_event_id, updated_ms \
-             FROM threads WHERE thread_id = ?1",
+             attention_since_ms, attention_detail, last_event_id, updated_ms, \
+             checks_failed_run, reply_since_ms FROM threads WHERE thread_id = ?1",
         )
         .map_err(sql_err)?
         .query_row([&thread.0], |r| {
@@ -62,6 +80,8 @@ fn load_row(conn: &Connection, thread: &ThreadId) -> StoreResult<ThreadRow> {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, i64>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
             ))
         })
         .optional()
@@ -77,6 +97,8 @@ fn load_row(conn: &Connection, thread: &ThreadId) -> StoreResult<ThreadRow> {
         detail: r.6,
         last_event_id: r.7.map(|v| v as u64),
         updated_ms: r.8 as u64,
+        checks_failed: r.9,
+        reply_since: r.10.map(|v| v as u64),
     })
 }
 
@@ -84,7 +106,7 @@ fn save_row(conn: &Connection, thread: &ThreadId, row: &ThreadRow) -> StoreResul
     conn.prepare_cached(
         "UPDATE threads SET state = ?2, unread = ?3, pending_approvals = ?4, \
          pending_questions = ?5, attention_since_ms = ?6, attention_detail = ?7, \
-         last_event_id = ?8, updated_ms = ?9 WHERE thread_id = ?1",
+         last_event_id = ?8, updated_ms = ?9, reply_since_ms = ?10 WHERE thread_id = ?1",
     )
     .map_err(sql_err)?
     .execute(params![
@@ -97,6 +119,7 @@ fn save_row(conn: &Connection, thread: &ThreadId, row: &ThreadRow) -> StoreResul
         row.detail,
         row.last_event_id.map(|v| v as i64),
         row.updated_ms as i64,
+        row.reply_since.map(|v| v as i64),
     ])
     .map_err(sql_err)?;
     Ok(())
@@ -108,27 +131,23 @@ enum Reason {
     Question,
     Failed,
     Cleanup,
+    /// S12: below `Cleanup`, above `Reply`.
+    Checks,
     Reply,
 }
 
-fn reason_of(row: &ThreadRow, fatal: Option<&str>) -> Option<Reason> {
-    if row.pa > 0 {
-        Some(Reason::Approval)
-    } else if row.pq > 0 {
-        Some(Reason::Question)
-    } else if matches!(row.state, ThreadState::Failed { .. }) || fatal.is_some() {
-        Some(Reason::Failed)
-    } else if matches!(
-        row.state,
+/// The same selection as `attention::reason_of` (the inbox's): by state.
+fn reason_of(row: &ThreadRow) -> Option<Reason> {
+    match &row.state {
+        ThreadState::NeedsApproval => Some(Reason::Approval),
+        ThreadState::NeedsInput => Some(Reason::Question),
+        ThreadState::Failed { .. } => Some(Reason::Failed),
         ThreadState::Interrupted {
-            cleanup: Cleanup::Unverified
-        }
-    ) {
-        Some(Reason::Cleanup)
-    } else if row.unread {
-        Some(Reason::Reply)
-    } else {
-        None
+            cleanup: Cleanup::Unverified,
+        } => Some(Reason::Cleanup),
+        _ if row.checks_failed.is_some() => Some(Reason::Checks),
+        _ if row.unread => Some(Reason::Reply),
+        _ => None,
     }
 }
 
@@ -142,8 +161,18 @@ fn refresh_attention(
     fatal: Option<&str>,
     at: u64,
 ) -> StoreResult<()> {
-    let new = reason_of(row, fatal);
-    let old = reason_of(prev, None);
+    let new = reason_of(row);
+    let old = reason_of(prev);
+    // The reply's own start (CR-34): kept while unread, whatever shows.
+    if !row.unread {
+        row.reply_since = None;
+    } else if row.reply_since.is_none() {
+        // A reply that began before this column existed keeps its stored time.
+        row.reply_since = match (old, prev.since) {
+            (Some(Reason::Reply), Some(s)) => Some(s),
+            _ => Some(at),
+        };
+    }
     let keep = |prev: &ThreadRow| {
         if old == new && prev.since.is_some() {
             prev.since
@@ -178,12 +207,103 @@ fn refresh_attention(
                 ThreadState::Failed { message } => Some(message.clone()),
                 _ => None,
             });
-            (keep(prev), msg.or_else(|| prev.detail.clone()))
+            let kept = (old == Some(Reason::Failed))
+                .then(|| prev.detail.clone())
+                .flatten();
+            (keep(prev), msg.or(kept))
         }
-        Some(Reason::Cleanup) | Some(Reason::Reply) => (keep(prev), None),
+        Some(Reason::Reply) => (row.reply_since, None),
+        Some(Reason::Cleanup) => (keep(prev), None),
+        // From the flagged run itself, so a newer failed run replaces both
+        // and the values come back unchanged after a higher reason clears.
+        Some(Reason::Checks) => checks_attention(conn, row.checks_failed.as_deref(), at)?,
     };
     row.since = since;
     row.detail = detail;
+    Ok(())
+}
+
+/// `(attention_since_ms, attention_detail)` for a thread flagged for `run`:
+/// when the run finished, and "Checks failed: " plus its failed checks'
+/// names in run order, cut at a char boundary with `…` (S14).
+fn checks_attention(
+    conn: &Connection,
+    run: Option<&str>,
+    at: u64,
+) -> StoreResult<(Option<u64>, Option<String>)> {
+    let Some(run) = run else {
+        return Ok((Some(at), None));
+    };
+    let since: Option<i64> = conn
+        .prepare_cached("SELECT finished_ms FROM check_runs WHERE run_id = ?1")
+        .map_err(sql_err)?
+        .query_row([run], |r| r.get(0))
+        .optional()
+        .map_err(sql_err)?
+        .flatten();
+    let names: Vec<String> = conn
+        .prepare_cached(
+            "SELECT name FROM check_results WHERE run_id = ?1 \
+             AND json_extract(status, '$.type') IN ('failed', 'timed_out') ORDER BY position",
+        )
+        .map_err(sql_err)?
+        .query_map([run], |r| r.get::<_, String>(0))
+        .map_err(sql_err)?
+        .collect::<Result<_, _>>()
+        .map_err(sql_err)?;
+    let mut text = format!("Checks failed: {}", names.join(", "));
+    if text.len() > limits::MAX_TEXT_BYTES {
+        let mut end = limits::MAX_TEXT_BYTES - '…'.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push('…');
+    }
+    Ok((Some(since.map_or(at, |v| v as u64)), Some(text)))
+}
+
+/// Sets or clears a thread's failed-checks flag and recomputes its
+/// attention fields, in the caller's transaction (S12).
+pub(super) fn set_checks_flag(
+    conn: &Connection,
+    thread: &ThreadId,
+    flag: Option<&str>,
+    at: u64,
+) -> StoreResult<()> {
+    let prev = load_row(conn, thread)?;
+    let mut row = prev.clone();
+    row.checks_failed = flag.map(str::to_owned);
+    conn.execute(
+        "UPDATE threads SET checks_failed_run = ?2 WHERE thread_id = ?1",
+        params![thread.0, flag],
+    )
+    .map_err(sql_err)?;
+    refresh_attention(conn, thread, &mut row, &prev, None, at)?;
+    save_row(conn, thread, &row)
+}
+
+/// Clears the flag of every thread whose flagged run satisfies `which`
+/// (a SQL condition on `threads` as `t` and `check_runs` as `r`).
+pub(super) fn clear_checks_flags(
+    conn: &Connection,
+    which: &str,
+    param: &[&dyn rusqlite::ToSql],
+    at: u64,
+) -> StoreResult<()> {
+    let threads: Vec<String> = conn
+        .prepare(&format!(
+            "SELECT t.thread_id FROM threads t JOIN check_runs r ON r.run_id = t.checks_failed_run \
+             WHERE {which}"
+        ))
+        .map_err(sql_err)?
+        .query_map(param, |r| r.get::<_, String>(0))
+        .map_err(sql_err)?
+        .collect::<Result<_, _>>()
+        .map_err(sql_err)?;
+    for t in threads {
+        set_checks_flag(conn, &ThreadId(t), None, at)?;
+    }
     Ok(())
 }
 
@@ -250,13 +370,19 @@ struct Ctx {
 }
 
 impl Writer {
-    pub(super) fn new(conn: Connection, opts: StoreOptions, integrity: Arc<AtomicU64>) -> Self {
+    pub(super) fn new(
+        conn: Connection,
+        opts: StoreOptions,
+        integrity: Arc<AtomicU64>,
+        checks_dir: std::path::PathBuf,
+    ) -> Self {
         Self {
             conn,
             opts,
             hashers: HashMap::new(),
             integrity,
             counter: 0,
+            checks_dir,
         }
     }
 
@@ -298,7 +424,7 @@ impl Writer {
         tx.execute(
             "INSERT INTO threads (thread_id, title, provider, model, effort, preset, location, \
              state, incarnation, unread, pending_approvals, pending_questions, archived, \
-             created_ms, updated_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,0,0,0,0,?9,?9)",
+             created_ms, updated_ms, worktree_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,0,0,0,0,?9,?9,?10)",
             params![
                 id.0,
                 new.title,
@@ -309,6 +435,10 @@ impl Writer {
                 to_json::<Location>(&new.location)?,
                 to_json(&ThreadState::Starting)?,
                 now,
+                match &new.location {
+                    Location::Home => None,
+                    Location::Worktree { worktree_id, .. } => Some(worktree_id.0.clone()),
+                },
             ],
         )
         .map_err(sql_err)?;
@@ -587,6 +717,13 @@ impl Writer {
         let prev = load_row(&tx, thread)?;
         let mut row = prev.clone();
         row.unread = false;
+        // S12: looking at the thread clears its failed-checks flag.
+        row.checks_failed = None;
+        tx.execute(
+            "UPDATE threads SET checks_failed_run = NULL WHERE thread_id = ?1",
+            [&thread.0],
+        )
+        .map_err(sql_err)?;
         refresh_attention(&tx, thread, &mut row, &prev, None, now_ms())?;
         save_row(&tx, thread, &row)?;
         tx.commit().map_err(sql_err)
@@ -776,6 +913,13 @@ fn apply(
             .map_err(sql_err)?;
         }
         AgentEvent::TurnStarted { turn } => {
+            // S12: a new turn clears the thread's failed-checks flag.
+            tx.prepare_cached("UPDATE threads SET checks_failed_run = NULL WHERE thread_id = ?1")
+                .map_err(sql_err)?
+                .execute([t])
+                .map_err(sql_err)?;
+            // `refresh_attention` runs once the batch is applied.
+            cx.row.checks_failed = None;
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO turns (thread_id, incarnation, turn, started_ms) \
                  VALUES (?1, ?2, ?3, ?4)",
@@ -800,7 +944,7 @@ fn apply(
             .execute(params![t, inc, message_id, enum_str(kind), text.chars().count() as i64])
             .map_err(sql_err)?;
             if *kind != MessageKind::User {
-                cx.row.unread = true;
+                cx.row.mark_unread(env.at_ms);
             }
         }
         AgentEvent::MessageCompleted {
@@ -849,7 +993,7 @@ fn apply(
             .execute(params![t, inc, message_id])
             .map_err(sql_err)?;
             if *kind != MessageKind::User {
-                cx.row.unread = true;
+                cx.row.mark_unread(env.at_ms);
             }
         }
         AgentEvent::ToolCallStarted { call_id, name, .. } => {

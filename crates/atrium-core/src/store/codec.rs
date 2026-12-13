@@ -1,6 +1,7 @@
 //! Row <-> type conversions shared by the writer and the readers.
 
 use atrium_protocol::agent::{AgentEvent, AgentEventEnvelope};
+use atrium_protocol::checks::CheckRunId;
 use atrium_protocol::policy::EnforcementDescriptor;
 use atrium_protocol::thread::{ThreadId, ThreadState, ThreadSummary};
 use atrium_protocol::wire::{EventId, StoredEvent};
@@ -76,7 +77,7 @@ pub(crate) fn is_closing(e: &AgentEvent) -> bool {
 const SUMMARY_SQL: &str = "SELECT t.thread_id, t.title, t.provider, t.model, t.location, t.state, \
     t.incarnation, t.last_event_id, t.unread, t.pending_approvals, t.pending_questions, \
     t.attention_since_ms, t.attention_detail, t.created_ms, t.updated_ms, \
-    s.native_session_id, s.enforcement \
+    s.native_session_id, s.enforcement, t.checks_failed_run \
     FROM threads t LEFT JOIN sessions s \
       ON s.thread_id = t.thread_id AND s.incarnation = t.incarnation";
 
@@ -108,8 +109,7 @@ pub(crate) fn summary_from_row(r: &Row<'_>) -> StoreResult<ThreadSummary> {
         pending_questions: r.get(10).map_err(g)?,
         attention_since_ms: r.get::<_, Option<i64>>(11).map_err(g)?.map(|v| v as u64),
         attention_detail: r.get(12).map_err(g)?,
-        // M2S1-05: `threads.checks_failed_run` (migration 0002).
-        checks_failed: None,
+        checks_failed: r.get::<_, Option<String>>(17).map_err(g)?.map(CheckRunId),
         created_at_ms: r.get::<_, i64>(13).map_err(g)? as u64,
         updated_at_ms: r.get::<_, i64>(14).map_err(g)? as u64,
     })
