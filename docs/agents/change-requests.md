@@ -326,7 +326,7 @@ Non-blocking; a gap in the wire.
 
 ## CR-30 — M2S1-04-pty — 2026-12-13 — the daemon can't see a terminal's shell exit, nor find the login shell
 
-**Needs a decision (blocks part of M2S1-07b, not M2S1-04).** Two things that S10 and §3.3 ask of the daemon need code that §2 allows only in `atrium-host`, and §3.5 doesn't offer them:
+**Accepted by the orchestrator under D-226 (D-248).** Implemented in M2S1-04 round 2. Two things that S10 and §3.3 ask of the daemon need code that §2 allows only in `atrium-host`, and §3.5 doesn't offer them:
 
 1. **The shell's exit and its code.** S10 runs `Pty::close` on "a natural shell exit", and `TerminalState::Exited` carries `code`. `Pty` has only `resize` and `close`, and `close` returns only a `Cleanup`.
    - The reader's end of file isn't the shell's exit: a background job keeps the terminal open after the shell has gone.
@@ -339,7 +339,7 @@ Non-blocking; a gap in the wire.
 
 ## CR-31 — M2S1-04-pty — 2026-12-13 — `portable-pty` isn't used
 
-**Needs a decision (nothing waits for it).** Contract §2 adds `portable-pty` for this task and PLAN's diagram names it. `atrium_host::pty` calls the system directly instead, for these reasons, from reading version 0.9.0's `unix.rs`:
+**Accepted by the orchestrator under D-226 (D-248).** Applied in M2S1-04 round 2. Contract §2 adds `portable-pty` for this task and PLAN's diagram names it. `atrium_host::pty` calls the system directly instead, for these reasons, from reading version 0.9.0's `unix.rs`:
 
 - **It can leak the user's terminal.** `openpty` opens both descriptors and only then sets close-on-exec. A process that another thread starts in between (an agent, a check) inherits the terminal and can read it and type into it. Atrium's own code opens them with `O_CLOEXEC`.
 - **A failed start looks like a success.** Its child closes every descriptor above 2, the standard library's error pipe included, so `spawn` returns `Ok` when `exec` fails (a missing interpreter, the wrong architecture; it does look for the program itself first). For the same reason `spawn` can return before `exec`, when the recorded identity (S13) would be the daemon's own executable.

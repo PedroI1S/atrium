@@ -27,6 +27,11 @@
 //!   stays unreaped until the session is empty. That keeps its pid, and so
 //!   the session id, from being reused while members are looked up and
 //!   signalled.
+//! - **`Verified` is proven.** A member could start another process and exit
+//!   while every process is being looked at, hiding both. So seeing nobody
+//!   counts only if no process started anywhere during the look; otherwise
+//!   the look is repeated. A system that never pauses starting processes can
+//!   therefore delay the answer, or turn it into `Unverified`.
 //! - **Signals hit only members.** Each process is looked up again right
 //!   before it is signalled. On Linux this goes through a pidfd, which closes
 //!   the race with pid reuse. macOS has no such handle, so a pid reused in
@@ -34,11 +39,12 @@
 //! - **If processes can't be listed reliably** (no `/proc`, or one mounted
 //!   with `hidepid`), the cleanup is `Unverified`.
 
-use std::ffi::OsString;
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
@@ -51,7 +57,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::supervise::{
-    ProcessIdentity, SESSION_DRAIN_TIMEOUT, identify, identify_shell, shell_has_exited,
+    LeaderExit, ProcessIdentity, SESSION_DRAIN_TIMEOUT, identify, identify_shell, shell_exit,
 };
 
 /// The terminal side that Atrium holds. One registration serves the reader
@@ -85,7 +91,7 @@ pub struct Pty {
 ///
 /// The end of the file means that no process has the terminal open any more.
 /// It is **not** the shell's exit: a background job left behind keeps the
-/// terminal open.
+/// terminal open. [`Pty::wait_exited`] tells the exit.
 #[derive(Debug)]
 pub struct PtyReader {
     master: Master,
@@ -157,6 +163,7 @@ impl Pty {
                 child,
                 reaped: false,
             }),
+            reaped_exit: Mutex::new(None),
         });
         let path_env = spec
             .env
@@ -192,6 +199,29 @@ impl Pty {
     /// Sets the terminal's size; the foreground job gets `SIGWINCH`.
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         set_size(self.shell.master.get_ref(), cols, rows)
+    }
+
+    /// Waits for the shell to exit, and says how, **without reaping it**:
+    /// [`Pty::close`] must still follow (S13). Jobs may outlive the shell.
+    ///
+    /// Safe to drop at any point, and to call again. It doesn't borrow the
+    /// `Pty`, so `close` may be called while it is pending; it then reports
+    /// the exit that the close brought about.
+    pub fn wait_exited(&self) -> crate::BoxFuture<'static, io::Result<LeaderExit>> {
+        /// The longest pause between two looks. A terminal may be open for
+        /// days, so this is longer than `supervise::wait_exited`'s.
+        const LONGEST_PAUSE: Duration = Duration::from_millis(100);
+        let shell = Arc::clone(&self.shell);
+        Box::pin(async move {
+            let mut pause = Duration::from_millis(2);
+            loop {
+                if let Some(exit) = shell.exit()? {
+                    return Ok(exit);
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+        })
     }
 
     /// `SIGHUP`, then `SIGKILL`, every member of the session, re-enumerating
@@ -274,6 +304,83 @@ pub fn kill_recorded_session(recorded: &ProcessIdentity) -> Cleanup {
     }
 }
 
+/// The current user's login shell, from the system's account database (the
+/// passwd entry), not from `$SHELL`, which the daemon may have inherited from
+/// anywhere.
+///
+/// - An entry with an empty shell gives `/bin/sh`, which is what passwd(5)
+///   defines for it and what login(1) runs.
+/// - A user without an entry is an error (`NotFound`): nothing says which
+///   shell they use, and the caller can say so.
+/// - A shell that isn't an absolute path is an error (`InvalidData`), since
+///   running it would depend on `PATH` or on the folder.
+///
+/// The file isn't checked: [`Pty::spawn`] reports one that doesn't exist.
+/// Blocks, for long if the accounts are on a network directory; async callers
+/// should use `tokio::task::spawn_blocking`.
+pub fn login_shell() -> io::Result<PathBuf> {
+    passwd_shell(crate::current_euid(), 1024)
+}
+
+fn passwd_shell(uid: libc::uid_t, first_size: usize) -> io::Result<PathBuf> {
+    /// Far beyond any real entry; a database that wants more is broken.
+    const LARGEST: usize = 1024 * 1024;
+    let mut buffer: Vec<libc::c_char> = vec![0; first_size];
+    loop {
+        // SAFETY: `passwd` holds integers and pointers, for which zero is a
+        // valid value.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call, and `buffer` for
+        // `buffer.len()` bytes. The strings go into `buffer`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        match rc {
+            0 if found.is_null() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("user {uid} has no passwd entry"),
+                ));
+            }
+            0 if entry.pw_shell.is_null() => return shell_from_entry(b""),
+            0 => {
+                // SAFETY: the call succeeded, so `pw_shell` is a C string
+                // inside `buffer`, which isn't touched while it is borrowed.
+                let shell = unsafe { CStr::from_ptr(entry.pw_shell) };
+                return shell_from_entry(shell.to_bytes());
+            }
+            libc::ERANGE if buffer.len() < LARGEST => {
+                let size = (buffer.len() * 2).clamp(1, LARGEST);
+                buffer.resize(size, 0);
+            }
+            libc::EINTR => {}
+            code => return Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+}
+
+fn shell_from_entry(shell: &[u8]) -> io::Result<PathBuf> {
+    if shell.is_empty() {
+        return Ok(PathBuf::from("/bin/sh"));
+    }
+    let shell = PathBuf::from(OsStr::from_bytes(shell));
+    if shell.is_absolute() {
+        Ok(shell)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the login shell {shell:?} isn't an absolute path"),
+        ))
+    }
+}
+
 impl AsyncRead for PtyReader {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -349,6 +456,11 @@ struct Shell {
     /// and the shell is reaped under it, so no one can signal a session id
     /// that has been given back.
     state: Mutex<ShellState>,
+    /// How the shell exited, once it has been reaped. Held for a moment
+    /// around each look at the unreaped shell and around reaping it, so that
+    /// nobody looks at a pid that has been given back. Always taken after
+    /// `state`, never before it.
+    reaped_exit: Mutex<Option<LeaderExit>>,
 }
 
 #[derive(Debug)]
@@ -386,13 +498,38 @@ impl Shell {
             .and_then(|emptied| {
                 Ok(emptied || session.wait_until_empty(SESSION_DRAIN_TIMEOUT, true)?)
             });
-        match emptied {
-            // The shell has exited, so this returns at once.
-            Ok(true) if state.child.wait().is_ok() => {
-                state.reaped = true;
-                Cleanup::Verified
-            }
-            _ => Cleanup::Unverified,
+        if matches!(emptied, Ok(true)) && self.reap(state) {
+            Cleanup::Verified
+        } else {
+            Cleanup::Unverified
+        }
+    }
+
+    /// Reaps the shell if it has exited, and says whether it did.
+    fn reap(&self, state: &mut ShellState) -> bool {
+        let mut reaped_exit = self.lock_reaped_exit();
+        if let Ok(Some(status)) = state.child.try_wait() {
+            *reaped_exit = Some(LeaderExit {
+                exit_code: status.code(),
+                signal: status.signal(),
+            });
+            state.reaped = true;
+        }
+        state.reaped
+    }
+
+    fn lock_reaped_exit(&self) -> MutexGuard<'_, Option<LeaderExit>> {
+        self.reaped_exit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How the shell exited, or `None` while it runs. Doesn't wait for a
+    /// close that is under way.
+    fn exit(&self) -> io::Result<Option<LeaderExit>> {
+        match *self.lock_reaped_exit() {
+            Some(exit) => Ok(Some(exit)),
+            None => shell_exit(self.sid),
         }
     }
 
@@ -403,7 +540,7 @@ impl Shell {
         if self.close_locked(&mut state, Duration::ZERO) == Cleanup::Unverified {
             // Nothing signals this session again, so its id may be released.
             let _ = state.child.kill();
-            state.reaped = matches!(state.child.try_wait(), Ok(Some(_)));
+            self.reap(&mut state);
         }
     }
 }
@@ -435,16 +572,34 @@ struct Member {
     dead: bool,
 }
 
+/// One look at a session. Looking at every process isn't atomic.
+#[derive(Debug)]
+struct Look {
+    /// Whoever was seen, the leader first: once it is dead it starts nothing
+    /// new.
+    members: Vec<Member>,
+    /// No process started during the look, anywhere. Otherwise a member may
+    /// have started another and exited before it was looked at, hiding both.
+    complete: bool,
+}
+
+impl Look {
+    /// Whether this look proves that the session has no member.
+    fn proves_empty(&self) -> bool {
+        self.members.is_empty() && self.complete
+    }
+}
+
 impl Session<'_> {
-    /// Whoever is left, the shell first: once it is dead it starts nothing
-    /// new. An unreaped shell that has exited isn't counted.
-    fn members(&self) -> io::Result<Vec<Member>> {
+    /// Whoever is left. An unreaped shell that has exited isn't counted.
+    fn look(&self) -> io::Result<Look> {
         match self.leader {
             Leader::Unreaped { .. } => {
                 // Asked before listing: a shell that had exited by then can't
                 // start a process that the listing would miss.
-                let exited = shell_has_exited(self.sid)?;
-                let mut members = session_members(self.sid)?;
+                let exited = shell_exit(self.sid)?.is_some();
+                let mut look = look_at_session(self.sid)?;
+                let members = &mut look.members;
                 if exited {
                     members.retain(|member| member.pid != self.sid);
                 } else if members.first().is_none_or(|first| first.pid != self.sid) {
@@ -458,14 +613,22 @@ impl Session<'_> {
                         },
                     );
                 }
-                Ok(members)
+                Ok(look)
             }
             Leader::Recorded { start_time } => {
-                let members = session_members(self.sid)?;
-                let reused = members
+                let look = look_at_session(self.sid)?;
+                let reused = look
+                    .members
                     .first()
                     .is_some_and(|first| first.pid == self.sid && first.start_time != start_time);
-                Ok(if reused { Vec::new() } else { members })
+                Ok(if reused {
+                    Look {
+                        members: Vec::new(),
+                        complete: true,
+                    }
+                } else {
+                    look
+                })
             }
         }
     }
@@ -473,7 +636,7 @@ impl Session<'_> {
     /// `SIGHUP` to every member, then `SIGCONT`, without which a stopped
     /// process wouldn't see it.
     fn hang_up(&self) -> io::Result<()> {
-        for member in self.members()? {
+        for member in self.look()?.members {
             signal_member(self.sid, &member, &[libc::SIGHUP, libc::SIGCONT]);
         }
         Ok(())
@@ -481,19 +644,20 @@ impl Session<'_> {
 
     /// Waits up to `wait` for the session to empty, and says whether it did.
     /// With `kill`, every member found on the way gets `SIGKILL`.
+    ///
+    /// It never says so without proof. On a system that starts processes all
+    /// the time it can therefore take longer, or miss the deadline.
     fn wait_until_empty(&self, wait: Duration, kill: bool) -> io::Result<bool> {
         const LONGEST_PAUSE: Duration = Duration::from_millis(50);
         let deadline = Instant::now() + wait;
         let mut pause = Duration::from_millis(2);
         loop {
-            let members = self.members()?;
-            // Listing processes isn't atomic: one that starts another and
-            // exits meanwhile can hide both. So empty means empty twice.
-            if members.is_empty() && self.members()?.is_empty() {
+            let look = self.look()?;
+            if look.proves_empty() {
                 return Ok(true);
             }
             if kill {
-                for member in &members {
+                for member in &look.members {
                     signal_member(self.sid, member, &[libc::SIGKILL]);
                 }
                 self.discard_output();
@@ -501,6 +665,10 @@ impl Session<'_> {
             let now = Instant::now();
             if now >= deadline {
                 return Ok(false);
+            }
+            if look.members.is_empty() {
+                // Nobody was seen: look again soon, for a quiet moment.
+                pause = Duration::from_millis(1);
             }
             std::thread::sleep(pause.min(deadline - now));
             pause = (pause * 2).min(LONGEST_PAUSE);
@@ -531,6 +699,16 @@ impl Session<'_> {
 
 /// Every process whose session is `sid`, the leader first. An error if the
 /// list can't be trusted.
+#[cfg(target_os = "linux")]
+fn look_at_session(sid: u32) -> io::Result<Look> {
+    let started = crate::supervise::processes_started()?;
+    let members = session_members(sid)?;
+    Ok(Look {
+        members,
+        complete: crate::supervise::processes_started()? == started,
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn session_members(sid: u32) -> io::Result<Vec<Member>> {
     let mut members = Vec::new();
@@ -656,9 +834,22 @@ fn signal_member(sid: u32, member: &Member, signals: &[libc::c_int]) {
 /// Every process whose session is `sid`, the leader first. Exited processes
 /// have no session here, so none is `dead`.
 #[cfg(target_os = "macos")]
-fn session_members(sid: u32) -> io::Result<Vec<Member>> {
+fn look_at_session(sid: u32) -> io::Result<Look> {
+    let mut before = macos_pids()?;
+    before.sort_unstable();
+    let members = macos_members(sid, &before)?;
+    // Each list is one moment's. Without a new pid in the second one, whoever
+    // runs then was in the first one too, and was looked at while running.
+    let complete = macos_pids()?
+        .iter()
+        .all(|pid| before.binary_search(pid).is_ok());
+    Ok(Look { members, complete })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_members(sid: u32, pids: &[libc::pid_t]) -> io::Result<Vec<Member>> {
     let mut members = Vec::new();
-    for raw_pid in macos_pids()? {
+    for &raw_pid in pids {
         // 0 is the kernel, and `getsid(0)` would be about this process.
         let Some(pid) = u32::try_from(raw_pid).ok().filter(|pid| *pid > 0) else {
             continue;
@@ -809,7 +1000,7 @@ fn open_shell_side(master: &File) -> io::Result<OwnedFd> {
             name.as_mut_ptr(),
         )
     })?;
-    let name = std::ffi::CStr::from_bytes_until_nul(&name)
+    let name = CStr::from_bytes_until_nul(&name)
         .map_err(|_| io::Error::other("terminal name isn't terminated"))?;
     // SAFETY: `name` is a C string that outlives the call.
     let fd = check(unsafe { libc::open(name.as_ptr(), TERMINAL_FLAGS) })?;
@@ -1037,7 +1228,7 @@ mod tests {
         let own = identify(std::process::id())
             .expect("identify")
             .expect("running");
-        let members = session_members(sid).expect("list");
+        let members = look_at_session(sid).expect("look").members;
         assert!(members.contains(&Member {
             pid: own.pid,
             start_time: own.start_time,
@@ -1081,8 +1272,9 @@ mod tests {
     fn a_reused_session_id_means_the_recorded_session_is_empty() {
         // SAFETY: `getsid(0)` only reads this process's session id.
         let sid = u32::try_from(unsafe { libc::getsid(0) }).expect("session id");
-        let Some(leader) = session_members(sid)
-            .expect("list")
+        let Some(leader) = look_at_session(sid)
+            .expect("look")
+            .members
             .into_iter()
             .find(|member| member.pid == sid)
         else {
@@ -1093,7 +1285,64 @@ mod tests {
             sid,
             leader: Leader::Recorded { start_time },
         };
-        assert!(!session(leader.start_time).members().unwrap().is_empty());
-        assert!(session(leader.start_time + 1).members().unwrap().is_empty());
+        let look = session(leader.start_time).look().unwrap();
+        assert!(!look.members.is_empty() && !look.proves_empty());
+        assert!(
+            session(leader.start_time + 1)
+                .look()
+                .unwrap()
+                .proves_empty()
+        );
+    }
+
+    /// Seeing nobody is proof only if nothing started meanwhile.
+    #[test]
+    fn an_incomplete_look_proves_nothing() {
+        let look = |members: &[Member], complete| Look {
+            members: members.to_vec(),
+            complete,
+        };
+        let dead = Member {
+            pid: 42,
+            start_time: 1,
+            dead: true,
+        };
+        assert!(look(&[], true).proves_empty());
+        assert!(!look(&[], false).proves_empty());
+        assert!(!look(&[dead], true).proves_empty());
+
+        // On a real system: a quiet look succeeds sooner or later.
+        // SAFETY: `getsid(0)` only reads this process's session id.
+        let sid = u32::try_from(unsafe { libc::getsid(0) }).expect("session id");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !look_at_session(sid).expect("look").complete {
+            assert!(Instant::now() < deadline, "no look was complete");
+        }
+    }
+
+    #[test]
+    fn the_login_shell_is_found_whatever_the_first_buffer() {
+        let shell = login_shell().expect("login shell");
+        assert!(shell.is_absolute());
+        for first_size in [0, 1, 7, 64 * 1024] {
+            let again = passwd_shell(crate::current_euid(), first_size).expect("login shell");
+            assert_eq!(again, shell, "first buffer of {first_size}");
+        }
+    }
+
+    #[test]
+    fn a_user_without_an_entry_has_no_login_shell() {
+        // Outside the ranges that systems give out; -1 itself is reserved.
+        let err = passwd_shell(u32::MAX - 7, 1024).expect_err("no such user");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+    }
+
+    #[test]
+    fn an_empty_shell_field_is_bin_sh_and_a_relative_one_an_error() {
+        assert_eq!(shell_from_entry(b"").unwrap(), PathBuf::from("/bin/sh"));
+        let odd = shell_from_entry(b"/opt/\xffsh").unwrap();
+        assert_eq!(odd.as_os_str().as_bytes(), b"/opt/\xffsh");
+        let err = shell_from_entry(b"fish").expect_err("relative");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -1215,10 +1215,16 @@ pub(crate) fn identify_shell(
     identify_spawned(pid, program, Some(cwd), path_env)
 }
 
-/// For [`crate::pty`]: whether the shell, an unreaped child of this process,
-/// has exited. Doesn't reap it.
-pub(crate) fn shell_has_exited(pid: u32) -> io::Result<bool> {
-    peek_exited(pid)
+/// For [`crate::pty`]: how the shell, an unreaped child of this process,
+/// exited, or `None` while it runs. Doesn't reap it.
+pub(crate) fn shell_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
+    peek_exit(pid)
+}
+
+/// For [`crate::pty`]: a number that changes whenever a process starts.
+#[cfg(target_os = "linux")]
+pub(crate) fn processes_started() -> io::Result<u64> {
+    linux_processes_started()
 }
 
 /// For [`crate::pty`]: the start time of a running process, as in

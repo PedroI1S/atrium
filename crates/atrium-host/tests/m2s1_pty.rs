@@ -11,8 +11,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use atrium_host::pty::login_shell;
 use atrium_host::pty::{Pty, PtyReader, PtySpec, PtyWriter, kill_recorded_session};
-use atrium_host::supervise::{ProcessIdentity, identify};
+use atrium_host::supervise::{LeaderExit, ProcessIdentity, identify};
 use atrium_protocol::thread::Cleanup;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -820,6 +822,156 @@ async fn spawn_reports_a_missing_program_and_folder() {
 #[test]
 fn spawn_outside_a_runtime_is_an_error() {
     assert!(Pty::spawn(spec("/bin/cat", &[])).is_err());
+}
+
+async fn exit_of(pty: &Pty) -> LeaderExit {
+    tokio::time::timeout(LONG, pty.wait_exited())
+        .await
+        .expect("the shell exits")
+        .expect("wait_exited")
+}
+
+const fn exited(code: i32) -> LeaderExit {
+    LeaderExit {
+        exit_code: Some(code),
+        signal: None,
+    }
+}
+
+const fn killed_by(signal: i32) -> LeaderExit {
+    LeaderExit {
+        exit_code: None,
+        signal: Some(signal),
+    }
+}
+
+/// CR-30: the exit code or the signal, without reaping the shell, and the
+/// same answer again after `close` has reaped it.
+#[tokio::test]
+async fn cr30_wait_exited_tells_how_the_shell_exited() {
+    for (script, exit) in [
+        ("exit 0", exited(0)),
+        ("exit 7", exited(7)),
+        ("kill -KILL $$", killed_by(libc::SIGKILL)),
+        ("kill -TERM $$", killed_by(libc::SIGTERM)),
+    ] {
+        let mut terminal = Terminal::open(spec("/bin/sh", &["-c", script]));
+        assert_eq!(exit_of(&terminal.pty).await, exit, "{script}");
+        assert_eq!(exit_of(&terminal.pty).await, exit, "{script}, again");
+        assert!(pid_exists(terminal.sid()), "{script}: it was reaped");
+        assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
+        assert!(!pid_exists(terminal.sid()), "{script}: it wasn't reaped");
+        assert_eq!(exit_of(&terminal.pty).await, exit, "{script}, closed");
+    }
+}
+
+/// CR-30: dropping the wait while the shell runs loses nothing.
+#[tokio::test]
+async fn cr30_wait_exited_can_be_dropped_while_pending() {
+    let mut terminal = Terminal::open(spec("/bin/sh", &["-c", "read line; exit 4"]));
+    for _ in 0..3 {
+        let waited = tokio::time::timeout(Duration::from_millis(50), terminal.pty.wait_exited());
+        assert!(waited.await.is_err(), "the shell is still running");
+    }
+    terminal.type_line("go").await;
+    assert_eq!(exit_of(&terminal.pty).await, exited(4));
+    assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
+}
+
+/// CR-30: `close` while a wait is pending. The wait hears of the shell's exit
+/// when it happens, not when the close is over: here the shell exits on the
+/// hang-up, and a job that ignores it takes the whole grace period.
+#[tokio::test]
+async fn cr30_close_while_wait_exited_is_pending() {
+    let mut terminal = Terminal::open(spec(
+        "/bin/sh",
+        &[
+            "-c",
+            "trap '' HUP; sleep 600 & trap 'exit 6' HUP; echo READY:; \
+             while :; do sleep 0.05; done",
+        ],
+    ));
+    terminal.read_line_after("READY:").await;
+    let pending = tokio::spawn({
+        let waited = terminal.pty.wait_exited();
+        async move { (waited.await, Instant::now()) }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!pending.is_finished());
+
+    let cleanup = terminal.pty.close(Duration::from_secs(3)).await;
+    let closed_at = Instant::now();
+    assert_eq!(cleanup, Cleanup::Verified);
+    let (exit, seen_at) = tokio::time::timeout(LONG, pending)
+        .await
+        .expect("the wait ends")
+        .expect("wait task");
+    assert_eq!(exit.expect("wait_exited"), exited(6));
+    assert!(
+        closed_at.saturating_duration_since(seen_at) > Duration::from_secs(1),
+        "the wait was held up by the close"
+    );
+}
+
+/// CR-30: a shell that `close` has to kill, and one whose terminal is dropped
+/// while the wait is pending.
+#[tokio::test]
+async fn cr30_wait_exited_reports_a_kill_by_close_or_drop() {
+    let script = "trap '' HUP; echo READY:; while :; do sleep 0.05; done";
+    for close in [true, false] {
+        let mut terminal = Terminal::open(spec("/bin/sh", &["-c", script]));
+        terminal.read_line_after("READY:").await;
+        let pending = tokio::spawn(terminal.pty.wait_exited());
+        if close {
+            let cleanup = terminal.pty.close(Duration::from_millis(50)).await;
+            assert_eq!(cleanup, Cleanup::Verified);
+        } else {
+            drop(terminal);
+        }
+        let exit = tokio::time::timeout(LONG, pending)
+            .await
+            .expect("the wait ends")
+            .expect("wait task");
+        assert_eq!(exit.expect("wait_exited"), killed_by(libc::SIGKILL));
+    }
+}
+
+/// CR-30's reason: a background job keeps the terminal open after the shell
+/// has gone, so the output doesn't end, but the exit is seen.
+#[tokio::test]
+async fn cr30_wait_exited_sees_the_exit_while_a_job_keeps_the_terminal_open() {
+    let mut terminal = Terminal::open(spec(
+        "/bin/sh",
+        &["-c", "trap '' HUP; sleep 600 & echo JOB:$!; exit 9"],
+    ));
+    let job = terminal.read_pid_after("JOB:").await;
+    assert_eq!(exit_of(&terminal.pty).await, exited(9));
+
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_millis(200), terminal.reader.read(&mut byte));
+    assert!(read.await.is_err(), "the job still holds the terminal");
+    assert!(matches!(identify(job), Ok(Some(_))));
+
+    let cleanup = terminal.pty.close(Duration::from_millis(50)).await;
+    assert_eq!(cleanup, Cleanup::Verified);
+    assert_all_gone(&[job]);
+    terminal.read_to_end().await;
+}
+
+/// CR-30: the passwd entry's shell, as the system's own tool reports it.
+#[cfg(target_os = "linux")]
+#[test]
+fn cr30_login_shell_is_the_passwd_entrys() {
+    // SAFETY: `geteuid` only reads this process's user id.
+    let uid = unsafe { libc::geteuid() };
+    let out = Command::new("getent")
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .expect("run getent");
+    let entry = String::from_utf8(out.stdout).expect("UTF-8 entry");
+    let field = entry.trim_end().rsplit(':').next().expect("shell field");
+    let expected = if field.is_empty() { "/bin/sh" } else { field };
+    assert_eq!(login_shell().expect("login shell"), Path::new(expected));
 }
 
 /// A terminal that is dropped without a close (a failed `confirm`, a panic)
