@@ -26,6 +26,8 @@ use atrium_protocol::git::{
     MergeMode, PullRequestRequest,
 };
 
+mod validation;
+
 /// Older git is refused when a root is added.
 pub const GIT_MIN_VERSION: (u32, u32) = (2, 39);
 
@@ -148,8 +150,12 @@ impl Git {
         empty_hooks: PathBuf,
         recorder: Arc<dyn ProcessRecorder>,
     ) -> Self {
-        let _ = (program, base_env, empty_hooks, recorder);
-        unimplemented!("M2S1-02")
+        Self {
+            program,
+            base_env,
+            empty_hooks,
+            recorder,
+        }
     }
 
     /// Automatic-safe (S9).
@@ -253,6 +259,8 @@ impl Git {
         file: &FileId,
         context: DiffContext,
     ) -> Result<FileDiff, GitError> {
+        let _path = validation::file_path(file)?;
+        validation::diff_context(context)?;
         let _ = (ctx, wt, scope, base_commit, file, context);
         unimplemented!("M2S1-02")
     }
@@ -275,6 +283,7 @@ impl Git {
         wt: &Path,
         req: &CommitRequest,
     ) -> Result<String, GitError> {
+        let _paths = validation::commit_paths(req)?;
         let _ = (ctx, wt, req);
         unimplemented!("M2S1-02")
     }
