@@ -205,10 +205,10 @@ pub fn request_stop(child: &SupervisedChild) -> io::Result<()> {
 /// reaping the leader**: [`terminate`] must still follow (S13). Safe to drop at
 /// any point.
 ///
-/// It never returns early: a look that can't rule out a living member (a member
-/// may fork and exit while being looked for) counts as one. On a system that
-/// starts processes all the time it can therefore return late, so always give
-/// it a deadline.
+/// It never returns early: a look that can't rule out a living member counts as
+/// one. So it can return late on a system that starts processes all the time,
+/// and may never return where other processes can't be seen (Linux `hidepid`):
+/// always give it a deadline.
 pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
     let (_, pgid) = check_unreaped_leader(child)?;
     wait_exited(child).await?;
@@ -222,7 +222,7 @@ pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
                 tokio::time::sleep(step).await;
                 step = (step * 2).min(EXIT_POLL_MAX);
             }
-            // Nobody was seen: look again soon, for a quiet moment.
+            // Nobody was seen, but something started: look again soon.
             #[cfg(target_os = "linux")]
             GroupLook::Unsure => tokio::time::sleep(Duration::from_millis(1)).await,
         }
@@ -234,9 +234,9 @@ pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
 enum GroupLook {
     /// Every member has exited.
     Dead,
-    /// A member is alive.
+    /// A member is alive, or the look can't rule it out.
     Alive,
-    /// None was seen, but one could have been missed.
+    /// None was seen, but a process started meanwhile.
     #[cfg(target_os = "linux")]
     Unsure,
 }
@@ -617,7 +617,9 @@ fn peek_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
             }
             return Ok(Some(match si_code {
                 libc::CLD_EXITED => LeaderExit {
-                    exit_code: Some(si_status),
+                    // XNU also puts the top byte of `exit`'s argument in
+                    // `si_status`, and only the first time it is asked.
+                    exit_code: Some(si_status & 0xff),
                     signal: None,
                 },
                 libc::CLD_KILLED | libc::CLD_DUMPED => LeaderExit {
@@ -839,14 +841,15 @@ fn platform_identify(pid: u32, raw_pid: i32) -> io::Result<Option<ProcessIdentit
     }
 }
 
-/// Looks for living members of group `pgid`, whose leader has exited. The unreaped leader pins the group id, so it can't be another
-/// group's.
+/// Looks for living members of group `pgid`, whose leader has exited. The
+/// unreaped leader pins the group id, so it can't be another group's.
 ///
 /// XNU builds the list in one hold of the process list lock, zombies included,
 /// and a forked child is in it before its parent can exit. So a list with only
 /// the leader is proof. Looking at the listed processes one by one wouldn't be:
 /// one could fork and exit in between. Another member's zombie counts as alive
-/// until its parent reaps it.
+/// until its parent reaps it. The list is empty if the leader moved to another
+/// group before it exited.
 #[cfg(target_os = "macos")]
 fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
     /// `PROC_PGRP_ONLY` (`sys/proc_info.h`), which libc doesn't define.
@@ -854,14 +857,20 @@ fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
     // The leader and one more are enough to tell.
     let mut pids = [0 as libc::pid_t; 64];
     let size = std::mem::size_of_val(&pids);
-    // SAFETY: `pids` is a writable buffer of exactly `size` bytes for the whole
-    // call, `pid_t` has no invalid bit patterns, and the kernel writes at most
-    // `size` bytes.
-    let written =
-        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), size as i32) };
+    // SAFETY: `__error` returns this thread's valid `errno`. `pids` is a
+    // writable buffer of exactly `size` bytes for the whole call, `pid_t` has no
+    // invalid bit patterns, and the kernel writes at most `size` bytes.
+    let written = unsafe {
+        // 0 is both an empty list and a failure; only a failure sets `errno`.
+        *libc::__error() = 0;
+        libc::proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), size as i32)
+    };
     if written <= 0 {
-        // The unreaped leader is always listed.
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            None | Some(0) => Ok(GroupLook::Dead),
+            _ => Err(err),
+        };
     }
     let listed = (written as usize / std::mem::size_of::<libc::pid_t>()).min(pids.len());
     let only_leader = pids[..listed]
@@ -1108,38 +1117,65 @@ fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdenti
 }
 
 /// Looks for living members of group `pgid`. The unreaped leader pins the group
-/// id, so it can't be another group's.
+/// id, so it can't be another group's. Whatever can't be read is doubt, not an
+/// error: the caller's deadline settles it.
 #[cfg(target_os = "linux")]
 fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
-    look_between_counts(linux_processes_started, || {
-        for entry in std::fs::read_dir("/proc")? {
-            let name = entry?.file_name();
-            let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue;
-            };
-            let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
-                Ok(stat) => stat,
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound
-                        || err.raw_os_error() == Some(libc::ESRCH) =>
-                {
-                    continue;
+    let look = look_between_counts(linux_processes_started, || linux_may_have_member(pgid));
+    Ok(look.unwrap_or(GroupLook::Alive))
+}
+
+/// Whether a scan of `/proc` sees a living member of group `pgid`, or a process
+/// that could be one. An error means that it couldn't tell.
+#[cfg(target_os = "linux")]
+fn linux_may_have_member(pgid: u32) -> io::Result<bool> {
+    if hides_processes(&std::fs::read("/proc/self/mountinfo")?) {
+        return Ok(true);
+    }
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                if may_be_living_member(&stat, pgid)? {
+                    return Ok(true);
                 }
-                Err(err) => return Err(err),
-            };
-            if is_living_member(&stat, pgid)? {
-                return Ok(true);
             }
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(err) => return Err(err),
         }
-        Ok(false)
+    }
+    Ok(false)
+}
+
+/// Whether `/proc` is mounted with `hidepid`, given `/proc/self/mountinfo`: then
+/// other users' processes (a `sudo` in the group) and ones that can't be dumped
+/// may be missing from it. The kernel shows the option only when it is on.
+#[cfg(target_os = "linux")]
+fn hides_processes(mountinfo: &[u8]) -> bool {
+    String::from_utf8_lossy(mountinfo).lines().any(|line| {
+        let Some((mount, filesystem)) = line.split_once(" - ") else {
+            return false;
+        };
+        mount.split(' ').nth(4) == Some("/proc")
+            && filesystem
+                .split([' ', ','])
+                .any(|option| option.starts_with("hidepid="))
     })
 }
 
-/// Whether a `/proc/<pid>/stat`, of any process on the machine, is that of a
-/// living member of group `pgid`. Its name can be any bytes, and its group is
-/// -1 once the kernel has let go of it.
+/// Whether a `/proc/<pid>/stat`, of any process on the machine, is or could be
+/// that of a living member of group `pgid`. Its name can be any bytes.
+///
+/// Group -1 is doubt: the kernel has let go of the task that was read. That is a
+/// process being reaped, or one alive in which another thread has just called
+/// `exec` and taken over the pid, which starts no process.
 #[cfg(target_os = "linux")]
-fn is_living_member(stat: &[u8], pgid: u32) -> io::Result<bool> {
+fn may_be_living_member(stat: &[u8], pgid: u32) -> io::Result<bool> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed /proc/pid/stat");
     let name_end = stat.iter().rposition(|&b| b == b')').ok_or_else(bad)?;
     let rest = std::str::from_utf8(&stat[name_end + 1..]).map_err(|_| bad())?;
@@ -1150,8 +1186,10 @@ fn is_living_member(stat: &[u8], pgid: u32) -> io::Result<bool> {
     else {
         return Err(bad());
     };
-    if group.parse::<i64>().map_err(|_| bad())? != i64::from(pgid) {
-        return Ok(false);
+    match group.parse::<i64>().map_err(|_| bad())? {
+        -1 => return Ok(true),
+        group if group != i64::from(pgid) => return Ok(false),
+        _ => {}
     }
     // As `LinuxStat::is_dead`: a zombie leader's other threads may still run.
     let threads: u64 = threads.parse().map_err(|_| bad())?;
@@ -1160,7 +1198,8 @@ fn is_living_member(stat: &[u8], pgid: u32) -> io::Result<bool> {
 
 /// Reading `/proc` isn't atomic: a member can fork and exit before it is read,
 /// and its child can be missed too. But if the system started no process during
-/// the scan, a member alive at the end was there all along, and the scan saw it.
+/// the scan, a member alive at the end was there all along, and the scan saw it
+/// or had a doubt about its pid.
 #[cfg(target_os = "linux")]
 fn look_between_counts(
     mut started: impl FnMut() -> io::Result<u64>,
@@ -1452,13 +1491,39 @@ mod unit_tests {
             (b"sh", "Z", "42", 1, false),
             (b"sh", "Z", "42", 2, true),
             (b"sh", "X", "42", 1, false),
-            (b"sh", "X", "-1", 0, false),
+            (b"sh", "X", "-1", 0, true),
+            (b"sh", "Z", "-1", 0, true),
         ] {
             let stat = stat(name, state, group, threads);
             let shown = String::from_utf8_lossy(&stat).into_owned();
-            assert_eq!(is_living_member(&stat, 42).unwrap(), living, "{shown}");
+            assert_eq!(may_be_living_member(&stat, 42).unwrap(), living, "{shown}");
         }
-        assert!(is_living_member(b"9 (sh) S 1", 42).is_err());
+        assert!(may_be_living_member(b"9 (sh) S 1", 42).is_err());
+    }
+
+    /// CR-29: where `/proc` may hide a member, no look is proof.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_that_hides_processes_is_recognised() {
+        let root = "26 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n";
+        for (proc, hides) in [
+            (
+                "25 26 0:23 / /proc rw,nosuid shared:13 - proc proc rw",
+                false,
+            ),
+            (
+                "25 26 0:23 / /proc rw shared:13 - proc proc rw,hidepid=invisible",
+                true,
+            ),
+            ("25 26 0:23 / /proc rw - proc proc rw,gid=4,hidepid=1", true),
+            ("25 26 0:23 / /mnt/proc rw - proc proc rw,hidepid=2", false),
+        ] {
+            let mountinfo = format!("{root}{proc}\n");
+            assert_eq!(hides_processes(mountinfo.as_bytes()), hides, "{proc}");
+        }
+        assert!(!hides_processes(
+            b"1 2 0:1 / /mnt/\xff rw - ext4 /dev/sda rw\n"
+        ));
     }
 
     #[test]

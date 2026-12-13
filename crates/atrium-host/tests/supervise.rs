@@ -1335,7 +1335,11 @@ struct Script {
 
 impl Script {
     fn spawn(script: &str) -> Self {
-        let mut child = spawn_group(shell(script)).unwrap();
+        Self::start(shell(script))
+    }
+
+    fn start(command: Command) -> Self {
+        let mut child = spawn_group(command).unwrap();
         let stdout = child.child.stdout.take().expect("piped stdout");
         Self {
             child,
@@ -1456,19 +1460,108 @@ async fn a_group_that_ignores_request_stop_lives_until_terminate() {
         .expect("terminate killed it");
 }
 
+/// A folder of this test's own, removed on drop.
+struct ScriptDir(std::path::PathBuf);
+
+impl ScriptDir {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("atrium-group-chain-{}-{nanos}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ScriptDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// CR-29: members that each fork the next one and exit never look like an empty
-/// group, however the looks fall between them.
+/// group. The wait is watched for the whole chain, and while the last link is
+/// held alive; when it ends, that link has finished.
 #[tokio::test]
 async fn a_chain_of_short_lived_descendants_is_waited_for_to_its_end() {
-    let mut run = Script::spawn(
-        r#"link='if [ "$1" -gt 0 ]; then sh -c "$0" "$0" $(($1 - 1)) & else echo end; fi'
+    let dir = ScriptDir::new();
+    let (gate, done) = (dir.0.join("gate"), dir.0.join("done"));
+    let mut run = Script::spawn(&format!(
+        r#"link='if [ "$1" -gt 0 ]; then sh -c "$0" "$0" $(($1 - 1)) & else
+               echo held; while [ ! -e "{}" ]; do sleep 0.02; done; : > "{}"; fi'
            sh -c "$link" "$link" 400 &"#,
-    );
-    tokio::time::timeout(Duration::from_secs(60), wait_group_exited(&run.child))
+        gate.display(),
+        done.display(),
+    ));
+    let mut wait = Box::pin(wait_group_exited(&run.child));
+    tokio::select! {
+        ended = &mut wait => panic!("ended in the middle of the chain: {ended:?}"),
+        line = tokio::time::timeout(Duration::from_secs(60), run.lines.next_line()) => {
+            let line = line.expect("the chain reaches its last link").unwrap();
+            assert_eq!(line.as_deref(), Some("held"));
+        }
+    }
+    let held = tokio::time::timeout(Duration::from_millis(500), &mut wait).await;
+    assert!(held.is_err(), "the last link is alive: {held:?}");
+    assert!(!done.exists());
+    std::fs::write(&gate, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(60), &mut wait)
         .await
         .expect("the chain ends")
         .unwrap();
-    let line = tokio::time::timeout(Duration::from_secs(1), run.line()).await;
-    assert_eq!(line.expect("the last link has run"), "end");
+    assert!(done.exists(), "the last link had finished");
+    drop(wait);
     terminate(&mut run.child, Duration::ZERO).await.unwrap();
+}
+
+const EXIT_HELPER_ENV: &str = "ATRIUM_TEST_EXIT_HELPER";
+
+/// Not a test of its own: the leader of the next one. It calls `exit` itself,
+/// because a shell cuts the value.
+#[test]
+fn helper_exits_with_a_wide_status() {
+    if let Ok(code) = std::env::var(EXIT_HELPER_ENV) {
+        std::process::exit(code.parse().expect("helper: an exit code"));
+    }
+}
+
+/// CR-29: the code is the 8 bits every other API gives, each time it is asked.
+#[tokio::test]
+async fn wait_exited_gives_the_same_exit_code_as_terminate() {
+    for (wide, code) in [(-1, 255), (0x0100_0000, 0), (0x0203, 3)] {
+        let mut command = Command::new(std::env::current_exe().expect("current_exe"));
+        command
+            .args(["--exact", "helper_exits_with_a_wide_status", "--quiet"])
+            .env(EXIT_HELPER_ENV, wide.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut run = Script::start(command);
+        for _ in 0..2 {
+            assert_eq!(run.exited().await.exit_code, Some(code), "{wide}");
+        }
+        let ended = terminate(&mut run.child, Duration::ZERO).await.unwrap();
+        assert_eq!(ended.exit_code, Some(code), "{wide}");
+    }
+}
+
+/// CR-29: a leader that left its group before it exited leaves it empty, which
+/// isn't an error.
+#[tokio::test]
+async fn wait_group_exited_accepts_a_leader_that_left_its_group() {
+    let mut sup = spawn_group(leave_group_command()).expect("spawn_group");
+    wait_until_left(&mut sup).await;
+    let pid = i32::try_from(sup.identity.pid).expect("pid fits i32");
+    // SAFETY: `kill` has no memory-safety preconditions, and `pid` is this
+    // test's own unreaped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    tokio::time::timeout(Duration::from_secs(60), wait_group_exited(&sup))
+        .await
+        .expect("the group is empty")
+        .expect("an empty group isn't an error");
+    assert!(pid_exists(sup.identity.pid), "not reaped");
+    terminate(&mut sup, Duration::ZERO).await.unwrap();
 }
