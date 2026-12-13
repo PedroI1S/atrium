@@ -1732,3 +1732,9 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **Change:** `MAX_CHECK_ERROR_BYTES` = 256 for `CheckStatus::Error.message` and `RunOutcome::Error.message`, as `ConfigError.message` already has. The largest list then fits, and the run's log (S15) keeps the full output.
 - **Who cuts:** whoever creates the message, M2S1-03 and M2S1-07a.
 - **Dependency the contract missed:** M2S1-02 and M2S1-03 call `CancelToken`, whose bodies were M2S1-04's. The orchestrator wrote them (`d1bd926`, with tests) and gave the commit to the three branches. It is reviewed in M2S1-04, which merges before 02 and 03.
+
+## D-247 — 2026-12-13 — orchestrator (under D-226): CR-29 accepted; the shared process primitives merge first
+**Decided by the orchestrator**, as a technical gap, not a security default. M2S1-03 can't meet requirement 7 (SIGTERM, then SIGKILL) and S13 with the frozen `atrium-host` API.
+- **Change:** `wait_exited` (sees the leader's exit without reaping it) and `request_stop` (SIGTERM to the group) in `atrium_host::supervise`.
+- **Own branch:** together with `CancelToken`'s bodies (D-246) they go to `agent/orchestrator/M2S1-host-primitives`, reviewed by Codex on its own. It merges before M2S1-02, 03 and 04, which replaces D-246's order.
+- **macOS:** the code has macOS branches that have not run on a Mac.
