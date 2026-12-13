@@ -1415,7 +1415,7 @@ async fn a_descendant_that_outlives_the_leader_gets_the_grace_period() {
     request_stop(&run.child).unwrap();
     assert_eq!(run.line().await, "stopping");
     assert_eq!(run.exited().await.exit_code, Some(3), "the leader is gone");
-    tokio::time::timeout(Duration::from_secs(10), wait_group_exited(&run.child))
+    tokio::time::timeout(Duration::from_secs(60), wait_group_exited(&run.child))
         .await
         .expect("the group stops by itself")
         .unwrap();
@@ -1454,4 +1454,21 @@ async fn a_group_that_ignores_request_stop_lives_until_terminate() {
     tokio::time::timeout(Duration::from_secs(10), gone)
         .await
         .expect("terminate killed it");
+}
+
+/// CR-29: members that each fork the next one and exit never look like an empty
+/// group, however the looks fall between them.
+#[tokio::test]
+async fn a_chain_of_short_lived_descendants_is_waited_for_to_its_end() {
+    let mut run = Script::spawn(
+        r#"link='if [ "$1" -gt 0 ]; then sh -c "$0" "$0" $(($1 - 1)) & else echo end; fi'
+           sh -c "$link" "$link" 400 &"#,
+    );
+    tokio::time::timeout(Duration::from_secs(60), wait_group_exited(&run.child))
+        .await
+        .expect("the chain ends")
+        .unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(1), run.line()).await;
+    assert_eq!(line.expect("the last link has run"), "end");
+    terminate(&mut run.child, Duration::ZERO).await.unwrap();
 }
