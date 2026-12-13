@@ -101,7 +101,7 @@ fn main() {
         }
     });
 
-    let interrupted = Arc::new(AtomicBool::new(false));
+    let mut interrupted = Arc::new(AtomicBool::new(false));
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let mut turn_num: u64 = 0;
@@ -205,6 +205,28 @@ fn main() {
             "turn/start" => {
                 turn_num += 1;
                 let turn_id = format!("turn-{turn_num}");
+                interrupted = Arc::new(AtomicBool::new(false));
+                // `FAKE_TURN_GATE=1`: doesn't answer turn N before the test
+                // writes `turn-gate-N`.
+                if env::var("FAKE_TURN_GATE").as_deref() == Ok("1")
+                    && let Some(d) = dir_path
+                {
+                    let gate = d.join(format!("turn-gate-{turn_num}"));
+                    while !gate.exists() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                // `FAKE_REFUSE_TURN=N`: refuses to start turn N.
+                if env::var("FAKE_REFUSE_TURN").is_ok_and(|n| n == turn_num.to_string()) {
+                    emit(
+                        &out_tx,
+                        json!({
+                            "id": id,
+                            "error": { "code": -32603, "message": "turn refused by the fake" }
+                        }),
+                    );
+                    continue;
+                }
                 emit(
                     &out_tx,
                     json!({
@@ -221,7 +243,8 @@ fn main() {
                 );
 
                 match mode.as_str() {
-                    "flood" => {
+                    // Only the first turn: the next ones answer normally.
+                    "flood" if turn_num == 1 => {
                         let count: usize = env::var("FAKE_FLOOD_COUNT")
                             .ok()
                             .and_then(|s| s.parse().ok())
@@ -364,6 +387,10 @@ fn main() {
                             .unwrap_or("")
                             .to_owned();
                         thread::spawn(move || {
+                            // "hold" runs until it is interrupted.
+                            if text == "hold" {
+                                return;
+                            }
                             thread::sleep(Duration::from_millis(delay_ms));
                             if flag.load(Ordering::Acquire) {
                                 return;
@@ -610,6 +637,24 @@ fn main() {
             }
             "turn/interrupt" => {
                 if mode == "stuck" {
+                    continue;
+                }
+                // As Codex 0.166.0 does: both ids are required.
+                if let Some(missing) = ["threadId", "turnId"].iter().find(|k| {
+                    req.pointer(&format!("/params/{k}"))
+                        .and_then(Value::as_str)
+                        .is_none()
+                }) {
+                    emit(
+                        &out_tx,
+                        json!({
+                            "id": id,
+                            "error": {
+                                "code": -32600,
+                                "message": format!("Invalid request: missing field `{missing}`")
+                            }
+                        }),
+                    );
                     continue;
                 }
                 interrupted.store(true, Ordering::Release);

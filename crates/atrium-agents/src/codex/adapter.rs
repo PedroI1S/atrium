@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atrium_host::supervise::{self, ProcessIdentity, SupervisedChild};
 use atrium_protocol::agent::{
@@ -860,7 +860,6 @@ async fn start_session(
         cli_version: initial_version,
         descriptor: initial_descriptor.clone(),
         norm: CodexNormalizer::new(),
-        start: Instant::now(),
         seq: 0,
         pending: VecDeque::new(),
         closing_tail: VecDeque::new(),
@@ -884,7 +883,9 @@ async fn start_session(
         gate_in_flight: Arc::new(AtomicUsize::new(0)),
         gate_settled: Arc::new(Notify::new()),
         turn_seq: 0,
+        interrupt_waiting: false,
         interrupt_deadline: None,
+        interrupt_left: None,
         shutdown_deadline: None,
         shutting_down: false,
         eof_reached: false,
@@ -1039,7 +1040,6 @@ struct Driver {
     cli_version: Option<String>,
     descriptor: EnforcementDescriptor,
     norm: CodexNormalizer,
-    start: Instant,
     seq: u64,
     pending: VecDeque<AgentEventEnvelope>,
     closing_tail: VecDeque<AgentEventEnvelope>,
@@ -1063,7 +1063,12 @@ struct Driver {
     gate_in_flight: Arc<AtomicUsize>,
     gate_settled: Arc<Notify>,
     turn_seq: u32,
+    /// The user asked to stop a turn whose Codex id isn't known yet.
+    interrupt_waiting: bool,
     interrupt_deadline: Option<TokioInstant>,
+    /// What is left of the grace period while stdout is paused: Codex can't
+    /// be late with an answer that nobody reads.
+    interrupt_left: Option<Duration>,
     shutdown_deadline: Option<TokioInstant>,
     shutting_down: bool,
     eof_reached: bool,
@@ -1120,7 +1125,7 @@ impl Driver {
     }
 
     fn emit_saturation_error(&mut self, message: String) {
-        let at_ms = self.start.elapsed().as_millis() as u64;
+        let at_ms = unix_now_ms();
         let ev = AgentEvent::Error {
             message,
             fatal: false,
@@ -1176,64 +1181,44 @@ impl Driver {
     }
 
     fn enqueue_events(&mut self, events: Vec<AgentEvent>) {
-        let at_ms = self.start.elapsed().as_millis() as u64;
-        let mut overflow_requests: Vec<(String, bool)> = Vec::new();
-        for ev in events {
-            if !self.is_pending_saturated() {
-                if let Some(err) = self.take_dropped_error() {
-                    self.pending.push_back(AgentEventEnvelope {
-                        incarnation: 0,
-                        seq: self.seq,
-                        at_ms,
-                        event: err,
-                    });
-                    self.seq += 1;
-                    if self.is_pending_saturated() {
-                        match ev {
-                            AgentEvent::ApprovalRequested { request_id, .. } => {
-                                overflow_requests.push((request_id, false));
-                            }
-                            AgentEvent::QuestionAsked { request_id, .. } => {
-                                overflow_requests.push((request_id, true));
-                            }
-                            other if is_closing_event(&other) => {
-                                self.push_tail_event(other, at_ms);
-                            }
-                            _ => {
-                                self.dropped_events += 1;
-                            }
-                        }
-                        continue;
-                    }
-                }
+        let at_ms = unix_now_ms();
+        if !self.is_pending_saturated() {
+            // One input's events go in together, even past `PENDING_LIMIT`:
+            // dropping some of them would leave a message whose completion
+            // doesn't match its deltas, or a call that ends but never started.
+            let dropped = self.take_dropped_error();
+            for event in dropped.into_iter().chain(events) {
                 self.pending.push_back(AgentEventEnvelope {
                     incarnation: 0,
                     seq: self.seq,
                     at_ms,
-                    event: ev,
+                    event,
                 });
                 self.seq += 1;
-            } else {
-                match ev {
-                    AgentEvent::ApprovalRequested { request_id, .. } => {
-                        overflow_requests.push((request_id, false));
+            }
+            return;
+        }
+        let mut overflow_requests: Vec<(String, bool)> = Vec::new();
+        for ev in events {
+            match ev {
+                AgentEvent::ApprovalRequested { request_id, .. } => {
+                    overflow_requests.push((request_id, false));
+                }
+                AgentEvent::QuestionAsked { request_id, .. } => {
+                    overflow_requests.push((request_id, true));
+                }
+                other if is_closing_event(&other) => {
+                    if matches!(
+                        other,
+                        AgentEvent::TurnCompleted { .. } | AgentEvent::SessionEnded { .. }
+                    ) && let Some(err) = self.take_dropped_error()
+                    {
+                        self.push_tail_event(err, at_ms);
                     }
-                    AgentEvent::QuestionAsked { request_id, .. } => {
-                        overflow_requests.push((request_id, true));
-                    }
-                    other if is_closing_event(&other) => {
-                        if matches!(
-                            other,
-                            AgentEvent::TurnCompleted { .. } | AgentEvent::SessionEnded { .. }
-                        ) && let Some(err) = self.take_dropped_error()
-                        {
-                            self.push_tail_event(err, at_ms);
-                        }
-                        self.push_tail_event(other, at_ms);
-                    }
-                    _ => {
-                        self.dropped_events += 1;
-                    }
+                    self.push_tail_event(other, at_ms);
+                }
+                _ => {
+                    self.dropped_events += 1;
                 }
             }
         }
@@ -1464,7 +1449,17 @@ impl Driver {
                 break;
             }
 
+            // A message that waited for the turn to end or for room.
+            self.dispatch_next();
+
             let paused_stdout = self.is_pending_saturated() && !self.shutting_down;
+            if paused_stdout {
+                if let Some(d) = self.interrupt_deadline.take() {
+                    self.interrupt_left = Some(d.saturating_duration_since(TokioInstant::now()));
+                }
+            } else if let Some(left) = self.interrupt_left.take() {
+                self.interrupt_deadline = Some(TokioInstant::now() + left);
+            }
             let has_pending = !self.pending.is_empty() || !self.closing_tail.is_empty();
             let events_tx = self.events_tx.clone();
             let next_deadline = earliest_deadline(self.interrupt_deadline, self.shutdown_deadline);
@@ -1506,6 +1501,11 @@ impl Driver {
                     }
                 }
 
+                // Before stdout, so steady output can't hold a deadline back.
+                _ = wait_until(next_deadline), if next_deadline.is_some() => {
+                    self.on_deadline().await;
+                }
+
                 out = recv_out(&mut self.out_rx), if !paused_stdout => {
                     match out {
                         Some(msg) => self.on_out(msg),
@@ -1516,10 +1516,6 @@ impl Driver {
                             self.feed(AdapterInput::Exit { code });
                         }
                     }
-                }
-
-                _ = wait_until(next_deadline), if next_deadline.is_some() => {
-                    self.on_deadline().await;
                 }
 
                 _ = tokio::time::sleep(ALIVE_POLL), if self.eof_reached && self.proc.is_some() => {
@@ -1548,7 +1544,7 @@ impl Driver {
                 && self.closing_tail.is_empty()
                 && let Some(err) = self.take_dropped_error()
             {
-                let at_ms = self.start.elapsed().as_millis() as u64;
+                let at_ms = unix_now_ms();
                 self.pending.push_back(AgentEventEnvelope {
                     incarnation: 0,
                     seq: self.seq,
@@ -1585,7 +1581,7 @@ impl Driver {
             }
         }
         if let Some(err) = self.take_dropped_error() {
-            let at_ms = self.start.elapsed().as_millis() as u64;
+            let at_ms = unix_now_ms();
             let env = AgentEventEnvelope {
                 incarnation: 0,
                 seq: self.seq,
@@ -1602,6 +1598,13 @@ impl Driver {
             Out::Stdout(line) => {
                 let parsed = serde_json::from_str::<Value>(&line).ok();
                 self.feed(AdapterInput::Stdout { line });
+                // Before the next queued message can start another turn: the
+                // turn's id may have come, or the turn may be over.
+                if !self.norm.turn_in_flight() {
+                    self.forget_interrupt();
+                } else if self.interrupt_waiting {
+                    self.send_interrupt();
+                }
                 if let Some(v) = parsed {
                     self.handle_provider_json(&v);
                 }
@@ -1645,7 +1648,6 @@ impl Driver {
                 }
             }
             "turn/completed" if ends_root_turn(&self.norm, v) => {
-                self.interrupt_deadline = None;
                 self.clear_requests();
                 self.dispatch_next();
             }
@@ -2191,18 +2193,10 @@ impl Driver {
                 }));
             }
             SessionCommand::Interrupt => {
-                if self.norm.turn_in_flight() {
-                    if let Some(tid) = self.norm.native_session_id().map(str::to_owned) {
-                        self.turn_seq += 1;
-                        self.write_value(&json!({
-                            "id": format!("atrium-interrupt-{}", self.turn_seq),
-                            "method": "turn/interrupt",
-                            "params": {
-                                "threadId": tid,
-                            }
-                        }));
-                    }
+                if self.norm.turn_in_flight() && !self.shutting_down {
+                    self.send_interrupt();
                     self.interrupt_deadline = Some(TokioInstant::now() + INTERRUPT_GRACE);
+                    self.interrupt_left = None;
                 }
             }
             SessionCommand::Shutdown => {
@@ -2211,19 +2205,54 @@ impl Driver {
         }
     }
 
-    fn dispatch_next(&mut self) {
-        if self.shutting_down || self.norm.turn_in_flight() {
-            return;
-        }
-        let Some(text) = self.queued_msgs.pop_front() else {
+    /// Asks Codex to stop the open turn. `turn/interrupt` needs both the
+    /// thread's and the turn's id, so a stop that comes before Codex answered
+    /// `turn/start` waits for that answer (or for the turn to end).
+    fn send_interrupt(&mut self) {
+        self.interrupt_waiting = false;
+        let (Some(thread_id), Some(turn_id)) =
+            (self.norm.native_session_id(), self.norm.provider_turn_id())
+        else {
+            self.interrupt_waiting = true;
             return;
         };
+        let params = json!({ "threadId": thread_id, "turnId": turn_id });
+        self.turn_seq += 1;
+        self.write_value(&json!({
+            "id": format!("atrium-interrupt-{}", self.turn_seq),
+            "method": "turn/interrupt",
+            "params": params,
+        }));
+    }
+
+    fn forget_interrupt(&mut self) {
+        self.interrupt_waiting = false;
+        self.interrupt_deadline = None;
+        self.interrupt_left = None;
+    }
+
+    /// Starts the next queued message's turn, unless one is open or the event
+    /// buffer is full: its first events would be dropped. `run` tries again.
+    fn dispatch_next(&mut self) {
+        if self.shutting_down || self.norm.turn_in_flight() || self.is_pending_saturated() {
+            return;
+        }
+        if self.queued_msgs.is_empty() {
+            return;
+        }
         let Some(thread_id) = self.norm.native_session_id().map(str::to_owned) else {
             return;
         };
         // A config, `hooks.json`, `.rules` file or plugin may have changed
         // since the last turn (gate finding N6).
         self.refresh_enforcement();
+        // That report may have taken the last room: the message stays queued.
+        if self.is_pending_saturated() {
+            return;
+        }
+        let Some(text) = self.queued_msgs.pop_front() else {
+            return;
+        };
         self.turn_seq += 1;
         let model = self
             .config
@@ -2250,7 +2279,7 @@ impl Driver {
         if let Some(d) = self.interrupt_deadline
             && now >= d
         {
-            self.interrupt_deadline = None;
+            self.forget_interrupt();
             self.feed(AdapterInput::Deadline {
                 what: DEADLINE_INTERRUPT.into(),
             });
@@ -2268,7 +2297,7 @@ impl Driver {
 
     async fn begin_shutdown(&mut self, grace: Duration) {
         self.shutting_down = true;
-        self.interrupt_deadline = None;
+        self.forget_interrupt();
         self.shutdown_deadline = None;
         if let Some(proc) = &mut self.proc {
             proc.stdin_tx = None;
@@ -2609,8 +2638,16 @@ fn is_closing_event(ev: &AgentEvent) -> bool {
             | AgentEvent::ToolCallFinished { .. }
             | AgentEvent::RequestResolved { .. }
             | AgentEvent::TurnCompleted { .. }
+            | AgentEvent::EnforcementChanged { .. }
             | AgentEvent::SessionEnded { .. }
     )
+}
+
+/// `AgentEventEnvelope::at_ms`: Unix time, not time since the session started.
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn earliest_deadline(a: Option<TokioInstant>, b: Option<TokioInstant>) -> Option<TokioInstant> {

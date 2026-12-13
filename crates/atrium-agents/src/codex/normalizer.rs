@@ -314,6 +314,11 @@ impl CodexNormalizer {
         self.init.as_ref().map(|i| i.thread_id.as_str())
     }
 
+    /// Codex's id for the open turn: known once it answers `turn/start`.
+    pub fn provider_turn_id(&self) -> Option<&str> {
+        self.provider_turn_id.as_deref()
+    }
+
     /// The model Codex reported for the thread, if any.
     pub fn model(&self) -> Option<&str> {
         self.init.as_ref().and_then(|i| i.model.as_deref())
