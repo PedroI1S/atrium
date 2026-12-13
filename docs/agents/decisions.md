@@ -1726,3 +1726,9 @@ The new findings are the same class as before: a tool or subcommand whose file e
 - **S16's macOS demonstration no longer blocks the freeze.** Only the macOS half of S16 waits for it, as a separate task (M2S1-18). Until that task merges, the app on macOS checks its daemon no more than M1 does, on `dev` only. The stage gate and the macOS stable install need M2S1-18 merged.
 - **Go:** once Astra approves the amendment and the contract code, the orchestrator freezes the contract and dispatches the first wave: M2S1-02, 03, 04, 05, 08 and 13a.
 - **D-243 (thinking):** enters the contract through CR-27, as task M2S1-17.
+
+## D-246 — 2026-12-13 — orchestrator (under D-226): CR-28 accepted; check error messages are cut at 256 bytes
+**Decided by the orchestrator**, as rodrigo's standing instruction in D-226 allows: a technical limit, not a security default. M2S1-13a found that the frozen contract contradicts itself. The largest legal `CheckRunList` is 47.9 MB of JSON, and S14 allows 8 MiB.
+- **Change:** `MAX_CHECK_ERROR_BYTES` = 256 for `CheckStatus::Error.message` and `RunOutcome::Error.message`, as `ConfigError.message` already has. The largest list then fits, and the run's log (S15) keeps the full output.
+- **Who cuts:** whoever creates the message, M2S1-03 and M2S1-07a.
+- **Dependency the contract missed:** M2S1-02 and M2S1-03 call `CancelToken`, whose bodies were M2S1-04's. The orchestrator wrote them (`d1bd926`, with tests) and gave the commit to the three branches. It is reviewed in M2S1-04, which merges before 02 and 03.
