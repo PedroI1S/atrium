@@ -2084,6 +2084,25 @@ fn s14_largest_instances_fit_max_response_bytes() {
             }),
         ),
         (
+            "WorkspaceRemoved",
+            ServerMessage::WorkspaceRemoved {
+                workspace_id: WorkspaceId(hex('w')),
+            },
+        ),
+        (
+            "WorktreeRemoved",
+            ServerMessage::WorktreeRemoved {
+                worktree_id: WorktreeId(hex('t')),
+            },
+        ),
+        (
+            "BlockRemoved",
+            ServerMessage::BlockRemoved {
+                block_id: BlockId(hex('k')),
+            },
+        ),
+        ("WorkspacesSynced", ServerMessage::WorkspacesSynced),
+        (
             "WorktreeUpdated",
             updated(ServerMessage::WorktreeUpdated {
                 worktree: big_worktree(),
