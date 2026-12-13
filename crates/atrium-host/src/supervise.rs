@@ -1257,24 +1257,7 @@ pub(crate) fn identify_shell(
 /// For [`crate::pty`]: how the shell, an unreaped child of this process,
 /// exited, or `None` while it runs. Doesn't reap it.
 pub(crate) fn shell_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
-    Ok(peek_exit(pid)?.map(as_wait_reports))
-}
-
-/// The exit as `wait` reports it, and so the same before and after reaping.
-/// macOS gives `waitid` more bits: 24 of the exit code, and on top of either
-/// value 8 that are gone at the next look (`p_xhighbits` in XNU's
-/// `waitid_nocancel`).
-fn as_wait_reports(exit: LeaderExit) -> LeaderExit {
-    LeaderExit {
-        exit_code: exit.exit_code.map(|code| code & 0xff),
-        signal: exit.signal.map(|signal| signal & 0x7f),
-    }
-}
-
-/// For [`crate::pty`]: a number that changes whenever a process starts.
-#[cfg(target_os = "linux")]
-pub(crate) fn processes_started() -> io::Result<u64> {
-    linux_processes_started()
+    peek_exit(pid)
 }
 
 /// For [`crate::pty`]: the start time of a running process, as in
