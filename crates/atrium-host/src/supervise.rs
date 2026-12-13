@@ -10,6 +10,8 @@
 //!   `Interrupted { cleanup: Unverified }`.
 
 use std::io;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -113,12 +115,15 @@ pub fn spawn_recorded(
     }
 }
 
-/// Tokio's `spawn` starts the process and then registers its pipes with the
-/// event loop. If that fails, the process runs on and its pid is lost; only
-/// the loop's own errors (no memory, too many watches) can mean that.
+/// Tokio's `spawn` starts the process and then registers it and its pipes with
+/// the event loop. If that fails, the process runs on and its pid is lost. Such
+/// an error is the kernel's (no memory, too many watches) or Tokio's own (the
+/// runtime is shutting down), which has no `errno`. The only error without one
+/// from before the process is std's, for a NUL byte in the command.
 fn cleanup_after_spawn_error(error: &io::Error) -> Cleanup {
     match error.raw_os_error() {
         Some(libc::ENOMEM | libc::ENOSPC) => Cleanup::Unverified,
+        None if error.kind() != io::ErrorKind::InvalidInput => Cleanup::Unverified,
         _ => Cleanup::Verified,
     }
 }
@@ -1159,18 +1164,20 @@ fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
 
 #[cfg(target_os = "linux")]
 fn linux_look_at_group(pgid: u32) -> io::Result<GroupLook> {
-    if hides_processes(&std::fs::read("/proc/self/mountinfo")?)
-        || !proc_shows_our_pids(&std::fs::read("/proc/self/status")?)
-    {
+    let mountinfo = std::fs::read("/proc/self/mountinfo")?;
+    if hides_processes(&mountinfo) || !proc_shows_our_pids(&std::fs::read("/proc/self/status")?) {
         return Ok(GroupLook::Alive);
     }
+    let Some(last_pid) = last_pid_source(Path::new(NS_LAST_PID).exists(), &mountinfo) else {
+        return Ok(GroupLook::Alive);
+    };
     // `look_for_living` compares pids, which wrap around at `pid_max`.
     let pid_max: u64 = std::fs::read_to_string("/proc/sys/kernel/pid_max")?
         .trim()
         .parse()
         .map_err(io::Error::other)?;
     let before = linux_processes_started()?;
-    let look = look_for_living(&mut LinuxGroup { pgid })?;
+    let look = look_for_living(&mut LinuxGroup { pgid, last_pid })?;
     let started = linux_processes_started()?.wrapping_sub(before);
     if look == GroupLook::Dead && started >= pid_max / 2 {
         return Ok(GroupLook::Unsure);
@@ -1243,15 +1250,49 @@ fn look_for_living(group: &mut impl GroupView) -> io::Result<GroupLook> {
 #[cfg(target_os = "linux")]
 struct LinuxGroup {
     pgid: u32,
+    last_pid: LastPid,
+}
+
+/// Where the last pid the kernel gave out is read.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastPid {
+    /// [`NS_LAST_PID`].
+    Namespace,
+    /// The last field of `/proc/loadavg`.
+    Loadavg,
+}
+
+/// The last pid of the reader's own pid namespace. Only a kernel built with
+/// `CONFIG_CHECKPOINT_RESTORE` has it.
+#[cfg(target_os = "linux")]
+const NS_LAST_PID: &str = "/proc/sys/kernel/ns_last_pid";
+
+/// Containers may mount a file over `/proc/loadavg` (lxcfs does) with the pids
+/// of another namespace, or made-up ones: then it is no source.
+#[cfg(target_os = "linux")]
+fn last_pid_source(has_ns_last_pid: bool, mountinfo: &[u8]) -> Option<LastPid> {
+    if has_ns_last_pid {
+        return Some(LastPid::Namespace);
+    }
+    let covered = String::from_utf8_lossy(mountinfo)
+        .lines()
+        .any(|line| line.split(' ').nth(4) == Some("/proc/loadavg"));
+    (!covered).then_some(LastPid::Loadavg)
 }
 
 #[cfg(target_os = "linux")]
 impl GroupView for LinuxGroup {
     fn last_pid(&mut self) -> io::Result<u32> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed /proc/loadavg");
-        let loadavg = std::fs::read_to_string("/proc/loadavg")?;
-        let last = loadavg.split_whitespace().nth(4).ok_or_else(bad)?;
-        last.parse().map_err(|_| bad())
+        let (path, field) = match self.last_pid {
+            LastPid::Namespace => (NS_LAST_PID, 0),
+            LastPid::Loadavg => ("/proc/loadavg", 4),
+        };
+        let text = std::fs::read_to_string(path)?;
+        text.split_whitespace()
+            .nth(field)
+            .and_then(|last| last.parse().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("malformed {path}")))
     }
 
     fn any_living(&mut self) -> io::Result<bool> {
@@ -1479,7 +1520,8 @@ pub trait ProcessRecorder: Send + Sync {
         id: ProcessId,
         identity: &ProcessIdentity,
     ) -> crate::BoxFuture<'_, Result<(), String>>;
-    /// Only after `terminate` returned a verified-empty group (or session).
+    /// Only after `terminate` returned a verified-empty group (or session), or a
+    /// failed `spawn_recorded` said `Verified`.
     fn clear(&self, id: ProcessId) -> crate::BoxFuture<'_, ()>;
     /// Cleanup couldn't be verified. One store transaction adds the S13
     /// blocks and retires the row (`process_retire_unverified`): the blocks
@@ -1665,6 +1707,30 @@ mod unit_tests {
         assert!(!proc_shows_our_pids(b"Pid:\t7\n"));
     }
 
+    /// CR-29: a file mounted over `/proc/loadavg` is never asked for pids.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_last_pid_is_read_only_where_it_is_our_own() {
+        let plain = b"24 23 0:22 / /proc rw,nosuid shared:5 - proc proc rw\n";
+        let mut lxcfs = plain.to_vec();
+        lxcfs.extend(
+            b"91 24 0:52 /proc/loadavg /proc/loadavg rw,nosuid - fuse.lxcfs lxcfs rw,user_id=0\n",
+        );
+        assert_eq!(last_pid_source(true, plain), Some(LastPid::Namespace));
+        assert_eq!(last_pid_source(true, &lxcfs), Some(LastPid::Namespace));
+        assert_eq!(last_pid_source(false, plain), Some(LastPid::Loadavg));
+        assert_eq!(last_pid_source(false, &lxcfs), None);
+
+        let mut sources = vec![LastPid::Loadavg];
+        if Path::new(NS_LAST_PID).exists() {
+            sources.push(LastPid::Namespace);
+        }
+        for last_pid in sources {
+            let mut group = LinuxGroup { pgid: 1, last_pid };
+            assert!(group.last_pid().unwrap() > 0, "{last_pid:?}");
+        }
+    }
+
     /// CR-33: only an error that can come after the process has started leaves
     /// doubt about it.
     #[test]
@@ -1680,6 +1746,12 @@ mod unit_tests {
             let error = io::Error::from_raw_os_error(errno);
             assert_eq!(cleanup_after_spawn_error(&error), cleanup, "{error}");
         }
+        // Tokio's own errors have no errno; neither has std's for a NUL byte,
+        // which comes before the process.
+        let shutdown = io::Error::other("the runtime is being shut down");
+        assert_eq!(cleanup_after_spawn_error(&shutdown), Cleanup::Unverified);
+        let nul = std::process::Command::new("a\0b").spawn().unwrap_err();
+        assert_eq!(cleanup_after_spawn_error(&nul), Cleanup::Verified);
     }
 
     /// CR-29: the look reads every process on the machine, so no name and no
