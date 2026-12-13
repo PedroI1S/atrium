@@ -58,7 +58,11 @@ cargo build --profile perf -p atrium-daemon --bin atriumd --example perf && targ
 | `cargo test --workspace` | ✅ 1556 passaram, 0 falharam, 202 ignorados (201 do M2S1 e 1 do M1-13) |
 | typecheck, vitest, build | ✅ 384 vitest |
 | benchmark `perf` do daemon | ✅ reconexão p95 6,25 ms (limite 100 ms); RSS ocioso mediana 20,9 MiB (limite 50 MB) |
-| `m1_demo`, `live_check`, `chat_check`, `startup_bench`, `stream_bench` | pendente |
+| `m1_demo`, `live_check`, `chat_check` | ✅ 27/27, 12/12, 12/12 |
+| `stream_bench --runs 3` | ✅ 59,9 / 60 / 60 fps; 0 % de quadros atrasados (limite 1 %); p99 18 ms (limite 33 ms); pico do app e webviews 650–656 MiB |
+| `startup_bench` | ✅ TTI mediana 334 ms e p90 345 ms (limites 400 e 450 ms); memória ociosa no pior caso 92,7 MB (limite 150 MB); pop-out +35,9 MiB na mediana (32,0–53,9; sem limite) |
+
+As rodadas com janela foram no `dev` local `82423c03`, na bateria, sem modo de pouca energia.
 
 O `perf` precisa do `atriumd` do mesmo código: o comando antigo não o compilava e podia usar um binário velho.
 
