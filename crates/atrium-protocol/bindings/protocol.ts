@@ -175,6 +175,13 @@ export type BlockedResource = { type: "worktree"; worktree_id: WorktreeId } | { 
 /**  What `RemoveWorktree` does with the worktree's branch (S7). */
 export type BranchDeletion = "keep" | "if_merged" | "force";
 
+/**  One check from a trusted `atrium.toml` (§3.7). */
+export type CheckDef = {
+	name: string,
+	command: string,
+	timeout_s: number,
+};
+
 export type CheckResult = {
 	name: string,
 	status: CheckStatus,
@@ -186,6 +193,14 @@ export type CheckResult = {
 
 /**  `run_` + 16 lowercase hex digits. */
 export type CheckRunId = string;
+
+/**
+ *  `ListCheckRuns`'s value: every active run of the worktree, then at most
+ *  `CHECK_RUNS_KEPT_PER_WORKTREE` finished ones, newest first.
+ */
+export type CheckRunList = {
+	runs: CheckRunSummary[],
+};
 
 export type CheckRunState = { type: "queued" } | { type: "running"; position: number } | { type: "finished"; outcome: RunOutcome };
 
@@ -274,6 +289,14 @@ export type ClientRole =
 
 export type CommandResult = { status: "ok"; value: Value } | { status: "err"; code: ErrorCode; message: string };
 
+export type CommitInfo = {
+	author: string,
+	head: string | null,
+	branch: string | null,
+	operation: GitOperation | null,
+	gh_installed: boolean,
+};
+
 /**  S5. */
 export type CommitRequest = {
 	/**  ≤ `MAX_COMMIT_FILES`. */
@@ -288,6 +311,16 @@ export type ConfigError = {
 	line: number | null,
 	/**  ≤ `MAX_CONFIG_ERROR_BYTES`. */
 	message: string,
+};
+
+/**
+ *  `GetConfig`'s value: the complete file when it is UTF-8 and at most
+ *  `ATRIUM_TOML_MAX_BYTES`, with the SHA-256 of exactly those bytes (S14).
+ */
+export type ConfigFile = {
+	text: string | null,
+	sha256: string | null,
+	state: ConfigState,
 };
 
 /**  A configuration source the provider loads for this session. */
@@ -450,11 +483,43 @@ export type DiffContext =
 /**  `n` ≤ 100. */
 { type: "lines"; n: number } | { type: "full" };
 
+export type DiffFile = {
+	id: FileId,
+	path: string,
+	old_id: FileId | null,
+	old_path: string | null,
+	status: FileStatus,
+	additions: number,
+	deletions: number,
+	binary: boolean,
+	too_large: boolean,
+	symlink: boolean,
+};
+
+export type DiffLine = {
+	kind: LineKind,
+	old_no: number | null,
+	new_no: number | null,
+	/**  ≤ `MAX_DIFF_LINE_BYTES`; `cut` when it was longer. */
+	text: string,
+	cut: boolean,
+};
+
 export type DiffScope = 
 /**  Against `merge-base(HEAD, base.commit)` (S18). */
 "since_base" | 
 /**  Against HEAD (the empty tree when HEAD is unborn). */
 "uncommitted";
+
+export type DiffSummary = {
+	scope: DiffScope,
+	from_commit: string | null,
+	/**  ≤ `MAX_DIFF_FILES`, and cut at `MAX_DIFF_SUMMARY_BYTES` serialized. */
+	files: DiffFile[],
+	omitted_files: number,
+	additions: number,
+	deletions: number,
+};
 
 /**
  *  What Atrium can enforce for one session. Persisted with the session and
@@ -509,11 +574,21 @@ export type EventId = number;
 
 export type ExportFormat = "markdown" | "jsonl";
 
+/**  Cut by serialized size at `MAX_FILE_DIFF_RESPONSE_BYTES` (S14). */
+export type FileDiff = {
+	id: FileId,
+	hunks: Hunk[],
+	truncated: boolean,
+	truncated_lines: number,
+};
+
 /**
  *  Lowercase hex of the path's bytes, relative to the worktree. Lossless for
  *  non-UTF-8 names; never truncated (S14).
  */
 export type FileId = string;
+
+export type FileStatus = "added" | "modified" | "deleted" | "renamed" | "type_changed" | "untracked" | "conflicted";
 
 /**  `op_` + 16 lowercase hex digits. */
 export type GitOpId = string;
@@ -569,6 +644,15 @@ export type GitSummary = {
 	computed_at_ms: number,
 };
 
+export type Hunk = {
+	old_start: number,
+	old_lines: number,
+	new_start: number,
+	new_lines: number,
+	header: string,
+	lines: DiffLine[],
+};
+
 export type InboxItem = {
 	/**  `None` only for `StorageFull`. */
 	thread_id: ThreadId | null,
@@ -586,6 +670,8 @@ export type InboxItem = {
 export type InboxReason = "storage_full" | "approval" | "question" | "failed" | "cleanup_unverified" | 
 /**  M2 stage 1 (S12). */
 "checks_failed" | "reply";
+
+export type LineKind = "context" | "added" | "removed" | "no_newline_marker";
 
 export type ListedRule = {
 	id: RuleId,
@@ -610,6 +696,21 @@ export type Location =
 export type LocationRequest = { type: "home" } | { type: "existing"; worktree_id: WorktreeId } | { type: "new_worktree"; workspace_id: WorkspaceId; root_id: RootId; name: string; base: string | null };
 
 export type MergeMode = "no_ff" | "ff_only";
+
+/**  S3, S6. */
+export type MergePreview = {
+	preview_id: PreviewId,
+	branch: string,
+	branch_commit: string,
+	into: string,
+	into_commit: string,
+	main_worktree_id: WorktreeId,
+	mode: MergeMode,
+	/**  ≤ `MAX_BLOCKERS`. */
+	blockers: string[],
+	omitted_blockers: number,
+	expires_at_ms: number,
+};
 
 /**  The text of a completed message. */
 export type MessageBody = 
@@ -692,6 +793,20 @@ export type PullRequestRequest = {
 	/**  ≤ `MAX_PR_BODY_BYTES`. */
 	body: string,
 	draft: boolean,
+};
+
+/**  S3, S4. The URL itself stays in the daemon. */
+export type PushPreview = {
+	preview_id: PreviewId,
+	branch: string,
+	commit: string,
+	remote: string,
+	/**  The push URL with userinfo removed. */
+	url_display: string,
+	dest_ref: string,
+	remote_tip: string | null,
+	commits: number | null,
+	expires_at_ms: number,
 };
 
 export type Question = {
@@ -831,6 +946,17 @@ export type RunAfter = "turn" |
 /**  Behaves as `Manual` in stage 1. */
 "done" | "manual";
 
+/**  What a run executes: frozen when the run is queued (S2). */
+export type RunConfig = {
+	sha256: string,
+	/**  ≤ `MAX_CHECKS_PER_ROOT`, file order. */
+	checks: CheckDef[],
+	prepare: CheckDef | null,
+	fail_fast: boolean,
+	/**  ≤ `MAX_ENV_VARS`. */
+	env: ([string, string])[],
+};
+
 export type RunOutcome = { type: "passed" } | { type: "failed" } | { type: "cancelled" } | { type: "superseded"; by: CheckRunId } | { type: "interrupted" } | { type: "error"; message: string };
 
 export type ServerMessage = { type: "welcome"; protocol_version: number; daemon_version: string; daemon_pid: number; 
@@ -906,6 +1032,14 @@ export type StoredEvent = {
  *  stream follows it.
  */
 export type StreamEnd = { type: "detached" } | { type: "terminal_exited" } | { type: "output_ended" } | { type: "lagged" } | { type: "error"; message: string };
+
+/**
+ *  The value of `OpenCheckOutput` and `AttachTerminal`. Stream ids are per
+ *  connection and never reused.
+ */
+export type StreamOpened = {
+	stream_id: number,
+};
 
 export type TerminalEnd = "shell_exited" | "closed" | "worktree_removed" | "daemon_stopped" | "daemon_restarted";
 
