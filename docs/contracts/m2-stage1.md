@@ -90,6 +90,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 - Added at freeze:
   - Rust: `portable-pty` (MIT) and `toml` with `preserve_order` (MIT/Apache-2.0);
   - npm: `@xterm/xterm`, `@xterm/addon-webgl`, `@xterm/addon-fit`, and `@codemirror/{view,state,language,lang-rust,lang-javascript,lang-markdown,lang-json}` (all MIT).
+- Added by CR-32 (D-251), both already in the lock file: `rustix` (MIT/Apache-2.0; features `fs` and `process`) and `tempfile` (MIT/Apache-2.0), for `atrium-git`.
 - Anything else is a CR. `unsafe` stays limited to `atrium-host` and `app/src-tauri/src/macos.rs`.
 
 ## 3. Frozen interfaces

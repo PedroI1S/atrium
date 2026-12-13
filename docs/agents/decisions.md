@@ -1750,3 +1750,12 @@ The new findings are the same class as before: a tool or subcommand whose file e
 Follows rodrigo's standing instruction (if Codex or `agy` reach their limits, use the Claude models), which replaces D-065's "paused, not re-routed" on this workspace.
 - **M2S1-02** and **M2S1-03** are finished by Claude workers on the same branches, from Codex's committed work.
 - **Reviews** that Codex would have done go to a fresh, read-only Claude Opus session that took no part in the code. Each review file names its reviewer. For these rounds the review isn't cross-provider; the M2 gate review by Codex still covers the code.
+
+## D-250 — 2026-12-13 — orchestrator (under D-226): CR-34 accepted (`threads.reply_since_ms` in migration 0002)
+Codex's review of M2S1-05 found that a failed-checks flag overwrites the time an unread reply has been waiting, so the thread moves in the oldest-first inbox when the flag clears.
+- **Change:** migration 0002 adds `threads.reply_since_ms` (nullable), the time attention started for the current unread reply. The store restores it when the flag clears.
+- **Why this is safe:** no build has ever applied 0002: `dev` doesn't register it yet.
+
+## D-251 — 2026-12-13 — orchestrator (under D-226): CR-32 and CR-33 accepted
+- **CR-32 (M2S1-02):** `atrium-git` may use `rustix` and `tempfile`. Both are already in the lock file. S7's no-follow folder walk needs `openat`, `mkdirat` and owner checks; `rustix` offers them safely, so **the rule stands: no `unsafe` outside `atrium-host` and the macOS app module**, tests included. `tempfile` holds the private index of S5 and requirement 5.
+- **CR-33 (from M2S1-03's review):** `atrium_host::supervise::spawn_group` can fail after the process exists, and its caller can't tell. A caller would then clear the process record (S13) although something may still run. A new function says which case it was; `spawn_group` keeps its behaviour for M1. It goes into `agent/orchestrator/M2S1-host-primitives`.
