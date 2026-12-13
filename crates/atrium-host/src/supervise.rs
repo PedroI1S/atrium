@@ -976,6 +976,36 @@ fn platform_zombie_timings(raw_pid: i32) -> io::Result<(u32, u64)> {
 // contract's; bodies (and private fields) are M2S1-04's.
 // ---------------------------------------------------------------------------
 
+/// How long a terminal's session may take to empty after `SIGKILL`: the same
+/// as a process group.
+pub(crate) const SESSION_DRAIN_TIMEOUT: Duration = GROUP_DRAIN_TIMEOUT;
+
+/// For [`crate::pty`]: the identity of a shell this process has just spawned
+/// and not reaped.
+pub(crate) fn identify_shell(
+    pid: u32,
+    program: &std::path::Path,
+    cwd: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> io::Result<ProcessIdentity> {
+    identify_spawned(pid, program, Some(cwd), path_env)
+}
+
+/// For [`crate::pty`]: whether the shell, an unreaped child of this process,
+/// has exited. Doesn't reap it.
+pub(crate) fn shell_has_exited(pid: u32) -> io::Result<bool> {
+    peek_exited(pid)
+}
+
+/// For [`crate::pty`]: the start time of a running process, as in
+/// [`ProcessIdentity`]. `None` if it has exited.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_start_time(raw_pid: i32) -> io::Result<Option<u64>> {
+    Ok(proc_bsd_info(raw_pid)?
+        .filter(|info| info.pbi_status != MACOS_SZOMB)
+        .map(|info| bsd_start_time(&info)))
+}
+
 /// A `processes` row (S13). Persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]

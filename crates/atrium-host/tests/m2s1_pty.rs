@@ -1,46 +1,845 @@
-//! M2 stage 1 test stubs (contract `docs/contracts/m2-stage1.md`): atrium-host pty: S10, S13 and M2S1-04's requirements, on Linux and macOS.
+//! M2 stage 1 tests (contract `docs/contracts/m2-stage1.md`): atrium-host pty: S10, S13 and M2S1-04's requirements, on Linux and macOS.
 //!
-//! The orchestrator wrote these stubs; their bodies are M2S1-04's, which
-//! un-ignores each one as it implements it (contract §8).
+//! Every shell runs with a temporary folder as its `HOME` and with only the
+//! environment given here, so no test reads the user's shell configuration.
+
+use std::ffi::OsString;
+use std::io::{BufRead, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use atrium_host::pty::{Pty, PtyReader, PtySpec, PtyWriter, kill_recorded_session};
+use atrium_host::supervise::{ProcessIdentity, identify};
+use atrium_protocol::thread::Cleanup;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Generous: only a hang reaches it.
+const LONG: Duration = Duration::from_secs(20);
+
+// --- Processes ------------------------------------------------------------
+
+fn raw(pid: u32) -> i32 {
+    let raw = i32::try_from(pid).expect("pid fits i32");
+    assert!(raw > 1, "never signal pid {raw}");
+    raw
+}
+
+fn pid_exists(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let rc = unsafe { libc::kill(raw(pid), 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn session_of(pid: u32) -> Option<u32> {
+    // SAFETY: `getsid` only reads kernel state.
+    let sid = unsafe { libc::getsid(raw(pid)) };
+    u32::try_from(sid).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .expect("read /proc")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<u32> {
+    let mut pids = vec![0i32; 16 * 1024];
+    let bytes = i32::try_from(std::mem::size_of_val(pids.as_slice())).unwrap();
+    // SAFETY: the kernel writes at most `bytes` bytes into `pids`.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(count).expect("proc_listallpids"));
+    pids.into_iter()
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .collect()
+}
+
+/// The running processes of session `sid`, from the kernel's session ids and
+/// not from the code under test.
+fn live_members(sid: u32) -> Vec<u32> {
+    all_pids()
+        .into_iter()
+        .filter(|pid| *pid > 1 && session_of(*pid) == Some(sid))
+        .filter(|pid| matches!(identify(*pid), Ok(Some(_))))
+        .collect()
+}
+
+/// Waits until session `sid` has `count` running processes and returns them.
+async fn wait_for_members(sid: u32, count: usize) -> Vec<u32> {
+    let deadline = Instant::now() + LONG;
+    loop {
+        let members = live_members(sid);
+        if members.len() == count {
+            return members;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session {sid} has {} members, expected {count}",
+            members.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn is_stopped(pid: u32) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&out.stdout).trim().starts_with('T')
+}
+
+/// macOS doesn't list a killed process that its new parent hasn't reaped, so
+/// a verified close may precede its disappearance by a moment there.
+fn assert_all_gone(pids: &[u32]) {
+    let deadline = Instant::now()
+        + if cfg!(target_os = "macos") {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+    for pid in pids {
+        while pid_exists(*pid) {
+            assert!(Instant::now() < deadline, "pid {pid} survived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// `SIGKILL`s processes a test leaves outside any terminal, also when it fails.
+struct KillOnDrop(Vec<ProcessIdentity>);
+
+impl KillOnDrop {
+    fn pids(pids: &[u32]) -> Self {
+        Self(
+            pids.iter()
+                .filter_map(|pid| identify(*pid).ok().flatten())
+                .collect(),
+        )
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        for identity in &self.0 {
+            if matches!(identify(identity.pid), Ok(Some(live)) if live == *identity) {
+                // SAFETY: a process this test started, recognised by its
+                // start time and executable just above.
+                unsafe { libc::kill(raw(identity.pid), libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+// --- Terminals ------------------------------------------------------------
+
+/// A fresh folder for one test, used as the shell's `HOME` and folder.
+fn temp_home() -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "pty-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp home");
+    std::fs::canonicalize(dir).expect("canonical temp home")
+}
+
+fn spec(program: &str, args: &[&str]) -> PtySpec {
+    let home = temp_home();
+    let env = [
+        ("PATH", OsString::from("/usr/bin:/bin:/usr/sbin:/sbin")),
+        ("HOME", home.clone().into_os_string()),
+        ("TERM", OsString::from("dumb")),
+        ("PS1", OsString::from("$ ")),
+    ];
+    PtySpec {
+        program: PathBuf::from(program),
+        args: args.iter().map(OsString::from).collect(),
+        cwd: home,
+        env: env.map(|(k, v)| (OsString::from(k), v)).to_vec(),
+        cols: 80,
+        rows: 24,
+    }
+}
+
+struct Terminal {
+    pty: Pty,
+    reader: PtyReader,
+    writer: PtyWriter,
+    /// Everything read so far.
+    output: String,
+}
+
+impl Terminal {
+    fn open(spec: PtySpec) -> Self {
+        let (pty, reader, writer) = Pty::spawn(spec).expect("spawn terminal");
+        Self {
+            pty,
+            reader,
+            writer,
+            output: String::new(),
+        }
+    }
+
+    fn sid(&self) -> u32 {
+        self.pty.identity.pid
+    }
+
+    async fn type_line(&mut self, line: &str) {
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("type");
+    }
+
+    /// Reads until the output contains `marker` and returns the rest of that
+    /// line. A typed marker is split with quotes, so that the terminal's echo
+    /// of the command isn't taken for its output.
+    async fn read_line_after(&mut self, marker: &str) -> String {
+        tokio::time::timeout(LONG, async {
+            loop {
+                if let Some(at) = self.output.find(marker) {
+                    let rest = &self.output[at + marker.len()..];
+                    if let Some(end) = rest.find('\n') {
+                        return rest[..end].trim().to_owned();
+                    }
+                }
+                let mut chunk = [0u8; 4096];
+                let n = self.reader.read(&mut chunk).await.expect("read");
+                assert!(n > 0, "end of file before {marker}: {}", self.output);
+                self.output.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {marker} in the terminal's output"))
+    }
+
+    async fn read_pid_after(&mut self, marker: &str) -> u32 {
+        let line = self.read_line_after(marker).await;
+        line.parse()
+            .unwrap_or_else(|_| panic!("{marker} isn't followed by a pid: {line:?}"))
+    }
+
+    async fn read_to_end(&mut self) -> String {
+        let mut rest = Vec::new();
+        tokio::time::timeout(LONG, self.reader.read_to_end(&mut rest))
+            .await
+            .expect("end of file")
+            .expect("read");
+        self.output.push_str(&String::from_utf8_lossy(&rest));
+        self.output.clone()
+    }
+
+    /// Starts a background job, a stopped job, a background pipeline of three
+    /// and a job that ignores `SIGHUP`: 6 processes. Returns (stopped,
+    /// ignoring).
+    async fn start_background_jobs(&mut self) -> (u32, u32) {
+        self.type_line("sleep 600 &").await;
+        self.type_line("sleep 600 & kill -STOP $!; echo STOP''PED:$!")
+            .await;
+        let stopped = self.read_pid_after("STOPPED:").await;
+        self.type_line("sleep 600 | sleep 600 | sleep 600 &").await;
+        self.type_line("(trap '' HUP; exec sleep 600) & echo IGNO''RES:$!")
+            .await;
+        let ignoring = self.read_pid_after("IGNORES:").await;
+        (stopped, ignoring)
+    }
+}
 
 /// S10: foreground, background and stopped jobs and a pipeline are all killed on close.
-#[test]
-#[ignore = "M2S1-04"]
-fn s10_close_kills_jobs_and_pipeline() {
-    unimplemented!("M2S1-04")
+#[tokio::test]
+async fn s10_close_kills_jobs_and_pipeline() {
+    let mut terminal = Terminal::open(spec("/bin/sh", &["-i"]));
+    let sid = terminal.sid();
+    let (stopped, ignoring) = terminal.start_background_jobs().await;
+    // The foreground job, itself a pipeline.
+    terminal.type_line("sleep 600 | sleep 600").await;
+
+    // The shell, 6 background and 2 foreground processes.
+    let members = wait_for_members(sid, 9).await;
+    assert!(members.contains(&sid));
+    assert!(members.contains(&ignoring));
+    assert!(is_stopped(stopped), "the stopped job isn't stopped");
+    let groups: std::collections::BTreeSet<u32> = members
+        .iter()
+        .map(|pid| identify(*pid).unwrap().expect("alive").pgid)
+        .collect();
+    assert!(
+        groups.len() >= 6,
+        "the shell gives each job its own group, so a group kill isn't enough: {groups:?}"
+    );
+
+    let cleanup = terminal.pty.close(Duration::from_millis(300)).await;
+    assert_eq!(cleanup, Cleanup::Verified);
+    assert_all_gone(&members);
+    assert_eq!(live_members(sid), Vec::<u32>::new());
+    // Closing again changes nothing.
+    assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
 }
 
 /// S10: after the shell exits on its own, remaining session members are killed; `Verified` only once empty.
-#[test]
-#[ignore = "M2S1-04"]
-fn s10_natural_exit_kills_remaining_jobs() {
-    unimplemented!("M2S1-04")
+#[tokio::test]
+async fn s10_natural_exit_kills_remaining_jobs() {
+    let mut terminal = Terminal::open(spec("/bin/sh", &["-i"]));
+    let sid = terminal.sid();
+    let (_, ignoring) = terminal.start_background_jobs().await;
+    let members = wait_for_members(sid, 7).await;
+
+    // The first `exit` may only warn about stopped jobs.
+    terminal.type_line("exit").await;
+    terminal.type_line("exit").await;
+    let deadline = Instant::now() + LONG;
+    while identify(sid).expect("identify shell").is_some() {
+        assert!(Instant::now() < deadline, "the shell didn't exit");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pid_exists(sid), "nobody but `close` reaps the shell");
+    let left = live_members(sid);
+    assert!(
+        left.contains(&ignoring),
+        "a job must outlive the shell for this test to mean anything"
+    );
+
+    let cleanup = terminal.pty.close(Duration::from_millis(300)).await;
+    assert_eq!(cleanup, Cleanup::Verified);
+    assert_all_gone(&members);
+}
+
+/// S10: a shell that exits alone, leaving nothing, is verified without
+/// waiting for the grace period, and its last output can still be read.
+#[tokio::test]
+async fn s10_natural_exit_of_a_lone_shell_is_verified_at_once() {
+    let mut terminal = Terminal::open(spec("/bin/sh", &["-c", "echo last words; exit 3"]));
+    let output = terminal.read_to_end().await;
+    assert!(output.contains("last words"), "{output:?}");
+    let started = Instant::now();
+    assert_eq!(
+        terminal.pty.close(Duration::from_secs(60)).await,
+        Cleanup::Verified
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_all_gone(&[terminal.sid()]);
+}
+
+/// S10: `close` hangs up before it kills, also a stopped job, and doesn't
+/// wait out the grace period once everything has ended.
+#[tokio::test]
+async fn s10_close_hangs_up_before_killing() {
+    let script = "trap 'echo shell > shell.hup; exit 0' HUP; \
+        /bin/sh -c 'trap \"echo job > job.hup; exit 0\" HUP; kill -STOP $$; \
+                    while :; do sleep 0.05; done' & \
+        echo JOB:$!; while :; do sleep 0.05; done";
+    let spec = spec("/bin/sh", &["-c", script]);
+    let home = spec.cwd.clone();
+    let mut terminal = Terminal::open(spec);
+    let job = terminal.read_pid_after("JOB:").await;
+    let deadline = Instant::now() + LONG;
+    while !is_stopped(job) {
+        assert!(Instant::now() < deadline, "the job didn't stop");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let started = Instant::now();
+    assert_eq!(
+        terminal.pty.close(Duration::from_secs(60)).await,
+        Cleanup::Verified
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let read = |name: &str| std::fs::read_to_string(home.join(name)).unwrap_or_default();
+    assert_eq!(read("shell.hup").trim(), "shell");
+    assert_eq!(read("job.hup").trim(), "job");
+}
+
+/// The documented boundary, and "`Verified` only once empty": a process that
+/// `setsid`s leaves the terminal and is untouched. The child it doesn't reap
+/// stays in the session (on Linux, where an unreaped process still counts),
+/// so the close is `Unverified` until it is really gone.
+#[tokio::test]
+async fn s10_setsid_leaves_the_session_and_verified_means_empty() {
+    const NAME: &str = "s10_setsid_leaves_the_session_and_verified_means_empty";
+    if std::env::var_os("ATRIUM_PTY_SETSID_HELPER").is_some() {
+        let child = Command::new("sleep").arg("600").spawn().expect("sleep");
+        // SAFETY: `setsid` has no memory-safety preconditions.
+        let sid = unsafe { libc::setsid() };
+        assert_eq!(u32::try_from(sid).ok(), Some(std::process::id()));
+        println!("CHILD:{}\nLEFT:{}", child.id(), std::process::id());
+        loop {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+    }
+
+    // Run by a shell without job control, so that the helper isn't a group
+    // leader and may call `setsid`.
+    let exe = std::env::current_exe().expect("current_exe");
+    let script = format!("\"$0\" --exact {NAME} --nocapture & wait");
+    let mut spec = spec("/bin/sh", &["-c", &script]);
+    spec.args.push(exe.into_os_string());
+    spec.env
+        .push(("ATRIUM_PTY_SETSID_HELPER".into(), "1".into()));
+    let mut terminal = Terminal::open(spec);
+    let child = terminal.read_pid_after("CHILD:").await;
+    let left = terminal.read_pid_after("LEFT:").await;
+    let guard = KillOnDrop::pids(&[left, child]);
+    assert_eq!(guard.0.len(), 2);
+    assert_eq!(session_of(child), Some(terminal.sid()));
+    assert_eq!(session_of(left), Some(left));
+
+    let cleanup = terminal.pty.close(Duration::from_millis(50)).await;
+    assert!(
+        matches!(identify(left), Ok(Some(_))),
+        "a process outside the session was killed"
+    );
+    assert_eq!(identify(child).unwrap(), None, "the member was killed");
+    if cfg!(target_os = "linux") {
+        assert_eq!(cleanup, Cleanup::Unverified);
+        // The shell stays unreaped, which keeps the session id taken, so a
+        // second close is safe.
+        assert!(pid_exists(terminal.sid()));
+    }
+
+    drop(guard);
+    let deadline = Instant::now() + LONG;
+    while pid_exists(child) {
+        assert!(Instant::now() < deadline, "the child wasn't reaped");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        terminal.pty.close(Duration::ZERO).await,
+        Cleanup::Verified,
+        "a second close can verify"
+    );
+    assert!(!pid_exists(terminal.sid()));
+}
+
+/// Runs this test binary again as the daemon: it opens a terminal running
+/// `script`, reports the shell's identity and the pids the script prints
+/// after `JOBS:`, and is then killed with `SIGKILL`.
+fn terminal_of_a_killed_daemon(test: &str, script: &str) -> (ProcessIdentity, Vec<u32>) {
+    let mut daemon = Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", test, "--nocapture"])
+        .env("ATRIUM_PTY_DAEMON_HELPER", script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon helper");
+    let mut lines = std::io::BufReader::new(daemon.stdout.take().expect("stdout")).lines();
+    let found = lines.find_map(|line| {
+        let line = line.ok()?;
+        // libtest prints "test <name> ... " without a line end first.
+        let at = line.find("IDENTITY:")?;
+        Some(line[at + "IDENTITY:".len()..].to_owned())
+    });
+    // Killed and reaped before any assertion, so that a failure leaves nothing.
+    daemon.kill().expect("kill daemon helper");
+    daemon.wait().expect("reap daemon helper");
+    serde_json::from_str(&found.expect("the daemon helper reports its terminal"))
+        .expect("identity and jobs")
+}
+
+/// The daemon's half of [`terminal_of_a_killed_daemon`]; returns at once in
+/// the test itself.
+async fn run_as_daemon_helper() {
+    let Some(script) = std::env::var_os("ATRIUM_PTY_DAEMON_HELPER") else {
+        return;
+    };
+    let mut spec = spec("/bin/sh", &["-c"]);
+    spec.args.push(script);
+    let mut terminal = Terminal::open(spec);
+    let jobs: Vec<u32> = terminal
+        .read_line_after("JOBS:")
+        .await
+        .split_whitespace()
+        .map(|pid| pid.parse().expect("job pid"))
+        .collect();
+    let report = serde_json::to_string(&(&terminal.pty.identity, jobs)).expect("serialize");
+    println!("IDENTITY:{report}");
+    std::io::stdout().flush().expect("flush");
+    loop {
+        tokio::time::sleep(LONG).await;
+    }
 }
 
 /// S10, S13: recovery with `kill_recorded_session`.
-#[test]
-#[ignore = "M2S1-04"]
-fn s10_kill_recorded_session_after_daemon_kill() {
-    unimplemented!("M2S1-04")
+#[tokio::test]
+async fn s10_kill_recorded_session_after_daemon_kill() {
+    run_as_daemon_helper().await;
+    // Everything ignores the hang-up that the daemon's death sends, and
+    // `set -m` gives each job its own group.
+    let (recorded, jobs) = terminal_of_a_killed_daemon(
+        "s10_kill_recorded_session_after_daemon_kill",
+        "trap '' HUP; set -m; sleep 600 & a=$!; sleep 600 | sleep 600 & b=$!; \
+         echo JOBS:$a $b; while :; do sleep 600; done",
+    );
+    // The shell, its foreground `sleep`, and 3 background processes.
+    let members = wait_for_members(recorded.pid, 5).await;
+    let _guard = KillOnDrop::pids(&members);
+    assert!(jobs.iter().all(|pid| members.contains(pid)));
+
+    assert_eq!(recorded.pgid, recorded.pid);
+    let cleanup = tokio::task::spawn_blocking({
+        let recorded = recorded.clone();
+        move || kill_recorded_session(&recorded)
+    })
+    .await
+    .expect("recovery");
+    assert_eq!(cleanup, Cleanup::Verified);
+    assert_all_gone(&members);
+    // Nothing is left to do, which is verified too.
+    assert_eq!(kill_recorded_session(&recorded), Cleanup::Verified);
+}
+
+/// S10, S13: the shell died with the daemon but a job is left. As in
+/// `kill_recorded`, nothing proves whose it is, so nothing is killed.
+#[tokio::test]
+async fn s13_recorded_session_without_its_leader_is_unverified_and_untouched() {
+    run_as_daemon_helper().await;
+    let (recorded, jobs) = terminal_of_a_killed_daemon(
+        "s13_recorded_session_without_its_leader_is_unverified_and_untouched",
+        "(trap '' HUP; exec sleep 600) & echo JOBS:$!; while :; do sleep 0.05; done",
+    );
+    let guard = KillOnDrop::pids(&jobs);
+    assert_eq!(guard.0.len(), 1);
+    let deadline = Instant::now() + LONG;
+    while identify(recorded.pid).expect("identify shell").is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the hang-up didn't end the shell"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_for_members(recorded.pid, 1).await;
+
+    assert_eq!(kill_recorded_session(&recorded), Cleanup::Unverified);
+    assert_eq!(
+        live_members(recorded.pid),
+        jobs,
+        "the job must be untouched"
+    );
+
+    drop(guard);
+    assert_eq!(kill_recorded_session(&recorded), Cleanup::Verified);
+}
+
+/// S13: an identity that doesn't match is never signalled.
+#[tokio::test]
+async fn s13_recorded_session_that_doesnt_match_is_unverified_and_untouched() {
+    let mut terminal = Terminal::open(spec("/bin/cat", &[]));
+    let real = terminal.pty.identity.clone();
+    let mismatches = [
+        ProcessIdentity {
+            start_time: real.start_time.wrapping_sub(1),
+            ..real.clone()
+        },
+        ProcessIdentity {
+            executable: PathBuf::from("/usr/bin/true"),
+            ..real.clone()
+        },
+        // Not a session leader's record: a terminal's shell leads its group.
+        ProcessIdentity {
+            pgid: real.pid + 1,
+            ..real.clone()
+        },
+        ProcessIdentity {
+            pid: 1,
+            pgid: 1,
+            ..real.clone()
+        },
+        ProcessIdentity {
+            pid: 0,
+            pgid: 0,
+            ..real.clone()
+        },
+        ProcessIdentity {
+            pid: u32::MAX,
+            pgid: u32::MAX,
+            ..real.clone()
+        },
+    ];
+    for wrong in mismatches {
+        assert_eq!(
+            kill_recorded_session(&wrong),
+            Cleanup::Unverified,
+            "{wrong:?}"
+        );
+    }
+    assert_eq!(identify(real.pid).unwrap(), Some(real));
+    assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
 }
 
 /// S10.
-#[test]
-#[ignore = "M2S1-04"]
-fn s10_non_reading_shell_doesnt_block_output() {
-    unimplemented!("M2S1-04")
+#[tokio::test]
+async fn s10_non_reading_shell_doesnt_block_output() {
+    const INPUT: usize = 1024 * 1024;
+    let script = format!(
+        "stty raw -echo; echo READY:; i=0; \
+         while [ $i -lt 40 ]; do echo LINE:$i; i=$((i+1)); sleep 0.02; done; echo DONE:; \
+         echo COUNT:$(head -c {INPUT} | wc -c)"
+    );
+    let mut terminal = Terminal::open(spec("/bin/sh", &["-c", &script]));
+    terminal.read_line_after("READY:").await;
+
+    // Far more input than the kernel holds, to a shell that isn't reading.
+    let mut writer = terminal.writer;
+    let typing = tokio::spawn(async move {
+        writer.write_all(&vec![b'a'; INPUT]).await.expect("type");
+        writer.flush().await.expect("flush");
+        writer
+    });
+    let (_, _, unused) = Pty::spawn(spec("/bin/cat", &[])).expect("a second terminal");
+    terminal.writer = unused;
+
+    terminal.read_line_after("DONE:").await;
+    assert!(
+        !typing.is_finished(),
+        "the input was meant to be stuck while the shell wasn't reading"
+    );
+    for i in 0..40 {
+        assert!(terminal.output.contains(&format!("LINE:{i}")), "line {i}");
+    }
+    // Once the shell reads, all of it arrives.
+    let count = terminal.read_line_after("COUNT:").await;
+    assert_eq!(count, INPUT.to_string());
+    typing.await.expect("typing finishes");
+    assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
+}
+
+/// S10: a shell stuck on output that nobody reads, or with input stuck, is
+/// still closed.
+#[tokio::test]
+async fn s10_close_of_a_shell_stuck_on_output() {
+    let mut terminal = Terminal::open(spec(
+        "/bin/sh",
+        &[
+            "-c",
+            "trap '' HUP; echo READY:; while :; do echo 0123456789; done",
+        ],
+    ));
+    terminal.read_line_after("READY:").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        terminal.pty.close(Duration::from_millis(50)).await,
+        Cleanup::Verified
+    );
+    assert_all_gone(&[terminal.sid()]);
 }
 
 /// S10.
-#[test]
-#[ignore = "M2S1-04"]
-fn s10_resize() {
-    unimplemented!("M2S1-04")
+#[tokio::test]
+async fn s10_resize() {
+    let mut terminal = Terminal::open(spec(
+        "/bin/sh",
+        &[
+            "-c",
+            "trap 'echo RESIZED:$(stty size)' WINCH; echo SIZE:$(stty size); \
+             while :; do sleep 0.05; done",
+        ],
+    ));
+    assert_eq!(terminal.read_line_after("SIZE:").await, "24 80");
+    terminal.pty.resize(132, 50).expect("resize");
+    // Arrives by `SIGWINCH`, so this also shows that the terminal is the
+    // shell's controlling one.
+    assert_eq!(terminal.read_line_after("RESIZED:").await, "50 132");
+    assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
+}
+
+#[cfg(target_os = "linux")]
+fn open_fds(pid: u32) -> Vec<i32> {
+    let mut fds: Vec<i32> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("read /proc/<pid>/fd")
+        .map(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    fds.sort_unstable();
+    fds
+}
+
+#[cfg(target_os = "macos")]
+fn open_fds(pid: u32) -> Vec<i32> {
+    let empty = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
+    let mut infos = vec![empty; 4096];
+    let bytes = i32::try_from(std::mem::size_of_val(infos.as_slice())).unwrap();
+    // SAFETY: the kernel writes at most `bytes` bytes into `infos`.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            raw(pid),
+            libc::PROC_PIDLISTFDS,
+            0,
+            infos.as_mut_ptr().cast(),
+            bytes,
+        )
+    };
+    let count = usize::try_from(got).expect("proc_pidinfo") / size_of::<libc::proc_fdinfo>();
+    let mut fds: Vec<i32> = infos[..count].iter().map(|info| info.proc_fd).collect();
+    fds.sort_unstable();
+    fds
 }
 
 /// Requirement 2.
+#[tokio::test]
+async fn req2_no_fd_above_2_leaks_into_the_shell() {
+    // Descriptors as a careless library would leave them: without
+    // close-on-exec, one of them far above the others.
+    let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+    let careless: Vec<OwnedFd> = [3, 200]
+        .into_iter()
+        .map(|from| {
+            // SAFETY: `file` is open, and a successful `F_DUPFD` returns a new
+            // descriptor that nothing else owns.
+            unsafe {
+                let fd = libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, from);
+                assert!(fd >= from, "F_DUPFD");
+                OwnedFd::from_raw_fd(fd)
+            }
+        })
+        .collect();
+    for fd in &careless {
+        // SAFETY: reads the flags of an open descriptor.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    let mut first = Terminal::open(spec("/bin/cat", &[]));
+    let mut second = Terminal::open(spec("/bin/cat", &[]));
+    assert_eq!(open_fds(first.sid()), [0, 1, 2]);
+    assert_eq!(open_fds(second.sid()), [0, 1, 2]);
+    assert_eq!(first.pty.close(LONG).await, Cleanup::Verified);
+    assert_eq!(second.pty.close(LONG).await, Cleanup::Verified);
+}
+
+/// The other direction: a process Atrium starts elsewhere (an agent, a check)
+/// doesn't inherit a terminal, where it could type or read.
+#[tokio::test]
+async fn a_terminal_doesnt_leak_into_other_processes() {
+    let mut terminal = Terminal::open(spec("/bin/cat", &[]));
+    let mut other = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn other");
+    let target = |fd: i32| {
+        if cfg!(target_os = "linux") {
+            let link = std::fs::read_link(format!("/proc/{}/fd/{fd}", other.id()));
+            link.unwrap_or_default().to_string_lossy().into_owned()
+        } else {
+            // No paths here: any inherited descriptor above 2 is reported.
+            "/dev/pts/unknown".to_owned()
+        }
+    };
+    let leaked: Vec<String> = open_fds(other.id())
+        .into_iter()
+        .filter(|fd| *fd > 2)
+        .map(target)
+        // Another test's deliberate leaks are `/dev/null`.
+        .filter(|path| path.starts_with("/dev/pts") || path.starts_with("/dev/ptmx"))
+        .collect();
+    other.kill().expect("kill other");
+    other.wait().expect("reap other");
+    assert_eq!(leaked, Vec::<String>::new());
+    assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
+}
+
+/// The identity is the shell's own, not the daemon's before `exec`, and the
+/// shell leads its session and group.
+#[tokio::test]
+async fn the_shell_leads_its_session_with_the_given_environment_and_folder() {
+    let spec = spec("/bin/sh", &["-c", "pwd; echo ENV:; env; echo END:; cat"]);
+    let home = spec.cwd.clone();
+    let mut terminal = Terminal::open(spec);
+    let identity = terminal.pty.identity.clone();
+    assert_eq!(identity.pgid, identity.pid);
+    assert_eq!(session_of(identity.pid), Some(identity.pid));
+    assert_eq!(identify(identity.pid).unwrap(), Some(identity.clone()));
+    assert_ne!(
+        identity.executable,
+        std::env::current_exe().expect("current_exe")
+    );
+
+    terminal.read_line_after("END:").await;
+    let output = terminal.output.clone();
+    assert!(output.contains(home.to_str().unwrap()), "{output}");
+    // Nothing of this process's environment, which cargo has filled.
+    assert!(std::env::vars_os().any(|(name, _)| name == "CARGO_PKG_NAME"));
+    assert!(!output.contains("CARGO_"), "{output}");
+    assert!(output.contains("TERM=dumb"), "{output}");
+    assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
+}
+
+#[tokio::test]
+async fn spawn_reports_a_missing_program_and_folder() {
+    let missing = spec("/nonexistent/shell", &[]);
+    let err = Pty::spawn(missing).expect_err("missing program");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+    let mut missing = spec("/bin/cat", &[]);
+    missing.cwd.push("missing");
+    let err = Pty::spawn(missing).expect_err("missing folder");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
 #[test]
-#[ignore = "M2S1-04"]
-fn req2_no_fd_above_2_leaks_into_the_shell() {
-    unimplemented!("M2S1-04")
+fn spawn_outside_a_runtime_is_an_error() {
+    assert!(Pty::spawn(spec("/bin/cat", &[])).is_err());
+}
+
+/// A terminal that is dropped without a close (a failed `confirm`, a panic)
+/// doesn't leave its processes running.
+#[tokio::test]
+async fn dropping_a_terminal_ends_its_session() {
+    let mut terminal = Terminal::open(spec(
+        "/bin/sh",
+        &["-c", "trap '' HUP; sleep 600 & echo JOB:$!; wait"],
+    ));
+    let sid = terminal.sid();
+    let job = terminal.read_pid_after("JOB:").await;
+    drop(terminal);
+    let deadline = Instant::now() + LONG;
+    while pid_exists(sid) || pid_exists(job) {
+        assert!(Instant::now() < deadline, "the session outlived its Pty");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A `close` whose caller goes away (a timeout, a dropped connection) still
+/// finishes, and the next one reports it.
+#[tokio::test]
+async fn a_cancelled_close_finishes_in_the_background() {
+    let mut terminal = Terminal::open(spec(
+        "/bin/sh",
+        &[
+            "-c",
+            "trap '' HUP; echo READY:; while :; do sleep 0.05; done",
+        ],
+    ));
+    terminal.read_line_after("READY:").await;
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(50),
+        terminal.pty.close(Duration::from_millis(300)),
+    );
+    assert!(
+        abandoned.await.is_err(),
+        "the close was meant to be waiting"
+    );
+    let deadline = Instant::now() + LONG;
+    while pid_exists(terminal.sid()) {
+        assert!(Instant::now() < deadline, "the close stopped half way");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
 }
