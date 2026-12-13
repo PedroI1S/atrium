@@ -114,6 +114,8 @@ pub const MAX_CHECKS_PER_ROOT: usize = 32;
 pub const MAX_CHECK_NAME_BYTES: usize = 64;
 pub const MAX_CONFIG_ERRORS: usize = 20;
 pub const MAX_CONFIG_ERROR_BYTES: usize = 256;
+/// `CheckStatus::Error.message` and `RunOutcome::Error.message` (CR-28).
+pub const MAX_CHECK_ERROR_BYTES: usize = 256;
 pub const MAX_NOTICES: usize = 20;
 pub const MAX_CHECK_COMMAND_BYTES: usize = 8 * 1024;
 pub const MAX_ENV_VARS: usize = 32;
