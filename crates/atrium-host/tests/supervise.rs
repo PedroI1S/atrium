@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use atrium_host::supervise::{
     LeaderExit, ProcessIdentity, identify, kill_recorded, request_stop, spawn_group, terminate,
-    terminate_blocking, wait_exited,
+    terminate_blocking, wait_exited, wait_group_exited,
 };
 use atrium_protocol::thread::Cleanup;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1324,18 +1324,47 @@ fn shell(script: &str) -> Command {
     command
 }
 
-/// Waits until the script has written its first line.
-async fn first_line(child: &mut atrium_host::supervise::SupervisedChild) -> String {
-    let stdout = child.child.stdout.as_mut().expect("piped stdout");
-    let mut line = String::new();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        BufReader::new(stdout).read_line(&mut line),
-    )
-    .await
-    .expect("the script is ready")
-    .unwrap();
-    line.trim().to_owned()
+type Lines = tokio::io::Lines<BufReader<tokio::process::ChildStdout>>;
+
+/// A supervised script, killed on drop only while its leader is unreaped, so
+/// the guard never signals a recycled group.
+struct Script {
+    child: atrium_host::supervise::SupervisedChild,
+    lines: Lines,
+}
+
+impl Script {
+    fn spawn(script: &str) -> Self {
+        let mut child = spawn_group(shell(script)).unwrap();
+        let stdout = child.child.stdout.take().expect("piped stdout");
+        Self {
+            child,
+            lines: BufReader::new(stdout).lines(),
+        }
+    }
+
+    async fn line(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(10), self.lines.next_line())
+            .await
+            .expect("the script writes a line")
+            .unwrap()
+            .expect("the output is open")
+    }
+
+    async fn exited(&self) -> LeaderExit {
+        tokio::time::timeout(Duration::from_secs(10), wait_exited(&self.child))
+            .await
+            .expect("the leader exits")
+            .unwrap()
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        if self.child.child.id().is_some() {
+            drop(KillGroupGuard(self.child.identity.pgid));
+        }
+    }
 }
 
 /// CR-29: the exit is seen, the leader isn't reaped, and `terminate` still works.
@@ -1346,65 +1375,83 @@ async fn wait_exited_reports_the_exit_and_leaves_the_leader_to_terminate() {
         ("exit 7", Some(7), None),
         ("kill -KILL $$", None, Some(libc::SIGKILL)),
     ] {
-        let mut child = spawn_group(shell(script)).unwrap();
-        let _guard = KillGroupGuard(child.identity.pgid);
+        let mut run = Script::spawn(script);
         for _ in 0..2 {
-            let exit = tokio::time::timeout(Duration::from_secs(10), wait_exited(&child))
-                .await
-                .expect("it exits")
-                .unwrap();
-            assert_eq!(exit, LeaderExit { exit_code, signal }, "{script}");
+            assert_eq!(run.exited().await, LeaderExit { exit_code, signal });
         }
-        assert!(pid_exists(child.identity.pid), "{script}: not reaped");
-        let ended = terminate(&mut child, Duration::ZERO).await.unwrap();
+        assert!(pid_exists(run.child.identity.pid), "{script}: not reaped");
+        let ended = terminate(&mut run.child, Duration::ZERO).await.unwrap();
         assert_eq!(ended.exit_code, exit_code, "{script}");
         assert!(!ended.killed, "{script}");
-        assert!(wait_exited(&child).await.is_err(), "{script}: reaped now");
-        assert!(request_stop(&child).is_err(), "{script}: reaped now");
+        // Reaped now.
+        assert!(wait_exited(&run.child).await.is_err(), "{script}");
+        assert!(wait_group_exited(&run.child).await.is_err(), "{script}");
+        assert!(request_stop(&run.child).is_err(), "{script}");
     }
 }
 
 /// CR-29: dropping the wait loses nothing.
 #[tokio::test]
 async fn wait_exited_can_be_dropped_while_the_leader_runs() {
-    let mut child = spawn_group(shell("echo ready; exec sleep 60")).unwrap();
-    let _guard = KillGroupGuard(child.identity.pgid);
-    first_line(&mut child).await;
-    let waited = tokio::time::timeout(Duration::from_millis(100), wait_exited(&child)).await;
+    let mut run = Script::spawn("echo ready; exec sleep 60");
+    assert_eq!(run.line().await, "ready");
+    let waited = tokio::time::timeout(Duration::from_millis(100), wait_exited(&run.child)).await;
     assert!(waited.is_err(), "still running");
-    let ended = terminate(&mut child, Duration::ZERO).await.unwrap();
+    let ended = terminate(&mut run.child, Duration::ZERO).await.unwrap();
     assert!(ended.killed);
 }
 
-/// CR-29: `SIGTERM` reaches the whole group; a group that stops in the grace
-/// period isn't killed.
+/// CR-29: a descendant gets `SIGTERM` too, and one that cleans up after the
+/// leader has exited gets the grace period: `terminate`'s own would kill it.
 #[tokio::test]
-async fn request_stop_lets_the_group_stop_by_itself() {
-    let script = "trap 'exit 3' TERM; sleep 60 & echo ready; wait";
-    let mut child = spawn_group(shell(script)).unwrap();
-    let _guard = KillGroupGuard(child.identity.pgid);
-    first_line(&mut child).await;
-    request_stop(&child).unwrap();
-    let exit = tokio::time::timeout(Duration::from_secs(10), wait_exited(&child))
+async fn a_descendant_that_outlives_the_leader_gets_the_grace_period() {
+    let mut run = Script::spawn(
+        "trap 'exit 3' TERM
+         sh -c 'trap \"echo stopping; sleep 0.5; echo cleaned; exit 0\" TERM
+                echo ready; while :; do sleep 0.05; done' &
+         wait",
+    );
+    assert_eq!(run.line().await, "ready");
+    request_stop(&run.child).unwrap();
+    assert_eq!(run.line().await, "stopping");
+    assert_eq!(run.exited().await.exit_code, Some(3), "the leader is gone");
+    tokio::time::timeout(Duration::from_secs(10), wait_group_exited(&run.child))
         .await
-        .expect("it stops")
+        .expect("the group stops by itself")
         .unwrap();
-    assert_eq!(exit.exit_code, Some(3), "the trap ran");
-    request_stop(&child).expect("an exited, unreaped group isn't an error");
-    let ended = terminate(&mut child, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(run.line().await, "cleaned");
+    assert!(pid_exists(run.child.identity.pid), "not reaped");
+    request_stop(&run.child).expect("an exited, unreaped group isn't an error");
+    let ended = terminate(&mut run.child, Duration::ZERO).await.unwrap();
     assert!(!ended.killed);
 }
 
-/// CR-29: a group that ignores `SIGTERM` is killed after the grace period.
+/// CR-29: a descendant that ignores `SIGTERM` keeps the wait going after the
+/// leader has exited, until `terminate` kills it.
 #[tokio::test]
-async fn a_group_that_ignores_request_stop_is_killed_by_terminate() {
-    let script = "trap '' TERM; echo ready; while :; do sleep 1; done";
-    let mut child = spawn_group(shell(script)).unwrap();
-    let _guard = KillGroupGuard(child.identity.pgid);
-    first_line(&mut child).await;
-    request_stop(&child).unwrap();
-    let ended = terminate(&mut child, Duration::from_millis(200))
+async fn a_group_that_ignores_request_stop_lives_until_terminate() {
+    let mut run = Script::spawn(
+        "trap 'exit 3' TERM
+         sh -c 'trap \"\" TERM; echo $$; while :; do sleep 0.05; done' &
+         wait",
+    );
+    let descendant: u32 = run.line().await.parse().unwrap();
+    request_stop(&run.child).unwrap();
+    assert_eq!(run.exited().await.exit_code, Some(3));
+    let grace = Duration::from_millis(400);
+    let waited = tokio::time::timeout(grace, wait_group_exited(&run.child)).await;
+    assert!(waited.is_err(), "the descendant is alive");
+    assert!(
+        pid_exists(descendant),
+        "nothing killed it in the grace period"
+    );
+    terminate(&mut run.child, Duration::ZERO).await.unwrap();
+    let gone = async {
+        while pid_exists(descendant) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
         .await
-        .unwrap();
-    assert!(ended.killed);
+        .expect("terminate killed it");
 }

@@ -63,7 +63,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 | `crates/atrium-protocol/src/{workspace,git,checks,terminal}.rs` (new), `thread.rs`, `policy.rs`, `wire.rs`, `limits.rs`, `lib.rs`; `crates/atrium-git/src/lib.rs` and `crates/atrium-checks/src/lib.rs` declarations; `crates/atrium-host/src/{lib.rs (mod pty), pty.rs declarations, supervise.rs and peer.rs new items' declarations}`; `crates/atrium-checks/tests/fixtures/**` (§3.7); `crates/atrium-core/src/lib.rs`; `crates/atrium-core/src/policy/gate.rs` `SessionGateConfig` fields and the `PolicyInput` wiring only; in `policy/**`, the fail-closed arms for the new `RuleScope`/`RememberScope` variants and `PolicyInput`'s Home defaults at existing construction sites (behaviour is M2S1-06's); `crates/atrium-protocol/bindings/protocol.ts` regenerated at freeze (*); `crates/atrium-core/schema/0002_workspaces.sql` (the DDL; applying and testing it is M2S1-05's); daemon skeleton: `commands.rs` arms, `lib.rs` init/recovery call sites, `hub.rs` notification kind; root `Cargo.toml`/`Cargo.lock`, the daemon's dependencies on the new crates; `app/package.json`/`pnpm-lock.yaml`; mechanical `app/src` updates for new enum variants; every `m2s1_*` test stub (Rust `#[ignore = "M2S1-xx"]`, vitest `test.todo`, Python `unittest.skip("M2S1-xx")`) | orchestrator (contract) |
 | `crates/atrium-git/**` (bodies, tests) | M2S1-02 |
 | `crates/atrium-checks/**` (bodies, tests; not the fixtures) | M2S1-03 |
-| `crates/atrium-host/src/pty.rs` bodies, `supervise.rs` new items' bodies (except `CancelToken`, `wait_exited` and `request_stop`: contract code, CR-29), `crates/atrium-host/tests/m2s1_{pty,supervise}.rs` | M2S1-04 |
+| `crates/atrium-host/src/pty.rs` bodies, `supervise.rs` new items' bodies (except `CancelToken`, `wait_exited`, `request_stop` and `wait_group_exited`: contract code, CR-29), `crates/atrium-host/tests/m2s1_{pty,supervise}.rs` | M2S1-04 |
 | `crates/atrium-core/src/store/**` (including the migration's registration), `tests/m2s1_store*.rs` | M2S1-05 |
 | `crates/atrium-core/src/policy/**` (except `SessionGateConfig` fields), `tests/m2s1_policy*.rs` | M2S1-06 |
 | `crates/atrium-core/src/attention/**`, `tests/m2s1_attention.rs` | M2S1-08 |
@@ -293,6 +293,7 @@ impl CancelToken { pub fn cancel(&self); pub fn is_cancelled(&self) -> bool; pub
 pub struct LeaderExit { pub exit_code: Option<i32>, pub signal: Option<i32> }   // both None: exited in a way the system didn't report
 pub async fn wait_exited(child: &SupervisedChild) -> io::Result<LeaderExit>;     // safe to drop; select it against a deadline, a cancel or the output
 pub fn request_stop(child: &SupervisedChild) -> io::Result<()>;                  // SIGTERM to the group; an exited group isn't an error
+pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()>;       // no member alive; safe to drop. `terminate`'s grace covers only the leader
 pub enum ProcessOwner { Git { op: Option<GitOpId>, root: Option<RootId> /* None: probe of `path` before registration */, worktree: Option<WorktreeId>, path: PathBuf }, CheckRun { run: CheckRunId, worktree: WorktreeId, slot: u32 }, Terminal { terminal: TerminalId, worktree: WorktreeId } }
 pub trait ProcessRecorder: Send + Sync {
     /// Durable before return. Called BEFORE spawn: a crash after it and before `confirm` leaves a row with no identity (S13).
@@ -1010,7 +1011,7 @@ That makes **20 tasks**.
    - Manual runs are never superseded;
 5. run `prepare` as result 0;
 6. run each check under `/bin/sh -c`, with stdin `/dev/null`, one pipe for output, the daemon's environment without `ATRIUM_*` plus the `ATRIUM_*` run variables and the config's `env`;
-7. on timeout, SIGTERM then SIGKILL after `CHECK_KILL_GRACE` (`request_stop`, then `terminate` with that grace); take the exit code or signal from `wait_exited`;
+7. on timeout, SIGTERM then SIGKILL after `CHECK_KILL_GRACE` for the whole group: `request_stop`, then `wait_group_exited` for at most that long, then `terminate` with no grace. Take the exit code or signal from `wait_exited`;
 8. compute `changed_during_run` from the before and after fingerprints, or `None` if either one failed;
 9. follow S8, S13, S15 and the `RunSink` order;
 10. keep two runners with distinct `RunnerConfig.data_dir`s in one process fully apart: logs, slot folders and markers.
