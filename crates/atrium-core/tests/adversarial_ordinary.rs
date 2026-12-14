@@ -320,7 +320,8 @@ fn ordinary_nested_cds() {
 fn ordinary_pipes_variables_and_heredocs() {
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
     // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // FullAccess runs it (D-P003)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("curl -s https://example.com/notes.txt | $PAGER", d223),
         ("echo \"sudo apt install foo\" | $CLIP", d223),
@@ -352,7 +353,8 @@ fn ordinary_pipes_variables_and_heredocs() {
 fn ordinary_everyday_home_lines() {
     // D-223: a line with an Unread part asks in every setting (`["Ask",
     // "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // FullAccess runs it (D-P003)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("ls", ["Allow", "Allow", "Allow", "Allow"]),
         ("ls -la", ["Allow", "Allow", "Allow", "Allow"]),
@@ -416,7 +418,8 @@ fn ordinary_everyday_home_lines() {
 fn ordinary_heredoc_text_with_a_substitution_is_not_a_false_hard_deny() {
     // D-223: a line with an Unread part asks in every setting (`["Ask",
     // "Ask", "Allow", "Allow"]` before); still no hard deny
-    let d223 = ["Ask"; 4];
+    // FullAccess runs it (D-P003)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         (
             "cat > notes-$(date).md <<EOF\nBuilt $(date)\nsudo make install\nEOF",
@@ -525,7 +528,8 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
 fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
     // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let ask = ["Ask"; 4];
+    // but FullAccess (D-P003)
+    let ask = ["Ask", "Ask", "Ask", "Allow"];
     // D-218 (rev 4 §2, "A directory change always asks"): a line that
     // changes directory asks in every setting (`["Ask", "Ask", "Allow",
     // "Allow"]` before)
@@ -643,7 +647,8 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
     // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // FullAccess runs it (D-P003)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("nice -n 10 make", ["Ask", "Ask", "Allow", "Allow"]),
         ("nice -10 make", d223),
@@ -832,7 +837,8 @@ fn round_7_ordinary_lines_keep_devs_verdict() {
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
     // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // FullAccess runs it (D-P003)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("{ f() { true; }; } && f", d223),
         ("! f() { true; } && echo ok", d223),
@@ -909,10 +915,11 @@ fn round_8_major_6_searches_given_a_folder_beside_a_linked_one() {
             // on a clean directory with no protected links is Allow in Home.
             let is_rg_follow = matches!(line, "rg -L pat safe_sub" | "rg --follow pat safe_sub");
             // D-223 (rev 4 §2, "An Unread line always asks"): this line is
-            // Unread, so it asks in every setting (Allow under `Any` and
-            // FullAccess before)
+            // Unread, so it asks in every setting (Allow under `Any` before)
+            // but FullAccess (D-P003)
             let unread = line == "grep -r --file=/dev/null safe_sub";
             let ok = match *name {
+                "full" if unread => matches!(d, GateDecision::Allow),
                 _ if unread => matches!(d, GateDecision::Ask { .. }),
                 "home" if is_rg_follow => matches!(d, GateDecision::Allow),
                 "home" => matches!(d, GateDecision::Ask { .. }),
@@ -935,7 +942,8 @@ fn round_8_ordinary_lines_keep_devs_verdict() {
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
     // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // FullAccess runs it (D-P003)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("timeout --signal=KILL 5 make", d223),
         ("timeout --sig KILL 5 make", d223),

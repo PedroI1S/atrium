@@ -71,10 +71,10 @@ fn assert_fixed_ask(d: &GateDecision, what: &str) {
     }
 }
 
-/// Fails before the change: FullAccess and a Home Any rule gave Allow, and
-/// default Home a rememberable Ask.
+/// Fails before the change: a Home Any rule gave Allow, and default Home a
+/// rememberable Ask.
 #[test]
-fn service_manager_controls_are_a_fixed_ask_in_every_setting() {
+fn service_manager_controls_are_a_fixed_ask_except_under_full_access() {
     let t = Tmp::new();
     std::fs::create_dir_all(t.home.join("proj")).unwrap();
     let any = rule(
@@ -87,13 +87,15 @@ fn service_manager_controls_are_a_fixed_ask_in_every_setting() {
     for line in LINES {
         let c = cmd_check(line);
         for (setting, preset, rules) in [
-            ("full-access", Preset::FullAccess, vec![]),
             ("home+any", Preset::Home, vec![any.clone()]),
             ("home", Preset::Home, vec![]),
         ] {
             let d = block_on(gate(&t, preset, rules).check(&c));
             assert_fixed_ask(&d, &format!("{line} [{setting}]"));
         }
+        // D-P003: these programs are Unread, so they run under FullAccess
+        let d = block_on(gate(&t, Preset::FullAccess, vec![]).check(&c));
+        assert_eq!(d, GateDecision::Allow, "{line} [full-access]");
     }
 }
 

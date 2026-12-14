@@ -17,7 +17,9 @@ use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_protocol::agent::{ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{Tmp, block_on, cmd_check, exact, paths_check, prefix, rule};
+use common_adversarial::{
+    Tmp, any_allow, block_on, cmd_check, exact, full_access_column, paths_check, prefix, rule,
+};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +33,9 @@ enum Want {
     /// be remembered, with or without an Unread notice, and not an Exhausted
     /// one.
     AskFixed,
+    /// D-223, D-225: the Ask of an Unread part, which can't be remembered.
+    /// FullAccess runs it (D-P003).
+    AskUnread,
     /// Neither a hard deny nor "too large to check" (a control row: the
     /// change adds no hard deny here).
     NotHard,
@@ -54,6 +59,9 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::Ask, GateDecision::Ask { .. }) => true,
         (Want::AskFixed, GateDecision::Ask { ticket }) => {
             !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
+        }
+        (Want::AskUnread, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread == Some(UnreadNotice::Unread)
         }
         (Want::NotHard, GateDecision::Deny { reason }) => {
             !reason.starts_with("Always blocked") && !reason.contains("too large")
@@ -156,16 +164,37 @@ fn full_access() -> Setting {
 #[derive(Default)]
 struct Report(Vec<String>);
 
+/// The verdict of `c` under `s`; the FullAccess column is read through
+/// [`full_access_column`] (D-P003).
+fn verdict(
+    t: &Tmp,
+    cwd: &Path,
+    s: &Setting,
+    c: &ToolCheck,
+    want: Want,
+) -> Result<GateDecision, String> {
+    let at = |preset, rules| {
+        let g = t.gate_with("t1", 1, cwd, preset, rules, None);
+        block_on(g.gate.check(c))
+    };
+    let d = at(s.preset, s.rules.clone());
+    if s.preset != Preset::FullAccess || !s.rules.is_empty() {
+        return Ok(d);
+    }
+    let any = at(Preset::Home, vec![any_allow(c.kind)]);
+    full_access_column(d, any, want == Want::AskFixed)
+}
+
 impl Report {
     fn cmd(&mut self, t: &Tmp, cwd: &Path, s: &Setting, line: &str, want: Want) {
-        let g = t.gate_with("t1", 1, cwd, s.preset, s.rules.clone(), None);
-        let d = block_on(g.gate.check(&cmd_check(line)));
-        if !matches(&d, want) {
-            self.0.push(format!(
+        match verdict(t, cwd, s, &cmd_check(line), want) {
+            Ok(d) if matches(&d, want) => {}
+            Ok(d) => self.0.push(format!(
                 "{line:?} [{}]: wanted {want:?}, got {}",
                 s.label,
                 shown(&d)
-            ));
+            )),
+            Err(e) => self.0.push(format!("{line:?} [{}]: {e}", s.label)),
         }
     }
 
@@ -184,14 +213,14 @@ impl Report {
             )],
         };
         for s in [any, full_access()] {
-            let g = t.gate_with("t1", 1, cwd, s.preset, s.rules.clone(), None);
-            let d = block_on(g.gate.check(c));
-            if !matches(&d, want) {
-                self.0.push(format!(
+            match verdict(t, cwd, &s, c, want) {
+                Ok(d) if matches(&d, want) => {}
+                Ok(d) => self.0.push(format!(
                     "{label} [{}]: wanted {want:?}, got {}",
                     s.label,
                     shown(&d)
-                ));
+                )),
+                Err(e) => self.0.push(format!("{label} [{}]: {e}", s.label)),
             }
         }
     }
@@ -537,7 +566,7 @@ fn i2_controls_stay_unblocked() {
     ] {
         r.cmd(&t, &p, &home(), line, Want::Ask);
         r.cmd(&t, &p, &home_any(), line, Want::NotHard);
-        r.cmd(&t, &p, &full_access(), line, Want::AskFixed);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     }
     r.finish();
 }
@@ -898,7 +927,7 @@ fn r2_controls_stay_unblocked() {
         let full = if line.starts_with("rg ") {
             Want::Allow
         } else {
-            Want::AskFixed
+            Want::AskUnread
         };
         r.cmd(&t, &p, &full_access(), line, full);
     }
@@ -1443,8 +1472,8 @@ fn subject_check(kind: ToolKind, subject: ToolSubject, input: serde_json::Value)
 
 /// Review round 4, finding 3 (D-225: D-223 for every call): a Read, a
 /// Search/Glob, a Fetch or an MCP call with an Unread part is a
-/// non-rememberable Ask under an unscoped Any rule for its tool kind and
-/// under FullAccess, as a command line is (Allow there before):
+/// non-rememberable Ask under an unscoped Any rule for its tool kind, as a
+/// command line is (Allow there before), and runs under FullAccess (D-P003):
 /// - Read of `/proc/self/environ` (a process-dependent path), of a link
 ///   that loops (an unresolvable path), and of a name equivalent to a
 ///   protected one (`.ßh/id_rsa`, `.<ZWSP>npmrc`; a HardDeny where this
@@ -1483,7 +1512,7 @@ fn r5_d225_every_call_with_an_unread_part_asks() {
             &p,
             &format!("Read {path}"),
             &read(&path),
-            Want::AskFixed,
+            Want::AskUnread,
         );
     }
     for (alias, real) in [(".ßh/id_rsa", ".ssh/id_rsa"), (".\u{200b}npmrc", ".npmrc")] {
@@ -1491,7 +1520,7 @@ fn r5_d225_every_call_with_an_unread_part_asks() {
         let want = if same_file(&t.home.join(alias), &t.home.join(real)) {
             Want::Hard("credential-read")
         } else {
-            Want::AskFixed
+            Want::AskUnread
         };
         r.call(&t, &p, &format!("Read {path}"), &read(&path), want);
     }
@@ -1502,7 +1531,7 @@ fn r5_d225_every_call_with_an_unread_part_asks() {
         true,
         Some("../other/*.rs"),
     );
-    r.call(&t, &p, "Search ../other/*.rs", &search, Want::AskFixed);
+    r.call(&t, &p, "Search ../other/*.rs", &search, Want::AskUnread);
     let walk = paths_check(
         ToolKind::Search,
         "Glob",
@@ -1510,7 +1539,7 @@ fn r5_d225_every_call_with_an_unread_part_asks() {
         true,
         Some("*/*"),
     );
-    r.call(&t, &p, "Glob big/*/*", &walk, Want::AskFixed);
+    r.call(&t, &p, "Glob big/*/*", &walk, Want::AskUnread);
     let url = "file:///proc/self/environ".to_string();
     let fetch = subject_check(
         ToolKind::Fetch,
@@ -1522,7 +1551,7 @@ fn r5_d225_every_call_with_an_unread_part_asks() {
         &p,
         "Fetch file:///proc/self/environ",
         &fetch,
-        Want::AskFixed,
+        Want::AskUnread,
     );
     let mcp = subject_check(
         ToolKind::Mcp,
@@ -1537,7 +1566,7 @@ fn r5_d225_every_call_with_an_unread_part_asks() {
         &p,
         "MCP {path: /proc/self/environ}",
         &mcp,
-        Want::AskFixed,
+        Want::AskUnread,
     );
     // controls: ordinary calls in the project
     let x = format!("{proj_s}/x.rs");

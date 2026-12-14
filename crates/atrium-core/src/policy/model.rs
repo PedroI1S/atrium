@@ -1379,6 +1379,8 @@ pub(crate) enum RuleValidationError {
 pub(crate) struct RuleEvalContext<'a> {
     pub(crate) check: &'a ToolCheck,
     pub(crate) thread_id: &'a atrium_protocol::thread::ThreadId,
+    /// The thread's workspace; `None` for a Home thread.
+    pub(crate) workspace_id: Option<&'a atrium_protocol::workspace::WorkspaceId>,
     pub(crate) preset: Preset,
     pub(crate) units: &'a [CommandUnit],
     pub(crate) effects: &'a [ToolEffects],

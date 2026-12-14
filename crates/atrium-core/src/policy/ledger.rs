@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use atrium_agents::{ApprovalTicket, BoxFuture, ToolCheck};
 use atrium_protocol::agent::ApprovalDecision;
 use atrium_protocol::limits::MAX_PENDING_REQUESTS;
-use atrium_protocol::policy::{RememberScope, Rule, RuleDecision, RuleId, RuleOrigin, RuleScope};
+use atrium_protocol::policy::{Rule, RuleDecision, RuleId, RuleOrigin, RuleScope};
 use atrium_protocol::thread::ThreadId;
 use sha2::{Digest, Sha256};
 
@@ -145,7 +145,7 @@ impl ApprovalLedger for Ledger {
         &self,
         key: &RequestKey,
         decision: &ApprovalDecision,
-        remember: Option<RememberScope>,
+        remember: Option<RuleScope>,
     ) -> BoxFuture<'_, Result<Option<RuleId>, LedgerError>> {
         let key = key.clone();
         let decision = decision.clone();
@@ -195,16 +195,11 @@ impl ApprovalLedger for Ledger {
                                 binding.remember_matcher.map(|matcher| Rule {
                                     id: Self::rule_id(&key),
                                     scope: match scope {
-                                        RememberScope::Thread => RuleScope::Thread {
+                                        // never another thread's
+                                        RuleScope::Thread { .. } => RuleScope::Thread {
                                             thread_id: key.thread.clone(),
                                         },
-                                        RememberScope::Home => RuleScope::Home,
-                                        // Until M2S1-06: narrowed to the thread
-                                        // (fail closed). The daemon refuses it first.
-                                        RememberScope::Workspace => RuleScope::Thread {
-                                            thread_id: key.thread.clone(),
-                                        },
-                                        RememberScope::Global => RuleScope::Global,
+                                        scope => scope,
                                     },
                                     tool_kind: binding.tool_kind,
                                     tool_name: Some(binding.tool_name.clone()),

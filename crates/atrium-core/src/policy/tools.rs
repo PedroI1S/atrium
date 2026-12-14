@@ -5255,8 +5255,8 @@ fn write_closed_lists(out: &mut String) {
     out.push_str(
         "Every program row has a closed list of portable, inert options (D-231): an option \
          that is not listed (or that a list marks Unread) makes its unit `Unread`, a \
-         non-rememberable Ask in every setting (D-223). P3, P2 and `dev` read the same lists \
-         (`v4/tools/options.rs`). The `Search`, `Wrapper` and `NestedShell` rows keep their \
+         non-rememberable Ask in every setting but FullAccess (D-223, D-P003). P3, P2 and \
+         `dev` read the same lists (`v4/tools/options.rs`). The `Search`, `Wrapper` and `NestedShell` rows keep their \
          flag tables (below); a `CodeRunner` is always `Unread`.\n",
     );
     for spec in MODELED_OPTIONS {

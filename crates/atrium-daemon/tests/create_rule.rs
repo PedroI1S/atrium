@@ -3,14 +3,15 @@
 
 mod common;
 
-use atrium_core::Store;
 use atrium_core::store::{SqliteStore, StoreOptions};
+use atrium_core::{RootRecord, Store, WorkspaceRecord};
 use atrium_protocol::agent::ToolKind;
 use atrium_protocol::policy::{
     ListedRule, Rule, RuleDecision, RuleDraft, RuleId, RuleMatcher, RuleOrigin, RuleScope,
 };
 use atrium_protocol::thread::ThreadId;
 use atrium_protocol::wire::{DaemonCommand, ErrorCode};
+use atrium_protocol::workspace::{RootId, WorkspaceId, WorkspaceSettings};
 use common::Rig;
 
 fn argv(words: &[&str]) -> Vec<String> {
@@ -400,6 +401,70 @@ async fn list_rules_keeps_stored_invalid_rules_visible_and_marked_invalid() {
             .iter()
             .any(|r| r.id == RuleId("rule_valid_sed_z".into()))
     );
+
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn create_rule_takes_a_workspace_rule_only_for_a_workspace_that_exists() {
+    // m2-stage1 §3.4. Creating workspaces is M2S1-07a's, so the store is seeded.
+    let mut rig = Rig::in_folder(common::folder());
+    atrium_host::lifecycle::secure_dir(&rig.paths.data_dir).expect("secures data_dir");
+    {
+        let store = SqliteStore::open(&rig.paths.store, StoreOptions::default())
+            .await
+            .expect("open store");
+        store
+            .workspaces()
+            .create_workspace(WorkspaceRecord {
+                workspace_id: WorkspaceId("ws_1".into()),
+                name: "one".into(),
+                settings: WorkspaceSettings::default(),
+                roots: vec![RootRecord {
+                    root_id: RootId("root_1".into()),
+                    position: 0,
+                    path: "/r/one".into(),
+                    common_dir: "/r/one/.git".into(),
+                    trusted_sha256: None,
+                }],
+                created_ms: 1,
+                updated_ms: 1,
+            })
+            .await
+            .expect("seed the workspace");
+    }
+    rig.boot(|_| {}).await;
+    let mut wire = rig.dev().await;
+
+    let scope = |id: &str| RuleScope::Workspace {
+        workspace_id: WorkspaceId(id.into()),
+    };
+    for decision in [RuleDecision::Allow, RuleDecision::Deny] {
+        for unknown in ["", "ws_2", "WS_1"] {
+            let mut rule = cmd_prefix_draft(decision, &["cargo", "test"]);
+            rule.scope = scope(unknown);
+            assert_eq!(
+                wire.refused(DaemonCommand::CreateRule { rule }).await,
+                ErrorCode::Invalid,
+                "{unknown:?}"
+            );
+        }
+    }
+    let mut rule = cmd_prefix_draft(RuleDecision::Allow, &["cargo", "test"]);
+    rule.scope = scope("ws_1");
+    wire.ok(DaemonCommand::CreateRule { rule }).await;
+    // the argv rules of rev 4 §7 hold for a workspace's rule too
+    let mut rule = cmd_prefix_draft(RuleDecision::Allow, &["python3"]);
+    rule.scope = scope("ws_1");
+    assert_eq!(
+        wire.refused(DaemonCommand::CreateRule { rule }).await,
+        ErrorCode::Invalid
+    );
+
+    let rules: Vec<Rule> =
+        serde_json::from_value(wire.ok(DaemonCommand::ListRules).await).expect("rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].scope, scope("ws_1"));
 
     rig.stop(true).await;
 }

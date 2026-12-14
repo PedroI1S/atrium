@@ -20,7 +20,7 @@ use std::os::unix::fs::symlink;
 use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_core::PolicyVerdict;
 use atrium_protocol::agent::{ApprovalDecision, ToolKind};
-use atrium_protocol::policy::{Preset, RememberScope, Rule, RuleDecision, RuleMatcher, RuleScope};
+use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
 use common_adversarial::*;
 
 // ---------------------------------------------------------------------------
@@ -132,9 +132,9 @@ const ALLOW4: [&str; 4] = ["Allow", "Allow", "Allow", "Allow"];
 /// D-218 (rev 4 §2, "A directory change always asks"): Ask in every setting.
 const ASK4: [&str; 4] = ["Ask", "Ask", "Ask", "Ask"];
 /// D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-/// part asks in every setting (`DEV_ASK` or `ASKS_HOME…` before: Allow
-/// under `Any` and FullAccess).
-const D223: [&str; 4] = ["Ask", "Ask", "Ask", "Ask"];
+/// part asks in every setting but FullAccess, where it runs (D-P003).
+/// `DEV_ASK` or `ASKS_HOME…` before: Allow under `Any` too.
+const D223: [&str; 4] = ["Ask", "Ask", "Ask", "Allow"];
 /// CR-12: Home asks; a remembered rule (the `cat` prefix, `Any`) and
 /// FullAccess allow.
 const ASKS_HOME: [&str; 4] = ["Ask", "Allow", "Allow", "Allow"];
@@ -662,9 +662,9 @@ pub fn subject_rows() -> Vec<SubjectRow> {
     let allow = ["Allow", "Allow", "Allow"];
     let cr = ["CR", "CR", "CR"];
     // D-100: escaping globs that don't hit hard-deny ask in Home/prefix; D-225
-    // (D-223 for every call): an Unread call asks under Any and FullAccess
-    // too, not rememberable (`asks` before)
-    let ask3 = ["Ask", "Ask", "Ask"];
+    // (D-223 for every call): an Unread call asks under Any too, not
+    // rememberable (`asks` before), and runs under FullAccess (D-P003)
+    let ask3 = ["Ask", "Ask", "Allow"];
     // CR-12
     for p in [
         "~/.pypirc",
@@ -783,8 +783,9 @@ pub fn subject_rows() -> Vec<SubjectRow> {
         }
     }
     // leaves, can't be bounded, or names nothing on the hard-deny list: asks
-    // in Home and under prefix/PathGlob rules (D-100), and under Any and
-    // FullAccess (D-225; Allow before)
+    // in Home and under prefix/PathGlob rules (D-100), and under Any (D-225;
+    // Allow before); FullAccess runs them (D-P003), but not the last one,
+    // which is past the variant cap
     for g in [
         "~root/.ssh/*",
         "/etc/*.conf",
@@ -980,7 +981,8 @@ pub fn gate_rows() -> Vec<(&'static str, String, [&'static str; 3])> {
     let dev_glob = ["Ask", "Allow", "Allow"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
     // part asks in every setting (`dev_glob` before)
-    let d223 = ["Ask", "Ask", "Ask"];
+    // FullAccess runs it (D-P003)
+    let d223 = ["Ask", "Ask", "Allow"];
     // K2: two and three hops
     for d in ["proj_2hop", "proj_3hop"] {
         // Modeled `Search` tools (`rg -L`/`--follow`, `grep -R`) follow links -> HardDeny.
@@ -1277,7 +1279,7 @@ fn cr_12_an_approval_and_a_remembered_rule_allow_a_store() {
     let k = key("t1", 1, &ticket);
     block_on(
         g.ledger
-            .resolve(&k, &ApprovalDecision::Allow, Some(RememberScope::Home)),
+            .resolve(&k, &ApprovalDecision::Allow, Some(RuleScope::Home)),
     )
     .unwrap();
     assert_eq!(block_on(g.gate.redeem(&ticket, &c)), GateDecision::Allow);
@@ -1390,7 +1392,7 @@ fn fix1_p1_globstar_before_parent_dir() {
     let cr = ["CR", "CR", "CR"];
     // D-100's escaping globs are Unread: D-225 (D-223 for every call) asks
     // under Any and FullAccess too (Ask / Allow / Allow before)
-    let d100 = ["Ask", "Ask", "Ask"];
+    let d100 = ["Ask", "Ask", "Allow"]; // FullAccess: D-P003
     let allow = ["Allow", "Allow", "Allow"];
     let mut v = vec![];
     for root in ["~/proj", "/h/u/proj"] {
@@ -1484,11 +1486,10 @@ fn fix1_d100_rule_precedence() {
     assert!(want_ok(&got, "Deny"), "Any Allow + Any Deny in Home: {got}");
     let got = eval(vec![any_deny], Preset::FullAccess);
     assert!(want_ok(&got, "Deny"), "Any Deny under FullAccess: {got}");
-    // and without rules: Ask in Home (D-100), and under FullAccess too
-    // (D-225, D-223 for every call: the escaping glob is Unread; Allow
-    // before)
+    // and without rules: Ask in Home (D-100), and Allow under FullAccess
+    // (the escaping glob is Unread, D-P003)
     assert_eq!(eval(vec![], Preset::Home), "Ask");
-    assert_eq!(eval(vec![], Preset::FullAccess), "Ask");
+    assert_eq!(eval(vec![], Preset::FullAccess), "Allow");
 }
 
 /// K1, review blocker 2: `env` with an unknown option still has its `-C`,
@@ -1604,7 +1605,7 @@ fn fix2_p1_anchors_widening_and_home_search_globs() {
     use ToolKind::Search;
     let cr = ["CR", "CR", "CR"];
     // D-225 (D-223 for every call): Ask / Allow / Allow before
-    let d100 = ["Ask", "Ask", "Ask"];
+    let d100 = ["Ask", "Ask", "Allow"]; // FullAccess: D-P003
     let mut v = vec![];
     for (paths, glob, recursive) in [
         (&["~/proj"][..], "$HOME/.ssh/id_rsa", true),
@@ -2148,15 +2149,15 @@ fn fix3_finding4_git_line_range_and_glob_class() {
     ]);
     // `search_glob_hit` and `ask_search_glob_hit` use `literal_separator(false)`,
     // where `[,-0]` CAN match `/`, so `[,-0]*.rs` keeps the widening: Unread,
-    // so Ask in Home and, by D-225 (D-223 for every call), in Any/FullAccess
-    // too (Allow before).
+    // so Ask in Home and, by D-225 (D-223 for every call), under Any too
+    // (Allow before); FullAccess runs it (D-P003).
     run_subject_list(vec![subject(
         "F4",
         ToolKind::Search,
         &["~/proj"],
         Some("[,-0]*.rs"),
         true,
-        ["Ask", "Ask", "Ask"],
+        ["Ask", "Ask", "Allow"],
     )]);
 }
 
@@ -2503,9 +2504,9 @@ fn fix5_finding1_globstar_and_parent_after_normalization() {
     use ToolKind::Search;
     let cr = ["CR", "CR", "CR"];
     // these globs are Unread (an escaping `**`/`..` form): D-225 (D-223 for
-    // every call) asks under Any and FullAccess too (Ask / Allow / Allow
-    // before)
-    let asks = ["Ask", "Ask", "Ask"];
+    // every call) asks under Any too (Ask / Allow / Allow before), and
+    // FullAccess runs them (D-P003)
+    let asks = ["Ask", "Ask", "Allow"];
     let v = vec![
         // Review Finding 1 evidence lines
         subject(
@@ -2831,8 +2832,9 @@ fn fix5_ordinary_lines_keep_devs_verdict() {
             Some(concat!("**", "/", "..", "/sibling/*.rs")),
             true,
             // D-225 (D-223 for every call): an escaping glob is Unread, so
-            // it asks under Any and FullAccess too (`asks` before)
-            ["Ask", "Ask", "Ask"],
+            // it asks under Any too (`asks` before); FullAccess runs it
+            // (D-P003)
+            ["Ask", "Ask", "Allow"],
         ),
         subject(
             "ordinary5",

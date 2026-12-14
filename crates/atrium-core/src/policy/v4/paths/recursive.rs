@@ -86,7 +86,7 @@ pub(crate) const WHOLE_TREE_OF_HOME: &str = "whole-tree read of home, an ancesto
 /// hidden ones included, so S8's exemption of home, its ancestors and
 /// `~/.config` (kept for searches, §5, §10 row 16) gives way to doubt: an
 /// exempt root is `Unread(UnsupportedFlagEffect)`, a non-rememberable Ask
-/// in every setting (D-223), beside its other records.
+/// in every setting but FullAccess (D-223, D-P003), beside its other records.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_tree_root_impl(
     root: &Target,

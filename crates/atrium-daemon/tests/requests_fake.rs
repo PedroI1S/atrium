@@ -342,6 +342,53 @@ async fn fake_approval_always_creates_rule_and_skips_next_turn() {
 }
 
 #[tokio::test]
+async fn a_home_thread_cannot_remember_for_a_workspace() {
+    let mut rig = Rig::start().await;
+    let mut wire = rig.dev().await;
+
+    let thread = wire
+        .start_thread(fake_with(50, Some(10), None), Some("turn one"))
+        .await
+        .thread_id;
+    wire.thread_when(&thread, |s| s.state == ThreadState::NeedsApproval)
+        .await;
+    let request_id = latest_approval_id(&wire.history(&thread).await);
+    let answer = |remember| DaemonCommand::ResolveApproval {
+        thread_id: thread.clone(),
+        incarnation: 1,
+        request_id: request_id.clone(),
+        decision: ApprovalDecision::Allow,
+        remember: Some(remember),
+    };
+
+    assert_eq!(
+        wire.refused(answer(RememberScope::Workspace)).await,
+        ErrorCode::Invalid
+    );
+    // Nothing was decided or remembered: the request is still open.
+    let rules: Vec<Rule> = serde_json::from_value(wire.ok(DaemonCommand::ListRules).await).unwrap();
+    assert!(rules.is_empty(), "{rules:?}");
+    let waiting = wire
+        .thread_when(&thread, |s| s.state == ThreadState::NeedsApproval)
+        .await;
+    assert_eq!(waiting.pending_approvals, 1);
+
+    wire.ok(answer(RememberScope::Thread)).await;
+    wire.thread_when(&thread, |s| s.state == ThreadState::Idle)
+        .await;
+    let rules: Vec<Rule> = serde_json::from_value(wire.ok(DaemonCommand::ListRules).await).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        rules[0].scope,
+        RuleScope::Thread {
+            thread_id: thread.clone()
+        }
+    );
+
+    rig.stop(true).await;
+}
+
+#[tokio::test]
 async fn fake_stale_approval_is_refused_with_expired() {
     let mut rig = Rig::start().await;
     let mut wire = rig.dev().await;

@@ -24,7 +24,9 @@ use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig};
 use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, prefix, rule};
+use common_adversarial::{
+    MemRules, MemStore, Tmp, block_on, cmd_check, full_access_column, prefix, rule,
+};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,17 +248,29 @@ impl World {
         )
     }
 
+    /// The verdict of `line` under `s`; the FullAccess column is read through
+    /// [`full_access_column`] (D-P003).
+    fn verdict(&self, cwd: &Path, s: &Setting, line: &str) -> Result<GateDecision, String> {
+        let c = cmd_check(line);
+        let d = block_on(self.gate(cwd, s).check(&c));
+        if s.preset != Preset::FullAccess || !s.rules.is_empty() {
+            return Ok(d);
+        }
+        let any = block_on(self.gate(cwd, &home_any()).check(&c));
+        full_access_column(d, any, false)
+    }
+
     /// Checks `line` at `cwd` in every setting of `settings`.
     fn at(&mut self, cwd: &Path, settings: &[Setting], line: &str, want: Want) {
         for s in settings {
-            let d = block_on(self.gate(cwd, s).check(&cmd_check(line)));
-            if !matches(&d, want) {
-                self.report.push(format!(
-                    "{line:?} at {} [{}]: wanted {want:?}, got {}",
-                    cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display(),
-                    s.label,
-                    shown(&d)
-                ));
+            let at = cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display();
+            let label = format!("{line:?} at {at} [{}]", s.label);
+            match self.verdict(cwd, s, line) {
+                Ok(d) if matches(&d, want) => {}
+                Ok(d) => self
+                    .report
+                    .push(format!("{label}: wanted {want:?}, got {}", shown(&d))),
+                Err(e) => self.report.push(format!("{label}: {e}")),
             }
         }
     }

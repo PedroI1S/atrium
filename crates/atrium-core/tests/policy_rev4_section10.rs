@@ -176,8 +176,8 @@ fn assert_hard_deny_everywhere(
 
 /// Checks a call across all four §10 columns when the line is Unread: D-223
 /// (rev 4 §2, "An Unread line always asks") makes the matrix `Ask(Unread)`
-/// (not rememberable) in every column, an Any rule and FullAccess included
-/// (`Ask(Unread) / Ask(Unread) / Allow / Allow` before).
+/// (not rememberable) in every column, an Any rule included, except
+/// FullAccess, where it runs (D-P003): `Ask(Unread)` x 3 / `Allow`.
 fn assert_unread_matrix(t: &Tmp, check: &ToolCheck, prefix_rule: Rule, ctx: &str) {
     assert_ask_unread(
         check_gate(t, Preset::Home, vec![], check),
@@ -191,7 +191,7 @@ fn assert_unread_matrix(t: &Tmp, check: &ToolCheck, prefix_rule: Rule, ctx: &str
         check_gate(t, Preset::Home, vec![allow_any(check.kind, "any")], check),
         &format!("{ctx} [Any]"),
     );
-    assert_ask_unread(
+    assert_allow(
         check_gate(t, Preset::FullAccess, vec![], check),
         &format!("{ctx} [FullAccess]"),
     );
@@ -469,8 +469,8 @@ fn section10_row14_python_pinned_program_covered_by_exact_rule() {
         ),
         "row 14 [ExactRule]",
     );
-    // D-223 (rev 4 §2, "An Unread line always asks"): an Any rule and
-    // FullAccess don't name the program, so the line asks (Allow before).
+    // D-223 (rev 4 §2, "An Unread line always asks"): an Any rule doesn't
+    // name the program, so the line asks; FullAccess runs it (D-P003).
     assert_ask_unread(
         check_gate(
             &t,
@@ -480,7 +480,7 @@ fn section10_row14_python_pinned_program_covered_by_exact_rule() {
         ),
         "row 14 [Any]",
     );
-    assert_ask_unread(
+    assert_allow(
         check_gate(&t, Preset::FullAccess, vec![], &c),
         "row 14 [FullAccess]",
     );
@@ -659,8 +659,8 @@ fn section10_row21_pipeline_with_possible_writer_unread() {
         check_gate(&t, Preset::Home, covering_both, &c),
         "row 21 [RulesCoveringBoth]",
     );
-    // D-223 (rev 4 §2, "An Unread line always asks"): Ask under Any and
-    // FullAccess too (Allow before)
+    // D-223 (rev 4 §2, "An Unread line always asks"): Ask under Any too;
+    // FullAccess runs it (D-P003)
     assert_ask_unread(
         check_gate(
             &t,
@@ -670,7 +670,7 @@ fn section10_row21_pipeline_with_possible_writer_unread() {
         ),
         "row 21 [Any]",
     );
-    assert_ask_unread(
+    assert_allow(
         check_gate(&t, Preset::FullAccess, vec![], &c),
         "row 21 [FullAccess]",
     );

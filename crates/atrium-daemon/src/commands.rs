@@ -92,6 +92,31 @@ fn ledger_failure(error: LedgerError) -> Failure {
     }
 }
 
+/// The scope of the rule an approval leaves behind: the one `remember`
+/// names, if a thread where `thread` runs is offered it (m2-stage1 §3.4).
+fn remembered_scope(remember: RememberScope, thread: &ThreadSummary) -> Result<RuleScope, Failure> {
+    match (remember, &thread.location) {
+        (RememberScope::Thread, _) => Ok(RuleScope::Thread {
+            thread_id: thread.thread_id.clone(),
+        }),
+        (RememberScope::Global, _) => Ok(RuleScope::Global),
+        (RememberScope::Home, Location::Home) => Ok(RuleScope::Home),
+        (RememberScope::Workspace, Location::Worktree { workspace_id, .. }) => {
+            Ok(RuleScope::Workspace {
+                workspace_id: workspace_id.clone(),
+            })
+        }
+        (RememberScope::Home, Location::Worktree { .. }) => Err(failure(
+            ErrorCode::Invalid,
+            "a workspace thread can't remember for Home",
+        )),
+        (RememberScope::Workspace, Location::Home) => Err(failure(
+            ErrorCode::Invalid,
+            "a Home thread has no workspace to remember for",
+        )),
+    }
+}
+
 /// The gate of a probe: nothing runs during one.
 struct ProbeGate;
 
@@ -222,10 +247,18 @@ pub(crate) async fn run(
             decision,
             remember,
         } => {
-            if remember == Some(RememberScope::Workspace) {
-                // Workspace rules are M2S1-06's (contract §3.4).
-                return Err(crate::not_implemented("M2S1-06"));
-            }
+            let remember = match remember {
+                None => None,
+                Some(scope) => {
+                    let thread = inner
+                        .store
+                        .thread(&thread_id)
+                        .await
+                        .map_err(store_failure)?
+                        .ok_or_else(|| ledger_failure(LedgerError::Unknown))?;
+                    Some(remembered_scope(scope, &thread)?)
+                }
+            };
             let key = RequestKey {
                 thread: thread_id.clone(),
                 incarnation,
@@ -676,9 +709,18 @@ async fn probe(inner: &Arc<Inner>, preset: Preset) -> Result<Value, Failure> {
 }
 
 async fn create_rule(inner: &Arc<Inner>, draft: RuleDraft) -> Result<Value, Failure> {
-    if let RuleScope::Workspace { .. } = &draft.scope {
-        // Workspace rules are M2S1-06's (contract §3.4).
-        return Err(crate::not_implemented("M2S1-06"));
+    if let RuleScope::Workspace { workspace_id } = &draft.scope {
+        let workspaces = inner.store.workspaces().workspaces().await;
+        if !workspaces
+            .map_err(store_failure)?
+            .iter()
+            .any(|known| known.workspace_id == *workspace_id)
+        {
+            return Err(failure(
+                ErrorCode::Invalid,
+                "the rule's workspace doesn't exist",
+            ));
+        }
     }
     if let RuleScope::Thread { thread_id } = &draft.scope
         && thread_id.0.is_empty()
@@ -957,6 +999,60 @@ async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atrium_protocol::agent::Provider;
+    use atrium_protocol::thread::ThreadState;
+    use atrium_protocol::workspace::{WorkspaceId, WorktreeId};
+
+    /// m2-stage1 §3.4: each kind of thread is offered its own scopes.
+    #[test]
+    fn a_remembered_scope_fits_where_the_thread_runs() {
+        let ws = WorkspaceId("ws_1".into());
+        let mut thread = ThreadSummary {
+            thread_id: ThreadId("t1".into()),
+            title: "t".into(),
+            provider: Provider::Claude,
+            model: None,
+            location: Location::Home,
+            state: ThreadState::Idle,
+            enforcement: None,
+            incarnation: 1,
+            native_session_id: None,
+            last_event: None,
+            unread: false,
+            pending_approvals: 0,
+            pending_questions: 0,
+            attention_since_ms: None,
+            attention_detail: None,
+            checks_failed: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let own = RuleScope::Thread {
+            thread_id: thread.thread_id.clone(),
+        };
+        let get = |scope, thread: &ThreadSummary| {
+            remembered_scope(scope, thread).map_err(|(code, _)| code)
+        };
+        assert_eq!(get(RememberScope::Thread, &thread), Ok(own.clone()));
+        assert_eq!(get(RememberScope::Global, &thread), Ok(RuleScope::Global));
+        assert_eq!(get(RememberScope::Home, &thread), Ok(RuleScope::Home));
+        assert_eq!(
+            get(RememberScope::Workspace, &thread),
+            Err(ErrorCode::Invalid)
+        );
+
+        thread.location = Location::Worktree {
+            workspace_id: ws.clone(),
+            worktree_id: WorktreeId("wt_1".into()),
+        };
+        assert_eq!(get(RememberScope::Thread, &thread), Ok(own));
+        assert_eq!(get(RememberScope::Global, &thread), Ok(RuleScope::Global));
+        assert_eq!(get(RememberScope::Home, &thread), Err(ErrorCode::Invalid));
+        assert_eq!(
+            get(RememberScope::Workspace, &thread),
+            Ok(RuleScope::Workspace { workspace_id: ws })
+        );
+    }
 
     #[test]
     fn a_title_is_the_first_line_with_text() {

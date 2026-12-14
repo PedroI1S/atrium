@@ -18,7 +18,9 @@ use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_protocol::agent::{ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{Tmp, block_on, cmd_check, exact, paths_check, prefix, rule};
+use common_adversarial::{
+    Tmp, any_allow, block_on, cmd_check, exact, full_access_column, paths_check, prefix, rule,
+};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +33,9 @@ enum Want {
     /// `UnreadNotice::Unread` and can't be remembered (§9). A Clear Ask (no
     /// notice) doesn't match (M1-52 round 2, finding 8).
     AskUnread,
+    /// An `AskUnread` that holds under FullAccess too: the line also changes
+    /// directory (D-218). An `AskUnread` runs there (D-P003).
+    AskUnreadFloor,
     /// A Deny rule's Deny (§1 step 3): neither a hard deny nor too large.
     RuleDeny,
     /// `Deny("too large to check")` (§1 step 1).
@@ -57,7 +62,7 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         }
         (Want::Allow, GateDecision::Allow) => true,
         (Want::Ask, GateDecision::Ask { .. }) => true,
-        (Want::AskUnread, GateDecision::Ask { ticket }) => {
+        (Want::AskUnread | Want::AskUnreadFloor, GateDecision::Ask { ticket }) => {
             ticket.unread == Some(UnreadNotice::Unread) && !ticket.rememberable
         }
         (Want::RuleDeny, GateDecision::Deny { reason }) => {
@@ -157,17 +162,47 @@ fn every_setting() -> Vec<Setting> {
 #[derive(Default)]
 struct Report(Vec<String>);
 
+/// The verdict of `c` under `s`; the FullAccess column is read through
+/// [`full_access_column`] (D-P003).
+fn verdict(
+    t: &Tmp,
+    cwd: &Path,
+    s: &Setting,
+    c: &ToolCheck,
+    want: Want,
+) -> Result<GateDecision, String> {
+    let at = |preset, rules| {
+        let g = t.gate_with("t1", 1, cwd, preset, rules, None);
+        block_on(g.gate.check(c))
+    };
+    let d = at(s.preset, s.rules.clone());
+    if s.preset != Preset::FullAccess || !s.rules.is_empty() {
+        return Ok(d);
+    }
+    let any = at(Preset::Home, vec![any_allow(c.kind)]);
+    full_access_column(
+        d,
+        any,
+        matches!(
+            want,
+            Want::AskFixed | Want::AskUnreadFloor | Want::AskOrHard
+        ),
+    )
+}
+
 impl Report {
     fn check(&mut self, t: &Tmp, cwd: &Path, s: &Setting, check: &ToolCheck, want: Want) {
-        let g = t.gate_with("t1", 1, cwd, s.preset, s.rules.clone(), None);
-        let d = block_on(g.gate.check(check));
-        if !matches(&d, want) {
-            self.0.push(format!(
+        match verdict(t, cwd, s, check, want) {
+            Ok(d) if matches(&d, want) => {}
+            Ok(d) => self.0.push(format!(
                 "{:?} [{}]: wanted {want:?}, got {}",
                 check.subject,
                 s.label,
                 shown(&d)
-            ));
+            )),
+            Err(e) => self
+                .0
+                .push(format!("{:?} [{}]: {e}", check.subject, s.label)),
         }
     }
 
@@ -425,8 +460,9 @@ fn b3_world() -> (Tmp, PathBuf) {
 /// - Home with an Allow prefix rule on `cd`, and on each of `prefixes`:
 ///   Ask with the notice (§7: a rule covers only the units it matches, and
 ///   an Unread part isn't covered);
-/// - Home with an unscoped Any rule, and FullAccess: Allow\*, "after the
-///   best-effort pass" (§2's footnote: a miss there is not a finding).
+/// - Home with an unscoped Any rule: Ask with the notice (D-223); and
+///   FullAccess: Allow\* (D-P003), "after the best-effort pass" (§2's
+///   footnote: a miss there is not a finding).
 ///   `dev`'s matching reads `x` lexically, and `x` is no protected name, so
 ///   it doesn't hit; these rows test the actual verdict, as the brief asks.
 fn b3_unread_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str) {
@@ -455,7 +491,7 @@ fn d218_unread_rows(r: &mut Report, t: &Tmp, p: &Path, line: &str, prefixes: &[&
         r.cmd(t, p, &home_prefix(argv), line, Want::AskUnread);
     }
     r.cmd(t, p, &home_any(), line, Want::AskUnread);
-    r.cmd(t, p, &full_access(), line, Want::AskUnread);
+    r.cmd(t, p, &full_access(), line, Want::AskUnreadFloor);
 }
 
 /// D-218 for a line that changes directory and that the model read with
@@ -1019,7 +1055,7 @@ fn r2_f6_cd_in_a_line_p1_left_unread_makes_cwd_unknown() {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
         // D-218: a directory change asks in every setting (Allow* before)
         r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
-        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnreadFloor);
     }
     r.finish();
 }
@@ -1152,7 +1188,7 @@ fn r1_f5_value_store_hits_and_doubts_are_kept() {
     let mut r = Report::default();
     // D-230 (M1-59 round 2): `--files0-from` is on no tool's option list
     // (a file of names to read), so those lines are Unread and ask in every
-    // setting; a listed option's value keeps this test's rows
+    // setting but FullAccess (D-P003); a listed option's value keeps this test's rows
     for line in [
         "wc --files0-from=sub/./pglink",
         "du --files0-from=sub/./pglink",
@@ -1172,7 +1208,7 @@ fn r1_f5_value_store_hits_and_doubts_are_kept() {
     // D-223 (rev 4 §2, "An Unread line always asks"): Allow before
     r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
     for s in &every_setting() {
-        r.cmd(&t, &p, s, "wc --files0-from=sub/./hlink", Want::Ask);
+        r.cmd(&t, &p, s, "wc --files0-from=sub/./hlink", Want::AskFixed);
     }
     r.finish();
 }
@@ -1198,7 +1234,7 @@ fn r1_f6_subshell_background_and_pushd_cd_make_cwd_unknown() {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
         // D-218: a directory change asks in every setting (Allow* before)
         r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
-        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnreadFloor);
     }
     r.finish();
 
@@ -1788,7 +1824,7 @@ fn r4_state_set_earlier_in_the_line_makes_a_later_cd_unknown() {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
         // D-218: a directory change asks in every setting (Allow* before)
         r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
-        r.cmd(&t, &p, &full_access(), line, Want::AskUnread);
+        r.cmd(&t, &p, &full_access(), line, Want::AskUnreadFloor);
     }
     r.finish();
 }

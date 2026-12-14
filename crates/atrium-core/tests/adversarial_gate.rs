@@ -12,7 +12,7 @@ use std::os::unix::fs::symlink;
 use atrium_agents::{GateDecision, ToolCheck, ToolGate};
 use atrium_protocol::agent::ToolKind;
 use atrium_protocol::policy::{Preset, ToolSubject};
-use common_adversarial::{Tmp, block_on, cmd_check, paths_check};
+use common_adversarial::{Tmp, any_allow, block_on, cmd_check, paths_check};
 
 /// A home with credentials, Atrium's folders, a project and a set of links.
 fn world() -> Tmp {
@@ -638,8 +638,8 @@ fn finding_11_a_glob_inside_atriums_folder_names_is_blocked() {
 }
 
 /// D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-/// part is an Ask that can't be remembered in every setting, under an Any
-/// rule and FullAccess too (Allow there before).
+/// part is an Ask that can't be remembered in every setting but FullAccess
+/// (D-P003), under an Any rule too (Allow there before).
 fn d223_ask(g: &common_adversarial::TestGate, line: &str) {
     let d = block_on(g.gate.check(&cmd_check(line)));
     if !matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable && ticket.unread.is_some())
@@ -648,6 +648,13 @@ fn d223_ask(g: &common_adversarial::TestGate, line: &str) {
             "{line}: wanted an Unread Ask that can't be remembered (D-223), got {d:?}"
         ));
     }
+}
+
+/// D-P003: an Unread line runs under FullAccess (`full`), and is still
+/// D-223's Ask under an Any rule (`any`).
+fn dp003_runs(full: &common_adversarial::TestGate, any: &common_adversarial::TestGate, line: &str) {
+    allow(full, line);
+    d223_ask(any, line);
 }
 
 fn allow(g: &common_adversarial::TestGate, line: &str) {
@@ -796,6 +803,7 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
         "grep -e -r vault",
     ];
     let full = t.gate(Preset::FullAccess, vec![]);
+    let any = t.gate(Preset::Home, vec![any_allow(ToolKind::Execute)]);
     let home = t.gate(Preset::Home, vec![]);
     for line in lines {
         allow(&full, line);
@@ -803,7 +811,7 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
     }
     // D-223: an attached pattern-file value is Unread, so it asks under
     // FullAccess (Allow before); still no deny
-    d223_ask(&full, "grep -f'.npmr?' README.md");
+    dp003_runs(&full, &any, "grep -f'.npmr?' README.md");
     not_deny(&home, "grep -f'.npmr?' README.md");
     for line in cd_lines {
         d218_ask(&full, line);
@@ -835,6 +843,7 @@ fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
     t.write("proj/.npmra", "ordinary");
     t.write(".config/gcloud/credentials.db", "secret");
     let full = t.gate(Preset::FullAccess, vec![]);
+    let any = t.gate(Preset::Home, vec![any_allow(ToolKind::Execute)]);
     let home = t.gate(Preset::Home, vec![]);
     // finding 1: the nested `cat` (quoted, in home) and the outer one (a
     // glob, in proj) keep their own provenance; P1 lists the nested unit
@@ -855,10 +864,10 @@ fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
         // (`[]a-b-d]` would read as `a..d` and select `.npmrc`)
         "cat .npmr[a-b-d']']",
     ] {
-        // D-223: the two classes with a quoted member are Unread, so they
-        // ask under FullAccess (Allow before)
+        // the two classes with a quoted member are Unread: Ask under Any
+        // (D-223), Allow under FullAccess (D-P003)
         if line.contains("'-'") {
-            d223_ask(&full, line);
+            dp003_runs(&full, &any, line);
         } else {
             allow(&full, line);
         }
@@ -890,6 +899,7 @@ fn round11_collating_equivalence_and_character_classes_are_not_translated() {
     let t = Tmp::new();
     t.write("proj/a.txt", "ordinary");
     let full = t.gate(Preset::FullAccess, vec![]);
+    let any = t.gate(Preset::Home, vec![any_allow(ToolKind::Execute)]);
     let home = t.gate(Preset::Home, vec![]);
     for line in [
         "cat .npmr[c[']'[..]",
@@ -897,7 +907,7 @@ fn round11_collating_equivalence_and_character_classes_are_not_translated() {
         "cat .npmr[c[']'[:a:]]",
     ] {
         // D-223: Unread, so they ask under FullAccess (Allow before)
-        d223_ask(&full, line);
+        dp003_runs(&full, &any, line);
         not_deny(&home, line);
     }
     finish();
@@ -983,9 +993,15 @@ fn round12_command_uses_at_and_past_max_uses() {
     let t = Tmp::new();
     t.write("a", "ordinary");
     let g = t.gate_with_budget(Preset::FullAccess, vec![], 1 << 40, 1 << 34);
-    // D-223: checked, not too large; Unread, so it asks under FullAccess
-    // (Allow before)
-    d223_ask(&g, &format!("cat {}", "a ".repeat(4096)));
+    let any = t.gate_with_budget(
+        Preset::Home,
+        vec![any_allow(ToolKind::Execute)],
+        1 << 40,
+        1 << 34,
+    );
+    // checked, not too large; Unread, so it asks under Any (D-223) and runs
+    // under FullAccess (D-P003)
+    dp003_runs(&g, &any, &format!("cat {}", "a ".repeat(4096)));
     let d = block_on(
         g.gate
             .check(&cmd_check(&format!("cat {}", "a ".repeat(4097)))),
@@ -1101,10 +1117,11 @@ fn round13_globbed_recursive_root_with_a_filter_excluded_protected_link() {
     t.write("proj/a.txt", "ordinary");
     symlink("../.gnupg/secret", t.home.join("proj/key")).unwrap();
     let g = t.gate(Preset::FullAccess, vec![]);
-    // D-223: no hard deny; Unread, so they ask under FullAccess (Allow
-    // before)
-    d223_ask(&g, "rg -L -g '*.txt' x proj*");
-    d223_ask(&g, "rg -L -g '*.txt' x proj");
+    let any = t.gate(Preset::Home, vec![any_allow(ToolKind::Execute)]);
+    // no hard deny; Unread, so they ask under Any (D-223) and run under
+    // FullAccess (D-P003)
+    dp003_runs(&g, &any, "rg -L -g '*.txt' x proj*");
+    dp003_runs(&g, &any, "rg -L -g '*.txt' x proj");
     deny(&g, "rg -L x proj*");
     deny(&g, "cat .gnupg/s*");
     finish();
@@ -1140,23 +1157,30 @@ fn round13_max_uses_with_descriptor_duplications_and_file_redirects() {
     let t = Tmp::new();
     t.write("a", "ordinary");
     let g = t.gate_with_budget(Preset::FullAccess, vec![], 1 << 40, 1 << 34);
-    // duplications alone, and on top of 4,096 operands (D-223: the lines
-    // within the caps that are Unread ask under FullAccess, Allow before;
-    // none is too large)
+    let any = t.gate_with_budget(
+        Preset::Home,
+        vec![any_allow(ToolKind::Execute)],
+        1 << 40,
+        1 << 34,
+    );
+    // duplications alone, and on top of 4,096 operands (the lines within
+    // the caps that are Unread ask under Any, D-223, and run under
+    // FullAccess, D-P003; none is too large)
     allow(&g, &format!("pwd {}", "2>&1 ".repeat(4097)));
-    d223_ask(
+    dp003_runs(
         &g,
+        &any,
         &format!("cat {}{}", "a ".repeat(4096), "2>&1 ".repeat(4097)),
     );
     // file redirects count
-    d223_ask(&g, &format!("pwd {}", ">o ".repeat(4096)));
+    dp003_runs(&g, &any, &format!("pwd {}", ">o ".repeat(4096)));
     too_large(
         &g,
         "4,097 file redirects",
         &format!("pwd {}", ">o ".repeat(4097)),
     );
     // operands and file redirects together
-    d223_ask(&g, &format!("cat {}>o", "a ".repeat(4095)));
+    dp003_runs(&g, &any, &format!("cat {}>o", "a ".repeat(4095)));
     too_large(
         &g,
         "4,096 operands and a file redirect",

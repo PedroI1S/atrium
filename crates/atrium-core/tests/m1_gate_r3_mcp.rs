@@ -22,7 +22,7 @@ use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig};
 use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, rule};
+use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, full_access_column, rule};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,8 +194,14 @@ impl World {
             "tool",
         );
         tool.tool_name = Some(c.name.clone());
+        // D-P003: an Unread part runs under FullAccess
+        let at = |preset, rules| block_on(self.gate_at(cwd, preset, rules).check(c));
+        let full = at(Preset::FullAccess, vec![]);
+        match full_access_column(full, at(Preset::Home, vec![any.clone()]), false) {
+            Ok(d) => r.check(label, "full-access", &d, want),
+            Err(e) => r.0.push(format!("{label} [full-access]: {e}")),
+        }
         let mut settings = vec![
-            ("full-access", Preset::FullAccess, vec![]),
             ("home+any", Preset::Home, vec![any]),
             ("home+tool", Preset::Home, vec![tool]),
         ];
