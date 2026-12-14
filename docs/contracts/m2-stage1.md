@@ -524,7 +524,7 @@ This table only replaces "the preset" for a part that **no rule covers**:
 | Clear file-tool write, delete or move, every path contained, none git metadata | Ask | Allow | Allow | Allow |
 | any other Clear part | Ask | Ask | Allow | Allow |
 | Store hit | Ask | Ask | Ask | Allow |
-| Unread | Ask | Ask | Ask | Allow\* (rev 4 §2, D-P003) |
+| Unread | Ask | Ask | Ask | Allow\* (rev 4 §2, D-P003), except a whole-tree read of home: Ask (D-P007) |
 
 Definitions:
 - **Contained:** the gate's resolved path (`m1.md` §9) is the thread's folder or inside it. The folder is the worktree's path; for a `Main` worktree it is the root. A move must have both its source and its destination contained; a move that names only one path isn't contained. Two limits:
