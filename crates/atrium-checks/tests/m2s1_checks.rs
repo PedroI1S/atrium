@@ -318,10 +318,10 @@ async fn descendant_stop(cancel: bool, ignore_term: bool) {
         assert!(h.sink.output.lock().unwrap().ends_with(b"cleanup-last"));
     }
     let pid = std::fs::read_to_string(h.temp.0.join("descendant.pid")).unwrap();
-    #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        assert_eq!(stat.rsplit_once(") ").unwrap().1.as_bytes()[0], b'Z');
-    }
+    assert!(matches!(
+        process_state(pid.trim().parse().unwrap()),
+        None | Some(b'Z')
+    ));
     tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
@@ -509,6 +509,39 @@ impl RunSink for Sink {
         })
     }
 }
+#[cfg(target_os = "linux")]
+fn process_state(pid: u32) -> Option<u8> {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => Some(stat.rsplit_once(") ").unwrap().1.as_bytes()[0]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("could not inspect process {pid}: {e}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_state(pid: u32) -> Option<u8> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = std::str::from_utf8(&output.stdout).unwrap().trim();
+    if output.status.success() {
+        Some(
+            *state
+                .as_bytes()
+                .first()
+                .expect("ps must report the process state"),
+        )
+    } else {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            state.is_empty() && output.stderr.is_empty(),
+            "ps failed: {output:?}"
+        );
+        None
+    }
+}
+
 #[derive(Default)]
 struct Recorder {
     intent_returned: std::sync::atomic::AtomicUsize,
@@ -577,9 +610,8 @@ impl ProcessRecorder for Recorder {
     }
     fn clear(&self, id: ProcessId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(i) = self.by_id.lock().unwrap().remove(&id.0) {
-                #[cfg(target_os = "linux")]
-                assert!(!Path::new(&format!("/proc/{}", i.pid)).exists());
+            if let Some(identity) = self.by_id.lock().unwrap().remove(&id.0) {
+                assert_eq!(process_state(identity.pid), None, "child must be reaped");
             }
             self.events.lock().unwrap().push("clear".into());
             self.cleanup_complete
@@ -1501,14 +1533,10 @@ async fn natural_leader_exit_kills_remaining_group_members() {
         .unwrap()
         .parse::<u32>()
         .unwrap();
-    #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        assert_eq!(
-            stat.rsplit_once(") ").unwrap().1.as_bytes()[0],
-            b'Z',
-            "descendant still running"
-        );
-    }
+    assert!(
+        matches!(process_state(pid), None | Some(b'Z')),
+        "descendant still running"
+    );
     match row.cleanup.unwrap() {
         Cleanup::Verified => assert_eq!(h.recorder.events.lock().unwrap().last().unwrap(), "clear"),
         Cleanup::Unverified => assert_eq!(
