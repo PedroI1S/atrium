@@ -67,6 +67,13 @@ jobs:
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
+      # The policy's budget tests build their folders under the target folder,
+      # and the budget counts the bytes of their paths: the runner's own
+      # checkout path is too long for them.
+      - name: A short build folder
+        if: steps.scope.outputs.code == 'true'
+        run: echo "CARGO_TARGET_DIR=$HOME/.t" >> "$GITHUB_ENV"
+
       - name: System libraries
         if: steps.scope.outputs.code == 'true' && runner.os == 'Linux'
         run: |
@@ -98,7 +105,7 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            target
+            ~/.t
           key: cargo-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
             cargo-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
