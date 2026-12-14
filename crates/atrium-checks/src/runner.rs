@@ -18,6 +18,8 @@ pub(crate) struct Inner {
     recorder: Arc<dyn ProcessRecorder>,
     state: Mutex<State>,
     notify: tokio::sync::Notify,
+    #[cfg(test)]
+    spawn_failure: Mutex<Option<supervise::SpawnFailure>>,
 }
 #[derive(Default)]
 struct State {
@@ -118,6 +120,8 @@ impl Inner {
             recorder,
             state: Mutex::new(State::default()),
             notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            spawn_failure: Mutex::new(None),
         })
     }
     pub(crate) fn set_slots(self: &Arc<Self>, workspace: &WorkspaceId, slots: u32) {
@@ -521,8 +525,8 @@ impl Inner {
         let data = fs::canonicalize(&self.config.data_dir)?;
         let hash =
             sha256_hex(&[data.as_os_str().as_encoded_bytes(), workspace.0.as_bytes()].concat());
-        let base = self.config.slots_root.join(&hash[..12]);
-        secure_parents(&self.config.slots_root)?;
+        let root = secure_parents(&self.config.slots_root)?;
+        let base = root.join(&hash[..12]);
         secure_dir(&base)?;
         let path = base.join(n.to_string());
         secure_dir(&path)?;
@@ -531,31 +535,12 @@ impl Inner {
         }
         let marker = path.join(".atrium-slot");
         let expected = format!("{}\n{}\n", data.display(), workspace.0);
-        match publish_marker(&marker, expected.as_bytes()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let mut f = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(marker)?;
-                let metadata = f.metadata()?;
-                if !metadata.is_file()
-                    || metadata.uid() != fs::metadata(&data)?.uid()
-                    || metadata.len() != expected.len() as u64
-                {
-                    return Err(io::Error::other("invalid slot marker"));
-                }
-                let mut text = String::new();
-                std::io::Read::read_to_string(
-                    &mut std::io::Read::take(&mut f, expected.len() as u64 + 1),
-                    &mut text,
-                )?;
-                if text != expected {
-                    return Err(io::Error::other("slot marker mismatch"));
-                }
-            }
-            Err(e) => return Err(e),
-        }
+        ensure_marker(
+            &marker,
+            &expected,
+            fs::metadata(&data)?.uid(),
+            publish_marker,
+        )?;
         Ok(path)
     }
     async fn check(
@@ -627,7 +612,7 @@ impl Inner {
                     } else if s.paused {
                         None
                     } else {
-                        Some(Some(supervise::spawn_recorded(command.take().unwrap())))
+                        Some(Some(self.spawn(command.take().unwrap())))
                     }
                 };
                 if let Some(spawned) = ready {
@@ -705,14 +690,15 @@ impl Inner {
             let mut drained = 0;
             // A detached writer may keep the pipe readable forever. Bound
             // both work and elapsed time, independently of read readiness.
-            while drained < 65536
-                && tokio::time::Instant::now() < drain_deadline
-                && !token.is_cancelled()
-            {
-                let n = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => break,
-                    bytes = tokio::time::timeout_at(drain_deadline, output.read(&mut buf[..65536 - drained])) => match bytes { Ok(Ok(n)) => n, _ => break },
+            while drained < 65536 && tokio::time::Instant::now() < drain_deadline {
+                let n = match tokio::time::timeout_at(
+                    drain_deadline,
+                    output.read(&mut buf[..65536 - drained]),
+                )
+                .await
+                {
+                    Ok(Ok(n)) => n,
+                    _ => break,
                 };
                 if n == 0 {
                     break;
@@ -743,6 +729,17 @@ impl Inner {
         result.duration_ms = Some(start.elapsed().as_millis() as u64);
         (result, cleanup)
     }
+    fn spawn(
+        &self,
+        command: tokio::process::Command,
+    ) -> Result<supervise::SupervisedChild, supervise::SpawnFailure> {
+        #[cfg(test)]
+        if let Some(failure) = self.spawn_failure.lock().unwrap().take() {
+            return Err(failure);
+        }
+        supervise::spawn_recorded(command)
+    }
+
     /// A failed spawn can leave a process that nothing can stop any more
     /// (CR-33): then the record stays, as after any unverified cleanup.
     async fn record_failed_spawn(
@@ -778,6 +775,49 @@ fn nofollow() -> i32 {
     libc::O_NOFOLLOW
 }
 
+fn ensure_marker(
+    marker: &Path,
+    expected: &str,
+    uid: u32,
+    publish: impl Fn(&Path, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    loop {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(marker)
+        {
+            Ok(mut f) => {
+                let metadata = f.metadata()?;
+                if !metadata.is_file()
+                    || metadata.uid() != uid
+                    || metadata.len() != expected.len() as u64
+                {
+                    return Err(io::Error::other("invalid slot marker"));
+                }
+                let mut text = String::new();
+                std::io::Read::read_to_string(
+                    &mut std::io::Read::take(&mut f, expected.len() as u64 + 1),
+                    &mut text,
+                )?;
+                if text != expected {
+                    return Err(io::Error::other("slot marker mismatch"));
+                }
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match publish(marker, expected.as_bytes()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn publish_marker(path: &Path, bytes: &[u8]) -> io::Result<()> {
     publish_marker_with(path, |file| {
         file.write_all(bytes).and_then(|_| file.sync_all())
@@ -788,47 +828,79 @@ fn publish_marker_with(
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let temp = path.with_file_name(format!(
-        ".atrium-slot-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let mut file = secure_file(&temp, true)?;
-    let result = write(&mut file).and_then(|_| fs::hard_link(&temp, path));
-    let removed = fs::remove_file(&temp);
-    result.and(removed)
+    publish_marker_using(path, write, || {
+        path.with_file_name(format!(
+            ".atrium-slot-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+    })
+}
+fn publish_marker_using(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    mut next: impl FnMut() -> PathBuf,
+) -> io::Result<()> {
+    let (temp, mut file) = loop {
+        let temp = next();
+        match secure_file(&temp, true) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    // Only the link's AlreadyExists denotes a competing published marker.
+    let result = write(&mut file)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::other(e)
+            } else {
+                e
+            }
+        })
+        .and_then(|_| fs::hard_link(&temp, path));
+    let _ = fs::remove_file(&temp);
+    result
 }
 
-fn secure_parents(path: &Path) -> io::Result<()> {
+fn secure_parents(path: &Path) -> io::Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
         std::env::current_dir()?.join(path)
     };
-    let (socket, _) = tokio::net::UnixStream::pair()?;
-    let uid = socket.peer_cred()?.uid();
-    // The filesystem root's owner is the system owner, including inside
-    // a user namespace. System ancestors may precede the user's cache.
-    let system_uid = fs::metadata("/")?.uid();
-    let mut part = PathBuf::new();
-    for component in absolute.components() {
-        if matches!(component, std::path::Component::ParentDir) {
-            return Err(io::Error::other("parent traversal in slots path"));
-        }
-        part.push(component);
-        match fs::symlink_metadata(&part) {
-            Ok(m)
-                if m.is_dir()
-                    && !m.file_type().is_symlink()
-                    && (m.uid() == uid || m.uid() == system_uid)
-                    && (m.mode() & 0o022 == 0
-                        || m.uid() == system_uid && m.mode() & 0o1000 != 0) => {}
-            Ok(_) => return Err(io::Error::other("unsafe slot ancestor")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => secure_dir(&part)?,
+    let mut ancestor = absolute
+        .parent()
+        .ok_or_else(|| io::Error::other("missing slots parent"))?;
+    let mut missing = Vec::new();
+    let mut resolved = loop {
+        match fs::canonicalize(ancestor) {
+            Ok(resolved) => break resolved,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(
+                    ancestor
+                        .file_name()
+                        .ok_or_else(|| io::Error::other("invalid slots parent"))?
+                        .to_owned(),
+                );
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing slots ancestor"))?;
+            }
             Err(e) => return Err(e),
         }
+    };
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+        secure_dir(&resolved)?;
     }
-    secure_dir(path)
+    resolved.push(
+        absolute
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid slots root"))?,
+    );
+    secure_dir(&resolved)?;
+    Ok(resolved)
 }
 fn secure_dir(path: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -914,6 +986,281 @@ impl Log {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn pause_and_resize_barriers_prevent_slot_reservation() {
+        let inner = Inner::new(
+            RunnerConfig {
+                data_dir: PathBuf::new(),
+                slots_root: PathBuf::new(),
+            },
+            Arc::new(Sink),
+            Arc::new(Recorder(Mutex::new(vec![]))),
+        );
+        let workspace = WorkspaceId("workspace".into());
+        let req = RunRequest {
+            run_id: CheckRunId("queued".into()),
+            seq: 1,
+            workspace_id: workspace.clone(),
+            worktree_id: WorktreeId("worktree".into()),
+            thread_id: None,
+            worktree_path: PathBuf::new(),
+            root_path: PathBuf::new(),
+            trigger: CheckTrigger::Manual,
+            selected: vec![],
+            complete: true,
+            config: RunConfig {
+                sha256: "snapshot".into(),
+                checks: vec![],
+                prepare: None,
+                env: vec![],
+                fail_fast: false,
+            },
+        };
+        inner.state.lock().unwrap().paused = true;
+        inner.enqueue(req.clone()).unwrap();
+        {
+            let mut state = inner.state.lock().unwrap();
+            assert_eq!(state.queue.len(), 1);
+            assert!(
+                state.active.is_empty(),
+                "paused work must not even reserve a slot"
+            );
+            state.queue.clear();
+            state.paused = false;
+            state.slots.insert(workspace.clone(), 2);
+            for slot in 0..2 {
+                state.active.insert(
+                    CheckRunId(format!("active-{slot}")),
+                    (workspace.clone(), slot, CancelToken::default()),
+                );
+            }
+        }
+        inner.enqueue(req.clone()).unwrap();
+        inner.set_slots(&workspace, 1);
+        inner.release(&CheckRunId("active-1".into()));
+        {
+            let mut state = inner.state.lock().unwrap();
+            assert_eq!(
+                state.queue.len(),
+                1,
+                "freeing retired slot 1 must not schedule queued work"
+            );
+            assert!(!state.active.contains_key(&req.run_id));
+            state.queue.clear();
+            state.active.clear();
+        }
+        inner.shutdown(Duration::ZERO).await;
+    }
+
+    struct DrainSink {
+        token: CancelToken,
+        timeout: bool,
+        dir: PathBuf,
+        output: Mutex<Vec<u8>>,
+    }
+    impl RunSink for DrainSink {
+        fn may_start(
+            &self,
+            _: &CheckRunId,
+            _: &WorktreeId,
+            _: u32,
+            _: &str,
+        ) -> BoxFuture<'_, StartDecision> {
+            unreachable!()
+        }
+        fn updated(&self, _: &CheckRunSummary) -> BoxFuture<'_, Result<(), String>> {
+            unreachable!()
+        }
+        fn fingerprint(&self, _: &WorktreeId, _: &Path) -> BoxFuture<'_, Result<String, String>> {
+            unreachable!()
+        }
+        fn output(&self, _: &CheckRunId, _: u32, bytes: &[u8]) {
+            let first = self.output.lock().unwrap().is_empty();
+            self.output.lock().unwrap().extend_from_slice(bytes);
+            if first {
+                fs::write(self.dir.join("release"), "").unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !self.dir.join("written").exists() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                if self.timeout {
+                    // Exercise the one-second timeout after known buffered
+                    // output, rather than guessing when the child is ready.
+                    std::thread::sleep(Duration::from_secs(1));
+                } else {
+                    self.token.cancel();
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn cancelled_final_drain_keeps_buffered_bytes_and_counts() {
+        for mode in ["cancel", "shutdown", "timeout"] {
+            let dir = std::env::temp_dir().join(format!("atrium-drain-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let token = CancelToken::default();
+            let sink = Arc::new(DrainSink {
+                token: token.clone(),
+                timeout: mode == "timeout",
+                dir: dir.clone(),
+                output: Mutex::new(vec![]),
+            });
+            let inner = Inner::new(
+                RunnerConfig {
+                    data_dir: dir.clone(),
+                    slots_root: dir.join("slots"),
+                },
+                sink.clone(),
+                Arc::new(Recorder(Mutex::new(vec![]))),
+            );
+            inner.state.lock().unwrap().shutdown_deadline = Some(tokio::time::Instant::now());
+            inner.state.lock().unwrap().closed = mode == "shutdown";
+            let req = RunRequest {
+                run_id: CheckRunId("drain".into()),
+                seq: 1,
+                workspace_id: WorkspaceId("workspace".into()),
+                worktree_id: WorktreeId("worktree".into()),
+                thread_id: None,
+                worktree_path: dir.clone(),
+                root_path: dir.clone(),
+                trigger: CheckTrigger::Manual,
+                selected: vec![],
+                complete: true,
+                config: RunConfig {
+                    sha256: "snapshot".into(),
+                    checks: vec![],
+                    prepare: None,
+                    env: vec![],
+                    fail_fast: false,
+                },
+            };
+            let def = CheckDef { name: "test".into(), command: "trap '' TERM; printf first; while [ ! -e release ]; do :; done; head -c 4096 /dev/zero; touch written; while :; do :; done".into(), timeout_s: 20 };
+            let mut def = def;
+            if mode == "timeout" {
+                def.timeout_s = 1;
+            }
+            let (result, _) = inner.check(&req, &def, 0, 0, &dir, &token).await;
+            assert_eq!(
+                result.status,
+                if mode == "timeout" {
+                    CheckStatus::TimedOut
+                } else {
+                    CheckStatus::Cancelled
+                }
+            );
+            assert_eq!(result.output_bytes, 4101);
+            assert_eq!(result.dropped_bytes, 0);
+            assert_eq!(sink.output.lock().unwrap().len(), 4101);
+            assert_eq!(
+                fs::read(dir.join("checks/drain/0.log")).unwrap().len(),
+                4101
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    #[test]
+    fn leftover_marker_temporary_is_retried() {
+        let dir =
+            std::env::temp_dir().join(format!("atrium-marker-collision-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let leftover = dir.join("leftover");
+        fs::write(&leftover, "old partial").unwrap();
+        let mut candidates = [leftover.clone(), dir.join("fresh")].into_iter();
+        publish_marker_using(
+            &dir.join("marker"),
+            |f| f.write_all(b"complete"),
+            || candidates.next().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(dir.join("marker")).unwrap(), b"complete");
+        assert_eq!(fs::read(leftover).unwrap(), b"old partial");
+        assert!(!dir.join("fresh").exists());
+        let error = publish_marker_using(
+            &dir.join("other"),
+            |_| Err(io::ErrorKind::AlreadyExists.into()),
+            || dir.join("write-error"),
+        )
+        .unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!dir.join("write-error").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn existing_marker_needs_no_write_even_on_full_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("atrium-marker-existing-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let marker = dir.join(".atrium-slot");
+        fs::write(&marker, b"valid").unwrap();
+        ensure_marker(
+            &marker,
+            "valid",
+            fs::metadata(&marker).unwrap().uid(),
+            |_, _| panic!("a valid existing marker must never need a disk write"),
+        )
+        .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_spawn_call_site_preserves_unverified_record() {
+        let dir = std::env::temp_dir().join(format!("atrium-spawn-hook-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let recorder = Arc::new(Recorder(Mutex::new(vec![])));
+        let inner = Inner::new(
+            RunnerConfig {
+                data_dir: dir.clone(),
+                slots_root: PathBuf::new(),
+            },
+            Arc::new(Sink),
+            recorder.clone(),
+        );
+        let req = RunRequest {
+            run_id: CheckRunId("spawn-hook".into()),
+            seq: 1,
+            workspace_id: WorkspaceId("workspace".into()),
+            worktree_id: WorktreeId("worktree".into()),
+            thread_id: None,
+            worktree_path: dir.clone(),
+            root_path: dir.clone(),
+            trigger: CheckTrigger::Manual,
+            selected: vec![],
+            complete: true,
+            config: RunConfig {
+                sha256: "snapshot".into(),
+                checks: vec![],
+                prepare: None,
+                env: vec![],
+                fail_fast: false,
+            },
+        };
+        for cleanup in [Cleanup::Unverified, Cleanup::Verified] {
+            *inner.spawn_failure.lock().unwrap() = Some(supervise::SpawnFailure {
+                error: io::Error::other("injected"),
+                cleanup,
+            });
+            let (result, actual) = inner
+                .check(
+                    &req,
+                    &CheckDef {
+                        name: "test".into(),
+                        command: "touch MUST_NOT_RUN".into(),
+                        timeout_s: 10,
+                    },
+                    0,
+                    0,
+                    &dir,
+                    &CancelToken::default(),
+                )
+                .await;
+            assert!(matches!(result.status, CheckStatus::Error { .. }));
+            assert_eq!(actual, cleanup);
+        }
+        assert_eq!(*recorder.0.lock().unwrap(), vec!["unverified", "clear"]);
+        assert!(!dir.join("MUST_NOT_RUN").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
     use super::*;
 
     #[test]
@@ -989,14 +1336,14 @@ mod tests {
     struct Recorder(Mutex<Vec<String>>);
     impl ProcessRecorder for Recorder {
         fn intent(&self, _: &ProcessOwner) -> BoxFuture<'_, Result<supervise::ProcessId, String>> {
-            Box::pin(async { unreachable!() })
+            Box::pin(async { Ok(supervise::ProcessId(1)) })
         }
         fn confirm(
             &self,
             _: supervise::ProcessId,
             _: &supervise::ProcessIdentity,
         ) -> BoxFuture<'_, Result<(), String>> {
-            Box::pin(async { unreachable!() })
+            Box::pin(async { Ok(()) })
         }
         fn clear(&self, _: supervise::ProcessId) -> BoxFuture<'_, ()> {
             Box::pin(async {
@@ -1104,7 +1451,6 @@ mod tests {
                 let mut state = inner.state.lock().unwrap();
                 sink.release.wait();
                 // Hold has returned, but execute cannot reacquire state.
-                std::thread::sleep(Duration::from_millis(25));
                 state.active[&id].2.cancel();
                 if action == "shutdown" {
                     state.closed = true;
