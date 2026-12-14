@@ -1,6 +1,6 @@
 ---
 name: Contract change
-about: Change a frozen contract; the other person approves it
+about: Change a frozen contract; its author merges it after CI and the AI review
 labels: contract
 ---
 

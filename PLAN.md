@@ -1135,7 +1135,7 @@ Pedro and rodrigo build Atrium **at the same time** (D-P001), each with their ow
 
 - **One task, one issue, one owner.** Two open tasks never own the same path.
 - **`dev` is the shared branch**, and it changes only through pull requests that pass CI on Linux and macOS. `main` moves only at milestone and stage gates, also by pull request.
-- **The author merges their own work** after CI and the task gate (8.4). The other person approves contracts, this plan and the rules of work.
+- **The author merges their own work** after CI and the task gate (8.4). The other person approves this plan and the rules of work (D-P008).
 - **Pedro is the project owner**: security and approval defaults are his decision alone (D-013).
 - **Nothing important lives on one machine.** Branches are pushed, and each open issue says where its task stands. Worktrees, raw transcripts and agent logins stay local. `scripts/doctor` checks a machine's tools, GitHub access and the `agy` policy self-test.
 
