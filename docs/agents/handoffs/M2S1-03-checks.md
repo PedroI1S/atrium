@@ -82,3 +82,7 @@ Linux, Rust **1.99.1**, offline, `CARGO_TARGET_DIR=/tmp/atrium-m2s1-03-target-di
 Not proven here: macOS or arm64 execution, or a privileged mounted-full-filesystem end-to-end run. Disk behavior is covered by rejecting every attempted publication for an existing marker, real `/dev/full` writes, and nonfatal log-creation failure. Actual foreign-owner integration checks require `chown` authority; metadata owner refusal is always tested. The private drain test directly exercises stop states/deadlines; public stop behavior is additionally covered by process integration tests.
 
 Trust/re-trust, durable enqueue, S12 verdict ordering, pruning/orphan sweeping, agent access control, rendering, recovery transactions and S13 block persistence remain their assigned daemon/store/UI tasks. No requested runner work is deferred.
+
+## PR #24 follow-up
+
+At Rodrigo's request, Gemini 4 Neon completed the independent review after Claude's quota interruption. The macOS CI compile fix and subsequent test portability fixes are in `cb35d7b9` and `3f477d94`. Round 7 approved the latter with no open findings. The orchestrator confirmed all 66 crate tests on Linux with a symlinked temporary directory. CI on PR #24 records the integrated Linux and macOS results.
