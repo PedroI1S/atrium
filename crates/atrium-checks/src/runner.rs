@@ -21,7 +21,7 @@ pub(crate) struct Inner {
     #[cfg(test)]
     spawn_failure: Mutex<Option<supervise::SpawnFailure>>,
     #[cfg(test)]
-    hold_before_lock: Mutex<Option<Arc<std::sync::Barrier>>>,
+    hold_before_lock: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 #[derive(Default)]
 struct State {
@@ -396,8 +396,8 @@ impl Inner {
             // Keep this after any pre-lock token check: the regression test
             // must cancel only once execution has passed that old race point.
             #[cfg(test)]
-            if let Some(barrier) = self.hold_before_lock.lock().unwrap().take() {
-                barrier.wait();
+            if let Some(signal) = self.hold_before_lock.lock().unwrap().take() {
+                let _ = signal.send(());
             }
             {
                 let mut s = self.state.lock().unwrap();
@@ -1059,7 +1059,9 @@ mod tests {
             state.queue.clear();
             state.active.clear();
         }
-        inner.shutdown(Duration::ZERO).await;
+        tokio::time::timeout(Duration::from_secs(10), inner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
     }
 
     struct DrainSink {
@@ -1390,7 +1392,7 @@ mod tests {
     }
     struct HoldSink {
         entered: tokio::sync::Notify,
-        release: std::sync::Barrier,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
         rows: Mutex<Vec<CheckRunSummary>>,
     }
     impl RunSink for HoldSink {
@@ -1403,7 +1405,11 @@ mod tests {
         ) -> BoxFuture<'_, StartDecision> {
             Box::pin(async {
                 self.entered.notify_one();
-                self.release.wait();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test must release may_start");
                 StartDecision::Hold
             })
         }
@@ -1421,9 +1427,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hold_rechecks_cancel_shutdown_and_supersede_under_state_lock() {
         for action in ["cancel", "shutdown", "supersede"] {
+            let (release, released) = std::sync::mpsc::channel();
             let sink = Arc::new(HoldSink {
                 entered: tokio::sync::Notify::new(),
-                release: std::sync::Barrier::new(2),
+                release: Mutex::new(released),
                 rows: Mutex::new(vec![]),
             });
             let inner = Inner::new(
@@ -1435,8 +1442,8 @@ mod tests {
                 Arc::new(Recorder(Mutex::new(vec![]))),
             );
             let id = CheckRunId("race".into());
-            let before_lock = Arc::new(std::sync::Barrier::new(2));
-            *inner.hold_before_lock.lock().unwrap() = Some(before_lock.clone());
+            let (before_lock, reached_lock) = std::sync::mpsc::channel();
+            *inner.hold_before_lock.lock().unwrap() = Some(before_lock);
             inner
                 .enqueue(RunRequest {
                     run_id: id.clone(),
@@ -1458,11 +1465,16 @@ mod tests {
                     },
                 })
                 .unwrap();
-            sink.entered.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), sink.entered.notified())
+                .await
+                .expect("may_start must be entered");
             {
                 let mut state = inner.state.lock().unwrap();
-                sink.release.wait();
-                before_lock.wait();
+                // Unbounded channels send without waiting for the receiver.
+                release.send(()).expect("may_start must receive release");
+                reached_lock
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("Hold must reach the state lock");
                 // execute has passed the old token-check point and cannot
                 // reacquire state until this action has finished.
                 state.active[&id].2.cancel();
@@ -1494,7 +1506,9 @@ mod tests {
                 sink.rows.lock().unwrap()[0].state,
                 CheckRunState::Finished { outcome: expected }
             );
-            inner.shutdown(Duration::ZERO).await;
+            tokio::time::timeout(Duration::from_secs(10), inner.shutdown(Duration::ZERO))
+                .await
+                .expect("shutdown must finish");
         }
     }
     #[tokio::test]

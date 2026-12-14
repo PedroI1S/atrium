@@ -320,7 +320,9 @@ async fn descendant_stop(cancel: bool, ignore_term: bool) {
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         assert_eq!(stat.rsplit_once(") ").unwrap().1.as_bytes()[0], b'Z');
     }
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 /// Requirement 8: `None` when either fingerprint failed.
@@ -495,9 +497,7 @@ impl RunSink for Sink {
         Box::pin(async {
             self.fingerprint_entered
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            while *self.block_fingerprint.lock().unwrap() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            wait_until(|| !*self.block_fingerprint.lock().unwrap()).await;
             self.events.lock().unwrap().push("fingerprint".into());
             self.fingerprints
                 .lock()
@@ -526,12 +526,12 @@ impl ProcessRecorder for Recorder {
     fn intent(&self, owner: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
         let owner = owner.clone();
         Box::pin(async move {
-            if let ProcessOwner::CheckRun { run, .. } = owner {
-                while self.blocked_intent.lock().unwrap().as_ref() == Some(&run) {
-                    self.intent_waiting
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+            if let ProcessOwner::CheckRun { run, .. } = owner
+                && self.blocked_intent.lock().unwrap().as_ref() == Some(&run)
+            {
+                self.intent_waiting
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                wait_until(|| self.blocked_intent.lock().unwrap().as_ref() != Some(&run)).await;
             }
             let mut events = self.events.lock().unwrap();
             events.push("intent".into());
@@ -795,7 +795,9 @@ async fn selection_file_order_fail_fast_and_prepare_failure() {
             .iter()
             .all(|r| r.status == CheckStatus::Skipped)
     );
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[tokio::test]
@@ -818,7 +820,9 @@ async fn queue_capacity_and_queued_cancel() {
             outcome: RunOutcome::Cancelled
         }
     );
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 /// Error messages, in a check result and in the run outcome, are cut at 256 bytes on a char boundary.
@@ -845,7 +849,9 @@ async fn check_error_messages_are_bounded() {
             assert!(text.ends_with('…'));
             assert!(text.is_char_boundary(text.len() - '…'.len_utf8()));
         }
-        h.runner.shutdown(Duration::ZERO).await;
+        tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
     }
 }
 
@@ -889,7 +895,9 @@ async fn refused_after_turn_run_supersedes_nothing() {
             }
         }
     );
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[tokio::test]
@@ -925,7 +933,9 @@ async fn recorder_intent_confirm_and_spawn_failures() {
                 _ => vec!["intent", "confirm", "clear"],
             }
         );
-        h.runner.shutdown(Duration::ZERO).await;
+        tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
     }
 }
 
@@ -967,7 +977,9 @@ async fn failed_write_preserves_other_active_run_until_wake_cancel_or_shutdown()
             if action == "cancel" {
                 assert!(h.runner.cancel(&h.req(2, "").run_id));
             } else {
-                h.runner.shutdown(Duration::ZERO).await;
+                tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+                    .await
+                    .expect("shutdown must finish");
             }
             assert_eq!(
                 h.done(2).await.state,
@@ -980,7 +992,9 @@ async fn failed_write_preserves_other_active_run_until_wake_cancel_or_shutdown()
             passed(&h.done(2).await);
             assert!(h.temp.0.join("second").exists());
         }
-        h.runner.shutdown(Duration::ZERO).await;
+        tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
     }
 }
 
@@ -1004,9 +1018,7 @@ async fn pause_during_recorder_intent_prevents_spawn_until_wake() {
     *h.sink.fail_run_once.lock().unwrap() = Some(1);
     h.runner.enqueue(h.req(1, "true")).unwrap();
     h.running(1).await;
-    while h.sink.fail_run_once.lock().unwrap().is_some() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until(|| h.sink.fail_run_once.lock().unwrap().is_none()).await;
     *h.recorder.blocked_intent.lock().unwrap() = None;
     wait_until(|| {
         h.recorder
@@ -1019,7 +1031,9 @@ async fn pause_during_recorder_intent_prevents_spawn_until_wake() {
     assert_eq!(h.recorder.identities.lock().unwrap().len(), 1);
     h.runner.wake();
     passed(&h.done(2).await);
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1062,7 +1076,10 @@ async fn hold_cancel_shutdown_supersede_and_wake_stress() {
                 );
             }
         }
-        canceller.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), canceller)
+            .await
+            .expect("canceller must finish")
+            .unwrap();
         assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
     }
 }
@@ -1090,19 +1107,30 @@ async fn stop_failure_scenario(confirm: bool) {
         .unwrap();
     h.running(1).await;
     if !confirm {
-        while !h.temp.0.join("ready").exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_until(|| h.temp.0.join("ready").exists()).await;
         h.runner.cancel(&h.req(1, "").run_id);
         wait_until(|| h.temp.0.join("stopping").exists()).await;
         tokio::time::timeout(Duration::from_secs(1), h.runner.shutdown(Duration::ZERO))
             .await
             .expect("shutdown shortens in-progress grace");
     } else {
+        // Start the no-grace deadline only after the readiness handshake and
+        // confirm callback, rather than timing child startup under load.
+        wait_until(|| {
+            h.recorder
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "confirm")
+        })
+        .await;
         tokio::time::timeout(Duration::from_secs(1), h.done(1))
             .await
             .expect("confirm failure kills immediately");
-        h.runner.shutdown(Duration::ZERO).await;
+        tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
     }
     assert!(h.recorder.by_id.lock().unwrap().is_empty());
 }
@@ -1133,7 +1161,9 @@ async fn missing_slot_parents_are_private_and_existing_parents_are_accepted() {
             0o700
         );
     }
-    runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
     symlink(h.temp.0.join("fresh"), h.temp.0.join("link")).unwrap();
     let runner = Runner::new(
         RunnerConfig {
@@ -1162,7 +1192,9 @@ async fn missing_slot_parents_are_private_and_existing_parents_are_accepted() {
         std::os::unix::fs::chown(&parent, Some(owner), None).unwrap();
         passed(&row);
     }
-    runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[tokio::test]
@@ -1191,7 +1223,9 @@ async fn non_utf8_shared_directory_is_passed_without_loss() {
     runner.enqueue(req).unwrap();
     passed(&h.done(1).await);
     assert!(root.is_dir());
-    runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[cfg(target_os = "linux")]
@@ -1227,7 +1261,9 @@ async fn detached_continuous_output_has_bounded_final_drain() {
             .load(std::sync::atomic::Ordering::SeqCst)
             <= 65536
     );
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[tokio::test]
@@ -1248,7 +1284,9 @@ async fn closed_output_does_not_mean_exit_and_signals_are_reported() {
             signal: Some(15)
         }
     );
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[tokio::test]
@@ -1294,7 +1332,9 @@ async fn workspace_queues_have_independent_slots() {
     passed(&h.done(2).await);
     assert_eq!(h.done(1).await.slot, Some(0));
     assert_eq!(h.done(2).await.slot, Some(0));
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[test]
@@ -1304,7 +1344,7 @@ fn inherited_environment_is_filtered_in_an_isolated_process() {
         let temp = Temp::new();
         let home = temp.0.join("fake-home");
         std::fs::create_dir(&home).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "inherited_environment_is_filtered_in_an_isolated_process",
@@ -1313,20 +1353,37 @@ fn inherited_environment_is_filtered_in_an_isolated_process() {
             .env("HOME", &home)
             .env("FAKE_HOME", &home)
             .env("INHERITED_TEST_VALUE", "kept")
-            .output()
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                let reap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while child.try_wait().unwrap().is_none() {
+                    assert!(
+                        std::time::Instant::now() < reap_deadline,
+                        "killed child must exit"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                panic!("isolated environment child did not exit within 30 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success());
         return;
     }
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let h = Harness::new();
         let mut req = h.req(1,"test -z \"$ATRIUM_CHECKS_ENV_TEST_CHILD\" && test \"$INHERITED_TEST_VALUE\" = kept && test \"$HOME\" = \"$FAKE_HOME\" && test \"$EXPANDED_HOME\" = \"$HOME\"");
         req.config.env.push(("EXPANDED_HOME".into(),"${HOME}".into()));
-        h.runner.enqueue(req).unwrap(); passed(&h.done(1).await); h.runner.shutdown(Duration::ZERO).await;
+        h.runner.enqueue(req).unwrap(); passed(&h.done(1).await); tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO)).await.expect("shutdown must finish");
     });
 }
 
@@ -1410,7 +1467,9 @@ async fn held_runs_need_wake_and_supersede_even_before_gate_runs() {
     h.runner.wake();
     passed(&h.done(2).await);
     passed(&h.done(3).await);
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[tokio::test]
@@ -1439,7 +1498,9 @@ async fn natural_leader_exit_kills_remaining_group_members() {
             "unverified"
         ),
     }
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 #[tokio::test]
@@ -1480,7 +1541,9 @@ async fn slot_modes_marker_symlinks_and_foreign_ownership() {
         std::os::unix::fs::chown(&slot, Some(uid), None).unwrap();
     }
     assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
-    h.runner.shutdown(Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 fn scenario(which: &str) {
     tokio::runtime::Builder::new_multi_thread()
@@ -1781,7 +1844,12 @@ async fn scenario_async(which: &str) {
             })
             .await
             .expect("second runner completes independently");
-            other.shutdown(Duration::from_secs(1)).await;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                other.shutdown(Duration::from_secs(1)),
+            )
+            .await
+            .expect("shutdown must finish");
             assert_eq!(
                 std::fs::read(data.join("checks/run_0000000000000001/0.log")).unwrap(),
                 b"second"
@@ -1791,5 +1859,10 @@ async fn scenario_async(which: &str) {
         }
         _ => unreachable!(),
     }
-    h.runner.shutdown(Duration::from_secs(1)).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        h.runner.shutdown(Duration::from_secs(1)),
+    )
+    .await
+    .expect("shutdown must finish");
 }
