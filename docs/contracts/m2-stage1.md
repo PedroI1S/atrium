@@ -531,7 +531,7 @@ Definitions:
   - The **entry the path names** (its folder resolved, plus its last name) must be contained too, because deleting or moving a link acts on the link, not on what it points to.
   - The folder itself isn't a contained target, nor is a folder that holds the gitdir or the common dir.
 - **Git metadata:** the resolved path, or the entry, is inside the worktree's gitdir or the common dir, or any of its components is named `.git` (compared as rev 4 §5 compares protected names, so `.GIT` counts).
-- **Recursive reads:** a recursive search, by a file tool or by a command on Home's read-only list, is in the table's first row only if none of its roots is the home folder, holds the home folder, or holds one of Atrium's paths or a credential store, whether it exists or not. Otherwise it is "any other Clear part". Home's other root rule (a root is named, and strictly inside home) doesn't apply: a root may be the thread's working directory, or outside home.
+- **Recursive reads:** a recursive search, by a file tool or by a command on Home's read-only list, is in the table's first row only if none of its roots is the home folder, holds the home folder, or holds one of Atrium's paths or a credential store, whether it exists or not. Otherwise it is "any other Clear part", unless rev 4 already says more: a root that holds a store that asks is a Store hit (so a search of the home folder asks in Trusted too), and one that holds Atrium's data is a hard deny. Home's other root rule (a root is named, and strictly inside home) doesn't apply: a root may be the thread's working directory, or outside home.
 
 Presets that can't be chosen:
 - Workspace threads refuse `Preset::Home`.
