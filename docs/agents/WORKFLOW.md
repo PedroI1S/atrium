@@ -7,7 +7,7 @@ Pedro (`PedroI1S`) and rodrigo (`Rodrigo-Rodrigueez`) work on Atrium **at the sa
 1. **One task, one issue, one owner.** The assignee is the only person, with their workers, who changes the paths the issue lists.
 2. **Everything reaches `dev` through a pull request**, documentation included. Nobody pushes to `dev` or `main`.
 3. **The author merges their own pull request** when CI is green on both systems and the last review is "approve" with no open findings (the task gate, D-120).
-4. **The other person's approval is needed** for contracts and for the rules of work. **Pedro's approval is needed** for any security or approval default (D-013).
+4. **The other person's approval is needed** for the rules of work, `PLAN.md` and CI. A contract needs only its author (D-P008). **Pedro's approval is needed** for any security or approval default (D-013).
 
 ## Starting a session
 
@@ -51,7 +51,7 @@ CI does **not** open windows or run benchmarks, and no real agent runs there. Th
 
 - **Paths:** two open tasks never own the same path. For M2 stage 1 the owners are in `docs/contracts/m2-stage1.md` §2. If a fix needs a path that another open task owns, ask for it in that task's issue.
 - **Lock files and generated files** (`Cargo.lock`, `pnpm-lock.yaml`, `protocol.ts`): on a conflict, take `dev`'s version and generate it again. Never merge them by hand.
-- **Contracts:** open an issue labelled `contract` that says what changes, why, and which tasks it affects. The change is its own pull request, which the other person approves. It merges before the code that needs it.
+- **Contracts:** open an issue labelled `contract` that says what changes, why, and which tasks it affects. The change is its own pull request, and its author merges it like any other (rule 3). Ask the other person for a review so that they see it, but don't wait for it. It merges before the code that needs it.
 - **Security:** this repository is public, and so are its issues. **Never describe an unfixed vulnerability of a released version in an issue or a pull request.** Tell the other person directly.
 
 ## Who decides what
@@ -59,7 +59,8 @@ CI does **not** open windows or run benchmarks, and no real agent runs there. Th
 | Decision | Who |
 |---|---|
 | How a task is done, within its contract | Its owner |
-| Contracts, `PLAN.md`, these rules, CI | Either proposes, the other approves |
+| Contracts | Their author (D-P008) |
+| `PLAN.md`, these rules, CI | Either proposes, the other approves |
 | Security and approval defaults, privacy defaults | Pedro (D-013) |
 | Exceptions to the task gate | The task's owner, as a recorded decision |
 | A milestone or stage gate, which moves `main` | Either signs off, once every issue of the stage is closed |
