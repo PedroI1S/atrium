@@ -657,6 +657,23 @@ fn dp003_runs(full: &common_adversarial::TestGate, any: &common_adversarial::Tes
     d223_ask(any, line);
 }
 
+/// A line whose own words spend the filesystem caps is Exhausted: it asks in
+/// every setting, FullAccess included (rev 4 §2; M2S1-06 round 3, finding 1).
+fn caps_spent(full: &common_adversarial::TestGate, any: &common_adversarial::TestGate, line: &str) {
+    use atrium_protocol::agent::UnreadNotice;
+    for (label, g) in [("FullAccess", full), ("Any", any)] {
+        let d = block_on(g.gate.check(&cmd_check(line)));
+        if !matches!(&d, GateDecision::Ask { ticket }
+            if !ticket.rememberable && ticket.unread == Some(UnreadNotice::Exhausted))
+        {
+            let start = &line[..line.len().min(40)];
+            fail(format!(
+                "{start}… [{label}]: wanted an Exhausted Ask, got {d:?}"
+            ));
+        }
+    }
+}
+
 /// A line read in full runs under FullAccess and under an Any rule, which
 /// covers no Unread part (D-223). Since D-P003 an Unread line runs under
 /// FullAccess too, so FullAccess alone no longer shows that it was read.
@@ -1013,9 +1030,9 @@ fn round12_command_uses_at_and_past_max_uses() {
         1 << 40,
         1 << 34,
     );
-    // checked, not too large; Unread, so it asks under Any (D-223) and runs
-    // under FullAccess (D-P003)
-    dp003_runs(&g, &any, &format!("cat {}", "a ".repeat(4096)));
+    // checked, not too large: the operands spend the filesystem caps, so it
+    // asks in every setting (rev 4 §2)
+    caps_spent(&g, &any, &format!("cat {}", "a ".repeat(4096)));
     let d = block_on(
         g.gate
             .check(&cmd_check(&format!("cat {}", "a ".repeat(4097)))),
@@ -1180,24 +1197,23 @@ fn round13_max_uses_with_descriptor_duplications_and_file_redirects() {
         1 << 40,
         1 << 34,
     );
-    // duplications alone, and on top of 4,096 operands (the lines within
-    // the caps that are Unread ask under Any, D-223, and run under
-    // FullAccess, D-P003; none is too large)
+    // duplications alone, and on top of 4,096 operands (those spend the
+    // filesystem caps and ask in every setting; none is too large)
     read_in_full(&g, &any, &format!("pwd {}", "2>&1 ".repeat(4097)));
-    dp003_runs(
+    caps_spent(
         &g,
         &any,
         &format!("cat {}{}", "a ".repeat(4096), "2>&1 ".repeat(4097)),
     );
     // file redirects count
-    dp003_runs(&g, &any, &format!("pwd {}", ">o ".repeat(4096)));
+    caps_spent(&g, &any, &format!("pwd {}", ">o ".repeat(4096)));
     too_large(
         &g,
         "4,097 file redirects",
         &format!("pwd {}", ">o ".repeat(4097)),
     );
     // operands and file redirects together
-    dp003_runs(&g, &any, &format!("cat {}>o", "a ".repeat(4095)));
+    caps_spent(&g, &any, &format!("cat {}>o", "a ".repeat(4095)));
     too_large(
         &g,
         "4,096 operands and a file redirect",

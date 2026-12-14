@@ -1699,6 +1699,19 @@ impl FsCaps {
         self.padded |= other.padded;
     }
 
+    /// What is left for the paths the call names, as a whole set of caps.
+    #[cfg(test)]
+    pub(crate) const fn words_left(&self) -> Self {
+        let l = self.words;
+        Self::new(
+            l.entries_read,
+            l.dir_opens,
+            l.stats,
+            l.link_reads,
+            l.canonicalizations,
+        )
+    }
+
     fn charge(
         &mut self,
         cap: FsCap,

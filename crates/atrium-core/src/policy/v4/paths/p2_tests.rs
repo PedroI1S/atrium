@@ -4248,7 +4248,7 @@ fn round3_r2f4_fs_resolver_makes_no_uncharged_metadata_call() {
         )
         .expect("readlink needs no stat");
     assert_eq!(target, root.join("file").as_os_str().as_bytes());
-    assert_eq!(caps, FsCaps::new(10, 10, 0, 9, 10));
+    assert_eq!(caps.words_left(), FsCaps::new(10, 10, 0, 9, 10));
 
     let mut caps = FsCaps::new(10, 10, 0, 0, 10);
     let canon = resolver
@@ -4262,7 +4262,7 @@ fn round3_r2f4_fs_resolver_makes_no_uncharged_metadata_call() {
     // Review round 9, finding 1: neither Linux `/proc/self/fd/N` nor the
     // macOS fallback consumes `LinkReads` or `Stats`; `Canonicalizations`
     // bounds the call uniformly on both platforms.
-    assert_eq!(caps, FsCaps::new(10, 10, 0, 0, 9));
+    assert_eq!(caps.words_left(), FsCaps::new(10, 10, 0, 0, 9));
     assert_eq!(
         resolver.canonicalize(
             root.join("file").as_os_str().as_bytes(),
@@ -6433,7 +6433,7 @@ fn round11_v1_f1_real_fs_1100_plain_operands_and_large_read_dir() {
         assert_eq!(got, one_file_bytes);
     }
     assert_eq!(
-        canon_caps,
+        canon_caps.words_left(),
         FsCaps::new(
             limits::FS_MAX_ENTRIES_READ,
             limits::FS_MAX_DIR_OPENS,

@@ -13,11 +13,19 @@ Branch `agent/opus/M2S1-06-policy`, written by the orchestrator (Claude Opus 5.5
    - Unit test: `evaluate::workspace::tests::s1_rows_are_the_contracts`, with the evaluator's own tests in `v4/evaluate/tests.rs`.
 2. **rev 4's and D-218's suites.** Changed only where D-P003 moves a FullAccess row, each citing it, and where `resolve` took a `RuleScope`. Where a suite compared Home with FullAccess, it now goes through `full_access_column` in `tests/common_adversarial/mod.rs`, which allows FullAccess only where the Home verdict is an Unread ask, and never for a fixed floor (a directory change, a multiply-linked file, a whole-tree read of home). The generated tool table's text in `policy/tools.rs` follows the contract's `m1-policy-rev4-tools.md`.
    - **What still asks under FullAccess** (review round 2): a whole-tree read of home, an ancestor of home or `~/.config` (D-P007: `UnreadReason::WholeTreeOfHome`, kept an Ask in `decide_clear`), and a command line whose words use up the speculative pass's budget or filesystem caps (Exhausted, in `resolve_kv_hard_deny_aliases`). Tests: the three `m2s1_06_*` tests in `tests/m1_gate_r2_tools.rs`. That pass's budget doubled, so an ordinary compiler line still fits.
+   - **Filesystem caps** (review round 3): `FsCaps` in `policy/model.rs` keeps one set for the paths a call names, one for its globs and one for its tree walks (`FsWork`), and the best-effort pass has a fresh one. When the call's own words use a set up (`FsCaps::padded`), `decide_recorded` records the call as Exhausted, so it asks under FullAccess too; a walk, or one glob over a big folder, stays Unread. Tests: `m2s1_06_padding_a_line_with_paths_never_allows`, `m2s1_06_a_big_tree_does_not_hide_a_key_named_after_it` and `m2s1_06_a_glob_over_a_big_folder_is_not_padding` in `tests/m1_gate_r2_tools.rs`.
+   - **git's own options before `grep`** (review round 3) no longer count as the folder searched (`git_grep` in `policy/v4/tools/trees.rs`). Test: `m2s1_06_git_options_before_grep_do_not_hide_the_cwd` in `tests/m1_gate_r3_tools.rs`.
 3. **§3.4's workspace rules.**
    - Precedence and matching: `policy/v4/rules.rs` (a Workspace rule has Home's rank and matches only its own workspace; a Home rule matches only a Home thread), tests in `v4/rules/tests.rs` and `s1_workspace_rule_scope_precedence`, which also remembers an approval for the workspace through the ledger and sees it hold in another thread of that workspace and nowhere else.
    - Pairing: `remembered_scope` in the daemon's `commands.rs`, unit test `a_remembered_scope_fits_where_the_thread_runs`, socket test `a_home_thread_cannot_remember_for_a_workspace` in `tests/requests_fake.rs` (the refused answer leaves the request open and no rule behind).
    - Creating a Workspace rule: `create_rule` in `commands.rs`, test `create_rule_takes_a_workspace_rule_only_for_a_workspace_that_exists` in `tests/create_rule.rs` (the store is seeded, since creating workspaces is M2S1-07a's).
 4. **The Security page's note:** `app/src/ui/Security.tsx`, test in `app/src/ui/security.test.ts`.
+
+## Two tests that failed on CI
+
+Neither failure came from the policy. Both are fixed here:
+- **`random_hostile_lines_never_panic_and_nothing_sensitive_is_allowed`** (Linux) has a 60 s bound and took 63 s. The same test took 40 to 53 s on other runs that day, and locally the policy change makes no difference (23 s before and after). The bound is now 240 s.
+- **`a_killed_daemon_is_recovered_at_the_next_start`** (macOS) was refused its second start by a lock its own first daemon had just dropped. A process another test is starting holds a copy of every open file from its `fork` to its `exec`, the lock included (measured: with four threads starting processes, most locks dropped and taken again were refused, for up to 2 ms). `Rig::boot` now waits for it, up to 5 s. The refusal of a second daemon is still tested, by `a_second_daemon_in_the_same_home_is_refused`.
 
 ## Not done
 
