@@ -265,11 +265,17 @@ impl Pty {
     /// until it is empty or `GROUP_DRAIN_TIMEOUT` passes; also after the
     /// shell exited on its own. `Verified` only once the session is empty.
     ///
-    /// Takes up to `grace` between the two signals and then up to
-    /// `GROUP_DRAIN_TIMEOUT` (2 s), and returns as soon as the session is
-    /// empty. Stopped processes are continued so that they see the `SIGHUP`.
-    /// Keep draining the [`PtyReader`] meanwhile: a shell may wait for its
-    /// last output to be read before it exits.
+    /// Takes up to `grace` between the two signals, and at most `grace` +
+    /// `GROUP_DRAIN_TIMEOUT` (2 s) in all. It returns as soon as the session is
+    /// empty. Once the time is up, it looks at nobody and signals nobody any
+    /// more, and answers `Unverified`. Stopped processes are continued so that
+    /// they see the `SIGHUP`. Keep draining the [`PtyReader`] meanwhile: a
+    /// shell may wait for its last output to be read before it exits.
+    ///
+    /// Not in that time: waiting for an earlier close of this terminal that is
+    /// still under way, waiting for a free thread of `spawn_blocking`, and a
+    /// system call that blocks, which can't be interrupted (reading one entry
+    /// of `/proc`, or listing the processes on macOS).
     ///
     /// Once polled it runs to the end, even if the future is dropped. Calling
     /// it again is safe: it returns `Verified` at once after a verified close,
@@ -314,9 +320,12 @@ impl Drop for Pty {
 ///   macOS before 14.2 nothing can be killed either (see the module's
 ///   documentation).
 ///
-/// Blocks for up to `GROUP_DRAIN_TIMEOUT`; async callers should use
-/// `tokio::task::spawn_blocking`.
+/// Blocks for up to `GROUP_DRAIN_TIMEOUT`, and longer only if a single system
+/// call does; async callers should use `tokio::task::spawn_blocking`. If time
+/// runs out, the shell is killed, so that it isn't left behind stopped, and
+/// the others that are left can't be ended any more.
 pub fn kill_recorded_session(recorded: &ProcessIdentity) -> Cleanup {
+    let until = Deadline::after(SESSION_DRAIN_TIMEOUT);
     let sid = recorded.pid;
     // SAFETY: `getsid(0)` only reads this process's session id.
     let own_session = unsafe { libc::getsid(0) };
@@ -338,6 +347,10 @@ pub fn kill_recorded_session(recorded: &ProcessIdentity) -> Cleanup {
             _ => return Cleanup::Unverified,
         }
     }
+    if until.has_passed() {
+        // Nothing has been touched yet, so it can be tried again.
+        return Cleanup::Unverified;
+    }
     let kill = pin.is_some();
     if let Some(leader) = &pin {
         // So that it neither exits, which would end the protection of the
@@ -351,7 +364,7 @@ pub fn kill_recorded_session(recorded: &ProcessIdentity) -> Cleanup {
             pin,
         },
     };
-    let emptied = session.wait_until_empty(SESSION_DRAIN_TIMEOUT, kill);
+    let emptied = session.wait_until_empty(until, kill);
     // If time ran out, the shell isn't left behind stopped.
     session.release();
     match emptied {
@@ -546,21 +559,26 @@ impl Shell {
             return Cleanup::Verified;
         }
         let reaped_before = state.reaped;
+        // All counted from here, so that no step adds to the whole.
+        let start = now();
+        let grace_end = Deadline(start + grace);
+        let end = Deadline(start + grace + SESSION_DRAIN_TIMEOUT);
+        // However slow looking is, killing gets a turn. Also without a grace
+        // period everybody is told first.
+        let hang_up_end = Deadline(start + grace.max(SESSION_DRAIN_TIMEOUT / 2));
         let mut session = Session {
             sid: self.sid,
             leader: Leader::Own { shell: self, state },
         };
         let emptied = if !reaped_before {
             session
-                .hang_up()
-                .and_then(|()| session.wait_until_empty(grace, false))
-                .and_then(|emptied| {
-                    Ok(emptied || session.wait_until_empty(SESSION_DRAIN_TIMEOUT, true)?)
-                })
+                .hang_up(hang_up_end)
+                .and_then(|()| session.wait_until_empty(grace_end, false))
+                .and_then(|emptied| Ok(emptied || session.wait_until_empty(end, true)?))
         } else {
             // An earlier close reaped the shell and then ran out of time. There
             // is nobody left to signal (`Session::is_pinned`), only to ask.
-            session.wait_until_empty(SESSION_DRAIN_TIMEOUT, false)
+            session.wait_until_empty(Deadline(start + SESSION_DRAIN_TIMEOUT), false)
         };
         if matches!(emptied, Ok(true)) && self.reap(state) {
             state.emptied = true;
@@ -601,11 +619,55 @@ impl Shell {
     /// Kills the session without a grace period and reaps the shell, for a
     /// terminal that nobody will close.
     fn abandon(&self) {
+        /// Beyond the close's own time. If that ran out before the shell was
+        /// killed, the shell needs a moment to die, and one that isn't reaped
+        /// here stays a zombie for as long as this process runs.
+        const REAP_TIMEOUT: Duration = Duration::from_secs(1);
         let mut state = self.lock();
         if self.close_locked(&mut state, Duration::ZERO) == Cleanup::Unverified {
             // Nothing signals this session again, so its id may be released.
             let _ = state.child.kill();
-            self.reap(&mut state);
+            let until = Deadline::after(REAP_TIMEOUT);
+            while !self.reap(&mut state) && !until.has_passed() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+use tests::now;
+
+/// When an operation must have ended. It is passed down to whatever repeats
+/// something, and asked before each repetition.
+#[derive(Debug, Clone, Copy)]
+struct Deadline(Instant);
+
+impl Deadline {
+    fn after(wait: Duration) -> Self {
+        Self(now() + wait)
+    }
+
+    fn left(self) -> Duration {
+        self.0.saturating_duration_since(now())
+    }
+
+    fn has_passed(self) -> bool {
+        self.left().is_zero()
+    }
+
+    /// An error once it has passed, to leave a scan with: half a scan says
+    /// nothing.
+    fn check(self) -> io::Result<()> {
+        if self.has_passed() {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
         }
     }
 }
@@ -701,8 +763,10 @@ impl Session<'_> {
     /// Until then the leader has the number, and is needed
     /// ([`Session::is_pinned`]), so there is no proof.
     /// [`Session::wait_until_empty`] decides when to let it go.
+    ///
+    /// An error if it isn't finished when time runs out.
     #[cfg(target_os = "linux")]
-    fn look(&mut self) -> io::Result<Look> {
+    fn look(&mut self, until: Deadline) -> io::Result<Look> {
         at_step(Step::Look);
         let ours = proc_is_ours();
         if !self.is_pinned() {
@@ -713,7 +777,7 @@ impl Session<'_> {
             });
         }
         let mut members = if ours {
-            session_members(self.sid)?
+            session_members(self.sid, until)?
         } else {
             Vec::new()
         };
@@ -752,9 +816,10 @@ impl Session<'_> {
     }
 
     /// Whoever is left, not counting a leader that only waits to be let go.
-    /// For the proof see [`look_at_all`].
+    /// For the proof see [`look_at_all`]. An error if it isn't finished when
+    /// time runs out.
     #[cfg(target_os = "macos")]
-    fn look(&mut self) -> io::Result<Look> {
+    fn look(&mut self, until: Deadline) -> io::Result<Look> {
         at_step(Step::Look);
         let pinned = self.is_pinned();
         // Asked before listing: a shell that had exited by then can't start a
@@ -778,7 +843,8 @@ impl Session<'_> {
                 (pinned.then_some(self.sid), false, true)
             }
         };
-        let mut look = look_at_all(&mut System { sid: self.sid }, except)?;
+        let sid = self.sid;
+        let mut look = look_at_all(&mut System { sid, until }, except, until)?;
         look.members.sort_by_key(|member| member.pid != self.sid);
         let first = look.members.first();
         if shell_runs && first.is_none_or(|first| first.pid != self.sid) {
@@ -794,16 +860,23 @@ impl Session<'_> {
     }
 
     /// `SIGHUP` to every member, then `SIGCONT`, without which a stopped
-    /// process wouldn't see it.
-    fn hang_up(&mut self) -> io::Result<()> {
+    /// process wouldn't see it. Whoever isn't reached in time isn't told.
+    fn hang_up(&mut self, until: Deadline) -> io::Result<()> {
         const SIGNALS: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGCONT];
-        let members = self.look()?.members;
-        if can_signal_members() {
-            for member in &members {
-                self.signal(member, &SIGNALS);
-            }
-        } else {
+        let look = self.look(until);
+        if until.has_passed() {
+            return Ok(());
+        }
+        let members = look?.members;
+        if !can_signal_members() {
             self.signal_shells_group(&SIGNALS);
+            return Ok(());
+        }
+        for member in &members {
+            if until.has_passed() {
+                break;
+            }
+            self.signal(member, &SIGNALS);
         }
         Ok(())
     }
@@ -835,11 +908,14 @@ impl Session<'_> {
         }
     }
 
-    /// Waits up to `wait` for the session to empty, and says whether it did.
-    /// With `kill`, every member found on the way gets `SIGKILL`.
+    /// Waits for the session to empty, and says whether it did. With `kill`,
+    /// every member found on the way gets `SIGKILL`.
     ///
-    /// It never says so without proof ([`Session::look`]).
-    fn wait_until_empty(&mut self, wait: Duration, kill: bool) -> io::Result<bool> {
+    /// It never says so without proof ([`Session::look`]), nor once time has
+    /// run out: whatever it was doing then, it looks at nobody and signals
+    /// nobody any more. A leader that hasn't been let go by then still pins the
+    /// session's id, so a later close can go on.
+    fn wait_until_empty(&mut self, until: Deadline, kill: bool) -> io::Result<bool> {
         const LONGEST_PAUSE: Duration = Duration::from_millis(50);
         /// On Linux the leader is let go, and the kernel asked for the proof,
         /// after this many looks in a row that saw nobody. One isn't enough: a
@@ -852,10 +928,13 @@ impl Session<'_> {
         const LOOKS_THAT_SAW_NOBODY: u32 = 5;
         #[cfg(target_os = "linux")]
         let mut unseen = 0;
-        let deadline = Instant::now() + wait;
         let mut pause = Duration::from_millis(2);
-        loop {
-            let look = self.look()?;
+        while !until.has_passed() {
+            let look = self.look(until);
+            if until.has_passed() {
+                break;
+            }
+            let look = look?;
             match look.proof {
                 Proof::Empty => return Ok(true),
                 // Nobody to wait for, and waiting won't bring a proof.
@@ -866,9 +945,12 @@ impl Session<'_> {
             if kill {
                 self.signal_shells_group(&[libc::SIGKILL]);
                 for member in &look.members {
+                    if until.has_passed() {
+                        return Ok(false);
+                    }
                     self.signal(member, &[libc::SIGKILL]);
                 }
-                self.discard_output();
+                self.discard_output(until);
             }
             #[cfg(target_os = "linux")]
             if !look.members.is_empty() {
@@ -876,28 +958,26 @@ impl Session<'_> {
             } else if self.is_pinned() {
                 unseen += 1;
                 if unseen >= LOOKS_THAT_SAW_NOBODY {
-                    if !kill {
-                        // Nobody to wait for.
+                    // Nobody to wait for, or no time left to ask the kernel
+                    // after the leader is gone.
+                    if !kill || until.has_passed() {
                         return Ok(false);
                     }
                     self.release();
                     if !self.is_pinned() {
-                        // Asked even if time has run out.
+                        // Asked at once.
                         continue;
                     }
                 }
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(false);
             }
             if look.members.is_empty() {
                 // Nobody was seen, only without proof: look again soon.
                 pause = Duration::from_millis(1);
             }
-            std::thread::sleep(pause.min(deadline - now));
+            std::thread::sleep(pause.min(until.left()));
             pause = (pause * 2).min(LONGEST_PAUSE);
         }
+        Ok(false)
     }
 
     /// On macOS a session leader's exit waits until its terminal's output has
@@ -905,13 +985,15 @@ impl Session<'_> {
     /// their grace period and are being killed, so a reader that has stopped
     /// doesn't get to hold that up.
     #[cfg(target_os = "macos")]
-    fn discard_output(&self) {
+    fn discard_output(&self, until: Deadline) {
         if let Leader::Own { shell, .. } = &self.leader {
             let mut sink = [0u8; 4096];
             // Non-blocking, so this ends when there is nothing to read. Bounded
             // because a process that can't be killed may go on writing.
             for _ in 0..256 {
-                if !matches!(shell.master.get_ref().read(&mut sink), Ok(n) if n > 0) {
+                if until.has_passed()
+                    || !matches!(shell.master.get_ref().read(&mut sink), Ok(n) if n > 0)
+                {
                     break;
                 }
             }
@@ -919,7 +1001,7 @@ impl Session<'_> {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn discard_output(&self) {}
+    fn discard_output(&self, _until: Deadline) {}
 }
 
 /// The shell when it isn't listed but hasn't finished exiting.
@@ -935,6 +1017,8 @@ fn exiting(sid: u32) -> Member {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Look,
+    /// A scan is about to look at one more process.
+    Scan,
     /// A member was found to be one and is about to be signalled.
     Checked,
     Released,
@@ -1250,15 +1334,18 @@ fn is_taken(number: u32) -> io::Result<bool> {
 /// The processes of session `sid` that can be seen, the leader first. Missing
 /// are those that `/proc` hides (`hidepid`), those that start during the look,
 /// and one in the instant in which a thread other than its first calls `exec`
-/// (the kernel then says -1 for its session).
+/// (the kernel then says -1 for its session). An error if it isn't finished
+/// when time runs out.
 #[cfg(target_os = "linux")]
-fn session_members(sid: u32) -> io::Result<Vec<Member>> {
+fn session_members(sid: u32, until: Deadline) -> io::Result<Vec<Member>> {
     let mut members = Vec::new();
     for entry in std::fs::read_dir(proc_root())? {
         let name = entry?.file_name();
         let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
             continue;
         };
+        until.check()?;
+        at_step(Step::Scan);
         if let Some((session, member)) = read_member(pid)?
             && session == i64::from(sid)
         {
@@ -1327,12 +1414,19 @@ trait Processes {
 ///   in between, the parent is outside and the child isn't in any list yet.
 ///   This function then says empty if the `fork` lasts until after the list
 ///   that it takes for proof (CR-35).
+///
+/// An error if it isn't finished when time runs out.
 #[cfg(any(target_os = "macos", test))]
-fn look_at_all(processes: &mut impl Processes, except: Option<u32>) -> io::Result<Look> {
+fn look_at_all(
+    processes: &mut impl Processes,
+    except: Option<u32>,
+    until: Deadline,
+) -> io::Result<Look> {
     /// Then the caller decides whether there is time to start again.
     const ROUNDS: usize = 64;
     let mut outside: HashMap<u32, u64> = HashMap::new();
     for _ in 0..ROUNDS {
+        until.check()?;
         let listing = processes.list()?;
         let mut all_known = listing.whole;
         let mut members = Vec::new();
@@ -1341,6 +1435,8 @@ fn look_at_all(processes: &mut impl Processes, except: Option<u32>) -> io::Resul
             if Some(pid) == except {
                 continue;
             }
+            until.check()?;
+            at_step(Step::Scan);
             if let Some(id) = outside.get(&pid)
                 && processes.id(pid)? == Some(*id)
             {
@@ -1460,12 +1556,14 @@ fn look_at_process(pid: u32, sid: u32) -> io::Result<Seen> {
 #[cfg(target_os = "macos")]
 struct System {
     sid: u32,
+    /// For making a list, which may take several attempts.
+    until: Deadline,
 }
 
 #[cfg(target_os = "macos")]
 impl Processes for System {
     fn list(&mut self) -> io::Result<Listing> {
-        all_pids()
+        all_pids(self.until)
     }
 
     fn id(&mut self, pid: u32) -> io::Result<Option<u64>> {
@@ -1485,8 +1583,8 @@ impl Processes for System {
 /// chooses the list's size just before, and the newest come first: if many
 /// start in between, the oldest are cut off. launchd is the oldest of all.
 #[cfg(target_os = "macos")]
-fn all_pids() -> io::Result<Listing> {
-    let pids: Vec<u32> = macos_pids()?
+fn all_pids(until: Deadline) -> io::Result<Listing> {
+    let pids: Vec<u32> = macos_pids(until)?
         .into_iter()
         // 0 is the kernel, and `getsid(0)` would be about this process.
         .filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0))
@@ -1496,12 +1594,13 @@ fn all_pids() -> io::Result<Listing> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_pids() -> io::Result<Vec<libc::pid_t>> {
+fn macos_pids(until: Deadline) -> io::Result<Vec<libc::pid_t>> {
     // SAFETY: without a buffer, `proc_listallpids` only returns how many
     // processes there are.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     let mut capacity = usize::try_from(count).unwrap_or(0) + 256;
     loop {
+        until.check()?;
         let mut pids: Vec<libc::pid_t> = vec![0; capacity];
         let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice()))
             .map_err(|_| io::Error::other("too many processes to list"))?;
@@ -1778,15 +1877,18 @@ impl DescriptorList {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     #[cfg(target_os = "linux")]
     use std::path::Path;
+    use std::rc::Rc;
 
     use super::*;
 
     type Hook = Box<dyn FnMut(Step)>;
 
     thread_local! {
+        /// How far this thread's clock is ahead of the real one.
+        static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         #[cfg(target_os = "linux")]
         static FAKE_PROC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -1803,6 +1905,53 @@ mod tests {
     #[cfg(target_os = "linux")]
     pub(super) fn fake_proc() -> Option<PathBuf> {
         FAKE_PROC.with_borrow(Clone::clone)
+    }
+
+    pub(super) fn now() -> Instant {
+        Instant::now() + AHEAD.get()
+    }
+
+    /// A deadline that no test reaches.
+    fn later() -> Deadline {
+        Deadline::after(Duration::from_secs(600))
+    }
+
+    /// Uses up all the time there is at the first step for which `at` says so,
+    /// given the steps up to it. Ends with this value.
+    struct TimeRunsOut {
+        /// The steps that were taken after that.
+        after: Rc<RefCell<Vec<Step>>>,
+    }
+
+    impl TimeRunsOut {
+        fn when(at: impl Fn(&[Step]) -> bool + 'static) -> Self {
+            let after = Rc::new(RefCell::new(Vec::new()));
+            let (late, mut steps) = (Rc::clone(&after), Vec::new());
+            HOOK.set(Some(Box::new(move |step| {
+                if !AHEAD.get().is_zero() {
+                    late.borrow_mut().push(step);
+                    return;
+                }
+                steps.push(step);
+                if at(&steps) {
+                    AHEAD.set(Duration::from_secs(3600));
+                }
+            })));
+            Self { after }
+        }
+
+        /// Puts the clock right, and returns the steps that were taken after
+        /// time ran out, or `None` if it never did.
+        fn end(self) -> Option<Vec<Step>> {
+            (!AHEAD.get().is_zero()).then(|| self.after.take())
+        }
+    }
+
+    impl Drop for TimeRunsOut {
+        fn drop(&mut self) {
+            HOOK.set(None);
+            AHEAD.set(Duration::ZERO);
+        }
     }
 
     /// With the integration test that looks at another process, this shows
@@ -1850,11 +1999,13 @@ mod tests {
     /// leader.
     fn members_of(sid: u32) -> Vec<Member> {
         #[cfg(target_os = "linux")]
-        let members = session_members(sid).expect("members");
+        let members = session_members(sid, later()).expect("members");
         #[cfg(target_os = "macos")]
-        let members = look_at_all(&mut System { sid }, None)
-            .expect("look")
-            .members;
+        let members = {
+            let until = later();
+            let look = look_at_all(&mut System { sid, until }, None, until);
+            look.expect("look").members
+        };
         members
     }
 
@@ -1919,9 +2070,9 @@ mod tests {
                 pin: None,
             },
         };
-        let look = session(leader.start_time).look().unwrap();
-        assert!(look.proof != Proof::Empty);
-        assert!(session(leader.start_time + 1).look().unwrap().proof == Proof::Empty);
+        let proof = |start_time| session(start_time).look(later()).unwrap().proof;
+        assert!(proof(leader.start_time) != Proof::Empty);
+        assert!(proof(leader.start_time + 1) == Proof::Empty);
     }
 
     /// Lists and answers that are given beforehand. The last list repeats.
@@ -1966,7 +2117,7 @@ mod tests {
             rounds: 0,
             looked_at: Vec::new(),
         };
-        let look = look_at_all(&mut script, except).expect("look");
+        let look = look_at_all(&mut script, except, later()).expect("look");
         (look, script.looked_at, script.rounds)
     }
 
@@ -2017,6 +2168,57 @@ mod tests {
             });
         assert!(look.proof == Proof::Empty);
         assert_eq!((looked_at, rounds), (vec![1, 60, 61, 62], 3));
+    }
+
+    /// Every list takes 40 ms and has a process that the last one didn't have,
+    /// so no list is ever a proof.
+    struct Churn {
+        lists: u32,
+    }
+
+    impl Processes for Churn {
+        fn list(&mut self) -> io::Result<Listing> {
+            self.lists += 1;
+            AHEAD.set(AHEAD.get() + Duration::from_millis(40));
+            Ok(Listing {
+                pids: vec![1, 100 + self.lists],
+                whole: true,
+            })
+        }
+
+        fn id(&mut self, pid: u32) -> io::Result<Option<u64>> {
+            Ok(Some(u64::from(pid)))
+        }
+
+        fn look_at(&mut self, pid: u32) -> io::Result<Seen> {
+            Ok(outside(pid))
+        }
+    }
+
+    /// Review round 2. The rounds of one look end when time runs out, and so
+    /// does a round under way.
+    #[test]
+    fn a_look_at_all_ends_when_time_runs_out() {
+        let mut churn = Churn { lists: 0 };
+        let until = Deadline::after(Duration::from_secs(2));
+        let look = look_at_all(&mut churn, None, until);
+        AHEAD.set(Duration::ZERO);
+        let err = look.expect_err("no proof");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!((1..=50).contains(&churn.lists), "{} lists", churn.lists);
+
+        // During the second list, which would be the proof.
+        let mut script = Script {
+            lists: &[&[1, 60, 61]],
+            seen: outside,
+            rounds: 0,
+            looked_at: Vec::new(),
+        };
+        let time = TimeRunsOut::when(|steps| steps.len() == 5);
+        let look = look_at_all(&mut script, None, later());
+        assert_eq!(time.end(), Some(vec![]));
+        assert_eq!(look.expect_err("cut short").kind(), io::ErrorKind::TimedOut);
+        assert_eq!(script.rounds, 2);
     }
 
     /// One thing that can happen in [`World`].
@@ -2139,7 +2341,7 @@ mod tests {
                     schedule: &mut schedule,
                     step: 0,
                 };
-                let look = look_at_all(&mut world, None).expect("look");
+                let look = look_at_all(&mut world, None, later()).expect("look");
                 looks += 1;
                 assert_ne!(look.proof, Proof::Empty, "{unborn:?} {schedule:?}");
                 // The next schedule, as an odometer.
@@ -2308,17 +2510,42 @@ mod tests {
     /// that it left behind.
     #[cfg(target_os = "linux")]
     fn exited_shell(script: &str) -> (Arc<Shell>, Member) {
+        let (shell, members) = exited_shell_with_any(script);
+        assert_eq!(members.len(), 1, "{script}");
+        (shell, members[0])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exited_shell_with_any(script: &str) -> (Arc<Shell>, Vec<Member>) {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         let shell = own_session(command);
+        wait_for(|| shell.exit().expect("exit").is_some());
+        let members = look_at(&shell).members;
+        (Arc::new(shell), members)
+    }
+
+    /// A running shell with one job in a group of its own, and what the store
+    /// would have recorded about the shell.
+    #[cfg(target_os = "linux")]
+    fn shell_with_a_job() -> (Arc<Shell>, Member, ProcessIdentity) {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "set -m; sleep 600 & wait"]);
+        let shell = Arc::new(own_session(command));
+        wait_for(|| members_of(shell.sid).len() == 2);
+        let recorded = identify(shell.sid).expect("identify").expect("running");
+        let job = members_of(shell.sid)[1];
+        (shell, job, recorded)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[track_caller]
+    fn wait_for(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
-        while shell.exit().expect("exit").is_none() {
-            assert!(Instant::now() < deadline, "the shell goes on");
+        while !condition() {
+            assert!(Instant::now() < deadline, "it never happened");
             std::thread::sleep(Duration::from_millis(1));
         }
-        let members = look_at(&shell).members;
-        assert_eq!(members.len(), 1, "{script}");
-        (Arc::new(shell), members[0])
     }
 
     #[cfg(target_os = "linux")]
@@ -2396,20 +2623,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn recovery_signals_nobody_once_the_leader_is_gone() {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "set -m; sleep 600 & wait"]);
-        let shell = Arc::new(own_session(command));
+        let (shell, job, recorded) = shell_with_a_job();
         let sid = shell.sid;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let job = loop {
-            let members = session_members(sid).expect("members");
-            if let [_, job] = members[..] {
-                break job;
-            }
-            assert!(Instant::now() < deadline, "no job");
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        let recorded = identify(sid).expect("identify").expect("running");
         let ended = Arc::clone(&shell);
         HOOK.set(Some(Box::new(move |step| {
             let mut state = ended.lock();
@@ -2429,6 +2644,123 @@ mod tests {
         assert!(untouched, "signalled by a number that nothing pinned");
         assert_eq!(cleanup, Cleanup::Unverified);
         assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count(steps: &[Step], step: Step) -> usize {
+        steps.iter().filter(|it| **it == step).count()
+    }
+
+    /// Review round 2. Time runs out during the scan for the hang-up (the
+    /// first look) or for the kill (the second). Nobody is looked at or
+    /// signalled after that, in a close and when a terminal is dropped.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_close_ends_when_time_runs_out_during_a_scan() {
+        for (abandon, look) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            let (shell, job) = exited_shell("trap '' HUP; set -m; sleep 600 &");
+            let time = TimeRunsOut::when(move |steps| {
+                steps.last() == Some(&Step::Scan) && count(steps, Step::Look) == look
+            });
+            let cleanup = if abandon {
+                shell.abandon();
+                None
+            } else {
+                Some(shell.close(Duration::ZERO))
+            };
+            let reaped = shell.lock().reaped;
+            let untouched = is_alive(&job);
+            let after = time.end();
+            if abandon {
+                // Nobody does it any more.
+                signal_member(shell.sid, &job, &[libc::SIGKILL], || true);
+            }
+            let next_close = shell.close(Duration::ZERO);
+
+            assert_eq!(after, Some(vec![]), "abandon {abandon}, look {look}");
+            assert!(untouched, "abandon {abandon}, look {look}");
+            assert_eq!(cleanup, (!abandon).then_some(Cleanup::Unverified));
+            // A close leaves the shell unreaped, so that the next one can still
+            // kill. An abandoned one is closed by nobody.
+            assert_eq!(reaped, abandon);
+            assert_eq!(next_close, Cleanup::Verified);
+        }
+    }
+
+    /// A terminal is dropped and time runs out while its shell still runs. The
+    /// shell is killed and also reaped: nobody else would do that.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dropped_shell_is_reaped_when_time_runs_out() {
+        let (shell, job, _) = shell_with_a_job();
+        let time = TimeRunsOut::when(|steps| steps.last() == Some(&Step::Scan));
+        shell.abandon();
+        let after = time.end();
+        let reaped = shell.lock().reaped;
+        signal_member(shell.sid, &job, &[libc::SIGKILL], || true);
+
+        assert_eq!(after, Some(vec![]));
+        assert!(reaped, "left as a zombie");
+        assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
+    }
+
+    /// Time runs out between two members: the second one isn't signalled.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_close_ends_when_time_runs_out_between_two_signals() {
+        for look in [1, 2] {
+            let script = "trap '' HUP; set -m; sleep 600 & sleep 600 &";
+            let (shell, jobs) = exited_shell_with_any(script);
+            assert_eq!(jobs.len(), 2);
+            let time = TimeRunsOut::when(move |steps| {
+                steps.last() == Some(&Step::Checked) && count(steps, Step::Look) == look
+            });
+            let cleanup = shell.close(Duration::ZERO);
+            let after = time.end();
+            let last_untouched = is_alive(&jobs[1]);
+            let next_close = shell.close(Duration::ZERO);
+
+            assert_eq!(after, Some(vec![]), "look {look}");
+            assert!(last_untouched, "look {look}");
+            assert_eq!(cleanup, Cleanup::Unverified);
+            assert_eq!(next_close, Cleanup::Verified);
+        }
+    }
+
+    /// Time runs out when the shell has just been reaped, before the kernel is
+    /// asked. That isn't a proof, although the session is empty.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn time_running_out_is_never_verified() {
+        let (shell, members) = exited_shell_with_any("true");
+        assert_eq!(members, []);
+        let time = TimeRunsOut::when(|steps| steps.last() == Some(&Step::Released));
+        let cleanup = shell.close(Duration::ZERO);
+        assert_eq!(time.end(), Some(vec![]));
+        assert_eq!(cleanup, Cleanup::Unverified);
+        assert!(shell.lock().reaped);
+        assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
+    }
+
+    /// Recovery: time runs out during the first scan. The shell, which was
+    /// stopped for it, is let go, and nobody is signalled after that.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recovery_lets_the_shell_go_when_time_runs_out() {
+        let (shell, job, recorded) = shell_with_a_job();
+        let time = TimeRunsOut::when(|steps| steps.last() == Some(&Step::Scan));
+        let cleanup = kill_recorded_session(&recorded);
+        let after = time.end();
+        let untouched = is_alive(&job);
+        wait_for(|| shell.exit().expect("exit").is_some());
+        let exit = shell.exit().expect("exit");
+        let next_close = shell.close(Duration::ZERO);
+
+        assert_eq!(after, Some(vec![Step::Released]));
+        assert_eq!(cleanup, Cleanup::Unverified);
+        assert!(untouched);
+        assert_eq!(exit.and_then(|exit| exit.signal), Some(libc::SIGKILL));
+        assert_eq!(next_close, Cleanup::Verified);
     }
 
     /// Finding 2. `/proc` belongs to another pid namespace, where a process of
@@ -2505,7 +2837,7 @@ mod tests {
                 state: &mut state,
             },
         };
-        session.look().expect("look")
+        session.look(later()).expect("look")
     }
 
     /// This test program, running only the helper `name` with `variable` set.
@@ -2536,7 +2868,7 @@ mod tests {
             assert_eq!(look_at(&shell).members.len(), 1, "{script}");
             // Reaped although a member is left, as if it hadn't been seen.
             assert!(shell.reap(&mut shell.lock()));
-            let members = session_members(shell.sid).expect("members");
+            let members = members_of(shell.sid);
             assert_eq!(members.len(), 1, "{script}");
             assert!(is_taken(shell.sid).expect("ask"), "{script}");
             assert_eq!(look_at(&shell).proof, Proof::None, "{script}");
@@ -2562,7 +2894,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(shell.close(Duration::ZERO), Cleanup::Unverified);
-        let members = session_members(shell.sid).expect("members");
+        let members = members_of(shell.sid);
         assert!(matches!(members[..], [Member { dead: false, .. }]));
         signal_member(shell.sid, &members[0], &[libc::SIGKILL], || true);
         assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
@@ -2598,7 +2930,7 @@ mod tests {
                     pin: None,
                 },
             };
-            session.look().expect("look")
+            session.look(later()).expect("look")
         };
         let (mut without_session, mut proofs) = (0, 0);
         let end = Instant::now() + Duration::from_millis(1500);
