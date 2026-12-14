@@ -551,8 +551,8 @@ fn i2_an_eval_search_through_a_link_to_the_ssh_folder_is_read() {
 /// inside the project), listing the linked `~/.ssh`, an ordinary file
 /// through `$PWD`, and a folder inside the project. None is a hard deny;
 /// each stays Ask in Home (Unread), and D-223 (rev 4 §2, "An Unread line
-/// always asks") makes it a non-rememberable Ask under FullAccess (Allow
-/// before).
+/// always asks") made it a non-rememberable Ask under FullAccess, until D-P003
+/// let it run there.
 #[test]
 fn i2_controls_stay_unblocked() {
     let (t, p) = link_world();
@@ -905,8 +905,8 @@ fn r2_f4_a_redirect_ends_a_key_name() {
 /// `$PWD` to ordinary files and folders in the project; `rm -rf` of a link
 /// itself through a glob (`l*nk` removes the link, not its target). No hard
 /// deny in Home and under an Any rule; under FullAccess `rg` (read in full)
-/// is Allow and the Unread lines are a non-rememberable Ask (D-223, rev 4
-/// §2, "An Unread line always asks"; Allow before).
+/// is Allow and so are the Unread lines, by D-P003 (a non-rememberable Ask by
+/// D-223 before; Allow before).
 #[test]
 fn r2_controls_stay_unblocked() {
     let (t, p) = dev_link_world();
@@ -1404,7 +1404,8 @@ fn r4_f2_mixed_quote_continuations_ask() {
 
 /// Review round 3, findings 3 (inner `link/..`) and 4 (a `grep` flag after
 /// an operand that would drop a hit), re-run under D-223: never Allow and
-/// never a rememberable Ask, in every setting. The kernel follows `link`
+/// never a rememberable Ask, in every setting but FullAccess, which runs them
+/// (D-P003). The kernel follows `link`
 /// before the `..`, and POSIX `grep` reads `-r`/`--include` after an
 /// operand as a file, so a HardDeny would be exact here; these lines are
 /// outside the model (`$PWD`, `eval`, `$(…)`, a flag after an operand), so

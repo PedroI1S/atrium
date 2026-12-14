@@ -823,8 +823,8 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
         read_in_full(&full, &any, line);
         not_deny(&home, line);
     }
-    // D-223: an attached pattern-file value is Unread, so it asks under
-    // FullAccess (Allow before); still no deny
+    // D-223: an attached pattern-file value is Unread, so it asks, except
+    // under FullAccess (D-P003); still no deny
     dp003_runs(&full, &any, "grep -f'.npmr?' README.md");
     not_deny(&home, "grep -f'.npmr?' README.md");
     for line in cd_lines {
@@ -920,7 +920,7 @@ fn round11_collating_equivalence_and_character_classes_are_not_translated() {
         "cat .npmr[c[']'[==]",
         "cat .npmr[c[']'[:a:]]",
     ] {
-        // D-223: Unread, so they ask under FullAccess (Allow before)
+        // D-223: Unread, so they ask, except under FullAccess (D-P003)
         dp003_runs(&full, &any, line);
         not_deny(&home, line);
     }

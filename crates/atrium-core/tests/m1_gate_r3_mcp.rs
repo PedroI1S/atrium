@@ -169,7 +169,8 @@ impl World {
     /// `want` under the finding's three settings: FullAccess, Home with an
     /// unscoped Any Allow rule for MCP, and Home with an Allow rule on the
     /// MCP tool itself. With `with_home`, also under Home with no rules (a
-    /// hard deny or an Unread holds in every setting).
+    /// hard deny holds in every setting, an Unread in every one but
+    /// FullAccess, D-P003).
     fn every(
         &self,
         cwd: &Path,
@@ -367,8 +368,8 @@ fn f4_file_uris_in_mcp_arguments_are_paths() {
 
 /// Finding 4's fix, last part: a `file:` URI whose path Atrium can't
 /// decode (a malformed escape, `%00`, bytes that aren't UTF-8) is
-/// `Unread(UnresolvablePath)`: a non-rememberable Ask in every setting
-/// (D-225), as for Fetch. Its raw spelling is still checked, so a
+/// `Unread(UnresolvablePath)`: a non-rememberable Ask in every setting but
+/// FullAccess (D-225, D-P003), as for Fetch. Its raw spelling is still checked, so a
 /// protected path stays a hard deny. Fails on `294eb04` (Allow).
 #[test]
 fn f4_undecodable_file_uris_are_unread() {
@@ -595,7 +596,8 @@ fn f4_many_file_uris_are_capped() {
 /// scheme other than `file:`, `http`, `https`, `ws` or `wss`, followed by
 /// `/`, is Unread: a server may map it to a local file (`vscode-file:`,
 /// `vscode-resource:`, custom schemes), and Atrium can't tell which. It is
-/// a non-rememberable Ask in every setting, whatever case the scheme is in
+/// a non-rememberable Ask in every setting but FullAccess (D-P003), whatever
+/// case the scheme is in
 /// and wherever a URL parser would still read it as the head. Fails on
 /// `558e916` (Allow).
 #[test]

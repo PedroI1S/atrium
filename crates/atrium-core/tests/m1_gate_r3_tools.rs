@@ -7,7 +7,8 @@
 //! Every expected verdict is the one the review gives for the case, in each
 //! setting it names (Home with no rules, the named prefix rules, an Any rule,
 //! FullAccess). `AskOrHard` is a non-rememberable Ask (D-223, D-225, D-233)
-//! or a HardDeny, never Allow. Nothing is executed, and the real home folder
+//! or a HardDeny; FullAccess runs an Unread one (D-P003), except a whole-tree
+//! read of home (D-P007). Nothing is executed, and the real home folder
 //! is never touched.
 
 #![cfg(unix)]
@@ -41,6 +42,9 @@ enum Want {
     /// A non-rememberable Ask that is not an Exhausted one (D-218, D-223,
     /// D-225, D-233), or a HardDeny: never Allow.
     AskOrHard,
+    /// An `AskOrHard` that holds under FullAccess too: a whole-tree read of
+    /// home, an ancestor of home or `~/.config` (D-P007).
+    AskWholeHome,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
@@ -48,12 +52,12 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::Hard(id), GateDecision::Deny { reason }) => {
             reason.starts_with(&format!("Always blocked ({id})"))
         }
-        (Want::HardAny | Want::AskOrHard, GateDecision::Deny { reason }) => {
+        (Want::HardAny | Want::AskOrHard | Want::AskWholeHome, GateDecision::Deny { reason }) => {
             reason.starts_with("Always blocked")
         }
         (Want::Allow, GateDecision::Allow) => true,
         (Want::AskRemember, GateDecision::Ask { ticket }) => ticket.rememberable,
-        (Want::AskOrHard, GateDecision::Ask { ticket }) => {
+        (Want::AskOrHard | Want::AskWholeHome, GateDecision::Ask { ticket }) => {
             !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
         }
         _ => false,
@@ -250,14 +254,20 @@ impl World {
 
     /// The verdict of `line` under `s`; the FullAccess column is read through
     /// [`full_access_column`] (D-P003).
-    fn verdict(&self, cwd: &Path, s: &Setting, line: &str) -> Result<GateDecision, String> {
+    fn verdict(
+        &self,
+        cwd: &Path,
+        s: &Setting,
+        line: &str,
+        want: Want,
+    ) -> Result<GateDecision, String> {
         let c = cmd_check(line);
         let d = block_on(self.gate(cwd, s).check(&c));
         if s.preset != Preset::FullAccess || !s.rules.is_empty() {
             return Ok(d);
         }
         let any = block_on(self.gate(cwd, &home_any()).check(&c));
-        full_access_column(d, any, false)
+        full_access_column(d, any, want == Want::AskWholeHome)
     }
 
     /// Checks `line` at `cwd` in every setting of `settings`.
@@ -265,7 +275,7 @@ impl World {
         for s in settings {
             let at = cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display();
             let label = format!("{line:?} at {at} [{}]", s.label);
-            match self.verdict(cwd, s, line) {
+            match self.verdict(cwd, s, line, want) {
                 Ok(d) if matches(&d, want) => {}
                 Ok(d) => self
                     .report
@@ -291,8 +301,8 @@ impl World {
 // ---------------------------------------------------------------------------
 
 /// Finding 1: the files a patch names come from data, not argv
-/// (`DerivedDestinations`, D-233): a non-rememberable Ask under Any,
-/// FullAccess and a prefix rule on the tool, from the project and from
+/// (`DerivedDestinations`, D-233): a non-rememberable Ask under Any and a
+/// prefix rule on the tool (FullAccess runs it, D-P003), from the project and from
 /// home, the patch read from a file or from stdin.
 #[test]
 fn f1_patch_and_git_apply_are_derived_destinations() {
@@ -559,8 +569,16 @@ fn f3_git_grep_of_home_never_allows() {
     let mut w = World::new();
     let home_dir = w.home().to_path_buf();
     let settings = all_settings(&["git", "grep"]);
-    w.cmd(&settings, "git grep --no-index PRIVATE ~", Want::AskOrHard);
-    w.cmd(&settings, "git grep --no-index PRIVATE ..", Want::AskOrHard);
+    w.cmd(
+        &settings,
+        "git grep --no-index PRIVATE ~",
+        Want::AskWholeHome,
+    );
+    w.cmd(
+        &settings,
+        "git grep --no-index PRIVATE ..",
+        Want::AskWholeHome,
+    );
     for line in [
         "git grep --no-index PRIVATE",
         "git grep --no-index PRIVATE .",
@@ -568,7 +586,7 @@ fn f3_git_grep_of_home_never_allows() {
         "git grep PRIVATE",
         "git grep --untracked PRIVATE",
     ] {
-        w.at(&home_dir, &settings, line, Want::AskOrHard);
+        w.at(&home_dir, &settings, line, Want::AskWholeHome);
     }
     w.finish();
 }
@@ -624,7 +642,8 @@ fn f3_git_grep_unlisted_options_ask() {
 // ---------------------------------------------------------------------------
 
 /// Finding 5: `--ext-diff` and `--textconv` run configured programs on
-/// `log` and `show` as on `diff`: a non-rememberable Ask in every setting,
+/// `log` and `show` as on `diff`: a non-rememberable Ask in every setting but
+/// FullAccess (D-P003),
 /// Home with no rules included.
 #[test]
 fn f5_git_log_and_show_drivers_never_allow() {
@@ -746,8 +765,8 @@ fn f7_push_recurse_submodules_keeps_force_push_protected() {
 // ---------------------------------------------------------------------------
 
 /// D-233: a `git` subcommand without a row is Unread, and so is an option
-/// not on a subcommand's list: a non-rememberable Ask under Any, FullAccess
-/// and a prefix rule.
+/// not on a subcommand's list: a non-rememberable Ask under Any and a prefix
+/// rule, and only FullAccess runs it (D-P003).
 #[test]
 fn d233_unlisted_git_subcommands_and_options_ask() {
     let mut w = World::new();
@@ -922,7 +941,7 @@ fn r2_f1_git_grep_pattern_after_double_dash() {
         "git grep --untracked -- PRIVATE",
         "git grep -n --no-index -- PRIVATE",
     ] {
-        w.at(&home_dir, &settings, line, Want::AskOrHard);
+        w.at(&home_dir, &settings, line, Want::AskWholeHome);
     }
     std::fs::create_dir_all(w.proj.join("hl")).unwrap();
     std::fs::hard_link(w.home().join(".ssh/id_rsa"), w.proj.join("hl/key")).unwrap();

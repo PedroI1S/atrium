@@ -172,7 +172,8 @@ fn decide_clear(
     // subject with an Unread part is at least a non-rememberable Ask in
     // every setting but FullAccess, unscoped Any included (`remember_matcher`
     // offers nothing on an Unread outcome). Under FullAccess the preset, not
-    // a rule, lets it run (D-P003). The one Unread part that doesn't
+    // a rule, lets it run (D-P003), unless the call reads all of home, which
+    // asks there too (D-P007). The one Unread part that doesn't
     // count is a command line's Unread (program) that a prefix or exact rule
     // naming that program covers (§7, D-224). One place for every subject:
     // `evaluate_command`, `evaluate_paths`, `evaluate_fetch`, `evaluate_mcp`.
@@ -183,7 +184,13 @@ fn decide_clear(
         PartOutcome::Unread(_) => true,
         _ => false,
     }) {
-        return if preset == Preset::FullAccess {
+        let whole_home = outcome.parts.iter().any(|p| {
+            matches!(
+                p.outcome,
+                PartOutcome::Unread(UnreadReason::WholeTreeOfHome { .. })
+            )
+        });
+        return if preset == Preset::FullAccess && !whole_home {
             PolicyVerdict::Allow { rule: None }
         } else {
             PolicyVerdict::Ask
@@ -2120,7 +2127,9 @@ fn resolve_kv_hard_deny_aliases<'a>(
     // most an eighth of what is left), so they never starve a check that
     // can find a HardDeny: every exact value above is read already, and
     // `dev`'s checks run on what is left. A hit they find stands (§8); once
-    // their budget is spent, the word they were reading is a doubt.
+    // their budget is spent, the word they were reading is Exhausted: the
+    // line controls how much they cost, so it asks under FullAccess too
+    // (§1 step 5, D-P003).
     // The call's budget is charged what the pass spent, after it (M1-59
     // round 3): never more than the cap, which is at most an eighth of what
     // is left, so the charge always fits.
@@ -2138,7 +2147,7 @@ fn resolve_kv_hard_deny_aliases<'a>(
     // charged cache for the pass): a repeat is not resolved again (M1 gate
     // round 2, finding 2).
     let mut seen_attached: AttachedSeen<'a> = std::collections::HashMap::new();
-    let mut unfinished: Option<(UnitIndex, usize, &'a [u8])> = None;
+    let mut unfinished: Option<(UnitIndex, usize, ExhaustReason)> = None;
     for &(idx, argv_index, spelled) in &speculative {
         let (idx, argv_index) = (idx as usize, argv_index as usize);
         let spelled = spellings.get(spelled as usize).copied();
@@ -2173,26 +2182,26 @@ fn resolve_kv_hard_deny_aliases<'a>(
             },
             &mut spec_budget,
         );
-        if done.is_err() {
-            unfinished = Some((u.index, argv_index, src.bytes()));
+        if let Err(e) = done {
+            unfinished = Some((u.index, argv_index, e.reason));
+            break;
+        }
+        // The pass's filesystem caps are small, and the line's own words
+        // spend them: the same padding, so not the Unread of a walk's cap.
+        if spec_caps.word_work_spent() {
+            unfinished = Some((u.index, argv_index, ExhaustReason::ComputeBudget));
             break;
         }
     }
     budget.charge(units_cap - spec_budget.remaining_units())?;
     budget.charge_alloc(alloc_cap - spec_budget.remaining_alloc_bytes())?;
-    if let Some((unit, argv_index, word)) = unfinished {
-        // the word's readings not made are a doubt (§2), on the call's
-        // budget: a path that could not be resolved
-        let shown = &word[..word.len().min(256)];
-        budget.charge(shown.len() as u64 + 1)?;
-        budget.charge_alloc(shown.len())?;
+    if let Some((unit, argv_index, reason)) = unfinished {
+        // the readings not made, on the call's budget
         push_charged(
             outcomes,
             PartResult {
                 part: PartId::Operand { unit, argv_index },
-                outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath {
-                    path: shown.to_vec(),
-                }),
+                outcome: PartOutcome::Exhausted(reason),
             },
             budget,
         )?;
@@ -2202,10 +2211,11 @@ fn resolve_kv_hard_deny_aliases<'a>(
 
 /// The speculative readings' budget and filesystem caps (entries read,
 /// directory opens, stats, link reads, canonicalizations), at most: M1-59
-/// round 2, finding 6.
-const SPECULATIVE_UNITS: u64 = crate::policy::limits::COMPUTE_BUDGET_UNITS / 16;
-const SPECULATIVE_ALLOC: usize = crate::policy::limits::COMPUTE_BUDGET_ALLOC_BYTES / 16;
-const SPECULATIVE_FS: (usize, usize, usize, usize, usize) = (1_024, 64, 1_024, 128, 256);
+/// round 2, finding 6. Running out asks in every setting, so an ordinary
+/// `gcc` line with 26 options has to fit (about 620 KB and 1,300 stats).
+const SPECULATIVE_UNITS: u64 = crate::policy::limits::COMPUTE_BUDGET_UNITS / 8;
+const SPECULATIVE_ALLOC: usize = crate::policy::limits::COMPUTE_BUDGET_ALLOC_BYTES / 8;
+const SPECULATIVE_FS: (usize, usize, usize, usize, usize) = (1_024, 256, 4_096, 512, 1_024);
 
 /// A word read speculatively: its unit (by position), argv index, and the
 /// spelling when it is one of P2's glob matches (with the cwd it was
@@ -3291,7 +3301,8 @@ fn evaluate_fetch(
     };
     if let Some(file_url) = &mut file_url {
         // a path a fetcher would read that Atrium can't decode is Unread
-        // (D-225: it asks in every setting); its raw spelling is still
+        // (D-225: it asks in every setting but FullAccess (D-P003)); its raw
+        // spelling is still
         // checked below
         if let Some(raw) = file_url.undecodable.take() {
             outcome.parts.push(PartResult {
@@ -3528,8 +3539,9 @@ const MCP_COMPONENT_CHARS: usize = 255;
 const MCP_PATH_MAX: usize = 4096;
 /// Most distinct values tier 1 (path-shaped values outside `883f5da`'s
 /// set) resolves. Each costs about one `lstat` per level of the folder up
-/// to its first missing component; past the cap the call has an Unread
-/// part, so it asks (D-226).
+/// to its first missing component; past the cap the call has an Unread part,
+/// so it asks (D-226), except under FullAccess (D-P003), except under
+/// FullAccess (D-P003).
 const MCP_SHAPED_MAX: usize = 512;
 /// Most distinct bare names (tier 2) an MCP call's input has resolved at
 /// the session's folder (M1-60 round 3, finding 1). Each costs about one
@@ -3786,8 +3798,8 @@ fn shift_subject_path(part: &mut PartId, first: usize) {
 /// Most paths tier 0b ([`mcp_derived_paths`]) resolves: the paths `file:`
 /// URIs name and the home folder forms expanded. Each costs about one
 /// `lstat` per level of the folder up to its first missing component, as
-/// a tier 1 value does; past the cap the call has an Unread part, so it
-/// asks (D-225).
+/// a tier 1 value does; past the cap the call has an Unread part, so it asks
+/// (D-225), except under FullAccess (D-P003).
 const MCP_DERIVED_MAX: usize = 512;
 /// Linear passes over one tier 0b value, at most: the NUL scan,
 /// [`mcp_unopenable`]'s six, the [`home_var`] head check and
@@ -4198,7 +4210,7 @@ fn mcp_derived_paths<'s>(
     }
     if let Some(raw) = unread {
         // a path a server would open that Atrium can't read is Unread
-        // (D-225: it asks in every setting)
+        // (D-225: it asks in every setting but FullAccess (D-P003))
         parts.push(PartResult {
             part: PartId::WholeCall,
             outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath { path: raw }),
@@ -4249,8 +4261,9 @@ fn evaluate_mcp(
         //   M1 gate round 2, finding 4), at most `MCP_SHAPED_MAX`;
         // - tier 2: bare names (M1-60 round 2, finding 2), at most
         //   `MCP_BARE_NAMES_MAX`.
-        // Past a later tier's cap the call has an Unread part, and if the
-        // budget runs out there it is Exhausted: either way it asks.
+        // Past a later tier's cap the call has an Unread part, which asks
+        // except under FullAccess (D-P003); if the budget runs out there it is
+        // Exhausted, which always asks.
         let mut tier0: Vec<String> = Vec::new();
         let mut alloc_err = None;
         for &s in &strings {

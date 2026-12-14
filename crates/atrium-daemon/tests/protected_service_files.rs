@@ -1555,7 +1555,8 @@ async fn prefixes_through_dangling_links_match_writes_resolved_later() {
 
 /// A manager runtime folder present: the fake `systemctl` is asked with the
 /// chosen endpoint and its answer protects a manager-only folder; when it
-/// fails, every non-Read target is a non-rememberable Ask. Absent, there is
+/// fails, every non-Read target is a non-rememberable Ask, except under
+/// FullAccess (D-P005). Absent, there is
 /// no manager and no gap (round 4, finding 1).
 #[cfg(target_os = "linux")]
 #[tokio::test]

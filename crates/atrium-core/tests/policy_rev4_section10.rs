@@ -283,7 +283,7 @@ fn section10_row05_max_wrap_reached_unread_and_best_effort() {
 
     // 13 `command` wrappers around `sudo id` (§10 row 5 exact example):
     // In every setting: never Allow (Ask(Unread) or best-effort HardDeny;
-    // D-223: under Any & FullAccess too, Allow* before).
+    // D-223: under Any too, Allow* before; under FullAccess the best-effort hit denies).
     let sudo_wrapped = format!("{}sudo id", "command ".repeat(13));
     let c_sudo = cmd_check(&sudo_wrapped);
     for (label, preset, rules) in [
@@ -326,7 +326,9 @@ fn section10_row05_max_wrap_reached_unread_and_best_effort() {
                 assert!(!ticket.rememberable);
             }
             GateDecision::Allow => {
-                panic!("row 5 [{label}]: D-223, must never Allow `command` x13 `sudo id`");
+                panic!(
+                    "row 5 [{label}]: the best-effort hit must never Allow `command` x13 `sudo id`"
+                );
             }
         }
     }

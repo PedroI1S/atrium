@@ -5325,8 +5325,8 @@ fn write_derived_destinations(out: &mut String) {
     out.push_str("\n## 8. `DerivedDestinations` (D-233; M1 gate round 3, findings 1, 2 and 6)\n\n");
     out.push_str(
         "A command that writes files whose names come from data (a patch, a URL, an archive) \
-         is `Unread(DerivedDestinations)`: a non-rememberable Ask in every setting. HardDeny \
-         checks on its explicit operands and values still run.\n\n",
+         is `Unread(DerivedDestinations)`: a non-rememberable Ask in every setting but \
+         FullAccess (D-223, D-P003). HardDeny checks on its explicit operands and values still run.\n\n",
     );
     out.push_str("| Command | When |\n");
     out.push_str("|---|---|\n");

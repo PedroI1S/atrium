@@ -559,7 +559,8 @@ impl RulesSource for MemRules {
 /// under an unscoped Any rule. Where `any` is an Unread Ask, `full` must be
 /// Allow, and the row's wanted verdict is then held against `any`. Everywhere
 /// else, and for a row whose wanted verdict is a floor that holds under
-/// FullAccess too (`floor`: a directory change, D-218 and D-219, or a
+/// FullAccess too (`floor`: a directory change, D-218 and D-219, a
+/// whole-tree read of home, D-P007, or a
 /// multiply-linked file, rev 4 §1 step 4), `full` itself is judged.
 pub fn full_access_column(
     full: atrium_agents::GateDecision,

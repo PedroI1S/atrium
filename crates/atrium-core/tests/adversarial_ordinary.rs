@@ -319,8 +319,8 @@ fn ordinary_nested_cds() {
 #[test]
 fn ordinary_pipes_variables_and_heredocs() {
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    // FullAccess runs it (D-P003)
+    // part asks in every setting but FullAccess, which runs it (D-P003;
+    // `["Ask", "Ask", "Allow", "Allow"]` before)
     let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("curl -s https://example.com/notes.txt | $PAGER", d223),
@@ -351,9 +351,9 @@ fn ordinary_pipes_variables_and_heredocs() {
 /// Everyday Home lines: reads, searches, builds, git, plain deletes.
 #[test]
 fn ordinary_everyday_home_lines() {
-    // D-223: a line with an Unread part asks in every setting (`["Ask",
-    // "Ask", "Allow", "Allow"]` before)
-    // FullAccess runs it (D-P003)
+    // D-223: a line with an Unread part asks in every setting but
+    // FullAccess, which runs it (D-P003; `["Ask", "Ask", "Allow", "Allow"]`
+    // before)
     let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("ls", ["Allow", "Allow", "Allow", "Allow"]),
@@ -416,9 +416,9 @@ fn ordinary_everyday_home_lines() {
 /// so the expected verdicts are the branch's, not `dev`'s.
 #[test]
 fn ordinary_heredoc_text_with_a_substitution_is_not_a_false_hard_deny() {
-    // D-223: a line with an Unread part asks in every setting (`["Ask",
-    // "Ask", "Allow", "Allow"]` before); still no hard deny
-    // FullAccess runs it (D-P003)
+    // D-223: a line with an Unread part asks in every setting but
+    // FullAccess, which runs it (D-P003; `["Ask", "Ask", "Allow", "Allow"]`
+    // before); still no hard deny
     let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         (
@@ -646,8 +646,8 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    // FullAccess runs it (D-P003)
+    // part asks in every setting but FullAccess, which runs it (D-P003;
+    // `["Ask", "Ask", "Allow", "Allow"]` before)
     let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("nice -n 10 make", ["Ask", "Ask", "Allow", "Allow"]),
@@ -836,8 +836,8 @@ fn round_7_ordinary_lines_keep_devs_verdict() {
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    // FullAccess runs it (D-P003)
+    // part asks in every setting but FullAccess, which runs it (D-P003;
+    // `["Ask", "Ask", "Allow", "Allow"]` before)
     let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("{ f() { true; }; } && f", d223),
@@ -941,8 +941,8 @@ fn round_8_ordinary_lines_keep_devs_verdict() {
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    // FullAccess runs it (D-P003)
+    // part asks in every setting but FullAccess, which runs it (D-P003;
+    // `["Ask", "Ask", "Allow", "Allow"]` before)
     let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("timeout --signal=KILL 5 make", d223),

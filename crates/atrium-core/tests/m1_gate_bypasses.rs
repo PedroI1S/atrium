@@ -1144,8 +1144,8 @@ fn r1_f4_writer_flag_value_to_device_is_disk_wipe() {
 /// An ordinary `--output=` value is no device: `patch` is an unknown tool,
 /// never Clear for Home's list (§4), so Home asks. M1 gate round 3, Neon
 /// finding 1 (M1-62): `patch` writes the files its patch names, so the
-/// call is Unread (`DerivedDestinations`) and FullAccess asks too, never
-/// remembered (Allow before).
+/// call is Unread (`DerivedDestinations`): never remembered, and only
+/// FullAccess runs it (D-P003).
 #[test]
 fn r1_f4_writer_flag_value_to_ordinary_file_is_unchanged() {
     let (t, p) = b2_world();
@@ -1757,7 +1757,7 @@ fn r4_f1_f2_long_lines_stay_within_the_budget() {
     let marked = format!("echo{}", group.repeat(100));
     let brackets = "[".repeat(25_000);
     // D-223 (rev 4 §2, "An Unread line always asks"): Ask (Unread) under an
-    // Any rule and FullAccess too (Allow before), still not the Ask of an
+    // Any rule too (Allow before; FullAccess runs it, D-P003), still not the Ask of an
     // exhausted budget
     for line in [marked.as_str(), brackets.as_str()] {
         r.cmd(&t, &p, &home(), line, Want::AskUnread);
@@ -2687,7 +2687,8 @@ fn r10_f1_no_false_blocks_from_bare_redirects() {
     let (t, p) = r10_world();
     let mut r = Report::default();
     // D-223 (rev 4 §2, "An Unread line always asks"): a bare redirect is
-    // Unread, so it asks under the Any rule and FullAccess (Allow before);
+    // Unread, so it asks under the Any rule (Allow before), and D-P003 lets
+    // FullAccess run it;
     // still no false hard deny
     for line in ["> out.txt", "> /dev/null", "> null_link"] {
         r.cmd(&t, &p, &home_any(), line, Want::AskUnread);
@@ -3622,7 +3623,8 @@ fn r17_f4_a_quoted_digit_before_a_redirect_is_a_word() {
         r11_clear_rows(&mut r, &t, &p, line);
     }
     // D-223 (rev 4 §2, "An Unread line always asks"): `''~` is Unread, so
-    // this one asks under the Any rule and FullAccess (Allow before)
+    // this one asks under the Any rule (Allow before), and D-P003 lets
+    // FullAccess run it
     let line = "rm -rf ''~/dir; rm -rf ''~/dir '2'<in";
     r.cmd(&t, &p, &home(), line, Want::Ask);
     r.cmd(&t, &p, &home_any(), line, Want::AskUnread);

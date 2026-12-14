@@ -766,6 +766,12 @@ pub(crate) enum UnreadReason {
     /// model (`ag -z`/`--search-zip`, `ack -x`, `printf -v`,
     /// `grep -d`/`--directories`) (contract §3, §5, §6).
     UnsupportedFlagEffect { tool: String, flag: String },
+    /// A whole-tree reader (`tar`, `zip -r`, `cp -r`, `rsync`, `diff -r`,
+    /// `git diff --no-index`, `git grep`) of home, an ancestor of home or
+    /// `~/.config`, which S8 exempts for searches only. It is read in full and
+    /// reaches credentials Atrium knows of, so it asks under FullAccess too
+    /// (D-P007), unlike every other Unread part.
+    WholeTreeOfHome { tool: String },
     /// A tool or subcommand explicitly left outside the model in §6's table
     /// (`OUTSIDE_MODEL` or unsupported subcommand) (contract §6).
     OutsideToolModel { tool: String },
@@ -1621,6 +1627,16 @@ impl FsCaps {
             super::limits::FS_MAX_READLINKS,
             super::limits::FS_MAX_CANONICALIZATIONS,
         )
+    }
+
+    /// Whether a cap that grows with the call's own words is spent: directory
+    /// opens, stats, link reads or canonicalizations. The entries read don't
+    /// count, as they follow the size of a folder.
+    pub(crate) const fn word_work_spent(&self) -> bool {
+        self.dir_opens_remaining == 0
+            || self.stats_remaining == 0
+            || self.link_reads_remaining == 0
+            || self.canonicalizations_remaining == 0
     }
 
     pub(crate) fn charge_entries_read(&mut self, count: usize) -> Result<(), CapReached> {

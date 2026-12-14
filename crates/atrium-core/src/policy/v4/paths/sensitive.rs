@@ -1450,7 +1450,8 @@ fn unread_reason_alloc_bytes(reason: &UnreadReason) -> usize {
         UnreadReason::UnsupportedNestedShellForm { shell } => shell.len(),
         UnreadReason::CodeRunnerInlineCode { tool }
         | UnreadReason::OutsideToolModel { tool }
-        | UnreadReason::DerivedDestinations { tool } => tool.len(),
+        | UnreadReason::DerivedDestinations { tool }
+        | UnreadReason::WholeTreeOfHome { tool } => tool.len(),
         UnreadReason::Program { program_words } => {
             program_words.iter().map(String::len).sum::<usize>()
         }

@@ -408,7 +408,8 @@ fn f8_file_urls_are_read_as_a_fetcher_reads_them() {
 }
 
 /// Finding 8: a malformed escape or an encoded NUL can't be decoded, so the
-/// path is Unread: a non-rememberable Ask in every setting (D-225), and the
+/// path is Unread: a non-rememberable Ask in every setting but FullAccess
+/// (D-225, D-P003), and the
 /// raw path is still checked for hard denies.
 #[test]
 fn f8_undecodable_file_urls_are_unread() {

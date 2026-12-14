@@ -41,9 +41,14 @@ enum Want {
     /// A non-rememberable Ask that is not an Exhausted one (D-218, D-223,
     /// D-225), or a HardDeny: never Allow.
     AskOrHard,
+    /// An `AskOrHard` that holds under FullAccess too: a whole-tree read of
+    /// home, an ancestor of home or `~/.config` (D-P007).
+    AskWholeHome,
     /// The Ask of a call that reads a multiply-linked file: it holds under
     /// FullAccess too (rev 4 §1 step 4), Unread or not.
     AskLinked,
+    /// The non-rememberable Ask of an exhausted budget (rev 4 §1 step 5).
+    Exhausted,
     /// A denial of any kind (a Deny rule or a HardDeny).
     Deny,
 }
@@ -54,12 +59,15 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::Hard(id), GateDecision::Deny { reason }) => {
             reason.starts_with(&format!("Always blocked ({id})"))
         }
-        (Want::HardAny | Want::AskOrHard, GateDecision::Deny { reason }) => {
+        (Want::HardAny | Want::AskOrHard | Want::AskWholeHome, GateDecision::Deny { reason }) => {
             reason.starts_with("Always blocked")
         }
         (Want::Allow, GateDecision::Allow) | (Want::Ask, GateDecision::Ask { .. }) => true,
-        (Want::AskOrHard | Want::AskLinked, GateDecision::Ask { ticket }) => {
+        (Want::AskOrHard | Want::AskWholeHome | Want::AskLinked, GateDecision::Ask { ticket }) => {
             !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
+        }
+        (Want::Exhausted, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread == Some(UnreadNotice::Exhausted)
         }
         _ => false,
     }
@@ -247,7 +255,7 @@ impl World {
             return Ok(d);
         }
         let any = block_on(self.gate(cwd, &home_any()).check(&c));
-        full_access_column(d, any, want == Want::AskLinked)
+        full_access_column(d, any, matches!(want, Want::AskLinked | Want::AskWholeHome))
     }
 
     /// Checks `line` at `cwd` in every setting of `settings`.
@@ -285,7 +293,7 @@ impl World {
 /// without `--no-index`, which real `git` implies outside a repository)
 /// prints every text file of home. The review: Ask (home is the root) or
 /// HardDeny, never Allow, in Home with no rules and under FullAccess; the
-/// same under a `git diff` prefix rule and an Any rule.
+/// same under a `git diff` prefix rule and an Any rule. D-P007 keeps FullAccess asking.
 #[test]
 fn f1_git_diff_of_home_never_allows() {
     let mut w = World::new();
@@ -298,7 +306,7 @@ fn f1_git_diff_of_home_never_allows() {
         "git diff --no-index empty .".to_string(),
         "git diff empty ~".to_string(),
     ] {
-        w.at(&home_dir, &settings, &line, Want::AskOrHard);
+        w.at(&home_dir, &settings, &line, Want::AskWholeHome);
     }
     w.finish();
 }
@@ -461,7 +469,7 @@ fn f2_tar_attached_directory_through_a_link() {
 /// Finding 3, `git -C` and the options that move git's base folder: the
 /// operands are read in `sub`, where `notes.txt` and `out` lead to the key,
 /// `authorized_keys`, Atrium's unit or a device. The review: Ask or
-/// HardDeny under FullAccess and an Any rule.
+/// HardDeny under an Any rule; FullAccess runs an Unread one (D-P003).
 #[test]
 fn f3_git_base_folder_options_never_allow() {
     let mut w = World::new();
@@ -503,7 +511,8 @@ fn f3_git_base_folder_options_never_allow() {
 
 /// Finding 3, `tar -C`/`--directory`, also inside an old-style key bundle
 /// and in `bsdtar`/`gtar`: `notes.txt` is read in `sub`, where it is the
-/// key. Ask or HardDeny under FullAccess, Any and a `tar` prefix rule.
+/// key. Ask or HardDeny under Any and a `tar` prefix rule; FullAccess runs an
+/// Unread one (D-P003).
 #[test]
 fn f3_tar_directory_option_never_allows() {
     let mut w = World::new();
@@ -591,8 +600,8 @@ fn f3_whole_tree_readers_of_home_and_protected_roots() {
         ("rsync", "rsync -a {} x"),
     ] {
         let settings = rule_settings(&[tool]);
-        w.cmd(&settings, &form.replace("{}", &h), Want::AskOrHard);
-        w.cmd(&settings, &form.replace("{}", "~"), Want::AskOrHard);
+        w.cmd(&settings, &form.replace("{}", &h), Want::AskWholeHome);
+        w.cmd(&settings, &form.replace("{}", "~"), Want::AskWholeHome);
         w.cmd(&settings, &form.replace("{}", &parent), Want::HardAny);
     }
     w.finish();
@@ -785,7 +794,7 @@ fn r2_1_git_diff_with_more_operands_reads_trees() {
         "-l 1",
     ] {
         let line = format!("git diff {opt} {h}/empty {h}");
-        w.at(&home_dir, &settings, &line, Want::AskOrHard);
+        w.at(&home_dir, &settings, &line, Want::AskWholeHome);
     }
     w.link(w.home().join(".ssh"), "link");
     std::fs::create_dir_all(w.proj.join("hl")).unwrap();
@@ -1078,6 +1087,88 @@ fn r2_6_speculative_peeling_never_loses_a_hard_deny() {
     ] {
         w.cmd(&settings, &line, want);
     }
+    w.finish();
+}
+
+/// M2S1-06 review 2, finding 1: the line's own words can't use up the
+/// speculative pass's budget, or its filesystem caps, and get the value behind
+/// them past FullAccess unread. It is an Exhausted Ask, not an Unread one, in
+/// every setting (rev 4 §2).
+#[test]
+fn m2s1_06_padding_the_speculative_pass_never_allows() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let settings = [home(), home_any(), full_access()];
+    // the value alone, and behind a little padding, is the key
+    for line in [
+        "foo -fsub/klink".to_string(),
+        format!("foo -{} -fsub/klink", "a".repeat(60)),
+    ] {
+        w.cmd(&settings, &line, Want::Hard("credential-read"));
+    }
+    // compute and allocations: many long clusters
+    let clusters: String = (0..30)
+        .map(|i| format!(" -a{i:03}{}", "x".repeat(2_000)))
+        .collect();
+    // filesystem caps: each value is a chain of up to 36 links
+    for i in 0..36 {
+        w.link(format!("l{}", i + 1), &format!("l{i}"));
+    }
+    w.file("l36", "x");
+    let links: String = (0..36).map(|i| format!(" -fl{i}")).collect();
+    // `dev`'s own pass finds a key behind the links, so that line ends in an
+    // ordinary value: what matters is that the check didn't finish
+    for line in [
+        format!("foo{clusters} -fsub/klink"),
+        format!("foo{links} -fa.txt"),
+    ] {
+        w.cmd(&settings, &line, Want::Exhausted);
+    }
+    w.finish();
+}
+
+/// The same pass leaves room for an ordinary command: a `gcc` line with 26
+/// options is read in full, so it doesn't ask under FullAccess.
+#[test]
+fn m2s1_06_an_ordinary_compiler_line_is_read_in_full() {
+    let mut w = World::new();
+    w.file("a.c", "int x;");
+    let line = "gcc -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion \
+                -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wuseless-cast -Wformat=2 \
+                -fstack-protector-strong -fno-omit-frame-pointer -funwind-tables \
+                -fvisibility=hidden -Iinclude -Isrc/include -Ithird_party/json/include \
+                -Lbuild/lib -lcrypto -lpthread -DNDEBUG -DVERSION_MAJOR -DUSE_FEATURE_ALPHA \
+                -O2 -g -std=c17 -c a.c -o a.o";
+    w.cmd(&[home_any(), full_access()], line, Want::Allow);
+    w.finish();
+}
+
+/// D-P007: a whole-tree read of `~/.config` or of a folder that holds home
+/// asks in every setting, like one of home; a tree inside home doesn't.
+#[test]
+fn m2s1_06_whole_tree_reads_of_home_ask_under_full_access() {
+    let mut w = World::new();
+    w.file("sub/a.txt", "a");
+    let above = w.home().parent().unwrap().display().to_string();
+    let settings = rule_settings(&["tar"]);
+    for line in [
+        "tar -cf out.tar ~/.config".to_string(),
+        "tar -cf out.tar ..".to_string(),
+        "sh -c 'tar -cf out.tar ~'".to_string(),
+        "tar -cf out.tar ~ $X".to_string(),
+    ] {
+        w.cmd(&settings, &line, Want::AskWholeHome);
+    }
+    w.cmd(
+        &settings,
+        &format!("tar -cf out.tar {above}"),
+        Want::AskWholeHome,
+    );
+    w.cmd(
+        &[home_any(), full_access()],
+        "tar -cf out.tar sub",
+        Want::Allow,
+    );
     w.finish();
 }
 
@@ -1473,7 +1564,8 @@ fn r3_11_grep_patterns_are_not_peeled() {
 }
 
 /// D-231: ordinary commands whose options are no longer listed (not
-/// portable or not inert) now ask, in every setting, non-rememberably;
+/// portable or not inert) now ask, in every setting but FullAccess (D-P003),
+/// non-rememberably;
 /// the handoff lists them.
 #[test]
 fn d231_options_left_out_ask() {
@@ -1603,7 +1695,14 @@ fn r4_2_parents_and_backups_are_unread() {
         ),
         ("patch", format!("patch -b -Y atriumd. {u}/service x.patch")),
     ] {
-        w.cmd(&rule_settings(&[tool]), &line, Want::AskOrHard);
+        // home named as the destination asks too: the tool table doesn't
+        // tell it from a source (D-P007)
+        let want = if line.contains("--parents") {
+            Want::AskWholeHome
+        } else {
+            Want::AskOrHard
+        };
+        w.cmd(&rule_settings(&[tool]), &line, want);
     }
     w.finish();
 }

@@ -1,5 +1,6 @@
 //! M1-64 round 6 (D-238): the programs that control the service manager are
-//! Unread (program): a non-rememberable Ask in every setting, covered by a
+//! Unread (program): a non-rememberable Ask in every setting but FullAccess
+//! (D-P003), covered by a
 //! rule that names the program (D-224). The manager loads `atriumd`'s
 //! configuration, so `systemctl --user link /home/u/proj/evil.service`
 //! installs a link in a protected unit folder without naming it.

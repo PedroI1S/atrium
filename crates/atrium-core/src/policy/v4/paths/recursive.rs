@@ -75,18 +75,14 @@ pub(crate) fn check_recursive_root_impl(
     )
 }
 
-/// The `flag` text of the Unread a whole-tree reader's S8-exempt root gets
-/// (M1 gate round 2, Neon findings 1 and 3).
-pub(crate) const WHOLE_TREE_OF_HOME: &str = "whole-tree read of home, an ancestor, or ~/.config";
-
 /// [`check_recursive_root_impl`] for a unit that reads whole trees rather
 /// than searching them (`tar`, `zip -r`, `cp -r`, `rsync`, `diff -r`,
 /// `git diff --no-index`; M1 gate round 2, Neon findings 1 and 3), named by
 /// `tree_reader`. Such a tool reads every file below the root in full,
 /// hidden ones included, so S8's exemption of home, its ancestors and
 /// `~/.config` (kept for searches, §5, §10 row 16) gives way to doubt: an
-/// exempt root is `Unread(UnsupportedFlagEffect)`, a non-rememberable Ask
-/// in every setting but FullAccess (D-223, D-P003), beside its other records.
+/// exempt root is `Unread(WholeTreeOfHome)`, a non-rememberable Ask in every
+/// setting, FullAccess included (D-223, D-P007), beside its other records.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_tree_root_impl(
     root: &Target,
@@ -206,13 +202,12 @@ pub(crate) fn check_tree_root_impl(
         && let Some(tool) = tree_reader
     {
         let doubt = budget
-            .charge((tool.len() + WHOLE_TREE_OF_HOME.len()) as u64 + 1)
-            .and_then(|()| budget.charge_alloc(tool.len() + WHOLE_TREE_OF_HOME.len()))
+            .charge(tool.len() as u64 + 1)
+            .and_then(|()| budget.charge_alloc(tool.len()))
             .map(|()| PartResult {
                 part: root_part.clone(),
-                outcome: PartOutcome::Unread(UnreadReason::UnsupportedFlagEffect {
+                outcome: PartOutcome::Unread(UnreadReason::WholeTreeOfHome {
                     tool: tool.to_string(),
-                    flag: WHOLE_TREE_OF_HOME.to_string(),
                 }),
             })
             .and_then(|r| push_charged(&mut result.outcomes, r, budget));
