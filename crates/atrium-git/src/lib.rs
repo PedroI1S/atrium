@@ -29,6 +29,7 @@ use atrium_protocol::git::{
 mod changes;
 mod commit;
 mod merge;
+mod outcome;
 mod pr;
 mod push;
 mod repository;
@@ -69,6 +70,7 @@ pub struct RepoInfo {
 pub struct WorktreeEntry {
     pub path: PathBuf,
     pub head: Option<String>,
+    /// None for a detached HEAD or a branch name that is not UTF-8.
     pub branch: Option<String>,
     pub bare: bool,
     pub locked: bool,
@@ -193,6 +195,7 @@ impl Git {
         self.resolve_at(ctx, &repo.main, name).await
     }
 
+    /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
     /// **W**, automatic-safe. Fails if the branch exists.
     pub async fn create_branch(
         &self,
@@ -215,21 +218,31 @@ impl Git {
         {
             return Err(GitError::Precondition("branch already exists".into()));
         }
-        let result = self
-            .text(ctx, &repo.main, &["branch", "--", branch, &commit])
+        let (ending, result) = self
+            .run_write(
+                ctx,
+                &repo.main,
+                &runner::args(&["branch", "--", branch, &commit]),
+                false,
+                None,
+                &[],
+            )
             .await;
         let cleanup = commit::cleanup_ctx(ctx);
-        if self
-            .resolve_at(&cleanup, &repo.main, &reference)
-            .await
-            .is_ok_and(|tip| tip == commit)
-        {
+        if outcome::proven(
+            ending,
+            self.resolve_at(&cleanup, &repo.main, &reference)
+                .await
+                .is_ok_and(|tip| tip == commit),
+            false,
+        ) {
             return Ok(());
         }
         result?;
         Err(GitError::Unknown("created branch not verified".into()))
     }
 
+    /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
     /// **W**, automatic-safe. Bound to `expected_tip` (S7).
     pub async fn delete_branch(
         &self,
@@ -273,29 +286,35 @@ impl Git {
                 return Err(GitError::Precondition("branch is not merged".into()));
             }
         }
-        let result = self
-            .text(
+        let (ending, result) = self
+            .run_write(
                 ctx,
                 &repo.main,
-                &["update-ref", "-d", &reference, expected_tip],
+                &runner::args(&["update-ref", "-d", &reference, expected_tip]),
+                false,
+                None,
+                &[],
             )
             .await;
         let cleanup = commit::cleanup_ctx(ctx);
-        if self
-            .optional(
+        if outcome::proven(
+            ending,
+            self.optional(
                 &cleanup,
                 &repo.main,
                 &["rev-parse", "--verify", "--end-of-options", &reference],
             )
             .await?
-            .is_none()
-        {
+            .is_none(),
+            false,
+        ) {
             return Ok(());
         }
         result?;
         Err(GitError::Unknown("branch deletion not verified".into()))
     }
 
+    /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
     /// **W**.
     pub async fn add_worktree(
         &self,
@@ -307,6 +326,7 @@ impl Git {
         self.add_worktree_impl(ctx, repo, path, branch).await
     }
 
+    /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
     /// **W**.
     pub async fn remove_worktree(
         &self,
@@ -325,7 +345,13 @@ impl Git {
         wt: &Path,
         base_commit: Option<&str>,
     ) -> Result<GitSummary, GitError> {
-        self.status_impl(ctx, wt, base_commit).await
+        let git = self.owned();
+        let wt = wt.to_owned();
+        let base_commit = base_commit.map(str::to_owned);
+        runner::operation(ctx, move |ctx| async move {
+            git.status_impl(&ctx, &wt, base_commit.as_deref()).await
+        })
+        .await
     }
 
     pub async fn diff_summary(
@@ -335,7 +361,14 @@ impl Git {
         scope: DiffScope,
         base_commit: Option<&str>,
     ) -> Result<DiffSummary, GitError> {
-        self.diff_summary_impl(ctx, wt, scope, base_commit).await
+        let git = self.owned();
+        let wt = wt.to_owned();
+        let base_commit = base_commit.map(str::to_owned);
+        runner::operation(ctx, move |ctx| async move {
+            git.diff_summary_impl(&ctx, &wt, scope, base_commit.as_deref())
+                .await
+        })
+        .await
     }
 
     pub async fn file_diff(
@@ -349,12 +382,26 @@ impl Git {
     ) -> Result<FileDiff, GitError> {
         let path = validation::file_path(file)?;
         validation::diff_context(context)?;
-        self.file_diff_impl(ctx, wt, scope, base_commit, &path, context)
-            .await
+        let git = self.owned();
+        let wt = wt.to_owned();
+        let base_commit = base_commit.map(str::to_owned);
+        runner::operation(ctx, move |ctx| async move {
+            git.file_diff_impl(&ctx, &wt, scope, base_commit.as_deref(), &path, context)
+                .await
+        })
+        .await
     }
 
     /// Leaves the real index untouched.
     pub async fn tree_fingerprint(&self, ctx: &GitCtx, wt: &Path) -> Result<String, GitError> {
+        let git = self.owned();
+        let wt = wt.to_owned();
+        runner::operation(ctx, move |ctx| async move {
+            git.fingerprint_impl(&ctx, &wt).await
+        })
+        .await
+    }
+    async fn fingerprint_impl(&self, ctx: &GitCtx, wt: &Path) -> Result<String, GitError> {
         let snapshot = self.snapshot(ctx, wt).await?;
         let output = self
             .run(
@@ -414,6 +461,7 @@ impl Git {
         })
     }
 
+    /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
     /// **W**. S5.
     pub async fn commit(
         &self,
@@ -441,6 +489,7 @@ impl Git {
         self.push_spec_impl(ctx, wt, remote).await
     }
 
+    /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
     /// **W**. S4. `Ok(upstream_set)`.
     pub async fn push(&self, ctx: &GitCtx, wt: &Path, spec: &PushSpec) -> Result<bool, GitError> {
         let git = self.owned();
@@ -463,6 +512,7 @@ impl Git {
         self.merge_spec_impl(ctx, main, branch, into, mode).await
     }
 
+    /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
     /// **W**. S6.
     pub async fn merge(
         &self,

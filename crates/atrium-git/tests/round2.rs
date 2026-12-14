@@ -159,7 +159,7 @@ async fn hook_receives_normal_git_environment() {
     f.write("initial", "changed\n");
     f.hook(
         "pre-commit",
-        "#!/bin/sh\ntest -z \"$GIT_LITERAL_PATHSPECS$GIT_OPTIONAL_LOCKS\" || exit 1\n",
+        "#!/bin/sh\nprintf '%s' \"$LC_ALL\" > hooks/hook-locale\ntest -z \"$GIT_LITERAL_PATHSPECS$GIT_OPTIONAL_LOCKS\" || exit 1\n",
     );
     let req = atrium_protocol::git::CommitRequest {
         files: vec![Fixture::id("initial")],
@@ -167,6 +167,11 @@ async fn hook_receives_normal_git_environment() {
         expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
     };
     f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
+    use std::os::unix::ffi::OsStrExt;
+    assert_eq!(
+        std::fs::read(f.path().join("hooks/hook-locale")).unwrap(),
+        std::env::var_os("LC_ALL").unwrap_or_default().as_bytes()
+    );
 }
 
 #[tokio::test]
@@ -229,6 +234,29 @@ async fn unrelated_nested_repo_does_not_block_commit_or_status() {
 
 #[tokio::test]
 async fn fifo_index_is_refused_without_opening_it() {
+    if std::env::var_os("ATRIUM_FIFO_PROBE").is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fifo_index_is_refused_without_opening_it"])
+            .env("ATRIUM_FIFO_PROBE", "1")
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                child.kill().unwrap();
+                break child.wait().unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            status.success(),
+            "FIFO probe must fail promptly, never hang: {status}"
+        );
+        return;
+    }
     let f = Fixture::new();
     let index = f.path().join(".git/index");
     std::fs::remove_file(&index).unwrap();
@@ -245,7 +273,9 @@ async fn fifo_index_is_refused_without_opening_it() {
         f.git.tree_fingerprint(&f.ctx, f.path()),
     )
     .await;
-    assert!(result.expect("nonblocking index open").is_err());
+    assert!(
+        matches!(result.expect("nonblocking index open"), Err(GitError::Precondition(s)) if s.contains("regular file"))
+    );
 }
 
 #[tokio::test]
@@ -254,8 +284,11 @@ async fn commit_does_not_hash_unselected_files() {
     f.write("initial", "changed\n");
     f.write("unselected.bin", "unavailable\n");
     f.write(".gitattributes", "*.bin filter=missing\n");
-    f.cmd(&["config", "filter.missing.clean", "does-not-exist-atrium"]);
-    f.cmd(&["config", "filter.missing.required", "true"]);
+    support::executable(
+        &f.path().join("hooks/filter"),
+        "#!/bin/sh\n: > hooks/unselected-was-read\ncat\n",
+    );
+    f.cmd(&["config", "filter.missing.clean", "./hooks/filter"]);
     let req = atrium_protocol::git::CommitRequest {
         files: vec![Fixture::id("initial")],
         message: "selected".into(),
@@ -263,6 +296,7 @@ async fn commit_does_not_hash_unselected_files() {
     };
     let before = f.recorder.0.lock().unwrap().len();
     f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
+    assert!(!f.path().join("hooks/unselected-was-read").exists());
     assert!(
         f.recorder.0.lock().unwrap().len() - before < 60,
         "no fallback per unselected file"
@@ -595,18 +629,15 @@ async fn cancel_after_commit_lands_keeps_the_new_index() {
 async fn unreadable_postwrite_head_never_triggers_index_cleanup() {
     let f = Fixture::new();
     f.write("new", "new\n");
-    f.hook("post-commit", "#!/bin/sh\nmv .git/HEAD hooks/saved-head\n");
+    f.hook("post-commit", "#!/bin/sh\n: > hooks/landed\n");
     let req = atrium_protocol::git::CommitRequest {
         files: vec![Fixture::id("new")],
         message: "landed".into(),
         expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
     };
-    assert!(f.git.commit(&f.ctx, f.path(), &req).await.is_err());
-    std::fs::rename(
-        f.path().join("hooks/saved-head"),
-        f.path().join(".git/HEAD"),
-    )
-    .unwrap();
+    let g = f.program("#!/bin/sh\ncase \"$*\" in *'rev-parse --verify HEAD'*|*'symbolic-ref --quiet HEAD'*) [ -e hooks/landed ] && exit 1 ;; *'update-index --force-remove'*) : > hooks/cleanup-attempt ;; esac\nexec git \"$@\"\n");
+    assert!(g.commit(&f.ctx, f.path(), &req).await.is_err());
+    assert!(!f.path().join("hooks/cleanup-attempt").exists());
     assert_eq!(f.cmd(&["show", "HEAD:new"]), "new");
     assert!(f.cmd(&["status", "--porcelain"]).is_empty());
 }
@@ -672,17 +703,41 @@ async fn landed_merge_survives_cancel_at_record_clear() {
 
 #[tokio::test]
 async fn prewrite_cancel_reports_cleaned() {
-    let f = Fixture::new();
-    let old = f.cmd(&["rev-parse", "HEAD"]);
-    let req = atrium_protocol::git::CommitRequest {
-        files: vec![Fixture::id("initial")],
-        message: "cancel".into(),
-        expected_head: Some(old.clone()),
-    };
-    f.ctx.cancel.cancel();
-    assert!(matches!(
-        f.git.commit(&f.ctx, f.path(), &req).await,
-        Err(GitError::Cancelled { cleaned: true })
-    ));
-    assert_eq!(f.cmd(&["rev-parse", "HEAD"]), old);
+    for merge in [false, true] {
+        let f = Fixture::new();
+        f.cmd(&["branch", "worker"]);
+        let spec = f
+            .git
+            .merge_spec(
+                &f.ctx,
+                f.path(),
+                "worker",
+                "main",
+                atrium_protocol::git::MergeMode::NoFf,
+            )
+            .await
+            .unwrap();
+        let req = atrium_protocol::git::CommitRequest {
+            files: vec![Fixture::id("initial")],
+            message: "cancel".into(),
+            expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
+        };
+        let g = f.program("#!/bin/sh\n: > hooks/preflight-started\nexec sleep 60\n");
+        let trigger = async {
+            wait_for(&f.path().join("hooks/preflight-started")).await;
+            f.ctx.cancel.cancel();
+        };
+        let operation = async {
+            if merge {
+                g.merge(&f.ctx, f.path(), &spec).await
+            } else {
+                g.commit(&f.ctx, f.path(), &req).await
+            }
+        };
+        let (result, ()) = tokio::join!(operation, trigger);
+        assert!(
+            matches!(result, Err(GitError::Cancelled { cleaned: true })),
+            "{result:?}"
+        );
+    }
 }

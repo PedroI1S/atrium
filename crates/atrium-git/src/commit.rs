@@ -81,13 +81,10 @@ impl Git {
             if let Some(head) = &req.expected_head {
                 crate::repository::semantic(head)?;
             }
-            if self.head(ctx, wt).await.map_err(|e| cleaned(e, true))? != req.expected_head {
+            if self.head(ctx, wt).await? != req.expected_head {
                 return Err(GitError::HeadMoved);
             }
-            let indexed = self
-                .validate_files(ctx, wt, paths)
-                .await
-                .map_err(|e| cleaned(e, true))?;
+            let indexed = self.validate_files(ctx, wt, paths).await?;
             for path in paths {
                 use std::os::unix::ffi::OsStrExt;
                 let mut prefix = path.as_os_str().as_bytes().to_vec();
@@ -138,11 +135,10 @@ impl Git {
                         }
                     }
                 }
-                let snapshot = self
-                    .snapshot_paths(ctx, wt, Some(paths))
-                    .await
-                    .map_err(|e| cleaned(e, true))?;
-                let mut argv = self.diff_args(ctx, wt, Some(head), "--name-status").await?;
+                let snapshot = self.snapshot_paths(ctx, wt, Some(paths)).await?;
+                let mut argv = self
+                    .diff_args(ctx, wt, Some(head), "--name-status", &snapshot.env)
+                    .await?;
                 argv.extend(args(&["-z", "--"]));
                 let names = self.run(ctx, wt, &argv, false, None, &snapshot.env).await?;
                 if names.overflow {
@@ -168,10 +164,7 @@ impl Git {
                     }
                 }
             }
-            let before = self
-                .index_state(ctx, wt)
-                .await
-                .map_err(|e| cleaned(e, true))?;
+            let before = self.index_state(ctx, wt).await?;
             let mut added = Vec::new();
             for path in paths {
                 use std::os::unix::ffi::OsStrExt;
@@ -185,77 +178,160 @@ impl Git {
         }
         .await
         .map_err(|e| cleaned(e, true))?;
+        let mut ending = crate::outcome::End::NotStarted;
         let result = async {
             if !added.is_empty() {
-                let mut argv = args(&["add", "--intent-to-add", "--"]);
-                argv.extend(added.iter().map(|p| p.as_os_str().to_owned()));
-                self.run(ctx, wt, &argv, false, None, &[]).await?;
+                let argv = args(&[
+                    "add",
+                    "--intent-to-add",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ]);
+                use std::os::unix::ffi::OsStrExt;
+                let input = added
+                    .iter()
+                    .flat_map(|p| p.as_os_str().as_bytes().iter().copied().chain([0]))
+                    .collect();
+                self.run(ctx, wt, &argv, false, Some(input), &[]).await?;
             }
             if self.head(ctx, wt).await? != req.expected_head {
                 return Err(GitError::HeadMoved);
             }
-            let mut argv = args(&["commit", "--only", "-F", "-", "--"]);
-            argv.extend(paths.iter().map(|p| {
+            let pathspec = tempfile::NamedTempFile::new().map_err(GitError::Spawn)?;
+            let mut data = Vec::new();
+            for p in paths {
                 let mut literal = std::ffi::OsString::from(":(top,literal)");
                 literal.push(p);
-                literal
-            }));
-            self.run(
-                ctx,
-                wt,
-                &argv,
-                true,
-                Some(req.message.as_bytes().to_vec()),
-                &[],
-            )
-            .await?;
+                use std::os::unix::ffi::OsStrExt;
+                data.extend_from_slice(literal.as_bytes());
+                data.push(0);
+            }
+            std::fs::write(pathspec.path(), data).map_err(GitError::Spawn)?;
+            let mut argv = args(&["commit", "--only", "-F", "-", "--pathspec-file-nul"]);
+            let mut option = std::ffi::OsString::from("--pathspec-from-file=");
+            option.push(pathspec.path());
+            argv.push(option);
+            let (end, output) = self
+                .run_write(
+                    ctx,
+                    wt,
+                    &argv,
+                    true,
+                    Some(req.message.as_bytes().to_vec()),
+                    &[],
+                )
+                .await;
+            ending = end;
+            output?;
             self.head(&cleanup_ctx(ctx), wt)
                 .await?
                 .ok_or_else(|| GitError::Unknown("commit succeeded without HEAD".into()))
         }
         .await;
-        match result {
-            Ok(head) if Some(&head) != req.expected_head.as_ref() => {
-                let cleanup = cleanup_ctx(ctx);
-                let parents = self
-                    .text(&cleanup, wt, &["rev-list", "--parents", "-n", "1", &head])
-                    .await?;
-                let mut fields = parents.split_whitespace();
-                fields.next();
-                if fields.next() == req.expected_head.as_deref() && fields.next().is_none() {
-                    Ok(head)
-                } else {
-                    Err(GitError::Unknown(
-                        "commit's new HEAD has unexpected parents".into(),
-                    ))
+        let cleanup = cleanup_ctx(ctx);
+        let observed = self.head(&cleanup, wt).await;
+
+        if let Ok(Some(head)) = &observed {
+            let range = req
+                .expected_head
+                .as_ref()
+                .map_or_else(|| head.clone(), |old| format!("{old}..{head}"));
+            let chain = self
+                .text(
+                    &cleanup,
+                    wt,
+                    &[
+                        "rev-list",
+                        "--reverse",
+                        "--first-parent",
+                        "--parents",
+                        &range,
+                    ],
+                )
+                .await
+                .unwrap_or_default();
+            if let Some(line) = chain.lines().next() {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                let parents_match = fields.get(1).copied() == req.expected_head.as_deref()
+                    && fields.len() == if req.expected_head.is_some() { 2 } else { 1 };
+                if let Some(candidate) = fields.first() {
+                    let message = self
+                        .text(&cleanup, wt, &["show", "-s", "--format=%B", candidate])
+                        .await;
+                    let names = self
+                        .text(
+                            &cleanup,
+                            wt,
+                            &[
+                                "diff-tree",
+                                "--root",
+                                "--no-commit-id",
+                                "--name-only",
+                                "-r",
+                                "-z",
+                                candidate,
+                            ],
+                        )
+                        .await;
+                    use std::os::unix::ffi::OsStrExt;
+                    let exact_paths = names.is_ok_and(|names| {
+                        let actual: std::collections::HashSet<_> = names
+                            .as_bytes()
+                            .split(|b| *b == 0)
+                            .filter(|p| !p.is_empty())
+                            .map(|p| p.to_vec())
+                            .collect();
+                        let selected: std::collections::HashSet<_> = paths
+                            .iter()
+                            .map(|p| p.as_os_str().as_bytes().to_vec())
+                            .collect();
+                        actual == selected
+                    });
+                    if crate::outcome::proven(
+                        ending,
+                        parents_match,
+                        parents_match
+                            && *candidate == head
+                            && exact_paths
+                            && message.is_ok_and(|message| {
+                                message.trim_end_matches('\n') == req.message.trim_end_matches('\n')
+                            }),
+                    ) {
+                        return Ok((*candidate).into());
+                    }
                 }
             }
-            Ok(_) => Err(GitError::Unknown("commit did not advance HEAD".into())),
+        }
+        match result {
+            Ok(_) => Err(GitError::Unknown(
+                "commit could not be attributed to this operation".into(),
+            )),
             Err(error) => {
-                let cleanup = cleanup_ctx(ctx);
-                let observed = self.head(&cleanup, wt).await;
-                if let Ok(Some(head)) = &observed
-                    && Some(head) != req.expected_head.as_ref()
+                if matches!(error, GitError::HeadMoved) {
+                    return Err(error);
+                }
+                if observed
+                    .as_ref()
+                    .is_ok_and(|head| head != &req.expected_head)
                 {
-                    let parents = self
-                        .text(&cleanup, wt, &["rev-list", "--parents", "-n", "1", head])
-                        .await?;
-                    let mut fields = parents.split_whitespace();
-                    fields.next();
-                    if fields.next() == req.expected_head.as_deref() && fields.next().is_none() {
-                        return Ok(head.clone());
-                    }
-                    return Err(cleaned(error, false));
+                    return Err(match ending {
+                        crate::outcome::End::Nonzero => cleaned(error, false),
+                        _ => GitError::Unknown("HEAD moved without proof of our commit".into()),
+                    });
                 }
                 if !observed.is_ok_and(|head| head == req.expected_head) {
                     return Err(cleaned(error, false));
                 }
                 let mut ok = true;
                 if !added.is_empty() {
-                    let mut argv = args(&["update-index", "--force-remove", "--"]);
-                    argv.extend(added.iter().map(|p| p.as_os_str().to_owned()));
+                    let argv = args(&["update-index", "--force-remove", "-z", "--stdin"]);
+                    use std::os::unix::ffi::OsStrExt;
+                    let input = added
+                        .iter()
+                        .flat_map(|p| p.as_os_str().as_bytes().iter().copied().chain([0]))
+                        .collect();
                     ok = self
-                        .run(&cleanup, wt, &argv, false, None, &[])
+                        .run(&cleanup, wt, &argv, false, Some(input), &[])
                         .await
                         .is_ok();
                 }

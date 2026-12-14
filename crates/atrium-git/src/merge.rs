@@ -97,22 +97,31 @@ impl Git {
                 &spec.branch_commit,
             ]),
         };
-        let result = self.run(ctx, main, &argv, true, None, &[]).await;
+        let (ending, result) = self.run_write(ctx, main, &argv, true, None, &[]).await;
         let cleanup = cleanup_ctx(ctx);
-        if let Ok(Some(head)) = self.head(&cleanup, main).await
-            && self.operation(&cleanup, main).await.ok() == Some(None)
-            && self
-                .optional(
-                    &cleanup,
-                    main,
-                    &["merge-base", "--is-ancestor", &spec.branch_commit, &head],
-                )
+        if let Ok(Some(head)) = self.head(&cleanup, main).await {
+            let parents = self
+                .text(&cleanup, main, &["rev-list", "--parents", "-n", "1", &head])
                 .await
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            return Ok(head);
+                .unwrap_or_default();
+            let fields: Vec<_> = parents.split_whitespace().collect();
+            let shape = match spec.mode {
+                MergeMode::FfOnly => head == spec.branch_commit,
+                MergeMode::NoFf => {
+                    fields
+                        == [
+                            head.as_str(),
+                            spec.into_commit.as_str(),
+                            spec.branch_commit.as_str(),
+                        ]
+                }
+            };
+            let proof = shape
+                && self.branch(&cleanup, main).await.ok().flatten().as_deref() == Some(&spec.into)
+                && self.operation(&cleanup, main).await.ok() == Some(None);
+            if crate::outcome::proven(ending, proof, proof) {
+                return Ok(head);
+            }
         }
         let error = result
             .err()

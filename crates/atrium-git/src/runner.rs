@@ -37,10 +37,28 @@ impl Drop for Guard {
         }
     }
 }
+#[cfg(test)]
 async fn drain(
     mut pipe: impl AsyncRead + Unpin,
     cap: usize,
     tail: bool,
+) -> std::io::Result<Output> {
+    drain_shared(&mut pipe, cap, tail, None).await
+}
+async fn drain_shared(
+    mut pipe: impl AsyncRead + Unpin,
+    cap: usize,
+    tail: bool,
+    shared: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> std::io::Result<Output> {
+    drain_filtered(&mut pipe, cap, tail, shared, None).await
+}
+async fn drain_filtered(
+    mut pipe: impl AsyncRead + Unpin,
+    cap: usize,
+    tail: bool,
+    shared: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    selected: Option<Vec<u8>>,
 ) -> std::io::Result<Output> {
     let mut bytes = Vec::new();
     let mut overflow = false;
@@ -48,12 +66,31 @@ async fn drain(
     let mut patch_lines = 0;
     let mut in_hunk = false;
     let mut prefix = Vec::with_capacity(5);
-    let finish_line = |prefix: &[u8], in_hunk: &mut bool, count: &mut u64| {
+    let mut old_path = Vec::new();
+    let mut section = selected.is_none();
+    let mut finish_line = |prefix: &[u8], in_hunk: &mut bool, count: &mut u64| {
+        if let Some(selected) = &selected {
+            if prefix.starts_with(b"diff ") {
+                section = false;
+            }
+            if let Some(raw) = prefix.strip_prefix(b"--- ") {
+                old_path = crate::changes::patch_path(raw);
+            }
+            if let Some(raw) = prefix.strip_prefix(b"+++ ") {
+                let new_path = crate::changes::patch_path(raw);
+                let path = if new_path == b"/dev/null" {
+                    &old_path
+                } else {
+                    &new_path
+                };
+                section = path.get(2..) == Some(selected.as_slice());
+            }
+        }
         if prefix.starts_with(b"@@ ") {
             *in_hunk = true;
         } else if prefix.starts_with(b"diff ") {
             *in_hunk = false;
-        } else if *in_hunk && prefix.first().is_some_and(|b| b" +-\\".contains(b)) {
+        } else if section && *in_hunk && prefix.first().is_some_and(|b| b" +-\\".contains(b)) {
             *count += 1;
         }
     };
@@ -69,7 +106,13 @@ async fn drain(
             if *byte == b'\n' {
                 finish_line(&prefix, &mut in_hunk, &mut patch_lines);
                 prefix.clear();
-            } else if prefix.len() < 5 {
+            } else if prefix.len()
+                < if selected.is_some() {
+                    atrium_protocol::limits::MAX_PATH_BYTES * 4 + 16
+                } else {
+                    5
+                }
+            {
                 prefix.push(*byte);
             }
         }
@@ -82,6 +125,9 @@ async fn drain(
         } else {
             let keep = n.min(cap.saturating_sub(bytes.len()));
             bytes.extend_from_slice(&chunk[..keep]);
+        }
+        if let Some(shared) = &shared {
+            *shared.lock().expect("output buffer") = bytes.clone();
         }
     }
     Ok(Output {
@@ -99,6 +145,42 @@ impl Git {
         hooks: bool,
         input: Option<Vec<u8>>,
         env: &[(OsString, OsString)],
+    ) -> Result<Output, GitError> {
+        self.run_tracked(ctx, cwd, args, hooks, input, env, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_write(
+        &self,
+        ctx: &GitCtx,
+        cwd: &Path,
+        args: &[OsString],
+        hooks: bool,
+        input: Option<Vec<u8>>,
+        env: &[(OsString, OsString)],
+    ) -> (crate::outcome::End, Result<Output, GitError>) {
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let result = self
+            .run_tracked(ctx, cwd, args, hooks, input, env, Some(state.clone()))
+            .await;
+        let end = match state.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => crate::outcome::End::NotStarted,
+            2 => crate::outcome::End::Zero,
+            3 => crate::outcome::End::Nonzero,
+            _ => crate::outcome::End::Interrupted,
+        };
+        (end, result)
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn run_tracked(
+        &self,
+        ctx: &GitCtx,
+        cwd: &Path,
+        args: &[OsString],
+        hooks: bool,
+        input: Option<Vec<u8>>,
+        env: &[(OsString, OsString)],
+        state: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     ) -> Result<Output, GitError> {
         let mut command =
             tokio::process::Command::new(self.program.as_deref().unwrap_or(Path::new("git")));
@@ -133,7 +215,8 @@ impl Git {
         };
         let mut bounded = ctx.clone();
         bounded.deadline = bounded.deadline.min(Instant::now() + limit);
-        self.execute(&bounded, cwd, command, input, env).await
+        self.execute_tracked(&bounded, cwd, command, input, env, state)
+            .await
     }
     pub(crate) async fn execute(
         &self,
@@ -143,14 +226,28 @@ impl Git {
         input: Option<Vec<u8>>,
         env: &[(OsString, OsString)],
     ) -> Result<Output, GitError> {
+        self.execute_tracked(ctx, cwd, command, input, env, None)
+            .await
+    }
+    async fn execute_tracked(
+        &self,
+        ctx: &GitCtx,
+        cwd: &Path,
+        command: tokio::process::Command,
+        input: Option<Vec<u8>>,
+        env: &[(OsString, OsString)],
+        state: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    ) -> Result<Output, GitError> {
         let git = self.owned();
         let cwd = cwd.to_owned();
         let env = env.to_vec();
         operation(ctx, move |ctx| async move {
-            git.execute_owned(&ctx, &cwd, command, input, &env).await
+            git.execute_owned(&ctx, &cwd, command, input, &env, state)
+                .await
         })
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     async fn execute_owned(
         &self,
         ctx: &GitCtx,
@@ -158,6 +255,7 @@ impl Git {
         mut command: tokio::process::Command,
         input: Option<Vec<u8>>,
         env: &[(OsString, OsString)],
+        state: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     ) -> Result<Output, GitError> {
         let argv: Vec<_> = command
             .as_std()
@@ -169,6 +267,17 @@ impl Git {
             verb_index += 2;
         }
         let verb = argv.get(verb_index).copied();
+        use std::os::unix::ffi::OsStrExt;
+        let raw_args: Vec<_> = command.as_std().get_args().collect();
+        let selected_patch = (verb == Some("diff"))
+            .then(|| {
+                raw_args
+                    .iter()
+                    .position(|v| *v == "--")
+                    .and_then(|n| raw_args.get(n + 1))
+                    .map(|v| v.as_bytes().to_vec())
+            })
+            .flatten();
         let push = verb == Some("push");
         let write = matches!(verb, Some("commit" | "merge" | "push" | "update-ref"))
             || (verb == Some("branch") && argv.get(verb_index + 1) == Some(&"--"))
@@ -185,7 +294,12 @@ impl Git {
         if ctx.cancel.is_cancelled() {
             return Err(GitError::Cancelled { cleaned: true });
         }
-        // The stable list printed by `git rev-parse --local-env-vars`.
+        let literal = command
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "GIT_LITERAL_PATHSPECS" && v.is_some());
+        // The stable list printed by `git rev-parse --local-env-vars`, plus
+        // pathspec controls which Git omits from that list.
         for key in [
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             "GIT_CONFIG",
@@ -203,12 +317,30 @@ impl Git {
             "GIT_INTERNAL_SUPER_PREFIX",
             "GIT_SHALLOW_FILE",
             "GIT_COMMON_DIR",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
         ] {
             command.env_remove(key);
         }
         command
             .current_dir(cwd)
-            .envs(self.base_env.iter().cloned())
+            .envs(
+                self.base_env
+                    .iter()
+                    .filter(|(k, _)| {
+                        ![
+                            "GIT_LITERAL_PATHSPECS",
+                            "GIT_GLOB_PATHSPECS",
+                            "GIT_NOGLOB_PATHSPECS",
+                            "GIT_ICASE_PATHSPECS",
+                        ]
+                        .iter()
+                        .any(|s| k == s)
+                    })
+                    .cloned(),
+            )
             .envs(env.iter().cloned())
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(if input.is_some() {
@@ -218,11 +350,25 @@ impl Git {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let id = self
-            .recorder
-            .intent(&ctx.owner)
-            .await
-            .map_err(GitError::Record)?;
+        if literal {
+            command.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        let recorder = self.recorder.clone();
+        let owner = ctx.owner.clone();
+        let mut intent = tokio::spawn(async move { recorder.intent(&owner).await });
+        let id = tokio::select! {
+            result = &mut intent => result.map_err(|e| GitError::Unknown(e.to_string()))?.map_err(GitError::Record)?,
+            _ = ctx.cancel.cancelled() => {
+                let recorder = self.recorder.clone();
+                tokio::spawn(async move { if let Ok(Ok(id)) = intent.await { recorder.clear(id).await; } });
+                return Err(GitError::Cancelled { cleaned: true });
+            },
+            _ = tokio::time::sleep_until(ctx.deadline.into()) => {
+                let recorder = self.recorder.clone();
+                tokio::spawn(async move { if let Ok(Ok(id)) = intent.await { recorder.clear(id).await; } });
+                return Err(GitError::Deadline);
+            }
+        };
         if ctx.cancel.is_cancelled() || Instant::now() >= ctx.deadline {
             self.recorder.clear(id).await;
             return Err(if ctx.cancel.is_cancelled() {
@@ -249,7 +395,12 @@ impl Git {
                 return Err(GitError::Spawn(failure.error));
             }
         };
+        if let Some(state) = &state {
+            state.store(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut guard = Guard(Some(child));
+        let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stderr_drain = stderr.clone();
         let (reason, ended, pipes) = {
             let child = guard.0.as_mut().expect("child");
             let confirm = tokio::select! {
@@ -267,8 +418,8 @@ impl Git {
                     }
                 };
                 let (out, err, ()) = tokio::join!(
-                    drain(out, MAX_GIT_OUTPUT_BYTES, false),
-                    drain(err, GIT_STDERR_TAIL_BYTES, true),
+                    drain_filtered(out, MAX_GIT_OUTPUT_BYTES, false, None, selected_patch),
+                    drain_shared(err, GIT_STDERR_TAIL_BYTES, true, Some(stderr_drain)),
                     writer
                 );
                 (out, err)
@@ -323,6 +474,20 @@ impl Git {
                 return Err(GitError::Unknown("process cleanup unverified".into()));
             }
         };
+        if reason.is_none()
+            && let Some(state) = &state
+        {
+            state.store(
+                if ended.exit_code == Some(0) {
+                    2
+                } else if ended.exit_code.is_some() {
+                    3
+                } else {
+                    1
+                },
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
         if let Some(reason) = reason {
             if push {
                 return Err(GitError::Unknown(
@@ -341,7 +506,7 @@ impl Git {
                             patch_lines: 0,
                         }),
                         Ok(Output {
-                            bytes: vec![],
+                            bytes: stderr.lock().expect("stderr buffer").clone(),
                             overflow: true,
                             patch_lines: 0,
                         }),
@@ -525,6 +690,13 @@ mod tests {
         let argv = args(&["20"]);
         let (result, ()) = tokio::join!(git.run(&ctx, dir.path(), &argv, true, None, &[]), trigger);
         assert!(matches!(result, Err(GitError::Cancelled { cleaned: true })));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while rec.0.0.lock().unwrap().len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("owned intent clears after caller returns");
         assert_eq!(*rec.0.0.lock().unwrap(), ["intent", "clear"]);
     }
     #[derive(Default)]

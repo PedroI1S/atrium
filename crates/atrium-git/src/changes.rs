@@ -33,6 +33,37 @@ pub(crate) fn cut(s: &str, cap: usize) -> String {
     }
     format!("{}…", &s[..n])
 }
+pub(crate) fn patch_path(raw: &[u8]) -> Vec<u8> {
+    if !raw.starts_with(b"\"") {
+        return raw.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i + 1 < raw.len() {
+        if raw[i] == b'\\' {
+            i += 1;
+            if raw[i].is_ascii_digit() && i + 2 < raw.len() {
+                out.push((raw[i] - b'0') * 64 + (raw[i + 1] - b'0') * 8 + raw[i + 2] - b'0');
+                i += 3;
+                continue;
+            }
+            out.push(match raw[i] {
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'r' => b'\r',
+                b'b' => 8,
+                b'f' => 12,
+                b'v' => 11,
+                b'a' => 7,
+                c => c,
+            });
+        } else {
+            out.push(raw[i]);
+        }
+        i += 1;
+    }
+    out
+}
 pub(crate) struct Snapshot {
     pub _dir: tempfile::TempDir,
     pub env: Vec<(OsString, OsString)>,
@@ -158,76 +189,127 @@ impl Git {
                 .await?;
         }
         let mut unavailable = Vec::new();
-        let mut add = args(&["add", "-A", "--"]);
+        // Removal by index key works even below a path replaced by a symlink.
+        let deleted = self
+            .run(
+                ctx,
+                wt,
+                &args(&["ls-files", "--deleted", "-z"]),
+                false,
+                None,
+                &[],
+            )
+            .await?;
+        if deleted.overflow {
+            return Err(GitError::Precondition("deletions listing too large".into()));
+        }
+        if !deleted.bytes.is_empty() {
+            self.run(
+                ctx,
+                wt,
+                &args(&["update-index", "--force-remove", "-z", "--stdin"]),
+                false,
+                Some(deleted.bytes),
+                &env,
+            )
+            .await?;
+        }
+        let mut pending = Vec::new();
         if let Some(selected) = selected {
-            add.extend(
-                selected
-                    .iter()
-                    .filter(|p| std::fs::symlink_metadata(wt.join(p)).is_ok())
-                    .map(|p| p.as_os_str().to_owned()),
-            );
-            let deleted = self
+            let paths: Vec<Vec<u8>> = selected
+                .iter()
+                .filter(|p| std::fs::symlink_metadata(wt.join(p)).is_ok())
+                .map(|p| p.as_os_str().as_bytes().to_vec())
+                .collect();
+            if !paths.is_empty() {
+                pending.push(paths);
+            }
+        } else {
+            // --ignore-errors keeps good paths in the private index. Only fatal
+            // errors need subdivision; an ordinary unreadable file is isolated
+            // by metadata, rather than retrying every good file individually.
+            match self
                 .run(
                     ctx,
                     wt,
-                    &args(&["ls-files", "--deleted", "-z"]),
+                    &args(&["add", "--ignore-errors", "-A", "--", "."]),
                     false,
                     None,
-                    &[],
+                    &env,
                 )
-                .await?;
-            if deleted.overflow {
-                return Err(GitError::Precondition("deletions listing too large".into()));
+                .await
+            {
+                Ok(_) => {}
+                Err(GitError::Failed { .. }) => {
+                    let paths = self
+                        .run(
+                            ctx,
+                            wt,
+                            &args(&[
+                                "ls-files",
+                                "--cached",
+                                "--others",
+                                "--exclude-standard",
+                                "-z",
+                            ]),
+                            false,
+                            None,
+                            &[],
+                        )
+                        .await?;
+                    if paths.overflow {
+                        return Err(GitError::Precondition("snapshot listing too large".into()));
+                    }
+                    pending.push(
+                        paths
+                            .bytes
+                            .split(|b| *b == 0)
+                            .filter(|p| !p.is_empty())
+                            .map(|p| p.to_vec())
+                            .collect(),
+                    );
+                }
+                Err(e) => return Err(e),
             }
-            add.extend(
-                deleted
-                    .bytes
-                    .split(|b| *b == 0)
-                    .filter(|p| !p.is_empty())
-                    .map(|p| OsString::from_vec(p.to_vec())),
-            );
-        } else {
-            add.push(".".into());
         }
-        if add.len() > 3
-            && let Err(error) = self.run(ctx, wt, &add, false, None, &env).await
-        {
-            if selected.is_some() {
-                return Err(error);
+        while let Some(paths) = pending.pop() {
+            if paths.is_empty() {
+                continue;
             }
-            if !matches!(error, GitError::Failed { .. }) {
-                return Err(error);
+            let mut input = Vec::new();
+            for path in &paths {
+                input.extend_from_slice(path);
+                input.push(0);
             }
-            let paths = self
+            match self
                 .run(
                     ctx,
                     wt,
                     &args(&[
-                        "ls-files",
-                        "--cached",
-                        "--others",
-                        "--exclude-standard",
-                        "-z",
+                        "add",
+                        "--ignore-errors",
+                        "-A",
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
                     ]),
                     false,
-                    None,
-                    &[],
+                    Some(input),
+                    &env,
                 )
-                .await?;
-            if paths.overflow {
-                return Err(GitError::Precondition("snapshot listing too large".into()));
-            }
-            for path in paths.bytes.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-                let mut argv = args(&["add", "-A", "--"]);
-                argv.push(OsString::from_vec(path.to_vec()));
-                if let Err(error) = self.run(ctx, wt, &argv, false, None, &env).await {
-                    if !matches!(error, GitError::Failed { .. }) {
-                        return Err(error);
-                    }
+                .await
+            {
+                Ok(_) => {}
+                Err(GitError::Failed { .. }) if selected.is_none() && paths.len() > 1 => {
+                    let half = paths.len() / 2;
+                    pending.push(paths[..half].to_vec());
+                    pending.push(paths[half..].to_vec());
+                }
+                Err(GitError::Failed { .. }) if selected.is_none() => {
                     use std::os::unix::fs::MetadataExt;
+                    let path = &paths[0];
                     unavailable.extend_from_slice(path);
                     unavailable.push(0);
-                    match std::fs::symlink_metadata(wt.join(OsString::from_vec(path.to_vec()))) {
+                    match std::fs::symlink_metadata(wt.join(OsString::from_vec(path.clone()))) {
                         Ok(m) => unavailable.extend_from_slice(
                             format!(
                                 "{}:{}:{}:{}:{}:{}",
@@ -246,6 +328,7 @@ impl Git {
                     }
                     unavailable.push(0);
                 }
+                Err(e) => return Err(e),
             }
         }
         Ok(Snapshot {
@@ -284,6 +367,7 @@ impl Git {
         wt: &Path,
         from: Option<&str>,
         flag: &str,
+        env: &[(OsString, OsString)],
     ) -> Result<Vec<OsString>, GitError> {
         let base = match from {
             Some(s) => s.to_owned(),
@@ -292,6 +376,58 @@ impl Git {
                     .await?
             }
         };
+        if self
+            .optional(
+                ctx,
+                wt,
+                &["config", "--get-regexp", "remote\\..*\\.promisor"],
+            )
+            .await?
+            .is_some()
+        {
+            // Run the content-reading part once with the real store primary
+            // and our new blobs as an alternate. Git batches the lazy fetches
+            // it needs; only fetched objects are written to the repository.
+            // The private index stays private and diff writes no new blobs.
+            let mut prefetch_env: Vec<_> = env
+                .iter()
+                .filter(|(key, _)| key == "GIT_INDEX_FILE")
+                .cloned()
+                .collect();
+            if let Some((_, objects)) = env.iter().find(|(key, _)| key == "GIT_OBJECT_DIRECTORY") {
+                let mut quoted = vec![b'"'];
+                for byte in objects.as_bytes() {
+                    if (32..=126).contains(byte) && *byte != b'"' && *byte != b'\\' {
+                        quoted.push(*byte);
+                    } else {
+                        quoted.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+                    }
+                }
+                quoted.push(b'"');
+                prefetch_env.push((
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+                    OsString::from_vec(quoted),
+                ));
+            }
+            self.run(
+                ctx,
+                wt,
+                &args(&[
+                    "diff",
+                    "--cached",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--find-renames",
+                    "--numstat",
+                    &base,
+                ]),
+                false,
+                None,
+                &prefetch_env,
+            )
+            .await?;
+        }
         Ok(args(&[
             "-c",
             "diff.suppressBlankEmpty=false",
@@ -509,7 +645,7 @@ impl Git {
         let conflicts = self.conflicts(ctx, wt).await?;
         let snap = self.snapshot(ctx, wt).await?;
         let mut argv = self
-            .diff_args(ctx, wt, from.as_deref(), "--name-status")
+            .diff_args(ctx, wt, from.as_deref(), "--name-status", &snap.env)
             .await?;
         argv.push("-z".into());
         let mut names = self.run(ctx, wt, &argv, false, None, &snap.env).await?;
@@ -523,7 +659,7 @@ impl Git {
             }
         }
         let mut argv = self
-            .diff_args(ctx, wt, from.as_deref(), "--numstat")
+            .diff_args(ctx, wt, from.as_deref(), "--numstat", &snap.env)
             .await?;
         argv.push("-z".into());
         let stats = self.run(ctx, wt, &argv, false, None, &snap.env).await?;
@@ -665,7 +801,13 @@ impl Git {
         }
         if names.overflow || stats.overflow {
             let argv = self
-                .diff_args(ctx, wt, result.from_commit.as_deref(), "--shortstat")
+                .diff_args(
+                    ctx,
+                    wt,
+                    result.from_commit.as_deref(),
+                    "--shortstat",
+                    &snap.env,
+                )
                 .await?;
             let total = self.run(ctx, wt, &argv, false, None, &snap.env).await?;
             let count = String::from_utf8_lossy(&total.bytes)
@@ -715,11 +857,13 @@ impl Git {
             DiffContext::Lines { n } => format!("--unified={n}"),
             DiffContext::Full => "--unified=2147483647".into(),
         };
-        let mut argv = self.diff_args(ctx, wt, from.as_deref(), &flag).await?;
+        let mut argv = self
+            .diff_args(ctx, wt, from.as_deref(), &flag, &snap.env)
+            .await?;
         argv.push("--".into());
         argv.push(path.into());
         let mut listing = self
-            .diff_args(ctx, wt, from.as_deref(), "--name-status")
+            .diff_args(ctx, wt, from.as_deref(), "--name-status", &snap.env)
             .await?;
         listing.push("-z".into());
         let names = self.run(ctx, wt, &listing, false, None, &snap.env).await?;
@@ -755,9 +899,29 @@ impl Git {
         let mut old_no = 0;
         let mut new_no = 0;
         let mut in_hunk = false;
+        let mut section = false;
+        let mut old_path = Vec::new();
         for line in out.bytes.split(|b| *b == b'\n') {
+            if let Some(raw) = line.strip_prefix(b"--- ") {
+                old_path = patch_path(raw);
+                continue;
+            }
+            if let Some(raw) = line.strip_prefix(b"+++ ") {
+                let new_path = patch_path(raw);
+                let name = if new_path == b"/dev/null" {
+                    old_path.get(2..).unwrap_or_default()
+                } else {
+                    new_path.get(2..).unwrap_or_default()
+                };
+                section = name == path.as_os_str().as_bytes();
+                continue;
+            }
             if line.starts_with(b"diff ") {
+                section = false;
                 in_hunk = false;
+                continue;
+            }
+            if !section {
                 continue;
             }
             if line.starts_with(b"@@ ") {
@@ -888,6 +1052,7 @@ impl Git {
                 &args(&[
                     "status",
                     "--porcelain=v2",
+                    "--no-show-stash",
                     "-z",
                     "--untracked-files=all",
                     "--ignore-submodules=none",
@@ -902,7 +1067,7 @@ impl Git {
         let mut conflicted = 0;
         let mut fields = out.bytes.split(|b| *b == 0);
         while let Some(f) = fields.next() {
-            if f.len() < 3 {
+            if f.len() < 3 || f.starts_with(b"#") {
                 continue;
             }
             changed_files = changed_files.saturating_add(1);

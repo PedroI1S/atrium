@@ -273,6 +273,38 @@ impl Git {
         if let Some(e) = current {
             entries.push(e);
         }
+        if let Some(first) = entries.first_mut().filter(|e| !e.bare)
+            && std::fs::canonicalize(&first.path).ok().as_ref() == Some(&repo.common_dir)
+        {
+            let configured = self
+                .optional(
+                    ctx,
+                    &repo.main,
+                    &["config", "--path", "--get", "core.worktree"],
+                )
+                .await?;
+            if let Some(configured) = configured {
+                first.path = std::fs::canonicalize(repo.common_dir.join(configured))
+                    .map_err(GitError::Spawn)?;
+            } else {
+                // From the main checkout Git can identify its toplevel;
+                // from a linked checkout the separate main is unknowable.
+                let gitdir = self
+                    .text(ctx, &repo.main, &["rev-parse", "--absolute-git-dir"])
+                    .await?;
+                if Path::new(&gitdir) != repo.common_dir {
+                    return Err(GitError::Precondition(
+                        "main checkout unavailable: separate git directory has no core.worktree"
+                            .into(),
+                    ));
+                }
+                first.path = std::fs::canonicalize(
+                    self.text(ctx, &repo.main, &["rev-parse", "--show-toplevel"])
+                        .await?,
+                )
+                .map_err(GitError::Spawn)?;
+            }
+        }
         Ok(entries)
     }
 }

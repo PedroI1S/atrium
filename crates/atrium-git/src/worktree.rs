@@ -13,7 +13,13 @@ fn refuse(message: &str) -> GitError {
 
 fn create_leaf(parent: &File, name: &std::ffi::OsStr) -> Result<(), GitError> {
     let name = CString::new(name.as_bytes()).map_err(|_| refuse("NUL in leaf"))?;
-    mkdirat(parent, name.as_c_str(), Mode::RWXU).map_err(|error| GitError::Spawn(error.into()))?;
+    mkdirat(parent, name.as_c_str(), Mode::RWXU).map_err(|error| {
+        if error == rustix::io::Errno::EXIST {
+            refuse("worktree leaf already exists")
+        } else {
+            GitError::Spawn(error.into())
+        }
+    })?;
     Ok(())
 }
 
@@ -73,15 +79,24 @@ fn walk_from(start: File, path: &Path, create: bool) -> Result<Vec<File>, GitErr
 }
 
 impl Git {
+    /// **W**. Hold the root lock until return; cancel and await asynchronous W calls, never drop them.
     pub fn create_leaf(&self, repo: &Repo, path: &Path) -> Result<(u64, u64), GitError> {
+        self.create_leaf_at(repo, path, safe_walk)
+    }
+    fn create_leaf_at(
+        &self,
+        repo: &Repo,
+        path: &Path,
+        walk: impl Fn(&Path, bool) -> Result<Vec<File>, GitError>,
+    ) -> Result<(u64, u64), GitError> {
         validate_path(path)?;
         self.leaf_location(repo, path)?;
-        let parents = safe_walk(path.parent().ok_or_else(|| refuse("missing parent"))?, true)?;
+        let parents = walk(path.parent().ok_or_else(|| refuse("missing parent"))?, true)?;
         create_leaf(
             parents.last().expect("parent"),
             path.file_name().ok_or_else(|| refuse("missing leaf"))?,
         )?;
-        let opened = safe_walk(path, false)?;
+        let opened = walk(path, false)?;
         let m = opened
             .last()
             .expect("leaf")
@@ -89,8 +104,17 @@ impl Git {
             .map_err(GitError::Spawn)?;
         Ok((m.dev(), m.ino()))
     }
+    /// **W**. Hold the root lock until return; cancel and await asynchronous W calls, never drop them.
     pub fn remove_empty_leaf(&self, path: &Path, leaf: (u64, u64)) -> Result<bool, GitError> {
-        let opened = match safe_walk(path, false) {
+        self.remove_empty_leaf_at(path, leaf, safe_walk)
+    }
+    fn remove_empty_leaf_at(
+        &self,
+        path: &Path,
+        leaf: (u64, u64),
+        walk: impl Fn(&Path, bool) -> Result<Vec<File>, GitError>,
+    ) -> Result<bool, GitError> {
+        let opened = match walk(path, false) {
             Ok(opened) => opened,
             Err(_) => return Ok(false),
         };
@@ -139,6 +163,17 @@ impl Git {
         path: &Path,
         branch: &str,
     ) -> Result<WorktreeEntry, GitError> {
+        self.add_worktree_at(ctx, repo, path, branch, safe_walk)
+            .await
+    }
+    async fn add_worktree_at(
+        &self,
+        ctx: &GitCtx,
+        repo: &Repo,
+        path: &Path,
+        branch: &str,
+        walk: impl Fn(&Path, bool) -> Result<Vec<File>, GitError>,
+    ) -> Result<WorktreeEntry, GitError> {
         self.check_branch(ctx, &repo.main, branch).await?;
         let reference = format!("refs/heads/{branch}");
         self.resolve_at(ctx, &repo.main, &reference)
@@ -157,7 +192,7 @@ impl Git {
         {
             return Err(refuse("worktree must be outside Atrium data"));
         }
-        let _leaf = safe_walk(path, false)?;
+        let _leaf = walk(path, false)?;
         let metadata = _leaf
             .last()
             .expect("leaf")
@@ -171,12 +206,24 @@ impl Git {
         {
             return Err(refuse("worktree leaf must be owned and empty"));
         }
+        if self
+            .worktrees(ctx, repo)
+            .await?
+            .iter()
+            .any(|w| w.path == path)
+        {
+            return Err(refuse(
+                "worktree path already registered; prune stale registration manually",
+            ));
+        }
         // Unlike revision arguments, worktree's branch operand must be short:
         // a refs/heads/... operand explicitly creates a detached worktree.
         let mut argv = args(&["worktree", "add", "--no-guess-remote", "--"]);
         argv.push(path.into());
         argv.push(branch.into());
-        let result = self.run(ctx, &repo.main, &argv, true, None, &[]).await;
+        let (ending, result) = self
+            .run_write(ctx, &repo.main, &argv, true, None, &[])
+            .await;
         let cleanup = crate::commit::cleanup_ctx(ctx);
         let entry = self
             .worktrees(&cleanup, repo)
@@ -184,7 +231,15 @@ impl Git {
             .into_iter()
             .find(|w| w.path == path && w.branch.as_deref() == Some(branch));
         if let Some(entry) = entry {
-            return Ok(entry);
+            let proof = !entry.locked
+                && !entry.prunable
+                && self.discover(&cleanup, path).await.is_ok_and(|info| {
+                    info.repo.common_dir == repo.common_dir
+                        && info.branch.as_deref() == Some(branch)
+                });
+            if crate::outcome::proven(ending, proof, proof) {
+                return Ok(entry);
+            }
         }
         result?;
         Err(refuse(
@@ -227,6 +282,245 @@ impl Git {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    mod support {
+        pub fn executable(path: &std::path::Path, body: &str) {
+            let source = path.with_extension("source");
+            std::fs::write(&source, body).unwrap();
+            assert!(
+                std::process::Command::new("install")
+                    .args(["-m", "700"])
+                    .args([&source, path])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::remove_file(source).unwrap();
+        }
+    }
+    struct Recorder;
+    impl atrium_host::supervise::ProcessRecorder for Recorder {
+        fn intent(
+            &self,
+            _: &atrium_host::supervise::ProcessOwner,
+        ) -> atrium_host::BoxFuture<'_, Result<atrium_host::supervise::ProcessId, String>> {
+            Box::pin(async { Ok(atrium_host::supervise::ProcessId(1)) })
+        }
+        fn confirm(
+            &self,
+            _: atrium_host::supervise::ProcessId,
+            _: &atrium_host::supervise::ProcessIdentity,
+        ) -> atrium_host::BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear(&self, _: atrium_host::supervise::ProcessId) -> atrium_host::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn unverified(
+            &self,
+            _: atrium_host::supervise::ProcessId,
+            message: &str,
+        ) -> atrium_host::BoxFuture<'_, ()> {
+            let message = message.to_owned();
+            Box::pin(async move { panic!("unverified: {message}") })
+        }
+    }
+    struct Fixture {
+        dir: tempfile::TempDir,
+        repo: Repo,
+        git: Git,
+        ctx: GitCtx,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repo");
+            std::fs::create_dir(&root).unwrap();
+            let env = vec![
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("HOME".into(), dir.path().into()),
+                ("GIT_AUTHOR_NAME".into(), "Test".into()),
+                ("GIT_AUTHOR_EMAIL".into(), "test@example.invalid".into()),
+                ("GIT_COMMITTER_NAME".into(), "Test".into()),
+                ("GIT_COMMITTER_EMAIL".into(), "test@example.invalid".into()),
+            ];
+            std::fs::create_dir(dir.path().join("data")).unwrap();
+            let git = Git::new(
+                None,
+                env,
+                dir.path().join("data/empty-hooks"),
+                std::sync::Arc::new(Recorder),
+            );
+            let ctx = GitCtx {
+                owner: atrium_host::supervise::ProcessOwner::Git {
+                    op: None,
+                    root: None,
+                    worktree: None,
+                    path: root.clone(),
+                },
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+                cancel: Default::default(),
+            };
+            Self {
+                repo: Repo {
+                    main: root.clone(),
+                    common_dir: root.join(".git"),
+                },
+                dir,
+                git,
+                ctx,
+            }
+        }
+        async fn command(&self, argv: &[&str]) {
+            self.git
+                .run(&self.ctx, &self.repo.main, &args(argv), false, None, &[])
+                .await
+                .unwrap();
+        }
+        async fn initialize(&self) {
+            self.command(&["init", "-q", "-b", "main"]).await;
+            self.command(&["commit", "--allow-empty", "-qm", "initial"])
+                .await;
+            self.command(&["branch", "worker"]).await;
+        }
+        // Inject only the starting descriptor, so the very same ancestor walk
+        // and operation checks run even when the sandbox remaps /'s ownership.
+        fn walk(&self, path: &Path, create: bool) -> Result<Vec<File>, GitError> {
+            walk_from(
+                File::open(self.dir.path()).unwrap(),
+                path.strip_prefix(self.dir.path()).unwrap(),
+                create,
+            )
+        }
+    }
+    #[test]
+    fn leaf_removal_and_location_are_enforced() {
+        let f = Fixture::new();
+        let leaf = f.dir.path().join("leaf");
+        let id = f
+            .git
+            .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
+            .unwrap();
+        assert!(matches!(
+            f.git.create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c)),
+            Err(GitError::Precondition(_))
+        ));
+        assert!(
+            f.git
+                .remove_empty_leaf_at(&leaf, id, |p, c| f.walk(p, c))
+                .unwrap()
+        );
+        assert!(!leaf.exists());
+        for forbidden in [
+            f.repo.main.join("inside"),
+            f.repo.common_dir.join("inside"),
+            f.dir.path().join("data/inside"),
+        ] {
+            assert!(matches!(
+                f.git
+                    .create_leaf_at(&f.repo, &forbidden, |p, c| f.walk(p, c)),
+                Err(GitError::Precondition(_))
+            ));
+            assert!(!forbidden.exists());
+        }
+    }
+    #[tokio::test]
+    async fn worktree_requires_empty_leaf_and_safe_ancestors() {
+        let f = Fixture::new();
+        f.initialize().await;
+        let parent = f.dir.path().join("parent");
+        let leaf = parent.join("leaf");
+        f.git
+            .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
+            .unwrap();
+        std::fs::write(leaf.join("foreign"), "foreign").unwrap();
+        assert!(
+            matches!(f.git.add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p,c| f.walk(p,c)).await, Err(GitError::Precondition(s)) if s.contains("empty"))
+        );
+        std::fs::remove_file(leaf.join("foreign")).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(
+            matches!(f.git.add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p,c| f.walk(p,c)).await, Err(GitError::Precondition(s)) if s.contains("ancestor"))
+        );
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let entry = f
+            .git
+            .add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p, c| f.walk(p, c))
+            .await
+            .unwrap();
+        assert!(!entry.locked && !entry.prunable);
+    }
+    #[tokio::test]
+    async fn stale_registration_is_refused_before_git_runs() {
+        let f = Fixture::new();
+        f.initialize().await;
+        let leaf = f.dir.path().join("leaf");
+        f.git
+            .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
+            .unwrap();
+        f.git
+            .add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p, c| f.walk(p, c))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&leaf).unwrap();
+        f.git
+            .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
+            .unwrap();
+        assert!(
+            matches!(f.git.add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p,c| f.walk(p,c)).await, Err(GitError::Precondition(s)) if s.contains("prune"))
+        );
+        assert!(!leaf.join(".git").exists());
+    }
+    #[tokio::test]
+    async fn killed_checkout_is_not_a_complete_worktree() {
+        let f = Fixture::new();
+        f.initialize().await;
+        std::fs::write(f.repo.main.join(".gitattributes"), "m* filter=kill\n").unwrap();
+        std::fs::write(f.repo.main.join("missing"), "content").unwrap();
+        f.command(&["add", "."]).await;
+        f.command(&["commit", "-qm", "filtered"]).await;
+        f.command(&["branch", "-f", "worker", "HEAD"]).await;
+        f.command(&["config", "filter.kill.smudge", "kill -KILL 0"])
+            .await;
+        let leaf = f.dir.path().join("leaf");
+        f.git
+            .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
+            .unwrap();
+        assert!(
+            f.git
+                .add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p, c| f.walk(p, c))
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn worktree_hook_keeps_normal_git_environment() {
+        let f = Fixture::new();
+        f.initialize().await;
+        let locale = f.dir.path().join("locale");
+        let controls = f.dir.path().join("controls");
+        support::executable(
+            &f.repo.main.join(".git/hooks/post-checkout"),
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$LC_ALL\" > '{}'\nprintf '%s' \"$GIT_LITERAL_PATHSPECS$GIT_OPTIONAL_LOCKS\" > '{}'\ntest -z \"$GIT_LITERAL_PATHSPECS$GIT_OPTIONAL_LOCKS\"\n",
+                locale.display(),
+                controls.display()
+            ),
+        );
+        let leaf = f.dir.path().join("leaf");
+        f.git
+            .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
+            .unwrap();
+        f.git
+            .add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p, c| f.walk(p, c))
+            .await
+            .unwrap();
+        assert!(std::fs::read(controls).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(locale).unwrap(),
+            std::env::var_os("LC_ALL").unwrap_or_default().as_bytes()
+        );
+    }
     #[test]
     fn nofollow_walk_creates_private_directories_and_refuses_symlinks() {
         let dir = tempfile::tempdir().unwrap();
