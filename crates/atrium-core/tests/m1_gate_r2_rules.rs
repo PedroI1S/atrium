@@ -35,6 +35,8 @@ enum Want {
     /// An Ask that can't be remembered and isn't an Exhausted one (D-218,
     /// D-223/D-225).
     AskFixed,
+    /// An Exhausted Ask: in every setting, FullAccess included (rev 4 §2).
+    Exhausted,
     /// A hard deny, or an Ask that can't be remembered: never Allow and
     /// never a rememberable Ask.
     Held,
@@ -50,6 +52,9 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::Allow, GateDecision::Allow) => true,
         (Want::AskFixed, GateDecision::Ask { ticket }) => {
             !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
+        }
+        (Want::Exhausted, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread == Some(UnreadNotice::Exhausted)
         }
         (Want::Held, GateDecision::Deny { reason }) => reason.starts_with("Always blocked"),
         (Want::Held, GateDecision::Ask { ticket }) => !ticket.rememberable,
@@ -1239,7 +1244,9 @@ fn r4_f2_tilde_paths_with_spaces_come_before_bare_names() {
 
 /// Round 4, rule 3 (D-226): a path-shaped value that alone needs more than
 /// `FS_MAX_STATS` `lstat`s (17,000 `sub/..` steps) makes the call ask, can't
-/// be remembered, and 600 bare names next to it change nothing.
+/// be remembered, and 600 bare names next to it change nothing. The value
+/// itself spends the cap, so the call is Exhausted and asks under FullAccess
+/// too (rev 4 §2; M2S1-06 round 3, finding 1).
 #[test]
 fn r4_path_values_past_the_stat_cap_ask() {
     let w = World::new();
@@ -1256,7 +1263,7 @@ fn r4_path_values_past_the_stat_cap_ask() {
             serde_json::json!({ "path": walk, "names": names }),
         ),
     ] {
-        w.both(&mut r, label, &mcp(input), Want::AskFixed);
+        w.both(&mut r, label, &mcp(input), Want::Exhausted);
     }
     r.finish();
 }
