@@ -20,6 +20,8 @@ pub(crate) struct Inner {
     notify: tokio::sync::Notify,
     #[cfg(test)]
     spawn_failure: Mutex<Option<supervise::SpawnFailure>>,
+    #[cfg(test)]
+    hold_before_lock: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 #[derive(Default)]
 struct State {
@@ -122,6 +124,8 @@ impl Inner {
             notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             spawn_failure: Mutex::new(None),
+            #[cfg(test)]
+            hold_before_lock: Mutex::new(None),
         })
     }
     pub(crate) fn set_slots(self: &Arc<Self>, workspace: &WorkspaceId, slots: u32) {
@@ -389,6 +393,12 @@ impl Inner {
             }
         };
         if decision == StartDecision::Hold {
+            // Keep this after any pre-lock token check: the regression test
+            // must cancel only once execution has passed that old race point.
+            #[cfg(test)]
+            if let Some(barrier) = self.hold_before_lock.lock().unwrap().take() {
+                barrier.wait();
+            }
             {
                 let mut s = self.state.lock().unwrap();
                 if !token.is_cancelled() && !s.closed {
@@ -1425,6 +1435,8 @@ mod tests {
                 Arc::new(Recorder(Mutex::new(vec![]))),
             );
             let id = CheckRunId("race".into());
+            let before_lock = Arc::new(std::sync::Barrier::new(2));
+            *inner.hold_before_lock.lock().unwrap() = Some(before_lock.clone());
             inner
                 .enqueue(RunRequest {
                     run_id: id.clone(),
@@ -1450,7 +1462,9 @@ mod tests {
             {
                 let mut state = inner.state.lock().unwrap();
                 sink.release.wait();
-                // Hold has returned, but execute cannot reacquire state.
+                before_lock.wait();
+                // execute has passed the old token-check point and cannot
+                // reacquire state until this action has finished.
                 state.active[&id].2.cancel();
                 if action == "shutdown" {
                     state.closed = true;
