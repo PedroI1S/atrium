@@ -1776,3 +1776,8 @@ S5 says a rename needs both ids, and a commit must not read files that aren't se
 - **`Ok` from a commit, a merge, a new branch or a new worktree** now has to be proved from the repository: that this operation made it, and completely. Without proof the answer is an error or `Unknown`. Other programs (agents above all) write to the same repository at the same time, and Atrium must never report their work as the user's.
 - **The daemon** cancels and awaits a git write; it never drops its future, because the cleanup would go on without the root's lock (M2S1-07a).
 - **Partial clones:** content that a read has to fetch goes into the repository's own store, as with the user's git, so that it is fetched once.
+
+## D-255 — 2026-12-14 — orchestrator (under D-226): CR-39 accepted; M2S1-02 escalated to Opus
+**Decided by the orchestrator** from M2S1-02's third review; nothing relaxes a security default.
+- **CR-39** corrects how CR-38 proves a success of a commit, a merge and a new worktree.
+- **Escalation (PLAN §8.3):** two fix rounds by Sol closed most findings, but each brought new majors. The next round goes to a new Opus 5.5 worker, and Codex Sol reviews it, so author and reviewer stay on different providers.

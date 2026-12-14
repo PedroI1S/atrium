@@ -599,10 +599,15 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
 
 **S5. Commit commits exactly the selected files.**
 - **Selection:** every `FileId` must decode to a regular file or symlink path, or to a tracked deletion, relative and inside the worktree, not inside `.git`. Directories and gitlinks are refused. Leading-dash names are accepted. A rename needs both ids: the commit is refused if only one is selected and the index records the rename, or the selected new path is a rename of an unselected deletion. Otherwise the server doesn't look at unselected content (CR-37): the dialog, which has the summary, selects both sides of every rename it lists.
-- **Command:** `git commit --only -F - -- <paths>`, each path as `:(top,literal)<path>` (CR-36: `GIT_LITERAL_PATHSPECS` would reach the hooks). Selected untracked paths are first added with `git add --intent-to-add`.
+  A file that became a folder (or a folder that became a file) is one change: the commit is refused if a selected path lies below a tracked file that isn't selected, or the other way round (CR-39).
+- **Command:** `git commit --only -F - --pathspec-file-nul --pathspec-from-file=<private file>`, each path in it as `:(top,literal)<path>` (CR-36: `GIT_LITERAL_PATHSPECS` would reach the hooks). Selected untracked paths are first added with `git add --intent-to-add`.
 - **What gets committed:** the working-tree content of exactly those paths. Content already staged for a selected path is replaced by its working-tree content (the dialog says so). Content staged for other paths isn't committed and stays staged. The one exception: a hook that changes the index or files can widen the commit, and the dialog says that hooks run.
 - **On failure:** the intent-to-add entries Atrium added are removed, and `cleaned` means HEAD is unchanged and the index matches its state before the commit.
-- **Who made the commit (CR-38):** `Ok` names a commit that this operation made. On exit 0 that is the child of `expected_head` on the way to HEAD (a hook may have committed again on top). A nonzero exit is never a success. After an interruption, `Ok` needs proof: a commit on HEAD whose only parent is `expected_head`, with exactly the selected paths changed and the requested message. If HEAD moved without that proof, the answer is `Unknown`; a HEAD that had moved before git ran is always `HeadMoved`.
+- **Who made the commit (CR-38, CR-39):** `Ok` names a commit that this operation made, on `expected_head`.
+  - **On exit 0** it is the commit that git names in its own output, if its only parent is `expected_head`. A hook may have committed again on top of it. If a hook amended it, `Ok` names the commit that took its place on the same parent. If its parent is another commit, somebody committed in between: the answer is `Unknown`, and the message says that the commit landed on top of another one. If the output doesn't name it, the proof below is needed.
+  - **A nonzero exit** is never a success.
+  - **After an interruption,** `Ok` needs proof: a commit on HEAD whose only parent is `expected_head`, with exactly the selected paths changed and the requested message, both compared after git's own cleanup (`git stripspace`). A hook that changes the message or adds files makes this proof fail.
+  - If HEAD moved without that proof, the answer is `Unknown`; a HEAD that had moved before git ran is always `HeadMoved`.
 - **Hooks run as git runs them; there is no skip option.**
 
 **Test:**
@@ -620,7 +625,8 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
   - it is on `into` at `into_commit`;
   - it has no staged, unstaged or untracked (not ignored) change and no operation in progress;
   - `branch` is at `branch_commit`;
-  - `FfOnly` is a fast-forward.
+  - `FfOnly` is a fast-forward;
+  - `branch` isn't merged into `into` already (CR-39).
 - **Command:** `git merge --no-ff -m "Merge branch '<branch>' into <into>" <branch_commit>`, or `--ff-only <branch_commit>`, under the root write lock.
 - **On a conflict, failure, cancel or timeout:**
   1. `git merge --abort` runs if a merge is in progress;
@@ -628,7 +634,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
   3. if not, a `MergeResidue` block goes on the main worktree.
 
   Nothing claims "nothing changed" unless that check passed.
-- **A success (CR-38)** is checked too: HEAD is on `into`, no operation is in progress, and HEAD is the merge whose parents are exactly `into_commit` and `branch_commit` (`NoFf`), or `branch_commit` itself (`FfOnly`). If git ended well and this doesn't hold, the answer is `Unknown`. A cancel that comes after the merge landed doesn't change a success.
+- **A success (CR-38)** is checked too: HEAD is on `into`, no operation is in progress, and HEAD is the merge whose parents are exactly `into_commit` and `branch_commit` (`NoFf`), or `branch_commit` itself (`FfOnly`). After exit 0 that commit may also lie further down HEAD's first-parent path, because a hook may have committed on top (CR-39). If git ended well and this doesn't hold, the answer is `Unknown`. A cancel that comes after the merge landed doesn't change a success.
 - **Never:** no push, and no checks re-run.
 
 **Test:**
@@ -643,7 +649,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
   - every existing ancestor is owned by the user or root and isn't group- or world-writable;
   - missing parts are created with an `openat(O_NOFOLLOW)` walk;
   - the leaf is created empty by Atrium (`create_leaf`), and its `LeafId` is stored, before git runs, for the record's whole life. A creation that fails or is recovered removes the leaf only if it is still that folder and empty (`remove_empty_leaf`; CR-36). After a crash between `create_leaf` and storing the `LeafId`, the empty folder stays and that path is refused until the user removes it.
-- **Branch:** Atrium creates it explicitly (`create_branch`) and stores `branch_created = true` only after that succeeds: a branch that exists already, or that somebody else makes at the same moment, is an error, even at the same commit. Then `add_worktree`, which is a success only if the registered worktree is complete: not locked, not prunable, and its folder belongs to this repository and branch (CR-38).
+- **Branch:** Atrium creates it explicitly (`create_branch`) and stores `branch_created = true` only after that succeeds: a branch that exists already, or that somebody else makes at the same moment, is an error, even at the same commit. Then `add_worktree`, which is a success only if the registered worktree is complete: not locked, not prunable, and its folder belongs to this repository and branch (CR-38). That holds for a nonzero exit too: git passes on the status of a failing `post-checkout` hook after the worktree is complete, and the leaf was Atrium's, empty and not registered just before git ran (CR-39).
 - **Removal** of `Owned` worktrees only:
   - requires the current folder's `LeafId` to equal the stored one ("the folder was replaced" otherwise), and no live session, terminal, run or operation there;
   - branch deletion is bound to the recorded tip.
