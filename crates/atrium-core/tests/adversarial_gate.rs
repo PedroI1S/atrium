@@ -657,6 +657,18 @@ fn dp003_runs(full: &common_adversarial::TestGate, any: &common_adversarial::Tes
     d223_ask(any, line);
 }
 
+/// A line read in full runs under FullAccess and under an Any rule, which
+/// covers no Unread part (D-223). Since D-P003 an Unread line runs under
+/// FullAccess too, so FullAccess alone no longer shows that it was read.
+fn read_in_full(
+    full: &common_adversarial::TestGate,
+    any: &common_adversarial::TestGate,
+    line: &str,
+) {
+    allow(full, line);
+    allow(any, line);
+}
+
 fn allow(g: &common_adversarial::TestGate, line: &str) {
     let d = block_on(g.gate.check(&cmd_check(line)));
     if d != GateDecision::Allow {
@@ -693,11 +705,12 @@ fn round5_globs_in_a_protected_trees_folders_are_hits_on_disk() {
         }
     }
     let g = t.gate(Preset::FullAccess, vec![]);
+    let any = t.gate(Preset::Home, vec![any_allow(ToolKind::Execute)]);
     for line in [
         "cat ~/.local/sh?re/atrium/missing",
         "cat ~/.local/sh?re/atrium-other/atrium.db",
     ] {
-        allow(&g, line);
+        read_in_full(&g, &any, line);
     }
     finish();
 }
@@ -737,9 +750,10 @@ fn round5_hooks_are_per_unit_word_and_byte() {
         "cat .npmr\\?*",
     ];
     let full = t.gate(Preset::FullAccess, vec![]);
+    let any = t.gate(Preset::Home, vec![any_allow(ToolKind::Execute)]);
     let home = t.gate(Preset::Home, vec![]);
     for line in lines {
-        allow(&full, line);
+        read_in_full(&full, &any, line);
         not_deny(&home, line);
     }
     for line in cd_lines {
@@ -806,7 +820,7 @@ fn round6_occurrences_classes_values_pwd_and_grep_options() {
     let any = t.gate(Preset::Home, vec![any_allow(ToolKind::Execute)]);
     let home = t.gate(Preset::Home, vec![]);
     for line in lines {
-        allow(&full, line);
+        read_in_full(&full, &any, line);
         not_deny(&home, line);
     }
     // D-223: an attached pattern-file value is Unread, so it asks under
@@ -869,7 +883,7 @@ fn round7_nested_occurrences_double_quoted_variables_and_class_ranges() {
         if line.contains("'-'") {
             dp003_runs(&full, &any, line);
         } else {
-            allow(&full, line);
+            read_in_full(&full, &any, line);
         }
         not_deny(&home, line);
     }
@@ -1089,7 +1103,10 @@ fn round12_unicode_file_urls_in_each_preset() {
         if url.ends_with("aaaé") && full != GateDecision::Allow {
             fail(format!("[full] {url}: wanted Allow, got {full:?}"));
         }
-        if url.ends_with("aaaé") && !matches!(homed, GateDecision::Ask { .. }) {
+        // read in full: no Unread notice (FullAccess would run it, D-P003)
+        if url.ends_with("aaaé")
+            && !matches!(&homed, GateDecision::Ask { ticket } if ticket.unread.is_none())
+        {
             fail(format!("[home] {url}: wanted Ask, got {homed:?}"));
         }
     }
@@ -1166,7 +1183,7 @@ fn round13_max_uses_with_descriptor_duplications_and_file_redirects() {
     // duplications alone, and on top of 4,096 operands (the lines within
     // the caps that are Unread ask under Any, D-223, and run under
     // FullAccess, D-P003; none is too large)
-    allow(&g, &format!("pwd {}", "2>&1 ".repeat(4097)));
+    read_in_full(&g, &any, &format!("pwd {}", "2>&1 ".repeat(4097)));
     dp003_runs(
         &g,
         &any,

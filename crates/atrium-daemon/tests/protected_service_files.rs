@@ -255,8 +255,9 @@ async fn an_unrelated_file_beside_the_service_files_is_unchanged() {
                 if want_allow {
                     assert_eq!(decision, GateDecision::Allow, "{preset:?} {check:?}");
                 } else {
+                    // read in full: FullAccess would run an Unread one too
                     assert!(
-                        matches!(decision, GateDecision::Ask { .. }),
+                        matches!(&decision, GateDecision::Ask { ticket } if ticket.unread.is_none()),
                         "{preset:?} {check:?}: {decision:?}"
                     );
                 }
@@ -729,14 +730,20 @@ async fn a_slow_unit_paths_command_does_not_hold_the_daemon_up() {
     let path = text(&home.join(".config/systemd/user/atriumd.service.d/override.conf"));
     assert_self_denied(&script, &writes(&path, &path), "default").await;
     // The manager was there but didn't answer in time: fail closed (round 3).
-    assert_write_gap(&script, &home).await;
+    assert_write_gap(&mut rig, &script, &home).await;
     rig.stop(true).await;
 }
 
-/// Every non-Read target is a non-rememberable Ask (an `AnyTarget` write gap).
+/// Every non-Read target is Unread (an `AnyTarget` write gap): a
+/// non-rememberable Ask with the notice in a Home thread of the same daemon.
+/// A FullAccess thread (`full`) runs it (D-P003, D-P005), so only Home shows
+/// the gap.
 #[cfg(target_os = "linux")]
-async fn assert_write_gap(script: &Script, home: &Path) {
+async fn assert_write_gap(rig: &mut Rig, full: &Script, home: &Path) {
     let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    let decision = full.config.gate.check(&a).await;
+    assert_eq!(decision, GateDecision::Allow, "FullAccess");
+    let script = session(rig, Preset::Home).await;
     match script.config.gate.check(&a).await {
         GateDecision::Ask { ticket } => {
             assert!(!ticket.rememberable, "{ticket:?}");
@@ -746,10 +753,21 @@ async fn assert_write_gap(script: &Script, home: &Path) {
     }
 }
 
+/// No gap: an ordinary write runs under FullAccess (`full`), and in a Home
+/// thread of the same daemon it is a rememberable ask, read in full.
+#[cfg(target_os = "linux")]
+async fn assert_no_write_gap(rig: &mut Rig, full: &Script, home: &Path) {
+    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
+    let decision = full.config.gate.check(&a).await;
+    assert_eq!(decision, GateDecision::Allow, "FullAccess");
+    let script = session(rig, Preset::Home).await;
+    assert_rememberable(&script, home, "no gap").await;
+}
+
 /// M1-64 round 3, finding 1: a manager whose answer is over the output cap
 /// (1 MiB) fails closed, and its manager-only folder isn't silently left
-/// unprotected: every non-Read target is a non-rememberable Ask until a
-/// discovery succeeds.
+/// unprotected: every non-Read target is a non-rememberable Ask, except
+/// under FullAccess (D-P005), until a discovery succeeds.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_oversized_manager_answer_fails_closed() {
@@ -780,7 +798,7 @@ async fn an_oversized_manager_answer_fails_closed() {
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    assert_write_gap(&script, &home).await;
+    assert_write_gap(&mut rig, &script, &home).await;
     rig.stop(true).await;
 }
 
@@ -803,8 +821,7 @@ async fn no_user_manager_is_not_a_gap() {
         })
         .await;
         let script = session(&mut rig, Preset::FullAccess).await;
-        let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-        assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+        assert_no_write_gap(&mut rig, &script, &home).await;
         rig.stop(true).await;
     }
 }
@@ -976,8 +993,7 @@ async fn the_blocker_behind_a_link_is_the_real_folder() {
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     for path in [
         text(&real),
         text(&root.join("base/link/units/atriumd.service")),
@@ -1015,8 +1031,7 @@ async fn an_ancestor_link_of_a_blocked_unit_path_is_protected() {
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     let link = text(&root.join("base/link"));
     assert_self_denied(&script, &changes(&link), &link).await;
     std::fs::set_permissions(real.join("locked"), std::fs::Permissions::from_mode(0o755))
@@ -1055,8 +1070,7 @@ async fn every_link_on_a_resolved_unit_path_is_protected() {
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     for name in ["link", "chain", "link1", "leaf", "leaf2"] {
         let link = text(&base.join(name));
         assert_self_denied(&script, &changes(&link), name).await;
@@ -1085,8 +1099,7 @@ async fn the_first_missing_component_of_a_unit_path_cannot_be_created() {
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     let new = text(&root.join("base/new"));
     let alternate = text(&root.join("alternate"));
     let checks = vec![
@@ -1152,8 +1165,7 @@ async fn atriumd_config_links_in_any_unit_folder_are_protected_with_their_target
         let target = text(&home.join("proj").join(name));
         assert_self_denied(&script, &writes(&target, &target), name).await;
     }
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     // Another service's unit is outside the promise.
     let x = file_tool("Write", &text(&home.join("proj/x.service")));
     assert_eq!(script.config.gate.check(&x).await, GateDecision::Allow);
@@ -1194,8 +1206,7 @@ async fn a_missing_component_on_a_config_links_target_cannot_be_created() {
         file_tool("Write", &text(&home.join("proj/new/override.conf"))),
     ];
     assert_self_denied(&script, &checks, "a config target's missing component").await;
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     rig.stop(true).await;
 }
 
@@ -1224,7 +1235,7 @@ async fn entries_that_cannot_be_inspected_fail_closed() {
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    assert_write_gap(&script, &home).await;
+    assert_write_gap(&mut rig, &script, &home).await;
     std::fs::set_permissions(&dropins, std::fs::Permissions::from_mode(0o755)).expect("mode");
     rig.stop(true).await;
 }
@@ -1258,7 +1269,7 @@ async fn unreadable_or_oversized_config_folders_fail_closed() {
         })
         .await;
         let script = session(&mut rig, Preset::FullAccess).await;
-        assert_write_gap(&script, &home).await;
+        assert_write_gap(&mut rig, &script, &home).await;
         std::fs::set_permissions(&dropins, std::fs::Permissions::from_mode(0o755)).expect("mode");
         rig.stop(true).await;
     }
@@ -1282,7 +1293,7 @@ async fn a_link_loop_in_a_unit_path_fails_closed() {
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    assert_write_gap(&script, &home).await;
+    assert_write_gap(&mut rig, &script, &home).await;
     rig.stop(true).await;
 }
 
@@ -1297,8 +1308,7 @@ async fn the_managers_runtime_folder_and_bus_are_protected() {
     std::fs::write(home.join("proj/a.txt"), "a").expect("a file to edit");
     rig.boot(|_| {}).await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     let uid = rustix::process::geteuid().as_raw();
     for rel in ["systemd", "bus", "systemd/private"] {
         let path = format!("/run/user/{uid}/{rel}");
@@ -1381,8 +1391,7 @@ async fn padding_a_unit_folder_after_startup_changes_nothing() {
     for k in 0..17_000 {
         std::fs::File::create(padded.join(format!("p{k:05}.service"))).expect("a unit");
     }
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     for rel in [
         "atriumd.service",
         "atriumd.service.d/override.conf",
@@ -1445,8 +1454,7 @@ async fn the_65th_and_the_1025th_and_later_unit_paths_are_protected() {
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
-    let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-    assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+    assert_no_write_gap(&mut rig, &script, &home).await;
     // 1025 and more: past what D-234's first design cut off.
     for k in [0, 64, 1023, 1024, 1099] {
         let path = text(&root.join(format!("m{k}/systemd/user/atriumd.service")));
@@ -1603,13 +1611,11 @@ async fn the_manager_endpoint_is_chosen_and_a_failing_present_manager_is_a_gap()
             "answers" => {
                 let path = text(&manager_only.join("atriumd.service"));
                 assert_self_denied(&script, &writes(&path, &path), case).await;
-                let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-                assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+                assert_no_write_gap(&mut rig, &script, &home).await;
             }
-            "fails" => assert_write_gap(&script, &home).await,
+            "fails" => assert_write_gap(&mut rig, &script, &home).await,
             _ => {
-                let a = file_tool("Write", &text(&home.join("proj/a.txt")));
-                assert_eq!(script.config.gate.check(&a).await, GateDecision::Allow);
+                assert_no_write_gap(&mut rig, &script, &home).await;
             }
         }
         rig.stop(true).await;

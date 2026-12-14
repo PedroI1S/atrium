@@ -566,8 +566,9 @@ async fn a_rule_on_the_recorded_mcp_tool_matches_its_approval() {
 #[tokio::test]
 async fn an_array_command_with_an_apostrophe_is_parsed_by_p1() {
     let layout = Layout::new("array-apostrophe");
-    // FullAccess allows an ordinary write outright, so an Unread one shows.
-    let gate = layout.gate(Preset::FullAccess);
+    // Home asks for both; only an Unread one carries the notice. FullAccess
+    // runs both (D-P003), so it can't tell them apart.
+    let gate = layout.gate(Preset::Home);
     let cwd = layout.cwd.display().to_string();
     let check = |argv: Value| {
         tools::tool_check(
@@ -581,11 +582,13 @@ async fn an_array_command_with_an_apostrophe_is_parsed_by_p1() {
     // An ordinary string with an apostrophe and a space: not Unread.
     let ordinary = check(json!(["touch", "it's a file.txt"]));
 
-    assert_eq!(
-        gate.check(&ordinary).await,
-        GateDecision::Allow,
-        "{ordinary:?}"
-    );
+    match gate.check(&ordinary).await {
+        GateDecision::Ask { ticket } => {
+            assert_eq!(ticket.unread, None, "{ordinary:?}");
+            assert!(ticket.rememberable, "{ordinary:?}");
+        }
+        other => panic!("{ordinary:?} should ask, read in full, got {other:?}"),
+    }
     // The apostrophe stays inside its word: the credential path that follows
     // it is one argument, read as the credential it is.
     let cred = layout.home.join(".ssh").join("it's");

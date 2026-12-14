@@ -130,8 +130,22 @@ fn a_prefix_rule_naming_the_program_covers_it() {
 fn similar_names_are_not_service_manager_controls() {
     let t = Tmp::new();
     std::fs::create_dir_all(t.home.join("proj")).unwrap();
+    let any = rule(
+        RuleScope::Global,
+        ToolKind::Execute,
+        RuleMatcher::Any,
+        RuleDecision::Allow,
+        "any",
+    );
     for line in ["systemctlx --user link x", "dbus true", "mydbus-send x"] {
-        let d = block_on(gate(&t, Preset::FullAccess, vec![]).check(&cmd_check(line)));
-        assert_eq!(d, GateDecision::Allow, "{line}");
+        // An Any rule covers them, as it doesn't a listed program (D-223).
+        // FullAccess runs both (D-P003), so it can't tell them apart.
+        for (preset, rules) in [
+            (Preset::Home, vec![any.clone()]),
+            (Preset::FullAccess, vec![]),
+        ] {
+            let d = block_on(gate(&t, preset, rules).check(&cmd_check(line)));
+            assert_eq!(d, GateDecision::Allow, "{line} [{preset:?}]");
+        }
     }
 }
