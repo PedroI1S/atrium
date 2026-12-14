@@ -1759,3 +1759,20 @@ Codex's review of M2S1-05 found that a failed-checks flag overwrites the time an
 ## D-251 — 2026-12-13 — orchestrator (under D-226): CR-32 and CR-33 accepted
 - **CR-32 (M2S1-02):** `atrium-git` may use `rustix` and `tempfile`. Both are already in the lock file. S7's no-follow folder walk needs `openat`, `mkdirat` and owner checks; `rustix` offers them safely, so **the rule stands: no `unsafe` outside `atrium-host` and the macOS app module**, tests included. `tempfile` holds the private index of S5 and requirement 5.
 - **CR-33 (from M2S1-03's review):** `atrium_host::supervise::spawn_group` can fail after the process exists, and its caller can't tell. A caller would then clear the process record (S13) although something may still run. A new function says which case it was; `spawn_group` keeps its behaviour for M1. It goes into `agent/orchestrator/M2S1-host-primitives`.
+
+## D-252 — 2026-12-13 — orchestrator (under D-226): CR-36 accepted (git: push target, hooks' environment, worktree folder)
+**Decided by the orchestrator** from M2S1-02's first review. Nothing here relaxes a security default: two changes refuse or remove more than before, and the rest settles contradictions.
+- **Push:** a URL that is also the name of a configured remote is refused. Git would use that remote's URL, so the commit could land in a repository the preview didn't show. Every error after the push has started is `Unknown`.
+- **Environment:** git never gets repository variables (`GIT_DIR` and the like) from the daemon's environment. The four commands whose hooks run (`commit`, `merge`, `push`, `worktree add`) get none of Atrium's variables that change how a hook's own git works; paths are made literal in the argument instead.
+- **Worktree folder:** a separate call creates it, so its identity is stored before git runs and recovery can remove it if it is still empty.
+
+## D-253 — 2026-12-14 — orchestrator (under D-226): CR-37 settled (renames in a commit)
+S5 says a rename needs both ids, and a commit must not read files that aren't selected (an unrelated large or unreadable file would make it fail). Both can't hold for a rename that isn't staged when only the old path is selected.
+- **Decision:** the server refuses half a rename if the index records it, or if the selected new path pairs with an unselected deletion. If only the old path is selected and the new file is untracked, the commit is the deletion the user selected, no more.
+- **The dialog** (M2S1-11) selects both sides of every rename that the Changes summary lists, so a user sees and commits the whole rename unless they take a side out.
+
+## D-254 — 2026-12-14 — orchestrator (under D-226): CR-38 accepted (git: what a success has to prove)
+**Decided by the orchestrator** from M2S1-02's second review; nothing relaxes a security default.
+- **`Ok` from a commit, a merge, a new branch or a new worktree** now has to be proved from the repository: that this operation made it, and completely. Without proof the answer is an error or `Unknown`. Other programs (agents above all) write to the same repository at the same time, and Atrium must never report their work as the user's.
+- **The daemon** cancels and awaits a git write; it never drops its future, because the cleanup would go on without the root's lock (M2S1-07a).
+- **Partial clones:** content that a read has to fetch goes into the repository's own store, as with the user's git, so that it is fetched once.
