@@ -375,7 +375,7 @@ All work independent of these decisions continues under the frozen interfaces: C
 
 ## CR-37 — M2S1-02 worker, round 2 — 2026-12-13 — pairing unstaged renames without hashing unselected content
 
-**Pending; no contract changed.** S5 says a rename requires both ids. The round-2 instruction for findings 6/7 says commit must not snapshot or hash files that are not selected. Those rules conflict when an unstaged rename is represented by a tracked deletion plus an unselected untracked destination: Git's rename classification depends on the destination's content, which is outside the selection.
+**Settled by the orchestrator under D-226 (D-253): the first of the two options below. The contract's S5 says so.** S5 says a rename requires both ids. The round-2 instruction for findings 6/7 says commit must not snapshot or hash files that are not selected. Those rules conflict when an unstaged rename is represented by a tracked deletion plus an unselected untracked destination: Git's rename classification depends on the destination's content, which is outside the selection.
 
 Concrete case: commit `old`; copy its bytes to untracked `new` and remove `old`, without staging either. A full Changes snapshot classifies this as a rename. A commit request selecting only `old` has no rename metadata in CommitRequest. Its selected-only snapshot sees a deletion, while detecting that `new` is a rename requires inspecting/hashing that unselected content. Git status does not pair this untracked destination with the deletion. An inode comparison cannot settle it: copy-and-delete, or a similar-content rename, has different inodes.
 
