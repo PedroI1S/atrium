@@ -961,7 +961,7 @@ Hydrogen   →  Sonnet 5.5 / Sol 6.1  →  Opus 5.5 / Argon / Astra
 - **Every finding is fixed inside the same task**, on the same branch, whatever its severity: review → rework → review again, until a review finds nothing. "Same as `dev`" is not a reason to leave a gap the task's area can close.
 - **No new task for a finding.** If a fix needs paths outside the task's owned paths, the orchestrator widens that task's owned paths, unless another running task owns them, in which case the finding goes into that task's next round.
 - **Rounds that don't converge escalate the model** (8.3), not the task count: after 2 rework rounds that still leave blockers or majors, the next round goes to a stronger model from another provider, with the same brief.
-- **Only the driver can grant an exception** (split a finding into its own task, or accept a limit). Each exception is a decision in `decisions.md` that says why.
+- **Only the driver can grant an exception** (split a finding into its own task, or accept a limit). Each exception is a decision in `decisions/` that says why.
 - **Fewer surprises up front:** the contract phase writes each brief with its full requirement list, the adversarial and ordinary cases it must pass, and the reviewer's checklist, so that the gate audit finds no missing work.
 
 **Concurrency limits** (human review bandwidth is the real limit):
@@ -982,8 +982,7 @@ Hydrogen   →  Sonnet 5.5 / Sol 6.1  →  Opus 5.5 / Argon / Astra
 docs/agents/
 ├─ briefs/<task-id>.md      goal, context, owned paths, contract, DoD, out of scope
 ├─ handoffs/<task-id>.md    done / not done / gotchas / follow-ups (written at the end)
-├─ decisions.md             ADR-style log; only Opus writes, others propose
-├─ change-requests.md       contract changes requested by implementers
+├─ decisions/               one file per decision; orchestrators write, others propose
 └─ routing.md               scoreboard per model × task type (8.6)
 ```
 
@@ -1071,7 +1070,7 @@ Until Atrium can build itself, the orchestrator is a **Claude Code session on Op
 
 **The task loop:**
 
-1. **Brief**: write `docs/agents/briefs/<id>.md` and commit it on `main`.
+1. **Brief**: write `docs/agents/briefs/<id>.md` and commit it on the task's branch.
 2. **Worktree**: `git worktree add ../atrium-wt/<id> -b agent/<model>/<id>`.
 3. **Dispatch** in the background with: *"Read `docs/agents/briefs/<id>.md` and do it. Finish by running the Definition of Done and writing `docs/agents/handoffs/<id>.md`."*
 4. **Wait** for the completion notification (no polling). A long-interval fallback check catches hung workers.
@@ -1081,10 +1080,10 @@ Until Atrium can build itself, the orchestrator is a **Claude Code session on Op
    - A reviewer from another provider runs read-only in the worktree (Codex `-s read-only`, `agy --mode plan`, or a Claude subagent told not to edit) and writes `docs/agents/reviews/<id>.md`.
    - The orchestrator filters its comments. The accepted ones go back to the author.
 8. **Merge**:
-   - The orchestrator runs the merge queue: rebase in dependency order, full checks on `main`, merge, archive the task's transcripts (below), `git worktree remove`.
+   - The orchestrator brings the branch up to date with `dev`, opens the pull request, and merges it when CI and the task gate pass (8.9). Then it archives the task's transcripts (below) and runs `git worktree remove`.
    - Workers never merge or push.
-   - **Push policy (D-005, D-007)**: all work happens on the `dev` branch. Plan, docs and orchestration tooling are pushed to `dev` right away. Merged Atrium code is pushed to `dev` at every handoff (8.9). `main` moves only at milestone gates, after sign-off (a merge of `dev`).
-9. **Status board**: the orchestrator keeps `docs/agents/status.md` up to date (task, model, state, worktree, log). Pedro can check it any time, or open a worktree in MonoCode to watch.
+   - **Nobody pushes to `dev` or `main`** (D-P001, which replaces D-005 and D-007). `main` moves only at gates, after sign-off.
+9. **Status**: the task's issue and pull request hold its state. Open a worktree in MonoCode to watch a worker.
 
 **Chat histories during the build** (two tiers):
 
@@ -1093,7 +1092,7 @@ Until Atrium can build itself, the orchestrator is a **Claude Code session on Op
 | **1. Curated, in git** | `docs/agents/` | briefs, handoffs, reviews, decisions, **session logs** | Everyone; the orchestrator starts each session here |
 | **2. Raw archive, local only** | `.orchestration/archive/<task-id>/` (git-ignored) | every transcript for a task + manifest | Debugging, audits, resuming, and the Atrium import at graduation |
 
-- **Session logs**: at the end of every orchestrator session (and at each milestone gate), the orchestrator writes `docs/agents/sessions/<date>-<n>.md`. It covers what was dispatched, decided, escalated and left open, with links to the briefs and handoffs. A new orchestrator session reads the latest log, `status.md` and `decisions.md` before anything else.
+- **Where each task stands**: at the end of every session, the orchestrator comments on each open issue of its person: done, not done, next step. A new session starts from those comments (`WORKFLOW.md`). Until 2026-12-14 this was a session log in `docs/agents/sessions/`.
 - **Archiving a task** (step 8 of the task loop, after merge or abandonment): collect every transcript the task produced from its native location:
 
   | Source | Native location |
@@ -1130,32 +1129,21 @@ Until Atrium can build itself, the orchestrator is a **Claude Code session on Op
 
 Every friction point from this phase becomes an Atrium backlog task. One example: reading only the last few exchanges of a worker is why Atrium's `thread_status` returns the handoff + checks + diff summary.
 
-### 8.9 Two drivers: handoffs and checkpoints
+### 8.9 Two people in parallel
 
-Pedro and a partner build Atrium **in turns, never at the same time**. Whoever is working is the *driver*: they run their own orchestrator (Claude Code on their machine), dispatch workers and merge. The full protocol is in `docs/agents/HANDOFF.md`. In short:
+Pedro and rodrigo build Atrium **at the same time** (D-P001), each with their own orchestrator on their own machine. The full rules are in `docs/agents/WORKFLOW.md`. In short:
 
-- **Branches**: `dev` is the shared working branch. Everything a driver does lands there and is pushed by the end of the shift. `main` only moves at milestone gates. Worker branches (`agent/*`) are pushed at handoff if their task is still in flight.
-- **The baton**: `docs/agents/DRIVER.md` on `dev` records who is driving. `scripts/handoff start` claims it after syncing, and refuses if the other person is still active. It then prints:
-  - the last session log's `## Next`,
-  - all commits since the last handoff,
-  - the status board,
-  - the in-flight branches.
+- **One task, one issue, one owner.** Two open tasks never own the same path.
+- **`dev` is the shared branch**, and it changes only through pull requests that pass CI on Linux and macOS. `main` moves only at milestone and stage gates, also by pull request.
+- **The author merges their own work** after CI and the task gate (8.4). The other person approves contracts, this plan and the rules of work.
+- **Pedro is the project owner**: security and approval defaults are his decision alone (D-013).
+- **Nothing important lives on one machine.** Branches are pushed, and each open issue says where its task stands. Worktrees, raw transcripts and agent logins stay local. `scripts/doctor` checks a machine's tools, GitHub access and the `agy` policy self-test.
 
-  `scripts/handoff end` checks that the shift is safe to hand over, then frees the baton:
-  - no headless workers running,
-  - every worktree committed and its branch pushed,
-  - a session log committed this shift.
-
-  It then tags `handoff/<date>-<driver>` and pushes. The tags are the **checkpoints**: `git log handoff/<tag>..dev` shows exactly what the other person did.
-- **Never hand off with a worker running.** Native agent sessions can't be resumed on the other machine. An interrupted task gets a `partial` handoff note and a WIP commit on its branch, and the next driver dispatches a fresh worker from there.
-- **Shared rules live in the repo**: `CLAUDE.md` (orchestrator sessions) and `AGENTS.md` (Codex/`agy` workers), not in Claude Code memory, which is per machine.
-- **Machine-local things**: worktrees, raw transcripts, agent CLI logins, and the generated `agy` hook. These are per machine and are recreated or kept locally. `scripts/doctor` checks a machine's tools, GitHub access and the `agy` policy self-test.
-- **Authority**: either driver can approve contracts, give a phase go and sign off a gate. Each decision is recorded with who made it. **Pedro is the project owner**: changes to security/approval defaults are his decision alone (D-013).
-- **Records carry the driver's name**: status board owner column, session logs, decisions, and archive manifests (with the machine that holds the raw transcripts).
+In the rest of this document, "the driver" means the task's owner.
 
 ### 8.8 Your role (Pedro)
 
 - Approve contracts at the start of each milestone.
-- Sign off at each gate (demo + review). Sign-off is what moves `main` (a merge of `dev`). The same applies to the partner when they're the driver (8.9).
+- Sign off at each gate (demo + review). Sign-off is what moves `main` (a merge of `dev`). Either person can sign off, once every issue of the stage is closed (8.9).
 - Decide open questions and anything that changes security or approval defaults.
 - Everything else reaches you through the handoffs/inbox, and only when it needs you.
