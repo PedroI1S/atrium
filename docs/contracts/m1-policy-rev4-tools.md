@@ -152,7 +152,7 @@ Generated from `crates/atrium-core/src/policy/tools.rs`. Do not edit by hand; re
 
 ## 7. Closed option lists (D-230, D-231, D-233)
 
-Every program row has a closed list of portable, inert options (D-231): an option that is not listed (or that a list marks Unread) makes its unit `Unread`, a non-rememberable Ask in every setting (D-223). P3, P2 and `dev` read the same lists (`v4/tools/options.rs`). The `Search`, `Wrapper` and `NestedShell` rows keep their flag tables (below); a `CodeRunner` is always `Unread`.
+Every program row has a closed list of portable, inert options (D-231): an option that is not listed (or that a list marks Unread) makes its unit `Unread`, a non-rememberable Ask in every setting but FullAccess (D-223, D-P003). P3, P2 and `dev` read the same lists (`v4/tools/options.rs`). The `Search`, `Wrapper` and `NestedShell` rows keep their flag tables (below); a `CodeRunner` is always `Unread`.
 
 ### `tar` / `bsdtar` / `gtar` (30 listed options)
 
