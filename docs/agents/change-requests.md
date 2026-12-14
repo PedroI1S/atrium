@@ -375,3 +375,22 @@ S14 requires a test that builds "the largest legal instance of every new respons
 **Accepted by the orchestrator (D-250).** While a failed-checks flag outranks an unread reply, `attention_since_ms` shows the flag's time and the reply's own start is lost; when the flag clears the reply came back with a reconstructed time (review round 1, finding 3). Added `reply_since_ms INTEGER` (nullable) to `threads` in `schema/0002_workspaces.sql`: set when an unread reply begins (including while a flag is set), kept while it stays unread, cleared by MarkRead, and used as `attention_since_ms` whenever the reply is the shown reason.
 
 **Affected:** `schema/0002_workspaces.sql`, contract §3.6's list of new `threads` columns, `store/writer.rs`.
+
+## CR-35 — M2S1-04-pty — 2026-12-14 — what macOS can't guarantee when a terminal is closed
+
+**Open: needs the driver.** From Codex's review of M2S1-04, round 1 (findings 3 and 4). S10 lets nothing outside the terminal's session be signalled, and S13 wants `Verified` only for an empty session. On Linux both hold. On macOS two gaps are left. The first has a safe default that costs something; the second is a very rare wrong answer. Everything here comes from reading XNU's source; none of it has run on a Mac.
+
+**1. macOS before 14.2 can't signal a process that was checked.** Between "this pid is a job of the terminal" and `kill(pid)`, the job can exit and another process can get its pid. macOS 14.2 and later have `proc_signal_with_audittoken`, which names a pid together with its version. The kernel compares the version and signals while it holds the process, so there is no gap. It is in xnu-10002.61.3 (macOS 14.2 by Apple's release manifest), 10002.81.5, 10063, 11215 and 12377, and not in 7195, 8019, 8792, 8796, 10002.1.13 and 10002.41.9 (macOS 11 to 14.1). The code looks it up at run time.
+
+- **What the code does before 14.2 now, without an exception:** it signals only the shell's own process group, whose number the unreaped shell keeps. An interactive shell gives every job a group of its own. Jobs that don't end by themselves with the terminal (the shell and the system send them `SIGHUP`) are **left running**, and the close answers `Unverified`, which blocks the worktree. Recovery after a daemon crash ends nobody and answers `Unverified`, unless the session is already empty.
+- **Options:**
+  - **A. Raise the minimum to macOS 14.2** (proposed). It closes the gap. The minimum of 11 was set in M1 for peer verification.
+  - **B. Allow `kill(pid)` before 14.2.** The remaining window is the few instructions between the last check and `kill`. To be hit, another process must get that very pid within it. macOS hands pids out in order up to 99,999, so nearly all of them would have to be used in that window, or the daemon suspended exactly there for long enough.
+  - **C. Keep it as it is.** Safe, but terminals with stubborn background jobs block their worktree on those versions.
+
+**2. `Verified` has one uncovered case, on every macOS version.** The proof is a list of all processes, each of which had been found outside the session before the list was made. A new process gets its parent's session early in `fork` but appears in the list only at the end. So `Verified` is wrong if all of this happens together: a process of the terminal has several threads; one of them is inside `fork` while another calls `setsid` or exits; we look at the process in between; and that `fork` still lasts until after our next list. The child then lives on in a session that was declared empty. Nothing is signalled wrongly, but the worktree's record is cleared while a process is left.
+
+- I found no question that XNU answers about this: whether a session id is in use is asked only inside the kernel, when it gives out pids.
+- **Options:** accept it as a documented limit (proposed), or never answer `Verified` on macOS while any process exists that can't be proven never to have been in the session. The second would make closes `Unverified` as soon as someone has started a `tmux` server or another daemon from a terminal.
+
+**Affected:** the macOS parts of `crates/atrium-host/src/pty.rs` (A and B each change a few lines), contract S10/S13 and the stated minimum macOS version.

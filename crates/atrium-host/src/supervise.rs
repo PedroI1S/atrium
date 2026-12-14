@@ -1429,11 +1429,13 @@ pub(crate) fn shell_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
     peek_exit(pid)
 }
 
-/// For [`crate::pty`]: whether a pid means the same process in `/proc` as in
-/// this process's system calls.
+/// For [`crate::pty`]: whether a pid means the same process in `/proc` (mounted
+/// at `proc`) as in this process's system calls.
 #[cfg(target_os = "linux")]
-pub(crate) fn proc_has_our_pids() -> io::Result<bool> {
-    Ok(proc_shows_our_pids(&std::fs::read("/proc/self/status")?))
+pub(crate) fn proc_has_our_pids(proc: &Path) -> io::Result<bool> {
+    Ok(proc_shows_our_pids(&std::fs::read(
+        proc.join("self/status"),
+    )?))
 }
 
 /// For [`crate::pty`]: the start time of a running process, as in
@@ -1445,8 +1447,8 @@ pub(crate) fn macos_start_time(raw_pid: i32) -> io::Result<Option<u64>> {
         .map(|info| bsd_start_time(&info)))
 }
 
-/// For [`crate::pty`]: whether the process is there but can't start another
-/// any more: a zombie, or one that is being torn down.
+/// For [`crate::pty`]: whether the process is there but can't begin to start
+/// another any more: a zombie, or one that is being torn down.
 #[cfg(target_os = "macos")]
 pub(crate) fn macos_is_past_exit(raw_pid: i32) -> io::Result<bool> {
     /// `PROC_FLAG_INEXIT` (`sys/proc_info.h`), which libc doesn't define.

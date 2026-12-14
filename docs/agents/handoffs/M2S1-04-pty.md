@@ -1,6 +1,6 @@
 # M2S1-04 handoff: PTY and recorded sessions in `atrium-host`
 
-Worker: Claude Opus 5.5 · Branch `agent/opus/M2S1-04-pty` (from `dev` @ `aec228f`, with `agent/orchestrator/M2S1-host-primitives` @ `52b36eb`, round 7, merged) · Status: **done on Linux (round 2, before the outside review); the macOS code is type-checked but has never run**
+Worker: Claude Opus 5.5 · Branch `agent/opus/M2S1-04-pty` (from `dev` @ `aec228f`, with `agent/orchestrator/M2S1-host-primitives` @ `52b36eb`, round 7, merged) · Status: **round 3 (Codex's round 1: 4 majors) done on Linux, ready for re-review; the macOS code is type-checked but has never run; CR-35 needs the driver**
 
 ## Done
 
@@ -16,13 +16,38 @@ The orchestrator's functions in `supervise.rs` are untouched.
 
 **`login_shell` decisions.** An empty field gives `/bin/sh`, which is what passwd(5) defines for it. A user without an entry is an error (`NotFound`), because nothing says which shell they use. A relative path is an error too. `ERANGE` doubles the buffer, up to 1 MiB.
 
+## Round 3: the four majors
+
+Each fix has a test that forces the moment with a hook or a script, not with timing. Each was run against the old behaviour put back into the new code, and failed.
+
+| Finding | Fix | Test (unit, `pty.rs`) |
+|---|---|---|
+| 1. Linux signalled after the shell was reaped | The leader pins the session's number. A target is signalled only if the leader is still there **after** the target was found in the session. Once it is let go, nobody is signalled, in the same close or later | `nobody_is_signalled_once_the_shell_is_reaped`, `recovery_signals_nobody_once_the_leader_is_gone` |
+| 1. A member missed at first must stay killable | The shell is let go only after 5 looks in a row in the kill phase that saw nobody, not at the first. In recovery the recorded shell is stopped first and killed last, so it protects the number meanwhile | `a_member_missed_at_first_is_still_killed` |
+| 2. `/proc` of another pid namespace | Nobody found in such a `/proc` is signalled: in `close`, `abandon` and recovery. Only the shell's own group is, by its pinned number. `Verified` only if the kernel says that the number is free | `processes_of_another_pid_namespace_are_never_signalled` |
+| 3. macOS: a member forks and calls `setsid` before it is looked at | A list is proof only if every process in it had been found outside **before** the list was made. Processes are told apart by the kernel's unique id, not by pid | `a_member_that_hides_its_child_is_found_out`; `a_lineage_that_hides_or_leaves_is_never_taken_for_empty` (a model like `look_for_living`'s: every order of up to 8 forks, births, exits and `setsid`s, with pids reused at once; 242,322 looks) |
+| 4. macOS: a bare pid after the check | `proc_signal_with_audittoken`, looked up at run time: the kernel compares the pid's version while it holds the process. An `exec` changes the version, so then it is read again | `a_signal_never_reaches_a_process_that_took_the_pid_over` |
+
+**What isn't closed (CR-35, for the driver):**
+
+- **macOS before 14.2 doesn't have that call.** There no job with a group of its own is signalled, and recovery ends nobody: the answer is `Unverified`. Nothing is signalled by a bare pid any more.
+- **macOS, every version:** `Verified` is wrong if a process has one thread inside `fork` while another calls `setsid` or exits, and that `fork` lasts until after our next list. The model leaves this out on purpose.
+
+**Also true, on both systems:** a member that calls `setsid` between the check and the signal is still hit. It was a member when it was chosen.
+
+**The same patterns elsewhere in `pty.rs`:** looked for once, with nothing else found. Recovery had both and is covered above.
+
+**A mistake on the way.** I first let the shell go only when a scan like `look_for_living` proved that nobody was left. In a pid namespace with 2,000 pids, 2 of 3 runs of the terminal tests then failed: with about 10,000 processes starting per second and 12 closes at once, following the new pids never ended. That proof is gone. It never changed an answer, because `Verified` comes from the kernel in any case. The same runs now pass 12 of 12.
+
 ## What `Verified` rests on (changed in round 2)
+
+This is about Linux, except where it says macOS.
 
 **The failures.** The last run before commit `78977c7` had 2 failures, and that commit should not have been made. They weren't noise. That commit accepted "nobody seen" only if no process started anywhere during the scan. While other processes start all the time (a build in another worktree), that never happens, so the close ran into its deadline and answered `Unverified`, which would block the worktree. `s10_close_is_verified_during_a_build` gets `Unverified` 10 times out of 10 with that commit. Two better scans failed under load too (1 of 48 and 0 of 12 suites passed).
 
 **Linux now doesn't use a scan as proof.** The kernel keeps a number taken while any process has it as its pid, group or session. Once the shell is reaped, its number is free exactly when the session is empty, and `fcntl(F_SETOWN, n)` answers that at once (`ESRCH` = free). Checked in the kernel's source for 5.11, 6.5 and 6.18, and by test. The scan of `/proc` only finds whom to signal.
 
-- The shell is now reaped when nobody else is **seen**, which can be a moment before the session is **proved** empty. If somebody was missed, the number stays theirs and the close goes on.
+- The shell is reaped once several looks saw nobody else (round 3), and then the kernel is asked. If somebody was missed every time, the number stays theirs. They can't be killed any more, and the answer is `Unverified`.
 - If a close reaps the shell and then misses its deadline, a later close only asks again. It signals nobody, because the number may be another session's by then.
 
 **The four defects of the primitives' review, here:**
@@ -30,19 +55,19 @@ The orchestrator's functions in `supervise.rs` are untouched.
 | Defect | Here |
 |---|---|
 | A process looks gone, or has group or session -1, while one of its threads calls `exec`; state `X` | It can be missed by one scan, never by the proof. Tested with a real process that does nothing else |
-| `/proc` mounted with `hidepid` | Doesn't affect the proof. All 25 tests of `m2s1_pty` pass under real `hidepid=1` and `hidepid=2` mounts. A hidden process can't be ended, and then the answer is `Unverified` |
+| `/proc` mounted with `hidepid` | Doesn't affect the proof. All 25 tests of `m2s1_pty` and `pty.rs`'s unit tests pass under real `hidepid=0`, `1` and `2` mounts (again in round 3). A hidden process outside the shell's own group can't be ended, and then the answer is `Unverified` |
 | More than 8 bits in macOS's `si_status` | `wait_exited` had it; fixed by the orchestrator's `peek_exit` |
 | An empty list on macOS | Doesn't apply: all processes are listed, and an empty list is an error |
 
-**macOS** has no such question that I know of, so it still scans, in rounds until nothing has vanished (`look_at_all` has the proof). XNU's source showed three mistakes that type-checking can't find, all fixed: zombies were never found, which would have made every close `Unverified`; another user's process in the session (`sudo`) stopped the close before anything was killed; and the list can be cut short. **A close can still be late or `Unverified` there while very short-lived processes start without a pause.**
+**macOS** has no such question that I know of, so it still scans, in rounds (`look_at_all` has the argument; round 2's was wrong, see finding 3, and the new one has the gap named above). XNU's source showed three mistakes that type-checking can't find, all fixed: zombies were never found, which would have made every close `Unverified`; another user's process in the session (`sudo`) stopped the close before anything was killed; and the list can be cut short. **A close can still be late or `Unverified` there while very short-lived processes start without a pause.**
 
-## Tests (Linux, 2026-12-13)
+## Tests (Linux, round 3, 2026-12-14)
 
-`cargo test -p atrium-host`: **126 passed, 0 failed, 8 ignored** with round 7 merged (the 8 are M2S1-09's); the breakdown is from round 6, with 121. By target: unit tests 47, `adversarial_supervise` 9, `lifecycle` 5, `m2s1_pty` 25, `m2s1_supervise` 2, `peer` 3, `supervise` 30. Clippy passes with `-D warnings`, and so does `cargo check --workspace --all-targets`.
+`cargo test -p atrium-host`: **129 passed, 0 failed, 8 ignored** (the 8 are M2S1-09's). By target: unit tests 54, `adversarial_supervise` 9, `lifecycle` 5, `m2s1_pty` 25, `m2s1_supervise` 2, `peer` 3, `supervise` 31. Clippy passes with `-D warnings`, and so does `cargo check --workspace --all-targets`.
 
-**Repeated, the whole suite, no failure:** 60 of 60 six at a time (load 60 to 90 on 24 cores, about 6,000 processes starting per second), 36 of 36 twelve at a time (load 150), 6 of 6 one at a time. Also the terminal tests (3 times) and `pty.rs`'s unit tests (5 times) in a pid namespace with only 2,000 pids, where numbers are reused all the time.
+**Repeated, the whole suite, no failure:** 4 of 4 one at a time, 36 of 36 six at a time, 36 of 36 twelve at a time (load 44 on 24 cores; round 2's runs had more load, up to 150). Also 12 times the terminal tests and `pty.rs`'s unit tests in a pid namespace with only 2,000 pids, where numbers are reused all the time. There a failure "pid … survived" would be the test's own doing: it looks for the number, which may be another process's by then.
 
-This task's: 16 unit tests in `pty.rs` (2 more are helper processes, not tests), 25 in `m2s1_pty`, 2 in `m2s1_supervise`.
+This task's: 22 unit tests in `pty.rs` (2 more are helper processes, not tests), 25 in `m2s1_pty`, 2 in `m2s1_supervise`.
 
 | Promise | Test |
 |---|---|
@@ -63,7 +88,7 @@ S10's "a stream from a non-App role is refused" and the input queue are the daem
 
 ## Not done, or not tested
 
-- **macOS has not run.** `cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings` passes for this crate. That proves types only. Pedro must run (the same commands as in round 1):
+- **macOS has not run.** `cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings` passes for this crate. That proves types only. Pedro must run, **on macOS 14.2 or later** (before that the tests that end jobs fail, see CR-35), the same commands as in round 1:
 
   ```
   cargo clippy -p atrium-host --all-targets -- -D warnings
@@ -73,6 +98,8 @@ S10's "a stream from a non-App role is refused" and the input queue are the daem
   ```
 
   What to watch there:
+  - Every test that ends a job: they all go through `proc_signal_with_audittoken` and `PROC_PIDUNIQIDENTIFIERINFO` now. Both are Apple's private interfaces, read from XNU's source.
+  - `s10_kill_recorded_session_after_daemon_kill`: the recorded shell is stopped first and killed last.
   - `s10_close_is_verified_during_a_build`: the scan's weak point. If it fails, the close needs another proof on macOS; it isn't a flaky test.
   - `s10_close_of_a_shell_stuck_on_output`: a session leader's exit waits for its terminal's output to be read. `close` discards the output while it kills (`discard_output`).
   - `s10_non_reading_shell_doesnt_block_output`: kqueue on a terminal's master side.
@@ -101,11 +128,12 @@ S10's "a stream from a non-App role is refused" and the input queue are the daem
 ## The shared primitives
 
 - Round 5's `wait_group_exited` had the same weakness as my scan: under the load above, `a_descendant_that_outlives_the_leader_gets_the_grace_period` (2 of 54 suites) and `wait_group_exited_accepts_a_leader_that_left_its_group` (1 of 54) timed out. With round 6 neither failed in 102 suites.
+- `look_for_living` follows new pids without a time limit. In the namespace with 2,000 pids, with many looks at once, the session version of it never caught up (see "A mistake on the way"). I haven't seen the group version fail.
 - Round 7 takes the last pid from `/proc/sys/kernel/ns_last_pid`, so a file that a container mounts over `/proc/loadavg` can't mislead it.
 
 ## Change requests
 
-CR-30 and CR-31, both accepted (D-248) and applied here. None open.
+CR-30 and CR-31, both accepted (D-248) and applied here. **CR-35 is open and needs the driver:** what macOS can't guarantee (findings 3 and 4).
 
 ## Process note
 
