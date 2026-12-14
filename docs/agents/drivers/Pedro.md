@@ -6,7 +6,7 @@
 
 `WORKFLOW.md` has the rules for issues, pull requests, merging and decisions. These also hold:
 
-- **Never start a task** (contract, brief, dispatching workers) without an explicit go from Pedro for it. Approving one step is not permission for the next.
+- **Tasks start without Pedro's go (D-P009).** The orchestrator may write the brief and dispatch workers for any task whose issue is assigned to Pedro, isn't labelled `blocked`, and whose owned paths no other open task owns. This replaces, on this workspace, the explicit go that `WORKFLOW.md` and `CLAUDE.md` ask for. What needs Pedro's decision still does: security, approval and privacy defaults (D-013), exceptions to the task gate, and milestone or stage gates.
 - **Workers only write; one verification task tests (D-123, PLAN §8.4):** briefs tell workers to write code and tests, with at most `cargo fmt` and `cargo check` on their crate. Run the Definition of Done for finished branches in a single verification task, one branch at a time, with one shared build folder. Never let several workers build and test the workspace at once.
 - **Task gate at 100% (D-120, PLAN §8.4):** merge a task only when its last review is "approve" with no open findings. Send every finding back to the same task as rework, whatever its severity; never open a new task for a finding or merge with known limits unless the task's owner records an exception. Don't offer "merge with known limits" as an option.
 - Heavy or privacy-sensitive features (local models, VMs, free hosted AI) are always opt-in and off by default.
