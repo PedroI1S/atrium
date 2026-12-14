@@ -694,6 +694,9 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
 - **The shell:** the login shell from the passwd entry, `-l`, cwd = the worktree, environment without `ATRIUM_*`.
 - **Boundary:** the terminal owns the shell's session. `setsid`'d processes are outside it, and Settings says so.
 - **Close** (an explicit close, a natural shell exit, worktree removal, or daemon stop) runs `Pty::close`. A crash is followed by `kill_recorded_session`. An unverified cleanup blocks the worktree (S13).
+- **macOS (CR-35, D-256):**
+  - terminals need macOS 14.2 or later, the first version that can signal a process by pid and version. On an older one no terminal is opened (the error says why), and recovery signals nobody and answers `Unverified`;
+  - one known limit: a close can very rarely answer `Verified` while a process is left, if one thread of a process is inside `fork` while another calls `setsid` or exits, and that `fork` outlasts every look at the process list. Settings says so next to the session boundary.
 - **Output** is drained continuously and never back-pressures the shell. A lagging client's stream is closed with `Lagged`. **There is no scrollback replay:** a (re)attach gets a fresh screen with a "[earlier output not kept]" line, plus a resize so that full-screen programs redraw.
 - **Input** is queued up to `TERMINAL_INPUT_QUEUE_BYTES`. Past that, input is dropped and reported (`StreamInputDropped`, coalesced per stream), never silently.
 
