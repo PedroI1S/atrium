@@ -361,3 +361,16 @@ S14 requires a test that builds "the largest legal instance of every new respons
 **Change:** S4, S5, S7, S9, S13 and requirement 2 of M2S1-02 say so; two new functions, `create_leaf` and `remove_empty_leaf`, in `atrium-git`. `WorktreeEntry.branch` is `None` for a name that isn't UTF-8.
 
 **Affected:** contract §3.5, §4 and §8; `atrium-git` (M2S1-02); the daemon's worktree creation and recovery (M2S1-07a), which calls the two functions.
+
+## CR-38 — orchestrator, from M2S1-02's review — 2026-12-14 — git: what a success has to prove
+
+**Accepted by the orchestrator under D-226 (D-254).** Round 2 of M2S1-02's review reproduced answers that were successes of somebody else: an agent's commit returned as the user's, a merge that never happened, a worktree without files. The contract said what a failure must prove, but not what a success must.
+
+**Change:** S5, S6 and S7 say what `Ok` needs. `Unknown` is the answer when HEAD moved without that proof. Also settled, from the same review:
+- **S4:** git's own nonzero exit on a push is `Failed`, as S4's test already said.
+- **S7:** what a crash between `create_leaf` and storing the `LeafId` leaves.
+- **S9:** inherited pathspec variables are removed too; `GIT_TERMINAL_PROMPT` is the one variable that hooks get; `symbolic-ref` and `show-ref` (reading) are on the automatic list.
+- **S13:** a failed `confirm` of a commit or merge that landed.
+- **§3.5:** a method marked W is cancelled and awaited, never dropped.
+
+**Affected:** contract §3.5 and §4; `atrium-git` (M2S1-02); the daemon's git operations (M2S1-07a).
