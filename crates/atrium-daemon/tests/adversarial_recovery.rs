@@ -61,10 +61,12 @@ fn alive(pid: u32) -> bool {
 }
 
 fn kill_group(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-9", &format!("-{pid}")])
-        .stderr(Stdio::null())
-        .status();
+    // `--`: not every `kill` reads `-9 -<group>` as a group
+    let status = Command::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{pid}")])
+        .status()
+        .expect("runs kill");
+    assert!(status.success(), "kill the group {pid}: {status}");
 }
 
 async fn request_of(wire: &mut Wire, thread: &ThreadId) -> String {

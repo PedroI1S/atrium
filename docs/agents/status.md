@@ -1,5 +1,7 @@
 # Status board
 
+**History, up to 2026-12-14.** The live state is in the issues and pull requests (`WORKFLOW.md`, D-P001).
+
 | Task | Model | Owner (driver) | State | Worktree / branch | Log (on which machine) |
 |---|---|---|---|---|---|
 | M0-00-smoke-claude | Sonnet 5.5 (Claude subagent) | Pedro | ✅ passed, worktree removed, archived | — | `.orchestration/archive/M0-00/` (Pedro's Mac) |

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use atrium_core::store::{Migration, SqliteStore, StoreOptions};
 use atrium_core::{NewThread, OpenItems, Signal, Store};
 use atrium_daemon::{Daemon, Options, StartError};
+use atrium_host::lifecycle::LifecycleError;
 use atrium_protocol::agent::{
     AgentEvent, AgentEventEnvelope, ApprovalDecision, MessageKind, Provider, SessionCommand,
     ToolKind,
@@ -75,6 +76,35 @@ fn alive(pid: u32) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// Starts the daemon once the killed one's lock is free. Once on a macOS CI
+/// runner it was still held right after `kill -9` and the reap, by whom is not
+/// known; what this test promises is the recovery, not its first millisecond.
+/// A lock that stays held fails the test, and names its holders.
+async fn start_after_a_kill(rig: &Rig) -> Daemon {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut holders = None;
+    loop {
+        match Daemon::start(rig.options()).await {
+            Ok(daemon) => return daemon,
+            Err(StartError::Lifecycle(LifecycleError::AlreadyRunning(recorded))) => {
+                let holders = holders.get_or_insert_with(|| {
+                    let lsof = Command::new("lsof").arg(&rig.paths.lock).output();
+                    lsof.map_or_else(
+                        |error| format!("no lsof: {error}"),
+                        |out| String::from_utf8_lossy(&out.stdout).into_owned(),
+                    )
+                });
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the lock recorded for {recorded:?} is still held; at first by:\n{holders}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("the daemon starts: {error:?}"),
+        }
+    }
 }
 
 async fn request_of(wire: &mut Wire, thread: &ThreadId) -> String {
@@ -153,7 +183,7 @@ async fn a_killed_daemon_is_recovered_at_the_next_start() {
 
     // The next daemon recovers before it accepts anyone.
     let mut rig = Rig::in_folder(folder);
-    rig.boot(|_| {}).await;
+    rig.daemon = Some(start_after_a_kill(&rig).await);
     assert!(!alive(pid), "the provider's group was killed");
     let mut wire = rig.dev().await;
     for (thread, request) in [(&with_process, &requests[0]), (&plain, &requests[1])] {
