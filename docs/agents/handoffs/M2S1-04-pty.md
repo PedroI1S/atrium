@@ -1,6 +1,6 @@
 # M2S1-04 handoff: PTY and recorded sessions in `atrium-host`
 
-Worker: Claude Opus 5.5 · Branch `agent/opus/M2S1-04-pty` (from `dev` @ `aec228f`, with `agent/orchestrator/M2S1-host-primitives` @ `52b36eb`, round 7, merged) · Status: **round 4 (Codex's round 2: 1 minor) done on Linux, ready for re-review; the macOS code is type-checked but has never run; CR-35 needs the driver**
+Worker: Claude Opus 5.5 · Branch `agent/opus/M2S1-04-pty` (from `dev` @ `aec228f`, with `agent/orchestrator/M2S1-host-primitives` @ `52b36eb`, round 7, merged) · Status: **round 5 (Codex's round 3: 2 minors) done on Linux, ready for re-review; the macOS code is type-checked but has never run; CR-35 needs the driver**
 
 ## Done
 
@@ -16,6 +16,53 @@ The orchestrator's functions in `supervise.rs` are untouched.
 
 **`login_shell` decisions.** An empty field gives `/bin/sh`, which is what passwd(5) defines for it. A user without an entry is an error (`NotFound`), because nothing says which shell they use. A relative path is an error too. `ERANGE` doubles the buffer, up to 1 MiB.
 
+## Round 5: the deadline inside a signal, and shells that exit late
+
+| Finding or gap | Fix | Test (unit, `pty.rs`; each fails with the old behaviour put back, except the last) |
+|---|---|---|
+| 1. `signal_member` and macOS's retries had no deadline | It is passed through the check and the retries, and asked before each further inspection and each signal. The one signal without it is recovery's last kill of the leader, which must not be left stopped | `a_close_ends_when_time_runs_out_while_checking_a_member` (neither member is touched; round 4's test only looked at the second), `a_close_ends_when_time_runs_out_between_two_signals`, `a_signal_by_version_ends_when_time_runs_out` |
+| 2. A dropped terminal's shell that exits after the extra second stayed a zombie | The `REAPER` takes it over: one thread for all such shells, which exists only while there are any. It only reaps | `a_shell_that_exits_late_is_still_reaped` (three shells, one thread, which ends afterwards) |
+| Found by the table: `look`, and recovery before it stops the shell, made several calls in a row without asking the deadline | Asked between them | covered for the scans by round 4's tests; the rest by reading |
+| Found by the table: if something else in the process had reaped the shell, it counted as running for ever | It counts as reaped, so nobody signals by its number or waits for it | `a_shell_that_somebody_else_reaped_counts_as_reaped` |
+| Found by the table: whoever waited for a shell kept its terminal open, and on macOS that can hold the exit up | `Shell` no longer keeps the terminal open. The `Pty`, the reader, the writer and the drop's thread do | `waiting_for_a_shell_doesnt_keep_its_terminal_open` |
+
+**Why not Tokio's orphan queue:** it takes only children that Tokio started, works only while a runtime runs, and would reap without telling `Shell`. A pending `wait_exited` would then ask about a pid that may be somebody else's.
+
+**If the daemon ends first,** its threads end with it, and nobody here kills or reaps any more. Process 1 (or the nearest subreaper) adopts the shell and reaps it when it exits. A shell that already had its `SIGKILL` still dies of it. What hadn't been killed gets the kernel's `SIGHUP` at most, because the terminal closes. Recovery at the next start ends the rest, if the shell was recorded and still runs.
+
+**If the reaper's thread can't be started** (too many threads), the shells stay in its list, and the next terminal that is opened, or handed to the reaper, tries again. Until then they can stay zombies.
+
+### Every loop, retry and wait in `pty.rs`
+
+"Time" is the operation's deadline (round 4's table).
+
+| Where | Bound | What it holds, and what happens to it at the bound |
+|---|---|---|
+| `Pty::spawn`: the standard library waits for `exec` | None: as long as the program's file system takes. Documented | The caller's thread. If `exec` fails, the library reaps the child and the terminal's descriptors close |
+| `Pty::spawn`: `identify_shell` (`supervise.rs`) | 50 ms, then it takes what it sees | The child. If identification fails, `abandon` on the caller's thread: up to 3 s, documented, then the reaper |
+| `Pty::wait_exited` | None, on purpose: the shell's life. A look every 100 ms at most | Only memory. Can be dropped at any point |
+| `Pty::close`: waits for a pool thread, then for an earlier close of the same terminal | The earlier close's own time; the pool's queue has none. Documented | Nothing is begun. Runs to the end if the caller goes away |
+| `close_locked`: hang-up, grace, kill | Time | A pool thread, which returns. The shell stays unreaped, so it keeps its number, and the `Pty` keeps it: the next close or a drop goes on. If it was reaped already, only the question to the kernel is left |
+| `Drop`: its thread waits for a close under way | That close's time | One thread per dropped terminal, for a bounded time. If it can't be started, the same runs on the dropper's thread |
+| `abandon`: the close, then reaping every 5 ms | Time, then 1 s | The thread ends and lets the terminal go. The shell goes to the `REAPER`. Jobs that weren't reached live on |
+| `REAPER`: one attempt for each shell, pauses from 10 ms to 1 s | None, on purpose: until each has exited | One thread for all, and for each shell its `Child` and some memory, no descriptor. It skips a shell that a close is busy with |
+| `kill_recorded_session`: open, identify, stop | Time, asked between them. `identify` itself is a few calls in a row (`supervise.rs`) | Until the stop: the pidfd, which closes. Nothing was touched |
+| `kill_recorded_session`: after the stop | Time | The stopped leader gets its `SIGKILL` in every case, and the pidfd closes. It isn't this process's child, so its parent reaps it. Members that weren't reached live on |
+| `wait_until_empty`: looks, with pauses of up to 50 ms | Time, also for the pause | The leader, as in the rows above |
+| `session_members` (Linux): all of `/proc` | Time, asked for every entry | `/proc`'s descriptor, which closes. The half scan is thrown away |
+| `look_at_all` (macOS): lists, and the processes in each | 64 lists, and time, asked for every process and between the calls about one | Memory |
+| `macos_pids`: a bigger buffer if the list was full | Time. It doubles, so a few attempts | Memory |
+| Members to hang up or to kill | Time, asked for each | Nothing between two of them |
+| One member: open, check, up to 2 signals | Time, asked before each | The pidfd, which closes. After `SIGHUP` without `SIGCONT` a stopped job stays stopped until the next close |
+| The shell's own group: up to 2 signals | Time, asked before each | Nothing |
+| `signal_by_version` (macOS): again if an `exec` changed the version | 8 attempts, and time | Nothing. The leader's last kill has only the 8; a stopped process can't call `exec`, so the first one counts |
+| `discard_output` (macOS) | 256 reads of 4 KiB that don't block, and time | A hold on the terminal, let go |
+| Reader and writer: again after `EINTR` or a false readiness | Until the kernel says "would block"; then Tokio waits, for as long as the caller does | The terminal, until they are dropped |
+| `passwd_shell`: a bigger buffer, or again after `EINTR` | 1 MiB (11 attempts); a new signal each for `EINTR`. The account database itself has none. Documented | Memory |
+| In the child before `exec`: signals, and descriptors (macOS) | 64 signals; one pass over a list of fixed size | The child. An error ends it, and `spawn` reports it |
+
+The two locks besides the shell's (`reaped_exit`, the reaper's list) are held only for calls that don't block.
+
 ## Round 4: one deadline per operation
 
 **The finding:** the deadline was checked only after a whole look and all its signals, and the hang-up's scan came before any deadline. So `close` could take longer than `grace` + 2 s, and recovery longer than 2 s with the recorded shell stopped.
@@ -25,7 +72,7 @@ The orchestrator's functions in `supervise.rs` are untouched.
 - Nobody is looked at or signalled any more. A scan that was cut short counts for nothing. The answer is `Unverified`, even if the session is empty in fact.
 - `close` leaves the shell unreaped, so the next `close` can still kill. If the shell was already reaped, the next one only asks the kernel.
 - Recovery kills the recorded shell, so that it isn't left stopped. What else is left in that session can't be ended any more.
-- Dropping a `Pty` kills the shell and reaps it.
+- Dropping a `Pty` kills the shell. It is reaped when it exits, at once or later (round 5), unless the daemon ends first.
 
 | Operation | Time | Set |
 |---|---|---|
@@ -39,20 +86,20 @@ The orchestrator's functions in `supervise.rs` are untouched.
 **Two behaviours that changed with it:**
 
 - Round 3 asked the kernel once more after letting the shell go, even if time had run out. Now it doesn't, so such a close is `Unverified` and the next one `Verified`. The runs in a namespace with 2,000 pids, for which that rule was made, still pass 12 of 12.
-- The extra 1 s to reap is new. With an early deadline a dropped terminal's shell could be killed and still be dying at the only attempt to reap it. It would then have stayed a zombie as long as the daemon runs.
+- The extra 1 s to reap is new. With an early deadline a dropped terminal's shell could be killed and still be dying at the only attempt to reap it. It would then have stayed a zombie as long as the daemon runs. (Round 5: one that needs longer than that second is reaped later.)
 
 **Tests** (unit, `pty.rs`). A hook uses the time up on a clock that only the test's thread sees, at a chosen step, and records every step after that. No real-time limits. Each test fails with the old behaviour put back.
 
 | Time runs out | Test |
 |---|---|
 | during the hang-up's scan or the kill's, in `close` and `abandon` | `a_close_ends_when_time_runs_out_during_a_scan` |
-| between two members' signals, when hanging up or killing | `a_close_ends_when_time_runs_out_between_two_signals` |
+| while a member is checked, or between its signals | see round 5 |
 | just after the shell was reaped, with the session empty | `time_running_out_is_never_verified` |
 | during recovery's scan: the shell is let go | `recovery_lets_the_shell_go_when_time_runs_out` |
 | when a terminal is dropped while its shell runs | `a_dropped_shell_is_reaped_when_time_runs_out` |
 | in macOS's rounds (shared code, run on Linux with a script) | `a_look_at_all_ends_when_time_runs_out` |
 
-Only type-checked: the deadline in `macos_pids` and in `discard_output`, which exist only on macOS.
+Only type-checked: the deadline in `macos_pids`, `look_at_process` and `discard_output`, which run only on macOS.
 
 ## Round 3: the four majors
 
@@ -93,19 +140,19 @@ This is about Linux, except where it says macOS.
 | Defect | Here |
 |---|---|
 | A process looks gone, or has group or session -1, while one of its threads calls `exec`; state `X` | It can be missed by one scan, never by the proof. Tested with a real process that does nothing else |
-| `/proc` mounted with `hidepid` | Doesn't affect the proof. All 25 tests of `m2s1_pty` and `pty.rs`'s unit tests pass under real `hidepid=1` and `2` mounts (again in round 4). A hidden process outside the shell's own group can't be ended, and then the answer is `Unverified` |
+| `/proc` mounted with `hidepid` | Doesn't affect the proof. All 25 tests of `m2s1_pty` and `pty.rs`'s unit tests pass under real `hidepid=1` and `2` mounts (again in round 5). A hidden process outside the shell's own group can't be ended, and then the answer is `Unverified` |
 | More than 8 bits in macOS's `si_status` | `wait_exited` had it; fixed by the orchestrator's `peek_exit` |
 | An empty list on macOS | Doesn't apply: all processes are listed, and an empty list is an error |
 
 **macOS** has no such question that I know of, so it still scans, in rounds (`look_at_all` has the argument; round 2's was wrong, see finding 3, and the new one has the gap named above). XNU's source showed three mistakes that type-checking can't find, all fixed: zombies were never found, which would have made every close `Unverified`; another user's process in the session (`sudo`) stopped the close before anything was killed; and the list can be cut short. **A close can still be late or `Unverified` there while very short-lived processes start without a pause.**
 
-## Tests (Linux, round 4, 2026-12-14)
+## Tests (Linux, round 5, 2026-12-14)
 
-`cargo test -p atrium-host`: **135 passed, 0 failed, 8 ignored** (the 8 are M2S1-09's). By target: unit tests 60, `adversarial_supervise` 9, `lifecycle` 5, `m2s1_pty` 25, `m2s1_supervise` 2, `peer` 3, `supervise` 31. Clippy passes with `-D warnings`, and so does `cargo check --workspace --all-targets`.
+`cargo test -p atrium-host`: **140 passed, 0 failed, 8 ignored** (the 8 are M2S1-09's). By target: unit tests 65, `adversarial_supervise` 9, `lifecycle` 5, `m2s1_pty` 25, `m2s1_supervise` 2, `peer` 3, `supervise` 31. Clippy passes with `-D warnings`, and so does `cargo check --workspace --all-targets`.
 
-**Repeated, the whole suite, no failure:** 4 of 4 one at a time, 36 of 36 six at a time, 36 of 36 twelve at a time (load 50 on 24 cores; round 2's runs had more load, up to 150). Also 12 times the terminal tests and `pty.rs`'s unit tests in a pid namespace with only 2,000 pids, where numbers are reused all the time. There a failure "pid … survived" would be the test's own doing: it looks for the number, which may be another process's by then.
+**Repeated, the whole suite, no failure:** 4 of 4 one at a time, 36 of 36 six at a time, 36 of 36 twelve at a time (load 68 on 24 cores; round 2's runs had more load, up to 150). Also 12 times the terminal tests and `pty.rs`'s unit tests in a pid namespace with only 2,000 pids, where numbers are reused all the time. There a failure "pid … survived" would be the test's own doing: it looks for the number, which may be another process's by then.
 
-This task's: 28 unit tests in `pty.rs` (2 more are helper processes, not tests), 25 in `m2s1_pty`, 2 in `m2s1_supervise`.
+This task's: 33 unit tests in `pty.rs` (2 more are helper processes, not tests), 25 in `m2s1_pty`, 2 in `m2s1_supervise`.
 
 | Promise | Test |
 |---|---|
@@ -155,7 +202,7 @@ S10's "a stream from a non-App role is refused" and the input queue are the daem
 - **The reader's end of file isn't the shell's exit:** a background job keeps the terminal open. Use `Pty::wait_exited`, then `close`. It looks every 100 ms at most, so an exit is seen up to 100 ms late.
 - Keep draining the reader during `close`. `close` takes at most `grace` + 2 s from when it starts on its thread (see "Not in that time" in round 4), runs to the end even if its future is dropped, and can be called again after an `Unverified`.
 - `kill_recorded_session` blocks for up to 2 s, longer only if a single system call does, and `login_shell` for as long as the account database takes: use `spawn_blocking`.
-- Dropping a `Pty` without a close kills its session in the background and reports nothing.
+- Dropping a `Pty` without a close kills its session in the background and reports nothing. **Before the daemon exits, `close` every terminal and wait for it:** the background thread ends with the process, so a drop at that point may kill nobody.
 
 ## Gotchas
 
