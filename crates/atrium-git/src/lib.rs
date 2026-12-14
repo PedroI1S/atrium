@@ -150,6 +150,14 @@ pub struct Git {
 }
 
 impl Git {
+    fn owned(&self) -> Self {
+        Self::new(
+            self.program.clone(),
+            self.base_env.clone(),
+            self.empty_hooks.clone(),
+            self.recorder.clone(),
+        )
+    }
     /// `program`: `None` finds `git` on the daemon's `PATH`. `empty_hooks`:
     /// `<data_dir>/empty-hooks`, created 0700 and checked empty at start.
     pub fn new(
@@ -195,9 +203,31 @@ impl Git {
     ) -> Result<(), GitError> {
         self.check_branch(ctx, &repo.main, branch).await?;
         let commit = self.resolve(ctx, repo, at).await?;
-        self.text(ctx, &repo.main, &["branch", "--", branch, &commit])
-            .await?;
-        Ok(())
+        let reference = format!("refs/heads/{branch}");
+        if self
+            .optional(
+                ctx,
+                &repo.main,
+                &["rev-parse", "--verify", "--end-of-options", &reference],
+            )
+            .await?
+            .is_some()
+        {
+            return Err(GitError::Precondition("branch already exists".into()));
+        }
+        let result = self
+            .text(ctx, &repo.main, &["branch", "--", branch, &commit])
+            .await;
+        let cleanup = commit::cleanup_ctx(ctx);
+        if self
+            .resolve_at(&cleanup, &repo.main, &reference)
+            .await
+            .is_ok_and(|tip| tip == commit)
+        {
+            return Ok(());
+        }
+        result?;
+        Err(GitError::Unknown("created branch not verified".into()))
     }
 
     /// **W**, automatic-safe. Bound to `expected_tip` (S7).
@@ -243,13 +273,27 @@ impl Git {
                 return Err(GitError::Precondition("branch is not merged".into()));
             }
         }
-        self.text(
-            ctx,
-            &repo.main,
-            &["update-ref", "-d", &reference, expected_tip],
-        )
-        .await?;
-        Ok(())
+        let result = self
+            .text(
+                ctx,
+                &repo.main,
+                &["update-ref", "-d", &reference, expected_tip],
+            )
+            .await;
+        let cleanup = commit::cleanup_ctx(ctx);
+        if self
+            .optional(
+                &cleanup,
+                &repo.main,
+                &["rev-parse", "--verify", "--end-of-options", &reference],
+            )
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        result?;
+        Err(GitError::Unknown("branch deletion not verified".into()))
     }
 
     /// **W**.
@@ -322,6 +366,21 @@ impl Git {
                 &snapshot.env,
             )
             .await?;
+        if snapshot.unavailable.is_empty() {
+            return Ok(String::from_utf8_lossy(&output.bytes).trim().to_owned());
+        }
+        let mut input = output.bytes;
+        input.extend_from_slice(&snapshot.unavailable);
+        let output = self
+            .run(
+                ctx,
+                wt,
+                &runner::args(&["hash-object", "--stdin"]),
+                false,
+                Some(input),
+                &snapshot.env,
+            )
+            .await?;
         Ok(String::from_utf8_lossy(&output.bytes).trim().to_owned())
     }
 
@@ -330,6 +389,9 @@ impl Git {
             .optional(ctx, wt, &["var", "GIT_AUTHOR_IDENT"])
             .await?
             .unwrap_or_default();
+        let author = author
+            .rfind('>')
+            .map_or(author.clone(), |end| author[..=end].to_owned());
         use std::os::unix::fs::PermissionsExt;
         let search_path = self
             .base_env
@@ -360,7 +422,13 @@ impl Git {
         req: &CommitRequest,
     ) -> Result<String, GitError> {
         let paths = validation::commit_paths(req)?;
-        self.commit_impl(ctx, wt, req, &paths).await
+        let git = self.owned();
+        let wt = wt.to_owned();
+        let req = req.clone();
+        runner::operation(ctx, move |ctx| async move {
+            git.commit_impl(&ctx, &wt, &req, &paths).await
+        })
+        .await
     }
 
     /// Daemon-held, unredacted (S4).
@@ -375,7 +443,13 @@ impl Git {
 
     /// **W**. S4. `Ok(upstream_set)`.
     pub async fn push(&self, ctx: &GitCtx, wt: &Path, spec: &PushSpec) -> Result<bool, GitError> {
-        self.push_impl(ctx, wt, spec).await
+        let git = self.owned();
+        let wt = wt.to_owned();
+        let spec = spec.clone();
+        runner::operation(ctx, move |ctx| async move {
+            git.push_impl(&ctx, &wt, &spec).await
+        })
+        .await
     }
 
     pub async fn merge_spec(
@@ -396,7 +470,13 @@ impl Git {
         main: &Path,
         spec: &MergeSpec,
     ) -> Result<String, GitError> {
-        self.merge_impl(ctx, main, spec).await
+        let git = self.owned();
+        let main = main.to_owned();
+        let spec = spec.clone();
+        runner::operation(ctx, move |ctx| async move {
+            git.merge_impl(&ctx, &main, &spec).await
+        })
+        .await
     }
 
     pub async fn create_pr(

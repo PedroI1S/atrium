@@ -79,7 +79,8 @@ impl Git {
     ) -> Result<String, GitError> {
         let current = self
             .merge_spec(ctx, main, &spec.branch, &spec.into, spec.mode)
-            .await?;
+            .await
+            .map_err(|e| cleaned(e, true))?;
         if current != *spec {
             return Err(GitError::Changed("merge"));
         }
@@ -97,14 +98,25 @@ impl Git {
             ]),
         };
         let result = self.run(ctx, main, &argv, true, None, &[]).await;
-        if result.is_ok() {
-            return self
-                .head(ctx, main)
-                .await?
-                .ok_or_else(|| GitError::Unknown("merge succeeded without HEAD".into()));
-        }
-        let error = result.err().expect("failed");
         let cleanup = cleanup_ctx(ctx);
+        if let Ok(Some(head)) = self.head(&cleanup, main).await
+            && self.operation(&cleanup, main).await.ok() == Some(None)
+            && self
+                .optional(
+                    &cleanup,
+                    main,
+                    &["merge-base", "--is-ancestor", &spec.branch_commit, &head],
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return Ok(head);
+        }
+        let error = result
+            .err()
+            .unwrap_or_else(|| GitError::Unknown("merge did not complete".into()));
         let mut conflicts = self
             .conflicts(&cleanup, main)
             .await

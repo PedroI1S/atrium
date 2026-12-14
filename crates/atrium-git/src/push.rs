@@ -62,7 +62,12 @@ impl Git {
             .optional(
                 ctx,
                 wt,
-                &["config", "--get", &format!("remote.{remote}.mirror")],
+                &[
+                    "config",
+                    "--type=bool",
+                    "--get",
+                    &format!("remote.{remote}.mirror"),
+                ],
             )
             .await?
             && !["false", "no", "off", "0", ""].contains(&value.to_ascii_lowercase().as_str())
@@ -77,6 +82,38 @@ impl Git {
             return Err(pre("remote must have one safe push URL"));
         }
         let url = urls[0].to_owned();
+        let keys = self
+            .optional(
+                ctx,
+                wt,
+                &["config", "--name-only", "--get-regexp", "^remote\\."],
+            )
+            .await?
+            .unwrap_or_default();
+        if keys.lines().any(|key| {
+            key.strip_prefix("remote.")
+                .and_then(|s| s.rsplit_once('.'))
+                .is_some_and(|(name, _)| name == url)
+        }) {
+            return Err(pre("expanded push URL names a configured remote"));
+        }
+        for directory in ["remotes", "branches"] {
+            let location = self
+                .text(
+                    ctx,
+                    wt,
+                    &[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        &format!("{directory}/{url}"),
+                    ],
+                )
+                .await?;
+            if std::fs::symlink_metadata(location).is_ok() {
+                return Err(pre("expanded push URL names a legacy remote"));
+            }
+        }
         if let Some(config) = self
             .optional(
                 ctx,

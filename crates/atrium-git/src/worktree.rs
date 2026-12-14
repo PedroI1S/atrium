@@ -18,6 +18,10 @@ fn create_leaf(parent: &File, name: &std::ffi::OsStr) -> Result<(), GitError> {
 }
 
 pub(crate) fn safe_walk(path: &Path, create: bool) -> Result<Vec<File>, GitError> {
+    validate_path(path)?;
+    walk_from(File::open("/").map_err(GitError::Spawn)?, path, create)
+}
+fn validate_path(path: &Path) -> Result<(), GitError> {
     if path.as_os_str().len() > atrium_protocol::limits::MAX_PATH_BYTES {
         return Err(GitError::Invalid("worktree path too large".into()));
     }
@@ -31,7 +35,7 @@ pub(crate) fn safe_walk(path: &Path, create: bool) -> Result<Vec<File>, GitError
     {
         return Err(refuse("unsafe worktree path"));
     }
-    walk_from(File::open("/").map_err(GitError::Spawn)?, path, create)
+    Ok(())
 }
 
 fn owner_and_mode_allowed(owner: u32, uid: u32, mode: u32) -> bool {
@@ -69,6 +73,65 @@ fn walk_from(start: File, path: &Path, create: bool) -> Result<Vec<File>, GitErr
 }
 
 impl Git {
+    pub fn create_leaf(&self, repo: &Repo, path: &Path) -> Result<(u64, u64), GitError> {
+        validate_path(path)?;
+        self.leaf_location(repo, path)?;
+        let parents = safe_walk(path.parent().ok_or_else(|| refuse("missing parent"))?, true)?;
+        create_leaf(
+            parents.last().expect("parent"),
+            path.file_name().ok_or_else(|| refuse("missing leaf"))?,
+        )?;
+        let opened = safe_walk(path, false)?;
+        let m = opened
+            .last()
+            .expect("leaf")
+            .metadata()
+            .map_err(GitError::Spawn)?;
+        Ok((m.dev(), m.ino()))
+    }
+    pub fn remove_empty_leaf(&self, path: &Path, leaf: (u64, u64)) -> Result<bool, GitError> {
+        let opened = match safe_walk(path, false) {
+            Ok(opened) => opened,
+            Err(_) => return Ok(false),
+        };
+        if opened.len() < 2 {
+            return Ok(false);
+        }
+        let m = opened
+            .last()
+            .expect("leaf")
+            .metadata()
+            .map_err(GitError::Spawn)?;
+        if (m.dev(), m.ino()) != leaf || m.uid() != rustix::process::geteuid().as_raw() {
+            return Ok(false);
+        }
+        let parent = &opened[opened.len() - 2];
+        match rustix::fs::unlinkat(
+            parent,
+            path.file_name().ok_or_else(|| refuse("missing leaf"))?,
+            rustix::fs::AtFlags::REMOVEDIR,
+        ) {
+            Ok(()) => Ok(true),
+            Err(
+                rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST | rustix::io::Errno::NOENT,
+            ) => Ok(false),
+            Err(e) => Err(GitError::Spawn(e.into())),
+        }
+    }
+    fn leaf_location(&self, repo: &Repo, path: &Path) -> Result<(), GitError> {
+        if path.starts_with(&repo.main)
+            || path.starts_with(&repo.common_dir)
+            || self
+                .empty_hooks
+                .parent()
+                .is_some_and(|p| path.starts_with(p))
+        {
+            return Err(refuse(
+                "worktree must be outside repository and Atrium data",
+            ));
+        }
+        Ok(())
+    }
     pub(crate) async fn add_worktree_impl(
         &self,
         ctx: &GitCtx,
@@ -77,6 +140,13 @@ impl Git {
         branch: &str,
     ) -> Result<WorktreeEntry, GitError> {
         self.check_branch(ctx, &repo.main, branch).await?;
+        let reference = format!("refs/heads/{branch}");
+        self.resolve_at(ctx, &repo.main, &reference)
+            .await
+            .map_err(|e| match e {
+                GitError::Failed { .. } => refuse("worktree requires an existing local branch"),
+                e => e,
+            })?;
         if path.starts_with(&repo.main) || path.starts_with(&repo.common_dir) {
             return Err(refuse("worktree must be outside repository"));
         }
@@ -87,24 +157,39 @@ impl Git {
         {
             return Err(refuse("worktree must be outside Atrium data"));
         }
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(refuse("worktree leaf already exists"));
-        }
-        let parents = safe_walk(path.parent().ok_or_else(|| refuse("missing parent"))?, true)?;
-        create_leaf(
-            parents.last().expect("parent"),
-            path.file_name().ok_or_else(|| refuse("missing leaf"))?,
-        )?;
         let _leaf = safe_walk(path, false)?;
-        let mut argv = args(&["worktree", "add", "--"]);
+        let metadata = _leaf
+            .last()
+            .expect("leaf")
+            .metadata()
+            .map_err(GitError::Spawn)?;
+        if metadata.uid() != rustix::process::geteuid().as_raw()
+            || std::fs::read_dir(path)
+                .map_err(GitError::Spawn)?
+                .next()
+                .is_some()
+        {
+            return Err(refuse("worktree leaf must be owned and empty"));
+        }
+        // Unlike revision arguments, worktree's branch operand must be short:
+        // a refs/heads/... operand explicitly creates a detached worktree.
+        let mut argv = args(&["worktree", "add", "--no-guess-remote", "--"]);
         argv.push(path.into());
         argv.push(branch.into());
-        self.run(ctx, &repo.main, &argv, true, None, &[]).await?;
-        self.worktrees(ctx, repo)
+        let result = self.run(ctx, &repo.main, &argv, true, None, &[]).await;
+        let cleanup = crate::commit::cleanup_ctx(ctx);
+        let entry = self
+            .worktrees(&cleanup, repo)
             .await?
             .into_iter()
-            .find(|w| w.path == path)
-            .ok_or_else(|| refuse("created worktree not registered"))
+            .find(|w| w.path == path && w.branch.as_deref() == Some(branch));
+        if let Some(entry) = entry {
+            return Ok(entry);
+        }
+        result?;
+        Err(refuse(
+            "created worktree not registered on requested branch",
+        ))
     }
     pub(crate) async fn remove_worktree_impl(
         &self,

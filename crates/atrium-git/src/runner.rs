@@ -110,6 +110,12 @@ impl Git {
                 .arg(hooks_path)
                 .args(["-c", "core.fsmonitor=false"]);
         }
+        if !hooks {
+            command
+                .env("GIT_LITERAL_PATHSPECS", "1")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .env("LC_ALL", "C");
+        }
         command.args(args);
         let mut command_index = 0;
         while args.get(command_index).is_some_and(|s| s == "-c") {
@@ -133,10 +139,41 @@ impl Git {
         &self,
         ctx: &GitCtx,
         cwd: &Path,
+        command: tokio::process::Command,
+        input: Option<Vec<u8>>,
+        env: &[(OsString, OsString)],
+    ) -> Result<Output, GitError> {
+        let git = self.owned();
+        let cwd = cwd.to_owned();
+        let env = env.to_vec();
+        operation(ctx, move |ctx| async move {
+            git.execute_owned(&ctx, &cwd, command, input, &env).await
+        })
+        .await
+    }
+    async fn execute_owned(
+        &self,
+        ctx: &GitCtx,
+        cwd: &Path,
         mut command: tokio::process::Command,
         input: Option<Vec<u8>>,
         env: &[(OsString, OsString)],
     ) -> Result<Output, GitError> {
+        let argv: Vec<_> = command
+            .as_std()
+            .get_args()
+            .filter_map(|s| s.to_str())
+            .collect();
+        let mut verb_index = 0;
+        while argv.get(verb_index) == Some(&"-c") {
+            verb_index += 2;
+        }
+        let verb = argv.get(verb_index).copied();
+        let push = verb == Some("push");
+        let write = matches!(verb, Some("commit" | "merge" | "push" | "update-ref"))
+            || (verb == Some("branch") && argv.get(verb_index + 1) == Some(&"--"))
+            || (verb == Some("worktree")
+                && matches!(argv.get(verb_index + 1), Some(&"add" | &"remove")));
         let mut bounded = ctx.clone();
         if command.as_std().get_program() == "gh" {
             bounded.deadline = bounded.deadline.min(Instant::now() + GH_TIMEOUT);
@@ -148,13 +185,32 @@ impl Git {
         if ctx.cancel.is_cancelled() {
             return Err(GitError::Cancelled { cleaned: true });
         }
+        // The stable list printed by `git rev-parse --local-env-vars`.
+        for key in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_GRAFT_FILE",
+            "GIT_INDEX_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX",
+            "GIT_INTERNAL_SUPER_PREFIX",
+            "GIT_SHALLOW_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            command.env_remove(key);
+        }
         command
             .current_dir(cwd)
             .envs(self.base_env.iter().cloned())
             .envs(env.iter().cloned())
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -162,9 +218,10 @@ impl Git {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let id = tokio::time::timeout_at(ctx.deadline.into(), self.recorder.intent(&ctx.owner))
+        let id = self
+            .recorder
+            .intent(&ctx.owner)
             .await
-            .map_err(|_| GitError::Deadline)?
             .map_err(GitError::Record)?;
         if ctx.cancel.is_cancelled() || Instant::now() >= ctx.deadline {
             self.recorder.clear(id).await;
@@ -177,6 +234,7 @@ impl Git {
         let child = match spawn_recorded(command) {
             Ok(c) => c,
             Err(failure) => {
+                let uncertain = failure.cleanup == Cleanup::Unverified;
                 match failure.cleanup {
                     Cleanup::Verified => self.recorder.clear(id).await,
                     Cleanup::Unverified => {
@@ -184,6 +242,9 @@ impl Git {
                             .unverified(id, "the process could not be identified after it started")
                             .await;
                     }
+                }
+                if push && uncertain {
+                    return Err(GitError::Unknown("push may have started".into()));
                 }
                 return Err(GitError::Spawn(failure.error));
             }
@@ -263,20 +324,46 @@ impl Git {
             }
         };
         if let Some(reason) = reason {
+            if push {
+                return Err(GitError::Unknown(
+                    "push ended without confirmed success".into(),
+                ));
+            }
             return Err(reason);
         }
-        let (out, err) = pipes.ok_or_else(|| {
-            GitError::Unknown("output pipe remained open after process exit".into())
-        })?;
-        let out = out.map_err(GitError::Spawn)?;
-        let err = err.map_err(GitError::Spawn)?;
+        let (out, err) = pipes
+            .or_else(|| {
+                write.then(|| {
+                    (
+                        Ok(Output {
+                            bytes: vec![],
+                            overflow: true,
+                            patch_lines: 0,
+                        }),
+                        Ok(Output {
+                            bytes: vec![],
+                            overflow: true,
+                            patch_lines: 0,
+                        }),
+                    )
+                })
+            })
+            .ok_or_else(|| {
+                GitError::Unknown("output pipe remained open after process exit".into())
+            })?;
+        let output_error = |error| {
+            if push {
+                GitError::Unknown(format!("push output failed: {error}"))
+            } else {
+                GitError::Spawn(error)
+            }
+        };
+        let out = out.map_err(output_error)?;
+        let err = err.map_err(output_error)?;
         if ended.exit_code != Some(0) {
             return Err(GitError::Failed {
                 code: ended.exit_code,
-                stderr_tail: crate::changes::cut(
-                    &String::from_utf8_lossy(&err.bytes),
-                    GIT_STDERR_TAIL_BYTES,
-                ),
+                stderr_tail: cut_tail(&String::from_utf8_lossy(&err.bytes), GIT_STDERR_TAIL_BYTES),
                 cleaned: false,
             });
         }
@@ -286,6 +373,52 @@ impl Git {
 pub(crate) fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
+pub(crate) async fn operation<T, F, Fut>(ctx: &GitCtx, work: F) -> Result<T, GitError>
+where
+    T: Send + 'static,
+    F: FnOnce(GitCtx) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, GitError>> + Send + 'static,
+{
+    if ctx.cancel.is_cancelled() {
+        return Err(GitError::Cancelled { cleaned: true });
+    }
+    struct CancelOnDrop(atrium_host::supervise::CancelToken);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let caller = ctx.cancel.clone();
+    let mut owned = ctx.clone();
+    owned.cancel = Default::default();
+    let guard = CancelOnDrop(owned.cancel.clone());
+    let cancel = owned.cancel.clone();
+    let task = tokio::spawn(async move {
+        let operation = work(owned);
+        tokio::pin!(operation);
+        tokio::select! {result=&mut operation=>result,_=caller.cancelled()=>{cancel.cancel();operation.await}}
+    });
+    let result = task.await.map_err(|e| GitError::Unknown(e.to_string()))?;
+    drop(guard);
+    result
+}
+fn cut_tail(s: &str, cap: usize) -> String {
+    let mut start = s.len();
+    let mut used = 2;
+    for (offset, c) in s.char_indices().rev() {
+        let size = match c {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            '\0'..='\u{1f}' => 6,
+            c => c.len_utf8(),
+        };
+        if used + size > cap {
+            break;
+        }
+        used += size;
+        start = offset;
+    }
+    s[start..].to_owned()
+}
 
 #[cfg(test)]
 mod tests {
@@ -294,6 +427,106 @@ mod tests {
         CancelToken, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder,
     };
     use std::sync::{Arc, Mutex};
+    #[tokio::test]
+    async fn repository_environment_is_removed_before_base_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(
+            None,
+            vec![("GIT_INDEX_FILE".into(), "private-index".into())],
+            dir.path().into(),
+            Arc::new(Recorder::default()),
+        );
+        let ctx = GitCtx {
+            owner: ProcessOwner::Git {
+                op: None,
+                root: None,
+                worktree: None,
+                path: dir.path().into(),
+            },
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: Default::default(),
+        };
+        let mut command = tokio::process::Command::new("/usr/bin/env");
+        command
+            .env("GIT_DIR", "wrong")
+            .env("GIT_INDEX_FILE", "wrong")
+            .env("GIT_CONFIG_PARAMETERS", "wrong")
+            .env("GIT_CONFIG_COUNT", "12");
+        let out = git
+            .execute(&ctx, dir.path(), command, None, &[])
+            .await
+            .unwrap();
+        let text = String::from_utf8(out.bytes).unwrap();
+        assert!(!text.lines().any(|s| s.starts_with("GIT_DIR=")
+            || s.starts_with("GIT_CONFIG_PARAMETERS=")
+            || s.starts_with("GIT_CONFIG_COUNT=")));
+        assert!(text.lines().any(|s| s == "GIT_INDEX_FILE=private-index"));
+        assert!(text.lines().any(|s| s == "GIT_TERMINAL_PROMPT=0"));
+    }
+    #[test]
+    fn escaped_stderr_tail_keeps_final_reason() {
+        let text = format!("{}FINAL: reason", "\u{0001}".repeat(GIT_STDERR_TAIL_BYTES));
+        let tail = cut_tail(&text, GIT_STDERR_TAIL_BYTES);
+        assert!(tail.ends_with("FINAL: reason"));
+        assert!(serde_json::to_vec(&tail).unwrap().len() <= GIT_STDERR_TAIL_BYTES);
+    }
+    #[tokio::test]
+    async fn interrupted_intent_finishes_then_clears_without_spawn() {
+        struct Slow(Recorder);
+        impl atrium_host::supervise::ProcessRecorder for Slow {
+            fn intent(
+                &self,
+                _: &ProcessOwner,
+            ) -> atrium_host::BoxFuture<'_, Result<ProcessId, String>> {
+                Box::pin(async {
+                    self.0.0.lock().unwrap().push("intent");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(ProcessId(1))
+                })
+            }
+            fn confirm(
+                &self,
+                id: ProcessId,
+                p: &ProcessIdentity,
+            ) -> atrium_host::BoxFuture<'_, Result<(), String>> {
+                self.0.confirm(id, p)
+            }
+            fn clear(&self, id: ProcessId) -> atrium_host::BoxFuture<'_, ()> {
+                self.0.clear(id)
+            }
+            fn unverified(&self, id: ProcessId, s: &str) -> atrium_host::BoxFuture<'_, ()> {
+                self.0.unverified(id, s)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Arc::new(Slow(Recorder::default()));
+        let git = Git::new(
+            Some("/bin/sleep".into()),
+            vec![],
+            dir.path().into(),
+            rec.clone(),
+        );
+        let ctx = GitCtx {
+            owner: ProcessOwner::Git {
+                op: None,
+                root: None,
+                worktree: None,
+                path: dir.path().into(),
+            },
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: Default::default(),
+        };
+        let trigger = async {
+            while rec.0.0.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            ctx.cancel.cancel();
+        };
+        let argv = args(&["20"]);
+        let (result, ()) = tokio::join!(git.run(&ctx, dir.path(), &argv, true, None, &[]), trigger);
+        assert!(matches!(result, Err(GitError::Cancelled { cleaned: true })));
+        assert_eq!(*rec.0.0.lock().unwrap(), ["intent", "clear"]);
+    }
     #[derive(Default)]
     struct Recorder(Mutex<Vec<&'static str>>, Mutex<Vec<u32>>, bool);
     impl ProcessRecorder for Recorder {
@@ -381,7 +614,6 @@ mod tests {
 
     /// Writes an executable through a child process, as the integration tests'
     /// `support::executable` does: no write descriptor is left to inherit.
-    #[cfg(target_os = "linux")]
     fn executable(path: &Path, body: &str) {
         let source = path.with_extension("source");
         std::fs::write(&source, body).unwrap();
@@ -449,6 +681,21 @@ mod tests {
         assert_eq!(*recorder.0.lock().unwrap(), ["intent", "confirm", "clear"]);
         let pid = recorder.1.lock().unwrap()[0];
         assert!(atrium_host::supervise::identify(pid).unwrap().is_none());
+        let script = dir.path().join("push-program");
+        executable(&script, "#!/bin/sh\nexec sleep 30\n");
+        let git = Git::new(Some(script), vec![], dir.path().into(), recorder.clone());
+        assert!(matches!(
+            git.run(&ctx, dir.path(), &args(&["push"]), true, None, &[])
+                .await,
+            Err(GitError::Unknown(_))
+        ));
+        assert_eq!(
+            recorder.1.lock().unwrap().len(),
+            2,
+            "both processes reached confirm"
+        );
+        let pid = *recorder.1.lock().unwrap().last().unwrap();
+        assert!(atrium_host::supervise::identify(pid).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -506,6 +753,18 @@ mod tests {
         assert!(dir.path().join("hold").exists());
         assert!(matches!(result, Err(GitError::Unknown(_))));
         assert_eq!(*recorder.0.lock().unwrap(), ["intent", "confirm", "clear"]);
+        // A write's exit status remains authoritative once its group is empty.
+        let result = tokio::time::timeout(
+            Duration::from_secs(40),
+            git.run(&ctx, dir.path(), &args(&["commit"]), true, None, &[]),
+        )
+        .await
+        .expect("bounded write");
+        std::fs::remove_file(dir.path().join("hold")).unwrap();
+        assert!(
+            result.is_ok(),
+            "verified exit zero must not depend on pipe closure"
+        );
     }
 
     #[cfg(target_os = "linux")]

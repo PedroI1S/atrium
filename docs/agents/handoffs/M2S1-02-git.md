@@ -1,4 +1,55 @@
-# M2S1-02-git — final implementation and audit handoff
+# M2S1-02-git — round 2 rework handoff
+
+2026-12-13, round 2. This section supersedes the historical handoff below. Read the round-1 review, its three reproduction files, CR-36, D-252, the changed contract sections and the runner/test notes below before changing the owned crate. No commit, merge or push was performed. Changes are confined to `crates/atrium-git/**`, this handoff, and the explicitly authorized append of CR-37 to change-requests; frozen declarations are unchanged apart from adding CR-36's two leaf methods.
+
+**Not ready for an unconditional conformance/merge claim:** CR-37 requests a decision about unstaged rename pairing versus the prohibition on hashing unselected files. Indexed rename pairing and selected-destination pairing are enforced; detecting an unselected untracked destination's rename similarity without inspecting its contents cannot be implemented from the frozen CommitRequest. The concrete reproduction and proposed contract choices are in CR-37. This is a contract decision, not a request to defer an ordinary implementation fix.
+
+Current verification: Rust 1.99.1, git 2.56.1, offline, four build jobs, `/tmp/atrium-m2s1-02-target-dir`. **116 passed, 0 failed, 0 ignored: 17 unit, 10 audit, 21 edge cases, 40 original acceptance tests, 28 round-2 regressions; 0 doctests.** Final fmt, clippy `--all-targets -- -D warnings`, full suite and `git diff --check` passed. All foreground test/tool sessions ended; no task subprocess is intentionally left running. Two existing tests are Linux-only, so **114 apply to macOS**; the round-1 source count was 83 there, not 84. No git 2.39 or macOS execution is claimed. The owner-safe add/remove and leaf-identity success path still needs its host run: this sandbox maps `/home` to uid 65534 and correctly refuses it. The unit traversal tests exercise safe held directories independently of that mapping.
+
+`R` below means `tests/round2.rs`, `G` means `tests/m2s1_git.rs`, `U` means runner unit tests. Each numbered review finding:
+
+1. Refuse effective config keys whose remote subsection equals the expanded URL, and legacy `remotes/` or `branches/` aliases, in preview and revalidation; R `expanded_url_cannot_name_a_remote`, `expanded_url_cannot_name_a_legacy_remote`. Git's config section/key casing is canonicalized by `config --name-only`; subsection names remain case-sensitive, as remote lookup does.
+2. Merge completion reads fresh HEAD/operation/ancestry under an independent cleanup context; R `landed_merge_survives_cancel_at_record_clear`.
+3. Verify HEAD before touching added entries; landed direct-child commits succeed even after interruption, unreadable/moved HEAD prevents index cleanup; R `cancel_after_commit_lands_keeps_the_new_index`, `unreadable_postwrite_head_never_triggers_index_cleanup`.
+4. Verified group exit and exit status decide writes despite a retained output pipe; reads still require complete output; U `a_detached_process_holding_the_output_does_not_hold_the_answer` now tests both outcomes.
+5. Remove the full local-env-vars list plus the legacy internal prefix before applying explicit base/private environment; U `repository_environment_is_removed_before_base_environment`.
+6. Snapshots fall back to per-path adds; unavailable content has zero content counts and no hunks, with path plus lstat mode/size/mtime/ctime (nanoseconds included), or error kind, in the fingerprint. Status file/conflict/untracked counts come from porcelain v2. Commit snapshots add only selected existing paths and tracked deletions; R `unrelated_nested_repo_does_not_block_commit_or_status`, `commit_does_not_hash_unselected_files`, `unavailable_filter_content_has_a_metadata_fingerprint`.
+7. Snapshot objects and trees go to its temporary object directory; real objects are a quoted, byte-preserving alternate; R `snapshot_does_not_write_user_objects` and the existing split/racy/unborn index regressions.
+8. Index opens are nonblocking, require a regular file, enforce the raw-output size limit, and copy in spawn_blocking selected against cancel/deadline; R `fifo_index_is_refused_without_opening_it`. Other direct filesystem operations inspect metadata/directories rather than reading hostile file contents; git's own reads remain supervised.
+9. Tracked deletion validation requires an exact entry path; R `deleted_directory_is_not_a_file_id`, strengthened G `s5_directory_and_gitlink_ids_are_refused`.
+10. Paths below a replaced non-directory can represent exact tracked deletions; replacing a directory requires selecting its removed indexed children; R `directory_replacement_requires_removed_ids`.
+11. Diff disables color and blank-context suppression explicitly; R `diff_ignores_color_and_blank_suppression`.
+12. Hook-bearing commands receive none of Atrium's literal-pathspec/optional-lock/locale overrides. Commit operands use `:(top,literal)`; R `hook_receives_normal_git_environment`, existing pathspec/non-UTF-8 acceptance tests.
+13. Merge exit zero is checked for no operation and inclusion of the previewed tip, otherwise aborted and verified; R `merge_no_commit_config_cannot_report_old_head_as_merged`.
+14. Commit preflight and merge revalidation map cancellation before real writes to cleaned true; R `prewrite_cancel_reports_cleaned`, existing cancellation and conflict tests.
+15. Push maps failed confirm, wait, uncertain spawn identification and output errors after spawn to Unknown; U `failed_confirm_terminates_and_clears_the_process` now asserts the push-specific result and both recorded pids disappear. Existing killed/cancelled push tests still assert no upstream.
+16. Mirror is read with git's boolean parser, so a valueless setting is true; R `valueless_mirror_is_true`.
+17. Each new diff header leaves the previous hunk; R `type_change_does_not_show_patch_headers_as_content`.
+18. File diff finds the rename's old path and includes both literal paths; R `rename_diff_matches_summary`.
+19. Escaped stderr budget trims from the start, retaining the final reason; U `escaped_stderr_tail_keeps_final_reason`.
+20. A started intent future finishes, then a cancelled/expired call clears the returned row without spawning; U `interrupted_intent_finishes_then_clears_without_spawn`.
+21. Supervision runs in an owned task; dropping its caller cancels it with grace and closes the row. Commit/merge/push also own their post-write reconciliation; R `dropped_commit_cancels_with_cleanup_and_closes_record`.
+22. Every command sets GIT_TERMINAL_PROMPT=0; U `repository_environment_is_removed_before_base_environment` checks it.
+23. Worktree add verifies refs/heads/<branch> exists and verifies the returned branch. It uses --no-guess-remote and the short checkout operand because git interprets a fully qualified operand as detached; R `worktree_refuses_remote_dwim_and_hash_operands`, `git_full_branch_ref_worktree_semantics`.
+24. CR-36 create_leaf/remove_empty_leaf separate folder ownership from git. Add requires an existing empty user-owned leaf and safe ancestors; R `worktree_leaf_api_and_exact_branch` plus traversal units. The daemon stores the returned dev/ino and owns failure/crash recovery.
+25. A non-UTF-8 worktree branch is retained with branch=None; R `non_utf8_worktree_branch_does_not_disable_discovery`.
+26. Equal absolute git/common directories make show-toplevel authoritative for the main checkout; R `separate_git_dir_preserves_main_checkout` and existing lossless linked discovery.
+27. Commit validates all selected paths with one index listing and one recursive tree listing, and derives intent-to-add candidates from that index set; R `thousand_file_commit_uses_bounded_process_count` asserts fewer than 40 processes for 1,000 files.
+28. All four named tests were strengthened and fault-injected individually: bypassing leaf traversal, bypassing removal traversal, accepting prefix-matched deleted directories, and installing upstream after rejection each made its named test fail. Sources restored after each run. G `s7_remove_worktree_validates_path_and_ancestors` now includes an actual registered worktree under a group-writable ancestor; the directory test includes tracked children after deletion; rejected push checks both branch upstream keys.
+29. Author ends at the final `>`; R `author_has_no_timestamp`.
+30. Corrected the historical macOS count below and recorded the current platform count above.
+
+Red/green evidence: the first five new regressions were all observed failing before their fixes; subsequent runs also observed separate-git-dir, hook environment, private object isolation and empty nested repository failures. The FIFO case was not deliberately allowed to wedge the old runtime: its old-code failure is the supplied reviewer reproduction. The four finding-28 mutations were run sequentially under 90-second outer bounds, and all four failed behaviorally, not at compilation. Other new tests cover the supplied reproductions but were not all individually rerun against a complete round-1 checkout; no stronger tests-first claim is made.
+
+Whole-crate audit: machine consumers use NUL records/full hashes rather than quotePath/core.abbrev/log formatting; diff explicitly overrides color and blank suppression; log.* and i18n.logOutputEncoding have no log parser here. Status counts are porcelain v2, independent of status display config. Commit paths are literal arguments; branch-tip validation uses exact refs, and create/delete reconcile refs in fresh contexts. Merge options that defer completion cannot produce a false success. Push has explicit refspec, follow-tags/submodule/push-option controls and target-alias refusal. User signing, commit cleanup, filters and merge strategies remain git behavior under bounded supervision, with repository-state reconciliation after writes. No automatic command enables hooks, fsmonitor, external diff or textconv.
+
+Runtime shutdown: if the caller future disappears while Tokio remains alive, owned cleanup continues. If the runtime itself is destroyed, async tasks can no longer finish: the existing guard attempts immediate synchronous process termination, and an uncleared durable row is intentionally left for startup recovery. No record is falsely cleared in that case. Atrium never deletes git lock files.
+
+Validation commands (fish-compatible): `cargo fmt -p atrium-git`; `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-02-target-dir CARGO_BUILD_JOBS=4 cargo clippy --offline -p atrium-git --all-targets -- -D warnings`; same environment with `cargo test --offline -p atrium-git`; `git diff --check`. No dependency or lockfile change. All 40 original test names remain and none is ignored.
+
+---
+
+# Historical round-1 handoff
 
 2026-12-13. Implementation, all original acceptance tests, independent audit fixes, and the CR-32 continuation are finished. **CR-32 is accepted under D-226 (D-251); external verification gates below remain.** The crate uses safe rustix 1.1.5 APIs (fs/process) and the permitted tempfile dependency; no unsafe code or unsafe-code lint exceptions remain, including tests.
 
@@ -176,7 +227,7 @@ S7 check-to-use review (D-251): each component is opened relative to its held pa
 ## Remaining external gates
 
 - **Actual git 2.39:** no alternate binary found under git2.39/git-2.39/git239; none downloaded. Run all 85 tests and clippy with that git's bin directory prepended to PATH and the commands above. Wrappers and fixture commands inherit PATH. The minimum-version test's name does not mean two binaries ran here.
-- **macOS:** run fmt/clippy/full suite on 1.99.1 with current git and 2.39. The Linux-only subreaper test is cfg-excluded, leaving **84 applicable tests** in these sources. Verify CR-29 stop/wait/terminate, hook cancellation/lock removal, non-UTF-8/symlink diffs, no-follow owner/mode traversal, full worktree add/remove and both merge modes. No macOS result is claimed.
+- **macOS:** run fmt/clippy/full suite on 1.99.1 with current git and 2.39. The two Linux-only tests are cfg-excluded, leaving **83 applicable tests** in the round-1 sources. Verify CR-29 stop/wait/terminate, hook cancellation/lock removal, non-UTF-8/symlink diffs, no-follow owner/mode traversal, full worktree add/remove and both merge modes. No macOS result is claimed.
 - **Owner-safe host:** run G s7_remove_worktree_validates_path_and_ancestors where all absolute ancestors are root/user owned and not writable by group/world, so its success branch executes. Sandbox refusal is not full add/remove success evidence.
 - **Cross-task integration:** M2S1-07a verifies App authorization, one-use preview TTL/root locking, stored LeafId/ownership journal/recovery, runtime-list wire omission counters, MergeResidue/CleanupUnverified blocks and outer deadline budgeting. This is the frozen task split, not a replacement for missing library bodies.
 

@@ -77,56 +77,114 @@ impl Git {
         req: &CommitRequest,
         paths: &[PathBuf],
     ) -> Result<String, GitError> {
-        if let Some(head) = &req.expected_head {
-            crate::repository::semantic(head)?;
-        }
-        if self.head(ctx, wt).await? != req.expected_head {
-            return Err(GitError::HeadMoved);
-        }
-        for path in paths {
-            self.validate_file(ctx, wt, path).await?;
-        }
-        if let Some(head) = &req.expected_head {
-            let snapshot = self.snapshot(ctx, wt).await?;
-            let mut argv = self.diff_args(ctx, wt, Some(head), "--name-status").await?;
-            argv.extend(args(&["-z", "--"]));
-            let names = self.run(ctx, wt, &argv, false, None, &snapshot.env).await?;
-            if names.overflow {
-                return Err(GitError::Precondition("rename listing too large".into()));
+        let (before, added) = async {
+            if let Some(head) = &req.expected_head {
+                crate::repository::semantic(head)?;
             }
-            let mut fields = names.bytes.split(|b| *b == 0);
-            while let Some(kind) = fields.next() {
-                if kind.is_empty() {
-                    continue;
+            if self.head(ctx, wt).await.map_err(|e| cleaned(e, true))? != req.expected_head {
+                return Err(GitError::HeadMoved);
+            }
+            let indexed = self
+                .validate_files(ctx, wt, paths)
+                .await
+                .map_err(|e| cleaned(e, true))?;
+            for path in paths {
+                use std::os::unix::ffi::OsStrExt;
+                let mut prefix = path.as_os_str().as_bytes().to_vec();
+                prefix.push(b'/');
+                if indexed.iter().any(|entry| {
+                    entry.starts_with(&prefix) && !req.files.contains(&crate::changes::id(entry))
+                }) {
+                    return Err(GitError::Invalid(
+                        "directory replacement requires all removed file ids".into(),
+                    ));
                 }
-                let old = fields.next().unwrap_or_default();
-                if kind.starts_with(b"R") {
-                    let new = fields.next().unwrap_or_default();
-                    let selected = |bytes: &[u8]| req.files.contains(&crate::changes::id(bytes));
-                    if selected(old) != selected(new) {
-                        return Err(GitError::Invalid("a rename requires both file ids".into()));
+            }
+            if let Some(head) = &req.expected_head {
+                let staged = self
+                    .run(
+                        ctx,
+                        wt,
+                        &args(&[
+                            "diff",
+                            "--cached",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-color",
+                            "--find-renames",
+                            "--name-status",
+                            "-z",
+                            head,
+                        ]),
+                        false,
+                        None,
+                        &[],
+                    )
+                    .await?;
+                let mut fields = staged.bytes.split(|b| *b == 0);
+                while let Some(kind) = fields.next() {
+                    if kind.is_empty() {
+                        continue;
                     }
-                } else if kind.starts_with(b"C") {
-                    fields.next();
+                    let old = fields.next().unwrap_or_default();
+                    if kind.starts_with(b"R") {
+                        let new = fields.next().unwrap_or_default();
+                        if req.files.contains(&crate::changes::id(old))
+                            != req.files.contains(&crate::changes::id(new))
+                        {
+                            return Err(GitError::Invalid(
+                                "a rename requires both file ids".into(),
+                            ));
+                        }
+                    }
+                }
+                let snapshot = self
+                    .snapshot_paths(ctx, wt, Some(paths))
+                    .await
+                    .map_err(|e| cleaned(e, true))?;
+                let mut argv = self.diff_args(ctx, wt, Some(head), "--name-status").await?;
+                argv.extend(args(&["-z", "--"]));
+                let names = self.run(ctx, wt, &argv, false, None, &snapshot.env).await?;
+                if names.overflow {
+                    return Err(GitError::Precondition("rename listing too large".into()));
+                }
+                let mut fields = names.bytes.split(|b| *b == 0);
+                while let Some(kind) = fields.next() {
+                    if kind.is_empty() {
+                        continue;
+                    }
+                    let old = fields.next().unwrap_or_default();
+                    if kind.starts_with(b"R") {
+                        let new = fields.next().unwrap_or_default();
+                        let selected =
+                            |bytes: &[u8]| req.files.contains(&crate::changes::id(bytes));
+                        if selected(old) != selected(new) {
+                            return Err(GitError::Invalid(
+                                "a rename requires both file ids".into(),
+                            ));
+                        }
+                    } else if kind.starts_with(b"C") {
+                        fields.next();
+                    }
                 }
             }
-        }
-        let before = self.index_state(ctx, wt).await?;
-        let mut added = Vec::new();
-        for path in paths {
-            let mut argv = args(&["ls-files", "--error-unmatch", "--"]);
-            argv.push(path.clone().into_os_string());
-            match self.run(ctx, wt, &argv, false, None, &[]).await {
-                Ok(_) => (),
-                Err(GitError::Failed { .. })
-                    if std::fs::symlink_metadata(wt.join(path)).is_ok() =>
+            let before = self
+                .index_state(ctx, wt)
+                .await
+                .map_err(|e| cleaned(e, true))?;
+            let mut added = Vec::new();
+            for path in paths {
+                use std::os::unix::ffi::OsStrExt;
+                if !indexed.contains(path.as_os_str().as_bytes())
+                    && std::fs::symlink_metadata(wt.join(path)).is_ok()
                 {
-                    added.push(path.clone())
+                    added.push(path.clone());
                 }
-                Err(GitError::Failed { .. }) => (),
-                Err(e) => return Err(e),
             }
+            Ok::<_, GitError>((before, added))
         }
+        .await
+        .map_err(|e| cleaned(e, true))?;
         let result = async {
             if !added.is_empty() {
                 let mut argv = args(&["add", "--intent-to-add", "--"]);
@@ -137,7 +195,11 @@ impl Git {
                 return Err(GitError::HeadMoved);
             }
             let mut argv = args(&["commit", "--only", "-F", "-", "--"]);
-            argv.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+            argv.extend(paths.iter().map(|p| {
+                let mut literal = std::ffi::OsString::from(":(top,literal)");
+                literal.push(p);
+                literal
+            }));
             self.run(
                 ctx,
                 wt,
@@ -147,15 +209,47 @@ impl Git {
                 &[],
             )
             .await?;
-            self.head(ctx, wt)
+            self.head(&cleanup_ctx(ctx), wt)
                 .await?
                 .ok_or_else(|| GitError::Unknown("commit succeeded without HEAD".into()))
         }
         .await;
         match result {
-            Ok(head) => Ok(head),
+            Ok(head) if Some(&head) != req.expected_head.as_ref() => {
+                let cleanup = cleanup_ctx(ctx);
+                let parents = self
+                    .text(&cleanup, wt, &["rev-list", "--parents", "-n", "1", &head])
+                    .await?;
+                let mut fields = parents.split_whitespace();
+                fields.next();
+                if fields.next() == req.expected_head.as_deref() && fields.next().is_none() {
+                    Ok(head)
+                } else {
+                    Err(GitError::Unknown(
+                        "commit's new HEAD has unexpected parents".into(),
+                    ))
+                }
+            }
+            Ok(_) => Err(GitError::Unknown("commit did not advance HEAD".into())),
             Err(error) => {
                 let cleanup = cleanup_ctx(ctx);
+                let observed = self.head(&cleanup, wt).await;
+                if let Ok(Some(head)) = &observed
+                    && Some(head) != req.expected_head.as_ref()
+                {
+                    let parents = self
+                        .text(&cleanup, wt, &["rev-list", "--parents", "-n", "1", head])
+                        .await?;
+                    let mut fields = parents.split_whitespace();
+                    fields.next();
+                    if fields.next() == req.expected_head.as_deref() && fields.next().is_none() {
+                        return Ok(head.clone());
+                    }
+                    return Err(cleaned(error, false));
+                }
+                if !observed.is_ok_and(|head| head == req.expected_head) {
+                    return Err(cleaned(error, false));
+                }
                 let mut ok = true;
                 if !added.is_empty() {
                     let mut argv = args(&["update-index", "--force-remove", "--"]);

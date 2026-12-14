@@ -49,8 +49,34 @@ impl Git {
         }
     }
     pub(crate) async fn head(&self, ctx: &GitCtx, wt: &Path) -> Result<Option<String>, GitError> {
-        self.optional(ctx, wt, &["rev-parse", "--verify", "HEAD"])
-            .await
+        match self.text(ctx, wt, &["rev-parse", "--verify", "HEAD"]).await {
+            Ok(head) => Ok(Some(head)),
+            Err(error @ GitError::Failed { .. }) => {
+                let reference = match self
+                    .text(ctx, wt, &["symbolic-ref", "--quiet", "HEAD"])
+                    .await
+                {
+                    Ok(reference) => reference,
+                    Err(_) => return Err(error),
+                };
+                match self
+                    .run(
+                        ctx,
+                        wt,
+                        &args(&["show-ref", "--verify", "--quiet", &reference]),
+                        false,
+                        None,
+                        &[],
+                    )
+                    .await
+                {
+                    Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+                    Err(e) => Err(e),
+                    Ok(_) => Err(error),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
     pub(crate) async fn branch(&self, ctx: &GitCtx, wt: &Path) -> Result<Option<String>, GitError> {
         let branch = self.text(ctx, wt, &["branch", "--show-current"]).await?;
@@ -170,6 +196,23 @@ impl Git {
         }
         let top = std::fs::canonicalize(PathBuf::from(OsString::from_vec(bytes)))
             .map_err(GitError::Spawn)?;
+        let mut git_dir = self
+            .run(
+                ctx,
+                path,
+                &args(&["rev-parse", "--absolute-git-dir"]),
+                false,
+                None,
+                &[],
+            )
+            .await?
+            .bytes;
+        if git_dir.last() == Some(&b'\n') {
+            git_dir.pop();
+        }
+        if OsString::from_vec(git_dir) == repo.common_dir.as_os_str() {
+            repo.main = top.clone();
+        }
         Ok(RepoInfo {
             is_main: top == repo.main,
             head: self.head(ctx, path).await?,
@@ -220,9 +263,7 @@ impl Git {
                     e.head = Some(String::from_utf8_lossy(head).into_owned());
                 }
                 if let Some(branch) = field.strip_prefix(b"branch refs/heads/") {
-                    let branch = String::from_utf8(branch.to_vec())
-                        .map_err(|_| GitError::Precondition("non UTF-8 worktree branch".into()))?;
-                    e.branch = Some(branch);
+                    e.branch = String::from_utf8(branch.to_vec()).ok();
                 }
                 e.bare |= field == b"bare";
                 e.locked |= field.starts_with(b"locked");

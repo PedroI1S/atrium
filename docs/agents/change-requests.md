@@ -372,3 +372,13 @@ All work independent of these decisions continues under the frozen interfaces: C
 **Change:** S4, S5, S7, S9, S13 and requirement 2 of M2S1-02 say so; two new functions, `create_leaf` and `remove_empty_leaf`, in `atrium-git`. `WorktreeEntry.branch` is `None` for a name that isn't UTF-8.
 
 **Affected:** contract §3.5, §4 and §8; `atrium-git` (M2S1-02); the daemon's worktree creation and recovery (M2S1-07a), which calls the two functions.
+
+## CR-37 — M2S1-02 worker, round 2 — 2026-12-13 — pairing unstaged renames without hashing unselected content
+
+**Pending; no contract changed.** S5 says a rename requires both ids. The round-2 instruction for findings 6/7 says commit must not snapshot or hash files that are not selected. Those rules conflict when an unstaged rename is represented by a tracked deletion plus an unselected untracked destination: Git's rename classification depends on the destination's content, which is outside the selection.
+
+Concrete case: commit `old`; copy its bytes to untracked `new` and remove `old`, without staging either. A full Changes snapshot classifies this as a rename. A commit request selecting only `old` has no rename metadata in CommitRequest. Its selected-only snapshot sees a deletion, while detecting that `new` is a rename requires inspecting/hashing that unselected content. Git status does not pair this untracked destination with the deletion. An inode comparison cannot settle it: copy-and-delete, or a similar-content rename, has different inodes.
+
+**Requested decision:** either define S5's server-side pairing as renames present in the real index or detected from selected destinations against tracked deletions, or extend the validated commit input/preview with rename-pair metadata so the server can enforce the full Changes selection without hashing unselected content. Restoring a whole-worktree snapshot in commit would reintroduce finding 6 and is not proposed.
+
+The implementation enforces indexed rename pairs and pairs found in the selected-only snapshot. Work on the unresolved unstaged/unselected-destination case stops here, as instructed; other round-2 changes and verification continue. A complete S5 conformance claim is blocked on this decision.

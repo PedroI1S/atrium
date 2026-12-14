@@ -185,6 +185,12 @@ async fn s4_hook_rejected_push_fails_without_upstream() {
         f.cmd(&["for-each-ref", "refs/remotes/origin/main"])
             .is_empty()
     );
+    assert!(
+        !f.cmd(&["config", "--list"])
+            .lines()
+            .any(|line| line.starts_with("branch.main.remote=")
+                || line.starts_with("branch.main.merge="))
+    );
 }
 
 /// S5: an excluded pre-staged file stays staged and uncommitted.
@@ -299,6 +305,19 @@ async fn s5_directory_and_gitlink_ids_are_refused() {
             Err(GitError::Invalid(_))
         ));
     }
+    f.write("dir/a", "a\n");
+    f.cmd(&["add", "dir/a"]);
+    f.cmd(&["commit", "-m", "tracked directory"]);
+    std::fs::remove_dir_all(f.path().join("dir")).unwrap();
+    let req = CommitRequest {
+        files: vec![Fixture::id("dir")],
+        message: "bad deleted directory".into(),
+        expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
+    };
+    assert!(matches!(
+        f.git.commit(&f.ctx, f.path(), &req).await,
+        Err(GitError::Invalid(_))
+    ));
 }
 
 /// S5: a failing pre-commit hook: intent-to-add entries removed, `cleaned` true only if HEAD and the index are as before.
@@ -437,27 +456,29 @@ async fn s6_moved_tip_is_refused() {
 async fn s7_unsafe_ancestors_are_refused() {
     let f = Fixture::new();
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+    f.git
+        .create_branch(&f.ctx, &repo, "free-worker", "HEAD")
+        .await
+        .unwrap();
     let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     std::os::unix::fs::symlink(parent.path(), parent.path().join("link")).unwrap();
     for path in [
         parent.path().join("link/leaf"),
         parent.path().join("../leaf"),
     ] {
-        assert!(
-            f.git
-                .add_worktree(&f.ctx, &repo, &path, "main")
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            f.git.create_leaf(&repo, &path),
+            Err(GitError::Precondition(_))
+        ));
+        assert!(!path.exists());
     }
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
-    assert!(
-        f.git
-            .add_worktree(&f.ctx, &repo, &parent.path().join("leaf"), "main")
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        f.git.create_leaf(&repo, &parent.path().join("leaf")),
+        Err(GitError::Precondition(_))
+    ));
+    assert!(!parent.path().join("leaf").exists());
 }
 
 /// S7: `remove_worktree` refuses a path that isn't a registered linked worktree of the repository, or has an unsafe ancestor. (The stored-`LeafId` comparison is the daemon's: `m2s1_worktrees.rs`.)
@@ -482,7 +503,36 @@ async fn s7_remove_worktree_validates_path_and_ancestors() {
         .create_branch(&f.ctx, &repo, "worker", "HEAD")
         .await
         .unwrap();
+    let unsafe_path = parent.path().join("unsafe-leaf");
+    f.cmd(&[
+        "worktree",
+        "add",
+        "--",
+        unsafe_path.to_str().unwrap(),
+        "worker",
+    ]);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    let unsafe_result = f
+        .git
+        .remove_worktree(&f.ctx, &repo, &unsafe_path, true)
+        .await;
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(unsafe_result, Err(GitError::Precondition(_))));
+    assert!(unsafe_path.join(".git").exists());
+    f.cmd(&[
+        "worktree",
+        "remove",
+        "--force",
+        "--",
+        unsafe_path.to_str().unwrap(),
+    ]);
     let path = parent.path().join("leaf");
+    let creation = f.git.create_leaf(&repo, &path);
+    if let Err(GitError::Precondition(_)) = creation {
+        return;
+    }
+    creation.unwrap();
     let result = f.git.add_worktree(&f.ctx, &repo, &path, "worker").await;
     // This sandbox maps /home to nobody; S7 must refuse that foreign ancestor.
     use std::os::unix::fs::MetadataExt;
