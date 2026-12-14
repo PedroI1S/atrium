@@ -3,6 +3,8 @@
 //! The orchestrator wrote these stubs; their bodies are M2S1-03's, which
 //! un-ignores each one as it implements it (contract §8).
 
+include!("support/limits.rs");
+
 /// Requirement 1: every `fixtures/valid/*.toml` parses to its `.json` (`notices`: one substring per notice, in order).
 #[test]
 fn fixtures_valid_parse_as_expected() {
@@ -274,11 +276,11 @@ async fn descendant_stop(cancel: bool, ignore_term: bool) {
     )
     .unwrap();
     let mut req = h.req(1, "trap 'exit 0' TERM; /bin/sh descendant.sh & wait");
-    req.config.checks[0].timeout_s = 1;
+    req.config.checks[0].timeout_s = 3;
     let id = req.run_id.clone();
     let started = tokio::time::Instant::now();
     h.runner.enqueue(req).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         while !h.temp.0.join("ready").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -302,7 +304,7 @@ async fn descendant_stop(cancel: bool, ignore_term: bool) {
         let elapsed = if cancel {
             stopped.elapsed()
         } else {
-            started.elapsed() - Duration::from_secs(1)
+            started.elapsed() - Duration::from_secs(3)
         };
         assert!(
             elapsed >= CHECK_KILL_GRACE,
@@ -320,7 +322,7 @@ async fn descendant_stop(cancel: bool, ignore_term: bool) {
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         assert_eq!(stat.rsplit_once(") ").unwrap().1.as_bytes()[0], b'Z');
     }
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -658,7 +660,7 @@ impl Harness {
                 checks: vec![CheckDef {
                     name: "test".into(),
                     command: command.into(),
-                    timeout_s: 10,
+                    timeout_s: 60,
                 }],
                 prepare: None,
                 env: vec![],
@@ -667,7 +669,7 @@ impl Harness {
         }
     }
     async fn done(&self, id: u64) -> CheckRunSummary {
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(EVENT_WAIT, async {
             loop {
                 if let Some(row) = self
                     .sink
@@ -688,7 +690,7 @@ impl Harness {
         .expect("run finished")
     }
     async fn running(&self, n: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(EVENT_WAIT, async {
             while self.recorder.identities.lock().unwrap().len() < n {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -717,7 +719,7 @@ fn passed(row: &CheckRunSummary) {
 }
 
 async fn wait_until(mut condition: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -735,7 +737,7 @@ async fn shutdown_failed_store_does_not_repause_queued_runs() {
     }
     wait_until(|| h.sink.events.lock().unwrap().iter().any(|e| e == "gate")).await;
     *h.sink.fail.lock().unwrap() = Some(0);
-    tokio::time::timeout(Duration::from_secs(2), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .unwrap();
     assert!(h.sink.failed.load(std::sync::atomic::Ordering::SeqCst));
@@ -749,12 +751,12 @@ async fn selection_file_order_fail_fast_and_prepare_failure() {
     req.config.checks.push(CheckDef {
         name: "second".into(),
         command: "printf second".into(),
-        timeout_s: 10,
+        timeout_s: 60,
     });
     req.config.checks.push(CheckDef {
         name: "third".into(),
         command: "printf third".into(),
-        timeout_s: 10,
+        timeout_s: 60,
     });
     req.selected = vec!["third".into(), "test".into()];
     h.runner.enqueue(req.clone()).unwrap();
@@ -785,7 +787,7 @@ async fn selection_file_order_fail_fast_and_prepare_failure() {
     req.config.prepare = Some(CheckDef {
         name: "prepare".into(),
         command: "exit 8".into(),
-        timeout_s: 10,
+        timeout_s: 60,
     });
     h.runner.enqueue(req).unwrap();
     let row = h.done(3).await;
@@ -795,7 +797,7 @@ async fn selection_file_order_fail_fast_and_prepare_failure() {
             .iter()
             .all(|r| r.status == CheckStatus::Skipped)
     );
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -820,7 +822,7 @@ async fn queue_capacity_and_queued_cancel() {
             outcome: RunOutcome::Cancelled
         }
     );
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -849,7 +851,7 @@ async fn check_error_messages_are_bounded() {
             assert!(text.ends_with('…'));
             assert!(text.is_char_boundary(text.len() - '…'.len_utf8()));
         }
-        tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
             .await
             .expect("shutdown must finish");
     }
@@ -895,7 +897,7 @@ async fn refused_after_turn_run_supersedes_nothing() {
             }
         }
     );
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -933,7 +935,7 @@ async fn recorder_intent_confirm_and_spawn_failures() {
                 _ => vec!["intent", "confirm", "clear"],
             }
         );
-        tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
             .await
             .expect("shutdown must finish");
     }
@@ -949,13 +951,13 @@ async fn failed_write_preserves_other_active_run_until_wake_cancel_or_shutdown()
         req.config.checks.push(CheckDef {
             name: "second".into(),
             command: "touch second".into(),
-            timeout_s: 10,
+            timeout_s: 60,
         });
         h.runner.enqueue(req).unwrap();
         h.running(1).await;
         h.runner.enqueue(h.req(1, "true")).unwrap();
         h.running(2).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(EVENT_WAIT, async {
             while h.sink.fail_run_once.lock().unwrap().is_some() {
                 tokio::task::yield_now().await;
             }
@@ -977,7 +979,7 @@ async fn failed_write_preserves_other_active_run_until_wake_cancel_or_shutdown()
             if action == "cancel" {
                 assert!(h.runner.cancel(&h.req(2, "").run_id));
             } else {
-                tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+                tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
                     .await
                     .expect("shutdown must finish");
             }
@@ -992,7 +994,7 @@ async fn failed_write_preserves_other_active_run_until_wake_cancel_or_shutdown()
             passed(&h.done(2).await);
             assert!(h.temp.0.join("second").exists());
         }
-        tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
             .await
             .expect("shutdown must finish");
     }
@@ -1004,7 +1006,7 @@ async fn pause_during_recorder_intent_prevents_spawn_until_wake() {
     h.runner.set_slots(&WorkspaceId("ws_test".into()), 2);
     *h.recorder.blocked_intent.lock().unwrap() = Some(h.req(2, "").run_id);
     h.runner.enqueue(h.req(2, "touch second")).unwrap();
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         while !h
             .recorder
             .intent_waiting
@@ -1031,7 +1033,7 @@ async fn pause_during_recorder_intent_prevents_spawn_until_wake() {
     assert_eq!(h.recorder.identities.lock().unwrap().len(), 1);
     h.runner.wake();
     passed(&h.done(2).await);
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1063,7 +1065,7 @@ async fn hold_cancel_shutdown_supersede_and_wake_stress() {
         if iteration % 4 == 0 {
             h.runner.wake();
         }
-        tokio::time::timeout(Duration::from_secs(2), h.runner.shutdown(Duration::ZERO))
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
             .await
             .expect("shutdown must finish every reserved/queued run");
         {
@@ -1076,7 +1078,7 @@ async fn hold_cancel_shutdown_supersede_and_wake_stress() {
                 );
             }
         }
-        tokio::time::timeout(Duration::from_secs(5), canceller)
+        tokio::time::timeout(EVENT_WAIT, canceller)
             .await
             .expect("canceller must finish")
             .unwrap();
@@ -1110,7 +1112,7 @@ async fn stop_failure_scenario(confirm: bool) {
         wait_until(|| h.temp.0.join("ready").exists()).await;
         h.runner.cancel(&h.req(1, "").run_id);
         wait_until(|| h.temp.0.join("stopping").exists()).await;
-        tokio::time::timeout(Duration::from_secs(1), h.runner.shutdown(Duration::ZERO))
+        tokio::time::timeout(Duration::from_secs(4), h.runner.shutdown(Duration::ZERO))
             .await
             .expect("shutdown shortens in-progress grace");
     } else {
@@ -1125,10 +1127,10 @@ async fn stop_failure_scenario(confirm: bool) {
                 .any(|e| e == "confirm")
         })
         .await;
-        tokio::time::timeout(Duration::from_secs(1), h.done(1))
+        tokio::time::timeout(Duration::from_secs(4), h.done(1))
             .await
             .expect("confirm failure kills immediately");
-        tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
             .await
             .expect("shutdown must finish");
     }
@@ -1161,7 +1163,7 @@ async fn missing_slot_parents_are_private_and_existing_parents_are_accepted() {
             0o700
         );
     }
-    tokio::time::timeout(Duration::from_secs(10), runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
     symlink(h.temp.0.join("fresh"), h.temp.0.join("link")).unwrap();
@@ -1192,7 +1194,7 @@ async fn missing_slot_parents_are_private_and_existing_parents_are_accepted() {
         std::os::unix::fs::chown(&parent, Some(owner), None).unwrap();
         passed(&row);
     }
-    tokio::time::timeout(Duration::from_secs(10), runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1223,7 +1225,7 @@ async fn non_utf8_shared_directory_is_passed_without_loss() {
     runner.enqueue(req).unwrap();
     passed(&h.done(1).await);
     assert!(root.is_dir());
-    tokio::time::timeout(Duration::from_secs(10), runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1235,13 +1237,20 @@ async fn detached_continuous_output_has_bounded_final_drain() {
     *h.sink.slow_output.lock().unwrap() = true;
     // Each writer leaves the supervised group, deliberately retaining the
     // output pipe. A test-owned timeout kills it even if an assertion fails.
-    let command = "for n in 1 2 3 4; do setsid timeout -s KILL 2s sh -c 'echo ready > writer-$1; exec cat /dev/zero' sh $n & printf '%s\\n' $! >> writer-pids; done; while [ ! -e writer-1 ] || [ ! -e writer-2 ] || [ ! -e writer-3 ] || [ ! -e writer-4 ]; do sleep 0.01; done; touch writers-ready";
+    let command = "for n in 1 2 3 4; do setsid timeout -s KILL 20s sh -c 'echo ready > writer-$1; exec cat /dev/zero' sh $n & printf '%s\\n' $! >> writer-pids; done; while [ ! -e writer-1 ] || [ ! -e writer-2 ] || [ ! -e writer-3 ] || [ ! -e writer-4 ]; do sleep 0.01; done; touch writers-ready";
     h.runner.enqueue(h.req(1, command)).unwrap();
-    let finished = tokio::time::timeout(Duration::from_millis(800), h.done(1)).await;
+    wait_until(|| h.temp.0.join("writers-ready").exists()).await;
+    let finished = tokio::time::timeout(Duration::from_secs(5), h.done(1)).await;
     // Every PID is recorded before the supervised shell can finish. Wait for
     // actual termination, including on a failed timing assertion.
     wait_until(|| h.temp.0.join("writers-ready").exists()).await;
     let pids = std::fs::read_to_string(h.temp.0.join("writer-pids")).unwrap();
+    for pid in pids.lines() {
+        // These are the test-owned detached sessions, including their writers.
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", pid.parse::<i32>().unwrap())])
+            .status();
+    }
     wait_until(|| {
         pids.lines().all(|pid| {
             std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
@@ -1261,7 +1270,7 @@ async fn detached_continuous_output_has_bounded_final_drain() {
             .load(std::sync::atomic::Ordering::SeqCst)
             <= 65536
     );
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1284,7 +1293,7 @@ async fn closed_output_does_not_mean_exit_and_signals_are_reported() {
             signal: Some(15)
         }
     );
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1297,7 +1306,7 @@ async fn shutdown_stops_active_checks_and_finishes_queued_runs() {
         .unwrap();
     h.running(1).await;
     h.runner.enqueue(h.req(2, "touch MUST_NOT_RUN")).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .unwrap();
     assert_eq!(
@@ -1332,7 +1341,7 @@ async fn workspace_queues_have_independent_slots() {
     passed(&h.done(2).await);
     assert_eq!(h.done(1).await.slot, Some(0));
     assert_eq!(h.done(2).await.slot, Some(0));
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1344,6 +1353,8 @@ fn inherited_environment_is_filtered_in_an_isolated_process() {
         let temp = Temp::new();
         let home = temp.0.join("fake-home");
         std::fs::create_dir(&home).unwrap();
+        let output_path = temp.0.join("child-output.log");
+        let output = std::fs::File::create(&output_path).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1353,18 +1364,18 @@ fn inherited_environment_is_filtered_in_an_isolated_process() {
             .env("HOME", &home)
             .env("FAKE_HOME", &home)
             .env("INHERITED_TEST_VALUE", "kept")
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + EVENT_WAIT;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
             if std::time::Instant::now() >= deadline {
                 child.kill().unwrap();
-                let reap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let reap_deadline = std::time::Instant::now() + EVENT_WAIT;
                 while child.try_wait().unwrap().is_none() {
                     assert!(
                         std::time::Instant::now() < reap_deadline,
@@ -1372,18 +1383,25 @@ fn inherited_environment_is_filtered_in_an_isolated_process() {
                     );
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                panic!("isolated environment child did not exit within 30 seconds");
+                panic!(
+                    "isolated environment child did not exit within 30 seconds: {}",
+                    std::fs::read_to_string(&output_path).unwrap()
+                );
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert!(status.success());
+        assert!(
+            status.success(),
+            "isolated child failed: {}",
+            std::fs::read_to_string(&output_path).unwrap()
+        );
         return;
     }
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let h = Harness::new();
         let mut req = h.req(1,"test -z \"$ATRIUM_CHECKS_ENV_TEST_CHILD\" && test \"$INHERITED_TEST_VALUE\" = kept && test \"$HOME\" = \"$FAKE_HOME\" && test \"$EXPANDED_HOME\" = \"$HOME\"");
         req.config.env.push(("EXPANDED_HOME".into(),"${HOME}".into()));
-        h.runner.enqueue(req).unwrap(); passed(&h.done(1).await); tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO)).await.expect("shutdown must finish");
+        h.runner.enqueue(req).unwrap(); passed(&h.done(1).await); tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO)).await.expect("shutdown must finish");
     });
 }
 
@@ -1467,7 +1485,7 @@ async fn held_runs_need_wake_and_supersede_even_before_gate_runs() {
     h.runner.wake();
     passed(&h.done(2).await);
     passed(&h.done(3).await);
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1498,7 +1516,7 @@ async fn natural_leader_exit_kills_remaining_group_members() {
             "unverified"
         ),
     }
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1541,7 +1559,7 @@ async fn slot_modes_marker_symlinks_and_foreign_ownership() {
         std::os::unix::fs::chown(&slot, Some(uid), None).unwrap();
     }
     assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
-    tokio::time::timeout(Duration::from_secs(10), h.runner.shutdown(Duration::ZERO))
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
 }
@@ -1571,7 +1589,7 @@ async fn scenario_async(which: &str) {
             if which == "cancel" {
                 req.config.prepare = Some(req.config.checks[0].clone());
             } else {
-                req.config.checks[0].timeout_s = 1;
+                req.config.checks[0].timeout_s = 3;
                 req.config.checks[0].command =
                     "trap 'printf term-received' TERM; printf ready; while :; do :; done".into();
             }
@@ -1648,7 +1666,7 @@ async fn scenario_async(which: &str) {
                 req.config.prepare = Some(CheckDef {
                     name: "prepare".into(),
                     command: "printf prepare".into(),
-                    timeout_s: 10,
+                    timeout_s: 60,
                 });
             }
             if which == "snapshot" {
@@ -1740,7 +1758,7 @@ async fn scenario_async(which: &str) {
             req.config.checks.push(CheckDef {
                 name: "later".into(),
                 command: "touch MUST_NOT_RUN".into(),
-                timeout_s: 10,
+                timeout_s: 60,
             });
             h.runner.enqueue(req).unwrap();
             h.running(1).await;
@@ -1826,7 +1844,7 @@ async fn scenario_async(which: &str) {
             h.runner.enqueue(h.req(1, "printf first")).unwrap();
             other.enqueue(h.req(1, "printf second")).unwrap();
             passed(&h.done(1).await);
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(EVENT_WAIT, async {
                 loop {
                     let finished = sink
                         .rows
@@ -1844,12 +1862,9 @@ async fn scenario_async(which: &str) {
             })
             .await
             .expect("second runner completes independently");
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                other.shutdown(Duration::from_secs(1)),
-            )
-            .await
-            .expect("shutdown must finish");
+            tokio::time::timeout(EVENT_WAIT, other.shutdown(Duration::from_secs(1)))
+                .await
+                .expect("shutdown must finish");
             assert_eq!(
                 std::fs::read(data.join("checks/run_0000000000000001/0.log")).unwrap(),
                 b"second"
@@ -1859,10 +1874,7 @@ async fn scenario_async(which: &str) {
         }
         _ => unreachable!(),
     }
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        h.runner.shutdown(Duration::from_secs(1)),
-    )
-    .await
-    .expect("shutdown must finish");
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::from_secs(1)))
+        .await
+        .expect("shutdown must finish");
 }

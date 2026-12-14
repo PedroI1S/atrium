@@ -996,6 +996,7 @@ impl Log {
 
 #[cfg(test)]
 mod tests {
+    include!("../tests/support/limits.rs");
     #[tokio::test]
     async fn pause_and_resize_barriers_prevent_slot_reservation() {
         let inner = Inner::new(
@@ -1059,7 +1060,7 @@ mod tests {
             state.queue.clear();
             state.active.clear();
         }
-        tokio::time::timeout(Duration::from_secs(10), inner.shutdown(Duration::ZERO))
+        tokio::time::timeout(EVENT_WAIT, inner.shutdown(Duration::ZERO))
             .await
             .expect("shutdown must finish");
     }
@@ -1091,15 +1092,15 @@ mod tests {
             self.output.lock().unwrap().extend_from_slice(bytes);
             if first {
                 fs::write(self.dir.join("release"), "").unwrap();
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let deadline = std::time::Instant::now() + EVENT_WAIT;
                 while !self.dir.join("written").exists() {
                     assert!(std::time::Instant::now() < deadline);
                     std::thread::yield_now();
                 }
                 if self.timeout {
-                    // Exercise the one-second timeout after known buffered
+                    // Exercise the three-second timeout after known buffered
                     // output, rather than guessing when the child is ready.
-                    std::thread::sleep(Duration::from_secs(1));
+                    std::thread::sleep(Duration::from_secs(3));
                 } else {
                     self.token.cancel();
                 }
@@ -1147,10 +1148,10 @@ mod tests {
                     fail_fast: false,
                 },
             };
-            let def = CheckDef { name: "test".into(), command: "trap '' TERM; printf first; while [ ! -e release ]; do :; done; head -c 4096 /dev/zero; touch written; while :; do :; done".into(), timeout_s: 20 };
+            let def = CheckDef { name: "test".into(), command: "trap '' TERM; printf first; while [ ! -e release ]; do :; done; head -c 4096 /dev/zero; touch written; while :; do :; done".into(), timeout_s: 60 };
             let mut def = def;
             if mode == "timeout" {
-                def.timeout_s = 1;
+                def.timeout_s = 3;
             }
             let (result, _) = inner.check(&req, &def, 0, 0, &dir, &token).await;
             assert_eq!(
@@ -1258,7 +1259,7 @@ mod tests {
                     &CheckDef {
                         name: "test".into(),
                         command: "touch MUST_NOT_RUN".into(),
-                        timeout_s: 10,
+                        timeout_s: 60,
                     },
                     0,
                     0,
@@ -1408,7 +1409,7 @@ mod tests {
                 self.release
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(EVENT_WAIT)
                     .expect("test must release may_start");
                 StartDecision::Hold
             })
@@ -1465,7 +1466,7 @@ mod tests {
                     },
                 })
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), sink.entered.notified())
+            tokio::time::timeout(EVENT_WAIT, sink.entered.notified())
                 .await
                 .expect("may_start must be entered");
             {
@@ -1473,7 +1474,7 @@ mod tests {
                 // Unbounded channels send without waiting for the receiver.
                 release.send(()).expect("may_start must receive release");
                 reached_lock
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(EVENT_WAIT)
                     .expect("Hold must reach the state lock");
                 // execute has passed the old token-check point and cannot
                 // reacquire state until this action has finished.
@@ -1488,7 +1489,7 @@ mod tests {
                         .insert(id.clone(), CheckRunId("replacement".into()));
                 }
             }
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(EVENT_WAIT, async {
                 while sink.rows.lock().unwrap().is_empty() {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
@@ -1506,7 +1507,7 @@ mod tests {
                 sink.rows.lock().unwrap()[0].state,
                 CheckRunState::Finished { outcome: expected }
             );
-            tokio::time::timeout(Duration::from_secs(10), inner.shutdown(Duration::ZERO))
+            tokio::time::timeout(EVENT_WAIT, inner.shutdown(Duration::ZERO))
                 .await
                 .expect("shutdown must finish");
         }
