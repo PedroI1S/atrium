@@ -513,7 +513,12 @@ impl RunSink for Sink {
 fn process_state(pid: u32) -> Option<u8> {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => Some(stat.rsplit_once(") ").unwrap().1.as_bytes()[0]),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            None
+        }
         Err(e) => panic!("could not inspect process {pid}: {e}"),
     }
 }
@@ -731,12 +736,9 @@ impl Harness {
         .unwrap();
     }
     fn slot(&self, n: u32) -> PathBuf {
+        let data_dir = std::fs::canonicalize(&self.config.data_dir).unwrap();
         let hash = atrium_checks::sha256_hex(
-            &[
-                self.config.data_dir.as_os_str().as_encoded_bytes(),
-                b"ws_test",
-            ]
-            .concat(),
+            &[data_dir.as_os_str().as_encoded_bytes(), b"ws_test"].concat(),
         );
         self.config.slots_root.join(&hash[..12]).join(n.to_string())
     }
@@ -1239,6 +1241,14 @@ async fn non_utf8_shared_directory_is_passed_without_loss() {
         .temp
         .0
         .join(std::ffi::OsString::from_vec(b"cache-\xff".to_vec()));
+    use std::os::unix::fs::DirBuilderExt;
+    // Some filesystems reject this name. The runner must then report an
+    // error before starting the command.
+    let supported = match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => false,
+        Err(e) => panic!("unexpected error creating the slot root: {e}"),
+    };
     let runner = Runner::new(
         RunnerConfig {
             data_dir: h.config.data_dir.clone(),
@@ -1255,8 +1265,19 @@ async fn non_utf8_shared_directory_is_passed_without_loss() {
         .env
         .push(("EXPANDED".into(), "${ATRIUM_SHARED_DIR}/x".into()));
     runner.enqueue(req).unwrap();
-    passed(&h.done(1).await);
-    assert!(root.is_dir());
+    let row = h.done(1).await;
+    if supported {
+        passed(&row);
+        assert!(root.is_dir());
+    } else {
+        assert!(matches!(
+            row.state,
+            CheckRunState::Finished {
+                outcome: RunOutcome::Error { .. }
+            }
+        ));
+        assert!(h.recorder.identities.lock().unwrap().is_empty());
+    }
     tokio::time::timeout(EVENT_WAIT, runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
