@@ -1424,7 +1424,9 @@ pub(crate) fn identify_shell(
 }
 
 /// For [`crate::pty`]: how the shell, an unreaped child of this process,
-/// exited, or `None` while it runs. Doesn't reap it.
+/// exited, or `None` while it runs. Doesn't reap it. The default value if
+/// something else did.
+#[cfg(target_os = "macos")]
 pub(crate) fn shell_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
     peek_exit(pid)
 }

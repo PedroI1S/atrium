@@ -377,7 +377,7 @@ S14 requires a test that builds "the largest legal instance of every new respons
 
 ## CR-35 — M2S1-04-pty — 2026-12-14 — what macOS can't guarantee when a terminal is closed
 
-**Open: needs the driver.** From Codex's review of M2S1-04, round 1 (findings 3 and 4). S10 lets nothing outside the terminal's session be signalled, and S13 wants `Verified` only for an empty session. On Linux both hold. On macOS two gaps are left. The first has a safe default that costs something; the second is a very rare wrong answer. Everything here comes from reading XNU's source; none of it has run on a Mac.
+**Decided by the driver: 1A, 2A (D-256).** The code described under 1 as "now" is the one before that decision. From Codex's review of M2S1-04, round 1 (findings 3 and 4). S10 lets nothing outside the terminal's session be signalled, and S13 wants `Verified` only for an empty session. On Linux both hold. On macOS two gaps are left. The first has a safe default that costs something; the second is a very rare wrong answer. Everything here comes from reading XNU's source; none of it has run on a Mac.
 
 **1. macOS before 14.2 can't signal a process that was checked.** Between "this pid is a job of the terminal" and `kill(pid)`, the job can exit and another process can get its pid. macOS 14.2 and later have `proc_signal_with_audittoken`, which names a pid together with its version. The kernel compares the version and signals while it holds the process, so there is no gap. It is in xnu-10002.61.3 (macOS 14.2 by Apple's release manifest), 10002.81.5, 10063, 11215 and 12377, and not in 7195, 8019, 8792, 8796, 10002.1.13 and 10002.41.9 (macOS 11 to 14.1). The code looks it up at run time.
 

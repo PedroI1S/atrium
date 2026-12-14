@@ -43,23 +43,43 @@
 //!   together with its version (`proc_signal_with_audittoken`), which the
 //!   kernel compares while it holds the process.
 //!
-//! The shell's own process group is signalled by its number, which the
-//! unreaped shell pins as well.
+//! The order makes this safe without trusting anybody: bind the target, find
+//! it in the session, and only then ask, through a handle to the leader that
+//! was opened at the start, whether the leader is still unreaped. If it is, it
+//! had the number all along, so the session that was found was this one.
+//! Whatever happens after that, the bound target stays the right one.
 //!
 //! What remains: a member that calls `setsid` between the check and the signal
 //! is still hit. It was a member when it was chosen.
 //!
 //! - **macOS before 14.2 can't signal a checked process,** only whatever has its
-//!   pid by then. There only the shell's own group is signalled. Jobs of an
-//!   interactive shell have groups of their own: the ones that survive the
-//!   terminal's end are left running, and the answer is `Unverified` (CR-35).
-//!   Recovery ends nobody there.
+//!   pid by then. So terminals need macOS 14.2 (CR-35, D-256): on an older one
+//!   [`Pty::spawn`] refuses, and recovery signals nobody and answers
+//!   `Unverified`, unless the session is empty already.
 //! - **If `/proc` belongs to another pid namespace,** its pids are other
 //!   processes' here. Nobody found in it is signalled: again only the shell's
 //!   own group, and in recovery nobody.
 //! - **If `/proc` hides processes** (`hidepid`), those can't be ended unless
 //!   they are in the shell's own group. They still keep the answer from being
 //!   `Verified`.
+//!
+//! # What this process must not do
+//!
+//! **It must not reap a child that it didn't start (`waitpid(-1)`), nor ignore
+//! `SIGCHLD`** or set `SA_NOCLDWAIT`, which makes the kernel reap. It is the
+//! precondition that [`crate::supervise`] has too. If it is broken, the shell's
+//! number can pass to somebody else at any moment. Here that is noticed at the
+//! next look at the shell (`ECHILD`), and from then on nobody is signalled for
+//! this terminal. Most signals are safe even in between, by the order above.
+//! These depend on the precondition for the instant after a last check, because
+//! the system has only the bare number for them:
+//!
+//! - signalling the shell's own process group, on Linux before 6.9 (later ones
+//!   do it through the shell's pidfd; on macOS only single processes are
+//!   signalled);
+//! - opening the handle right after the shell was started, and killing a shell
+//!   for which that failed (`Pty::spawn` then fails);
+//! - reaping, on macOS: it could take another child's exit.
 //!
 //! # What `Verified` rests on
 //!
@@ -68,10 +88,11 @@
 //!   what `/proc` shows.
 //! - **macOS** has no such question. There it is a list of all processes, each
 //!   of which had been found outside the session before the list was made
-//!   (`look_at_all`). One case isn't covered (CR-35): a process with several
-//!   threads in which one is inside `fork` while another calls `setsid` or
-//!   exits, if that `fork` lasts until after the list. The child then appears
-//!   in the session later.
+//!   (`look_at_all`). **One known limit (CR-35, accepted in D-256):** a close
+//!   can very rarely answer `Verified` while a process is left, if one thread
+//!   of a process is inside `fork` while another calls `setsid` or exits, and
+//!   that `fork` outlasts every look at the process list. The child then
+//!   appears in the session later. Nothing is signalled wrongly.
 
 #[cfg(any(target_os = "macos", test))]
 use std::collections::HashMap;
@@ -80,11 +101,11 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -93,7 +114,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::supervise::{
-    LeaderExit, ProcessIdentity, SESSION_DRAIN_TIMEOUT, identify, identify_shell, shell_exit,
+    LeaderExit, ProcessIdentity, SESSION_DRAIN_TIMEOUT, identify, identify_shell,
 };
 
 /// The terminal side that Atrium holds. One registration serves the reader
@@ -157,16 +178,31 @@ impl Pty {
     /// missing program or folder is an error here.
     ///
     /// Must be called within a Tokio runtime with I/O enabled; an error
-    /// otherwise.
+    /// otherwise. Needs macOS 14.2 or later; on an older one it is an error
+    /// that says so (`Unsupported`), and nothing is started.
+    ///
+    /// **As long as a `Pty` exists, and for a dropped one until its shell has
+    /// been reaped, this process must not reap children that it didn't start
+    /// (`waitpid(-1)`), nor ignore `SIGCHLD`** (see the module's
+    /// documentation). It is an error if `SIGCHLD` is ignored now.
     ///
     /// Blocks until `exec`, so for as long as the program's file system takes.
-    /// In the rare case that the program starts and then can't be identified,
-    /// it is killed first, as in a drop of the `Pty`: up to 3 s more.
+    /// In the rare case that the program starts and then can't be identified or
+    /// held on to (no free descriptor), it is killed first, as in a drop of the
+    /// `Pty`: up to 3 s more.
     pub fn spawn(spec: PtySpec) -> io::Result<(Pty, PtyReader, PtyWriter)> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(io::Error::other("Pty::spawn needs a Tokio runtime"));
         }
-        REAPER.resume();
+        if !can_signal_by_handle() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "terminals need macOS 14.2 or later",
+            ));
+        }
+        check_that_children_wait_to_be_reaped()?;
+        // Before there is a shell that may need it.
+        REAPER.start()?;
         let (master, terminal) = open_terminal(spec.cols, spec.rows)?;
         set_nonblocking(&master)?;
         // SAFETY: the `File` is moved in and owns an open descriptor. Only
@@ -196,37 +232,37 @@ impl Pty {
                 descriptors.close_above_stderr_on_exec()
             });
         }
-        let child = command.spawn()?;
+        // Only the pid is kept. The library's `Child` acts by that number, also
+        // when something else has reaped the process; `Shell` doesn't.
+        let pid = command.spawn()?.id();
         // Closes this process's copies of the shell's side, without which the
-        // reader would never see the end of the file.
+        // reader would never see the end of the file. It also makes room for
+        // the handle's descriptor.
         drop(command);
-
-        let pid = child.id();
-        let shell = Arc::new(Shell {
-            sid: pid,
-            master: Arc::downgrade(&master),
-            state: Mutex::new(ShellState {
-                child,
-                reaped: false,
-                emptied: false,
-            }),
-            reaped_exit: Mutex::new(None),
-        });
+        let shell = Arc::new(Shell::new(pid, Arc::downgrade(&master)));
+        at_step(Step::Spawned(pid));
         let path_env = spec
             .env
             .iter()
             .rev()
             .find_map(|(name, value)| (name == "PATH").then_some(value.as_os_str()));
-        let identity = identify_shell(pid, &spec.program, &spec.cwd, path_env).and_then(|found| {
-            if found.pgid == pid {
-                Ok(found)
-            } else {
-                Err(io::Error::other(format!(
-                    "terminal shell {pid} has pgid {}, expected {pid}",
-                    found.pgid
-                )))
-            }
-        });
+        let found = identify_shell(pid, &spec.program, &spec.cwd, path_env);
+        at_step(Step::Identified(pid));
+        let identity = match found {
+            _ if shell.handle.is_none() => Err(io::Error::other(format!(
+                "no handle to terminal shell {pid}"
+            ))),
+            // Asked only now: whatever was found may be about whoever has the
+            // pid since then.
+            _ if !shell.is_unreaped() => Err(io::Error::other(format!(
+                "terminal shell {pid} was reaped by something else"
+            ))),
+            Ok(found) if found.pgid != pid => Err(io::Error::other(format!(
+                "terminal shell {pid} has pgid {}, expected {pid}",
+                found.pgid
+            ))),
+            found => found,
+        };
         let identity = match identity {
             Ok(identity) => identity,
             Err(err) => {
@@ -253,7 +289,8 @@ impl Pty {
     }
 
     /// Waits for the shell to exit, and says how, **without reaping it**:
-    /// [`Pty::close`] must still follow (S13). Jobs may outlive the shell.
+    /// [`Pty::close`] must still follow (S13). Jobs may outlive the shell. If
+    /// something else reaped it, the exit has neither a code nor a signal.
     ///
     /// Safe to drop at any point, and to call again. It doesn't borrow the
     /// `Pty`, so `close` may be called while it is pending; it then reports
@@ -291,12 +328,21 @@ impl Pty {
     /// system call that blocks, which can't be interrupted (reading one entry
     /// of `/proc`, or listing the processes on macOS).
     ///
+    /// **One known limit on macOS (CR-35, D-256):** a close can very rarely
+    /// answer `Verified` while a process is left, if one thread of a process is
+    /// inside `fork` while another calls `setsid` or exits, and that `fork`
+    /// outlasts every look at the process list.
+    ///
     /// Once polled it runs to the end, even if the future is dropped. Calling
     /// it again is safe: it returns `Verified` at once after a verified close,
     /// and tries again after an unverified one.
     pub fn close(&mut self, grace: Duration) -> crate::BoxFuture<'_, Cleanup> {
         let shell = Arc::clone(&self.shell);
         Box::pin(async move {
+            #[cfg(test)]
+            if tests::blocks_here() {
+                return shell.close(grace);
+            }
             tokio::task::spawn_blocking(move || shell.close(grace))
                 .await
                 .unwrap_or(Cleanup::Unverified)
@@ -306,8 +352,13 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        if self.shell.state.try_lock().is_ok_and(|state| state.reaped) {
+        if self.shell.is_reaped() {
+            // Nobody may be signalled any more, and nothing is left to reap.
             return;
+        }
+        #[cfg(test)]
+        if tests::blocks_here() {
+            return self.shell.abandon();
         }
         let shell = Arc::clone(&self.shell);
         // Open until everybody has been told and killed, and no longer: a shell
@@ -336,9 +387,9 @@ impl Drop for Pty {
 ///   or empties within `GROUP_DRAIN_TIMEOUT`, `Unverified` otherwise.
 /// - The pid belongs to another process, the shell can't be inspected, or
 ///   `recorded` isn't a session leader's: `Unverified`, nothing killed.
-/// - `/proc` belongs to another pid namespace: as if the shell were gone. On
-///   macOS before 14.2 nothing can be killed either (see the module's
-///   documentation).
+/// - `/proc` belongs to another pid namespace: as if the shell were gone.
+/// - macOS before 14.2: nobody is signalled. `Unverified` if the shell is still
+///   there, and otherwise as if it were gone.
 ///
 /// Blocks for up to `GROUP_DRAIN_TIMEOUT`, and longer only if a single system
 /// call does; async callers should use `tokio::task::spawn_blocking`. If time
@@ -368,7 +419,9 @@ pub fn kill_recorded_session(recorded: &ProcessIdentity) -> Cleanup {
             return Cleanup::Unverified;
         }
         match (identify(sid), leader) {
-            (Ok(Some(live)), Some(leader)) if live == *recorded => pin = Some(leader),
+            (Ok(Some(live)), Some(leader)) if live == *recorded && can_signal_by_handle() => {
+                pin = Some(leader);
+            }
             (Ok(None), _) => {}
             _ => return Cleanup::Unverified,
         }
@@ -546,6 +599,9 @@ impl AsyncWrite for PtyWriter {
 struct Shell {
     /// Its pid, which is also its session's id.
     sid: u32,
+    /// Means the shell, whoever has the pid. `None` only if it couldn't be
+    /// opened; then [`Pty::spawn`] ends the shell by its number and fails.
+    handle: Option<Process>,
     /// Not kept open from here: whoever waits for the shell's end would keep
     /// the terminal open, and on macOS that can hold the end up.
     master: Weak<AsyncFd<File>>,
@@ -553,25 +609,36 @@ struct Shell {
     /// and the shell is reaped under it, so no one can signal a session id
     /// that has been given back.
     state: Mutex<ShellState>,
-    /// How the shell exited, once it has been reaped. Held for a moment
-    /// around each look at the unreaped shell and around reaping it, so that
-    /// nobody looks at a pid that has been given back. Always taken after
-    /// `state`, never before it.
+    /// How the shell exited, once it has been reaped: by [`Shell::reap`], or by
+    /// something else (then that isn't known, and both fields are `None`). `sid`
+    /// is taken after that only as long as the session has members, so nobody
+    /// is signalled any more. It never becomes `None` again.
+    ///
+    /// Held for a moment around each question about the unreaped shell and
+    /// around reaping it, so that nobody asks about a pid that has been given
+    /// back. Always taken after `state`, never before it.
     reaped_exit: Mutex<Option<LeaderExit>>,
 }
 
 #[derive(Debug)]
 struct ShellState {
-    child: Child,
-    /// The shell has been reaped. On Linux that comes just before the session
-    /// is proven empty (see [`Session::look`]). `sid` is then taken only as
-    /// long as the session has members, so nobody is signalled any more.
-    reaped: bool,
     /// The session was empty: `sid` may belong to somebody else now.
     emptied: bool,
 }
 
 impl Shell {
+    /// `pid` is a child of this process that was just started and leads a
+    /// session.
+    fn new(pid: u32, master: Weak<AsyncFd<File>>) -> Self {
+        Self {
+            sid: pid,
+            handle: Process::open(pid),
+            master,
+            state: Mutex::new(ShellState { emptied: false }),
+            reaped_exit: Mutex::new(None),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, ShellState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -586,7 +653,6 @@ impl Shell {
         if state.emptied {
             return Cleanup::Verified;
         }
-        let reaped_before = state.reaped;
         // All counted from here, so that no step adds to the whole.
         let start = now();
         let grace_end = Deadline(start + grace);
@@ -596,19 +662,22 @@ impl Shell {
         let hang_up_end = Deadline(start + grace.max(SESSION_DRAIN_TIMEOUT / 2));
         let mut session = Session {
             sid: self.sid,
-            leader: Leader::Own { shell: self, state },
+            leader: Leader::Own(self),
         };
-        let emptied = if !reaped_before {
+        // Finds out if something else has reaped it.
+        let _ = self.exit();
+        let emptied = if !self.is_reaped() {
             session
                 .hang_up(hang_up_end)
                 .and_then(|()| session.wait_until_empty(grace_end, false))
                 .and_then(|emptied| Ok(emptied || session.wait_until_empty(end, true)?))
         } else {
-            // An earlier close reaped the shell and then ran out of time. There
-            // is nobody left to signal (`Session::is_pinned`), only to ask.
+            // An earlier close reaped the shell and then ran out of time, or
+            // something else did. Nobody may be signalled
+            // (`Session::is_pinned`), only the kernel asked.
             session.wait_until_empty(Deadline(start + SESSION_DRAIN_TIMEOUT), false)
         };
-        if matches!(emptied, Ok(true)) && self.reap(state) {
+        if matches!(emptied, Ok(true)) && self.reap() {
             state.emptied = true;
             Cleanup::Verified
         } else {
@@ -617,31 +686,106 @@ impl Shell {
     }
 
     /// Reaps the shell if it has exited, and says whether it has been reaped.
-    fn reap(&self, state: &mut ShellState) -> bool {
+    /// Only while `state` is locked.
+    fn reap(&self) -> bool {
         #[cfg(test)]
         if tests::is_held_up(self.sid) {
             return false;
         }
+        let _ = self.ask(true);
+        self.is_reaped()
+    }
+
+    /// Whether it is known that the shell has been reaped. Asks nobody.
+    fn is_reaped(&self) -> bool {
+        self.lock_reaped_exit().is_some()
+    }
+
+    /// Asks the system whether the shell still has its pid, which it keeps
+    /// until it is reaped. No if that can't be told.
+    fn is_unreaped(&self) -> bool {
+        self.exit().is_ok() && !self.is_reaped()
+    }
+
+    /// How the shell exited, or `None` while it runs. If `reap`, it is reaped
+    /// then. This is the only place that asks about it, so an `ECHILD` is never
+    /// overlooked: something else has reaped the shell, and its pid may be
+    /// anybody's.
+    fn ask(&self, reap: bool) -> io::Result<Option<LeaderExit>> {
         let mut reaped_exit = self.lock_reaped_exit();
-        if state.reaped {
-            return true;
+        if reaped_exit.is_some() {
+            return Ok(*reaped_exit);
         }
-        let exit = match state.child.try_wait() {
-            Ok(Some(status)) => LeaderExit {
-                exit_code: status.code(),
-                signal: status.signal(),
-            },
-            // Something else in this process reaped it. Its number has been
-            // given back, and asking again won't help.
-            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => LeaderExit {
-                exit_code: None,
+        match self.ask_system(reap) {
+            Ok(Some(exit)) => {
+                if reap {
+                    *reaped_exit = Some(exit);
+                }
+                Ok(Some(exit))
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {
+                let unknown = Some(LeaderExit::default());
+                *reaped_exit = unknown;
+                drop(reaped_exit);
+                at_step(Step::Lost);
+                Ok(unknown)
+            }
+            other => other,
+        }
+    }
+
+    /// Fails with `ECHILD` if the shell has been reaped. Through the pidfd, so
+    /// it is never about another child with the same pid.
+    #[cfg(target_os = "linux")]
+    fn ask_system(&self, reap: bool) -> io::Result<Option<LeaderExit>> {
+        let (kind, id) = match &self.handle {
+            Some(handle) => (libc::P_PIDFD, handle.0.as_raw_fd().cast_unsigned()),
+            None => (libc::P_PID, self.sid),
+        };
+        let keep = if reap { 0 } else { libc::WNOWAIT };
+        // SAFETY: `siginfo_t` is plain data, for which zero is a valid value,
+        // and it is valid for the call's writes. If the call succeeds, it has
+        // either filled in the fields for `SIGCHLD` or left the pid 0.
+        let (pid, code, status) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOHANG | keep;
+            check(libc::waitid(kind, id, &raw mut info, options))?;
+            (info.si_pid(), info.si_code, info.si_status())
+        };
+        Ok((pid != 0).then_some(match code {
+            libc::CLD_EXITED => LeaderExit {
+                exit_code: Some(status),
                 signal: None,
             },
-            Ok(None) | Err(_) => return false,
-        };
-        *reaped_exit = Some(exit);
-        state.reaped = true;
-        true
+            _ => LeaderExit {
+                exit_code: None,
+                signal: Some(status),
+            },
+        }))
+    }
+
+    /// Fails with `ECHILD` if the shell has been reaped. The questions go by
+    /// pid, and then the handle tells whether they were about the shell. The
+    /// reaping itself can only go by pid.
+    #[cfg(target_os = "macos")]
+    fn ask_system(&self, reap: bool) -> io::Result<Option<LeaderExit>> {
+        let gone = || io::Error::from_raw_os_error(libc::ECHILD);
+        let exit = crate::supervise::shell_exit(self.sid)?;
+        if exit == Some(LeaderExit::default()) {
+            return Err(gone());
+        }
+        if let Some(handle) = &self.handle
+            && !handle.has_its_pid()?
+        {
+            return Err(gone());
+        }
+        if !reap || exit.is_none() {
+            return Ok(exit);
+        }
+        let pid = libc::pid_t::try_from(self.sid).map_err(io::Error::other)?;
+        // SAFETY: no status is asked for.
+        let reaped = check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) })?;
+        Ok(exit.filter(|_| reaped == pid))
     }
 
     fn lock_reaped_exit(&self) -> MutexGuard<'_, Option<LeaderExit>> {
@@ -653,9 +797,43 @@ impl Shell {
     /// How the shell exited, or `None` while it runs. Doesn't wait for a
     /// close that is under way.
     fn exit(&self) -> io::Result<Option<LeaderExit>> {
-        match *self.lock_reaped_exit() {
-            Some(exit) => Ok(Some(exit)),
-            None => shell_exit(self.sid),
+        self.ask(false)
+    }
+
+    /// Sends `signals` to the shell's own process group: the shell, and what
+    /// it started without job control. Needs no look at any process, because
+    /// the unreaped shell keeps the group's number too, and it can't leave the
+    /// group that it has led from its start.
+    ///
+    /// macOS could only do this by the bare number, so there it isn't done.
+    #[cfg(target_os = "linux")]
+    fn signal_group(&self, signals: &[libc::c_int], until: Deadline) {
+        for signal in signals {
+            if until.has_passed() || !self.is_unreaped() || until.has_passed() {
+                return;
+            }
+            let handle = self.handle.as_ref();
+            if handle.is_some_and(|handle| handle.signal_group(*signal)) {
+                continue;
+            }
+            if until.has_passed() || !self.is_unreaped() {
+                return;
+            }
+            signal_number(self.sid, true, *signal);
+        }
+    }
+
+    /// Kills the shell alone, if it hasn't been reaped.
+    fn kill(&self) {
+        if !self.is_unreaped() {
+            return;
+        }
+        match &self.handle {
+            Some(handle) => {
+                handle.signal(libc::SIGKILL, None);
+            }
+            // Only in a `Pty::spawn` that fails for that reason.
+            None => signal_number(self.sid, false, libc::SIGKILL),
         }
     }
 
@@ -670,11 +848,10 @@ impl Shell {
         if self.close_locked(&mut state, Duration::ZERO) == Cleanup::Verified {
             return;
         }
-        // Nothing signals this session again, so its id may be released. (The
-        // standard library signals no child that has been reaped.)
-        let _ = state.child.kill();
+        self.kill();
+        // Nothing signals this session again, so its id may be released.
         let until = Deadline::after(REAP_TIMEOUT);
-        while !self.reap(&mut state) {
+        while !self.reap() {
             if until.has_passed() {
                 drop(state);
                 REAPER.take_over(Arc::clone(self));
@@ -687,11 +864,13 @@ impl Shell {
 
 /// Reaps the shells of dropped terminals that didn't exit in time: ones that
 /// the kernel holds up, in a read from a dead network drive for example. A
-/// `Child` that is only dropped stays a zombie, and keeps its pid, for as long
-/// as this process runs.
+/// child that nobody reaps stays a zombie, and keeps its pid, for as long as
+/// this process runs.
 ///
-/// One thread for all of them, which exists only while there are any. It only
-/// reaps and never signals: the shells have had their `SIGKILL`.
+/// One thread for all of them. It is started before the first shell and stays
+/// as long as this process, asleep while there is nothing to reap, so nothing
+/// has to be started when it is needed. It only reaps and never signals: the
+/// shells have had their `SIGKILL`.
 ///
 /// Tokio's queue of orphans isn't used. It takes only children that Tokio
 /// started, works only while a runtime runs, and wouldn't tell [`Shell`]:
@@ -701,16 +880,18 @@ static REAPER: Reaper = Reaper {
         shells: Vec::new(),
         has_thread: false,
     }),
+    arrived: Condvar::new(),
 };
 
 struct Reaper {
     left: Mutex<Left>,
+    /// A shell was added.
+    arrived: Condvar,
 }
 
 struct Left {
     shells: Vec<Arc<Shell>>,
-    /// Changed only together with a look at `shells`, so that a shell is never
-    /// left to a thread that is about to end.
+    /// Never false again once it is true.
     has_thread: bool,
 }
 
@@ -719,46 +900,77 @@ impl Reaper {
         self.left.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn take_over(&'static self, shell: Arc<Shell>) {
-        self.lock().shells.push(shell);
-        self.resume();
+    /// Starts the thread if it isn't there.
+    fn start(&'static self) -> io::Result<()> {
+        let mut left = self.lock();
+        #[cfg(test)]
+        tests::refuse(tests::Refused::Thread)?;
+        if !left.has_thread {
+            std::thread::Builder::new()
+                .name("atrium-pty-reap".to_owned())
+                .spawn(|| self.run())?;
+            left.has_thread = true;
+        }
+        Ok(())
     }
 
-    /// Starts the thread if it is needed and isn't there. If that fails (too
-    /// many threads), the shells stay here, and the next terminal that is
-    /// opened or left here tries again.
-    fn resume(&'static self) {
-        let mut left = self.lock();
-        if !left.has_thread && !left.shells.is_empty() {
-            left.has_thread = std::thread::Builder::new()
-                .name("atrium-pty-reap".to_owned())
-                .spawn(|| self.run())
-                .is_ok();
-        }
+    /// The thread is there: there is a shell, so [`Pty::spawn`] started it.
+    fn take_over(&self, shell: Arc<Shell>) {
+        self.lock().shells.push(shell);
+        self.arrived.notify_one();
     }
 
     fn run(&self) {
+        const FIRST_PAUSE: Duration = Duration::from_millis(10);
         const LONGEST_PAUSE: Duration = Duration::from_secs(1);
-        let mut pause = Duration::from_millis(10);
-        while self.reap_those_who_exited() {
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(LONGEST_PAUSE);
+        let mut pause = FIRST_PAUSE;
+        let mut left = self.lock();
+        loop {
+            left.shells.retain(|shell| match shell.state.try_lock() {
+                Ok(_closing) => !shell.reap(),
+                Err(TryLockError::Poisoned(_closing)) => !shell.reap(),
+                // A close whose caller went away is still under way. It doesn't
+                // hold the others up.
+                Err(TryLockError::WouldBlock) => true,
+            });
+            if left.shells.is_empty() {
+                pause = FIRST_PAUSE;
+                left = self
+                    .arrived
+                    .wait(left)
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                // Also ends when another one arrives.
+                (left, _) = self
+                    .arrived
+                    .wait_timeout(left, pause)
+                    .unwrap_or_else(PoisonError::into_inner);
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
         }
     }
+}
 
-    /// Whether any are left.
-    fn reap_those_who_exited(&self) -> bool {
-        let mut left = self.lock();
-        left.shells.retain(|shell| match shell.state.try_lock() {
-            Ok(mut state) => !shell.reap(&mut state),
-            Err(TryLockError::Poisoned(state)) => !shell.reap(&mut state.into_inner()),
-            // A close whose caller went away is still under way. It doesn't
-            // hold the others up.
-            Err(TryLockError::WouldBlock) => true,
-        });
-        left.has_thread = !left.shells.is_empty();
-        left.has_thread
+/// An error if the kernel itself reaps this process's children, because
+/// `SIGCHLD` is ignored (a parent may have left it so) or has `SA_NOCLDWAIT`.
+fn check_that_children_wait_to_be_reaped() -> io::Result<()> {
+    // SAFETY: `sigaction` is plain data, for which zero is a valid value, and
+    // the call only writes the present one to it.
+    let action = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        check(libc::sigaction(
+            libc::SIGCHLD,
+            std::ptr::null(),
+            &raw mut action,
+        ))?;
+        action
+    };
+    if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
+        return Err(io::Error::other(
+            "terminals need SIGCHLD, which this process ignores",
+        ));
     }
+    Ok(())
 }
 
 #[cfg(not(test))]
@@ -805,11 +1017,8 @@ struct Session<'a> {
 }
 
 enum Leader<'a> {
-    /// A child of this process.
-    Own {
-        shell: &'a Shell,
-        state: &'a mut ShellState,
-    },
+    /// A child of this process, whose `state` is locked.
+    Own(&'a Shell),
     /// Started by an earlier daemon. The kernel keeps the id taken as long as
     /// the session has a member, so a leader with another start time means
     /// that the recorded session is empty.
@@ -855,9 +1064,10 @@ enum Proof {
 impl Session<'_> {
     /// Whether the leader still keeps `sid` from being given to another
     /// session. Without that, a process found in session `sid` may be anyone's.
+    /// Asks the system each time, about the leader and not about its number.
     fn is_pinned(&self) -> bool {
         match &self.leader {
-            Leader::Own { state, .. } => !state.reaped,
+            Leader::Own(shell) => shell.is_unreaped(),
             Leader::Recorded { pin, .. } => pin.as_ref().is_some_and(Process::exists),
         }
     }
@@ -866,8 +1076,8 @@ impl Session<'_> {
     /// shell, if it has exited, or kills the recorded one.
     fn release(&mut self) {
         match &mut self.leader {
-            Leader::Own { shell, state } => {
-                shell.reap(state);
+            Leader::Own(shell) => {
+                shell.reap();
             }
             Leader::Recorded { pin, .. } => {
                 if let Some(leader) = pin.take() {
@@ -915,8 +1125,8 @@ impl Session<'_> {
         };
         until.check()?;
         match &self.leader {
-            Leader::Own { .. } => {
-                if shell_exit(self.sid)?.is_some() {
+            Leader::Own(shell) => {
+                if shell.exit()?.is_some() {
                     members.retain(|member| member.pid != self.sid);
                 } else if members.first().is_none_or(|first| first.pid != self.sid) {
                     members.insert(0, exiting(self.sid));
@@ -939,7 +1149,8 @@ impl Session<'_> {
     fn number_has_moved_on(&self) -> io::Result<bool> {
         let now = read_member(self.sid)?;
         Ok(match &self.leader {
-            Leader::Own { .. } => now.is_some(),
+            // Not if it just couldn't be asked about.
+            Leader::Own(shell) => shell.is_reaped() && now.is_some(),
             // It may be there still, unreaped. A session's leader can't change
             // its session. (-1: see `session_members`.)
             Leader::Recorded { start_time, .. } => now.is_some_and(|(session, now)| {
@@ -959,8 +1170,15 @@ impl Session<'_> {
         // Asked before listing: a shell that had exited by then can't start a
         // process that the listing would miss.
         let (except, shell_runs, recorded) = match &self.leader {
-            Leader::Own { .. } => {
-                let exited = pinned && shell_exit(self.sid)?.is_some();
+            Leader::Own(shell) => {
+                // Another process has the number, so it was free in between.
+                if !pinned && shell.handle.as_ref().is_some_and(Process::was_replaced) {
+                    return Ok(Look {
+                        members: Vec::new(),
+                        proof: Proof::Empty,
+                    });
+                }
+                let exited = pinned && shell.exit()?.is_some();
                 (exited.then_some(self.sid), pinned && !exited, false)
             }
             Leader::Recorded { start_time, .. } => {
@@ -1002,6 +1220,7 @@ impl Session<'_> {
             return Ok(());
         }
         let members = look?.members;
+        #[cfg(target_os = "linux")]
         if !can_signal_members() {
             self.signal_shells_group(&SIGNALS, until);
             return Ok(());
@@ -1021,27 +1240,11 @@ impl Session<'_> {
         signal_member(self.sid, member, signals, until, || self.is_pinned());
     }
 
-    /// Sends `signals` to the shell's own process group: the shell, and what
-    /// it started without job control. Needs no look at any process, because
-    /// the unreaped shell keeps the group's number too.
+    /// [`Shell::signal_group`]. Nobody's if the shell isn't this process's.
+    #[cfg(target_os = "linux")]
     fn signal_shells_group(&self, signals: &[libc::c_int], until: Deadline) {
-        let Leader::Own { state, .. } = &self.leader else {
-            return;
-        };
-        let Ok(group) = libc::pid_t::try_from(self.sid) else {
-            return;
-        };
-        if state.reaped || group <= 1 {
-            return;
-        }
-        for signal in signals {
-            if until.has_passed() {
-                return;
-            }
-            // SAFETY: `kill` has no memory-safety preconditions. `-group` is
-            // the group of this process's own unreaped child, which led it
-            // from its start and can't leave it.
-            unsafe { libc::kill(-group, *signal) };
+        if let Leader::Own(shell) = &self.leader {
+            shell.signal_group(signals, until);
         }
     }
 
@@ -1080,6 +1283,7 @@ impl Session<'_> {
                 _ => {}
             }
             if kill {
+                #[cfg(target_os = "linux")]
                 self.signal_shells_group(&[libc::SIGKILL], until);
                 for member in &look.members {
                     if until.has_passed() {
@@ -1123,7 +1327,7 @@ impl Session<'_> {
     /// doesn't get to hold that up. If nobody has the terminal open here any
     /// more, its output is gone already.
     fn discard_output(&self, until: Deadline) {
-        let Leader::Own { shell, .. } = &self.leader else {
+        let Leader::Own(shell) = &self.leader else {
             return;
         };
         if !cfg!(target_os = "macos") {
@@ -1155,6 +1359,16 @@ fn exiting(sid: u32) -> Member {
 /// The points of a close at which a test can change what comes next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// The shell with this pid has started and hasn't been looked at yet.
+    Spawned(u32),
+    /// Its identity was looked up, and it hasn't been confirmed yet that it is
+    /// still there.
+    Identified(u32),
+    /// It was found out that something else has reaped the shell.
+    Lost,
+    /// A signal is about to be sent to this pid, or group if negative, by its
+    /// bare number.
+    ByNumber(libc::pid_t),
     Look,
     /// A scan is about to look at one more process.
     Scan,
@@ -1196,14 +1410,35 @@ fn proc_is_ours() -> bool {
 
 /// Whether a process that was found can be signalled without the risk of
 /// hitting another one.
-#[cfg(target_os = "linux")]
 fn can_signal_members() -> bool {
-    proc_is_ours()
+    can_signal_by_handle() && proc_is_ours()
 }
 
-#[cfg(target_os = "macos")]
-fn can_signal_members() -> bool {
-    signal_with_token().is_some()
+/// Whether [`Process::signal`] works on this system: not on macOS before 14.2.
+fn can_signal_by_handle() -> bool {
+    #[cfg(test)]
+    if tests::refuse(tests::Refused::SignalByHandle).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let can = true;
+    #[cfg(target_os = "macos")]
+    let can = signal_with_token().is_some();
+    can
+}
+
+/// The only place that signals a bare number: the process `pid`, or the group
+/// that it leads. The caller has just checked that its own unreaped child has
+/// the number. Only the precondition in the module's documentation keeps that
+/// true until the signal arrives.
+fn signal_number(pid: u32, group: bool, signal: libc::c_int) {
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 1) else {
+        return;
+    };
+    let target = if group { -pid } else { pid };
+    at_step(Step::ByNumber(target));
+    // SAFETY: `kill` has no memory-safety preconditions.
+    unsafe { libc::kill(target, signal) };
 }
 
 /// Sends `signals` to `member` if it is still that process, it is still in
@@ -1254,6 +1489,8 @@ struct Process(OwnedFd);
 impl Process {
     /// Whoever has `pid` now.
     fn open(pid: u32) -> Option<Self> {
+        #[cfg(test)]
+        tests::refuse(tests::Refused::Handle).ok()?;
         let raw_pid = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
         // SAFETY: `pidfd_open` takes a positive pid and no flags, and returns
         // a new descriptor or -1.
@@ -1282,6 +1519,26 @@ impl Process {
     /// Whether the signal was sent. One system call, which no deadline can cut
     /// short.
     fn signal(&self, signal: libc::c_int, _until: Option<Deadline>) -> bool {
+        self.send(signal, 0).is_ok()
+    }
+
+    /// Signals the group that this process leads, or led: never a later group
+    /// with that number, because the kernel finds it through the process's own
+    /// record of it. False if the kernel can't do that (before Linux 6.9).
+    fn signal_group(&self, signal: libc::c_int) -> bool {
+        /// `linux/pidfd.h`. libc doesn't define it.
+        const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
+        #[cfg(test)]
+        if tests::refuse(tests::Refused::GroupByHandle).is_err() {
+            return false;
+        }
+        // An older kernel refuses every flag with `EINVAL`. Any other error is
+        // about the group.
+        let sent = self.send(signal, PIDFD_SIGNAL_PROCESS_GROUP);
+        !matches!(sent, Err(err) if err.raw_os_error() == Some(libc::EINVAL))
+    }
+
+    fn send(&self, signal: libc::c_int, flags: libc::c_uint) -> io::Result<()> {
         // SAFETY: `self.0` is an open pidfd, and a null `siginfo_t` makes the
         // kernel fill it in as `kill` does.
         let rc = unsafe {
@@ -1290,10 +1547,14 @@ impl Process {
                 self.0.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
-                0,
+                flags,
             )
         };
-        rc == 0
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 }
 
@@ -1326,7 +1587,18 @@ impl Process {
 
     /// Whether it still has its pid: it runs, or it hasn't been reaped.
     fn exists(&self) -> bool {
-        matches!(macos_unique(self.pid), Ok(Some(now)) if now.id == self.id)
+        self.has_its_pid().unwrap_or(false)
+    }
+
+    /// The same, with an error if the system doesn't say. (XNU's
+    /// `proc_pidinfo` finds a zombie until it is reaped.)
+    fn has_its_pid(&self) -> io::Result<bool> {
+        Ok(macos_unique(self.pid)?.is_some_and(|now| now.id == self.id))
+    }
+
+    /// Whether another process has its pid now.
+    fn was_replaced(&self) -> bool {
+        matches!(macos_unique(self.pid), Ok(Some(now)) if now.id != self.id)
     }
 
     /// Whether the signal was sent. Never before macOS 14.2.
@@ -2070,6 +2342,55 @@ mod tests {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         #[cfg(target_os = "linux")]
         static FAKE_PROC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        /// What the system is to refuse to this thread.
+        static REFUSED: Cell<Option<Refused>> = const { Cell::new(None) };
+        static BLOCKS_HERE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Refused {
+        /// The reaper's thread.
+        Thread,
+        /// A signal to a process through its handle, as macOS before 14.2.
+        SignalByHandle,
+        /// A handle to a process.
+        #[cfg(target_os = "linux")]
+        Handle,
+        /// A signal to a group through the handle of its leader.
+        #[cfg(target_os = "linux")]
+        GroupByHandle,
+    }
+
+    pub(super) fn refuse(what: Refused) -> io::Result<()> {
+        if REFUSED.get() == Some(what) {
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+        Ok(())
+    }
+
+    /// Whether [`Pty::close`] and a drop do their work on this thread, where
+    /// the hooks and the clock are, and not on one of their own.
+    pub(super) fn blocks_here() -> bool {
+        BLOCKS_HERE.get()
+    }
+
+    /// For tests that go through the public functions. Ends with this value.
+    struct OnThisThread;
+
+    impl OnThisThread {
+        fn new() -> Self {
+            BLOCKS_HERE.set(true);
+            Self
+        }
+    }
+
+    impl Drop for OnThisThread {
+        fn drop(&mut self) {
+            BLOCKS_HERE.set(false);
+            REFUSED.set(None);
+            HOOK.set(None);
+            AHEAD.set(Duration::ZERO);
+        }
     }
 
     pub(super) fn at_step(step: Step) {
@@ -2237,10 +2558,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let untouched = child.try_wait().expect("try_wait").is_none();
         signal_member(sid, &member, &[libc::SIGKILL], later(), || true);
-        if !can_signal_members() {
-            // macOS before 14.2.
-            child.kill().expect("kill");
-        }
         let status = child.wait().expect("reap");
         assert!(untouched, "another process was signalled");
         assert_eq!(
@@ -2712,7 +3029,7 @@ mod tests {
 
     /// A process of this test that has nothing to do with any terminal.
     #[cfg(target_os = "linux")]
-    struct Victim(Child);
+    struct Victim(std::process::Child);
 
     #[cfg(target_os = "linux")]
     impl Victim {
@@ -2857,10 +3174,10 @@ mod tests {
         let sid = shell.sid;
         let ended = Arc::clone(&shell);
         HOOK.set(Some(Box::new(move |step| {
-            let mut state = ended.lock();
-            if step == Step::Checked && !state.reaped {
-                state.child.kill().expect("kill");
-                while !ended.reap(&mut state) {
+            let _state = ended.lock();
+            if step == Step::Checked && !ended.is_reaped() {
+                ended.kill();
+                while !ended.reap() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
@@ -2870,7 +3187,7 @@ mod tests {
         let untouched = is_alive(&job);
         signal_member(sid, &job, &[libc::SIGKILL], later(), || true);
 
-        assert!(shell.lock().reaped, "the job was never looked up");
+        assert!(shell.is_reaped(), "the job was never looked up");
         assert!(untouched, "signalled by a number that nothing pinned");
         assert_eq!(cleanup, Cleanup::Unverified);
         assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
@@ -2898,7 +3215,7 @@ mod tests {
             } else {
                 Some(shell.close(Duration::ZERO))
             };
-            let reaped = shell.lock().reaped;
+            let reaped = shell.is_reaped();
             let untouched = is_alive(&job);
             let after = time.end();
             if abandon {
@@ -2926,7 +3243,7 @@ mod tests {
         let time = TimeRunsOut::when(|steps| steps.last() == Some(&Step::Scan));
         shell.abandon();
         let after = time.end();
-        let reaped = shell.lock().reaped;
+        let reaped = shell.is_reaped();
         signal_member(shell.sid, &job, &[libc::SIGKILL], later(), || true);
 
         assert_eq!(after, Some(vec![]));
@@ -2990,7 +3307,7 @@ mod tests {
 
     /// Review round 3. Terminals are dropped whose shells the kernel holds up
     /// for longer than anybody waits for them. They are reaped once they do
-    /// exit, all by one thread, which ends then.
+    /// exit, all by one thread, which lets go of them then and waits for more.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_shell_that_exits_late_is_still_reaped() {
@@ -3001,6 +3318,7 @@ mod tests {
                 .filter(|name| name.trim_end() == "atrium-pty-reap")
                 .count()
         };
+        REAPER.start().expect("start the reaper");
         let shells: Vec<Arc<Shell>> = (0..3)
             .map(|_| {
                 let mut command = Command::new("sleep");
@@ -3018,7 +3336,7 @@ mod tests {
         // Each is still being tried, again and again.
         wait_for(|| (attempts().iter().zip(&before)).all(|(now, before)| now.1 >= before.1 + 3));
         let threads = reapers();
-        let unreaped = shells.iter().filter(|shell| !shell.lock().reaped).count();
+        let unreaped = shells.iter().filter(|shell| !shell.is_reaped()).count();
         // As a pending `wait_exited` sees it, before and after.
         let exits = || -> Vec<Option<libc::c_int>> {
             let exit = |shell: &Arc<Shell>| shell.exit().expect("exit").and_then(|it| it.signal);
@@ -3027,13 +3345,12 @@ mod tests {
         let exits_before = exits();
 
         HELD_UP.lock().unwrap().clear();
-        wait_for(|| shells.iter().all(|shell| shell.lock().reaped));
-        wait_for(|| reapers() == 0);
-        assert_eq!((threads, unreaped), (1, 3));
+        wait_for(|| shells.iter().all(|shell| shell.is_reaped()));
+        wait_for(|| shells.iter().all(|shell| Arc::strong_count(shell) == 1));
+        assert_eq!((threads, unreaped, reapers()), (1, 3, 1));
         assert_eq!(exits_before, [Some(libc::SIGHUP); 3]);
         assert_eq!(exits(), [Some(libc::SIGHUP); 3]);
         for shell in &shells {
-            assert_eq!(Arc::strong_count(shell), 1, "still held by the reaper");
             assert!(!is_taken(shell.sid).expect("ask"));
             assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
         }
@@ -3062,23 +3379,286 @@ mod tests {
         pending.await.expect("how it exited");
     }
 
-    /// Something else in this process reaped the shell. Its number is free, so
-    /// nobody waits for it or signals by it any more.
+    /// `/bin/sh` running `script` on a terminal, through the public function.
+    fn open(script: &str) -> io::Result<(Pty, PtyReader, PtyWriter)> {
+        Pty::spawn(PtySpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+            cwd: std::env::temp_dir(),
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cols: 80,
+            rows: 24,
+        })
+    }
+
+    /// What another part of this process might do: waits for the child to exit
+    /// and reaps it, without telling anybody.
+    #[cfg(target_os = "linux")]
+    fn reap_behind_our_back(pid: u32) {
+        let pid = libc::pid_t::try_from(pid).expect("pid");
+        // SAFETY: waits for a child of this process; no status is asked for.
+        let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        assert_eq!(reaped, pid);
+    }
+
+    /// Review round 4. Something else reaps the shell, before a close or a drop
+    /// or at some point of it. From then on the number may be anybody's, and
+    /// nobody is signalled: not the members that were found before, not the
+    /// group, not the pid. Also if time runs out when it is found out, and if
+    /// groups can only be signalled by number.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_shell_that_somebody_else_reaped_counts_as_reaped() {
-        let (shell, members) = exited_shell_with_any("true");
-        let sid = libc::pid_t::try_from(shell.sid).expect("pid");
-        // SAFETY: reaps a child of this process; no status is asked for.
-        let reaped = unsafe { libc::waitpid(sid, std::ptr::null_mut(), 0) };
-        assert_eq!((members.len(), reaped), (0, sid));
-        assert!(shell.reap(&mut shell.lock()));
-        let unknown = LeaderExit {
-            exit_code: None,
-            signal: None,
-        };
-        assert_eq!(shell.exit().expect("exit"), Some(unknown));
-        assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
+    async fn nobody_is_signalled_once_something_else_reaped_the_shell() {
+        // One job in the shell's group, and one in a group of its own.
+        const SCRIPT: &str = "trap '' HUP; sleep 600 & set -m; sleep 600 &";
+        let moments = [
+            None,
+            Some(Step::Look),
+            Some(Step::Scan),
+            Some(Step::Checked),
+        ];
+        for (case, moment) in (0..).zip(moments.into_iter().flat_map(|it| [it; 8])) {
+            let (is_drop, is_late) = (case & 1 != 0, case & 2 != 0);
+            let by_number = case & 4 != 0;
+            let case = format!("{moment:?} drop {is_drop} late {is_late} number {by_number}");
+            let here = OnThisThread::new();
+            let (mut pty, reader, writer) = open(SCRIPT).expect("spawn");
+            let sid = pty.identity.pid;
+            pty.wait_exited().await.expect("exit");
+            let mut jobs = members_of(sid);
+            jobs.retain(|job| job.pid != sid);
+
+            if by_number {
+                REFUSED.set(Some(Refused::GroupByHandle));
+            }
+            // What was done after the shell was reaped.
+            let after = Rc::new(RefCell::new(Vec::new()));
+            let mut reaped = moment.is_none();
+            if reaped {
+                reap_behind_our_back(sid);
+            }
+            let steps = Rc::clone(&after);
+            HOOK.set(Some(Box::new(move |step| {
+                if reaped {
+                    steps.borrow_mut().push(step);
+                } else if Some(step) == moment {
+                    reaped = true;
+                    reap_behind_our_back(sid);
+                }
+                // Otherwise after a few more questions, to save the test's time.
+                let asked = count(&steps.borrow(), Step::Look) >= 3;
+                if (is_late && step == Step::Lost) || asked {
+                    AHEAD.set(Duration::from_secs(3600));
+                }
+            })));
+            let mut cleanup = None;
+            let mut pty = if is_drop {
+                drop(pty);
+                None
+            } else {
+                cleanup = Some(pty.close(Duration::ZERO).await);
+                Some(pty)
+            };
+            drop(here);
+            // Time for a signal to arrive.
+            std::thread::sleep(Duration::from_millis(20));
+            let untouched = jobs.iter().filter(|job| is_alive(job)).count();
+            for job in &jobs {
+                signal_member(sid, job, &[libc::SIGKILL], later(), || true);
+            }
+            let mut next_close = None;
+            if let Some(pty) = &mut pty {
+                next_close = Some(pty.close(Duration::ZERO).await);
+            }
+            drop((pty, reader, writer));
+
+            let after = after.take();
+            let is_signal = |step: &&Step| matches!(step, Step::Signalled | Step::ByNumber(_));
+            assert_eq!(after.iter().find(is_signal), None, "{case}: {after:?}");
+            assert_eq!(count(&after, Step::Lost), 1, "{case}: {after:?}");
+            assert_eq!((jobs.len(), untouched), (2, 2), "{case}");
+            if !is_drop {
+                assert_eq!(cleanup, Some(Cleanup::Unverified), "{case}");
+                assert_eq!(next_close, Some(Cleanup::Verified), "{case}");
+            }
+        }
+    }
+
+    /// A pending [`Pty::wait_exited`] ends if something else reaps the shell,
+    /// and what it found out counts for the close: nobody is asked twice.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_shell_that_something_else_reaped_has_exited() {
+        let _here = OnThisThread::new();
+        let (mut pty, _reader, _writer) = open("exit 3").expect("spawn");
+        reap_behind_our_back(pty.identity.pid);
+        let exit = pty.wait_exited().await.expect("exit");
+        assert_eq!(exit, LeaderExit::default());
+        assert_eq!(pty.close(Duration::ZERO).await, Cleanup::Verified);
+    }
+
+    /// The shell's group is reached through the shell's handle, and by its
+    /// number where the kernel can't do that.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_shells_group_is_signalled_either_way() {
+        for refused in [None, Some(Refused::GroupByHandle)] {
+            let _here = OnThisThread::new();
+            let (shell, job) = exited_shell("sleep 600 &");
+            REFUSED.set(refused);
+            let steps = Rc::new(RefCell::new(Vec::new()));
+            let seen = Rc::clone(&steps);
+            HOOK.set(Some(Box::new(move |step| seen.borrow_mut().push(step))));
+            shell.signal_group(&[libc::SIGKILL], later());
+            wait_for(|| !is_alive(&job));
+            HOOK.set(None);
+            let number = -libc::pid_t::try_from(shell.sid).expect("pid");
+            if refused.is_some() {
+                assert_eq!(steps.take(), [Step::ByNumber(number)]);
+            } else {
+                // Not empty before Linux 6.9.
+                println!("with a handle: {:?}", steps.take());
+            }
+            assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
+        }
+    }
+
+    /// No shell is started if what will be needed for it can't be had. The
+    /// next attempt works.
+    #[tokio::test]
+    async fn no_shell_starts_without_what_it_needs() {
+        for what in [Refused::Thread, Refused::SignalByHandle] {
+            let here = OnThisThread::new();
+            REFUSED.set(Some(what));
+            let started = Rc::new(Cell::new(false));
+            let seen = Rc::clone(&started);
+            HOOK.set(Some(Box::new(move |_| seen.set(true))));
+            let refused = open("exit 0").map(drop);
+            drop(here);
+            let err = refused.expect_err("refused");
+            if what == Refused::Thread {
+                assert_eq!(err.raw_os_error(), Some(libc::EAGAIN), "{err}");
+            } else {
+                assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+                assert!(err.to_string().contains("macOS 14.2"), "{err}");
+            }
+            assert!(!started.get(), "{what:?}");
+
+            let (mut pty, _reader, _writer) = open("exit 0").expect("spawn");
+            assert_eq!(pty.close(Duration::ZERO).await, Cleanup::Verified);
+        }
+    }
+
+    /// Recovery on macOS before 14.2 (D-256): it touches nobody, the shell
+    /// included, and still finds out that a session is empty.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recovery_signals_nobody_where_it_isnt_safe() {
+        let here = OnThisThread::new();
+        let (shell, job, recorded) = shell_with_a_job();
+        REFUSED.set(Some(Refused::SignalByHandle));
+        let steps = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&steps);
+        HOOK.set(Some(Box::new(move |step| seen.borrow_mut().push(step))));
+        let cleanup = kill_recorded_session(&recorded);
+        HOOK.set(None);
+        let untouched = is_alive(&job) && shell.exit().expect("exit").is_none();
+        // Whether it was stopped.
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", shell.sid)).expect("stat");
+        REFUSED.set(None);
+        let closed = shell.close(Duration::ZERO);
+        REFUSED.set(Some(Refused::SignalByHandle));
+        let emptied = kill_recorded_session(&recorded);
+        drop(here);
+
+        assert_eq!(cleanup, Cleanup::Unverified);
+        assert_eq!(steps.take(), []);
+        assert!(untouched);
+        assert!(!stat.contains(") T "), "{stat}");
+        assert_eq!((closed, emptied), (Cleanup::Verified, Cleanup::Verified));
+    }
+
+    /// A shell that can't be held on to is ended and reaped, and so is one whose
+    /// pid may already be somebody else's, whose identity must not be recorded.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_shell_that_cant_be_held_on_to_is_an_error() {
+        const LOST: &str = "reaped by something else";
+        for (refused, script, reaped_before, message) in [
+            (Some(Refused::Handle), "sleep 600 & wait", None, "no handle"),
+            (None, "exit 0", Some(true), LOST),
+            // Found first, and only then reaped.
+            (None, "sleep 0.5", Some(false), LOST),
+        ] {
+            let here = OnThisThread::new();
+            REFUSED.set(refused);
+            let pid = Rc::new(Cell::new(0));
+            let seen = Rc::clone(&pid);
+            HOOK.set(Some(Box::new(move |step| match step {
+                Step::Spawned(pid) => {
+                    seen.set(pid);
+                    if reaped_before == Some(true) {
+                        reap_behind_our_back(pid);
+                    }
+                }
+                Step::Identified(pid) if reaped_before == Some(false) => {
+                    reap_behind_our_back(pid);
+                }
+                _ => {}
+            })));
+            let err = open(script).map(drop).expect_err(message);
+            drop(here);
+            assert!(err.to_string().contains(message), "{err}");
+            assert_ne!(pid.get(), 0);
+            wait_for(|| !is_taken(pid.get()).expect("ask"));
+        }
+    }
+
+    /// Set for [`ignoring_sigchld`] when it runs as a process of its own.
+    #[cfg(target_os = "linux")]
+    const IGNORING_SIGCHLD: &str = "ATRIUM_TEST_IGNORING_SIGCHLD";
+
+    /// Not a test by itself: the process that the next one starts. What it
+    /// changes is the whole process's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ignoring_sigchld() {
+        if std::env::var_os(IGNORING_SIGCHLD).is_none() {
+            return;
+        }
+        for (handler, flags, works) in [
+            (libc::SIG_IGN, 0, false),
+            (libc::SIG_DFL, libc::SA_NOCLDWAIT, false),
+            (libc::SIG_DFL, 0, true),
+        ] {
+            // SAFETY: zero is a valid `sigaction`, and no handler is installed.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handler;
+                action.sa_flags = flags;
+                check(libc::sigaction(
+                    libc::SIGCHLD,
+                    &raw const action,
+                    std::ptr::null_mut(),
+                ))
+                .expect("sigaction");
+            }
+            match open("exit 0") {
+                Ok((mut pty, ..)) => {
+                    assert!(works, "{handler} {flags}");
+                    assert_eq!(pty.close(Duration::ZERO).await, Cleanup::Verified);
+                }
+                Err(err) => assert!(!works && err.to_string().contains("SIGCHLD"), "{err}"),
+            }
+        }
+    }
+
+    /// No terminal is opened while the kernel itself would reap the shell.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_shell_starts_while_sigchld_is_ignored() {
+        let status = helper("ignoring_sigchld", IGNORING_SIGCHLD).status();
+        assert!(status.expect("run").success());
     }
 
     /// Time runs out when the shell has just been reaped, before the kernel is
@@ -3092,7 +3672,7 @@ mod tests {
         let cleanup = shell.close(Duration::ZERO);
         assert_eq!(time.end(), Some(vec![]));
         assert_eq!(cleanup, Cleanup::Unverified);
-        assert!(shell.lock().reaped);
+        assert!(shell.is_reaped());
         assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
     }
 
@@ -3165,28 +3745,16 @@ mod tests {
         unsafe {
             command.pre_exec(|| check(libc::setsid()).map(drop));
         }
-        let child = command.spawn().expect("spawn");
-        Shell {
-            sid: child.id(),
-            master: Weak::new(),
-            state: Mutex::new(ShellState {
-                child,
-                reaped: false,
-                emptied: false,
-            }),
-            reaped_exit: Mutex::new(None),
-        }
+        let pid = command.spawn().expect("spawn").id();
+        Shell::new(pid, Weak::new())
     }
 
     #[cfg(target_os = "linux")]
     fn look_at(shell: &Shell) -> Look {
-        let mut state = shell.lock();
+        let _state = shell.lock();
         let mut session = Session {
             sid: shell.sid,
-            leader: Leader::Own {
-                shell,
-                state: &mut state,
-            },
+            leader: Leader::Own(shell),
         };
         session.look(later()).expect("look")
     }
@@ -3218,7 +3786,7 @@ mod tests {
             }
             assert_eq!(look_at(&shell).members.len(), 1, "{script}");
             // Reaped although a member is left, as if it hadn't been seen.
-            assert!(shell.reap(&mut shell.lock()));
+            assert!(shell.reap());
             let members = members_of(shell.sid);
             assert_eq!(members.len(), 1, "{script}");
             assert!(is_taken(shell.sid).expect("ask"), "{script}");
@@ -3241,7 +3809,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 600 &"]);
         let shell = own_session(command);
-        while !shell.reap(&mut shell.lock()) {
+        while !shell.reap() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(shell.close(Duration::ZERO), Cleanup::Unverified);
@@ -3335,7 +3903,7 @@ mod tests {
             .filter(|_| look_at(&shell).members.is_empty())
             .count();
         println!("{unseen} of 100 looks saw nobody");
-        while !shell.reap(&mut shell.lock()) {
+        while !shell.reap() {
             std::thread::sleep(Duration::from_millis(1));
         }
         let (mut looks, mut proofs) = (0, 0);
