@@ -13,6 +13,8 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use atrium_protocol::thread::Cleanup;
@@ -247,13 +249,27 @@ pub fn request_stop(child: &SupervisedChild) -> io::Result<()> {
 /// It never returns early: a look that can't rule out a living member counts as
 /// one. So it can return late, and never where other processes can't be seen
 /// (Linux `hidepid`): always give it a deadline.
+///
+/// Once it is dropped, by a deadline or otherwise, the look that is under way
+/// on another thread ends within one read of `/proc`, so it doesn't hold up a
+/// runtime that is shutting down.
 pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
     let (_, pgid) = check_unreaped_leader(child)?;
     wait_exited(child).await?;
+    wait_until_dead(move |stop| platform_look_at_group(pgid, stop)).await
+}
+
+/// Looks, with pauses, until one look says [`GroupLook::Dead`].
+async fn wait_until_dead(
+    look: impl Fn(&LookStop) -> io::Result<GroupLook> + Clone + Send + 'static,
+) -> io::Result<()> {
+    let waiting = StopOnDrop::default();
     let mut step = Duration::from_millis(1);
     loop {
         // Looking reads every process's entry on Linux: not on a runtime thread.
-        let look = tokio::task::spawn_blocking(move || platform_look_at_group(pgid));
+        // There it can't be interrupted, only told to stop.
+        let (look, stop) = (look.clone(), waiting.0.clone());
+        let look = tokio::task::spawn_blocking(move || look(&stop));
         match look.await.map_err(io::Error::other)?? {
             GroupLook::Dead => return Ok(()),
             GroupLook::Alive => {
@@ -264,6 +280,33 @@ pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
             #[cfg(target_os = "linux")]
             GroupLook::Unsure => tokio::time::sleep(Duration::from_millis(1)).await,
         }
+    }
+}
+
+/// Tells a look that nobody waits for it any more.
+#[derive(Debug, Clone, Default)]
+struct LookStop(Arc<AtomicBool>);
+
+impl LookStop {
+    /// An error once nobody waits any more, to leave a look with: half a look
+    /// proves nothing.
+    #[cfg(target_os = "linux")]
+    fn check(&self) -> io::Result<()> {
+        if self.0.load(Ordering::Relaxed) {
+            Err(io::Error::other("nobody waits for this look any more"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Held by the wait that the looks are for.
+#[derive(Debug, Default)]
+struct StopOnDrop(LookStop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -888,8 +931,10 @@ fn platform_identify(pid: u32, raw_pid: i32) -> io::Result<Option<ProcessIdentit
 /// one could fork and exit in between. Another member's zombie counts as alive
 /// until its parent reaps it. The list is empty if the leader moved to another
 /// group before it exited.
+///
+/// One system call, so there is nothing to stop in between.
 #[cfg(target_os = "macos")]
-fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
+fn platform_look_at_group(pgid: u32, _stop: &LookStop) -> io::Result<GroupLook> {
     /// `PROC_PGRP_ONLY` (`sys/proc_info.h`), which libc doesn't define.
     const PROC_PGRP_ONLY: u32 = 2;
     // The leader and one more are enough to tell.
@@ -1156,14 +1201,14 @@ fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdenti
 
 /// Looks for living members of group `pgid`. The unreaped leader pins the group
 /// id, so it can't be another group's. Whatever can't be read is doubt, not an
-/// error: the caller's deadline settles it.
+/// error: the caller's deadline settles it. So is a look that was stopped.
 #[cfg(target_os = "linux")]
-fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
-    Ok(linux_look_at_group(pgid).unwrap_or(GroupLook::Alive))
+fn platform_look_at_group(pgid: u32, stop: &LookStop) -> io::Result<GroupLook> {
+    Ok(linux_look_at_group(pgid, stop).unwrap_or(GroupLook::Alive))
 }
 
 #[cfg(target_os = "linux")]
-fn linux_look_at_group(pgid: u32) -> io::Result<GroupLook> {
+fn linux_look_at_group(pgid: u32, stop: &LookStop) -> io::Result<GroupLook> {
     let mountinfo = std::fs::read("/proc/self/mountinfo")?;
     if hides_processes(&mountinfo) || !proc_shows_our_pids(&std::fs::read("/proc/self/status")?) {
         return Ok(GroupLook::Alive);
@@ -1177,7 +1222,7 @@ fn linux_look_at_group(pgid: u32) -> io::Result<GroupLook> {
         .parse()
         .map_err(io::Error::other)?;
     let before = linux_processes_started()?;
-    let look = look_for_living(&mut LinuxGroup { pgid, last_pid })?;
+    let look = look_for_living(&mut LinuxGroup { pgid, last_pid }, stop)?;
     let started = linux_processes_started()?.wrapping_sub(before);
     if look == GroupLook::Dead && started >= pid_max / 2 {
         return Ok(GroupLook::Unsure);
@@ -1190,8 +1235,9 @@ fn linux_look_at_group(pgid: u32) -> io::Result<GroupLook> {
 trait GroupView {
     /// The last pid the kernel gave out, to a process or a thread.
     fn last_pid(&mut self) -> io::Result<u32>;
-    /// Whether any process listed now is, or could be, a living member.
-    fn any_living(&mut self) -> io::Result<bool>;
+    /// Whether any process listed now is, or could be, a living member. An
+    /// error if it is stopped before it has looked at all of them.
+    fn any_living(&mut self, stop: &LookStop) -> io::Result<bool>;
     /// Whether `pid` is now, or could be, a living member.
     fn is_living(&mut self, pid: u32) -> io::Result<bool>;
 }
@@ -1221,10 +1267,13 @@ const FOLLOW_UPS: usize = 1000;
 ///
 /// A process allowed to choose its own pid (`CAP_CHECKPOINT_RESTORE`) is outside
 /// this.
+///
+/// Where processes keep starting this can take long, so `stop` is asked before
+/// each process of a scan or a pass. Then it ends with an error.
 #[cfg(target_os = "linux")]
-fn look_for_living(group: &mut impl GroupView) -> io::Result<GroupLook> {
+fn look_for_living(group: &mut impl GroupView, stop: &LookStop) -> io::Result<GroupLook> {
     let mut done = group.last_pid()?;
-    if group.any_living()? || group.any_living()? {
+    if group.any_living(stop)? || group.any_living(stop)? {
         return Ok(GroupLook::Alive);
     }
     for _ in 0..FOLLOW_UPS {
@@ -1237,6 +1286,7 @@ fn look_for_living(group: &mut impl GroupView) -> io::Result<GroupLook> {
             return Ok(GroupLook::Unsure);
         }
         for pid in done + 1..=last {
+            stop.check()?;
             if group.is_living(pid)? {
                 return Ok(GroupLook::Alive);
             }
@@ -1295,8 +1345,9 @@ impl GroupView for LinuxGroup {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("malformed {path}")))
     }
 
-    fn any_living(&mut self) -> io::Result<bool> {
+    fn any_living(&mut self, stop: &LookStop) -> io::Result<bool> {
         for entry in std::fs::read_dir("/proc")? {
+            stop.check()?;
             let name = entry?.file_name();
             if let Some(pid) = name.to_str().and_then(|n| n.parse().ok())
                 && self.is_living(pid)?
@@ -1655,7 +1706,7 @@ mod unit_tests {
         }
 
         /// The entries are read in one batch and looked at one by one after it.
-        fn any_living(&mut self) -> io::Result<bool> {
+        fn any_living(&mut self, _: &LookStop) -> io::Result<bool> {
             self.run();
             for pid in [Some(self.member), self.newborn].into_iter().flatten() {
                 if self.is_living(pid)? {
@@ -1691,15 +1742,15 @@ mod unit_tests {
         for (unborn, newborn) in starts {
             let mut schedule = Vec::new();
             loop {
-                let look = look_for_living(&mut Lineage {
+                let mut lineage = Lineage {
                     member: 17,
                     unborn,
                     newborn,
                     last_pid: 23,
                     schedule: &mut schedule,
                     step: 0,
-                })
-                .unwrap();
+                };
+                let look = look_for_living(&mut lineage, &LookStop::default()).unwrap();
                 looks += 1;
                 assert_ne!(look, GroupLook::Dead, "{unborn:?} {newborn:?} {schedule:?}");
                 // The next schedule, as an odometer whose last wheel is the last
@@ -1737,7 +1788,7 @@ mod unit_tests {
                 }
                 Ok(self.last_pid)
             }
-            fn any_living(&mut self) -> io::Result<bool> {
+            fn any_living(&mut self, _: &LookStop) -> io::Result<bool> {
                 Ok(false)
             }
             fn is_living(&mut self, _: u32) -> io::Result<bool> {
@@ -1753,8 +1804,110 @@ mod unit_tests {
                 last_pid: 50,
                 others,
             };
-            assert_eq!(look_for_living(&mut group).unwrap(), look, "{others}");
+            let seen = look_for_living(&mut group, &LookStop::default()).unwrap();
+            assert_eq!(seen, look, "{others}");
         }
+    }
+
+    /// A look that would go on for ever ends soon after nobody waits for it any
+    /// more: after a drop, a timeout, and with its runtime. Whatever it was
+    /// doing, it doesn't say that the group is dead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_ends_when_nobody_waits_for_it_any_more() {
+        /// Nobody is alive, and there is always one more process to look at: in
+        /// a scan, or among the new pids of one pass.
+        struct Endless {
+            in_scan: bool,
+            last_pid: u32,
+            begun: CancelToken,
+        }
+        impl GroupView for Endless {
+            fn last_pid(&mut self) -> io::Result<u32> {
+                Ok(std::mem::replace(&mut self.last_pid, u32::MAX))
+            }
+            fn any_living(&mut self, stop: &LookStop) -> io::Result<bool> {
+                if !self.in_scan {
+                    return Ok(false);
+                }
+                self.begun.cancel();
+                loop {
+                    stop.check()?;
+                }
+            }
+            fn is_living(&mut self, _: u32) -> io::Result<bool> {
+                self.begun.cancel();
+                // So that even 2^32 pids take for ever.
+                std::thread::sleep(Duration::from_micros(10));
+                Ok(false)
+            }
+        }
+        #[derive(Debug, Clone, Copy)]
+        enum End {
+            Drop,
+            Timeout,
+            Runtime,
+        }
+
+        for in_scan in [true, false] {
+            for end in [End::Drop, End::Timeout, End::Runtime] {
+                let case = format!("in a scan {in_scan}, {end:?}");
+                let begun = CancelToken::default();
+                let (sender, looks) = std::sync::mpsc::channel();
+                let begin = begun.clone();
+                let mut wait = Box::pin(wait_until_dead(move |stop| {
+                    let mut group = Endless {
+                        in_scan,
+                        last_pid: 1,
+                        begun: begin.clone(),
+                    };
+                    let look = look_for_living(&mut group, stop);
+                    let _ = sender.send(look.as_ref().ok().copied());
+                    look
+                }));
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_time()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async {
+                    tokio::select! {
+                        _ = &mut wait => panic!("{case}: the look ended by itself"),
+                        () = begun.cancelled() => {}
+                    }
+                    match end {
+                        End::Drop => drop(wait),
+                        End::Timeout => {
+                            let wait = tokio::time::timeout(Duration::from_millis(1), wait);
+                            assert!(wait.await.is_err(), "{case}");
+                        }
+                        End::Runtime => drop(tokio::spawn(wait)),
+                    }
+                });
+                // Doesn't wait for a look that goes on.
+                runtime.shutdown_background();
+                let look = looks.recv_timeout(Duration::from_secs(20));
+                assert_eq!(look, Ok(None), "{case}");
+            }
+        }
+    }
+
+    /// The same for a look at the real `/proc`: what was stopped is doubt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_look_at_proc_is_doubt() {
+        let pgid = 1 << 30;
+        let waiting = StopOnDrop::default();
+        let stop = waiting.0.clone();
+        let mut group = LinuxGroup {
+            pgid,
+            last_pid: LastPid::Loadavg,
+        };
+        assert!(stop.check().is_ok());
+        drop(waiting);
+        assert!(group.any_living(&stop).is_err());
+        let look = platform_look_at_group(pgid, &stop).expect("look");
+        assert_eq!(look, GroupLook::Alive);
     }
 
     /// CR-29: pids wrap around at `pid_max`; then they can't be followed.
@@ -1767,14 +1920,14 @@ mod unit_tests {
                 self.0 -= 1;
                 Ok(self.0)
             }
-            fn any_living(&mut self) -> io::Result<bool> {
+            fn any_living(&mut self, _: &LookStop) -> io::Result<bool> {
                 Ok(false)
             }
             fn is_living(&mut self, _: u32) -> io::Result<bool> {
                 Ok(false)
             }
         }
-        let look = look_for_living(&mut Wraps(500)).unwrap();
+        let look = look_for_living(&mut Wraps(500), &LookStop::default()).unwrap();
         assert_eq!(look, GroupLook::Unsure);
     }
 
