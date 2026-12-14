@@ -1765,3 +1765,8 @@ Codex's review of M2S1-05 found that a failed-checks flag overwrites the time an
 - **Push:** a URL that is also the name of a configured remote is refused. Git would use that remote's URL, so the commit could land in a repository the preview didn't show. Every error after the push has started is `Unknown`.
 - **Environment:** git never gets repository variables (`GIT_DIR` and the like) from the daemon's environment. The four commands whose hooks run (`commit`, `merge`, `push`, `worktree add`) get none of Atrium's variables that change how a hook's own git works; paths are made literal in the argument instead.
 - **Worktree folder:** a separate call creates it, so its identity is stored before git runs and recovery can remove it if it is still empty.
+
+## D-253 — 2026-12-14 — orchestrator (under D-226): CR-37 settled (renames in a commit)
+S5 says a rename needs both ids, and a commit must not read files that aren't selected (an unrelated large or unreadable file would make it fail). Both can't hold for a rename that isn't staged when only the old path is selected.
+- **Decision:** the server refuses half a rename if the index records it, or if the selected new path pairs with an unselected deletion. If only the old path is selected and the new file is untracked, the commit is the deletion the user selected, no more.
+- **The dialog** (M2S1-11) selects both sides of every rename that the Changes summary lists, so a user sees and commits the whole rename unless they take a side out.

@@ -597,7 +597,7 @@ A cancel, a timeout, a kill or any other error after the spawn (a failed `confir
 - a hook-rejected push gives `Failed` and no upstream.
 
 **S5. Commit commits exactly the selected files.**
-- **Selection:** every `FileId` must decode to a regular file or symlink path, or to a tracked deletion, relative and inside the worktree, not inside `.git`. Directories and gitlinks are refused. Leading-dash names are accepted. A rename needs both ids.
+- **Selection:** every `FileId` must decode to a regular file or symlink path, or to a tracked deletion, relative and inside the worktree, not inside `.git`. Directories and gitlinks are refused. Leading-dash names are accepted. A rename needs both ids: the commit is refused if only one is selected and the index records the rename, or the selected new path is a rename of an unselected deletion. Otherwise the server doesn't look at unselected content (CR-37): the dialog, which has the summary, selects both sides of every rename it lists.
 - **Command:** `git commit --only -F - -- <paths>`, each path as `:(top,literal)<path>` (CR-36: `GIT_LITERAL_PATHSPECS` would reach the hooks). Selected untracked paths are first added with `git add --intent-to-add`.
 - **What gets committed:** the working-tree content of exactly those paths. Content already staged for a selected path is replaced by its working-tree content (the dialog says so). Content staged for other paths isn't committed and stays staged. The one exception: a hook that changes the index or files can widen the commit, and the dialog says that hooks run.
 - **On failure:** the intent-to-add entries Atrium added are removed, and `cleaned` means HEAD is unchanged and the index matches its state before the commit.
@@ -1082,7 +1082,7 @@ The views:
   - **Archive dialog:** keep (the default), remove, delete if merged.
 - **11:**
   - **Changes:** scope switch, a base picker (S18), file list (`j`/`k`), unified CodeMirror view (`n`/`p`), Refresh (`r`);
-  - **Commit dialog:** S5's wording, "hooks run";
+  - **Commit dialog:** S5's wording, "hooks run"; selecting one side of a listed rename selects both (S5, CR-37);
   - **Push dialog:** the preview, `Unknown` wording;
   - **PR dialog:** base, title, body, draft;
   - **Merge dialog:** the preview with blockers, and the `cleaned` result.
