@@ -527,8 +527,11 @@ This table only replaces "the preset" for a part that **no rule covers**:
 | Unread | Ask | Ask | Ask | Allow\* (rev 4 §2, D-P003) |
 
 Definitions:
-- **Contained:** the gate's resolved path (`m1.md` §9) is the thread's folder or inside it. The folder is the worktree's path; for a `Main` worktree it is the root. A move must have both its source and its destination contained.
-- **Git metadata:** the resolved path is inside the worktree's gitdir or the common dir, or any of its components is named `.git`.
+- **Contained:** the gate's resolved path (`m1.md` §9) is the thread's folder or inside it. The folder is the worktree's path; for a `Main` worktree it is the root. A move must have both its source and its destination contained; a move that names only one path isn't contained. Two limits:
+  - The **entry the path names** (its folder resolved, plus its last name) must be contained too, because deleting or moving a link acts on the link, not on what it points to.
+  - The folder itself isn't a contained target, nor is a folder that holds the gitdir or the common dir.
+- **Git metadata:** the resolved path, or the entry, is inside the worktree's gitdir or the common dir, or any of its components is named `.git` (compared as rev 4 §5 compares protected names, so `.GIT` counts).
+- **Recursive reads:** a recursive search, by a file tool or by a command on Home's read-only list, is in the table's first row only if none of its roots is the home folder, holds the home folder, or holds one of Atrium's paths or a credential store, whether it exists or not. Otherwise it is "any other Clear part". Home's other root rule (a root is named, and strictly inside home) doesn't apply: a root may be the thread's working directory, or outside home.
 
 Presets that can't be chosen:
 - Workspace threads refuse `Preset::Home`.
