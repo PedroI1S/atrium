@@ -1789,7 +1789,7 @@ Every word after the roots is a listed primary, the value of one, or an operator
 
 ## 8. `DerivedDestinations` (D-233; M1 gate round 3, findings 1, 2 and 6)
 
-A command that writes files whose names come from data (a patch, a URL, an archive) is `Unread(DerivedDestinations)`: a non-rememberable Ask in every setting. HardDeny checks on its explicit operands and values still run.
+A command that writes files whose names come from data (a patch, a URL, an archive) is `Unread(DerivedDestinations)`: a non-rememberable Ask in every setting but FullAccess (D-223, D-P003). HardDeny checks on its explicit operands and values still run.
 
 | Command | When |
 |---|---|
