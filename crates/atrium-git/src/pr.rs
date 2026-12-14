@@ -1,4 +1,4 @@
-use crate::{Git, GitCtx, GitError};
+use crate::{Git, GitCtx, GitError, runner::Output};
 use atrium_protocol::{
     git::PullRequestRequest,
     limits::{MAX_PATH_BYTES, MAX_PR_BODY_BYTES, MAX_PR_TITLE_BYTES},
@@ -33,7 +33,7 @@ impl Git {
         if req.draft {
             command.arg("--draft");
         }
-        let output = self.execute(ctx, wt, command, None, &[]).await?;
+        let output: Output = self.execute(ctx, wt, command, None, &[], None).await?;
         let url = String::from_utf8(output.bytes)
             .map_err(|_| GitError::Unknown("PR returned invalid URL".into()))?;
         let url = url.trim();

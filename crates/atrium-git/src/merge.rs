@@ -19,6 +19,20 @@ impl Git {
             .await?;
         Ok(!out.overflow && out.bytes.is_empty())
     }
+    async fn is_ancestor(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        old: &str,
+        new: &str,
+    ) -> Result<bool, GitError> {
+        let argv = ["merge-base", "--is-ancestor", old, new];
+        match self.text(ctx, wt, &argv).await {
+            Ok(_) => Ok(true),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
     pub(crate) async fn merge_spec_impl(
         &self,
         ctx: &GitCtx,
@@ -49,15 +63,15 @@ impl Git {
         if self.operation(ctx, main).await?.is_some() {
             blockers.push("an operation is in progress".into());
         }
-        if mode == MergeMode::FfOnly
-            && self
-                .optional(
-                    ctx,
-                    main,
-                    &["merge-base", "--is-ancestor", &into_commit, &branch_commit],
-                )
+        if self
+            .is_ancestor(ctx, main, &branch_commit, &into_commit)
+            .await?
+        {
+            blockers.push("the branch is already merged".into());
+        } else if mode == MergeMode::FfOnly
+            && !self
+                .is_ancestor(ctx, main, &into_commit, &branch_commit)
                 .await?
-                .is_none()
         {
             blockers.push("merge is not a fast-forward".into());
         }
@@ -97,30 +111,23 @@ impl Git {
                 &spec.branch_commit,
             ]),
         };
-        let (ending, result) = self.run_write(ctx, main, &argv, true, None, &[]).await;
+        let (ending, result) = self.run_write(ctx, main, &argv, true, None).await;
         let cleanup = cleanup_ctx(ctx);
-        if let Ok(Some(head)) = self.head(&cleanup, main).await {
-            let parents = self
-                .text(&cleanup, main, &["rev-list", "--parents", "-n", "1", &head])
-                .await
-                .unwrap_or_default();
-            let fields: Vec<_> = parents.split_whitespace().collect();
-            let shape = match spec.mode {
-                MergeMode::FfOnly => head == spec.branch_commit,
-                MergeMode::NoFf => {
-                    fields
-                        == [
-                            head.as_str(),
-                            spec.into_commit.as_str(),
-                            spec.branch_commit.as_str(),
-                        ]
-                }
-            };
-            let proof = shape
-                && self.branch(&cleanup, main).await.ok().flatten().as_deref() == Some(&spec.into)
+        let path = self
+            .path_to_head(&cleanup, main, Some(&spec.into_commit))
+            .await
+            .unwrap_or_default();
+        let merge = path.iter().position(|commit| match spec.mode {
+            MergeMode::FfOnly => commit[0] == spec.branch_commit,
+            MergeMode::NoFf => commit[1..] == [&*spec.into_commit, &*spec.branch_commit],
+        });
+        if let Some(position) = merge {
+            let on_target = self.branch(&cleanup, main).await.ok().flatten().as_deref()
+                == Some(&spec.into)
                 && self.operation(&cleanup, main).await.ok() == Some(None);
-            if crate::outcome::proven(ending, proof, proof) {
-                return Ok(head);
+            // A hook may commit on top of a merge that ended well.
+            if crate::outcome::proven(ending, on_target, on_target && position == 0) {
+                return Ok(path[position][0].clone());
             }
         }
         let error = result

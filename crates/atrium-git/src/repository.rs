@@ -36,6 +36,32 @@ impl Git {
             })
             .map_err(|_| GitError::Precondition("non UTF-8 git response".into()))
     }
+    /// The one path a command prints, whatever its bytes.
+    pub(crate) async fn path(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        argv: &[&str],
+    ) -> Result<PathBuf, GitError> {
+        let out = self.run(ctx, wt, &args(argv), false, None, &[]).await?;
+        let bytes = out.bytes.strip_suffix(b"\n").unwrap_or(&out.bytes);
+        Ok(OsString::from_vec(bytes.to_vec()).into())
+    }
+    /// A file of this worktree's git folder, wherever git keeps it.
+    pub(crate) async fn git_path(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        name: &str,
+    ) -> Result<PathBuf, GitError> {
+        let argv = ["rev-parse", "--path-format=absolute", "--git-path", name];
+        self.path(ctx, wt, &argv).await
+    }
+    pub(crate) async fn common_dir(&self, ctx: &GitCtx, wt: &Path) -> Result<PathBuf, GitError> {
+        let argv = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let path = self.path(ctx, wt, &argv).await?;
+        std::fs::canonicalize(path).map_err(GitError::Spawn)
+    }
     pub(crate) async fn optional(
         &self,
         ctx: &GitCtx,
@@ -149,29 +175,12 @@ impl Git {
         if (version.0, version.1) < GIT_MIN_VERSION {
             return Err(GitError::VersionTooOld(version));
         }
-        let common = self
-            .run(
-                ctx,
-                path,
-                &args(&["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-                false,
-                None,
-                &[],
-            )
-            .await
-            .map_err(|e| match e {
-                GitError::Failed { .. } => GitError::NotARepository,
-                e => e,
-            })?;
-        let mut bytes = common.bytes;
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-        }
-        let common_dir = std::fs::canonicalize(PathBuf::from(OsString::from_vec(bytes)))
-            .map_err(GitError::Spawn)?;
         let mut repo = Repo {
             main: path.into(),
-            common_dir,
+            common_dir: self.common_dir(ctx, path).await.map_err(|e| match e {
+                GitError::Failed { .. } => GitError::NotARepository,
+                e => e,
+            })?,
         };
         let entries = self.worktrees(ctx, &repo).await?;
         repo.main = entries
@@ -181,36 +190,13 @@ impl Git {
             .path
             .clone();
         let top = self
-            .run(
-                ctx,
-                path,
-                &args(&["rev-parse", "--show-toplevel"]),
-                false,
-                None,
-                &[],
-            )
+            .path(ctx, path, &["rev-parse", "--show-toplevel"])
             .await?;
-        let mut bytes = top.bytes;
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-        }
-        let top = std::fs::canonicalize(PathBuf::from(OsString::from_vec(bytes)))
-            .map_err(GitError::Spawn)?;
-        let mut git_dir = self
-            .run(
-                ctx,
-                path,
-                &args(&["rev-parse", "--absolute-git-dir"]),
-                false,
-                None,
-                &[],
-            )
-            .await?
-            .bytes;
-        if git_dir.last() == Some(&b'\n') {
-            git_dir.pop();
-        }
-        if OsString::from_vec(git_dir) == repo.common_dir.as_os_str() {
+        let top = std::fs::canonicalize(top).map_err(GitError::Spawn)?;
+        let git_dir = self
+            .path(ctx, path, &["rev-parse", "--absolute-git-dir"])
+            .await?;
+        if git_dir == repo.common_dir {
             repo.main = top.clone();
         }
         Ok(RepoInfo {
@@ -273,37 +259,30 @@ impl Git {
         if let Some(e) = current {
             entries.push(e);
         }
+        // With a git folder of its own, git lists that folder as the main
+        // checkout.
         if let Some(first) = entries.first_mut().filter(|e| !e.bare)
             && std::fs::canonicalize(&first.path).ok().as_ref() == Some(&repo.common_dir)
         {
-            let configured = self
-                .optional(
-                    ctx,
-                    &repo.main,
-                    &["config", "--path", "--get", "core.worktree"],
-                )
-                .await?;
-            if let Some(configured) = configured {
-                first.path = std::fs::canonicalize(repo.common_dir.join(configured))
-                    .map_err(GitError::Spawn)?;
-            } else {
-                // From the main checkout Git can identify its toplevel;
-                // from a linked checkout the separate main is unknowable.
-                let gitdir = self
-                    .text(ctx, &repo.main, &["rev-parse", "--absolute-git-dir"])
-                    .await?;
-                if Path::new(&gitdir) != repo.common_dir {
-                    return Err(GitError::Precondition(
-                        "main checkout unavailable: separate git directory has no core.worktree"
-                            .into(),
-                    ));
+            let unavailable =
+                |why: &str| GitError::Precondition(format!("main checkout unavailable: {why}"));
+            let key = ["config", "--path", "--get", "core.worktree"];
+            let main = match self.path(ctx, &repo.main, &key).await {
+                Ok(configured) => repo.common_dir.join(configured),
+                Err(GitError::Failed { .. }) => {
+                    // From the main checkout Git can identify its toplevel;
+                    // from a linked checkout the separate main is unknowable.
+                    let key = ["rev-parse", "--absolute-git-dir"];
+                    if self.path(ctx, &repo.main, &key).await? != repo.common_dir {
+                        return Err(unavailable("separate git directory has no core.worktree"));
+                    }
+                    self.path(ctx, &repo.main, &["rev-parse", "--show-toplevel"])
+                        .await?
                 }
-                first.path = std::fs::canonicalize(
-                    self.text(ctx, &repo.main, &["rev-parse", "--show-toplevel"])
-                        .await?,
-                )
-                .map_err(GitError::Spawn)?;
-            }
+                Err(e) => return Err(e),
+            };
+            first.path = std::fs::canonicalize(&main)
+                .map_err(|e| unavailable(&format!("{}: {e}", main.display())))?;
         }
         Ok(entries)
     }

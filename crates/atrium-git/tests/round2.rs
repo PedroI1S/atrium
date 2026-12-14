@@ -635,7 +635,7 @@ async fn unreadable_postwrite_head_never_triggers_index_cleanup() {
         message: "landed".into(),
         expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
     };
-    let g = f.program("#!/bin/sh\ncase \"$*\" in *'rev-parse --verify HEAD'*|*'symbolic-ref --quiet HEAD'*) [ -e hooks/landed ] && exit 1 ;; *'update-index --force-remove'*) : > hooks/cleanup-attempt ;; esac\nexec git \"$@\"\n");
+    let g = f.program("#!/bin/sh\ncase \"$*\" in *'rev-parse --verify HEAD'*|*'symbolic-ref --quiet HEAD'*|*'rev-list'*) [ -e hooks/landed ] && exit 1 ;; *'update-index --force-remove'*) : > hooks/cleanup-attempt ;; esac\nexec git \"$@\"\n");
     assert!(g.commit(&f.ctx, f.path(), &req).await.is_err());
     assert!(!f.path().join("hooks/cleanup-attempt").exists());
     assert_eq!(f.cmd(&["show", "HEAD:new"]), "new");

@@ -1,4 +1,4 @@
-use crate::{Git, GitCtx, GitError, Repo, WorktreeEntry, runner::args};
+use crate::{Git, GitCtx, GitError, Repo, WorktreeEntry, outcome::End, runner::args};
 use rustix::fs::{Mode, OFlags, mkdirat, openat};
 use std::{
     ffi::CString,
@@ -221,30 +221,44 @@ impl Git {
         let mut argv = args(&["worktree", "add", "--no-guess-remote", "--"]);
         argv.push(path.into());
         argv.push(branch.into());
-        let (ending, result) = self
-            .run_write(ctx, &repo.main, &argv, true, None, &[])
-            .await;
+        let (ending, result) = self.run_write(ctx, &repo.main, &argv, true, None).await;
         let cleanup = crate::commit::cleanup_ctx(ctx);
-        let entry = self
-            .worktrees(&cleanup, repo)
-            .await?
-            .into_iter()
-            .find(|w| w.path == path && w.branch.as_deref() == Some(branch));
-        if let Some(entry) = entry {
-            let proof = !entry.locked
-                && !entry.prunable
-                && self.discover(&cleanup, path).await.is_ok_and(|info| {
-                    info.repo.common_dir == repo.common_dir
-                        && info.branch.as_deref() == Some(branch)
-                });
-            if crate::outcome::proven(ending, proof, proof) {
-                return Ok(entry);
-            }
+        // The leaf was empty and not registered, so a complete worktree is
+        // this call's, however git ended: it also passes on the status of a
+        // failing post-checkout hook, which runs last.
+        if !matches!(ending, End::NotStarted)
+            && let Some(entry) = self
+                .complete_worktree(&cleanup, repo, path, branch)
+                .await
+                .unwrap_or(None)
+        {
+            return Ok(entry);
         }
         result?;
-        Err(refuse(
-            "created worktree not registered on requested branch",
-        ))
+        Err(GitError::Unknown("created worktree isn't complete".into()))
+    }
+    /// The registered worktree, if it is this repository's, on this branch,
+    /// and its checkout was finished: git unlocks it then, and writes the index
+    /// only after every file. The caller's `Repo` is compared directly, as a
+    /// worktree doesn't always know the main checkout (`--separate-git-dir`).
+    async fn complete_worktree(
+        &self,
+        ctx: &GitCtx,
+        repo: &Repo,
+        path: &Path,
+        branch: &str,
+    ) -> Result<Option<WorktreeEntry>, GitError> {
+        let mut entries = self.worktrees(ctx, repo).await?.into_iter();
+        let Some(entry) = entries.find(|w| w.path == path) else {
+            return Ok(None);
+        };
+        let complete = !entry.locked
+            && !entry.prunable
+            && entry.branch.as_deref() == Some(branch)
+            && self.common_dir(ctx, path).await? == repo.common_dir
+            && self.branch(ctx, path).await?.as_deref() == Some(branch)
+            && self.git_path(ctx, path, "index").await?.is_file();
+        Ok(complete.then_some(entry))
     }
     pub(crate) async fn remove_worktree_impl(
         &self,
@@ -263,8 +277,7 @@ impl Git {
         if path == repo.main || entry.bare || entry.locked {
             return Err(refuse("not a removable linked worktree"));
         }
-        let info = self.discover(ctx, path).await?;
-        if info.is_main || info.repo.common_dir != repo.common_dir {
+        if self.common_dir(ctx, path).await? != repo.common_dir {
             return Err(refuse("worktree registration mismatch"));
         }
         let mut argv = args(&["worktree", "remove"]);
@@ -492,6 +505,63 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+    /// Git LFS's hook without `git-lfs`: git passes its status on, after the
+    /// worktree is complete. A checkout that failed isn't that.
+    #[tokio::test]
+    async fn a_failing_post_checkout_hook_leaves_a_worktree_but_a_failed_checkout_does_not() {
+        for complete in [true, false] {
+            let f = Fixture::new();
+            f.initialize().await;
+            std::fs::write(f.repo.main.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+            std::fs::write(f.repo.main.join("a.bin"), "content").unwrap();
+            f.command(&["add", "."]).await;
+            f.command(&["commit", "-qm", "files"]).await;
+            f.command(&["branch", "-f", "worker", "HEAD"]).await;
+            if complete {
+                support::executable(
+                    &f.repo.main.join(".git/hooks/post-checkout"),
+                    "#!/bin/sh\necho 'git-lfs was not found' >&2\nexit 2\n",
+                );
+            } else {
+                f.command(&["config", "filter.lfs.smudge", "false"]).await;
+                f.command(&["config", "filter.lfs.required", "true"]).await;
+            }
+            let leaf = f.dir.path().join("leaf");
+            f.git
+                .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
+                .unwrap();
+            let result = f
+                .git
+                .add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p, c| f.walk(p, c))
+                .await;
+            if complete {
+                assert_eq!(result.unwrap().branch.as_deref(), Some("worker"));
+                assert!(leaf.join("a.bin").exists());
+            } else {
+                assert!(matches!(result, Err(GitError::Failed { .. })), "{result:?}");
+            }
+        }
+    }
+    /// The entry of a checkout that was killed while git removed it again can
+    /// look complete; its index was never written.
+    #[tokio::test]
+    async fn a_worktree_without_an_index_is_not_complete() {
+        let f = Fixture::new();
+        f.initialize().await;
+        let leaf = f.dir.path().join("leaf");
+        f.git
+            .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
+            .unwrap();
+        support::executable(
+            &f.repo.main.join(".git/hooks/post-checkout"),
+            "#!/bin/sh\nrm \"$(git rev-parse --git-path index)\"\nkill -KILL $PPID\n",
+        );
+        let result = f
+            .git
+            .add_worktree_at(&f.ctx, &f.repo, &leaf, "worker", |p, c| f.walk(p, c))
+            .await;
+        assert!(result.is_err(), "{result:?}");
     }
     #[tokio::test]
     async fn worktree_hook_keeps_normal_git_environment() {

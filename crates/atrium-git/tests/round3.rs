@@ -192,13 +192,14 @@ async fn interrupted_commit_requires_both_selected_paths_and_message() {
 async fn unreadable_message_is_not_proof_of_an_empty_message() {
     let f = Fixture::new();
     f.write("initial", "changed");
-    let g = f.program("#!/bin/sh\nif [ \"$1\" = commit ]; then git commit --only --allow-empty-message -qm '' -- initial; kill -KILL $$; fi\ncase \"$*\" in *'show -s --format=%B'*) exit 1 ;; esac\nexec git \"$@\"\n");
+    let g = f.program("#!/bin/sh\nif [ \"$1\" = commit ]; then git commit --only --allow-empty-message -qm '' -- initial; kill -KILL $$; fi\ncase \"$*\" in *'cat-file commit'*) : > hooks/asked; exit 1 ;; esac\nexec git \"$@\"\n");
     let mut req = request(&f, &["initial"]);
     req.message.clear();
     assert!(matches!(
         g.commit(&f.ctx, f.path(), &req).await,
         Err(GitError::Unknown(_))
     ));
+    assert!(f.path().join("hooks/asked").exists());
 }
 #[tokio::test]
 async fn branch_creation_race_is_failure_even_at_same_tip() {
@@ -251,13 +252,15 @@ async fn merge_checks_checkout_and_exact_parents() {
 #[tokio::test]
 async fn nonzero_merge_is_not_success_even_if_already_merged() {
     let f = Fixture::new();
-    f.cmd(&["branch", "worker"]);
+    f.cmd(&["checkout", "-qb", "worker"]);
+    f.cmd(&["commit", "-q", "--allow-empty", "-m", "worker"]);
+    f.cmd(&["checkout", "-q", "main"]);
     let spec = f
         .git
         .merge_spec(&f.ctx, f.path(), "worker", "main", MergeMode::FfOnly)
         .await
         .unwrap();
-    let g = f.program("#!/bin/sh\n[ \"$1\" = merge ] && exit 128\nexec git \"$@\"\n");
+    let g = f.program("#!/bin/sh\n[ \"$1\" = merge ] && { git merge -q --ff-only worker; exit 128; }\nexec git \"$@\"\n");
     assert!(matches!(
         g.merge(&f.ctx, f.path(), &spec).await,
         Err(GitError::Failed {
@@ -265,6 +268,7 @@ async fn nonzero_merge_is_not_success_even_if_already_merged() {
             ..
         })
     ));
+    assert_eq!(f.cmd(&["rev-parse", "HEAD"]), spec.branch_commit);
 }
 #[tokio::test]
 async fn successful_commit_returns_its_child_before_post_hook_commit() {

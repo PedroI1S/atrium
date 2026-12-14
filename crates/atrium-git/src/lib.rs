@@ -30,10 +30,12 @@ mod changes;
 mod commit;
 mod merge;
 mod outcome;
+mod patch;
 mod pr;
 mod push;
 mod repository;
 mod runner;
+mod snapshot;
 mod validation;
 mod worktree;
 
@@ -225,7 +227,6 @@ impl Git {
                 &runner::args(&["branch", "--", branch, &commit]),
                 false,
                 None,
-                &[],
             )
             .await;
         let cleanup = commit::cleanup_ctx(ctx);
@@ -293,7 +294,6 @@ impl Git {
                 &runner::args(&["update-ref", "-d", &reference, expected_tip]),
                 false,
                 None,
-                &[],
             )
             .await;
         let cleanup = commit::cleanup_ctx(ctx);
@@ -402,33 +402,41 @@ impl Git {
         .await
     }
     async fn fingerprint_impl(&self, ctx: &GitCtx, wt: &Path) -> Result<String, GitError> {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
         let snapshot = self.snapshot(ctx, wt).await?;
-        let output = self
-            .run(
-                ctx,
-                wt,
-                &runner::args(&["write-tree"]),
-                false,
-                None,
-                &snapshot.env,
-            )
-            .await?;
         if snapshot.unavailable.is_empty() {
-            return Ok(String::from_utf8_lossy(&output.bytes).trim().to_owned());
+            let argv = runner::args(&["write-tree"]);
+            let tree = self
+                .run(ctx, wt, &argv, false, None, &snapshot.env)
+                .await?
+                .bytes;
+            return Ok(String::from_utf8_lossy(&tree).trim().to_owned());
         }
-        let mut input = output.bytes;
-        input.extend_from_slice(&snapshot.unavailable);
-        let output = self
-            .run(
-                ctx,
-                wt,
-                &runner::args(&["hash-object", "--stdin"]),
-                false,
-                Some(input),
-                &snapshot.env,
-            )
-            .await?;
-        Ok(String::from_utf8_lossy(&output.bytes).trim().to_owned())
+        // An unreadable conflicted file is still unmerged: that makes no tree.
+        // Of a file without readable content, what can be seen stands for it.
+        let argv = ["ls-files", "--stage", "-z"];
+        let mut input = self.listing(ctx, wt, &argv, None, &snapshot.env).await?;
+        for path in &snapshot.unavailable {
+            let seen = match std::fs::symlink_metadata(wt.join(std::ffi::OsStr::from_bytes(path))) {
+                Ok(m) => format!(
+                    "{:o}:{}:{}:{}:{}:{}",
+                    m.mode(),
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec()
+                ),
+                Err(e) => format!("{:?}", e.kind()),
+            };
+            input.extend(snapshot::nul_terminated([path, seen.as_bytes()]));
+        }
+        let argv = runner::args(&["hash-object", "--stdin"]);
+        let hash = self
+            .run(ctx, wt, &argv, false, Some(input), &snapshot.env)
+            .await?
+            .bytes;
+        Ok(String::from_utf8_lossy(&hash).trim().to_owned())
     }
 
     pub async fn commit_info(&self, ctx: &GitCtx, wt: &Path) -> Result<CommitInfo, GitError> {

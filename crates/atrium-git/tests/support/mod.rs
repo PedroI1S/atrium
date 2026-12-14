@@ -158,4 +158,69 @@ impl Fixture {
     pub fn hook(&self, name: &str, body: &str) {
         executable(&self.path().join(".git/hooks").join(name), body);
     }
+    /// A commit of these paths on the current HEAD.
+    pub fn request<P: AsRef<std::ffi::OsStr>>(
+        &self,
+        files: &[P],
+        message: &str,
+    ) -> atrium_protocol::git::CommitRequest {
+        atrium_protocol::git::CommitRequest {
+            files: files.iter().map(Self::id).collect(),
+            message: message.into(),
+            expected_head: Some(self.cmd(&["rev-parse", "HEAD"])),
+        }
+    }
+    pub async fn summary(&self) -> atrium_protocol::git::DiffSummary {
+        self.git
+            .diff_summary(
+                &self.ctx,
+                self.path(),
+                atrium_protocol::git::DiffScope::Uncommitted,
+                None,
+            )
+            .await
+            .unwrap()
+    }
+    pub async fn diff(
+        &self,
+        path: impl AsRef<std::ffi::OsStr>,
+    ) -> Result<atrium_protocol::git::FileDiff, atrium_git::GitError> {
+        self.git
+            .file_diff(
+                &self.ctx,
+                self.path(),
+                atrium_protocol::git::DiffScope::Uncommitted,
+                None,
+                &Self::id(path),
+                atrium_protocol::git::DiffContext::Lines { n: 3 },
+            )
+            .await
+    }
+    /// How many processes the recorder has seen.
+    pub fn processes(&self) -> usize {
+        let log = self.recorder.0.lock().unwrap();
+        log.iter().filter(|s| *s == "intent").count()
+    }
+}
+/// Added and removed lines: their number and their text.
+pub fn changed_lines(diff: &atrium_protocol::git::FileDiff) -> (Vec<String>, Vec<String>) {
+    use atrium_protocol::git::LineKind;
+    let of = |kind| {
+        let lines = diff.hunks.iter().flat_map(|h| &h.lines);
+        lines
+            .filter(|l| l.kind == kind)
+            .map(|l| l.text.clone())
+            .collect()
+    };
+    (of(LineKind::Added), of(LineKind::Removed))
+}
+/// Waits for another process to leave a file.
+pub async fn wait_for(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} never appeared", path.display()));
 }
