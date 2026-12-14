@@ -1770,3 +1770,9 @@ Codex's review of M2S1-05 found that a failed-checks flag overwrites the time an
 S5 says a rename needs both ids, and a commit must not read files that aren't selected (an unrelated large or unreadable file would make it fail). Both can't hold for a rename that isn't staged when only the old path is selected.
 - **Decision:** the server refuses half a rename if the index records it, or if the selected new path pairs with an unselected deletion. If only the old path is selected and the new file is untracked, the commit is the deletion the user selected, no more.
 - **The dialog** (M2S1-11) selects both sides of every rename that the Changes summary lists, so a user sees and commits the whole rename unless they take a side out.
+
+## D-254 — 2026-12-14 — orchestrator (under D-226): CR-38 accepted (git: what a success has to prove)
+**Decided by the orchestrator** from M2S1-02's second review; nothing relaxes a security default.
+- **`Ok` from a commit, a merge, a new branch or a new worktree** now has to be proved from the repository: that this operation made it, and completely. Without proof the answer is an error or `Unknown`. Other programs (agents above all) write to the same repository at the same time, and Atrium must never report their work as the user's.
+- **The daemon** cancels and awaits a git write; it never drops its future, because the cleanup would go on without the root's lock (M2S1-07a).
+- **Partial clones:** content that a read has to fetch goes into the repository's own store, as with the user's git, so that it is fetched once.

@@ -337,7 +337,8 @@ pub const LINUX_DAEMON_CHECK: bool; pub const MACOS_DAEMON_CHECK: bool; pub cons
 pub fn own_install() -> io::Result<DaemonInstall>;
 
 // atrium-git. Every process: ProcessRecorder.intent(ctx.owner) → spawn_recorded → confirm → terminate (S13); never a direct reap.
-// The caller (the daemon) holds the root write lock (S3) for every method marked W.
+// The caller (the daemon) holds the root write lock (S3) for every method marked W, until the future has ended: to stop one, cancel its token
+// and await it. A dropped future acts as a cancel, but its cleanup goes on without the caller, and so without the lock (CR-38).
 pub const GIT_MIN_VERSION: (u32, u32) = (2, 39);
 pub struct GitCtx { pub owner: ProcessOwner, pub deadline: Instant, pub cancel: CancelToken }
 pub struct Repo { pub main: PathBuf /* canonical main worktree */, pub common_dir: PathBuf }
@@ -588,7 +589,7 @@ After a confirmed success, the daemon:
 2. sets `branch.<b>.remote`, `branch.<b>.merge` and `refs/remotes/<remote>/<b>` (giving `Pushed { upstream_set: true }`);
 3. on failure in step 2, reports `upstream_set: false`.
 
-A cancel, a timeout, a kill or any other error after the spawn (a failed `confirm` included) gives `Unknown`, and nothing retries. Credentials are the user's own: Atrium never reads, stores or prompts for them (`GIT_TERMINAL_PROMPT=0`).
+After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't a success (a cancel, a timeout, a kill, a failed `confirm`) gives `Unknown`. Nothing retries. Credentials are the user's own: Atrium never reads, stores or prompts for them (`GIT_TERMINAL_PROMPT=0`).
 
 **Test:**
 - argv asserted;
@@ -605,6 +606,7 @@ A cancel, a timeout, a kill or any other error after the spawn (a failed `confir
 - **Command:** `git commit --only -F - -- <paths>`, each path as `:(top,literal)<path>` (CR-36: `GIT_LITERAL_PATHSPECS` would reach the hooks). Selected untracked paths are first added with `git add --intent-to-add`.
 - **What gets committed:** the working-tree content of exactly those paths. Content already staged for a selected path is replaced by its working-tree content (the dialog says so). Content staged for other paths isn't committed and stays staged. The one exception: a hook that changes the index or files can widen the commit, and the dialog says that hooks run.
 - **On failure:** the intent-to-add entries Atrium added are removed, and `cleaned` means HEAD is unchanged and the index matches its state before the commit.
+- **Who made the commit (CR-38):** `Ok` names a commit that this operation made. On exit 0 that is the child of `expected_head` on the way to HEAD (a hook may have committed again on top). A nonzero exit is never a success. After an interruption, `Ok` needs proof: a commit on HEAD whose only parent is `expected_head`, with exactly the selected paths changed and the requested message. If HEAD moved without that proof, the answer is `Unknown`; a HEAD that had moved before git ran is always `HeadMoved`.
 - **Hooks run as git runs them; there is no skip option.**
 
 **Test:**
@@ -630,6 +632,7 @@ A cancel, a timeout, a kill or any other error after the spawn (a failed `confir
   3. if not, a `MergeResidue` block goes on the main worktree.
 
   Nothing claims "nothing changed" unless that check passed.
+- **A success (CR-38)** is checked too: HEAD is on `into`, no operation is in progress, and HEAD is the merge whose parents are exactly `into_commit` and `branch_commit` (`NoFf`), or `branch_commit` itself (`FfOnly`). If git ended well and this doesn't hold, the answer is `Unknown`. A cancel that comes after the merge landed doesn't change a success.
 - **Never:** no push, and no checks re-run.
 
 **Test:**
@@ -643,8 +646,8 @@ A cancel, a timeout, a kill or any other error after the spawn (a failed `confir
   - absolute, not inside the root, not inside Atrium's folders;
   - every existing ancestor is owned by the user or root and isn't group- or world-writable;
   - missing parts are created with an `openat(O_NOFOLLOW)` walk;
-  - the leaf is created empty by Atrium (`create_leaf`), and its `LeafId` is stored, before git runs, for the record's whole life. A creation that fails or is recovered removes the leaf only if it is still that folder and empty (`remove_empty_leaf`; CR-36).
-- **Branch:** Atrium creates it explicitly (`create_branch`) and stores `branch_created = true` only after that succeeds. Then `add_worktree`.
+  - the leaf is created empty by Atrium (`create_leaf`), and its `LeafId` is stored, before git runs, for the record's whole life. A creation that fails or is recovered removes the leaf only if it is still that folder and empty (`remove_empty_leaf`; CR-36). After a crash between `create_leaf` and storing the `LeafId`, the empty folder stays and that path is refused until the user removes it.
+- **Branch:** Atrium creates it explicitly (`create_branch`) and stores `branch_created = true` only after that succeeds: a branch that exists already, or that somebody else makes at the same moment, is an error, even at the same commit. Then `add_worktree`, which is a success only if the registered worktree is complete: not locked, not prunable, and its folder belongs to this repository and branch (CR-38).
 - **Removal** of `Owned` worktrees only:
   - requires the current folder's `LeafId` to equal the stored one ("the folder was replaced" otherwise), and no live session, terminal, run or operation there;
   - branch deletion is bound to the recorded tip.
@@ -670,9 +673,9 @@ A cancel, a timeout, a kill or any other error after the spawn (a failed `confir
 **Test:** a marker mismatch, a symlinked slot, two data dirs, and a resize while a run is going.
 
 **S9. Atrium reads repository content only when the user acts.**
-- **Without a user action**, the daemon runs only the methods marked automatic-safe in §3.5 (`version`, `rev-parse`, `worktree list --porcelain`, `config --get`, `check-ref-format`, and `branch`/`update-ref` for recovery's ref operations). This covers daemon start, discovery, recovery and any agent event.
-- **Every** git command Atrium runs, automatic or not, adds `-c core.hooksPath=<empty dir> -c core.fsmonitor=false`, except `commit`, `merge`, `push` and `worktree add`, whose hooks run as the user's git runs them: those four get no variable of Atrium's that changes what a hook's own git does (`GIT_LITERAL_PATHSPECS`, `GIT_OPTIONAL_LOCKS`, `LC_ALL`). The empty dir is `<data_dir>/empty-hooks`, created 0700 and checked empty at start.
-- **Inherited variables:** no git command gets the repository variables of the daemon's own environment (the list of `git rev-parse --local-env-vars`: `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS` and the rest), so it acts on the repository it was given (CR-36).
+- **Without a user action**, the daemon runs only the methods marked automatic-safe in §3.5 (`version`, `rev-parse`, `worktree list --porcelain`, `config --get`, `symbolic-ref` and `show-ref` to read, `check-ref-format`, and `branch`/`update-ref` for recovery's ref operations). This covers daemon start, discovery, recovery and any agent event.
+- **Every** git command Atrium runs, automatic or not, adds `-c core.hooksPath=<empty dir> -c core.fsmonitor=false`, except `commit`, `merge`, `push` and `worktree add`, whose hooks run as the user's git runs them: those four get no variable of Atrium's that changes what a hook's own git does (`GIT_LITERAL_PATHSPECS`, `GIT_OPTIONAL_LOCKS`, `LC_ALL`); `GIT_TERMINAL_PROMPT=0` (S4) is the one exception. The empty dir is `<data_dir>/empty-hooks`, created 0700 and checked empty at start.
+- **Inherited variables:** no git command gets the repository variables of the daemon's own environment (the list of `git rev-parse --local-env-vars`: `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS` and the rest) nor `GIT_{LITERAL,GLOB,NOGLOB,ICASE}_PATHSPECS`, so it acts on the repository it was given (CR-36).
 - **On a user action** it may run status, diff, fingerprint, add, commit, merge and push. A user action is:
   - `RefreshWorktree`, which the app sends only for a click or shortcut, or when the user opens the Changes or Checks tab, or one of the commit, push or merge dialogs;
   - one of the commands named in §3.4;
@@ -731,7 +734,7 @@ A cancel, a timeout, a kill or any other error after the spawn (a failed `confir
   4. completion **only** through `supervise::terminate` (or `Pty::close`), on natural exit as well as on cancel, never by reaping directly;
   5. `clear` after a verified-empty group or session.
 
-  A failing `confirm` kills the group, and the operation fails with `Record` (a push with `Unknown`, S4).
+  A failing `confirm` kills the group, and the operation fails with `Record` (a push with `Unknown`, S4; a commit or merge that landed all the same is the success that S5 or S6 can prove).
 - **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`).
 - **Disposition:** a process row exists only while its cleanup is pending. Once retired unverified, the uncertainty lives only in its blocks, one per affected resource, each acknowledged on its own. A restart never recreates a block that was acknowledged, and never claims a verified cleanup that didn't happen.
 - **What an unverified cleanup blocks** (persisted `CleanupUnverified` blocks):
