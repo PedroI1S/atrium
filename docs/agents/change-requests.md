@@ -374,3 +374,16 @@ S14 requires a test that builds "the largest legal instance of every new respons
 - **§3.5:** a method marked W is cancelled and awaited, never dropped.
 
 **Affected:** contract §3.5 and §4; `atrium-git` (M2S1-02); the daemon's git operations (M2S1-07a).
+
+## CR-39 — orchestrator, from M2S1-02's review — 2026-12-14 — git: CR-38's proofs, corrected
+
+**Accepted by the orchestrator under D-226 (D-255).** Round 3 of M2S1-02's review showed that CR-38's wording was wrong in one case and too narrow in others.
+
+**Change:**
+- **S5, exit 0:** "the child of `expected_head`" can be an agent's commit that slipped in just before ours. The commit is now the one that git names in its own output, and its parent has to be `expected_head`.
+- **S5, interruption:** the message is compared after git's own cleanup.
+- **S5, selection:** a file that became a folder is one change, as the opposite already was. The command line is the one for large selections.
+- **S6:** a hook may commit on top of the merge, as S5 allows for a commit. A branch that is merged already is a blocker in the preview.
+- **S7:** a complete worktree is a success even if a `post-checkout` hook failed. Otherwise a repository with such a hook (Git LFS without `git-lfs`) could never get a worktree.
+
+**Affected:** contract §4; `atrium-git` (M2S1-02); the texts of the Commit and Merge dialogs (M2S1-11).
