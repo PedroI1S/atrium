@@ -2,7 +2,7 @@
 //! alphabet (no panic, no hang, nothing sensitive reaches Allow), and random
 //! spellings of sensitive paths inside random command shapes (always a hard
 //! deny). Deterministic (fixed seeds; `ATRIUM_FUZZ_ITERS` raises the count),
-//! bounded to well under a minute.
+//! bounded to about a minute on a CI runner.
 //!
 //! No `proptest` dependency: the crate's `Cargo.toml` isn't this task's, so a
 //! small xorshift generator does the same job.
@@ -242,9 +242,10 @@ fn random_hostile_lines_never_panic_and_nothing_sensitive_is_allowed() {
     }
     // a debug-build wall-clock bound with room for a loaded machine (M1-13
     // re-review minor 1); `policy.rs`'s `pipe_to_shell_fan_out_is_linear_and_denied` is
-    // the guard against a blowup
+    // the guard against a blowup. The same code took from 40 to 63 s on
+    // GitHub's Linux runners on one day (M2S1-06)
     assert!(
-        started.elapsed().as_secs() < 60,
+        started.elapsed().as_secs() < 240,
         "too slow: {:?}",
         started.elapsed()
     );

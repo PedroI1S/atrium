@@ -14,8 +14,8 @@ use atrium_agents::{
     AdapterError, AgentAdapter, BoxFuture, GateDecision, Session, SessionConfig, ToolCheck,
     Transport,
 };
-use atrium_daemon::{Daemon, Notification, Notifier, Options};
-use atrium_host::lifecycle::Paths;
+use atrium_daemon::{Daemon, Notification, Notifier, Options, StartError};
+use atrium_host::lifecycle::{LifecycleError, Paths};
 use atrium_host::supervise::{self, SupervisedChild};
 use atrium_protocol::PROTOCOL_VERSION;
 use atrium_protocol::agent::{
@@ -373,7 +373,9 @@ impl Rig {
 
     pub async fn start_with(change: impl FnOnce(&mut Options)) -> Self {
         let mut rig = Self::in_folder(folder());
-        rig.boot(change).await;
+        let mut options = rig.options();
+        change(&mut options);
+        rig.daemon = Some(Daemon::start(options).await.expect("the daemon starts"));
         rig
     }
 
@@ -411,11 +413,16 @@ impl Rig {
         options
     }
 
-    /// Starts (or starts again) the daemon in this home.
-    pub async fn boot(&mut self, change: impl FnOnce(&mut Options)) {
-        let mut options = self.options();
-        change(&mut options);
-        self.daemon = Some(Daemon::start(options).await.expect("the daemon starts"));
+    /// Starts the daemon in this home, again or for the first time.
+    pub async fn boot(&mut self, change: impl Fn(&mut Options)) {
+        self.daemon = Some(
+            start_once_free(&self.paths.lock, || {
+                let mut options = self.options();
+                change(&mut options);
+                options
+            })
+            .await,
+        );
     }
 
     pub fn socket(&self) -> &Path {
@@ -441,6 +448,36 @@ impl Rig {
 
     pub fn notes(&self) -> Vec<Notification> {
         self.notes.0.lock().expect("lock").clone()
+    }
+}
+
+/// Starts a daemon once the lock of the one before it is free. A process that
+/// another test of this binary is starting holds a copy of every open file,
+/// the lock included, from its `fork` until its `exec`: for that moment a lock
+/// just dropped is still held, though its daemon is gone. A lock that stays
+/// held fails the test, and names its holders.
+async fn start_once_free(lock: &Path, options: impl Fn() -> Options) -> Daemon {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut holders = None;
+    loop {
+        match Daemon::start(options()).await {
+            Ok(daemon) => return daemon,
+            Err(StartError::Lifecycle(LifecycleError::AlreadyRunning(recorded))) => {
+                let holders = holders.get_or_insert_with(|| {
+                    let lsof = std::process::Command::new("lsof").arg(lock).output();
+                    lsof.map_or_else(
+                        |error| format!("no lsof: {error}"),
+                        |out| String::from_utf8_lossy(&out.stdout).into_owned(),
+                    )
+                });
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the lock recorded for {recorded:?} is still held; at first by:\n{holders}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("the daemon starts: {error:?}"),
+        }
     }
 }
 

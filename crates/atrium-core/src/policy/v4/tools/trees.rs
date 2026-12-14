@@ -554,9 +554,22 @@ fn git_grep(
     for (j, (w, _)) in read.words.iter().enumerate().skip(1) {
         let is_dd = unit.argv.get(j).is_some_and(|a| a.literal_bytes() == b"--");
         let (role, access) = match w {
-            // the subcommand; git's own options before it keep their roles
-            // (`git -C dir` is Unread, its folder still checked)
             _ if j == at => (OperandRole::Command, AccessMode::Read),
+            // git's own options before the subcommand name no root, so the
+            // cwd stays the implicit one (`git -P grep --no-index PAT`;
+            // M2S1-06 round 3, finding 2). A folder git moves to keeps its
+            // role (`git -C dir` is Unread, its folder still checked).
+            WordRead::Options {
+                attached: None | Some((_, OptValue::Text)),
+            }
+            | WordRead::Unknown
+                if j < at =>
+            {
+                (OperandRole::Flag, AccessMode::Read)
+            }
+            WordRead::Value(OptValue::Text) if j < at => {
+                (OperandRole::FlagValue(ValueRole::Text), AccessMode::Read)
+            }
             _ if j < at => continue,
             WordRead::EndOfOptions => {
                 // skipped before the pattern; the separator after it

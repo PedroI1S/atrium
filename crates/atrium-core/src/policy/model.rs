@@ -668,6 +668,8 @@ pub(crate) enum ExhaustReason {
     ComputeBudget,
     /// Per-check heap allocation budget ran out (§8).
     AllocationBudget,
+    /// The paths and globs the call names spent a filesystem cap (§2, §8).
+    FilesystemCaps,
     /// Call subject is `ToolSubject::Unknown` (§1, §11).
     UnknownSubject,
 }
@@ -1589,17 +1591,47 @@ impl From<CapReached> for UnreadReason {
     }
 }
 
-/// Separate per-check filesystem operation caps (contract §2, §8).
+/// What a check's filesystem work is for. Each kind has its own caps, so a
+/// large tree or folder never uses up what a path named elsewhere in the call
+/// needs (contract §2, §8; M2S1-06 round 3, finding 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FsWork {
+    /// The paths the call names: operands, redirects, `key=value` values,
+    /// `Paths` items, links followed, and the checks of each target.
+    Words,
+    /// Expanding a glob word.
+    Globs,
+    /// Walking the tree below a recursive root.
+    Walks,
+}
+
+/// What is left of each filesystem operation's cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FsLeft {
+    entries_read: usize,
+    dir_opens: usize,
+    stats: usize,
+    link_reads: usize,
+    canonicalizations: usize,
+}
+
+/// Separate per-check filesystem operation caps (contract §2, §8), one set
+/// for each [`FsWork`].
 ///
 /// Each operation is charged before it runs; reaching a cap returns
-/// [`CapReached`].
+/// [`CapReached`], which leaves the part Unread. [`FsCaps::padded`] tells
+/// when the call's own words did it, which is Exhausted besides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FsCaps {
-    entries_read_remaining: usize,
-    dir_opens_remaining: usize,
-    stats_remaining: usize,
-    link_reads_remaining: usize,
-    canonicalizations_remaining: usize,
+    limits: FsLeft,
+    words: FsLeft,
+    globs: FsLeft,
+    walks: FsLeft,
+    work: FsWork,
+    /// A refusal now comes from the size of a folder or tree alone: a walk,
+    /// or a glob that began with every cap whole.
+    by_size: bool,
+    padded: bool,
 }
 
 impl FsCaps {
@@ -1610,12 +1642,21 @@ impl FsCaps {
         link_reads: usize,
         canonicalizations: usize,
     ) -> Self {
+        let limits = FsLeft {
+            entries_read,
+            dir_opens,
+            stats,
+            link_reads,
+            canonicalizations,
+        };
         Self {
-            entries_read_remaining: entries_read,
-            dir_opens_remaining: dir_opens,
-            stats_remaining: stats,
-            link_reads_remaining: link_reads,
-            canonicalizations_remaining: canonicalizations,
+            limits,
+            words: limits,
+            globs: limits,
+            walks: limits,
+            work: FsWork::Words,
+            by_size: false,
+            padded: false,
         }
     }
 
@@ -1629,87 +1670,77 @@ impl FsCaps {
         )
     }
 
-    /// Whether a cap that grows with the call's own words is spent: directory
-    /// opens, stats, link reads or canonicalizations. The entries read don't
-    /// count, as they follow the size of a folder.
-    pub(crate) const fn word_work_spent(&self) -> bool {
-        self.dir_opens_remaining == 0
-            || self.stats_remaining == 0
-            || self.link_reads_remaining == 0
-            || self.canonicalizations_remaining == 0
+    /// Runs `f` with its filesystem work charged to `work`'s caps. Work
+    /// started inside a walk stays the walk's.
+    pub(crate) fn during<R>(&mut self, work: FsWork, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = (self.work, self.by_size);
+        if self.work != FsWork::Walks {
+            self.work = work;
+            self.by_size = match work {
+                FsWork::Words => false,
+                FsWork::Globs => self.globs == self.limits,
+                FsWork::Walks => true,
+            };
+        }
+        let done = f(self);
+        (self.work, self.by_size) = outer;
+        done
+    }
+
+    /// Whether a cap refused work that only the call's own words make large:
+    /// the paths it names, or a glob left short by the globs before it. The
+    /// call is Exhausted (§2: padding a line must not buy an Allow).
+    pub(crate) const fn padded(&self) -> bool {
+        self.padded
+    }
+
+    /// Takes over what `other`, spent on the same call, found of its words.
+    pub(crate) const fn add_padding_of(&mut self, other: &Self) {
+        self.padded |= other.padded;
+    }
+
+    fn charge(
+        &mut self,
+        cap: FsCap,
+        count: usize,
+        left: impl FnOnce(&mut FsLeft) -> &mut usize,
+    ) -> Result<(), CapReached> {
+        let left = left(match self.work {
+            FsWork::Words => &mut self.words,
+            FsWork::Globs => &mut self.globs,
+            FsWork::Walks => &mut self.walks,
+        });
+        match left.checked_sub(count) {
+            Some(rem) => {
+                *left = rem;
+                Ok(())
+            }
+            None => {
+                *left = 0;
+                self.padded |= !self.by_size;
+                Err(CapReached { cap })
+            }
+        }
     }
 
     pub(crate) fn charge_entries_read(&mut self, count: usize) -> Result<(), CapReached> {
-        match self.entries_read_remaining.checked_sub(count) {
-            Some(rem) => {
-                self.entries_read_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.entries_read_remaining = 0;
-                Err(CapReached {
-                    cap: FsCap::EntriesRead,
-                })
-            }
-        }
+        self.charge(FsCap::EntriesRead, count, |l| &mut l.entries_read)
     }
 
     pub(crate) fn charge_dir_open(&mut self) -> Result<(), CapReached> {
-        match self.dir_opens_remaining.checked_sub(1) {
-            Some(rem) => {
-                self.dir_opens_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.dir_opens_remaining = 0;
-                Err(CapReached {
-                    cap: FsCap::DirOpens,
-                })
-            }
-        }
+        self.charge(FsCap::DirOpens, 1, |l| &mut l.dir_opens)
     }
 
     pub(crate) fn charge_stat(&mut self) -> Result<(), CapReached> {
-        match self.stats_remaining.checked_sub(1) {
-            Some(rem) => {
-                self.stats_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.stats_remaining = 0;
-                Err(CapReached { cap: FsCap::Stats })
-            }
-        }
+        self.charge(FsCap::Stats, 1, |l| &mut l.stats)
     }
 
     pub(crate) fn charge_link_read(&mut self) -> Result<(), CapReached> {
-        match self.link_reads_remaining.checked_sub(1) {
-            Some(rem) => {
-                self.link_reads_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.link_reads_remaining = 0;
-                Err(CapReached {
-                    cap: FsCap::LinkReads,
-                })
-            }
-        }
+        self.charge(FsCap::LinkReads, 1, |l| &mut l.link_reads)
     }
 
     pub(crate) fn charge_canonicalize(&mut self) -> Result<(), CapReached> {
-        match self.canonicalizations_remaining.checked_sub(1) {
-            Some(rem) => {
-                self.canonicalizations_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.canonicalizations_remaining = 0;
-                Err(CapReached {
-                    cap: FsCap::Canonicalizations,
-                })
-            }
-        }
+        self.charge(FsCap::Canonicalizations, 1, |l| &mut l.canonicalizations)
     }
 }
 

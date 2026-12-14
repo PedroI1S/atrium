@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ByteProvenance, ComputeBudget, Exhausted, FileType, FsCap, FsCaps, FsIoError,
-    GlobExpansion, PartId, ResolveError, TargetOrigin, UnreadReason, Word,
+    FsWork, GlobExpansion, PartId, ResolveError, TargetOrigin, UnreadReason, Word,
 };
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::resolve::{
@@ -451,6 +451,46 @@ pub(crate) type WrittenExpansion = (GlobExpansion, Vec<Option<Vec<u8>>>);
 /// followed), for checks of the entry's own type (review 5, finding 4).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_shell_glob_written(
+    pattern: &Word,
+    cwd: &[u8],
+    written_cwd: &[u8],
+    home: &[u8],
+    source: PartId,
+    access: AccessMode,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<WrittenExpansion, Exhausted> {
+    if !pattern.has_unquoted_glob() {
+        return expand_shell_glob_inner(
+            pattern,
+            cwd,
+            written_cwd,
+            home,
+            source,
+            access,
+            resolver,
+            caps,
+            budget,
+        );
+    }
+    caps.during(FsWork::Globs, |caps| {
+        expand_shell_glob_inner(
+            pattern,
+            cwd,
+            written_cwd,
+            home,
+            source,
+            access,
+            resolver,
+            caps,
+            budget,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_shell_glob_inner(
     pattern: &Word,
     cwd: &[u8],
     written_cwd: &[u8],

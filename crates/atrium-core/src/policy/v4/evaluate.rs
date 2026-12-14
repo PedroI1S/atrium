@@ -85,8 +85,9 @@ pub(crate) fn run_best_effort(
 /// 4. Multiply-linked regular file → `Ask`;
 /// 5. Any `Exhausted` part → `Ask`;
 /// 6. Any uncovered `Unread` part → `Ask` (D-223, D-224, D-225), or `Allow`
-///    under FullAccess (D-P003); otherwise every part authorized by §2's
-///    table under `preset` and covering rules → `Allow`, otherwise `Ask`.
+///    under FullAccess (D-P003) unless it is a whole-tree read of home
+///    (D-P007); otherwise every part authorized by §2's table under `preset`
+///    and covering rules → `Allow`, otherwise `Ask`.
 ///
 /// For a call without a folder; [`decide_clear`] also takes S1's table.
 ///
@@ -283,16 +284,26 @@ fn decide_clear(
 /// at the parts is charged first (§8; one more for the part
 /// `ensure_exhausted_recorded` may add), and before the exhaustion is
 /// recorded, so a budget spent there still shows the Exhausted notice (§9;
-/// M1-57 round 5, review round 4, finding 4).
+/// M1-57 round 5, review round 4, finding 4). A call whose own words spent
+/// a filesystem cap is Exhausted beside its Unread parts (§2; M2S1-06 round
+/// 3, finding 1).
 fn decide_recorded(
     outcome: &mut CallOutcome,
     rule_coverage: &RuleCoverage,
     preset: Preset,
     clear: ClearParts,
+    fs_caps: &FsCaps,
     budget: &mut ComputeBudget,
 ) -> PolicyVerdict {
     let _ = budget.charge(outcome.parts.len() as u64 + 1);
     ensure_exhausted_recorded(budget, &mut outcome.parts);
+    if fs_caps.padded() {
+        record_exhausted(
+            &mut outcome.parts,
+            PartId::WholeCall,
+            ExhaustReason::FilesystemCaps,
+        );
+    }
     decide_clear(outcome, rule_coverage, preset, clear)
 }
 
@@ -866,9 +877,12 @@ fn evaluate_command(
     //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
     //    (P5 rounds 4 and 5).
     {
+        // its own caps, as P2 may have spent the call's (M2S1-06 round 3,
+        // finding 1)
         let expander = P2Expand {
             resolver,
-            caps: std::cell::RefCell::new(&mut *fs_caps),
+            caps: std::cell::RefCell::new(FsCaps::with_default_limits()),
+            globs: std::cell::RefCell::default(),
             home: &protected.home,
         };
         // D-209 (M1-52 round 18): the exact units by origin, which alone
@@ -917,6 +931,7 @@ fn evaluate_command(
         {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
         }
+        fs_caps.add_padding_of(&expander.caps.borrow());
     }
     if !changes_dir {
         match units_change_dir(&parsed.units, &folds, budget) {
@@ -1002,6 +1017,7 @@ fn evaluate_command(
         &rule_coverage,
         input.preset,
         clear_parts(input, home_readonly_all),
+        fs_caps,
         budget,
     );
     // D-218: after the hard-deny checks, a call that changes directory is
@@ -1643,7 +1659,10 @@ fn by_word_insert(
 /// no-match fallback. Charged through P2 (§8).
 struct P2Expand<'r> {
     resolver: &'r dyn PathResolver,
-    caps: std::cell::RefCell<&'r mut FsCaps>,
+    caps: std::cell::RefCell<FsCaps>,
+    /// The globs already expanded, by pattern: `dev` reads one word in
+    /// several ways, and a repeat must not spend the caps again.
+    globs: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Vec<std::path::PathBuf>>>,
     home: &'r [u8],
 }
 
@@ -1673,9 +1692,15 @@ impl dev::GlobExpand for P2Expand<'_> {
                 i += 1;
             }
         }
-        let Ok(mut caps) = self.caps.try_borrow_mut() else {
-            return vec![];
-        };
+        let globbed = word.has_unquoted_glob();
+        if globbed && let Some(found) = self.globs.borrow().get(raw) {
+            let bytes: usize = found.iter().map(|p| p.as_os_str().len() + 32).sum();
+            if m.charge(found.len() as u64 + 1).is_err() || m.charge_alloc(bytes).is_err() {
+                return vec![];
+            }
+            return found.clone();
+        }
+        let mut caps = self.caps.borrow_mut();
         let Ok(exp) = crate::policy::v4::paths::expand_shell_glob(
             &word,
             b"/",
@@ -1692,7 +1717,6 @@ impl dev::GlobExpand for P2Expand<'_> {
         // fallback (no match: `spelled` unset) is dropped; a real match, or
         // a literal word's own path, stays whatever bytes its canonical
         // path holds (`$HOME/store[1]`)
-        let globbed = word.has_unquoted_glob();
         let mut out = vec![];
         for t in exp.exact_matches {
             if globbed && t.spelled.is_none() {
@@ -1707,6 +1731,12 @@ impl dev::GlobExpand for P2Expand<'_> {
             out.push(std::path::PathBuf::from(&*String::from_utf8_lossy(
                 &canonical,
             )));
+        }
+        if globbed {
+            let bytes: usize = out.iter().map(|p| p.as_os_str().len() + 32).sum();
+            if m.charge_alloc(bytes + raw.len() + 64).is_ok() {
+                self.globs.borrow_mut().insert(raw.to_vec(), out.clone());
+            }
         }
         out
     }
@@ -2186,10 +2216,9 @@ fn resolve_kv_hard_deny_aliases<'a>(
             unfinished = Some((u.index, argv_index, e.reason));
             break;
         }
-        // The pass's filesystem caps are small, and the line's own words
-        // spend them: the same padding, so not the Unread of a walk's cap.
-        if spec_caps.word_work_spent() {
-            unfinished = Some((u.index, argv_index, ExhaustReason::ComputeBudget));
+        // the line's own words spent the pass's filesystem caps
+        if spec_caps.padded() {
+            unfinished = Some((u.index, argv_index, ExhaustReason::FilesystemCaps));
             break;
         }
     }
@@ -3143,7 +3172,14 @@ fn evaluate_paths(
         budget,
         &mut outcome.parts,
     );
-    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, clear, budget);
+    let verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        clear,
+        fs_caps,
+        budget,
+    );
     let remember = if verdict == PolicyVerdict::Ask {
         let rule_ctx = RuleEvalContext {
             check: input.check,
@@ -3363,7 +3399,14 @@ fn evaluate_fetch(
     }
 
     let clear = clear_parts(input, false);
-    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, clear, budget);
+    let verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        clear,
+        fs_caps,
+        budget,
+    );
     CallEvaluation {
         verdict,
         outcome: std::mem::take(outcome),
@@ -3540,14 +3583,13 @@ const MCP_PATH_MAX: usize = 4096;
 /// Most distinct values tier 1 (path-shaped values outside `883f5da`'s
 /// set) resolves. Each costs about one `lstat` per level of the folder up
 /// to its first missing component; past the cap the call has an Unread part,
-/// so it asks (D-226), except under FullAccess (D-P003), except under
-/// FullAccess (D-P003).
+/// so it asks (D-226), except under FullAccess (D-P003).
 const MCP_SHAPED_MAX: usize = 512;
 /// Most distinct bare names (tier 2) an MCP call's input has resolved at
 /// the session's folder (M1-60 round 3, finding 1). Each costs about one
 /// `lstat` per level of the folder; at this cap even a folder 20 levels
 /// deep spends well under `FS_MAX_STATS` (16,384). Past it the call has an
-/// Unread part, so it asks (D-226).
+/// Unread part, so it asks (D-226), except under FullAccess (D-P003).
 const MCP_BARE_NAMES_MAX: usize = 512;
 
 /// How an MCP input string is resolved as a path, if at all (D-226; M1-60
@@ -4467,7 +4509,8 @@ fn evaluate_mcp(
             &mut targets,
         );
         if derived.over_cap || shaped_over_cap || over_cap {
-            // more values than Atrium reads: the call asks (D-225)
+            // more values than Atrium reads: the call asks (D-225), except
+            // under FullAccess (D-P003)
             outcome.parts.push(PartResult {
                 part: PartId::WholeCall,
                 outcome: PartOutcome::Unread(UnreadReason::WalkCapReached(FsCap::Stats)),
@@ -4494,7 +4537,14 @@ fn evaluate_mcp(
     }
 
     let clear = clear_parts(input, false);
-    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, clear, budget);
+    let verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        clear,
+        fs_caps,
+        budget,
+    );
     CallEvaluation {
         verdict,
         outcome: std::mem::take(outcome),

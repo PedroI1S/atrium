@@ -25,7 +25,8 @@ use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
 use atrium_protocol::thread::ThreadId;
 use common_adversarial::{
-    MemRules, MemStore, Tmp, block_on, cmd_check, full_access_column, prefix, rule,
+    MemRules, MemStore, Tmp, any_allow, block_on, cmd_check, full_access_column, paths_check,
+    prefix, rule,
 };
 
 /// The verdict a case wants, read off the gate's decision.
@@ -1836,6 +1837,128 @@ fn r5_1_git_list_cmds_takes_no_next_word() {
             line,
             Want::Hard("force-push-protected"),
         );
+    }
+    w.finish();
+}
+
+/// Round 3, finding 1: the paths a line names can't use up the call's own
+/// filesystem caps to get a link to a key past FullAccess unread: the call is
+/// Exhausted, whichever cap they spend (rev 4 §2).
+#[test]
+fn m2s1_06_padding_a_line_with_paths_never_allows() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let settings = [home(), home_any(), full_access()];
+    // link reads: chains of 36 links, and a loop
+    for i in 0..36 {
+        w.link(format!("l{}", i + 1), &format!("l{i}"));
+    }
+    w.file("l36", "x");
+    w.link("loop", "loop");
+    // stats: a path seven folders deep
+    w.file("a/b/c/d/e/f/g", "x");
+    let globs: String = (0..1_025).map(|i| format!(" ./*z{i}")).collect();
+    for line in [
+        format!("cat{} sub/klink", " l0".repeat(29)),
+        format!("cat{} sub/klink", " loop".repeat(26)),
+        format!("cat{} sub/klink", " a/b/c/d/e/f/g".repeat(2_500)),
+        // canonicalizations: twice for each `key=value`
+        format!("dd{} if=sub/klink", " if=a".repeat(2_050)),
+        // directory opens: one for each glob
+        format!("cat{globs} sub/k*"),
+    ] {
+        for s in &settings {
+            let proj = w.proj.clone();
+            let d = block_on(w.gate(&proj, s).check(&cmd_check(&line)));
+            if !matches(&d, Want::Exhausted) && !matches(&d, Want::Hard("credential-read")) {
+                let (start, _) = line.split_at(24);
+                w.report
+                    .push(format!("{start:?}… [{}]: got {}", s.label, shown(&d)));
+            }
+        }
+    }
+    // the same for a file tool's paths
+    let mut paths = vec!["l0"; 29];
+    paths.push("sub/klink");
+    let read = paths_check(ToolKind::Read, "Read", &paths, false, None);
+    let mut any = home_any();
+    any.rules = vec![any_allow(ToolKind::Read)];
+    for s in [&home(), &any, &full_access()] {
+        let proj = w.proj.clone();
+        let d = block_on(w.gate(&proj, s).check(&read));
+        if !matches(&d, Want::Exhausted) && !matches(&d, Want::Hard("credential-read")) {
+            w.report
+                .push(format!("Read [{}]: got {}", s.label, shown(&d)));
+        }
+    }
+    w.finish();
+}
+
+/// Round 3, finding 1: a tree too big to walk doesn't use up what the rest
+/// of the call needs: a key named after it, by its link or by a glob, is
+/// still found. The walk alone stays Unread, so FullAccess runs it.
+#[test]
+fn m2s1_06_a_big_tree_does_not_hide_a_key_named_after_it() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    for i in 0..1_100 {
+        w.file(&format!("big/d{i}/f"), "x");
+    }
+    let settings = [home(), home_any(), full_access()];
+    for line in [
+        "rg -L foo big; cat sub/klink",
+        "rg -L foo big; cat sub/k*",
+        "rg -L foo big sub/klink",
+    ] {
+        w.cmd(&settings, line, Want::Hard("credential-read"));
+    }
+    w.cmd(
+        &[home_any(), full_access()],
+        "rg -L foo big",
+        Want::AskOrHard,
+    );
+    w.finish();
+}
+
+/// Round 3, finding 1: one glob over a big folder is the folder's size, not
+/// padding: past the caps it is Unread, which FullAccess runs, and what is
+/// named beside it is still read. A glob left short by the ones before it is
+/// Exhausted.
+#[test]
+fn m2s1_06_a_glob_over_a_big_folder_is_not_padding() {
+    let mut w = World::new();
+    w.file("small/a.txt", "x");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    for i in 0..300 {
+        w.file(&format!("mid/f{i}"), "x");
+    }
+    for i in 0..4_200 {
+        w.file(&format!("big/f{i}"), "x");
+    }
+    // chains of 36 links: one takes 666 of the 1,024 link reads
+    for i in 0..36 {
+        for at in ["one/a", "two/a", "two/b"] {
+            let name = at.rsplit('/').next().unwrap();
+            w.link(format!("{name}{}", i + 1), &format!("{at}{i}"));
+        }
+    }
+    for at in ["one/a36", "two/a36", "two/b36"] {
+        w.file(at, "x");
+    }
+    let settings = [home_any(), full_access()];
+    for (line, want) in [
+        ("cat mid/* small/*", Want::Allow),
+        ("cat one/*", Want::Allow),
+        ("cat big/*", Want::AskOrHard),
+        ("cat big/* small/*", Want::AskOrHard),
+        ("cat two/*", Want::AskOrHard),
+        ("cat two/* small/a.txt", Want::AskOrHard),
+        ("cat big/* sub/k*", Want::Hard("credential-read")),
+        ("cat two/* sub/klink", Want::Hard("credential-read")),
+        ("cat one/* one/a* sub/k*", Want::Exhausted),
+        ("cat two/* sub/k*", Want::Exhausted),
+    ] {
+        w.cmd(&settings, line, want);
     }
     w.finish();
 }

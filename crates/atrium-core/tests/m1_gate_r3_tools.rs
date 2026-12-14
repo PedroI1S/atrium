@@ -1097,3 +1097,50 @@ fn r2_f5_options_selecting_configured_commands_never_allow() {
     }
     w.finish();
 }
+
+/// M2S1-06 round 3, finding 2: git's own options before the subcommand name
+/// no folder to search, so the cwd is still the tree read: at home and
+/// `~/.config` it asks in every setting (D-P007), and above Atrium's data it
+/// is HardDeny (S8).
+#[test]
+fn m2s1_06_git_options_before_grep_do_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    std::fs::create_dir_all(home_dir.join(".local/share/atrium")).unwrap();
+    for options in [
+        "-P",
+        "--no-pager",
+        "--no-advice",
+        "--no-optional-locks",
+        "--namespace x",
+        "--namespace=x",
+        "-P --no-advice",
+    ] {
+        let line = format!("git {options} grep --no-index PRIVATE");
+        for cwd in [home_dir.clone(), home_dir.join(".config")] {
+            w.at(&cwd, &all_settings(&["git"]), &line, Want::AskWholeHome);
+        }
+        w.at(
+            &home_dir.join(".local"),
+            &all_settings(&["git"]),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+        // an ordinary folder is read in full
+        w.cmd(&[home_any(), full_access()], &line, Want::Allow);
+    }
+    // a folder given is the one read
+    w.at(
+        &home_dir,
+        &[home_any(), full_access()],
+        "git -P grep --no-index PRIVATE proj/sub",
+        Want::Allow,
+    );
+    // a value of git's own options is still checked
+    w.cmd(
+        &all_settings(&["git"]),
+        "git -c core.excludesFile=~/.ssh/id_rsa grep --no-index x sub",
+        Want::HardAny,
+    );
+    w.finish();
+}

@@ -9,9 +9,9 @@ use globset::{GlobBuilder, GlobMatcher};
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ComputeBudget, DirEntry, Exhausted, FileIdentity, FileType, FilterDialect, FsCap,
-    FsCaps, FsIoError, Hit, HitMatch, HitSource, LinkPolicy, PartId, PartOutcome, PartResult,
-    ProtectedSet, RecursiveRootResult, ResolveError, SearchFilter, Target, TargetOrigin,
-    TargetResolution, UnreadReason,
+    FsCaps, FsIoError, FsWork, Hit, HitMatch, HitSource, LinkPolicy, PartId, PartOutcome,
+    PartResult, ProtectedSet, RecursiveRootResult, ResolveError, SearchFilter, Target,
+    TargetOrigin, TargetResolution, UnreadReason,
 };
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::resolve::{join_bytes, resolve_literal_impl};
@@ -1374,6 +1374,47 @@ pub(crate) fn check_filter_on_root(
     aliases: &mut RootAliases,
     targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
+    caps.during(FsWork::Walks, |caps| {
+        check_filter_on_root_inner(
+            root_canon,
+            folded_root,
+            written_root,
+            probe_spellings,
+            filter,
+            recursive,
+            filter_part,
+            protected,
+            shared,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+            multiply_linked_file,
+            aliases,
+            targets,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_filter_on_root_inner(
+    root_canon: &[u8],
+    folded_root: &[u8],
+    written_root: Option<&[u8]>,
+    probe_spellings: &[(Vec<u8>, Vec<u8>)],
+    filter: &SearchFilter,
+    recursive: bool,
+    filter_part: &PartId,
+    protected: &ProtectedSet,
+    shared: &SharedSensitive,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
+    aliases: &mut RootAliases,
+    targets: &mut Vec<Target>,
+) -> Result<(), Exhausted> {
     let compiled = match compile_filter(filter, budget)? {
         Ok(c) => c,
         Err(reason) => {
@@ -1866,6 +1907,39 @@ fn walk_followed_links(
     aliases: &mut RootAliases,
     targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
+    caps.during(FsWork::Walks, |caps| {
+        walk_followed_links_inner(
+            root_canon,
+            part,
+            has_filter,
+            protected,
+            shared,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+            multiply_linked_file,
+            aliases,
+            targets,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_followed_links_inner(
+    root_canon: &[u8],
+    part: &PartId,
+    has_filter: bool,
+    protected: &ProtectedSet,
+    shared: &SharedSensitive,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
+    aliases: &mut RootAliases,
+    targets: &mut Vec<Target>,
+) -> Result<(), Exhausted> {
     budget.charge_alloc(root_canon.len().saturating_mul(2))?;
     let mut visited_paths: HashSet<Vec<u8>> = HashSet::new();
     let mut visited_ids: HashSet<FileIdentity> = HashSet::new();
@@ -2297,6 +2371,37 @@ fn emit_followed_link_records(
 
 #[allow(clippy::too_many_arguments)]
 fn walk_hard_links(
+    root_canon: &[u8],
+    part: &PartId,
+    has_filter: bool,
+    exempt_root: bool,
+    access: AccessMode,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
+) -> Result<(), Exhausted> {
+    caps.during(FsWork::Walks, |caps| {
+        walk_hard_links_inner(
+            root_canon,
+            part,
+            has_filter,
+            exempt_root,
+            access,
+            protected,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+            multiply_linked_file,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_hard_links_inner(
     root_canon: &[u8],
     part: &PartId,
     has_filter: bool,
