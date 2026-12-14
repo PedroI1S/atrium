@@ -115,7 +115,6 @@ Non-blocking; it needs the driver's approval because it adds a method to the fro
 
 **Change proposed:** `Store::launch(&ThreadId) -> StoreResult<Option<NewThread>>` (the row as it was created, with the current title), implemented in `SqliteStore`'s reader. Affects `crates/atrium-core/src/lib.rs`, `store/`, and one function in the daemon.
 
-
 ## CR-09 — M1-05-daemon (orchestrator, from the Codex review) — 2026-11-11
 
 **Decided (D-082, Pedro): approved.** `Recovered { cleanup: Unverified }` moves `Ended` and `Interrupted { Verified }` to `Interrupted { cleanup: Unverified }`.
@@ -394,3 +393,16 @@ S14 requires a test that builds "the largest legal instance of every new respons
 - **Options:** accept it as a documented limit (proposed), or never answer `Verified` on macOS while any process exists that can't be proven never to have been in the session. The second would make closes `Unverified` as soon as someone has started a `tmux` server or another daemon from a terminal.
 
 **Affected:** the macOS parts of `crates/atrium-host/src/pty.rs` (A and B each change a few lines), contract S10/S13 and the stated minimum macOS version.
+
+## CR-36 — orchestrator, from M2S1-02's review — 2026-12-13 — git: the push's target, hooks' environment, and the worktree's folder
+
+(CR-35 is kept for M2S1-04.) **Accepted by the orchestrator under D-226 (D-252).** The Claude review of M2S1-02 (round 1) found five places where the contract can't be followed as written, or where following it breaks one of its own promises:
+1. **S4:** `git push -- <url>` first looks for a remote *named* `<url>`. The fixed-point rule misses that, so a push could land in a repository the preview didn't show (reproduced).
+2. **S4 and S13** disagree about a push whose `confirm` fails. The remote may have changed, so it is `Unknown`.
+3. **S5 and S9:** `GIT_LITERAL_PATHSPECS=1` on `git commit` also reaches the user's hooks and changes what their git commands match. The other variables Atrium sets do the same on push, merge and `worktree add`.
+4. **S9** says nothing about repository variables inherited by the daemon: with `GIT_DIR` set, every command acts on another repository (reproduced).
+5. **S7:** `add_worktree` created the folder itself, so the daemon couldn't store its `LeafId` before git ran, and recovery after a crash could never claim it.
+
+**Change:** S4, S5, S7, S9, S13 and requirement 2 of M2S1-02 say so; two new functions, `create_leaf` and `remove_empty_leaf`, in `atrium-git`. `WorktreeEntry.branch` is `None` for a name that isn't UTF-8.
+
+**Affected:** contract §3.5, §4 and §8; `atrium-git` (M2S1-02); the daemon's worktree creation and recovery (M2S1-07a), which calls the two functions.
