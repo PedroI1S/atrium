@@ -7,17 +7,15 @@ How Atrium is built by a team of agents. The full rules are in [PLAN.md §8](../
 | `briefs/<id>.md` | Orchestrator | One task: goal, owned paths, contract, Definition of Done |
 | `handoffs/<id>.md` | Worker | Done / not done / gotchas / follow-ups, written at the end of a task |
 | `reviews/<id>.md` | Reviewer (different provider) | Line comments and findings |
-| `decisions.md` | Orchestrator only | Decision log (ADR style) |
-| `change-requests.md` | Workers (append) | Requests to change a frozen contract |
+| `WORKFLOW.md` | Both people | **How two people work in parallel**: issues, pull requests, who approves what |
+| `drivers/<Name>.md` | That person | Workspace config: machine limits and settings |
+| `decisions/` | Orchestrators | Decision log, one file per decision (from D-P001 and D-R001) |
 | `routing.md` | Orchestrator | Scoreboard per model × task type |
-| `status.md` | Orchestrator | Live board of all tasks |
-| `DRIVER.md` | `scripts/handoff` | The baton: who is driving right now (8.9) |
-| `HANDOFF.md` | — | Two-person handoff protocol and end-of-shift checklist |
-| `sessions/<date>-<n>.md` | Orchestrator | Log of each orchestrator session: dispatched, decided, escalated, open. Read first by a fresh session. |
+| `decisions.md`, `change-requests.md`, `status.md`, `sessions/` | — | History up to 2026-12-14; no new entries (`WORKFLOW.md`) |
 
 ## The task gate (D-120)
 
-A task merges only when its last cross-provider review is "approve" with **no open findings** (PLAN §8.4). Every finding, including minors, nits and "same as `dev`" gaps in the task's area, is fixed in the same task through rework rounds. No follow-up tasks and no known limits, unless the driver records an exception in `decisions.md`.
+A task merges only when its last cross-provider review is "approve" with **no open findings** (PLAN §8.4). Every finding, including minors, nits and "same as `dev`" gaps in the task's area, is fixed in the same task through rework rounds. No follow-up tasks and no known limits, unless the task's owner records an exception in `decisions/`.
 
 **Reviewers:** report every finding you see; don't mark anything "acceptable as a known limit" or "for a later task". The verdict is "approve" only when nothing is left to fix.
 
@@ -26,7 +24,7 @@ A task merges only when its last cross-provider review is "approve" with **no op
 ## Rules for workers
 
 1. Work **only** in your worktree and **only** in the paths your brief lists as owned.
-2. Never change a contract (types, traits, schemas marked as contract). Append a request to `change-requests.md` instead and stop.
+2. Never change a contract (types, traits, schemas marked as contract). Write the request in your handoff note instead and stop; your orchestrator opens the issue.
 3. Never commit to `main`, merge, or push. Commit only on your own branch.
 4. **Write code and tests; don't run test suites (D-123).** You may run `cargo fmt` and `cargo check` on your own crate. A separate verification task runs the Definition of Done for your branch and adds the results to your handoff. If your brief asks you to run tests or benches, leave them to that task and list in your handoff the exact commands it should run.
 5. Always write `handoffs/<id>.md`, even if you failed. Say what blocked you.

@@ -10,7 +10,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 
   Behaviour inside one task's paths is no longer described in prose. It is a numbered acceptance requirement in that task (§8). Conveniences that the move-in doesn't need were cut further.
 - Appendix A maps the round 6 finding to its resolution (earlier maps: drafts 3–6, `b114e02`, `4479cb2`, `3e8bc23`, `1d267d2`).
-- **Freeze conditions (§8), met:** Astra approved draft 8 and the contract code. The items marked **[D-013]** (S1, S2, S16) were adopted by rodrigo (D-245); Pedro has not confirmed them yet. S16's macOS demonstration gates M2S1-18, not the freeze. After the freeze, changes go through `change-requests.md`.
+- **Freeze conditions (§8), met:** Astra approved draft 8 and the contract code. The items marked **[D-013]** (S1, S2, S16) were adopted by rodrigo (D-245) and confirmed by Pedro (D-P002). S16's macOS demonstration gates M2S1-18, not the freeze. After the freeze, changes go through `change-requests.md`.
 
 **Builds on:** D-011, D-012/D-044, D-045, D-046, D-120, D-123/D-211, D-195, D-200/D-202, D-218 to D-220, rev 4 (`m1-policy-rev4.md`) and M1's process supervision (`atrium_host::supervise`, `m1.md` §10). **(proposal)** marks a choice PLAN doesn't make.
 
@@ -936,13 +936,13 @@ Development runs keep the default paths; the stable socket, lock, identity, data
    - workers' worktrees appear as discovered worktrees, with `dev` as their base (S18);
    - the task's Definition of Done runs from Checks;
    - Changes reviews it;
-   - it merges into `dev` and `dev` is pushed;
+   - it reaches `dev` through a pull request (`docs/agents/WORKFLOW.md`);
    - inbox and `⌘J` are used throughout.
 
    Record it in `docs/demos/M2S1-move-in.md`, and friction in `docs/agents/move-in-friction.md`.
 5. After sign-off, `main` moves and the stable install is redone from `main`.
 
-Claude Code on its own, `scripts/handoff`, `scripts/agent-run` and the `agy` hook stay unchanged.
+Claude Code on its own, `scripts/agent-run` and the `agy` hook stay unchanged.
 
 ## 7. Open questions (for the driver)
 
@@ -950,7 +950,7 @@ Claude Code on its own, `scripts/handoff`, `scripts/agent-run` and the `agy` hoo
 2. **S2, trust and opt-in automatic checks [D-013, Pedro].** Recommendation: adopt.
 3. **S16, daemon identity [D-013, Pedro].** Recommendation: keep it in stage 1, as Astra asked, pinned to the connection as M1's peer check is. Replacement uses no pid signal on macOS, so no residual signal race is left to accept. The alternative is to defer it to M8, which would need an explicit security exception: until then a stray process on the socket could fabricate UI state and previews.
 
-**All three were adopted by rodrigo on 2026-12-13 (D-245).** Pedro has not confirmed them yet.
+**All three were adopted by rodrigo on 2026-12-13 (D-245) and confirmed by Pedro on 2026-12-14 (D-P002).**
 
 Settled in the text (proposals):
 - one root per thread;
@@ -1135,7 +1135,7 @@ It doesn't wait for 10 or 15: the stage gate checks that the Security page and `
 1. **Before dispatch:**
    - Astra approves this contract;
    - rodrigo approves;
-   - S1, S2 and S16 are decided (rodrigo, D-245; Pedro's confirmation is open);
+   - S1, S2 and S16 are decided (rodrigo, D-245; Pedro, D-P002);
    - **S16's macOS mechanism is demonstrated on macOS (Pedro) before M2S1-18 starts:** a spike runs steps 1–6 against a sibling daemon, a replaced binary and a pid-reuse case. If a step isn't available as written, S16 is amended (with Astra's review) before M2S1-18 starts;
    - Astra reviews the generated contract code (`lib.rs` files, the schema, the protocol, `peer.rs`/`supervise.rs` declarations, the §3.7 fixtures) before the freeze is declared.
 2. **Each task:** the D-120 task gate.
