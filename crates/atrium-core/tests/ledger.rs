@@ -12,8 +12,8 @@ use atrium_core::{
 use atrium_protocol::agent::{ApprovalDecision, Provider, ToolKind, UnreadNotice};
 use atrium_protocol::limits::MAX_PENDING_REQUESTS;
 use atrium_protocol::policy::{
-    PolicyContext, Preset, RememberScope, Rule, RuleDecision, RuleId, RuleMatcher, RuleOrigin,
-    RuleScope, ToolSubject,
+    PolicyContext, Preset, Rule, RuleDecision, RuleId, RuleMatcher, RuleOrigin, RuleScope,
+    ToolSubject,
 };
 use atrium_protocol::thread::ThreadId;
 use serde_json::json;
@@ -309,7 +309,7 @@ async fn resolve_after_turn_end_is_expired_and_never_redeemable() {
         Err(LedgerError::Expired)
     );
     assert_eq!(
-        l.resolve(&k, &ApprovalDecision::Allow, Some(RememberScope::Global))
+        l.resolve(&k, &ApprovalDecision::Allow, Some(RuleScope::Global))
             .await,
         Err(LedgerError::Expired)
     );
@@ -453,7 +453,7 @@ async fn deny_or_cancel_never_creates_a_grant() {
         &ApprovalDecision::Deny {
             message: Some("no".into()),
         },
-        Some(RememberScope::Global),
+        Some(RuleScope::Global),
     )
     .await
     .unwrap();
@@ -529,7 +529,7 @@ async fn remember_creates_rule_atomically_and_never_revives_an_expired_request()
     assert!(t.rememberable);
     let k = key(&t);
     let id = l
-        .resolve(&k, &ApprovalDecision::Allow, Some(RememberScope::Home))
+        .resolve(&k, &ApprovalDecision::Allow, Some(RuleScope::Home))
         .await
         .unwrap()
         .expect("a rule");
@@ -554,12 +554,14 @@ async fn remember_creates_rule_atomically_and_never_revives_an_expired_request()
     // scopes
     for (scope, want) in [
         (
-            RememberScope::Thread,
+            RuleScope::Thread {
+                thread_id: thread(),
+            },
             RuleScope::Thread {
                 thread_id: thread(),
             },
         ),
-        (RememberScope::Global, RuleScope::Global),
+        (RuleScope::Global, RuleScope::Global),
     ] {
         let t = l.open_approval(&thread(), 1, b.clone()).await.unwrap();
         l.resolve(&key(&t), &ApprovalDecision::Allow, Some(scope))
@@ -575,12 +577,8 @@ async fn remember_creates_rule_atomically_and_never_revives_an_expired_request()
         .unwrap();
     assert!(!t.rememberable);
     assert_eq!(
-        l.resolve(
-            &key(&t),
-            &ApprovalDecision::Allow,
-            Some(RememberScope::Global)
-        )
-        .await,
+        l.resolve(&key(&t), &ApprovalDecision::Allow, Some(RuleScope::Global))
+            .await,
         Ok(None)
     );
     assert_eq!(store.status(&key(&t)).as_deref(), Some("approved"));
@@ -589,12 +587,8 @@ async fn remember_creates_rule_atomically_and_never_revives_an_expired_request()
     let t = l.open_approval(&thread(), 1, b).await.unwrap();
     l.expire_turn(&thread(), 1, 1).await;
     assert_eq!(
-        l.resolve(
-            &key(&t),
-            &ApprovalDecision::Allow,
-            Some(RememberScope::Global)
-        )
-        .await,
+        l.resolve(&key(&t), &ApprovalDecision::Allow, Some(RuleScope::Global))
+            .await,
         Err(LedgerError::Expired)
     );
     assert_eq!(store.status(&key(&t)).as_deref(), Some("expired"));
@@ -782,7 +776,9 @@ async fn own_remember_rule_does_not_block_redeem() {
         .resolve(
             &key(&ticket),
             &ApprovalDecision::Allow,
-            Some(RememberScope::Thread),
+            Some(RuleScope::Thread {
+                thread_id: thread(),
+            }),
         )
         .await
         .unwrap();
@@ -810,21 +806,21 @@ async fn approve_with_rule_creates_no_rule_when_not_pending() {
     let t = l.open_approval(&thread(), 1, b).await.unwrap();
     let k = key(&t);
     assert!(
-        l.resolve(&k, &ApprovalDecision::Allow, Some(RememberScope::Global))
+        l.resolve(&k, &ApprovalDecision::Allow, Some(RuleScope::Global))
             .await
             .unwrap()
             .is_some()
     );
     // a second "always" from another window: rejected, no second rule
     assert_eq!(
-        l.resolve(&k, &ApprovalDecision::Allow, Some(RememberScope::Global))
+        l.resolve(&k, &ApprovalDecision::Allow, Some(RuleScope::Global))
             .await,
         Err(LedgerError::AlreadyResolved)
     );
     // after a withdrawal, an old window's "always" creates nothing
     l.withdraw(&k).await.unwrap();
     assert_eq!(
-        l.resolve(&k, &ApprovalDecision::Allow, Some(RememberScope::Global))
+        l.resolve(&k, &ApprovalDecision::Allow, Some(RuleScope::Global))
             .await,
         Err(LedgerError::Expired)
     );
@@ -847,7 +843,7 @@ async fn concurrent_resolve_and_redeem_have_exactly_one_winner() {
         for _ in 0..2 {
             let (l, k) = (l.clone(), k.clone());
             resolves.push(tokio::spawn(async move {
-                l.resolve(&k, &ApprovalDecision::Allow, Some(RememberScope::Global))
+                l.resolve(&k, &ApprovalDecision::Allow, Some(RuleScope::Global))
                     .await
             }));
         }
@@ -907,7 +903,7 @@ async fn resolving_a_question_as_an_approval_is_refused_and_it_stays_answerable(
         l.resolve(
             &q,
             &ApprovalDecision::Deny { message: None },
-            Some(RememberScope::Global)
+            Some(RuleScope::Global)
         )
         .await,
         Err(LedgerError::Unknown)
@@ -953,7 +949,7 @@ async fn remembered_command_is_exact_not_a_prefix() {
     l.resolve(
         &key(&ticket),
         &ApprovalDecision::Allow,
-        Some(RememberScope::Global),
+        Some(RuleScope::Global),
     )
     .await
     .unwrap();
@@ -1007,7 +1003,7 @@ async fn unread_and_exhausted_approvals_carry_notice_and_never_remember() {
         assert_eq!(stored_binding.unread, Some(notice));
 
         let created_rule = l
-            .resolve(&k, &ApprovalDecision::Allow, Some(RememberScope::Home))
+            .resolve(&k, &ApprovalDecision::Allow, Some(RuleScope::Home))
             .await
             .unwrap();
         assert_eq!(created_rule, None);

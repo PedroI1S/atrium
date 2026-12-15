@@ -533,7 +533,7 @@ impl SessionGate {
 
     /// The prefixes are incomplete (the unit folders could not be discovered,
     /// as opposed to there being none): every non-Read target is a
-    /// non-rememberable Ask.
+    /// non-rememberable Ask, except under FullAccess, which runs it (D-P005).
     #[must_use]
     pub fn with_protected_prefixes_incomplete(mut self, incomplete: bool) -> Self {
         self.protected_prefixes_incomplete = incomplete;

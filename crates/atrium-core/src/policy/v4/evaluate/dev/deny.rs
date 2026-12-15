@@ -2568,6 +2568,10 @@ const GREP_BOOL_L: &[&str] = &[
     "recursive",
     "dereference-recursive",
     "no-group-separator",
+    // `--color[=WHEN]`: a bare one takes no next word (M2S1-06 round 7,
+    // finding 2; `dev` listed it with the value options)
+    "color",
+    "colour",
 ];
 const GREP_VAL_L: &[&str] = &[
     "regexp",
@@ -2581,8 +2585,6 @@ const GREP_VAL_L: &[&str] = &[
     "exclude",
     "exclude-dir",
     "label",
-    "color",
-    "colour",
     "binary-files",
     "group-separator",
 ];

@@ -550,3 +550,45 @@ impl RulesSource for MemRules {
         })
     }
 }
+
+/// D-P003 (rev 4 §2): under FullAccess a call with an Unread part runs, where
+/// D-223 and D-225 asked in every setting. The suites written before it give
+/// one wanted verdict for every setting; this reads their FullAccess column.
+///
+/// `full` is the call's verdict under FullAccess and `any` its verdict in Home
+/// under an unscoped Any rule. Where `any` is an Unread Ask, `full` must be
+/// Allow, and the row's wanted verdict is then held against `any`. Everywhere
+/// else, and for a row whose wanted verdict is a floor that holds under
+/// FullAccess too (`floor`: a directory change, D-218 and D-219, a
+/// whole-tree read of home, D-P007, or a
+/// multiply-linked file, rev 4 §1 step 4), `full` itself is judged.
+pub fn full_access_column(
+    full: atrium_agents::GateDecision,
+    any: atrium_agents::GateDecision,
+    floor: bool,
+) -> Result<atrium_agents::GateDecision, String> {
+    use atrium_agents::GateDecision;
+    let unread = matches!(&any, GateDecision::Ask { ticket }
+        if ticket.unread == Some(atrium_protocol::agent::UnreadNotice::Unread)
+            && !ticket.rememberable);
+    if floor || !unread {
+        return Ok(full);
+    }
+    match full {
+        GateDecision::Allow => Ok(any),
+        d => Err(format!(
+            "wanted Allow for an Unread part (D-P003), got {d:?}"
+        )),
+    }
+}
+
+/// The Home + Any column's rule for [`full_access_column`].
+pub fn any_allow(kind: ToolKind) -> Rule {
+    rule(
+        RuleScope::Global,
+        kind,
+        RuleMatcher::Any,
+        RuleDecision::Allow,
+        "any",
+    )
+}

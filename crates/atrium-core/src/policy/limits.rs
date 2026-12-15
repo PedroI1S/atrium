@@ -73,7 +73,10 @@ pub(crate) const HARD_LINK_WALK_SKIP_DIRS: &[&str] = &["node_modules", ".git"];
 
 // ---------------------------------------------------------------------------
 // Per-check filesystem operation caps (§2, §8) — charged before each syscall;
-// running out returns `CapReached`, which callers turn into Unread.
+// running out returns `CapReached`, which callers turn into Unread. The paths
+// a call names, its globs and its tree walks each have a set of these
+// (`model::FsWork`), and so has the best-effort pass; a set the call's own
+// words spend is Exhausted besides (`FsCaps::padded`).
 // ---------------------------------------------------------------------------
 
 /// Total directory entries read across all walks in a single check (4×
