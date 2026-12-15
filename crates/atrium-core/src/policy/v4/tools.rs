@@ -430,6 +430,7 @@ pub(crate) fn classify_unit(
             cd_target_operand: None,
             git_selects_by_name: false,
             cwd_read_too: false,
+            searches_cwd: false,
             unread: Vec::new(),
         });
     }
@@ -473,6 +474,7 @@ pub(crate) fn classify_unit(
         cd_target_operand: None,
         git_selects_by_name: false,
         cwd_read_too: false,
+        searches_cwd: false,
         unread: Vec::new(),
     };
 
@@ -1170,6 +1172,7 @@ fn classify_search(
     // rg and grep -r read the cwd when no tree is named; with a word Atrium
     // couldn't place, a tree it took for named may not be one.
     effects.cwd_read_too = recursive && (saw_unknown_flag || late_flag);
+    effects.searches_cwd = recursive;
     effects.links = links;
 
     if let Some(home) = row.home_readonly {

@@ -95,6 +95,51 @@ pub(crate) fn check_tree_root_impl(
     budget: &mut ComputeBudget,
     aliases: &mut RootAliases,
 ) -> Result<RecursiveRootResult, Exhausted> {
+    check_tree_root_steps(
+        root,
+        links,
+        filters,
+        tree_reader,
+        protected,
+        resolver,
+        caps,
+        budget,
+        aliases,
+        false,
+    )
+}
+
+/// Whether a root is protected itself or holds a protected path (S8), with
+/// no walk of its tree: the cwd of a search that names a tree (D-P010).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_root_holds_protected(
+    root: &Target,
+    links: LinkPolicy,
+    filters: &[SearchFilter],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    aliases: &mut RootAliases,
+) -> Result<RecursiveRootResult, Exhausted> {
+    check_tree_root_steps(
+        root, links, filters, None, protected, resolver, caps, budget, aliases, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_tree_root_steps(
+    root: &Target,
+    links: LinkPolicy,
+    filters: &[SearchFilter],
+    tree_reader: Option<&str>,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    aliases: &mut RootAliases,
+    root_only: bool,
+) -> Result<RecursiveRootResult, Exhausted> {
     let root_part = origin_to_part(&root.origin);
     let mut result = RecursiveRootResult::default();
     // Room for the root-level records (root Unread, root check, final Clear),
@@ -196,6 +241,9 @@ pub(crate) fn check_tree_root_impl(
         if s8_hit {
             break;
         }
+    }
+    if root_only {
+        return Ok(result);
     }
 
     // 2a. A whole-tree reader's exempt root is doubt (Neon findings 1, 3).

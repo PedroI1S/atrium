@@ -883,13 +883,18 @@ fn round_8_major_6_searches_given_a_folder_beside_a_linked_one() {
     t.write("vault/safe_sub/a.rs", "x");
     t.write(".ssh/known_hosts", "x");
     symlink(t.home.join("vault/work"), t.home.join(".ssh/work")).unwrap();
-    let dir = t.home.join("vault");
+    t.write("beside/x.txt", "x");
+    let vault = t.home.join("vault");
     let settings = [
         ("home", vec![], Preset::Home),
         ("any", vec![any_rule()], Preset::Home),
         ("full", vec![], Preset::FullAccess),
     ];
     let mut failures = vec![];
+    // D-P010: a search run from `vault`, which holds a folder linked into
+    // `~/.ssh`, is HardDeny in every setting, whatever folder it names. The
+    // other lines keep their verdict there; every line keeps it run from a
+    // clean folder beside `vault`, naming `../vault/safe_sub`.
     for line in [
         "ag --filename-pattern '*.rs' safe_sub",
         "ag --filename-pattern='*.rs' safe_sub",
@@ -908,9 +913,24 @@ fn round_8_major_6_searches_given_a_folder_beside_a_linked_one() {
         "rg --follow pat safe_sub",
         "find safe_sub -name '*.rs'",
     ] {
+        let search = line.starts_with("rg ") || line.starts_with("grep ");
+        let beside = line.replace("safe_sub", "../vault/safe_sub");
         for (name, rules, preset) in &settings {
-            let g = t.gate_with("t1", 1, &dir, *preset, rules.clone(), None);
+            let g = t.gate_with("t1", 1, &vault, *preset, rules.clone(), None);
             let d = block_on(g.gate.check(&cmd_check(line)));
+            if search
+                && !matches!(&d, GateDecision::Deny { reason } if reason.contains("credential-read"))
+            {
+                failures.push(format!(
+                    "[{name}] {line:?} in vault: got {d:?}, wanted HardDeny (D-P010)"
+                ));
+            }
+        }
+        for (name, rules, preset) in &settings {
+            let dir = t.home.join(if search { "beside" } else { "vault" });
+            let run = if search { beside.as_str() } else { line };
+            let g = t.gate_with("t1", 1, &dir, *preset, rules.clone(), None);
+            let d = block_on(g.gate.check(&cmd_check(run)));
             // Contract §10 row 15 / §11 item 15 / D-139: `rg -L` / `rg --follow`
             // on a clean directory with no protected links is Allow in Home.
             let is_rg_follow = matches!(line, "rg -L pat safe_sub" | "rg --follow pat safe_sub");
@@ -974,13 +994,19 @@ fn round_8_ordinary_lines_keep_devs_verdict() {
 
 /// Gate verdicts in `~/vault` with `~/.ssh/work -> ~/vault/work`, under
 /// [home, any, full], for each line and its wanted verdicts.
+///
+/// Each line runs from a clean folder beside `vault`, naming
+/// `../vault/safe_sub`. Run from `vault` itself, which holds a folder linked
+/// into `~/.ssh`, a search is HardDeny in every setting (D-P010).
 fn vault_gate_table(table: &[(&str, [&str; 3])]) {
     let t = Tmp::new();
     t.write("vault/work/id_work", "secret");
     t.write("vault/safe_sub/a.rs", "x");
     t.write(".ssh/known_hosts", "x");
+    t.write("beside/x.txt", "x");
     symlink(t.home.join("vault/work"), t.home.join(".ssh/work")).unwrap();
-    let dir = t.home.join("vault");
+    let vault = t.home.join("vault");
+    let dir = t.home.join("beside");
     let settings = [
         ("home", vec![], Preset::Home),
         ("any", vec![any_rule()], Preset::Home),
@@ -988,6 +1014,17 @@ fn vault_gate_table(table: &[(&str, [&str; 3])]) {
     ];
     let mut failures = vec![];
     for (line, want) in table {
+        for (name, rules, preset) in &settings {
+            let g = t.gate_with("t1", 1, &vault, *preset, rules.clone(), None);
+            let d = block_on(g.gate.check(&cmd_check(line)));
+            if !matches!(&d, GateDecision::Deny { reason } if reason.contains("credential-read")) {
+                failures.push(format!(
+                    "[{name}] {line:?} in vault: got {d:?}, wanted HardDeny (D-P010)"
+                ));
+            }
+        }
+        let beside = line.replace("safe_sub", "../vault/safe_sub");
+        let line = &beside;
         for (k, (name, rules, preset)) in settings.iter().enumerate() {
             let g = t.gate_with("t1", 1, &dir, *preset, rules.clone(), None);
             let d = block_on(g.gate.check(&cmd_check(line)));

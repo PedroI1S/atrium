@@ -2936,6 +2936,7 @@ fn modeled_nested_shell_effects(unit: &CommandUnit, shell_name: &'static str) ->
         cd_target_operand: None,
         git_selects_by_name: false,
         cwd_read_too: false,
+        searches_cwd: false,
         unread: Vec::new(),
     }
 }

@@ -629,6 +629,7 @@ fn git_grep(
     // With a word git's table doesn't know, an operand taken for a tree may
     // be that option's value: `grep --no-index` still reads the cwd.
     effects.cwd_read_too = read.unknown.is_some();
+    effects.searches_cwd = true;
     effects.links = LinkPolicy {
         at_root: true,
         below_root: false,

@@ -1023,6 +1023,11 @@ pub(crate) struct ToolEffects {
     /// option, a flag after an operand) may still read the cwd, whatever it
     /// named: the cwd is checked as well (M2S1-06 round 6, finding 2).
     pub(crate) cwd_read_too: bool,
+    /// A search that reads the cwd when it names no tree (`rg`, `grep -r`,
+    /// `git grep`). When it names one, the cwd is still checked for hard
+    /// denies, so a word wrongly taken for a tree never hides a protected
+    /// cwd (M2S1-06, Pedro's decision D-P010).
+    pub(crate) searches_cwd: bool,
     /// Symlink-following behaviour at root and below root.
     pub(crate) links: LinkPolicy,
     /// Whether and how the unit runs code.

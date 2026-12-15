@@ -15,7 +15,8 @@ use crate::policy::v4::lex::fold_command_word;
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
 use crate::policy::v4::paths::recursive::{
-    check_filter_on_root, check_recursive_root_impl, check_tree_root_impl,
+    check_filter_on_root, check_recursive_root_impl, check_root_holds_protected,
+    check_tree_root_impl,
 };
 
 /// The tool a recursive unit names when it reads whole trees rather than
@@ -1027,10 +1028,16 @@ fn exec_unit_sequence(
         }
 
         // Implicit cwd root for recursive readers with no explicit path operand
-        // (e.g. `rg pat`, `grep -r pat`, `find`).
+        // (e.g. `rg pat`, `grep -r pat`, `find`), or with a word Atrium
+        // couldn't place. A search that names a tree has its cwd checked for
+        // hard denies only, with no walk (D-P010): a cwd that is protected
+        // or holds a protected path (S8) is HardDeny, so a word wrongly
+        // taken for a tree never hides it, and nothing else counts.
+        let cwd_in_full = !saw_explicit_recursive_root || eff.is_some_and(|e| e.cwd_read_too);
+        let cwd_hits_only = !cwd_in_full && eff.is_some_and(|e| e.searches_cwd);
         if let Some(e) = eff
             && e.reads_recursively
-            && (!saw_explicit_recursive_root || e.cwd_read_too)
+            && (cwd_in_full || cwd_hits_only)
         {
             let implicit_part = PartId::Unit(unit.index);
             if let Err(err) =
@@ -1066,18 +1073,48 @@ fn exec_unit_sequence(
                     };
                     let mut target = target;
                     target.written = written_spelling;
-                    record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
-                    match check_tree_root_impl(
-                        &target,
-                        e.links,
-                        &e.filters,
-                        tree_reader_of(e),
-                        ctx.protected,
-                        ctx.resolver,
-                        ctx.caps,
-                        ctx.budget,
-                        ctx.aliases,
-                    ) {
+                    if !cwd_hits_only {
+                        record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
+                    }
+                    let checked = if cwd_hits_only {
+                        check_root_holds_protected(
+                            &target,
+                            e.links,
+                            &e.filters,
+                            ctx.protected,
+                            ctx.resolver,
+                            ctx.caps,
+                            ctx.budget,
+                            ctx.aliases,
+                        )
+                    } else {
+                        check_tree_root_impl(
+                            &target,
+                            e.links,
+                            &e.filters,
+                            tree_reader_of(e),
+                            ctx.protected,
+                            ctx.resolver,
+                            ctx.caps,
+                            ctx.budget,
+                            ctx.aliases,
+                        )
+                    };
+                    match checked {
+                        Ok(rec) if cwd_hits_only => {
+                            let mut hits = rec.outcomes;
+                            hits.retain(|r| {
+                                matches!(
+                                    r.outcome,
+                                    PartOutcome::HardDenyHit(_) | PartOutcome::Exhausted(_)
+                                )
+                            });
+                            let _ = extend_charged(&mut ctx.out.outcomes, hits, ctx.budget);
+                            if ctx.budget.is_exhausted() {
+                                ensure_exhausted_recorded(ctx.out, implicit_part, ctx.budget);
+                                return;
+                            }
+                        }
                         Ok(rec) => {
                             ctx.out.multiply_linked_file |= rec.multiply_linked_file;
                             // On exhaustion the hits are kept and the branch below records it.
@@ -1099,6 +1136,9 @@ fn exec_unit_sequence(
                         }
                     }
                 }
+                // an unknown cwd: the unit is Unread already, and the last
+                // known one would be walked (D-206), so no check of it here
+                CwdState::Unknown if cwd_hits_only => {}
                 CwdState::Unknown => {
                     // D-206: a hard-deny hit under the last known cwd
                     if let Some((lc, lw)) = &last_known

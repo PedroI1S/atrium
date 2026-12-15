@@ -1338,3 +1338,57 @@ fn m2s1_06_an_unplaced_word_does_not_hide_the_cwd() {
     w.cmd(&all_settings(&["git"]), &line, Want::Hard("atrium-self"));
     w.finish();
 }
+
+/// D-P010: a recursive search that names a tree still has its cwd checked
+/// for hard denies, with no walk: run from inside `~/.ssh` or above
+/// Atrium's data it is HardDeny in every setting, whatever it names. Run
+/// from home or the project, nothing about the cwd counts.
+#[test]
+fn dp010_a_search_naming_a_tree_still_checks_its_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let local = home_dir.join(".local");
+    std::fs::create_dir_all(local.join("share/atrium")).unwrap();
+    w.link(home_dir.join(".ssh/id_rsa"), "sub/klink");
+    let sub = w.proj.join("sub").display().to_string();
+    for form in [
+        "rg foo {}",
+        "rg -L foo {}",
+        "grep -r foo {}",
+        "git grep --no-index foo {}",
+    ] {
+        let line = form.replace("{}", &sub);
+        let argv: &[&str] = if form.starts_with("git") {
+            &["git"]
+        } else {
+            &["rg"]
+        };
+        w.at(
+            &home_dir.join(".ssh"),
+            &all_settings(argv),
+            &line,
+            Want::HardAny,
+        );
+        // `rg -L` also follows `sub/klink` to the key in the tree it names
+        let want = if form.contains("-L") {
+            Want::HardAny
+        } else {
+            Want::Hard("atrium-self")
+        };
+        w.at(&local, &all_settings(argv), &line, want);
+    }
+    // from home and the project, the tree named decides
+    w.at(
+        &home_dir,
+        &[home_any(), full_access()],
+        "rg foo proj/sub",
+        Want::Allow,
+    );
+    w.cmd(&[home_any(), full_access()], "rg foo sub", Want::Allow);
+    w.cmd(
+        &[home_any(), full_access()],
+        "git grep --no-index foo sub",
+        Want::Allow,
+    );
+    w.finish();
+}
