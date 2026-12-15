@@ -71,6 +71,29 @@ fn live_members(sid: u32) -> Vec<u32> {
         .collect()
 }
 
+fn describe_pids(pids: &[u32]) -> String {
+    if pids.is_empty() {
+        return "none".to_owned();
+    }
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(out) = Command::new("ps")
+        .args(["-o", "pid=,ppid=,pgid=,stat=,comm=", "-p", &list])
+        .output()
+    else {
+        return format!("pids={pids:?}");
+    };
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if text.is_empty() {
+        format!("pids={pids:?} (not in ps)")
+    } else {
+        text
+    }
+}
+
 /// Waits until session `sid` has `count` running processes and returns them.
 async fn wait_for_members(sid: u32, count: usize) -> Vec<u32> {
     let deadline = Instant::now() + LONG;
@@ -81,8 +104,9 @@ async fn wait_for_members(sid: u32, count: usize) -> Vec<u32> {
         }
         assert!(
             Instant::now() < deadline,
-            "session {sid} has {} members, expected {count}",
-            members.len()
+            "session {sid} has {} members ({members:?}), expected {count}; ps:\n{}",
+            members.len(),
+            describe_pids(&members)
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -94,6 +118,18 @@ fn is_stopped(pid: u32) -> bool {
         .output()
         .expect("run ps");
     String::from_utf8_lossy(&out.stdout).trim().starts_with('T')
+}
+
+async fn wait_until_stopped(pid: u32) {
+    let deadline = Instant::now() + LONG;
+    while !is_stopped(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "pid {pid} did not enter stopped state; ps:\n{}",
+            describe_pids(&[pid])
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// macOS doesn't list a killed process that its new parent hasn't reaped, so
@@ -203,11 +239,32 @@ impl Terminal {
             .expect("type");
     }
 
+    async fn read_until(&mut self, marker: &str) {
+        let found = tokio::time::timeout(LONG, async {
+            loop {
+                if self.output.contains(marker) {
+                    return;
+                }
+                let mut chunk = [0u8; 4096];
+                let n = self.reader.read(&mut chunk).await.expect("read");
+                assert!(n > 0, "end of file before {marker:?}: {:?}", self.output);
+                self.output.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+        })
+        .await;
+        if found.is_err() {
+            panic!(
+                "no {marker:?} in the terminal's output (captured {:?})",
+                self.output
+            );
+        }
+    }
+
     /// Reads until the output contains `marker` and returns the rest of that
     /// line. A typed marker is split with quotes, so that the terminal's echo
     /// of the command isn't taken for its output.
     async fn read_line_after(&mut self, marker: &str) -> String {
-        tokio::time::timeout(LONG, async {
+        let found = tokio::time::timeout(LONG, async {
             loop {
                 if let Some(at) = self.output.find(marker) {
                     let rest = &self.output[at + marker.len()..];
@@ -217,12 +274,17 @@ impl Terminal {
                 }
                 let mut chunk = [0u8; 4096];
                 let n = self.reader.read(&mut chunk).await.expect("read");
-                assert!(n > 0, "end of file before {marker}: {}", self.output);
+                assert!(n > 0, "end of file before {marker:?}: {:?}", self.output);
                 self.output.push_str(&String::from_utf8_lossy(&chunk[..n]));
             }
         })
-        .await
-        .unwrap_or_else(|_| panic!("no {marker} in the terminal's output"))
+        .await;
+        found.unwrap_or_else(|_| {
+            panic!(
+                "no {marker:?} in the terminal's output (captured {:?})",
+                self.output
+            )
+        })
     }
 
     async fn read_pid_after(&mut self, marker: &str) -> u32 {
@@ -245,13 +307,23 @@ impl Terminal {
     /// and a job that ignores `SIGHUP`: 6 processes. Returns (stopped,
     /// ignoring).
     async fn start_background_jobs(&mut self) -> (u32, u32) {
+        // Wait for the interactive shell to finish startup and print PS1 before
+        // sending commands, and keep `$!` at end-of-line so interactive bash
+        // 3.2 on macOS never triggers history expansion on `$!;`.
+        self.read_until("$ ").await;
         self.type_line("sleep 600 &").await;
-        self.type_line("sleep 600 & kill -STOP $!; echo STOP''PED:$!")
-            .await;
+        self.type_line("sleep 600 &").await;
+        self.type_line("stopped=$!").await;
+        self.type_line("kill -STOP $stopped").await;
+        self.type_line("echo STOP''PED:$stopped").await;
         let stopped = self.read_pid_after("STOPPED:").await;
+        wait_until_stopped(stopped).await;
         self.type_line("sleep 600 | sleep 600 | sleep 600 &").await;
-        self.type_line("trap '' HUP; sleep 600 & trap - HUP; echo IGNO''RES:$!")
-            .await;
+        self.type_line("trap '' HUP").await;
+        self.type_line("sleep 600 &").await;
+        self.type_line("ignoring=$!").await;
+        self.type_line("trap - HUP").await;
+        self.type_line("echo IGNO''RES:$ignoring").await;
         let ignoring = self.read_pid_after("IGNORES:").await;
         (stopped, ignoring)
     }
@@ -270,7 +342,11 @@ async fn s10_close_kills_jobs_and_pipeline() {
     let members = wait_for_members(sid, 9).await;
     assert!(members.contains(&sid));
     assert!(members.contains(&ignoring));
-    assert!(is_stopped(stopped), "the stopped job isn't stopped");
+    assert!(
+        is_stopped(stopped),
+        "the stopped job {stopped} isn't stopped; ps:\n{}",
+        describe_pids(&[stopped])
+    );
     let groups: std::collections::BTreeSet<u32> = members
         .iter()
         .map(|pid| identify(*pid).unwrap().expect("alive").pgid)
@@ -281,7 +357,13 @@ async fn s10_close_kills_jobs_and_pipeline() {
     );
 
     let cleanup = terminal.pty.close(Duration::from_millis(300)).await;
-    assert_eq!(cleanup, Cleanup::Verified);
+    assert_eq!(
+        cleanup,
+        Cleanup::Verified,
+        "close did not verify sid={sid}; live={:?}; ps:\n{}",
+        live_members(sid),
+        describe_pids(&members)
+    );
     assert_all_gone(&members);
     assert_eq!(live_members(sid), Vec::<u32>::new());
     // Closing again changes nothing.
@@ -296,23 +378,47 @@ async fn s10_natural_exit_kills_remaining_jobs() {
     let (_, ignoring) = terminal.start_background_jobs().await;
     let members = wait_for_members(sid, 7).await;
 
-    // The first `exit` may only warn about stopped jobs.
+    // The first `exit` may only warn about stopped jobs. Drain output while
+    // waiting so XNU's `ttywait` on macOS cannot block the exiting leader on
+    // unread echo or warning text.
     terminal.type_line("exit").await;
     terminal.type_line("exit").await;
     let deadline = Instant::now() + LONG;
+    let mut chunk = [0u8; 4096];
     while identify(sid).expect("identify shell").is_some() {
-        assert!(Instant::now() < deadline, "the shell didn't exit");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            Instant::now() < deadline,
+            "the shell {sid} didn't exit; output={:?}; ps:\n{}",
+            terminal.output,
+            describe_pids(&members)
+        );
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(10), terminal.reader.read(&mut chunk)).await
+        {
+            if n > 0 {
+                terminal
+                    .output
+                    .push_str(&String::from_utf8_lossy(&chunk[..n]));
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
     assert!(pid_exists(sid), "nobody but `close` reaps the shell");
     let left = live_members(sid);
     assert!(
         left.contains(&ignoring),
-        "a job must outlive the shell for this test to mean anything"
+        "a job must outlive the shell for this test to mean anything (left={left:?}, ignoring={ignoring})"
     );
 
     let cleanup = terminal.pty.close(Duration::from_millis(300)).await;
-    assert_eq!(cleanup, Cleanup::Verified);
+    assert_eq!(
+        cleanup,
+        Cleanup::Verified,
+        "close after natural exit did not verify sid={sid}; live={:?}; ps:\n{}",
+        live_members(sid),
+        describe_pids(&members)
+    );
     assert_all_gone(&members);
 }
 
@@ -344,19 +450,26 @@ async fn s10_close_hangs_up_before_killing() {
     let home = spec.cwd.clone();
     let mut terminal = Terminal::open(spec);
     let job = terminal.read_pid_after("JOB:").await;
-    let deadline = Instant::now() + LONG;
-    while !is_stopped(job) {
-        assert!(Instant::now() < deadline, "the job didn't stop");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until_stopped(job).await;
 
     let started = Instant::now();
-    assert_eq!(
-        terminal.pty.close(Duration::from_secs(60)).await,
-        Cleanup::Verified
-    );
-    assert!(started.elapsed() < Duration::from_secs(30));
+    let cleanup = terminal.pty.close(Duration::from_secs(60)).await;
+    let elapsed = started.elapsed();
     let read = |name: &str| std::fs::read_to_string(home.join(name)).unwrap_or_default();
+    assert_eq!(
+        cleanup,
+        Cleanup::Verified,
+        "close took {elapsed:?}; live={:?}; shell.hup={:?}; job.hup={:?}",
+        live_members(terminal.sid()),
+        read("shell.hup"),
+        read("job.hup")
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "close waited out grace ({elapsed:?}); shell.hup={:?}; job.hup={:?}",
+        read("shell.hup"),
+        read("job.hup")
+    );
     assert_eq!(read("shell.hup").trim(), "shell");
     assert_eq!(read("job.hup").trim(), "job");
 }
@@ -487,15 +600,33 @@ async fn s10_kill_recorded_session_after_daemon_kill() {
     let members = wait_for_members(recorded.pid, 5).await;
     let _guard = KillOnDrop::pids(&members);
     assert!(jobs.iter().all(|pid| members.contains(pid)));
+    let groups: std::collections::BTreeSet<u32> = members
+        .iter()
+        .map(|pid| identify(*pid).unwrap().expect("alive").pgid)
+        .collect();
+    assert!(
+        groups.len() >= 3,
+        "expected distinct job process groups, got {groups:?}; ps:\n{}",
+        describe_pids(&members)
+    );
 
     assert_eq!(recorded.pgid, recorded.pid);
+    let started = Instant::now();
     let cleanup = tokio::task::spawn_blocking({
         let recorded = recorded.clone();
         move || kill_recorded_session(&recorded)
     })
     .await
     .expect("recovery");
-    assert_eq!(cleanup, Cleanup::Verified);
+    let elapsed = started.elapsed();
+    assert_eq!(
+        cleanup,
+        Cleanup::Verified,
+        "kill_recorded_session returned {cleanup:?} in {elapsed:?}; recorded={recorded:?}; leader_now={:?}; live={:?}; ps:\n{}",
+        identify(recorded.pid),
+        live_members(recorded.pid),
+        describe_pids(&members)
+    );
     assert_all_gone(&members);
     // Nothing is left to do, which is verified too.
     assert_eq!(kill_recorded_session(&recorded), Cleanup::Verified);
@@ -907,7 +1038,14 @@ async fn cr30_wait_exited_can_be_dropped_while_pending() {
         assert!(waited.await.is_err(), "the shell is still running");
     }
     terminal.type_line("go").await;
-    assert_eq!(exit_of(&terminal.pty).await, exited(4));
+    // Drain the echoed line while waiting so macOS `ttywait` cannot hold up
+    // the exiting session leader.
+    let waited = terminal.pty.wait_exited();
+    let (_, exit) = tokio::join!(terminal.read_to_end(), tokio::time::timeout(LONG, waited));
+    assert_eq!(
+        exit.expect("the shell exits").expect("wait_exited"),
+        exited(4)
+    );
     assert_eq!(terminal.pty.close(LONG).await, Cleanup::Verified);
 }
 
@@ -932,6 +1070,7 @@ async fn cr30_close_while_wait_exited_is_pending() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!pending.is_finished());
 
+    let close_started = Instant::now();
     let cleanup = terminal.pty.close(Duration::from_secs(3)).await;
     let closed_at = Instant::now();
     assert_eq!(cleanup, Cleanup::Verified);
@@ -940,9 +1079,11 @@ async fn cr30_close_while_wait_exited_is_pending() {
         .expect("the wait ends")
         .expect("wait task");
     assert_eq!(exit.expect("wait_exited"), exited(6));
+    let lead = closed_at.saturating_duration_since(seen_at);
     assert!(
-        closed_at.saturating_duration_since(seen_at) > Duration::from_secs(1),
-        "the wait was held up by the close"
+        lead > Duration::from_secs(1),
+        "the wait was held up by the close (lead={lead:?}, close_elapsed={:?})",
+        closed_at.saturating_duration_since(close_started)
     );
 }
 
@@ -982,8 +1123,26 @@ async fn cr30_wait_exited_sees_the_exit_while_a_job_keeps_the_terminal_open() {
 
     let mut byte = [0u8; 1];
     let read = tokio::time::timeout(Duration::from_millis(200), terminal.reader.read(&mut byte));
-    assert!(read.await.is_err(), "the job still holds the terminal");
-    assert!(matches!(identify(job), Ok(Some(_))));
+    let read_res = read.await;
+    if cfg!(target_os = "macos") {
+        // XNU revokes the controlling terminal when the session leader exits,
+        // so the master side may see clean EOF while the background job still
+        // lives in the session.
+        assert!(
+            matches!(read_res, Err(_) | Ok(Ok(0))),
+            "unexpected read outcome after shell exit on macOS: {read_res:?}"
+        );
+    } else {
+        assert!(
+            read_res.is_err(),
+            "the job still holds the terminal (got {read_res:?})"
+        );
+    }
+    assert!(
+        matches!(identify(job), Ok(Some(_))),
+        "background job {job} should still be alive; ps:\n{}",
+        describe_pids(&[job])
+    );
 
     let cleanup = terminal.pty.close(Duration::from_millis(50)).await;
     assert_eq!(cleanup, Cleanup::Verified);

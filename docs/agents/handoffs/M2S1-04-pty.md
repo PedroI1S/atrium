@@ -309,3 +309,58 @@ Resumed from `3db0814` (integrated with `dev` at `ac3a7110`), reviewed round 6 (
 
 - **macOS compilation and runtime:** `aarch64-apple-darwin` stdlib target is not installed in this Linux worker environment; macOS code paths in `pty.rs` and `supervise.rs` were reviewed by inspection only and remain untested at runtime (CI / Pedro on macOS 14.2+ must run the clippy and test commands listed in "Not done, or not tested", plus confirmation of macOS 14.2 minimum per D-256, `dscl` vs `login_shell`, and `sudo`/zombie manual checks).
 - No contract, dependency, plan, or history files were modified; no commit, merge, push, or git metadata changes were made.
+
+## Round 8, 2026-12-15 — CI #49621843981 Linux (Ubuntu `dash`) and macOS fixes (Gemini 4 Neon)
+
+Addressed all Ubuntu Linux and macOS CI failures reported on `ac3a7110` (CI run `#49621843981`), while keeping the reviewed `supervise.rs` and `m2s1_supervise.rs` changes untouched. Changes are left uncommitted per worker instructions, ready for independent review by Codex Sol and native CI re-run.
+
+### Root causes and fixes
+
+1. **Linux non-tty `set -m` helpers (`pty::tests::a_close_ends_when_time_runs_out_while_checking_a_member`, `pty::tests::nobody_is_signalled_once_the_shell_is_reaped`, and all sibling helpers in `crates/atrium-host/src/pty.rs`)**
+   - **Cause:** `own_session` runs without a controlling terminal; on Ubuntu where `sh` is `dash`, `set -m` without a tty prints `set: can't access tty; job control turned off` and keeps background `sleep` jobs in the shell's own process group (`pgid == sid`). As a result, `signal_shells_group` killed them during close before per-member checks or `/proc` hiding could be exercised.
+   - **Fix:** Replaced all non-tty `set -m` shell fixtures (and the `pty::tests::nobody_is_signalled_once_something_else_reaped_the_shell` PTY fixture) with a deterministic Rust test helper `session_fixture` (`FixtureSpec`) that uses `CommandExt::process_group(0)` for explicit separate process groups and asserts exact `pgid == sid` vs `pgid != sid` membership counts via `pgid_of`.
+
+2. **macOS unit test inspecting unowned runner session (`pty::tests::a_reused_session_id_means_the_recorded_session_is_empty`, plus `only_the_listed_process_is_signalled`)**
+   - **Cause:** On macOS CI, `getsid(0)` belongs to a runner/system session leader not owned by the test user, so `identify(sid)` failed with `EPERM` (`Operation not permitted`).
+   - **Fix:** Spawned a dedicated private-session child (`spawn_private_session_sleeper` via `setsid()` in `pre_exec`) owned by the test, ran the live-vs-reused `Session::look` assertions against that private session, and killed and reaped the child before asserting.
+
+3. **macOS `Pty::close` blocked by XNU `ttywait` during grace (`s10_close_hangs_up_before_killing`, `cr30_close_while_wait_exited_is_pending`) and unread echo on exit (`cr30_wait_exited_can_be_dropped_while_pending`, `s10_natural_exit_kills_remaining_jobs`)**
+   - **Cause:** On macOS, XNU's `exit1_internal` calls `ttywait(tp)` when a session leader exits, blocking `exit()` until the PTY master's output buffer (`t_outq`) is drained. `Session::discard_output` previously ran only in the kill phase (`if kill`), so any bytes written during hang-up (e.g., Apple `bash 3.2` printing `Hangup: 1` when `sleep 0.05` died on `SIGHUP`) stalled the session leader's exit for the entire grace period (60 s in `s10_close_hangs_up_before_killing`, 3 s in `cr30_close_while_wait_exited_is_pending`). Similarly, tests that typed into a cooked-mode PTY without draining `PtyReader` (`cr30_wait_exited_can_be_dropped_while_pending`, `s10_natural_exit_kills_remaining_jobs`) left echoed input in `t_outq`.
+   - **Fix:** Moved `self.discard_output(until)` in `Session::wait_until_empty` (`crates/atrium-host/src/pty.rs`) to run on every wait iteration (both hang-up grace and kill phases, retrying `EINTR` within the existing 256-read and deadline bounds). In `crates/atrium-host/tests/m2s1_pty.rs`, drained `terminal.reader` concurrently while waiting for exit in `cr30_wait_exited_can_be_dropped_while_pending` and `s10_natural_exit_kills_remaining_jobs`.
+
+4. **macOS `kill_recorded_session` scan convergence and zombie/permission handling (`s10_kill_recorded_session_after_daemon_kill`)**
+   - **Cause:** `Session::look` on macOS constructed a fresh empty `outside` map on every call, forcing `kill_recorded_session` to rescan all system processes from scratch across both `Proof::Empty` phases (before and after releasing the stopped leader) inside a single 2 s deadline while parallel tests churned processes. Additionally, `look_at_process` did not check `macos_is_past_exit` when `macos_session` still returned `Some(sid)` and bubbled `PermissionDenied` from `macos_unique` / `macos_is_past_exit` out of `look_at_all` instead of reporting `Seen::Refused`.
+   - **Fix:** Persisted `outside: HashMap<u32, u64>` on `Session` across `look()` calls on macOS (pruning vanished/refused/member entries on lookup; sound because processes never join an existing session and XNU `p_uniqueid` is never reused), added `macos_is_past_exit` check on matching-session entries in `look_at_process`, and mapped `PermissionDenied` from `macos_unique`/`macos_is_past_exit` to `Seen::Refused` so visible session members are still signalled. Added cross-platform unit test `persistent_outside_cache_keeps_proof_sound_across_looks` covering leader release (`except` -> `None`), pid reuse by a new member, and 1-round empty proof.
+
+5. **macOS Apple `bash 3.2` interactive `$!;` history expansion & stopped-job synchronization (`s10_close_kills_jobs_and_pipeline`, `s10_natural_exit_kills_remaining_jobs`)**
+   - **Cause:** `start_background_jobs` typed commands immediately without waiting for the initial `$ ` prompt and sent `sleep 600 & kill -STOP $!; echo STOP''PED:$!`, where `$!;` triggers history expansion (`!;: event not found`) in interactive Apple `bash 3.2`, aborting the line before `STOPPED:` was printed. It also checked `is_stopped(stopped)` once without waiting for `SIGSTOP` delivery.
+   - **Fix:** Updated `start_background_jobs` in `crates/atrium-host/tests/m2s1_pty.rs` to wait for `$ ` first (`read_until`), keep `$!` at end of line (`stopped=$!`, `ignoring=$!`), synchronize stopped state with `wait_until_stopped`, and print captured output / `ps` state on any timeout or failure.
+
+6. **macOS controlling-tty revoke semantics on session-leader exit (`cr30_wait_exited_sees_the_exit_while_a_job_keeps_the_terminal_open`)**
+   - **Cause:** Unlike Linux (where open slave descriptors in background jobs keep the master PTY open after leader exit), XNU calls `vnode_revoke` on the controlling terminal when the session leader exits, delivering clean EOF (`Ok(0)`) to the master reader even while the background `sleep 600` remains alive in the session.
+   - **Fix:** Kept the strict timeout (`read.await.is_err()`) assertion on Linux; on macOS accepted either still-open (`Err(_)`) or clean EOF (`Ok(Ok(0))`) while preserving strict assertions that `wait_exited` reports `exited(9)`, the background job stays alive (`identify(job)` is `Ok(Some(_))`), `Pty::close` returns `Cleanup::Verified`, and the job is killed (`assert_all_gone`).
+
+7. **Native CI diagnostics (`crates/atrium-host/tests/m2s1_pty.rs` and `crates/atrium-host/src/pty.rs`)**
+   - Added `describe_pids` (`ps -o pid=,ppid=,pgid=,stat=,comm=`) and rich assertion diagnostics (captured output, live members, process groups, elapsed times, `identify` state, and `.hup` file contents) across all PTY integration tests and private-session unit tests.
+
+### Verification (Linux, offline, locked, worktree `target`, `-j 4`)
+
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --locked --offline -j 4 -p atrium-host --all-targets -- -D warnings`: passed (0 warnings).
+- `cargo test --locked --offline -j 4 -p atrium-host`: **155 passed, 0 failed, 8 ignored** (the 8 ignored are M2S1-09's in `m2s1_daemon_peer`), with zero `set: can't access tty` stderr warnings and no lingering test processes:
+  - unit tests (`src/lib.rs`): 79 passed (44 in `pty::tests` including 4 helper entrypoints `ignoring_sigchld`, `session_fixture`, `exec_from_a_thread`, `a_chain_of_processes`; 20 in `supervise`; 15 in `lifecycle`)
+  - `adversarial_supervise`: 9 passed
+  - `lifecycle`: 5 passed
+  - `m2s1_daemon_peer`: 0 passed, 8 ignored
+  - `m2s1_daemon_peer_hostile_macos`: 0 passed (macOS-only)
+  - `m2s1_pty`: 25 passed
+  - `m2s1_supervise`: 3 passed
+  - `peer`: 3 passed
+  - `supervise`: 31 passed
+  - doc-tests: 0 passed
+
+### Pending checks (native CI / other platforms)
+
+- **Ubuntu Linux CI (`dash` as `sh`):** `dash` is not installed in this Arch Linux worker environment; deterministic `process_group(0)` fixtures replace all non-tty `set -m` helpers, and native Ubuntu CI must confirm the full `atrium-host` suite passes cleanly with zero `set: can't access tty` messages.
+- **macOS 14.2+ native CI / Pedro's Mac:** macOS compilation and runtime cannot run in this Linux environment (no Apple target stdlib installed); native macOS CI must run `cargo clippy --locked --offline -p atrium-host --all-targets -- -D warnings` and `cargo test --locked --offline -p atrium-host` (verifying all 8 previously failing macOS cases and confirming `dscl` vs `login_shell`, macOS 14.2 minimum per D-256, and `sudo`/zombie manual checks).
+- **Independent review:** Ready for Codex Sol review; no commits, merges, pushes, PRs, or edits outside owned paths were made.

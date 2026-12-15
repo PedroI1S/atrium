@@ -436,13 +436,13 @@ pub fn kill_recorded_session(recorded: &ProcessIdentity) -> Cleanup {
         // session's id, nor starts anything.
         leader.signal(libc::SIGSTOP, Some(until));
     }
-    let mut session = Session {
+    let mut session = Session::new(
         sid,
-        leader: Leader::Recorded {
+        Leader::Recorded {
             start_time: recorded.start_time,
             pin,
         },
-    };
+    );
     let emptied = session.wait_until_empty(until, kill);
     // If time ran out, the shell isn't left behind stopped.
     session.release();
@@ -660,10 +660,7 @@ impl Shell {
         // However slow looking is, killing gets a turn. Also without a grace
         // period everybody is told first.
         let hang_up_end = Deadline(start + grace.max(SESSION_DRAIN_TIMEOUT / 2));
-        let mut session = Session {
-            sid: self.sid,
-            leader: Leader::Own(self),
-        };
+        let mut session = Session::new(self.sid, Leader::Own(self));
         // Finds out if something else has reaped it.
         let _ = self.exit();
         let emptied = if !self.is_reaped() {
@@ -1026,6 +1023,19 @@ impl Deadline {
 struct Session<'a> {
     sid: u32,
     leader: Leader<'a>,
+    #[cfg(target_os = "macos")]
+    outside: HashMap<u32, u64>,
+}
+
+impl<'a> Session<'a> {
+    fn new(sid: u32, leader: Leader<'a>) -> Self {
+        Self {
+            sid,
+            leader,
+            #[cfg(target_os = "macos")]
+            outside: HashMap::new(),
+        }
+    }
 }
 
 enum Leader<'a> {
@@ -1213,7 +1223,7 @@ impl Session<'_> {
             }
         };
         let sid = self.sid;
-        let mut look = look_at_all(&mut System { sid, until }, except, until)?;
+        let mut look = look_at_all(&mut System { sid, until }, &mut self.outside, except, until)?;
         look.members.sort_by_key(|member| member.pid != self.sid);
         let first = look.members.first();
         if shell_runs && first.is_none_or(|first| first.pid != self.sid) {
@@ -1308,8 +1318,8 @@ impl Session<'_> {
                     }
                     self.signal(member, &[libc::SIGKILL], until);
                 }
-                self.discard_output(until);
             }
+            self.discard_output(until);
             #[cfg(target_os = "linux")]
             if !look.members.is_empty() {
                 unseen = 0;
@@ -1357,8 +1367,13 @@ impl Session<'_> {
         // Non-blocking, so this ends when there is nothing to read. Bounded
         // because a process that can't be killed may go on writing.
         for _ in 0..256 {
-            if until.has_passed() || !matches!(master.get_ref().read(&mut sink), Ok(n) if n > 0) {
+            if until.has_passed() {
                 break;
+            }
+            match master.get_ref().read(&mut sink) {
+                Ok(n) if n > 0 => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                _ => break,
             }
         }
     }
@@ -1876,12 +1891,11 @@ trait Processes {
 #[cfg(any(target_os = "macos", test))]
 fn look_at_all(
     processes: &mut impl Processes,
+    outside: &mut HashMap<u32, u64>,
     except: Option<u32>,
     until: Deadline,
 ) -> io::Result<Look> {
-    /// Then the caller decides whether there is time to start again.
     const ROUNDS: usize = 64;
-    let mut outside: HashMap<u32, u64> = HashMap::new();
     for _ in 0..ROUNDS {
         until.check()?;
         let listing = processes.list()?;
@@ -1905,9 +1919,17 @@ fn look_at_all(
                 Seen::Outside(id) => {
                     outside.insert(pid, id);
                 }
-                Seen::Vanished => {}
-                Seen::Refused => refused = true,
-                Seen::Member(member) => members.push(member),
+                Seen::Vanished => {
+                    outside.remove(&pid);
+                }
+                Seen::Refused => {
+                    outside.remove(&pid);
+                    refused = true;
+                }
+                Seen::Member(member) => {
+                    outside.remove(&pid);
+                    members.push(member);
+                }
             }
         }
         // Whoever was seen answers the question already, and so does a
@@ -1991,39 +2013,53 @@ fn look_at_process(pid: u32, sid: u32, until: Deadline) -> io::Result<Seen> {
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
         return Ok(Seen::Vanished);
     };
-    let Some(Unique { id, .. }) = macos_unique(raw_pid)? else {
-        return Ok(Seen::Vanished);
+    let id = match macos_unique(raw_pid) {
+        Ok(Some(Unique { id, .. })) => id,
+        Ok(None) => return Ok(Seen::Vanished),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(Seen::Refused),
+        Err(err) => return Err(err),
     };
     until.check()?;
     let seen = match macos_session(raw_pid) {
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Seen::Refused,
         Err(err) => return Err(err),
-        Ok(Some(session)) if session == sid => Seen::Member(Member {
-            pid,
-            born: id,
-            dead: false,
-        }),
+        Ok(Some(session)) if session == sid => {
+            until.check()?;
+            match crate::supervise::macos_is_past_exit(raw_pid) {
+                Ok(true) => Seen::Outside(id),
+                Ok(false) => Seen::Member(Member {
+                    pid,
+                    born: id,
+                    dead: false,
+                }),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Seen::Refused,
+                Err(err) => return Err(err),
+            }
+        }
         Ok(Some(_)) => Seen::Outside(id),
         Ok(None) => {
             until.check()?;
-            if crate::supervise::macos_is_past_exit(raw_pid)? {
-                Seen::Outside(id)
-            } else {
-                Seen::Vanished
+            match crate::supervise::macos_is_past_exit(raw_pid) {
+                Ok(true) => Seen::Outside(id),
+                Ok(false) => Seen::Vanished,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Seen::Refused,
+                Err(err) => return Err(err),
             }
         }
     };
     until.check()?;
-    // All of it was about one process if it still has the pid.
-    let same = macos_unique(raw_pid)?.is_some_and(|now| now.id == id);
+    let same = match macos_unique(raw_pid) {
+        Ok(Some(now)) => now.id == id,
+        Ok(None) => false,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(Seen::Refused),
+        Err(err) => return Err(err),
+    };
     Ok(if same { seen } else { Seen::Vanished })
 }
 
-/// All processes, looked at for session `sid`.
 #[cfg(target_os = "macos")]
 struct System {
     sid: u32,
-    /// Each answer takes several system calls.
     until: Deadline,
 }
 
@@ -2034,9 +2070,13 @@ impl Processes for System {
     }
 
     fn id(&mut self, pid: u32) -> io::Result<Option<u64>> {
-        match libc::pid_t::try_from(pid) {
-            Ok(pid) => Ok(macos_unique(pid)?.map(|now| now.id)),
-            Err(_) => Ok(None),
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return Ok(None);
+        };
+        match macos_unique(pid) {
+            Ok(now) => Ok(now.map(|now| now.id)),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
@@ -2536,7 +2576,8 @@ mod tests {
         #[cfg(target_os = "macos")]
         let members = {
             let until = later();
-            let look = look_at_all(&mut System { sid, until }, None, until);
+            let mut outside = HashMap::new();
+            let look = look_at_all(&mut System { sid, until }, &mut outside, None, until);
             look.expect("look").members
         };
         members
@@ -2550,21 +2591,35 @@ mod tests {
         let own = members
             .iter()
             .find(|member| member.pid == std::process::id());
-        assert!(own.is_some_and(|own| !own.dead));
+        assert!(
+            own.is_some_and(|own| !own.dead),
+            "pid {} missing or dead in session {sid}: {members:?}",
+            std::process::id()
+        );
     }
 
-    /// A pid that now belongs to another process (here: with another start
-    /// time) or another session isn't signalled, nor is anybody once the
-    /// session's id isn't pinned any more.
+    fn spawn_private_session_sleeper() -> std::process::Child {
+        let mut command = Command::new("sleep");
+        command
+            .arg("600")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid` is async-signal-safe and takes no arguments.
+        unsafe {
+            command.pre_exec(|| check(libc::setsid()).map(drop));
+        }
+        command.spawn().expect("spawn private session sleep")
+    }
+
     #[test]
     fn only_the_listed_process_is_signalled() {
-        let mut child = Command::new("sleep").arg("600").spawn().expect("sleep");
-        // SAFETY: `getsid` only reads kernel state.
-        let sid = u32::try_from(unsafe { libc::getsid(0) }).expect("session id");
+        let mut child = spawn_private_session_sleeper();
+        let sid = child.id();
         let member = members_of(sid)
             .into_iter()
-            .find(|member| member.pid == child.id())
-            .expect("the child is a member");
+            .find(|member| member.pid == sid)
+            .unwrap_or_else(|| panic!("child {sid} not listed in its private session"));
         let reused = Member {
             born: member.born + 1,
             ..member
@@ -2583,25 +2638,44 @@ mod tests {
         );
     }
 
-    /// A recorded session whose id is another process's pid now is empty.
     #[test]
     fn a_reused_session_id_means_the_recorded_session_is_empty() {
-        // SAFETY: `getsid(0)` only reads this process's session id.
-        let sid = u32::try_from(unsafe { libc::getsid(0) }).expect("session id");
-        let Some(leader) = identify(sid).expect("identify") else {
-            // The leader of the session that runs the tests may be gone.
-            return;
-        };
-        let session = |start_time| Session {
-            sid,
-            leader: Leader::Recorded {
-                start_time,
-                pin: None,
-            },
-        };
-        let proof = |start_time| session(start_time).look(later()).unwrap().proof;
-        assert!(proof(leader.start_time) != Proof::Empty);
-        assert!(proof(leader.start_time + 1) == Proof::Empty);
+        let mut child = spawn_private_session_sleeper();
+        let sid = child.id();
+        let identified = identify(sid);
+        let result = identified.map(|found| {
+            let leader = found.expect("private session leader must be identifiable");
+            let proof = |start_time| {
+                Session::new(
+                    sid,
+                    Leader::Recorded {
+                        start_time,
+                        pin: None,
+                    },
+                )
+                .look(later())
+                .expect("look")
+                .proof
+            };
+            (
+                leader.start_time,
+                proof(leader.start_time),
+                proof(leader.start_time.wrapping_add(1)),
+            )
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let (start_time, same, reused) = result.expect("identify private session leader");
+        assert_ne!(
+            same,
+            Proof::Empty,
+            "live leader pid={sid} start_time={start_time} must not prove empty"
+        );
+        assert_eq!(
+            reused,
+            Proof::Empty,
+            "reused sid={sid} (start_time mismatch) must prove empty"
+        );
     }
 
     /// Lists and answers that are given beforehand. The last list repeats.
@@ -2646,7 +2720,8 @@ mod tests {
             rounds: 0,
             looked_at: Vec::new(),
         };
-        let look = look_at_all(&mut script, except, later()).expect("look");
+        let mut outside = HashMap::new();
+        let look = look_at_all(&mut script, &mut outside, except, later()).expect("look");
         (look, script.looked_at, script.rounds)
     }
 
@@ -2727,10 +2802,97 @@ mod tests {
     /// Review round 2. The rounds of one look end when time runs out, and so
     /// does a round under way.
     #[test]
+    fn persistent_outside_cache_keeps_proof_sound_across_looks() {
+        struct Reusing {
+            lists: Vec<Vec<u32>>,
+            ids: HashMap<u32, u64>,
+            members: Vec<u32>,
+            rounds: usize,
+            looked_at: Vec<u32>,
+        }
+        impl Processes for Reusing {
+            fn list(&mut self) -> io::Result<Listing> {
+                let list = self.lists[self.rounds.min(self.lists.len() - 1)].clone();
+                self.rounds += 1;
+                Ok(Listing {
+                    whole: list.contains(&1),
+                    pids: list,
+                })
+            }
+            fn id(&mut self, pid: u32) -> io::Result<Option<u64>> {
+                Ok(self.ids.get(&pid).copied())
+            }
+            fn look_at(&mut self, pid: u32) -> io::Result<Seen> {
+                self.looked_at.push(pid);
+                let Some(&id) = self.ids.get(&pid) else {
+                    return Ok(Seen::Vanished);
+                };
+                if self.members.contains(&pid) {
+                    Ok(Seen::Member(Member {
+                        pid,
+                        born: id,
+                        dead: false,
+                    }))
+                } else {
+                    Ok(Seen::Outside(id))
+                }
+            }
+        }
+
+        let mut cache = HashMap::new();
+        // First look: leader 70 is excepted, outsiders 1 and 20 get cached.
+        let mut procs = Reusing {
+            lists: vec![vec![1, 20, 70]],
+            ids: HashMap::from([(1, 1), (20, 200), (70, 700)]),
+            members: vec![70],
+            rounds: 0,
+            looked_at: Vec::new(),
+        };
+        let look1 = look_at_all(&mut procs, &mut cache, Some(70), later()).expect("look 1");
+        assert_eq!(look1.proof, Proof::Empty);
+        assert_eq!(procs.rounds, 2);
+
+        // Second look after releasing leader 70: 70 is NOT in cache, so while
+        // it is still alive it is detected as a member without re-looking up 1 or 20.
+        procs.rounds = 0;
+        procs.looked_at.clear();
+        let look2 = look_at_all(&mut procs, &mut cache, None, later()).expect("look 2");
+        assert_eq!(look2.proof, Proof::None);
+        assert_eq!(look2.members.len(), 1);
+        assert_eq!(look2.members[0].pid, 70);
+        assert_eq!(procs.looked_at, vec![70]);
+
+        // Third look: pid 20 is reused by a NEW session member (different id).
+        // Cached entry (20 -> 200) must not hide the new process (20 -> 201).
+        procs.lists = vec![vec![1, 20]];
+        procs.ids = HashMap::from([(1, 1), (20, 201)]);
+        procs.members = vec![20];
+        procs.rounds = 0;
+        procs.looked_at.clear();
+        let look3 = look_at_all(&mut procs, &mut cache, None, later()).expect("look 3");
+        assert_eq!(look3.proof, Proof::None);
+        assert_eq!(look3.members.len(), 1);
+        assert_eq!(look3.members[0].pid, 20);
+        assert_eq!(procs.looked_at, vec![20]);
+
+        // Fourth look: only cached outsider 1 remains -> proven empty in 1 round.
+        procs.lists = vec![vec![1]];
+        procs.ids = HashMap::from([(1, 1)]);
+        procs.members.clear();
+        procs.rounds = 0;
+        procs.looked_at.clear();
+        let look4 = look_at_all(&mut procs, &mut cache, None, later()).expect("look 4");
+        assert_eq!(look4.proof, Proof::Empty);
+        assert_eq!(procs.rounds, 1);
+        assert!(procs.looked_at.is_empty());
+    }
+
+    #[test]
     fn a_look_at_all_ends_when_time_runs_out() {
         let mut churn = Churn { lists: 0 };
         let until = Deadline::after(Duration::from_secs(2));
-        let look = look_at_all(&mut churn, None, until);
+        let mut cache = HashMap::new();
+        let look = look_at_all(&mut churn, &mut cache, None, until);
         AHEAD.set(Duration::ZERO);
         let err = look.expect_err("no proof");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -2744,7 +2906,8 @@ mod tests {
             looked_at: Vec::new(),
         };
         let time = TimeRunsOut::when(|steps| steps.len() == 5);
-        let look = look_at_all(&mut script, None, later());
+        let mut cache = HashMap::new();
+        let look = look_at_all(&mut script, &mut cache, None, later());
         assert_eq!(time.end(), Some(vec![]));
         assert_eq!(look.expect_err("cut short").kind(), io::ErrorKind::TimedOut);
         assert_eq!(script.rounds, 2);
@@ -2870,7 +3033,8 @@ mod tests {
                     schedule: &mut schedule,
                     step: 0,
                 };
-                let look = look_at_all(&mut world, None, later()).expect("look");
+                let mut cache = HashMap::new();
+                let look = look_at_all(&mut world, &mut cache, None, later()).expect("look");
                 looks += 1;
                 assert_ne!(look.proof, Proof::Empty, "{unborn:?} {schedule:?}");
                 // The next schedule, as an odometer.
@@ -3073,32 +3237,153 @@ mod tests {
     /// A shell that has run `script` and exited, unreaped, and the one process
     /// that it left behind.
     #[cfg(target_os = "linux")]
-    fn exited_shell(script: &str) -> (Arc<Shell>, Member) {
-        let (shell, members) = exited_shell_with_any(script);
-        assert_eq!(members.len(), 1, "{script}");
+    const SESSION_FIXTURE: &str = "ATRIUM_TEST_SESSION_FIXTURE";
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug)]
+    struct FixtureSpec {
+        ignore_hup: bool,
+        same_group: usize,
+        own_group: usize,
+        stay_alive: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pgid_of(pid: u32) -> u32 {
+        let raw = libc::pid_t::try_from(pid).expect("pid");
+        // SAFETY: `getpgid` only reads kernel state.
+        u32::try_from(unsafe { libc::getpgid(raw) }).expect("getpgid")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_value(spec: FixtureSpec) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            u8::from(spec.ignore_hup),
+            spec.same_group,
+            spec.own_group,
+            u8::from(spec.stay_alive),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_command(spec: FixtureSpec) -> Command {
+        let mut command = Command::new(std::env::current_exe().expect("test program"));
+        command
+            .args(["--exact", "pty::tests::session_fixture"])
+            .env(SESSION_FIXTURE, fixture_value(spec))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_fixture() {
+        let Some(raw) = std::env::var_os(SESSION_FIXTURE) else {
+            return;
+        };
+        let raw = raw.to_string_lossy();
+        let mut parts = raw.split(':');
+        let ignore_hup = parts.next() == Some("1");
+        let same_group: usize = parts.next().expect("same_group").parse().expect("usize");
+        let own_group: usize = parts.next().expect("own_group").parse().expect("usize");
+        let stay_alive = parts.next() == Some("1");
+        if ignore_hup {
+            // SAFETY: `SIG_IGN` installs no handler; children inherit it across `exec`.
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        }
+        for _ in 0..same_group {
+            #[allow(clippy::zombie_processes)]
+            let _ = Command::new("sleep")
+                .arg("600")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn same-group sleep");
+        }
+        for _ in 0..own_group {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("600")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            #[allow(clippy::zombie_processes)]
+            let _ = cmd.spawn().expect("spawn own-group sleep");
+        }
+        if stay_alive {
+            loop {
+                std::thread::sleep(Duration::from_secs(600));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exited_fixture(spec: FixtureSpec) -> (Arc<Shell>, Vec<Member>) {
+        assert!(!spec.stay_alive);
+        let shell = own_session(fixture_command(spec));
+        wait_for(|| shell.exit().expect("exit").is_some());
+        let members = look_at(&shell).members;
+        let expected = spec.same_group + spec.own_group;
+        assert_eq!(
+            members.len(),
+            expected,
+            "fixture {spec:?} sid={} members={members:?}",
+            shell.sid
+        );
+        let in_same = members
+            .iter()
+            .filter(|m| pgid_of(m.pid) == shell.sid)
+            .count();
+        let in_own = members
+            .iter()
+            .filter(|m| pgid_of(m.pid) != shell.sid)
+            .count();
+        assert_eq!(
+            (in_same, in_own),
+            (spec.same_group, spec.own_group),
+            "fixture {spec:?} sid={} pgids={:?}",
+            shell.sid,
+            members
+                .iter()
+                .map(|m| (m.pid, pgid_of(m.pid)))
+                .collect::<Vec<_>>()
+        );
+        (Arc::new(shell), members)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exited_one(spec: FixtureSpec) -> (Arc<Shell>, Member) {
+        let (shell, members) = exited_fixture(spec);
+        assert_eq!(members.len(), 1, "{spec:?}");
         (shell, members[0])
     }
 
     #[cfg(target_os = "linux")]
-    fn exited_shell_with_any(script: &str) -> (Arc<Shell>, Vec<Member>) {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", script]);
-        let shell = own_session(command);
-        wait_for(|| shell.exit().expect("exit").is_some());
-        let members = look_at(&shell).members;
-        (Arc::new(shell), members)
-    }
-
-    /// A running shell with one job in a group of its own, and what the store
-    /// would have recorded about the shell.
-    #[cfg(target_os = "linux")]
     fn shell_with_a_job() -> (Arc<Shell>, Member, ProcessIdentity) {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "set -m; sleep 600 & wait"]);
-        let shell = Arc::new(own_session(command));
+        let spec = FixtureSpec {
+            ignore_hup: false,
+            same_group: 0,
+            own_group: 1,
+            stay_alive: true,
+        };
+        let shell = Arc::new(own_session(fixture_command(spec)));
         wait_for(|| members_of(shell.sid).len() == 2);
         let recorded = identify(shell.sid).expect("identify").expect("running");
-        let job = members_of(shell.sid)[1];
+        let job = members_of(shell.sid)
+            .into_iter()
+            .find(|member| member.pid != shell.sid)
+            .expect("job member");
+        assert_ne!(
+            pgid_of(job.pid),
+            shell.sid,
+            "job {} must be in its own process group (sid={})",
+            job.pid,
+            shell.sid
+        );
         (shell, job, recorded)
     }
 
@@ -3127,7 +3412,12 @@ mod tests {
     #[tokio::test]
     async fn nobody_is_signalled_once_the_shell_is_reaped() {
         // In a group of its own, which the shell's number doesn't reach.
-        let (shell, hidden) = exited_shell("set -m; sleep 600 &");
+        let (shell, hidden) = exited_one(FixtureSpec {
+            ignore_hup: false,
+            same_group: 0,
+            own_group: 1,
+            stay_alive: false,
+        });
         let mut victim = Victim::new();
         let fake = FakeProc::new("7");
         let (folder, pid, sid) = (fake.0.clone(), victim.0.id(), shell.sid);
@@ -3155,7 +3445,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_member_missed_at_first_is_still_killed() {
-        let (shell, missed) = exited_shell("set -m; sleep 600 &");
+        let (shell, missed) = exited_one(FixtureSpec {
+            ignore_hup: false,
+            same_group: 0,
+            own_group: 1,
+            stay_alive: false,
+        });
         let fake = FakeProc::new("7");
         let folder = fake.0.clone();
         let mut looks = 0;
@@ -3222,7 +3517,12 @@ mod tests {
     #[tokio::test]
     async fn a_close_ends_when_time_runs_out_during_a_scan() {
         for (abandon, look) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
-            let (shell, job) = exited_shell("trap '' HUP; set -m; sleep 600 &");
+            let (shell, job) = exited_one(FixtureSpec {
+                ignore_hup: true,
+                same_group: 0,
+                own_group: 1,
+                stay_alive: false,
+            });
             let time = TimeRunsOut::when(move |steps| {
                 steps.last() == Some(&Step::Scan) && count(steps, Step::Look) == look
             });
@@ -3274,12 +3574,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_close_ends_when_time_runs_out_while_checking_a_member() {
-        for (look, script) in [
+        for (look, ignore_hup) in [
             // A hang-up would end these.
-            (1, "set -m; sleep 600 & sleep 600 &"),
-            (2, "trap '' HUP; set -m; sleep 600 & sleep 600 &"),
+            (1, false),
+            (2, true),
         ] {
-            let (shell, jobs) = exited_shell_with_any(script);
+            let (shell, jobs) = exited_fixture(FixtureSpec {
+                ignore_hup,
+                same_group: 0,
+                own_group: 2,
+                stay_alive: false,
+            });
             let time = TimeRunsOut::when(move |steps| {
                 steps.last() == Some(&Step::Checked) && count(steps, Step::Look) == look
             });
@@ -3302,7 +3607,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_close_ends_when_time_runs_out_between_two_signals() {
-        let (shell, job) = exited_shell("set -m; sleep 600 &");
+        let (shell, job) = exited_one(FixtureSpec {
+            ignore_hup: false,
+            same_group: 0,
+            own_group: 1,
+            stay_alive: false,
+        });
         signal_member(shell.sid, &job, &[libc::SIGSTOP], later(), || true);
         let is_stopped = || {
             std::fs::read_to_string(format!("/proc/{}/stat", job.pid))
@@ -3432,7 +3742,14 @@ mod tests {
     #[tokio::test]
     async fn nobody_is_signalled_once_something_else_reaped_the_shell() {
         // One job in the shell's group, and one in a group of its own.
-        const SCRIPT: &str = "trap '' HUP; sleep 600 & set -m; sleep 600 &";
+        let fixture = FixtureSpec {
+            ignore_hup: true,
+            same_group: 1,
+            own_group: 1,
+            stay_alive: false,
+        };
+        let exe = std::env::current_exe().expect("test program");
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
         let moments = [
             None,
             Some(Step::Look),
@@ -3444,11 +3761,26 @@ mod tests {
             let by_number = case & 4 != 0;
             let case = format!("{moment:?} drop {is_drop} late {is_late} number {by_number}");
             let here = OnThisThread::new();
-            let (mut pty, reader, writer) = open(SCRIPT).expect("spawn");
+            let (mut pty, reader, writer) = Pty::spawn(PtySpec {
+                program: exe.clone(),
+                args: vec!["--exact".into(), "pty::tests::session_fixture".into()],
+                cwd: std::env::temp_dir(),
+                env: vec![
+                    ("PATH".into(), path_env.clone()),
+                    (SESSION_FIXTURE.into(), fixture_value(fixture).into()),
+                ],
+                cols: 80,
+                rows: 24,
+            })
+            .expect("spawn");
             let sid = pty.identity.pid;
             pty.wait_exited().await.expect("exit");
             let mut jobs = members_of(sid);
             jobs.retain(|job| job.pid != sid);
+            assert_eq!(jobs.len(), 2, "{case}: jobs={jobs:?}");
+            let in_same = jobs.iter().filter(|j| pgid_of(j.pid) == sid).count();
+            let in_own = jobs.iter().filter(|j| pgid_of(j.pid) != sid).count();
+            assert_eq!((in_same, in_own), (1, 1), "{case}: sid={sid} jobs={jobs:?}");
 
             if by_number {
                 REFUSED.set(Some(Refused::GroupByHandle));
@@ -3526,7 +3858,12 @@ mod tests {
     async fn the_shells_group_is_signalled_either_way() {
         for refused in [None, Some(Refused::GroupByHandle)] {
             let _here = OnThisThread::new();
-            let (shell, job) = exited_shell("sleep 600 &");
+            let (shell, job) = exited_one(FixtureSpec {
+                ignore_hup: false,
+                same_group: 1,
+                own_group: 0,
+                stay_alive: false,
+            });
             REFUSED.set(refused);
             let steps = Rc::new(RefCell::new(Vec::new()));
             let seen = Rc::clone(&steps);
@@ -3688,7 +4025,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn time_running_out_is_never_verified() {
-        let (shell, members) = exited_shell_with_any("true");
+        let (shell, members) = exited_fixture(FixtureSpec {
+            ignore_hup: false,
+            same_group: 0,
+            own_group: 0,
+            stay_alive: false,
+        });
         assert_eq!(members, []);
         let time = TimeRunsOut::when(|steps| steps.last() == Some(&Step::Released));
         let cleanup = shell.close(Duration::ZERO);
@@ -3725,7 +4067,12 @@ mod tests {
     #[tokio::test]
     async fn processes_of_another_pid_namespace_are_never_signalled() {
         for abandon in [false, true] {
-            let (shell, job) = exited_shell("sleep 600 &");
+            let (shell, job) = exited_one(FixtureSpec {
+                ignore_hup: false,
+                same_group: 1,
+                own_group: 0,
+                stay_alive: false,
+            });
             let mut victim = Victim::new();
             let fake = FakeProc::new("5007\t7");
             FakeProc::claim(&fake.0, victim.0.id(), shell.sid);
@@ -3779,10 +4126,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn look_at(shell: &Shell) -> Look {
         let _state = shell.lock();
-        let mut session = Session {
-            sid: shell.sid,
-            leader: Leader::Own(shell),
-        };
+        let mut session = Session::new(shell.sid, Leader::Own(shell));
         session.look(later()).expect("look")
     }
 
@@ -3802,40 +4146,41 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_session_id_is_taken_until_the_last_member_is_gone() {
-        for script in ["sleep 600 &", "set -m; sleep 600 &"] {
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", script]);
-            let shell = own_session(command);
+        for own_group in [false, true] {
+            let spec = FixtureSpec {
+                ignore_hup: false,
+                same_group: usize::from(!own_group),
+                own_group: usize::from(own_group),
+                stay_alive: false,
+            };
+            let (shell, _) = exited_one(spec);
             let deadline = Instant::now() + Duration::from_secs(20);
-            while shell.exit().expect("exit").is_none() {
-                assert!(Instant::now() < deadline, "the shell goes on");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert_eq!(look_at(&shell).members.len(), 1, "{script}");
+            assert_eq!(look_at(&shell).members.len(), 1, "{spec:?}");
             // Reaped although a member is left, as if it hadn't been seen.
             assert!(shell.reap());
             let members = members_of(shell.sid);
-            assert_eq!(members.len(), 1, "{script}");
-            assert!(is_taken(shell.sid).expect("ask"), "{script}");
-            assert_eq!(look_at(&shell).proof, Proof::None, "{script}");
+            assert_eq!(members.len(), 1, "{spec:?}");
+            assert!(is_taken(shell.sid).expect("ask"), "{spec:?}");
+            assert_eq!(look_at(&shell).proof, Proof::None, "{spec:?}");
 
             signal_member(shell.sid, &members[0], &[libc::SIGKILL], later(), || true);
             while look_at(&shell).proof != Proof::Empty {
                 assert!(Instant::now() < deadline, "the session goes on");
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert!(!is_taken(shell.sid).expect("ask"), "{script}");
+            assert!(!is_taken(shell.sid).expect("ask"), "{spec:?}");
         }
     }
 
-    /// After the shell has been reaped without proof, a later close signals
-    /// nobody: the id may be another session's by then.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_close_after_the_shell_was_reaped_signals_nobody() {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 600 &"]);
-        let shell = own_session(command);
+        let (shell, _) = exited_one(FixtureSpec {
+            ignore_hup: false,
+            same_group: 1,
+            own_group: 0,
+            stay_alive: false,
+        });
         while !shell.reap() {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -3869,13 +4214,13 @@ mod tests {
     async fn a_member_in_the_middle_of_an_exec_isnt_missed() {
         let shell = own_session(helper("exec_from_a_thread", EXEC_FROM_A_THREAD));
         let recorded = || {
-            let mut session = Session {
-                sid: shell.sid,
-                leader: Leader::Recorded {
+            let mut session = Session::new(
+                shell.sid,
+                Leader::Recorded {
                     start_time: read_member(shell.sid).unwrap().unwrap().1.born,
                     pin: None,
                 },
-            };
+            );
             session.look(later()).expect("look")
         };
         let (mut without_session, mut proofs) = (0, 0);
