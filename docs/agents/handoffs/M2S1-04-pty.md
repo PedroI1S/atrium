@@ -364,3 +364,55 @@ Addressed all Ubuntu Linux and macOS CI failures reported on `ac3a7110` (CI run 
 - **Ubuntu Linux CI (`dash` as `sh`):** `dash` is not installed in this Arch Linux worker environment; deterministic `process_group(0)` fixtures replace all non-tty `set -m` helpers, and native Ubuntu CI must confirm the full `atrium-host` suite passes cleanly with zero `set: can't access tty` messages.
 - **macOS 14.2+ native CI / Pedro's Mac:** macOS compilation and runtime cannot run in this Linux environment (no Apple target stdlib installed); native macOS CI must run `cargo clippy --locked --offline -p atrium-host --all-targets -- -D warnings` and `cargo test --locked --offline -p atrium-host` (verifying all 8 previously failing macOS cases and confirming `dscl` vs `login_shell`, macOS 14.2 minimum per D-256, and `sudo`/zombie manual checks).
 - **Independent review:** Ready for Codex Sol review; no commits, merges, pushes, PRs, or edits outside owned paths were made.
+
+## Round 9, 2026-12-15 — macOS zombie-aware `identify_spawned` fallback (contract #35 follow-up, Gemini 4 Neon)
+
+Addressed PR #30 macOS CI run `#49625606570` (`Spawn(Custom { kind: NotFound, error: "spawned child vanished" })` on fast-exiting children such as `git`) within the narrow private supervisor scope assigned by contract #35 (`crates/atrium-host/src/supervise.rs` and this handoff only; no PTY, public API, frozen behavior, contract, plan, or metadata edits; left uncommitted for independent Codex Sol review).
+
+### Root cause and focused fix (`crates/atrium-host/src/supervise.rs`)
+
+- **Cause:** `platform_zombie_timings` on macOS called `proc_bsd_info(raw_pid)`, which invoked `libc::proc_pidinfo(..., libc::PROC_PIDTBSDINFO, 0, ...)`. In XNU (`bsd/kern/proc_info.c`), `arg == 0` skips `proc_find_zombref`, so an already-exited, still-owned, unreaped child returned `ESRCH` -> `NotFound("spawned child vanished")`.
+- **Zombie-aware fallback (owned, unreaped children only):**
+  - Split `proc_bsd_info_with_arg(raw_pid, arg)` into live-only `proc_bsd_info` (`arg = 0`, used by `platform_identify` and `macos_start_time`) and zombie-aware `proc_bsd_info_allowing_zombies` (`arg = MACOS_INCLUDE_ZOMBIES = 1`, used only by `platform_zombie_timings`), clearing `*libc::__error() = 0` before `proc_pidinfo` so a 0-byte error return cannot read stale `errno`.
+  - Added `owned_unreaped_child(raw_pid)` using `libc::waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)` (retrying `EINTR`, mapping `ECHILD` to `Ok(false)`, propagating other OS errors, never reaping).
+  - Extracted `macos_zombie_timings_with` (`#[cfg(any(target_os = "macos", test))]`) and wired `platform_zombie_timings` through it:
+    - Confirms `info.pid == expected_pid`, `info.ppid == current_pid`, and `owned_unreaped_child(raw_pid)?` **after** reading `proc_bsdinfo`, proving the PID was still pinned by our unreaped child (fail closed with `NotFound` if reaped or reused).
+    - Preserves exact kernel `pbi_pgid` and `bsd_start_time(&info)` provenance and sole reaping (`tokio::process::Child`).
+    - Handles XNU's transient mid-exit `ESRCH` window (`proc_refdrain` before `zombproc`) by checking `owned_unreaped_child` and retrying up to `MACOS_ZOMBIE_TIMINGS_POLL` (50 ms; immediate `NotFound` with zero retries if `ECHILD`, propagating non-`ESRCH`/non-`ECHILD` errors directly).
+- **Ordinary `identify` kept live-only with exit-race hardening:**
+  - `platform_identify` and `macos_start_time` continue using `proc_bsd_info` (`arg = 0`) and filtering `MACOS_SZOMB`.
+  - Added `macos_exe_error_is_exiting` (`#[cfg(any(target_os = "macos", test))]`) and cleared `*libc::__error() = 0` in `proc_exe_path` so if `proc_pidpath` fails with `NotFound` (`ENOENT` or empty path during `p_textvp` teardown) while the same process (`start_time` and `pgid` unchanged) is `MACOS_SZOMB` or `MACOS_PROC_FLAG_INEXIT`, `platform_identify` returns `Ok(None)` (allowing `identify_spawned` to fall back cleanly) while still failing closed on `EPERM`, live processes, or PID/PGID changes.
+
+### Tests added (`crates/atrium-host/src/supervise.rs`)
+
+- **macOS deterministic regressions (`#[cfg(target_os = "macos")]`, written first):**
+  - `macos_zombie_fallback_identifies_unreaped_exited_child`: spawns an owned child (`/bin/sh -c "read _; exit 7"`, `env_clear()`, `process_group(0)`), records live `identify` (`pid`, `pgid`, `start_time`), closes stdin and waits with `waitid(WEXITED | WNOWAIT)` so it is certainly exited and unreaped, asserts `identify`/`proc_bsd_info`/`macos_start_time` return `Ok(None)`, asserts `platform_zombie_timings` and `identify_spawned` recover the exact `pid`/`pgid`/`start_time` and resolved executable, asserts `peek_exit` and `Child::try_wait` prove the child stayed unreaped with exit code 7, asserts post-reap `identify` is `None` and `platform_zombie_timings`/`identify_spawned` fail closed with `NotFound`, and asserts a non-child PID (`std::process::id()`) fails closed with `NotFound`.
+  - `macos_spawn_recorded_handles_fast_exiting_children`: spawns 8 fast-exiting `/bin/sh -c "exit 0"` (`env_clear()`) children via `spawn_recorded` and verifies identity + `terminate` cleanup.
+- **Cross-platform unit tests (run on Linux and macOS):**
+  - `macos_exe_error_decision_table`: covers vanished, same-task `SZOMB`/`PROC_FLAG_INEXIT` with `NotFound` vs `PermissionDenied`, live process, and PID/PGID reuse fail-closed cases.
+  - `macos_zombie_timings_fallback_handles_zombies_races_and_errors`: covers immediate zombie hit, exiting owned child, transient mid-exit `ESRCH` retry, immediate fail-closed on `ECHILD` / lost ownership / PID or PPID mismatch, direct OS error propagation from `proc_pidinfo` and `waitid`, and bounded deadline timeout.
+
+### Verification (Linux, offline, locked, worktree `target`, `-j 4`)
+
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --locked --offline -j 4 -p atrium-host --all-targets -- -D warnings`: passed (0 warnings).
+- `cargo clippy --locked --offline -j 4 -p atrium-host --lib -- -D warnings`: passed (0 warnings).
+- `cargo test --locked --offline -j 4 -p atrium-host`: **157 passed, 0 failed, 8 ignored** (the 8 ignored are M2S1-09's in `m2s1_daemon_peer`):
+  - unit tests (`src/lib.rs`): 81 passed (44 in `pty::tests`, 22 in `supervise`, 15 in `lifecycle`)
+  - `adversarial_supervise`: 9 passed
+  - `lifecycle`: 5 passed
+  - `m2s1_daemon_peer`: 0 passed, 8 ignored
+  - `m2s1_daemon_peer_hostile_macos`: 0 passed (macOS-only)
+  - `m2s1_pty`: 25 passed
+  - `m2s1_supervise`: 3 passed
+  - `peer`: 3 passed
+  - `supervise`: 31 passed
+  - doc-tests: 0 passed
+
+### Pending checks (native macOS CI)
+
+- **macOS compilation and runtime (pending native macOS CI):** This Linux worker cannot compile or execute `#[cfg(target_os = "macos")]` code; all macOS FFI calls, types, `SAFETY` comments, and tests were verified by inspection only. Native macOS CI (and PR #30's `atrium-git` / `atrium-host` suites) must run:
+  - `cargo clippy --locked --offline -p atrium-host --all-targets -- -D warnings`
+  - `cargo test --locked --offline -p atrium-host` (including `macos_zombie_fallback_identifies_unreaped_exited_child` and `macos_spawn_recorded_handles_fast_exiting_children`)
+  - Full PR #30 macOS test suite confirming `Spawn(Custom { kind: NotFound, error: "spawned child vanished" })` no longer occurs on fast-exiting Git commands.
+- **Independent review:** Ready for Codex Sol review. Changes are uncommitted and limited to `crates/atrium-host/src/supervise.rs` and `docs/agents/handoffs/M2S1-04-pty.md`.
