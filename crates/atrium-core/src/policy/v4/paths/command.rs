@@ -182,6 +182,144 @@ fn harmless_set_units(
     Ok(out)
 }
 
+/// D-P011: the hard-deny hits of a search's word that the model reads as no
+/// path (a flag, a flag's value, the pattern): the word itself (its glob's
+/// matches when unquoted), the value of a `--name=value`, and each tail of a
+/// short cluster (`-fFILE`), since the model's flag tables may be wrong about
+/// where a file starts. They are tagged [`HitSource::SearchWord`], which
+/// FullAccess skips; nothing else about the word counts. The checks spend
+/// filesystem caps of their own, so they never pad the call.
+fn search_word_hits(
+    word: &Word,
+    unit: UnitIndex,
+    argv_index: usize,
+    (cwd, written): (&[u8], &[u8]),
+    ctx: &mut ExecCtx<'_>,
+) -> Result<(), Exhausted> {
+    let part = PartId::Operand { unit, argv_index };
+    let origin = TargetOrigin::Operand { unit, argv_index };
+    let mut caps = ctx.caps.fresh();
+    let mut targets: Vec<Target> = Vec::new();
+    let raw = word.literal_bytes();
+    ctx.budget.charge(raw.len() as u64 + 1)?;
+    if word.has_unquoted_glob() {
+        let (exp, _) = expand_shell_glob_written(
+            word,
+            cwd,
+            written,
+            &ctx.protected.home,
+            part.clone(),
+            AccessMode::Read,
+            ctx.resolver,
+            &mut caps,
+            ctx.budget,
+        )?;
+        targets = exp.exact_matches;
+    } else {
+        // the word, then the tails a flag table could be wrong about; a
+        // tail's `~` is no tilde to the shell (`--regexp=~/x`), so it is
+        // read from the cwd
+        let mut candidates: Vec<(Vec<u8>, bool)> = Vec::new();
+        ctx.budget.charge_alloc(raw.len() + 2)?;
+        candidates.push((raw.to_vec(), true));
+        if let Some(rest) = raw.strip_prefix(b"--") {
+            if let Some(eq) = rest.iter().position(|&b| b == b'=') {
+                ctx.budget.charge_alloc(rest.len() + 2)?;
+                candidates.push((rest[eq + 1..].to_vec(), false));
+            }
+        } else if raw.starts_with(b"-") {
+            ctx.budget
+                .charge((raw.len() * raw.len()) as u64 / 2 + 1)
+                .and_then(|()| ctx.budget.charge_alloc(raw.len() * raw.len() / 2 + 1))?;
+            for k in 2..raw.len() {
+                candidates.push((raw[k..].to_vec(), false));
+            }
+        }
+        for (cand, whole) in candidates {
+            if cand.is_empty() {
+                continue;
+            }
+            // each (cwd, word) once in a call
+            ctx.budget.charge((cwd.len() + cand.len()) as u64 + 1)?;
+            ctx.budget.charge_alloc(cwd.len() + cand.len() + 1)?;
+            if !ctx
+                .search_words_checked
+                .insert((cwd.to_vec(), cand.clone()))
+            {
+                continue;
+            }
+            let tilde = whole && word.starts_with_unquoted_tilde();
+            // a relative word whose first name isn't in the cwd names no
+            // path: one `lstat`, no resolution (§8, linear in the line)
+            if !tilde && !cand.starts_with(b"/") {
+                let first = cand.split(|&b| b == b'/').next().unwrap_or(&[]);
+                if first != b"." && first != b".." && !first.is_empty() {
+                    let probe = join_bytes(cwd, first);
+                    if matches!(
+                        ctx.resolver.lstat(&probe, &mut caps, ctx.budget),
+                        Err(ResolveError::NotFound)
+                    ) {
+                        continue;
+                    }
+                }
+            }
+            let t = if whole {
+                resolve_word_literal(
+                    word,
+                    cwd,
+                    &ctx.protected.home,
+                    origin.clone(),
+                    AccessMode::Read,
+                    ctx.resolver,
+                    &mut caps,
+                    ctx.budget,
+                )?
+            } else {
+                let rel = if cand.starts_with(b"~") {
+                    let mut r = b"./".to_vec();
+                    r.extend_from_slice(&cand);
+                    r
+                } else {
+                    cand
+                };
+                resolve_literal_impl(
+                    &rel,
+                    cwd,
+                    &ctx.protected.home,
+                    origin.clone(),
+                    AccessMode::Read,
+                    ctx.resolver,
+                    &mut caps,
+                    ctx.budget,
+                )?
+            };
+            push_charged(&mut targets, t, ctx.budget)?;
+        }
+    }
+    let mut found: Vec<PartResult> = Vec::new();
+    for t in &targets {
+        push_target_records(
+            t,
+            ctx.protected,
+            ctx.resolver,
+            &mut caps,
+            ctx.budget,
+            ctx.aliases,
+            &mut found,
+            false,
+        )?;
+    }
+    found.retain(|r| matches!(r.outcome, PartOutcome::HardDenyHit(_)));
+    for r in &mut found {
+        r.part = part.clone();
+        if let PartOutcome::HardDenyHit(hit) = &mut r.outcome {
+            hit.source = HitSource::SearchWord;
+            hit.part = part.clone();
+        }
+    }
+    extend_charged(&mut ctx.out.outcomes, found, ctx.budget)
+}
+
 fn is_path_role(role: OperandRole) -> bool {
     matches!(
         role,
@@ -300,6 +438,9 @@ struct ExecCtx<'a> {
     /// The cwds D-P010's hard-deny-only check already looked at in this
     /// call: each is checked once.
     hits_checked_cwds: Vec<Vec<u8>>,
+    /// The (cwd, word) pairs D-P011's check already looked at in this call:
+    /// each is checked once.
+    search_words_checked: std::collections::HashSet<(Vec<u8>, Vec<u8>)>,
     visited: &'a mut [bool],
     out: &'a mut ResolvedCallPaths,
     stopped_too_large: bool,
@@ -623,6 +764,33 @@ fn exec_unit_sequence(
             };
 
             if !is_path_role(role) {
+                // D-P011: a search's word the model reads as no path is
+                // still checked for hard denies
+                if eff.is_some_and(|e| e.search_words)
+                    && argv_index > 0
+                    && role != OperandRole::Command
+                {
+                    let cwd = match &cwd_state {
+                        CwdState::Known(c, w) => Some((c.as_slice(), w.as_slice())),
+                        CwdState::Unknown if is_absolute_or_tilde(word) => {
+                            Some((ctx.start_cwd, ctx.start_cwd))
+                        }
+                        // the unit is Unread already
+                        CwdState::Unknown => None,
+                    };
+                    if let Some(cwd) = cwd
+                        && let Err(err) = search_word_hits(word, unit.index, argv_index, cwd, ctx)
+                    {
+                        ctx.exhausted_err = Some((
+                            PartId::Operand {
+                                unit: unit.index,
+                                argv_index,
+                            },
+                            err,
+                        ));
+                        return;
+                    }
+                }
                 continue;
             }
 
@@ -1800,6 +1968,7 @@ pub(crate) fn resolve_command_targets_impl(
         subtree_writers: &subtree_writers,
         cd_subtree_writers: cd_subtree_writers.as_deref().unwrap_or(&subtree_writers),
         hits_checked_cwds: Vec::new(),
+        search_words_checked: std::collections::HashSet::new(),
         visited: &mut visited,
         out: &mut out,
         stopped_too_large: false,

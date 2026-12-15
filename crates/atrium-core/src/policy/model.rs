@@ -632,6 +632,10 @@ pub(crate) enum PartId {
 pub(crate) enum HitSource {
     Model,
     BestEffort,
+    /// D-P011: a search's word that the model reads as no path (a flag, a
+    /// flag's value, the pattern) names a protected path. It blocks in every
+    /// setting but FullAccess.
+    SearchWord,
 }
 
 /// What a [`Hit`] matched (contract §1, §2, §5, §6).
@@ -1028,6 +1032,9 @@ pub(crate) struct ToolEffects {
     /// denies, so a word wrongly taken for a tree never hides a protected
     /// cwd (M2S1-06, Pedro's decision D-P010).
     pub(crate) searches_cwd: bool,
+    /// A search (`rg`, the `grep` family, `git grep`): each word the model
+    /// reads as no path is still checked for hard denies (D-P011).
+    pub(crate) search_words: bool,
     /// Symlink-following behaviour at root and below root.
     pub(crate) links: LinkPolicy,
     /// Whether and how the unit runs code.

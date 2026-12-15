@@ -105,6 +105,7 @@ fn reader_effects(tool: &'static str, argv_len: usize) -> ToolEffects {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     }
 }
@@ -469,6 +470,7 @@ fn section10_row_17_ln_target_read_hard_denies_and_taints_following_cat() {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let u1 = unit(
@@ -549,6 +551,7 @@ fn section10_row_18_cp_r_derived_destinations_is_unread_and_protected_dst_hits()
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let res = resolve_command_targets(
@@ -630,6 +633,7 @@ fn section10_row_21_pipeline_with_writer_taints_earlier_stage() {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
 
@@ -1505,6 +1509,7 @@ fn boundary_writer_effects_and_mv_derived_destinations_and_cd() {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let mv_file = unit(
@@ -3782,6 +3787,7 @@ fn round2_finding13_nested_shell_cwd_scope_and_isolation() {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
 
@@ -4916,6 +4922,7 @@ fn round4_f8_mv_trigger_is_a_directory_source_not_the_destination() {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let derived = |argv: &[&[u8]]| {
@@ -5327,6 +5334,7 @@ fn round6_f6_mv_of_a_link_to_a_directory_moves_the_link() {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let run = |src: &[u8]| {
@@ -5583,6 +5591,7 @@ fn round7_f4_globbed_mv_source_is_typed_by_the_expanded_entry() {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let res = resolve_command_targets(
@@ -10088,6 +10097,7 @@ fn round15_read_dir_large_blksize_100_dir_walk_and_call_level_worst_case() {
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let worst_1m = WorstCaseResolver {

@@ -962,15 +962,44 @@ fn round4_brace_sequences_at_the_integer_limits() {
 }
 
 /// Review 3, finding 2: §11 item 9, pattern operands of a known tool are
-/// not paths, so `grep .npmrc README.md` is Allow everywhere even with
-/// `~/.npmrc` present.
+/// not paths. Under D-P011 a search's pattern is still checked for hard
+/// denies where it runs: `grep .npmrc README.md` run in home, where
+/// `~/.npmrc` is, is a hard deny in every setting but FullAccess, which
+/// runs it; run in a folder with no `.npmrc` it is Allow everywhere.
 #[test]
 fn round4_pattern_operands_are_not_paths() {
     let t = Tmp::new();
     t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
     t.write("README.md", "r\n");
+    t.write("proj/README.md", "r\n");
     let c = cmd_check("grep .npmrc README.md");
-    assert_allow_everywhere(&t, &c, allow_prefix(&["grep"], "p"), "grep pattern");
+    for rules in [
+        vec![],
+        vec![allow_prefix(&["grep"], "p")],
+        vec![allow_any(c.kind, "any")],
+    ] {
+        assert_hard_deny(
+            check_gate(&t, Preset::Home, rules, &c),
+            "credential-read",
+            "grep pattern in home",
+        );
+    }
+    assert_allow(
+        check_gate(&t, Preset::FullAccess, vec![], &c),
+        "grep pattern in home [FullAccess]",
+    );
+    let proj = t.home.join("proj");
+    for (preset, rules) in [
+        (Preset::Home, vec![]),
+        (Preset::Home, vec![allow_prefix(&["grep"], "p")]),
+        (Preset::Home, vec![allow_any(c.kind, "any")]),
+        (Preset::FullAccess, vec![]),
+    ] {
+        assert_allow(
+            check_in(&t, &proj, preset, rules, &c),
+            "grep pattern in proj",
+        );
+    }
 }
 
 /// Review 3, finding 3: §3 provenance, quoted glob characters are literal.

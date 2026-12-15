@@ -431,6 +431,7 @@ pub(crate) fn classify_unit(
             git_selects_by_name: false,
             cwd_read_too: false,
             searches_cwd: false,
+            search_words: false,
             unread: Vec::new(),
         });
     }
@@ -475,6 +476,7 @@ pub(crate) fn classify_unit(
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: Vec::new(),
     };
 
@@ -778,8 +780,9 @@ fn classify_home_readonly(
 
 #[allow(clippy::too_many_arguments)]
 /// A flag's toggle; once an option was unknown, a flag may be that option's
-/// value, so it can still turn recursion or link following on, never off
-/// (`grep -R --exclude-from -r`: `-r` is a file; M2S1-06 round 7, finding 1).
+/// value, so it can still turn recursion, link following or a filter's case
+/// folding on, never off (`grep -R --exclude-from -r`: `-r` is a file;
+/// M2S1-06 round 7, finding 1, and round 8, finding 2).
 fn toggle_after(t: tools::FlagToggle, cur: bool, saw_unknown: bool) -> bool {
     let new = t.apply(cur);
     if saw_unknown { cur || new } else { new }
@@ -917,7 +920,11 @@ fn classify_search(
                 saw_unknown_flag,
             );
             has_pattern_flag |= eff.provides_pattern;
-            filter_ci_global = eff.filter_case_insensitive.apply(filter_ci_global);
+            filter_ci_global = toggle_after(
+                eff.filter_case_insensitive,
+                filter_ci_global,
+                saw_unknown_flag,
+            );
             if let Some(unread_kind) = eff.unread {
                 let reason = match unread_kind {
                     tools::FlagUnread::FilterForm => UnreadReason::UnsupportedFilterForm,
@@ -1052,7 +1059,11 @@ fn classify_search(
                     saw_unknown_flag,
                 );
                 has_pattern_flag |= eff.provides_pattern;
-                filter_ci_global = eff.filter_case_insensitive.apply(filter_ci_global);
+                filter_ci_global = toggle_after(
+                    eff.filter_case_insensitive,
+                    filter_ci_global,
+                    saw_unknown_flag,
+                );
                 if let Some(unread_kind) = eff.unread {
                     let mut flag_buf = [0u8; 5];
                     flag_buf[0] = b'-';
@@ -1231,6 +1242,7 @@ fn classify_search(
     // couldn't place, a tree it took for named may not be one.
     effects.cwd_read_too = recursive && (saw_unknown_flag || late_flag);
     effects.searches_cwd = recursive;
+    effects.search_words = true;
     effects.links = links;
 
     if let Some(home) = row.home_readonly {

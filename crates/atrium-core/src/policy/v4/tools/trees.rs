@@ -635,6 +635,7 @@ fn git_grep(
     // be that option's value: `grep --no-index` still reads the cwd.
     effects.cwd_read_too = read.unknown.is_some();
     effects.searches_cwd = true;
+    effects.search_words = true;
     effects.links = LinkPolicy {
         at_root: true,
         below_root: false,

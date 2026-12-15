@@ -1424,7 +1424,13 @@ fn m2s1_06_words_after_an_unknown_option_stay_paths() {
     w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
     w.file("-m", "");
     w.file("-r", "");
+    w.file("--no-glob-case-insensitive", "");
     for (argv, line) in [
+        // round 8, finding 2: a case-folding toggle can't be turned off
+        (
+            "rg",
+            "rg -L --glob-case-insensitive -g 'KLINK' --ignore-file --no-glob-case-insensitive '^'",
+        ),
         ("git", "git grep --no-index -e '^' -f -m sub/klink"),
         ("rg", "rg -e '^' --ignore-file -m sub/klink"),
         ("grep", "grep -e '^' --exclude-from -m sub/klink"),
@@ -1489,5 +1495,53 @@ fn m2s1_06_a_big_cwd_does_not_pad_the_search() {
     // the big cwd named: its own caps run out, as before D-P010 (an ask
     // that is not Exhausted)
     w.at(&cache, &[full_access()], "rg foo .", Want::AskOrHard);
+    w.finish();
+}
+
+/// D-P011: every word of a search that Atrium reads as no path (the
+/// pattern, a flag, a flag's value) is still checked for hard denies,
+/// whatever its flag tables say: the word, its glob's matches, a
+/// `--name=value`'s value and each tail of a short cluster. Its hits block
+/// in every setting but FullAccess, which runs the search. The false block
+/// this accepts: a pattern that names a protected file where it runs.
+#[test]
+fn dp011_a_searchs_words_are_checked_for_hard_denies() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let home_dir = w.home().to_path_buf();
+    let blocked = [home(), home_prefix(&["rg"]), home_any()];
+    for line in [
+        "rg -e sub/klink empty",
+        "rg sub/klink empty",
+        "rg --colors=sub/klink '^' empty",
+        "rg -g sub/kl* '^' empty",
+        "git grep --no-index -e sub/klink empty",
+    ] {
+        w.cmd(&blocked, line, Want::Hard("credential-read"));
+        w.cmd(&[full_access()], line, Want::Allow);
+    }
+    // macOS `grep` takes `--context[=NUM]`, GNU `--context NUM` (round 8,
+    // finding 1): the next word is checked either way
+    for line in [
+        "grep -dsub/klink '^' empty",
+        "grep -e '^' --context sub/klink",
+        "grep -r .npmrc proj",
+    ] {
+        let at = if line.contains("proj") {
+            home_dir.clone()
+        } else {
+            w.proj.clone()
+        };
+        w.at(&at, &[home_any()], line, Want::Hard("credential-read"));
+        w.at(&at, &[full_access()], line, Want::Allow);
+    }
+    // a word naming no protected path changes nothing
+    for line in [
+        "rg -e foo empty",
+        "grep -rn TODO empty",
+        "rg -g '*.rs' foo empty",
+    ] {
+        w.cmd(&[home_any(), full_access()], line, Want::Allow);
+    }
     w.finish();
 }

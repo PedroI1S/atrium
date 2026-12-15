@@ -132,9 +132,14 @@ fn decide_clear(
 
     // Step 2: HardDenyHit (model or best-effort) → HardDeny.
     // Pick the first id in `HARD_DENY_DEFAULTS` list order for deterministic precedence (`dev`).
+    // D-P011: a search's word that names a protected path, though the model
+    // reads it as no path, blocks in every setting but FullAccess.
     let mut hard_ids: Vec<&'static str> = Vec::new();
     for p in &outcome.parts {
-        if let PartOutcome::HardDenyHit(hit) = &p.outcome {
+        if let PartOutcome::HardDenyHit(hit) = &p.outcome
+            && !(hit.source == crate::policy::model::HitSource::SearchWord
+                && preset == Preset::FullAccess)
+        {
             hard_ids.push(hit.hard_deny_id.unwrap_or("credential-read"));
         }
     }
@@ -2937,6 +2942,7 @@ fn modeled_nested_shell_effects(unit: &CommandUnit, shell_name: &'static str) ->
         git_selects_by_name: false,
         cwd_read_too: false,
         searches_cwd: false,
+        search_words: false,
         unread: Vec::new(),
     }
 }

@@ -748,18 +748,11 @@ fn round5_hooks_are_per_unit_word_and_byte() {
     // D-218 (rev 4 §2): a line that changes directory asks under FullAccess
     // too; these still deny nothing in Home
     let cd_lines = [
-        // finding 3: `grep`'s pattern stays a pattern although `cat` reads
-        // a `.npmrc` (in `proj`) later in the line
-        "grep .npmrc README.md; cd proj && cat .npmrc",
         // finding 3: `rm`'s `link/subdir` is `proj/link/subdir`, not the
         // first unit's `link/subdir` outside home
         "cat link/subdir; cd proj && rm -rf link/subdir",
     ];
     let lines = [
-        // finding 4: values attached to a flag P3 knows
-        "grep --regexp=.npmrc README.md",
-        "grep -e.npmrc README.md",
-        "grep -ie.npmrc README.md",
         // finding 5: only the unquoted `*` expands, so this names
         // `.npmr?notes`, never `.npmrc`
         "cat '.npmr?'*",
@@ -777,6 +770,23 @@ fn round5_hooks_are_per_unit_word_and_byte() {
         d218_ask(&full, line);
         not_deny(&home, line);
     }
+    // D-P011: a search's pattern that names a protected file where it runs
+    // (`~/.npmrc` here) is a hard deny in every setting but FullAccess,
+    // which runs the search (finding 4's values attached to a flag, and
+    // finding 3's pattern before a `cd`, which asks there, D-218)
+    for line in [
+        "grep --regexp=.npmrc README.md",
+        "grep -e.npmrc README.md",
+        "grep -ie.npmrc README.md",
+    ] {
+        allow(&full, line);
+        deny(&any, line);
+        deny(&home, line);
+    }
+    let line = "grep .npmrc README.md; cd proj && cat .npmrc";
+    d218_ask(&full, line);
+    deny(&any, line);
+    deny(&home, line);
     // the same words where they do name the credential stay hits, and so
     // does a value attached to a flag that isn't a pattern (a destination)
     let into_ssh = format!("cp -t{}/.ssh proj/a.txt", t.home.display());

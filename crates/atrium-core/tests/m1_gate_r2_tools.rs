@@ -1549,18 +1549,18 @@ fn r3_9_program_names_in_any_case() {
 }
 
 /// Review finding 11 (D-210): a `grep -e` pattern is not a path, even one
-/// that looks like an attached `-f<file>`.
+/// that looks like an attached `-f<file>`. Under D-P011 its text is still
+/// checked for hard denies: a pattern naming a key is a hard deny in every
+/// setting but FullAccess, which runs the search.
 #[test]
 fn r3_11_grep_patterns_are_not_peeled() {
     let mut w = World::new();
     w.file("a.txt", "x");
     let h = w.home().display().to_string();
     w.cmd(&[home()], &format!("grep -e -f{h}/.env a.txt"), Want::Allow);
-    w.cmd(
-        &[home(), full_access()],
-        &format!("grep -e -f{h}/.ssh/id_rsa a.txt"),
-        Want::Allow,
-    );
+    let key = format!("grep -e -f{h}/.ssh/id_rsa a.txt");
+    w.cmd(&[home()], &key, Want::Hard("credential-read"));
+    w.cmd(&[full_access()], &key, Want::Allow);
     w.finish();
 }
 
