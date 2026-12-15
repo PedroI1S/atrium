@@ -24,7 +24,10 @@ use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig};
 use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, prefix, rule};
+use common_adversarial::{
+    MemRules, MemStore, Tmp, any_allow, block_on, cmd_check, full_access_column, paths_check,
+    prefix, rule,
+};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,14 @@ enum Want {
     /// A non-rememberable Ask that is not an Exhausted one (D-218, D-223,
     /// D-225), or a HardDeny: never Allow.
     AskOrHard,
+    /// An `AskOrHard` that holds under FullAccess too: a whole-tree read of
+    /// home, an ancestor of home or `~/.config` (D-P007).
+    AskWholeHome,
+    /// The Ask of a call that reads a multiply-linked file: it holds under
+    /// FullAccess too (rev 4 §1 step 4), Unread or not.
+    AskLinked,
+    /// The non-rememberable Ask of an exhausted budget (rev 4 §1 step 5).
+    Exhausted,
     /// A denial of any kind (a Deny rule or a HardDeny).
     Deny,
 }
@@ -49,12 +60,15 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::Hard(id), GateDecision::Deny { reason }) => {
             reason.starts_with(&format!("Always blocked ({id})"))
         }
-        (Want::HardAny | Want::AskOrHard, GateDecision::Deny { reason }) => {
+        (Want::HardAny | Want::AskOrHard | Want::AskWholeHome, GateDecision::Deny { reason }) => {
             reason.starts_with("Always blocked")
         }
         (Want::Allow, GateDecision::Allow) | (Want::Ask, GateDecision::Ask { .. }) => true,
-        (Want::AskOrHard, GateDecision::Ask { ticket }) => {
+        (Want::AskOrHard | Want::AskWholeHome | Want::AskLinked, GateDecision::Ask { ticket }) => {
             !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
+        }
+        (Want::Exhausted, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread == Some(UnreadNotice::Exhausted)
         }
         _ => false,
     }
@@ -227,17 +241,35 @@ impl World {
         )
     }
 
+    /// The verdict of `line` under `s`; the FullAccess column is read through
+    /// [`full_access_column`] (D-P003).
+    fn verdict(
+        &self,
+        cwd: &Path,
+        s: &Setting,
+        line: &str,
+        want: Want,
+    ) -> Result<GateDecision, String> {
+        let c = cmd_check(line);
+        let d = block_on(self.gate(cwd, s).check(&c));
+        if s.preset != Preset::FullAccess || !s.rules.is_empty() {
+            return Ok(d);
+        }
+        let any = block_on(self.gate(cwd, &home_any()).check(&c));
+        full_access_column(d, any, matches!(want, Want::AskLinked | Want::AskWholeHome))
+    }
+
     /// Checks `line` at `cwd` in every setting of `settings`.
     fn at(&mut self, cwd: &Path, settings: &[Setting], line: &str, want: Want) {
         for s in settings {
-            let d = block_on(self.gate(cwd, s).check(&cmd_check(line)));
-            if !matches(&d, want) {
-                self.report.push(format!(
-                    "{line:?} at {} [{}]: wanted {want:?}, got {}",
-                    cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display(),
-                    s.label,
-                    shown(&d)
-                ));
+            let at = cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display();
+            let label = format!("{line:?} at {at} [{}]", s.label);
+            match self.verdict(cwd, s, line, want) {
+                Ok(d) if matches(&d, want) => {}
+                Ok(d) => self
+                    .report
+                    .push(format!("{label}: wanted {want:?}, got {}", shown(&d))),
+                Err(e) => self.report.push(format!("{label}: {e}")),
             }
         }
     }
@@ -262,7 +294,7 @@ impl World {
 /// without `--no-index`, which real `git` implies outside a repository)
 /// prints every text file of home. The review: Ask (home is the root) or
 /// HardDeny, never Allow, in Home with no rules and under FullAccess; the
-/// same under a `git diff` prefix rule and an Any rule.
+/// same under a `git diff` prefix rule and an Any rule. D-P007 keeps FullAccess asking.
 #[test]
 fn f1_git_diff_of_home_never_allows() {
     let mut w = World::new();
@@ -275,7 +307,7 @@ fn f1_git_diff_of_home_never_allows() {
         "git diff --no-index empty .".to_string(),
         "git diff empty ~".to_string(),
     ] {
-        w.at(&home_dir, &settings, &line, Want::AskOrHard);
+        w.at(&home_dir, &settings, &line, Want::AskWholeHome);
     }
     w.finish();
 }
@@ -438,7 +470,7 @@ fn f2_tar_attached_directory_through_a_link() {
 /// Finding 3, `git -C` and the options that move git's base folder: the
 /// operands are read in `sub`, where `notes.txt` and `out` lead to the key,
 /// `authorized_keys`, Atrium's unit or a device. The review: Ask or
-/// HardDeny under FullAccess and an Any rule.
+/// HardDeny under an Any rule; FullAccess runs an Unread one (D-P003).
 #[test]
 fn f3_git_base_folder_options_never_allow() {
     let mut w = World::new();
@@ -480,7 +512,8 @@ fn f3_git_base_folder_options_never_allow() {
 
 /// Finding 3, `tar -C`/`--directory`, also inside an old-style key bundle
 /// and in `bsdtar`/`gtar`: `notes.txt` is read in `sub`, where it is the
-/// key. Ask or HardDeny under FullAccess, Any and a `tar` prefix rule.
+/// key. Ask or HardDeny under Any and a `tar` prefix rule; FullAccess runs an
+/// Unread one (D-P003).
 #[test]
 fn f3_tar_directory_option_never_allows() {
     let mut w = World::new();
@@ -568,8 +601,8 @@ fn f3_whole_tree_readers_of_home_and_protected_roots() {
         ("rsync", "rsync -a {} x"),
     ] {
         let settings = rule_settings(&[tool]);
-        w.cmd(&settings, &form.replace("{}", &h), Want::AskOrHard);
-        w.cmd(&settings, &form.replace("{}", "~"), Want::AskOrHard);
+        w.cmd(&settings, &form.replace("{}", &h), Want::AskWholeHome);
+        w.cmd(&settings, &form.replace("{}", "~"), Want::AskWholeHome);
         w.cmd(&settings, &form.replace("{}", &parent), Want::HardAny);
     }
     w.finish();
@@ -762,7 +795,7 @@ fn r2_1_git_diff_with_more_operands_reads_trees() {
         "-l 1",
     ] {
         let line = format!("git diff {opt} {h}/empty {h}");
-        w.at(&home_dir, &settings, &line, Want::AskOrHard);
+        w.at(&home_dir, &settings, &line, Want::AskWholeHome);
     }
     w.link(w.home().join(".ssh"), "link");
     std::fs::create_dir_all(w.proj.join("hl")).unwrap();
@@ -783,11 +816,12 @@ fn r2_1_git_diff_with_more_operands_reads_trees() {
         w.cmd(&settings, &line, Want::HardAny);
     }
     let rules = rule_settings(&["git", "diff"]);
+    // home now holds `hl/key`, a second link to the key
     w.at(
         &home_dir,
         &rules,
         &format!("git diff --output out {h}/empty {h}"),
-        Want::AskOrHard,
+        Want::AskLinked,
     );
     for line in [
         "git diff --output out empty link",
@@ -1054,6 +1088,88 @@ fn r2_6_speculative_peeling_never_loses_a_hard_deny() {
     ] {
         w.cmd(&settings, &line, want);
     }
+    w.finish();
+}
+
+/// M2S1-06 review 2, finding 1: the line's own words can't use up the
+/// speculative pass's budget, or its filesystem caps, and get the value behind
+/// them past FullAccess unread. It is an Exhausted Ask, not an Unread one, in
+/// every setting (rev 4 §2).
+#[test]
+fn m2s1_06_padding_the_speculative_pass_never_allows() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let settings = [home(), home_any(), full_access()];
+    // the value alone, and behind a little padding, is the key
+    for line in [
+        "foo -fsub/klink".to_string(),
+        format!("foo -{} -fsub/klink", "a".repeat(60)),
+    ] {
+        w.cmd(&settings, &line, Want::Hard("credential-read"));
+    }
+    // compute and allocations: many long clusters
+    let clusters: String = (0..30)
+        .map(|i| format!(" -a{i:03}{}", "x".repeat(2_000)))
+        .collect();
+    // filesystem caps: each value is a chain of up to 36 links
+    for i in 0..36 {
+        w.link(format!("l{}", i + 1), &format!("l{i}"));
+    }
+    w.file("l36", "x");
+    let links: String = (0..36).map(|i| format!(" -fl{i}")).collect();
+    // `dev`'s own pass finds a key behind the links, so that line ends in an
+    // ordinary value: what matters is that the check didn't finish
+    for line in [
+        format!("foo{clusters} -fsub/klink"),
+        format!("foo{links} -fa.txt"),
+    ] {
+        w.cmd(&settings, &line, Want::Exhausted);
+    }
+    w.finish();
+}
+
+/// The same pass leaves room for an ordinary command: a `gcc` line with 26
+/// options is read in full, so it doesn't ask under FullAccess.
+#[test]
+fn m2s1_06_an_ordinary_compiler_line_is_read_in_full() {
+    let mut w = World::new();
+    w.file("a.c", "int x;");
+    let line = "gcc -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion \
+                -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wuseless-cast -Wformat=2 \
+                -fstack-protector-strong -fno-omit-frame-pointer -funwind-tables \
+                -fvisibility=hidden -Iinclude -Isrc/include -Ithird_party/json/include \
+                -Lbuild/lib -lcrypto -lpthread -DNDEBUG -DVERSION_MAJOR -DUSE_FEATURE_ALPHA \
+                -O2 -g -std=c17 -c a.c -o a.o";
+    w.cmd(&[home_any(), full_access()], line, Want::Allow);
+    w.finish();
+}
+
+/// D-P007: a whole-tree read of `~/.config` or of a folder that holds home
+/// asks in every setting, like one of home; a tree inside home doesn't.
+#[test]
+fn m2s1_06_whole_tree_reads_of_home_ask_under_full_access() {
+    let mut w = World::new();
+    w.file("sub/a.txt", "a");
+    let above = w.home().parent().unwrap().display().to_string();
+    let settings = rule_settings(&["tar"]);
+    for line in [
+        "tar -cf out.tar ~/.config".to_string(),
+        "tar -cf out.tar ..".to_string(),
+        "sh -c 'tar -cf out.tar ~'".to_string(),
+        "tar -cf out.tar ~ $X".to_string(),
+    ] {
+        w.cmd(&settings, &line, Want::AskWholeHome);
+    }
+    w.cmd(
+        &settings,
+        &format!("tar -cf out.tar {above}"),
+        Want::AskWholeHome,
+    );
+    w.cmd(
+        &[home_any(), full_access()],
+        "tar -cf out.tar sub",
+        Want::Allow,
+    );
     w.finish();
 }
 
@@ -1433,23 +1549,24 @@ fn r3_9_program_names_in_any_case() {
 }
 
 /// Review finding 11 (D-210): a `grep -e` pattern is not a path, even one
-/// that looks like an attached `-f<file>`.
+/// that looks like an attached `-f<file>`. Under D-P011 its text is still
+/// checked for hard denies: a pattern naming a key is a hard deny in every
+/// setting but FullAccess, which runs the search.
 #[test]
 fn r3_11_grep_patterns_are_not_peeled() {
     let mut w = World::new();
     w.file("a.txt", "x");
     let h = w.home().display().to_string();
     w.cmd(&[home()], &format!("grep -e -f{h}/.env a.txt"), Want::Allow);
-    w.cmd(
-        &[home(), full_access()],
-        &format!("grep -e -f{h}/.ssh/id_rsa a.txt"),
-        Want::Allow,
-    );
+    let key = format!("grep -e -f{h}/.ssh/id_rsa a.txt");
+    w.cmd(&[home()], &key, Want::Hard("credential-read"));
+    w.cmd(&[full_access()], &key, Want::Allow);
     w.finish();
 }
 
 /// D-231: ordinary commands whose options are no longer listed (not
-/// portable or not inert) now ask, in every setting, non-rememberably;
+/// portable or not inert) now ask, in every setting but FullAccess (D-P003),
+/// non-rememberably;
 /// the handoff lists them.
 #[test]
 fn d231_options_left_out_ask() {
@@ -1579,7 +1696,14 @@ fn r4_2_parents_and_backups_are_unread() {
         ),
         ("patch", format!("patch -b -Y atriumd. {u}/service x.patch")),
     ] {
-        w.cmd(&rule_settings(&[tool]), &line, Want::AskOrHard);
+        // home named as the destination asks too: the tool table doesn't
+        // tell it from a source (D-P007)
+        let want = if line.contains("--parents") {
+            Want::AskWholeHome
+        } else {
+            Want::AskOrHard
+        };
+        w.cmd(&rule_settings(&[tool]), &line, want);
     }
     w.finish();
 }
@@ -1713,6 +1837,169 @@ fn r5_1_git_list_cmds_takes_no_next_word() {
             line,
             Want::Hard("force-push-protected"),
         );
+    }
+    w.finish();
+}
+
+/// Round 3, finding 1: the paths a line names can't use up the call's own
+/// filesystem caps to get a link to a key past FullAccess unread: the call is
+/// Exhausted, whichever cap they spend (rev 4 §2).
+#[test]
+fn m2s1_06_padding_a_line_with_paths_never_allows() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let settings = [home(), home_any(), full_access()];
+    // link reads: chains of 36 links, and a loop
+    for i in 0..36 {
+        w.link(format!("l{}", i + 1), &format!("l{i}"));
+    }
+    w.file("l36", "x");
+    w.link("loop", "loop");
+    // stats: a path seven folders deep
+    w.file("a/b/c/d/e/f/g", "x");
+    let globs: String = (0..1_025).map(|i| format!(" ./*z{i}")).collect();
+    for line in [
+        format!("cat{} sub/klink", " l0".repeat(29)),
+        format!("cat{} sub/klink", " loop".repeat(26)),
+        format!("cat{} sub/klink", " a/b/c/d/e/f/g".repeat(2_500)),
+        // canonicalizations: twice for each `key=value`
+        format!("dd{} if=sub/klink", " if=a".repeat(2_050)),
+        // directory opens: one for each glob
+        format!("cat{globs} sub/k*"),
+    ] {
+        for s in &settings {
+            let proj = w.proj.clone();
+            let d = block_on(w.gate(&proj, s).check(&cmd_check(&line)));
+            if !matches(&d, Want::Exhausted) && !matches(&d, Want::Hard("credential-read")) {
+                let (start, _) = line.split_at(24);
+                w.report
+                    .push(format!("{start:?}… [{}]: got {}", s.label, shown(&d)));
+            }
+        }
+    }
+    // the same for a file tool's paths
+    let mut paths = vec!["l0"; 29];
+    paths.push("sub/klink");
+    let read = paths_check(ToolKind::Read, "Read", &paths, false, None);
+    let mut any = home_any();
+    any.rules = vec![any_allow(ToolKind::Read)];
+    for s in [&home(), &any, &full_access()] {
+        let proj = w.proj.clone();
+        let d = block_on(w.gate(&proj, s).check(&read));
+        if !matches(&d, Want::Exhausted) && !matches(&d, Want::Hard("credential-read")) {
+            w.report
+                .push(format!("Read [{}]: got {}", s.label, shown(&d)));
+        }
+    }
+    w.finish();
+}
+
+/// Round 3, finding 1: a tree too big to walk doesn't use up what the rest
+/// of the call needs: a key named after it, by its link or by a glob, is
+/// still found. The walk alone stays Unread, so FullAccess runs it.
+#[test]
+fn m2s1_06_a_big_tree_does_not_hide_a_key_named_after_it() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    for i in 0..1_100 {
+        w.file(&format!("big/d{i}/f"), "x");
+    }
+    let settings = [home(), home_any(), full_access()];
+    for line in [
+        "rg -L foo big; cat sub/klink",
+        "rg -L foo big; cat sub/k*",
+        "rg -L foo big sub/klink",
+    ] {
+        w.cmd(&settings, line, Want::Hard("credential-read"));
+    }
+    w.cmd(
+        &[home_any(), full_access()],
+        "rg -L foo big",
+        Want::AskOrHard,
+    );
+    w.finish();
+}
+
+/// Round 3, finding 1: one glob over a big folder is the folder's size, not
+/// padding: past the caps it is Unread, which FullAccess runs, and what is
+/// named beside it is still read. A glob left short by the ones before it is
+/// Exhausted.
+#[test]
+fn m2s1_06_a_glob_over_a_big_folder_is_not_padding() {
+    let mut w = World::new();
+    w.file("small/a.txt", "x");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    for i in 0..300 {
+        w.file(&format!("mid/f{i}"), "x");
+    }
+    for i in 0..4_200 {
+        w.file(&format!("big/f{i}"), "x");
+    }
+    // chains of 36 links: one takes 666 of the 1,024 link reads
+    for i in 0..36 {
+        for at in ["one/a", "two/a", "two/b"] {
+            let name = at.rsplit('/').next().unwrap();
+            w.link(format!("{name}{}", i + 1), &format!("{at}{i}"));
+        }
+    }
+    for at in ["one/a36", "two/a36", "two/b36"] {
+        w.file(at, "x");
+    }
+    let settings = [home_any(), full_access()];
+    for (line, want) in [
+        ("cat mid/* small/*", Want::Allow),
+        ("cat one/*", Want::Allow),
+        ("cat big/*", Want::AskOrHard),
+        ("cat big/* small/*", Want::AskOrHard),
+        ("cat two/*", Want::AskOrHard),
+        ("cat two/* small/a.txt", Want::AskOrHard),
+        ("cat big/* sub/k*", Want::Hard("credential-read")),
+        ("cat two/* sub/klink", Want::Hard("credential-read")),
+        ("cat one/* one/a* sub/k*", Want::Exhausted),
+        ("cat two/* sub/k*", Want::Exhausted),
+    ] {
+        w.cmd(&settings, line, want);
+    }
+    w.finish();
+}
+
+/// Round 4, finding 3: what is on disk is not the line's. A big `~/.ssh`
+/// (read once to find the protected roots) and a big folder that S8 reads
+/// leave a call Unread, which FullAccess runs, never Exhausted; and a path
+/// named beside them is still checked.
+#[test]
+fn m2s1_06_big_folders_on_disk_are_not_padding() {
+    let mut w = World::new();
+    w.file("small/a.txt", "x");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let home = w.home().to_path_buf();
+    for i in 0..16_500 {
+        std::fs::write(home.join(format!(".ssh/k{i}")), "x").unwrap();
+    }
+    let cache = home.join(".config/chromium/Default/Cache");
+    for i in 0..1_100 {
+        std::fs::create_dir_all(cache.join(format!("d{i}"))).unwrap();
+    }
+    let link = cache.with_file_name("link");
+    std::os::unix::fs::symlink(&cache, &link).unwrap();
+    let settings = [home_any(), full_access()];
+    for (line, want) in [
+        ("cat small/a.txt".to_string(), Want::AskOrHard),
+        (format!("rg foo {}", cache.display()), Want::AskOrHard),
+        (
+            format!("rg foo {} small/a.txt sub/klink", cache.display()),
+            Want::Hard("credential-read"),
+        ),
+        // one folder reached through a link beside it: two spellings of one
+        // root, still the disk's size (round 5, finding 2)
+        (format!("rg foo {}", link.display()), Want::AskOrHard),
+        // the same root repeated spends S8's caps: the line's own words
+        (
+            format!("rg foo {} {}", cache.display(), cache.display()),
+            Want::Exhausted,
+        ),
+    ] {
+        w.cmd(&settings, &line, want);
     }
     w.finish();
 }

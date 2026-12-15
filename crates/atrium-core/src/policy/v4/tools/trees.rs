@@ -345,6 +345,11 @@ pub(super) fn apply_git(
     //    is a path written to, so P2 resolves its value (and the next word,
     //    when no `=` joins it) for writing. With a base-folder option it is
     //    resolved where git is not, and the unit is already Unread above.
+    //    A word read otherwise (a pattern, an option's value, `--` and the
+    //    words after it) becomes a flag's path value, never a tree: the
+    //    tree read stays the one the subcommand named, or the cwd (M2S1-06
+    //    round 5, finding 1). A path keeps its role; the subcommand word
+    //    keeps its own.
     for (i, w) in argv.iter().enumerate().skip(1) {
         if let Some(tok) = word_as_str_budgeted(w, budget)?
             && is_git_output(tok)
@@ -356,7 +361,11 @@ pub(super) fn apply_git(
                 if let (Some(r), Some(a)) =
                     (effects.roles.get_mut(k), effects.operand_access.get_mut(k))
                 {
-                    *r = OperandRole::Path;
+                    match *r {
+                        OperandRole::Command => continue,
+                        OperandRole::Path => {}
+                        _ => *r = OperandRole::FlagValue(ValueRole::Path),
+                    }
                     *a = AccessMode::Write;
                 }
             }
@@ -554,9 +563,42 @@ fn git_grep(
     for (j, (w, _)) in read.words.iter().enumerate().skip(1) {
         let is_dd = unit.argv.get(j).is_some_and(|a| a.literal_bytes() == b"--");
         let (role, access) = match w {
-            // the subcommand; git's own options before it keep their roles
-            // (`git -C dir` is Unread, its folder still checked)
             _ if j == at => (OperandRole::Command, AccessMode::Read),
+            // After an option git's table doesn't know, any word may be its
+            // value, a file it reads (`-f -m sub/klink`: `-m` is `-f`'s file
+            // and `sub/klink` a path), so each is a path and a tree (M2S1-06
+            // round 7, finding 1).
+            _ if read.unknown.is_some_and(|u| j > u) => (OperandRole::Path, AccessMode::Read),
+            // git's own options before the subcommand name no tree to read,
+            // so the cwd stays the implicit one (`git -P grep --no-index PAT`;
+            // M2S1-06 rounds 3 and 4, finding 2 and finding 1). Only the
+            // folder of a separate `-C dir` is where git reads (a base-dir
+            // change, Unread, the folder still checked). `--git-dir`,
+            // `--work-tree` and `--super-prefix` values are checked as paths;
+            // `grep --no-index` still reads the cwd. An attached value
+            // (`-Cdir`, `--git-dir=d`) can't be read apart from its flag
+            // (Unread), and the cwd is checked.
+            // An option git's table doesn't know may take a path
+            // (`--exec-path=dir`): it is checked as one, never as a tree.
+            WordRead::Unknown if j < at => {
+                (OperandRole::FlagValue(ValueRole::Path), AccessMode::Read)
+            }
+            WordRead::Options { .. } if j < at => (OperandRole::Flag, AccessMode::Read),
+            WordRead::Value(OptValue::Text) if j < at => {
+                (OperandRole::FlagValue(ValueRole::Text), AccessMode::Read)
+            }
+            WordRead::Value(OptValue::BaseDir)
+                if j < at
+                    && unit.argv.get(j - 1).is_some_and(|f| {
+                        let f = f.literal_bytes();
+                        f.starts_with(b"-") && !f.starts_with(b"--") && f.ends_with(b"C")
+                    }) =>
+            {
+                (OperandRole::Path, AccessMode::Read)
+            }
+            WordRead::Value(_) if j < at => {
+                (OperandRole::FlagValue(ValueRole::Path), AccessMode::Read)
+            }
             _ if j < at => continue,
             WordRead::EndOfOptions => {
                 // skipped before the pattern; the separator after it
@@ -565,9 +607,14 @@ fn git_grep(
                 }
                 (OperandRole::Flag, AccessMode::Read)
             }
-            WordRead::Options { .. } | WordRead::Unknown => (OperandRole::Flag, AccessMode::Read),
+            // `grep`'s options that its table leaves out (`-f`, `--file=`)
+            // may name a file read: checked as a path, never a tree. After
+            // one, an operand may be that option's value, so none is taken
+            // for the pattern (M2S1-06 round 6, finding 1).
+            WordRead::Unknown => (OperandRole::FlagValue(ValueRole::Path), AccessMode::Read),
+            WordRead::Options { .. } => (OperandRole::Flag, AccessMode::Read),
             WordRead::Value(_) => (OperandRole::FlagValue(ValueRole::Text), AccessMode::Read),
-            WordRead::Operand if !pattern_given => {
+            WordRead::Operand if !pattern_given && read.unknown.is_none() => {
                 pattern_given = true;
                 (OperandRole::Pattern, AccessMode::Read)
             }
@@ -584,6 +631,11 @@ fn git_grep(
         }
     }
     effects.reads_recursively = true;
+    // With a word git's table doesn't know, an operand taken for a tree may
+    // be that option's value: `grep --no-index` still reads the cwd.
+    effects.cwd_read_too = read.unknown.is_some();
+    effects.searches_cwd = true;
+    effects.search_words = true;
     effects.links = LinkPolicy {
         at_root: true,
         below_root: false,

@@ -655,7 +655,8 @@ pub(crate) struct Inner {
     /// every systemd user unit search folder, on Linux.
     pub(crate) protected_prefixes: Vec<PathBuf>,
     /// The manager answered, but its unit folders couldn't be had: fail
-    /// closed (every non-Read target is a non-rememberable Ask).
+    /// closed (every non-Read target is a non-rememberable Ask, except under
+    /// FullAccess, D-P005).
     pub(crate) unit_discovery_failed: bool,
     /// Dropped last: it removes the socket.
     _lock: InstanceLock,
@@ -1164,7 +1165,8 @@ impl Daemon {
         // bus: nothing can load a unit). A manager that was there but whose
         // answer couldn't be had (timeout, output too long, a failed read, a
         // word that isn't a path) fails closed: every non-Read target is a
-        // non-rememberable Ask (M1-64 round 3).
+        // non-rememberable Ask (M1-64 round 3), except under FullAccess, which
+        // runs it (D-P005).
         let mut unit_discovery_failed = false;
         let manager_output = match options.unit_paths_runner.clone() {
             Some(run) => match tokio::task::spawn_blocking(move || run()).await {

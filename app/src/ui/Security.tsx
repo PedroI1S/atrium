@@ -39,7 +39,7 @@ function AlwaysBlocked() {
         )}
       </For>
       <p class="note" data-atrium-part="hard-deny-scope">
-        Always blocked for commands Atrium can read in full. Commands built at run time (variables, loops, $(…), inline scripts) are checked for what is always blocked on a best-effort basis, and otherwise always ask, even under FullAccess or Any rules. Atrium checks these on every call it sees, before it runs, whatever the agent's enforcement level. A call Atrium doesn't see (see an agent's details in Agents) isn't checked, and a program that was allowed to run isn't checked again.
+        Always blocked for commands Atrium can read in full. Commands built at run time (variables, loops, $(…), inline scripts) are checked for what is always blocked on a best-effort basis. Otherwise they always ask, even under Any rules, except under Full Access, where they run. Atrium checks these on every call it sees, before it runs, whatever the agent's enforcement level. A call Atrium doesn't see (see an agent's details in Agents) isn't checked, and a program that was allowed to run isn't checked again.
       </p>
     </div>
   );

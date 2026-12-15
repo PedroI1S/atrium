@@ -98,7 +98,7 @@ async fn a_role_is_granted_or_the_connection_is_refused() {
     let me = atrium_host::peer::current_app_identity().expect("this binary's identity");
     rig.boot(|options| {
         options.dev_socket = false;
-        options.app_identity = AppIdentitySource::Fixed(me);
+        options.app_identity = AppIdentitySource::Fixed(me.clone());
     })
     .await;
     let (mut wire, first) = Wire::hello(rig.socket(), ClientRole::Dev).await;

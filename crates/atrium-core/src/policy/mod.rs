@@ -306,6 +306,7 @@ pub struct SessionGate {
     /// (D-234; [`SessionGate::with_protected_prefixes`]).
     protected_prefixes: Vec<PathBuf>,
     /// The prefixes could not all be found: every non-Read target is a
-    /// non-rememberable Ask (an `AnyTarget` write gap).
+    /// non-rememberable Ask (an `AnyTarget` write gap), except under
+    /// FullAccess, which runs it (D-P005).
     protected_prefixes_incomplete: bool,
 }

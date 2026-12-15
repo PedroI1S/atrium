@@ -1957,8 +1957,8 @@ A command that writes files whose names come from data (a patch, a URL, an archi
 | — | `--exclude` | Value(Pattern) | unread(FilterForm) |
 | — | `--exclude-dir` | Value(Pattern) | unread(FilterForm) |
 | — | `--label` | Value(Text) | none (stdin display label in output) |
-| — | `--color` | Value(Text) | none (output color mode) |
-| — | `--colour` | Value(Text) | none (output color mode) |
+| — | `--color` | Optional | none (output color mode) |
+| — | `--colour` | Optional | none (output color mode) |
 | — | `--binary-files` | Value(Text) | none (binary file content match mode only) |
 | — | `--group-separator` | Value(Text) | none (output context group separator string) |
 

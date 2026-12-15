@@ -429,6 +429,9 @@ pub(crate) fn classify_unit(
             home_readonly_eligible: false,
             cd_target_operand: None,
             git_selects_by_name: false,
+            cwd_read_too: false,
+            searches_cwd: false,
+            search_words: false,
             unread: Vec::new(),
         });
     }
@@ -471,6 +474,9 @@ pub(crate) fn classify_unit(
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: Vec::new(),
     };
 
@@ -773,6 +779,15 @@ fn classify_home_readonly(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
+/// A flag's toggle; once an option was unknown, a flag may be that option's
+/// value, so it can still turn recursion, link following or a filter's case
+/// folding on, never off (`grep -R --exclude-from -r`: `-r` is a file;
+/// M2S1-06 round 7, finding 1, and round 8, finding 2).
+fn toggle_after(t: tools::FlagToggle, cur: bool, saw_unknown: bool) -> bool {
+    let new = t.apply(cur);
+    if saw_unknown { cur || new } else { new }
+}
+
 fn classify_search(
     unit: &CommandUnit,
     tool_name: &'static str,
@@ -798,9 +813,22 @@ fn classify_search(
     let mut positional: Vec<usize> = Vec::new();
     let mut raw_filters: Vec<(tools::FilterSpec, Word, Option<usize>)> = Vec::new();
 
+    // the first word read once an option was unknown: from there on any
+    // word may be that option's value (M2S1-06 round 7, finding 1)
+    let mut first_unknown: Option<usize> = None;
+    let mut word_start = 1usize;
+
     let mut dd = false;
     let mut i = 1usize;
     while i < unit.argv.len() {
+        if saw_unknown_flag && first_unknown.is_none() {
+            first_unknown = Some(word_start);
+        }
+        word_start = i;
+        // M2S1-06 round 9, finding 4: after an unknown option no word ends
+        // the options or is a flag's value (`rg --ignore-file -m -L`
+        // reads `-m` and follows links): each is read on its own
+        let unknown_before = saw_unknown_flag;
         let tok_word = &unit.argv[i];
         let tok_bytes = tok_word.literal_bytes();
         budget.charge(tok_bytes.len().max(1) as u64)?;
@@ -842,7 +870,7 @@ fn classify_search(
         if tok_bytes == b"--" {
             effects.roles[i] = OperandRole::Flag;
             effects.operand_access[i] = AccessMode::Read;
-            dd = true;
+            dd = !unknown_before;
             i += 1;
             continue;
         }
@@ -887,11 +915,20 @@ fn classify_search(
             };
 
             let eff = fspec.effects();
-            recursive = eff.recursive.apply(recursive);
-            links.at_root = eff.follows_links_at_root.apply(links.at_root);
-            links.below_root = eff.follows_links_below_root.apply(links.below_root);
+            recursive = toggle_after(eff.recursive, recursive, saw_unknown_flag);
+            links.at_root =
+                toggle_after(eff.follows_links_at_root, links.at_root, saw_unknown_flag);
+            links.below_root = toggle_after(
+                eff.follows_links_below_root,
+                links.below_root,
+                saw_unknown_flag,
+            );
             has_pattern_flag |= eff.provides_pattern;
-            filter_ci_global = eff.filter_case_insensitive.apply(filter_ci_global);
+            filter_ci_global = toggle_after(
+                eff.filter_case_insensitive,
+                filter_ci_global,
+                saw_unknown_flag,
+            );
             if let Some(unread_kind) = eff.unread {
                 let reason = match unread_kind {
                     tools::FlagUnread::FilterForm => UnreadReason::UnsupportedFilterForm,
@@ -920,12 +957,18 @@ fn classify_search(
                     }
                     i += 1;
                 }
+                FlagKind::Optional => {
+                    effects.roles[i] = OperandRole::Flag;
+                    effects.operand_access[i] = AccessMode::Read;
+                    i += 1;
+                }
                 FlagKind::Value(val_role) => {
                     if let Some(eq) = eq_pos {
                         if val_role == ValueRole::Path {
                             // P2 resolves whole argv words and cannot strip `--file=`,
                             // so attached path-valued flags fail closed to Unread.
-                            effects.roles[i] = OperandRole::Path;
+                            // A pattern file names no tree: the cwd is still read.
+                            effects.roles[i] = OperandRole::FlagValue(ValueRole::Path);
                             effects.operand_access[i] = AccessMode::Read;
                             let tool = charge_str_clone(tool_name, budget)?;
                             let flag = charge_str_join2("--", "", name, budget)?;
@@ -950,7 +993,9 @@ fn classify_search(
                     } else {
                         effects.roles[i] = OperandRole::Flag;
                         effects.operand_access[i] = AccessMode::Read;
-                        if i + 1 < unit.argv.len() {
+                        if unknown_before {
+                            i += 1;
+                        } else if i + 1 < unit.argv.len() {
                             i += 1;
                             effects.roles[i] = OperandRole::FlagValue(val_role);
                             effects.operand_access[i] = AccessMode::Read;
@@ -1011,11 +1056,20 @@ fn classify_search(
                 };
 
                 let eff = fspec.effects();
-                recursive = eff.recursive.apply(recursive);
-                links.at_root = eff.follows_links_at_root.apply(links.at_root);
-                links.below_root = eff.follows_links_below_root.apply(links.below_root);
+                recursive = toggle_after(eff.recursive, recursive, saw_unknown_flag);
+                links.at_root =
+                    toggle_after(eff.follows_links_at_root, links.at_root, saw_unknown_flag);
+                links.below_root = toggle_after(
+                    eff.follows_links_below_root,
+                    links.below_root,
+                    saw_unknown_flag,
+                );
                 has_pattern_flag |= eff.provides_pattern;
-                filter_ci_global = eff.filter_case_insensitive.apply(filter_ci_global);
+                filter_ci_global = toggle_after(
+                    eff.filter_case_insensitive,
+                    filter_ci_global,
+                    saw_unknown_flag,
+                );
                 if let Some(unread_kind) = eff.unread {
                     let mut flag_buf = [0u8; 5];
                     flag_buf[0] = b'-';
@@ -1057,6 +1111,8 @@ fn classify_search(
                                 budget,
                             )?;
                         }
+                    } else if unknown_before {
+                        // the next word is read on its own (finding 4)
                     } else if i + 1 < unit.argv.len() {
                         consumed_next = true;
                         effects.roles[i + 1] = OperandRole::FlagValue(val_role);
@@ -1092,11 +1148,37 @@ fn classify_search(
                 effects.roles[i] = OperandRole::Flag;
                 effects.operand_access[i] = AccessMode::Read;
             } else if attached_path {
-                effects.roles[i] = OperandRole::Path;
+                effects.roles[i] = OperandRole::FlagValue(ValueRole::Path);
                 effects.operand_access[i] = AccessMode::Read;
             }
             i += if consumed_next { 2 } else { 1 };
         }
+    }
+
+    if saw_unknown_flag && first_unknown.is_none() {
+        first_unknown = Some(word_start);
+    }
+    // After an unknown option every word may be its value: a file it reads
+    // (`rg --ignore-file -m sub/klink` reads `-m`, then searches
+    // `sub/klink`). None is a flag, a flag's value or a filter: each is a
+    // path, and a tree (M2S1-06 round 7, finding 1).
+    if let Some(u) = first_unknown {
+        budget.charge((unit.argv.len() - u) as u64)?;
+        for (role, access) in effects
+            .roles
+            .iter_mut()
+            .zip(effects.operand_access.iter_mut())
+            .skip(u)
+        {
+            if matches!(
+                role,
+                OperandRole::Flag | OperandRole::FlagValue(_) | OperandRole::Pattern
+            ) {
+                *role = OperandRole::Path;
+                *access = AccessMode::Read;
+            }
+        }
+        raw_filters.retain(|(_, _, at)| at.is_none_or(|k| k < u));
     }
 
     // A flag after an operand (`grep` family, above): every word after the
@@ -1164,6 +1246,11 @@ fn classify_search(
     }
 
     effects.reads_recursively = recursive;
+    // rg and grep -r read the cwd when no tree is named; with a word Atrium
+    // couldn't place, a tree it took for named may not be one.
+    effects.cwd_read_too = recursive && (saw_unknown_flag || late_flag);
+    effects.searches_cwd = recursive;
+    effects.search_words = true;
     effects.links = links;
 
     if let Some(home) = row.home_readonly {

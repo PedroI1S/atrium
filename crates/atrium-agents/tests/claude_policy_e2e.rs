@@ -17,7 +17,7 @@ use atrium_agents::{ApprovalTicket, BoxFuture, GateDecision, ToolGate};
 use atrium_core::policy::{RulesSource, SessionGate, SessionGateConfig};
 use atrium_core::{ApprovalLedger, Binding, LedgerError, RequestKey};
 use atrium_protocol::agent::{ApprovalDecision, Provider};
-use atrium_protocol::policy::{Preset, RememberScope, Rule, RuleId, ToolSubject};
+use atrium_protocol::policy::{Preset, Rule, RuleId, RuleScope, ToolSubject};
 use atrium_protocol::thread::ThreadId;
 use serde_json::{Value, json};
 
@@ -45,7 +45,7 @@ impl ApprovalLedger for AskLedger {
         &self,
         _: &RequestKey,
         _: &ApprovalDecision,
-        _: Option<RememberScope>,
+        _: Option<RuleScope>,
     ) -> BoxFuture<'_, Result<Option<RuleId>, LedgerError>> {
         Box::pin(async { Err(LedgerError::Unknown) })
     }

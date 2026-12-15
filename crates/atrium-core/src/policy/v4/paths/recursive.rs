@@ -9,9 +9,9 @@ use globset::{GlobBuilder, GlobMatcher};
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ComputeBudget, DirEntry, Exhausted, FileIdentity, FileType, FilterDialect, FsCap,
-    FsCaps, FsIoError, Hit, HitMatch, HitSource, LinkPolicy, PartId, PartOutcome, PartResult,
-    ProtectedSet, RecursiveRootResult, ResolveError, SearchFilter, Target, TargetOrigin,
-    TargetResolution, UnreadReason,
+    FsCaps, FsIoError, FsWork, Hit, HitMatch, HitSource, LinkPolicy, PartId, PartOutcome,
+    PartResult, ProtectedSet, RecursiveRootResult, ResolveError, SearchFilter, Target,
+    TargetOrigin, TargetResolution, UnreadReason,
 };
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::resolve::{join_bytes, resolve_literal_impl};
@@ -75,18 +75,14 @@ pub(crate) fn check_recursive_root_impl(
     )
 }
 
-/// The `flag` text of the Unread a whole-tree reader's S8-exempt root gets
-/// (M1 gate round 2, Neon findings 1 and 3).
-pub(crate) const WHOLE_TREE_OF_HOME: &str = "whole-tree read of home, an ancestor, or ~/.config";
-
 /// [`check_recursive_root_impl`] for a unit that reads whole trees rather
 /// than searching them (`tar`, `zip -r`, `cp -r`, `rsync`, `diff -r`,
 /// `git diff --no-index`; M1 gate round 2, Neon findings 1 and 3), named by
 /// `tree_reader`. Such a tool reads every file below the root in full,
 /// hidden ones included, so S8's exemption of home, its ancestors and
 /// `~/.config` (kept for searches, §5, §10 row 16) gives way to doubt: an
-/// exempt root is `Unread(UnsupportedFlagEffect)`, a non-rememberable Ask
-/// in every setting (D-223), beside its other records.
+/// exempt root is `Unread(WholeTreeOfHome)`, a non-rememberable Ask in every
+/// setting, FullAccess included (D-223, D-P007), beside its other records.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_tree_root_impl(
     root: &Target,
@@ -98,6 +94,51 @@ pub(crate) fn check_tree_root_impl(
     caps: &mut FsCaps,
     budget: &mut ComputeBudget,
     aliases: &mut RootAliases,
+) -> Result<RecursiveRootResult, Exhausted> {
+    check_tree_root_steps(
+        root,
+        links,
+        filters,
+        tree_reader,
+        protected,
+        resolver,
+        caps,
+        budget,
+        aliases,
+        false,
+    )
+}
+
+/// Whether a root is protected itself or holds a protected path (S8), with
+/// no walk of its tree: the cwd of a search that names a tree (D-P010).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_root_holds_protected(
+    root: &Target,
+    links: LinkPolicy,
+    filters: &[SearchFilter],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    aliases: &mut RootAliases,
+) -> Result<RecursiveRootResult, Exhausted> {
+    check_tree_root_steps(
+        root, links, filters, None, protected, resolver, caps, budget, aliases, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_tree_root_steps(
+    root: &Target,
+    links: LinkPolicy,
+    filters: &[SearchFilter],
+    tree_reader: Option<&str>,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    aliases: &mut RootAliases,
+    root_only: bool,
 ) -> Result<RecursiveRootResult, Exhausted> {
     let root_part = origin_to_part(&root.origin);
     let mut result = RecursiveRootResult::default();
@@ -180,6 +221,7 @@ pub(crate) fn check_tree_root_impl(
     //    Extends to ancestors of Atrium data paths outside home. Checked under
     //    the canonical name and every other spelling, on the real root.
     let mut s8_hit = false;
+    let whole = caps.protected_whole();
     for folded_s in std::iter::once(&folded_root).chain(spellings.iter().map(|(_, f)| f)) {
         match check_s8_protected_root(
             root_canon,
@@ -191,6 +233,7 @@ pub(crate) fn check_tree_root_impl(
             caps,
             budget,
             &mut result.outcomes,
+            whole,
         ) {
             Ok(hit) => s8_hit |= hit,
             Err(e) => return finish_recursive_exhausted(result, root_part, e),
@@ -199,6 +242,9 @@ pub(crate) fn check_tree_root_impl(
             break;
         }
     }
+    if root_only {
+        return Ok(result);
+    }
 
     // 2a. A whole-tree reader's exempt root is doubt (Neon findings 1, 3).
     if !s8_hit
@@ -206,13 +252,12 @@ pub(crate) fn check_tree_root_impl(
         && let Some(tool) = tree_reader
     {
         let doubt = budget
-            .charge((tool.len() + WHOLE_TREE_OF_HOME.len()) as u64 + 1)
-            .and_then(|()| budget.charge_alloc(tool.len() + WHOLE_TREE_OF_HOME.len()))
+            .charge(tool.len() as u64 + 1)
+            .and_then(|()| budget.charge_alloc(tool.len()))
             .map(|()| PartResult {
                 part: root_part.clone(),
-                outcome: PartOutcome::Unread(UnreadReason::UnsupportedFlagEffect {
+                outcome: PartOutcome::Unread(UnreadReason::WholeTreeOfHome {
                     tool: tool.to_string(),
-                    flag: WHOLE_TREE_OF_HOME.to_string(),
                 }),
             })
             .and_then(|r| push_charged(&mut result.outcomes, r, budget));
@@ -540,6 +585,37 @@ fn find_s8_folded_matches(
 
 #[allow(clippy::too_many_arguments)]
 fn check_s8_protected_root(
+    root_canon: &[u8],
+    folded_root: &[u8],
+    part: &PartId,
+    protected: &ProtectedSet,
+    shared: &SharedSensitive,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+    whole: bool,
+) -> Result<bool, Exhausted> {
+    // S8's reads have their own caps: one big folder stays Unread, and the
+    // paths the call names keep theirs (§2, §8; M2S1-06 round 4, finding 3).
+    // `whole` is read once per root, before its first spelling.
+    caps.during_root(whole, |caps| {
+        check_s8_protected_root_inner(
+            root_canon,
+            folded_root,
+            part,
+            protected,
+            shared,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_s8_protected_root_inner(
     root_canon: &[u8],
     folded_root: &[u8],
     part: &PartId,
@@ -1379,6 +1455,47 @@ pub(crate) fn check_filter_on_root(
     aliases: &mut RootAliases,
     targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
+    caps.during(FsWork::Walks, |caps| {
+        check_filter_on_root_inner(
+            root_canon,
+            folded_root,
+            written_root,
+            probe_spellings,
+            filter,
+            recursive,
+            filter_part,
+            protected,
+            shared,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+            multiply_linked_file,
+            aliases,
+            targets,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_filter_on_root_inner(
+    root_canon: &[u8],
+    folded_root: &[u8],
+    written_root: Option<&[u8]>,
+    probe_spellings: &[(Vec<u8>, Vec<u8>)],
+    filter: &SearchFilter,
+    recursive: bool,
+    filter_part: &PartId,
+    protected: &ProtectedSet,
+    shared: &SharedSensitive,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
+    aliases: &mut RootAliases,
+    targets: &mut Vec<Target>,
+) -> Result<(), Exhausted> {
     let compiled = match compile_filter(filter, budget)? {
         Ok(c) => c,
         Err(reason) => {
@@ -1871,6 +1988,39 @@ fn walk_followed_links(
     aliases: &mut RootAliases,
     targets: &mut Vec<Target>,
 ) -> Result<(), Exhausted> {
+    caps.during(FsWork::Walks, |caps| {
+        walk_followed_links_inner(
+            root_canon,
+            part,
+            has_filter,
+            protected,
+            shared,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+            multiply_linked_file,
+            aliases,
+            targets,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_followed_links_inner(
+    root_canon: &[u8],
+    part: &PartId,
+    has_filter: bool,
+    protected: &ProtectedSet,
+    shared: &SharedSensitive,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
+    aliases: &mut RootAliases,
+    targets: &mut Vec<Target>,
+) -> Result<(), Exhausted> {
     budget.charge_alloc(root_canon.len().saturating_mul(2))?;
     let mut visited_paths: HashSet<Vec<u8>> = HashSet::new();
     let mut visited_ids: HashSet<FileIdentity> = HashSet::new();
@@ -2025,6 +2175,7 @@ fn walk_followed_links(
                         )?;
                         let mut link_s8_outcomes = Vec::new();
                         let mut s8 = false;
+                        let whole = caps.protected_whole();
                         for f in std::iter::once(&folded).chain(alias_folds.iter().map(|(_, f)| f))
                         {
                             match check_s8_protected_root(
@@ -2037,6 +2188,7 @@ fn walk_followed_links(
                                 caps,
                                 budget,
                                 &mut link_s8_outcomes,
+                                whole,
                             ) {
                                 Ok(hit) => s8 |= hit,
                                 // The records established before the exhaustion are
@@ -2302,6 +2454,37 @@ fn emit_followed_link_records(
 
 #[allow(clippy::too_many_arguments)]
 fn walk_hard_links(
+    root_canon: &[u8],
+    part: &PartId,
+    has_filter: bool,
+    exempt_root: bool,
+    access: AccessMode,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
+) -> Result<(), Exhausted> {
+    caps.during(FsWork::Walks, |caps| {
+        walk_hard_links_inner(
+            root_canon,
+            part,
+            has_filter,
+            exempt_root,
+            access,
+            protected,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+            multiply_linked_file,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_hard_links_inner(
     root_canon: &[u8],
     part: &PartId,
     has_filter: bool,

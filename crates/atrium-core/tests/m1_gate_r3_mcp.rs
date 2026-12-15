@@ -22,7 +22,7 @@ use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig};
 use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, rule};
+use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, full_access_column, rule};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +169,8 @@ impl World {
     /// `want` under the finding's three settings: FullAccess, Home with an
     /// unscoped Any Allow rule for MCP, and Home with an Allow rule on the
     /// MCP tool itself. With `with_home`, also under Home with no rules (a
-    /// hard deny or an Unread holds in every setting).
+    /// hard deny holds in every setting, an Unread in every one but
+    /// FullAccess, D-P003).
     fn every(
         &self,
         cwd: &Path,
@@ -194,8 +195,14 @@ impl World {
             "tool",
         );
         tool.tool_name = Some(c.name.clone());
+        // D-P003: an Unread part runs under FullAccess
+        let at = |preset, rules| block_on(self.gate_at(cwd, preset, rules).check(c));
+        let full = at(Preset::FullAccess, vec![]);
+        match full_access_column(full, at(Preset::Home, vec![any.clone()]), false) {
+            Ok(d) => r.check(label, "full-access", &d, want),
+            Err(e) => r.0.push(format!("{label} [full-access]: {e}")),
+        }
         let mut settings = vec![
-            ("full-access", Preset::FullAccess, vec![]),
             ("home+any", Preset::Home, vec![any]),
             ("home+tool", Preset::Home, vec![tool]),
         ];
@@ -361,8 +368,8 @@ fn f4_file_uris_in_mcp_arguments_are_paths() {
 
 /// Finding 4's fix, last part: a `file:` URI whose path Atrium can't
 /// decode (a malformed escape, `%00`, bytes that aren't UTF-8) is
-/// `Unread(UnresolvablePath)`: a non-rememberable Ask in every setting
-/// (D-225), as for Fetch. Its raw spelling is still checked, so a
+/// `Unread(UnresolvablePath)`: a non-rememberable Ask in every setting but
+/// FullAccess (D-225, D-P003), as for Fetch. Its raw spelling is still checked, so a
 /// protected path stays a hard deny. Fails on `294eb04` (Allow).
 #[test]
 fn f4_undecodable_file_uris_are_unread() {
@@ -589,7 +596,8 @@ fn f4_many_file_uris_are_capped() {
 /// scheme other than `file:`, `http`, `https`, `ws` or `wss`, followed by
 /// `/`, is Unread: a server may map it to a local file (`vscode-file:`,
 /// `vscode-resource:`, custom schemes), and Atrium can't tell which. It is
-/// a non-rememberable Ask in every setting, whatever case the scheme is in
+/// a non-rememberable Ask in every setting but FullAccess (D-P003), whatever
+/// case the scheme is in
 /// and wherever a URL parser would still read it as the head. Fails on
 /// `558e916` (Allow).
 #[test]
