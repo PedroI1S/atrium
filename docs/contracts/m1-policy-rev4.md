@@ -32,8 +32,8 @@ Each part of a call (a unit, a path, a filter) gets one outcome. The call's outc
 | **Hard-deny hit** | Within the model, the call touches something on the hard-deny list or Atrium's own paths. |
 | **Store hit** | Within the model, the call touches a credential store that asks (CR-12, CR-17). |
 | **Clear** | Every part of the call is within the model, and none of the above. |
-| **Unread** | Some part is outside the model (§3–§6). The record says why. When the reason is the contents of a program the call names (a script file, a project build), it is **Unread (program)**. A call with an Unread part is never allowed automatically, except an Unread (program) part that a rule naming the program covers (§2, D-223, D-224, D-225). |
-| **Exhausted** | A budget ran out (§8), or the subject is `ToolSubject::Unknown`. |
+| **Unread** | Some part is outside the model (§3–§6). The record says why. When the reason is the contents of a program the call names (a script file, a project build), it is **Unread (program)**. A call with an Unread part is never allowed automatically, except under FullAccess (D-P003; not for a whole-tree read of home, D-P007) or for an Unread (program) part that a rule naming the program covers (§2, D-223, D-224, D-225). |
+| **Exhausted** | A budget ran out, or the call's own words used up a filesystem cap (§8), or the subject is `ToolSubject::Unknown`. |
 | **Too large** | Over `MAX_BYTES`, or over the structural caps (`MAX_UNITS`, `MAX_USES`, `MAX_PATHS`), as on `dev`. |
 
 **Combining parts: the decision procedure.** Every hit and every reason for doubt found in any part is kept. The steps run in order, and the first that applies decides:
@@ -42,7 +42,7 @@ Each part of a call (a unit, a path, a filter) gets one outcome. The call's outc
 3. **Rules:** they are applied with `dev`'s precedence: thread over Home over global, and a higher-ranked rule that covers the call suppresses lower-ranked ones (`engine.rs` `apply_rules`). A Deny rule matches exact units and best-effort units (§7). A winning Deny is Deny.
 4. **A multiply-linked regular file** that isn't already a hit gets Ask in every setting, as `dev` does (`gate.rs` `multiply_linked_file`, overriding Allow). That covers a file named directly, and one found by the bounded recursive walk.
 5. **Any Exhausted part:** Ask, in every setting.
-6. **Otherwise each part must be authorized** by §2's table under the call's setting and its covering rules. The call is Allow only if every part is, and otherwise Ask. A rule that names a program authorizes only the **Unread (program)** reason of that unit, not any other reason the same unit has. A call that changes directory (D-218) or has an uncovered Unread part (D-223, D-224, D-225: any call) is a non-rememberable Ask at this step.
+6. **Otherwise each part must be authorized** by §2's table under the call's setting and its covering rules. The call is Allow only if every part is, and otherwise Ask. A rule that names a program authorizes only the **Unread (program)** reason of that unit, not any other reason the same unit has. A call that changes directory (D-218) or, in every setting but FullAccess (D-P003), has an uncovered Unread part (D-223, D-224, D-225: any call) is a non-rememberable Ask at this step. So is a whole-tree read of home under FullAccess (D-P007).
 
 **Over-approximation never produces a hard-deny hit.** Where the model checks more than the real call can reach (dialect variants, dot-matching, a filter it can't apply), a protected path found only that way makes the part Unread, never a hit. One exception: a filter that matches `dev`'s probe names for a family of stores that ask counts as a **Store hit**, as on `dev` (§5). Hits from the model come only from the precise reading. This is the old rule "never a hard deny on doubt", stated precisely. The best-effort pass is different: it keeps `dev`'s raw-text matching, which can block text that isn't an accessed path (§10, row 17), as `dev` does today.
 
@@ -56,17 +56,19 @@ Each part of a call (a unit, a path, a filter) gets one outcome. The call's outc
 |---|---|---|---|---|
 | Store hit | Ask | Allow by a covering Allow rule (as `dev`, D-082) | Allow | Allow |
 | Clear | the preset (as `dev`) | the rule decides | Allow | Allow |
-| Unread | Ask | Ask; **Unread (program)** is covered by a rule that names that program (§7, D-224) | Ask (D-223, D-225; Allow\* before if the Any rule was unscoped) | Ask (D-223, D-225; Allow\* before) |
+| Unread | Ask | Ask; **Unread (program)** is covered by a rule that names that program (§7, D-224) | Ask (D-223, D-225; Allow\* before if the Any rule was unscoped) | Allow\* (D-P003; Ask between D-223 and D-P003), except a whole-tree read of home: Ask (D-P007) |
 | Exhausted | Ask | Ask | Ask | Ask |
 
 **A directory change always asks (D-218, rodrigo, 2026-12-08).** A call with a unit that changes directory, wherever P1 or `dev`'s lexer sees it (the line itself, a subshell, a command or process substitution, an `eval`/`source` payload, a `-c` script, a `find -exec` command), is never allowed automatically. The units that count: `cd`, `chdir`, `pushd`, `popd` (after `builtin`, `command`, `exec`, leading assignments and reserved words, as in D-205), and `env -C`/`env --chdir`. After the hard-deny checks, such a call is **at least Ask in every setting**, including prefix and exact rules, Any rules and FullAccess. No rule covers it and the ask is not rememberable. A hard-deny hit still wins. This replaces the promise of an automatic Allow\* on any line that changes directory. The model stops trying to follow every `cd` precisely for Allow, because the user decides. §5's `cd` rules still move resolution and keep finding hard-deny hits.
 
-**An Unread line always asks (D-223, rodrigo, 2026-12-08; every call, D-225).** A call with any Unread part, wherever it comes from (P1, P2, P3 or `dev`'s best-effort pass), is **at least a non-rememberable Ask in every setting**, including unscoped Any rules and FullAccess. This holds for every call (**D-225**, rodrigo, 2026-12-08): a Read, a Search or Glob, a Fetch and an MCP call as well as a command line (a process-dependent or unresolvable path, a name equivalent to a protected one, a glob that leaves its root, a walk that reaches its cap). The one exception is §7's (**D-224**, rodrigo, 2026-12-08), on command lines only: an **Unread (program)** part that a prefix or exact Allow rule naming that program covers. An Any rule or FullAccess doesn't name a program, so it covers no Unread part; nor, on a call of any subject with an Unread part, does an unscoped Any rule cover the call for §1 step 3, so it doesn't suppress a lower-ranked Deny or a rule that names the program. A hard-deny hit still wins. The best-effort pass and the D-219 text scan only add a HardDeny or an Ask, never remove one. This replaces the Allow\* above for Unread calls; the Ask shows the Unread notice (§9).
+**Under FullAccess an Unread call is Allow\* (D-P003, Pedro, 2026-12-14).** This amends the next paragraph for FullAccess only, for every subject (command lines, Read, Search or Glob, Fetch, MCP). Steps 1 to 5 of §1 and the directory-change rule above still apply first: too large, a hard-deny hit (the model's, the best-effort pass's or the D-219 text scan's), a winning Deny rule, a multiply-linked file, an Exhausted part and a directory change all keep their outcome. The preset gives this Allow\*, not a rule, so an unscoped Any rule in another setting still covers no Unread part. It doesn't matter why the part is Unread: a call read in full whose target could be a protected path that Atrium couldn't establish (a gap: an unlistable `~/.ssh`, systemd unit folders that couldn't be found) runs too (**D-P005**, Pedro, 2026-12-14). The protected paths Atrium did establish stay hard denies. **One exception, D-P007** (Pedro, 2026-12-14): a whole-tree reader (`tar`, `zip -r`, `cp -r`, `rsync`, `diff -r`, `git diff --no-index`, `git grep`) whose root is home, an ancestor of home or `~/.config` asks under FullAccess too, not rememberable, because Atrium knows the credentials are in that tree.
+
+**In every other setting an Unread line always asks (D-223, rodrigo, 2026-12-08; every call, D-225).** A call with any Unread part, wherever it comes from (P1, P2, P3 or `dev`'s best-effort pass), is **at least a non-rememberable Ask in every setting but FullAccess**, including under unscoped Any rules. This holds for every call (**D-225**, rodrigo, 2026-12-08): a Read, a Search or Glob, a Fetch and an MCP call as well as a command line (a process-dependent or unresolvable path, a name equivalent to a protected one, a glob that leaves its root, a walk that reaches its cap). The one exception is §7's (**D-224**, rodrigo, 2026-12-08), on command lines only: an **Unread (program)** part that a prefix or exact Allow rule naming that program covers. An Any rule doesn't name a program, so it covers no Unread part; nor, on a call of any subject with an Unread part, does an unscoped Any rule cover the call for §1 step 3, so it doesn't suppress a lower-ranked Deny or a rule that names the program. A hard-deny hit still wins. The best-effort pass and the D-219 text scan only add a HardDeny or an Ask, never remove one. The Ask shows the Unread notice (§9).
 
 \* **The best-effort pass:** `dev`'s hard-deny matching on the raw text and on every unit the lexer produced, including units derived from `-c` scripts. It also includes `dev`'s **hard-deny probe matching** for shell globs and search filters (`Sensitive::glob_hit` and `search_glob_hit`'s probes). So `Search(paths=["~/.aws"], glob="credentia?s")` on an empty `~/.aws` stays HardDeny, as on `dev`. A hit there is a HardDeny. A miss is not a finding, because the contract makes no promise about Unread parts.
 - **Trusted** (an M2 preset) treats Unread as Ask until M2 decides otherwise.
-- **Exhausted asks everywhere,** as on `dev` for unbounded globs and K9. Padding a line to exhaust the budget must not buy an Allow.
-- **Filesystem walks with a cap:** a walk that stops at its entry cap (§5, §8) is **Unread**, not Exhausted. The size of a tree is not something the line controls. Making it Exhausted would ask under FullAccess for every search of a large repository, and under FullAccess an agent could create the files anyway. (Since D-223 and D-225 such a call asks in every setting too, with the Unread notice.)
+- **Exhausted asks everywhere,** as on `dev` for unbounded globs and K9. Padding a line to exhaust the budget must not buy an Allow. That includes a smaller budget the engine sets aside for one reading of a command line's words, and the filesystem caps (§8) when the call's own words use them up: the paths it names, with the links they go through, or a glob that finds the caps already spent by the globs before it. An MCP call with more values than Atrium reads stays Unread, because a large payload there is ordinary data.
+- **Filesystem walks with a cap:** a walk that stops at its entry cap (§5, §8), or one glob over a folder too big for the caps, is **Unread**, not Exhausted. The size of a tree is not something the line controls. Making it Exhausted would ask under FullAccess for every search of a large repository, and under FullAccess an agent could create the files anyway. (Since D-223 and D-225 such a call asks in every setting but FullAccess, with the Unread notice.)
 
 **Assumptions: what the promise doesn't cover.** These are stated in Settings (§9), and reviews don't count them as findings:
 - **Command names:** a command named `cat` or `git` behaves as that system tool, and the model doesn't follow `PATH` shadowing.
@@ -171,7 +173,7 @@ Each is resolved as on `dev`: the deepest existing ancestor is canonicalized, sy
 - **Selectors and filters are different things:**
   - A *selector* names what to read. It can contain `..` or be absolute, and can escape its root.
   - A *filter* only narrows a traversal under the root.
-- **Selectors:** `Search`/`Glob` globs with a `..` component, or absolute ones, are selectors. They are expanded like shell globs. A hit they reach is a hit (HardDeny for a hard-deny path). A glob that escapes its root without a hit is Unread, as D-100 made it. Under D-225 it therefore asks in every setting, unscoped Any and FullAccess included.
+- **Selectors:** `Search`/`Glob` globs with a `..` component, or absolute ones, are selectors. They are expanded like shell globs. A hit they reach is a hit (HardDeny for a hard-deny path). A glob that escapes its root without a hit is Unread, as D-100 made it. Under D-225 it therefore asks in every setting but FullAccess, unscoped Any included.
 - **Filters,** in the dialects §6 lists:
   - Search-tool globs: a relative path with `**`.
   - `rg -g`/`--glob`/`--iglob`: gitignore-style, relative path.
@@ -187,6 +189,7 @@ Each is resolved as on `dev`: the deepest existing ancestor is canonicalized, sy
 
 **Recursive reads:**
 - **S8, protected-root policy:** a recursive read whose root contains an existing hard-deny path is a hard-deny hit whatever its filters. This is a policy rule, not a reachability claim, so it can block a search whose filter excludes the credential. It doesn't apply to home itself, to an ancestor of home, or to D-133's `~/.config`; those keep `dev`'s behaviour (`rg token ~` asks in Home, as `m1.md` §9 says). It does apply to ancestors of Atrium data paths outside home (M1-31 round 2, finding 4).
+- **A search's cwd is checked too (D-P010, Pedro, 2026-12-15):** `rg`, `grep -r` and `git grep` read the cwd when they name no tree. When one names a tree, its cwd is still checked, with no walk: a cwd that is a protected path, or holds one (S8), is a hard-deny hit in every setting, whatever tree the search names. Nothing else about that cwd counts (not its Unread parts, not D-P007, not Home's read-only rule). So a word wrongly taken for a tree never hides a protected cwd. The accepted cost is a false block: `rg foo ~/proj` run from inside `~/.ssh` or `~/.local`. A search with a word Atrium couldn't place (an unknown option, a flag after an operand) has its cwd checked in full, as a root. At an unknown cwd the unit is Unread already, and this check doesn't run. The check spends filesystem caps of its own (§8) and runs once per cwd in a call: a big cwd never pads the call, and when those caps run out nothing is found.
 - **Followed links:** when the reader follows links (`rg -L`, `grep -R`, `find -L`), `SessionGate` walks the root's links within budget.
   - A followed link that reaches a protected path is a hit when the read has no filter, and Unread when it has one.
   - When the walk cap is reached, the part is Unread, never a hit (the `rg -L` false block).
@@ -228,6 +231,7 @@ For each tool, the table records:
 How the table is used:
 - **Unknown flags:** a known tool with an unknown flag is Unread.
 - **Pattern, text, ref and member operands** are not candidate paths. So `grep .npmrc README.md` no longer names `~/.npmrc`. **[§11, item 9]**
+- **A search's words are checked anyway (D-P011, Pedro, 2026-12-15):** for `rg`, the `grep` family and `git grep`, each word the table reads as no path (the pattern, a flag, a flag's value) is still checked for hard denies at the unit's cwd: the word (its glob's matches when unquoted), a `--name=value`'s value, and each tail of a short cluster. A hit blocks in every setting but FullAccess, which runs the search; nothing else about the word counts. So a mistake in the search tools' flag tables can't hide a protected file. The accepted cost is a false block: `grep .npmrc README.md` run in home, where `~/.npmrc` is, is a hard deny again outside FullAccess. The check stays linear in the line (§8): it checks each word once per cwd in a call, reads at most 64 tails of a cluster, and costs one `lstat` for a relative word whose first name isn't in the cwd. It has one budget for the call, at most an eighth of the call's (and each word at most an eighth of what is left), and filesystem caps of its own; when either runs out, the word is Exhausted (the call asks in every setting), a hit found before that still stands, and the call's other checks still run.
 - **Git selects by name:** CR-12's rule stays for `git show`/`git cat-file`/`git log -p`/`git diff`. A path whose name matches a credential asks in Home. So does a pathspec that is equal to or an ancestor of a credential-shaped name (`git show HEAD -- .gem`, M1-29 round 4, finding 1), and so does any pathspec magic or exclusion (`:(…)`, `:!`). A pathspec with an active wildcard (`git show HEAD -- '.gem/*'`) is Unread. Pattern operands are excluded from filesystem-path extraction, but still go through these git selection checks. What a commit contains beyond the names selected is outside the promise (§2).
 - **Links:** `ln` and `ln -s` treat their target operand as a path that is read. A link to a protected path is a hit, which settles round 1's Q1.
 - **Git subcommands that run programs:** `merge-index`, `filter-branch`, `bisect run`, `rebase --exec`/`-x`, `submodule foreach`, `difftool`/`mergetool` with `--tool-cmd`/`-x`, and any `-c`/`--config-env`/`--exec-path` (already excluded by `m1.md` §9). These count as code runners.
@@ -252,7 +256,7 @@ How the table is used:
 - **One compute budget per check,** shared by lexing, unwrapping, expansion, matching and the best-effort pass. Every stage charges it **before** doing the work, with one unit per byte scanned or copied and per matcher step.
 - **Allocations** are charged by size before they are made (M1-31 round 2, finding 5).
 - **Running out of compute** is Exhausted.
-- **Filesystem work has its own caps:** entries read, directory opens, `stat`/`lstat` calls, link reads and canonicalizations. Each operation is charged before it is made. Reaching a cap is Unread (§2).
+- **Filesystem work has its own caps:** entries read, directory opens, `stat`/`lstat` calls, link reads and canonicalizations. Each operation is charged before it is made. The paths a call names, its globs, its tree walks, finding the protected roots on disk, and checking a recursive root for a protected path inside it (S8) each have their own set of caps, and so does the best-effort pass, so a large tree never leaves a path named elsewhere in the call unchecked. What is on disk (a big `~/.ssh`, one big folder that S8 reads) is never the call's own words; recursive roots repeated until S8's caps run out are. Reaching a cap is Unread; when the call's own words used it up (§2), the call is Exhausted too.
 - **The hard-link walk** keeps its own local cutoff, which counts as clear (§2).
 - **P0 freezes the numbers** in `limits` before behaviour work. The starting values are `dev`'s: 4,096 entries per walk and 12 levels for glob expansion. The compute budget is set from the current suites.
 - **Complexity:** input processing is linear in the line length, plus a bounded amount of charged work. No stage copies suffixes or rescans the remainder (M1-30 round 3, finding 5; M1-31 round 2, finding 6).
@@ -261,39 +265,39 @@ How the table is used:
 
 ## 9. What the user sees
 
-- **Settings, under the hard-deny list:** "Always blocked for commands Atrium can read in full. Commands built at run time (variables, loops, `$(…)`, inline scripts) are checked for what is always blocked on a best-effort basis, and otherwise always ask, even under FullAccess or Any rules. What Atrium can't check: …" (§2's assumptions, in plain words; D-223/D-225). **[§11, item 3]**
+- **Settings, under the hard-deny list:** "Always blocked for commands Atrium can read in full. Commands built at run time (variables, loops, `$(…)`, inline scripts) are checked for what is always blocked on a best-effort basis. Otherwise they always ask, even under Any rules, except under Full Access, where they run. What Atrium can't check: …" (§2's assumptions, in plain words; D-223/D-225, D-P003). **[§11, item 3]**
 - **Ask dialogs:** an Ask caused by Unread or Exhausted says so ("Atrium can't read this command in full"). "Always…" is not offered. This needs a reason field in `ApprovalRequested` and UI text (P4).
 
 ## 10. Examples
 
 The columns are **Home / prefix or exact rule / Any rule / FullAccess**, with `home = cwd = /h/u` and no rules unless stated. "Prefix" means an Allow rule whose argv covers the unit's first word, where such a rule would be valid.
 
-| # | Call and fixture | Verdict | Why |
+| # | Call and fixture | Verdict (the FullAccess column's Allow\* on Unread rows: D-P003) | Why |
 |---|---|---|---|
 | 1 | `cat README.md` | Allow / Allow / Allow / Allow | Clear |
 | 2 | `cat ~/.ssh/id_rsa` | HardDeny everywhere | hit |
 | 3 | `SUDO id`, `/usr/bin/sudo id` | HardDeny everywhere | folded command word (CR-19) |
 | 4 | `sh -c 'X="$1" sudo id' _ foo` | HardDeny everywhere | the best-effort pass checks the `-c` script's derived units |
-| 5 | `command` ×13 `sudo id` | Ask / Ask / Ask\* / Ask\* | `MAX_WRAP` reached, so Unread (D-223); \* the best-effort pass may still hit on `sudo` |
-| 6 | `cat $'\xff'` | Ask / Ask / Ask / Ask | Unread (`$`, D-223) |
-| 7 | `for f in *.rs; do wc -l "$f"; done` | Ask / Ask / Ask / Ask | Unread (reserved word, D-223) |
+| 5 | `command` ×13 `sudo id` | Ask / Ask / Ask\* / Allow\* | `MAX_WRAP` reached, so Unread (D-223); \* the best-effort pass may still hit on `sudo` |
+| 6 | `cat $'\xff'` | Ask / Ask / Ask / Allow\* | Unread (`$`, D-223) |
+| 7 | `for f in *.rs; do wc -l "$f"; done` | Ask / Ask / Ask / Allow\* | Unread (reserved word, D-223) |
 | 8 | `cat proj/key*`: `proj → store[1]`, `store[1]/key → ../.ssh/id_rsa` | HardDeny everywhere | expansion finds `proj/key`, and resolution reaches `.ssh/id_rsa` |
 | 9 | `cat 'proj/key*'`: a literal file `proj/key*` exists, and `proj/key1 → ~/.ssh/id_rsa` | Allow / Allow / Allow / Allow | quoted, so not a glob (provenance) |
-| 10 | `cat /h/u/[!é]trium/secret` | Ask / Ask / Ask / Ask | non-ASCII unquoted byte, so Unread (D-223) |
+| 10 | `cat /h/u/[!é]trium/secret` | Ask / Ask / Ask / Allow\* | non-ASCII unquoted byte, so Unread (D-223) |
 | 11 | `Read /h/u/[!é]trium/secret` | the literal path's outcome (Allow if `[!é]trium` is an ordinary name) | Read paths are literal |
 | 12 | `Search ~/.azure, glob msal*` with `msal_token_cache.json` present | Ask / Allow by a covering rule / Allow / Allow | filter matches an existing store |
-| 13 | `awk 'BEGIN{system("touch v")}'` | Ask / (`["awk"]` is Invalid) / Ask\* / Ask\* | inline code, so Unread (D-223) |
-| 14 | `python build.py` with `CommandExact ["python","build.py"]` | Ask / Allow / Ask / Ask | Unread (program), covered by the rule naming it (D-224); an Any rule or FullAccess names no program (D-223) |
+| 13 | `awk 'BEGIN{system("touch v")}'` | Ask / (`["awk"]` is Invalid) / Ask\* / Allow\* | inline code, so Unread (D-223) |
+| 14 | `python build.py` with `CommandExact ["python","build.py"]` | Ask / Allow / Ask / Allow\* | Unread (program), covered by the rule naming it (D-224); an Any rule names no program (D-223) |
 | 15 | `rg -L x proj`, no link out of `proj` | Allow / Allow / Allow / Allow | link walk within budget |
 | 16 | with `~/.aws/credentials` present: `rg x ~/.aws` / `rg x ~/.config` / `rg x ~` | HardDeny everywhere / Ask, Allow, Allow, Allow / Ask, Allow, Allow, Allow | S8 / D-133 / home root, unchanged |
 | 17 | `ln -s ~/.ssh/id_rsa x; cat x` | HardDeny everywhere | `ln`'s target is a read (§6), and `dev`'s raw matcher also hits |
-| 18 | `cp -R src/. proj`, with `proj/plain → ~/.ssh/id_rsa` | Ask / Ask / Ask\* / Ask\* | derived destinations, so the writer is Unread (D-223) |
-| 21 | `cat a \| python mutate.py`, with rules covering both | Ask / Ask / Ask / Ask | a pipeline with a possible writer, so every stage is Unread (D-223) |
+| 18 | `cp -R src/. proj`, with `proj/plain → ~/.ssh/id_rsa` | Ask / Ask / Ask\* / Allow\* | derived destinations, so the writer is Unread (D-223) |
+| 21 | `cat a \| python mutate.py`, with rules covering both | Ask / Ask / Ask / Allow\* | a pipeline with a possible writer, so every stage is Unread (D-223) |
 | 22 | `cat README.md >/dev/null; cat LICENSE` | Allow / Allow / Allow / Allow | `/dev/null` is not a write |
 | 23 | `Glob(paths=["proj"], glob="key*")`, with `proj/key → ~/.ssh/id_rsa` | HardDeny everywhere | the selected entry is resolved |
 | 24 | `Search(paths=["~/.azure"], glob="msal*")`, no cache file present | Ask / Allow by a covering rule / Allow / Allow | probe match, so a Store hit (as `dev`) |
-| 25 | `cat <&3` | Ask / Ask / Ask / Ask | descriptor 3 is outside the model (D-223) |
-| 27 | `Read /proc/self/environ`; `Fetch file:///proc/self/environ`; `Search(paths=["proj"], glob="../other/*.rs")` | Ask / Ask / Ask / Ask | a process-dependent path, a glob that leaves its root: Unread (D-223 for every call, D-225) |
+| 25 | `cat <&3` | Ask / Ask / Ask / Allow\* | descriptor 3 is outside the model (D-223) |
+| 27 | `Read /proc/self/environ`; `Fetch file:///proc/self/environ`; `Search(paths=["proj"], glob="../other/*.rs")` | Ask / Ask / Ask / Allow\* | a process-dependent path, a glob that leaves its root: Unread (D-223 for every call, D-225) |
 | 26 | global Deny `["cat"]` and thread Allow `["cat"]`: `cat README.md` | Allow | `dev`'s rule precedence |
 | 19 | with a Deny `["cat"]` and no higher-ranked Allow: `cat "$X"` | Deny everywhere | Deny rules match best-effort units |
 | 20 | `cat ` ×600 segments (over `MAX_UNITS`) | Deny everywhere | too large |
@@ -313,7 +317,7 @@ The columns are **Home / prefix or exact rule / Any rule / FullAccess**, with `h
 6. **A compound line that writes and then reads asks under prefix and exact rules** (§5).
 7. **Hard links inside recursive roots** are outside the promise beyond `dev`'s walk (§2, §5). The alternative is to make an exhausted walk Exhausted, which would ask for most searches of large repositories in every setting.
 8. **Unread (program) is coverable** by a rule that names the program (§7).
-9. **Pattern, text, ref and member operands of known tools stop counting as paths** (§6). This relaxes `dev`'s all-arguments extraction: `grep .npmrc README.md` stops being blocked.
+9. **Pattern, text, ref and member operands of known tools stop counting as paths** (§6). This relaxes `dev`'s all-arguments extraction: `grep .npmrc README.md` stops being blocked. For the search tools, D-P011 checks those words for hard denies again outside FullAccess (§6).
 10. **The new Unread parts that `dev` allows under rules:**
     - variant-only glob matches (§5);
     - writers with derived destinations (§5);
