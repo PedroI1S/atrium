@@ -16,8 +16,7 @@ use atrium_core::{
 };
 use atrium_protocol::agent::{ApprovalDecision, Provider, ToolKind};
 use atrium_protocol::policy::{
-    Preset, RememberScope, Rule, RuleDecision, RuleId, RuleMatcher, RuleOrigin, RuleScope,
-    ToolSubject,
+    Preset, Rule, RuleDecision, RuleId, RuleMatcher, RuleOrigin, RuleScope, ToolSubject,
 };
 use atrium_protocol::thread::ThreadId;
 use serde_json::json;
@@ -2047,7 +2046,7 @@ fn remember_end_to_end_applies_from_the_next_check() {
     let id = block_on(g.ledger.resolve(
         &key(&ticket),
         &ApprovalDecision::Allow,
-        Some(RememberScope::Home),
+        Some(RuleScope::Home),
     ))
     .unwrap();
     assert!(id.is_some());

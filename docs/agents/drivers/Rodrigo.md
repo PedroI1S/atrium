@@ -1,35 +1,16 @@
-# Driver config: Rodrigo
+# Workspace config: Rodrigo
 
-> **Orchestrator: read this whole file every time the baton is taken** — after every `scripts/handoff start`, at the start of every session, and again after a context compaction. It is Rodrigo's workspace configuration and **overrides** the shared defaults in `CLAUDE.md`, `PLAN.md` §8 and `docs/agents/` where they conflict. Only the active driver's file applies (`docs/agents/DRIVER.md`).
+> **Orchestrator: read this whole file at the start of every session, and again after a context compaction**, together with [`WORKFLOW.md`](../WORKFLOW.md). It is Rodrigo's workspace configuration and **overrides** the shared defaults in `CLAUDE.md`, `PLAN.md` §8 and `docs/agents/` where they conflict. Only the file of the person whose session this is applies.
 
 ## Orchestrator rules
 
-Two people build Atrium, **Pedro and a partner, taking turns, never at the same time**. Whoever is working is the *driver*. Each driver runs their own Claude Code orchestrator. Claude Code memory is machine-local, so **the rules live in this file and in `docs/agents/`, not in memory.**
+`WORKFLOW.md` has the rules for issues, pull requests, merging and decisions. These also hold:
 
-At the start of every session, before doing anything else:
-
-1. The driver should already have run `scripts/handoff start`. If `docs/agents/DRIVER.md` doesn't show the current user as the active driver, stop and ask them to run it.
-2. Read the latest `docs/agents/sessions/*.md` (its `## Next` section first), then `docs/agents/status.md`, `docs/agents/decisions.md` and `docs/agents/change-requests.md`.
-3. Work only on the `dev` branch. `main` moves only at milestone gates.
-
-Rules:
-
-- **Never start milestone work** (contracts, briefs, dispatching workers) without an explicit go from the current driver for that phase. Approving one step is not permission for the next.
-- Contracts and milestone gates are approved by the driver. Record who decided in `decisions.md`.
+- **Never start a task** (contract, brief, dispatching workers) without an explicit go from Rodrigo for it. Approving one step is not permission for the next.
 - **Workers and verification (D-123, relaxed on this workspace by D-211):** see *Workspace → Builds and tests* below. D-123's one-verification-at-a-time rule existed because of the MacBook Air; it does not bind here.
-- **Task gate at 100% (D-120, PLAN §8.4):** merge a task only when its last review is "approve" with no open findings. Send every finding back to the same task as rework, whatever its severity; never open a new task for a finding or merge with known limits unless the driver records an exception. Don't offer "merge with known limits" as an option.
-- **Push policy (D-005, D-007)**:
-  - Plan, docs and orchestration tooling (`PLAN.md`, `docs/`, `scripts/`, `.gitignore`, `CLAUDE.md`, `AGENTS.md`) are pushed to `dev` right away.
-  - Atrium's own code is pushed to `dev` at handoffs, and is merged to `main` only at milestone gates after sign-off.
-  - Workers never push or merge.
+- **Task gate at 100% (D-120, PLAN §8.4):** merge a task only when its last review is "approve" with no open findings. Send every finding back to the same task as rework, whatever its severity; never open a new task for a finding or merge with known limits unless the task's owner records an exception. Don't offer "merge with known limits" as an option.
 - Heavy or privacy-sensitive features (local models, VMs, free hosted AI) are always opt-in and off by default.
-- Follow the build orchestration in PLAN §8: contract → fan-out → integrate → gate, cross-provider review, the escalation ladder, `scripts/agent-run` for Codex/`agy` workers.
-
-At the end of every session, follow the checklist in `docs/agents/HANDOFF.md`:
-- no workers left running;
-- worker worktrees committed;
-- the session log written (with `## Next` first);
-- then the driver runs `scripts/handoff end`.
+- Follow the build orchestration in PLAN §8: cross-provider review, the escalation ladder, `scripts/agent-run` for Codex/`agy` workers.
 
 ## Workspace (D-211)
 

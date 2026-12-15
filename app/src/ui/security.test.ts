@@ -129,10 +129,10 @@ describe("Settings → Security (contract rev 4 §2, §9, §11 item 3; CR-12, CR
     const scopeNote = host.querySelector('[data-atrium-part="hard-deny-scope"]');
     expect(scopeNote?.textContent).toContain("Always blocked for commands Atrium can read in full.");
     expect(scopeNote?.textContent).toContain(
-      "Commands built at run time (variables, loops, $(…), inline scripts) are checked for what is always blocked on a best-effort basis, and otherwise always ask, even under FullAccess or Any rules.",
+      "Commands built at run time (variables, loops, $(…), inline scripts) are checked for what is always blocked on a best-effort basis. Otherwise they always ask, even under Any rules, except under Full Access, where they run.",
     );
-    // D-223/D-225 (M1 gate round 2, finding 11): no longer "best-effort under FullAccess and Any rules"
-    expect(scopeNote?.textContent).not.toContain("best-effort basis under FullAccess");
+    // D-P003: they no longer ask under Full Access
+    expect(scopeNote?.textContent).not.toContain("even under FullAccess");
 
     // §2 assumptions under "What Atrium can't check".
     const cantCheckSection = host.querySelector('[data-atrium-part="cant-check-section"]');

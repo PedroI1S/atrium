@@ -1,0 +1,15 @@
+# Who must approve what (docs/agents/WORKFLOW.md). GitHub doesn't let authors
+# approve their own pull requests, so naming both people here means
+# "the other person approves".
+#
+# Security and approval defaults need Pedro's approval wherever they are in the
+# code (D-013). That rule is not enforced by this file.
+
+/PLAN.md                  @PedroI1S @Rodrigo-Rodrigueez
+/CLAUDE.md                @PedroI1S @Rodrigo-Rodrigueez
+/AGENTS.md                @PedroI1S @Rodrigo-Rodrigueez
+/docs/agents/WORKFLOW.md  @PedroI1S @Rodrigo-Rodrigueez
+/docs/agents/README.md    @PedroI1S @Rodrigo-Rodrigueez
+/.github/                 @PedroI1S @Rodrigo-Rodrigueez
+/scripts/agent-run        @PedroI1S @Rodrigo-Rodrigueez
+/scripts/agy-policy.py    @PedroI1S @Rodrigo-Rodrigueez

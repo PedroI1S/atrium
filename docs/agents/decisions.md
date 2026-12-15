@@ -1,6 +1,6 @@
 # Decisions
 
-Only the orchestrator writes here. Others propose changes through `change-requests.md`.
+**History, D-001 to D-256.** New decisions are files in [`decisions/`](decisions/) (`WORKFLOW.md`, D-P001).
 
 ## D-001 — 2026-10-22 — Orchestration runs from Claude Code
 Opus 5.5 in Claude Code orchestrates. Workers run headless: Claude subagents (Sonnet/Opus), `codex exec` (Sol/Astra), `agy -p` (Argon/Flash). MonoCode is used for viewing and as a fallback. See PLAN §8.7.
@@ -1776,3 +1776,14 @@ S5 says a rename needs both ids, and a commit must not read files that aren't se
 - **`Ok` from a commit, a merge, a new branch or a new worktree** now has to be proved from the repository: that this operation made it, and completely. Without proof the answer is an error or `Unknown`. Other programs (agents above all) write to the same repository at the same time, and Atrium must never report their work as the user's.
 - **The daemon** cancels and awaits a git write; it never drops its future, because the cleanup would go on without the root's lock (M2S1-07a).
 - **Partial clones:** content that a read has to fetch goes into the repository's own store, as with the user's git, so that it is fetched once.
+
+## D-255 — 2026-12-14 — orchestrator (under D-226): CR-39 accepted; M2S1-02 escalated to Opus
+**Decided by the orchestrator** from M2S1-02's third review; nothing relaxes a security default.
+- **CR-39** corrects how CR-38 proves a success of a commit, a merge and a new worktree.
+- **Escalation (PLAN §8.3):** two fix rounds by Sol closed most findings, but each brought new majors. The next round goes to a new Opus 5.5 worker, and Codex Sol reviews it, so author and reviewer stay on different providers.
+
+## D-256 — 2026-12-14 — rodrigo: CR-35, terminals on macOS
+**Decided by rodrigo** (both recommended options):
+- **1A: the minimum is macOS 14.2.** Only from that version on can a process be signalled without the risk of hitting another one that got its number. **Pedro confirms** that it suits his Mac and the users he has in mind. M1 itself needs only macOS 11.
+- **2A: the rare wrong `Verified` on macOS is accepted and documented** (contract S10, and the text in Settings). Nothing is signalled wrongly in that case; a process may be left running in a session that was reported closed.
+- **Follow-up for the macOS task (M2S1-18):** state 14.2 as the bundle's minimum system version (`tauri.conf.json`) and in the README.

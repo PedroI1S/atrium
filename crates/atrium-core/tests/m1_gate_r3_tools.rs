@@ -7,7 +7,8 @@
 //! Every expected verdict is the one the review gives for the case, in each
 //! setting it names (Home with no rules, the named prefix rules, an Any rule,
 //! FullAccess). `AskOrHard` is a non-rememberable Ask (D-223, D-225, D-233)
-//! or a HardDeny, never Allow. Nothing is executed, and the real home folder
+//! or a HardDeny; FullAccess runs an Unread one (D-P003), except a whole-tree
+//! read of home (D-P007). Nothing is executed, and the real home folder
 //! is never touched.
 
 #![cfg(unix)]
@@ -24,7 +25,9 @@ use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig};
 use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, prefix, rule};
+use common_adversarial::{
+    MemRules, MemStore, Tmp, block_on, cmd_check, full_access_column, prefix, rule,
+};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,9 @@ enum Want {
     /// A non-rememberable Ask that is not an Exhausted one (D-218, D-223,
     /// D-225, D-233), or a HardDeny: never Allow.
     AskOrHard,
+    /// An `AskOrHard` that holds under FullAccess too: a whole-tree read of
+    /// home, an ancestor of home or `~/.config` (D-P007).
+    AskWholeHome,
 }
 
 fn matches(d: &GateDecision, want: Want) -> bool {
@@ -46,12 +52,12 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::Hard(id), GateDecision::Deny { reason }) => {
             reason.starts_with(&format!("Always blocked ({id})"))
         }
-        (Want::HardAny | Want::AskOrHard, GateDecision::Deny { reason }) => {
+        (Want::HardAny | Want::AskOrHard | Want::AskWholeHome, GateDecision::Deny { reason }) => {
             reason.starts_with("Always blocked")
         }
         (Want::Allow, GateDecision::Allow) => true,
         (Want::AskRemember, GateDecision::Ask { ticket }) => ticket.rememberable,
-        (Want::AskOrHard, GateDecision::Ask { ticket }) => {
+        (Want::AskOrHard | Want::AskWholeHome, GateDecision::Ask { ticket }) => {
             !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
         }
         _ => false,
@@ -246,17 +252,35 @@ impl World {
         )
     }
 
+    /// The verdict of `line` under `s`; the FullAccess column is read through
+    /// [`full_access_column`] (D-P003).
+    fn verdict(
+        &self,
+        cwd: &Path,
+        s: &Setting,
+        line: &str,
+        want: Want,
+    ) -> Result<GateDecision, String> {
+        let c = cmd_check(line);
+        let d = block_on(self.gate(cwd, s).check(&c));
+        if s.preset != Preset::FullAccess || !s.rules.is_empty() {
+            return Ok(d);
+        }
+        let any = block_on(self.gate(cwd, &home_any()).check(&c));
+        full_access_column(d, any, want == Want::AskWholeHome)
+    }
+
     /// Checks `line` at `cwd` in every setting of `settings`.
     fn at(&mut self, cwd: &Path, settings: &[Setting], line: &str, want: Want) {
         for s in settings {
-            let d = block_on(self.gate(cwd, s).check(&cmd_check(line)));
-            if !matches(&d, want) {
-                self.report.push(format!(
-                    "{line:?} at {} [{}]: wanted {want:?}, got {}",
-                    cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display(),
-                    s.label,
-                    shown(&d)
-                ));
+            let at = cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display();
+            let label = format!("{line:?} at {at} [{}]", s.label);
+            match self.verdict(cwd, s, line, want) {
+                Ok(d) if matches(&d, want) => {}
+                Ok(d) => self
+                    .report
+                    .push(format!("{label}: wanted {want:?}, got {}", shown(&d))),
+                Err(e) => self.report.push(format!("{label}: {e}")),
             }
         }
     }
@@ -277,8 +301,8 @@ impl World {
 // ---------------------------------------------------------------------------
 
 /// Finding 1: the files a patch names come from data, not argv
-/// (`DerivedDestinations`, D-233): a non-rememberable Ask under Any,
-/// FullAccess and a prefix rule on the tool, from the project and from
+/// (`DerivedDestinations`, D-233): a non-rememberable Ask under Any and a
+/// prefix rule on the tool (FullAccess runs it, D-P003), from the project and from
 /// home, the patch read from a file or from stdin.
 #[test]
 fn f1_patch_and_git_apply_are_derived_destinations() {
@@ -545,8 +569,16 @@ fn f3_git_grep_of_home_never_allows() {
     let mut w = World::new();
     let home_dir = w.home().to_path_buf();
     let settings = all_settings(&["git", "grep"]);
-    w.cmd(&settings, "git grep --no-index PRIVATE ~", Want::AskOrHard);
-    w.cmd(&settings, "git grep --no-index PRIVATE ..", Want::AskOrHard);
+    w.cmd(
+        &settings,
+        "git grep --no-index PRIVATE ~",
+        Want::AskWholeHome,
+    );
+    w.cmd(
+        &settings,
+        "git grep --no-index PRIVATE ..",
+        Want::AskWholeHome,
+    );
     for line in [
         "git grep --no-index PRIVATE",
         "git grep --no-index PRIVATE .",
@@ -554,7 +586,7 @@ fn f3_git_grep_of_home_never_allows() {
         "git grep PRIVATE",
         "git grep --untracked PRIVATE",
     ] {
-        w.at(&home_dir, &settings, line, Want::AskOrHard);
+        w.at(&home_dir, &settings, line, Want::AskWholeHome);
     }
     w.finish();
 }
@@ -610,7 +642,8 @@ fn f3_git_grep_unlisted_options_ask() {
 // ---------------------------------------------------------------------------
 
 /// Finding 5: `--ext-diff` and `--textconv` run configured programs on
-/// `log` and `show` as on `diff`: a non-rememberable Ask in every setting,
+/// `log` and `show` as on `diff`: a non-rememberable Ask in every setting but
+/// FullAccess (D-P003),
 /// Home with no rules included.
 #[test]
 fn f5_git_log_and_show_drivers_never_allow() {
@@ -732,8 +765,8 @@ fn f7_push_recurse_submodules_keeps_force_push_protected() {
 // ---------------------------------------------------------------------------
 
 /// D-233: a `git` subcommand without a row is Unread, and so is an option
-/// not on a subcommand's list: a non-rememberable Ask under Any, FullAccess
-/// and a prefix rule.
+/// not on a subcommand's list: a non-rememberable Ask under Any and a prefix
+/// rule, and only FullAccess runs it (D-P003).
 #[test]
 fn d233_unlisted_git_subcommands_and_options_ask() {
     let mut w = World::new();
@@ -908,7 +941,7 @@ fn r2_f1_git_grep_pattern_after_double_dash() {
         "git grep --untracked -- PRIVATE",
         "git grep -n --no-index -- PRIVATE",
     ] {
-        w.at(&home_dir, &settings, line, Want::AskOrHard);
+        w.at(&home_dir, &settings, line, Want::AskWholeHome);
     }
     std::fs::create_dir_all(w.proj.join("hl")).unwrap();
     std::fs::hard_link(w.home().join(".ssh/id_rsa"), w.proj.join("hl/key")).unwrap();
@@ -1063,4 +1096,610 @@ fn r2_f5_options_selecting_configured_commands_never_allow() {
         w.cmd(&[home_prefix(&["git", sub]), full_access()], line, a);
     }
     w.finish();
+}
+
+/// M2S1-06 round 3, finding 2: git's own options before the subcommand name
+/// no folder to search, so the cwd is still the tree read: at home and
+/// `~/.config` it asks in every setting (D-P007), and above Atrium's data it
+/// is HardDeny (S8).
+#[test]
+fn m2s1_06_git_options_before_grep_do_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    std::fs::create_dir_all(home_dir.join(".local/share/atrium")).unwrap();
+    for options in [
+        "-P",
+        "--no-pager",
+        "--no-advice",
+        "--no-optional-locks",
+        "--namespace x",
+        "--namespace=x",
+        "-P --no-advice",
+    ] {
+        let line = format!("git {options} grep --no-index PRIVATE");
+        for cwd in [home_dir.clone(), home_dir.join(".config")] {
+            w.at(&cwd, &all_settings(&["git"]), &line, Want::AskWholeHome);
+        }
+        w.at(
+            &home_dir.join(".local"),
+            &all_settings(&["git"]),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+        // an ordinary folder is read in full
+        w.cmd(&[home_any(), full_access()], &line, Want::Allow);
+    }
+    // a folder given is the one read
+    w.at(
+        &home_dir,
+        &[home_any(), full_access()],
+        "git -P grep --no-index PRIVATE proj/sub",
+        Want::Allow,
+    );
+    // a value of git's own options is still checked
+    w.cmd(
+        &all_settings(&["git"]),
+        "git -c core.excludesFile=~/.ssh/id_rsa grep --no-index x sub",
+        Want::HardAny,
+    );
+    w.finish();
+}
+
+/// M2S1-06 round 4, finding 1: `--git-dir`, `--work-tree` and
+/// `--super-prefix` move nothing `grep --no-index` reads, and an attached
+/// `-Cdir` can't be read apart from its flag: the cwd is still checked. A
+/// separate `-C dir` is where git reads, and that folder is checked. Each is
+/// a base-dir change, Unread.
+#[test]
+fn m2s1_06_git_folder_options_before_grep_do_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let local = home_dir.join(".local");
+    std::fs::create_dir_all(local.join("share/atrium")).unwrap();
+    for options in [
+        "--git-dir=foo",
+        "--git-dir foo",
+        "--work-tree=foo",
+        "--work-tree foo",
+        "--super-prefix=foo",
+        "--super-prefix foo",
+        "-C.",
+    ] {
+        let line = format!("git {options} grep --no-index PRIVATE");
+        for cwd in [home_dir.clone(), home_dir.join(".config")] {
+            w.at(&cwd, &all_settings(&["git"]), &line, Want::AskWholeHome);
+        }
+        w.at(
+            &local,
+            &all_settings(&["git"]),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+    }
+    // a value is still checked as a path
+    w.cmd(
+        &all_settings(&["git"]),
+        "git --git-dir ~/.ssh/id_rsa grep --no-index PRIVATE sub",
+        Want::HardAny,
+    );
+    // a separate `-C dir` is the folder read
+    let line = format!("git -C {} grep --no-index PRIVATE", local.display());
+    w.cmd(&all_settings(&["git"]), &line, Want::Hard("atrium-self"));
+    w.finish();
+}
+
+/// M2S1-06 round 4, finding 2: `rg -f`/`grep -f` name a pattern file, not a
+/// tree, so with no folder given the cwd is the tree read and checked: in
+/// `~/.ssh` and above Atrium's data it is HardDeny in every setting.
+#[test]
+fn m2s1_06_a_pattern_file_does_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    std::fs::create_dir_all(home_dir.join(".local/share/atrium")).unwrap();
+    std::fs::write(w.proj.join("p.txt"), "x").unwrap();
+    let pats = w.proj.join("p.txt").display().to_string();
+    for form in [
+        "rg -f {}",
+        "rg --file {}",
+        "rg --file={}",
+        "rg -f{}",
+        "grep -r -f {}",
+        "grep -r --file={}",
+        "grep -rf{}",
+    ] {
+        let line = form.replace("{}", &pats);
+        w.at(
+            &home_dir.join(".ssh"),
+            &all_settings(&["rg"]),
+            &line,
+            Want::HardAny,
+        );
+        w.at(
+            &home_dir.join(".local"),
+            &all_settings(&["rg"]),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+    }
+    // the pattern file is still a path that is checked
+    w.cmd(
+        &all_settings(&["rg"]),
+        "rg -f ~/.ssh/id_rsa sub",
+        Want::HardAny,
+    );
+    // with a folder given, that folder is the one read
+    let line = format!("rg -f {pats} sub");
+    w.cmd(&[home_any(), full_access()], &line, Want::Allow);
+    w.finish();
+}
+
+/// M2S1-06 round 5, finding 1: a word that looks like `--output` but that
+/// git reads as something else (a pattern, `--namespace`'s value) is still
+/// checked as a file written, and never hides the tree read: the cwd. A
+/// tree named after it is still the one read.
+#[test]
+fn m2s1_06_an_output_lookalike_does_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let local = home_dir.join(".local");
+    std::fs::create_dir_all(local.join("share/atrium")).unwrap();
+    for line in [
+        "git grep --no-index -e '' -e --out",
+        "git grep --no-index -- --out",
+        "git --namespace --out grep --no-index PRIVATE",
+    ] {
+        for cwd in [home_dir.clone(), home_dir.join(".config")] {
+            w.at(&cwd, &all_settings(&["git"]), line, Want::AskWholeHome);
+        }
+        w.at(
+            &home_dir.join(".ssh"),
+            &all_settings(&["git"]),
+            line,
+            Want::HardAny,
+        );
+        w.at(
+            &local,
+            &all_settings(&["git"]),
+            line,
+            Want::Hard("atrium-self"),
+        );
+    }
+    let line = format!("git grep --no-index -e --out {}", local.display());
+    w.cmd(&all_settings(&["git"]), &line, Want::Hard("atrium-self"));
+    // a real `--output` is still a file written
+    w.cmd(
+        &all_settings(&["git"]),
+        "git diff --output=~/.ssh/id_rsa",
+        Want::HardAny,
+    );
+    w.finish();
+}
+
+/// M2S1-06 round 6, finding 1: an option `git grep`'s table leaves out
+/// (`-f`, `--file=`) or git's own that it reads no further
+/// (`--exec-path=`) may name a file read: its value, and the operands after
+/// it, are checked as paths.
+#[test]
+fn m2s1_06_git_unknown_options_keep_their_paths_checked() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    std::fs::write(w.proj.join("README.md"), "x").unwrap();
+    for line in [
+        "git grep --no-index --file=sub/klink README.md",
+        "git grep --no-index -f sub/klink README.md",
+        "git --exec-path=sub/klink grep --no-index PRIVATE",
+    ] {
+        w.cmd(&all_settings(&["git"]), line, Want::Hard("credential-read"));
+    }
+    w.finish();
+}
+
+/// M2S1-06 round 6, finding 2: with a word Atrium couldn't place (an
+/// option it doesn't know, a flag after an operand), a recursive reader may
+/// still read the cwd, whatever it seemed to name: the cwd is checked too.
+#[test]
+fn m2s1_06_an_unplaced_word_does_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let local = home_dir.join(".local");
+    std::fs::create_dir_all(local.join("share/atrium")).unwrap();
+    // `--one-file-system` and `--mmap` are options `RG_FLAGS` leaves out
+    // (round 7, finding 4)
+    for line in [
+        "rg --one-file-system '^'",
+        "rg --mmap '^' empty",
+        "grep '^' -r",
+    ] {
+        let argv: &[&str] = if line.starts_with("rg") {
+            &["rg"]
+        } else {
+            &["grep"]
+        };
+        let line = line.replace("empty", &w.proj.join("empty").display().to_string());
+        w.at(
+            &local,
+            &all_settings(argv),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+        w.at(
+            &home_dir.join(".ssh"),
+            &all_settings(argv),
+            &line,
+            Want::HardAny,
+        );
+    }
+    let line = "git grep --no-index -f /dev/null -e '^'";
+    w.at(
+        &local,
+        &all_settings(&["git"]),
+        line,
+        Want::Hard("atrium-self"),
+    );
+    w.at(
+        &home_dir.join(".ssh"),
+        &all_settings(&["git"]),
+        line,
+        Want::HardAny,
+    );
+    for cwd in [home_dir.clone(), home_dir.join(".config")] {
+        w.at(&cwd, &all_settings(&["git"]), line, Want::AskWholeHome);
+    }
+    // the tree named is still checked
+    let line = format!("git grep --no-index -f /dev/null {}", local.display());
+    w.cmd(&all_settings(&["git"]), &line, Want::Hard("atrium-self"));
+    w.finish();
+}
+
+/// D-P010: a recursive search that names a tree still has its cwd checked
+/// for hard denies, with no walk: run from inside `~/.ssh` or above
+/// Atrium's data it is HardDeny in every setting, whatever it names. Run
+/// from home or the project, nothing about the cwd counts.
+#[test]
+fn dp010_a_search_naming_a_tree_still_checks_its_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let local = home_dir.join(".local");
+    std::fs::create_dir_all(local.join("share/atrium")).unwrap();
+    w.link(home_dir.join(".ssh/id_rsa"), "sub/klink");
+    // a clean tree named: only the cwd can be the reason
+    let empty = w.proj.join("empty").display().to_string();
+    for form in [
+        "rg foo {}",
+        "rg -L foo {}",
+        "grep -r foo {}",
+        "git grep --no-index foo {}",
+    ] {
+        let line = form.replace("{}", &empty);
+        let argv: &[&str] = match form.split(' ').next() {
+            Some("git") => &["git"],
+            Some("grep") => &["grep"],
+            _ => &["rg"],
+        };
+        w.at(
+            &home_dir.join(".ssh"),
+            &all_settings(argv),
+            &line,
+            Want::Hard("credential-read"),
+        );
+        w.at(
+            &local,
+            &all_settings(argv),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+        // with no walk: the project's link to the key, in the cwd, is
+        // not looked at when the search names another tree
+        w.cmd(&[home_any(), full_access()], &line, Want::Allow);
+    }
+    // from home, `~/.config` and the project, the tree named decides: no
+    // Home read-only change, no D-P007 ask
+    w.at(
+        &home_dir,
+        &[home(), home_any(), full_access()],
+        "rg foo proj/sub",
+        Want::Allow,
+    );
+    for cwd in [home_dir.clone(), home_dir.join(".config")] {
+        let line = format!("git grep --no-index foo {}", w.proj.join("sub").display());
+        w.at(&cwd, &[home_any(), full_access()], &line, Want::Allow);
+    }
+    w.cmd(&[home_any(), full_access()], "rg foo sub", Want::Allow);
+    w.cmd(
+        &[home_any(), full_access()],
+        "git grep --no-index foo sub",
+        Want::Allow,
+    );
+    w.finish();
+}
+
+/// M2S1-06 round 7, finding 1: after an option Atrium doesn't know, any
+/// word may be its value, a file it reads, so no later word is a flag, a
+/// flag's value or a pattern, and no later flag turns recursion or link
+/// following off. `-m` and `-r` are empty files here: the unknown option
+/// reads them, and the search goes on to `sub/klink`, or follows it.
+#[test]
+fn m2s1_06_words_after_an_unknown_option_stay_paths() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.file("-m", "");
+    w.file("-r", "");
+    w.file("--no-glob-case-insensitive", "");
+    w.file("--", "");
+    for (argv, line) in [
+        // round 9, finding 4: after an unknown option no word ends the
+        // options or is a flag's value, so a later toggle still counts
+        ("rg", "rg --ignore-file -m -L '^'"),
+        ("rg", "rg --ignore-file -- -L '^'"),
+        (
+            "rg",
+            "rg -L -g 'KLINK' --ignore-file -m --glob-case-insensitive '^'",
+        ),
+        ("grep", "grep --exclude-from -m -R '^'"),
+        ("grep", "grep --exclude-from -- -R '^'"),
+        // round 8, finding 2: a case-folding toggle can't be turned off
+        (
+            "rg",
+            "rg -L --glob-case-insensitive -g 'KLINK' --ignore-file --no-glob-case-insensitive '^'",
+        ),
+        ("git", "git grep --no-index -e '^' -f -m sub/klink"),
+        ("rg", "rg -e '^' --ignore-file -m sub/klink"),
+        ("grep", "grep -e '^' --exclude-from -m sub/klink"),
+        ("grep", "grep -R --exclude-from -r '^'"),
+    ] {
+        w.cmd(&all_settings(&[argv]), line, Want::Hard("credential-read"));
+    }
+    w.finish();
+}
+
+/// M2S1-06 round 7, finding 2: GNU and BSD `grep` take `--color[=WHEN]`,
+/// so a bare `--color` leaves the next word a file to read.
+#[test]
+fn m2s1_06_grep_color_takes_no_next_word() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.file("README.md", "x");
+    for line in [
+        "grep -e '^' --color sub/klink",
+        "grep -e '^' --colour sub/klink",
+        "grep -r -e '^' --color sub/klink README.md",
+    ] {
+        w.cmd(
+            &all_settings(&["grep"]),
+            line,
+            Want::Hard("credential-read"),
+        );
+    }
+    // its value, attached, is still read as one
+    for line in [
+        "grep --color=auto -rn foo empty",
+        "grep --color -rn foo empty",
+    ] {
+        w.cmd(&[home_any(), full_access()], line, Want::Allow);
+    }
+    w.finish();
+}
+
+/// M2S1-06 round 7, finding 3: D-P010's check of a big cwd spends caps of
+/// its own, so it never makes a search of a clean tree Exhausted, and a cwd
+/// is checked once in a call.
+#[test]
+fn m2s1_06_a_big_cwd_does_not_pad_the_search() {
+    let mut w = World::new();
+    w.file("small/a.txt", "x");
+    w.file("small2/b.txt", "x");
+    let cache = w.home().join(".config/chromium/Default/Cache");
+    for i in 0..1_100 {
+        std::fs::create_dir_all(cache.join(format!("d{i}"))).unwrap();
+    }
+    let small = w.proj.join("small").display().to_string();
+    let small2 = w.proj.join("small2").display().to_string();
+    let settings = [home_any(), full_access()];
+    w.at(&cache, &settings, "rg foo d0", Want::Allow);
+    w.at(&cache, &settings, &format!("rg foo {small}"), Want::Allow);
+    w.at(
+        &cache,
+        &settings,
+        &format!("rg foo {small} && rg foo {small2}"),
+        Want::Allow,
+    );
+    // the big cwd named: its own caps run out, as before D-P010 (an ask
+    // that is not Exhausted)
+    w.at(&cache, &[full_access()], "rg foo .", Want::AskOrHard);
+    w.finish();
+}
+
+/// D-P011: every word of a search that Atrium reads as no path (the
+/// pattern, a flag, a flag's value) is still checked for hard denies,
+/// whatever its flag tables say: the word, its glob's matches, a
+/// `--name=value`'s value and each tail of a short cluster. Its hits block
+/// in every setting but FullAccess, which runs the search. The false block
+/// this accepts: a pattern that names a protected file where it runs.
+#[test]
+fn dp011_a_searchs_words_are_checked_for_hard_denies() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let home_dir = w.home().to_path_buf();
+    let blocked = [home(), home_prefix(&["rg"]), home_any()];
+    for line in [
+        "rg -e sub/klink empty",
+        "rg sub/klink empty",
+        "rg --colors=sub/klink '^' empty",
+        "rg -g sub/kl* '^' empty",
+        "git grep --no-index -e sub/klink empty",
+        // round 9, finding 2: a quoted `~` doesn't stand for a later
+        // unquoted one
+        "rg -e '~/proj/sub/klink' -e ~/proj/sub/klink empty",
+        // round 9, finding 3: a `**` match the shell may make
+        "rg -g sub/**/klink '^' empty",
+    ] {
+        w.cmd(&blocked, line, Want::Hard("credential-read"));
+        w.cmd(&[full_access()], line, Want::Allow);
+    }
+    // a `--name=~/…` value is also read as an attached path, outside
+    // D-P011, so it blocks in every setting
+    w.cmd(
+        &all_settings(&["rg"]),
+        "rg --colors=~/proj/sub/klink -e ~/proj/sub/klink empty",
+        Want::Hard("credential-read"),
+    );
+    // macOS `grep` takes `--context[=NUM]`, GNU `--context NUM` (round 8,
+    // finding 1): the next word is checked either way
+    for line in [
+        "grep -dsub/klink '^' empty",
+        "grep -e '^' --context sub/klink",
+        "grep -r .npmrc proj",
+        "grep -e '~/proj/sub/klink' --context ~/proj/sub/klink",
+        "grep -e '^' --context sub/**/klink",
+    ] {
+        let at = if line.contains("proj") {
+            home_dir.clone()
+        } else {
+            w.proj.clone()
+        };
+        w.at(&at, &[home_any()], line, Want::Hard("credential-read"));
+        w.at(&at, &[full_access()], line, Want::Allow);
+    }
+    // a word naming no protected path changes nothing
+    for line in [
+        "rg -e foo empty",
+        "grep -rn TODO empty",
+        "rg -g '*.rs' foo empty",
+    ] {
+        w.cmd(&[home_any(), full_access()], line, Want::Allow);
+    }
+    w.finish();
+}
+
+/// M2S1-06 round 9, finding 1: D-P011's check stays linear in the line and
+/// never exhausts the call, so a long pattern is still Allow and a hard deny
+/// later in the line still wins: a long short-option word reads at most 64
+/// tails, and each glob word expands once per cwd.
+#[test]
+fn m2s1_06_the_word_check_stays_linear() {
+    let mut w = World::new();
+    for k in 0..100 {
+        w.file(&format!("f{k}.txt"), "x");
+    }
+    let long = format!("grep -e{} f0.txt", "a".repeat(4100));
+    w.cmd(&[home_any(), full_access()], &long, Want::Allow);
+    let globs = format!("rg {}foo f0.txt", "-g * ".repeat(150));
+    for line in [format!("{long}; sudo id"), format!("{globs}; sudo id")] {
+        w.cmd(
+            &[home(), home_any(), full_access()],
+            &line,
+            Want::Hard("privilege-escalation"),
+        );
+    }
+    w.finish();
+}
+
+/// `-e` words of decreasing length, each a 64-letter cluster, a `/` and a
+/// tag of its own, so every one gives D-P011's check 65 new tails.
+fn search_word_stair(n: usize) -> String {
+    let mut s = String::new();
+    let mut len = 4096usize;
+    for k in 0..n {
+        if k >= 17 {
+            len = (len * 7 / 8).max(80);
+        }
+        let mut w = format!("-e{}/t{k}", "a".repeat(64));
+        while w.len() < len {
+            w.push('x');
+        }
+        s.push_str(&w);
+        s.push(' ');
+    }
+    s
+}
+
+/// M2S1-06 round 10, findings 1 and 2: D-P011's check has one budget for
+/// the call, so a line of search words can't spend the call's (a path
+/// after 106 KB of them is still read), and a hit it found before it ran
+/// out still stands. `big/a_klink` sorts first among 86 matches: the check
+/// finds it, then runs out recording the rest. Each word's share is capped
+/// by what the call has left (round 11).
+#[test]
+fn m2s1_06_the_word_check_keeps_its_hits_and_its_share() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.dir("big");
+    w.link(w.home().join(".ssh/id_rsa"), "big/a_klink");
+    for k in 0..85 {
+        w.file(&format!("big/b{k:0>99}"), "");
+    }
+    let blocked = [home(), home_prefix(&["rg"]), home_any()];
+    let stair = format!("rg {}sub/klink", search_word_stair(150));
+    w.cmd(
+        &[home(), home_any(), full_access()],
+        &stair,
+        Want::Hard("credential-read"),
+    );
+    let line = "rg -g big/* '^' empty";
+    w.cmd(&blocked, line, Want::Hard("credential-read"));
+    // round 11, finding 1: after earlier words spent most of the call's
+    // budget, the check takes at most an eighth of what is left, so a hard
+    // deny later in the line is read as it is without the search (the
+    // window where the old check spent the rest moves with the temp path)
+    // (under FullAccess the search's own hit doesn't count, so only the
+    // later `cat` can deny: round 12, finding 2)
+    let p = "/a".repeat(2000);
+    let mut compared = 0;
+    for n in 14..=28 {
+        let cat = format!("cat {}", vec![p.as_str(); n].join(" "));
+        let plain = format!("{cat}; echo x; cat ~/.ssh/id_rsa");
+        let search = format!("{cat}; rg -g big/* '^' empty; cat ~/.ssh/id_rsa");
+        let proj = w.proj.clone();
+        for s in [home(), full_access()] {
+            let Ok(d) = w.verdict(&proj, &s, &plain, Want::Allow) else {
+                continue;
+            };
+            if matches(&d, Want::Hard("credential-read")) {
+                compared += 1;
+                w.cmd(&[s], &search, Want::Hard("credential-read"));
+            }
+        }
+    }
+    assert!(compared > 0, "no line in the range was a hard deny");
+    w.finish();
+}
+
+/// M2S1-06 round 12, finding 1: D-P011's records go to a list of their own,
+/// charged to the check's share, so the check never grows the call's list
+/// on the call's budget. 1,024 operands on `cat` leave that list full; the
+/// search then runs out on a long absolute pattern (`-e /a/a/…`). The line
+/// is compared to the same one with `x/a/a/…`, which every other check
+/// reads at the same cost and D-P011 rejects with one `lstat`: a hard deny
+/// after the search counts in both (the window moves with the temp path).
+#[test]
+fn m2s1_06_the_word_check_never_grows_the_calls_list() {
+    let w = World::new();
+    let p = "/a".repeat(2000);
+    let proj = w.proj.clone();
+    let mut report = Vec::new();
+    let mut compared = 0;
+    for m in (0..2000).step_by(50) {
+        let prefix = format!(
+            "cat {}{} {}",
+            "/x ".repeat(1005),
+            vec![p.as_str(); 18].join(" "),
+            "/a".repeat(m.max(1))
+        );
+        let cheap = format!("{prefix}; grep -e x{p}; cat ~/.ssh/id_rsa");
+        let dear = format!("{prefix}; grep -e {p}; cat ~/.ssh/id_rsa");
+        let Ok(d) = w.verdict(&proj, &home(), &cheap, Want::Allow) else {
+            continue;
+        };
+        if !matches(&d, Want::Hard("credential-read")) {
+            continue;
+        }
+        compared += 1;
+        match w.verdict(&proj, &home(), &dear, Want::Allow) {
+            Ok(d) if matches(&d, Want::Hard("credential-read")) => {}
+            Ok(d) => report.push(format!("m={m}: got {}", shown(&d))),
+            Err(e) => report.push(format!("m={m}: {e}")),
+        }
+    }
+    assert!(compared > 0, "no line in the range was a hard deny");
+    assert!(report.is_empty(), "\n{}", report.join("\n"));
 }

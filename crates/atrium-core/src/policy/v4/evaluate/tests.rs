@@ -1058,6 +1058,7 @@ fn round3_finding8_deny_kept_when_the_reserve_exhausts() {
     let ctx = crate::policy::model::RuleEvalContext {
         check: &check,
         thread_id: &thread,
+        workspace_id: None,
         preset: Preset::FullAccess,
         units: &parsed.units,
         effects: &effects,

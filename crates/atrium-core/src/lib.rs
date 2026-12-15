@@ -34,7 +34,7 @@ use atrium_protocol::agent::{AgentEventEnvelope, ApprovalDecision, Provider};
 use atrium_protocol::checks::{CheckRunId, CheckRunSummary, RunConfig};
 use atrium_protocol::git::GitOpSummary;
 use atrium_protocol::policy::{
-    EnforcementDescriptor, PolicyContext, Preset, RememberScope, Rule, RuleId,
+    EnforcementDescriptor, PolicyContext, Preset, Rule, RuleId, RuleScope,
 };
 use atrium_protocol::terminal::{TerminalId, TerminalState};
 use atrium_protocol::thread::{Cleanup, Location, ThreadId, ThreadSummary};
@@ -595,12 +595,15 @@ pub trait ApprovalLedger: Send + Sync {
 
     /// From an App connection, before the session sees anything. `Allow`
     /// moves to `approved` (and creates the rule for `remember`); `Deny` to
-    /// `denied`. Returns the created rule's id.
+    /// `denied`. Returns the created rule's id. `remember` is the rule's
+    /// scope: the caller checked that it is one this thread can have, which
+    /// the ledger can't know (m2-stage1 §3.4). A thread scope is always
+    /// `key`'s thread.
     fn resolve(
         &self,
         key: &RequestKey,
         decision: &ApprovalDecision,
-        remember: Option<RememberScope>,
+        remember: Option<RuleScope>,
     ) -> BoxFuture<'_, Result<Option<RuleId>, LedgerError>>;
     /// `pending → answered`.
     fn answer(&self, key: &RequestKey) -> BoxFuture<'_, Result<(), LedgerError>>;
