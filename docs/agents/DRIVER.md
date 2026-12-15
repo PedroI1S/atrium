@@ -1,9 +1,10 @@
-# Driver baton
+# The baton is retired (D-P001)
 
-Only one person drives at a time: runs the orchestrator, dispatches workers, merges.
-Managed by `scripts/handoff`. Don't edit by hand.
+Pedro and rodrigo work in parallel now. Read `docs/agents/WORKFLOW.md`.
+
+The fields below only make an old copy of `scripts/handoff` stop with a useful message.
 
 state: active
-driver: rodrigo
-since: 2026-12-13T17:39Z
-machine: DESKTOP-OE85FIL
+driver: Nobody. The baton is retired: read docs/agents/WORKFLOW.md. Nobody
+since: 2026-12-14
+machine: none

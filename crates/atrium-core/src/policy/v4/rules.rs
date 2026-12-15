@@ -994,12 +994,12 @@ fn scope_rank_budgeted(
         }
         RuleScope::Home => {
             budget.charge(1)?;
-            Ok((call.preset == Preset::Home).then_some(1))
+            Ok((call.preset == Preset::Home && call.workspace_id.is_none()).then_some(1))
         }
-        // Never matches until M2S1-06 implements workspace rules.
-        RuleScope::Workspace { .. } => {
-            budget.charge(1)?;
-            Ok(None)
+        // Home's rank (m2-stage1 §3.4): a thread is in one or the other
+        RuleScope::Workspace { workspace_id } => {
+            budget.charge(workspace_id.0.len().max(1) as u64)?;
+            Ok((call.workspace_id == Some(workspace_id)).then_some(1))
         }
         RuleScope::Global => {
             budget.charge(1)?;

@@ -15,7 +15,8 @@ use crate::policy::v4::lex::fold_command_word;
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
 use crate::policy::v4::paths::recursive::{
-    check_filter_on_root, check_recursive_root_impl, check_tree_root_impl,
+    check_filter_on_root, check_recursive_root_impl, check_root_holds_protected,
+    check_tree_root_impl,
 };
 
 /// The tool a recursive unit names when it reads whole trees rather than
@@ -181,6 +182,242 @@ fn harmless_set_units(
     Ok(out)
 }
 
+/// D-P011: the hard-deny hits of a search's word that the model reads as no
+/// path (a flag, a flag's value, the pattern): the word itself (its glob's
+/// matches when unquoted), the value of a `--name=value`, and each tail of a
+/// short cluster (`-fFILE`), since the model's flag tables may be wrong about
+/// where a file starts. They are tagged [`HitSource::SearchWord`], which
+/// FullAccess skips; nothing else about the word counts. The checks spend
+/// filesystem caps of their own, so they never pad the call.
+fn search_word_hits(
+    word: &Word,
+    part: &PartId,
+    origin: &TargetOrigin,
+    (cwd, written): (&[u8], &[u8]),
+    ctx: &mut ExecCtx<'_>,
+    budget: &mut ComputeBudget,
+    found: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    let raw = word.literal_bytes();
+    budget.charge(raw.len() as u64 + 1)?;
+    let mut targets: Vec<Target> = Vec::new();
+    if word.has_unquoted_glob() {
+        // each glob word once per cwd in a call (finding 1)
+        // the lookup allocates nothing; a new key's memory (a keyed hash
+        // and its table slot) is charged before it is kept (round 10,
+        // finding 3)
+        budget.charge((cwd.len() + 2 * raw.len()) as u64 + 1)?;
+        let key = std::hash::BuildHasher::hash_one(&ctx.search_hasher, (0u8, cwd, word));
+        if ctx.search_seen.contains(&key) {
+            return Ok(());
+        }
+        budget.charge_alloc(SEARCH_SLOT)?;
+        ctx.search_seen.insert(key);
+        let (exp, _) = expand_shell_glob_written(
+            word,
+            cwd,
+            written,
+            &ctx.protected.home,
+            part.clone(),
+            AccessMode::Read,
+            ctx.resolver,
+            &mut ctx.search_caps,
+            budget,
+        )?;
+        // a `**` match the shell may make is checked too, as a match
+        // (finding 3; P2 never counts a variant as a hit)
+        targets = exp.exact_matches;
+        let mut variants = exp.variant_only_matches;
+        for v in &mut variants {
+            v.origin = origin.clone();
+        }
+        extend_charged(&mut targets, variants, budget)?;
+    } else {
+        // the word, then the places a flag table could be wrong about: a
+        // `--name=value`'s value, and a value attached after each of the
+        // first 64 option letters of a short cluster, as `attached_values`
+        // reads them (finding 1). A tail's `~` is no tilde to the shell
+        // (`--regexp=~/x`), so it is read from the cwd.
+        // at most 66 candidates, borrowed from the word: each charged as
+        // it is kept
+        let slot = std::mem::size_of::<(&[u8], bool)>();
+        let mut candidates: Vec<(&[u8], bool)> = Vec::new();
+        budget.charge_alloc(slot)?;
+        candidates.push((raw, true));
+        if let Some(rest) = raw.strip_prefix(b"--") {
+            if let Some(eq) = rest.iter().position(|&b| b == b'=') {
+                budget.charge_alloc(slot)?;
+                candidates.push((&rest[eq + 1..], false));
+            }
+        } else if raw.starts_with(b"-") {
+            let last = raw.len().min(SEARCH_MAX_LETTERS + 1);
+            for start in 2..=last {
+                if !raw[start - 1].is_ascii_alphanumeric() {
+                    break;
+                }
+                let from = if raw.get(start) == Some(&b'=') {
+                    start + 1
+                } else {
+                    start
+                };
+                if from < raw.len() {
+                    budget.charge_alloc(slot)?;
+                    candidates.push((&raw[from..], false));
+                }
+            }
+        }
+        for (cand, whole) in candidates {
+            // a longer pathname, or a longer first name, fails with
+            // `ENAMETOOLONG` before it names anything
+            let first = cand.split(|&b| b == b'/').next().unwrap_or(&[]);
+            if cand.is_empty() || cand.len() > SEARCH_MAX_PATH || first.len() > SEARCH_MAX_NAME {
+                continue;
+            }
+            let tilde = whole && word.starts_with_unquoted_tilde();
+            // each (cwd, text, tilde) once in a call (finding 2)
+            budget.charge((cwd.len() + cand.len()) as u64 + 1)?;
+            let key = std::hash::BuildHasher::hash_one(&ctx.search_hasher, (1u8, cwd, cand, tilde));
+            if ctx.search_seen.contains(&key) {
+                continue;
+            }
+            budget.charge_alloc(SEARCH_SLOT)?;
+            ctx.search_seen.insert(key);
+            // a relative word whose first name isn't in the cwd names no
+            // path: one `lstat`, no resolution (§8, linear in the line)
+            if !tilde
+                && !cand.starts_with(b"/")
+                && first != b"."
+                && first != b".."
+                && !first.is_empty()
+            {
+                budget.charge_alloc(cwd.len() + first.len() + 1)?;
+                let probe = join_bytes(cwd, first);
+                if matches!(
+                    ctx.resolver.lstat(&probe, &mut ctx.search_caps, budget),
+                    Err(ResolveError::NotFound)
+                ) {
+                    continue;
+                }
+            }
+            let t = if whole {
+                resolve_word_literal(
+                    word,
+                    cwd,
+                    &ctx.protected.home,
+                    origin.clone(),
+                    AccessMode::Read,
+                    ctx.resolver,
+                    &mut ctx.search_caps,
+                    budget,
+                )?
+            } else {
+                let mut rel: Vec<u8> = Vec::new();
+                budget.charge_alloc(cand.len() + 2)?;
+                if cand.starts_with(b"~") {
+                    rel.extend_from_slice(b"./");
+                }
+                rel.extend_from_slice(cand);
+                resolve_literal_impl(
+                    &rel,
+                    cwd,
+                    &ctx.protected.home,
+                    origin.clone(),
+                    AccessMode::Read,
+                    ctx.resolver,
+                    &mut ctx.search_caps,
+                    budget,
+                )?
+            };
+            push_charged(&mut targets, t, budget)?;
+        }
+    }
+    for t in &targets {
+        push_target_records(
+            t,
+            ctx.protected,
+            ctx.resolver,
+            &mut ctx.search_caps,
+            budget,
+            ctx.aliases,
+            found,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+/// D-P011's most option letters a value may follow in a short cluster, as
+/// `attached_values` reads them (M2S1-06 round 9, finding 1).
+const SEARCH_MAX_LETTERS: usize = 64;
+/// Linux's `PATH_MAX`: a longer pathname names nothing.
+const SEARCH_MAX_PATH: usize = 4096;
+/// `NAME_MAX`: a longer name names nothing.
+const SEARCH_MAX_NAME: usize = 255;
+/// D-P011's compute for the call, at most (an eighth of the call's, as the
+/// speculative pass's): it is carved out of what is left and charged back,
+/// so the check never exhausts the call (round 9, finding 1).
+const SEARCH_UNITS: u64 = limits::COMPUTE_BUDGET_UNITS / 8;
+const SEARCH_ALLOC: usize = limits::COMPUTE_BUDGET_ALLOC_BYTES / 8;
+/// A dedupe table's memory per kept key: the hash and its slot.
+const SEARCH_SLOT: usize = 32;
+
+/// Runs D-P011's check on one word. The check has one budget for the
+/// call, carved once out of the call's (at most an eighth of it, as the
+/// speculative pass's), and each word's share is at most an eighth of what
+/// the call has left at that word (round 11). Its records go to a list of
+/// its own, charged to that share, and join the call's at the end of P2
+/// (round 12), so the check spends nothing of the call's beyond its share
+/// and never exhausts the call. When it runs out of its budget or its caps,
+/// the word is Exhausted (the call asks, in every setting: the line controls
+/// the cost, D-P003) and no later search word is checked; a hit found before
+/// that still stands (§8; round 10).
+fn check_search_word(
+    word: &Word,
+    unit: UnitIndex,
+    argv_index: usize,
+    cwd: (&[u8], &[u8]),
+    ctx: &mut ExecCtx<'_>,
+) {
+    let part = PartId::Operand { unit, argv_index };
+    let origin = TargetOrigin::Operand { unit, argv_index };
+    let units_cap = ctx.search_left.0.min(ctx.budget.remaining_units() / 8);
+    let alloc_cap = ctx
+        .search_left
+        .1
+        .min(ctx.budget.remaining_alloc_bytes() / 8);
+    let mut sub = ComputeBudget::new(units_cap, alloc_cap);
+    let mut found: Vec<PartResult> = Vec::new();
+    let done = search_word_hits(word, &part, &origin, cwd, ctx, &mut sub, &mut found);
+    found.retain(|r| matches!(r.outcome, PartOutcome::HardDenyHit(_)));
+    for r in &mut found {
+        r.part = part.clone();
+        if let PartOutcome::HardDenyHit(hit) = &mut r.outcome {
+            hit.source = HitSource::SearchWord;
+            hit.part = part.clone();
+        }
+    }
+    // on the share: a hard-deny hit is kept even when it is spent
+    let recorded = extend_charged(&mut ctx.search_outcomes, found, &mut sub);
+    let (units_spent, alloc_spent) = (
+        units_cap - sub.remaining_units(),
+        alloc_cap - sub.remaining_alloc_bytes(),
+    );
+    ctx.search_left = (units_cap - units_spent, alloc_cap - alloc_spent);
+    // at most an eighth of what is left: these always fit
+    let charged = ctx
+        .budget
+        .charge(units_spent)
+        .and_then(|()| ctx.budget.charge_alloc(alloc_spent));
+    debug_assert!(charged.is_ok(), "D-P011's share fits the call's budget");
+    let reason = match (done, recorded) {
+        (Err(e), _) | (_, Err(e)) => e.reason,
+        _ if ctx.search_caps.padded() => crate::policy::model::ExhaustReason::FilesystemCaps,
+        _ => return,
+    };
+    ctx.search_words_out = true;
+    ctx.search_exhausted.get_or_insert((part, reason));
+}
+
 fn is_path_role(role: OperandRole) -> bool {
     matches!(
         role,
@@ -193,11 +430,11 @@ fn is_path_role(role: OperandRole) -> bool {
     )
 }
 
+/// A word that names a tree the unit reads. A flag's path value never does:
+/// `rg -f`/`grep -f` name a pattern file, and the tree is still the cwd
+/// (M2S1-06 round 4, finding 2).
 fn is_recursive_root_role(role: OperandRole) -> bool {
-    matches!(
-        role,
-        OperandRole::Path | OperandRole::FlagValue(ValueRole::Path)
-    )
+    matches!(role, OperandRole::Path)
 }
 
 fn is_absolute_or_tilde(word: &Word) -> bool {
@@ -296,6 +533,27 @@ struct ExecCtx<'a> {
     /// no writer there (round 6, finding 3). `subtree_writers` when no unit
     /// is a harmless `set`.
     cd_subtree_writers: &'a [Option<UnitIndex>],
+    /// The cwds D-P010's hard-deny-only check already looked at in this
+    /// call: each is checked once.
+    hits_checked_cwds: Vec<Vec<u8>>,
+    /// What D-P011's check already looked at in this call, each once: a
+    /// glob word by cwd, and a text by cwd and by whether it is read as a
+    /// `~` (M2S1-06 round 9, finding 2). Kept as hashes keyed for the call,
+    /// so a key's memory doesn't grow with the line (round 10, finding 3).
+    search_seen: std::collections::HashSet<u64>,
+    search_hasher: std::hash::RandomState,
+    /// What is left of D-P011's budget for the call (units, bytes).
+    search_left: (u64, usize),
+    /// D-P011's records (its hard-deny hits), charged to its own budget;
+    /// they join the call's at the end of P2 (round 12).
+    search_outcomes: Vec<PartResult>,
+    /// The first word D-P011's check ran out on, and why.
+    search_exhausted: Option<(PartId, crate::policy::model::ExhaustReason)>,
+    /// D-P011's filesystem caps, one set for the call (round 9, finding 1).
+    search_caps: FsCaps,
+    /// D-P011's check ran out of its budget or caps: the rest of the line's
+    /// search words are not checked, and the call asks.
+    search_words_out: bool,
     visited: &'a mut [bool],
     out: &'a mut ResolvedCallPaths,
     stopped_too_large: bool,
@@ -619,6 +877,26 @@ fn exec_unit_sequence(
             };
 
             if !is_path_role(role) {
+                // D-P011: a search's word the model reads as no path is
+                // still checked for hard denies
+                if eff.is_some_and(|e| e.search_words)
+                    && argv_index > 0
+                    && role != OperandRole::Command
+                {
+                    let cwd = match &cwd_state {
+                        CwdState::Known(c, w) => Some((c.as_slice(), w.as_slice())),
+                        CwdState::Unknown if is_absolute_or_tilde(word) => {
+                            Some((ctx.start_cwd, ctx.start_cwd))
+                        }
+                        // the unit is Unread already
+                        CwdState::Unknown => None,
+                    };
+                    if let Some(cwd) = cwd
+                        && !ctx.search_words_out
+                    {
+                        check_search_word(word, unit.index, argv_index, cwd, ctx);
+                    }
+                }
                 continue;
             }
 
@@ -1027,20 +1305,55 @@ fn exec_unit_sequence(
         }
 
         // Implicit cwd root for recursive readers with no explicit path operand
-        // (e.g. `rg pat`, `grep -r pat`, `find`).
+        // (e.g. `rg pat`, `grep -r pat`, `find`), or with a word Atrium
+        // couldn't place. A search that names a tree has its cwd checked for
+        // hard denies only, with no walk (D-P010): a cwd that is protected
+        // or holds a protected path (S8) is HardDeny, so a word wrongly
+        // taken for a tree never hides it, and nothing else counts.
+        let cwd_in_full = !saw_explicit_recursive_root || eff.is_some_and(|e| e.cwd_read_too);
+        let cwd_hits_only = !cwd_in_full && eff.is_some_and(|e| e.searches_cwd);
         if let Some(e) = eff
             && e.reads_recursively
-            && !saw_explicit_recursive_root
+            && (cwd_in_full || cwd_hits_only)
         {
             let implicit_part = PartId::Unit(unit.index);
-            if let Err(err) =
-                push_charged(&mut unit_target_parts, implicit_part.clone(), ctx.budget)
+            // D-P010's check makes the cwd no target of the unit
+            if !cwd_hits_only
+                && let Err(err) =
+                    push_charged(&mut unit_target_parts, implicit_part.clone(), ctx.budget)
             {
                 ctx.exhausted_err = Some((PartId::WholeCall, err));
                 return;
             }
             match &cwd_state {
+                // checked once per cwd in a call
+                CwdState::Known(cur, _)
+                    if cwd_hits_only && {
+                        let checked = &ctx.hits_checked_cwds;
+                        match ctx.budget.charge(checked.len() as u64 + 1) {
+                            Ok(()) => checked.iter().any(|c| c == cur),
+                            Err(err) => {
+                                ctx.exhausted_err = Some((implicit_part.clone(), err));
+                                return;
+                            }
+                        }
+                    } => {}
                 CwdState::Known(cur, cur_written) => {
+                    // D-P010's check spends caps of its own: a big cwd can't
+                    // pad the call or use up the caps of the trees named,
+                    // and its cap hits don't count
+                    let mut own_caps = ctx.caps.fresh();
+                    let caps: &mut FsCaps = if cwd_hits_only {
+                        if let Err(err) = ctx.budget.charge_alloc(cur.len()).and_then(|()| {
+                            push_charged(&mut ctx.hits_checked_cwds, cur.clone(), ctx.budget)
+                        }) {
+                            ctx.exhausted_err = Some((implicit_part, err));
+                            return;
+                        }
+                        &mut own_caps
+                    } else {
+                        &mut *ctx.caps
+                    };
                     if let Err(err) = ctx.budget.charge_alloc(cur_written.len()) {
                         ctx.exhausted_err = Some((implicit_part, err));
                         return;
@@ -1055,7 +1368,7 @@ fn exec_unit_sequence(
                         },
                         AccessMode::Read,
                         ctx.resolver,
-                        ctx.caps,
+                        caps,
                         ctx.budget,
                     ) {
                         Ok(t) => t,
@@ -1066,18 +1379,48 @@ fn exec_unit_sequence(
                     };
                     let mut target = target;
                     target.written = written_spelling;
-                    record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
-                    match check_tree_root_impl(
-                        &target,
-                        e.links,
-                        &e.filters,
-                        tree_reader_of(e),
-                        ctx.protected,
-                        ctx.resolver,
-                        ctx.caps,
-                        ctx.budget,
-                        ctx.aliases,
-                    ) {
+                    if !cwd_hits_only {
+                        record_multiply_linked(&target, &mut ctx.out.multiply_linked_file);
+                    }
+                    let checked = if cwd_hits_only {
+                        check_root_holds_protected(
+                            &target,
+                            e.links,
+                            &e.filters,
+                            ctx.protected,
+                            ctx.resolver,
+                            caps,
+                            ctx.budget,
+                            ctx.aliases,
+                        )
+                    } else {
+                        check_tree_root_impl(
+                            &target,
+                            e.links,
+                            &e.filters,
+                            tree_reader_of(e),
+                            ctx.protected,
+                            ctx.resolver,
+                            caps,
+                            ctx.budget,
+                            ctx.aliases,
+                        )
+                    };
+                    match checked {
+                        Ok(rec) if cwd_hits_only => {
+                            let mut hits = rec.outcomes;
+                            hits.retain(|r| {
+                                matches!(
+                                    r.outcome,
+                                    PartOutcome::HardDenyHit(_) | PartOutcome::Exhausted(_)
+                                )
+                            });
+                            let _ = extend_charged(&mut ctx.out.outcomes, hits, ctx.budget);
+                            if ctx.budget.is_exhausted() {
+                                ensure_exhausted_recorded(ctx.out, implicit_part, ctx.budget);
+                                return;
+                            }
+                        }
                         Ok(rec) => {
                             ctx.out.multiply_linked_file |= rec.multiply_linked_file;
                             // On exhaustion the hits are kept and the branch below records it.
@@ -1099,6 +1442,9 @@ fn exec_unit_sequence(
                         }
                     }
                 }
+                // an unknown cwd: the unit is Unread already, and the last
+                // known one would be walked (D-206), so no check of it here
+                CwdState::Unknown if cwd_hits_only => {}
                 CwdState::Unknown => {
                     // D-206: a hard-deny hit under the last known cwd
                     if let Some((lc, lw)) = &last_known
@@ -1710,6 +2056,11 @@ pub(crate) fn resolve_command_targets_impl(
     let top_level: Vec<usize> = children_by_parent.get(&None).cloned().unwrap_or_default();
 
     let mut aliases = RootAliases::default();
+    let search_caps = caps.fresh();
+    let search_left = (
+        SEARCH_UNITS.min(budget.remaining_units() / 8),
+        SEARCH_ALLOC.min(budget.remaining_alloc_bytes() / 8),
+    );
     let mut ctx = ExecCtx {
         units,
         effects,
@@ -1727,6 +2078,14 @@ pub(crate) fn resolve_command_targets_impl(
         pipeline_writers: &pipeline_writers,
         subtree_writers: &subtree_writers,
         cd_subtree_writers: cd_subtree_writers.as_deref().unwrap_or(&subtree_writers),
+        hits_checked_cwds: Vec::new(),
+        search_seen: std::collections::HashSet::new(),
+        search_hasher: std::hash::RandomState::new(),
+        search_left,
+        search_outcomes: Vec::new(),
+        search_exhausted: None,
+        search_caps,
+        search_words_out: false,
         visited: &mut visited,
         out: &mut out,
         stopped_too_large: false,
@@ -1764,6 +2123,18 @@ pub(crate) fn resolve_command_targets_impl(
     }
 
     let exhausted_err = ctx.exhausted_err.take();
+    let search_outcomes = std::mem::take(&mut ctx.search_outcomes);
+    let search_exhausted = ctx.search_exhausted.take();
+    // D-P011's records, already charged to its share (round 12)
+    out.outcomes
+        .reserve_exact(search_outcomes.len() + usize::from(search_exhausted.is_some()));
+    out.outcomes.extend(search_outcomes);
+    if let Some((part, reason)) = search_exhausted {
+        out.outcomes.push(PartResult {
+            part,
+            outcome: PartOutcome::Exhausted(reason),
+        });
+    }
     if let Some((part, err)) = exhausted_err {
         return finish_call_exhausted(out, part, err);
     }

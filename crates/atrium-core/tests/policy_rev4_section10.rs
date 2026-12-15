@@ -176,8 +176,8 @@ fn assert_hard_deny_everywhere(
 
 /// Checks a call across all four §10 columns when the line is Unread: D-223
 /// (rev 4 §2, "An Unread line always asks") makes the matrix `Ask(Unread)`
-/// (not rememberable) in every column, an Any rule and FullAccess included
-/// (`Ask(Unread) / Ask(Unread) / Allow / Allow` before).
+/// (not rememberable) in every column, an Any rule included, except
+/// FullAccess, where it runs (D-P003): `Ask(Unread)` x 3 / `Allow`.
 fn assert_unread_matrix(t: &Tmp, check: &ToolCheck, prefix_rule: Rule, ctx: &str) {
     assert_ask_unread(
         check_gate(t, Preset::Home, vec![], check),
@@ -191,7 +191,7 @@ fn assert_unread_matrix(t: &Tmp, check: &ToolCheck, prefix_rule: Rule, ctx: &str
         check_gate(t, Preset::Home, vec![allow_any(check.kind, "any")], check),
         &format!("{ctx} [Any]"),
     );
-    assert_ask_unread(
+    assert_allow(
         check_gate(t, Preset::FullAccess, vec![], check),
         &format!("{ctx} [FullAccess]"),
     );
@@ -283,7 +283,7 @@ fn section10_row05_max_wrap_reached_unread_and_best_effort() {
 
     // 13 `command` wrappers around `sudo id` (§10 row 5 exact example):
     // In every setting: never Allow (Ask(Unread) or best-effort HardDeny;
-    // D-223: under Any & FullAccess too, Allow* before).
+    // D-223: under Any too, Allow* before; under FullAccess the best-effort hit denies).
     let sudo_wrapped = format!("{}sudo id", "command ".repeat(13));
     let c_sudo = cmd_check(&sudo_wrapped);
     for (label, preset, rules) in [
@@ -326,7 +326,9 @@ fn section10_row05_max_wrap_reached_unread_and_best_effort() {
                 assert!(!ticket.rememberable);
             }
             GateDecision::Allow => {
-                panic!("row 5 [{label}]: D-223, must never Allow `command` x13 `sudo id`");
+                panic!(
+                    "row 5 [{label}]: the best-effort hit must never Allow `command` x13 `sudo id`"
+                );
             }
         }
     }
@@ -469,8 +471,8 @@ fn section10_row14_python_pinned_program_covered_by_exact_rule() {
         ),
         "row 14 [ExactRule]",
     );
-    // D-223 (rev 4 §2, "An Unread line always asks"): an Any rule and
-    // FullAccess don't name the program, so the line asks (Allow before).
+    // D-223 (rev 4 §2, "An Unread line always asks"): an Any rule doesn't
+    // name the program, so the line asks; FullAccess runs it (D-P003).
     assert_ask_unread(
         check_gate(
             &t,
@@ -480,7 +482,7 @@ fn section10_row14_python_pinned_program_covered_by_exact_rule() {
         ),
         "row 14 [Any]",
     );
-    assert_ask_unread(
+    assert_allow(
         check_gate(&t, Preset::FullAccess, vec![], &c),
         "row 14 [FullAccess]",
     );
@@ -659,8 +661,8 @@ fn section10_row21_pipeline_with_possible_writer_unread() {
         check_gate(&t, Preset::Home, covering_both, &c),
         "row 21 [RulesCoveringBoth]",
     );
-    // D-223 (rev 4 §2, "An Unread line always asks"): Ask under Any and
-    // FullAccess too (Allow before)
+    // D-223 (rev 4 §2, "An Unread line always asks"): Ask under Any too;
+    // FullAccess runs it (D-P003)
     assert_ask_unread(
         check_gate(
             &t,
@@ -670,7 +672,7 @@ fn section10_row21_pipeline_with_possible_writer_unread() {
         ),
         "row 21 [Any]",
     );
-    assert_ask_unread(
+    assert_allow(
         check_gate(&t, Preset::FullAccess, vec![], &c),
         "row 21 [FullAccess]",
     );
@@ -960,15 +962,44 @@ fn round4_brace_sequences_at_the_integer_limits() {
 }
 
 /// Review 3, finding 2: §11 item 9, pattern operands of a known tool are
-/// not paths, so `grep .npmrc README.md` is Allow everywhere even with
-/// `~/.npmrc` present.
+/// not paths. Under D-P011 a search's pattern is still checked for hard
+/// denies where it runs: `grep .npmrc README.md` run in home, where
+/// `~/.npmrc` is, is a hard deny in every setting but FullAccess, which
+/// runs it; run in a folder with no `.npmrc` it is Allow everywhere.
 #[test]
 fn round4_pattern_operands_are_not_paths() {
     let t = Tmp::new();
     t.write(".npmrc", "//registry.npmjs.org/:_authToken=secret\n");
     t.write("README.md", "r\n");
+    t.write("proj/README.md", "r\n");
     let c = cmd_check("grep .npmrc README.md");
-    assert_allow_everywhere(&t, &c, allow_prefix(&["grep"], "p"), "grep pattern");
+    for rules in [
+        vec![],
+        vec![allow_prefix(&["grep"], "p")],
+        vec![allow_any(c.kind, "any")],
+    ] {
+        assert_hard_deny(
+            check_gate(&t, Preset::Home, rules, &c),
+            "credential-read",
+            "grep pattern in home",
+        );
+    }
+    assert_allow(
+        check_gate(&t, Preset::FullAccess, vec![], &c),
+        "grep pattern in home [FullAccess]",
+    );
+    let proj = t.home.join("proj");
+    for (preset, rules) in [
+        (Preset::Home, vec![]),
+        (Preset::Home, vec![allow_prefix(&["grep"], "p")]),
+        (Preset::Home, vec![allow_any(c.kind, "any")]),
+        (Preset::FullAccess, vec![]),
+    ] {
+        assert_allow(
+            check_in(&t, &proj, preset, rules, &c),
+            "grep pattern in proj",
+        );
+    }
 }
 
 /// Review 3, finding 3: §3 provenance, quoted glob characters are literal.

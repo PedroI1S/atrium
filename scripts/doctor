@@ -88,7 +88,7 @@ echo "agy worker policy (D-002, D-006)"
 tested="1.5.30"
 version="$(agy --version 2>/dev/null || true)"
 if [[ "$version" != "$tested" ]]; then
-  echo "  ! agy $version differs from the tested $tested: re-run the hook check in docs/agents/HANDOFF.md before dispatching agy workers"
+  echo "  ! agy $version differs from the tested $tested: re-run the hook check in docs/agents/WORKFLOW.md before dispatching agy workers"
 fi
 probe() { # <command line> <expected decision>
   printf '{"toolCall":{"name":"run_command","args":{"CommandLine":"%s"}},"workspacePaths":["/tmp"]}' "$1" |

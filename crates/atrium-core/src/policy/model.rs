@@ -632,6 +632,10 @@ pub(crate) enum PartId {
 pub(crate) enum HitSource {
     Model,
     BestEffort,
+    /// D-P011: a search's word that the model reads as no path (a flag, a
+    /// flag's value, the pattern) names a protected path. It blocks in every
+    /// setting but FullAccess.
+    SearchWord,
 }
 
 /// What a [`Hit`] matched (contract §1, §2, §5, §6).
@@ -668,6 +672,10 @@ pub(crate) enum ExhaustReason {
     ComputeBudget,
     /// Per-check heap allocation budget ran out (§8).
     AllocationBudget,
+    /// The call's own words spent a filesystem cap (§2, §8): the paths it
+    /// names, globs left short by the ones before them, or recursive roots
+    /// repeated until S8's caps ran out.
+    FilesystemCaps,
     /// Call subject is `ToolSubject::Unknown` (§1, §11).
     UnknownSubject,
 }
@@ -766,6 +774,12 @@ pub(crate) enum UnreadReason {
     /// model (`ag -z`/`--search-zip`, `ack -x`, `printf -v`,
     /// `grep -d`/`--directories`) (contract §3, §5, §6).
     UnsupportedFlagEffect { tool: String, flag: String },
+    /// A whole-tree reader (`tar`, `zip -r`, `cp -r`, `rsync`, `diff -r`,
+    /// `git diff --no-index`, `git grep`) of home, an ancestor of home or
+    /// `~/.config`, which S8 exempts for searches only. It is read in full and
+    /// reaches credentials Atrium knows of, so it asks under FullAccess too
+    /// (D-P007), unlike every other Unread part.
+    WholeTreeOfHome { tool: String },
     /// A tool or subcommand explicitly left outside the model in §6's table
     /// (`OUTSIDE_MODEL` or unsupported subcommand) (contract §6).
     OutsideToolModel { tool: String },
@@ -1009,6 +1023,18 @@ pub(crate) struct ToolEffects {
     pub(crate) derived_destinations: DerivedDestinations,
     /// Whether the unit reads directory trees recursively.
     pub(crate) reads_recursively: bool,
+    /// A recursive reader whose words Atrium couldn't all place (an unknown
+    /// option, a flag after an operand) may still read the cwd, whatever it
+    /// named: the cwd is checked as well (M2S1-06 round 6, finding 2).
+    pub(crate) cwd_read_too: bool,
+    /// A search that reads the cwd when it names no tree (`rg`, `grep -r`,
+    /// `git grep`). When it names one, the cwd is still checked for hard
+    /// denies, so a word wrongly taken for a tree never hides a protected
+    /// cwd (M2S1-06, Pedro's decision D-P010).
+    pub(crate) searches_cwd: bool,
+    /// A search (`rg`, the `grep` family, `git grep`): each word the model
+    /// reads as no path is still checked for hard denies (D-P011).
+    pub(crate) search_words: bool,
     /// Symlink-following behaviour at root and below root.
     pub(crate) links: LinkPolicy,
     /// Whether and how the unit runs code.
@@ -1379,6 +1405,8 @@ pub(crate) enum RuleValidationError {
 pub(crate) struct RuleEvalContext<'a> {
     pub(crate) check: &'a ToolCheck,
     pub(crate) thread_id: &'a atrium_protocol::thread::ThreadId,
+    /// The thread's workspace; `None` for a Home thread.
+    pub(crate) workspace_id: Option<&'a atrium_protocol::workspace::WorkspaceId>,
     pub(crate) preset: Preset,
     pub(crate) units: &'a [CommandUnit],
     pub(crate) effects: &'a [ToolEffects],
@@ -1581,17 +1609,56 @@ impl From<CapReached> for UnreadReason {
     }
 }
 
-/// Separate per-check filesystem operation caps (contract §2, §8).
+/// What a check's filesystem work is for. Each kind has its own caps, so a
+/// large tree or folder never uses up what a path named elsewhere in the call
+/// needs (contract §2, §8; M2S1-06 round 3, finding 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FsWork {
+    /// The paths the call names: operands, redirects, `key=value` values,
+    /// `Paths` items, links followed, and the checks of each target.
+    Words,
+    /// Expanding a glob word.
+    Globs,
+    /// Walking the tree below a recursive root.
+    Walks,
+    /// Finding the protected roots on disk (`~/.ssh`'s members, the prefix
+    /// folders), once per call: their size is not the line's.
+    Aliases,
+    /// Checking a recursive root for a protected path inside it (S8). One
+    /// big folder is not the line's; roots repeated to spend the caps are.
+    Protected,
+}
+
+/// What is left of each filesystem operation's cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FsLeft {
+    entries_read: usize,
+    dir_opens: usize,
+    stats: usize,
+    link_reads: usize,
+    canonicalizations: usize,
+}
+
+/// Separate per-check filesystem operation caps (contract §2, §8), one set
+/// for each [`FsWork`].
 ///
 /// Each operation is charged before it runs; reaching a cap returns
-/// [`CapReached`].
+/// [`CapReached`], which leaves the part Unread. [`FsCaps::padded`] tells
+/// when the call's own words did it, which is Exhausted besides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FsCaps {
-    entries_read_remaining: usize,
-    dir_opens_remaining: usize,
-    stats_remaining: usize,
-    link_reads_remaining: usize,
-    canonicalizations_remaining: usize,
+    limits: FsLeft,
+    words: FsLeft,
+    globs: FsLeft,
+    walks: FsLeft,
+    aliases: FsLeft,
+    protected: FsLeft,
+    work: FsWork,
+    /// A refusal now comes from what is on disk alone: a walk, finding the
+    /// protected roots, or a glob or a root's S8 check that began with every
+    /// cap of its set whole.
+    by_size: bool,
+    padded: bool,
 }
 
 impl FsCaps {
@@ -1602,13 +1669,38 @@ impl FsCaps {
         link_reads: usize,
         canonicalizations: usize,
     ) -> Self {
+        let limits = FsLeft {
+            entries_read,
+            dir_opens,
+            stats,
+            link_reads,
+            canonicalizations,
+        };
         Self {
-            entries_read_remaining: entries_read,
-            dir_opens_remaining: dir_opens,
-            stats_remaining: stats,
-            link_reads_remaining: link_reads,
-            canonicalizations_remaining: canonicalizations,
+            limits,
+            words: limits,
+            globs: limits,
+            walks: limits,
+            aliases: limits,
+            protected: limits,
+            work: FsWork::Words,
+            by_size: false,
+            padded: false,
         }
+    }
+
+    /// A new set with the same limits, for a check whose cap hits never
+    /// count (D-P010's cwd check): it spends none of this call's caps and
+    /// never makes the call padded.
+    pub(crate) const fn fresh(&self) -> Self {
+        let l = self.limits;
+        Self::new(
+            l.entries_read,
+            l.dir_opens,
+            l.stats,
+            l.link_reads,
+            l.canonicalizations,
+        )
     }
 
     pub(crate) const fn with_default_limits() -> Self {
@@ -1621,77 +1713,111 @@ impl FsCaps {
         )
     }
 
-    pub(crate) fn charge_entries_read(&mut self, count: usize) -> Result<(), CapReached> {
-        match self.entries_read_remaining.checked_sub(count) {
+    /// Runs `f` with its filesystem work charged to `work`'s caps. Work
+    /// started inside a walk stays the walk's.
+    pub(crate) fn during<R>(&mut self, work: FsWork, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.enter(work, None, f)
+    }
+
+    /// Whether S8's caps are still whole: a refusal in the next root's check
+    /// is then that root's size alone.
+    pub(crate) fn protected_whole(&self) -> bool {
+        self.protected == self.limits
+    }
+
+    /// [`Self::during`] for S8's check of one root under one of its
+    /// spellings. Every spelling of the root shares `whole`, read before the
+    /// first (M2S1-06 round 5, finding 2).
+    pub(crate) fn during_root<R>(&mut self, whole: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.enter(FsWork::Protected, Some(whole), f)
+    }
+
+    fn enter<R>(&mut self, work: FsWork, whole: Option<bool>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = (self.work, self.by_size);
+        if self.work != FsWork::Walks {
+            self.work = work;
+            self.by_size = match work {
+                FsWork::Words => false,
+                FsWork::Globs => self.globs == self.limits,
+                FsWork::Walks | FsWork::Aliases => true,
+                FsWork::Protected => whole.unwrap_or_else(|| self.protected_whole()),
+            };
+        }
+        let done = f(self);
+        (self.work, self.by_size) = outer;
+        done
+    }
+
+    /// Whether a cap refused work that only the call's own words make large:
+    /// the paths it names, a glob left short by the globs before it, or a
+    /// root's S8 check left short by the roots before it. The call is
+    /// Exhausted (§2: padding a line must not buy an Allow).
+    pub(crate) const fn padded(&self) -> bool {
+        self.padded
+    }
+
+    /// Takes over what `other`, spent on the same call, found of its words.
+    pub(crate) const fn add_padding_of(&mut self, other: &Self) {
+        self.padded |= other.padded;
+    }
+
+    /// What is left for the paths the call names, as a whole set of caps.
+    #[cfg(test)]
+    pub(crate) const fn words_left(&self) -> Self {
+        let l = self.words;
+        Self::new(
+            l.entries_read,
+            l.dir_opens,
+            l.stats,
+            l.link_reads,
+            l.canonicalizations,
+        )
+    }
+
+    fn charge(
+        &mut self,
+        cap: FsCap,
+        count: usize,
+        left: impl FnOnce(&mut FsLeft) -> &mut usize,
+    ) -> Result<(), CapReached> {
+        let left = left(match self.work {
+            FsWork::Words => &mut self.words,
+            FsWork::Globs => &mut self.globs,
+            FsWork::Walks => &mut self.walks,
+            FsWork::Aliases => &mut self.aliases,
+            FsWork::Protected => &mut self.protected,
+        });
+        match left.checked_sub(count) {
             Some(rem) => {
-                self.entries_read_remaining = rem;
+                *left = rem;
                 Ok(())
             }
             None => {
-                self.entries_read_remaining = 0;
-                Err(CapReached {
-                    cap: FsCap::EntriesRead,
-                })
+                *left = 0;
+                self.padded |= !self.by_size;
+                Err(CapReached { cap })
             }
         }
+    }
+
+    pub(crate) fn charge_entries_read(&mut self, count: usize) -> Result<(), CapReached> {
+        self.charge(FsCap::EntriesRead, count, |l| &mut l.entries_read)
     }
 
     pub(crate) fn charge_dir_open(&mut self) -> Result<(), CapReached> {
-        match self.dir_opens_remaining.checked_sub(1) {
-            Some(rem) => {
-                self.dir_opens_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.dir_opens_remaining = 0;
-                Err(CapReached {
-                    cap: FsCap::DirOpens,
-                })
-            }
-        }
+        self.charge(FsCap::DirOpens, 1, |l| &mut l.dir_opens)
     }
 
     pub(crate) fn charge_stat(&mut self) -> Result<(), CapReached> {
-        match self.stats_remaining.checked_sub(1) {
-            Some(rem) => {
-                self.stats_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.stats_remaining = 0;
-                Err(CapReached { cap: FsCap::Stats })
-            }
-        }
+        self.charge(FsCap::Stats, 1, |l| &mut l.stats)
     }
 
     pub(crate) fn charge_link_read(&mut self) -> Result<(), CapReached> {
-        match self.link_reads_remaining.checked_sub(1) {
-            Some(rem) => {
-                self.link_reads_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.link_reads_remaining = 0;
-                Err(CapReached {
-                    cap: FsCap::LinkReads,
-                })
-            }
-        }
+        self.charge(FsCap::LinkReads, 1, |l| &mut l.link_reads)
     }
 
     pub(crate) fn charge_canonicalize(&mut self) -> Result<(), CapReached> {
-        match self.canonicalizations_remaining.checked_sub(1) {
-            Some(rem) => {
-                self.canonicalizations_remaining = rem;
-                Ok(())
-            }
-            None => {
-                self.canonicalizations_remaining = 0;
-                Err(CapReached {
-                    cap: FsCap::Canonicalizations,
-                })
-            }
-        }
+        self.charge(FsCap::Canonicalizations, 1, |l| &mut l.canonicalizations)
     }
 }
 

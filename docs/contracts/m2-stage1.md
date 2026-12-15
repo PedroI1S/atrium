@@ -10,7 +10,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 
   Behaviour inside one task's paths is no longer described in prose. It is a numbered acceptance requirement in that task (§8). Conveniences that the move-in doesn't need were cut further.
 - Appendix A maps the round 6 finding to its resolution (earlier maps: drafts 3–6, `b114e02`, `4479cb2`, `3e8bc23`, `1d267d2`).
-- **Freeze conditions (§8), met:** Astra approved draft 8 and the contract code. The items marked **[D-013]** (S1, S2, S16) were adopted by rodrigo (D-245); Pedro has not confirmed them yet. S16's macOS demonstration gates M2S1-18, not the freeze. After the freeze, changes go through `change-requests.md`.
+- **Freeze conditions (§8), met:** Astra approved draft 8 and the contract code. The items marked **[D-013]** (S1, S2, S16) were adopted by rodrigo (D-245) and confirmed by Pedro (D-P002). S16's macOS demonstration gates M2S1-18, not the freeze. After the freeze, changes go through `change-requests.md`.
 
 **Builds on:** D-011, D-012/D-044, D-045, D-046, D-120, D-123/D-211, D-195, D-200/D-202, D-218 to D-220, rev 4 (`m1-policy-rev4.md`) and M1's process supervision (`atrium_host::supervise`, `m1.md` §10). **(proposal)** marks a choice PLAN doesn't make.
 
@@ -65,7 +65,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 | `crates/atrium-checks/**` (bodies, tests; not the fixtures) | M2S1-03 |
 | `crates/atrium-host/src/pty.rs` bodies, `supervise.rs` new items' bodies (except `CancelToken`, `wait_exited`, `request_stop`, `wait_group_exited` and `spawn_recorded`: contract code, CR-29 and CR-33), `crates/atrium-host/tests/m2s1_{pty,supervise}.rs` | M2S1-04 |
 | `crates/atrium-core/src/store/**` (including the migration's registration), `tests/m2s1_store*.rs` | M2S1-05 |
-| `crates/atrium-core/src/policy/**` (except `SessionGateConfig` fields), `tests/m2s1_policy*.rs` | M2S1-06 |
+| `crates/atrium-core/src/policy/**` (except `SessionGateConfig` fields), `tests/m2s1_policy*.rs`; `ApprovalLedger::resolve`'s signature in `crates/atrium-core/src/lib.rs` and its call sites; in `crates/atrium-daemon/src/commands.rs`, the `ResolveApproval` arm's remember scope and `create_rule`'s scope check, with their tests; in any crate, the tests and comments that D-P003 and D-P005 change; the hard-deny scope note in `app/src/ui/Security.tsx` and its test | M2S1-06 |
 | `crates/atrium-core/src/attention/**`, `tests/m2s1_attention.rs` | M2S1-08 |
 | `crates/atrium-daemon/src/{workspaces,worktrees,git_ops,checks,blocks}.rs`, `sessions.rs`, their arms' and recovery bodies, `hub.rs` posting, `tests/m2s1_{workspaces,worktrees,git,checks,sessions,recovery}.rs` | M2S1-07a |
 | `crates/atrium-daemon/src/{streams,terminals}.rs`, `codec.rs`, `conn.rs`, `server.rs` (handshake), their arms' and recovery bodies, `tests/m2s1_{streams,terminals}.rs` | M2S1-07b |
@@ -223,7 +223,7 @@ pub enum StreamEnd { Detached, TerminalExited, OutputEnded, Lagged, Error { mess
   - `InboxReason` order: `StorageFull, Approval, Question, Failed, CleanupUnverified, ChecksFailed, Reply`;
   - `ThreadSummary.checks_failed: Option<CheckRunId>` (S12). The existing `attention_detail` carries "Checks failed: <names>".
   - `ThreadState` and `Signal` don't change.
-- **`policy.rs`:** `RuleScope::Workspace { workspace_id }` and `RememberScope::Workspace`. Precedence: thread, then workspace or Home, then global. Home threads are offered Home, workspace threads Workspace; any other pairing is `Invalid`. Until M2S1-06, a Workspace rule never matches, and the daemon refuses to create one or to remember with `RememberScope::Workspace` (fail closed).
+- **`policy.rs`:** `RuleScope::Workspace { workspace_id }` and `RememberScope::Workspace`. Precedence: thread, then workspace or Home, then global. Home threads are offered Home, workspace threads Workspace; any other pairing is `Invalid`. The daemon checks the pairing and turns the `RememberScope` into a `RuleScope` from the thread's `Location`; `ApprovalLedger::resolve` takes `remember: Option<RuleScope>`, because the ledger doesn't know a thread's workspace. Until M2S1-06, a Workspace rule never matches, and the daemon refuses to create one or to remember with `RememberScope::Workspace` (fail closed).
 - **`agent.rs`** (CR-27): `AgentEvent::MessageCompleted` gains `#[serde(default, skip_serializing_if = "Option::is_none")] elapsed_ms: Option<u64>`.
   - It is set only for `MessageKind::Reasoning`, as the block's end minus its start.
   - **Clock:** both are observation times, taken once when the adapter reads the provider's record, monotonic within an incarnation, and handed to the normalizer with the record. A normalizer never reads a clock. Replaying a recording uses the recorded times, so it always gives the same events.
@@ -512,7 +512,7 @@ Every promise here is frozen. Each **Test** line is part of the owning task's De
 **S1. Presets for workspace threads [D-013].** rev 4 §1's decision procedure stays **exactly** as written, including the per-part authorization in step 6:
 - a covering Allow rule authorizes a Store hit;
 - a rule that names the program authorizes Unread (program);
-- an unscoped Any rule gives Allow\* for Unread;
+- an unscoped Any rule covers no Unread part, so the call asks (D-223, D-225);
 - the D-218/D-219 directory-change floor applies;
 - the D-220 exceptions stay as recorded and are not resolved here.
 
@@ -524,11 +524,14 @@ This table only replaces "the preset" for a part that **no rule covers**:
 | Clear file-tool write, delete or move, every path contained, none git metadata | Ask | Allow | Allow | Allow |
 | any other Clear part | Ask | Ask | Allow | Allow |
 | Store hit | Ask | Ask | Ask | Allow |
-| Unread | Ask | Ask | Ask | Allow\* (rev 4) |
+| Unread | Ask | Ask | Ask | Allow\* (rev 4 §2, D-P003), except a whole-tree read of home: Ask (D-P007) |
 
 Definitions:
-- **Contained:** the gate's resolved path (`m1.md` §9) is the thread's folder or inside it. The folder is the worktree's path; for a `Main` worktree it is the root. A move must have both its source and its destination contained.
-- **Git metadata:** the resolved path is inside the worktree's gitdir or the common dir, or any of its components is named `.git`.
+- **Contained:** the gate's resolved path (`m1.md` §9) is the thread's folder or inside it. The folder is the worktree's path; for a `Main` worktree it is the root. A move must have both its source and its destination contained; a move that names only one path isn't contained. Two limits:
+  - The **entry the path names** (its folder resolved, plus its last name) must be contained too, because deleting or moving a link acts on the link, not on what it points to.
+  - The folder itself isn't a contained target, nor is a folder that holds the gitdir or the common dir.
+- **Git metadata:** the resolved path, or the entry, is inside the worktree's gitdir or the common dir, or any of its components is named `.git` (compared as rev 4 §5 compares protected names, so `.GIT` counts).
+- **Recursive reads:** a recursive search, by a file tool or by a command on Home's read-only list, is in the table's first row only if none of its roots is the home folder, holds the home folder, or holds one of Atrium's paths or a credential store, whether it exists or not. Otherwise it is "any other Clear part", unless rev 4 already says more: a root that holds a store that asks is a Store hit (so a search of the home folder asks in Trusted too), and one that holds Atrium's data is a hard deny. Home's other root rule (a root is named, and strictly inside home) doesn't apply: a root may be the thread's working directory, or outside home.
 
 Presets that can't be chosen:
 - Workspace threads refuse `Preset::Home`.
@@ -536,7 +539,7 @@ Presets that can't be chosen:
 
 `SessionGateConfig` and `PolicyInput` gain `folder`, `git_dirs` and `workspace_id` (owned in the config: `Option<PathBuf>`, `Vec<PathBuf>`, `Option<WorkspaceId>`; borrowed in the input: `Option<&'a Path>`, `&'a [PathBuf]`, `Option<&'a WorkspaceId>`; `None`/empty for Home threads).
 
-**Test:** the table as rows × presets × {contained, outside, symlinked out, move across, `.git`, nested `.git`}, each with and without a covering rule. rev 4's and D-218's suites pass unchanged.
+**Test:** the table as rows × presets × {contained, outside, symlinked out, move across, `.git`, nested `.git`}, each with and without a covering rule. rev 4's and D-218's suites pass unchanged, except the FullAccess rows that D-P003 moves from Ask to Allow.
 
 **S2. Checks run only trusted, frozen config [D-013].**
 - **Where commands come from:** only the root's main-checkout `atrium.toml`, never a linked worktree's copy.
@@ -936,13 +939,13 @@ Development runs keep the default paths; the stable socket, lock, identity, data
    - workers' worktrees appear as discovered worktrees, with `dev` as their base (S18);
    - the task's Definition of Done runs from Checks;
    - Changes reviews it;
-   - it merges into `dev` and `dev` is pushed;
+   - it reaches `dev` through a pull request (`docs/agents/WORKFLOW.md`);
    - inbox and `⌘J` are used throughout.
 
    Record it in `docs/demos/M2S1-move-in.md`, and friction in `docs/agents/move-in-friction.md`.
 5. After sign-off, `main` moves and the stable install is redone from `main`.
 
-Claude Code on its own, `scripts/handoff`, `scripts/agent-run` and the `agy` hook stay unchanged.
+Claude Code on its own, `scripts/agent-run` and the `agy` hook stay unchanged.
 
 ## 7. Open questions (for the driver)
 
@@ -950,7 +953,7 @@ Claude Code on its own, `scripts/handoff`, `scripts/agent-run` and the `agy` hoo
 2. **S2, trust and opt-in automatic checks [D-013, Pedro].** Recommendation: adopt.
 3. **S16, daemon identity [D-013, Pedro].** Recommendation: keep it in stage 1, as Astra asked, pinned to the connection as M1's peer check is. Replacement uses no pid signal on macOS, so no residual signal race is left to accept. The alternative is to defer it to M8, which would need an explicit security exception: until then a stray process on the socket could fabricate UI state and previews.
 
-**All three were adopted by rodrigo on 2026-12-13 (D-245).** Pedro has not confirmed them yet.
+**All three were adopted by rodrigo on 2026-12-13 (D-245) and confirmed by Pedro on 2026-12-14 (D-P002).**
 
 Settled in the text (proposals):
 - one root per thread;
@@ -1047,7 +1050,9 @@ That makes **20 tasks**.
 
 **M2S1-06** must:
 1. implement S1 and its Test;
-2. leave rev 4's and D-218's suites unchanged and passing.
+2. leave rev 4's and D-218's suites unchanged and passing, except the FullAccess rows that D-P003 moves from Ask to Allow, each citing it;
+3. implement §3.4's workspace rules: precedence, the pairing check, remembering an approval for the workspace, and creating a Workspace rule only for a workspace that exists;
+4. update the Security page's note to rev 4 §9's text.
 
 **M2S1-07a** must:
 1. validate roots:
@@ -1135,7 +1140,7 @@ It doesn't wait for 10 or 15: the stage gate checks that the Security page and `
 1. **Before dispatch:**
    - Astra approves this contract;
    - rodrigo approves;
-   - S1, S2 and S16 are decided (rodrigo, D-245; Pedro's confirmation is open);
+   - S1, S2 and S16 are decided (rodrigo, D-245; Pedro, D-P002);
    - **S16's macOS mechanism is demonstrated on macOS (Pedro) before M2S1-18 starts:** a spike runs steps 1–6 against a sibling daemon, a replaced binary and a pid-reuse case. If a step isn't available as written, S16 is amended (with Astra's review) before M2S1-18 starts;
    - Astra reviews the generated contract code (`lib.rs` files, the schema, the protocol, `peer.rs`/`supervise.rs` declarations, the §3.7 fixtures) before the freeze is declared.
 2. **Each task:** the D-120 task gate.

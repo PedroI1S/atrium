@@ -319,8 +319,9 @@ fn ordinary_nested_cds() {
 #[test]
 fn ordinary_pipes_variables_and_heredocs() {
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // part asks in every setting but FullAccess, which runs it (D-P003;
+    // `["Ask", "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("curl -s https://example.com/notes.txt | $PAGER", d223),
         ("echo \"sudo apt install foo\" | $CLIP", d223),
@@ -350,9 +351,10 @@ fn ordinary_pipes_variables_and_heredocs() {
 /// Everyday Home lines: reads, searches, builds, git, plain deletes.
 #[test]
 fn ordinary_everyday_home_lines() {
-    // D-223: a line with an Unread part asks in every setting (`["Ask",
-    // "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // D-223: a line with an Unread part asks in every setting but
+    // FullAccess, which runs it (D-P003; `["Ask", "Ask", "Allow", "Allow"]`
+    // before)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("ls", ["Allow", "Allow", "Allow", "Allow"]),
         ("ls -la", ["Allow", "Allow", "Allow", "Allow"]),
@@ -414,9 +416,10 @@ fn ordinary_everyday_home_lines() {
 /// so the expected verdicts are the branch's, not `dev`'s.
 #[test]
 fn ordinary_heredoc_text_with_a_substitution_is_not_a_false_hard_deny() {
-    // D-223: a line with an Unread part asks in every setting (`["Ask",
-    // "Ask", "Allow", "Allow"]` before); still no hard deny
-    let d223 = ["Ask"; 4];
+    // D-223: a line with an Unread part asks in every setting but
+    // FullAccess, which runs it (D-P003; `["Ask", "Ask", "Allow", "Allow"]`
+    // before); still no hard deny
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         (
             "cat > notes-$(date).md <<EOF\nBuilt $(date)\nsudo make install\nEOF",
@@ -525,7 +528,8 @@ fn round_4_majors_derived_units_keep_their_own_chain() {
 fn round_5_major_the_last_command_of_a_chain_and_named_pipe_programs() {
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
     // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let ask = ["Ask"; 4];
+    // but FullAccess (D-P003)
+    let ask = ["Ask", "Ask", "Ask", "Allow"];
     // D-218 (rev 4 §2, "A directory change always asks"): a line that
     // changes directory asks in every setting (`["Ask", "Ask", "Allow",
     // "Allow"]` before)
@@ -642,8 +646,9 @@ fn round_6_ordinary_lines_keep_devs_verdict() {
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // part asks in every setting but FullAccess, which runs it (D-P003;
+    // `["Ask", "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("nice -n 10 make", ["Ask", "Ask", "Allow", "Allow"]),
         ("nice -10 make", d223),
@@ -831,8 +836,9 @@ fn round_7_ordinary_lines_keep_devs_verdict() {
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // part asks in every setting but FullAccess, which runs it (D-P003;
+    // `["Ask", "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("{ f() { true; }; } && f", d223),
         ("! f() { true; } && echo ok", d223),
@@ -877,13 +883,18 @@ fn round_8_major_6_searches_given_a_folder_beside_a_linked_one() {
     t.write("vault/safe_sub/a.rs", "x");
     t.write(".ssh/known_hosts", "x");
     symlink(t.home.join("vault/work"), t.home.join(".ssh/work")).unwrap();
-    let dir = t.home.join("vault");
+    t.write("beside/x.txt", "x");
+    let vault = t.home.join("vault");
     let settings = [
         ("home", vec![], Preset::Home),
         ("any", vec![any_rule()], Preset::Home),
         ("full", vec![], Preset::FullAccess),
     ];
     let mut failures = vec![];
+    // D-P010: a search run from `vault`, which holds a folder linked into
+    // `~/.ssh`, is HardDeny in every setting, whatever folder it names. The
+    // other lines keep their verdict there; every line keeps it run from a
+    // clean folder beside `vault`, naming `../vault/safe_sub`.
     for line in [
         "ag --filename-pattern '*.rs' safe_sub",
         "ag --filename-pattern='*.rs' safe_sub",
@@ -902,17 +913,33 @@ fn round_8_major_6_searches_given_a_folder_beside_a_linked_one() {
         "rg --follow pat safe_sub",
         "find safe_sub -name '*.rs'",
     ] {
+        let search = line.starts_with("rg ") || line.starts_with("grep ");
+        let beside = line.replace("safe_sub", "../vault/safe_sub");
         for (name, rules, preset) in &settings {
-            let g = t.gate_with("t1", 1, &dir, *preset, rules.clone(), None);
+            let g = t.gate_with("t1", 1, &vault, *preset, rules.clone(), None);
             let d = block_on(g.gate.check(&cmd_check(line)));
+            if search
+                && !matches!(&d, GateDecision::Deny { reason } if reason.contains("credential-read"))
+            {
+                failures.push(format!(
+                    "[{name}] {line:?} in vault: got {d:?}, wanted HardDeny (D-P010)"
+                ));
+            }
+        }
+        for (name, rules, preset) in &settings {
+            let dir = t.home.join(if search { "beside" } else { "vault" });
+            let run = if search { beside.as_str() } else { line };
+            let g = t.gate_with("t1", 1, &dir, *preset, rules.clone(), None);
+            let d = block_on(g.gate.check(&cmd_check(run)));
             // Contract §10 row 15 / §11 item 15 / D-139: `rg -L` / `rg --follow`
             // on a clean directory with no protected links is Allow in Home.
             let is_rg_follow = matches!(line, "rg -L pat safe_sub" | "rg --follow pat safe_sub");
             // D-223 (rev 4 §2, "An Unread line always asks"): this line is
-            // Unread, so it asks in every setting (Allow under `Any` and
-            // FullAccess before)
+            // Unread, so it asks in every setting (Allow under `Any` before)
+            // but FullAccess (D-P003)
             let unread = line == "grep -r --file=/dev/null safe_sub";
             let ok = match *name {
+                "full" if unread => matches!(d, GateDecision::Allow),
                 _ if unread => matches!(d, GateDecision::Ask { .. }),
                 "home" if is_rg_follow => matches!(d, GateDecision::Allow),
                 "home" => matches!(d, GateDecision::Ask { .. }),
@@ -934,8 +961,9 @@ fn round_8_ordinary_lines_keep_devs_verdict() {
     // "Allow"]` before)
     let d218 = ["Ask", "Ask", "Ask", "Ask"];
     // D-223 (rev 4 §2, "An Unread line always asks"): a line with an Unread
-    // part asks in every setting (`["Ask", "Ask", "Allow", "Allow"]` before)
-    let d223 = ["Ask"; 4];
+    // part asks in every setting but FullAccess, which runs it (D-P003;
+    // `["Ask", "Ask", "Allow", "Allow"]` before)
+    let d223 = ["Ask", "Ask", "Ask", "Allow"];
     check_table(&[
         ("timeout --signal=KILL 5 make", d223),
         ("timeout --sig KILL 5 make", d223),
@@ -966,13 +994,19 @@ fn round_8_ordinary_lines_keep_devs_verdict() {
 
 /// Gate verdicts in `~/vault` with `~/.ssh/work -> ~/vault/work`, under
 /// [home, any, full], for each line and its wanted verdicts.
+///
+/// Each line runs from a clean folder beside `vault`, naming
+/// `../vault/safe_sub`. Run from `vault` itself, which holds a folder linked
+/// into `~/.ssh`, a search is HardDeny in every setting (D-P010).
 fn vault_gate_table(table: &[(&str, [&str; 3])]) {
     let t = Tmp::new();
     t.write("vault/work/id_work", "secret");
     t.write("vault/safe_sub/a.rs", "x");
     t.write(".ssh/known_hosts", "x");
+    t.write("beside/x.txt", "x");
     symlink(t.home.join("vault/work"), t.home.join(".ssh/work")).unwrap();
-    let dir = t.home.join("vault");
+    let vault = t.home.join("vault");
+    let dir = t.home.join("beside");
     let settings = [
         ("home", vec![], Preset::Home),
         ("any", vec![any_rule()], Preset::Home),
@@ -980,6 +1014,17 @@ fn vault_gate_table(table: &[(&str, [&str; 3])]) {
     ];
     let mut failures = vec![];
     for (line, want) in table {
+        for (name, rules, preset) in &settings {
+            let g = t.gate_with("t1", 1, &vault, *preset, rules.clone(), None);
+            let d = block_on(g.gate.check(&cmd_check(line)));
+            if !matches!(&d, GateDecision::Deny { reason } if reason.contains("credential-read")) {
+                failures.push(format!(
+                    "[{name}] {line:?} in vault: got {d:?}, wanted HardDeny (D-P010)"
+                ));
+            }
+        }
+        let beside = line.replace("safe_sub", "../vault/safe_sub");
+        let line = &beside;
         for (k, (name, rules, preset)) in settings.iter().enumerate() {
             let g = t.gate_with("t1", 1, &dir, *preset, rules.clone(), None);
             let d = block_on(g.gate.check(&cmd_check(line)));

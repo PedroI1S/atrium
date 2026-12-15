@@ -1,5 +1,6 @@
 //! M1-64 round 6 (D-238): the programs that control the service manager are
-//! Unread (program): a non-rememberable Ask in every setting, covered by a
+//! Unread (program): a non-rememberable Ask in every setting but FullAccess
+//! (D-P003), covered by a
 //! rule that names the program (D-224). The manager loads `atriumd`'s
 //! configuration, so `systemctl --user link /home/u/proj/evil.service`
 //! installs a link in a protected unit folder without naming it.
@@ -71,10 +72,10 @@ fn assert_fixed_ask(d: &GateDecision, what: &str) {
     }
 }
 
-/// Fails before the change: FullAccess and a Home Any rule gave Allow, and
-/// default Home a rememberable Ask.
+/// Fails before the change: a Home Any rule gave Allow, and default Home a
+/// rememberable Ask.
 #[test]
-fn service_manager_controls_are_a_fixed_ask_in_every_setting() {
+fn service_manager_controls_are_a_fixed_ask_except_under_full_access() {
     let t = Tmp::new();
     std::fs::create_dir_all(t.home.join("proj")).unwrap();
     let any = rule(
@@ -87,13 +88,15 @@ fn service_manager_controls_are_a_fixed_ask_in_every_setting() {
     for line in LINES {
         let c = cmd_check(line);
         for (setting, preset, rules) in [
-            ("full-access", Preset::FullAccess, vec![]),
             ("home+any", Preset::Home, vec![any.clone()]),
             ("home", Preset::Home, vec![]),
         ] {
             let d = block_on(gate(&t, preset, rules).check(&c));
             assert_fixed_ask(&d, &format!("{line} [{setting}]"));
         }
+        // D-P003: these programs are Unread, so they run under FullAccess
+        let d = block_on(gate(&t, Preset::FullAccess, vec![]).check(&c));
+        assert_eq!(d, GateDecision::Allow, "{line} [full-access]");
     }
 }
 
@@ -128,8 +131,22 @@ fn a_prefix_rule_naming_the_program_covers_it() {
 fn similar_names_are_not_service_manager_controls() {
     let t = Tmp::new();
     std::fs::create_dir_all(t.home.join("proj")).unwrap();
+    let any = rule(
+        RuleScope::Global,
+        ToolKind::Execute,
+        RuleMatcher::Any,
+        RuleDecision::Allow,
+        "any",
+    );
     for line in ["systemctlx --user link x", "dbus true", "mydbus-send x"] {
-        let d = block_on(gate(&t, Preset::FullAccess, vec![]).check(&cmd_check(line)));
-        assert_eq!(d, GateDecision::Allow, "{line}");
+        // An Any rule covers them, as it doesn't a listed program (D-223).
+        // FullAccess runs both (D-P003), so it can't tell them apart.
+        for (preset, rules) in [
+            (Preset::Home, vec![any.clone()]),
+            (Preset::FullAccess, vec![]),
+        ] {
+            let d = block_on(gate(&t, preset, rules).check(&cmd_check(line)));
+            assert_eq!(d, GateDecision::Allow, "{line} [{preset:?}]");
+        }
     }
 }

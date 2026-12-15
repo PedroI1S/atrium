@@ -780,11 +780,14 @@ fn round_4_blocker_2_every_grep_recursion_spelling_reaches_the_hard_link_check()
         // Abbreviated long options aren't in P3's table: §6 makes an unknown
         // flag Unread, so Ask in Home (D-176's last paragraph; §11 items 1
         // and 2), and D-223 (rev 4 §2, "An Unread line always asks") makes
-        // it a non-rememberable Ask under Any and FullAccess too (Allow
-        // before).
+        // it a non-rememberable Ask under Any too (Allow
+        // before), and D-P003 lets it run under FullAccess.
         for line in ["grep --dir=recurse x proj", "grep --rec x proj"] {
             let d = block_on(g.gate.check(&cmd_check(line)));
-            let ok = matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable);
+            let ok = match setting {
+                "full" => d == GateDecision::Allow,
+                _ => matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable),
+            };
             if !ok {
                 failures.push(format!(
                     "[{setting}] {line:?}: got {d:?}, wanted Unread (D-176)"
@@ -1983,13 +1986,17 @@ fn round_6_items_1_and_2_generated_globs_and_readers_reaching_a_linked_folder() 
         }
     }
     // D-223 (rev 4 §2, "An Unread line always asks"): a non-rememberable Ask
-    // in every setting (Ask/Allow/Allow before)
+    // in every setting (Ask/Allow/Allow before) but FullAccess, where it runs
+    // (D-P003)
     for line in &unread3 {
         for (name, d) in run(line) {
-            let ok = matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable);
+            let ok = match name.as_str() {
+                "full" => d == GateDecision::Allow,
+                _ => matches!(&d, GateDecision::Ask { ticket } if !ticket.rememberable),
+            };
             if !ok {
                 failures.push(format!(
-                    "[{name}] {line:?}: got {d:?}, wanted Unread (Ask/Ask/Ask, §5, D-223)"
+                    "[{name}] {line:?}: got {d:?}, wanted Unread (Ask/Ask/Allow, §5, D-223, D-P003)"
                 ));
             }
         }

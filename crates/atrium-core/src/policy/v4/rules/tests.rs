@@ -342,6 +342,7 @@ fn evaluate_rules_precedence_and_row_26_thread_allow_beats_global_deny() {
     let ctx = RuleEvalContext {
         check: &check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units,
         effects: &effects,
@@ -428,6 +429,7 @@ fn evaluate_rules_multi_unit_and_row_19_best_effort_deny() {
     let ctx_be = RuleEvalContext {
         check: &check_be,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &[],
         effects: &[],
@@ -465,6 +467,7 @@ fn evaluate_rules_multi_unit_and_row_19_best_effort_deny() {
     let ctx_multi = RuleEvalContext {
         check: &check_multi,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units,
         effects: &effects,
@@ -534,6 +537,7 @@ fn evaluate_rules_multi_unit_and_row_19_best_effort_deny() {
     let ctx_partial = RuleEvalContext {
         check: &check_multi,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units[..1],
         effects: &effects[..1],
@@ -574,6 +578,7 @@ fn evaluate_rules_row_14_pinned_program_and_stored_invalid_rules() {
     let ctx = RuleEvalContext {
         check: &check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units,
         effects: &effects,
@@ -638,6 +643,7 @@ fn evaluate_rules_row_14_pinned_program_and_stored_invalid_rules() {
     let ctx_inline = RuleEvalContext {
         check: &check_inline,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units_inline,
         effects: &effects_inline,
@@ -697,6 +703,7 @@ fn evaluate_rules_simple_command_guards_unknown_subject_and_canonical_path_scope
         &RuleEvalContext {
             check: &check_glob,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &units_glob,
             effects: &eff_glob,
@@ -722,6 +729,7 @@ fn evaluate_rules_simple_command_guards_unknown_subject_and_canonical_path_scope
         &RuleEvalContext {
             check: &check_cat,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[u_ok],
             effects: &eff_ok,
@@ -743,6 +751,7 @@ fn evaluate_rules_simple_command_guards_unknown_subject_and_canonical_path_scope
         &RuleEvalContext {
             check: &check_cat,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[u_redir],
             effects: &eff_redir,
@@ -778,6 +787,7 @@ fn evaluate_rules_simple_command_guards_unknown_subject_and_canonical_path_scope
         &RuleEvalContext {
             check: &check_unk,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[],
             effects: &[],
@@ -813,6 +823,7 @@ fn evaluate_rules_simple_command_guards_unknown_subject_and_canonical_path_scope
         &RuleEvalContext {
             check: &fcheck,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[],
             effects: &[],
@@ -847,6 +858,7 @@ fn evaluate_rules_simple_command_guards_unknown_subject_and_canonical_path_scope
         &RuleEvalContext {
             check: &fcheck,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[],
             effects: &[],
@@ -873,6 +885,7 @@ fn evaluate_rules_simple_command_guards_unknown_subject_and_canonical_path_scope
         &RuleEvalContext {
             check: &fcheck,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[],
             effects: &[],
@@ -904,6 +917,7 @@ fn remember_matcher_builds_exact_or_path_glob_and_returns_none_on_unread_or_exha
     let ctx = RuleEvalContext {
         check: &check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units,
         effects: &effects,
@@ -974,6 +988,7 @@ fn remember_matcher_builds_exact_or_path_glob_and_returns_none_on_unread_or_exha
     let fctx = RuleEvalContext {
         check: &fcheck,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &[],
         effects: &[],
@@ -1004,6 +1019,7 @@ fn evaluate_rules_respects_compute_and_alloc_budgets() {
     let ctx = RuleEvalContext {
         check: &check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units,
         effects: &effects,
@@ -1095,6 +1111,7 @@ fn finding_1_p1_p2_unread_and_exhausted_outcomes_block_allow_and_preserve_deny()
     let ctx_unread_target = RuleEvalContext {
         check: &check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units,
         effects: &effects,
@@ -1135,6 +1152,7 @@ fn finding_1_p1_p2_unread_and_exhausted_outcomes_block_allow_and_preserve_deny()
         let ctx_p = RuleEvalContext {
             check: &check,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &units,
             effects: &effects,
@@ -1172,6 +1190,7 @@ fn finding_1_p1_p2_unread_and_exhausted_outcomes_block_allow_and_preserve_deny()
     let ctx_ex = RuleEvalContext {
         check: &check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units,
         effects: &effects,
@@ -1223,6 +1242,7 @@ fn finding_1_p1_p2_unread_and_exhausted_outcomes_block_allow_and_preserve_deny()
     let ctx_py_bad = RuleEvalContext {
         check: &py_check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &py_units,
         effects: &py_effects,
@@ -1248,6 +1268,7 @@ fn finding_3_matched_deny_never_lost_to_post_match_exhaustion() {
     let ctx = RuleEvalContext {
         check: &fcheck,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &[],
         effects: &[],
@@ -1340,6 +1361,7 @@ fn finding_6_deny_path_scope_requires_every_target_and_rejects_unread() {
         &RuleEvalContext {
             check: &fcheck,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[],
             effects: &[],
@@ -1371,6 +1393,7 @@ fn finding_6_deny_path_scope_requires_every_target_and_rejects_unread() {
         &RuleEvalContext {
             check: &fcheck,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[],
             effects: &[],
@@ -1394,6 +1417,7 @@ fn finding_6_deny_path_scope_requires_every_target_and_rejects_unread() {
         &RuleEvalContext {
             check: &fcheck,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[],
             effects: &[],
@@ -1425,6 +1449,7 @@ fn finding_6_deny_path_scope_requires_every_target_and_rejects_unread() {
         &RuleEvalContext {
             check: &fcheck,
             thread_id: &tid,
+            workspace_id: None,
             preset: Preset::Home,
             units: &[],
             effects: &[],
@@ -1592,6 +1617,7 @@ fn round3_finding_1_wrapped_pinned_programs_receive_coverage_and_suppress_lower_
     let ctx = RuleEvalContext {
         check: &check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units,
         effects: &effects,
@@ -1649,6 +1675,7 @@ fn round3_finding_1_wrapped_pinned_programs_receive_coverage_and_suppress_lower_
     let ctx_pfx = RuleEvalContext {
         check: &check_pfx,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &units_pfx,
         effects: &effects_pfx,
@@ -1749,6 +1776,7 @@ fn round3_finding_1_wrapped_pinned_programs_receive_coverage_and_suppress_lower_
     let stacked_ctx = RuleEvalContext {
         check: &stacked_check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &stacked_units,
         effects: &stacked_effects,
@@ -1813,6 +1841,7 @@ fn round3_finding_1_wrapped_pinned_programs_receive_coverage_and_suppress_lower_
     let cargo_ctx = RuleEvalContext {
         check: &cargo_check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &cargo_units,
         effects: &cargo_effects,
@@ -1868,6 +1897,7 @@ fn round3_finding_1_wrapped_pinned_programs_receive_coverage_and_suppress_lower_
     let awk_ctx = RuleEvalContext {
         check: &awk_check,
         thread_id: &tid,
+        workspace_id: None,
         preset: Preset::Home,
         units: &awk_units,
         effects: &awk_effects,
@@ -1940,6 +1970,7 @@ fn d156_no_option_value_consumption_in_validation_and_coverage() {
             &RuleEvalContext {
                 check: &check,
                 thread_id: &tid,
+                workspace_id: None,
                 preset: Preset::Home,
                 units: &units,
                 effects: &effects,
@@ -2083,6 +2114,7 @@ fn round4_review3_findings_1_2_3_coverage_and_precedence() {
             &RuleEvalContext {
                 check: &check,
                 thread_id: &tid,
+                workspace_id: None,
                 preset: Preset::Home,
                 units: &units,
                 effects: &effects,
@@ -2144,6 +2176,7 @@ fn round4_review3_findings_1_2_3_coverage_and_precedence() {
             &RuleEvalContext {
                 check: &clean_check,
                 thread_id: &tid,
+                workspace_id: None,
                 preset: Preset::Home,
                 units: &clean_units,
                 effects: &clean_effects,
@@ -2192,6 +2225,7 @@ fn round4_review3_findings_1_2_3_coverage_and_precedence() {
                 &RuleEvalContext {
                     check: &check,
                     thread_id: &tid,
+                    workspace_id: None,
                     preset: Preset::Home,
                     units: &units,
                     effects: &effects,
@@ -2232,6 +2266,7 @@ fn round4_review3_findings_1_2_3_coverage_and_precedence() {
             &RuleEvalContext {
                 check: &bad_check,
                 thread_id: &tid,
+                workspace_id: None,
                 preset: Preset::Home,
                 units: &bad_units,
                 effects: &bad_effects,
@@ -2310,6 +2345,7 @@ fn round4_review3_findings_1_2_3_coverage_and_precedence() {
             &RuleEvalContext {
                 check: &check,
                 thread_id: &tid,
+                workspace_id: None,
                 preset: Preset::Home,
                 units: &units,
                 effects: &effects,

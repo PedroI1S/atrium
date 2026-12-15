@@ -15,9 +15,7 @@ use atrium_core::{
     ApprovalLedger, LedgerError, NewThread, PolicyVerdict, RequestKey, Signal, Store,
 };
 use atrium_protocol::agent::{ApprovalDecision, Provider, ToolKind};
-use atrium_protocol::policy::{
-    Preset, RememberScope, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject,
-};
+use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
 use atrium_protocol::thread::{Location, ThreadId};
 use common_adversarial::{
     Env, Tmp, Want, classify, cmd_check, exact, paths_check, prefix, rule, run_table,
@@ -759,7 +757,7 @@ async fn a_remembered_command_allows_only_itself() {
         .resolve(
             &key(&t, inc, &ticket),
             &ApprovalDecision::Allow,
-            Some(RememberScope::Global),
+            Some(RuleScope::Global),
         )
         .await
         .unwrap();
@@ -816,7 +814,9 @@ async fn a_remembered_path_with_glob_characters_allows_only_that_file() {
             .resolve(
                 &key(&t, inc, &ticket),
                 &ApprovalDecision::Allow,
-                Some(RememberScope::Thread),
+                Some(RuleScope::Thread {
+                    thread_id: t.clone(),
+                }),
             )
             .await
             .unwrap();

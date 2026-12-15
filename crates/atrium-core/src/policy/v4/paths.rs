@@ -27,7 +27,8 @@ use crate::policy::model::{
 /// - Filesystem operation caps (`stat`, `readlink`, `canonicalize`, `dir_open`,
 ///   `entries_read`) are charged **before** touching the filesystem; running
 ///   out returns `Err(ResolveError::CapReached(_))`, which callers turn into
-///   `Unread(WalkCapReached)`, never `Exhausted`.
+///   `Unread(WalkCapReached)`. When the call's own words spent the cap
+///   (`FsCaps::padded`), the call is `Exhausted` besides.
 /// - Compute work and heap allocations for returned buffers (`read_link`,
 ///   `canonicalize`, and per-entry `read_dir` buffers) are charged against
 ///   `budget` **before** allocating/appending; running out returns

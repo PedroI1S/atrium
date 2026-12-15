@@ -103,6 +103,9 @@ fn reader_effects(tool: &'static str, argv_len: usize) -> ToolEffects {
         home_readonly_eligible: true,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     }
 }
@@ -465,6 +468,9 @@ fn section10_row_17_ln_target_read_hard_denies_and_taints_following_cat() {
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let u1 = unit(
@@ -543,6 +549,9 @@ fn section10_row_18_cp_r_derived_destinations_is_unread_and_protected_dst_hits()
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let res = resolve_command_targets(
@@ -622,6 +631,9 @@ fn section10_row_21_pipeline_with_writer_taints_earlier_stage() {
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
 
@@ -1495,6 +1507,9 @@ fn boundary_writer_effects_and_mv_derived_destinations_and_cd() {
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let mv_file = unit(
@@ -3770,6 +3785,9 @@ fn round2_finding13_nested_shell_cwd_scope_and_isolation() {
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
 
@@ -4248,7 +4266,7 @@ fn round3_r2f4_fs_resolver_makes_no_uncharged_metadata_call() {
         )
         .expect("readlink needs no stat");
     assert_eq!(target, root.join("file").as_os_str().as_bytes());
-    assert_eq!(caps, FsCaps::new(10, 10, 0, 9, 10));
+    assert_eq!(caps.words_left(), FsCaps::new(10, 10, 0, 9, 10));
 
     let mut caps = FsCaps::new(10, 10, 0, 0, 10);
     let canon = resolver
@@ -4262,7 +4280,7 @@ fn round3_r2f4_fs_resolver_makes_no_uncharged_metadata_call() {
     // Review round 9, finding 1: neither Linux `/proc/self/fd/N` nor the
     // macOS fallback consumes `LinkReads` or `Stats`; `Canonicalizations`
     // bounds the call uniformly on both platforms.
-    assert_eq!(caps, FsCaps::new(10, 10, 0, 0, 9));
+    assert_eq!(caps.words_left(), FsCaps::new(10, 10, 0, 0, 9));
     assert_eq!(
         resolver.canonicalize(
             root.join("file").as_os_str().as_bytes(),
@@ -4902,6 +4920,9 @@ fn round4_f8_mv_trigger_is_a_directory_source_not_the_destination() {
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let derived = |argv: &[&[u8]]| {
@@ -5311,6 +5332,9 @@ fn round6_f6_mv_of_a_link_to_a_directory_moves_the_link() {
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let run = |src: &[u8]| {
@@ -5565,6 +5589,9 @@ fn round7_f4_globbed_mv_source_is_typed_by_the_expanded_entry() {
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let res = resolve_command_targets(
@@ -6433,7 +6460,7 @@ fn round11_v1_f1_real_fs_1100_plain_operands_and_large_read_dir() {
         assert_eq!(got, one_file_bytes);
     }
     assert_eq!(
-        canon_caps,
+        canon_caps.words_left(),
         FsCaps::new(
             limits::FS_MAX_ENTRIES_READ,
             limits::FS_MAX_DIR_OPENS,
@@ -9282,8 +9309,10 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
 
     // 1. Distinct reasons: `build_protected_set` records an `AnyTarget` gap
     //    `R1 = UnresolvablePath("~/.aws/credentials")` (stat PermissionDenied),
-    //    while `RootAliases` hits `Canonicalizations` cap = 1 on `~/.ssh`
-    //    (`R2 = WalkCapReached(FsCap::Canonicalizations)`).
+    //    while `RootAliases` hits the `DirOpens` cap = 0 listing `~/.ssh`
+    //    (`R2 = WalkCapReached(FsCap::DirOpens)`), before it stats anything.
+    //    Its caps are its own (M2S1-06 round 4, finding 3); the plain targets
+    //    below open no folder.
     let mut fs = FakeFs::new();
     fs.mkdir_all(&ssh_dir);
     fs.add_file(&aws_cred);
@@ -9296,7 +9325,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
     let r1 = UnreadReason::UnresolvablePath {
         path: aws_cred.clone(),
     };
-    let r2 = UnreadReason::WalkCapReached(FsCap::Canonicalizations);
+    let r2 = UnreadReason::WalkCapReached(FsCap::DirOpens);
     assert_eq!(
         prot.identity_gaps,
         vec![IdentityGap {
@@ -9327,7 +9356,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         AccessMode::Read,
         &prot,
         &fs,
-        &mut FsCaps::new(1000, 1000, 1000, 1000, 1),
+        &mut FsCaps::new(1000, 0, 1000, 1000, 1000),
         &mut ComputeBudget::with_default_limits(),
     )
     .unwrap();
@@ -9351,7 +9380,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         AccessMode::Read,
         &prot,
         &fs,
-        &mut FsCaps::new(1000, 1000, 1000, 1000, 1),
+        &mut FsCaps::new(1000, 0, 1000, 1000, 1000),
         &mut ComputeBudget::with_default_limits(),
     )
     .unwrap();
@@ -9375,7 +9404,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         AccessMode::Read,
         &prot,
         &fs,
-        &mut FsCaps::new(1000, 1000, 1000, 1000, 1),
+        &mut FsCaps::new(1000, 0, 1000, 1000, 1000),
         &mut ComputeBudget::with_default_limits(),
     )
     .unwrap();
@@ -9395,7 +9424,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         HOME,
         &prot,
         &fs,
-        &mut FsCaps::new(1000, 1000, 1000, 1000, 1),
+        &mut FsCaps::new(1000, 0, 1000, 1000, 1000),
         &mut ComputeBudget::with_default_limits(),
     )
     .unwrap();
@@ -9427,7 +9456,8 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         rec.outcomes
     );
     assert!(
-        has_unread(&rec.outcomes, |r| r == &r2),
+        has_unread(&rec.outcomes, |r| r
+            == &UnreadReason::WalkCapReached(FsCap::Canonicalizations)),
         "{:?}",
         rec.outcomes
     );
@@ -10065,6 +10095,9 @@ fn round15_read_dir_large_blksize_100_dir_walk_and_call_level_worst_case() {
         home_readonly_eligible: true,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: vec![],
     };
     let worst_1m = WorstCaseResolver {

@@ -1,6 +1,6 @@
 # Contract change requests
 
-Append only. Format: `## CR-<nn> — <task-id> — <date>`, then what to change, why, and who is affected.
+**History, CR-01 to CR-39.** New requests are issues labelled `contract` (`WORKFLOW.md`, D-P001).
 
 ## CR-01 — M0-06-ui-shell — 2026-10-25
 

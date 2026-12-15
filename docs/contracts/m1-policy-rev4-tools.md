@@ -152,7 +152,7 @@ Generated from `crates/atrium-core/src/policy/tools.rs`. Do not edit by hand; re
 
 ## 7. Closed option lists (D-230, D-231, D-233)
 
-Every program row has a closed list of portable, inert options (D-231): an option that is not listed (or that a list marks Unread) makes its unit `Unread`, a non-rememberable Ask in every setting (D-223). P3, P2 and `dev` read the same lists (`v4/tools/options.rs`). The `Search`, `Wrapper` and `NestedShell` rows keep their flag tables (below); a `CodeRunner` is always `Unread`.
+Every program row has a closed list of portable, inert options (D-231): an option that is not listed (or that a list marks Unread) makes its unit `Unread`, a non-rememberable Ask in every setting but FullAccess (D-223, D-P003). P3, P2 and `dev` read the same lists (`v4/tools/options.rs`). The `Search`, `Wrapper` and `NestedShell` rows keep their flag tables (below); a `CodeRunner` is always `Unread`.
 
 ### `tar` / `bsdtar` / `gtar` (30 listed options)
 
@@ -1789,7 +1789,7 @@ Every word after the roots is a listed primary, the value of one, or an operator
 
 ## 8. `DerivedDestinations` (D-233; M1 gate round 3, findings 1, 2 and 6)
 
-A command that writes files whose names come from data (a patch, a URL, an archive) is `Unread(DerivedDestinations)`: a non-rememberable Ask in every setting. HardDeny checks on its explicit operands and values still run.
+A command that writes files whose names come from data (a patch, a URL, an archive) is `Unread(DerivedDestinations)`: a non-rememberable Ask in every setting but FullAccess (D-223, D-P003). HardDeny checks on its explicit operands and values still run.
 
 | Command | When |
 |---|---|
@@ -1957,8 +1957,8 @@ A command that writes files whose names come from data (a patch, a URL, an archi
 | — | `--exclude` | Value(Pattern) | unread(FilterForm) |
 | — | `--exclude-dir` | Value(Pattern) | unread(FilterForm) |
 | — | `--label` | Value(Text) | none (stdin display label in output) |
-| — | `--color` | Value(Text) | none (output color mode) |
-| — | `--colour` | Value(Text) | none (output color mode) |
+| — | `--color` | Optional | none (output color mode) |
+| — | `--colour` | Optional | none (output color mode) |
 | — | `--binary-files` | Value(Text) | none (binary file content match mode only) |
 | — | `--group-separator` | Value(Text) | none (output context group separator string) |
 

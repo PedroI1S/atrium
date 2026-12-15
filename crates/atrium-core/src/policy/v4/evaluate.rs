@@ -5,6 +5,7 @@ mod dev;
 mod dir_scan;
 #[cfg(test)]
 mod tests;
+mod workspace;
 
 use std::collections::{HashMap, HashSet};
 
@@ -36,6 +37,7 @@ use crate::policy::v4::rules::{
 use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
 use crate::policy::v4::units::{UnitReasonSink, build_units_with_hook};
 use crate::{PolicyInput, PolicyVerdict};
+use workspace::{ClearParts, clear_parts, clear_path_parts};
 
 /// Runs the §2 best-effort pass over raw text, tolerant-lexer units (including
 /// derived `-c` script units), and hard-deny glob/search-filter probes: `dev`'s
@@ -82,9 +84,12 @@ pub(crate) fn run_best_effort(
 /// 3. Winning Deny rule → `Deny`;
 /// 4. Multiply-linked regular file → `Ask`;
 /// 5. Any `Exhausted` part → `Ask`;
-/// 6. Any uncovered `Unread` part → `Ask` (D-223, D-224, D-225); otherwise
-///    every part authorized by §2's table under `preset` and covering rules →
-///    `Allow`, otherwise `Ask`.
+/// 6. Any uncovered `Unread` part → `Ask` (D-223, D-224, D-225), or `Allow`
+///    under FullAccess (D-P003) unless it is a whole-tree read of home
+///    (D-P007); otherwise every part authorized by §2's table under `preset`
+///    and covering rules → `Allow`, otherwise `Ask`.
+///
+/// For a call without a folder; [`decide_clear`] also takes S1's table.
 ///
 /// Its look at the parts is charged by [`decide_recorded`] (§8).
 ///
@@ -94,6 +99,24 @@ pub(crate) fn decide(
     rule_coverage: &RuleCoverage,
     preset: Preset,
     home_readonly_all: bool,
+) -> PolicyVerdict {
+    decide_clear(
+        outcome,
+        rule_coverage,
+        preset,
+        ClearParts::Home {
+            read_only: home_readonly_all,
+        },
+    )
+}
+
+/// [`decide`], with what the preset says about the Clear parts no rule
+/// covers (`clear`): rev 4's presets, or S1's table for a workspace call.
+fn decide_clear(
+    outcome: &CallOutcome,
+    rule_coverage: &RuleCoverage,
+    preset: Preset,
+    clear: ClearParts,
 ) -> PolicyVerdict {
     // Step 1: TooLarge → Deny ("too large to check").
     if outcome
@@ -109,9 +132,14 @@ pub(crate) fn decide(
 
     // Step 2: HardDenyHit (model or best-effort) → HardDeny.
     // Pick the first id in `HARD_DENY_DEFAULTS` list order for deterministic precedence (`dev`).
+    // D-P011: a search's word that names a protected path, though the model
+    // reads it as no path, blocks in every setting but FullAccess.
     let mut hard_ids: Vec<&'static str> = Vec::new();
     for p in &outcome.parts {
-        if let PartOutcome::HardDenyHit(hit) = &p.outcome {
+        if let PartOutcome::HardDenyHit(hit) = &p.outcome
+            && !(hit.source == crate::policy::model::HitSource::SearchWord
+                && preset == Preset::FullAccess)
+        {
             hard_ids.push(hit.hard_deny_id.unwrap_or("credential-read"));
         }
     }
@@ -148,8 +176,10 @@ pub(crate) fn decide(
 
     // D-223, D-225 (rev 4 §2, "An Unread line always asks"): a call of any
     // subject with an Unread part is at least a non-rememberable Ask in
-    // every setting, unscoped Any and FullAccess included (`remember_matcher`
-    // offers nothing on an Unread outcome). The one Unread part that doesn't
+    // every setting but FullAccess, unscoped Any included (`remember_matcher`
+    // offers nothing on an Unread outcome). Under FullAccess the preset, not
+    // a rule, lets it run (D-P003), unless the call reads all of home, which
+    // asks there too (D-P007). The one Unread part that doesn't
     // count is a command line's Unread (program) that a prefix or exact rule
     // naming that program covers (§7, D-224). One place for every subject:
     // `evaluate_command`, `evaluate_paths`, `evaluate_fetch`, `evaluate_mcp`.
@@ -160,7 +190,17 @@ pub(crate) fn decide(
         PartOutcome::Unread(_) => true,
         _ => false,
     }) {
-        return PolicyVerdict::Ask;
+        let whole_home = outcome.parts.iter().any(|p| {
+            matches!(
+                p.outcome,
+                PartOutcome::Unread(UnreadReason::WholeTreeOfHome { .. })
+            )
+        });
+        return if preset == Preset::FullAccess && !whole_home {
+            PolicyVerdict::Allow { rule: None }
+        } else {
+            PolicyVerdict::Ask
+        };
     }
 
     // Step 6: §2 authorization table.
@@ -236,18 +276,12 @@ pub(crate) fn decide(
     }
 
     // Otherwise, preset decides for Clear parts not covered by a rule.
-    match preset {
-        Preset::Careful => PolicyVerdict::Ask,
-        Preset::Home | Preset::Normal | Preset::Trusted => {
-            if home_readonly_all {
-                PolicyVerdict::Allow {
-                    rule: first_allow_rule(),
-                }
-            } else {
-                PolicyVerdict::Ask
-            }
+    if clear.authorized_by(preset) {
+        PolicyVerdict::Allow {
+            rule: first_allow_rule(),
         }
-        Preset::FullAccess => PolicyVerdict::Allow { rule: None },
+    } else {
+        PolicyVerdict::Ask
     }
 }
 
@@ -255,17 +289,27 @@ pub(crate) fn decide(
 /// at the parts is charged first (§8; one more for the part
 /// `ensure_exhausted_recorded` may add), and before the exhaustion is
 /// recorded, so a budget spent there still shows the Exhausted notice (§9;
-/// M1-57 round 5, review round 4, finding 4).
+/// M1-57 round 5, review round 4, finding 4). A call whose own words spent
+/// a filesystem cap is Exhausted beside its Unread parts (§2; M2S1-06 round
+/// 3, finding 1).
 fn decide_recorded(
     outcome: &mut CallOutcome,
     rule_coverage: &RuleCoverage,
     preset: Preset,
-    home_readonly_all: bool,
+    clear: ClearParts,
+    fs_caps: &FsCaps,
     budget: &mut ComputeBudget,
 ) -> PolicyVerdict {
     let _ = budget.charge(outcome.parts.len() as u64 + 1);
     ensure_exhausted_recorded(budget, &mut outcome.parts);
-    decide(outcome, rule_coverage, preset, home_readonly_all)
+    if fs_caps.padded() {
+        record_exhausted(
+            &mut outcome.parts,
+            PartId::WholeCall,
+            ExhaustReason::FilesystemCaps,
+        );
+    }
+    decide_clear(outcome, rule_coverage, preset, clear)
 }
 
 fn part_slot_index(part: &PartId, slot_count: usize) -> Option<usize> {
@@ -838,9 +882,12 @@ fn evaluate_command(
     //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
     //    (P5 rounds 4 and 5).
     {
+        // its own caps, as P2 may have spent the call's (M2S1-06 round 3,
+        // finding 1)
         let expander = P2Expand {
             resolver,
-            caps: std::cell::RefCell::new(&mut *fs_caps),
+            caps: std::cell::RefCell::new(FsCaps::with_default_limits()),
+            globs: std::cell::RefCell::default(),
             home: &protected.home,
         };
         // D-209 (M1-52 round 18): the exact units by origin, which alone
@@ -889,6 +936,7 @@ fn evaluate_command(
         {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
         }
+        fs_caps.add_padding_of(&expander.caps.borrow());
     }
     if !changes_dir {
         match units_change_dir(&parsed.units, &folds, budget) {
@@ -939,6 +987,7 @@ fn evaluate_command(
             check: input.check,
             preset: input.preset,
             thread_id: input.thread,
+            workspace_id: input.workspace_id,
             units: &parsed.units,
             effects: &effects,
             best_effort: &parsed.best_effort,
@@ -961,6 +1010,7 @@ fn evaluate_command(
         &targets[..p2_targets],
         &rule_coverage,
         protected,
+        RootRule::of(input),
         budget,
         &mut outcome.parts,
     );
@@ -971,7 +1021,8 @@ fn evaluate_command(
         outcome,
         &rule_coverage,
         input.preset,
-        home_readonly_all,
+        clear_parts(input, home_readonly_all),
+        fs_caps,
         budget,
     );
     // D-218: after the hard-deny checks, a call that changes directory is
@@ -985,6 +1036,7 @@ fn evaluate_command(
             check: input.check,
             preset: input.preset,
             thread_id: input.thread,
+            workspace_id: input.workspace_id,
             units: &parsed.units,
             effects: &effects,
             best_effort: &parsed.best_effort,
@@ -1612,7 +1664,10 @@ fn by_word_insert(
 /// no-match fallback. Charged through P2 (§8).
 struct P2Expand<'r> {
     resolver: &'r dyn PathResolver,
-    caps: std::cell::RefCell<&'r mut FsCaps>,
+    caps: std::cell::RefCell<FsCaps>,
+    /// The globs already expanded, by pattern: `dev` reads one word in
+    /// several ways, and a repeat must not spend the caps again.
+    globs: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Vec<std::path::PathBuf>>>,
     home: &'r [u8],
 }
 
@@ -1642,9 +1697,15 @@ impl dev::GlobExpand for P2Expand<'_> {
                 i += 1;
             }
         }
-        let Ok(mut caps) = self.caps.try_borrow_mut() else {
-            return vec![];
-        };
+        let globbed = word.has_unquoted_glob();
+        if globbed && let Some(found) = self.globs.borrow().get(raw) {
+            let bytes: usize = found.iter().map(|p| p.as_os_str().len() + 32).sum();
+            if m.charge(found.len() as u64 + 1).is_err() || m.charge_alloc(bytes).is_err() {
+                return vec![];
+            }
+            return found.clone();
+        }
+        let mut caps = self.caps.borrow_mut();
         let Ok(exp) = crate::policy::v4::paths::expand_shell_glob(
             &word,
             b"/",
@@ -1661,7 +1722,6 @@ impl dev::GlobExpand for P2Expand<'_> {
         // fallback (no match: `spelled` unset) is dropped; a real match, or
         // a literal word's own path, stays whatever bytes its canonical
         // path holds (`$HOME/store[1]`)
-        let globbed = word.has_unquoted_glob();
         let mut out = vec![];
         for t in exp.exact_matches {
             if globbed && t.spelled.is_none() {
@@ -1676,6 +1736,12 @@ impl dev::GlobExpand for P2Expand<'_> {
             out.push(std::path::PathBuf::from(&*String::from_utf8_lossy(
                 &canonical,
             )));
+        }
+        if globbed {
+            let bytes: usize = out.iter().map(|p| p.as_os_str().len() + 32).sum();
+            if m.charge_alloc(bytes + raw.len() + 64).is_ok() {
+                self.globs.borrow_mut().insert(raw.to_vec(), out.clone());
+            }
         }
         out
     }
@@ -1720,7 +1786,7 @@ fn attached_value_role(
             Some(FlagKind::Value(r)) => {
                 return Ok((i + c.len_utf8() < rest.len()).then_some(r));
             }
-            Some(FlagKind::Bool) => {}
+            Some(FlagKind::Bool | FlagKind::Optional) => {}
             None => return Ok(None),
         }
     }
@@ -2096,7 +2162,9 @@ fn resolve_kv_hard_deny_aliases<'a>(
     // most an eighth of what is left), so they never starve a check that
     // can find a HardDeny: every exact value above is read already, and
     // `dev`'s checks run on what is left. A hit they find stands (§8); once
-    // their budget is spent, the word they were reading is a doubt.
+    // their budget is spent, the word they were reading is Exhausted: the
+    // line controls how much they cost, so it asks under FullAccess too
+    // (§1 step 5, D-P003).
     // The call's budget is charged what the pass spent, after it (M1-59
     // round 3): never more than the cap, which is at most an eighth of what
     // is left, so the charge always fits.
@@ -2114,7 +2182,7 @@ fn resolve_kv_hard_deny_aliases<'a>(
     // charged cache for the pass): a repeat is not resolved again (M1 gate
     // round 2, finding 2).
     let mut seen_attached: AttachedSeen<'a> = std::collections::HashMap::new();
-    let mut unfinished: Option<(UnitIndex, usize, &'a [u8])> = None;
+    let mut unfinished: Option<(UnitIndex, usize, ExhaustReason)> = None;
     for &(idx, argv_index, spelled) in &speculative {
         let (idx, argv_index) = (idx as usize, argv_index as usize);
         let spelled = spellings.get(spelled as usize).copied();
@@ -2149,26 +2217,25 @@ fn resolve_kv_hard_deny_aliases<'a>(
             },
             &mut spec_budget,
         );
-        if done.is_err() {
-            unfinished = Some((u.index, argv_index, src.bytes()));
+        if let Err(e) = done {
+            unfinished = Some((u.index, argv_index, e.reason));
+            break;
+        }
+        // the line's own words spent the pass's filesystem caps
+        if spec_caps.padded() {
+            unfinished = Some((u.index, argv_index, ExhaustReason::FilesystemCaps));
             break;
         }
     }
     budget.charge(units_cap - spec_budget.remaining_units())?;
     budget.charge_alloc(alloc_cap - spec_budget.remaining_alloc_bytes())?;
-    if let Some((unit, argv_index, word)) = unfinished {
-        // the word's readings not made are a doubt (§2), on the call's
-        // budget: a path that could not be resolved
-        let shown = &word[..word.len().min(256)];
-        budget.charge(shown.len() as u64 + 1)?;
-        budget.charge_alloc(shown.len())?;
+    if let Some((unit, argv_index, reason)) = unfinished {
+        // the readings not made, on the call's budget
         push_charged(
             outcomes,
             PartResult {
                 part: PartId::Operand { unit, argv_index },
-                outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath {
-                    path: shown.to_vec(),
-                }),
+                outcome: PartOutcome::Exhausted(reason),
             },
             budget,
         )?;
@@ -2178,10 +2245,11 @@ fn resolve_kv_hard_deny_aliases<'a>(
 
 /// The speculative readings' budget and filesystem caps (entries read,
 /// directory opens, stats, link reads, canonicalizations), at most: M1-59
-/// round 2, finding 6.
-const SPECULATIVE_UNITS: u64 = crate::policy::limits::COMPUTE_BUDGET_UNITS / 16;
-const SPECULATIVE_ALLOC: usize = crate::policy::limits::COMPUTE_BUDGET_ALLOC_BYTES / 16;
-const SPECULATIVE_FS: (usize, usize, usize, usize, usize) = (1_024, 64, 1_024, 128, 256);
+/// round 2, finding 6. Running out asks in every setting, so an ordinary
+/// `gcc` line with 26 options has to fit (about 620 KB and 1,300 stats).
+const SPECULATIVE_UNITS: u64 = crate::policy::limits::COMPUTE_BUDGET_UNITS / 8;
+const SPECULATIVE_ALLOC: usize = crate::policy::limits::COMPUTE_BUDGET_ALLOC_BYTES / 8;
+const SPECULATIVE_FS: (usize, usize, usize, usize, usize) = (1_024, 256, 4_096, 512, 1_024);
 
 /// A word read speculatively: its unit (by position), argv index, and the
 /// spelling when it is one of P2's glob matches (with the cwd it was
@@ -2872,6 +2940,9 @@ fn modeled_nested_shell_effects(unit: &CommandUnit, shell_name: &'static str) ->
         home_readonly_eligible: false,
         cd_target_operand: None,
         git_selects_by_name: false,
+        cwd_read_too: false,
+        searches_cwd: false,
+        search_words: false,
         unread: Vec::new(),
     }
 }
@@ -2884,6 +2955,7 @@ fn compute_command_home_readonly(
     targets: &[Target],
     rule_coverage: &RuleCoverage,
     protected: &ProtectedSet,
+    root_rule: RootRule,
     budget: &mut ComputeBudget,
     outcomes: &mut Vec<PartResult>,
 ) -> bool {
@@ -2922,16 +2994,18 @@ fn compute_command_home_readonly(
                 let is_this_unit_root = match &t.origin {
                     TargetOrigin::Operand { unit, argv_index } if *unit == u.index => {
                         eff.roles.get(*argv_index).is_some_and(|r| {
-                            matches!(
-                                r,
-                                OperandRole::Path
-                                    | OperandRole::FlagValue(crate::policy::model::ValueRole::Path)
-                            )
+                            // a flag's path value names no tree (`rg -f`)
+                            matches!(r, OperandRole::Path)
                         })
                     }
                     TargetOrigin::ImplicitCwd { unit: Some(unit) } if *unit == u.index => {
-                        // Implicit cwd root on `rg`/`grep -r` asks in Home (`dev` `engine.rs:826`).
-                        return false;
+                        // Implicit cwd root on `rg`/`grep -r` asks in Home (`dev`
+                        // `engine.rs:826`). A workspace thread's is its folder, or
+                        // another root to check as any (S1).
+                        if root_rule == RootRule::Home {
+                            return false;
+                        }
+                        true
                     }
                     _ => false,
                 };
@@ -2942,7 +3016,7 @@ fn compute_command_home_readonly(
                 let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
                     return false;
                 };
-                match home_recursive_root_ok(canonical, protected, shared, budget) {
+                match recursive_root_ok(canonical, root_rule, protected, shared, budget) {
                     Ok(true) => {}
                     Ok(false) => return false,
                     Err(e) => {
@@ -3037,6 +3111,7 @@ fn evaluate_paths(
             check: input.check,
             preset: input.preset,
             thread_id: input.thread,
+            workspace_id: input.workspace_id,
             units: &[],
             effects: &[],
             best_effort: &empty_be,
@@ -3079,8 +3154,9 @@ fn evaluate_paths(
                         &mut outcome.parts,
                     )
                 };
-                check_subject_recursive_roots_home_ok(
+                check_subject_recursive_roots_ok(
                     roots.as_deref().unwrap_or(&targets),
+                    RootRule::of(input),
                     protected,
                     budget,
                     &mut outcome.parts,
@@ -3090,11 +3166,23 @@ fn evaluate_paths(
         _ => false,
     };
 
+    let clear = clear_path_parts(
+        input,
+        paths,
+        &targets,
+        home_readonly_all,
+        protected,
+        resolver,
+        fs_caps,
+        budget,
+        &mut outcome.parts,
+    );
     let verdict = decide_recorded(
         outcome,
         &rule_coverage,
         input.preset,
-        home_readonly_all,
+        clear,
+        fs_caps,
         budget,
     );
     let remember = if verdict == PolicyVerdict::Ask {
@@ -3102,6 +3190,7 @@ fn evaluate_paths(
             check: input.check,
             preset: input.preset,
             thread_id: input.thread,
+            workspace_id: input.workspace_id,
             units: &[],
             effects: &[],
             best_effort: &empty_be,
@@ -3181,8 +3270,9 @@ fn subject_roots(
     Some(out)
 }
 
-fn check_subject_recursive_roots_home_ok(
+fn check_subject_recursive_roots_ok(
     targets: &[Target],
+    root_rule: RootRule,
     protected: &ProtectedSet,
     budget: &mut ComputeBudget,
     outcomes: &mut Vec<PartResult>,
@@ -3206,7 +3296,7 @@ fn check_subject_recursive_roots_home_ok(
         let TargetResolution::Resolved { canonical, .. } = &t.resolution else {
             return false;
         };
-        match home_recursive_root_ok(canonical, protected, &shared, budget) {
+        match recursive_root_ok(canonical, root_rule, protected, &shared, budget) {
             Ok(true) => {}
             Ok(false) => return false,
             Err(e) => {
@@ -3252,7 +3342,8 @@ fn evaluate_fetch(
     };
     if let Some(file_url) = &mut file_url {
         // a path a fetcher would read that Atrium can't decode is Unread
-        // (D-225: it asks in every setting); its raw spelling is still
+        // (D-225: it asks in every setting but FullAccess (D-P003)); its raw
+        // spelling is still
         // checked below
         if let Some(raw) = file_url.undecodable.take() {
             outcome.parts.push(PartResult {
@@ -3299,6 +3390,7 @@ fn evaluate_fetch(
         check: input.check,
         preset: input.preset,
         thread_id: input.thread,
+        workspace_id: input.workspace_id,
         units: &[],
         effects: &[],
         best_effort: &empty_be,
@@ -3311,7 +3403,15 @@ fn evaluate_fetch(
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
-    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, false, budget);
+    let clear = clear_parts(input, false);
+    let verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        clear,
+        fs_caps,
+        budget,
+    );
     CallEvaluation {
         verdict,
         outcome: std::mem::take(outcome),
@@ -3487,14 +3587,14 @@ const MCP_COMPONENT_CHARS: usize = 255;
 const MCP_PATH_MAX: usize = 4096;
 /// Most distinct values tier 1 (path-shaped values outside `883f5da`'s
 /// set) resolves. Each costs about one `lstat` per level of the folder up
-/// to its first missing component; past the cap the call has an Unread
-/// part, so it asks (D-226).
+/// to its first missing component; past the cap the call has an Unread part,
+/// so it asks (D-226), except under FullAccess (D-P003).
 const MCP_SHAPED_MAX: usize = 512;
 /// Most distinct bare names (tier 2) an MCP call's input has resolved at
 /// the session's folder (M1-60 round 3, finding 1). Each costs about one
 /// `lstat` per level of the folder; at this cap even a folder 20 levels
 /// deep spends well under `FS_MAX_STATS` (16,384). Past it the call has an
-/// Unread part, so it asks (D-226).
+/// Unread part, so it asks (D-226), except under FullAccess (D-P003).
 const MCP_BARE_NAMES_MAX: usize = 512;
 
 /// How an MCP input string is resolved as a path, if at all (D-226; M1-60
@@ -3745,8 +3845,8 @@ fn shift_subject_path(part: &mut PartId, first: usize) {
 /// Most paths tier 0b ([`mcp_derived_paths`]) resolves: the paths `file:`
 /// URIs name and the home folder forms expanded. Each costs about one
 /// `lstat` per level of the folder up to its first missing component, as
-/// a tier 1 value does; past the cap the call has an Unread part, so it
-/// asks (D-225).
+/// a tier 1 value does; past the cap the call has an Unread part, so it asks
+/// (D-225), except under FullAccess (D-P003).
 const MCP_DERIVED_MAX: usize = 512;
 /// Linear passes over one tier 0b value, at most: the NUL scan,
 /// [`mcp_unopenable`]'s six, the [`home_var`] head check and
@@ -4157,7 +4257,7 @@ fn mcp_derived_paths<'s>(
     }
     if let Some(raw) = unread {
         // a path a server would open that Atrium can't read is Unread
-        // (D-225: it asks in every setting)
+        // (D-225: it asks in every setting but FullAccess (D-P003))
         parts.push(PartResult {
             part: PartId::WholeCall,
             outcome: PartOutcome::Unread(UnreadReason::UnresolvablePath { path: raw }),
@@ -4208,8 +4308,9 @@ fn evaluate_mcp(
         //   M1 gate round 2, finding 4), at most `MCP_SHAPED_MAX`;
         // - tier 2: bare names (M1-60 round 2, finding 2), at most
         //   `MCP_BARE_NAMES_MAX`.
-        // Past a later tier's cap the call has an Unread part, and if the
-        // budget runs out there it is Exhausted: either way it asks.
+        // Past a later tier's cap the call has an Unread part, which asks
+        // except under FullAccess (D-P003); if the budget runs out there it is
+        // Exhausted, which always asks.
         let mut tier0: Vec<String> = Vec::new();
         let mut alloc_err = None;
         for &s in &strings {
@@ -4413,7 +4514,8 @@ fn evaluate_mcp(
             &mut targets,
         );
         if derived.over_cap || shaped_over_cap || over_cap {
-            // more values than Atrium reads: the call asks (D-225)
+            // more values than Atrium reads: the call asks (D-225), except
+            // under FullAccess (D-P003)
             outcome.parts.push(PartResult {
                 part: PartId::WholeCall,
                 outcome: PartOutcome::Unread(UnreadReason::WalkCapReached(FsCap::Stats)),
@@ -4426,6 +4528,7 @@ fn evaluate_mcp(
         check: input.check,
         preset: input.preset,
         thread_id: input.thread,
+        workspace_id: input.workspace_id,
         units: &[],
         effects: &[],
         best_effort: &empty_be,
@@ -4438,7 +4541,15 @@ fn evaluate_mcp(
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
-    let verdict = decide_recorded(outcome, &rule_coverage, input.preset, false, budget);
+    let clear = clear_parts(input, false);
+    let verdict = decide_recorded(
+        outcome,
+        &rule_coverage,
+        input.preset,
+        clear,
+        fs_caps,
+        budget,
+    );
     CallEvaluation {
         verdict,
         outcome: std::mem::take(outcome),
@@ -4462,6 +4573,7 @@ fn evaluate_none(
         check: input.check,
         preset: input.preset,
         thread_id: input.thread,
+        workspace_id: input.workspace_id,
         units: &[],
         effects: &[],
         best_effort: &empty_be,
@@ -4652,6 +4764,7 @@ fn evaluate_unknown(
         check: input.check,
         preset: input.preset,
         thread_id: input.thread,
+        workspace_id: input.workspace_id,
         units: &[],
         effects: &[],
         best_effort: &best_effort,
@@ -4778,22 +4891,46 @@ fn deny_past_exhaustion_covering(
     None
 }
 
-/// `dev` `Home::root_ok`: recursive search roots in Home must lie strictly
-/// inside `home` (not `home` itself or an ancestor/sibling outside `home`)
-/// and must not equal or contain any protected/store path.
-fn home_recursive_root_ok(
+/// Which roots a recursive read may have and still be a plain read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootRule {
+    /// Home's (`dev` `Home::root_ok`): named, and strictly inside `home`.
+    Home,
+    /// A workspace thread's (S1): also the working directory, or a folder
+    /// outside `home` that doesn't hold it.
+    Workspace,
+}
+
+impl RootRule {
+    fn of(input: &PolicyInput<'_>) -> Self {
+        if input.folder.is_some() {
+            Self::Workspace
+        } else {
+            Self::Home
+        }
+    }
+}
+
+/// Whether a recursive search of `canonical` is a plain read under `rule`.
+/// Under either, the root is neither `home` nor a folder that holds it, and
+/// doesn't equal or contain any protected/store path.
+fn recursive_root_ok(
     canonical: &[u8],
+    rule: RootRule,
     protected: &ProtectedSet,
     shared: &SharedSensitive,
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
     let folded = fold_path_listed(canonical, protected.folds, budget)?;
     let home = shared.home_folded();
-    let Some(rest) = under_bytes(&folded, home) else {
-        return Ok(false);
-    };
-    if rest.is_empty() {
-        return Ok(false);
+    let rest = under_bytes(&folded, home);
+    match rest {
+        Some(b"") => return Ok(false),
+        Some(_) => {}
+        None if rule == RootRule::Home || under_bytes(home, &folded).is_some() => {
+            return Ok(false);
+        }
+        None => {}
     }
 
     // Must not equal or contain any Atrium data/protected path.
@@ -4808,6 +4945,11 @@ fn home_recursive_root_ok(
             return Ok(false);
         }
     }
+
+    // Every credential file/tree and store is inside `home`.
+    let Some(rest) = rest else {
+        return Ok(true);
+    };
 
     // Must not equal or contain any credential file/tree, `.ssh`, browser root, or store.
     // Since `folded = home + "/" + rest` with non-empty `rest`, checking whether
@@ -5052,6 +5194,7 @@ fn deny_after_parse_exhaustion(
         check: input.check,
         preset: input.preset,
         thread_id: input.thread,
+        workspace_id: input.workspace_id,
         units: &units,
         effects: &effects,
         best_effort: &best_effort,
@@ -5089,6 +5232,7 @@ fn finalize_exhausted_or_ask(
         check: input.check,
         preset: input.preset,
         thread_id: input.thread,
+        workspace_id: input.workspace_id,
         units,
         effects,
         best_effort,
@@ -5099,7 +5243,12 @@ fn finalize_exhausted_or_ask(
     // The outcome already holds an Exhausted part, so a further exhaustion
     // in the rules' run changes nothing.
     let (rule_coverage, _) = evaluate_rules_reserving_deny(&rule_ctx, rules, budget);
-    let verdict = decide(&outcome, &rule_coverage, input.preset, home_readonly_all);
+    // Nothing here ran the best-effort pass or the directory-change checks,
+    // so no setting allows it, FullAccess included (D-P003 keeps both first).
+    let verdict = match decide(&outcome, &rule_coverage, input.preset, home_readonly_all) {
+        PolicyVerdict::Allow { .. } => PolicyVerdict::Ask,
+        verdict => verdict,
+    };
     CallEvaluation {
         verdict,
         outcome,

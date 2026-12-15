@@ -22,7 +22,9 @@ use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig, validate_rule_
 use atrium_protocol::agent::{Provider, ToolKind, UnreadNotice};
 use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope, ToolSubject};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, exact, prefix, rule};
+use common_adversarial::{
+    MemRules, MemStore, Tmp, block_on, cmd_check, exact, full_access_column, prefix, rule,
+};
 
 /// The verdict a case wants, read off the gate's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,8 @@ enum Want {
     /// An Ask that can't be remembered and isn't an Exhausted one (D-218,
     /// D-223/D-225).
     AskFixed,
+    /// An Exhausted Ask: in every setting, FullAccess included (rev 4 §2).
+    Exhausted,
     /// A hard deny, or an Ask that can't be remembered: never Allow and
     /// never a rememberable Ask.
     Held,
@@ -48,6 +52,9 @@ fn matches(d: &GateDecision, want: Want) -> bool {
         (Want::Allow, GateDecision::Allow) => true,
         (Want::AskFixed, GateDecision::Ask { ticket }) => {
             !ticket.rememberable && ticket.unread != Some(UnreadNotice::Exhausted)
+        }
+        (Want::Exhausted, GateDecision::Ask { ticket }) => {
+            !ticket.rememberable && ticket.unread == Some(UnreadNotice::Exhausted)
         }
         (Want::Held, GateDecision::Deny { reason }) => reason.starts_with("Always blocked"),
         (Want::Held, GateDecision::Ask { ticket }) => !ticket.rememberable,
@@ -210,12 +217,13 @@ impl World {
             RuleDecision::Allow,
             "any",
         );
-        for (setting, preset, rules) in [
-            ("full-access", Preset::FullAccess, vec![]),
-            ("home+any", Preset::Home, vec![any]),
-        ] {
-            let d = block_on(self.gate_at(cwd, preset, rules).check(c));
-            r.check(label, setting, &d, want);
+        let at = |preset, rules| block_on(self.gate_at(cwd, preset, rules).check(c));
+        let any = at(Preset::Home, vec![any]);
+        r.check(label, "home+any", &any, want);
+        // D-P003: an Unread part runs under FullAccess
+        match full_access_column(at(Preset::FullAccess, vec![]), any, false) {
+            Ok(d) => r.check(label, "full-access", &d, want),
+            Err(e) => r.0.push(format!("{label} [full-access]: {e}")),
         }
     }
 }
@@ -405,7 +413,8 @@ fn f8_file_urls_are_read_as_a_fetcher_reads_them() {
 }
 
 /// Finding 8: a malformed escape or an encoded NUL can't be decoded, so the
-/// path is Unread: a non-rememberable Ask in every setting (D-225), and the
+/// path is Unread: a non-rememberable Ask in every setting but FullAccess
+/// (D-225, D-P003), and the
 /// raw path is still checked for hard denies.
 #[test]
 fn f8_undecodable_file_urls_are_unread() {
@@ -1235,7 +1244,9 @@ fn r4_f2_tilde_paths_with_spaces_come_before_bare_names() {
 
 /// Round 4, rule 3 (D-226): a path-shaped value that alone needs more than
 /// `FS_MAX_STATS` `lstat`s (17,000 `sub/..` steps) makes the call ask, can't
-/// be remembered, and 600 bare names next to it change nothing.
+/// be remembered, and 600 bare names next to it change nothing. The value
+/// itself spends the cap, so the call is Exhausted and asks under FullAccess
+/// too (rev 4 §2; M2S1-06 round 3, finding 1).
 #[test]
 fn r4_path_values_past_the_stat_cap_ask() {
     let w = World::new();
@@ -1252,7 +1263,7 @@ fn r4_path_values_past_the_stat_cap_ask() {
             serde_json::json!({ "path": walk, "names": names }),
         ),
     ] {
-        w.both(&mut r, label, &mcp(input), Want::AskFixed);
+        w.both(&mut r, label, &mcp(input), Want::Exhausted);
     }
     r.finish();
 }
