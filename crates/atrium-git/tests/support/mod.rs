@@ -5,7 +5,8 @@ use atrium_host::{
     supervise::{CancelToken, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder},
 };
 use std::{
-    path::Path,
+    ffi::OsString,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -38,6 +39,9 @@ impl ProcessRecorder for Recorder {
 /// could be inherited by a process another test starts at that moment, and
 /// running the file would fail with `ETXTBSY`.
 pub fn executable(path: &Path, body: impl AsRef<[u8]>) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
     let source = path.with_extension("source");
     std::fs::write(&source, body).unwrap();
     let status = std::process::Command::new("install")
@@ -50,6 +54,7 @@ pub fn executable(path: &Path, body: impl AsRef<[u8]>) {
 }
 pub struct Fixture {
     pub dir: tempfile::TempDir,
+    canonical: PathBuf,
     pub git: Git,
     pub ctx: GitCtx,
     pub recorder: Arc<Recorder>,
@@ -59,62 +64,84 @@ impl Default for Fixture {
         Self::new()
     }
 }
+/// Returns whether the filesystem at `dir` accepts raw non-UTF-8 filenames
+/// (e.g. ext4/tmpfs on Linux; APFS on macOS rejects invalid UTF-8 with EILSEQ).
+pub fn supports_non_utf8_filenames(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStringExt;
+    let probe = dir.join(OsString::from_vec(b".atrium-utf8-probe-\xff".to_vec()));
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
 impl Fixture {
     pub fn new() -> Self {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-        std::fs::create_dir(dir.path().join("hooks")).unwrap();
-        std::fs::create_dir(dir.path().join("home")).unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(canonical.join("hooks")).unwrap();
+        std::fs::create_dir(canonical.join("home")).unwrap();
+        std::fs::create_dir_all(canonical.join("template/hooks")).unwrap();
+        std::fs::create_dir_all(canonical.join("template/info")).unwrap();
         let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
-        let env = vec![
-            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-            ("HOME".into(), dir.path().join("home").into_os_string()),
-            ("GIT_AUTHOR_NAME".into(), "Test".into()),
-            ("GIT_AUTHOR_EMAIL".into(), "test@example.invalid".into()),
-            ("GIT_COMMITTER_NAME".into(), "Test".into()),
-            ("GIT_COMMITTER_EMAIL".into(), "test@example.invalid".into()),
-        ];
-        let git = Git::new(None, env, dir.path().join("hooks"), recorder.clone());
+        let env = Self::env_for(&canonical);
+        let git = Git::new(None, env, canonical.join("hooks"), recorder.clone());
         let ctx = GitCtx {
             owner: ProcessOwner::Git {
                 op: None,
                 root: None,
                 worktree: None,
-                path: dir.path().into(),
+                path: canonical.clone(),
             },
             deadline: Instant::now() + Duration::from_secs(120),
             cancel: CancelToken::default(),
         };
         let f = Self {
             dir,
+            canonical,
             git,
             ctx,
             recorder,
         };
         f.cmd(&["init", "-b", "main"]);
-        f.write(".git/info/exclude", "/hooks/\n/home/\n");
+        f.write(".git/info/exclude", "/hooks/\n/home/\n/template/\n");
         f.write("initial", "initial\n");
         f.cmd(&["add", "initial"]);
         f.cmd(&["commit", "-m", "initial"]);
         f
     }
+    fn env_for(root: &Path) -> Vec<(OsString, OsString)> {
+        vec![
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            (
+                "GIT_TEMPLATE_DIR".into(),
+                root.join("template").into_os_string(),
+            ),
+            ("HOME".into(), root.join("home").into_os_string()),
+            ("GIT_AUTHOR_NAME".into(), "Test".into()),
+            ("GIT_AUTHOR_EMAIL".into(), "test@example.invalid".into()),
+            ("GIT_COMMITTER_NAME".into(), "Test".into()),
+            ("GIT_COMMITTER_EMAIL".into(), "test@example.invalid".into()),
+        ]
+    }
+    pub fn base_env(&self) -> Vec<(OsString, OsString)> {
+        Self::env_for(&self.canonical)
+    }
+    pub fn template_dir(&self) -> PathBuf {
+        self.canonical.join("template")
+    }
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        &self.canonical
     }
     pub fn program(&self, body: &str) -> Git {
         let path = self.path().join("hooks/git-wrapper");
         executable(&path, body);
         Git::new(
             Some(path),
-            vec![
-                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-                ("HOME".into(), self.path().join("home").into_os_string()),
-                ("GIT_AUTHOR_NAME".into(), "Test".into()),
-                ("GIT_AUTHOR_EMAIL".into(), "test@example.invalid".into()),
-                ("GIT_COMMITTER_NAME".into(), "Test".into()),
-                ("GIT_COMMITTER_EMAIL".into(), "test@example.invalid".into()),
-            ],
+            self.base_env(),
             self.path().join("hooks/empty"),
             self.recorder.clone(),
         )
@@ -129,13 +156,7 @@ impl Fixture {
         let out = std::process::Command::new("git")
             .current_dir(path)
             .args(argv)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("HOME", self.path().join("home"))
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .envs(self.base_env())
             .output()
             .unwrap();
         assert!(

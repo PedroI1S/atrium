@@ -299,6 +299,12 @@ impl Git {
         let mut guard = Guard(Some(child));
         let stdout = Arc::new(Mutex::new(C::default()));
         let stderr = Arc::new(Mutex::new(Tail::default()));
+        enum DrainEnd {
+            Closed(std::io::Result<()>),
+            Cancelled,
+            Deadline,
+            TimedOut,
+        }
         let (reason, ended, pipes) = {
             let child = guard.0.as_mut().expect("child");
             let confirm = tokio::select! {
@@ -352,12 +358,25 @@ impl Git {
                 pipes=&mut drains => { let (reason,ended)=monitor.await; (reason,ended,Some(pipes)) }
             };
             // Detached descendants are outside process groups, but cannot hold our
-            // response open forever by retaining a pipe descriptor.
+            // response open past the command deadline, cancellation, or close cap.
             let pipes = match pipes {
-                Some(pipes) => Some(pipes),
-                None => tokio::time::timeout(OUTPUT_CLOSE_TIMEOUT, &mut drains)
-                    .await
-                    .ok(),
+                Some(pipes) => DrainEnd::Closed(pipes),
+                None => {
+                    let close_at = Instant::now() + OUTPUT_CLOSE_TIMEOUT;
+                    let limit = ctx.deadline.min(close_at);
+                    tokio::select! {
+                        biased;
+                        pipes = &mut drains => DrainEnd::Closed(pipes),
+                        _ = ctx.cancel.cancelled() => DrainEnd::Cancelled,
+                        _ = tokio::time::sleep_until(limit.into()) => {
+                            if ctx.deadline <= close_at {
+                                DrainEnd::Deadline
+                            } else {
+                                DrainEnd::TimedOut
+                            }
+                        }
+                    }
+                }
             };
             (reason, ended, pipes)
         };
@@ -395,13 +414,15 @@ impl Git {
             return Err(reason);
         }
         match pipes {
-            Some(Ok(())) => (),
-            Some(Err(error)) if push => {
+            DrainEnd::Closed(Ok(())) => (),
+            DrainEnd::Closed(Err(error)) if push => {
                 return Err(GitError::Unknown(format!("push output failed: {error}")));
             }
-            Some(Err(error)) => return Err(GitError::Spawn(error)),
-            None if write => (),
-            None => {
+            DrainEnd::Closed(Err(error)) => return Err(GitError::Spawn(error)),
+            DrainEnd::Cancelled | DrainEnd::Deadline | DrainEnd::TimedOut if write => (),
+            DrainEnd::Cancelled => return Err(GitError::Cancelled { cleaned: false }),
+            DrainEnd::Deadline => return Err(GitError::Timeout { cleaned: false }),
+            DrainEnd::TimedOut => {
                 return Err(GitError::Unknown(
                     "output pipe remained open after process exit".into(),
                 ));

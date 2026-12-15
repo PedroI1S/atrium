@@ -4,7 +4,7 @@
 use crate::{Git, GitCtx, GitError, changes::changes, runner::args};
 use atrium_protocol::limits::MAX_GIT_OUTPUT_BYTES;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsString,
     io::Read,
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -13,9 +13,9 @@ use std::{
 
 type Env = Vec<(OsString, OsString)>;
 
-/// How many files of one kind are tried on their own before the rest of that
-/// kind is given up: without `git-lfs`, for example, all of them fail.
-const FATAL_LIMIT: usize = 16;
+/// Maximum fatal-error retry attempts per attribute group before returning an
+/// explicit error rather than silently discarding untried files.
+const FATAL_BUDGET: usize = 64;
 
 pub(crate) struct Snapshot {
     dir: tempfile::TempDir,
@@ -356,22 +356,50 @@ impl Git {
                 .or_default()
                 .push(path);
         }
-        for ((filtered, ..), paths) in kinds {
+        for ((filtered, filter, _), paths) in kinds {
             // Writing the index can read files of another kind again.
             let env = if filtered { env } else { lenient };
-            let mut failures = 0;
-            let mut pending = vec![paths];
-            while let Some(paths) = pending.pop() {
-                match self.add(ctx, wt, paths.iter().copied(), env).await {
+            let mut attempts = 0usize;
+            let mut pending = VecDeque::from([paths]);
+            let mut checked_missing = false;
+            while let Some(mut batch) = pending.pop_front() {
+                match self.add(ctx, wt, batch.iter().copied(), env).await {
                     Ok(()) | Err(GitError::Failed { code: Some(1), .. }) => (),
-                    Err(GitError::Failed { .. }) if paths.len() > 1 => {
-                        let (first, second) = paths.split_at(paths.len() / 2);
-                        pending.extend([second.to_vec(), first.to_vec()]);
-                    }
-                    Err(GitError::Failed { .. }) => {
-                        failures += 1;
-                        if failures == FATAL_LIMIT {
-                            break;
+                    Err(GitError::Failed { stderr_tail, .. }) => {
+                        if filtered && !checked_missing {
+                            checked_missing = true;
+                            if self.filter_command_missing(ctx, wt, filter).await? {
+                                break;
+                            }
+                        }
+                        if batch.len() == 1 {
+                            attempts += 1;
+                            if attempts >= FATAL_BUDGET && !pending.is_empty() {
+                                return Err(GitError::Precondition(
+                                    "too many fatal filter or encoding failures to complete comparison"
+                                        .into(),
+                                ));
+                            }
+                            continue;
+                        }
+                        attempts += 1;
+                        if attempts >= FATAL_BUDGET {
+                            return Err(GitError::Precondition(
+                                "too many fatal filter or encoding failures to complete comparison"
+                                    .into(),
+                            ));
+                        }
+                        if let Some(pos) = failed_path_in_stderr(&stderr_tail, filter)
+                            .and_then(|name| batch.iter().position(|p| *p == name))
+                        {
+                            batch.remove(pos);
+                            if !batch.is_empty() {
+                                pending.push_front(batch);
+                            }
+                        } else {
+                            let (first, second) = batch.split_at(batch.len() / 2);
+                            pending.push_back(first.to_vec());
+                            pending.push_back(second.to_vec());
                         }
                     }
                     Err(e) => return Err(e),
@@ -379,6 +407,53 @@ impl Git {
             }
         }
         Ok(())
+    }
+
+    /// True only when the filter's configured command is a simple program name
+    /// (no shell branching/metacharacters) whose executable is not present, so
+    /// no file using this filter can succeed.
+    async fn filter_command_missing(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        filter: &[u8],
+    ) -> Result<bool, GitError> {
+        let Ok(name) = std::str::from_utf8(filter) else {
+            return Ok(false);
+        };
+        if name.is_empty() {
+            return Ok(false);
+        }
+        let command = match self
+            .optional(
+                ctx,
+                wt,
+                &["config", "--get", &format!("filter.{name}.process")],
+            )
+            .await?
+        {
+            Some(cmd) => cmd,
+            None => match self
+                .optional(
+                    ctx,
+                    wt,
+                    &["config", "--get", &format!("filter.{name}.clean")],
+                )
+                .await?
+            {
+                Some(cmd) => cmd,
+                None => return Ok(false),
+            },
+        };
+        let search_path = self
+            .base_env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        Ok(simple_command_missing(&command, wt, &search_path))
     }
 
     /// In a partial clone, fetches the content a comparison needs: the real
@@ -408,5 +483,140 @@ impl Git {
         let argv = crate::changes::diff_args(&["--numstat"], base);
         self.run(ctx, wt, &argv, false, None, &env).await?;
         Ok(())
+    }
+}
+
+/// Extracts the path git blamed in a fatal `LC_ALL=C` clean-filter or encoding
+/// error, if present. Callers verify the returned bytes match an entry in the
+/// current batch before acting on them.
+fn failed_path_in_stderr<'a>(stderr_tail: &'a str, filter: &[u8]) -> Option<&'a [u8]> {
+    let filter_suffix = (!filter.is_empty()).then(|| {
+        format!(
+            ": clean filter '{}' failed",
+            String::from_utf8_lossy(filter)
+        )
+    });
+    for line in stderr_tail.lines().rev() {
+        let Some(rest) = line.strip_prefix("fatal: ") else {
+            continue;
+        };
+        if let Some(suffix) = &filter_suffix
+            && let Some(path) = rest.strip_suffix(suffix.as_str())
+        {
+            return Some(path.as_bytes());
+        }
+        if let Some(after) = rest.strip_prefix("failed to encode '")
+            && let Some((path, _)) = after.split_once("' from ")
+        {
+            return Some(path.as_bytes());
+        }
+        if let Some(after) = rest.strip_prefix("BOM is required in '")
+            && let Some((path, _)) = after.split_once("' if encoded as ")
+        {
+            return Some(path.as_bytes());
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn simple_command_missing(command: &str, wt: &Path, search_path: &OsString) -> bool {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '&'
+                    | '|'
+                    | '`'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '\n'
+                    | '\r'
+                    | '='
+                    | '<'
+                    | '>'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '*'
+                    | '?'
+                    | '['
+            )
+        })
+    {
+        return false;
+    }
+    let Some(program) = trimmed.split_ascii_whitespace().next() else {
+        return false;
+    };
+    if matches!(
+        program,
+        ":" | "."
+            | "break"
+            | "cd"
+            | "command"
+            | "continue"
+            | "echo"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "false"
+            | "printf"
+            | "read"
+            | "readonly"
+            | "return"
+            | "set"
+            | "shift"
+            | "test"
+            | "["
+            | "times"
+            | "trap"
+            | "true"
+            | "unset"
+    ) {
+        return false;
+    }
+    if program.contains('/') {
+        !is_executable_file(&wt.join(program))
+    } else {
+        !std::env::split_paths(search_path).any(|dir| is_executable_file(&dir.join(program)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_failed_path_from_fatal_filter_and_encoding_stderr() {
+        assert_eq!(
+            failed_path_in_stderr(
+                "error: external filter './f' failed 1\nfatal: bad01.dat: clean filter 'mixed' failed\n",
+                b"mixed",
+            ),
+            Some(b"bad01.dat".as_slice())
+        );
+        assert_eq!(
+            failed_path_in_stderr(
+                "fatal: failed to encode 'bad0.u16' from UTF-16 to UTF-8\n",
+                b"",
+            ),
+            Some(b"bad0.u16".as_slice())
+        );
+        assert_eq!(
+            failed_path_in_stderr(
+                "fatal: BOM is required in 'bad1.u16' if encoded as 'UTF-16'\n",
+                b"",
+            ),
+            Some(b"bad1.u16".as_slice())
+        );
+        assert_eq!(failed_path_in_stderr("unrelated\n", b"mixed"), None);
     }
 }

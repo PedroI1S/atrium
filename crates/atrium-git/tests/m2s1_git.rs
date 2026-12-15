@@ -260,12 +260,13 @@ async fn s5_partially_staged_selected_file_commits_worktree_content() {
 async fn s5_pathspec_shaped_and_non_utf8_names() {
     let f = Fixture::new();
     use std::os::unix::ffi::OsStringExt;
-    let names = vec![
-        "-n".into(),
-        "*".into(),
-        ":(glob)x".into(),
-        std::ffi::OsString::from_vec(vec![0xff]),
-    ];
+    let non_utf8 = std::ffi::OsString::from_vec(vec![0xff]);
+    let fs_non_utf8 = support::supports_non_utf8_filenames(f.path());
+    let mut names: Vec<std::ffi::OsString> =
+        vec!["-n".into(), "*".into(), ":(glob)x".into(), "café".into()];
+    if fs_non_utf8 {
+        names.push(non_utf8.clone());
+    }
     for n in &names {
         f.write(n, "literal\n");
     }
@@ -275,11 +276,37 @@ async fn s5_pathspec_shaped_and_non_utf8_names() {
         expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
     };
     f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
-    let tree = f.cmd(&["ls-tree", "--name-only", "HEAD"]);
-    assert!(tree.contains("-n"));
-    assert!(tree.contains(":(glob)x"));
-    assert!(tree.contains('*'));
+    let tree = f.cmd(&[
+        "-c",
+        "core.quotePath=false",
+        "ls-tree",
+        "--name-only",
+        "HEAD",
+    ]);
+    assert!(tree.contains("-n"), "{tree}");
+    assert!(tree.contains(":(glob)x"), "{tree}");
+    assert!(tree.contains('*'), "{tree}");
+    assert!(tree.contains("café"), "{tree}");
     assert!(f.cmd(&["status", "--porcelain"]).is_empty());
+    // Byte-level FileId decoding always accepts raw non-UTF-8 hex bytes even on
+    // filesystems (like APFS) that cannot create a non-UTF-8 path on disk.
+    if !fs_non_utf8 {
+        let missing = f
+            .git
+            .file_diff(
+                &f.ctx,
+                f.path(),
+                DiffScope::Uncommitted,
+                None,
+                &Fixture::id(&non_utf8),
+                DiffContext::Full,
+            )
+            .await;
+        assert!(
+            matches!(&missing, Err(GitError::Invalid(msg)) if msg.contains("regular file")),
+            "non-UTF-8 FileId must pass hex decoding before file_state: {missing:?}"
+        );
+    }
 }
 
 /// S5: a directory or gitlink `FileId` is refused.
@@ -354,13 +381,18 @@ async fn s5_cancel_during_hook_reports_cleaned() {
         message: "cancel".into(),
         expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
     };
-    let cancel = async {
-        while !f.path().join("hooks/started").exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let started = f.path().join("hooks/started");
+    let result = {
+        let commit = f.git.commit(&f.ctx, f.path(), &req);
+        tokio::pin!(commit);
+        tokio::select! {
+            result = &mut commit => panic!("commit ended before pre-commit marker: {result:?}"),
+            () = support::wait_for(&started) => {
+                f.ctx.cancel.cancel();
+                commit.await
+            }
         }
-        f.ctx.cancel.cancel();
     };
-    let (result, ()) = tokio::join!(f.git.commit(&f.ctx, f.path(), &req), cancel);
     assert!(
         matches!(result, Err(GitError::Cancelled { cleaned: true })),
         "{result:?}"

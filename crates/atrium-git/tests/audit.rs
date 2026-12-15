@@ -54,17 +54,16 @@ async fn stop_grace_allows_descendant_cleanup_before_group_kill() {
         message: "cancel".into(),
         expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
     };
-    let cancel = async {
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            while !f.path().join("hooks/ready").exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .unwrap();
-        f.ctx.cancel.cancel();
+    let ready = f.path().join("hooks/ready");
+    let commit = f.git.commit(&f.ctx, f.path(), &req);
+    tokio::pin!(commit);
+    let result = tokio::select! {
+        result = &mut commit => panic!("commit ended before pre-commit marker: {result:?}"),
+        () = support::wait_for(&ready) => {
+            f.ctx.cancel.cancel();
+            commit.await
+        }
     };
-    let (result, ()) = tokio::join!(f.git.commit(&f.ctx, f.path(), &req), cancel);
     assert!(
         matches!(result, Err(GitError::Cancelled { cleaned: true })),
         "{result:?}"
@@ -187,23 +186,27 @@ async fn branch_delete_refuses_checked_out_or_unmerged_tip() {
     let f = Fixture::new();
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
     let head = f.cmd(&["rev-parse", "HEAD"]);
-    assert!(matches!(
-        f.git
-            .delete_branch(&f.ctx, &repo, "main", &head, None)
-            .await,
-        Err(GitError::Precondition(_))
-    ));
+    let res = f
+        .git
+        .delete_branch(&f.ctx, &repo, "main", &head, None)
+        .await;
+    assert!(
+        matches!(res, Err(GitError::Precondition(_))),
+        "expected Precondition deleting checked-out main, got {res:?}"
+    );
     f.cmd(&["checkout", "-b", "worker"]);
     f.write("initial", "worker");
     f.cmd(&["commit", "-am", "worker"]);
     let worker = f.cmd(&["rev-parse", "HEAD"]);
     f.cmd(&["checkout", "main"]);
-    assert!(matches!(
-        f.git
-            .delete_branch(&f.ctx, &repo, "worker", &worker, Some("main"))
-            .await,
-        Err(GitError::Precondition(_))
-    ));
+    let res = f
+        .git
+        .delete_branch(&f.ctx, &repo, "worker", &worker, Some("main"))
+        .await;
+    assert!(
+        matches!(res, Err(GitError::Precondition(_))),
+        "expected Precondition deleting unmerged worker, got {res:?}"
+    );
     assert_eq!(worker, f.cmd(&["rev-parse", "worker"]));
 }
 

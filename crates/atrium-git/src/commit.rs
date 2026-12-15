@@ -445,10 +445,18 @@ impl Git {
             if path.contains(&named) {
                 return Ok(named[0].clone());
             }
-            // A hook amended it.
-            return child.map(|commit| commit[0].clone()).ok_or_else(|| {
-                GitError::Unknown(format!("HEAD has moved away from commit {}", named[0]))
-            });
+            if let Some(child) = child
+                && self
+                    .is_amendment(ctx, wt, &named[0], &child[0], path.len())
+                    .await
+                    .unwrap_or(false)
+            {
+                return Ok(child[0].clone());
+            }
+            return Err(GitError::Unknown(format!(
+                "HEAD has moved away from commit {}",
+                named[0]
+            )));
         }
         if let Some([commit, ..]) = child.map(Vec::as_slice)
             && self
@@ -463,6 +471,72 @@ impl Git {
             return Ok(commit.clone());
         }
         Err(unproven(GitError::HeadMoved))
+    }
+    /// Whether `replacement` took `named`'s place via an amendment (`git commit
+    /// --amend`) rather than an unrelated reset + commit by another process.
+    async fn is_amendment(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        named: &str,
+        replacement: &str,
+        path_len: usize,
+    ) -> Result<bool, GitError> {
+        let count = (path_len + 64).to_string();
+        let argv = [
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+            "log",
+            "--no-show-signature",
+            "--no-decorate",
+            "-g",
+            "-z",
+            "-n",
+            &count,
+            "--format=%H%n%gs",
+            "HEAD",
+        ];
+        let entries = match self.listing(ctx, wt, &argv, None, &vec![]).await {
+            Ok(bytes) => bytes,
+            Err(GitError::Failed { .. }) => vec![],
+            Err(e) => return Err(e),
+        };
+        let log: Vec<_> = fields(&entries)
+            .filter_map(|record| std::str::from_utf8(record).ok()?.split_once('\n'))
+            .collect();
+        if let Some(pos) = log.iter().position(|(oid, _)| *oid == named) {
+            for (oid, subject) in log[..pos].iter().rev() {
+                if !subject.starts_with("commit (amend):") {
+                    return Ok(false);
+                }
+                if *oid == replacement {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if log.iter().any(|(oid, _)| *oid == replacement) {
+            return Ok(false);
+        }
+        // Reflog was disabled for both commits: require identical tree and
+        // author headers with the commit git itself created.
+        let mut headers = Vec::with_capacity(2);
+        for commit in [named, replacement] {
+            let object = self
+                .listing(ctx, wt, &["cat-file", "commit", commit], None, &vec![])
+                .await?;
+            let head = object
+                .windows(2)
+                .position(|pair| pair == b"\n\n")
+                .map_or(object.as_slice(), |end| &object[..end]);
+            let field = |prefix: &[u8]| {
+                head.split(|b| *b == b'\n')
+                    .find(|line| line.starts_with(prefix))
+                    .map(<[u8]>::to_vec)
+            };
+            headers.push((field(b"tree "), field(b"author ")));
+        }
+        Ok(headers[0].0.is_some() && headers[0] == headers[1])
     }
     async fn changes_exactly(
         &self,

@@ -297,6 +297,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     mod support {
         pub fn executable(path: &std::path::Path, body: &str) {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
             let source = path.with_extension("source");
             std::fs::write(&source, body).unwrap();
             assert!(
@@ -338,7 +341,8 @@ mod tests {
         }
     }
     struct Fixture {
-        dir: tempfile::TempDir,
+        _dir: tempfile::TempDir,
+        base: std::path::PathBuf,
         repo: Repo,
         git: Git,
         ctx: GitCtx,
@@ -346,24 +350,26 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().join("repo");
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let root = base.join("repo");
             std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(base.join("data")).unwrap();
+            let empty_hooks = base.join("data/empty-hooks");
+            std::fs::create_dir(&empty_hooks).unwrap();
+            let empty_template = base.join("data/empty-template");
+            std::fs::create_dir_all(empty_template.join("hooks")).unwrap();
+            std::fs::create_dir_all(empty_template.join("info")).unwrap();
             let env = vec![
                 ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
                 ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-                ("HOME".into(), dir.path().into()),
+                ("GIT_TEMPLATE_DIR".into(), empty_template.into_os_string()),
+                ("HOME".into(), base.clone().into_os_string()),
                 ("GIT_AUTHOR_NAME".into(), "Test".into()),
                 ("GIT_AUTHOR_EMAIL".into(), "test@example.invalid".into()),
                 ("GIT_COMMITTER_NAME".into(), "Test".into()),
                 ("GIT_COMMITTER_EMAIL".into(), "test@example.invalid".into()),
             ];
-            std::fs::create_dir(dir.path().join("data")).unwrap();
-            let git = Git::new(
-                None,
-                env,
-                dir.path().join("data/empty-hooks"),
-                std::sync::Arc::new(Recorder),
-            );
+            let git = Git::new(None, env, empty_hooks, std::sync::Arc::new(Recorder));
             let ctx = GitCtx {
                 owner: atrium_host::supervise::ProcessOwner::Git {
                     op: None,
@@ -379,7 +385,8 @@ mod tests {
                     main: root.clone(),
                     common_dir: root.join(".git"),
                 },
-                dir,
+                _dir: dir,
+                base,
                 git,
                 ctx,
             }
@@ -400,8 +407,8 @@ mod tests {
         // and operation checks run even when the sandbox remaps /'s ownership.
         fn walk(&self, path: &Path, create: bool) -> Result<Vec<File>, GitError> {
             walk_from(
-                File::open(self.dir.path()).unwrap(),
-                path.strip_prefix(self.dir.path()).unwrap(),
+                File::open(&self.base).unwrap(),
+                path.strip_prefix(&self.base).unwrap(),
                 create,
             )
         }
@@ -409,7 +416,7 @@ mod tests {
     #[test]
     fn leaf_removal_and_location_are_enforced() {
         let f = Fixture::new();
-        let leaf = f.dir.path().join("leaf");
+        let leaf = f.base.join("leaf");
         let id = f
             .git
             .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
@@ -427,7 +434,7 @@ mod tests {
         for forbidden in [
             f.repo.main.join("inside"),
             f.repo.common_dir.join("inside"),
-            f.dir.path().join("data/inside"),
+            f.base.join("data/inside"),
         ] {
             assert!(matches!(
                 f.git
@@ -441,7 +448,7 @@ mod tests {
     async fn worktree_requires_empty_leaf_and_safe_ancestors() {
         let f = Fixture::new();
         f.initialize().await;
-        let parent = f.dir.path().join("parent");
+        let parent = f.base.join("parent");
         let leaf = parent.join("leaf");
         f.git
             .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
@@ -467,7 +474,7 @@ mod tests {
     async fn stale_registration_is_refused_before_git_runs() {
         let f = Fixture::new();
         f.initialize().await;
-        let leaf = f.dir.path().join("leaf");
+        let leaf = f.base.join("leaf");
         f.git
             .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
             .unwrap();
@@ -495,7 +502,7 @@ mod tests {
         f.command(&["branch", "-f", "worker", "HEAD"]).await;
         f.command(&["config", "filter.kill.smudge", "kill -KILL 0"])
             .await;
-        let leaf = f.dir.path().join("leaf");
+        let leaf = f.base.join("leaf");
         f.git
             .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
             .unwrap();
@@ -527,7 +534,7 @@ mod tests {
                 f.command(&["config", "filter.lfs.smudge", "false"]).await;
                 f.command(&["config", "filter.lfs.required", "true"]).await;
             }
-            let leaf = f.dir.path().join("leaf");
+            let leaf = f.base.join("leaf");
             f.git
                 .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
                 .unwrap();
@@ -549,7 +556,7 @@ mod tests {
     async fn a_worktree_without_an_index_is_not_complete() {
         let f = Fixture::new();
         f.initialize().await;
-        let leaf = f.dir.path().join("leaf");
+        let leaf = f.base.join("leaf");
         f.git
             .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
             .unwrap();
@@ -567,8 +574,8 @@ mod tests {
     async fn worktree_hook_keeps_normal_git_environment() {
         let f = Fixture::new();
         f.initialize().await;
-        let locale = f.dir.path().join("locale");
-        let controls = f.dir.path().join("controls");
+        let locale = f.base.join("locale");
+        let controls = f.base.join("controls");
         support::executable(
             &f.repo.main.join(".git/hooks/post-checkout"),
             &format!(
@@ -577,7 +584,7 @@ mod tests {
                 controls.display()
             ),
         );
-        let leaf = f.dir.path().join("leaf");
+        let leaf = f.base.join("leaf");
         f.git
             .create_leaf_at(&f.repo, &leaf, |p, c| f.walk(p, c))
             .unwrap();

@@ -204,11 +204,6 @@ async fn an_amending_hook_gives_the_commit_that_took_its_place() {
 
 #[tokio::test]
 async fn an_interrupted_commit_is_recognized_after_gits_cleanup() {
-    let non_utf8 = if cfg!(target_os = "macos") {
-        std::ffi::OsString::from("café")
-    } else {
-        std::ffi::OsString::from_vec(b"caf\xe9".to_vec())
-    };
     for (message, settings) in [
         ("Title  \n\n\nBody", vec![]),
         ("Title\r\n\r\nBody\r\n", vec![]),
@@ -231,6 +226,11 @@ async fn an_interrupted_commit_is_recognized_after_gits_cleanup() {
         ),
     ] {
         let f = Fixture::new();
+        let non_utf8 = if support::supports_non_utf8_filenames(f.path()) {
+            std::ffi::OsString::from_vec(b"caf\xe9".to_vec())
+        } else {
+            std::ffi::OsString::from("café")
+        };
         executable(&f.path().join("hooks/signer"), SIGNER);
         for [key, value] in &settings {
             f.cmd(&["config", key, value]);
@@ -241,11 +241,16 @@ async fn an_interrupted_commit_is_recognized_after_gits_cleanup() {
             "#!/bin/sh\ntrap 'exit 0' TERM\n: > hooks/landed\nwhile :; do sleep 0.05; done\n",
         );
         let request = f.request(&[&non_utf8], message);
-        let cancel = async {
-            wait_for(&f.path().join("hooks/landed")).await;
-            f.ctx.cancel.cancel();
+        let landed = f.path().join("hooks/landed");
+        let commit = f.git.commit(&f.ctx, f.path(), &request);
+        tokio::pin!(commit);
+        let result = tokio::select! {
+            result = &mut commit => panic!("commit ended before post-commit marker ({message:?}): {result:?}"),
+            () = wait_for(&landed) => {
+                f.ctx.cancel.cancel();
+                commit.await
+            }
         };
-        let (result, ()) = tokio::join!(f.git.commit(&f.ctx, f.path(), &request), cancel);
         assert_eq!(
             result.unwrap(),
             f.cmd(&["rev-parse", "HEAD"]),
@@ -733,11 +738,7 @@ async fn pathspec_controls_of_the_daemon_do_not_reach_hooks() {
 fn git_beside(f: &Fixture, data: &std::path::Path) -> Git {
     Git::new(
         None,
-        vec![
-            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-            ("HOME".into(), f.path().join("home").into()),
-        ],
+        f.base_env(),
         data.join("empty-hooks"),
         f.recorder.clone(),
     )

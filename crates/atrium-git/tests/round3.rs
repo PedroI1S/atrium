@@ -388,17 +388,9 @@ async fn inherited_pathspec_controls_do_not_reach_hooks() {
     // Set inherited variables in a wrapper: no process-global environment race.
     let g = f.program("#!/bin/sh\nexec git \"$@\"\n");
     // The public base environment represents daemon-provided environment too.
-    let env = vec![
-        ("GIT_LITERAL_PATHSPECS".into(), "1".into()),
-        ("GIT_ICASE_PATHSPECS".into(), "1".into()),
-        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-        ("HOME".into(), f.path().join("home").into()),
-        ("GIT_AUTHOR_NAME".into(), "Test".into()),
-        ("GIT_AUTHOR_EMAIL".into(), "t@example.invalid".into()),
-        ("GIT_COMMITTER_NAME".into(), "Test".into()),
-        ("GIT_COMMITTER_EMAIL".into(), "t@example.invalid".into()),
-    ];
+    let mut env = f.base_env();
+    env.insert(0, ("GIT_ICASE_PATHSPECS".into(), "1".into()));
+    env.insert(0, ("GIT_LITERAL_PATHSPECS".into(), "1".into()));
     let _ = g;
     let g = atrium_git::Git::new(None, env, f.path().join("hooks"), f.recorder.clone());
     g.commit(&f.ctx, f.path(), &request(&f, &["initial"]))
@@ -427,16 +419,21 @@ async fn partial_clone_fetches_required_blobs_once_into_real_store() {
     let index_before = std::fs::read(clone.join(".git/index")).unwrap();
     let new_blob = f.at(&clone, &["hash-object", "initial"]);
     let oid = f.cmd(&["rev-parse", "HEAD:initial"]);
+    // `--batch-all-objects` inspects only local loose/packed objects without
+    // triggering a promisor lazy fetch (supported on Git 2.39.0+).
+    let local_objects = || {
+        f.at(
+            &clone,
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname)",
+            ],
+        )
+    };
     assert!(
-        !std::process::Command::new("git")
-            .current_dir(&clone)
-            .args(["cat-file", "-e", &oid])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .unwrap()
-            .success()
+        !local_objects().lines().any(|line| line == oid),
+        "blob {oid} should not be present locally before diff_summary"
     );
     f.git
         .diff_summary(&f.ctx, &clone, DiffScope::Uncommitted, None)
@@ -446,17 +443,14 @@ async fn partial_clone_fetches_required_blobs_once_into_real_store() {
         std::fs::read(clone.join(".git/index")).unwrap(),
         index_before
     );
+    let after = local_objects();
     assert!(
-        !f.at(
-            &clone,
-            &[
-                "cat-file",
-                "--batch-all-objects",
-                "--batch-check=%(objectname)"
-            ]
-        )
-        .lines()
-        .any(|line| line == new_blob)
+        after.lines().any(|line| line == oid),
+        "required blob {oid} should be fetched into real store"
+    );
+    assert!(
+        !after.lines().any(|line| line == new_blob),
+        "snapshot must not write working-tree blob into real store"
     );
     // Remove the remote: another read can only succeed using persisted objects.
     f.at(

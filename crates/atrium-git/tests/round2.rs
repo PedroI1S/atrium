@@ -40,20 +40,7 @@ fn recorded_git(
     f: &Fixture,
     rec: std::sync::Arc<dyn atrium_host::supervise::ProcessRecorder>,
 ) -> atrium_git::Git {
-    atrium_git::Git::new(
-        None,
-        vec![
-            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-            ("HOME".into(), f.path().join("home").into_os_string()),
-            ("GIT_AUTHOR_NAME".into(), "Test".into()),
-            ("GIT_AUTHOR_EMAIL".into(), "test@example.invalid".into()),
-            ("GIT_COMMITTER_NAME".into(), "Test".into()),
-            ("GIT_COMMITTER_EMAIL".into(), "test@example.invalid".into()),
-        ],
-        f.path().join("hooks"),
-        rec,
-    )
+    atrium_git::Git::new(None, f.base_env(), f.path().join("hooks"), rec)
 }
 
 #[tokio::test]
@@ -75,7 +62,7 @@ async fn expanded_url_cannot_name_a_legacy_remote() {
     for directory in ["remotes", "branches"] {
         let f = Fixture::new();
         f.cmd(&["remote", "add", "origin", "target"]);
-        std::fs::create_dir(f.path().join(".git").join(directory)).unwrap();
+        std::fs::create_dir_all(f.path().join(".git").join(directory)).unwrap();
         f.write(
             format!(".git/{directory}/target"),
             "URL: file:///elsewhere\n",
@@ -465,37 +452,77 @@ async fn rename_diff_matches_summary() {
 #[tokio::test]
 async fn non_utf8_worktree_branch_does_not_disable_discovery() {
     let f = Fixture::new();
-    use std::os::unix::ffi::OsStringExt;
-    let branch = std::ffi::OsString::from_vec(b"b\xff".to_vec());
-    let out = std::process::Command::new("git")
-        .current_dir(f.path())
-        .args(["branch"])
-        .arg(&branch)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let wt = f.path().join("linked");
-    let out = std::process::Command::new("git")
-        .current_dir(f.path())
-        .args(["worktree", "add"])
-        .arg(&wt)
-        .arg(branch)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
     let info = f.git.discover(&f.ctx, f.path()).await.unwrap();
+    let head = f.cmd(&["rev-parse", "HEAD"]);
+    // Byte-level porcelain decoding of a non-UTF-8 branch name works everywhere,
+    // including filesystems (like macOS APFS) that reject invalid UTF-8 loose refs.
+    let wt_fake = f.path().join("synthetic-linked");
+    let synthetic = f.program(&format!(
+        "#!/bin/sh\nprintf 'worktree %s\\000HEAD %s\\000branch refs/heads/main\\000\\000worktree %s\\000HEAD %s\\000branch refs/heads/b\\377\\000\\000' '{}' '{}' '{}' '{}'\n",
+        f.path().display(),
+        head,
+        wt_fake.display(),
+        head
+    ));
+    let entries = synthetic.worktrees(&f.ctx, &info.repo).await.unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|w| w.path == wt_fake && w.branch.is_none()),
+        "non-UTF-8 branch must decode as None without failing discovery: {entries:?}"
+    );
+    // Valid non-ASCII UTF-8 branch discovery via real git runs on every platform.
+    let wt_utf8 = f.path().join("linked-utf8");
+    f.cmd(&["branch", "b-café"]);
+    f.cmd(&["worktree", "add", wt_utf8.to_str().unwrap(), "b-café"]);
     assert!(
         f.git
             .worktrees(&f.ctx, &info.repo)
             .await
             .unwrap()
             .iter()
-            .any(|w| w.path == wt && w.branch.is_none())
+            .any(|w| w.path == wt_utf8 && w.branch.as_deref() == Some("b-café"))
     );
+    // On byte-transparent filesystems, also exercise real git with a raw non-UTF-8 branch ref.
+    if support::supports_non_utf8_filenames(f.path()) {
+        use std::os::unix::ffi::OsStringExt;
+        let branch = std::ffi::OsString::from_vec(b"b\xff".to_vec());
+        let out = std::process::Command::new("git")
+            .current_dir(f.path())
+            .args(["branch"])
+            .arg(&branch)
+            .envs(f.base_env())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git branch failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let wt = f.path().join("linked");
+        let out = std::process::Command::new("git")
+            .current_dir(f.path())
+            .args(["worktree", "add"])
+            .arg(&wt)
+            .arg(branch)
+            .envs(f.base_env())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let info = f.git.discover(&f.ctx, f.path()).await.unwrap();
+        assert!(
+            f.git
+                .worktrees(&f.ctx, &info.repo)
+                .await
+                .unwrap()
+                .iter()
+                .any(|w| w.path == wt && w.branch.is_none())
+        );
+    }
 }
 
 #[tokio::test]
@@ -616,11 +643,16 @@ async fn cancel_after_commit_lands_keeps_the_new_index() {
         message: "landed".into(),
         expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
     };
-    let trigger = async {
-        wait_for(&f.path().join("hooks/landed")).await;
-        f.ctx.cancel.cancel();
+    let landed = f.path().join("hooks/landed");
+    let commit = f.git.commit(&f.ctx, f.path(), &req);
+    tokio::pin!(commit);
+    let result = tokio::select! {
+        result = &mut commit => panic!("commit ended before post-commit marker: {result:?}"),
+        () = wait_for(&landed) => {
+            f.ctx.cancel.cancel();
+            commit.await
+        }
     };
-    let (result, ()) = tokio::join!(f.git.commit(&f.ctx, f.path(), &req), trigger);
     assert_eq!(result.unwrap(), f.cmd(&["rev-parse", "HEAD"]));
     assert!(f.cmd(&["status", "--porcelain"]).is_empty());
 }
@@ -722,10 +754,7 @@ async fn prewrite_cancel_reports_cleaned() {
             expected_head: Some(f.cmd(&["rev-parse", "HEAD"])),
         };
         let g = f.program("#!/bin/sh\n: > hooks/preflight-started\nexec sleep 60\n");
-        let trigger = async {
-            wait_for(&f.path().join("hooks/preflight-started")).await;
-            f.ctx.cancel.cancel();
-        };
+        let marker = f.path().join("hooks/preflight-started");
         let operation = async {
             if merge {
                 g.merge(&f.ctx, f.path(), &spec).await
@@ -733,7 +762,14 @@ async fn prewrite_cancel_reports_cleaned() {
                 g.commit(&f.ctx, f.path(), &req).await
             }
         };
-        let (result, ()) = tokio::join!(operation, trigger);
+        tokio::pin!(operation);
+        let result = tokio::select! {
+            result = &mut operation => panic!("operation ended before preflight marker: {result:?}"),
+            () = wait_for(&marker) => {
+                f.ctx.cancel.cancel();
+                operation.await
+            }
+        };
         assert!(
             matches!(result, Err(GitError::Cancelled { cleaned: true })),
             "{result:?}"

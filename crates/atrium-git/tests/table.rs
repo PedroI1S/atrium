@@ -235,9 +235,7 @@ fn git(f: &Fixture, argv: &[&str], input: &[u8], index: Option<&Path>) -> Vec<u8
     command
         .current_dir(f.path())
         .args(argv)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", f.path().join("home"))
+        .envs(f.base_env())
         .stdin(std::fs::File::open(file).unwrap());
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
@@ -629,7 +627,17 @@ tables! {
 
 /// Every change under these settings, and then a worktree, a commit in it, and
 /// both kinds of merge.
-async fn configured(early: &[[&str; 2]], late: &[[&str; 2]], prepare: impl Fn(&Fixture)) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreePhase {
+    Full,
+    SkippedUnsafeAncestors,
+}
+
+async fn configured(
+    early: &[[&str; 2]],
+    late: &[[&str; 2]],
+    prepare: impl Fn(&Fixture),
+) -> WorktreePhase {
     let f = Fixture::new();
     let groups: Vec<_> = (0..CHANGES.len() * 4)
         .map(|n| Group {
@@ -647,24 +655,44 @@ async fn configured(early: &[[&str; 2]], late: &[[&str; 2]], prepare: impl Fn(&F
 
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
     let beside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let beside_dir = std::fs::canonicalize(beside.path()).unwrap();
+    let mut phase = WorktreePhase::Full;
     for (n, mode) in [MergeMode::NoFf, MergeMode::FfOnly].into_iter().enumerate() {
         let branch = format!("work-{n}");
-        let leaf = beside.path().join(&branch);
+        let leaf = beside_dir.join(&branch);
         f.git
             .create_branch(&f.ctx, &repo, &branch, "HEAD")
             .await
             .unwrap();
-        match f.git.create_leaf(&repo, &leaf) {
-            Ok(_) => (),
-            Err(atrium_git::GitError::Precondition(msg)) if msg.contains("ancestor") => return,
-            Err(e) => panic!("{e:?}"),
-        }
-        let entry = f.git.add_worktree(&f.ctx, &repo, &leaf, &branch).await;
-        assert_eq!(entry.unwrap().branch, Some(branch.clone()));
         let file = format!("from {branch}");
-        std::fs::write(leaf.join(&file), "new\n").unwrap();
-        let request = f.request(&[&file], "worker");
-        let made = f.git.commit(&f.ctx, &leaf, &request).await.unwrap();
+        let (made, used_worktree) = match f.git.create_leaf(&repo, &leaf) {
+            Ok(_) => {
+                let entry = f.git.add_worktree(&f.ctx, &repo, &leaf, &branch).await;
+                assert_eq!(entry.unwrap().branch, Some(branch.clone()));
+                std::fs::write(leaf.join(&file), "new\n").unwrap();
+                let request = f.request(&[&file], "worker");
+                let made = f.git.commit(&f.ctx, &leaf, &request).await.unwrap();
+                (made, true)
+            }
+            Err(atrium_git::GitError::Precondition(msg)) if msg.contains("ancestor") => {
+                // Sandbox hosts can have foreign-owned ancestors outside our
+                // control. Skip only worktree creation while still exercising
+                // commit, merge_spec, merge (including post-merge hooks), and
+                // delete_branch on the main checkout.
+                phase = WorktreePhase::SkippedUnsafeAncestors;
+                let hooks_arg = format!(
+                    "core.hooksPath={}",
+                    f.template_dir().join("hooks").display()
+                );
+                f.cmd(&["-c", &hooks_arg, "checkout", "-q", &branch]);
+                f.write(&file, "new\n");
+                let request = f.request(&[&file], "worker");
+                let made = f.git.commit(&f.ctx, f.path(), &request).await.unwrap();
+                f.cmd(&["-c", &hooks_arg, "checkout", "-q", "main"]);
+                (made, false)
+            }
+            Err(e) => panic!("{e:?}"),
+        };
         let spec = f
             .git
             .merge_spec(&f.ctx, f.path(), &branch, "main", mode)
@@ -674,16 +702,19 @@ async fn configured(early: &[[&str; 2]], late: &[[&str; 2]], prepare: impl Fn(&F
         let merged = f.git.merge(&f.ctx, f.path(), &spec).await.unwrap();
         assert_eq!(merged, f.cmd(&["rev-parse", "HEAD"]));
         assert_eq!(merged == made, mode == MergeMode::FfOnly);
-        f.git
-            .remove_worktree(&f.ctx, &repo, &leaf, false)
-            .await
-            .unwrap();
+        if used_worktree {
+            f.git
+                .remove_worktree(&f.ctx, &repo, &leaf, false)
+                .await
+                .unwrap();
+        }
         f.git
             .delete_branch(&f.ctx, &repo, &branch, &made, Some("main"))
             .await
             .unwrap();
     }
     assert!(f.cmd(&["status", "--porcelain"]).is_empty());
+    phase
 }
 
 #[tokio::test]
@@ -783,16 +814,22 @@ async fn index_settings() {
 async fn a_hooks_path() {
     let folder = tempfile::tempdir().unwrap();
     let ran = folder.path().join("ran");
-    let names = ["pre-commit", "commit-msg", "post-commit", "post-merge"];
-    for name in names {
+    let always = ["pre-commit", "commit-msg", "post-commit", "post-merge"];
+    for name in always.into_iter().chain(["post-checkout"]) {
         let body = format!("#!/bin/sh\necho {name} >> '{}'\n", ran.display());
         executable(&folder.path().join(name), body);
     }
     let settings = [["core.hooksPath", folder.path().to_str().unwrap()]];
-    configured(&[], &settings, |_| ()).await;
+    let phase = configured(&[], &settings, |_| ()).await;
     let ran = std::fs::read_to_string(ran).unwrap();
-    for name in names {
-        assert!(ran.lines().any(|line| line == name), "{name}");
+    for name in always {
+        assert!(ran.lines().any(|line| line == name), "{name}: {ran:?}");
+    }
+    if phase == WorktreePhase::Full {
+        assert!(
+            ran.lines().any(|line| line == "post-checkout"),
+            "post-checkout: {ran:?}"
+        );
     }
 }
 

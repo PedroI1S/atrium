@@ -40,7 +40,10 @@ async fn staged_deletion_and_committed_deletion_can_be_diffed() {
 #[tokio::test]
 async fn tracked_ignored_addition_is_in_the_snapshot() {
     let f = Fixture::new();
-    f.write(".git/info/exclude", "ignored\n/hooks/\n/home/\n");
+    f.write(
+        ".git/info/exclude",
+        "ignored\n/hooks/\n/home/\n/template/\n",
+    );
     f.write("ignored", "tracked\n");
     f.cmd(&["add", "-f", "ignored"]);
     let d = f
@@ -168,17 +171,9 @@ async fn pr_limits_and_exact_argv_with_fake_gh() {
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let git = Git::new(
-        None,
-        vec![
-            ("PATH".into(), path),
-            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-            ("HOME".into(), f.path().join("home").into_os_string()),
-        ],
-        f.path().join("hooks/empty"),
-        f.recorder.clone(),
-    );
+    let mut env = f.base_env();
+    env.push(("PATH".into(), path));
+    let git = Git::new(None, env, f.path().join("hooks/empty"), f.recorder.clone());
     assert_eq!(
         git.create_pr(&f.ctx, f.path(), &req).await.unwrap(),
         "https://example.invalid/pull/1"
@@ -277,20 +272,92 @@ async fn rename_binary_and_missing_newline() {
 
 #[tokio::test]
 async fn long_output_path_is_omitted_and_counted() {
+    // 1. Real git diff with a >MAX_PATH_BYTES path via git tree objects
+    //    (works on every platform, including macOS where OS PATH_MAX == 1024).
+    {
+        let f = Fixture::new();
+        let initial_tree = f.cmd(&["rev-parse", "HEAD^{tree}"]);
+        let initial_blob = f.cmd(&["rev-parse", "HEAD:initial"]);
+        let mktree = |input: &str| {
+            let mut child = std::process::Command::new("git")
+                .current_dir(f.path())
+                .args(["mktree"])
+                .envs(f.base_env())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "mktree failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let mut tree = mktree(&format!("100644 blob {initial_blob}\tfile\n"));
+        let segment = "p".repeat(180);
+        for _ in 0..6 {
+            tree = mktree(&format!("040000 tree {tree}\t{segment}\n"));
+        }
+        let root_tree = mktree(&format!(
+            "100644 blob {initial_blob}\tinitial\n040000 tree {tree}\tdeep\n"
+        ));
+        let base_commit = f.cmd(&["commit-tree", &root_tree, "-m", "deep-tree"]);
+        let child_commit = f.cmd(&[
+            "commit-tree",
+            &initial_tree,
+            "-p",
+            &base_commit,
+            "-m",
+            "drop-deep-tree",
+        ]);
+        f.cmd(&["reset", "--hard", &child_commit]);
+        let d = f
+            .git
+            .diff_summary(&f.ctx, f.path(), DiffScope::SinceBase, Some(&base_commit))
+            .await
+            .unwrap();
+        assert!(
+            d.files.is_empty(),
+            "expected >MAX_PATH_BYTES omitted: {d:?}"
+        );
+        assert_eq!(d.omitted_files, 1);
+    }
+
+    // 2. When the OS filesystem allows paths > MAX_PATH_BYTES (e.g. Linux),
+    //    also test an untracked working-tree file exceeding MAX_PATH_BYTES.
     let f = Fixture::new();
     let mut parent = f.path().to_path_buf();
+    let mut created = true;
     for _ in 0..6 {
         parent.push("p".repeat(180));
-        std::fs::create_dir(&parent).unwrap();
+        match std::fs::create_dir(&parent) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidFilename => {
+                created = false;
+                break;
+            }
+            Err(e) => panic!("unexpected create_dir error at {}: {e}", parent.display()),
+        }
     }
-    std::fs::write(parent.join("file"), "x").unwrap();
-    let d = f
-        .git
-        .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
-        .await
-        .unwrap();
-    assert!(d.files.is_empty());
-    assert_eq!(d.omitted_files, 1);
+    if created && std::fs::write(parent.join("file"), "x").is_ok() {
+        let d = f
+            .git
+            .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
+            .await
+            .unwrap();
+        assert!(d.files.is_empty());
+        assert_eq!(d.omitted_files, 1);
+    }
 }
 
 #[tokio::test]
@@ -374,14 +441,17 @@ async fn push_cancel_after_spawn_is_unknown_and_does_not_install_upstream() {
         "#!/bin/sh\nprintf started > hooks/started\nexec sleep 30\n",
     );
     let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
-    let cancel = async {
-        while !f.path().join("hooks/started").exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let started = f.path().join("hooks/started");
+    let push = f.git.push(&f.ctx, f.path(), &spec);
+    tokio::pin!(push);
+    let result = tokio::select! {
+        result = &mut push => panic!("push ended before pre-push marker: {result:?}"),
+        () = support::wait_for(&started) => {
+            f.ctx.cancel.cancel();
+            push.await
         }
-        f.ctx.cancel.cancel();
     };
-    let (result, ()) = tokio::join!(f.git.push(&f.ctx, f.path(), &spec), cancel);
-    assert!(matches!(result, Err(GitError::Unknown(_))));
+    assert!(matches!(result, Err(GitError::Unknown(_))), "{result:?}");
     assert!(
         f.cmd(&["for-each-ref", "refs/remotes/origin/main"])
             .is_empty()
@@ -476,33 +546,85 @@ async fn trailing_newline_and_unicode_controls_in_push_urls_are_refused() {
 
 #[tokio::test]
 async fn linked_discovery_and_porcelain_keep_non_utf8_paths_losslessly() {
-    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let f = Fixture::new();
+    let main_info = f.git.discover(&f.ctx, f.path()).await.unwrap();
+    let head = f.cmd(&["rev-parse", "HEAD"]);
+
+    // 1. Byte-level porcelain `-z` decoding preserves arbitrary non-UTF-8 path
+    //    bytes on every platform, including filesystems like APFS.
+    let synthetic_raw = b"/synthetic/worker \n\xff";
+    let synthetic = f.program(&format!(
+        "#!/bin/sh\nprintf 'worktree %s\\000HEAD %s\\000branch refs/heads/main\\000\\000worktree /synthetic/worker \\n\\377\\000HEAD %s\\000branch refs/heads/worker\\000\\000' '{}' '{}' '{}'\n",
+        f.path().display(),
+        head,
+        head
+    ));
+    let list = synthetic.worktrees(&f.ctx, &main_info.repo).await.unwrap();
+    assert!(
+        list.iter()
+            .any(|e| e.path.as_os_str().as_bytes() == synthetic_raw
+                && e.branch.as_deref() == Some("worker")),
+        "porcelain must keep raw non-UTF-8 path bytes losslessly: {list:?}"
+    );
+
+    // 2. Real git linked worktree with space, newline, and non-ASCII UTF-8
+    //    (works on both Linux and macOS APFS).
     let parent = tempfile::tempdir().unwrap();
-    let wt = parent
-        .path()
-        .join(std::ffi::OsString::from_vec(b"worker \n\xff".to_vec()));
+    let parent_dir = std::fs::canonicalize(parent.path()).unwrap();
+    let wt_utf8 = parent_dir.join("worker \ncafé");
     let out = std::process::Command::new("git")
         .current_dir(f.path())
         .args([
             std::ffi::OsStr::new("worktree"),
             std::ffi::OsStr::new("add"),
             std::ffi::OsStr::new("-b"),
-            std::ffi::OsStr::new("worker"),
-            wt.as_os_str(),
+            std::ffi::OsStr::new("worker-utf8"),
+            wt_utf8.as_os_str(),
         ])
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", f.path().join("home"))
+        .envs(f.base_env())
         .output()
         .unwrap();
-    assert!(out.status.success());
-    let info = f.git.discover(&f.ctx, &wt).await.unwrap();
+    assert!(
+        out.status.success(),
+        "worktree add utf8 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let info = f.git.discover(&f.ctx, &wt_utf8).await.unwrap();
     assert!(!info.is_main);
     assert_eq!(info.repo.main, f.path());
-    assert_eq!(info.branch.as_deref(), Some("worker"));
+    assert_eq!(info.branch.as_deref(), Some("worker-utf8"));
     let list = f.git.worktrees(&f.ctx, &info.repo).await.unwrap();
-    assert!(list.iter().any(|e| e.path == wt));
+    assert!(list.iter().any(|e| e.path == wt_utf8), "{list:?}");
+
+    // 3. On byte-transparent filesystems, also exercise real git with a raw
+    //    non-UTF-8 worktree directory name.
+    if support::supports_non_utf8_filenames(&parent_dir) {
+        let wt = parent_dir.join(std::ffi::OsString::from_vec(b"worker \n\xff".to_vec()));
+        let out = std::process::Command::new("git")
+            .current_dir(f.path())
+            .args([
+                std::ffi::OsStr::new("worktree"),
+                std::ffi::OsStr::new("add"),
+                std::ffi::OsStr::new("-b"),
+                std::ffi::OsStr::new("worker"),
+                wt.as_os_str(),
+            ])
+            .envs(f.base_env())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "worktree add non-utf8 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let info = f.git.discover(&f.ctx, &wt).await.unwrap();
+        assert!(!info.is_main);
+        assert_eq!(info.repo.main, f.path());
+        assert_eq!(info.branch.as_deref(), Some("worker"));
+        let list = f.git.worktrees(&f.ctx, &info.repo).await.unwrap();
+        assert!(list.iter().any(|e| e.path == wt), "{list:?}");
+    }
 }
 
 #[tokio::test]
