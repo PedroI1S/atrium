@@ -69,7 +69,9 @@ impl Patch {
         let in_hunk = self.old_left > 0 || self.new_left > 0;
         match line.split_first() {
             // It follows the line it is about, which may be the hunk's last.
-            Some((b'\\', text)) => self.push(LineKind::NoNewlineMarker, text),
+            Some((b'\\', text)) if !self.hunks.is_empty() || self.omitted > 0 => {
+                self.push(LineKind::NoNewlineMarker, text)
+            }
             Some((b'+', text)) if in_hunk => self.push(LineKind::Added, text),
             Some((b'-', text)) if in_hunk => self.push(LineKind::Removed, text),
             Some((_, text)) if in_hunk => self.push(LineKind::Context, text),

@@ -62,6 +62,12 @@ impl Git {
         let path = self.path(ctx, wt, &argv).await?;
         std::fs::canonicalize(path).map_err(GitError::Spawn)
     }
+    async fn git_dir(&self, ctx: &GitCtx, wt: &Path) -> Result<PathBuf, GitError> {
+        let path = self
+            .path(ctx, wt, &["rev-parse", "--absolute-git-dir"])
+            .await?;
+        std::fs::canonicalize(path).map_err(GitError::Spawn)
+    }
     pub(crate) async fn optional(
         &self,
         ctx: &GitCtx,
@@ -193,9 +199,7 @@ impl Git {
             .path(ctx, path, &["rev-parse", "--show-toplevel"])
             .await?;
         let top = std::fs::canonicalize(top).map_err(GitError::Spawn)?;
-        let git_dir = self
-            .path(ctx, path, &["rev-parse", "--absolute-git-dir"])
-            .await?;
+        let git_dir = self.git_dir(ctx, path).await?;
         if git_dir == repo.common_dir {
             repo.main = top.clone();
         }
@@ -272,8 +276,7 @@ impl Git {
                 Err(GitError::Failed { .. }) => {
                     // From the main checkout Git can identify its toplevel;
                     // from a linked checkout the separate main is unknowable.
-                    let key = ["rev-parse", "--absolute-git-dir"];
-                    if self.path(ctx, &repo.main, &key).await? != repo.common_dir {
+                    if self.git_dir(ctx, &repo.main).await? != repo.common_dir {
                         return Err(unavailable("separate git directory has no core.worktree"));
                     }
                     self.path(ctx, &repo.main, &["rev-parse", "--show-toplevel"])

@@ -260,14 +260,13 @@ async fn fifo_index_is_refused_without_opening_it() {
     let f = Fixture::new();
     let index = f.path().join(".git/index");
     std::fs::remove_file(&index).unwrap();
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &index,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&index)
+            .status()
+            .unwrap()
+            .success()
+    );
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         f.git.tree_fingerprint(&f.ctx, f.path()),

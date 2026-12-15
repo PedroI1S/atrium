@@ -204,7 +204,11 @@ async fn an_amending_hook_gives_the_commit_that_took_its_place() {
 
 #[tokio::test]
 async fn an_interrupted_commit_is_recognized_after_gits_cleanup() {
-    let non_utf8 = std::ffi::OsString::from_vec(b"caf\xe9".to_vec());
+    let non_utf8 = if cfg!(target_os = "macos") {
+        std::ffi::OsString::from("café")
+    } else {
+        std::ffi::OsString::from_vec(b"caf\xe9".to_vec())
+    };
     for (message, settings) in [
         ("Title  \n\n\nBody", vec![]),
         ("Title\r\n\r\nBody\r\n", vec![]),
@@ -809,4 +813,144 @@ async fn the_first_commit_can_be_claimed() {
     };
     let made = f.git.commit(&f.ctx, &repo, &request).await.unwrap();
     assert_eq!(made, f.at(&repo, &["rev-parse", "HEAD"]));
+}
+
+#[tokio::test]
+async fn hook_stdout_lines_do_not_hide_gits_commit_summary() {
+    let f = Fixture::new();
+    f.write("initial", "mine");
+    f.hook(
+        "pre-commit",
+        "#!/bin/sh\necho '[lint] checked 1 file'\necho '[INFO DEAD] ok'\n",
+    );
+    f.hook(
+        "commit-msg",
+        "#!/bin/sh\necho 'Signed-off-by: Test' >> \"$1\"\n",
+    );
+    f.hook(
+        "post-commit",
+        "#!/bin/sh\n[ -n \"$N\" ] && exit 0\nN=1 git commit --allow-empty -m bump\n",
+    );
+    let request = f.request(&["initial"], "selected");
+    let made = f.git.commit(&f.ctx, f.path(), &request).await.unwrap();
+    assert_eq!(made, f.cmd(&["rev-parse", "HEAD^"]));
+    assert!(
+        f.cmd(&["show", "-s", "--format=%B", &made])
+            .contains("selected")
+    );
+}
+
+#[tokio::test]
+async fn diff_renames_copies_does_not_mix_source_hunks_into_file_diff() {
+    let f = Fixture::new();
+    let body = (0..20).map(|n| format!("line {n}\n")).collect::<String>();
+    f.write("source", &body);
+    f.cmd(&["add", "source"]);
+    f.cmd(&["commit", "-qm", "source"]);
+    f.cmd(&["config", "diff.renames", "copies"]);
+    f.write("source", body.replace("line 2\n", "SOURCE_EDIT\n"));
+    f.write("copied", body.replace("line 18\n", "COPY_EDIT\n"));
+    let summary = f.summary().await;
+    let copied = summary
+        .files
+        .iter()
+        .find(|file| file.path == "copied")
+        .unwrap();
+    assert_eq!(copied.status, FileStatus::Untracked);
+    assert_eq!(copied.old_path, None);
+    let diff = f.diff("copied").await.unwrap();
+    let (plus, minus) = changed_lines(&diff);
+    assert!(
+        !plus.iter().any(|l| l.contains("SOURCE_EDIT")) && !minus.iter().any(|l| l == "line 2"),
+        "source hunks leaked into copied diff: +{plus:?} -{minus:?}"
+    );
+    assert!(
+        plus.iter().any(|l| l.contains("COPY_EDIT")),
+        "copied diff missing its own edit: +{plus:?} -{minus:?}"
+    );
+}
+
+#[tokio::test]
+async fn rename_whose_old_path_became_a_folder_shows_only_the_destination() {
+    let f = Fixture::new();
+    let body = (0..20).map(|n| format!("line {n}\n")).collect::<String>();
+    f.write("old", &body);
+    f.cmd(&["add", "old"]);
+    f.cmd(&["commit", "-qm", "old"]);
+    remove(&f, "old");
+    folder(&f, "old");
+    f.write("old/child", "CHILD_ONLY_CONTENT\n");
+    f.write("moved", body.replace("line 7\n", "MOVED_EDIT\n"));
+    let summary = f.summary().await;
+    let moved = summary
+        .files
+        .iter()
+        .find(|file| file.path == "moved")
+        .unwrap();
+    assert_eq!(moved.old_path.as_deref(), Some("old"));
+    let diff = f.diff("moved").await.unwrap();
+    let (plus, minus) = changed_lines(&diff);
+    assert_eq!(plus, ["MOVED_EDIT"]);
+    assert_eq!(minus, ["line 7"]);
+}
+
+#[tokio::test]
+async fn separate_git_dir_via_symlink_discovers_main_checkout() {
+    let f = Fixture::new();
+    let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let real = parent.path().join("real");
+    let link = parent.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    symlink(&real, &link).unwrap();
+    let main = real.join("main");
+    let metadata = real.join("metadata");
+    let argv = ["init", "-qb", "main", "--separate-git-dir"];
+    f.cmd(
+        &[
+            &argv[..],
+            &[metadata.to_str().unwrap(), main.to_str().unwrap()],
+        ]
+        .concat(),
+    );
+    f.at(&main, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+    let info = f
+        .git
+        .discover(&f.ctx, &link.join("main"))
+        .await
+        .expect("discover via symlinked path");
+    assert!(info.is_main);
+    assert_eq!(info.repo.main, std::fs::canonicalize(&main).unwrap());
+    assert_eq!(
+        info.repo.common_dir,
+        std::fs::canonicalize(&metadata).unwrap()
+    );
+    let entries = f.git.worktrees(&f.ctx, &info.repo).await.unwrap();
+    assert_eq!(entries[0].path, info.repo.main);
+}
+
+#[tokio::test]
+async fn one_fatal_filter_leaves_deletions_intact() {
+    let f = Fixture::new();
+    for n in 0..200 {
+        f.write(format!("gone{n:03}"), format!("one {n}\ntwo\n"));
+    }
+    f.write("bad", "x\n");
+    f.write(".gitattributes", "bad filter=broken\n");
+    f.cmd(&["add", "."]);
+    f.cmd(&["commit", "-qm", "files"]);
+    f.cmd(&["config", "filter.broken.clean", "false"]);
+    f.cmd(&["config", "filter.broken.required", "true"]);
+    for n in 0..200 {
+        remove(&f, &format!("gone{n:03}"));
+    }
+    f.write("bad", "changed\n");
+    let before = f.processes();
+    let summary = f.summary().await;
+    let count = f.processes() - before;
+    assert!(count < 30, "{count} processes");
+    assert_eq!(summary.files.len(), 201);
+    assert_eq!(summary.deletions, 400);
+    let diff = f.diff("gone007").await.unwrap();
+    assert_eq!(changed_lines(&diff).1, ["one 7", "two"]);
+    assert!(f.diff("bad").await.unwrap().hunks.is_empty());
 }

@@ -88,13 +88,19 @@ fn copy_index(from: &Path, to: &Path) -> Result<bool, GitError> {
     }
     let mut copy = || {
         let mut target = std::fs::File::create(to)?;
-        std::io::copy(
+        let copied = std::io::copy(
             &mut Read::take(&mut source, MAX_GIT_OUTPUT_BYTES as u64 + 1),
             &mut target,
         )?;
-        target.set_modified(metadata.modified()?)
+        target.set_modified(metadata.modified()?)?;
+        Ok(copied)
     };
-    copy().map_err(GitError::Spawn)?;
+    let copied = copy().map_err(GitError::Spawn)?;
+    if copied > MAX_GIT_OUTPUT_BYTES as u64 {
+        return Err(GitError::Precondition(
+            "index is not a bounded regular file".into(),
+        ));
+    }
     Ok(true)
 }
 

@@ -77,16 +77,21 @@ fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// `detached HEAD` before the hash. A branch name has no space, so the first
 /// hash between a space and `] ` is it, whatever the subject says.
 fn named_commit(output: &[u8]) -> Option<&str> {
-    let line = output
+    output
         .split(|b| *b == b'\n')
-        .find(|line| line.starts_with(b"["))?;
-    let end = line.windows(2).enumerate().find_map(|(n, pair)| {
-        let start = line[..n].iter().rposition(|b| *b == b' ')? + 1;
-        let hash = &line[start..n];
-        let hex = hash.len() >= 4 && hash.iter().all(u8::is_ascii_hexdigit);
-        (pair == b"] " && hex).then_some(start..n)
-    })?;
-    std::str::from_utf8(&line[end]).ok()
+        .filter(|line| line.starts_with(b"["))
+        .find_map(|line| {
+            let range = line.windows(2).enumerate().find_map(|(n, pair)| {
+                let start = line[..n].iter().rposition(|b| *b == b' ')? + 1;
+                let hash = &line[start..n];
+                let hex = hash.len() >= 4
+                    && hash
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+                (pair == b"] " && hex).then_some(start..n)
+            })?;
+            std::str::from_utf8(&line[range]).ok()
+        })
 }
 
 impl Git {
@@ -568,6 +573,8 @@ mod tests {
                 "a line of a hook abc1234] x\n[main 5d0749c] s\n",
                 Some("5d0749c"),
             ),
+            ("[lint] ok\n[main 5d0749c] s\n", Some("5d0749c")),
+            ("[INFO DEAD] ok\n[main 5d0749c] s\n", Some("5d0749c")),
             ("[main 5d0] subject abc1234\n", None),
             ("[main] subject\n", None),
             ("", None),
