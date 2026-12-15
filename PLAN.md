@@ -69,7 +69,7 @@ A fast, lightweight agent development environment written in Rust. It wraps the 
 │  env        worktree setup/teardown, port leases, preview processes        │
 │  checks     definition-of-done runner, auto-fix loop, evidence, risk flags │
 │  scheduler  backlog queue, concurrency limits, rate-limit pauses, cron     │
-│  pty        portable-pty terminals                                         │
+│  pty        terminals (login shells on pseudo-terminals)                   │
 │  browser    Chromium discovery, CDP (chromiumoxide), screencast, input     │
 │  db         SQLite/libSQL + Postgres: introspection, queries, staged edits │
 │  sandbox    (optional) libkrun VMs via atrium-vmm child processes          │
