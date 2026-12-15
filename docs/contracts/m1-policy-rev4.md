@@ -231,6 +231,7 @@ For each tool, the table records:
 How the table is used:
 - **Unknown flags:** a known tool with an unknown flag is Unread.
 - **Pattern, text, ref and member operands** are not candidate paths. So `grep .npmrc README.md` no longer names `~/.npmrc`. **[§11, item 9]**
+- **A search's words are checked anyway (D-P011, Pedro, 2026-12-15):** for `rg`, the `grep` family and `git grep`, each word the table reads as no path (the pattern, a flag, a flag's value) is still checked for hard denies at the unit's cwd: the word (its glob's matches when unquoted), a `--name=value`'s value, and each tail of a short cluster. A hit blocks in every setting but FullAccess, which runs the search; nothing else about the word counts. So a mistake in the search tools' flag tables can't hide a protected file. The accepted cost is a false block: `grep .npmrc README.md` run in home, where `~/.npmrc` is, is a hard deny again outside FullAccess. The check spends filesystem caps of its own, checks each word once per cwd in a call, and costs one `lstat` for a relative word whose first name isn't in the cwd.
 - **Git selects by name:** CR-12's rule stays for `git show`/`git cat-file`/`git log -p`/`git diff`. A path whose name matches a credential asks in Home. So does a pathspec that is equal to or an ancestor of a credential-shaped name (`git show HEAD -- .gem`, M1-29 round 4, finding 1), and so does any pathspec magic or exclusion (`:(…)`, `:!`). A pathspec with an active wildcard (`git show HEAD -- '.gem/*'`) is Unread. Pattern operands are excluded from filesystem-path extraction, but still go through these git selection checks. What a commit contains beyond the names selected is outside the promise (§2).
 - **Links:** `ln` and `ln -s` treat their target operand as a path that is read. A link to a protected path is a hit, which settles round 1's Q1.
 - **Git subcommands that run programs:** `merge-index`, `filter-branch`, `bisect run`, `rebase --exec`/`-x`, `submodule foreach`, `difftool`/`mergetool` with `--tool-cmd`/`-x`, and any `-c`/`--config-env`/`--exec-path` (already excluded by `m1.md` §9). These count as code runners.
@@ -316,7 +317,7 @@ The columns are **Home / prefix or exact rule / Any rule / FullAccess**, with `h
 6. **A compound line that writes and then reads asks under prefix and exact rules** (§5).
 7. **Hard links inside recursive roots** are outside the promise beyond `dev`'s walk (§2, §5). The alternative is to make an exhausted walk Exhausted, which would ask for most searches of large repositories in every setting.
 8. **Unread (program) is coverable** by a rule that names the program (§7).
-9. **Pattern, text, ref and member operands of known tools stop counting as paths** (§6). This relaxes `dev`'s all-arguments extraction: `grep .npmrc README.md` stops being blocked.
+9. **Pattern, text, ref and member operands of known tools stop counting as paths** (§6). This relaxes `dev`'s all-arguments extraction: `grep .npmrc README.md` stops being blocked. For the search tools, D-P011 checks those words for hard denies again outside FullAccess (§6).
 10. **The new Unread parts that `dev` allows under rules:**
     - variant-only glob matches (§5);
     - writers with derived destinations (§5);
