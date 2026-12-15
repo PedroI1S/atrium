@@ -1274,3 +1274,67 @@ fn m2s1_06_an_output_lookalike_does_not_hide_the_cwd() {
     );
     w.finish();
 }
+
+/// M2S1-06 round 6, finding 1: an option `git grep`'s table leaves out
+/// (`-f`, `--file=`) or git's own that it reads no further
+/// (`--exec-path=`) may name a file read: its value, and the operands after
+/// it, are checked as paths.
+#[test]
+fn m2s1_06_git_unknown_options_keep_their_paths_checked() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    std::fs::write(w.proj.join("README.md"), "x").unwrap();
+    for line in [
+        "git grep --no-index --file=sub/klink README.md",
+        "git grep --no-index -f sub/klink README.md",
+        "git --exec-path=sub/klink grep --no-index PRIVATE",
+    ] {
+        w.cmd(&all_settings(&["git"]), line, Want::Hard("credential-read"));
+    }
+    w.finish();
+}
+
+/// M2S1-06 round 6, finding 2: with a word Atrium couldn't place (an
+/// option it doesn't know, a flag after an operand), a recursive reader may
+/// still read the cwd, whatever it seemed to name: the cwd is checked too.
+#[test]
+fn m2s1_06_an_unplaced_word_does_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let local = home_dir.join(".local");
+    std::fs::create_dir_all(local.join("share/atrium")).unwrap();
+    for line in ["rg --json '^'", "rg --vimgrep '^'", "grep '^' -r"] {
+        w.at(
+            &local,
+            &all_settings(&["rg"]),
+            line,
+            Want::Hard("atrium-self"),
+        );
+        w.at(
+            &home_dir.join(".ssh"),
+            &all_settings(&["rg"]),
+            line,
+            Want::HardAny,
+        );
+    }
+    let line = "git grep --no-index -f /dev/null -e '^'";
+    w.at(
+        &local,
+        &all_settings(&["git"]),
+        line,
+        Want::Hard("atrium-self"),
+    );
+    w.at(
+        &home_dir.join(".ssh"),
+        &all_settings(&["git"]),
+        line,
+        Want::HardAny,
+    );
+    for cwd in [home_dir.clone(), home_dir.join(".config")] {
+        w.at(&cwd, &all_settings(&["git"]), line, Want::AskWholeHome);
+    }
+    // the tree named is still checked
+    let line = format!("git grep --no-index -f /dev/null {}", local.display());
+    w.cmd(&all_settings(&["git"]), &line, Want::Hard("atrium-self"));
+    w.finish();
+}

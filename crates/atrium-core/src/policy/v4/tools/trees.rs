@@ -573,9 +573,12 @@ fn git_grep(
             // `grep --no-index` still reads the cwd. An attached value
             // (`-Cdir`, `--git-dir=d`) can't be read apart from its flag
             // (Unread), and the cwd is checked.
-            WordRead::Options { .. } | WordRead::Unknown if j < at => {
-                (OperandRole::Flag, AccessMode::Read)
+            // An option git's table doesn't know may take a path
+            // (`--exec-path=dir`): it is checked as one, never as a tree.
+            WordRead::Unknown if j < at => {
+                (OperandRole::FlagValue(ValueRole::Path), AccessMode::Read)
             }
+            WordRead::Options { .. } if j < at => (OperandRole::Flag, AccessMode::Read),
             WordRead::Value(OptValue::Text) if j < at => {
                 (OperandRole::FlagValue(ValueRole::Text), AccessMode::Read)
             }
@@ -599,9 +602,14 @@ fn git_grep(
                 }
                 (OperandRole::Flag, AccessMode::Read)
             }
-            WordRead::Options { .. } | WordRead::Unknown => (OperandRole::Flag, AccessMode::Read),
+            // `grep`'s options that its table leaves out (`-f`, `--file=`)
+            // may name a file read: checked as a path, never a tree. After
+            // one, an operand may be that option's value, so none is taken
+            // for the pattern (M2S1-06 round 6, finding 1).
+            WordRead::Unknown => (OperandRole::FlagValue(ValueRole::Path), AccessMode::Read),
+            WordRead::Options { .. } => (OperandRole::Flag, AccessMode::Read),
             WordRead::Value(_) => (OperandRole::FlagValue(ValueRole::Text), AccessMode::Read),
-            WordRead::Operand if !pattern_given => {
+            WordRead::Operand if !pattern_given && read.unknown.is_none() => {
                 pattern_given = true;
                 (OperandRole::Pattern, AccessMode::Read)
             }
@@ -618,6 +626,9 @@ fn git_grep(
         }
     }
     effects.reads_recursively = true;
+    // With a word git's table doesn't know, an operand taken for a tree may
+    // be that option's value: `grep --no-index` still reads the cwd.
+    effects.cwd_read_too = read.unknown.is_some();
     effects.links = LinkPolicy {
         at_root: true,
         below_root: false,

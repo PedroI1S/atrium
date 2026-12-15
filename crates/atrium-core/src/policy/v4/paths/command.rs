@@ -1030,7 +1030,7 @@ fn exec_unit_sequence(
         // (e.g. `rg pat`, `grep -r pat`, `find`).
         if let Some(e) = eff
             && e.reads_recursively
-            && !saw_explicit_recursive_root
+            && (!saw_explicit_recursive_root || e.cwd_read_too)
         {
             let implicit_part = PartId::Unit(unit.index);
             if let Err(err) =

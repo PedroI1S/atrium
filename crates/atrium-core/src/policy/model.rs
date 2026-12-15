@@ -1019,6 +1019,10 @@ pub(crate) struct ToolEffects {
     pub(crate) derived_destinations: DerivedDestinations,
     /// Whether the unit reads directory trees recursively.
     pub(crate) reads_recursively: bool,
+    /// A recursive reader whose words Atrium couldn't all place (an unknown
+    /// option, a flag after an operand) may still read the cwd, whatever it
+    /// named: the cwd is checked as well (M2S1-06 round 6, finding 2).
+    pub(crate) cwd_read_too: bool,
     /// Symlink-following behaviour at root and below root.
     pub(crate) links: LinkPolicy,
     /// Whether and how the unit runs code.
