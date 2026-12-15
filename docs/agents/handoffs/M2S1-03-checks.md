@@ -86,3 +86,22 @@ Trust/re-trust, durable enqueue, S12 verdict ordering, pruning/orphan sweeping, 
 ## PR #24 follow-up
 
 At Rodrigo's request, Gemini 4 Neon completed the independent review after Claude's quota interruption. The macOS CI compile fix and subsequent test portability fixes are in `cb35d7b9` and `3f477d94`. Round 7 approved the latter with no open findings. The orchestrator confirmed all 66 crate tests on Linux with a symlinked temporary directory. CI on PR #24 records the integrated Linux and macOS results.
+
+## macOS existing-directory CI fix after round 7 — 2026-12-15
+
+Implemented on integrated HEAD `e29f3491`, whose `crates/atrium-checks` contents match CI candidate `82846300` before this fix. No commit, push or merge was made.
+
+Diagnosis verified against [CI run 49420621457, macOS job](https://github.com/PedroI1S/atrium/actions/runs/49420621457/job/152119954501) and the locally cached, locked Tokio 1.54.1 source (`src/net/unix/ucred.rs`, `impl_macos::get_peer_cred`). The CI integration suite had 40 passes and 12 failures; six failures directly reported `Socket is not connected (os error 57)`. In `secure_dir`, `(socket, _)` immediately dropped the other endpoint. Tokio queries `LOCAL_PEEREPID` before retrieving the UID on macOS. Apple's [XNU `uipc_ctloutput` implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c#L810-L815) returns `ENOTCONN` for that query when the peer is disconnected. Linux's `SO_PEERCRED` path explains the platform difference. CI log retained at `/tmp/atrium-m2s1-03-macos-49420621457.log`.
+
+The sole production change binds `_peer`, retaining the other endpoint through `peer_cred`, with a comment explaining the macOS lifetime requirement. Both sockets still drop at block exit, including error returns. All validation remains: directory type, no symlink, current-user ownership, rejection of group/world-writable directories, 0700 creation, the separate slot/data owner comparison, and marker validation. No public declarations, fixtures, contracts, dependencies or lockfile changed.
+
+The crate audit found no additional cause for the reported failures. This is its only socket-pair/credential query; `secure_dir` serves slot roots, hash directories, slots and log directories. Slot errors return before fingerprints, Running updates and spawning, explaining the `None` fingerprint, `Skipped` result and waits for additional starts. Existing integration tests already exercise successful directory reuse, including `missing_slot_parents_are_private_and_existing_parents_are_accepted`, both req4 scenarios and the other failing cases. Security coverage remains in `slot_modes_marker_symlinks_and_foreign_ownership`, `s8_symlinked_or_foreign_slot_is_rejected`, marker tests and the deterministic private `directory_validation_refuses_foreign_owner`. No test changes were needed.
+
+Checks run in the foreground on Linux with Rust **1.99.1**, using the brief's target directory and four build jobs; all passed:
+
+- `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-03-target-dir CARGO_BUILD_JOBS=4 cargo fmt --all -- --check`
+- `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-03-target-dir CARGO_BUILD_JOBS=4 cargo clippy --offline -p atrium-checks --all-targets -- -D warnings`
+- `env CARGO_TARGET_DIR=/tmp/atrium-m2s1-03-target-dir CARGO_BUILD_JOBS=4 cargo test --offline -p atrium-checks` — **66 passed: 12 unit + 54 integration; zero failed, ignored or filtered; 0 doc tests**. Unit tests took 3.02 s, integration tests 8.10 s. Detached-writer cleanup printed four `No such process` messages for groups already gone; its exit checks and all assertions passed.
+- `git diff --check` passed. A post-suite process scan showed no remaining test or child processes.
+
+Native macOS execution is not available on this Linux worker; the existing macOS integration suite must confirm the fix in CI. Implementation and requested Linux checks are complete; only `src/runner.rs` and this appended handoff changed.

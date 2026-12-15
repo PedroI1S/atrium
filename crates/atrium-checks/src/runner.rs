@@ -917,7 +917,9 @@ fn secure_dir(path: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let m = fs::symlink_metadata(path)?;
-            let (socket, _) = tokio::net::UnixStream::pair()?;
+            // Keep the peer alive: macOS peer_cred queries LOCAL_PEEREPID,
+            // which needs a connected socket even when only the UID is used.
+            let (socket, _peer) = tokio::net::UnixStream::pair()?;
             let uid = socket.peer_cred()?.uid();
             if valid_directory(&m, uid) {
                 Ok(())
