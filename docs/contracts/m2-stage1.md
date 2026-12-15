@@ -611,7 +611,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
 - **What gets committed:** the working-tree content of exactly those paths. Content already staged for a selected path is replaced by its working-tree content (the dialog says so). Content staged for other paths isn't committed and stays staged. The one exception: a hook that changes the index or files can widen the commit, and the dialog says that hooks run.
 - **On failure:** the intent-to-add entries Atrium added are removed, and `cleaned` means HEAD is unchanged and the index matches its state before the commit.
 - **Who made the commit (CR-38, CR-39):** `Ok` names a commit that this operation made, on `expected_head`.
-  - **On exit 0** it is the commit that git names in its own output, if its only parent is `expected_head`. A hook may have committed again on top of it. If a hook amended it, `Ok` names the commit that took its place on the same parent. If its parent is another commit, somebody committed in between: the answer is `Unknown`, and the message says that the commit landed on top of another one. If the output doesn't name it, the proof below is needed.
+  - **On exit 0** it is the commit that git names in its own output, if its only parent is `expected_head`. A hook may have committed again on top of it. If the named commit has disappeared from HEAD’s first-parent history, a replacement on the same parent counts only with proof that this operation made it. Without that proof return `Unknown`, even for a possible hook amendment. Matching commit metadata, trees or reflog entries alone cannot prove attribution. Leave the replacement intact and tell the user that a commit may have landed. If its parent is another commit, somebody committed in between: the answer is `Unknown`, and the message says that the commit landed on top of another one. If the output doesn't name it, the proof below is needed.
   - **A nonzero exit** is never a success.
   - **After an interruption,** `Ok` needs proof: a commit on HEAD whose only parent is `expected_head`, with exactly the selected paths changed and the requested message, both compared after git's own cleanup (`git stripspace`). A hook that changes the message or adds files makes this proof fail.
   - If HEAD moved without that proof, the answer is `Unknown`; a HEAD that had moved before git ran is always `HeadMoved`.
@@ -624,6 +624,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
 - names `-n`, `*`, `:(glob)x` and a non-UTF-8 name;
 - a directory id is refused;
 - a hook failure and a cancel during a hook both report `cleaned` correctly.
+- a hook commit on top preserves the named commit’s success. Indistinguishable hook and external amendments return `Unknown` and leave the replacement intact, with reflogs enabled or disabled.
 
 **S6. Merge changes only the previewed checkout, honestly reported.**
 - **Where it runs:** in the root's `Main` worktree. The operation is recorded against that worktree.
