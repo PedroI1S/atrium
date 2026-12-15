@@ -196,21 +196,23 @@ fn search_word_hits(
     (cwd, written): (&[u8], &[u8]),
     ctx: &mut ExecCtx<'_>,
     budget: &mut ComputeBudget,
-) -> Result<Vec<PartResult>, Exhausted> {
+    found: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
     let raw = word.literal_bytes();
     budget.charge(raw.len() as u64 + 1)?;
     let mut targets: Vec<Target> = Vec::new();
     if word.has_unquoted_glob() {
         // each glob word once per cwd in a call (finding 1)
-        // compute for the lookup; memory for a key that is kept
-        budget.charge((cwd.len() + raw.len()) as u64 + 1)?;
-        if !ctx
-            .search_globs_checked
-            .insert((cwd.to_vec(), word.clone()))
-        {
-            return Ok(Vec::new());
+        // the lookup allocates nothing; a new key's memory (a keyed hash
+        // and its table slot) is charged before it is kept (round 10,
+        // finding 3)
+        budget.charge((cwd.len() + 2 * raw.len()) as u64 + 1)?;
+        let key = std::hash::BuildHasher::hash_one(&ctx.search_hasher, (0u8, cwd, word));
+        if ctx.search_seen.contains(&key) {
+            return Ok(());
         }
-        budget.charge_alloc(cwd.len() + raw.len() + 1)?;
+        budget.charge_alloc(SEARCH_SLOT)?;
+        ctx.search_seen.insert(key);
         let (exp, _) = expand_shell_glob_written(
             word,
             cwd,
@@ -274,13 +276,12 @@ fn search_word_hits(
             let tilde = whole && word.starts_with_unquoted_tilde();
             // each (cwd, text, tilde) once in a call (finding 2)
             budget.charge((cwd.len() + cand.len()) as u64 + 1)?;
-            if !ctx
-                .search_words_checked
-                .insert((cwd.to_vec(), cand.to_vec(), tilde))
-            {
+            let key = std::hash::BuildHasher::hash_one(&ctx.search_hasher, (1u8, cwd, cand, tilde));
+            if ctx.search_seen.contains(&key) {
                 continue;
             }
-            budget.charge_alloc(cwd.len() + cand.len() + 1)?;
+            budget.charge_alloc(SEARCH_SLOT)?;
+            ctx.search_seen.insert(key);
             // a relative word whose first name isn't in the cwd names no
             // path: one `lstat`, no resolution (§8, linear in the line)
             if !tilde
@@ -330,7 +331,6 @@ fn search_word_hits(
             push_charged(&mut targets, t, budget)?;
         }
     }
-    let mut found: Vec<PartResult> = Vec::new();
     for t in &targets {
         push_target_records(
             t,
@@ -339,19 +339,11 @@ fn search_word_hits(
             &mut ctx.search_caps,
             budget,
             ctx.aliases,
-            &mut found,
+            found,
             false,
         )?;
     }
-    found.retain(|r| matches!(r.outcome, PartOutcome::HardDenyHit(_)));
-    for r in &mut found {
-        r.part = part.clone();
-        if let PartOutcome::HardDenyHit(hit) = &mut r.outcome {
-            hit.source = HitSource::SearchWord;
-            hit.part = part.clone();
-        }
-    }
-    Ok(found)
+    Ok(())
 }
 
 /// D-P011's most option letters a value may follow in a short cluster, as
@@ -366,12 +358,18 @@ const SEARCH_MAX_NAME: usize = 255;
 /// so the check never exhausts the call (round 9, finding 1).
 const SEARCH_UNITS: u64 = limits::COMPUTE_BUDGET_UNITS / 8;
 const SEARCH_ALLOC: usize = limits::COMPUTE_BUDGET_ALLOC_BYTES / 8;
+/// A dedupe table's memory per kept key: the hash and its slot.
+const SEARCH_SLOT: usize = 32;
 
-/// Runs D-P011's check on one word with a budget carved out of the call's
-/// and charged back after it. When the check runs out of that budget or of
-/// its caps, the word is Exhausted (the call asks, in every setting: the
-/// line controls the cost, D-P003) and no later search word is checked; the
-/// call's own work goes on, so a hard deny elsewhere in the line still wins.
+/// Runs D-P011's check on one word. The check has one budget for the
+/// call, carved once out of the call's (at most an eighth of it, as the
+/// speculative pass's) and charged back word by word, so all of its words
+/// together never spend more (round 10, finding 1). When it runs out of
+/// that budget or of its caps, the word is Exhausted (the call asks, in
+/// every setting: the line controls the cost, D-P003) and no later search
+/// word is checked; a hit found before that still stands (§8; round 10,
+/// finding 2), and the call's own work goes on, so a hard deny elsewhere in
+/// the line still wins.
 fn check_search_word(
     word: &Word,
     unit: UnitIndex,
@@ -381,21 +379,29 @@ fn check_search_word(
 ) -> Result<(), Exhausted> {
     let part = PartId::Operand { unit, argv_index };
     let origin = TargetOrigin::Operand { unit, argv_index };
-    let units_cap = SEARCH_UNITS.min(ctx.budget.remaining_units() / 8);
-    let alloc_cap = SEARCH_ALLOC.min(ctx.budget.remaining_alloc_bytes() / 8);
+    let (units_cap, alloc_cap) = ctx.search_left;
     let mut sub = ComputeBudget::new(units_cap, alloc_cap);
-    let done = search_word_hits(word, &part, &origin, cwd, ctx, &mut sub);
-    ctx.budget.charge(units_cap - sub.remaining_units())?;
-    ctx.budget
-        .charge_alloc(alloc_cap - sub.remaining_alloc_bytes())?;
-    let reason = match done {
-        Ok(found) => {
-            extend_charged(&mut ctx.out.outcomes, found, ctx.budget)?;
-            if !ctx.search_caps.padded() {
-                return Ok(());
-            }
-            crate::policy::model::ExhaustReason::FilesystemCaps
+    let mut found: Vec<PartResult> = Vec::new();
+    let done = search_word_hits(word, &part, &origin, cwd, ctx, &mut sub, &mut found);
+    let (units_spent, alloc_spent) = (
+        units_cap - sub.remaining_units(),
+        alloc_cap - sub.remaining_alloc_bytes(),
+    );
+    ctx.search_left = (units_cap - units_spent, alloc_cap - alloc_spent);
+    ctx.budget.charge(units_spent)?;
+    ctx.budget.charge_alloc(alloc_spent)?;
+    found.retain(|r| matches!(r.outcome, PartOutcome::HardDenyHit(_)));
+    for r in &mut found {
+        r.part = part.clone();
+        if let PartOutcome::HardDenyHit(hit) = &mut r.outcome {
+            hit.source = HitSource::SearchWord;
+            hit.part = part.clone();
         }
+    }
+    extend_charged(&mut ctx.out.outcomes, found, ctx.budget)?;
+    let reason = match done {
+        Ok(()) if !ctx.search_caps.padded() => return Ok(()),
+        Ok(()) => crate::policy::model::ExhaustReason::FilesystemCaps,
         Err(e) => e.reason,
     };
     ctx.search_words_out = true;
@@ -527,11 +533,14 @@ struct ExecCtx<'a> {
     /// The cwds D-P010's hard-deny-only check already looked at in this
     /// call: each is checked once.
     hits_checked_cwds: Vec<Vec<u8>>,
-    /// The (cwd, text, read as `~`) triples D-P011's check already looked
-    /// at in this call: each is checked once (M2S1-06 round 9, finding 2).
-    search_words_checked: std::collections::HashSet<(Vec<u8>, Vec<u8>, bool)>,
-    /// The (cwd, glob word) pairs D-P011's check already expanded.
-    search_globs_checked: std::collections::HashSet<(Vec<u8>, Word)>,
+    /// What D-P011's check already looked at in this call, each once: a
+    /// glob word by cwd, and a text by cwd and by whether it is read as a
+    /// `~` (M2S1-06 round 9, finding 2). Kept as hashes keyed for the call,
+    /// so a key's memory doesn't grow with the line (round 10, finding 3).
+    search_seen: std::collections::HashSet<u64>,
+    search_hasher: std::hash::RandomState,
+    /// What is left of D-P011's budget for the call (units, bytes).
+    search_left: (u64, usize),
     /// D-P011's filesystem caps, one set for the call (round 9, finding 1).
     search_caps: FsCaps,
     /// D-P011's check ran out of its budget or caps: the rest of the line's
@@ -2048,6 +2057,10 @@ pub(crate) fn resolve_command_targets_impl(
 
     let mut aliases = RootAliases::default();
     let search_caps = caps.fresh();
+    let search_left = (
+        SEARCH_UNITS.min(budget.remaining_units() / 8),
+        SEARCH_ALLOC.min(budget.remaining_alloc_bytes() / 8),
+    );
     let mut ctx = ExecCtx {
         units,
         effects,
@@ -2066,8 +2079,9 @@ pub(crate) fn resolve_command_targets_impl(
         subtree_writers: &subtree_writers,
         cd_subtree_writers: cd_subtree_writers.as_deref().unwrap_or(&subtree_writers),
         hits_checked_cwds: Vec::new(),
-        search_words_checked: std::collections::HashSet::new(),
-        search_globs_checked: std::collections::HashSet::new(),
+        search_seen: std::collections::HashSet::new(),
+        search_hasher: std::hash::RandomState::new(),
+        search_left,
         search_caps,
         search_words_out: false,
         visited: &mut visited,

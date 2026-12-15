@@ -1593,3 +1593,48 @@ fn m2s1_06_the_word_check_stays_linear() {
     }
     w.finish();
 }
+
+/// `-e` words of decreasing length, each a 64-letter cluster, a `/` and a
+/// tag of its own, so every one gives D-P011's check 65 new tails.
+fn search_word_stair(n: usize) -> String {
+    let mut s = String::new();
+    let mut len = 4096usize;
+    for k in 0..n {
+        if k >= 17 {
+            len = (len * 7 / 8).max(80);
+        }
+        let mut w = format!("-e{}/t{k}", "a".repeat(64));
+        while w.len() < len {
+            w.push('x');
+        }
+        s.push_str(&w);
+        s.push(' ');
+    }
+    s
+}
+
+/// M2S1-06 round 10, findings 1 and 2: D-P011's check has one budget for
+/// the call, so a line of search words can't spend the call's (a path
+/// after 106 KB of them is still read), and a hit it found before it ran
+/// out still stands. `big/a_klink` sorts first among 86 matches: the check
+/// finds it, then runs out recording the rest.
+#[test]
+fn m2s1_06_the_word_check_keeps_its_hits_and_its_share() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.dir("big");
+    w.link(w.home().join(".ssh/id_rsa"), "big/a_klink");
+    for k in 0..85 {
+        w.file(&format!("big/b{k:0>99}"), "");
+    }
+    let blocked = [home(), home_prefix(&["rg"]), home_any()];
+    let stair = format!("rg {}sub/klink", search_word_stair(150));
+    w.cmd(
+        &[home(), home_any(), full_access()],
+        &stair,
+        Want::Hard("credential-read"),
+    );
+    let line = "rg -g big/* '^' empty";
+    w.cmd(&blocked, line, Want::Hard("credential-read"));
+    w.finish();
+}
