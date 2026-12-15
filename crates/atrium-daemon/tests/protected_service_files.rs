@@ -221,7 +221,7 @@ async fn the_service_files_follow_the_xdg_config_home_option() {
     let home = rig.home.clone();
     let xdg = rig.folder.path().join("xdg");
     let given = xdg.clone().into_os_string();
-    rig.boot(|options| options.xdg_config_home = Some(given))
+    rig.boot(|options| options.xdg_config_home = Some(given.clone()))
         .await;
     let script = session(&mut rig, Preset::FullAccess).await;
     for config in [xdg, home.join(".config")] {
@@ -436,9 +436,9 @@ async fn the_other_systemd_user_places_are_hard_denied_under_full_access() {
         runtime.clone().into_os_string(),
     );
     rig.boot(|options| {
-        options.xdg_config_home = Some(c);
-        options.xdg_data_home = Some(d);
-        options.xdg_runtime_dir = Some(r);
+        options.xdg_config_home = Some(c.clone());
+        options.xdg_data_home = Some(d.clone());
+        options.xdg_runtime_dir = Some(r.clone());
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
@@ -535,9 +535,9 @@ async fn every_user_unit_search_place_is_hard_denied_under_full_access() {
         runtime.clone().into_os_string(),
     );
     rig.boot(|options| {
-        options.xdg_config_home = Some(c);
-        options.xdg_data_home = Some(d);
-        options.xdg_runtime_dir = Some(r);
+        options.xdg_config_home = Some(c.clone());
+        options.xdg_data_home = Some(d.clone());
+        options.xdg_runtime_dir = Some(r.clone());
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
@@ -621,7 +621,7 @@ async fn the_user_unit_search_places_stay_rememberable_beside_a_large_daemon_fol
     let r = runtime.clone().into_os_string();
     rig.boot(|options| {
         options.daemon_executable = Some(daemon.clone());
-        options.xdg_runtime_dir = Some(r);
+        options.xdg_runtime_dir = Some(r.clone());
     })
     .await;
     let script = session(&mut rig, Preset::Home).await;
@@ -655,10 +655,11 @@ async fn the_user_managers_own_unit_paths_are_hard_denied_under_full_access() {
         format!("{0}/data-a", root.display()),
     );
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
-        options.xdg_config_dirs = Some(cfg_dirs.into());
-        options.xdg_data_dirs = Some(data_dirs.into());
+        options.xdg_config_dirs = Some(cfg_dirs.clone().into());
+        options.xdg_data_dirs = Some(data_dirs.clone().into());
     })
     .await;
     let script = session(&mut rig, Preset::FullAccess).await;
@@ -711,6 +712,7 @@ async fn a_slow_unit_paths_command_does_not_hold_the_daemon_up() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
     let started = std::time::Instant::now();
     rig.boot(|options| {
+        let script = script.clone();
         options.xdg_config_home = None;
         options.unit_paths_runner = Some(std::sync::Arc::new(move || {
             atrium_host::lifecycle::run_unit_paths_command(
@@ -788,6 +790,7 @@ async fn an_oversized_manager_answer_fails_closed() {
     .expect("script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
     rig.boot(|options| {
+        let script = script.clone();
         options.unit_paths_runner = Some(std::sync::Arc::new(move || {
             atrium_host::lifecycle::run_unit_paths_command(
                 script.as_os_str(),
@@ -839,6 +842,7 @@ async fn a_unit_folder_with_dot_dot_that_is_missing_at_startup_is_protected() {
     // `base/new` is missing, so `base/new/../units` can't be canonicalized.
     let answer = format!("{}/new/../units\n", base.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -883,10 +887,11 @@ async fn unwritable_system_unit_folders_do_not_break_ordinary_writes() {
         );
         let xdg = format!("{}/locked", root.display());
         rig.boot(|options| {
+            let answer = answer.clone();
             options.unit_paths_runner =
                 Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
             options.xdg_config_dirs = Some(xdg.clone().into());
-            options.xdg_data_dirs = Some(xdg.into());
+            options.xdg_data_dirs = Some(xdg.clone().into());
         })
         .await;
         let script = session(&mut rig, preset).await;
@@ -947,6 +952,7 @@ async fn a_unit_folder_behind_a_blocking_folder_is_protected_without_a_gap() {
         std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o000)).expect("mode");
         let answer = format!("{}/./foreign/../foreign/units\n", container.display());
         rig.boot(|options| {
+            let answer = answer.clone();
             options.unit_paths_runner =
                 Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
         })
@@ -988,6 +994,7 @@ async fn the_blocker_behind_a_link_is_the_real_folder() {
     std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o000)).expect("mode");
     let answer = format!("{}/base/link/units\n", root.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1026,6 +1033,7 @@ async fn an_ancestor_link_of_a_blocked_unit_path_is_protected() {
         .expect("mode");
     let answer = format!("{}/base/link/locked/units\n", root.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1065,6 +1073,7 @@ async fn every_link_on_a_resolved_unit_path_is_protected() {
         base.display()
     );
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1094,6 +1103,7 @@ async fn the_first_missing_component_of_a_unit_path_cannot_be_created() {
     std::fs::create_dir_all(root.join("alternate")).expect("alternate");
     let answer = format!("{}/base/new/deeper/units\n", root.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1156,6 +1166,7 @@ async fn atriumd_config_links_in_any_unit_folder_are_protected_with_their_target
     link("x.service", units.join("x.service"));
     let answer = format!("{}\n", units.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1193,6 +1204,7 @@ async fn a_missing_component_on_a_config_links_target_cannot_be_created() {
     .expect("dangling link");
     let answer = format!("{}\n", units.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1230,6 +1242,7 @@ async fn entries_that_cannot_be_inspected_fail_closed() {
     std::fs::set_permissions(&dropins, std::fs::Permissions::from_mode(0o444)).expect("mode");
     let answer = format!("{}\n", units.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1264,6 +1277,7 @@ async fn unreadable_or_oversized_config_folders_fail_closed() {
         }
         let answer = format!("{}\n", units.display());
         rig.boot(|options| {
+            let answer = answer.clone();
             options.unit_paths_runner =
                 Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
         })
@@ -1288,6 +1302,7 @@ async fn a_link_loop_in_a_unit_path_fails_closed() {
     std::os::unix::fs::symlink(root.join("loop"), root.join("loop")).expect("loop");
     let answer = format!("{}/loop/units\n", root.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1340,6 +1355,7 @@ async fn a_huge_unit_folder_does_not_exhaust_the_listing_budget() {
             root.display()
         );
         rig.boot(|options| {
+            let answer = answer.clone();
             options.unit_paths_runner =
                 Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
         })
@@ -1383,6 +1399,7 @@ async fn padding_a_unit_folder_after_startup_changes_nothing() {
     std::fs::create_dir_all(&padded).expect("padded");
     let answer = format!("{}/padded/systemd/user\n", root.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1418,6 +1435,7 @@ async fn a_unit_folders_permissions_changing_after_startup_change_nothing() {
     std::fs::set_permissions(&unit, std::fs::Permissions::from_mode(0o555)).expect("mode");
     let answer = format!("{}\n", unit.display());
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1449,6 +1467,7 @@ async fn the_65th_and_the_1025th_and_later_unit_paths_are_protected() {
         .map(|k| format!("{}/m{k}/systemd/user\n", root.display()))
         .collect();
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1485,6 +1504,7 @@ async fn a_unit_folder_under_a_huge_ancestor_does_not_break_ordinary_writes() {
             root.display()
         );
         rig.boot(|options| {
+            let answer = answer.clone();
             options.unit_paths_runner =
                 Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
         })
@@ -1529,6 +1549,7 @@ async fn prefixes_through_dangling_links_match_writes_resolved_later() {
         base.display()
     );
     rig.boot(|options| {
+        let answer = answer.clone();
         options.unit_paths_runner =
             Some(std::sync::Arc::new(move || Ok(answer.clone().into_bytes())));
     })
@@ -1590,6 +1611,8 @@ async fn the_manager_endpoint_is_chosen_and_a_failing_present_manager_is_a_gap()
         std::fs::write(&fake, body).expect("script");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("mode");
         rig.boot(|options| {
+            let fake = fake.clone();
+            let run_root = run_root.clone();
             options.unit_paths_runner = Some(std::sync::Arc::new(move || {
                 loop {
                     match atrium_host::lifecycle::query_user_manager(
