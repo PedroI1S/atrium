@@ -363,24 +363,23 @@ const SEARCH_SLOT: usize = 32;
 
 /// Runs D-P011's check on one word. The check has one budget for the
 /// call, carved once out of the call's (at most an eighth of it, as the
-/// speculative pass's) and charged back word by word, so all of its words
-/// together never spend more (round 10, finding 1). When it runs out of
-/// that budget or of its caps, the word is Exhausted (the call asks, in
-/// every setting: the line controls the cost, D-P003) and no later search
-/// word is checked; a hit found before that still stands (§8; round 10,
-/// finding 2), and the call's own work goes on, so a hard deny elsewhere in
-/// the line still wins.
+/// speculative pass's), and each word's share is at most an eighth of what
+/// the call has left at that word (round 11). Its records go to a list of
+/// its own, charged to that share, and join the call's at the end of P2
+/// (round 12), so the check spends nothing of the call's beyond its share
+/// and never exhausts the call. When it runs out of its budget or its caps,
+/// the word is Exhausted (the call asks, in every setting: the line controls
+/// the cost, D-P003) and no later search word is checked; a hit found before
+/// that still stands (§8; round 10).
 fn check_search_word(
     word: &Word,
     unit: UnitIndex,
     argv_index: usize,
     cwd: (&[u8], &[u8]),
     ctx: &mut ExecCtx<'_>,
-) -> Result<(), Exhausted> {
+) {
     let part = PartId::Operand { unit, argv_index };
     let origin = TargetOrigin::Operand { unit, argv_index };
-    // never more than an eighth of what the call has left now, so the
-    // charge back always fits (round 11, finding 1)
     let units_cap = ctx.search_left.0.min(ctx.budget.remaining_units() / 8);
     let alloc_cap = ctx
         .search_left
@@ -389,13 +388,6 @@ fn check_search_word(
     let mut sub = ComputeBudget::new(units_cap, alloc_cap);
     let mut found: Vec<PartResult> = Vec::new();
     let done = search_word_hits(word, &part, &origin, cwd, ctx, &mut sub, &mut found);
-    let (units_spent, alloc_spent) = (
-        units_cap - sub.remaining_units(),
-        alloc_cap - sub.remaining_alloc_bytes(),
-    );
-    ctx.search_left = (units_cap - units_spent, alloc_cap - alloc_spent);
-    // the hits are recorded before anything is charged back: a hard-deny
-    // hit stays even if the charge fails (`extend_charged` keeps it)
     found.retain(|r| matches!(r.outcome, PartOutcome::HardDenyHit(_)));
     for r in &mut found {
         r.part = part.clone();
@@ -404,24 +396,26 @@ fn check_search_word(
             hit.part = part.clone();
         }
     }
-    let recorded = extend_charged(&mut ctx.out.outcomes, found, ctx.budget);
-    ctx.budget.charge(units_spent)?;
-    ctx.budget.charge_alloc(alloc_spent)?;
-    recorded?;
-    let reason = match done {
-        Ok(()) if !ctx.search_caps.padded() => return Ok(()),
-        Ok(()) => crate::policy::model::ExhaustReason::FilesystemCaps,
-        Err(e) => e.reason,
+    // on the share: a hard-deny hit is kept even when it is spent
+    let recorded = extend_charged(&mut ctx.search_outcomes, found, &mut sub);
+    let (units_spent, alloc_spent) = (
+        units_cap - sub.remaining_units(),
+        alloc_cap - sub.remaining_alloc_bytes(),
+    );
+    ctx.search_left = (units_cap - units_spent, alloc_cap - alloc_spent);
+    // at most an eighth of what is left: these always fit
+    let charged = ctx
+        .budget
+        .charge(units_spent)
+        .and_then(|()| ctx.budget.charge_alloc(alloc_spent));
+    debug_assert!(charged.is_ok(), "D-P011's share fits the call's budget");
+    let reason = match (done, recorded) {
+        (Err(e), _) | (_, Err(e)) => e.reason,
+        _ if ctx.search_caps.padded() => crate::policy::model::ExhaustReason::FilesystemCaps,
+        _ => return,
     };
     ctx.search_words_out = true;
-    push_charged(
-        &mut ctx.out.outcomes,
-        PartResult {
-            part,
-            outcome: PartOutcome::Exhausted(reason),
-        },
-        ctx.budget,
-    )
+    ctx.search_exhausted.get_or_insert((part, reason));
 }
 
 fn is_path_role(role: OperandRole) -> bool {
@@ -550,6 +544,11 @@ struct ExecCtx<'a> {
     search_hasher: std::hash::RandomState,
     /// What is left of D-P011's budget for the call (units, bytes).
     search_left: (u64, usize),
+    /// D-P011's records (its hard-deny hits), charged to its own budget;
+    /// they join the call's at the end of P2 (round 12).
+    search_outcomes: Vec<PartResult>,
+    /// The first word D-P011's check ran out on, and why.
+    search_exhausted: Option<(PartId, crate::policy::model::ExhaustReason)>,
     /// D-P011's filesystem caps, one set for the call (round 9, finding 1).
     search_caps: FsCaps,
     /// D-P011's check ran out of its budget or caps: the rest of the line's
@@ -894,16 +893,8 @@ fn exec_unit_sequence(
                     };
                     if let Some(cwd) = cwd
                         && !ctx.search_words_out
-                        && let Err(err) = check_search_word(word, unit.index, argv_index, cwd, ctx)
                     {
-                        ctx.exhausted_err = Some((
-                            PartId::Operand {
-                                unit: unit.index,
-                                argv_index,
-                            },
-                            err,
-                        ));
-                        return;
+                        check_search_word(word, unit.index, argv_index, cwd, ctx);
                     }
                 }
                 continue;
@@ -2091,6 +2082,8 @@ pub(crate) fn resolve_command_targets_impl(
         search_seen: std::collections::HashSet::new(),
         search_hasher: std::hash::RandomState::new(),
         search_left,
+        search_outcomes: Vec::new(),
+        search_exhausted: None,
         search_caps,
         search_words_out: false,
         visited: &mut visited,
@@ -2130,6 +2123,18 @@ pub(crate) fn resolve_command_targets_impl(
     }
 
     let exhausted_err = ctx.exhausted_err.take();
+    let search_outcomes = std::mem::take(&mut ctx.search_outcomes);
+    let search_exhausted = ctx.search_exhausted.take();
+    // D-P011's records, already charged to its share (round 12)
+    out.outcomes
+        .reserve_exact(search_outcomes.len() + usize::from(search_exhausted.is_some()));
+    out.outcomes.extend(search_outcomes);
+    if let Some((part, reason)) = search_exhausted {
+        out.outcomes.push(PartResult {
+            part,
+            outcome: PartOutcome::Exhausted(reason),
+        });
+    }
     if let Some((part, err)) = exhausted_err {
         return finish_call_exhausted(out, part, err);
     }

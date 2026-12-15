@@ -1641,6 +1641,8 @@ fn m2s1_06_the_word_check_keeps_its_hits_and_its_share() {
     // budget, the check takes at most an eighth of what is left, so a hard
     // deny later in the line is read as it is without the search (the
     // window where the old check spent the rest moves with the temp path)
+    // (under FullAccess the search's own hit doesn't count, so only the
+    // later `cat` can deny: round 12, finding 2)
     let p = "/a".repeat(2000);
     let mut compared = 0;
     for n in 14..=28 {
@@ -1648,14 +1650,56 @@ fn m2s1_06_the_word_check_keeps_its_hits_and_its_share() {
         let plain = format!("{cat}; echo x; cat ~/.ssh/id_rsa");
         let search = format!("{cat}; rg -g big/* '^' empty; cat ~/.ssh/id_rsa");
         let proj = w.proj.clone();
-        let Ok(d) = w.verdict(&proj, &home(), &plain, Want::Allow) else {
-            continue;
-        };
-        if matches(&d, Want::Hard("credential-read")) {
-            compared += 1;
-            w.cmd(&[home()], &search, Want::Hard("credential-read"));
+        for s in [home(), full_access()] {
+            let Ok(d) = w.verdict(&proj, &s, &plain, Want::Allow) else {
+                continue;
+            };
+            if matches(&d, Want::Hard("credential-read")) {
+                compared += 1;
+                w.cmd(&[s], &search, Want::Hard("credential-read"));
+            }
         }
     }
     assert!(compared > 0, "no line in the range was a hard deny");
     w.finish();
+}
+
+/// M2S1-06 round 12, finding 1: D-P011's records go to a list of their own,
+/// charged to the check's share, so the check never grows the call's list
+/// on the call's budget. 1,024 operands on `cat` leave that list full; the
+/// search then runs out on a long absolute pattern (`-e /a/a/…`). The line
+/// is compared to the same one with `x/a/a/…`, which every other check
+/// reads at the same cost and D-P011 rejects with one `lstat`: a hard deny
+/// after the search counts in both (the window moves with the temp path).
+#[test]
+fn m2s1_06_the_word_check_never_grows_the_calls_list() {
+    let w = World::new();
+    let p = "/a".repeat(2000);
+    let proj = w.proj.clone();
+    let mut report = Vec::new();
+    let mut compared = 0;
+    for m in (0..2000).step_by(50) {
+        let prefix = format!(
+            "cat {}{} {}",
+            "/x ".repeat(1005),
+            vec![p.as_str(); 18].join(" "),
+            "/a".repeat(m.max(1))
+        );
+        let cheap = format!("{prefix}; grep -e x{p}; cat ~/.ssh/id_rsa");
+        let dear = format!("{prefix}; grep -e {p}; cat ~/.ssh/id_rsa");
+        let Ok(d) = w.verdict(&proj, &home(), &cheap, Want::Allow) else {
+            continue;
+        };
+        if !matches(&d, Want::Hard("credential-read")) {
+            continue;
+        }
+        compared += 1;
+        match w.verdict(&proj, &home(), &dear, Want::Allow) {
+            Ok(d) if matches(&d, Want::Hard("credential-read")) => {}
+            Ok(d) => report.push(format!("m={m}: got {}", shown(&d))),
+            Err(e) => report.push(format!("m={m}: {e}")),
+        }
+    }
+    assert!(compared > 0, "no line in the range was a hard deny");
+    assert!(report.is_empty(), "\n{}", report.join("\n"));
 }
