@@ -825,6 +825,10 @@ fn classify_search(
             first_unknown = Some(word_start);
         }
         word_start = i;
+        // M2S1-06 round 9, finding 4: after an unknown option no word ends
+        // the options or is a flag's value (`rg --ignore-file -m -L`
+        // reads `-m` and follows links): each is read on its own
+        let unknown_before = saw_unknown_flag;
         let tok_word = &unit.argv[i];
         let tok_bytes = tok_word.literal_bytes();
         budget.charge(tok_bytes.len().max(1) as u64)?;
@@ -866,7 +870,7 @@ fn classify_search(
         if tok_bytes == b"--" {
             effects.roles[i] = OperandRole::Flag;
             effects.operand_access[i] = AccessMode::Read;
-            dd = true;
+            dd = !unknown_before;
             i += 1;
             continue;
         }
@@ -989,7 +993,9 @@ fn classify_search(
                     } else {
                         effects.roles[i] = OperandRole::Flag;
                         effects.operand_access[i] = AccessMode::Read;
-                        if i + 1 < unit.argv.len() {
+                        if unknown_before {
+                            i += 1;
+                        } else if i + 1 < unit.argv.len() {
                             i += 1;
                             effects.roles[i] = OperandRole::FlagValue(val_role);
                             effects.operand_access[i] = AccessMode::Read;
@@ -1105,6 +1111,8 @@ fn classify_search(
                                 budget,
                             )?;
                         }
+                    } else if unknown_before {
+                        // the next word is read on its own (finding 4)
                     } else if i + 1 < unit.argv.len() {
                         consumed_next = true;
                         effects.roles[i + 1] = OperandRole::FlagValue(val_role);

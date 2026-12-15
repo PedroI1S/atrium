@@ -191,18 +191,26 @@ fn harmless_set_units(
 /// filesystem caps of their own, so they never pad the call.
 fn search_word_hits(
     word: &Word,
-    unit: UnitIndex,
-    argv_index: usize,
+    part: &PartId,
+    origin: &TargetOrigin,
     (cwd, written): (&[u8], &[u8]),
     ctx: &mut ExecCtx<'_>,
-) -> Result<(), Exhausted> {
-    let part = PartId::Operand { unit, argv_index };
-    let origin = TargetOrigin::Operand { unit, argv_index };
-    let mut caps = ctx.caps.fresh();
-    let mut targets: Vec<Target> = Vec::new();
+    budget: &mut ComputeBudget,
+) -> Result<Vec<PartResult>, Exhausted> {
     let raw = word.literal_bytes();
-    ctx.budget.charge(raw.len() as u64 + 1)?;
+    budget.charge(raw.len() as u64 + 1)?;
+    let mut targets: Vec<Target> = Vec::new();
     if word.has_unquoted_glob() {
+        // each glob word once per cwd in a call (finding 1)
+        // compute for the lookup; memory for a key that is kept
+        budget.charge((cwd.len() + raw.len()) as u64 + 1)?;
+        if !ctx
+            .search_globs_checked
+            .insert((cwd.to_vec(), word.clone()))
+        {
+            return Ok(Vec::new());
+        }
+        budget.charge_alloc(cwd.len() + raw.len() + 1)?;
         let (exp, _) = expand_shell_glob_written(
             word,
             cwd,
@@ -211,56 +219,83 @@ fn search_word_hits(
             part.clone(),
             AccessMode::Read,
             ctx.resolver,
-            &mut caps,
-            ctx.budget,
+            &mut ctx.search_caps,
+            budget,
         )?;
+        // a `**` match the shell may make is checked too, as a match
+        // (finding 3; P2 never counts a variant as a hit)
         targets = exp.exact_matches;
+        let mut variants = exp.variant_only_matches;
+        for v in &mut variants {
+            v.origin = origin.clone();
+        }
+        extend_charged(&mut targets, variants, budget)?;
     } else {
-        // the word, then the tails a flag table could be wrong about; a
-        // tail's `~` is no tilde to the shell (`--regexp=~/x`), so it is
-        // read from the cwd
-        let mut candidates: Vec<(Vec<u8>, bool)> = Vec::new();
-        ctx.budget.charge_alloc(raw.len() + 2)?;
-        candidates.push((raw.to_vec(), true));
+        // the word, then the places a flag table could be wrong about: a
+        // `--name=value`'s value, and a value attached after each of the
+        // first 64 option letters of a short cluster, as `attached_values`
+        // reads them (finding 1). A tail's `~` is no tilde to the shell
+        // (`--regexp=~/x`), so it is read from the cwd.
+        // at most 66 candidates, borrowed from the word: each charged as
+        // it is kept
+        let slot = std::mem::size_of::<(&[u8], bool)>();
+        let mut candidates: Vec<(&[u8], bool)> = Vec::new();
+        budget.charge_alloc(slot)?;
+        candidates.push((raw, true));
         if let Some(rest) = raw.strip_prefix(b"--") {
             if let Some(eq) = rest.iter().position(|&b| b == b'=') {
-                ctx.budget.charge_alloc(rest.len() + 2)?;
-                candidates.push((rest[eq + 1..].to_vec(), false));
+                budget.charge_alloc(slot)?;
+                candidates.push((&rest[eq + 1..], false));
             }
         } else if raw.starts_with(b"-") {
-            ctx.budget
-                .charge((raw.len() * raw.len()) as u64 / 2 + 1)
-                .and_then(|()| ctx.budget.charge_alloc(raw.len() * raw.len() / 2 + 1))?;
-            for k in 2..raw.len() {
-                candidates.push((raw[k..].to_vec(), false));
+            let last = raw.len().min(SEARCH_MAX_LETTERS + 1);
+            for start in 2..=last {
+                if !raw[start - 1].is_ascii_alphanumeric() {
+                    break;
+                }
+                let from = if raw.get(start) == Some(&b'=') {
+                    start + 1
+                } else {
+                    start
+                };
+                if from < raw.len() {
+                    budget.charge_alloc(slot)?;
+                    candidates.push((&raw[from..], false));
+                }
             }
         }
         for (cand, whole) in candidates {
-            if cand.is_empty() {
-                continue;
-            }
-            // each (cwd, word) once in a call
-            ctx.budget.charge((cwd.len() + cand.len()) as u64 + 1)?;
-            ctx.budget.charge_alloc(cwd.len() + cand.len() + 1)?;
-            if !ctx
-                .search_words_checked
-                .insert((cwd.to_vec(), cand.clone()))
-            {
+            // a longer pathname, or a longer first name, fails with
+            // `ENAMETOOLONG` before it names anything
+            let first = cand.split(|&b| b == b'/').next().unwrap_or(&[]);
+            if cand.is_empty() || cand.len() > SEARCH_MAX_PATH || first.len() > SEARCH_MAX_NAME {
                 continue;
             }
             let tilde = whole && word.starts_with_unquoted_tilde();
+            // each (cwd, text, tilde) once in a call (finding 2)
+            budget.charge((cwd.len() + cand.len()) as u64 + 1)?;
+            if !ctx
+                .search_words_checked
+                .insert((cwd.to_vec(), cand.to_vec(), tilde))
+            {
+                continue;
+            }
+            budget.charge_alloc(cwd.len() + cand.len() + 1)?;
             // a relative word whose first name isn't in the cwd names no
             // path: one `lstat`, no resolution (§8, linear in the line)
-            if !tilde && !cand.starts_with(b"/") {
-                let first = cand.split(|&b| b == b'/').next().unwrap_or(&[]);
-                if first != b"." && first != b".." && !first.is_empty() {
-                    let probe = join_bytes(cwd, first);
-                    if matches!(
-                        ctx.resolver.lstat(&probe, &mut caps, ctx.budget),
-                        Err(ResolveError::NotFound)
-                    ) {
-                        continue;
-                    }
+            if !tilde
+                && !cand.starts_with(b"/")
+                && first != b"."
+                && first != b".."
+                && !first.is_empty()
+            {
+                budget.charge_alloc(cwd.len() + first.len() + 1)?;
+                let probe = join_bytes(cwd, first);
+                if matches!(
+                    ctx.resolver.lstat(&probe, &mut ctx.search_caps, budget),
+                    Err(ResolveError::NotFound)
+                ) {
+                    continue;
                 }
             }
             let t = if whole {
@@ -271,17 +306,16 @@ fn search_word_hits(
                     origin.clone(),
                     AccessMode::Read,
                     ctx.resolver,
-                    &mut caps,
-                    ctx.budget,
+                    &mut ctx.search_caps,
+                    budget,
                 )?
             } else {
-                let rel = if cand.starts_with(b"~") {
-                    let mut r = b"./".to_vec();
-                    r.extend_from_slice(&cand);
-                    r
-                } else {
-                    cand
-                };
+                let mut rel: Vec<u8> = Vec::new();
+                budget.charge_alloc(cand.len() + 2)?;
+                if cand.starts_with(b"~") {
+                    rel.extend_from_slice(b"./");
+                }
+                rel.extend_from_slice(cand);
                 resolve_literal_impl(
                     &rel,
                     cwd,
@@ -289,11 +323,11 @@ fn search_word_hits(
                     origin.clone(),
                     AccessMode::Read,
                     ctx.resolver,
-                    &mut caps,
-                    ctx.budget,
+                    &mut ctx.search_caps,
+                    budget,
                 )?
             };
-            push_charged(&mut targets, t, ctx.budget)?;
+            push_charged(&mut targets, t, budget)?;
         }
     }
     let mut found: Vec<PartResult> = Vec::new();
@@ -302,8 +336,8 @@ fn search_word_hits(
             t,
             ctx.protected,
             ctx.resolver,
-            &mut caps,
-            ctx.budget,
+            &mut ctx.search_caps,
+            budget,
             ctx.aliases,
             &mut found,
             false,
@@ -317,7 +351,62 @@ fn search_word_hits(
             hit.part = part.clone();
         }
     }
-    extend_charged(&mut ctx.out.outcomes, found, ctx.budget)
+    Ok(found)
+}
+
+/// D-P011's most option letters a value may follow in a short cluster, as
+/// `attached_values` reads them (M2S1-06 round 9, finding 1).
+const SEARCH_MAX_LETTERS: usize = 64;
+/// Linux's `PATH_MAX`: a longer pathname names nothing.
+const SEARCH_MAX_PATH: usize = 4096;
+/// `NAME_MAX`: a longer name names nothing.
+const SEARCH_MAX_NAME: usize = 255;
+/// D-P011's compute for the call, at most (an eighth of the call's, as the
+/// speculative pass's): it is carved out of what is left and charged back,
+/// so the check never exhausts the call (round 9, finding 1).
+const SEARCH_UNITS: u64 = limits::COMPUTE_BUDGET_UNITS / 8;
+const SEARCH_ALLOC: usize = limits::COMPUTE_BUDGET_ALLOC_BYTES / 8;
+
+/// Runs D-P011's check on one word with a budget carved out of the call's
+/// and charged back after it. When the check runs out of that budget or of
+/// its caps, the word is Exhausted (the call asks, in every setting: the
+/// line controls the cost, D-P003) and no later search word is checked; the
+/// call's own work goes on, so a hard deny elsewhere in the line still wins.
+fn check_search_word(
+    word: &Word,
+    unit: UnitIndex,
+    argv_index: usize,
+    cwd: (&[u8], &[u8]),
+    ctx: &mut ExecCtx<'_>,
+) -> Result<(), Exhausted> {
+    let part = PartId::Operand { unit, argv_index };
+    let origin = TargetOrigin::Operand { unit, argv_index };
+    let units_cap = SEARCH_UNITS.min(ctx.budget.remaining_units() / 8);
+    let alloc_cap = SEARCH_ALLOC.min(ctx.budget.remaining_alloc_bytes() / 8);
+    let mut sub = ComputeBudget::new(units_cap, alloc_cap);
+    let done = search_word_hits(word, &part, &origin, cwd, ctx, &mut sub);
+    ctx.budget.charge(units_cap - sub.remaining_units())?;
+    ctx.budget
+        .charge_alloc(alloc_cap - sub.remaining_alloc_bytes())?;
+    let reason = match done {
+        Ok(found) => {
+            extend_charged(&mut ctx.out.outcomes, found, ctx.budget)?;
+            if !ctx.search_caps.padded() {
+                return Ok(());
+            }
+            crate::policy::model::ExhaustReason::FilesystemCaps
+        }
+        Err(e) => e.reason,
+    };
+    ctx.search_words_out = true;
+    push_charged(
+        &mut ctx.out.outcomes,
+        PartResult {
+            part,
+            outcome: PartOutcome::Exhausted(reason),
+        },
+        ctx.budget,
+    )
 }
 
 fn is_path_role(role: OperandRole) -> bool {
@@ -438,9 +527,16 @@ struct ExecCtx<'a> {
     /// The cwds D-P010's hard-deny-only check already looked at in this
     /// call: each is checked once.
     hits_checked_cwds: Vec<Vec<u8>>,
-    /// The (cwd, word) pairs D-P011's check already looked at in this call:
-    /// each is checked once.
-    search_words_checked: std::collections::HashSet<(Vec<u8>, Vec<u8>)>,
+    /// The (cwd, text, read as `~`) triples D-P011's check already looked
+    /// at in this call: each is checked once (M2S1-06 round 9, finding 2).
+    search_words_checked: std::collections::HashSet<(Vec<u8>, Vec<u8>, bool)>,
+    /// The (cwd, glob word) pairs D-P011's check already expanded.
+    search_globs_checked: std::collections::HashSet<(Vec<u8>, Word)>,
+    /// D-P011's filesystem caps, one set for the call (round 9, finding 1).
+    search_caps: FsCaps,
+    /// D-P011's check ran out of its budget or caps: the rest of the line's
+    /// search words are not checked, and the call asks.
+    search_words_out: bool,
     visited: &'a mut [bool],
     out: &'a mut ResolvedCallPaths,
     stopped_too_large: bool,
@@ -779,7 +875,8 @@ fn exec_unit_sequence(
                         CwdState::Unknown => None,
                     };
                     if let Some(cwd) = cwd
-                        && let Err(err) = search_word_hits(word, unit.index, argv_index, cwd, ctx)
+                        && !ctx.search_words_out
+                        && let Err(err) = check_search_word(word, unit.index, argv_index, cwd, ctx)
                     {
                         ctx.exhausted_err = Some((
                             PartId::Operand {
@@ -1950,6 +2047,7 @@ pub(crate) fn resolve_command_targets_impl(
     let top_level: Vec<usize> = children_by_parent.get(&None).cloned().unwrap_or_default();
 
     let mut aliases = RootAliases::default();
+    let search_caps = caps.fresh();
     let mut ctx = ExecCtx {
         units,
         effects,
@@ -1969,6 +2067,9 @@ pub(crate) fn resolve_command_targets_impl(
         cd_subtree_writers: cd_subtree_writers.as_deref().unwrap_or(&subtree_writers),
         hits_checked_cwds: Vec::new(),
         search_words_checked: std::collections::HashSet::new(),
+        search_globs_checked: std::collections::HashSet::new(),
+        search_caps,
+        search_words_out: false,
         visited: &mut visited,
         out: &mut out,
         stopped_too_large: false,

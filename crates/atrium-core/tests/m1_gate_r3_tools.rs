@@ -1425,7 +1425,18 @@ fn m2s1_06_words_after_an_unknown_option_stay_paths() {
     w.file("-m", "");
     w.file("-r", "");
     w.file("--no-glob-case-insensitive", "");
+    w.file("--", "");
     for (argv, line) in [
+        // round 9, finding 4: after an unknown option no word ends the
+        // options or is a flag's value, so a later toggle still counts
+        ("rg", "rg --ignore-file -m -L '^'"),
+        ("rg", "rg --ignore-file -- -L '^'"),
+        (
+            "rg",
+            "rg -L -g 'KLINK' --ignore-file -m --glob-case-insensitive '^'",
+        ),
+        ("grep", "grep --exclude-from -m -R '^'"),
+        ("grep", "grep --exclude-from -- -R '^'"),
         // round 8, finding 2: a case-folding toggle can't be turned off
         (
             "rg",
@@ -1516,16 +1527,30 @@ fn dp011_a_searchs_words_are_checked_for_hard_denies() {
         "rg --colors=sub/klink '^' empty",
         "rg -g sub/kl* '^' empty",
         "git grep --no-index -e sub/klink empty",
+        // round 9, finding 2: a quoted `~` doesn't stand for a later
+        // unquoted one
+        "rg -e '~/proj/sub/klink' -e ~/proj/sub/klink empty",
+        // round 9, finding 3: a `**` match the shell may make
+        "rg -g sub/**/klink '^' empty",
     ] {
         w.cmd(&blocked, line, Want::Hard("credential-read"));
         w.cmd(&[full_access()], line, Want::Allow);
     }
+    // a `--name=~/…` value is also read as an attached path, outside
+    // D-P011, so it blocks in every setting
+    w.cmd(
+        &all_settings(&["rg"]),
+        "rg --colors=~/proj/sub/klink -e ~/proj/sub/klink empty",
+        Want::Hard("credential-read"),
+    );
     // macOS `grep` takes `--context[=NUM]`, GNU `--context NUM` (round 8,
     // finding 1): the next word is checked either way
     for line in [
         "grep -dsub/klink '^' empty",
         "grep -e '^' --context sub/klink",
         "grep -r .npmrc proj",
+        "grep -e '~/proj/sub/klink' --context ~/proj/sub/klink",
+        "grep -e '^' --context sub/**/klink",
     ] {
         let at = if line.contains("proj") {
             home_dir.clone()
@@ -1542,6 +1567,29 @@ fn dp011_a_searchs_words_are_checked_for_hard_denies() {
         "rg -g '*.rs' foo empty",
     ] {
         w.cmd(&[home_any(), full_access()], line, Want::Allow);
+    }
+    w.finish();
+}
+
+/// M2S1-06 round 9, finding 1: D-P011's check stays linear in the line and
+/// never exhausts the call, so a long pattern is still Allow and a hard deny
+/// later in the line still wins: a long short-option word reads at most 64
+/// tails, and each glob word expands once per cwd.
+#[test]
+fn m2s1_06_the_word_check_stays_linear() {
+    let mut w = World::new();
+    for k in 0..100 {
+        w.file(&format!("f{k}.txt"), "x");
+    }
+    let long = format!("grep -e{} f0.txt", "a".repeat(4100));
+    w.cmd(&[home_any(), full_access()], &long, Want::Allow);
+    let globs = format!("rg {}foo f0.txt", "-g * ".repeat(150));
+    for line in [format!("{long}; sudo id"), format!("{globs}; sudo id")] {
+        w.cmd(
+            &[home(), home_any(), full_access()],
+            &line,
+            Want::Hard("privilege-escalation"),
+        );
     }
     w.finish();
 }
