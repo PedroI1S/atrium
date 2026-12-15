@@ -345,6 +345,11 @@ pub(super) fn apply_git(
     //    is a path written to, so P2 resolves its value (and the next word,
     //    when no `=` joins it) for writing. With a base-folder option it is
     //    resolved where git is not, and the unit is already Unread above.
+    //    A word read otherwise (a pattern, an option's value, `--` and the
+    //    words after it) becomes a flag's path value, never a tree: the
+    //    tree read stays the one the subcommand named, or the cwd (M2S1-06
+    //    round 5, finding 1). A path keeps its role; the subcommand word
+    //    keeps its own.
     for (i, w) in argv.iter().enumerate().skip(1) {
         if let Some(tok) = word_as_str_budgeted(w, budget)?
             && is_git_output(tok)
@@ -356,7 +361,11 @@ pub(super) fn apply_git(
                 if let (Some(r), Some(a)) =
                     (effects.roles.get_mut(k), effects.operand_access.get_mut(k))
                 {
-                    *r = OperandRole::Path;
+                    match *r {
+                        OperandRole::Command => continue,
+                        OperandRole::Path => {}
+                        _ => *r = OperandRole::FlagValue(ValueRole::Path),
+                    }
                     *a = AccessMode::Write;
                 }
             }

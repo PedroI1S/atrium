@@ -1980,6 +1980,8 @@ fn m2s1_06_big_folders_on_disk_are_not_padding() {
     for i in 0..1_100 {
         std::fs::create_dir_all(cache.join(format!("d{i}"))).unwrap();
     }
+    let link = cache.with_file_name("link");
+    std::os::unix::fs::symlink(&cache, &link).unwrap();
     let settings = [home_any(), full_access()];
     for (line, want) in [
         ("cat small/a.txt".to_string(), Want::AskOrHard),
@@ -1987,6 +1989,14 @@ fn m2s1_06_big_folders_on_disk_are_not_padding() {
         (
             format!("rg foo {} small/a.txt sub/klink", cache.display()),
             Want::Hard("credential-read"),
+        ),
+        // one folder reached through a link beside it: two spellings of one
+        // root, still the disk's size (round 5, finding 2)
+        (format!("rg foo {}", link.display()), Want::AskOrHard),
+        // the same root repeated spends S8's caps: the line's own words
+        (
+            format!("rg foo {} {}", cache.display(), cache.display()),
+            Want::Exhausted,
         ),
     ] {
         w.cmd(&settings, &line, want);

@@ -176,6 +176,7 @@ pub(crate) fn check_tree_root_impl(
     //    Extends to ancestors of Atrium data paths outside home. Checked under
     //    the canonical name and every other spelling, on the real root.
     let mut s8_hit = false;
+    let whole = caps.protected_whole();
     for folded_s in std::iter::once(&folded_root).chain(spellings.iter().map(|(_, f)| f)) {
         match check_s8_protected_root(
             root_canon,
@@ -187,6 +188,7 @@ pub(crate) fn check_tree_root_impl(
             caps,
             budget,
             &mut result.outcomes,
+            whole,
         ) {
             Ok(hit) => s8_hit |= hit,
             Err(e) => return finish_recursive_exhausted(result, root_part, e),
@@ -544,10 +546,12 @@ fn check_s8_protected_root(
     caps: &mut FsCaps,
     budget: &mut ComputeBudget,
     outcomes: &mut Vec<PartResult>,
+    whole: bool,
 ) -> Result<bool, Exhausted> {
     // S8's reads have their own caps: one big folder stays Unread, and the
     // paths the call names keep theirs (§2, §8; M2S1-06 round 4, finding 3).
-    caps.during(FsWork::Protected, |caps| {
+    // `whole` is read once per root, before its first spelling.
+    caps.during_root(whole, |caps| {
         check_s8_protected_root_inner(
             root_canon,
             folded_root,
@@ -2123,6 +2127,7 @@ fn walk_followed_links_inner(
                         )?;
                         let mut link_s8_outcomes = Vec::new();
                         let mut s8 = false;
+                        let whole = caps.protected_whole();
                         for f in std::iter::once(&folded).chain(alias_folds.iter().map(|(_, f)| f))
                         {
                             match check_s8_protected_root(
@@ -2135,6 +2140,7 @@ fn walk_followed_links_inner(
                                 caps,
                                 budget,
                                 &mut link_s8_outcomes,
+                                whole,
                             ) {
                                 Ok(hit) => s8 |= hit,
                                 // The records established before the exhaustion are

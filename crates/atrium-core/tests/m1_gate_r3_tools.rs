@@ -1232,3 +1232,45 @@ fn m2s1_06_a_pattern_file_does_not_hide_the_cwd() {
     w.cmd(&[home_any(), full_access()], &line, Want::Allow);
     w.finish();
 }
+
+/// M2S1-06 round 5, finding 1: a word that looks like `--output` but that
+/// git reads as something else (a pattern, `--namespace`'s value) is still
+/// checked as a file written, and never hides the tree read: the cwd. A
+/// tree named after it is still the one read.
+#[test]
+fn m2s1_06_an_output_lookalike_does_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let local = home_dir.join(".local");
+    std::fs::create_dir_all(local.join("share/atrium")).unwrap();
+    for line in [
+        "git grep --no-index -e '' -e --out",
+        "git grep --no-index -- --out",
+        "git --namespace --out grep --no-index PRIVATE",
+    ] {
+        for cwd in [home_dir.clone(), home_dir.join(".config")] {
+            w.at(&cwd, &all_settings(&["git"]), line, Want::AskWholeHome);
+        }
+        w.at(
+            &home_dir.join(".ssh"),
+            &all_settings(&["git"]),
+            line,
+            Want::HardAny,
+        );
+        w.at(
+            &local,
+            &all_settings(&["git"]),
+            line,
+            Want::Hard("atrium-self"),
+        );
+    }
+    let line = format!("git grep --no-index -e --out {}", local.display());
+    w.cmd(&all_settings(&["git"]), &line, Want::Hard("atrium-self"));
+    // a real `--output` is still a file written
+    w.cmd(
+        &all_settings(&["git"]),
+        "git diff --output=~/.ssh/id_rsa",
+        Want::HardAny,
+    );
+    w.finish();
+}

@@ -668,7 +668,9 @@ pub(crate) enum ExhaustReason {
     ComputeBudget,
     /// Per-check heap allocation budget ran out (§8).
     AllocationBudget,
-    /// The paths and globs the call names spent a filesystem cap (§2, §8).
+    /// The call's own words spent a filesystem cap (§2, §8): the paths it
+    /// names, globs left short by the ones before them, or recursive roots
+    /// repeated until S8's caps ran out.
     FilesystemCaps,
     /// Call subject is `ToolSubject::Unknown` (§1, §11).
     UnknownSubject,
@@ -1636,8 +1638,9 @@ pub(crate) struct FsCaps {
     aliases: FsLeft,
     protected: FsLeft,
     work: FsWork,
-    /// A refusal now comes from the size of a folder or tree alone: a walk,
-    /// or a glob that began with every cap whole.
+    /// A refusal now comes from what is on disk alone: a walk, finding the
+    /// protected roots, or a glob or a root's S8 check that began with every
+    /// cap of its set whole.
     by_size: bool,
     padded: bool,
 }
@@ -1683,6 +1686,23 @@ impl FsCaps {
     /// Runs `f` with its filesystem work charged to `work`'s caps. Work
     /// started inside a walk stays the walk's.
     pub(crate) fn during<R>(&mut self, work: FsWork, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.enter(work, None, f)
+    }
+
+    /// Whether S8's caps are still whole: a refusal in the next root's check
+    /// is then that root's size alone.
+    pub(crate) fn protected_whole(&self) -> bool {
+        self.protected == self.limits
+    }
+
+    /// [`Self::during`] for S8's check of one root under one of its
+    /// spellings. Every spelling of the root shares `whole`, read before the
+    /// first (M2S1-06 round 5, finding 2).
+    pub(crate) fn during_root<R>(&mut self, whole: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.enter(FsWork::Protected, Some(whole), f)
+    }
+
+    fn enter<R>(&mut self, work: FsWork, whole: Option<bool>, f: impl FnOnce(&mut Self) -> R) -> R {
         let outer = (self.work, self.by_size);
         if self.work != FsWork::Walks {
             self.work = work;
@@ -1690,7 +1710,7 @@ impl FsCaps {
                 FsWork::Words => false,
                 FsWork::Globs => self.globs == self.limits,
                 FsWork::Walks | FsWork::Aliases => true,
-                FsWork::Protected => self.protected == self.limits,
+                FsWork::Protected => whole.unwrap_or_else(|| self.protected_whole()),
             };
         }
         let done = f(self);
@@ -1699,8 +1719,9 @@ impl FsCaps {
     }
 
     /// Whether a cap refused work that only the call's own words make large:
-    /// the paths it names, or a glob left short by the globs before it. The
-    /// call is Exhausted (§2: padding a line must not buy an Allow).
+    /// the paths it names, a glob left short by the globs before it, or a
+    /// root's S8 check left short by the roots before it. The call is
+    /// Exhausted (§2: padding a line must not buy an Allow).
     pub(crate) const fn padded(&self) -> bool {
         self.padded
     }
