@@ -88,7 +88,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 - Direction (as in M1, plus the two new crates): `atrium-protocol` ← `atrium-host` ← {`atrium-git`, `atrium-checks`}; `atrium-host` ← `atrium-agents` ← `atrium-core`; `atrium-daemon` depends on all of them. `atrium-core` depends on neither new crate.
 - `atrium-host` can't use `atrium_agents::BoxFuture`, so it gets its own identical alias, `atrium_host::BoxFuture`. The new crates use only workspace dependencies already in the lock file (`tokio`, `serde`, `serde_json`, `thiserror`, `sha2`, `libc`), plus `toml` for `atrium-checks`.
 - Added at freeze:
-  - Rust: `portable-pty` (MIT) and `toml` with `preserve_order` (MIT/Apache-2.0);
+  - Rust: `toml` with `preserve_order` (MIT/Apache-2.0). `portable-pty` was dropped (CR-31): `atrium_host::pty` calls the system directly;
   - npm: `@xterm/xterm`, `@xterm/addon-webgl`, `@xterm/addon-fit`, and `@codemirror/{view,state,language,lang-rust,lang-javascript,lang-markdown,lang-json}` (all MIT).
 - Added by CR-32 (D-251), both already in the lock file: `rustix` (MIT/Apache-2.0; features `fs` and `process`) and `tempfile` (MIT/Apache-2.0), for `atrium-git`.
 - Anything else is a CR. `unsafe` stays limited to `atrium-host` and `app/src-tauri/src/macos.rs`.
@@ -316,11 +316,15 @@ pub struct Pty { pub identity: ProcessIdentity }           // the shell: session
 impl Pty {
     pub fn spawn(spec: PtySpec) -> io::Result<(Pty, PtyReader, PtyWriter)>;   // PtyReader: AsyncRead, PtyWriter: AsyncWrite
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()>;
+    /// CR-30. The shell's exit, without reaping it: `close` must still follow, and may be called while this is pending. Safe to drop.
+    pub fn wait_exited(&self) -> BoxFuture<'static, io::Result<LeaderExit>>;
     /// SIGHUP then SIGKILL every member of the session, re-enumerating until empty or GROUP_DRAIN_TIMEOUT; also after natural exit.
     pub fn close(&mut self, grace: Duration) -> BoxFuture<'_, Cleanup>;
 }
 /// Recovery: `kill_recorded`'s rules with the session in place of the group.
 pub fn kill_recorded_session(recorded: &ProcessIdentity) -> Cleanup;
+/// CR-30. The passwd entry's shell (S10). An empty field is `/bin/sh` (passwd(5)); no entry, or a relative path, is an error. Blocks.
+pub fn login_shell() -> io::Result<PathBuf>;
 
 // atrium_host::peer (new; S16). M1's verify_app_peer is unchanged.
 pub enum DaemonInstall { Dev { dir: PathBuf }, Stable { root: PathBuf } }
