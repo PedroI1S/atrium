@@ -297,6 +297,9 @@ struct ExecCtx<'a> {
     /// no writer there (round 6, finding 3). `subtree_writers` when no unit
     /// is a harmless `set`.
     cd_subtree_writers: &'a [Option<UnitIndex>],
+    /// The cwds D-P010's hard-deny-only check already looked at in this
+    /// call: each is checked once.
+    hits_checked_cwds: Vec<Vec<u8>>,
     visited: &'a mut [bool],
     out: &'a mut ResolvedCallPaths,
     stopped_too_large: bool,
@@ -1040,14 +1043,43 @@ fn exec_unit_sequence(
             && (cwd_in_full || cwd_hits_only)
         {
             let implicit_part = PartId::Unit(unit.index);
-            if let Err(err) =
-                push_charged(&mut unit_target_parts, implicit_part.clone(), ctx.budget)
+            // D-P010's check makes the cwd no target of the unit
+            if !cwd_hits_only
+                && let Err(err) =
+                    push_charged(&mut unit_target_parts, implicit_part.clone(), ctx.budget)
             {
                 ctx.exhausted_err = Some((PartId::WholeCall, err));
                 return;
             }
             match &cwd_state {
+                // checked once per cwd in a call
+                CwdState::Known(cur, _)
+                    if cwd_hits_only && {
+                        let checked = &ctx.hits_checked_cwds;
+                        match ctx.budget.charge(checked.len() as u64 + 1) {
+                            Ok(()) => checked.iter().any(|c| c == cur),
+                            Err(err) => {
+                                ctx.exhausted_err = Some((implicit_part.clone(), err));
+                                return;
+                            }
+                        }
+                    } => {}
                 CwdState::Known(cur, cur_written) => {
+                    // D-P010's check spends caps of its own: a big cwd can't
+                    // pad the call or use up the caps of the trees named,
+                    // and its cap hits don't count
+                    let mut own_caps = ctx.caps.fresh();
+                    let caps: &mut FsCaps = if cwd_hits_only {
+                        if let Err(err) = ctx.budget.charge_alloc(cur.len()).and_then(|()| {
+                            push_charged(&mut ctx.hits_checked_cwds, cur.clone(), ctx.budget)
+                        }) {
+                            ctx.exhausted_err = Some((implicit_part, err));
+                            return;
+                        }
+                        &mut own_caps
+                    } else {
+                        &mut *ctx.caps
+                    };
                     if let Err(err) = ctx.budget.charge_alloc(cur_written.len()) {
                         ctx.exhausted_err = Some((implicit_part, err));
                         return;
@@ -1062,7 +1094,7 @@ fn exec_unit_sequence(
                         },
                         AccessMode::Read,
                         ctx.resolver,
-                        ctx.caps,
+                        caps,
                         ctx.budget,
                     ) {
                         Ok(t) => t,
@@ -1083,7 +1115,7 @@ fn exec_unit_sequence(
                             &e.filters,
                             ctx.protected,
                             ctx.resolver,
-                            ctx.caps,
+                            caps,
                             ctx.budget,
                             ctx.aliases,
                         )
@@ -1095,7 +1127,7 @@ fn exec_unit_sequence(
                             tree_reader_of(e),
                             ctx.protected,
                             ctx.resolver,
-                            ctx.caps,
+                            caps,
                             ctx.budget,
                             ctx.aliases,
                         )
@@ -1767,6 +1799,7 @@ pub(crate) fn resolve_command_targets_impl(
         pipeline_writers: &pipeline_writers,
         subtree_writers: &subtree_writers,
         cd_subtree_writers: cd_subtree_writers.as_deref().unwrap_or(&subtree_writers),
+        hits_checked_cwds: Vec::new(),
         visited: &mut visited,
         out: &mut out,
         stopped_too_large: false,

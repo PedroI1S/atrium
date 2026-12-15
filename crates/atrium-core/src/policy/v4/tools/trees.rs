@@ -564,6 +564,11 @@ fn git_grep(
         let is_dd = unit.argv.get(j).is_some_and(|a| a.literal_bytes() == b"--");
         let (role, access) = match w {
             _ if j == at => (OperandRole::Command, AccessMode::Read),
+            // After an option git's table doesn't know, any word may be its
+            // value, a file it reads (`-f -m sub/klink`: `-m` is `-f`'s file
+            // and `sub/klink` a path), so each is a path and a tree (M2S1-06
+            // round 7, finding 1).
+            _ if read.unknown.is_some_and(|u| j > u) => (OperandRole::Path, AccessMode::Read),
             // git's own options before the subcommand name no tree to read,
             // so the cwd stays the implicit one (`git -P grep --no-index PAT`;
             // M2S1-06 rounds 3 and 4, finding 2 and finding 1). Only the

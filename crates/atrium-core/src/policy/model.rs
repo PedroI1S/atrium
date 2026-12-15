@@ -1682,6 +1682,20 @@ impl FsCaps {
         }
     }
 
+    /// A new set with the same limits, for a check whose cap hits never
+    /// count (D-P010's cwd check): it spends none of this call's caps and
+    /// never makes the call padded.
+    pub(crate) const fn fresh(&self) -> Self {
+        let l = self.limits;
+        Self::new(
+            l.entries_read,
+            l.dir_opens,
+            l.stats,
+            l.link_reads,
+            l.canonicalizations,
+        )
+    }
+
     pub(crate) const fn with_default_limits() -> Self {
         Self::new(
             super::limits::FS_MAX_ENTRIES_READ,

@@ -102,6 +102,9 @@ pub(crate) enum FlagKind {
     Bool,
     /// Takes 1 required argument with the given [`ValueRole`].
     Value(ValueRole),
+    /// Takes an optional value, attached only (`--color[=WHEN]`): never the
+    /// next word (M2S1-06 round 7, finding 2).
+    Optional,
 }
 
 /// Case-sensitivity rule for a modeled search filter flag (contract §5, §6).
@@ -742,6 +745,15 @@ const fn val_none_s(short: char, role: ValueRole, reason: &'static str) -> FlagS
         short: Some(short),
         long: None,
         kind: FlagKind::Value(role),
+        effect: Effect::None { reason },
+    }
+}
+
+const fn opt_none_l(long: &'static str, reason: &'static str) -> FlagSpec {
+    FlagSpec {
+        short: None,
+        long: Some(long),
+        kind: FlagKind::Optional,
         effect: Effect::None { reason },
     }
 }
@@ -1425,8 +1437,10 @@ const GREP_FLAGS: &[FlagSpec] = &[
         FlagUnread::FilterForm,
     ),
     val_none_l("label", ValueRole::Text, "stdin display label in output"),
-    val_none_l("color", ValueRole::Text, "output color mode"),
-    val_none_l("colour", ValueRole::Text, "output color mode"),
+    // GNU and BSD `grep` take `--color[=WHEN]`: a bare `--color` leaves
+    // the next word a file (`grep -e x --color sub/key`)
+    opt_none_l("color", "output color mode"),
+    opt_none_l("colour", "output color mode"),
     val_none_l(
         "binary-files",
         ValueRole::Text,
@@ -5051,6 +5065,7 @@ fn fmt_flags_inline(flags: &[FlagSpec]) -> String {
             let base = match f.kind {
                 FlagKind::Bool => format!("`{name}`"),
                 FlagKind::Value(r) => format!("`{name}` ({})", fmt_role(r)),
+                FlagKind::Optional => format!("`{name}[=…]`"),
             };
             let eff = fmt_flag_effects(f.effect, false);
             if eff.is_empty() {
@@ -5390,6 +5405,7 @@ fn write_flag_table(out: &mut String, heading: &str, flags: &[FlagSpec]) {
         let kind = match f.kind {
             FlagKind::Bool => "Bool".into(),
             FlagKind::Value(r) => format!("Value({})", fmt_role(r)),
+            FlagKind::Optional => "Optional".into(),
         };
         let eff = fmt_flag_effects(f.effect, true);
         let eff_str = if eff.is_empty() {
@@ -6568,7 +6584,7 @@ mod tests {
         for &c in &rg_dev_val_s {
             let f = flag_short(rg.flags(), c).unwrap_or_else(|| panic!("rg missing -{c}"));
             assert!(
-                matches!(f.kind, FlagKind::Value(_)),
+                matches!(f.kind, FlagKind::Value(_) | FlagKind::Optional),
                 "rg -{c} must take a Value"
             );
         }
@@ -6579,7 +6595,7 @@ mod tests {
         for &l in &rg_dev_val_l {
             let f = flag_long(rg.flags(), l).unwrap_or_else(|| panic!("rg missing --{l}"));
             assert!(
-                matches!(f.kind, FlagKind::Value(_)),
+                matches!(f.kind, FlagKind::Value(_) | FlagKind::Optional),
                 "rg --{l} must take a Value"
             );
         }
@@ -6590,7 +6606,7 @@ mod tests {
                         rg_dev_bool_s.contains(&c),
                         "rg invented short bool flag -{c} beyond dev's table"
                     ),
-                    FlagKind::Value(_) => assert!(
+                    FlagKind::Value(_) | FlagKind::Optional => assert!(
                         rg_dev_val_s.contains(&c),
                         "rg invented short value flag -{c} beyond dev's table"
                     ),
@@ -6602,7 +6618,7 @@ mod tests {
                         rg_dev_bool_l.contains(l),
                         "rg invented long bool flag --{l} beyond dev's table"
                     ),
-                    FlagKind::Value(_) => assert!(
+                    FlagKind::Value(_) | FlagKind::Optional => assert!(
                         rg_dev_val_l.contains(l),
                         "rg invented long value flag --{l} beyond dev's table"
                     ),
@@ -6629,7 +6645,7 @@ mod tests {
         for &c in &grep_dev_val_s {
             let f = flag_short(grep.flags(), c).unwrap_or_else(|| panic!("grep missing -{c}"));
             assert!(
-                matches!(f.kind, FlagKind::Value(_)),
+                matches!(f.kind, FlagKind::Value(_) | FlagKind::Optional),
                 "grep -{c} must take a Value"
             );
         }
@@ -6640,7 +6656,7 @@ mod tests {
         for &l in &grep_dev_val_l {
             let f = flag_long(grep.flags(), l).unwrap_or_else(|| panic!("grep missing --{l}"));
             assert!(
-                matches!(f.kind, FlagKind::Value(_)),
+                matches!(f.kind, FlagKind::Value(_) | FlagKind::Optional),
                 "grep --{l} must take a Value"
             );
         }
@@ -6651,7 +6667,7 @@ mod tests {
                         grep_dev_bool_s.contains(&c),
                         "grep invented short bool flag -{c} beyond dev's table"
                     ),
-                    FlagKind::Value(_) => assert!(
+                    FlagKind::Value(_) | FlagKind::Optional => assert!(
                         grep_dev_val_s.contains(&c),
                         "grep invented short value flag -{c} beyond dev's table"
                     ),
@@ -6663,7 +6679,7 @@ mod tests {
                         grep_dev_bool_l.contains(l),
                         "grep invented long bool flag --{l} beyond dev's table"
                     ),
-                    FlagKind::Value(_) => assert!(
+                    FlagKind::Value(_) | FlagKind::Optional => assert!(
                         grep_dev_val_l.contains(l),
                         "grep invented long value flag --{l} beyond dev's table"
                     ),

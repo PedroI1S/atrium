@@ -1781,7 +1781,7 @@ fn attached_value_role(
             Some(FlagKind::Value(r)) => {
                 return Ok((i + c.len_utf8() < rest.len()).then_some(r));
             }
-            Some(FlagKind::Bool) => {}
+            Some(FlagKind::Bool | FlagKind::Optional) => {}
             None => return Ok(None),
         }
     }

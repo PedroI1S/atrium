@@ -1303,17 +1303,29 @@ fn m2s1_06_an_unplaced_word_does_not_hide_the_cwd() {
     let home_dir = w.home().to_path_buf();
     let local = home_dir.join(".local");
     std::fs::create_dir_all(local.join("share/atrium")).unwrap();
-    for line in ["rg --json '^'", "rg --vimgrep '^'", "grep '^' -r"] {
+    // `--one-file-system` and `--mmap` are options `RG_FLAGS` leaves out
+    // (round 7, finding 4)
+    for line in [
+        "rg --one-file-system '^'",
+        "rg --mmap '^' empty",
+        "grep '^' -r",
+    ] {
+        let argv: &[&str] = if line.starts_with("rg") {
+            &["rg"]
+        } else {
+            &["grep"]
+        };
+        let line = line.replace("empty", &w.proj.join("empty").display().to_string());
         w.at(
             &local,
-            &all_settings(&["rg"]),
-            line,
+            &all_settings(argv),
+            &line,
             Want::Hard("atrium-self"),
         );
         w.at(
             &home_dir.join(".ssh"),
-            &all_settings(&["rg"]),
-            line,
+            &all_settings(argv),
+            &line,
             Want::HardAny,
         );
     }
@@ -1350,45 +1362,132 @@ fn dp010_a_search_naming_a_tree_still_checks_its_cwd() {
     let local = home_dir.join(".local");
     std::fs::create_dir_all(local.join("share/atrium")).unwrap();
     w.link(home_dir.join(".ssh/id_rsa"), "sub/klink");
-    let sub = w.proj.join("sub").display().to_string();
+    // a clean tree named: only the cwd can be the reason
+    let empty = w.proj.join("empty").display().to_string();
     for form in [
         "rg foo {}",
         "rg -L foo {}",
         "grep -r foo {}",
         "git grep --no-index foo {}",
     ] {
-        let line = form.replace("{}", &sub);
-        let argv: &[&str] = if form.starts_with("git") {
-            &["git"]
-        } else {
-            &["rg"]
+        let line = form.replace("{}", &empty);
+        let argv: &[&str] = match form.split(' ').next() {
+            Some("git") => &["git"],
+            Some("grep") => &["grep"],
+            _ => &["rg"],
         };
         w.at(
             &home_dir.join(".ssh"),
             &all_settings(argv),
             &line,
-            Want::HardAny,
+            Want::Hard("credential-read"),
         );
-        // `rg -L` also follows `sub/klink` to the key in the tree it names
-        let want = if form.contains("-L") {
-            Want::HardAny
-        } else {
-            Want::Hard("atrium-self")
-        };
-        w.at(&local, &all_settings(argv), &line, want);
+        w.at(
+            &local,
+            &all_settings(argv),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+        // with no walk: the project's link to the key, in the cwd, is
+        // not looked at when the search names another tree
+        w.cmd(&[home_any(), full_access()], &line, Want::Allow);
     }
-    // from home and the project, the tree named decides
+    // from home, `~/.config` and the project, the tree named decides: no
+    // Home read-only change, no D-P007 ask
     w.at(
         &home_dir,
-        &[home_any(), full_access()],
+        &[home(), home_any(), full_access()],
         "rg foo proj/sub",
         Want::Allow,
     );
+    for cwd in [home_dir.clone(), home_dir.join(".config")] {
+        let line = format!("git grep --no-index foo {}", w.proj.join("sub").display());
+        w.at(&cwd, &[home_any(), full_access()], &line, Want::Allow);
+    }
     w.cmd(&[home_any(), full_access()], "rg foo sub", Want::Allow);
     w.cmd(
         &[home_any(), full_access()],
         "git grep --no-index foo sub",
         Want::Allow,
     );
+    w.finish();
+}
+
+/// M2S1-06 round 7, finding 1: after an option Atrium doesn't know, any
+/// word may be its value, a file it reads, so no later word is a flag, a
+/// flag's value or a pattern, and no later flag turns recursion or link
+/// following off. `-m` and `-r` are empty files here: the unknown option
+/// reads them, and the search goes on to `sub/klink`, or follows it.
+#[test]
+fn m2s1_06_words_after_an_unknown_option_stay_paths() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.file("-m", "");
+    w.file("-r", "");
+    for (argv, line) in [
+        ("git", "git grep --no-index -e '^' -f -m sub/klink"),
+        ("rg", "rg -e '^' --ignore-file -m sub/klink"),
+        ("grep", "grep -e '^' --exclude-from -m sub/klink"),
+        ("grep", "grep -R --exclude-from -r '^'"),
+    ] {
+        w.cmd(&all_settings(&[argv]), line, Want::Hard("credential-read"));
+    }
+    w.finish();
+}
+
+/// M2S1-06 round 7, finding 2: GNU and BSD `grep` take `--color[=WHEN]`,
+/// so a bare `--color` leaves the next word a file to read.
+#[test]
+fn m2s1_06_grep_color_takes_no_next_word() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.file("README.md", "x");
+    for line in [
+        "grep -e '^' --color sub/klink",
+        "grep -e '^' --colour sub/klink",
+        "grep -r -e '^' --color sub/klink README.md",
+    ] {
+        w.cmd(
+            &all_settings(&["grep"]),
+            line,
+            Want::Hard("credential-read"),
+        );
+    }
+    // its value, attached, is still read as one
+    for line in [
+        "grep --color=auto -rn foo empty",
+        "grep --color -rn foo empty",
+    ] {
+        w.cmd(&[home_any(), full_access()], line, Want::Allow);
+    }
+    w.finish();
+}
+
+/// M2S1-06 round 7, finding 3: D-P010's check of a big cwd spends caps of
+/// its own, so it never makes a search of a clean tree Exhausted, and a cwd
+/// is checked once in a call.
+#[test]
+fn m2s1_06_a_big_cwd_does_not_pad_the_search() {
+    let mut w = World::new();
+    w.file("small/a.txt", "x");
+    w.file("small2/b.txt", "x");
+    let cache = w.home().join(".config/chromium/Default/Cache");
+    for i in 0..1_100 {
+        std::fs::create_dir_all(cache.join(format!("d{i}"))).unwrap();
+    }
+    let small = w.proj.join("small").display().to_string();
+    let small2 = w.proj.join("small2").display().to_string();
+    let settings = [home_any(), full_access()];
+    w.at(&cache, &settings, "rg foo d0", Want::Allow);
+    w.at(&cache, &settings, &format!("rg foo {small}"), Want::Allow);
+    w.at(
+        &cache,
+        &settings,
+        &format!("rg foo {small} && rg foo {small2}"),
+        Want::Allow,
+    );
+    // the big cwd named: its own caps run out, as before D-P010 (an ask
+    // that is not Exhausted)
+    w.at(&cache, &[full_access()], "rg foo .", Want::AskOrHard);
     w.finish();
 }
