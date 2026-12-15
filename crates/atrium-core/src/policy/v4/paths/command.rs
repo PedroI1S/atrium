@@ -379,7 +379,13 @@ fn check_search_word(
 ) -> Result<(), Exhausted> {
     let part = PartId::Operand { unit, argv_index };
     let origin = TargetOrigin::Operand { unit, argv_index };
-    let (units_cap, alloc_cap) = ctx.search_left;
+    // never more than an eighth of what the call has left now, so the
+    // charge back always fits (round 11, finding 1)
+    let units_cap = ctx.search_left.0.min(ctx.budget.remaining_units() / 8);
+    let alloc_cap = ctx
+        .search_left
+        .1
+        .min(ctx.budget.remaining_alloc_bytes() / 8);
     let mut sub = ComputeBudget::new(units_cap, alloc_cap);
     let mut found: Vec<PartResult> = Vec::new();
     let done = search_word_hits(word, &part, &origin, cwd, ctx, &mut sub, &mut found);
@@ -388,8 +394,8 @@ fn check_search_word(
         alloc_cap - sub.remaining_alloc_bytes(),
     );
     ctx.search_left = (units_cap - units_spent, alloc_cap - alloc_spent);
-    ctx.budget.charge(units_spent)?;
-    ctx.budget.charge_alloc(alloc_spent)?;
+    // the hits are recorded before anything is charged back: a hard-deny
+    // hit stays even if the charge fails (`extend_charged` keeps it)
     found.retain(|r| matches!(r.outcome, PartOutcome::HardDenyHit(_)));
     for r in &mut found {
         r.part = part.clone();
@@ -398,7 +404,10 @@ fn check_search_word(
             hit.part = part.clone();
         }
     }
-    extend_charged(&mut ctx.out.outcomes, found, ctx.budget)?;
+    let recorded = extend_charged(&mut ctx.out.outcomes, found, ctx.budget);
+    ctx.budget.charge(units_spent)?;
+    ctx.budget.charge_alloc(alloc_spent)?;
+    recorded?;
     let reason = match done {
         Ok(()) if !ctx.search_caps.padded() => return Ok(()),
         Ok(()) => crate::policy::model::ExhaustReason::FilesystemCaps,

@@ -1617,7 +1617,8 @@ fn search_word_stair(n: usize) -> String {
 /// the call, so a line of search words can't spend the call's (a path
 /// after 106 KB of them is still read), and a hit it found before it ran
 /// out still stands. `big/a_klink` sorts first among 86 matches: the check
-/// finds it, then runs out recording the rest.
+/// finds it, then runs out recording the rest. Each word's share is capped
+/// by what the call has left (round 11).
 #[test]
 fn m2s1_06_the_word_check_keeps_its_hits_and_its_share() {
     let mut w = World::new();
@@ -1636,5 +1637,25 @@ fn m2s1_06_the_word_check_keeps_its_hits_and_its_share() {
     );
     let line = "rg -g big/* '^' empty";
     w.cmd(&blocked, line, Want::Hard("credential-read"));
+    // round 11, finding 1: after earlier words spent most of the call's
+    // budget, the check takes at most an eighth of what is left, so a hard
+    // deny later in the line is read as it is without the search (the
+    // window where the old check spent the rest moves with the temp path)
+    let p = "/a".repeat(2000);
+    let mut compared = 0;
+    for n in 14..=28 {
+        let cat = format!("cat {}", vec![p.as_str(); n].join(" "));
+        let plain = format!("{cat}; echo x; cat ~/.ssh/id_rsa");
+        let search = format!("{cat}; rg -g big/* '^' empty; cat ~/.ssh/id_rsa");
+        let proj = w.proj.clone();
+        let Ok(d) = w.verdict(&proj, &home(), &plain, Want::Allow) else {
+            continue;
+        };
+        if matches(&d, Want::Hard("credential-read")) {
+            compared += 1;
+            w.cmd(&[home()], &search, Want::Hard("credential-read"));
+        }
+    }
+    assert!(compared > 0, "no line in the range was a hard deny");
     w.finish();
 }
