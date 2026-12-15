@@ -1962,3 +1962,34 @@ fn m2s1_06_a_glob_over_a_big_folder_is_not_padding() {
     }
     w.finish();
 }
+
+/// Round 4, finding 3: what is on disk is not the line's. A big `~/.ssh`
+/// (read once to find the protected roots) and a big folder that S8 reads
+/// leave a call Unread, which FullAccess runs, never Exhausted; and a path
+/// named beside them is still checked.
+#[test]
+fn m2s1_06_big_folders_on_disk_are_not_padding() {
+    let mut w = World::new();
+    w.file("small/a.txt", "x");
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let home = w.home().to_path_buf();
+    for i in 0..16_500 {
+        std::fs::write(home.join(format!(".ssh/k{i}")), "x").unwrap();
+    }
+    let cache = home.join(".config/chromium/Default/Cache");
+    for i in 0..1_100 {
+        std::fs::create_dir_all(cache.join(format!("d{i}"))).unwrap();
+    }
+    let settings = [home_any(), full_access()];
+    for (line, want) in [
+        ("cat small/a.txt".to_string(), Want::AskOrHard),
+        (format!("rg foo {}", cache.display()), Want::AskOrHard),
+        (
+            format!("rg foo {} small/a.txt sub/klink", cache.display()),
+            Want::Hard("credential-read"),
+        ),
+    ] {
+        w.cmd(&settings, &line, want);
+    }
+    w.finish();
+}

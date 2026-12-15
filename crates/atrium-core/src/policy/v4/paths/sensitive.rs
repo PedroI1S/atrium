@@ -18,8 +18,9 @@ use std::rc::Rc;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ComputeBudget, Exhausted, FileIdentity, FileType, FoldRules, FsCap, FsCaps,
-    FsIoError, GapScope, Hit, HitMatch, HitSource, IdentityGap, PartId, PartOutcome, PartResult,
-    PathMetadata, ProtectedSet, ResolveError, Target, TargetOrigin, TargetResolution, UnreadReason,
+    FsIoError, FsWork, GapScope, Hit, HitMatch, HitSource, IdentityGap, PartId, PartOutcome,
+    PartResult, PathMetadata, ProtectedSet, ResolveError, Target, TargetOrigin, TargetResolution,
+    UnreadReason,
 };
 use crate::policy::v4::paths::PathResolver;
 
@@ -1790,6 +1791,24 @@ impl RootAliases {
         budget: &mut ComputeBudget,
     ) -> Result<&[ProtectedRoot], Exhausted> {
         if self.roots.is_none() {
+            let roots = caps.during(FsWork::Aliases, |caps| {
+                self.find_roots(protected, resolver, caps, budget)
+            })?;
+            self.roots = Some(roots);
+        }
+        Ok(self.roots.as_deref().unwrap_or(&[]))
+    }
+
+    /// [`Self::roots`]' work, on its own caps (§8: what is on disk is not
+    /// the line's).
+    fn find_roots(
+        &mut self,
+        protected: &ProtectedSet,
+        resolver: &dyn PathResolver,
+        caps: &mut FsCaps,
+        budget: &mut ComputeBudget,
+    ) -> Result<Vec<ProtectedRoot>, Exhausted> {
+        {
             let spelled = self.spelled_roots(protected, resolver, caps, budget)?;
             let mut roots = Vec::new();
             for (p, id, family, (read, held, reach, alias)) in spelled {
@@ -1839,9 +1858,8 @@ impl RootAliases {
                     budget,
                 )?;
             }
-            self.roots = Some(roots);
+            Ok(roots)
         }
-        Ok(self.roots.as_deref().unwrap_or(&[]))
     }
 
     /// `dev`'s `sensitive_roots` then `ask_roots` (ASK_FILES, ASK_TREES and

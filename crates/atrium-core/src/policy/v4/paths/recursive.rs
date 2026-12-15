@@ -545,6 +545,35 @@ fn check_s8_protected_root(
     budget: &mut ComputeBudget,
     outcomes: &mut Vec<PartResult>,
 ) -> Result<bool, Exhausted> {
+    // S8's reads have their own caps: one big folder stays Unread, and the
+    // paths the call names keep theirs (§2, §8; M2S1-06 round 4, finding 3).
+    caps.during(FsWork::Protected, |caps| {
+        check_s8_protected_root_inner(
+            root_canon,
+            folded_root,
+            part,
+            protected,
+            shared,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_s8_protected_root_inner(
+    root_canon: &[u8],
+    folded_root: &[u8],
+    part: &PartId,
+    protected: &ProtectedSet,
+    shared: &SharedSensitive,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+) -> Result<bool, Exhausted> {
     let home_folded = shared.home_folded();
     if is_s8_exempt(folded_root, home_folded) {
         return Ok(false);

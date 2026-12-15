@@ -1603,6 +1603,12 @@ pub(crate) enum FsWork {
     Globs,
     /// Walking the tree below a recursive root.
     Walks,
+    /// Finding the protected roots on disk (`~/.ssh`'s members, the prefix
+    /// folders), once per call: their size is not the line's.
+    Aliases,
+    /// Checking a recursive root for a protected path inside it (S8). One
+    /// big folder is not the line's; roots repeated to spend the caps are.
+    Protected,
 }
 
 /// What is left of each filesystem operation's cap.
@@ -1627,6 +1633,8 @@ pub(crate) struct FsCaps {
     words: FsLeft,
     globs: FsLeft,
     walks: FsLeft,
+    aliases: FsLeft,
+    protected: FsLeft,
     work: FsWork,
     /// A refusal now comes from the size of a folder or tree alone: a walk,
     /// or a glob that began with every cap whole.
@@ -1654,6 +1662,8 @@ impl FsCaps {
             words: limits,
             globs: limits,
             walks: limits,
+            aliases: limits,
+            protected: limits,
             work: FsWork::Words,
             by_size: false,
             padded: false,
@@ -1679,7 +1689,8 @@ impl FsCaps {
             self.by_size = match work {
                 FsWork::Words => false,
                 FsWork::Globs => self.globs == self.limits,
-                FsWork::Walks => true,
+                FsWork::Walks | FsWork::Aliases => true,
+                FsWork::Protected => self.protected == self.limits,
             };
         }
         let done = f(self);
@@ -1722,6 +1733,8 @@ impl FsCaps {
             FsWork::Words => &mut self.words,
             FsWork::Globs => &mut self.globs,
             FsWork::Walks => &mut self.walks,
+            FsWork::Aliases => &mut self.aliases,
+            FsWork::Protected => &mut self.protected,
         });
         match left.checked_sub(count) {
             Some(rem) => {

@@ -193,11 +193,11 @@ fn is_path_role(role: OperandRole) -> bool {
     )
 }
 
+/// A word that names a tree the unit reads. A flag's path value never does:
+/// `rg -f`/`grep -f` name a pattern file, and the tree is still the cwd
+/// (M2S1-06 round 4, finding 2).
 fn is_recursive_root_role(role: OperandRole) -> bool {
-    matches!(
-        role,
-        OperandRole::Path | OperandRole::FlagValue(ValueRole::Path)
-    )
+    matches!(role, OperandRole::Path)
 }
 
 fn is_absolute_or_tilde(word: &Word) -> bool {

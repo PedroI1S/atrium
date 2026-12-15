@@ -1144,3 +1144,91 @@ fn m2s1_06_git_options_before_grep_do_not_hide_the_cwd() {
     );
     w.finish();
 }
+
+/// M2S1-06 round 4, finding 1: `--git-dir`, `--work-tree` and
+/// `--super-prefix` move nothing `grep --no-index` reads, and an attached
+/// `-Cdir` can't be read apart from its flag: the cwd is still checked. A
+/// separate `-C dir` is where git reads, and that folder is checked. Each is
+/// a base-dir change, Unread.
+#[test]
+fn m2s1_06_git_folder_options_before_grep_do_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    let local = home_dir.join(".local");
+    std::fs::create_dir_all(local.join("share/atrium")).unwrap();
+    for options in [
+        "--git-dir=foo",
+        "--git-dir foo",
+        "--work-tree=foo",
+        "--work-tree foo",
+        "--super-prefix=foo",
+        "--super-prefix foo",
+        "-C.",
+    ] {
+        let line = format!("git {options} grep --no-index PRIVATE");
+        for cwd in [home_dir.clone(), home_dir.join(".config")] {
+            w.at(&cwd, &all_settings(&["git"]), &line, Want::AskWholeHome);
+        }
+        w.at(
+            &local,
+            &all_settings(&["git"]),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+    }
+    // a value is still checked as a path
+    w.cmd(
+        &all_settings(&["git"]),
+        "git --git-dir ~/.ssh/id_rsa grep --no-index PRIVATE sub",
+        Want::HardAny,
+    );
+    // a separate `-C dir` is the folder read
+    let line = format!("git -C {} grep --no-index PRIVATE", local.display());
+    w.cmd(&all_settings(&["git"]), &line, Want::Hard("atrium-self"));
+    w.finish();
+}
+
+/// M2S1-06 round 4, finding 2: `rg -f`/`grep -f` name a pattern file, not a
+/// tree, so with no folder given the cwd is the tree read and checked: in
+/// `~/.ssh` and above Atrium's data it is HardDeny in every setting.
+#[test]
+fn m2s1_06_a_pattern_file_does_not_hide_the_cwd() {
+    let mut w = World::new();
+    let home_dir = w.home().to_path_buf();
+    std::fs::create_dir_all(home_dir.join(".local/share/atrium")).unwrap();
+    std::fs::write(w.proj.join("p.txt"), "x").unwrap();
+    let pats = w.proj.join("p.txt").display().to_string();
+    for form in [
+        "rg -f {}",
+        "rg --file {}",
+        "rg --file={}",
+        "rg -f{}",
+        "grep -r -f {}",
+        "grep -r --file={}",
+        "grep -rf{}",
+    ] {
+        let line = form.replace("{}", &pats);
+        w.at(
+            &home_dir.join(".ssh"),
+            &all_settings(&["rg"]),
+            &line,
+            Want::HardAny,
+        );
+        w.at(
+            &home_dir.join(".local"),
+            &all_settings(&["rg"]),
+            &line,
+            Want::Hard("atrium-self"),
+        );
+    }
+    // the pattern file is still a path that is checked
+    w.cmd(
+        &all_settings(&["rg"]),
+        "rg -f ~/.ssh/id_rsa sub",
+        Want::HardAny,
+    );
+    // with a folder given, that folder is the one read
+    let line = format!("rg -f {pats} sub");
+    w.cmd(&[home_any(), full_access()], &line, Want::Allow);
+    w.finish();
+}

@@ -555,20 +555,32 @@ fn git_grep(
         let is_dd = unit.argv.get(j).is_some_and(|a| a.literal_bytes() == b"--");
         let (role, access) = match w {
             _ if j == at => (OperandRole::Command, AccessMode::Read),
-            // git's own options before the subcommand name no root, so the
-            // cwd stays the implicit one (`git -P grep --no-index PAT`;
-            // M2S1-06 round 3, finding 2). A folder git moves to keeps its
-            // role (`git -C dir` is Unread, its folder still checked).
-            WordRead::Options {
-                attached: None | Some((_, OptValue::Text)),
-            }
-            | WordRead::Unknown
-                if j < at =>
-            {
+            // git's own options before the subcommand name no tree to read,
+            // so the cwd stays the implicit one (`git -P grep --no-index PAT`;
+            // M2S1-06 rounds 3 and 4, finding 2 and finding 1). Only the
+            // folder of a separate `-C dir` is where git reads (a base-dir
+            // change, Unread, the folder still checked). `--git-dir`,
+            // `--work-tree` and `--super-prefix` values are checked as paths;
+            // `grep --no-index` still reads the cwd. An attached value
+            // (`-Cdir`, `--git-dir=d`) can't be read apart from its flag
+            // (Unread), and the cwd is checked.
+            WordRead::Options { .. } | WordRead::Unknown if j < at => {
                 (OperandRole::Flag, AccessMode::Read)
             }
             WordRead::Value(OptValue::Text) if j < at => {
                 (OperandRole::FlagValue(ValueRole::Text), AccessMode::Read)
+            }
+            WordRead::Value(OptValue::BaseDir)
+                if j < at
+                    && unit.argv.get(j - 1).is_some_and(|f| {
+                        let f = f.literal_bytes();
+                        f.starts_with(b"-") && !f.starts_with(b"--") && f.ends_with(b"C")
+                    }) =>
+            {
+                (OperandRole::Path, AccessMode::Read)
+            }
+            WordRead::Value(_) if j < at => {
+                (OperandRole::FlagValue(ValueRole::Path), AccessMode::Read)
             }
             _ if j < at => continue,
             WordRead::EndOfOptions => {

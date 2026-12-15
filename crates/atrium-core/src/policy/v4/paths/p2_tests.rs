@@ -9282,8 +9282,10 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
 
     // 1. Distinct reasons: `build_protected_set` records an `AnyTarget` gap
     //    `R1 = UnresolvablePath("~/.aws/credentials")` (stat PermissionDenied),
-    //    while `RootAliases` hits `Canonicalizations` cap = 1 on `~/.ssh`
-    //    (`R2 = WalkCapReached(FsCap::Canonicalizations)`).
+    //    while `RootAliases` hits the `DirOpens` cap = 0 listing `~/.ssh`
+    //    (`R2 = WalkCapReached(FsCap::DirOpens)`), before it stats anything.
+    //    Its caps are its own (M2S1-06 round 4, finding 3); the plain targets
+    //    below open no folder.
     let mut fs = FakeFs::new();
     fs.mkdir_all(&ssh_dir);
     fs.add_file(&aws_cred);
@@ -9296,7 +9298,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
     let r1 = UnreadReason::UnresolvablePath {
         path: aws_cred.clone(),
     };
-    let r2 = UnreadReason::WalkCapReached(FsCap::Canonicalizations);
+    let r2 = UnreadReason::WalkCapReached(FsCap::DirOpens);
     assert_eq!(
         prot.identity_gaps,
         vec![IdentityGap {
@@ -9327,7 +9329,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         AccessMode::Read,
         &prot,
         &fs,
-        &mut FsCaps::new(1000, 1000, 1000, 1000, 1),
+        &mut FsCaps::new(1000, 0, 1000, 1000, 1000),
         &mut ComputeBudget::with_default_limits(),
     )
     .unwrap();
@@ -9351,7 +9353,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         AccessMode::Read,
         &prot,
         &fs,
-        &mut FsCaps::new(1000, 1000, 1000, 1000, 1),
+        &mut FsCaps::new(1000, 0, 1000, 1000, 1000),
         &mut ComputeBudget::with_default_limits(),
     )
     .unwrap();
@@ -9375,7 +9377,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         AccessMode::Read,
         &prot,
         &fs,
-        &mut FsCaps::new(1000, 1000, 1000, 1000, 1),
+        &mut FsCaps::new(1000, 0, 1000, 1000, 1000),
         &mut ComputeBudget::with_default_limits(),
     )
     .unwrap();
@@ -9395,7 +9397,7 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         HOME,
         &prot,
         &fs,
-        &mut FsCaps::new(1000, 1000, 1000, 1000, 1),
+        &mut FsCaps::new(1000, 0, 1000, 1000, 1000),
         &mut ComputeBudget::with_default_limits(),
     )
     .unwrap();
@@ -9427,7 +9429,8 @@ fn round14_target_with_any_target_gap_and_incomplete_alias_table_keeps_both_reas
         rec.outcomes
     );
     assert!(
-        has_unread(&rec.outcomes, |r| r == &r2),
+        has_unread(&rec.outcomes, |r| r
+            == &UnreadReason::WalkCapReached(FsCap::Canonicalizations)),
         "{:?}",
         rec.outcomes
     );

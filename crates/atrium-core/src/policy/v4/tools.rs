@@ -925,7 +925,8 @@ fn classify_search(
                         if val_role == ValueRole::Path {
                             // P2 resolves whole argv words and cannot strip `--file=`,
                             // so attached path-valued flags fail closed to Unread.
-                            effects.roles[i] = OperandRole::Path;
+                            // A pattern file names no tree: the cwd is still read.
+                            effects.roles[i] = OperandRole::FlagValue(ValueRole::Path);
                             effects.operand_access[i] = AccessMode::Read;
                             let tool = charge_str_clone(tool_name, budget)?;
                             let flag = charge_str_join2("--", "", name, budget)?;
@@ -1092,7 +1093,7 @@ fn classify_search(
                 effects.roles[i] = OperandRole::Flag;
                 effects.operand_access[i] = AccessMode::Read;
             } else if attached_path {
-                effects.roles[i] = OperandRole::Path;
+                effects.roles[i] = OperandRole::FlagValue(ValueRole::Path);
                 effects.operand_access[i] = AccessMode::Read;
             }
             i += if consumed_next { 2 } else { 1 };

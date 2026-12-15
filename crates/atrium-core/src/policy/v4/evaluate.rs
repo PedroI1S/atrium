@@ -2986,11 +2986,8 @@ fn compute_command_home_readonly(
                 let is_this_unit_root = match &t.origin {
                     TargetOrigin::Operand { unit, argv_index } if *unit == u.index => {
                         eff.roles.get(*argv_index).is_some_and(|r| {
-                            matches!(
-                                r,
-                                OperandRole::Path
-                                    | OperandRole::FlagValue(crate::policy::model::ValueRole::Path)
-                            )
+                            // a flag's path value names no tree (`rg -f`)
+                            matches!(r, OperandRole::Path)
                         })
                     }
                     TargetOrigin::ImplicitCwd { unit: Some(unit) } if *unit == u.index => {
