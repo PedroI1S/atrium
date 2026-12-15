@@ -267,3 +267,45 @@ The brief forbids writing files through a shell heredoc, `python3 -c`, `sh -c` o
 ## Partial handoff, 2026-12-14 — shared supervisor follow-up
 
 Round 6 is committed at 57b1e04. The worker hit the provider limit while updating supervise.rs for the group scan that could outlive its caller (M2S1-03 review round 5). The checkpoint includes cancellation checks and two unit tests. Resume by checking cancellation and timeout paths against that finding, running the host tests and verifying the integrated Linux tree, then submit the changes since Codex review round 4 for fresh Codex review. Pedro's macOS runtime checks and confirmation of the minimum version remain open (D-256).
+
+## Continuation, 2026-12-15 — round 6 audit and shared supervisor follow-up completed (Gemini 4 Neon)
+
+Resumed from `3db0814` (integrated with `dev` at `ac3a7110`), reviewed round 6 (`57b1e04`), and completed the `supervise.rs` group-scan cancellation follow-up from M2S1-03 review round 5. Ready for fresh Codex Sol review (changes left uncommitted per orchestrator instructions).
+
+### Focused changes
+
+- **`crates/atrium-host/src/supervise.rs`**
+  - Made `LookStop::check` cross-platform with `Acquire`/`Release` ordering (`StopOnDrop` stores `Release`, `LookStop::check` loads `Acquire`) and skipped `proc_listpids` on macOS if the waiter already went away before the blocking task started (`Ok(GroupLook::Alive)`).
+  - Checked `stop.check()?` before every `/proc` read in `linux_look_at_group`, at entry to `look_for_living` and each `FOLLOW_UPS` pass (including before returning `GroupLook::Dead`), at entry to `LinuxGroup::any_living`, and inside `LinuxGroup::is_living`'s 8-attempt retry loop (passing `stop: &LookStop` through `GroupView::is_living`), so a cancelled look always stops within a single `/proc` read and never returns `GroupLook::Dead`.
+  - Extended `a_look_ends_when_nobody_waits_for_it_any_more` (Linux) to cover cancellation inside `is_living` as well as `any_living` and the follow-up loop, using bounded `runtime.shutdown_timeout(5s)` across `Drop`, `Timeout`, and `Runtime` endings.
+  - Extended `a_stopped_look_at_proc_is_doubt` to also assert `LinuxGroup::is_living` fails once stopped.
+  - Added `look_for_living_stops_at_every_stage_and_propagates_errors` (Linux: pre-stopped, stopped in first/second scan, stopped before `last == done`, and I/O error propagation from `last_pid`/`any_living`/`is_living`).
+  - Added cross-platform unit tests `wait_until_dead_propagates_errors_and_retries_until_dead` (retry-until-dead, `io::Error` propagation, blocking-task panic conversion, and stopped `platform_look_at_group` returning `GroupLook::Alive`) and `wait_until_dead_stops_look_on_drop_timeout_and_runtime_shutdown`.
+- **`crates/atrium-host/tests/m2s1_supervise.rs`**
+  - Added `wait_group_exited_timeout_cancels_cleanly_without_stalling_runtime` (real child group with exited leader and live descendant: verifies timeout cancellation leaves leader unreaped, runtime `drop` finishes promptly, and `terminate_blocking` cleans up every process).
+- **`crates/atrium-host/src/pty.rs`**
+  - Reviewed round 6 fixes for Codex round 4 findings 1–2 and CR-35/D-256 across Linux and macOS.
+  - Hardened `Shell::ask_system` to retry `EINTR` on `waitid` (Linux) and `waitpid` (macOS), and explicitly matched `CLD_KILLED | CLD_DUMPED` with `LeaderExit::default()` fallback on Linux (matching `supervise::peek_exit`).
+  - Hardened macOS `Session::look` (`Leader::Own`) so if external reaping is discovered during `shell.exit()`, `except` and `shell_runs` treat the shell as no longer pinned.
+  - Fixed unit test flakiness/environment sensitivity in `pty::tests`: `own_session` now resets `SIGHUP` to `SIG_DFL` (matching `become_session_leader` when invoked under a runner that ignores `SIGHUP`), and `a_shell_that_exits_late_is_still_reaped` accepts either `SIGHUP` or `SIGKILL` from zero-grace `abandon()` while still asserting `REAPER` preserves the exact pre-reap exit signal.
+
+### Verification (Linux, offline, locked)
+
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --locked --offline -p atrium-host --all-targets -- -D warnings`: passed (0 warnings).
+- `cargo test --locked --offline -p atrium-host`: **153 passed, 0 failed, 8 ignored** (the 8 ignored are M2S1-09's in `m2s1_daemon_peer`):
+  - unit tests (`src/lib.rs`): 77 passed (42 in `pty::tests` including 3 helper entrypoints, 20 in `supervise`, 15 in `lifecycle`)
+  - `adversarial_supervise`: 9 passed
+  - `lifecycle`: 5 passed
+  - `m2s1_daemon_peer`: 0 passed, 8 ignored
+  - `m2s1_daemon_peer_hostile_macos`: 0 passed (macOS-only)
+  - `m2s1_pty`: 25 passed
+  - `m2s1_supervise`: 3 passed
+  - `peer`: 3 passed
+  - `supervise`: 31 passed
+  - doc-tests: 0 passed
+
+### Open manual / platform checks
+
+- **macOS compilation and runtime:** `aarch64-apple-darwin` stdlib target is not installed in this Linux worker environment; macOS code paths in `pty.rs` and `supervise.rs` were reviewed by inspection only and remain untested at runtime (CI / Pedro on macOS 14.2+ must run the clippy and test commands listed in "Not done, or not tested", plus confirmation of macOS 14.2 minimum per D-256, `dscl` vs `login_shell`, and `sudo`/zombie manual checks).
+- No contract, dependency, plan, or history files were modified; no commit, merge, push, or git metadata changes were made.

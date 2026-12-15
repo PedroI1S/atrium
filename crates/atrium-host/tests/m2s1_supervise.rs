@@ -3,7 +3,10 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use atrium_host::supervise::{CancelToken, identify, spawn_group, terminate};
+use atrium_host::supervise::{
+    CancelToken, identify, spawn_group, terminate, terminate_blocking, wait_exited,
+    wait_group_exited,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 fn pid_exists(pid: u32) -> bool {
@@ -93,4 +96,89 @@ async fn cancel_token_is_shared_by_clones() {
         .await
         .expect("already cancelled");
     assert!(!unrelated.is_cancelled());
+}
+
+/// A timed-out or dropped `wait_group_exited` stops its scan promptly so
+/// runtime shutdown does not stall, and leaves the leader unreaped for
+/// `terminate` / `terminate_blocking`.
+#[test]
+fn wait_group_exited_timeout_cancels_cleanly_without_stalling_runtime() {
+    struct KillGroupGuard(u32);
+    impl Drop for KillGroupGuard {
+        fn drop(&mut self) {
+            if let Ok(raw) = i32::try_from(self.0)
+                && raw > 1
+            {
+                // SAFETY: best-effort test cleanup of a group spawned here while
+                // its leader is still unreaped (`raw > 1` so `-raw <= -2`).
+                unsafe { libc::kill(-raw, libc::SIGKILL) };
+            }
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    let (mut child, descendant, mut guard) = runtime.block_on(async {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap '' TERM; sleep 600 >/dev/null 2>&1 & echo $!; exit 4")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = spawn_group(command).expect("spawn_group");
+        let guard = KillGroupGuard(child.identity.pgid);
+        let stdout = child.child.stdout.take().expect("stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        let descendant: u32 = lines
+            .next_line()
+            .await
+            .expect("read pid")
+            .expect("pid line")
+            .trim()
+            .parse()
+            .expect("parse pid");
+
+        let exit = tokio::time::timeout(Duration::from_secs(5), wait_exited(&child))
+            .await
+            .expect("leader exits")
+            .expect("wait_exited");
+        assert_eq!(exit.exit_code, Some(4));
+
+        // First: timed-out wait leaves the leader unreaped and descendant alive.
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(50), wait_group_exited(&child)).await;
+        assert!(timed_out.is_err(), "descendant is still alive");
+        assert!(pid_exists(child.identity.pid), "leader must stay unreaped");
+        assert!(pid_exists(descendant), "descendant must still be alive");
+
+        // Second: start another wait and drop it right before runtime shutdown.
+        let wait = wait_group_exited(&child);
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), wait).await;
+        assert!(timed_out.is_err(), "descendant is still alive");
+
+        (child, descendant, guard)
+    });
+
+    // Dropping the runtime waits for blocking threads; a cancelled scan must
+    // finish promptly instead of stalling runtime teardown.
+    let shutdown_started = std::time::Instant::now();
+    drop(runtime);
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(5),
+        "runtime teardown stalled: {:?}",
+        shutdown_started.elapsed()
+    );
+
+    let leader = child.identity.pid;
+    let ended = terminate_blocking(&mut child, Duration::ZERO).expect("terminate_blocking");
+    guard.0 = 0;
+    assert_eq!(ended.exit_code, Some(4));
+    assert!(!ended.killed);
+    assert!(!pid_exists(leader), "leader survived");
+    assert!(!pid_exists(descendant), "descendant survived");
 }

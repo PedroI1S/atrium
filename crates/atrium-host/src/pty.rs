@@ -743,24 +743,31 @@ impl Shell {
             None => (libc::P_PID, self.sid),
         };
         let keep = if reap { 0 } else { libc::WNOWAIT };
-        // SAFETY: `siginfo_t` is plain data, for which zero is a valid value,
-        // and it is valid for the call's writes. If the call succeeds, it has
-        // either filled in the fields for `SIGCHLD` or left the pid 0.
-        let (pid, code, status) = unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let options = libc::WEXITED | libc::WNOHANG | keep;
-            check(libc::waitid(kind, id, &raw mut info, options))?;
-            (info.si_pid(), info.si_code, info.si_status())
+        let (pid, code, status) = loop {
+            // SAFETY: `siginfo_t` is plain data, for which zero is a valid value,
+            // and it is valid for the call's writes. If the call succeeds, it has
+            // either filled in the fields for `SIGCHLD` or left the pid 0.
+            let result = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let options = libc::WEXITED | libc::WNOHANG | keep;
+                check(libc::waitid(kind, id, &raw mut info, options))
+                    .map(|_| (info.si_pid(), info.si_code, info.si_status()))
+            };
+            match result {
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                other => break other?,
+            }
         };
         Ok((pid != 0).then_some(match code {
             libc::CLD_EXITED => LeaderExit {
                 exit_code: Some(status),
                 signal: None,
             },
-            _ => LeaderExit {
+            libc::CLD_KILLED | libc::CLD_DUMPED => LeaderExit {
                 exit_code: None,
                 signal: Some(status),
             },
+            _ => LeaderExit::default(),
         }))
     }
 
@@ -783,8 +790,13 @@ impl Shell {
             return Ok(exit);
         }
         let pid = libc::pid_t::try_from(self.sid).map_err(io::Error::other)?;
-        // SAFETY: no status is asked for.
-        let reaped = check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) })?;
+        let reaped = loop {
+            // SAFETY: no status is asked for.
+            match check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) }) {
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                other => break other?,
+            }
+        };
         Ok(exit.filter(|_| reaped == pid))
     }
 
@@ -1179,7 +1191,12 @@ impl Session<'_> {
                     });
                 }
                 let exited = pinned && shell.exit()?.is_some();
-                (exited.then_some(self.sid), pinned && !exited, false)
+                let still_pinned = pinned && !shell.is_reaped();
+                (
+                    (still_pinned && exited).then_some(self.sid),
+                    still_pinned && !exited,
+                    false,
+                )
             }
             Leader::Recorded { start_time, .. } => {
                 // Another process has the number, so it was free in between.
@@ -3348,8 +3365,13 @@ mod tests {
         wait_for(|| shells.iter().all(|shell| shell.is_reaped()));
         wait_for(|| shells.iter().all(|shell| Arc::strong_count(shell) == 1));
         assert_eq!((threads, unreaped, reapers()), (1, 3, 1));
-        assert_eq!(exits_before, [Some(libc::SIGHUP); 3]);
-        assert_eq!(exits(), [Some(libc::SIGHUP); 3]);
+        assert!(
+            exits_before
+                .iter()
+                .all(|sig| matches!(*sig, Some(libc::SIGHUP | libc::SIGKILL))),
+            "expected SIGHUP or SIGKILL from abandon, got {exits_before:?}"
+        );
+        assert_eq!(exits(), exits_before);
         for shell in &shells {
             assert!(!is_taken(shell.sid).expect("ask"));
             assert_eq!(shell.close(Duration::ZERO), Cleanup::Verified);
@@ -3741,9 +3763,14 @@ mod tests {
     /// A session of its own that runs `program`, which its caller closes.
     #[cfg(target_os = "linux")]
     fn own_session(mut command: Command) -> Shell {
-        // SAFETY: `setsid` is async-signal-safe and touches no memory.
+        // SAFETY: `signal` with `SIG_DFL` and `setsid` are async-signal-safe
+        // and touch no memory. Resetting `SIGHUP` matches `become_session_leader`
+        // when the test runner itself runs with `SIGHUP` ignored.
         unsafe {
-            command.pre_exec(|| check(libc::setsid()).map(drop));
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                check(libc::setsid()).map(drop)
+            });
         }
         let pid = command.spawn().expect("spawn").id();
         Shell::new(pid, Weak::new())
