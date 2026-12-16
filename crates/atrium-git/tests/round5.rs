@@ -44,8 +44,11 @@ async fn foreign_replacement_commit_is_unknown() {
 }
 
 #[tokio::test]
-async fn amending_hook_with_extra_file_or_without_reflog_still_succeeds() {
-    // A post-commit hook that adds a generated file and amends keeps our commit.
+async fn indistinguishable_amending_hook_returns_unknown_with_or_without_reflog() {
+    // Under amended S5, when git's named commit has disappeared from HEAD's
+    // first-parent history without proof of attribution, even a genuine
+    // post-commit hook amendment returns Unknown and leaves the replacement
+    // and index intact.
     {
         let f = Fixture::new();
         f.write("initial", "mine\n");
@@ -54,13 +57,15 @@ async fn amending_hook_with_extra_file_or_without_reflog_still_succeeds() {
             "#!/bin/sh\n[ -n \"$N\" ] && exit 0\nprintf 'gen\\n' > generated\nN=1 git add generated\nN=1 git commit -q --amend --no-edit\n",
         );
         let req = f.request(&["initial"], "selected");
-        let made = f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
-        assert_eq!(made, f.cmd(&["rev-parse", "HEAD"]));
+        let result = f.git.commit(&f.ctx, f.path(), &req).await;
+        let Err(GitError::Unknown(message)) = result else {
+            panic!("expected Unknown for hook amendment with extra file, got {result:?}");
+        };
+        assert!(message.contains("may have landed"), "{message}");
         assert_eq!(f.cmd(&["show", "HEAD:generated"]), "gen");
+        assert_eq!(f.cmd(&["show", "HEAD:initial"]), "mine");
     }
 
-    // With reflogs disabled, an amending hook preserving tree+author succeeds,
-    // while a foreign reset+commit of another file is still refused as Unknown.
     {
         let f = Fixture::new();
         f.cmd(&["config", "core.logAllRefUpdates", "false"]);
@@ -71,9 +76,13 @@ async fn amending_hook_with_extra_file_or_without_reflog_still_succeeds() {
             "#!/bin/sh\n[ -n \"$N\" ] && exit 0\nN=1 git commit -q --amend -m amended\n",
         );
         let req = f.request(&["initial"], "selected");
-        let made = f.git.commit(&f.ctx, f.path(), &req).await.unwrap();
-        assert_eq!(made, f.cmd(&["rev-parse", "HEAD"]));
-        assert_eq!(f.cmd(&["show", "-s", "--format=%s", &made]), "amended");
+        let result = f.git.commit(&f.ctx, f.path(), &req).await;
+        let Err(GitError::Unknown(message)) = result else {
+            panic!("expected Unknown for no-reflog hook amendment, got {result:?}");
+        };
+        assert!(message.contains("may have landed"), "{message}");
+        assert_eq!(f.cmd(&["show", "-s", "--format=%s", "HEAD"]), "amended");
+        assert_eq!(f.cmd(&["show", "HEAD:initial"]), "mine");
     }
 
     {
@@ -91,6 +100,8 @@ async fn amending_hook_with_extra_file_or_without_reflog_still_succeeds() {
             matches!(result, Err(GitError::Unknown(_))),
             "no-reflog foreign replacement: {result:?}"
         );
+        assert_eq!(f.cmd(&["show", "-s", "--format=%s", "HEAD"]), "foreign");
+        assert_eq!(f.cmd(&["show", "HEAD:other"]), "foreign");
     }
 }
 

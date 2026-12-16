@@ -389,10 +389,21 @@ impl Git {
         if let Some(Ok(commit)) = ours {
             return Ok(commit);
         }
+        let (result, ours) = match (result, ours) {
+            (Ok(_), Some(Err(unproven))) => return Err(unproven),
+            (Ok(_), _) => unreachable!("exit 0 is always attributed"),
+            (Err(error), ours) => (error, ours),
+        };
         let unmoved = self
             .head(&cleanup, wt)
             .await
             .map(|head| head.as_deref() == expected);
+        // Interrupted, and HEAD isn't where it was: leave replacement and index untouched.
+        if matches!(unmoved, Ok(false))
+            && let Some(Err(unproven)) = ours
+        {
+            return Err(unproven);
+        }
         let displaced = match unmoved {
             Ok(true) => Some(&selection.replaced),
             _ => None,
@@ -401,19 +412,19 @@ impl Git {
             .restore_index(&cleanup, wt, &before, &added, displaced)
             .await
             .unwrap_or(false);
-        match (result, ours) {
-            (Err(error @ GitError::HeadMoved), _) => Err(error),
-            (Ok(_), Some(Err(unproven))) => Err(unproven),
-            // Interrupted, and HEAD isn't where it was.
-            (Err(_), Some(Err(unproven))) if matches!(unmoved, Ok(false)) => Err(unproven),
-            (Err(error), _) => Err(cleaned(error, restored && matches!(unmoved, Ok(true)))),
-            (Ok(_), _) => unreachable!("exit 0 is always attributed"),
+        match result {
+            error @ GitError::HeadMoved => Err(error),
+            error => Err(cleaned(error, restored && matches!(unmoved, Ok(true)))),
         }
     }
 
     /// The commit this operation made on `expected_head` (S5, CR-39). Git's
-    /// `output`, after exit 0, names it; without that name, only a commit with
-    /// the same parent, files and message can be ours.
+    /// `output`, after exit 0, names it if its only parent is `expected_head`
+    /// and it remains in HEAD's first-parent history; if the named commit has
+    /// disappeared from HEAD's first-parent history without proof of
+    /// attribution, return `Unknown` and leave the replacement intact. Without
+    /// that name, only a commit with the same parent, files and message can be
+    /// ours.
     async fn our_commit(
         &self,
         ctx: &GitCtx,
@@ -422,7 +433,11 @@ impl Git {
         selected: &HashSet<Vec<u8>>,
         output: Option<&Output>,
     ) -> Result<String, GitError> {
-        let unproven = |_| GitError::Unknown("HEAD moved without proof of our commit".into());
+        let unproven = |_| {
+            GitError::Unknown(
+                "a commit may have landed; HEAD moved without proof of our commit".into(),
+            )
+        };
         let expected = req.expected_head.as_slice();
         let path = self
             .path_to_head(ctx, wt, req.expected_head.as_deref())
@@ -445,16 +460,8 @@ impl Git {
             if path.contains(&named) {
                 return Ok(named[0].clone());
             }
-            if let Some(child) = child
-                && self
-                    .is_amendment(ctx, wt, &named[0], &child[0], path.len())
-                    .await
-                    .unwrap_or(false)
-            {
-                return Ok(child[0].clone());
-            }
             return Err(GitError::Unknown(format!(
-                "HEAD has moved away from commit {}",
+                "a commit may have landed, but HEAD moved away from commit {} without proof of attribution",
                 named[0]
             )));
         }
@@ -471,72 +478,6 @@ impl Git {
             return Ok(commit.clone());
         }
         Err(unproven(GitError::HeadMoved))
-    }
-    /// Whether `replacement` took `named`'s place via an amendment (`git commit
-    /// --amend`) rather than an unrelated reset + commit by another process.
-    async fn is_amendment(
-        &self,
-        ctx: &GitCtx,
-        wt: &Path,
-        named: &str,
-        replacement: &str,
-        path_len: usize,
-    ) -> Result<bool, GitError> {
-        let count = (path_len + 64).to_string();
-        let argv = [
-            "-c",
-            "i18n.logOutputEncoding=UTF-8",
-            "log",
-            "--no-show-signature",
-            "--no-decorate",
-            "-g",
-            "-z",
-            "-n",
-            &count,
-            "--format=%H%n%gs",
-            "HEAD",
-        ];
-        let entries = match self.listing(ctx, wt, &argv, None, &vec![]).await {
-            Ok(bytes) => bytes,
-            Err(GitError::Failed { .. }) => vec![],
-            Err(e) => return Err(e),
-        };
-        let log: Vec<_> = fields(&entries)
-            .filter_map(|record| std::str::from_utf8(record).ok()?.split_once('\n'))
-            .collect();
-        if let Some(pos) = log.iter().position(|(oid, _)| *oid == named) {
-            for (oid, subject) in log[..pos].iter().rev() {
-                if !subject.starts_with("commit (amend):") {
-                    return Ok(false);
-                }
-                if *oid == replacement {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-        if log.iter().any(|(oid, _)| *oid == replacement) {
-            return Ok(false);
-        }
-        // Reflog was disabled for both commits: require identical tree and
-        // author headers with the commit git itself created.
-        let mut headers = Vec::with_capacity(2);
-        for commit in [named, replacement] {
-            let object = self
-                .listing(ctx, wt, &["cat-file", "commit", commit], None, &vec![])
-                .await?;
-            let head = object
-                .windows(2)
-                .position(|pair| pair == b"\n\n")
-                .map_or(object.as_slice(), |end| &object[..end]);
-            let field = |prefix: &[u8]| {
-                head.split(|b| *b == b'\n')
-                    .find(|line| line.starts_with(prefix))
-                    .map(<[u8]>::to_vec)
-            };
-            headers.push((field(b"tree "), field(b"author ")));
-        }
-        Ok(headers[0].0.is_some() && headers[0] == headers[1])
     }
     async fn changes_exactly(
         &self,

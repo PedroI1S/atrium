@@ -4,11 +4,11 @@
 use crate::{Git, GitCtx, GitError, changes::changes, runner::args};
 use atrium_protocol::limits::MAX_GIT_OUTPUT_BYTES;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
-    ffi::OsString,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ffi::{OsStr, OsString},
     io::Read,
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 type Env = Vec<(OsString, OsString)>;
@@ -356,10 +356,12 @@ impl Git {
                 .or_default()
                 .push(path);
         }
+        let mut attempts = 0usize;
+        let mut exec_path: Option<Option<OsString>> = None;
+        let mut missing_filters: HashMap<&[u8], bool> = HashMap::new();
         for ((filtered, filter, _), paths) in kinds {
             // Writing the index can read files of another kind again.
             let env = if filtered { env } else { lenient };
-            let mut attempts = 0usize;
             let mut pending = VecDeque::from([paths]);
             let mut checked_missing = false;
             while let Some(mut batch) = pending.pop_front() {
@@ -368,7 +370,23 @@ impl Git {
                     Err(GitError::Failed { stderr_tail, .. }) => {
                         if filtered && !checked_missing {
                             checked_missing = true;
-                            if self.filter_command_missing(ctx, wt, filter).await? {
+                            let missing = match missing_filters.get(filter).copied() {
+                                Some(missing) => missing,
+                                None => {
+                                    let missing = self
+                                        .filter_command_missing(
+                                            ctx,
+                                            wt,
+                                            filter,
+                                            env,
+                                            &mut exec_path,
+                                        )
+                                        .await?;
+                                    missing_filters.insert(filter, missing);
+                                    missing
+                                }
+                            };
+                            if missing {
                                 break;
                             }
                         }
@@ -409,14 +427,68 @@ impl Git {
         Ok(())
     }
 
-    /// True only when the filter's configured command is a simple program name
-    /// (no shell branching/metacharacters) whose executable is not present, so
-    /// no file using this filter can succeed.
+    /// Queries a single config key for missing-filter detection. Exit 1 means
+    /// genuinely unset; other config errors, overflow, or non-UTF-8 values are
+    /// treated as uncertainty rather than absence.
+    async fn config_get_for_filter(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        argv: &[&str],
+    ) -> Result<ConfigLookup, GitError> {
+        match self.run(ctx, wt, &args(argv), false, None, &[]).await {
+            Ok(out) => {
+                if out.overflow {
+                    return Ok(ConfigLookup::Uncertain);
+                }
+                let Ok(mut text) = String::from_utf8(out.bytes) else {
+                    return Ok(ConfigLookup::Uncertain);
+                };
+                if text.ends_with('\n') {
+                    text.pop();
+                }
+                Ok(ConfigLookup::Set(text))
+            }
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(ConfigLookup::Unset),
+            Err(GitError::Failed { .. } | GitError::Precondition(_)) => Ok(ConfigLookup::Uncertain),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn git_exec_path(&self, ctx: &GitCtx, wt: &Path) -> Result<Option<OsString>, GitError> {
+        match self
+            .run(ctx, wt, &args(&["--exec-path"]), false, None, &[])
+            .await
+        {
+            Ok(out) => {
+                if out.overflow {
+                    return Ok(None);
+                }
+                let bytes = out.bytes.strip_suffix(b"\n").unwrap_or(&out.bytes);
+                Ok(Some(OsString::from_vec(bytes.to_vec())))
+            }
+            Err(GitError::Failed { .. } | GitError::Precondition(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn effective_path(&self, env: &Env) -> Option<OsString> {
+        resolve_effective_path(env, &self.base_env, std::env::var_os("PATH"))
+    }
+
+    /// True only when the filter is required, its effective configured command
+    /// (`process` before `clean`) is a single literal executable token, and
+    /// every candidate path in the subprocess's effective search path (including
+    /// `git --exec-path` and relative/empty `PATH` entries resolved against `wt`)
+    /// is demonstrably absent. Any config error, uncertain syntax/expansion,
+    /// unset `PATH`, or metadata error returns `Ok(false)`.
     async fn filter_command_missing(
         &self,
         ctx: &GitCtx,
         wt: &Path,
         filter: &[u8],
+        env: &Env,
+        exec_path_cache: &mut Option<Option<OsString>>,
     ) -> Result<bool, GitError> {
         let Ok(name) = std::str::from_utf8(filter) else {
             return Ok(false);
@@ -424,36 +496,71 @@ impl Git {
         if name.is_empty() {
             return Ok(false);
         }
+        match self
+            .config_get_for_filter(
+                ctx,
+                wt,
+                &[
+                    "config",
+                    "--bool",
+                    "--get",
+                    &format!("filter.{name}.required"),
+                ],
+            )
+            .await?
+        {
+            ConfigLookup::Set(val) if val == "true" => (),
+            _ => return Ok(false),
+        }
         let command = match self
-            .optional(
+            .config_get_for_filter(
                 ctx,
                 wt,
                 &["config", "--get", &format!("filter.{name}.process")],
             )
             .await?
         {
-            Some(cmd) => cmd,
-            None => match self
-                .optional(
+            ConfigLookup::Set(cmd) => cmd,
+            ConfigLookup::Uncertain => return Ok(false),
+            ConfigLookup::Unset => match self
+                .config_get_for_filter(
                     ctx,
                     wt,
                     &["config", "--get", &format!("filter.{name}.clean")],
                 )
                 .await?
             {
-                Some(cmd) => cmd,
-                None => return Ok(false),
+                ConfigLookup::Set(cmd) => cmd,
+                ConfigLookup::Unset | ConfigLookup::Uncertain => return Ok(false),
             },
         };
-        let search_path = self
-            .base_env
-            .iter()
-            .rev()
-            .find(|(key, _)| key == "PATH")
-            .map(|(_, value)| value.clone())
-            .or_else(|| std::env::var_os("PATH"))
-            .unwrap_or_default();
-        Ok(simple_command_missing(&command, wt, &search_path))
+        let Some(program) = literal_executable_token(&command) else {
+            return Ok(false);
+        };
+        let candidates = if program.contains('/') {
+            vec![wt.join(program)]
+        } else {
+            // Do not equate unset PATH with empty PATH: Git falls back to its
+            // compile-time default PATH when PATH is unset.
+            let Some(search_path) = self.effective_path(env) else {
+                return Ok(false);
+            };
+            let exec_path = match exec_path_cache {
+                Some(cached) => cached.as_ref(),
+                None => {
+                    let queried = self.git_exec_path(ctx, wt).await?;
+                    exec_path_cache.insert(queried).as_ref()
+                }
+            };
+            let Some(exec_path) = exec_path else {
+                return Ok(false);
+            };
+            candidate_paths(program, wt, exec_path, &search_path)
+        };
+        self.blocking(ctx, move || {
+            Ok(candidates.iter().all(|path| path_demonstrably_absent(path)))
+        })
+        .await
     }
 
     /// In a partial clone, fetches the content a comparison needs: the real
@@ -519,75 +626,163 @@ fn failed_path_in_stderr<'a>(stderr_tail: &'a str, filter: &[u8]) -> Option<&'a 
     None
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+enum ConfigLookup {
+    Set(String),
+    Unset,
+    Uncertain,
 }
 
-fn simple_command_missing(command: &str, wt: &Path, search_path: &OsString) -> bool {
-    let trimmed = command.trim_start();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| {
-            matches!(
-                c,
-                ';' | '&'
-                    | '|'
-                    | '`'
-                    | '$'
-                    | '('
-                    | ')'
-                    | '\n'
-                    | '\r'
-                    | '='
-                    | '<'
-                    | '>'
-                    | '\''
-                    | '"'
-                    | '\\'
-                    | '*'
-                    | '?'
-                    | '['
-            )
-        })
+/// Conservative recognizer accepting only a single literal executable token
+/// with no arguments, quoting, expansion, shell syntax, `%f`, or shell builtin.
+fn literal_executable_token(command: &str) -> Option<&str> {
+    let token = command.trim_matches(|c| matches!(c, ' ' | '\t'));
+    if token.is_empty()
+        || token == "."
+        || token == ".."
+        || token.ends_with('/')
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
     {
-        return false;
+        return None;
     }
-    let Some(program) = trimmed.split_ascii_whitespace().next() else {
-        return false;
-    };
-    if matches!(
-        program,
-        ":" | "."
+    if !token.contains('/') && is_shell_builtin(token) {
+        return None;
+    }
+    Some(token)
+}
+
+fn is_shell_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "alias"
+            | "autoload"
+            | "bg"
+            | "bind"
             | "break"
+            | "builtin"
+            | "caller"
+            | "case"
             | "cd"
             | "command"
+            | "compgen"
+            | "complete"
+            | "compopt"
             | "continue"
+            | "coproc"
+            | "declare"
+            | "dirs"
+            | "disown"
+            | "do"
+            | "done"
             | "echo"
+            | "elif"
+            | "else"
+            | "emulate"
+            | "enable"
+            | "esac"
             | "eval"
             | "exec"
             | "exit"
             | "export"
             | "false"
+            | "fc"
+            | "fg"
+            | "fi"
+            | "for"
+            | "function"
+            | "getopts"
+            | "hash"
+            | "help"
+            | "history"
+            | "if"
+            | "in"
+            | "jobs"
+            | "kill"
+            | "let"
+            | "local"
+            | "logout"
+            | "mapfile"
+            | "newgrp"
+            | "popd"
             | "printf"
+            | "pushd"
+            | "pwd"
             | "read"
+            | "readarray"
             | "readonly"
             | "return"
+            | "select"
             | "set"
+            | "setopt"
             | "shift"
+            | "shopt"
+            | "source"
+            | "suspend"
             | "test"
-            | "["
+            | "then"
+            | "time"
             | "times"
             | "trap"
             | "true"
+            | "type"
+            | "typeset"
+            | "ulimit"
+            | "umask"
+            | "unalias"
             | "unset"
-    ) {
-        return false;
-    }
+            | "unsetopt"
+            | "until"
+            | "vared"
+            | "wait"
+            | "whence"
+            | "while"
+            | "zmodload"
+    )
+}
+
+fn resolve_effective_path(
+    env: &Env,
+    base_env: &Env,
+    inherited: Option<OsString>,
+) -> Option<OsString> {
+    env.iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .or_else(|| base_env.iter().rev().find(|(key, _)| key == "PATH"))
+        .map(|(_, value)| value.clone())
+        .or(inherited)
+}
+
+/// Candidate paths checked for a literal executable token, matching Git's
+/// `setup_path` (`git --exec-path` prepended to `PATH`) with empty and relative
+/// entries resolved against `wt`.
+fn candidate_paths(
+    program: &str,
+    wt: &Path,
+    exec_path: &OsStr,
+    search_path: &OsStr,
+) -> Vec<PathBuf> {
     if program.contains('/') {
-        !is_executable_file(&wt.join(program))
-    } else {
-        !std::env::split_paths(search_path).any(|dir| is_executable_file(&dir.join(program)))
+        return vec![wt.join(program)];
     }
+    std::env::split_paths(exec_path)
+        .chain(std::env::split_paths(search_path))
+        .map(|dir| wt.join(dir).join(program))
+        .collect()
+}
+
+/// True only when filesystem metadata demonstrates that no entry exists at
+/// `path`. Existing entries (even non-executable) and metadata errors such as
+/// `PermissionDenied` or `ELOOP` return `false` (uncertain).
+fn path_demonstrably_absent(path: &Path) -> bool {
+    matches!(
+        std::fs::metadata(path),
+        Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    )
 }
 
 #[cfg(test)]
@@ -618,5 +813,122 @@ mod tests {
             Some(b"bad1.u16".as_slice())
         );
         assert_eq!(failed_path_in_stderr("unrelated\n", b"mixed"), None);
+    }
+
+    #[test]
+    fn literal_executable_token_accepts_only_single_literal_tokens() {
+        assert_eq!(
+            literal_executable_token("git-lfs-is-not-installed"),
+            Some("git-lfs-is-not-installed")
+        );
+        assert_eq!(
+            literal_executable_token("  ./hooks/bin/filter_1.2+a \t"),
+            Some("./hooks/bin/filter_1.2+a")
+        );
+        assert_eq!(
+            literal_executable_token("/usr/local/bin/my-filter"),
+            Some("/usr/local/bin/my-filter")
+        );
+        for uncertain in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "hooks/bin/",
+            "mixedfilter %f",
+            "./hooks/bin/%f",
+            "~/bin/mixedfilter",
+            "~/bin/mixedfilter %f",
+            "git-lfs clean -- %f",
+            "'mixedfilter'",
+            "\"mixedfilter\"",
+            "$FILTER",
+            "FOO=1 mixedfilter",
+            "mixedfilter; true",
+            "mixedfilter\n",
+            "false",
+            "true",
+            "eval",
+            "exec",
+            "command",
+        ] {
+            assert_eq!(
+                literal_executable_token(uncertain),
+                None,
+                "must be uncertain: {uncertain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_paths_resolves_exec_path_relative_and_empty_entries_against_wt() {
+        let wt = Path::new("/tmp/fake-wt");
+        let exec = OsStr::new("/usr/lib/git-core");
+        assert_eq!(
+            candidate_paths("mixedfilter", wt, exec, OsStr::new("hooks/bin::/usr/bin:")),
+            vec![
+                PathBuf::from("/usr/lib/git-core/mixedfilter"),
+                PathBuf::from("/tmp/fake-wt/hooks/bin/mixedfilter"),
+                PathBuf::from("/tmp/fake-wt/mixedfilter"),
+                PathBuf::from("/usr/bin/mixedfilter"),
+                PathBuf::from("/tmp/fake-wt/mixedfilter"),
+            ]
+        );
+        assert_eq!(
+            candidate_paths("mixedfilter", wt, OsStr::new("hooks/exec"), OsStr::new("")),
+            vec![
+                PathBuf::from("/tmp/fake-wt/hooks/exec/mixedfilter"),
+                PathBuf::from("/tmp/fake-wt/mixedfilter"),
+            ]
+        );
+        assert_eq!(
+            candidate_paths("./hooks/missing", wt, exec, OsStr::new("/usr/bin")),
+            vec![PathBuf::from("/tmp/fake-wt/./hooks/missing")]
+        );
+    }
+
+    #[test]
+    fn resolve_effective_path_distinguishes_unset_from_empty_path() {
+        let empty: Env = vec![];
+        assert_eq!(resolve_effective_path(&empty, &empty, None), None);
+        assert_eq!(
+            resolve_effective_path(&empty, &empty, Some(OsString::from("/usr/bin"))),
+            Some(OsString::from("/usr/bin"))
+        );
+        let base_empty_path: Env = vec![(OsString::from("PATH"), OsString::from(""))];
+        assert_eq!(
+            resolve_effective_path(&empty, &base_empty_path, Some(OsString::from("/usr/bin"))),
+            Some(OsString::from(""))
+        );
+        let env_override: Env = vec![(OsString::from("PATH"), OsString::from("hooks/bin"))];
+        assert_eq!(
+            resolve_effective_path(
+                &env_override,
+                &base_empty_path,
+                Some(OsString::from("/usr/bin"))
+            ),
+            Some(OsString::from("hooks/bin"))
+        );
+    }
+
+    #[test]
+    fn metadata_errors_and_existing_files_are_not_demonstrably_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(path_demonstrably_absent(&dir.path().join("nope")));
+        let existing = dir.path().join("file");
+        std::fs::write(&existing, b"").unwrap();
+        assert!(!path_demonstrably_absent(&existing));
+        assert!(path_demonstrably_absent(&existing.join("child")));
+
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let probe = path_demonstrably_absent(&locked.join("child"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Unless running as root (which bypasses 000 dir mode), EACCES must be uncertain.
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert!(!probe, "PermissionDenied metadata error must be uncertain");
+        }
     }
 }

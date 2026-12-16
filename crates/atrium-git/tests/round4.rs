@@ -189,7 +189,7 @@ async fn the_commit_is_found_wherever_head_is() {
 }
 
 #[tokio::test]
-async fn an_amending_hook_gives_the_commit_that_took_its_place() {
+async fn an_amending_hook_returns_unknown_and_leaves_replacement_intact() {
     let f = Fixture::new();
     f.write("initial", "mine");
     f.hook(
@@ -197,9 +197,18 @@ async fn an_amending_hook_gives_the_commit_that_took_its_place() {
         "#!/bin/sh\n[ -n \"$N\" ] && exit 0\nN=1 git commit -q --amend -m amended\nN=1 git commit -q --allow-empty -m bump\n",
     );
     let request = f.request(&["initial"], "selected");
-    let made = f.git.commit(&f.ctx, f.path(), &request).await.unwrap();
-    assert_eq!(made, f.cmd(&["rev-parse", "HEAD^"]));
-    assert_eq!(f.cmd(&["show", "-s", "--format=%s", &made]), "amended");
+    let result = f.git.commit(&f.ctx, f.path(), &request).await;
+    let Err(GitError::Unknown(message)) = result else {
+        panic!("expected Unknown for hook amendment under S5, got {result:?}");
+    };
+    assert!(
+        message.contains("may have landed"),
+        "uncertainty must be visible without claiming nothing landed: {message}"
+    );
+    let amended = f.cmd(&["rev-parse", "HEAD^"]);
+    assert_eq!(f.cmd(&["show", "-s", "--format=%s", &amended]), "amended");
+    assert_eq!(f.cmd(&["show", "-s", "--format=%s", "HEAD"]), "bump");
+    assert_eq!(f.cmd(&["show", "HEAD^:initial"]), "mine");
 }
 
 #[tokio::test]
