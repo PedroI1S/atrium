@@ -59,3 +59,32 @@ Abbreviations: **U** unit (`src/*.rs`), **R3** `tests/round3.rs`, **R4** `tests/
 - `cargo clippy --locked --offline -p atrium-git --all-targets -- -D warnings`
 - `cargo test --locked --offline -p atrium-git`
 - `git diff --check`
+
+
+---
+
+# M2S1-02-git — round 7 update (sixth review fix)
+
+2026-12-15. Fixed the remaining Major finding from `docs/agents/reviews/M2S1-02-git-round6.md` in `crates/atrium-git/src/snapshot.rs` with tests first in `crates/atrium-git/tests/round7.rs`. No frozen declaration (`src/lib.rs`), contract, dependency, lockfile, or git-state changes.
+
+## Root-cause fix
+
+- **Never drop a file solely on stderr diagnostics (`crates/atrium-git/src/snapshot.rs`):** `add_in_parts` now treats `failed_path_in_stderr` strictly as an advisory hint and verifies the hinted candidate alone with `self.add(ctx, wt, [candidate], env)` before discarding it.
+  - If the individual probe succeeds (`Ok(())` or non-fatal exit 1), the hint was a false positive (lossy UTF-8 collision, embedded newline, ambiguous quoted encoding diagnostic, or filter-emitted stderr): the readable candidate is kept staged, `false_hints` is incremented, and the remaining batch is bisected. After `MAX_FALSE_HINTS = 2` false hints in a group, hint prioritization is disabled for that group in favor of bounded bisection.
+  - Only a candidate whose individual `git add` fails fatally is discarded, preserving `FATAL_BUDGET = 64` (erroring with `GitError::Precondition` once `attempts > FATAL_BUDGET`) and existing many-failure performance/budget guarantees (`round3`–`round6`).
+
+## Added regressions (`crates/atrium-git/tests/round7.rs`, 3 tests)
+
+1. `mixed_filter_lossy_utf8_filename_collision_preserves_readable_file`: Linux reproducer (`*.dat filter=mixed`, required `./hooks/filter` rejecting `FAIL` and accepting `good line`, failing raw `bad\xff.dat` alongside readable literal `bad\u{FFFD}.dat`, guarded via `supports_non_utf8_filenames` with valid-UTF-8 fallback for APFS/macOS), asserting summary counts (+1 −0 vs +0 −0 by `FileId`), actual hunks (`["good line"]` vs empty), `truncated: false`, both `Uncommitted` and `SinceBase`, and untouched real `.git/index`.
+2. `mixed_filter_ambiguous_diagnostics_and_newline_filename_preserve_readable_file`: cross-platform summary + hunk regressions for embedded-newline filename (`x\nfatal: zz-good.dat`) and ambiguous quoted `working-tree-encoding` diagnostic (`a.u16' from x.u16` alongside readable `a.u16`).
+3. `mixed_filter_spoofed_filter_stderr_preserves_readable_files_with_bounded_cost`: cross-platform regression with a process filter emitting spoofed `fatal: goodXX.dat: clean filter 'mixed' failed` stderr lines, verifying all 40 readable files keep +1 −0 and real hunks with bounded bisection process count (`< 40`).
+
+## Verification (round 7)
+
+- Host & toolchain: Rust **1.99.1**, Linux, `--locked --offline`, worktree-local `target/`, 4 build jobs.
+- `cargo fmt --all -- --check`: clean
+- `cargo clippy --locked --offline -p atrium-git --all-targets -- -D warnings`: clean
+- `git diff --check`: clean
+- `cargo test --locked --offline -p atrium-git`: **228 passed, 0 failed, 0 ignored; 0 doctests**
+  - **35** unit (`src/lib.rs`), **10** `tests/audit.rs`, **21** `tests/edge_cases.rs`, **40** `tests/m2s1_git.rs`, **1** `tests/reaper.rs`, **28** `tests/round2.rs`, **23** `tests/round3.rs`, **32** `tests/round4.rs`, **6** `tests/round5.rs`, **10** `tests/round6.rs`, **3** `tests/round7.rs`, **19** `tests/table.rs`, **0** doctests.
+- Not run locally: **Git 2.39.5** and **macOS** (**224 applicable tests**, all 3 `round7.rs` tests applicable with non-UTF-8 FS guard).

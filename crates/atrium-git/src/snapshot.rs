@@ -17,6 +17,10 @@ type Env = Vec<(OsString, OsString)>;
 /// explicit error rather than silently discarding untried files.
 const FATAL_BUDGET: usize = 64;
 
+/// Maximum false stderr hints tolerated per attribute group before disabling
+/// hint prioritization and relying purely on bisection for that group.
+const MAX_FALSE_HINTS: usize = 2;
+
 pub(crate) struct Snapshot {
     dir: tempfile::TempDir,
     /// Makes a command use the snapshot's index and objects.
@@ -364,6 +368,7 @@ impl Git {
             let env = if filtered { env } else { lenient };
             let mut pending = VecDeque::from([paths]);
             let mut checked_missing = false;
+            let mut false_hints = 0usize;
             while let Some(mut batch) = pending.pop_front() {
                 match self.add(ctx, wt, batch.iter().copied(), env).await {
                     Ok(()) | Err(GitError::Failed { code: Some(1), .. }) => (),
@@ -390,29 +395,52 @@ impl Git {
                                 break;
                             }
                         }
-                        if batch.len() == 1 {
-                            attempts += 1;
-                            if attempts >= FATAL_BUDGET && !pending.is_empty() {
-                                return Err(GitError::Precondition(
-                                    "too many fatal filter or encoding failures to complete comparison"
-                                        .into(),
-                                ));
-                            }
-                            continue;
-                        }
                         attempts += 1;
-                        if attempts >= FATAL_BUDGET {
+                        if attempts > FATAL_BUDGET {
                             return Err(GitError::Precondition(
                                 "too many fatal filter or encoding failures to complete comparison"
                                     .into(),
                             ));
                         }
-                        if let Some(pos) = failed_path_in_stderr(&stderr_tail, filter)
-                            .and_then(|name| batch.iter().position(|p| *p == name))
+                        if batch.len() == 1 {
+                            continue;
+                        }
+                        // Never drop a path based solely on stderr (lossy UTF-8,
+                        // ambiguous quotes, embedded newlines, or filter-emitted
+                        // stderr could blame a readable file). Use stderr only as a
+                        // hint to verify the candidate alone before discarding it.
+                        if false_hints < MAX_FALSE_HINTS
+                            && let Some(pos) = failed_path_in_stderr(&stderr_tail, filter)
+                                .and_then(|name| batch.iter().position(|p| *p == name))
                         {
-                            batch.remove(pos);
-                            if !batch.is_empty() {
-                                pending.push_front(batch);
+                            let candidate = batch.remove(pos);
+                            match self.add(ctx, wt, [candidate], env).await {
+                                Ok(()) | Err(GitError::Failed { code: Some(1), .. }) => {
+                                    // False hint: candidate did not fail fatally on its own
+                                    // (and is already staged if readable). Bisect the rest.
+                                    false_hints += 1;
+                                    if batch.len() == 1 {
+                                        pending.push_back(batch);
+                                    } else if !batch.is_empty() {
+                                        let (first, second) = batch.split_at(batch.len() / 2);
+                                        pending.push_back(first.to_vec());
+                                        pending.push_back(second.to_vec());
+                                    }
+                                }
+                                Err(GitError::Failed { .. }) => {
+                                    // Confirmed: candidate fails fatally on its own.
+                                    attempts += 1;
+                                    if attempts > FATAL_BUDGET {
+                                        return Err(GitError::Precondition(
+                                            "too many fatal filter or encoding failures to complete comparison"
+                                                .into(),
+                                        ));
+                                    }
+                                    if !batch.is_empty() {
+                                        pending.push_front(batch);
+                                    }
+                                }
+                                Err(e) => return Err(e),
                             }
                         } else {
                             let (first, second) = batch.split_at(batch.len() / 2);
@@ -593,9 +621,10 @@ impl Git {
     }
 }
 
-/// Extracts the path git blamed in a fatal `LC_ALL=C` clean-filter or encoding
-/// error, if present. Callers verify the returned bytes match an entry in the
-/// current batch before acting on them.
+/// Extracts an advisory hint for the path git blamed in a fatal `LC_ALL=C`
+/// clean-filter or encoding error, if present. Callers must never drop a path
+/// solely on this hint; they must verify the path individually before treating
+/// it as failed.
 fn failed_path_in_stderr<'a>(stderr_tail: &'a str, filter: &[u8]) -> Option<&'a [u8]> {
     let filter_suffix = (!filter.is_empty()).then(|| {
         format!(
