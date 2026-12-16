@@ -563,6 +563,18 @@ fn build_descriptor(
     cli_version: Option<String>,
     gate_failed: bool,
 ) -> EnforcementDescriptor {
+    inspect_launch(config, opts, cli_version, gate_failed).0
+}
+
+/// One inspection of the user's Codex configuration, giving the descriptor and
+/// the reasoning `summary` for `turn/start`: "auto", or none when that
+/// configuration sets one (contract §8, requirement 2).
+fn inspect_launch(
+    config: &SessionConfig,
+    opts: &CodexOptions,
+    cli_version: Option<String>,
+    gate_failed: bool,
+) -> (EnforcementDescriptor, Option<&'static str>) {
     let user_dir_str = opts.user_dir.as_ref().map(|p| p.display().to_string());
     let inspect = settings::inspect(InspectInput {
         cwd: &config.cwd,
@@ -572,6 +584,7 @@ fn build_descriptor(
         user_dir: user_dir_str.as_deref(),
         system_dir: opts.system_dir.as_deref(),
     });
+    let summary = inspect.turn_summary();
     let facts = launch_facts(config, opts, &inspect);
     let mut reasons = inspect.reasons;
     if gate_failed {
@@ -583,29 +596,15 @@ fn build_descriptor(
     let version_tested = cli_version
         .as_deref()
         .is_some_and(|v| TESTED_VERSIONS.contains(&v));
-    EnforcementDescriptor::evaluate(
+    let descriptor = EnforcementDescriptor::evaluate(
         Provider::Codex,
         cli_version,
         version_tested,
         coverage_for(facts),
         inspect.sources,
         reasons,
-    )
-}
-
-/// The reasoning `summary` for this session's `turn/start`: "auto", or none
-/// when the user's Codex configuration sets one (contract §8, requirement 2).
-fn turn_summary(config: &SessionConfig, opts: &CodexOptions) -> Option<&'static str> {
-    let user_dir = opts.user_dir.as_ref().map(|p| p.display().to_string());
-    settings::inspect(InspectInput {
-        cwd: &config.cwd,
-        env: &config.env,
-        profile: opts.profile.as_deref(),
-        args: &opts.extra_args,
-        user_dir: user_dir.as_deref(),
-        system_dir: opts.system_dir.as_deref(),
-    })
-    .turn_summary()
+    );
+    (descriptor, summary)
 }
 
 /// What this launch does to Codex's own gating: the permission policy's
@@ -811,7 +810,8 @@ async fn start_session(
     let args = process_args(&config, &options)?;
     let mcp_env = process_env(&config, &options)?;
     let initial_version = probe_version(&program, &config.env).await;
-    let initial_descriptor = build_descriptor(&config, &options, initial_version.clone(), false);
+    let (initial_descriptor, summary) =
+        inspect_launch(&config, &options, initial_version.clone(), false);
 
     let mut cmd = Command::new(&program);
     cmd.args(&args)
@@ -868,7 +868,6 @@ async fn start_session(
     let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_BUFFER);
 
-    let summary = turn_summary(&config, &options);
     let mut driver = Driver {
         started: TokioInstant::now(),
         summary,

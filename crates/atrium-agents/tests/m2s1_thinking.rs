@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use atrium_agents::claude::{ClaudeNormalizer, THINKING_DISPLAY_VERSIONS, thinking_display_args};
+use atrium_agents::claude::{
+    ClaudeAdapter, ClaudeNormalizer, ClaudeOptions, THINKING_DISPLAY_VERSIONS,
+    thinking_display_args,
+};
 use atrium_agents::codex::normalizer::CodexNormalizer;
 use atrium_agents::codex::{CodexAdapter, CodexOptions};
 use atrium_agents::{
@@ -256,6 +259,64 @@ fn claude_flag_only_for_a_cli_that_accepts_it() {
             "{version:?}"
         );
     }
+}
+
+/// The launch arguments of one session against the fake CLI.
+async fn claude_argv(name: &str, version: &str, extra_args: &[&str]) -> String {
+    let scratch = Scratch::new(name);
+    let dir = scratch.0.join("work");
+    let env = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let config = SessionConfig {
+        cwd: dir.clone(),
+        model: None,
+        effort: None,
+        permissions: PermissionPolicy::Ask,
+        gate: Arc::new(Allow),
+        mcp_servers: vec![],
+        resume: None,
+        env: vec![
+            env("FAKE_MODE", "echo"),
+            env("FAKE_VERSION", version),
+            env("FAKE_DIR", &dir.display().to_string()),
+            env("CLAUDE_CONFIG_DIR", &dir.join("user").display().to_string()),
+        ],
+        program: Some(common::fake_bin("claude-fake")),
+        on_spawn: None,
+    };
+    let options = ClaudeOptions {
+        managed_settings: Some(vec![]),
+        extra_args: extra_args.iter().map(|x| (*x).to_owned()).collect(),
+        ..ClaudeOptions::default()
+    };
+    let mut session = ClaudeAdapter::new(options)
+        .start(config, Transport::Local)
+        .await
+        .unwrap();
+    let argv = fs::read_to_string(dir.join("argv.txt")).unwrap();
+    session
+        .commands
+        .send(SessionCommand::Shutdown)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.events.recv().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    argv
+}
+
+/// M2S1-17 requirement 1, through the adapter: no flag for a CLI that is not listed, and the
+/// caller's own is passed once.
+#[tokio::test]
+async fn claude_launch_keeps_the_display_the_caller_chose() {
+    let argv = claude_argv("claude-unlisted", "9.9.9", &[]).await;
+    assert!(argv.contains("--output-format stream-json"), "{argv}");
+    assert!(!argv.contains("--thinking-display"), "{argv}");
+    let own = ["--thinking-display", "omitted"];
+    let argv = claude_argv("claude-chosen", "9.9.9", &own).await;
+    assert_eq!(argv.matches("--thinking-display").count(), 1, "{argv}");
+    assert!(argv.contains("--thinking-display omitted"), "{argv}");
 }
 
 // ---- requirements 1 and 3, Claude --------------------------------------------
@@ -694,6 +755,80 @@ fn a_completion_without_a_start_has_no_time() {
     );
 }
 
+/// Contract §3.4: only a reasoning completion carries `elapsed_ms`, even when output reuses the id
+/// of a thought that is being timed. Each id still completes once.
+#[test]
+fn only_reasoning_completions_carry_a_time() {
+    let completed = |events: &[AgentEvent]| {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::MessageCompleted {
+                    message_id,
+                    kind,
+                    elapsed_ms,
+                    ..
+                } if *kind != MessageKind::User => Some((message_id.clone(), *kind, *elapsed_ms)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let exit = || AdapterInput::Exit { code: Some(1) };
+    let text_delta = || {
+        stream(
+            "m1",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}),
+        )
+    };
+    let claude: [(&str, Vec<AdapterInput>); 3] = [
+        (
+            "a text record",
+            vec![assistant("m1", json!({"type":"text","text":"hi"}))],
+        ),
+        ("streamed text cut off", vec![text_delta(), exit()]),
+        (
+            "streamed text ended by a thinking record",
+            vec![text_delta(), thinking_record("m1", "hi")],
+        ),
+    ];
+    for (case, rest) in claude {
+        let mut inputs = claude_start(10);
+        inputs.extend([(50, message_start("m1")), (100, thinking_start("m1", 0))]);
+        inputs.extend(rest.into_iter().map(|i| (600, i)));
+        inputs.push((700, exit()));
+        assert_eq!(
+            completed(&run(&mut ClaudeNormalizer::new(), &inputs)),
+            [("m1:0".to_owned(), MessageKind::Assistant, None)],
+            "{case}"
+        );
+    }
+
+    let agent_delta = || {
+        notify(
+            "item/agentMessage/delta",
+            json!({"turnId":"t1","itemId":"r1","delta":"hi"}),
+        )
+    };
+    let codex = [
+        ("streamed text cut off", vec![agent_delta()]),
+        (
+            "streamed text ended by a reasoning item",
+            vec![agent_delta(), item_completed("r1", &["hi"])],
+        ),
+    ];
+    for (case, rest) in codex {
+        let mut inputs = codex_start(10);
+        inputs.push((100, item_started("r1")));
+        inputs.extend(rest.into_iter().map(|i| (600, i)));
+        inputs.push((700, exit()));
+        assert_eq!(
+            completed(&run(&mut CodexNormalizer::new(), &inputs)),
+            [("r1".to_owned(), MessageKind::Assistant, None)],
+            "{case}"
+        );
+    }
+}
+
 /// M2S1-17 requirement 3.
 #[test]
 fn a_session_that_ends_mid_block_closes_it_with_its_time() {
@@ -791,18 +926,60 @@ fn two_replays_of_a_recording_give_identical_events() {
 }
 
 /// The live recording of `name` when there is one, else the synthetic one.
-fn recording(provider: &str, name: &str) -> PathBuf {
-    let live = fixtures(provider).join(format!("{name}.jsonl"));
+fn recording(dir: &Path, name: &str) -> PathBuf {
+    let live = dir.join(format!("{name}.jsonl"));
     if live.exists() {
         live
     } else {
-        fixtures(provider).join(format!("synthetic-{name}.jsonl"))
+        dir.join(format!("synthetic-{name}.jsonl"))
     }
 }
 
-fn check_fixture<N: Normalizer + Default>(provider: &str, name: &str, with_text: bool) {
-    let path = recording(provider, name);
+/// The privacy checks of M1's fixtures (`claude_golden` and `codex_golden`,
+/// `fixtures_are_sanitized`) on a recording and its expected events.
+fn check_scrubbed(path: &Path) {
+    for file in [path.to_path_buf(), path.with_extension("events.json")] {
+        let text = fs::read_to_string(&file).unwrap();
+        let shown = file.display();
+        for bad in [
+            "/Users/",
+            "/home/",
+            "/private/tmp/",
+            "@icloud.com",
+            "ATRIUM-7Q2X-CANARY",
+            "America/",
+        ] {
+            assert!(!text.contains(bad), "{shown} contains {bad}");
+        }
+        if let (Ok(home), Ok(user)) = (std::env::var("HOME"), std::env::var("USER")) {
+            let sanitizer = fixture::Sanitizer::new(&home, &user, &[]);
+            assert!(sanitizer.is_clean(&text), "{shown} is not clean");
+        }
+    }
+    // Machine paths Claude Code reports about itself are redacted.
+    for line in fixture::read(path).unwrap() {
+        if let AdapterInput::Stdout { line } = &line.input
+            && let Ok(v) = serde_json::from_str::<Value>(line)
+            && v["subtype"] == "init"
+        {
+            for (key, redacted) in [
+                ("memory_paths", json!({})),
+                ("scratchpad_path", json!("<redacted>")),
+            ] {
+                assert!(
+                    v.get(key).is_none_or(|x| *x == redacted),
+                    "{}: {key} is not redacted",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+fn check_fixture<N: Normalizer + Default>(dir: &Path, name: &str, with_text: bool) {
+    let path = recording(dir, name);
     assert!(path.with_extension("md").exists(), "{}", path.display());
+    check_scrubbed(&path);
     fixture::assert_golden(&path, &mut N::default());
     let events = replay::<N>(&path);
     let done = completions(&events);
@@ -831,8 +1008,51 @@ fn check_fixture<N: Normalizer + Default>(provider: &str, name: &str, with_text:
 /// M2S1-17 requirement 5: scrubbed as M1's; a synthetic one is named as such.
 #[test]
 fn live_fixtures_with_and_without_text_for_both_agents() {
-    check_fixture::<ClaudeNormalizer>("claude", "thinking-text", true);
-    check_fixture::<ClaudeNormalizer>("claude", "thinking-time-only", false);
-    check_fixture::<CodexNormalizer>("codex", "thinking-text", true);
-    check_fixture::<CodexNormalizer>("codex", "thinking-time-only", false);
+    check_fixture::<ClaudeNormalizer>(&fixtures("claude"), "thinking-text", true);
+    check_fixture::<ClaudeNormalizer>(&fixtures("claude"), "thinking-time-only", false);
+    check_fixture::<CodexNormalizer>(&fixtures("codex"), "thinking-text", true);
+    check_fixture::<CodexNormalizer>(&fixtures("codex"), "thinking-time-only", false);
+}
+
+/// M2S1-17 requirement 5: the check of the thinking fixtures refuses what M1's refuses.
+#[test]
+fn a_fixture_with_private_data_is_refused() {
+    let line = |text: &str| {
+        let line = json!({"type":"system","subtype":"note","text":text}).to_string();
+        json!({"ms":1,"dir":"stdout","line":line}).to_string() + "\n"
+    };
+    let init = |key: &str, value: Value| {
+        let line = json!({"type":"system","subtype":"init", key: value}).to_string();
+        json!({"ms":1,"dir":"stdout","line":line}).to_string() + "\n"
+    };
+    let home = concat!("/Us", "ers/someone/notes");
+    let mut cases = vec![
+        (line(home), "[]".to_owned(), "contains"),
+        (line("someone@icloud.com"), "[]".to_owned(), "contains"),
+        (line("ok"), format!("[\"{home}\"]"), "contains"),
+        (
+            init("scratchpad_path", json!("scratch")),
+            "[]".to_owned(),
+            "not redacted",
+        ),
+    ];
+    if let (Ok(_), Ok(user)) = (std::env::var("HOME"), std::env::var("USER")) {
+        cases.push((line(&format!("by {user}")), "[]".to_owned(), "not clean"));
+    }
+    for (i, (recorded, events, why)) in cases.into_iter().enumerate() {
+        let scratch = Scratch::new(&format!("private-{i}"));
+        let file = |ext: &str| scratch.0.join(format!("thinking-text.{ext}"));
+        write(&file("jsonl"), &recorded);
+        write(&file("events.json"), &events);
+        write(&file("md"), "");
+        let refused = std::panic::catch_unwind(|| {
+            check_fixture::<ClaudeNormalizer>(&scratch.0, "thinking-text", true);
+        })
+        .unwrap_err();
+        let message = refused
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(message.contains(why), "case {i}: {message}");
+    }
 }

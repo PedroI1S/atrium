@@ -1060,6 +1060,8 @@ impl CodexNormalizer {
                 {
                     self.establish(out);
                     self.ensure_turn(out);
+                    // Another kind of message under this id carries no time.
+                    let elapsed_ms = elapsed_ms.filter(|_| msg.kind == MessageKind::Reasoning);
                     out.push(streamed_completion(msg, elapsed_ms));
                     return;
                 }
@@ -1689,7 +1691,10 @@ impl CodexNormalizer {
     fn close_messages(&mut self, out: &mut Vec<AgentEvent>) {
         for m in std::mem::take(&mut self.open_msgs) {
             self.done_msgs.insert(m.id.clone());
-            let elapsed_ms = self.reasoning.take(&m.id, self.now);
+            let elapsed_ms = self
+                .reasoning
+                .take(&m.id, self.now)
+                .filter(|_| m.kind == MessageKind::Reasoning);
             out.push(streamed_completion(m, elapsed_ms));
         }
         // Reasoning blocks that never had text.

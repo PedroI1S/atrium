@@ -371,7 +371,11 @@ export class Transcript {
           m = this.add<MessageItem>({ ...this.base(e, `${id}:m`, 0), kind: "message", role: ev.kind, messageId: ev.message_id, splitter: new BlockSplitter(), chars: 0, open: true, cut: false, elapsedMs: null });
           this.messages.set(id, m);
         }
+        const hadText = m.role === "reasoning" && hasText(m);
         m.splitter.feed(ev.text);
+        // A thought's row appears with its first visible text, which can be an open block
+        // growing in place: the splitter doesn't call that structural.
+        if (m.role === "reasoning" && !hadText && hasText(m)) this.structure++;
         m.chars += ev.text.length;
         m.last = e.id;
         m.v++;

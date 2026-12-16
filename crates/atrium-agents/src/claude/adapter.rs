@@ -711,6 +711,12 @@ impl Actor {
     // ---- process ---------------------------------------------------------
 
     fn args(&self) -> Vec<String> {
+        self.args_with(THINKING_DISPLAY_VERSIONS)
+    }
+
+    /// The launch arguments, given the versions that accept `--thinking-display`
+    /// (a test names its own; the shipped list is empty).
+    fn args_with(&self, accepted: &[&str]) -> Vec<String> {
         let mut a: Vec<String> = [
             "-p",
             "--input-format",
@@ -749,11 +755,11 @@ impl Actor {
             .options
             .extra_args
             .iter()
-            .any(|x| x.starts_with("--thinking-display"));
+            .any(|x| x == "--thinking-display" || x.starts_with("--thinking-display="));
         if !chosen {
             a.extend(thinking_display_args(
                 self.inputs.version.as_deref(),
-                THINKING_DISPLAY_VERSIONS,
+                accepted,
             ));
         }
         a.extend(self.options.extra_args.iter().cloned());
@@ -2362,6 +2368,38 @@ mod tests {
 
     fn shown(a: &Actor) -> Vec<&AgentEvent> {
         a.pending.iter().map(|e| &e.event).collect()
+    }
+
+    #[test]
+    fn the_launch_asks_for_thinking_unless_the_caller_chose_a_display() {
+        let mut a = actor("thinking-args", &[]);
+        a.inputs.version = Some("7.0.1".into());
+        let flags = |a: &Actor| {
+            let args = a.args_with(&["7.0.1"]);
+            args.iter()
+                .enumerate()
+                .filter(|(_, x)| x.starts_with("--thinking-display"))
+                .map(|(i, _)| args[i..args.len().min(i + 2)].join(" "))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(&a), ["--thinking-display summarized"]);
+        // The shipped list is empty, so the launch itself does not ask.
+        assert!(!a.args().iter().any(|x| x.starts_with("--thinking-display")));
+        // The caller's own choice wins, in either spelling, and appears once.
+        a.options.extra_args = vec!["--thinking-display".into(), "omitted".into()];
+        assert_eq!(flags(&a), ["--thinking-display omitted"]);
+        a.options.extra_args = vec!["--thinking-display=omitted".into()];
+        assert_eq!(flags(&a), ["--thinking-display=omitted"]);
+        // A flag that only starts with the same letters is another flag.
+        a.options.extra_args = vec!["--thinking-display-other".into()];
+        assert_eq!(
+            flags(&a),
+            ["--thinking-display summarized", "--thinking-display-other"]
+        );
+        // A version that is not listed gets no flag.
+        a.options.extra_args = vec![];
+        a.inputs.version = Some("7.0.2".into());
+        assert!(flags(&a).is_empty());
     }
 
     fn redeem_denied(native: &str) -> Internal {

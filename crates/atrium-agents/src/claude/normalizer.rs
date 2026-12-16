@@ -613,8 +613,13 @@ impl ClaudeNormalizer {
             .iter()
             .position(|m| m.id == id)
             .map(|i| self.open_msgs.remove(i));
-        // Only thinking blocks are ever timed.
-        let elapsed_ms = self.reasoning.take(&id, self.now);
+        // Only reasoning carries a time, even when another record reuses a thought's id. The
+        // block is taken either way, so the id completes only once.
+        let emitted = streamed.as_ref().map_or(kind, |m| m.kind);
+        let elapsed_ms = self
+            .reasoning
+            .take(&id, self.now)
+            .filter(|_| emitted == MessageKind::Reasoning);
         match streamed {
             Some(m) => {
                 self.done_msgs.insert(m.id.clone());
@@ -1243,7 +1248,10 @@ impl ClaudeNormalizer {
     fn close_messages(&mut self, out: &mut Vec<AgentEvent>) {
         for m in std::mem::take(&mut self.open_msgs) {
             self.done_msgs.insert(m.id.clone());
-            let elapsed_ms = self.reasoning.take(&m.id, self.now);
+            let elapsed_ms = self
+                .reasoning
+                .take(&m.id, self.now)
+                .filter(|_| m.kind == MessageKind::Reasoning);
             out.push(streamed_completion(m, elapsed_ms));
         }
         // Thinking blocks that never had text.

@@ -65,8 +65,12 @@ function BlockRow(props: { item: MessageItem; block: BlockText; tick: () => numb
   return <div ref={el} class="md" classList={{ cont: props.block.cont, reasoning: props.item.role === "reasoning", streaming: !props.block.closed }} />;
 }
 
-/** `1.2 s`, cut to a tenth as the Markdown export writes it. */
-const thinkingTime = (ms: number) => `${Math.floor(ms / MS_PER_S)}.${Math.floor((ms % MS_PER_S) / MS_PER_TENTH)} s`;
+/**
+ * `1.2 s`, cut to a tenth as the Markdown export writes it. Under a tenth the screen says so
+ * instead of `0.0 s`; the export and the recorded time are not changed.
+ */
+const thinkingTime = (ms: number) =>
+  ms < MS_PER_TENTH ? "< 0.1 s" : `${Math.floor(ms / MS_PER_S)}.${Math.floor((ms % MS_PER_S) / MS_PER_TENTH)} s`;
 
 /** A thought: its time, and its text behind a button that starts closed (M2S1-17). */
 export function ThinkingRow(props: { item: MessageItem; tick: () => number }) {
@@ -81,7 +85,7 @@ export function ThinkingRow(props: { item: MessageItem; tick: () => number }) {
       <Brain class="i sm" aria-hidden="true" />
       <span class="v">Thinking</span>
       <span class="res" data-tone="plain">
-        <Show when={m().open}><Dot tone="running" /></Show>
+        <Show when={m().open}><Dot tone="running" label="In progress" /></Show>
         <Show when={m().elapsedMs !== null}><span class="think-time">{thinkingTime(m().elapsedMs!)}</span></Show>
       </span>
     </>

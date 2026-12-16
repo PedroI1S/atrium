@@ -122,6 +122,38 @@ describe("M2S1-17: thinking in the transcript", () => {
     expect(transcript(delta("\n\n"), streamed()).rows()).toEqual([]);
   });
 
+  it("a thought that starts with only spaces shows as soon as text follows", () => {
+    // No newline: the spaces already make an open block, which later text grows in place.
+    const t = transcript(delta("  "));
+    // Reading the rows here caches them while there is nothing to show.
+    expect(thinkingRows(t)).toEqual([]);
+    t.apply([ev(delta("Now a thought."))]);
+    expect(thinkingRows(t)).toHaveLength(1);
+  });
+
+  it("the running dot is announced while the thought is open, and is gone after", () => {
+    const t = transcript(delta("Hmm."));
+    const row = show(t);
+    const dot = () => row.el.querySelector(".dot");
+    expect(dot()!.getAttribute("aria-label")).toBe("In progress");
+    expect(dot()!.getAttribute("role")).toBe("img");
+    expect(dot()!.hasAttribute("aria-hidden")).toBe(false);
+    t.apply([ev(streamed(1_000))]);
+    row.refresh();
+    expect(dot()).toBeNull();
+  });
+
+  it("a time under a tenth of a second reads < 0.1 s, never 0.0 s", () => {
+    for (const [ms, shown] of [[0, "< 0.1 s"], [99, "< 0.1 s"], [100, "0.1 s"]] as const) {
+      const t = transcript(textless(ms));
+      const row = show(t);
+      expect(row.time()).toBe(shown);
+      // Display only: the recorded time is kept as it is.
+      expect(thinkingRows(t)[0]!.item.elapsedMs).toBe(ms);
+      unmount();
+    }
+  });
+
   it("an open section takes text that arrives later, and the time when it completes", () => {
     const t = transcript(delta("One"));
     const row = show(t);

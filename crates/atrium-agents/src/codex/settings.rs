@@ -788,8 +788,12 @@ fn profile_sets_summary(
             .and_then(|p| p.get(SUMMARY_KEY))
             .is_some()
     });
+    // The name can come from a project's config: only a plain file name is looked up, so it
+    // can't point outside the user folder.
+    let plain = !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != "..";
     in_table
         || user_dir
+            .filter(|_| plain)
             .and_then(|dir| fs::read(dir.join(format!("{name}.config.toml"))).ok())
             .and_then(|bytes| parse_toml(&bytes))
             .is_some_and(|table| table.contains_key(SUMMARY_KEY))
@@ -928,6 +932,52 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Whether a session whose profile is `profile` counts the summary as set by the user,
+    /// with the user folder at `root/codex`.
+    fn summary_set(root: &Path, profile: &str) -> bool {
+        inspect(InspectInput {
+            cwd: &root.join("work"),
+            env: &[],
+            profile: Some(profile),
+            args: &[],
+            user_dir: Some(&root.join("codex").display().to_string()),
+            system_dir: Some(&root.join("system")),
+        })
+        .reasoning_summary_set
+    }
+
+    #[test]
+    fn a_profile_file_in_the_user_folder_can_set_the_summary() {
+        let root = tmp_dir("profile-file");
+        fs::create_dir_all(root.join("codex")).unwrap();
+        fs::create_dir_all(root.join("work")).unwrap();
+        fs::write(
+            root.join("codex/quiet.config.toml"),
+            "model_reasoning_summary = \"none\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("codex/other.config.toml"), "model = \"gpt-5\"\n").unwrap();
+        assert!(summary_set(&root, "quiet"));
+        assert!(!summary_set(&root, "other"));
+        assert!(!summary_set(&root, "absent"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_profile_name_never_reads_outside_the_user_folder() {
+        let root = tmp_dir("profile-escape");
+        fs::create_dir_all(root.join("codex/nested")).unwrap();
+        fs::create_dir_all(root.join("work")).unwrap();
+        for file in ["outside.config.toml", "codex/nested/inner.config.toml"] {
+            fs::write(root.join(file), "model_reasoning_summary = \"none\"\n").unwrap();
+        }
+        let absolute = root.join("outside").display().to_string();
+        for name in ["../outside", "nested/inner", absolute.as_str()] {
+            assert!(!summary_set(&root, name), "{name}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
