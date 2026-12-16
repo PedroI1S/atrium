@@ -151,9 +151,13 @@ pub struct Pty {
 /// The terminal's output. Never back-pressures the shell: the daemon drains
 /// it continuously (S10).
 ///
-/// The end of the file means that no process has the terminal open any more.
-/// It is **not** the shell's exit: a background job left behind keeps the
-/// terminal open. [`Pty::wait_exited`] tells the exit.
+/// End of file is **neither** a reliable signal of the shell's exit **nor**
+/// proof that the session is empty: on Linux it arrives only once no process
+/// has the terminal open (so a surviving background job keeps output open after
+/// the shell exits), whereas on macOS the kernel revokes the controlling
+/// terminal when the session leader exits, so end of file can occur while
+/// session members still survive. Always observe [`Pty::wait_exited`] for the
+/// shell's exit and call [`Pty::close`] to end the session (S13).
 #[derive(Debug)]
 pub struct PtyReader {
     master: Master,

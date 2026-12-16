@@ -1303,8 +1303,11 @@ async fn cr30_wait_exited_reports_a_kill_by_close_or_drop() {
     }
 }
 
-/// CR-30's reason: a background job keeps the terminal open after the shell
-/// has gone, so the output doesn't end, but the exit is seen.
+/// CR-30's reason: `wait_exited` reports the shell's exit while a background
+/// job survives in the session, and `close` is still required to end that job.
+/// On Linux the job keeps the terminal open so output doesn't end; on macOS
+/// XNU revokes the controlling terminal when the leader exits, so EOF can
+/// occur even while the job is still alive.
 #[tokio::test]
 async fn cr30_wait_exited_sees_the_exit_while_a_job_keeps_the_terminal_open() {
     let mut terminal = Terminal::open(spec(

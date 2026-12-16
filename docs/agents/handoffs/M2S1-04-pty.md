@@ -239,7 +239,7 @@ S10's "a stream from a non-App role is refused" and the input queue are the daem
 - **The daemon must never reap children that it didn't start (`waitpid(-1)`), nor ignore `SIGCHLD`.** A parent can leave `SIGCHLD` ignored, and that survives `exec`. `Pty::spawn` then fails, so the daemon should set it back to the default at its start.
 - On macOS before 14.2 `Pty::spawn` fails with `ErrorKind::Unsupported` and a text for the user.
 - A shell that something else reaped gives an exit with neither code nor signal.
-- **The reader's end of file isn't the shell's exit:** a background job keeps the terminal open. Use `Pty::wait_exited`, then `close`. It looks every 100 ms at most, so an exit is seen up to 100 ms late.
+- **The reader's end of file is neither the shell's exit nor proof the session is empty:** on Linux a surviving background job keeps the terminal open after the shell exits; on macOS XNU drains and revokes the controlling terminal when the leader exits, so EOF can occur while session members survive. Always use `Pty::wait_exited`, then `close`. `wait_exited` looks every 100 ms at most, so an exit is seen up to 100 ms late.
 - Keep draining the reader during `close`. `close` takes at most `grace` + 2 s from when it starts on its thread (see "Not in that time" in round 4), runs to the end even if its future is dropped, and can be called again after an `Unverified`.
 - `kill_recorded_session` blocks for up to 2 s, longer only if a single system call does, and `login_shell` for as long as the account database takes: use `spawn_blocking`.
 - Dropping a `Pty` without a close kills its session in the background and reports nothing. **Before the daemon exits, `close` every terminal and wait for it:** the background thread ends with the process, so a drop at that point may kill nobody.
@@ -455,3 +455,13 @@ Narrow test-only fix for the single remaining failure on both Ubuntu Linux and m
 
 - Native Ubuntu Linux (`dash`) and macOS 14.2+ CI re-run of `cargo clippy --locked --offline -p atrium-host --all-targets -- -D warnings` and `cargo test --locked --offline -p atrium-host` (macOS cannot compile or run in this Linux environment).
 - Codex Sol review next.
+
+## Round 11, 2026-12-15 — round 6 review EOF docs & macOS test clippy fix (Gemini 4 Neon)
+
+- **EOF documentation (Sol round 6 minor):** Qualified Linux (surviving job holds terminal open) vs macOS (XNU drains and revokes the controlling terminal on leader exit, so EOF can arrive while session members survive) and kept the requirement to observe `Pty::wait_exited` and call `Pty::close` unambiguous in `crates/atrium-host/src/pty.rs` (`PtyReader`), `crates/atrium-host/tests/m2s1_pty.rs` (`cr30_wait_exited_sees_the_exit_while_a_job_keeps_the_terminal_open` doc comment), and this handoff (`For M2S1-07b`).
+- **macOS test compilation (`E0369`, CI `#49696015073`):** Replaced `assert_eq!(proc_bsd_info(raw_pid).expect("live proc_bsd_info"), None)` with `assert!(proc_bsd_info(raw_pid).expect("live proc_bsd_info").is_none())` in `crates/atrium-host/src/supervise.rs` (`libc::proc_bsdinfo` lacks `PartialEq`), and inspected adjacent macOS test code in `macos_zombie_fallback_identifies_unreaped_exited_child` and `macos_spawn_recorded_handles_fast_exiting_children` with no other trait/type mismatches found. No production behavior changes.
+- **Verification (Linux, offline, locked, worktree `target`, `-j 4`):**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo clippy --locked --offline -j 4 --target-dir target -p atrium-host --all-targets -- -D warnings`: passed (0 warnings).
+  - `cargo test --locked --offline -j 4 --target-dir target -p atrium-host`: **157 passed, 0 failed, 8 ignored** (`src/lib.rs`: 81, `adversarial_supervise`: 9, `lifecycle`: 5, `m2s1_daemon_peer`: 0 passed / 8 ignored, `m2s1_daemon_peer_hostile_macos`: 0, `m2s1_pty`: 25, `m2s1_supervise`: 3, `peer`: 3, `supervise`: 31, doc-tests: 0).
+- **Pending:** Native macOS CI compilation/test verification (cannot run in this Linux environment) and independent Codex Sol re-review. Uncommitted, owned paths only.

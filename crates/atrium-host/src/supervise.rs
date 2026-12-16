@@ -3162,7 +3162,11 @@ mod unit_tests {
 
         // Ordinary `identify` and live-only helpers must stay live-only.
         assert_eq!(identify(pid).expect("identify zombie"), None);
-        assert_eq!(proc_bsd_info(raw_pid).expect("live proc_bsd_info"), None);
+        assert!(
+            proc_bsd_info(raw_pid)
+                .expect("live proc_bsd_info")
+                .is_none()
+        );
         assert_eq!(
             macos_start_time(raw_pid).expect("macos_start_time zombie"),
             None
