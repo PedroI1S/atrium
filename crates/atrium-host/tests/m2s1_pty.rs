@@ -537,51 +537,217 @@ async fn s10_setsid_leaves_the_session_and_verified_means_empty() {
     assert!(!pid_exists(terminal.sid()));
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DaemonSessionSpec {
+    script: String,
+    expected_members: Option<usize>,
+    min_groups: usize,
+    require_pipeline_group: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DaemonSessionReport {
+    recorded: ProcessIdentity,
+    jobs: Vec<u32>,
+    members: Vec<ProcessIdentity>,
+}
+
+async fn read_line_after_result(terminal: &mut Terminal, marker: &str) -> Result<String, String> {
+    let found = tokio::time::timeout(LONG, async {
+        loop {
+            if let Some(at) = terminal.output.find(marker) {
+                let rest = &terminal.output[at + marker.len()..];
+                if let Some(end) = rest.find('\n') {
+                    return Ok(rest[..end].trim().to_owned());
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            let n = terminal
+                .reader
+                .read(&mut chunk)
+                .await
+                .map_err(|err| format!("read failed before {marker:?}: {err}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "end of file before {marker:?}: {:?}",
+                    terminal.output
+                ));
+            }
+            terminal
+                .output
+                .push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+    })
+    .await;
+    match found {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "no {marker:?} in the terminal's output (captured {:?})",
+            terminal.output
+        )),
+    }
+}
+
+async fn prepare_daemon_session(
+    terminal: &mut Terminal,
+    cfg: &DaemonSessionSpec,
+) -> Result<DaemonSessionReport, String> {
+    let jobs_line = read_line_after_result(terminal, "JOBS:").await?;
+    let jobs: Vec<u32> = jobs_line
+        .split_whitespace()
+        .map(|pid| {
+            pid.parse::<u32>()
+                .map_err(|err| format!("invalid job pid {pid:?} in {jobs_line:?}: {err}"))
+        })
+        .collect::<Result<_, _>>()?;
+    if jobs.is_empty() {
+        return Err(format!(
+            "JOBS: reported no pids (output={:?})",
+            terminal.output
+        ));
+    }
+
+    let sid = terminal.sid();
+    let recorded = terminal.pty.identity.clone();
+    let deadline = Instant::now() + LONG;
+    loop {
+        let pids = live_members(sid);
+        let mut members = Vec::with_capacity(pids.len());
+        let mut complete = true;
+        for &pid in &pids {
+            match identify(pid) {
+                Ok(Some(identity)) => members.push(identity),
+                _ => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete {
+            let count_ok = cfg
+                .expected_members
+                .is_none_or(|expected| members.len() == expected);
+            let leader_ok = members.iter().any(|id| id == &recorded);
+            let jobs_ok = jobs.iter().all(|job| {
+                members
+                    .iter()
+                    .any(|id| id.pid == *job && id.executable != recorded.executable)
+            });
+            let children_execed = cfg.expected_members.is_none()
+                || members
+                    .iter()
+                    .filter(|id| id.pid != sid)
+                    .all(|id| id.executable != recorded.executable);
+            let mut group_counts = std::collections::BTreeMap::<u32, usize>::new();
+            for id in &members {
+                *group_counts.entry(id.pgid).or_default() += 1;
+            }
+            let groups_ok = group_counts.len() >= cfg.min_groups;
+            let pipeline_ok = !cfg.require_pipeline_group
+                || group_counts
+                    .iter()
+                    .any(|(&pgid, &count)| pgid != sid && count >= 2);
+            if count_ok && leader_ok && jobs_ok && children_execed && groups_ok && pipeline_ok {
+                return Ok(DaemonSessionReport {
+                    recorded,
+                    jobs,
+                    members,
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "session {sid} did not reach ready state (expected_members={:?}, min_groups={}, require_pipeline_group={}); recorded={recorded:?}; jobs={jobs:?}; live={pids:?}; output={:?}",
+                cfg.expected_members, cfg.min_groups, cfg.require_pipeline_group, terminal.output
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Runs this test binary again as the daemon: it opens a terminal running
-/// `script`, reports the shell's identity and the pids the script prints
-/// after `JOBS:`, and is then killed with `SIGKILL`.
-fn terminal_of_a_killed_daemon(test: &str, script: &str) -> (ProcessIdentity, Vec<u32>) {
+/// `cfg.script` directly under `/bin/bash --noprofile --norc -c`, waits until
+/// the requested session topology is live, reports the shell's identity, job
+/// pids and live member identities, and is then killed with `SIGKILL`.
+///
+/// The returned `KillOnDrop` covers every reported member so test failures
+/// leave no lingering processes.
+fn terminal_of_a_killed_daemon(
+    test: &str,
+    cfg: &DaemonSessionSpec,
+) -> (ProcessIdentity, Vec<u32>, KillOnDrop) {
+    let encoded = serde_json::to_string(cfg).expect("serialize daemon spec");
     let mut daemon = Command::new(std::env::current_exe().expect("current_exe"))
         .args(["--exact", test, "--nocapture"])
-        .env("ATRIUM_PTY_DAEMON_HELPER", script)
+        .env("ATRIUM_PTY_DAEMON_HELPER", encoded)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn daemon helper");
     let mut lines = std::io::BufReader::new(daemon.stdout.take().expect("stdout")).lines();
-    let found = lines.find_map(|line| {
-        let line = line.ok()?;
+    let mut found = None;
+    let mut helper_err = None;
+    for line in lines.by_ref().flatten() {
         // libtest prints "test <name> ... " without a line end first.
-        let at = line.find("IDENTITY:")?;
-        Some(line[at + "IDENTITY:".len()..].to_owned())
-    });
+        if let Some(at) = line.find("IDENTITY:") {
+            found = Some(line[at + "IDENTITY:".len()..].to_owned());
+            break;
+        }
+        if let Some(at) = line.find("HELPER_ERR:") {
+            helper_err = Some(line[at + "HELPER_ERR:".len()..].to_owned());
+            break;
+        }
+    }
     // Killed and reaped before any assertion, so that a failure leaves nothing.
-    daemon.kill().expect("kill daemon helper");
+    let _ = daemon.kill();
     daemon.wait().expect("reap daemon helper");
-    serde_json::from_str(&found.expect("the daemon helper reports its terminal"))
-        .expect("identity and jobs")
+    if let Some(err) = helper_err {
+        panic!("daemon helper failed: {err}");
+    }
+    let report: DaemonSessionReport =
+        serde_json::from_str(&found.expect("the daemon helper reports its terminal"))
+            .expect("identity, jobs and members");
+    let guard = KillOnDrop(report.members);
+    (report.recorded, report.jobs, guard)
 }
 
 /// The daemon's half of [`terminal_of_a_killed_daemon`]; returns at once in
 /// the test itself.
 async fn run_as_daemon_helper() {
-    let Some(script) = std::env::var_os("ATRIUM_PTY_DAEMON_HELPER") else {
+    let Some(raw_cfg) = std::env::var_os("ATRIUM_PTY_DAEMON_HELPER") else {
         return;
     };
-    let mut spec = spec("/bin/sh", &["-c"]);
-    spec.args.push(script);
+    let cfg: DaemonSessionSpec = serde_json::from_str(
+        raw_cfg
+            .to_str()
+            .expect("ATRIUM_PTY_DAEMON_HELPER must be UTF-8"),
+    )
+    .expect("parse ATRIUM_PTY_DAEMON_HELPER");
+    // Run `/bin/bash` directly on both Linux and macOS: Ubuntu's `/bin/sh`
+    // (`dash`) aborts job control if the PTY closes during setup, and macOS's
+    // `/bin/sh` wrapper `exec`s `/bin/bash` after `Pty::spawn` records the
+    // shell's executable.
+    let mut spec = spec("/bin/bash", &["--noprofile", "--norc", "-c"]);
+    spec.args.push(OsString::from(&cfg.script));
     let mut terminal = Terminal::open(spec);
-    let jobs: Vec<u32> = terminal
-        .read_line_after("JOBS:")
-        .await
-        .split_whitespace()
-        .map(|pid| pid.parse().expect("job pid"))
-        .collect();
-    let report = serde_json::to_string(&(&terminal.pty.identity, jobs)).expect("serialize");
-    println!("IDENTITY:{report}");
-    std::io::stdout().flush().expect("flush");
-    loop {
-        tokio::time::sleep(LONG).await;
+    match prepare_daemon_session(&mut terminal, &cfg).await {
+        Ok(report) => {
+            let report = serde_json::to_string(&report).expect("serialize");
+            println!("IDENTITY:{report}");
+            std::io::stdout().flush().expect("flush");
+            loop {
+                tokio::time::sleep(LONG).await;
+            }
+        }
+        Err(err) => {
+            let sid = terminal.sid();
+            let live = live_members(sid);
+            let ps = describe_pids(&live);
+            let cleanup = terminal.pty.close(Duration::from_millis(50)).await;
+            println!("HELPER_ERR:{err}; sid={sid}; live={live:?}; cleanup={cleanup:?}; ps={ps:?}");
+            std::io::stdout().flush().ok();
+            panic!("daemon helper failed: {err}");
+        }
     }
 }
 
@@ -591,22 +757,42 @@ async fn s10_kill_recorded_session_after_daemon_kill() {
     run_as_daemon_helper().await;
     // Everything ignores the hang-up that the daemon's death sends, and
     // `set -m` gives each job its own group.
-    let (recorded, jobs) = terminal_of_a_killed_daemon(
+    let (recorded, jobs, _guard) = terminal_of_a_killed_daemon(
         "s10_kill_recorded_session_after_daemon_kill",
-        "trap '' HUP; set -m; sleep 600 & a=$!; sleep 600 | sleep 600 & b=$!; \
-         echo JOBS:$a $b; while :; do sleep 600; done",
+        &DaemonSessionSpec {
+            script: "trap '' HUP; set -m; sleep 600 & a=$!; sleep 600 | sleep 600 & b=$!; \
+                     echo JOBS:$a $b; while :; do sleep 600; done"
+                .to_owned(),
+            expected_members: Some(5),
+            min_groups: 4,
+            require_pipeline_group: true,
+        },
     );
     // The shell, its foreground `sleep`, and 3 background processes.
     let members = wait_for_members(recorded.pid, 5).await;
-    let _guard = KillOnDrop::pids(&members);
+    assert!(members.contains(&recorded.pid));
+    assert_eq!(
+        identify(recorded.pid).unwrap(),
+        Some(recorded.clone()),
+        "leader identity changed after daemon death; ps:\n{}",
+        describe_pids(&members)
+    );
     assert!(jobs.iter().all(|pid| members.contains(pid)));
-    let groups: std::collections::BTreeSet<u32> = members
-        .iter()
-        .map(|pid| identify(*pid).unwrap().expect("alive").pgid)
-        .collect();
+    let mut group_counts = std::collections::BTreeMap::<u32, usize>::new();
+    for pid in &members {
+        let pgid = identify(*pid).unwrap().expect("alive").pgid;
+        *group_counts.entry(pgid).or_default() += 1;
+    }
     assert!(
-        groups.len() >= 3,
-        "expected distinct job process groups, got {groups:?}; ps:\n{}",
+        group_counts.len() >= 4,
+        "expected distinct job process groups, got {group_counts:?}; ps:\n{}",
+        describe_pids(&members)
+    );
+    assert!(
+        group_counts
+            .iter()
+            .any(|(&pgid, &count)| pgid != recorded.pid && count >= 2),
+        "expected a multi-process pipeline group, got {group_counts:?}; ps:\n{}",
         describe_pids(&members)
     );
 
@@ -637,18 +823,25 @@ async fn s10_kill_recorded_session_after_daemon_kill() {
 #[tokio::test]
 async fn s13_recorded_session_without_its_leader_is_unverified_and_untouched() {
     run_as_daemon_helper().await;
-    let (recorded, jobs) = terminal_of_a_killed_daemon(
+    let (recorded, jobs, guard) = terminal_of_a_killed_daemon(
         "s13_recorded_session_without_its_leader_is_unverified_and_untouched",
-        // Ignored from the fork on, so that the daemon's death can't come first.
-        "trap '' HUP; sleep 600 & trap - HUP; echo JOBS:$!; while :; do sleep 0.05; done",
+        &DaemonSessionSpec {
+            // Ignored from the fork on, so that the daemon's death can't come first.
+            script: "trap '' HUP; sleep 600 & trap - HUP; echo JOBS:$!; \
+                     while :; do sleep 0.05; done"
+                .to_owned(),
+            expected_members: None,
+            min_groups: 1,
+            require_pipeline_group: false,
+        },
     );
-    let guard = KillOnDrop::pids(&jobs);
-    assert_eq!(guard.0.len(), 1);
+    assert_eq!(jobs.len(), 1);
     let deadline = Instant::now() + LONG;
     while identify(recorded.pid).expect("identify shell").is_some() {
         assert!(
             Instant::now() < deadline,
-            "the hang-up didn't end the shell"
+            "the hang-up didn't end the shell; ps:\n{}",
+            describe_pids(&live_members(recorded.pid))
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

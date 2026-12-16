@@ -416,3 +416,42 @@ Addressed PR #30 macOS CI run `#49625606570` (`Spawn(Custom { kind: NotFound, er
   - `cargo test --locked --offline -p atrium-host` (including `macos_zombie_fallback_identifies_unreaped_exited_child` and `macos_spawn_recorded_handles_fast_exiting_children`)
   - Full PR #30 macOS test suite confirming `Spawn(Custom { kind: NotFound, error: "spawned child vanished" })` no longer occurs on fast-exiting Git commands.
 - **Independent review:** Ready for Codex Sol review. Changes are uncommitted and limited to `crates/atrium-host/src/supervise.rs` and `docs/agents/handoffs/M2S1-04-pty.md`.
+
+## Round 10, 2026-12-15 — CI #49670216681 `s10_kill_recorded_session_after_daemon_kill` Linux & macOS fix (Gemini 4 Neon)
+
+Narrow test-only fix for the single remaining failure on both Ubuntu Linux and macOS in native CI run `#49670216681` (`s10_kill_recorded_session_after_daemon_kill`). Production identity matching in `crates/atrium-host/src/pty.rs` is untouched; edits are limited to `crates/atrium-host/tests/m2s1_pty.rs` and this handoff (left uncommitted for Codex Sol review).
+
+### Root causes and fix (`crates/atrium-host/tests/m2s1_pty.rs`)
+
+- **Causes:**
+  - **Linux (`dash` as `/bin/sh`):** `run_as_daemon_helper` reported `IDENTITY:` as soon as `JOBS:` was printed, so `terminal_of_a_killed_daemon` sent `SIGKILL` (closing the PTY master) before the foreground `sleep 600` started and while `dash` with `set -m` was setting up foreground job control, losing both the shell leader and the foreground job.
+  - **macOS:** `/bin/sh` is a wrapper that `exec`s `/bin/bash` after `Pty::spawn` records `executable: "/bin/sh"`, so `kill_recorded_session` correctly refused with `Cleanup::Unverified` on the executable mismatch.
+  - **Failure cleanup:** in `s10_kill_recorded_session_after_daemon_kill`, `KillOnDrop` was constructed only after `wait_for_members(recorded.pid, 5)`, leaving surviving `sleep 600` jobs behind if setup or `wait_for_members` failed, and `run_as_daemon_helper` could panic without closing its `Pty`.
+- **Fix:**
+  - Switched `run_as_daemon_helper` to spawn `/bin/bash --noprofile --norc -c` directly on both Linux and macOS so the recorded executable never changes via `/bin/sh` re-exec and job control (`set -m`) is uniform across OSes.
+  - Added `DaemonSessionSpec` / `DaemonSessionReport` and `prepare_daemon_session` to synchronize **before** reporting `IDENTITY:` and killing the daemon:
+    - In `s10_kill_recorded_session_after_daemon_kill`: waits until all 5 session members are live (shell leader matching `recorded` exactly, single background `sleep 600`, 2-process background pipeline `sleep 600 | sleep 600`, and foreground `sleep 600`), all 4 children have finished `exec` (`executable != recorded.executable`), at least 4 distinct process groups exist, and a non-leader pipeline group has at least 2 members. Preserves exact post-death assertions on leader identity, member count, distinct groups, pipeline group, `kill_recorded_session == Cleanup::Verified`, and `assert_all_gone`.
+    - In `s13_recorded_session_without_its_leader_is_unverified_and_untouched`: waits until the live leader matches `recorded` and the HUP-ignoring background job has finished `exec` before daemon death, preserving the strict missing-leader `Unverified` + untouched-job assertions and post-drop `Verified`.
+  - **Cleanup on failure:** on helper setup failure, `run_as_daemon_helper` explicitly closes `terminal.pty` before printing `HELPER_ERR:` and panicking; on success, `terminal_of_a_killed_daemon` immediately returns a `KillOnDrop` guard covering every reported member identity (including the leader and all jobs).
+
+### Verification (Linux, offline, locked, worktree `target`, `-j 4`)
+
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --locked --offline -j 4 -p atrium-host --all-targets -- -D warnings`: passed (0 warnings).
+- `cargo test --locked --offline -j 4 -p atrium-host`: **157 passed, 0 failed, 8 ignored** (the 8 ignored are M2S1-09's in `m2s1_daemon_peer`):
+  - unit tests (`src/lib.rs`): 81 passed
+  - `adversarial_supervise`: 9 passed
+  - `lifecycle`: 5 passed
+  - `m2s1_daemon_peer`: 0 passed, 8 ignored
+  - `m2s1_daemon_peer_hostile_macos`: 0 passed (macOS-only)
+  - `m2s1_pty`: 25 passed
+  - `m2s1_supervise`: 3 passed
+  - `peer`: 3 passed
+  - `supervise`: 31 passed
+  - doc-tests: 0 passed
+- Repeated focused run (`s10_kill_recorded_session_after_daemon_kill` + `s13_recorded_session_without_its_leader_is_unverified_and_untouched`): **20/20 passed** (40/40 test cases).
+
+### Pending checks
+
+- Native Ubuntu Linux (`dash`) and macOS 14.2+ CI re-run of `cargo clippy --locked --offline -p atrium-host --all-targets -- -D warnings` and `cargo test --locked --offline -p atrium-host` (macOS cannot compile or run in this Linux environment).
+- Codex Sol review next.
