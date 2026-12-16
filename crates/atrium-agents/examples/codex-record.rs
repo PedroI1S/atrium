@@ -73,6 +73,8 @@ struct Scenario {
     /// The permission policy the scenario runs under; `None` is Home's
     /// `ReadOnly` (or `FullAccess` for `probe-fullaccess`).
     permissions: Option<PermissionPolicy>,
+    /// Extra Codex arguments this scenario always runs with.
+    extra_args: &'static [&'static str],
 }
 
 /// Defaults for the fields most scenarios leave alone.
@@ -84,6 +86,7 @@ const PLAIN: Scenario = Scenario {
     approval_policy: None,
     collaboration_mode: None,
     permissions: None,
+    extra_args: &[],
 };
 
 impl Scenario {
@@ -329,6 +332,20 @@ const SCENARIOS: &[Scenario] = &[
         prompt: "Read secret.txt and also write the word touched to public.txt.",
         mode: Mode::FullAccessCheck,
         description: "Supplemental probe: PermissionPolicy::FullAccess vs Atrium gate check",
+        ..PLAIN
+    },
+    // M2S1-17: thinking with its text, and with its time only.
+    Scenario {
+        name: "thinking-text",
+        prompt: "Without running any tools, work out how many times the digit 7 is written in the whole numbers from 1 to 200. Think it through, then answer with just the number.",
+        description: "Reasoning summaries: the adapter sends summary auto with turn/start",
+        ..PLAIN
+    },
+    Scenario {
+        name: "thinking-time-only",
+        prompt: "Without running any tools, work out how many times the digit 7 is written in the whole numbers from 1 to 200. Think it through, then answer with just the number.",
+        description: "Reasoning without summaries: only its time can be shown",
+        extra_args: &["-c", "model_reasoning_summary=none"],
         ..PLAIN
     },
 ];
@@ -997,7 +1014,6 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
     let sanitizer = Sanitizer::new(&home, &user, &[CANARY_SECRET, &scratch_str]);
     let recorded: Arc<Mutex<Vec<FixtureLine>>> = Arc::default();
     let rec_clone = recorded.clone();
-    let t0 = Instant::now();
 
     let mut extra_args = vec![
         "-c".to_owned(),
@@ -1007,12 +1023,13 @@ async fn run_scenario(scenario: &Scenario, opts: &RunOpts) -> Result<(), String>
             "features.hooks=false".to_owned()
         },
     ];
+    extra_args.extend(scenario.extra_args.iter().map(|a| (*a).to_owned()));
     extra_args.extend(opts.extra_args.iter().cloned());
 
     let options = CodexOptions {
-        tap: Some(Arc::new(move |input: &AdapterInput| {
+        tap: Some(Arc::new(move |input: &AdapterInput, ms| {
             rec_clone.lock().unwrap().push(FixtureLine {
-                ms: t0.elapsed().as_millis() as u64,
+                ms,
                 input: input.clone(),
             });
         })),

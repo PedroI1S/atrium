@@ -1,0 +1,18 @@
+{"ms":0,"dir":"enforcement","descriptor":{"level":"partial","reasons":[{"code":"class_not_intercepted","message":"Synthetic trace: nothing ran."}],"provider":"codex","cli_version":null,"version_tested":false,"coverage":[],"config_sources":[]}}
+{"ms":1,"dir":"stdin","line":"{\"id\":\"atrium-init\",\"method\":\"initialize\",\"params\":{}}"}
+{"ms":100,"dir":"stdout","line":"{\"id\":\"atrium-init\",\"result\":{\"userAgent\":\"codex/0.163.0\"}}"}
+{"ms":101,"dir":"stdin","line":"{\"method\":\"initialized\"}"}
+{"ms":102,"dir":"stdin","line":"{\"id\":\"atrium-thread\",\"method\":\"thread/start\",\"params\":{}}"}
+{"ms":300,"dir":"stdout","line":"{\"id\":\"atrium-thread\",\"result\":{\"thread\":{\"id\":\"synthetic-thread\",\"cliVersion\":\"0.163.0\"},\"model\":\"gpt-synthetic\"}}"}
+{"ms":301,"dir":"command","command":{"type":"send_user_message","text":"Say hello in one short sentence."}}
+{"ms":302,"dir":"stdin","line":"{\"id\":\"atrium-turn-1\",\"method\":\"turn/start\",\"params\":{\"threadId\":\"synthetic-thread\",\"input\":[{\"type\":\"text\",\"text\":\"Say hello in one short sentence.\"}],\"effort\":null}}"}
+{"ms":400,"dir":"stdout","line":"{\"id\":\"atrium-turn-1\",\"result\":{\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\"}}}"}
+{"ms":401,"dir":"stdout","line":"{\"method\":\"turn/started\",\"params\":{\"threadId\":\"synthetic-thread\",\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\"}}}"}
+{"ms":1000,"dir":"stdout","line":"{\"method\":\"item/started\",\"params\":{\"threadId\":\"synthetic-thread\",\"turnId\":\"turn-1\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_synthetic_1\",\"summary\":[],\"content\":[]}}}"}
+{"ms":3400,"dir":"stdout","line":"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"synthetic-thread\",\"turnId\":\"turn-1\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_synthetic_1\",\"summary\":[],\"content\":[]}}}"}
+{"ms":3401,"dir":"stdout","line":"{\"method\":\"item/started\",\"params\":{\"threadId\":\"synthetic-thread\",\"turnId\":\"turn-1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"msg_synthetic_1\",\"text\":\"\"}}}"}
+{"ms":3500,"dir":"stdout","line":"{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"synthetic-thread\",\"turnId\":\"turn-1\",\"itemId\":\"msg_synthetic_1\",\"delta\":\"Hello.\"}}"}
+{"ms":3600,"dir":"stdout","line":"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"synthetic-thread\",\"turnId\":\"turn-1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"msg_synthetic_1\",\"text\":\"Hello.\"}}}"}
+{"ms":3700,"dir":"stdout","line":"{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"synthetic-thread\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}"}
+{"ms":3800,"dir":"command","command":{"type":"shutdown"}}
+{"ms":3900,"dir":"exit","code":0}

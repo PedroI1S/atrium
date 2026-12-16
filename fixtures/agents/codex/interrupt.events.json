@@ -121,6 +121,16 @@
     }
   },
   {
+    "type": "message_completed",
+    "message_id": "rs_060d7cbaadff38a5016addca84a1308191a9d1e2c0c39de84a",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 3
+  },
+  {
     "type": "message_delta",
     "message_id": "msg_060d7cbaadff38a5016addca84aafc819189d43070bdc5bd5a",
     "kind": "assistant",

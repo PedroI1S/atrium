@@ -155,6 +155,16 @@
     ]
   },
   {
+    "type": "message_completed",
+    "message_id": "msg_011Cgyd6kz4XpiTppSbPMeAY:0",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 541
+  },
+  {
     "type": "message_delta",
     "message_id": "msg_011Cgyd6kz4XpiTppSbPMeAY:1",
     "kind": "assistant",

@@ -524,7 +524,7 @@ async fn codex_adapter_withdraws_interrupted_approval_and_question_and_saturatio
     let stdout_count = Arc::new(AtomicUsize::new(0));
     let sc = stdout_count.clone();
     let mut options = codex_opts(&dir);
-    options.tap = Some(Arc::new(move |input: &atrium_agents::AdapterInput| {
+    options.tap = Some(Arc::new(move |input: &atrium_agents::AdapterInput, _ms| {
         if matches!(input, atrium_agents::AdapterInput::Stdout { .. }) {
             sc.fetch_add(1, Ordering::AcqRel);
         }

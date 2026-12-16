@@ -98,6 +98,23 @@ const STDERR_LINE_BYTES: usize = MAX_DIAGNOSTIC_LINE_BYTES;
 /// session can be Full on).
 pub const TESTED_VERSIONS: &[&str] = &["2.1.308"];
 
+/// The CLI versions a recording shows to accept `--thinking-display` (contract
+/// M2 stage 1 §8, M2S1-17). The flag isn't in `--help`, and a CLI that refuses
+/// it doesn't start, so a version is listed only on that evidence: the live
+/// `thinking-text` fixture. Without the flag, thinking is shown with its time
+/// only.
+pub const THINKING_DISPLAY_VERSIONS: &[&str] = &["2.1.308"];
+
+/// The arguments that ask for summarised thinking text: none unless `version`
+/// is one of `accepted`.
+pub fn thinking_display_args(version: Option<&str>, accepted: &[&str]) -> Vec<String> {
+    if version.is_some_and(|v| accepted.contains(&v)) {
+        vec!["--thinking-display".to_owned(), "summarized".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Knobs that are not part of the shared [`SessionConfig`].
 #[derive(Clone)]
 pub struct ClaudeOptions {
@@ -695,6 +712,12 @@ impl Actor {
     // ---- process ---------------------------------------------------------
 
     fn args(&self) -> Vec<String> {
+        self.args_with(THINKING_DISPLAY_VERSIONS)
+    }
+
+    /// The launch arguments, given the versions that accept `--thinking-display`
+    /// (a test names its own list).
+    fn args_with(&self, accepted: &[&str]) -> Vec<String> {
         let mut a: Vec<String> = [
             "-p",
             "--input-format",
@@ -727,6 +750,18 @@ impl Actor {
         }
         if let Some(r) = &self.config.resume {
             a.extend(["--resume".into(), r.clone()]);
+        }
+        // Unless the caller chose a display itself.
+        let chosen = self
+            .options
+            .extra_args
+            .iter()
+            .any(|x| x == "--thinking-display" || x.starts_with("--thinking-display="));
+        if !chosen {
+            a.extend(thinking_display_args(
+                self.inputs.version.as_deref(),
+                accepted,
+            ));
         }
         a.extend(self.options.extra_args.iter().cloned());
         a
@@ -924,13 +959,15 @@ impl Actor {
     // ---- inputs and events -------------------------------------------------
 
     fn feed(&mut self, input: AdapterInput) {
+        // One observation time, for the recording and the normalizer alike.
+        let ms = self.started.elapsed().as_millis() as u64;
         if let Some(tap) = &self.options.tap {
             let _ = tap.send(FixtureLine {
-                ms: self.started.elapsed().as_millis() as u64,
+                ms,
                 input: input.clone(),
             });
         }
-        let events = self.norm.on_input(&input);
+        let events = self.norm.on_input_at(&input, Some(ms));
         for event in events {
             self.push_event(event);
         }
@@ -2332,6 +2369,38 @@ mod tests {
 
     fn shown(a: &Actor) -> Vec<&AgentEvent> {
         a.pending.iter().map(|e| &e.event).collect()
+    }
+
+    #[test]
+    fn the_launch_asks_for_thinking_unless_the_caller_chose_a_display() {
+        let mut a = actor("thinking-args", &[]);
+        a.inputs.version = Some("7.0.1".into());
+        let flags = |a: &Actor| {
+            let args = a.args_with(&["7.0.1"]);
+            args.iter()
+                .enumerate()
+                .filter(|(_, x)| x.starts_with("--thinking-display"))
+                .map(|(i, _)| args[i..args.len().min(i + 2)].join(" "))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(&a), ["--thinking-display summarized"]);
+        // The launch itself reads the shipped list, which has no such version.
+        assert!(!a.args().iter().any(|x| x.starts_with("--thinking-display")));
+        // The caller's own choice wins, in either spelling, and appears once.
+        a.options.extra_args = vec!["--thinking-display".into(), "omitted".into()];
+        assert_eq!(flags(&a), ["--thinking-display omitted"]);
+        a.options.extra_args = vec!["--thinking-display=omitted".into()];
+        assert_eq!(flags(&a), ["--thinking-display=omitted"]);
+        // A flag that only starts with the same letters is another flag.
+        a.options.extra_args = vec!["--thinking-display-other".into()];
+        assert_eq!(
+            flags(&a),
+            ["--thinking-display summarized", "--thinking-display-other"]
+        );
+        // A version that is not listed gets no flag.
+        a.options.extra_args = vec![];
+        a.inputs.version = Some("7.0.2".into());
+        assert!(flags(&a).is_empty());
     }
 
     fn redeem_denied(native: &str) -> Internal {
