@@ -153,6 +153,36 @@ impl VerifiedDaemon {
     }
 }
 
+/// What [`VerifiedDaemon::before_hello`] found (S16, step 7).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeforeHello {
+    /// `Hello` may be sent.
+    Ready,
+    /// The peer closed first: the daemon is unreachable, which says nothing
+    /// about its identity.
+    Closed,
+}
+
+/// S16, step 7: the handshake must come from the verified process. The kernel
+/// makes the audit token when it is asked, for the process that last used the
+/// daemon's end, so [`verify_daemon_peer`] alone doesn't show who holds the
+/// connection.
+#[cfg(target_os = "macos")]
+impl VerifiedDaemon {
+    /// Before `Hello`, with nothing read from `stream` yet.
+    pub fn before_hello(&self, stream: &tokio::net::UnixStream) -> Result<BeforeHello, PeerError> {
+        let _ = (stream, &self.pin);
+        unimplemented!("M2S1-18")
+    }
+
+    /// Once the first frame is read whole, before any use of it.
+    pub fn after_reply(&self, stream: &tokio::net::UnixStream) -> Result<(), PeerError> {
+        let _ = (stream, &self.pin);
+        unimplemented!("M2S1-18")
+    }
+}
+
 /// S16: pins the connected process exactly as [`verify_app_peer`] does, then
 /// checks the executable path's shape, its folders and the executable itself
 /// through the pin. Any failure is an error. On macOS it answers
@@ -165,7 +195,8 @@ pub fn verify_daemon_peer(
     unimplemented!("M2S1-09")
 }
 
-/// This app's own install, from its executable's canonical path.
+/// This app's own install, from its executable's canonical path. On macOS that
+/// is what `proc_pidpath` gives for the app's own pid, read once at start (S16).
 pub fn own_install() -> std::io::Result<DaemonInstall> {
     unimplemented!("M2S1-09")
 }
