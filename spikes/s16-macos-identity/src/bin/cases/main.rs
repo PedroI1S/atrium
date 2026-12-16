@@ -766,37 +766,84 @@ fn rest(mut stream: &UnixStream) -> Result<usize> {
 }
 
 /// An inherited connection that isn't a standard stream is only used if
-/// `atriumd` is led to it by name.
+/// `atriumd` is led to it by name. Any use will do, and opening it is none.
 fn other_descriptors(lab: &mut Lab, report: &mut Report) -> Result<()> {
     report.section("7. The connection is another descriptor of atriumd");
-    for (name, mode, expected) in [
-        (
-            "7f it is descriptor 20, and atriumd writes to a file named /dev/fd/20",
-            "idle",
-            "accepted",
-        ),
-        (
-            "7g the same, but atriumd gives up inherited sockets in `main`",
-            "hardened",
-            "refused",
-        ),
+    // (what atriumd does with the file, whether that names it in the token)
+    for (how, names_it) in [
+        ("write", true),
+        ("read", true),
+        ("select", false),
+        ("poll", true),
+        ("open", false),
     ] {
-        let (mut one, stream) = inherited(lab, 20, mode)?;
-        let mut check = Check::new(&stream, one.program.clone());
-        six_accept(&mut check)?;
-        let before = check.before_hello();
-        one.forge(&stream)?;
-        let wrote = one.peer.ask("say-to /dev/fd/20 log");
-        println!("  (the write: {wrote:?})");
-        let seventh = before.and_then(|_| check.reply_is_from_pinned(REPLY.len()));
+        let (_, seventh, used) = used_by_name(lab, "idle", how)?;
         report.seventh(
-            &format!("{name}: the whole step"),
+            &format!("7f it is descriptor 20, and atriumd uses a file named /dev/fd/20: {how}"),
             "refused",
-            expected,
+            if names_it { "accepted" } else { "refused" },
             seventh,
+        );
+        println!("  (the call answered: {used:?})");
+    }
+    for how in ["write", "read", "select", "poll"] {
+        let (_, seventh, used) = used_by_name(lab, "hardened", how)?;
+        report.seventh(
+            &format!("7g the same, but atriumd gives up inherited sockets in `main`: {how}"),
+            "refused",
+            "refused",
+            seventh,
+        );
+        println!("  (the call answered: {used:?})");
+    }
+
+    // The rule itself, when standard streams are closed or a socket.
+    let (mut one, _stream) = inherited(lab, 2, "bare")?;
+    for (fd, was) in [(0, "closed"), (1, "closed"), (2, "a socket")] {
+        report.fact(
+            &format!("the rule for inherited sockets, descriptor {fd} was {was}: it is now"),
+            "/dev/null",
+            one.peer.ask(&format!("what {fd}"))?,
+        );
+    }
+    let (mut one, _stream) = inherited(lab, 20, "hardened")?;
+    report.fact(
+        "the rule for inherited sockets, descriptor 20 was a socket: it is now",
+        "closed",
+        one.peer.ask("what 20")?,
+    );
+    report.fact(
+        "a socket above 5000 other descriptors is found",
+        "true",
+        one.peer.ask("many 5000")?,
+    );
+    let program = one.program.clone();
+    one.peer.exec(lab, "exec-closed", &program)?;
+    for fd in 0..=2 {
+        report.fact(
+            &format!("started with descriptor {fd} closed, a Rust program finds in `main`"),
+            "/dev/null",
+            one.peer.ask(&format!("what {fd}"))?,
         );
     }
     Ok(())
+}
+
+/// The whole step 7 while `atriumd`, with the connection as descriptor 20,
+/// uses `/dev/fd/20` after the forged reply.
+fn used_by_name(
+    lab: &mut Lab,
+    mode: &str,
+    how: &str,
+) -> Result<(Inherited, Seventh, Result<String>)> {
+    let (mut one, stream) = inherited(lab, 20, mode)?;
+    let mut check = Check::new(&stream, one.program.clone());
+    six_accept(&mut check)?;
+    let before = check.before_hello();
+    one.forge(&stream)?;
+    let used = one.peer.ask(&format!("use {how} /dev/fd/20"));
+    let seventh = before.and_then(|_| check.reply_is_from_pinned(REPLY.len()));
+    Ok((one, seventh, used))
 }
 
 /// Can a program be made to write on standard error before its `main`?
@@ -823,6 +870,20 @@ fn before_main(lab: &mut Lab, report: &mut Report) -> Result<()> {
                 !output.stderr.is_empty(),
             );
         }
+        // The same output, sent to a file by name.
+        let named = program.with_file_name("named");
+        std::fs::write(&named, "")?;
+        Command::new(&program)
+            .arg("quiet")
+            .env("DYLD_PRINT_LIBRARIES", "1")
+            .env("DYLD_PRINT_TO_FILE", &named)
+            .stdin(Stdio::null())
+            .output()?;
+        report.fact(
+            &format!("{signed}, DYLD_PRINT_TO_FILE: it writes to a named file before `main`"),
+            dyld,
+            std::fs::metadata(&named)?.len() > 0,
+        );
     }
     Ok(())
 }
@@ -855,6 +916,12 @@ fn handshake(lab: &mut Lab, report: &mut Report) -> Result<()> {
         NOT_STATED,
         "refused",
         check.before_hello(),
+    );
+    report.seventh(
+        "9b, the standard streams alone, without looking for bytes first",
+        NOT_STATED,
+        "disconnected",
+        check.not_a_standard_stream(),
     );
 
     // (case, what the daemon does after the refusal, wanted, expected)

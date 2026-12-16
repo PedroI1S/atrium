@@ -5,7 +5,9 @@
 //! - `peer idle <control socket> [<fd>]`: only runs; `<fd>` is a service
 //!   connection kept across `exec`.
 //! - `peer hardened <control socket>`: the same, but first gives up every
-//!   socket it inherited, as the report discusses for `atriumd`.
+//!   socket it inherited, as the report proposes for `atriumd`.
+//! - `peer bare <control socket>`: like `hardened`, but with descriptors 0 and
+//!   1 closed, as a program finds them whose runtime doesn't open them.
 //! - `peer quiet`: ends at once and says nothing itself.
 //!
 //! Every process, forked children too, opens its own control connection to
@@ -14,8 +16,9 @@
 
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -39,7 +42,11 @@ fn main() {
             (control, Some(listener), None)
         }
         ["idle", control] => (control, None, None),
-        ["hardened", control] => {
+        [mode @ ("hardened" | "bare"), control] => {
+            if mode == "bare" {
+                // SAFETY: nothing here uses these two streams.
+                unsafe { (libc::close(0), libc::close(1)) };
+            }
             drop_inherited_sockets().expect("give up inherited sockets");
             (control, None, None)
         }
@@ -61,28 +68,48 @@ fn main() {
     .obey();
 }
 
-/// Runs before anything else in `main`. A standard stream becomes
-/// `/dev/null`; any other inherited socket is closed.
+/// Runs before anything else in `main`. A standard stream that is a socket or
+/// closed becomes `/dev/null`; any other inherited socket is closed.
 fn drop_inherited_sockets() -> std::io::Result<()> {
+    let sockets = mac::own_sockets()?;
+    for &fd in sockets.iter().filter(|fd| **fd > 2) {
+        // SAFETY: nothing in this process knows this descriptor yet: it came
+        // with the `exec`.
+        done(unsafe { libc::close(fd) })?;
+    }
     let null = std::fs::File::options()
         .read(true)
         .write(true)
         .open("/dev/null")?;
-    for fd in mac::own_sockets()? {
-        // SAFETY: nothing in this process knows these descriptors yet: each
-        // came with the `exec`.
-        let rc = unsafe {
-            if fd <= 2 {
-                libc::dup2(null.as_raw_fd(), fd)
-            } else {
-                libc::close(fd)
-            }
-        };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error());
+    // `null` itself may have got a closed stream's number, so the streams are
+    // made from a copy above them, after `null` is closed.
+    // SAFETY: duplicates a live descriptor; the copy has no other owner.
+    let copy = unsafe {
+        OwnedFd::from_raw_fd(done(libc::fcntl(
+            null.as_raw_fd(),
+            libc::F_DUPFD_CLOEXEC,
+            3,
+        ))?)
+    };
+    drop(null);
+    for fd in 0..=2 {
+        // SAFETY: only asks for the descriptor's flags.
+        let closed = unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0;
+        if closed || sockets.contains(&fd) {
+            // SAFETY: `fd` is closed, or a socket that nothing here uses. The
+            // new stream stays open across `exec`, as a stream should.
+            done(unsafe { libc::dup2(copy.as_raw_fd(), fd) })?;
         }
     }
     Ok(())
+}
+
+/// The answer of a call that says a failure with -1.
+fn done(answer: libc::c_int) -> std::io::Result<libc::c_int> {
+    if answer < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(answer)
 }
 
 /// Opens this process's control connection.
@@ -155,10 +182,9 @@ impl Peer {
                 }
                 return Ok(sent.to_string());
             }
-            ["say-to", path, text] => {
-                let mut file = std::fs::File::options().write(true).open(path)?;
-                file.write_all(text.as_bytes())?;
-            }
+            ["use", how, path] => return use_file(how, path),
+            ["what", fd] => return what(fd.parse().expect("a descriptor number")),
+            ["many", count] => return many(count.parse().expect("a count")),
             ["own-path"] => return Ok(mac::own_path()?.display().to_string()),
             ["own-file"] => {
                 let file = std::fs::File::open(std::env::current_exe()?)?;
@@ -168,6 +194,14 @@ impl Peer {
             // The service connection closes with the old program, or stays
             // open in the new one.
             ["exec", program] => return Err(self.exec("idle", program, None)),
+            // The new program starts without standard streams.
+            ["exec-closed", program] => {
+                for fd in 0..=2 {
+                    // SAFETY: sets close-on-exec on this program's streams.
+                    done(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+                }
+                return Err(self.exec("idle", program, None));
+            }
             // The new program inherits the connection as descriptor `fd`
             // and isn't told.
             ["exec-as", fd, mode, program] => {
@@ -227,6 +261,87 @@ impl Peer {
             child => Ok(child.to_string()),
         }
     }
+}
+
+/// Opens `path` and uses it once without waiting, as a daemon would that was
+/// given this name. Answers what the call said.
+fn use_file(how: &str, path: &str) -> std::io::Result<String> {
+    let file = std::fs::File::options()
+        .read(how != "write")
+        .write(how == "write")
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    let mut byte = b'x';
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the descriptor is live, below FD_SETSIZE (this program opens
+    // few), and each call gets one valid byte or struct of its own.
+    let answer = unsafe {
+        match how {
+            "open" => 0,
+            "read" => libc::read(fd, (&raw mut byte).cast(), 1),
+            "write" => libc::write(fd, (&raw const byte).cast(), 1),
+            "poll" => libc::poll(&mut poll, 1, 0) as isize,
+            "select" => {
+                let mut set: libc::fd_set = std::mem::zeroed();
+                libc::FD_SET(fd, &mut set);
+                let mut now: libc::timeval = std::mem::zeroed();
+                let none = std::ptr::null_mut();
+                libc::select(fd + 1, &mut set, none, none, &mut now) as isize
+            }
+            _ => panic!("unknown use {how}"),
+        }
+    };
+    if answer < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        return Ok(format!("errno {}", errno.unwrap_or(0)));
+    }
+    Ok(answer.to_string())
+}
+
+/// What a descriptor of this process is.
+fn what(fd: i32) -> std::io::Result<String> {
+    // SAFETY: the struct is plain integers, for which zero is valid, and the
+    // kernel checks the descriptor.
+    let (stat, flags) = unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut stat) < 0 {
+            return Ok("closed".into());
+        }
+        (stat, done(libc::fcntl(fd, libc::F_GETFD))?)
+    };
+    let null = std::fs::metadata("/dev/null")?.rdev();
+    let kind = match stat.st_mode & libc::S_IFMT {
+        libc::S_IFCHR if stat.st_rdev as u64 == null => "/dev/null",
+        libc::S_IFSOCK => "a socket",
+        _ => "something else",
+    };
+    let closes = if flags & libc::FD_CLOEXEC != 0 {
+        ", closes at exec"
+    } else {
+        ""
+    };
+    Ok(format!("{kind}{closes}"))
+}
+
+/// Whether `own_sockets` finds a socket above `count` other descriptors.
+fn many(count: usize) -> std::io::Result<String> {
+    // SAFETY: reads and then raises this process's own soft limit.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        done(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit))?;
+        limit.rlim_cur = limit.rlim_cur.max(count as u64 + 64);
+        done(libc::setrlimit(libc::RLIMIT_NOFILE, &limit))?;
+    }
+    let files = (0..count)
+        .map(|_| std::fs::File::open("/dev/null"))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let (last, _other) = UnixStream::pair()?;
+    let found = mac::own_sockets()?.contains(&last.as_raw_fd());
+    Ok((found && last.as_raw_fd() as usize >= files.len()).to_string())
 }
 
 /// Apple silicon's page, and a multiple of Intel's.

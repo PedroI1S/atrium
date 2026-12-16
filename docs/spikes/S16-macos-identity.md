@@ -4,11 +4,13 @@ Spike for contract `docs/contracts/m2-stage1.md` §4, S16 (issue [#7](https://gi
 
 ## Verdict
 
-**Five of the six steps work as written. Step 1 needs a change, so M2S1-18 waits for a `contract` issue.**
+**Five of the six steps work as written. Step 1 needs a change, the handshake needs a step 7, and `atriumd` needs three small rules. So M2S1-18 waits for a `contract` issue.**
 
 The steps correctly identify *a process*. They don't show that this process is the one on the other end of the connection. macOS makes the socket's audit token when the app asks for it, for whichever process last used the daemon's end. In cases 6e and 7a to 7f the real `atriumd` passed all six steps while a different process held the connection and wrote the reply.
 
-A seventh step, described below, refuses all of those but 7f, and accepts an honest daemon that keeps two small rules (9b, 9d). It has three parts, because reading the token again after the reply is not enough alone (7b, 7c, 7d). 7f stays open until `atriumd` also gives up the sockets it inherits.
+Step 7, described below, is the app's part. It refuses all of those but 7f. It has three checks, because reading the token again after the reply is not enough alone (7b, 7c, 7d).
+
+The three rules for `atriumd` are all required before `MACOS_DAEMON_CHECK` becomes `true`. Two let an honest daemon pass step 7 (9b, 9d). The third, giving up the sockets it inherited, closes 7f (7g).
 
 | Step | Verdict | Evidence |
 |---|---|---|
@@ -19,20 +21,21 @@ A seventh step, described below, refuses all of those but 7f, and accepts an hon
 | 5. Lowest executable region is that file | works as written | 2a, 2b, 3b, 4d; 200 of 200 starts |
 | 6. Same `p_uniqueid` and `p_idversion` | works as written | 3c, 4e, 4f |
 
-### Step 7: three ways, and the one I recommend
+### Step 7: the ways to do it, and the one I recommend
 
-In 7a to 7f, a process that isn't `atriumd` accepts the app's connection, gives a child a copy, and then becomes the real `atriumd` by `exec`. The child answers the app. Reading the token again after the reply shows the child, unless `atriumd` used the socket in between. Any use counts, not only sending. `atriumd` can do that without knowing: if the connection was left as its standard error, one log line is enough (7c). With the socket full, that log line fails and adds no byte, and the token still names `atriumd` (7d).
+In 7a to 7f, a process that isn't `atriumd` accepts the app's connection, gives a child a copy, and then becomes the real `atriumd` by `exec`. The child answers the app. Reading the token again after the reply shows the child, unless `atriumd` used the socket in between. A read, a `poll` or a write counts, also one that moves no byte. `atriumd` can do that without knowing: if the connection was left as its standard error, one log line is enough (7c). With the socket full, that log line fails and adds no byte, and the token still names `atriumd` (7d).
 
-In every row of this table, nothing may wait on the socket before `Hello`; that part alone closes 7b.
+In every row of this table, nothing may wait on the socket before `Hello`; that part alone closes 7b. Every row also needs `atriumd` to keep the first two rules, or an honest daemon is refused.
 
-| Way | 6e, 7a, 7b | 7c, 7d: standard error | Output before `main` | 7f: `/dev/fd` | Cost |
+| Way | 6e, 7a, 7b | 7c, 7d: standard error | Standard error before `main` | 7f: `/dev/fd` | What changes |
 |---|---|---|---|---|---|
-| Token after the reply, alone | closed | **open** | **open** | **open** | app only |
-| Token, and `atriumd` gives up inherited sockets first in `main` | closed | closed (7e) | **open** | closed (7g) | app and `atriumd`; an `atriumd` without the rule stays open |
-| **Token, and the app checks `atriumd`'s standard streams** | closed | closed | closed | **open** | app only; works with any `atriumd` |
-| A proof from `atriumd` in the handshake | not built | not built | not built | not built | a protocol change; see below |
+| Token after the reply, alone | closed | **open** | **open** | **open** | the app |
+| Token, and `atriumd` gives up inherited sockets first in `main` | closed | closed (7e) | **open** | closed (7g) | the app and `atriumd` |
+| Token, and the app checks `atriumd`'s standard streams | closed | closed | closed | **open** | the app |
+| **All three: token, the app's check, and `atriumd` gives up inherited sockets** | closed | closed | closed | closed (7g) | the app and `atriumd` |
+| A proof from `atriumd` in the handshake | not built | not built | not built | not built | the protocol; see below |
 
-**I recommend the third, in M2S1-18, and the rule for `atriumd` next to it as a second, small change.** Together they close every case measured here. The app's check is the one to rely on: it looks at the process that is there, whatever version it is.
+**I recommend the fourth: both halves are required.** Neither replaces the other. The app's check doesn't see a connection on another descriptor, and `atriumd`'s rule comes too late for output before `main`. Together they close every case measured here; "What stays open" names the rest.
 
 - **Output before `main` is real.** The Objective-C runtime wrote about 4.5 KB to standard error before `main` with `OBJC_HELP=1`, also in a program signed with the hardened runtime. `DYLD_PRINT_LIBRARIES=1` did it only without the hardened runtime. A process can be paused between `exec` and `main`, so `atriumd`'s own start-up comes too late to rule this out. I measured the output, not a whole attack with a pause, so that column is a conclusion and not a case.
 - **A proof from `atriumd`** would be a fresh random value in `Hello` that only `atriumd` can answer. An echo proves nothing, since the process holding the connection reads it too. `atriumd` would have to answer over a second channel where macOS names the sender of each message, and the answer would have to be tied to this very connection, or another process could pass the value on. That is a protocol change and a new mechanism to verify. I don't recommend it for stage 1.
@@ -46,11 +49,13 @@ In every row of this table, nothing may wait on the socket before `Hello`; that 
 **2. Step 7** runs around the handshake, so it goes after "Then the handshake" (line 830), not in the list of steps 1 to 6:
 
 > **macOS, step 7: the handshake must come from the verified process.**
-> - *Right before `Hello` is sent,* the app looks at the socket without taking anything out (`MSG_PEEK | MSG_DONTWAIT`). If the peer closed, the daemon is unreachable: this says nothing about its identity, and the app may try again. If bytes wait, the daemon isn't verified.
-> - *Also before `Hello`,* none of the verified process's descriptors 0, 1 and 2 may be the daemon's end of this connection (`proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`: its `soi_so` against the `unsi_conn_so` of the app's own end). `EBADF` and `ENOTSOCK` mean that the descriptor isn't it; any other error is a failure. If the app's end no longer has a peer, the daemon is unreachable.
+> - *Before `Hello`, first:* the app looks at the socket without taking anything out (`MSG_PEEK | MSG_DONTWAIT`). If nothing waits and the peer closed, the daemon is unreachable: this says nothing about its identity, and the app may try again. If bytes wait, the daemon isn't verified.
+> - *Before `Hello`, second, and only when nothing waits:* none of the verified process's descriptors 0, 1 and 2 may be the daemon's end of this connection (`proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`: its `soi_so` against the `unsi_conn_so` of the app's own end). `EBADF` and `ENOTSOCK` mean that the descriptor isn't it; any other error is a failure. If the app's end no longer has a peer, the daemon is unreachable.
 > - *After `Welcome` or `Incompatible` is read whole,* and before anything in it is used or shown, `LOCAL_PEERTOKEN` is read again, and the whole token must equal step 1's. Any other token and any error, `ENOTCONN` included, is a failure.
 >
 > On a failure nothing in the frame is acted on or shown. The window uses only its own text, with the path and the pid from steps 1 to 6.
+
+The order of the first two matters. When a peer wrote something and closed, the bytes must decide. The second check alone would call that peer unreachable instead of refusing it (9b).
 
 **3. The `VerifiedDaemon` API** (lines 329 to 335) needs a way to run it, because the pin is private to `atrium_host`:
 
@@ -60,31 +65,44 @@ In every row of this table, nothing may wait on the socket before `Hello`; that 
 >     pub fn before_hello(&self, stream: &tokio::net::UnixStream) -> Result<BeforeHello, PeerError>;   // step 7, before `Hello`; nothing was read from `stream` yet
 >     pub fn after_reply(&self, stream: &tokio::net::UnixStream) -> Result<(), PeerError>;             // step 7, once the first frame is read whole, before any use of it
 > }
+> #[cfg(target_os = "macos")]
 > pub enum BeforeHello { Ready, Closed }   // Closed: unreachable, not a failed check
 > ```
 
-**4. In the paragraph that starts "The steps that take a bare pid (2, 5, 6)"**, add after its first sentence:
+All of it is macOS only, the enum included. This spike says nothing about Linux, and nothing changes there.
+
+**4. In the paragraph that starts "The steps that take a bare pid (2, 5, 6)"** (line 827), add after its first sentence:
 
 > Step 7 ties that generation to the connection: the last process to use the daemon's end must still be the verified one after its reply, and it must not have the connection as a standard stream, where it could use it without meaning to. The check of the standard streams needs no bracket of its own: an equal token at the end shows that the same generation was there all along.
 
 **5. M2S1-18** (line 1138): "steps 1–6" becomes "steps 1–7".
 
-**6. Rules for `atriumd`,** which step 7 needs. They are outside M2S1-18's files, so somebody has to own them, and they must be in before `MACOS_DAEMON_CHECK` becomes `true`:
+**6. Three rules for `atriumd`,** all required. They are outside M2S1-18's files, so somebody has to own them, and they must be in before `MACOS_DAEMON_CHECK` becomes `true`. They go after step 7:
 
-> - `atriumd` sends nothing before it has read `Hello`, a refusal because it is full included. Without this, an honest full daemon would fail step 7 (9b).
-> - After `Incompatible`, `atriumd` closes only its sending half, and keeps the connection until the app closes it, for a few seconds at most. Otherwise the token is gone before the app can read it (9c, 9d).
-> - On macOS, before anything else in `main`, `atriumd` closes every socket it inherited; one that is a standard stream becomes `/dev/null`.
+> **What `atriumd` does for step 7:**
+> 1. It sends nothing before it has read `Hello`. That includes a refusal because it is full.
+> 2. After `Incompatible` it closes only its sending half, and keeps the connection until the app closes it, for a few seconds at most.
+> 3. On macOS, before anything else in `main`, each of the descriptors 0, 1 and 2 that is a socket or is closed becomes `/dev/null`, and every other inherited socket is closed.
 
-The last one is for macOS only: elsewhere a service manager may give a service a socket as its standard output on purpose.
+- **Without rule 1** an honest full daemon fails step 7 (9b).
+- **Without rule 2** the token is gone before the app can read it (9c, 9d).
+- **Without rule 3** 7f is open. It is for macOS only: elsewhere a service manager may give a service a socket as its standard output on purpose.
+- **Why rule 3 names closed streams:** if one stayed closed, the next connection could get its number, and step 7 would refuse an honest daemon. Rust's own start-up already opened closed streams on `/dev/null` here, before `main`. The rule says it so that nothing depends on that.
 
-**7. S16's Test,** for M2S1-18:
+**7. S16's Test** (lines 852 to 864). The macOS rows go after line 860. For M2S1-18:
 
 > - macOS, a connection held by another process while the token names a real `atriumd` is refused: after the first process became `atriumd` by `exec`; when the reply was sent before `Hello`; and when the connection is `atriumd`'s standard error and `atriumd` writes to it after the reply;
 > - macOS, a peer that closes before `Hello` is unreachable, not refused; an `Incompatible` followed by a half-close is accepted, and one followed by a close is refused with nothing of it shown;
 
-These need no pid reuse: an `exec` keeps the pid and changes `pidversion`, which is the same state a reused pid leaves. They are deterministic, take well under a second, and can run in CI. **The real pid reuse doesn't belong in CI:** it took 97 s in this run, and two other runs took 95 and 183 s, depending on how far the pid counter is. It belongs in `m2s1_daemon_peer_hostile_macos.rs` as an ignored test that somebody starts by hand, as do the Test's existing macOS rows that need a reused pid.
+For whoever owns the rules for `atriumd`, with the real program:
 
-**8. `own_install()`** (a clarification, macOS only; Linux keeps what it has). S16 doesn't say how it spells the app's folder. It must use the kernel's spelling, or a good daemon is refused. Proposed text:
+> - `atriumd` sends nothing before `Hello`, also when it is full: a client that only connects reads no byte; once it sends `Hello`, it gets the refusal;
+> - after `Incompatible` the client reads the end of the stream while the connection still exists (on macOS `LOCAL_PEERTOKEN` still answers); `atriumd` lets go when the client closes, and after its limit when the client doesn't;
+> - macOS, `atriumd` started with a socket as descriptor 2 and another as descriptor 20, and with descriptors 0 and 1 closed, has `/dev/null` as 0, 1 and 2, and 20 is closed, before it does anything else;
+
+None of these rows needs pid reuse: an `exec` keeps the pid and changes `pidversion`, which is the same state a reused pid leaves. They are deterministic and can run in CI. All are fast, except the one that waits for `atriumd`'s limit. **The real pid reuse doesn't belong in CI:** it took 95 s in this run, and up to 183 s in others, depending on how far the pid counter is. It belongs in `m2s1_daemon_peer_hostile_macos.rs` as an ignored test that somebody starts by hand, as do the Test's existing macOS rows that need a reused pid.
+
+**8. `own_install()`** (declared at line 337, used at lines 811 to 813; the text goes after line 813). This is a clarification for macOS only; Linux keeps what it has. S16 doesn't say how it spells the app's folder. It must use the kernel's spelling, or a good daemon is refused. Proposed text:
 
 > On macOS, `own_install()` uses the path that `proc_pidpath` gives for the app's own pid, read once when the app starts and kept. It isn't `realpath`'s or the path the app was started with. If the call fails, for example because the app's file was already deleted, `own_install()` fails, and the app says that it can't verify its daemon and must be started again.
 
@@ -92,13 +110,14 @@ These need no pid reuse: an `exec` keeps the pid and changes `pidversion`, which
 
 ### What stays open
 
-- **`/dev/fd` (7f),** until `atriumd` gives up inherited sockets. If the connection is another descriptor, say 20, and `atriumd` is led to write to a file that is really `/dev/fd/20`, step 7 accepts the false reply. I didn't look for such a file in the real `atriumd`.
+- **`/dev/fd` (7f), for an `atriumd` without rule 3.** The connection is another descriptor, say 20, and `atriumd` is led to use a file that is really `/dev/fd/20`. Whoever starts `atriumd` chooses its arguments and environment, so any path it takes from there could be that one. A read, a `poll` or a write was enough. The read and the `poll` moved no byte and left no trace. Only opening the file, or `select`, wasn't enough. With rule 3 the name leads nowhere (`EBADF`, 7g).
+- **The same before `main`, without the hardened runtime.** There `dyld` can be told to write to a named file before rule 3 can run (`DYLD_PRINT_TO_FILE`). With the hardened runtime it didn't. I measured this with an ordinary file, not as a whole attack.
 - **Code put into `atriumd` itself.** Without the hardened runtime, a same-user process can start the real program with its own library in it. Then it is the verified process, and no check from outside sees a difference. I didn't run this. The hardened runtime is meant to stop it, and 1e shows that S16 accepts such a program, signed ad hoc.
 - **Step 7 is about the first reply.** A later message from another process needs a copy of the connection from the real `atriumd`. `atriumd` must keep its connections out of the programs it starts.
 - **Blocking the app.** A same-user process that sits on the socket can always keep the app from its daemon. With step 7 the app then says that it couldn't verify it.
 - S16's stated limit stays: it doesn't protect against a same-user process that rewrites files inside the root.
 
-**Why `ENOTCONN` can't be accepted after `Incompatible`.** A false refusal followed by a close looks exactly like an honest one (9d, 9e). The harm is more than a needless `replace`: its protocol version, message, daemon version and number of running turns would reach the window. With protocol 2 the app sends nothing, stays blocked, and asks the user to quit a daemon, in words the other process partly chose. So the frame counts only if the token can still be read. An older daemon that closes at once is then not verified. The window can still name it, because the pid and path come from steps 1 to 6.
+**Why `ENOTCONN` can't be accepted after `Incompatible`.** A false refusal followed by a close looks exactly like an honest one (9d, 9e). The harm is more than a needless `replace`: its protocol version, message, daemon version and number of running turns would reach the window. With protocol 2 the app sends nothing, stays blocked, and asks the user to quit a daemon, in words the other process partly chose. So the frame counts only if the token can still be read. An older daemon that closes at once is then not verified, and the app can't replace it through `replace`: the user has to quit it. That is why rule 2 must be in before the check is switched on. The window can still name such a daemon, because the pid and path come from steps 1 to 6.
 
 ## Run it
 
@@ -110,7 +129,7 @@ The same line works in fish, bash and zsh, from the repository root:
 
 It takes between about 100 and 200 seconds, nearly all of it for the reused pid. It exits non-zero if any observed result differs from the expected one, including a gap that closes. `--no-reuse` skips the reused pid for a quick look and always exits non-zero, because not every case ran.
 
-The last full run: 58 rows and 57 facts, 8 gaps, 0 unexpected, exit 0.
+The last full run: 66 rows and 67 facts, 10 gaps, 0 unexpected, exit 0.
 
 ## Cases
 
@@ -160,19 +179,20 @@ The last full run: 58 rows and 57 facts, 8 gaps, 0 unexpected, exit 0.
 | 7c same as 7a, the connection is `atriumd`'s standard error, and it logs a line after the child's reply | refused | **accepted: gap** | **the token alone accepts it too**; step 7 refuses: descriptor 2 |
 | 7d same, with the socket full: the log line fails with `EAGAIN` and adds no byte | refused | **accepted: gap** | **the token alone accepts it too**; step 7 refuses: descriptor 2 |
 | 7e same as 7c, but `atriumd` gives up inherited sockets in `main` | refused | **accepted: gap** | step 7 refuses: the token names the child |
-| 7f the connection is descriptor 20, and `atriumd` writes to `/dev/fd/20` | refused | **accepted: gap** | **step 7 accepts it** |
-| 7g same, but `atriumd` gives up inherited sockets in `main` | refused | refused by step 7 | the token names the child |
+| 7f the connection is descriptor 20, and `atriumd` writes to, reads from or polls `/dev/fd/20` | refused | **accepted: gap**, each of the three | **step 7 accepts it** |
+| 7f same, but `atriumd` only opens it, or uses `select` | refused | refused by step 7 | the token names the child |
+| 7g same as 7f, with a write, a read, a `poll` or `select`, but `atriumd` gives up inherited sockets in `main` | refused | refused by step 7 | the token names the child |
 | **8. Other mappings** | | | |
 | 8a the daemon mapped 200 more executable file regions | accepted | accepted | all six |
 | **9. A peer that closes or refuses, with step 7** | | | |
 | 1a and 1b, the honest daemon | accepted | accepted | the token is unchanged |
 | 9a an honest daemon closes before `Hello` | disconnected | disconnected | the socket is at its end |
-| 9b an honest daemon refuses before `Hello` | recorded | refused | bytes wait before `Hello` |
+| 9b an honest daemon refuses before `Hello` and closes | recorded | refused | bytes wait before `Hello`; the standard-stream check alone says "disconnected" |
 | 9c an honest daemon reads `Hello`, refuses, closes its sending half | accepted | accepted | the token is unchanged |
 | 9d same, but it closes at once | recorded | refused | `ENOTCONN` |
 | 9e a stranger's child forges a refusal, then closes | refused | refused | `ENOTCONN` |
 
-**The pid reuse was real.** Children were started and reaped one at a time, and all 5 wanted pids came round after 99,030 starts in 97 seconds. The limits were 300,000 starts or 15 minutes.
+**The pid reuse was real.** Children were started and reaped one at a time, and all 5 wanted pids came round after 99,088 starts in 95 seconds. The limits were 300,000 starts or 15 minutes.
 
 **In-place overwrite (2e).** The file number stays, so step 5 can't see it. The running daemon kept answering, and a new start from that file was killed by macOS (signal 9). `SecCodeCheckValidity` notices it (-67034, the code on disk changed). I don't propose adding that call: the stable install never replaces in place, and S16 already excludes same-user rewriting. Rebuilding the spike with Cargo gave its program a new file number, so a rebuild is a replacement, not an overwrite.
 
@@ -219,12 +239,12 @@ At run time the spike offers a larger buffer and refuses any answer that isn't e
 - before `accept`, it names the process that listened;
 - after a child accepts, reads or writes, it names the child;
 - a child that only holds a copy doesn't change it;
-- a write that fails because the socket is full changes it too (7d). In the source, the send, receive, poll, accept and connect paths note the process first (`so_update_last_owner_locked` in `bsd/kern/uipc_socket.c`; for a send, line 2097 in xnu-12377.121.6 and line 2234 in 14.2, before the check for room);
+- a write that fails because the socket is full changes it too (7d). So do a read that finds nothing and a `poll`; opening the socket through `/dev/fd` and `select` don't (7f). In the source, the listen, accept, connect, send, receive, `poll` and `kevent` paths note the process first (`so_update_last_owner_locked` in `bsd/kern/uipc_socket.c`; for a send, line 2097 in xnu-12377.121.6 and line 2234 in 14.2, before the check for room);
 - it can still be read after the peer closed only its sending half (9c);
 - after an `exec`, the same connection gives a token with a new `pidversion`;
 - once the peer's process is gone, it is `EINVAL`; once the peer closed its end, `ENOTCONN`.
 
-**Yes, this leaves a gap**, and it lies before step 2. If the pid was reused before the app asked, the token describes the new process, and steps 2 to 6 then agree with each other about the wrong one. The path's shape catches another program (6d) but not a real `atriumd` (6e). Step 7 closes it, within the limits under "What stays open".
+**Yes, this leaves a gap**, and it lies before step 2. If the pid was reused before the app asked, the token describes the new process, and steps 2 to 6 then agree with each other about the wrong one. The path's shape catches another program (6d) but not a real `atriumd` (6e). Step 7 closes it, with the rules for `atriumd` and within the limits under "What stays open".
 
 Step 7 needs one more call, `proc_pidfdinfo`. Its header (`<libproc.h>`) is in the SDK, and says that the calls in it may change. It gives the kernel's name for a socket and for the one it is connected to. The kernel source shows the names scrambled but still comparable (`bsd/kern/socket_info.c`, lines 76 and 182 in xnu-12377.121.6, lines 74 and 180 in 14.2), and comparing them worked on 27.0.1.
 
@@ -253,6 +273,7 @@ There is also a reason. The kernel extends the unusable area at address 0 up to 
 - S16's rule on the folders above the program. It isn't one of the six steps.
 - `exec` or pid reuse in the middle of a single system call. The pauses are between steps.
 - A process paused between `exec` and `main`, and a library put into `atriumd`.
+- The three rules in the real `atriumd`, and whether it can be led to a `/dev/fd` path. `kevent` as a use of the socket is from the source only.
 
 ## How the spike stays safe
 

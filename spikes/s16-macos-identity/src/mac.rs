@@ -502,22 +502,31 @@ pub fn unix_socket(pid: i32, fd: i32) -> io::Result<Option<SocketName>> {
 /// This process's open sockets, by descriptor.
 pub fn own_sockets() -> io::Result<Vec<i32>> {
     // `struct proc_fdinfo`: the descriptor and its type.
-    let mut list = vec![[0u32; 2]; 4096];
-    clear_errno();
-    // SAFETY: the kernel writes at most the length it is given.
-    let got = unsafe {
-        libc::proc_pidinfo(
-            std::process::id() as i32,
-            libc::PROC_PIDLISTFDS,
-            0,
-            list.as_mut_ptr().cast(),
-            size_of_val(&list[..]) as libc::c_int,
-        )
+    let mut list: Vec<[u32; 2]> = Vec::new();
+    let count = loop {
+        clear_errno();
+        // SAFETY: the kernel writes at most the length it is given. Without a
+        // buffer it only answers the size it would need.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                std::process::id() as i32,
+                libc::PROC_PIDLISTFDS,
+                0,
+                if list.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    list.as_mut_ptr().cast()
+                },
+                size_of_val(&list[..]) as libc::c_int,
+            )
+        };
+        let count = written(got)? / size_of::<[u32; 2]>();
+        // A full list may have been cut short.
+        if count < list.len() {
+            break count;
+        }
+        list.resize(count + 32, [0; 2]);
     };
-    let count = written(got)? / size_of::<[u32; 2]>();
-    if count == list.len() {
-        return Err(io::Error::other("too many descriptors"));
-    }
     Ok(list[..count]
         .iter()
         .filter(|[_, kind]| *kind == PROX_FDTYPE_SOCKET)
