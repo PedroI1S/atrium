@@ -209,6 +209,25 @@ fn spec(program: &str, args: &[&str]) -> PtySpec {
     }
 }
 
+const INTERACTIVE_PROMPT: &str = "ATRIUM_PS1> ";
+
+/// Interactive `/bin/bash` spec with stable job control, no startup files,
+/// history expansion disabled, and an unambiguous startup prompt marker.
+fn interactive_bash_spec() -> PtySpec {
+    let mut spec = spec("/bin/bash", &["--noprofile", "--norc", "+H", "-i"]);
+    for (key, value) in &mut spec.env {
+        if key == "PS1" {
+            *value = OsString::from(INTERACTIVE_PROMPT);
+        }
+    }
+    // Silence macOS's interactive bash deprecation notice.
+    spec.env.push((
+        OsString::from("BASH_SILENCE_DEPRECATION_WARNING"),
+        OsString::from("1"),
+    ));
+    spec
+}
+
 struct Terminal {
     pty: Pty,
     reader: PtyReader,
@@ -239,24 +258,47 @@ impl Terminal {
             .expect("type");
     }
 
-    async fn read_until(&mut self, marker: &str) {
+    async fn read_until_prompt(&mut self, after: usize) {
         let found = tokio::time::timeout(LONG, async {
             loop {
-                if self.output.contains(marker) {
+                if self.output[after..].contains(INTERACTIVE_PROMPT) {
                     return;
                 }
                 let mut chunk = [0u8; 4096];
                 let n = self.reader.read(&mut chunk).await.expect("read");
-                assert!(n > 0, "end of file before {marker:?}: {:?}", self.output);
+                assert!(
+                    n > 0,
+                    "end of file before {INTERACTIVE_PROMPT:?}: {:?}",
+                    self.output
+                );
                 self.output.push_str(&String::from_utf8_lossy(&chunk[..n]));
             }
         })
         .await;
         if found.is_err() {
             panic!(
-                "no {marker:?} in the terminal's output (captured {:?})",
+                "no {INTERACTIVE_PROMPT:?} in the terminal's output (captured {:?})",
                 self.output
             );
+        }
+    }
+
+    async fn run_interactive(&mut self, line: &str) {
+        let after = self.output.len();
+        self.type_line(line).await;
+        self.read_until_prompt(after).await;
+    }
+
+    async fn wait_until_stopped(&self, pid: u32) {
+        let deadline = Instant::now() + LONG;
+        while !is_stopped(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "pid {pid} did not enter stopped state; output={:?}; ps:\n{}",
+                self.output,
+                describe_pids(&[pid])
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -307,23 +349,25 @@ impl Terminal {
     /// and a job that ignores `SIGHUP`: 6 processes. Returns (stopped,
     /// ignoring).
     async fn start_background_jobs(&mut self) -> (u32, u32) {
-        // Wait for the interactive shell to finish startup and print PS1 before
-        // sending commands, and keep `$!` at end-of-line so interactive bash
-        // 3.2 on macOS never triggers history expansion on `$!;`.
-        self.read_until("$ ").await;
-        self.type_line("sleep 600 &").await;
-        self.type_line("sleep 600 &").await;
-        self.type_line("stopped=$!").await;
-        self.type_line("kill -STOP $stopped").await;
-        self.type_line("echo STOP''PED:$stopped").await;
+        // Wait for the interactive shell's startup prompt before typing, then
+        // synchronize on each prompt so commands never race readline or echo.
+        self.read_until_prompt(0).await;
+        self.run_interactive("sleep 600 &").await;
+        // Stop the job from inside its own child shell rather than racing a
+        // parent `kill -STOP` against `exec` on macOS.
+        self.run_interactive("/bin/sh -c 'kill -s STOP \"$$\"; exec sleep 600' &")
+            .await;
+        self.run_interactive("stopped=$!").await;
+        self.run_interactive("echo STOP''PED:$stopped").await;
         let stopped = self.read_pid_after("STOPPED:").await;
-        wait_until_stopped(stopped).await;
-        self.type_line("sleep 600 | sleep 600 | sleep 600 &").await;
-        self.type_line("trap '' HUP").await;
-        self.type_line("sleep 600 &").await;
-        self.type_line("ignoring=$!").await;
-        self.type_line("trap - HUP").await;
-        self.type_line("echo IGNO''RES:$ignoring").await;
+        self.wait_until_stopped(stopped).await;
+        self.run_interactive("sleep 600 | sleep 600 | sleep 600 &")
+            .await;
+        // Install the HUP trap inside the child job itself and report its pid
+        // only after the trap is active, without relying on interactive bash
+        // inheriting ignored signals.
+        self.run_interactive("/bin/sh -c 'trap \"\" HUP; echo IGNO\"\"RES:$$; exec sleep 600' &")
+            .await;
         let ignoring = self.read_pid_after("IGNORES:").await;
         (stopped, ignoring)
     }
@@ -332,7 +376,7 @@ impl Terminal {
 /// S10: foreground, background and stopped jobs and a pipeline are all killed on close.
 #[tokio::test]
 async fn s10_close_kills_jobs_and_pipeline() {
-    let mut terminal = Terminal::open(spec("/bin/sh", &["-i"]));
+    let mut terminal = Terminal::open(interactive_bash_spec());
     let sid = terminal.sid();
     let (stopped, ignoring) = terminal.start_background_jobs().await;
     // The foreground job, itself a pipeline.
@@ -341,6 +385,7 @@ async fn s10_close_kills_jobs_and_pipeline() {
     // The shell, 6 background and 2 foreground processes.
     let members = wait_for_members(sid, 9).await;
     assert!(members.contains(&sid));
+    assert!(members.contains(&stopped));
     assert!(members.contains(&ignoring));
     assert!(
         is_stopped(stopped),
@@ -373,16 +418,25 @@ async fn s10_close_kills_jobs_and_pipeline() {
 /// S10: after the shell exits on its own, remaining session members are killed; `Verified` only once empty.
 #[tokio::test]
 async fn s10_natural_exit_kills_remaining_jobs() {
-    let mut terminal = Terminal::open(spec("/bin/sh", &["-i"]));
+    let mut terminal = Terminal::open(interactive_bash_spec());
     let sid = terminal.sid();
-    let (_, ignoring) = terminal.start_background_jobs().await;
+    let (stopped, ignoring) = terminal.start_background_jobs().await;
     let members = wait_for_members(sid, 7).await;
+    assert!(members.contains(&stopped));
+    assert!(members.contains(&ignoring));
+    assert!(
+        is_stopped(stopped),
+        "the stopped job {stopped} isn't stopped; ps:\n{}",
+        describe_pids(&[stopped])
+    );
 
-    // The first `exit` may only warn about stopped jobs. Drain output while
-    // waiting so XNU's `ttywait` on macOS cannot block the exiting leader on
-    // unread echo or warning text.
+    // Interactive bash warns once about stopped jobs on the first `exit` and
+    // exits on the second. Drain output while waiting so XNU's `ttywait` on
+    // macOS cannot block the exiting leader on unread echo or warning text.
+    let after_exit = terminal.output.len();
     terminal.type_line("exit").await;
-    terminal.type_line("exit").await;
+    let mut sent_second_exit = false;
+    let first_exit_at = Instant::now();
     let deadline = Instant::now() + LONG;
     let mut chunk = [0u8; 4096];
     while identify(sid).expect("identify shell").is_some() {
@@ -392,6 +446,13 @@ async fn s10_natural_exit_kills_remaining_jobs() {
             terminal.output,
             describe_pids(&members)
         );
+        if !sent_second_exit
+            && (terminal.output[after_exit..].contains(INTERACTIVE_PROMPT)
+                || first_exit_at.elapsed() >= Duration::from_millis(250))
+        {
+            let _ = terminal.writer.write_all(b"exit\n").await;
+            sent_second_exit = true;
+        }
         if let Ok(Ok(n)) =
             tokio::time::timeout(Duration::from_millis(10), terminal.reader.read(&mut chunk)).await
         {

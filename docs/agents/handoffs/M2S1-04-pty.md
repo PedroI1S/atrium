@@ -465,3 +465,20 @@ Narrow test-only fix for the single remaining failure on both Ubuntu Linux and m
   - `cargo clippy --locked --offline -j 4 --target-dir target -p atrium-host --all-targets -- -D warnings`: passed (0 warnings).
   - `cargo test --locked --offline -j 4 --target-dir target -p atrium-host`: **157 passed, 0 failed, 8 ignored** (`src/lib.rs`: 81, `adversarial_supervise`: 9, `lifecycle`: 5, `m2s1_daemon_peer`: 0 passed / 8 ignored, `m2s1_daemon_peer_hostile_macos`: 0, `m2s1_pty`: 25, `m2s1_supervise`: 3, `peer`: 3, `supervise`: 31, doc-tests: 0).
 - **Pending:** Native macOS CI compilation/test verification (cannot run in this Linux environment) and independent Codex Sol re-review. Uncommitted, owned paths only.
+
+## Round 12, 2026-12-15 — macOS CI `#49699490463` interactive stopped-job fixture fix (Gemini 4 Neon)
+
+- **Scope:** Test-fixture-only fix in `crates/atrium-host/tests/m2s1_pty.rs` (plus this handoff); all production code and all other tests untouched. Uncommitted for independent Codex Sol review.
+- **Root cause:** In native CI `#49699490463` (`41d62e41`), Linux passed and macOS compiled and passed every test except `s10_close_kills_jobs_and_pipeline` and `s10_natural_exit_kills_remaining_jobs`, which failed in `start_background_jobs` waiting for the stopped job (`pid did not enter stopped state; ps shows separate group S< sleep after 20s`). Launching `sleep 600 &` and immediately sending parent `kill -STOP $stopped` over unpaced interactive `/bin/sh -i` input raced `exec`/readline on macOS, and the HUP-ignoring job relied on interactive shell `trap '' HUP` inheritance.
+- **Fix (`crates/atrium-host/tests/m2s1_pty.rs`):**
+  - Added `interactive_bash_spec()` running explicit `/bin/bash --noprofile --norc +H -i` with `PS1="ATRIUM_PS1> "` and `BASH_SILENCE_DEPRECATION_WARNING=1` for uniform interactive PTY job control, no startup files, disabled history expansion, and an unambiguous prompt marker.
+  - Synchronized interactive setup commands on each prompt (`read_until_prompt` / `run_interactive`), keeping every typed line under 80 columns and adding captured output to `Terminal::wait_until_stopped` failure diagnostics.
+  - Replaced parent `kill -STOP $stopped` with a child that deterministically stops itself: `/bin/sh -c 'kill -s STOP "$$"; exec sleep 600' &`, keeping `$!` tracking, strict stopped-state assertions (`wait_until_stopped` and `is_stopped`), 9 members (close) / 7 members (natural exit), and `>= 6` distinct process groups.
+  - Replaced parent `trap '' HUP` inheritance with a child that installs its own trap and emits its PID only after the trap is active: `/bin/sh -c 'trap "" HUP; echo IGNO""RES:$$; exec sleep 600' &`.
+  - In `s10_natural_exit_kills_remaining_jobs`, kept strict stopped/ignoring membership checks and sent the second `exit` once the shell returns to `INTERACTIVE_PROMPT` (with a 250 ms fallback) while continuously draining output.
+- **Verification (Linux, offline, locked, worktree `target`, `-j 4`):**
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo clippy --locked --offline -j 4 --target-dir target -p atrium-host --all-targets -- -D warnings`: passed (0 warnings).
+  - `cargo test --locked --offline -j 4 --target-dir target -p atrium-host`: **157 passed, 0 failed, 8 ignored** (`src/lib.rs`: 81, `adversarial_supervise`: 9, `lifecycle`: 5, `m2s1_daemon_peer`: 0 passed / 8 ignored, `m2s1_daemon_peer_hostile_macos`: 0, `m2s1_pty`: 25, `m2s1_supervise`: 3, `peer`: 3, `supervise`: 31, doc-tests: 0).
+  - Repeated targeted run (`s10_close_kills_jobs_and_pipeline` + `s10_natural_exit_kills_remaining_jobs`): **20/20 passed** (40/40 test executions, ~0.34 s each).
+- **Pending:** Native macOS 14.2+ CI verification of `atrium-host` (cannot execute on Linux) and independent Codex Sol review.
