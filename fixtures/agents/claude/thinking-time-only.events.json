@@ -1,0 +1,202 @@
+[
+  {
+    "type": "session_started",
+    "provider": "claude",
+    "native_session_id": "61dec88a-88ab-44c7-a8e9-224409d2a06c",
+    "model": "claude-haiku-5-5",
+    "tools": [
+      "Task",
+      "AskUserQuestion",
+      "Bash",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "DesignSync",
+      "Edit",
+      "EnterPlanMode",
+      "EnterWorktree",
+      "ExitPlanMode",
+      "ExitWorktree",
+      "ListAgents",
+      "Monitor",
+      "NotebookEdit",
+      "PushNotification",
+      "Read",
+      "RemoteTrigger",
+      "ReportFindings",
+      "ScheduleWakeup",
+      "SendMessage",
+      "Skill",
+      "TaskStop",
+      "ToolSearch",
+      "WebSearch",
+      "Write"
+    ],
+    "enforcement": {
+      "level": "full",
+      "reasons": [],
+      "provider": "claude",
+      "cli_version": "2.1.308",
+      "version_tested": true,
+      "coverage": [
+        {
+          "class": "read",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny"
+        },
+        {
+          "class": "edit",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-edit"
+        },
+        {
+          "class": "delete",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-delete"
+        },
+        {
+          "class": "move",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-delete"
+        },
+        {
+          "class": "search",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny"
+        },
+        {
+          "class": "execute",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-exec"
+        },
+        {
+          "class": "fetch",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-fetch"
+        },
+        {
+          "class": "mcp",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-mcp"
+        },
+        {
+          "class": "subagent",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-subagent"
+        },
+        {
+          "class": "provider_specific",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/mcp-allow"
+        }
+      ],
+      "config_sources": []
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Without using any tools, work out how many times the digit 7 is written in the whole numbers from 1 to 200. Think it through, then answer with just the number."
+    }
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_011Ci4ZCNbLuc14WYz5buWr4:0",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 561
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZCNbLuc14WYz5buWr4:1",
+    "kind": "assistant",
+    "text": "**"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZCNbLuc14WYz5buWr4:1",
+    "kind": "assistant",
+    "text": "30**"
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_011Ci4ZCNbLuc14WYz5buWr4:1",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 6,
+      "deltas": 2,
+      "sha256": "d81e800d0d3bed613ab213320deb672260c64037a58583ef2deca0eee72a2799"
+    }
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 2,
+      "output_tokens": 123,
+      "cache_read_tokens": 12951,
+      "cache_write_tokens": 5421,
+      "reasoning_tokens": 118,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 71.0,
+        "resets_at_ms": 1797399600000
+      },
+      {
+        "name": "weekly",
+        "used_percent": 70.0,
+        "resets_at_ms": 1797732000000
+      }
+    ]
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 18497,
+    "window_tokens": 1000000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 2,
+      "output_tokens": 123,
+      "cache_read_tokens": 12951,
+      "cache_write_tokens": 5421,
+      "reasoning_tokens": 118,
+      "cost_usd": 0.00127541
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 2,
+      "output_tokens": 123,
+      "cache_read_tokens": 12951,
+      "cache_write_tokens": 5421,
+      "reasoning_tokens": 118,
+      "cost_usd": 0.00127541
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]

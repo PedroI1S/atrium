@@ -306,17 +306,25 @@ async fn claude_argv(name: &str, version: &str, extra_args: &[&str]) -> String {
     argv
 }
 
-/// M2S1-17 requirement 1, through the adapter: no flag for a CLI that is not listed, and the
-/// caller's own is passed once.
+/// M2S1-17 requirement 1, through the adapter: the flag for the recorded CLI, none for one that
+/// is not listed, and the caller's own is passed once.
 #[tokio::test]
 async fn claude_launch_keeps_the_display_the_caller_chose() {
     let argv = claude_argv("claude-unlisted", "9.9.9", &[]).await;
     assert!(argv.contains("--output-format stream-json"), "{argv}");
     assert!(!argv.contains("--thinking-display"), "{argv}");
-    let own = ["--thinking-display", "omitted"];
-    let argv = claude_argv("claude-chosen", "9.9.9", &own).await;
+    let argv = claude_argv("claude-listed", "2.1.308", &[]).await;
     assert_eq!(argv.matches("--thinking-display").count(), 1, "{argv}");
-    assert!(argv.contains("--thinking-display omitted"), "{argv}");
+    assert!(argv.contains("--thinking-display summarized"), "{argv}");
+    let own = ["--thinking-display", "omitted"];
+    for (name, version) in [
+        ("claude-chosen", "9.9.9"),
+        ("claude-chosen-listed", "2.1.308"),
+    ] {
+        let argv = claude_argv(name, version, &own).await;
+        assert_eq!(argv.matches("--thinking-display").count(), 1, "{argv}");
+        assert!(argv.contains("--thinking-display omitted"), "{argv}");
+    }
 }
 
 // ---- requirements 1 and 3, Claude --------------------------------------------

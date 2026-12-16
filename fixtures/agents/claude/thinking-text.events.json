@@ -1,0 +1,300 @@
+[
+  {
+    "type": "session_started",
+    "provider": "claude",
+    "native_session_id": "685d1483-01bf-432e-bee5-be2f7c176000",
+    "model": "claude-haiku-5-5",
+    "tools": [
+      "Task",
+      "AskUserQuestion",
+      "Bash",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "DesignSync",
+      "Edit",
+      "EnterPlanMode",
+      "EnterWorktree",
+      "ExitPlanMode",
+      "ExitWorktree",
+      "ListAgents",
+      "Monitor",
+      "NotebookEdit",
+      "PushNotification",
+      "Read",
+      "RemoteTrigger",
+      "ReportFindings",
+      "ScheduleWakeup",
+      "SendMessage",
+      "Skill",
+      "TaskStop",
+      "ToolSearch",
+      "WebSearch",
+      "Write"
+    ],
+    "enforcement": {
+      "level": "full",
+      "reasons": [],
+      "provider": "claude",
+      "cli_version": "2.1.308",
+      "version_tested": true,
+      "coverage": [
+        {
+          "class": "read",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny"
+        },
+        {
+          "class": "edit",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-edit"
+        },
+        {
+          "class": "delete",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-delete"
+        },
+        {
+          "class": "move",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-delete"
+        },
+        {
+          "class": "search",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny"
+        },
+        {
+          "class": "execute",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-exec"
+        },
+        {
+          "class": "fetch",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-fetch"
+        },
+        {
+          "class": "mcp",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-mcp"
+        },
+        {
+          "class": "subagent",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/gate-deny-subagent"
+        },
+        {
+          "class": "provider_specific",
+          "coverage": "intercepted",
+          "evidence": "fixtures/agents/claude/mcp-allow"
+        }
+      ],
+      "config_sources": []
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Without using any tools, work out how many times the digit 7 is written in the whole numbers from 1 to 200. Think it through, then answer with just the number."
+    }
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "I'm counting how"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": " many times the digit 7 "
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "appears from"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": " 1 to 200."
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": " Num"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "bers "
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "ending in 7 give"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": " 20 c"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "ases, and the "
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "70s add"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": " 10 "
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "more, with"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": " "
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "200 cont"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "ributing none, for a total of"
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": " 30."
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "text": "\n\n"
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:0",
+    "kind": "reasoning",
+    "body": {
+      "type": "streamed",
+      "chars": 171,
+      "deltas": 17,
+      "sha256": "b26ae723cc33e4e591cf7e42affad5807819a65498bbe09b4ef472b561890291"
+    },
+    "elapsed_ms": 672
+  },
+  {
+    "type": "message_delta",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:1",
+    "kind": "assistant",
+    "text": "30"
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_011Ci4ZC2EjpJMnXWwtra35M:1",
+    "kind": "assistant",
+    "body": {
+      "type": "streamed",
+      "chars": 2,
+      "deltas": 1,
+      "sha256": "624b60c58c9d8bfb6ff1886c2fd605d2adeb6ea4da576068201b6c6958ce93f4"
+    }
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 2,
+      "output_tokens": 99,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 18292,
+      "reasoning_tokens": 96,
+      "cost_usd": null
+    }
+  },
+  {
+    "type": "quota_updated",
+    "windows": [
+      {
+        "name": "5h",
+        "used_percent": 70.0,
+        "resets_at_ms": 1797399600000
+      },
+      {
+        "name": "weekly",
+        "used_percent": 70.0,
+        "resets_at_ms": 1797732000000
+      }
+    ]
+  },
+  {
+    "type": "context_updated",
+    "used_tokens": 18393,
+    "window_tokens": 1000000
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 2,
+      "output_tokens": 99,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 18292,
+      "reasoning_tokens": 96,
+      "cost_usd": 0.0037081
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 2,
+      "output_tokens": 99,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 18292,
+      "reasoning_tokens": 96,
+      "cost_usd": 0.0037081
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]

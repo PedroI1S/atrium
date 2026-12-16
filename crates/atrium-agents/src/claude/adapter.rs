@@ -100,9 +100,10 @@ pub const TESTED_VERSIONS: &[&str] = &["2.1.308"];
 
 /// The CLI versions a recording shows to accept `--thinking-display` (contract
 /// M2 stage 1 §8, M2S1-17). The flag isn't in `--help`, and a CLI that refuses
-/// it doesn't start, so a version is listed only on that evidence: none yet.
-/// Without the flag, thinking is shown with its time only.
-pub const THINKING_DISPLAY_VERSIONS: &[&str] = &[];
+/// it doesn't start, so a version is listed only on that evidence: the live
+/// `thinking-text` fixture. Without the flag, thinking is shown with its time
+/// only.
+pub const THINKING_DISPLAY_VERSIONS: &[&str] = &["2.1.308"];
 
 /// The arguments that ask for summarised thinking text: none unless `version`
 /// is one of `accepted`.
@@ -715,7 +716,7 @@ impl Actor {
     }
 
     /// The launch arguments, given the versions that accept `--thinking-display`
-    /// (a test names its own; the shipped list is empty).
+    /// (a test names its own list).
     fn args_with(&self, accepted: &[&str]) -> Vec<String> {
         let mut a: Vec<String> = [
             "-p",
@@ -2383,7 +2384,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(flags(&a), ["--thinking-display summarized"]);
-        // The shipped list is empty, so the launch itself does not ask.
+        // The launch itself reads the shipped list, which has no such version.
         assert!(!a.args().iter().any(|x| x.starts_with("--thinking-display")));
         // The caller's own choice wins, in either spelling, and appears once.
         a.options.extra_args = vec!["--thinking-display".into(), "omitted".into()];
