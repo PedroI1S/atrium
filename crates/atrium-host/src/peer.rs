@@ -195,8 +195,9 @@ pub fn verify_daemon_peer(
     unimplemented!("M2S1-09")
 }
 
-/// This app's own install, from its executable's canonical path. On macOS that
-/// is what `proc_pidpath` gives for the app's own pid, read once at start (S16).
+/// This app's own install. On Linux, from its executable's canonical path; on
+/// macOS, from the path `proc_pidpath` gives for the app's own pid, read once at
+/// start and kept (not `realpath`'s; S16).
 pub fn own_install() -> std::io::Result<DaemonInstall> {
     unimplemented!("M2S1-09")
 }

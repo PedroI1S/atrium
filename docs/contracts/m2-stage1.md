@@ -80,7 +80,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 | paths named in M2S1-01's accepted report (assigned by the orchestrator before "go"; a contract change there is a CR) | M2S1-16 |
 | `crates/atrium-agents/**` (including the `Normalizer` trait, `fixture.rs` and `tests/m2s1_thinking.rs`); `fixtures/agents/**`: new recordings, and existing `*.events.json` expected outputs (requirement 6); `app/src/chat/{transcript.ts,transcript.test.ts,m2s1_thinking.test.ts}`, `app/src/ui/Transcript.tsx` and its styles. The agent paths assigned to M2S1-16 transfer to it when this task merges | M2S1-17 |
 | S16 on macOS, **transferred from M2S1-09 when it merges:** `MACOS_DAEMON_CHECK`, the macOS arms of `peer.rs`'s new items (including the private `DaemonPin`) and of `crates/atrium-client/src/connection.rs` and `app/src-tauri/src/{bridge,upgrade}.rs`, and the macOS rows of `crates/atrium-host/tests/m2s1_daemon_peer.rs`, `crates/atrium-client/tests/m2s1_client.rs` and `app/src-tauri/tests/m2s1_bridge.rs`; new `crates/atrium-host/tests/m2s1_daemon_peer_hostile_macos.rs` | M2S1-18 |
-| `atriumd`'s three rules for S16's step 7: `crates/atrium-daemon/src/main.rs`; `crates/atrium-daemon/src/server.rs` until it merges, then M2S1-07b's; new `crates/atrium-daemon/tests/m2s1_step7.rs`; in `crates/atrium-host/src/process.rs`, one new function for rule 3 (`unsafe` stays there) and its tests | M2S1-19 |
+| `atriumd`'s three rules for S16's step 7: `crates/atrium-daemon/src/main.rs`; `crates/atrium-daemon/src/server.rs` (**from #44 when it merges**, then M2S1-07b's); in `crates/atrium-daemon/src/lib.rs`, only the bounds on refused connections (`max_refusals`, `refusals`); new `crates/atrium-daemon/tests/m2s1_step7.rs`; in `crates/atrium-host/src/process.rs`, one new function for rule 3 (`unsafe` stays there) and its tests | M2S1-19 |
 | `spikes/m2s1-orchestrator/**`, `docs/spikes/M2S1-01-orchestrator.md` | M2S1-01 |
 
 (*) **`protocol.ts` at freeze** (D-222, contract code review round 1, finding 9): the contract code regenerates `bindings/protocol.ts` from the frozen declarations, so `scripts/check-protocol-ts` passes from the freeze on. M2S1-13a keeps the file afterwards: the comprehensive exports (types no command or message names yet, such as `ConfigFile` and `StreamOpened`) and the serde-shape tests.
@@ -99,7 +99,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 Rules for the types below:
 - **Protocol types** (§3.1–3.4, including `CheckDef` and `RunConfig`) are `Serialize`/`Deserialize`, with `specta::Type` behind `ts`, as in M1.
 - **Persisted records** (§3.6, and `ProcessOwner`, `ProcessIdentity`, `WorktreeOp`, `LeafId` inside them) are `Serialize`/`Deserialize` (stored as JSON columns where they aren't plain columns), without `specta`.
-- **Runtime types** are neither: `CancelToken`, `GitCtx`, `Repo`, `RepoInfo`, `WorktreeEntry`, `PushSpec`, `MergeSpec`, `GitError`, `PtySpec`, `Pty`, `DaemonInstall`, `VerifiedDaemon`, `RunnerConfig`, `RunRequest`, `StartDecision`, `RunError`, `AtriumToml`, `WorktreeConfig`, `Runner` and the traits.
+- **Runtime types** are neither: `CancelToken`, `GitCtx`, `Repo`, `RepoInfo`, `WorktreeEntry`, `PushSpec`, `MergeSpec`, `GitError`, `PtySpec`, `Pty`, `DaemonInstall`, `VerifiedDaemon`, `BeforeHello`, `RunnerConfig`, `RunRequest`, `StartDecision`, `RunError`, `AtriumToml`, `WorktreeConfig`, `Runner` and the traits.
 - Enums with data use `#[serde(tag = "type", rename_all = "snake_case")]`.
 - Ids are transparent strings: a prefix plus 16 lowercase hex digits from a CSPRNG. The prefixes are `ws_`, `rt_`, `wt_`, `run_`, `term_`, `op_`, `blk_` and `pv_`.
 
@@ -852,7 +852,7 @@ On a failure nothing in the frame is acted on or shown. The window uses only its
 3. On macOS, before anything else in `main`, each of the descriptors 0, 1 and 2 that is a socket or is closed becomes `/dev/null`, and every other inherited socket is closed.
 
 **Replacing an older daemon.** The pin authenticates the connection; it does not make a later pid-directed signal safe (on macOS the pid can be reused between a re-check and `kill`). So replacement sends no pid signal:
-- **protocol ≥ 3:** the app opens a fresh connection, verifies it again, and sends `Hello { replace: Some(mode) }`. A daemon of another version answers `Incompatible` and, if the connection is a verified App (M1's `verify_app_peer`), then stops itself as M1's SIGTERM (`WhenIdle`) or SIGINT (`Now`) would. The app waits for the lock to be released.
+- **protocol ≥ 3:** the app opens a fresh connection, verifies it again, and sends `Hello { replace: Some(mode) }`. A daemon of another version answers `Incompatible` and, if the connection is a verified App (M1's `verify_app_peer`), then stops itself as M1's SIGTERM (`WhenIdle`) or SIGINT (`Now`) would. The app reads `Incompatible`, checks it (on macOS with step 7), closes that connection, and only then waits for the lock to be released. A daemon that stops still gives the app its chance to check: it keeps a connection that got `Incompatible` until the app closes it, within M1's `FINISH_PATIENCE`.
 - **protocol 2** (M1 development daemons only; no stable install ever runs one): on Linux the app signals through the connection's pidfd (`VerifiedDaemon::signal`). On macOS it sends nothing: the window names the older daemon (pid, path) and asks the user to quit it.
 
 **On failure:** no command is sent, `Incompatible` is not acted on (nothing is killed), and the window says "Atrium couldn't verify its daemon (<path>)". This doesn't protect against a same-user process that rewrites files inside the root (`m1.md` §4); it stops a stray process on the socket from driving the UI and its previews.
@@ -886,7 +886,7 @@ Everything that depends on the rule reads the constants, so no other task has to
   - it sends nothing before `Hello`, also when it is full: a client that only connects reads no byte; once it sends `Hello`, it gets the refusal;
   - after `Incompatible` the client reads the end of the stream while the connection still exists (on macOS `LOCAL_PEERTOKEN` still answers); `atriumd` lets go when the client closes, and after its limit when the client doesn't;
   - macOS: started with a socket as descriptor 2 and another as descriptor 20, and with descriptors 0 and 1 closed, it has `/dev/null` as 0, 1 and 2, and 20 is closed, before it does anything else;
-- the rows that need a really reused pid on macOS are ignored tests in `m2s1_daemon_peer_hostile_macos.rs`, started by hand: the reuse took 95 to 183 s in the spike;
+- the rows that need a really reused pid on macOS are ignored tests in `m2s1_daemon_peer_hostile_macos.rs`, started by hand: the reuse took 95 to 183 s in the spike. They are the one exception to §8's rule on un-ignored stubs. The two pid-reuse stubs in `m2s1_daemon_peer.rs` run in CI, with an exit or an `exec` in place of the reuse;
 - a fabricated handshake whose `daemon_pid` differs from the peer is dropped, with no signal;
 - a peer that exits between accept and inspection (pid reused) is refused;
 - a lock file naming another process doesn't help;
@@ -1033,11 +1033,11 @@ Settled in the text (proposals):
 | M2S1-16 | Follow-ups from M2S1-01 (empty with a note if none) | per its paths | cross-provider | 01, 17 |
 | M2S1-17 | Thinking in the transcript (CR-27) | Sonnet 5.5 | Codex + screenshots | freeze |
 | M2S1-18 | Daemon identity on macOS (S16) | on Pedro's machine; model per PLAN §8.2 | cross-provider | 09, 19, S16's macOS demonstration |
-| M2S1-19 | `atriumd`'s rules for S16's step 7 | on Pedro's machine; model per PLAN §8.2 | cross-provider | #43; the open fix to `verify_app_peer` in `server.rs` |
+| M2S1-19 | `atriumd`'s rules for S16's step 7 | on Pedro's machine; model per PLAN §8.2 | cross-provider | #44 (`verify_app_peer`, also in `server.rs`) |
 
 That makes **21 tasks**.
 - **First wave after the freeze:** 02, 03, 04, 05, 08 and 13a. M2S1-01 starts once the contract is approved.
-- **Then:** 06, 07a, 07b, 09 and 17; then 10 → 11 → 12; then 13b, 14 and 15. M2S1-18 runs on a Mac any time after 09, 19 and the demonstration, and before the stage gate. M2S1-19 goes before 07b, because both change `server.rs`.
+- **Then:** 06, 07a, 07b, 09 and 17; then 10 → 11 → 12; then 13b, 14 and 15. M2S1-18 runs on a Mac any time after 09, 19 and the demonstration, and before the stage gate. `server.rs` changes hands in this order: #44, M2S1-19, 07b.
 
 **M2S1-01** must:
 1. report "go" or "no-go" with recorded evidence on:
@@ -1144,7 +1144,7 @@ The views:
 
 **M2S1-13a** must: keep `protocol.ts` generated and checked, and add serde shapes for every new type, including `StartThread` without `location`.
 
-**M2S1-13b** must: write hostile versions of every §4 Test, including the rows of S1's table against hostile paths, S11 in `app/src/terminal/m2s1_adversarial.test.ts` and S17 in `app/scripts/test_m2s1_adversarial_install.py`. S16's macOS rows are not part of it: M2S1-18 writes their hostile versions, so this task doesn't wait for it.
+**M2S1-13b** must: write hostile versions of every §4 Test, including the rows of S1's table against hostile paths, S11 in `app/src/terminal/m2s1_adversarial.test.ts` and S17 in `app/scripts/test_m2s1_adversarial_install.py`. S16's macOS rows are not part of it: M2S1-18 writes their hostile versions, and M2S1-19 that of its own macOS row, so this task doesn't wait for them.
 
 **M2S1-14** must: commit a command for every §5 performance row, extend the M1 harnesses with the workspace load, and record the Linux numbers in `docs/spikes/M2S1-perf.md`.
 
@@ -1166,11 +1166,15 @@ The views:
 
 **M2S1-18** must:
 1. implement S16's macOS steps 1–7 and set `MACOS_DAEMON_CHECK`, removing the interim rule's branches and tests;
-2. pass the Test's macOS rows on a Mac, and write their hostile versions.
+2. pass its macOS rows of the Test on a Mac, and write their hostile versions (not M2S1-19's row).
 
 **M2S1-19** must:
-1. implement the three rules under "What `atriumd` does for step 7", and their Test rows. Rules 1 and 2 hold on every system, rule 3 on macOS only;
-2. keep waiting connections bounded: one that waits for its `Hello` to be refused, or for the client to close after `Incompatible`, keeps its place until it ends, and never delays the daemon's stop beyond what M1 allows;
+1. implement the three rules under "What `atriumd` does for step 7", and their Test rows, with the hostile version of the macOS row in `m2s1_step7.rs`. Rules 1 and 2 hold on every system, rule 3 on macOS only;
+2. keep waiting connections bounded:
+   - a connection that has a place (`MAX_CONNECTIONS`) keeps it until it ends, the wait after `Incompatible` included;
+   - without a place, a connection counts against the refusal bound (`max_refusals`). It waits at most `HELLO_TIMEOUT` for `Hello`, and is closed with no byte sent when none comes. Past the bound it is closed at once, with no byte sent;
+   - connections that aren't the app's can't use up the bound under which the verified app waits for a place (gate review N11), with a test: the refusal bound is full of silent connections, and the app still gets the next free place;
+   - when the daemon stops, a connection that still waits for `Hello` ends at once, and one that got `Incompatible` keeps its wait within `FINISH_PATIENCE`;
 3. run rule 3 before any thread exists and before any file is opened.
 
 M2S1-18 doesn't wait for 10 or 15: the stage gate checks that the Security page and `install-stable` followed the constant.
@@ -1180,7 +1184,7 @@ M2S1-18 doesn't wait for 10 or 15: the stage gate checks that the Security page 
    - Astra approves this contract;
    - rodrigo approves;
    - S1, S2 and S16 are decided (rodrigo, D-245; Pedro, D-P002);
-   - **S16's macOS mechanism is demonstrated on macOS (Pedro) before M2S1-18 starts:** a spike runs steps 1–6 against a sibling daemon, a replaced binary and a pid-reuse case. Done: `docs/spikes/S16-macos-identity.md`. The six steps work as written but left a gap, so S16 gained step 7. If a step isn't available as written, S16 is amended (with Astra's review) before M2S1-18 starts;
+   - **S16's macOS mechanism is demonstrated on macOS (Pedro) before M2S1-18 starts:** a spike runs steps 1–6 against a sibling daemon, a replaced binary and a pid-reuse case. Done: `docs/spikes/S16-macos-identity.md`. Five of the six steps work as written. Step 1 needed a clarification, and S16 gained step 7 and `atriumd`'s three rules (#43, with Astra's review before M2S1-18 starts);
    - Astra reviews the generated contract code (`lib.rs` files, the schema, the protocol, `peer.rs`/`supervise.rs` declarations, the §3.7 fixtures) before the freeze is declared.
 2. **Each task:** the D-120 task gate.
 3. **Stage gate:**
