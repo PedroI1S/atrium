@@ -1,0 +1,23 @@
+# S16 spike: does the contract's macOS daemon check work as written?
+#
+# Its own workspace (the empty `[workspace]` below), so it is never part of
+# `cargo test --workspace` at the repo root. Run every case with
+#   spikes/s16-macos-identity/run.sh
+#
+# Binaries:
+# - `cases`: the checker's runner. It starts the peers, pauses the check
+#   between steps and changes the peer there.
+# - `peer`: stands in for `atriumd` (and, under other names, for the programs
+#   that take its place).
+[package]
+name = "s16-macos-identity-spike"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "UNLICENSED"
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
