@@ -403,6 +403,16 @@
     ]
   },
   {
+    "type": "message_completed",
+    "message_id": "rs_08378cd4bddf19d8016b102fb822bc87d2936a96d811b779c5",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 11
+  },
+  {
     "type": "message_delta",
     "message_id": "msg_08378cd4bddf19d8016b102fb822ac87d28d53883b5f5bde2b",
     "kind": "assistant",

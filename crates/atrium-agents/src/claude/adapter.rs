@@ -98,6 +98,22 @@ const STDERR_LINE_BYTES: usize = MAX_DIAGNOSTIC_LINE_BYTES;
 /// session can be Full on).
 pub const TESTED_VERSIONS: &[&str] = &["2.1.308"];
 
+/// The CLI versions a recording shows to accept `--thinking-display` (contract
+/// M2 stage 1 §8, M2S1-17). The flag isn't in `--help`, and a CLI that refuses
+/// it doesn't start, so a version is listed only on that evidence: none yet.
+/// Without the flag, thinking is shown with its time only.
+pub const THINKING_DISPLAY_VERSIONS: &[&str] = &[];
+
+/// The arguments that ask for summarised thinking text: none unless `version`
+/// is one of `accepted`.
+pub fn thinking_display_args(version: Option<&str>, accepted: &[&str]) -> Vec<String> {
+    if version.is_some_and(|v| accepted.contains(&v)) {
+        vec!["--thinking-display".to_owned(), "summarized".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Knobs that are not part of the shared [`SessionConfig`].
 #[derive(Clone)]
 pub struct ClaudeOptions {
@@ -728,6 +744,18 @@ impl Actor {
         if let Some(r) = &self.config.resume {
             a.extend(["--resume".into(), r.clone()]);
         }
+        // Unless the caller chose a display itself.
+        let chosen = self
+            .options
+            .extra_args
+            .iter()
+            .any(|x| x.starts_with("--thinking-display"));
+        if !chosen {
+            a.extend(thinking_display_args(
+                self.inputs.version.as_deref(),
+                THINKING_DISPLAY_VERSIONS,
+            ));
+        }
         a.extend(self.options.extra_args.iter().cloned());
         a
     }
@@ -924,13 +952,15 @@ impl Actor {
     // ---- inputs and events -------------------------------------------------
 
     fn feed(&mut self, input: AdapterInput) {
+        // One observation time, for the recording and the normalizer alike.
+        let ms = self.started.elapsed().as_millis() as u64;
         if let Some(tap) = &self.options.tap {
             let _ = tap.send(FixtureLine {
-                ms: self.started.elapsed().as_millis() as u64,
+                ms,
                 input: input.clone(),
             });
         }
-        let events = self.norm.on_input(&input);
+        let events = self.norm.on_input_at(&input, Some(ms));
         for event in events {
             self.push_event(event);
         }

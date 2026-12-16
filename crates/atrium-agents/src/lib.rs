@@ -81,6 +81,7 @@ use tokio::sync::mpsc;
 pub mod claude; // M1-07
 pub mod codex; // M1-08
 pub mod fixture;
+mod timing; // M2S1-17
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -440,9 +441,18 @@ pub enum AdapterInput {
 
 /// Pure mapping from adapter inputs to normalized events. Holds whatever
 /// state the mapping needs (open tool calls, message buffers, pending
-/// requests, turn counter), but does no I/O.
+/// requests, turn counter), but does no I/O and never reads a clock.
 pub trait Normalizer {
     /// Returns zero or more events, in order. [`AdapterInput::Exit`] returns
     /// the closing events and `SessionEnded`.
-    fn on_input(&mut self, input: &AdapterInput) -> Vec<AgentEvent>;
+    ///
+    /// `at_ms` is when the adapter read the record, on a monotonic clock of
+    /// this incarnation (contract M2 stage 1 §3.4); it gives a reasoning
+    /// block its `elapsed_ms`. `None` means the time is unknown.
+    fn on_input_at(&mut self, input: &AdapterInput, at_ms: Option<u64>) -> Vec<AgentEvent>;
+
+    /// [`Normalizer::on_input_at`] for an input with no observation time.
+    fn on_input(&mut self, input: &AdapterInput) -> Vec<AgentEvent> {
+        self.on_input_at(input, None)
+    }
 }

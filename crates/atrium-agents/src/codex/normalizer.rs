@@ -22,6 +22,7 @@ use crate::{
 use super::adapter::TESTED_VERSIONS;
 use super::settings::sha256_hex;
 use super::tools;
+use crate::timing::OpenBlocks;
 
 /// Deadline emitted by the adapter when a provider line exceeds the cap.
 pub const DEADLINE_RECORD_TOO_LARGE: &str = "record_too_large";
@@ -259,6 +260,10 @@ pub struct CodexNormalizer {
     items: HashMap<String, Value>,
     open_msgs: Vec<OpenMsg>,
     done_msgs: HashSet<String>,
+    /// Reasoning blocks being timed, by item id.
+    reasoning: OpenBlocks,
+    /// The observation time of the input being handled, if known.
+    now: Option<u64>,
 
     calls: Vec<OpenCall>,
     seen_calls: HashSet<String>,
@@ -625,8 +630,15 @@ impl CodexNormalizer {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                self.name_reasoning(&id, out);
                 if !delta.is_empty() {
                     self.stream_delta(&id, MessageKind::Reasoning, delta, out);
+                }
+            }
+            // A new part of a summary has no event; it does name its block.
+            "item/reasoning/summaryPartAdded" => {
+                if let Some(id) = str_of(params, "itemId") {
+                    self.name_reasoning(&id, out);
                 }
             }
             "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
@@ -678,7 +690,6 @@ impl CodexNormalizer {
             | "mcpServer/oauthLogin/completed"
             | "turn/moderationMetadata"
             | "turn/diff/updated"
-            | "item/reasoning/summaryPartAdded"
             | "item/commandExecution/terminalInteraction"
             | "deprecationNotice"
             | "configWarning"
@@ -956,7 +967,8 @@ impl CodexNormalizer {
         }
 
         match item_type {
-            "userMessage" | "reasoning" => {}
+            "userMessage" => {}
+            "reasoning" => self.name_reasoning(&id, out),
             "agentMessage" => {
                 if !id.is_empty() && !self.done_msgs.contains(&id) {
                     self.establish(out);
@@ -1026,36 +1038,37 @@ impl CodexNormalizer {
                 if let Some(pos) = self.open_msgs.iter().position(|m| m.id == id) {
                     let msg = self.open_msgs.remove(pos);
                     if msg.deltas > 0 {
-                        out.push(streamed_completion(msg));
+                        out.push(streamed_completion(msg, None));
                         return;
                     }
                 }
                 let text = str_of(item, "text").unwrap_or_default();
-                out.extend(whole_message(id, MessageKind::Assistant, text));
+                out.extend(whole_message(id, MessageKind::Assistant, text, None));
             }
             "reasoning" => {
                 if id.is_empty() || !self.done_msgs.insert(id.clone()) {
                     return;
                 }
-                if let Some(pos) = self.open_msgs.iter().position(|m| m.id == id) {
-                    let msg = self.open_msgs.remove(pos);
+                let elapsed_ms = self.reasoning.take(&id, self.now);
+                let streamed = self
+                    .open_msgs
+                    .iter()
+                    .position(|m| m.id == id)
+                    .map(|pos| self.open_msgs.remove(pos));
+                if let Some(msg) = streamed
+                    && msg.deltas > 0
+                {
                     self.establish(out);
                     self.ensure_turn(out);
-                    if msg.deltas > 0 {
-                        out.push(streamed_completion(msg));
-                    } else {
-                        let text = reasoning_text(item);
-                        if !text.is_empty() {
-                            out.extend(whole_message(id, MessageKind::Reasoning, text));
-                        }
-                    }
+                    out.push(streamed_completion(msg, elapsed_ms));
                     return;
                 }
                 let text = reasoning_text(item);
-                if !text.is_empty() {
+                // Neither text nor time: nothing to show.
+                if !text.is_empty() || elapsed_ms.is_some() {
                     self.establish(out);
                     self.ensure_turn(out);
-                    out.extend(whole_message(id, MessageKind::Reasoning, text));
+                    out.extend(whole_message(id, MessageKind::Reasoning, text, elapsed_ms));
                 }
             }
             _ => {
@@ -1125,6 +1138,19 @@ impl CodexNormalizer {
                 });
             }
         }
+    }
+
+    /// A record named a reasoning block: its time starts, unless the time of
+    /// this record is unknown.
+    fn name_reasoning(&mut self, id: &str, out: &mut Vec<AgentEvent>) {
+        let Some(at) = self.now else { return };
+        if id.is_empty() || self.done_msgs.contains(id) {
+            return;
+        }
+        // Its completion belongs to a turn, even when no text ever comes.
+        self.establish(out);
+        self.ensure_turn(out);
+        self.reasoning.start(id, at);
     }
 
     fn stream_delta(
@@ -1487,6 +1513,7 @@ impl CodexNormalizer {
                 format!("user:{}", self.turn),
                 MessageKind::User,
                 text,
+                None,
             ));
         }
     }
@@ -1662,7 +1689,18 @@ impl CodexNormalizer {
     fn close_messages(&mut self, out: &mut Vec<AgentEvent>) {
         for m in std::mem::take(&mut self.open_msgs) {
             self.done_msgs.insert(m.id.clone());
-            out.push(streamed_completion(m));
+            let elapsed_ms = self.reasoning.take(&m.id, self.now);
+            out.push(streamed_completion(m, elapsed_ms));
+        }
+        // Reasoning blocks that never had text.
+        for (id, elapsed_ms) in self.reasoning.drain(self.now) {
+            self.done_msgs.insert(id.clone());
+            out.extend(whole_message(
+                id,
+                MessageKind::Reasoning,
+                String::new(),
+                Some(elapsed_ms),
+            ));
         }
     }
 
@@ -1811,7 +1849,8 @@ impl CodexNormalizer {
 }
 
 impl Normalizer for CodexNormalizer {
-    fn on_input(&mut self, input: &AdapterInput) -> Vec<AgentEvent> {
+    fn on_input_at(&mut self, input: &AdapterInput, at_ms: Option<u64>) -> Vec<AgentEvent> {
+        self.now = at_ms;
         let mut out = Vec::new();
         match input {
             AdapterInput::Stdin { line } => self.stdin(line, &mut out),
@@ -1861,13 +1900,18 @@ impl Normalizer for CodexNormalizer {
 
 // ---- helpers ----
 
-fn whole_message(id: String, kind: MessageKind, text: String) -> Vec<AgentEvent> {
+fn whole_message(
+    id: String,
+    kind: MessageKind,
+    text: String,
+    elapsed_ms: Option<u64>,
+) -> Vec<AgentEvent> {
     if text.len() <= MAX_INLINE_MESSAGE_BYTES {
         return vec![AgentEvent::MessageCompleted {
             message_id: id,
             kind,
             body: MessageBody::Inline { text },
-            elapsed_ms: None,
+            elapsed_ms,
         }];
     }
     let mut events = Vec::new();
@@ -1889,12 +1933,12 @@ fn whole_message(id: String, kind: MessageKind, text: String) -> Vec<AgentEvent>
         message_id: id,
         kind,
         body,
-        elapsed_ms: None,
+        elapsed_ms,
     });
     events
 }
 
-fn streamed_completion(msg: OpenMsg) -> AgentEvent {
+fn streamed_completion(msg: OpenMsg, elapsed_ms: Option<u64>) -> AgentEvent {
     let body = MessageBody::Streamed {
         chars: msg.text.chars().count() as u64,
         deltas: msg.deltas,
@@ -1904,7 +1948,7 @@ fn streamed_completion(msg: OpenMsg) -> AgentEvent {
         message_id: msg.id,
         kind: msg.kind,
         body,
-        elapsed_ms: None,
+        elapsed_ms,
     }
 }
 
@@ -2171,7 +2215,8 @@ fn subagent_scoped(method: &str, params: &Value) -> bool {
         | "error"
         | "item/agentMessage/delta"
         | "item/reasoning/summaryTextDelta"
-        | "item/reasoning/textDelta" => true,
+        | "item/reasoning/textDelta"
+        | "item/reasoning/summaryPartAdded" => true,
         "item/started" | "item/completed" => matches!(
             params.pointer("/item/type").and_then(Value::as_str),
             Some("agentMessage" | "reasoning" | "userMessage")

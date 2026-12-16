@@ -13,7 +13,7 @@ import { timed } from "../chat/perf";
 import { type LinkActions, renderBlocks } from "../chat/render";
 import { cardState } from "../chat/requests";
 import { type ThreadModel, localOf } from "../chat/threads";
-import type { MessageItem, NoteItem, RequestItem, Row, ToolItem } from "../chat/transcript";
+import { hasText, type MessageItem, type NoteItem, type RequestItem, type Row, type ToolItem } from "../chat/transcript";
 import { askOf, subjectOf } from "../chat/requests";
 import { now, showToast } from "../state";
 import { openLink, revealPath } from "../platform";
@@ -29,6 +29,8 @@ const OVERSCAN = 6;
 /** Tool output shown in a row (the rest stays in the model; the adapter caps it at 1 MiB). */
 const OUTPUT_SHOWN_CHARS = 32 * 1024;
 const KIB = 1024;
+const MS_PER_S = 1000;
+const MS_PER_TENTH = 100;
 
 export const linkActions: LinkActions = {
   open: (url) => { openLink(url).catch((e) => showToast(String(e))); },
@@ -61,6 +63,44 @@ function BlockRow(props: { item: MessageItem; block: BlockText; tick: () => numb
     timed("renderBlock", () => el.replaceChildren(renderBlocks(document, parseMarkdown(b.text), linkActions)));
   });
   return <div ref={el} class="md" classList={{ cont: props.block.cont, reasoning: props.item.role === "reasoning", streaming: !props.block.closed }} />;
+}
+
+/** `1.2 s`, cut to a tenth as the Markdown export writes it. */
+const thinkingTime = (ms: number) => `${Math.floor(ms / MS_PER_S)}.${Math.floor((ms % MS_PER_S) / MS_PER_TENTH)} s`;
+
+/** A thought: its time, and its text behind a button that starts closed (M2S1-17). */
+export function ThinkingRow(props: { item: MessageItem; tick: () => number }) {
+  const [open, setOpen] = createSignal(false);
+  const ver = createMemo(() => (props.tick(), props.item.v));
+  const m = () => (ver(), props.item);
+  const expands = () => hasText(m());
+  // The splitter changes its array in place: a copy per version shows the list new blocks.
+  const blocks = createMemo(() => (ver(), props.item.splitter.blocks.slice()));
+  const head = () => (
+    <>
+      <Brain class="i sm" aria-hidden="true" />
+      <span class="v">Thinking</span>
+      <span class="res" data-tone="plain">
+        <Show when={m().open}><Dot tone="running" /></Show>
+        <Show when={m().elapsedMs !== null}><span class="think-time">{thinkingTime(m().elapsedMs!)}</span></Show>
+      </span>
+    </>
+  );
+  return (
+    <div class="tool">
+      <Show when={expands()} fallback={<div class="step still">{head()}</div>}>
+        <button type="button" class="step" aria-expanded={open()} onClick={() => setOpen(!open())}>
+          {head()}
+          <Show when={open()} fallback={<ChevronRight class="i xs muted" aria-hidden="true" />}><ChevronDown class="i xs muted" aria-hidden="true" /></Show>
+        </button>
+      </Show>
+      <Show when={open() && expands()}>
+        <div class="tool-out think-body">
+          <For each={blocks()}>{(block) => <BlockRow item={props.item} block={block} tick={ver} />}</For>
+        </div>
+      </Show>
+    </div>
+  );
 }
 
 function UserRow(props: { item: MessageItem; tick: () => number }) {
@@ -200,6 +240,7 @@ function RowView(props: { threadId: string; row: Row; tick: () => number }) {
     <Switch>
       <Match when={props.row.type === "block" && props.row}>{(r) => <BlockRow item={r().item} block={r().block} tick={props.tick} />}</Match>
       <Match when={props.row.type === "user" && props.row}>{(r) => <UserRow item={r().item} tick={props.tick} />}</Match>
+      <Match when={props.row.type === "thinking" && props.row.item} keyed>{(item) => <ThinkingRow item={item as MessageItem} tick={props.tick} />}</Match>
       {/* Keyed: a row element reused for another call starts closed. */}
       <Match when={props.row.type === "tool" && props.row.item} keyed>{(item) => <ToolRow item={item as ToolItem} tick={props.tick} />}</Match>
       <Match when={props.row.type === "request" && props.row}>{(r) => <RequestRow threadId={props.threadId} item={r().item} tick={props.tick} />}</Match>

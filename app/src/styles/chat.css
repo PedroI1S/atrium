@@ -4,7 +4,7 @@
 
 /* ---- the transcript ------------------------------------------------------------------------ */
 .thread-view { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
-.thread-row[data-row="tool"], .thread-row[data-row="note"], .thread-row[data-row="request"] { padding-bottom: var(--u15); }
+.thread-row[data-row="tool"], .thread-row[data-row="note"], .thread-row[data-row="request"], .thread-row[data-row="thinking"] { padding-bottom: var(--u15); }
 .you-row { display: flex; justify-content: flex-end; }
 .you { white-space: pre-wrap; overflow-wrap: anywhere; }
 .history-note { max-width: var(--chat-measure); margin: 0 auto var(--u4); color: var(--text-muted); font-size: var(--text-small); text-align: center; }
@@ -47,6 +47,9 @@
 .tool-out p { margin: 0; }
 .tool-pre { margin: 0; padding: var(--u2) var(--u3); border-radius: var(--btn-radius-sm); background: var(--code-bg); font-family: var(--font-code); font-size: var(--text-mono-sm); line-height: var(--line-term); white-space: pre-wrap; overflow-wrap: anywhere; max-height: var(--tool-out-max-height); overflow: auto; -webkit-user-select: text; user-select: text; }
 .tool-err { color: var(--state-failed); font-size: var(--text-small); }
+/* A thought (M2S1-17): the same step as a tool call; with no text there is nothing to open. */
+.step.still:hover { background: none; }
+.think-body { max-height: var(--tool-out-max-height); overflow: auto; }
 
 /* ---- notes: session, turn end, errors, limits, the plan ---------------------------------------- */
 .note-row { display: flex; align-items: center; gap: var(--u15); flex-wrap: wrap; font-size: var(--text-label); color: var(--text-muted); padding: 0 var(--u25); min-width: 0; }
