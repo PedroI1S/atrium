@@ -2,13 +2,13 @@
 //!
 //! Each case states what the contract asks for and what this spike expects
 //! macOS to do. They differ in one place, the socket's token: those rows are
-//! marked GAP. The exit code is non-zero when an observed result isn't the
+//! marked GAP. "Step 7" is what the report proposes to close them. The exit code is non-zero when an observed result isn't the
 //! expected one, a gap that closed included.
 
 mod lab;
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
@@ -17,11 +17,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lab::{Control, Lab, Peer, Result, TempDir, make_dir};
-use s16_macos_identity_spike::checker::{Check, Step};
-use s16_macos_identity_spike::mac::{self, AuditToken};
+use s16_macos_identity_spike::checker::{Check, Not, Seventh, Step};
+use s16_macos_identity_spike::mac::{self, AuditToken, Waiting};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const HELLO: &[u8] = b"Hello";
 const REPLY: &str = "Welcome";
+const REFUSAL: &str = "Incompatible";
 /// For cases the contract says nothing about.
 const NOT_STATED: &str = "not stated";
 const LAUNCHES: usize = 200;
@@ -54,6 +56,11 @@ fn run(report: &mut Report, reuse: bool) -> Result<()> {
     peer_gone(lab, report)?;
     token_timing(lab, report)?;
     lent_socket(lab, report)?;
+    standard_streams(lab, report)?;
+    other_descriptors(lab, report)?;
+    before_main(lab, report)?;
+    handshake(lab, report)?;
+    own_path(lab, report)?;
     code_paths(lab, report)?;
     regions(lab, report)?;
     uniqid(lab, report)?;
@@ -78,9 +85,10 @@ fn siblings(lab: &mut Lab, report: &mut Report) -> Result<()> {
     report.case("1a development layout", "accepted", "accepted", &check);
 
     // The proposed step 7 must not refuse an honest daemon.
+    let before = check.before_hello();
     peer.ask(&format!("write {REPLY}"))?;
-    let seventh = check.reply_is_from_pinned(REPLY.len());
-    report.seventh("1a, then its reply", "accepted", seventh);
+    let seventh = before.and_then(|_| check.reply_is_from_pinned(REPLY.len()));
+    report.seventh("1a, then its reply", "accepted", "accepted", seventh);
 
     let start = Instant::now();
     for _ in 0..100 {
@@ -98,17 +106,22 @@ fn siblings(lab: &mut Lab, report: &mut Report) -> Result<()> {
     let waiting = peer.connect()?;
     let mut check = Check::new(&waiting, program);
     check.finish();
-    let quiet = check.nothing_waiting();
+    let before = check.before_hello();
     peer.ask("accept")?;
     peer.ask(&format!("write {REPLY}"))?;
-    let seventh = quiet.and_then(|_| check.reply_is_from_pinned(REPLY.len()));
+    let seventh = before.and_then(|_| check.reply_is_from_pinned(REPLY.len()));
     report.case(
         "1b before the daemon accepts",
         "accepted",
         "accepted",
         &check,
     );
-    report.seventh("1b, then it accepts and replies", "accepted", seventh);
+    report.seventh(
+        "1b, then it accepts and replies",
+        "accepted",
+        "accepted",
+        seventh,
+    );
 
     for (name, sealed) in [
         ("1c stable layout", false),
@@ -515,7 +528,7 @@ fn token_timing(lab: &mut Lab, report: &mut Report) -> Result<()> {
         "the parent",
         held,
     );
-    std::io::Write::write_all(&mut stream, b"Hello")?;
+    stream.write_all(HELLO)?;
     second.ask("read 5")?;
     let read = names(&stream, &peer, &second)?;
     report.fact("the child read: the token names", "the child", read);
@@ -546,7 +559,7 @@ fn token_timing(lab: &mut Lab, report: &mut Report) -> Result<()> {
     report.fact(
         &format!(
             "the peer replied and closed (reply waiting: {}): the token is",
-            lab::readable(&stream)
+            mac::waiting(stream.as_fd())? == Waiting::Bytes
         ),
         "ENOTCONN",
         closed,
@@ -576,7 +589,7 @@ fn lent_socket(lab: &mut Lab, report: &mut Report) -> Result<()> {
     );
     child.ask(&format!("write {REPLY}"))?;
     let seventh = check.reply_is_from_pinned(REPLY.len());
-    report.seventh("7a, then the child's reply", "refused", seventh);
+    report.seventh("7a, then the child's reply", "refused", "refused", seventh);
     child.exit()?;
 
     // Reading the token after the reply isn't enough alone: this reply was
@@ -598,7 +611,12 @@ fn lent_socket(lab: &mut Lab, report: &mut Report) -> Result<()> {
         &check,
     );
     let quiet = check.nothing_waiting();
-    report.seventh("7b, nothing may wait before Hello", "refused", quiet);
+    report.seventh(
+        "7b, nothing may wait before Hello",
+        "refused",
+        "refused",
+        quiet,
+    );
     let late = check.reply_is_from_pinned(REPLY.len());
     report.fact(
         "7b, the token after the reply alone would refuse it",
@@ -606,6 +624,348 @@ fn lent_socket(lab: &mut Lab, report: &mut Report) -> Result<()> {
         late.is_err(),
     );
     child.exit()?;
+    Ok(())
+}
+
+/// What a stranger leaves behind: the pinned process is a real `atriumd` that
+/// inherited the connection, and the child holds it too.
+struct Inherited {
+    program: PathBuf,
+    peer: Peer,
+    child: Control,
+}
+
+/// A stranger accepts, forks a child, then becomes the real `atriumd` with the
+/// connection as descriptor `fd`. `mode` is how the stand-in starts.
+fn inherited(lab: &mut Lab, fd: i32, mode: &str) -> Result<(Inherited, UnixStream)> {
+    let program = dev_install(lab)?;
+    let stranger = program.with_file_name("stranger");
+    lab.install(&stranger)?;
+    let mut peer = lab.start(&stranger)?;
+    let stream = peer.connect_accepted()?;
+    let child = peer.fork(lab)?;
+    peer.exec(lab, &format!("exec-as {fd} {mode}"), &program)?;
+    let one = Inherited {
+        program,
+        peer,
+        child,
+    };
+    Ok((one, stream))
+}
+
+impl Inherited {
+    /// The app says `Hello`, and the child forges the reply.
+    fn forge(&mut self, mut stream: &UnixStream) -> Result<()> {
+        stream.write_all(HELLO)?;
+        self.child.ask(&format!("read {}", HELLO.len()))?;
+        self.child.ask(&format!("write {REPLY}"))?;
+        Ok(())
+    }
+}
+
+/// The token names the last user, not the last sender, so a write that the
+/// pinned process makes without knowing it names it again.
+fn standard_streams(lab: &mut Lab, report: &mut Report) -> Result<()> {
+    report.section("7. The connection is atriumd's standard error");
+    let (mut one, stream) = inherited(lab, 2, "idle")?;
+    let mut check = Check::new(&stream, one.program.clone());
+    check.finish();
+    report.case(
+        "7c a stranger became the real atriumd, with the connection as its standard error",
+        "refused",
+        "accepted",
+        &check,
+    );
+    report.seventh(
+        "7c, nothing may wait before Hello",
+        "accepted",
+        "accepted",
+        check.nothing_waiting(),
+    );
+    let streams = check.not_a_standard_stream();
+    one.forge(&stream)?;
+    let logged = one.peer.ask("say 2 log")?;
+    let token = check.reply_is_from_pinned(REPLY.len());
+    report.seventh(
+        "7c, the child's reply, then one log line of atriumd: the token alone",
+        "refused",
+        "accepted",
+        token,
+    );
+    report.seventh("7c, the standard streams", "refused", "refused", streams);
+    let left = rest(&stream)?;
+    report.fact(
+        "7c, the log line's bytes written, and bytes after the reply",
+        "3 and 3",
+        format!("{logged} and {left}"),
+    );
+
+    // With the socket full, the log line leaves no trace.
+    let (mut one, stream) = inherited(lab, 2, "idle")?;
+    let mut check = Check::new(&stream, one.program.clone());
+    six_accept(&mut check)?;
+    let before = check.before_hello();
+    one.forge(&stream)?;
+    let filled: usize = one.child.ask("fill")?.parse()?;
+    let logged = one.peer.ask("say 2 log")?;
+    let token = check.reply_is_from_pinned(REPLY.len());
+    report.seventh(
+        "7d the same with the socket full: the token alone",
+        "refused",
+        "accepted",
+        token,
+    );
+    report.seventh("7d, the standard streams", "refused", "refused", before);
+    let left = rest(&stream)?;
+    println!("  (filled {filled}, the log line: {logged}, left {left})");
+    report.fact(
+        "7d, the log line fails with EAGAIN and adds no byte",
+        "true",
+        logged == format!("errno {}", libc::EAGAIN) && left == filled,
+    );
+
+    let (mut one, stream) = inherited(lab, 2, "hardened")?;
+    let mut check = Check::new(&stream, one.program.clone());
+    check.finish();
+    let before = check.before_hello();
+    one.forge(&stream)?;
+    one.peer.ask("say 2 log")?;
+    let token = check.reply_is_from_pinned(REPLY.len());
+    report.case(
+        "7e the same, but atriumd gives up inherited sockets in `main`",
+        "refused",
+        "accepted",
+        &check,
+    );
+    report.seventh(
+        "7e, the whole step",
+        "refused",
+        "refused",
+        before.and(token),
+    );
+    Ok(())
+}
+
+/// Runs the six steps where only step 7's answer is a row of the table. The row
+/// would mean nothing if they had refused already.
+fn six_accept(check: &mut Check) -> Result<()> {
+    match check.finish().verdict() {
+        verdict if verdict == "accepted" => Ok(()),
+        verdict => Err(format!("the six steps: {verdict}").into()),
+    }
+}
+
+/// How many bytes are left to read.
+fn rest(mut stream: &UnixStream) -> Result<usize> {
+    stream.set_nonblocking(true)?;
+    let mut bytes = Vec::new();
+    match stream.read_to_end(&mut bytes) {
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e.into()),
+        _ => Ok(bytes.len()),
+    }
+}
+
+/// An inherited connection that isn't a standard stream is only used if
+/// `atriumd` is led to it by name.
+fn other_descriptors(lab: &mut Lab, report: &mut Report) -> Result<()> {
+    report.section("7. The connection is another descriptor of atriumd");
+    for (name, mode, expected) in [
+        (
+            "7f it is descriptor 20, and atriumd writes to a file named /dev/fd/20",
+            "idle",
+            "accepted",
+        ),
+        (
+            "7g the same, but atriumd gives up inherited sockets in `main`",
+            "hardened",
+            "refused",
+        ),
+    ] {
+        let (mut one, stream) = inherited(lab, 20, mode)?;
+        let mut check = Check::new(&stream, one.program.clone());
+        six_accept(&mut check)?;
+        let before = check.before_hello();
+        one.forge(&stream)?;
+        let wrote = one.peer.ask("say-to /dev/fd/20 log");
+        println!("  (the write: {wrote:?})");
+        let seventh = before.and_then(|_| check.reply_is_from_pinned(REPLY.len()));
+        report.seventh(
+            &format!("{name}: the whole step"),
+            "refused",
+            expected,
+            seventh,
+        );
+    }
+    Ok(())
+}
+
+/// Can a program be made to write on standard error before its `main`?
+fn before_main(lab: &mut Lab, report: &mut Report) -> Result<()> {
+    report.section("Output before `main`, by environment variable");
+    for (signed, dyld) in [("linker-signed", "true"), ("hardened runtime", "false")] {
+        let program = dev_install(lab)?;
+        if signed == "hardened runtime" {
+            sign(&program, &["--options", "runtime"])?;
+        }
+        for (variable, expected) in [
+            ("UNRELATED", "false"),
+            ("DYLD_PRINT_LIBRARIES", dyld),
+            ("OBJC_HELP", "true"),
+        ] {
+            let output = Command::new(&program)
+                .arg("quiet")
+                .env(variable, "1")
+                .stdin(Stdio::null())
+                .output()?;
+            report.fact(
+                &format!("{signed}, {variable}=1: it writes on standard error before `main`"),
+                expected,
+                !output.stderr.is_empty(),
+            );
+        }
+    }
+    Ok(())
+}
+
+// --- 9. How the handshake ends -----------------------------------------------------
+
+fn handshake(lab: &mut Lab, report: &mut Report) -> Result<()> {
+    report.section("9. A peer that closes or refuses");
+    let program = dev_install(lab)?;
+
+    let mut peer = lab.start(&program)?;
+    let stream = peer.connect_accepted()?;
+    let mut check = Check::new(&stream, program.clone());
+    six_accept(&mut check)?;
+    peer.ask("close")?;
+    report.seventh(
+        "9a an honest daemon closes before Hello",
+        "disconnected",
+        "disconnected",
+        check.before_hello(),
+    );
+
+    let stream = peer.connect_accepted()?;
+    let mut check = Check::new(&stream, program.clone());
+    six_accept(&mut check)?;
+    peer.ask(&format!("write {REFUSAL}"))?;
+    peer.ask("close")?;
+    report.seventh(
+        "9b an honest daemon refuses before it read Hello, and closes",
+        NOT_STATED,
+        "refused",
+        check.before_hello(),
+    );
+
+    // (case, what the daemon does after the refusal, wanted, expected)
+    for (name, then, wanted, expected) in [
+        (
+            "9c an honest daemon reads Hello, refuses, and closes only its sending half",
+            "half-close",
+            "accepted",
+            "accepted",
+        ),
+        (
+            "9d the same, but it closes at once",
+            "close",
+            NOT_STATED,
+            "refused",
+        ),
+    ] {
+        let stream = peer.connect_accepted()?;
+        let mut check = Check::new(&stream, program.clone());
+        six_accept(&mut check)?;
+        let before = check.before_hello();
+        (&stream).write_all(HELLO)?;
+        peer.ask(&format!("read {}", HELLO.len()))?;
+        peer.ask(&format!("write {REFUSAL}"))?;
+        peer.ask(then)?;
+        let seventh = before.and_then(|_| check.reply_is_from_pinned(REFUSAL.len()));
+        report.seventh(name, wanted, expected, seventh);
+    }
+
+    // 7a with a forged refusal. The child's close hides who sent it.
+    let stranger = program.with_file_name("stranger");
+    lab.install(&stranger)?;
+    let mut peer = lab.start(&stranger)?;
+    let stream = peer.connect_accepted()?;
+    let mut child = peer.fork(lab)?;
+    peer.exec(lab, "exec", &program)?;
+    let mut check = Check::new(&stream, program);
+    six_accept(&mut check)?;
+    let before = check.before_hello();
+    (&stream).write_all(HELLO)?;
+    child.ask(&format!("read {}", HELLO.len()))?;
+    child.ask(&format!("write {REFUSAL}"))?;
+    child.ask("close")?;
+    report.fact(
+        "9e a stranger's child forged a refusal and closed: the token is ENOTCONN, as in 9d",
+        "true",
+        AuditToken::of_peer(stream.as_fd())
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN)),
+    );
+    let seventh = before.and_then(|_| check.reply_is_from_pinned(REFUSAL.len()));
+    report.seventh("9e, the whole step", "refused", "refused", seventh);
+    child.exit()?;
+    Ok(())
+}
+
+// --- How a program finds its own path ------------------------------------------------
+
+fn own_path(lab: &mut Lab, report: &mut Report) -> Result<()> {
+    report.section("A program's own path");
+    let data = |path: &Path| -> Result<PathBuf> {
+        Ok(Path::new("/System/Volumes/Data").join(path.strip_prefix("/")?))
+    };
+    let program = dev_install(lab)?;
+    for (name, start_as) in [
+        ("started as given", program.clone()),
+        (
+            "started through the data volume's own path",
+            data(&program)?,
+        ),
+    ] {
+        let mut peer = lab.start(&start_as)?;
+        for (call, command) in [
+            ("proc_pidpath(getpid())", "own-path"),
+            ("F_GETPATH on current_exe()", "own-file"),
+        ] {
+            report.fact(
+                &format!("{name}: {call} gives the kernel's path"),
+                "true",
+                peer.ask(command)? == program.display().to_string(),
+            );
+        }
+    }
+
+    // What each call says once the file at that path changed.
+    for (name, replaced, by_process, by_file) in [
+        ("replaced by rename", true, "the path", "the path"),
+        ("deleted", false, "error", "error"),
+    ] {
+        let program = dev_install(lab)?;
+        let mut peer = lab.start(&program)?;
+        if replaced {
+            let new = program.with_extension("new");
+            lab.install(&new)?;
+            std::fs::rename(&new, &program)?;
+        } else {
+            std::fs::remove_file(&program)?;
+        }
+        for (call, command, expected) in [
+            ("proc_pidpath(getpid())", "own-path", by_process),
+            ("F_GETPATH on current_exe()", "own-file", by_file),
+        ] {
+            let answer = peer.ask(command);
+            println!("  ({})", report.hide(&format!("{answer:?}")));
+            let observed = match answer {
+                Ok(path) if path == program.display().to_string() => "the path".into(),
+                Ok(path) => path,
+                Err(_) => "error".into(),
+            };
+            report.fact(&format!("{name} while it runs: {call}"), expected, observed);
+        }
+    }
     Ok(())
 }
 
@@ -823,11 +1183,18 @@ fn reused_pid(lab: &mut Lab, report: &mut Report) -> Result<()> {
         orphan: Option<Control>,
     }
     let mut paused = Vec::new();
-    for orphan in [false, false, false, true, true] {
+    // 6e starts as another program, so a stranger's child holds its socket.
+    for (orphan, stranger) in [
+        (false, false),
+        (false, false),
+        (false, false),
+        (true, false),
+        (true, true),
+    ] {
         let program = dev_install(lab)?;
         let other = program.with_file_name("bystander");
         lab.install(&other)?;
-        let mut peer = lab.start(&program)?;
+        let mut peer = lab.start(if stranger { &other } else { &program })?;
         let stream = peer.connect_accepted()?;
         let orphan = if orphan { Some(peer.fork(lab)?) } else { None };
         paused.push(Paused {
@@ -916,7 +1283,7 @@ fn reused_pid(lab: &mut Lab, report: &mut Report) -> Result<()> {
     let mut check_e = Check::new(&e.stream, e.program.clone());
     real(
         4,
-        "6e the same, reused by a real atriumd",
+        "6e a stranger is gone, its pid reused by a real atriumd, its child holds the socket",
         "refused",
         "accepted",
         &mut check_e,
@@ -925,7 +1292,7 @@ fn reused_pid(lab: &mut Lab, report: &mut Report) -> Result<()> {
         let child = e.orphan.as_mut().ok_or("an orphan")?;
         child.ask(&format!("write {REPLY}"))?;
         let seventh = check_e.reply_is_from_pinned(REPLY.len());
-        report.seventh("6e, then the child's reply", "refused", seventh);
+        report.seventh("6e, then the child's reply", "refused", "refused", seventh);
     }
     for orphan in [d.orphan.take(), e.orphan.take()].into_iter().flatten() {
         orphan.exit()?;
@@ -1028,20 +1395,16 @@ impl Report {
         self.row(name, contract, expected, &check.verdict(), why);
     }
 
-    /// The proposed step 7.
-    fn seventh(&mut self, name: &str, contract: &str, result: std::result::Result<String, String>) {
+    /// The proposed step 7, or the part of it that `name` says.
+    fn seventh(&mut self, name: &str, wanted: &str, expected: &str, result: Seventh) {
         let (observed, why) = match result {
             Ok(text) => ("accepted", text),
-            Err(text) => ("refused", text),
+            Err(Not::Verified(text)) => ("refused", text),
+            Err(Not::Connected(text)) => ("disconnected", text),
         };
-        println!("- proposed step 7: {name}");
-        self.row(
-            &format!("proposed step 7: {name}"),
-            contract,
-            contract,
-            observed,
-            why,
-        );
+        let name = format!("step 7: {name}");
+        println!("- {name}");
+        self.row(&name, wanted, expected, observed, why);
     }
 
     fn row(&mut self, name: &str, contract: &str, expected: &str, observed: &str, why: String) {
@@ -1085,7 +1448,7 @@ impl Report {
         }
         let gaps = self.rows.iter().filter(|row| row[4] == "GAP").count();
         println!(
-            "\n{} cases and {} facts, {gaps} gaps in the contract's steps, {} unexpected",
+            "\n{} cases and {} facts, {gaps} gaps, {} unexpected",
             self.rows.len(),
             self.facts.len(),
             self.failures

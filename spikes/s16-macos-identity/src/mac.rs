@@ -79,11 +79,37 @@ struct RegionWithPath {
     vip_path: [u8; 1024],
 }
 
+/// The start of `struct socket_fdinfo` of the SDK's `<sys/proc_info.h>`, up to
+/// the Unix socket's `unsi_conn_so`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SocketFdInfo {
+    file: [u32; 6],
+    stat: VinfoStat,
+    /// The kernel's name for this socket, the same for every copy of it.
+    soi_so: u64,
+    soi_pcb: u64,
+    /// `soi_type` to the second `sockbuf_info`: the check ignores them.
+    middle: [u32; 20],
+    soi_kind: i32,
+    rfu_1: u32,
+    /// The name of the socket this one is connected to.
+    unsi_conn_so: u64,
+    rest: [u8; 520],
+}
+
+const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+const SOCKINFO_UN: i32 = 3;
+const PROX_FDTYPE_SOCKET: u32 = 2;
 const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
 // The sizes a C program built against the SDK prints.
 const _: () = assert!(size_of::<RegionInfo>() == 96);
 const _: () = assert!(size_of::<VinfoStat>() == 136);
 const _: () = assert!(size_of::<RegionWithPath>() == 1272);
+const _: () = assert!(size_of::<SocketFdInfo>() == 792);
+const _: () = assert!(std::mem::offset_of!(SocketFdInfo, soi_so) == 160);
+const _: () = assert!(std::mem::offset_of!(SocketFdInfo, soi_kind) == 256);
+const _: () = assert!(std::mem::offset_of!(SocketFdInfo, unsi_conn_so) == 264);
 
 type CfTypeRef = *const libc::c_void;
 
@@ -209,6 +235,7 @@ impl AuditToken {
 pub fn unique_info(pid: i32) -> io::Result<UniqueInfo> {
     // Larger than the struct, so a kernel with a bigger one says so.
     let mut buffer = [0u64; 32];
+    clear_errno();
     // SAFETY: the kernel writes at most the length it is given.
     let got = unsafe {
         libc::proc_pidinfo(
@@ -219,10 +246,8 @@ pub fn unique_info(pid: i32) -> io::Result<UniqueInfo> {
             size_of_val(&buffer) as libc::c_int,
         )
     };
-    if got <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if got as usize != size_of::<UniqueInfo>() {
+    let got = written(got)?;
+    if got != size_of::<UniqueInfo>() {
         return Err(io::Error::other(format!(
             "PROC_PIDUNIQIDENTIFIERINFO returned {got} bytes, not {}",
             size_of::<UniqueInfo>()
@@ -304,13 +329,29 @@ fn guest(token: &AuditToken) -> Result<Cf, String> {
 pub fn token_path(token: &AuditToken) -> io::Result<PathBuf> {
     let mut token = *token;
     let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    clear_errno();
     // SAFETY: the token is a local copy, and the size is the buffer's.
     let got = unsafe {
         proc_pidpath_audittoken(&mut token, buffer.as_mut_ptr().cast(), buffer.len() as u32)
     };
-    if got <= 0 {
-        return Err(io::Error::last_os_error());
-    }
+    written(got)?;
+    Ok(path_from(&buffer))
+}
+
+/// `proc_pidpath` on this process: the path of the program that runs, not of
+/// whatever its path holds now.
+pub fn own_path() -> io::Result<PathBuf> {
+    let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    clear_errno();
+    // SAFETY: the size is the buffer's.
+    let got = unsafe {
+        libc::proc_pidpath(
+            std::process::id() as i32,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+        )
+    };
+    written(got)?;
     Ok(path_from(&buffer))
 }
 
@@ -378,6 +419,7 @@ pub fn executable_regions(pid: i32, limit: usize) -> io::Result<Vec<Region>> {
 fn region_at(pid: i32, address: u64) -> io::Result<Option<RegionWithPath>> {
     // SAFETY: the struct is plain integers, for which zero is valid.
     let mut raw: RegionWithPath = unsafe { std::mem::zeroed() };
+    clear_errno();
     // SAFETY: the kernel writes at most the length it is given.
     let got = unsafe {
         libc::proc_pidinfo(
@@ -388,18 +430,137 @@ fn region_at(pid: i32, address: u64) -> io::Result<Option<RegionWithPath>> {
             size_of::<RegionWithPath>() as libc::c_int,
         )
     };
-    if got <= 0 {
-        let error = io::Error::last_os_error();
+    match written(got) {
+        Ok(got) if got == size_of::<RegionWithPath>() => Ok(Some(raw)),
+        Ok(got) => Err(io::Error::other(format!("a region of {got} bytes"))),
         // The kernel's answer when nothing is mapped at or above `address`.
-        return match error.raw_os_error() {
-            Some(libc::EINVAL) => Ok(None),
-            _ => Err(error),
-        };
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
+        Err(error) => Err(error),
     }
-    if got as usize != size_of::<RegionWithPath>() {
-        return Err(io::Error::other(format!("a region of {got} bytes")));
+}
+
+/// Whether a process has nothing mapped in the `size` bytes at `address`.
+pub fn is_unmapped(pid: i32, address: u64, size: u64) -> io::Result<bool> {
+    Ok(region_at(pid, address)?.is_none_or(|next| next.region.pri_address >= address + size))
+}
+
+/// The length a libproc call wrote. These calls say a failure with 0 as well
+/// as with -1, and 0 without an `errno` must not read an older call's.
+fn written(got: libc::c_int) -> io::Result<usize> {
+    let error = io::Error::last_os_error();
+    match usize::try_from(got) {
+        Ok(0) => Err(match error.raw_os_error() {
+            None | Some(0) => io::Error::other("a libproc call wrote nothing"),
+            Some(_) => error,
+        }),
+        Ok(got) => Ok(got),
+        Err(_) => Err(error),
     }
-    Ok(Some(raw))
+}
+
+/// One descriptor of a process, when it is a socket: the kernel's name for
+/// the socket, and for the Unix socket it is connected to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketName {
+    pub own: u64,
+    pub connected_to: u64,
+}
+
+/// `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`. `None`: the descriptor isn't open,
+/// or isn't a Unix socket.
+pub fn unix_socket(pid: i32, fd: i32) -> io::Result<Option<SocketName>> {
+    // SAFETY: the struct is plain integers, for which zero is valid.
+    let mut raw: SocketFdInfo = unsafe { std::mem::zeroed() };
+    clear_errno();
+    // SAFETY: the kernel writes at most the length it is given.
+    let got = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDSOCKETINFO,
+            (&raw mut raw).cast(),
+            size_of::<SocketFdInfo>() as libc::c_int,
+        )
+    };
+    match written(got) {
+        Ok(got) if got != size_of::<SocketFdInfo>() => {
+            Err(io::Error::other(format!("a socket of {got} bytes")))
+        }
+        Ok(_) if raw.soi_kind != SOCKINFO_UN => Ok(None),
+        Ok(_) => Ok(Some(SocketName {
+            own: raw.soi_so,
+            connected_to: raw.unsi_conn_so,
+        })),
+        // Not open, or open on something that isn't a socket.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// This process's open sockets, by descriptor.
+pub fn own_sockets() -> io::Result<Vec<i32>> {
+    // `struct proc_fdinfo`: the descriptor and its type.
+    let mut list = vec![[0u32; 2]; 4096];
+    clear_errno();
+    // SAFETY: the kernel writes at most the length it is given.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            std::process::id() as i32,
+            libc::PROC_PIDLISTFDS,
+            0,
+            list.as_mut_ptr().cast(),
+            size_of_val(&list[..]) as libc::c_int,
+        )
+    };
+    let count = written(got)? / size_of::<[u32; 2]>();
+    if count == list.len() {
+        return Err(io::Error::other("too many descriptors"));
+    }
+    Ok(list[..count]
+        .iter()
+        .filter(|[_, kind]| *kind == PROX_FDTYPE_SOCKET)
+        .map(|[fd, _]| *fd as i32)
+        .collect())
+}
+
+/// What the next read on a socket would meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waiting {
+    Nothing,
+    Bytes,
+    /// The other end closed, with nothing left to read.
+    Closed,
+}
+
+/// Looks without taking anything out. `poll` can't tell the last two apart.
+pub fn waiting(socket: BorrowedFd<'_>) -> io::Result<Waiting> {
+    let mut byte = 0u8;
+    // SAFETY: the descriptor is live, and one byte may be written to `byte`.
+    let got = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    match got {
+        0 => Ok(Waiting::Closed),
+        1.. => Ok(Waiting::Bytes),
+        _ => match io::Error::last_os_error() {
+            error if error.kind() == io::ErrorKind::WouldBlock => Ok(Waiting::Nothing),
+            // macOS says this when the other end is gone.
+            error if error.kind() == io::ErrorKind::ConnectionReset => Ok(Waiting::Closed),
+            error => Err(error),
+        },
+    }
+}
+
+fn clear_errno() {
+    // SAFETY: the address of this thread's own `errno`.
+    unsafe { *libc::__error() = 0 }
 }
 
 fn path_from(buffer: &[u8]) -> PathBuf {

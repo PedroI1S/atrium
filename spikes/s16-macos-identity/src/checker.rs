@@ -6,13 +6,13 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-use crate::mac::{self, AuditToken, UniqueInfo};
+use crate::mac::{self, AuditToken, UniqueInfo, Waiting};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Step {
@@ -221,39 +221,76 @@ impl<'a> Check<'a> {
         self.token.ok_or_else(|| "no token".into())
     }
 
-    /// The proposed step 7, first half, before `Hello`: the peer sent nothing
-    /// yet. A daemon speaks only when spoken to, and bytes already here could
-    /// come from a process that was there before the pinned one.
-    pub fn nothing_waiting(&self) -> Result<String, String> {
-        let mut poll = libc::pollfd {
-            fd: self.stream.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one live `pollfd`.
-        match unsafe { libc::poll(&mut poll, 1, 0) } {
-            0 => Ok("nothing waits".into()),
-            1 => Err("the peer sent something before Hello".into()),
-            _ => Err(format!("poll: {}", io::Error::last_os_error())),
+    /// Both parts of the proposed step 7 that come before `Hello`.
+    pub fn before_hello(&self) -> Seventh {
+        self.nothing_waiting()?;
+        self.not_a_standard_stream()
+    }
+
+    /// The proposed step 7, before `Hello`: the peer sent nothing yet. A
+    /// daemon speaks only when spoken to, and bytes already here could come
+    /// from a process that was there before the pinned one.
+    pub fn nothing_waiting(&self) -> Seventh {
+        match mac::waiting(self.stream.as_fd()) {
+            Ok(Waiting::Nothing) => Ok("nothing waits".into()),
+            Ok(Waiting::Bytes) => refuse("the peer sent something before Hello"),
+            Ok(Waiting::Closed) => Err(Not::Connected("the peer closed before Hello".into())),
+            Err(e) => refuse(format!("recv: {e}")),
         }
     }
 
-    /// The proposed step 7, second half: read the daemon's first
-    /// frame, then the socket's token again. Sending names the sender in the
-    /// token, so a reply from another process shows.
-    pub fn reply_is_from_pinned(&self, reply_len: usize) -> Result<String, String> {
+    /// The proposed step 7, before `Hello`: the pinned process doesn't have
+    /// the connection as its standard input, output or error, where an
+    /// inherited one would be used without the daemon's intent.
+    pub fn not_a_standard_stream(&self) -> Seventh {
+        let pid = self.pinned().map_err(Not::Verified)?.pid();
+        let name = |pid, fd| {
+            mac::unix_socket(pid, fd).map_err(|e| Not::Verified(format!("descriptor {fd}: {e}")))
+        };
+        let ours = name(std::process::id() as i32, self.stream.as_raw_fd())?
+            .ok_or_else(|| Not::Verified("our own end has no name".into()))?;
+        if ours.connected_to == 0 {
+            return Err(Not::Connected("the peer closed before Hello".into()));
+        }
+        for fd in 0..=2 {
+            if name(pid, fd)?.is_some_and(|theirs| theirs.own == ours.connected_to) {
+                return refuse(format!("the connection is the peer's descriptor {fd}"));
+            }
+        }
+        Ok("not a standard stream of the peer".into())
+    }
+
+    /// The proposed step 7, after the daemon's first frame: the socket's
+    /// token again. Using the socket names the user in the token, so a reply
+    /// from another process shows, unless the pinned one used it since.
+    pub fn reply_is_from_pinned(&self, reply_len: usize) -> Seventh {
         let mut reply = vec![0; reply_len];
         let mut stream = self.stream;
         stream
             .read_exact(&mut reply)
-            .map_err(|e: io::Error| format!("reading the reply: {e}"))?;
+            .map_err(|e| Not::Connected(format!("reading the reply: {e}")))?;
         let now = AuditToken::of_peer(self.stream.as_fd())
-            .map_err(|e| format!("LOCAL_PEERTOKEN after the reply: {e}"))?;
-        if now != self.pinned()? {
-            return Err(format!("the reply came from pid {}", now.pid()));
+            .map_err(|e| Not::Verified(format!("LOCAL_PEERTOKEN after the reply: {e}")))?;
+        if now != self.pinned().map_err(Not::Verified)? {
+            return refuse(format!("the socket's last user is pid {}", now.pid()));
         }
         Ok("the token is unchanged after the reply".into())
     }
+}
+
+/// Why the proposed step 7 doesn't go on.
+#[derive(Debug)]
+pub enum Not {
+    /// The peer may not be the pinned daemon.
+    Verified(String),
+    /// The peer went away, which says nothing about who it was.
+    Connected(String),
+}
+
+pub type Seventh = Result<String, Not>;
+
+fn refuse(why: impl Into<String>) -> Seventh {
+    Err(Not::Verified(why.into()))
 }
 
 pub fn euid() -> u32 {

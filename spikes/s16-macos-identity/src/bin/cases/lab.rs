@@ -5,7 +5,6 @@
 
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -339,7 +338,8 @@ impl Peer {
         lab.expect()
     }
 
-    /// Replaces the peer's program, keeping its pid.
+    /// Replaces the peer's program, keeping its pid. `command` is the peer's
+    /// command without its last word, the program.
     pub fn exec(&mut self, lab: &Lab, command: &str, program: &Path) -> Result<()> {
         self.control()?
             .tell(&format!("{command} {}", program.display()))?;
@@ -395,17 +395,6 @@ pub fn make_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     Ok(())
-}
-
-/// Whether bytes wait to be read on the app's end.
-pub fn readable(stream: &UnixStream) -> bool {
-    let mut poll = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one live `pollfd`.
-    unsafe { libc::poll(&mut poll, 1, 0) == 1 }
 }
 
 fn cstring(path: &Path) -> Result<CString> {
