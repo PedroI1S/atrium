@@ -8,7 +8,7 @@ Reviewed `91f345d1` relative to `248ab703`, including the brief, current handoff
 
 All source paths below are relative to `crates/atrium-git/`.
 
-1. **Major — a foreign replacement commit can be returned as ours.**  
+1. **Major — a foreign replacement commit can be returned as ours.**
    **Location:** `src/commit.rs:448–451`.
 
    When the commit named by Git is absent from HEAD’s current history, the code assumes a hook amended it and returns any replacement child of `expected_head`.
@@ -17,7 +17,7 @@ All source paths below are relative to `crates/atrium-git/`.
 
    **Required correction:** do not infer an amendment solely from a shared parent. Require evidence connecting the replacement to this operation; otherwise return `Unknown`. Add this regression while retaining the legitimate amending-hook test. This violates S5’s attribution promise.
 
-2. **Major — the fatal-filter retry limit silently discards readable files.**  
+2. **Major — the fatal-filter retry limit silently discards readable files.**
    **Location:** `src/snapshot.rs:359–375`.
 
    After 16 individual failures, `break` abandons every pending path in that attribute group, including files the filter can process successfully.
@@ -26,7 +26,7 @@ All source paths below are relative to `crates/atrium-git/`.
 
    **Required correction:** preserve readable files when bounding retries. If the comparison cannot be completed within its budget, return an explicit incomplete/error outcome instead of a successful empty diff. Test mixed successes and failures within the **same** filter group. This breaks §8 requirement 3.
 
-3. **Minor — output draining ignores the deadline after leader exit.**  
+3. **Minor — output draining ignores the deadline after leader exit.**
    **Location:** `src/runner.rs:354–360`.
 
    Once supervision finishes, draining waits for a separate five-second timeout without selecting the command deadline or cancellation token.
@@ -35,7 +35,7 @@ All source paths below are relative to `crates/atrium-git/`.
 
    **Required correction:** honor the remaining deadline and cancellation during output draining, while preserving authoritative write outcomes already established. Add a completed-leader/open-pipe regression. This violates S14 and §8 requirement 6.
 
-4. **Minor — the partial-clone test depends on functionality absent from Git 2.39.0.**  
+4. **Minor — the partial-clone test depends on functionality absent from Git 2.39.0.**
    **Location:** `tests/round3.rs:430–439`.
 
    The test assumes `GIT_NO_LAZY_FETCH=1` prevents `cat-file -e` from fetching. Git 2.39.0 lacks that guard; its object lookup can fetch the missing blob. See upstream [Git 2.39.0 promisor code](https://raw.githubusercontent.com/git/git/v2.39.0/promisor-remote.c) and [object lookup implementation](https://raw.githubusercontent.com/git/git/v2.39.0/object-file.c).
@@ -44,7 +44,7 @@ All source paths below are relative to `crates/atrium-git/`.
 
    **Required correction:** inspect local object availability using a method supported by the minimum version, without initiating a fetch.
 
-5. **Minor — three filesystem tests remain incompatible with macOS/APFS.**  
+5. **Minor — three filesystem tests remain incompatible with macOS/APFS.**
    **Locations:** `tests/m2s1_git.rs:267`, `tests/edge_cases.rs:484`, `tests/round2.rs:469`.
 
    These tests unconditionally create a filename, worktree directory, or branch ref containing invalid UTF-8, then require creation to succeed. APFS accepts only valid UTF-8 filenames. [Apple’s APFS documentation](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html)
@@ -53,7 +53,7 @@ All source paths below are relative to `crates/atrium-git/`.
 
    **Required correction:** retain byte-level decoding coverage everywhere, but make filesystem cases conditional on filesystem capability and retain valid-name coverage on macOS.
 
-6. **Nit — the ancestor-safety skip makes `a_hooks_path` fail.**  
+6. **Nit — the ancestor-safety skip makes `a_hooks_path` fail.**
    **Locations:** `tests/table.rs:659`, `tests/table.rs:795`.
 
    `configured` returns early when worktree ancestors are unsafe, but `a_hooks_path` subsequently requires the `post-merge` marker from the skipped work.
