@@ -30,6 +30,12 @@ All 8 findings are correct and fixed.
 
 Also: `< 0.1 s` under 100 ms, on screen only; `elapsed_ms` and the Markdown export are unchanged. Test: "a time under a tenth of a second…".
 
+## Rework round 2 (`docs/agents/reviews/M2S1-17-thinking-round2.md`)
+Both findings are correct and fixed.
+
+1. **Codex completed one id twice:** an agent message that reuses the id of a timed thought now ends that thought, and `close_messages` skips an id that is already done. Two new cases in `only_reasoning_completions_carry_a_time`; the test failed without the fix.
+2. **Fixture privacy:** the check also reads the `.md`, refuses any e-mail address and refuses home paths written as folder names (`-Users-…`, `-home-…`). It no longer needs both `HOME` and `USER`. New cases in `a_fixture_with_private_data_is_refused`.
+
 ## Changes outside what the requirements name
 - The `Normalizer` trait now requires `on_input_at(input, at_ms)`; `on_input` passes no time.
 - Codex's public `InputTap` now also gets the adapter's observation time: `Fn(&AdapterInput, u64)`. The recorder and the tests that tap were updated.
@@ -50,7 +56,7 @@ cargo run -p atrium-agents --example codex-record -- thinking-text
 cargo run -p atrium-agents --example codex-record -- thinking-time-only
 ```
 
-- The recorder scrubs the home folder, user name and scratch path, not your e-mail: check for it by eye. To scrub one again offline: `cargo run -p atrium-agents --example codex-record -- --resanitize thinking-text`.
+- The recorder scrubs the home folder, user name and scratch path, not your e-mail: `live_fixtures` refuses a recording that has one. To scrub one again offline: `cargo run -p atrium-agents --example codex-record -- --resanitize thinking-text`.
 - If your Codex config sets `model_reasoning_summary`, `thinking-text` records with that value instead of `auto`.
 - Then delete the synthetic ones.
 

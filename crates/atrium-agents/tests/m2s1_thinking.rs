@@ -817,7 +817,18 @@ fn only_reasoning_completions_carry_a_time() {
             json!({"turnId":"t1","itemId":"r1","delta":"hi"}),
         )
     };
+    let agent_message = || {
+        notify(
+            "item/completed",
+            json!({"turnId":"t1","item":{"type":"agentMessage","id":"r1","text":"hi"}}),
+        )
+    };
     let codex = [
+        ("an agent message item", vec![agent_message()]),
+        (
+            "streamed text ended by an agent message item",
+            vec![agent_delta(), agent_message()],
+        ),
         ("streamed text cut off", vec![agent_delta()]),
         (
             "streamed text ended by a reasoning item",
@@ -943,26 +954,52 @@ fn recording(dir: &Path, name: &str) -> PathBuf {
     }
 }
 
+/// An e-mail address: `name@host.tld`. A package version (`x@1.2`) or a plugin
+/// reference (`x@host`) is none.
+fn has_email(text: &str) -> bool {
+    let name = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
+    let host = |c: char| c.is_ascii_alphanumeric() || ".-".contains(c);
+    text.match_indices('@').any(|(at, _)| {
+        let after = &text[at + 1..];
+        let end = after.find(|c| !host(c)).unwrap_or(after.len());
+        // A sentence may end right after the address.
+        let domain = after[..end].trim_end_matches(['.', '-']);
+        text[..at].ends_with(name)
+            && domain.rsplit_once('.').is_some_and(|(host, tld)| {
+                !host.is_empty() && tld.len() > 1 && tld.chars().all(|c| c.is_ascii_alphabetic())
+            })
+    })
+}
+
 /// The privacy checks of M1's fixtures (`claude_golden` and `codex_golden`,
-/// `fixtures_are_sanitized`) on a recording and its expected events.
+/// `fixtures_are_sanitized`) on a recording, its expected events and its note,
+/// and two more: any e-mail address, and a home path as Claude Code writes it
+/// in a folder name (`-Users-name-project`).
 fn check_scrubbed(path: &Path) {
-    for file in [path.to_path_buf(), path.with_extension("events.json")] {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let (home, user) = (var("HOME"), var("USER"));
+    let sanitizer = fixture::Sanitizer::new(&home, &user, &[]);
+    for file in [
+        path.to_path_buf(),
+        path.with_extension("events.json"),
+        path.with_extension("md"),
+    ] {
         let text = fs::read_to_string(&file).unwrap();
         let shown = file.display();
         for bad in [
             "/Users/",
             "/home/",
             "/private/tmp/",
+            "-Users-",
+            "-home-",
             "@icloud.com",
             "ATRIUM-7Q2X-CANARY",
             "America/",
         ] {
             assert!(!text.contains(bad), "{shown} contains {bad}");
         }
-        if let (Ok(home), Ok(user)) = (std::env::var("HOME"), std::env::var("USER")) {
-            let sanitizer = fixture::Sanitizer::new(&home, &user, &[]);
-            assert!(sanitizer.is_clean(&text), "{shown} is not clean");
-        }
+        assert!(!has_email(&text), "{shown} has an e-mail address");
+        assert!(sanitizer.is_clean(&text), "{shown} is not clean");
     }
     // Machine paths Claude Code reports about itself are redacted.
     for line in fixture::read(path).unwrap() {
@@ -1034,25 +1071,33 @@ fn a_fixture_with_private_data_is_refused() {
         json!({"ms":1,"dir":"stdout","line":line}).to_string() + "\n"
     };
     let home = concat!("/Us", "ers/someone/notes");
+    let folder = concat!("projects/-Us", "ers-someone-notes");
+    let email = "Write to someone@mail.example.org.";
+    let none = || "[]".to_owned();
     let mut cases = vec![
-        (line(home), "[]".to_owned(), "contains"),
-        (line("someone@icloud.com"), "[]".to_owned(), "contains"),
-        (line("ok"), format!("[\"{home}\"]"), "contains"),
+        (line(home), none(), "", "contains"),
+        (line("someone@icloud.com"), none(), "", "contains"),
+        (line(email), none(), "", "an e-mail address"),
+        (line(folder), none(), "", "contains"),
+        (line("ok"), format!("[\"{home}\"]"), "", "contains"),
+        (line("ok"), none(), home, "contains"),
+        (line("ok"), none(), email, "an e-mail address"),
         (
             init("scratchpad_path", json!("scratch")),
-            "[]".to_owned(),
+            none(),
+            "",
             "not redacted",
         ),
     ];
-    if let (Ok(_), Ok(user)) = (std::env::var("HOME"), std::env::var("USER")) {
-        cases.push((line(&format!("by {user}")), "[]".to_owned(), "not clean"));
+    if let Some(user) = std::env::var("USER").ok().filter(|u| !u.is_empty()) {
+        cases.push((line(&format!("by {user}")), none(), "", "not clean"));
     }
-    for (i, (recorded, events, why)) in cases.into_iter().enumerate() {
+    for (i, (recorded, events, note, why)) in cases.into_iter().enumerate() {
         let scratch = Scratch::new(&format!("private-{i}"));
         let file = |ext: &str| scratch.0.join(format!("thinking-text.{ext}"));
         write(&file("jsonl"), &recorded);
         write(&file("events.json"), &events);
-        write(&file("md"), "");
+        write(&file("md"), note);
         let refused = std::panic::catch_unwind(|| {
             check_fixture::<ClaudeNormalizer>(&scratch.0, "thinking-text", true);
         })
@@ -1062,5 +1107,13 @@ fn a_fixture_with_private_data_is_refused() {
             .cloned()
             .unwrap_or_default();
         assert!(message.contains(why), "case {i}: {message}");
+    }
+    for fine in [
+        "@@ -1,2 +1,2 @@",
+        "x@1.2.3",
+        "browser@bundled",
+        "@types/a.ts",
+    ] {
+        assert!(!has_email(fine), "{fine}");
     }
 }

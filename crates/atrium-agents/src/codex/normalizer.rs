@@ -1033,6 +1033,8 @@ impl CodexNormalizer {
                 if id.is_empty() || !self.done_msgs.insert(id.clone()) {
                     return;
                 }
+                // A thought timed under this id ends here too, without a time.
+                let _ = self.reasoning.take(&id, self.now);
                 self.establish(out);
                 self.ensure_turn(out);
                 if let Some(pos) = self.open_msgs.iter().position(|m| m.id == id) {
@@ -1699,7 +1701,9 @@ impl CodexNormalizer {
         }
         // Reasoning blocks that never had text.
         for (id, elapsed_ms) in self.reasoning.drain(self.now) {
-            self.done_msgs.insert(id.clone());
+            if !self.done_msgs.insert(id.clone()) {
+                continue;
+            }
             out.extend(whole_message(
                 id,
                 MessageKind::Reasoning,
