@@ -111,6 +111,16 @@
     }
   },
   {
+    "type": "message_completed",
+    "message_id": "msg_011Cgyd7owSMLLVFNchSg54U:0",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 314
+  },
+  {
     "type": "tool_call_started",
     "call_id": "toolu_01S72cZ1NvAf8bvhTZFAhFKf",
     "name": "ToolSearch",

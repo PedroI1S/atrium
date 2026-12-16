@@ -417,6 +417,16 @@
     ]
   },
   {
+    "type": "message_completed",
+    "message_id": "rs_08f257619bce6cf8016b102fc1bed887d285b4b8e96043ad33",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 34
+  },
+  {
     "type": "message_delta",
     "message_id": "msg_08f257619bce6cf8016b102fc1bed487d2b74e04dc6e4ad61e",
     "kind": "assistant",

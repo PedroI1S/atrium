@@ -50,8 +50,8 @@ const PENDING_LIMIT: usize = 4096;
 const MAX_IN_FLIGHT_GATE_CALLS: usize = MAX_PENDING_REQUESTS;
 
 /// Codex-specific adapter options.
-#[doc = "Telemetry / fixture tap callback receiving every raw [`AdapterInput`]."]
-pub type InputTap = Arc<dyn Fn(&AdapterInput) + Send + Sync>;
+#[doc = "Telemetry / fixture tap callback receiving every raw [`AdapterInput`] and its observation time in milliseconds since the session started."]
+pub type InputTap = Arc<dyn Fn(&AdapterInput, u64) + Send + Sync>;
 
 /// Codex-specific adapter options.
 #[derive(Clone, Default)]
@@ -563,6 +563,18 @@ fn build_descriptor(
     cli_version: Option<String>,
     gate_failed: bool,
 ) -> EnforcementDescriptor {
+    inspect_launch(config, opts, cli_version, gate_failed).0
+}
+
+/// One inspection of the user's Codex configuration, giving the descriptor and
+/// the reasoning `summary` for `turn/start`: "auto", or none when that
+/// configuration sets one (contract §8, requirement 2).
+fn inspect_launch(
+    config: &SessionConfig,
+    opts: &CodexOptions,
+    cli_version: Option<String>,
+    gate_failed: bool,
+) -> (EnforcementDescriptor, Option<&'static str>) {
     let user_dir_str = opts.user_dir.as_ref().map(|p| p.display().to_string());
     let inspect = settings::inspect(InspectInput {
         cwd: &config.cwd,
@@ -572,6 +584,7 @@ fn build_descriptor(
         user_dir: user_dir_str.as_deref(),
         system_dir: opts.system_dir.as_deref(),
     });
+    let summary = inspect.turn_summary();
     let facts = launch_facts(config, opts, &inspect);
     let mut reasons = inspect.reasons;
     if gate_failed {
@@ -583,14 +596,15 @@ fn build_descriptor(
     let version_tested = cli_version
         .as_deref()
         .is_some_and(|v| TESTED_VERSIONS.contains(&v));
-    EnforcementDescriptor::evaluate(
+    let descriptor = EnforcementDescriptor::evaluate(
         Provider::Codex,
         cli_version,
         version_tested,
         coverage_for(facts),
         inspect.sources,
         reasons,
-    )
+    );
+    (descriptor, summary)
 }
 
 /// What this launch does to Codex's own gating: the permission policy's
@@ -796,7 +810,8 @@ async fn start_session(
     let args = process_args(&config, &options)?;
     let mcp_env = process_env(&config, &options)?;
     let initial_version = probe_version(&program, &config.env).await;
-    let initial_descriptor = build_descriptor(&config, &options, initial_version.clone(), false);
+    let (initial_descriptor, summary) =
+        inspect_launch(&config, &options, initial_version.clone(), false);
 
     let mut cmd = Command::new(&program);
     cmd.args(&args)
@@ -854,6 +869,8 @@ async fn start_session(
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_BUFFER);
 
     let mut driver = Driver {
+        started: TokioInstant::now(),
+        summary,
         config: config.clone(),
         options,
         gate: config.gate.clone(),
@@ -1034,6 +1051,10 @@ async fn read_capped_line<R: AsyncRead + Unpin>(
 }
 
 struct Driver {
+    /// Observation times count from here (contract §3.4).
+    started: TokioInstant,
+    /// The reasoning `summary` sent with every `turn/start`, if any.
+    summary: Option<&'static str>,
     config: SessionConfig,
     options: CodexOptions,
     gate: Arc<dyn ToolGate>,
@@ -1077,10 +1098,11 @@ struct Driver {
 
 impl Driver {
     fn feed(&mut self, input: AdapterInput) {
+        let ms = self.started.elapsed().as_millis() as u64;
         if let Some(tap) = &self.options.tap {
-            tap(&input);
+            tap(&input, ms);
         }
-        let events = self.norm.on_input(&input);
+        let events = self.norm.on_input_at(&input, Some(ms));
         self.enqueue_events(events);
     }
 
@@ -2266,6 +2288,7 @@ impl Driver {
             self.config.effort.as_deref(),
             self.options.collaboration_mode.as_deref(),
             model.as_deref(),
+            self.summary,
         );
         self.write_value(&json!({
             "id": format!("atrium-turn-{}", self.turn_seq),
@@ -2578,12 +2601,16 @@ fn turn_params(
     effort: Option<&str>,
     collaboration_mode: Option<&str>,
     model: Option<&str>,
+    summary: Option<&str>,
 ) -> Value {
     let mut params = json!({
         "threadId": thread_id,
         "input": [{ "type": "text", "text": text }],
         "effort": effort,
     });
+    if let Some(summary) = summary {
+        params["summary"] = json!(summary);
+    }
     if let Some(mode) = collaboration_mode {
         params["collaborationMode"] = json!({
             "mode": mode,
@@ -2782,12 +2809,15 @@ mod tests {
 
     #[test]
     fn turn_params_carry_the_collaboration_mode_only_when_asked() {
-        let plain = turn_params("t1", "hi", None, None, Some("gpt-5"));
+        let plain = turn_params("t1", "hi", None, None, Some("gpt-5"), None);
         assert!(plain.get("collaborationMode").is_none());
+        assert!(plain.get("summary").is_none());
+        let auto = turn_params("t1", "hi", None, None, None, Some("auto"));
+        assert_eq!(auto["summary"], "auto");
         assert_eq!(plain["threadId"], "t1");
         assert_eq!(plain["input"][0]["text"], "hi");
 
-        let plan = turn_params("t1", "hi", Some("high"), Some("plan"), Some("gpt-5"));
+        let plan = turn_params("t1", "hi", Some("high"), Some("plan"), Some("gpt-5"), None);
         assert_eq!(plan["collaborationMode"]["mode"], "plan");
         assert_eq!(plan["collaborationMode"]["settings"]["model"], "gpt-5");
         assert_eq!(

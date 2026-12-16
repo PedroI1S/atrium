@@ -110,6 +110,16 @@
     }
   },
   {
+    "type": "message_completed",
+    "message_id": "msg_011Cgyd8FAjVWmJFKAjF6Jck:0",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 983
+  },
+  {
     "type": "tool_call_started",
     "call_id": "toolu_014Rgg53UzAesLY3rT83Qi7u",
     "name": "Agent",

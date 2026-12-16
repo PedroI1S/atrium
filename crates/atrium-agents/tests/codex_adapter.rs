@@ -355,7 +355,7 @@ fn tapped(dir: &Path) -> (CodexOptions, Wire) {
         name.unwrap_or_default().to_owned()
     };
     let options = CodexOptions {
-        tap: Some(Arc::new(move |input: &AdapterInput| {
+        tap: Some(Arc::new(move |input: &AdapterInput, _ms| {
             let entry = match input {
                 AdapterInput::Stdin { line } => format!("stdin {}", label(line)),
                 AdapterInput::Stdout { line } => format!("stdout {}", label(line)),
@@ -832,7 +832,7 @@ async fn startup_hang_rpc_error_and_oversize_fail_cleanly() {
         options.startup_timeout = timeout_ms.map(Duration::from_millis);
         let tap_inputs = Arc::new(Mutex::new(Vec::new()));
         let tap_ref = tap_inputs.clone();
-        options.tap = Some(Arc::new(move |input: &AdapterInput| {
+        options.tap = Some(Arc::new(move |input: &AdapterInput, _ms| {
             tap_ref.lock().unwrap().push(input.clone());
         }));
         let err = CodexAdapter::with_options(options)
@@ -1841,7 +1841,7 @@ async fn thread_start_effective_policy_mismatch_refuses_start() {
         let tap_inputs = Arc::new(Mutex::new(Vec::new()));
         let tap_ref = tap_inputs.clone();
         let mut options = opts(&dir);
-        options.tap = Some(Arc::new(move |input: &AdapterInput| {
+        options.tap = Some(Arc::new(move |input: &AdapterInput, _ms| {
             tap_ref.lock().unwrap().push(input.clone());
         }));
 
@@ -1958,7 +1958,7 @@ async fn saturation_declines_approvals_questions_and_reports_dropped_events() {
     let mut cfg = config(&dir, "flood-then-ask", gate.clone());
     cfg.env.push(("FAKE_FLOOD_COUNT".into(), "5500".into()));
     let mut options = opts(&dir);
-    options.tap = Some(Arc::new(move |input: &AdapterInput| {
+    options.tap = Some(Arc::new(move |input: &AdapterInput, _ms| {
         if matches!(input, AdapterInput::Stdout { .. }) {
             sc.fetch_add(1, Ordering::AcqRel);
         }

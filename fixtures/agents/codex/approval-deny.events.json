@@ -121,6 +121,16 @@
     }
   },
   {
+    "type": "message_completed",
+    "message_id": "rs_017b39ba5ca43b6e016addca7d81608191b16555527fb78f4e",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 2
+  },
+  {
     "type": "message_delta",
     "message_id": "msg_017b39ba5ca43b6e016addca7d8fe88191938a1fb3c3533352",
     "kind": "assistant",
@@ -316,6 +326,16 @@
         "resets_at_ms": 1793523806000
       }
     ]
+  },
+  {
+    "type": "message_completed",
+    "message_id": "rs_017b39ba5ca43b6e016addca7ecc6481918dfeccf73ad3f5e4",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 3
   },
   {
     "type": "message_delta",

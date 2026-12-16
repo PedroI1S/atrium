@@ -159,7 +159,8 @@
       "chars": 9,
       "deltas": 1,
       "sha256": "c1c34e78fef31c012b4191b8f7c2e91d8f3334d58ef2206050c2d104b3af3204"
-    }
+    },
+    "elapsed_ms": 1
   },
   {
     "type": "unmapped",
