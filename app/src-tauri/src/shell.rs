@@ -863,15 +863,35 @@ mod tests {
     fn the_persister_writes_a_burst_once_and_the_last_value_on_shutdown() {
         let writes = Arc::new(Mutex::new(Vec::<u32>::new()));
         let sink = writes.clone();
-        let persister = Persister::spawn(Duration::from_millis(200), move |value: &u32| {
-            sink.lock().unwrap().push(*value);
-        });
+        // A debounce no loop can outlast, so the whole burst is one burst
+        // however the thread is scheduled; only `shutdown` writes.
+        let persister = Arc::new(Persister::spawn(
+            Duration::from_secs(60),
+            move |value: &u32| {
+                sink.lock().unwrap().push(*value);
+            },
+        ));
         for value in 0..100 {
             persister.save(value);
         }
-        persister.shutdown();
+        shutdown_within_limit(&persister);
         assert_eq!(*writes.lock().unwrap(), vec![99]);
-        persister.shutdown();
+        shutdown_within_limit(&persister);
+    }
+
+    /// `shutdown` on a helper thread, so that a persister that hangs fails
+    /// the test (after 30 s) instead of hanging it.
+    fn shutdown_within_limit<T: Send + 'static>(persister: &Arc<Persister<T>>) {
+        let (done, finished) = mpsc::channel::<()>();
+        let persister = persister.clone();
+        std::thread::spawn(move || {
+            persister.shutdown();
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "shutdown did not return within 30 s"
+        );
     }
 
     #[test]
@@ -879,9 +899,12 @@ mod tests {
         let limit = Duration::from_secs(30);
         let (written, writes) = mpsc::channel::<u32>();
         let written = Mutex::new(written);
-        let persister = Persister::spawn(Duration::from_millis(20), move |value: &u32| {
-            let _ = written.lock().unwrap().send(*value);
-        });
+        let persister = Arc::new(Persister::spawn(
+            Duration::from_millis(20),
+            move |value: &u32| {
+                let _ = written.lock().unwrap().send(*value);
+            },
+        ));
         persister.save(1);
         // Wait for the first write, however busy the machine is, so that the
         // second save really comes after a quiet period.
@@ -889,7 +912,7 @@ mod tests {
         persister.save(2);
         // The second write must come from the quiet period, not from shutdown.
         assert_eq!(writes.recv_timeout(limit), Ok(2));
-        persister.shutdown();
+        shutdown_within_limit(&persister);
         assert!(writes.try_recv().is_err(), "nothing is written twice");
     }
 
@@ -921,18 +944,20 @@ mod tests {
         state
             .patch_view(MAIN, "t1", &json!({"draft": "not sent yet"}))
             .unwrap();
-        let persister = json_persister::<Session>(path.clone());
+        let persister = Arc::new(json_persister::<Session>(path.clone()));
         persister.save(state.session());
         // Wait for the write itself (files are renamed into place whole).
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !path.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        // The crash: no shutdown, nothing flushed.
-        std::mem::forget(persister);
+        // The crash: no shutdown has happened, nothing was flushed, and the
+        // file is read before the worker is reclaimed.
         let session = Session::from_bytes(&std::fs::read(&path).unwrap());
         let restored = ShellState::restore(Settings::default(), &session);
         assert_eq!(restored.views["t1"].draft, "not sent yet");
+        // Only now stop the worker, so the test doesn't leak its thread.
+        shutdown_within_limit(&persister);
     }
 
     #[test]

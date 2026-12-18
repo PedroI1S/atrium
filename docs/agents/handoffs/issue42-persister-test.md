@@ -13,3 +13,16 @@
 
 ## Not done / gotchas
 - None.
+
+## Round 2 (review round 1: request changes, 3 findings, all fixed)
+- F1 (Medium, unbounded `shutdown`): a helper `shutdown_within_limit` runs `shutdown` on a thread and panics after 30 s. Used in the burst, quiet-period and crash tests. Mutant: `shutdown` that parks forever after the join made the quiet-period test fail with "shutdown did not return within 30 s" (30 s).
+- F2 (Low, leaked worker): the crash test no longer uses `mem::forget`. It reads and checks the file first (no shutdown before that), then reclaims the worker with `shutdown_within_limit`. Mutant: a persister that writes only at shutdown fails it (file missing, 30 s).
+- F3 (Medium, burst test timing): the debounce is now 60 s, so only `shutdown` writes and the result is `[99]` whatever the scheduling. Mutant: a persister that writes every value fails (`[0..=99]` against `[99]`). The reviewer's pause (500 ms sleep after `save(0)`, in a scratch copy) now passes.
+- Persister code restored after each mutant (no diff outside the test module).
+
+## Results, round 2
+- Clippy `-D warnings` clean; `cargo fmt --check` clean; `atrium-app` tests: 75 lib + 2 integration passed, 0 failed.
+- Burst, quiet-period and crash tests, 20 runs each alone: 20/20, 20/20, 20/20. `shell::` tests with 6 copies at once: 17/17 in each.
+
+## Gotchas
+- The mutant checks take 30 s each, because of the generous limits.
