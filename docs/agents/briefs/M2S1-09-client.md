@@ -29,7 +29,7 @@ Anything else is another task's. If the contract has to change, stop on that poi
 ## Rules
 - **Tests first.** Un-ignore each `M2S1-09` stub as you implement it; none may remain ignored at the end. Don't weaken or rename a stub. Add tests for the requirements that have none.
 - Never write test data, files or scripts through a shell heredoc, `python3 -c`, `sh -c` or `sed -i`: use your file tools. No test touches the real home folder, real credentials, real sockets of a running Atrium, or the user's configuration.
-- Toolchain 1.99.1. Use `CARGO_TARGET_DIR=/home/rodrigo/.t-m2s1-09-target-dir` and `CARGO_BUILD_JOBS=8`. Never build in, or `cargo clean`, `/home/rodrigo/atrium/target`.
+- Toolchain 1.99.1. Build in this worktree's own `target/` (`CARGO_TARGET_DIR=target`: Codex's sandbox can write only in the worktree and `/tmp`) with `CARGO_BUILD_JOBS=8`. Never build in, or `cargo clean`, `/home/rodrigo/atrium/target`.
 - You may run `cargo fmt --all`, and `cargo check`, `clippy` and `test` for `atrium-client`, `atrium-host` and `atrium-app`, and `pnpm typecheck` / `pnpm test` in `app/`. Run them in the foreground, bounded in time; at most 6 copies of a suite at once.
 - Codex's sandbox can't write git metadata: don't commit (the orchestrator does). Use `--offline`. Never push or merge.
 - Before you finish, go once over your own diff for: a decision taken on something another process can change between the check and the use; a wait without a limit; a test that would pass without the code it is about (put the defect back once and see it fail).
