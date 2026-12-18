@@ -150,7 +150,12 @@ fn assert_all_gone(pids: &[u32]) {
 }
 
 /// `SIGKILL`s processes a test leaves outside any terminal, also when it fails.
-struct KillOnDrop(Vec<ProcessIdentity>);
+/// It may hold the folder of a terminal that the test doesn't hold, which goes
+/// after the kill.
+struct KillOnDrop(
+    Vec<ProcessIdentity>,
+    #[allow(dead_code, reason = "held only to be dropped")] Option<Home>,
+);
 
 impl KillOnDrop {
     fn pids(pids: &[u32]) -> Self {
@@ -158,6 +163,7 @@ impl KillOnDrop {
             pids.iter()
                 .filter_map(|pid| identify(*pid).ok().flatten())
                 .collect(),
+            None,
         )
     }
 }
@@ -179,41 +185,109 @@ impl Drop for KillOnDrop {
 
 // --- Terminals ------------------------------------------------------------
 
-/// A fresh folder for one test, used as the shell's `HOME` and folder.
-fn temp_home() -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "pty-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp home");
-    std::fs::canonicalize(dir).expect("canonical temp home")
+/// How long a [`Home`] waits for its terminal's processes to end.
+const HOME_WAIT: Duration = Duration::from_secs(10);
+
+/// A fresh folder for one test, used as the shell's `HOME` and folder. The
+/// folder is removed when this is dropped, after the processes of the terminal
+/// it was given to (see `sid`) have ended, also when the test fails.
+struct Home {
+    dir: PathBuf,
+    /// Made by this test, and so removed. Not the daemon helper's, which
+    /// borrows the folder of the test that started it.
+    owned: bool,
+    /// The session whose processes use the folder.
+    sid: Option<u32>,
 }
 
-fn spec(program: &str, args: &[&str]) -> PtySpec {
-    let home = temp_home();
+impl Home {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "pty-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp home");
+        Self {
+            dir: std::fs::canonicalize(dir).expect("canonical temp home"),
+            owned: true,
+            sid: None,
+        }
+    }
+
+    /// A folder somebody else made and removes.
+    fn borrowed(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            owned: false,
+            sid: None,
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        if let Some(sid) = self.sid {
+            let deadline = Instant::now() + HOME_WAIT;
+            while !live_members(sid).is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A [`PtySpec`] that owns its home folder.
+struct Spec {
+    spec: PtySpec,
+    home: Home,
+}
+
+impl std::ops::Deref for Spec {
+    type Target = PtySpec;
+    fn deref(&self) -> &PtySpec {
+        &self.spec
+    }
+}
+
+impl std::ops::DerefMut for Spec {
+    fn deref_mut(&mut self) -> &mut PtySpec {
+        &mut self.spec
+    }
+}
+
+fn spec(program: &str, args: &[&str]) -> Spec {
+    spec_in(Home::new(), program, args)
+}
+
+fn spec_in(home: Home, program: &str, args: &[&str]) -> Spec {
+    let dir = home.dir.clone();
     let env = [
         ("PATH", OsString::from("/usr/bin:/bin:/usr/sbin:/sbin")),
-        ("HOME", home.clone().into_os_string()),
+        ("HOME", dir.clone().into_os_string()),
         ("TERM", OsString::from("dumb")),
         ("PS1", OsString::from("$ ")),
     ];
-    PtySpec {
+    let spec = PtySpec {
         program: PathBuf::from(program),
         args: args.iter().map(OsString::from).collect(),
-        cwd: home,
+        cwd: dir,
         env: env.map(|(k, v)| (OsString::from(k), v)).to_vec(),
         cols: 80,
         rows: 24,
-    }
+    };
+    Spec { spec, home }
 }
 
 const INTERACTIVE_PROMPT: &str = "ATRIUM_PS1> ";
 
 /// Interactive `/bin/bash` spec with stable job control, no startup files,
 /// history expansion disabled, and an unambiguous startup prompt marker.
-fn interactive_bash_spec() -> PtySpec {
+fn interactive_bash_spec() -> Spec {
     let mut spec = spec("/bin/bash", &["--noprofile", "--norc", "+H", "-i"]);
     for (key, value) in &mut spec.env {
         if key == "PS1" {
@@ -234,16 +308,21 @@ struct Terminal {
     writer: PtyWriter,
     /// Everything read so far.
     output: String,
+    /// Last, so that it goes after the terminal's processes.
+    _home: Home,
 }
 
 impl Terminal {
-    fn open(spec: PtySpec) -> Self {
+    fn open(spec: Spec) -> Self {
+        let Spec { spec, mut home } = spec;
         let (pty, reader, writer) = Pty::spawn(spec).expect("spawn terminal");
+        home.sid = Some(pty.identity.pid);
         Self {
             pty,
             reader,
             writer,
             output: String::new(),
+            _home: home,
         }
     }
 
@@ -742,9 +821,12 @@ fn terminal_of_a_killed_daemon(
     cfg: &DaemonSessionSpec,
 ) -> (ProcessIdentity, Vec<u32>, KillOnDrop) {
     let encoded = serde_json::to_string(cfg).expect("serialize daemon spec");
+    // Made here, because the daemon is killed and removes nothing.
+    let mut home = Home::new();
     let mut daemon = Command::new(std::env::current_exe().expect("current_exe"))
         .args(["--exact", test, "--nocapture"])
         .env("ATRIUM_PTY_DAEMON_HELPER", encoded)
+        .env("ATRIUM_PTY_DAEMON_HOME", &home.dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -772,7 +854,8 @@ fn terminal_of_a_killed_daemon(
     let report: DaemonSessionReport =
         serde_json::from_str(&found.expect("the daemon helper reports its terminal"))
             .expect("identity, jobs and members");
-    let guard = KillOnDrop(report.members);
+    home.sid = Some(report.recorded.pid);
+    let guard = KillOnDrop(report.members, Some(home));
     (report.recorded, report.jobs, guard)
 }
 
@@ -792,7 +875,12 @@ async fn run_as_daemon_helper() {
     // (`dash`) aborts job control if the PTY closes during setup, and macOS's
     // `/bin/sh` wrapper `exec`s `/bin/bash` after `Pty::spawn` records the
     // shell's executable.
-    let mut spec = spec("/bin/bash", &["--noprofile", "--norc", "-c"]);
+    let home = std::env::var_os("ATRIUM_PTY_DAEMON_HOME").expect("ATRIUM_PTY_DAEMON_HOME");
+    let mut spec = spec_in(
+        Home::borrowed(PathBuf::from(home)),
+        "/bin/bash",
+        &["--noprofile", "--norc", "-c"],
+    );
     spec.args.push(OsString::from(&cfg.script));
     let mut terminal = Terminal::open(spec);
     match prepare_daemon_session(&mut terminal, &cfg).await {
@@ -988,7 +1076,10 @@ async fn s10_non_reading_shell_doesnt_block_output() {
         writer.flush().await.expect("flush");
         writer
     });
-    let (_, _, unused) = Pty::spawn(spec("/bin/cat", &[])).expect("a second terminal");
+    let mut second = spec("/bin/cat", &[]);
+    let (pty, _, unused) = Pty::spawn(second.spec.clone()).expect("a second terminal");
+    second.home.sid = Some(pty.identity.pid);
+    drop(pty);
     terminal.writer = unused;
 
     terminal.read_line_after("DONE:").await;
@@ -1232,18 +1323,19 @@ async fn the_shell_leads_its_session_with_the_given_environment_and_folder() {
 #[tokio::test]
 async fn spawn_reports_a_missing_program_and_folder() {
     let missing = spec("/nonexistent/shell", &[]);
-    let err = Pty::spawn(missing).expect_err("missing program");
+    let err = Pty::spawn(missing.spec.clone()).expect_err("missing program");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 
     let mut missing = spec("/bin/cat", &[]);
     missing.cwd.push("missing");
-    let err = Pty::spawn(missing).expect_err("missing folder");
+    let err = Pty::spawn(missing.spec.clone()).expect_err("missing folder");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]
 fn spawn_outside_a_runtime_is_an_error() {
-    assert!(Pty::spawn(spec("/bin/cat", &[])).is_err());
+    let held = spec("/bin/cat", &[]);
+    assert!(Pty::spawn(held.spec.clone()).is_err());
 }
 
 async fn exit_of(pty: &Pty) -> LeaderExit {
