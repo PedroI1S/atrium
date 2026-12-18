@@ -1352,19 +1352,10 @@ async fn spawn_reports_a_missing_program_and_folder() {
 /// `Home` leaves both, and what they hold, alone.
 #[test]
 fn a_home_never_removes_a_folder_it_didnt_make() {
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    // Its own parent and counter: independent of the other tests' homes.
-    let parent =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pty-guard-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&parent);
-    std::fs::create_dir_all(&parent).expect("create the scratch folder");
-    let _scratch = Scratch(parent.clone());
+    // Its own parent, made and removed by a `Home`, and its own counter:
+    // independent of the other tests' homes.
+    let scratch = Home::new();
+    let parent = scratch.dir.clone();
     let pid = std::process::id();
     let taken = parent.join(format!("pty-{pid}-0"));
     std::fs::create_dir(&taken).expect("a folder");
