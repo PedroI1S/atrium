@@ -34,23 +34,14 @@ reader. `adapter.rs` constructs `-c` MCP overrides, forwards extra arguments,
 and derives approval facts from permission/options values; it does not parse
 these pairs. No additional long-form gap was found there.
 
-Verification so far: `cargo +1.99.1 fmt --all` and `git diff --check` pass.
-The required target directory `/home/rodrigo/.t-issue40-target-dir` is outside
-the writable sandbox; the first test attempt failed with a read-only filesystem
-error, and escalation returned `approval request failed`. User permission to
-use `/tmp/atrium-issue40-target-dir` is pending. Regression failure proof,
-clippy, and the full `atrium-agents` tests have not yet run.
+Verification, run by the orchestrator on the host (2026-12-18, toolchain 1.99.1,
+the worktree's own `target/`), because the worker's sandbox couldn't write the
+target folder its brief named:
+- `cargo fmt --all -- --check` and `cargo clippy --offline --locked -p atrium-agents --all-targets -- -D warnings`: clean.
+- `cargo test --offline --locked -p atrium-agents`: 351 passed, 0 failed.
 
-**Run by the orchestrator on the host** (2026-12-18, toolchain 1.99.1, the worktree's own `target/`): `cargo fmt --all -- --check` clean; `cargo clippy --offline --locked -p atrium-agents --all-targets -- -D warnings` clean; `cargo test --offline --locked -p atrium-agents` **351 passed, 0 failed**. The regression proof is left to the reviewer.
+Regression proof, run by the reviewer (round 1): with the original
+`cli_profile_override`, four of the five new tests fail. The fifth checks only
+negative cases.
 
-The commands the worker asked for (foreground):
-
-```fish
-env CARGO_TARGET_DIR=/home/rodrigo/.t-issue40-target-dir CARGO_BUILD_JOBS=8 cargo +1.99.1 test --offline -p atrium-agents --lib cli_profile_
-env CARGO_TARGET_DIR=/home/rodrigo/.t-issue40-target-dir CARGO_BUILD_JOBS=8 cargo +1.99.1 clippy --offline -p atrium-agents --all-targets -- -D warnings
-env CARGO_TARGET_DIR=/home/rodrigo/.t-issue40-target-dir CARGO_BUILD_JOBS=8 cargo +1.99.1 test --offline -p atrium-agents
-```
-
-For regression proof, temporarily restore only `cli_profile_override` to its
-original implementation, leave the tests present, run the filtered command,
-then restore the fix and rerun. No commits, pushes, merges, or contract changes.
+Follow-up: #53 (profiles live in `<name>.config.toml` since Codex 0.177).
