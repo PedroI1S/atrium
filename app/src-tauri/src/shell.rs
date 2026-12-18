@@ -569,7 +569,6 @@ pub fn json_persister<T: Serialize + Send + 'static>(path: PathBuf) -> Persister
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
 
@@ -877,16 +876,21 @@ mod tests {
 
     #[test]
     fn the_persister_writes_again_after_a_quiet_period() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let counter = count.clone();
-        let persister = Persister::spawn(Duration::from_millis(20), move |_: &u32| {
-            counter.fetch_add(1, Ordering::SeqCst);
+        let limit = Duration::from_secs(30);
+        let (written, writes) = mpsc::channel::<u32>();
+        let written = Mutex::new(written);
+        let persister = Persister::spawn(Duration::from_millis(20), move |value: &u32| {
+            let _ = written.lock().unwrap().send(*value);
         });
         persister.save(1);
-        std::thread::sleep(Duration::from_millis(150));
+        // Wait for the first write, however busy the machine is, so that the
+        // second save really comes after a quiet period.
+        assert_eq!(writes.recv_timeout(limit), Ok(1));
         persister.save(2);
+        // The second write must come from the quiet period, not from shutdown.
+        assert_eq!(writes.recv_timeout(limit), Ok(2));
         persister.shutdown();
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(writes.try_recv().is_err(), "nothing is written twice");
     }
 
     #[test]
@@ -919,7 +923,11 @@ mod tests {
             .unwrap();
         let persister = json_persister::<Session>(path.clone());
         persister.save(state.session());
-        std::thread::sleep(PERSIST_DEBOUNCE * 3);
+        // Wait for the write itself (files are renamed into place whole).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // The crash: no shutdown, nothing flushed.
         std::mem::forget(persister);
         let session = Session::from_bytes(&std::fs::read(&path).unwrap());
