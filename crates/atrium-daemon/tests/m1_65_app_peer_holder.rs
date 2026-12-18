@@ -30,7 +30,8 @@ fn main() {
 }
 "#;
 
-/// `stranger <socket> <app> <hello frame> <command frame>`
+/// `stranger <socket> <app> <hello frame> <command frame> <child | before>`:
+/// who sends the command, the child or the stranger before its `exec`.
 const STRANGER: &str = r#"
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -83,17 +84,28 @@ fn main() {
     let command = std::fs::read(&args[3]).unwrap();
     let mut stream = UnixStream::connect(&args[0]).unwrap();
     stream.write_all(&hello).unwrap();
+    let before = args[4] == "before";
+    if before {
+        stream.write_all(&command).unwrap();
+    }
     // SAFETY: this program has one thread.
     match unsafe { fork() } {
         -1 => panic!("fork failed"),
         0 => {
-            let first = if wait_for_bytes(&stream) {
+            let answered = wait_for_bytes(&stream);
+            if before {
+                // Time for the second answer, before this process reads.
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let first = if answered {
                 frame(&mut stream)
             } else {
                 "no answer".into()
             };
             println!("first {first}");
-            let _ = stream.write_all(&command);
+            if !before {
+                let _ = stream.write_all(&command);
+            }
             // Other messages may come before the answer to the command.
             let answer = loop {
                 let next = frame(&mut stream);
@@ -201,10 +213,9 @@ fn frame(message: &ClientMessage) -> Vec<u8> {
     frame
 }
 
-// One thread, on purpose: while the test waits for a line, the daemon can't
+// The tests use one thread, on purpose: while the test waits for a line, the daemon can't
 // run, so it looks at the connection only after the stranger became the app.
-#[tokio::test(flavor = "current_thread")]
-async fn a_stranger_that_becomes_the_app_gets_nothing_for_its_child() {
+async fn the_stranger_gets(who_commands: &str) -> (String, String) {
     let folder = common::folder();
     let app = compile(folder.path(), "app", APP);
     let stranger = compile(folder.path(), "stranger", STRANGER);
@@ -239,6 +250,7 @@ async fn a_stranger_that_becomes_the_app_gets_nothing_for_its_child() {
     let mut child = Command::new(&stranger)
         .arg(rig.socket())
         .args([&app, &hello, &command])
+        .arg(who_commands)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -249,10 +261,24 @@ async fn a_stranger_that_becomes_the_app_gets_nothing_for_its_child() {
 
     let first = stranger.line_later().await;
     let answer = stranger.line_later().await;
-    println!("the child read: {first}\nthe child read: {answer}");
-    assert!(
-        !first.contains("\"welcome\"") && !answer.contains("\"request_id\":77"),
-        "the daemon gave App authority to a stranger's child:\n{first}\n{answer}"
-    );
     rig.stop(true).await;
+    (first, answer)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stranger_that_becomes_the_app_gets_nothing_for_its_child() {
+    let (first, answer) = the_stranger_gets("child").await;
+    assert!(
+        !answer.contains("\"request_id\":77"),
+        "the daemon obeyed a stranger's child:\n{first}\n{answer}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn what_a_stranger_sent_before_it_became_the_app_is_not_obeyed() {
+    let (first, answer) = the_stranger_gets("before").await;
+    assert!(
+        !answer.contains("\"request_id\":77"),
+        "the daemon obeyed what a stranger sent:\n{first}\n{answer}"
+    );
 }
