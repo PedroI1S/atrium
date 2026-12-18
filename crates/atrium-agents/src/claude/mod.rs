@@ -14,6 +14,8 @@ mod normalizer;
 pub mod settings;
 mod tools;
 
-pub use adapter::{ClaudeAdapter, ClaudeOptions, TESTED_VERSIONS};
+pub use adapter::{
+    ClaudeAdapter, ClaudeOptions, TESTED_VERSIONS, THINKING_DISPLAY_VERSIONS, thinking_display_args,
+};
 pub use normalizer::{ClaudeNormalizer, questions_of};
 pub use tools::{tool_check, tool_kind, tool_subject, tool_title};

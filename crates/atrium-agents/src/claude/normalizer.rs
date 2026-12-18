@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::tools::{gate_key, tool_kind, tool_title};
+use crate::timing::OpenBlocks;
 use crate::{AdapterInput, ApprovalTicket, GateDecision, MAX_QUEUED_MESSAGES, Normalizer};
 
 /// The synthetic model name Claude Code puts on records it writes itself
@@ -151,6 +152,10 @@ pub struct ClaudeNormalizer {
     /// Messages already completed: a late delta can't reopen them.
     done_msgs: HashSet<String>,
     open_msgs: Vec<OpenMsg>,
+    /// Thinking blocks being timed, by message id.
+    reasoning: OpenBlocks,
+    /// The observation time of the input being handled, if known.
+    now: Option<u64>,
 
     calls: Vec<OpenCall>,
     seen_calls: HashSet<String>,
@@ -274,6 +279,7 @@ impl ClaudeNormalizer {
                 format!("user:{}", self.turn),
                 MessageKind::User,
                 text,
+                None,
             ));
         }
     }
@@ -458,6 +464,9 @@ impl ClaudeNormalizer {
                     // assistant record; signatures and citations have no event.
                     _ => return,
                 };
+                if kind == MessageKind::Reasoning {
+                    self.name_reasoning(&api_id, index, out);
+                }
                 let Some(text) = text.filter(|t| !t.is_empty()) else {
                     return;
                 };
@@ -501,9 +510,31 @@ impl ClaudeNormalizer {
                     });
                 }
             }
-            "content_block_start" | "content_block_stop" | "message_stop" => {}
+            // A thinking block is timed from the first record that names it.
+            "content_block_start" => {
+                let block = e.pointer("/content_block/type").and_then(Value::as_str);
+                if matches!(block, Some("thinking" | "redacted_thinking")) {
+                    let index = e.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    self.name_reasoning(&api_id, index, out);
+                }
+            }
+            "content_block_stop" | "message_stop" => {}
             other => out.push(unmapped(&format!("stream_event/{other}"), v)),
         }
+    }
+
+    /// A stream record named a thinking block: its time starts, unless the
+    /// time of this record is unknown.
+    fn name_reasoning(&mut self, api_id: &str, index: u64, out: &mut Vec<AgentEvent>) {
+        let Some(at) = self.now else { return };
+        let id = format!("{api_id}:{index}");
+        if api_id.is_empty() || self.done_msgs.contains(&id) {
+            return;
+        }
+        // Its completion belongs to a turn, even when no text ever comes.
+        self.establish(out);
+        self.ensure_turn(out);
+        self.reasoning.start(&id, at);
     }
 
     fn turn_usage(&self) -> Usage {
@@ -556,8 +587,10 @@ impl ClaudeNormalizer {
                     self.complete_message(id, MessageKind::Reasoning, text, out);
                 }
                 Some("tool_use") => self.tool_use(&block, out),
-                // Opaque (encrypted) reasoning: nothing to show.
-                Some("redacted_thinking") => {}
+                // Opaque (encrypted) reasoning: only its time can be shown.
+                Some("redacted_thinking") => {
+                    self.complete_message(id, MessageKind::Reasoning, String::new(), out);
+                }
                 Some(other) => out.push(unmapped(&format!("assistant/{other}"), &block)),
                 None => out.push(unmapped("assistant/block", &block)),
             }
@@ -580,15 +613,23 @@ impl ClaudeNormalizer {
             .iter()
             .position(|m| m.id == id)
             .map(|i| self.open_msgs.remove(i));
+        // Only reasoning carries a time, even when another record reuses a thought's id. The
+        // block is taken either way, so the id completes only once.
+        let emitted = streamed.as_ref().map_or(kind, |m| m.kind);
+        let elapsed_ms = self
+            .reasoning
+            .take(&id, self.now)
+            .filter(|_| emitted == MessageKind::Reasoning);
         match streamed {
             Some(m) => {
                 self.done_msgs.insert(m.id.clone());
-                out.push(streamed_completion(m));
+                out.push(streamed_completion(m, elapsed_ms));
             }
-            None if record_text.is_empty() => {}
+            // Neither text nor time: nothing to show.
+            None if record_text.is_empty() && elapsed_ms.is_none() => {}
             None => {
                 self.done_msgs.insert(id.clone());
-                out.extend(whole_message(id, kind, record_text));
+                out.extend(whole_message(id, kind, record_text, elapsed_ms));
             }
         }
     }
@@ -1207,7 +1248,21 @@ impl ClaudeNormalizer {
     fn close_messages(&mut self, out: &mut Vec<AgentEvent>) {
         for m in std::mem::take(&mut self.open_msgs) {
             self.done_msgs.insert(m.id.clone());
-            out.push(streamed_completion(m));
+            let elapsed_ms = self
+                .reasoning
+                .take(&m.id, self.now)
+                .filter(|_| m.kind == MessageKind::Reasoning);
+            out.push(streamed_completion(m, elapsed_ms));
+        }
+        // Thinking blocks that never had text.
+        for (id, elapsed_ms) in self.reasoning.drain(self.now) {
+            self.done_msgs.insert(id.clone());
+            out.extend(whole_message(
+                id,
+                MessageKind::Reasoning,
+                String::new(),
+                Some(elapsed_ms),
+            ));
         }
     }
 
@@ -1373,7 +1428,8 @@ impl ClaudeNormalizer {
 }
 
 impl Normalizer for ClaudeNormalizer {
-    fn on_input(&mut self, input: &AdapterInput) -> Vec<AgentEvent> {
+    fn on_input_at(&mut self, input: &AdapterInput, at_ms: Option<u64>) -> Vec<AgentEvent> {
+        self.now = at_ms;
         let mut out = Vec::new();
         match input {
             AdapterInput::Stdin { line } => self.stdin(line, &mut out),
@@ -1521,7 +1577,7 @@ fn sha256_hex(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn streamed_completion(m: OpenMsg) -> AgentEvent {
+fn streamed_completion(m: OpenMsg, elapsed_ms: Option<u64>) -> AgentEvent {
     AgentEvent::MessageCompleted {
         message_id: m.id,
         kind: m.kind,
@@ -1530,19 +1586,24 @@ fn streamed_completion(m: OpenMsg) -> AgentEvent {
             deltas: m.deltas,
             sha256: sha256_hex(&m.text),
         },
-        elapsed_ms: None,
+        elapsed_ms,
     }
 }
 
 /// A completion-only message: `Inline` up to the limit, otherwise split into
 /// deltas on character boundaries and `Streamed`.
-fn whole_message(id: String, kind: MessageKind, text: String) -> Vec<AgentEvent> {
+fn whole_message(
+    id: String,
+    kind: MessageKind,
+    text: String,
+    elapsed_ms: Option<u64>,
+) -> Vec<AgentEvent> {
     if text.len() <= MAX_INLINE_MESSAGE_BYTES {
         return vec![AgentEvent::MessageCompleted {
             message_id: id,
             kind,
             body: MessageBody::Inline { text },
-            elapsed_ms: None,
+            elapsed_ms,
         }];
     }
     let mut events = Vec::new();
@@ -1566,7 +1627,7 @@ fn whole_message(id: String, kind: MessageKind, text: String) -> Vec<AgentEvent>
             deltas,
             sha256: sha256_hex(&text),
         },
-        elapsed_ms: None,
+        elapsed_ms,
     });
     events
 }
