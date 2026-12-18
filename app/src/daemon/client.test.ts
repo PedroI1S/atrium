@@ -223,3 +223,25 @@ it("keeps hostile terminal bytes on the stream channel, including OSC links and 
   expect(await daemonCheckActive()).toBe(false);
   expect(invokeMock).toHaveBeenLastCalledWith("daemon_check_active", undefined, undefined);
 });
+
+it("acknowledges early frames together after consumption, then detaches the same token", async () => {
+  invokeMock.mockReset().mockResolvedValue(42);
+  const data = vi.fn(() => {
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "bridge_stream_ack")).toHaveLength(0);
+  });
+  const opening = openStream({ type: "attach_terminal", terminal_id: "term", cols: 80, rows: 24 },
+    { data, dropped: vi.fn(), closed: vi.fn() });
+  activeChannel!.onmessage!(new ArrayBuffer(8));
+  activeChannel!.onmessage!(new ArrayBuffer(3));
+  expect(data).toHaveBeenCalledTimes(2);
+  expect(invokeMock).toHaveBeenCalledTimes(1);
+  const stream = await opening;
+  expect(invokeMock).toHaveBeenLastCalledWith("bridge_stream_ack", { token: 42, count: 2 }, undefined);
+  activeChannel!.onmessage!({ type: "stream_input_dropped", bytes: 52 });
+  expect(invokeMock).toHaveBeenLastCalledWith("bridge_stream_ack", { token: 42, count: 1 }, undefined);
+  const failure = { kind: "rejected", code: "busy", unaccepted: 17, message: "queue full" };
+  invokeMock.mockRejectedValueOnce(failure);
+  await expect(stream.input(new Uint8Array(100000))).rejects.toEqual(failure);
+  await stream.detach();
+  expect(invokeMock).toHaveBeenLastCalledWith("bridge_detach_stream", { token: 42 }, undefined);
+});

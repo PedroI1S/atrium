@@ -2,12 +2,13 @@
 //! token is the open request number, unique even across reconnects.
 use crate::{CommandError, WindowHandle};
 use atrium_protocol::{
-    limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES},
-    terminal::StreamEnd,
+    limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES,TERMINAL_INPUT_QUEUE_BYTES,MAX_STREAMS_PER_CONNECTION},
+    terminal::{StreamEnd,TerminalId},
     wire::{DaemonCommand, ErrorCode},
 };
 use std::collections::{HashMap, VecDeque};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot,Notify};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamEvent {
@@ -52,9 +53,9 @@ pub(crate) fn invalid(message: &str) -> CommandError {
 
 impl WindowHandle {
     pub async fn open_stream(&self, command: DaemonCommand) -> Result<Stream, CommandError> {
-        let terminal = match command {
-            DaemonCommand::AttachTerminal { .. } => true,
-            DaemonCommand::OpenCheckOutput { .. } => false,
+        let terminal = match &command {
+            DaemonCommand::AttachTerminal { terminal_id,.. } => Some(terminal_id.clone()),
+            DaemonCommand::OpenCheckOutput { .. } => None,
             _ => return Err(invalid("expected a stream command")),
         };
         let (tx, rx) = mpsc::unbounded_channel();
@@ -85,9 +86,6 @@ impl WindowHandle {
         Ok(stream)
     }
     pub fn stream_input(&self, token: u64, bytes: &[u8]) -> Result<(), CommandError> {
-        if bytes.len() > STREAM_FRAME_BYTES {
-            return Err(CommandError::TooLarge { bytes: bytes.len() });
-        }
         self.shared
             .with(|s| s.stream_input(self.generation, token, bytes))
     }
@@ -103,7 +101,7 @@ impl WindowHandle {
 
 pub(crate) struct Route {
     pub generation: u64,
-    pub terminal: bool,
+    pub terminal: Option<TerminalId>,
     pub tx: mpsc::UnboundedSender<StreamEvent>,
     outstanding: VecDeque<usize>,
     bytes: usize,
@@ -113,7 +111,7 @@ pub(crate) struct Route {
 pub(crate) struct Streams {
     // At most MAX_STREAMS_PER_CONNECTION entries. The key is connection-local.
     pub routes: HashMap<u32, (u64, Route)>,
-    pub input: Option<mpsc::Sender<Vec<u8>>>,
+    pub input: Option<Arc<Inputs>>,
 }
 
 impl Streams {
@@ -155,5 +153,62 @@ impl Streams {
         r.bytes += size;
         r.outstanding.push_back(size);
         r.tx.send(event).is_ok()
+    }
+}
+
+// One buffer per stream, even for a burst of single-byte keystrokes.
+// Attachments to the same terminal share the byte budget.
+struct Buffer {
+    id: u32,
+    terminal: TerminalId,
+    bytes: VecDeque<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct Inputs {
+    buffers: Mutex<VecDeque<Buffer>>,
+    pub ready: Notify,
+}
+
+pub(crate) enum Drain {
+    Stream(u32),
+    Terminal(TerminalId),
+}
+
+impl Inputs {
+    pub fn push(&self, id:u32, terminal:&TerminalId, bytes:&[u8]) -> Result<(),CommandError> {
+        if bytes.is_empty() { return Ok(()); }
+        let mut buffers = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        let used:usize = buffers.iter().filter(|b| &b.terminal==terminal).map(|b| b.bytes.len()).sum();
+        let accepted = bytes.len().min(TERMINAL_INPUT_QUEUE_BYTES - used);
+        if accepted != 0 {
+            if let Some(b) = buffers.iter_mut().find(|b| b.id==id) {
+                b.bytes.extend(&bytes[..accepted]);
+            } else {
+                if buffers.len() >= MAX_STREAMS_PER_CONNECTION {
+                    return Err(CommandError::InputFull{unaccepted:bytes.len()});
+                }
+                buffers.push_back(Buffer{id,terminal:terminal.clone(),bytes:VecDeque::from(bytes[..accepted].to_vec())});
+            }
+            self.ready.notify_one();
+        }
+        if accepted == bytes.len() {Ok(())} else {Err(CommandError::InputFull{unaccepted:bytes.len()-accepted})}
+    }
+
+    // The only consumer is the socket writer. Pick one frame, or only
+    // frames preceding a particular detach/close. Never hold across I/O.
+    pub fn pop(&self, drain:Option<&Drain>) -> Option<Vec<u8>> {
+        let mut buffers = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        let pos = buffers.iter().position(|b| match drain {
+            None => true,
+            Some(Drain::Stream(id)) => b.id==*id,
+            Some(Drain::Terminal(t)) => &b.terminal==t,
+        })?;
+        let b = &mut buffers[pos];
+        let n = b.bytes.len().min(STREAM_FRAME_BYTES);
+        let frame = crate::codec::stream(b.id,&b.bytes.make_contiguous()[..n]);
+        b.bytes.drain(..n);
+        if b.bytes.is_empty() { buffers.remove(pos); }
+        Some(frame)
     }
 }

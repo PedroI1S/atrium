@@ -72,16 +72,22 @@ impl Peer {
         self.try_read().await.expect("the client is connected")
     }
 
-    async fn send_bytes(&mut self, kind: u8, payload: &[u8]) {
+    async fn send_bytes(&mut self, kind: u8, payload: &[u8]) -> std::io::Result<()> {
         let mut frame = (payload.len() as u32 + 1).to_be_bytes().to_vec();
         frame.push(kind);
         frame.extend_from_slice(payload);
-        soon(self.stream.write_all(&frame)).await.expect("writes");
+        soon(self.stream.write_all(&frame)).await
+    }
+
+    async fn refused(&mut self, kind: u8, payload: &[u8]) {
+        if let Err(error) = self.send_bytes(kind, payload).await {
+            assert!(matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{error}");
+        }
     }
 
     async fn send(&mut self, message: &ServerMessage) {
         self.send_bytes(0, &serde_json::to_vec(message).expect("json"))
-            .await;
+            .await.expect("writes");
     }
 
     async fn ok(&mut self, request_id: u64, value: Value) {
@@ -320,12 +326,12 @@ async fn a_welcome_for_another_version_or_role_fails() {
         let client = Client::start(options(daemon.socket.clone()));
         let mut peer = daemon.accept().await;
         peer.read().await;
-        peer.send(&ServerMessage::Welcome {
+        peer.refused(0, &serde_json::to_vec(&ServerMessage::Welcome {
             protocol_version,
             daemon_version: "0.1.0".into(),
             daemon_pid: 42,
             role,
-        })
+        }).unwrap())
         .await;
         let state = state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
         assert!(
@@ -584,7 +590,7 @@ async fn a_daemon_that_breaks_the_protocol_fails_the_connection_until_asked() {
         let mut peer = daemon.accept().await;
         peer.welcome().await;
         connected(&client).await;
-        peer.send_bytes(kind, payload).await;
+        peer.refused(kind, payload).await;
         let state = state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
         assert!(
             matches!(&state, ConnectionState::Failed { message } if message.contains(why)),

@@ -856,19 +856,25 @@ mod platform {
         stream: &tokio::net::UnixStream,
         install: &super::DaemonInstall,
     ) -> Result<super::VerifiedDaemon, PeerError> {
+        let cred = stream.peer_cred().map_err(inspect)?;
+        check_socket(stream,cred.uid(),cred.pid(),install)
+    }
+
+    fn check_socket(stream:&tokio::net::UnixStream, uid:u32, pid:Option<i32>, install:&super::DaemonInstall) -> Result<super::VerifiedDaemon,PeerError> {
+        if uid != crate::current_euid() {
+            return Err(PeerError::OtherUser(uid));
+        }
+        let pid = pid.filter(|p| *p > 0)
+                .ok_or_else(|| PeerError::Inspect("missing daemon pid".into()))? as u32;
+        // SO_PEERPIDFD binds the pin to this socket, even on PID reuse.
+        let pidfd = peer_pidfd(stream.as_fd())?;
+        inspect_daemon(pidfd,pid,install)
+    }
+
+    fn inspect_daemon(pidfd:OwnedFd,pid:u32,install:&super::DaemonInstall) -> Result<super::VerifiedDaemon,PeerError> {
         use super::DaemonInstall;
         use std::os::unix::fs::OpenOptionsExt;
-
         let uid = crate::current_euid();
-        let cred = stream.peer_cred().map_err(inspect)?;
-        if cred.uid() != uid {
-            return Err(PeerError::OtherUser(cred.uid()));
-        }
-        let pidfd = peer_pidfd(stream.as_fd())?;
-        let pid =
-            cred.pid()
-                .filter(|p| *p > 0)
-                .ok_or_else(|| PeerError::Inspect("missing daemon pid".into()))? as u32;
 
         let proc_exe = format!("/proc/{pid}/exe");
         let binary = std::fs::OpenOptions::new()
@@ -945,6 +951,64 @@ mod platform {
             identity,
             pin: super::DaemonPin { pidfd },
         })
+    }
+
+    #[cfg(test)]
+    mod daemon_tests {
+        use super::*;
+        use super::super::DaemonInstall;
+        use std::{fs, os::unix::fs::{DirBuilderExt, PermissionsExt}, time::Duration};
+        use tokio::net::UnixListener;
+
+        #[test]
+        fn fixture() {
+            use std::io::Read;
+            if let Some(socket) = std::env::var_os("ATRIUM_PIN_TEST_SOCKET") {
+                let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                let _ = s.read(&mut [0]);
+            }
+        }
+
+        struct Folder(std::path::PathBuf);
+        impl Drop for Folder {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+
+        #[tokio::test]
+        async fn socket_pin_outlives_the_pid_and_rejects_a_valid_substitute() {
+            let dir = std::env::temp_dir().join(format!("atrium-pin-{}",std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let _cleanup = Folder(dir.clone());
+            let exe = dir.join("atriumd");
+            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            fs::set_permissions(&exe,fs::Permissions::from_mode(0o755)).unwrap();
+            let socket = dir.join("sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let spawn = || tokio::process::Command::new(&exe)
+                .args(["--exact","peer::platform::daemon_tests::fixture"])
+                .env_clear().env("ATRIUM_PIN_TEST_SOCKET",&socket)
+                .kill_on_drop(true).spawn().unwrap();
+            let install = DaemonInstall::Dev {dir: dir.clone()};
+            tokio::time::timeout(Duration::from_secs(15),async {
+                let mut old = spawn();
+                let (stale,_) = listener.accept().await.unwrap();
+                let pin = peer_pidfd(stale.as_fd()).unwrap();
+                old.kill().await.unwrap();
+                let mut next = spawn();
+                let (live,_) = listener.accept().await.unwrap();
+                let valid = super::super::verify_daemon_peer(&live,&install).unwrap();
+                assert_eq!(Some(valid.pid),next.id());
+                let uid = crate::current_euid();
+                // Simulate the kernel assigning the number to a new process.
+                // Its /proc entry, executable, and directory all pass.
+                assert!(matches!(inspect_daemon(pin,valid.pid,&install),
+                    Err(PeerError::Inspect(reason)) if reason.contains("pidfd_send_signal")));
+                assert!(check_socket(&stale,uid,Some(valid.pid as i32),&install).is_err());
+                assert!(matches!(check_socket(&live,uid.wrapping_add(1),Some(valid.pid as i32),&install), Err(PeerError::OtherUser(_))));
+                next.kill().await.unwrap();
+            }).await.unwrap();
+        }
     }
 
     #[test]

@@ -46,6 +46,11 @@ impl Daemon {
         Peer(soon(self.listener.accept()).await.unwrap().0)
     }
     pub async fn welcome(&self) -> Peer {
+        let (mut p, request_id) = self.subscribe().await;
+        p.ok(request_id, json!({})).await;
+        p
+    }
+    pub async fn subscribe(&self) -> (Peer,u64) {
         let mut p = self.accept().await;
         assert!(matches!(
             p.read().await,
@@ -69,8 +74,7 @@ impl Daemon {
         let ClientMessage::SubscribeWorkspaces { request_id } = p.read().await else {
             panic!()
         };
-        p.ok(request_id, json!({})).await;
-        p
+        (p,request_id)
     }
 }
 pub struct Peer(pub UnixStream);
@@ -87,10 +91,22 @@ impl Peer {
         self.frame(0, &bytes).await
     }
     pub async fn frame(&mut self, kind: u8, bytes: &[u8]) {
+        self.write_frame(kind, bytes).await.unwrap();
+    }
+    // A client can reject the length before the writer finishes the body.
+    pub async fn refused_frame(&mut self, kind: u8, bytes: &[u8]) {
+        if let Err(error) = self.write_frame(kind, bytes).await {
+            assert!(matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{error}");
+        }
+    }
+    pub async fn refused(&mut self, message: ServerMessage) {
+        self.refused_frame(0, &serde_json::to_vec(&message).unwrap()).await;
+    }
+    async fn write_frame(&mut self, kind: u8, bytes: &[u8]) -> std::io::Result<()> {
         let mut out = (bytes.len() as u32 + 1).to_be_bytes().to_vec();
         out.push(kind);
         out.extend_from_slice(bytes);
-        soon(self.0.write_all(&out)).await.unwrap();
+        soon(self.0.write_all(&out)).await
     }
     pub async fn data(&mut self, id: u32, bytes: &[u8]) {
         self.frame(1, &[&id.to_be_bytes()[..], bytes].concat())

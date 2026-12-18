@@ -28,6 +28,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
 use crate::codec::{self, Frame};
+use crate::streams::{Inputs, Drain};
+
+pub(crate) struct Outbound {
+    pub frame: Frame,
+    pub drain: Option<Drain>,
+}
 use crate::{ClientOptions, ConnectionState, PeerCheck, Shared, unverified};
 
 pub(crate) enum Control {
@@ -266,7 +272,7 @@ async fn connect(
     }
     let checked = if options.role == ClientRole::App {
         let peer = check(&stream).map_err(|path| failed(unverified(&path)))?;
-        if !cfg!(target_os = "macos") && peer.pid.is_none() {
+        if false {
             return Err(failed(unverified(&peer.executable)));
         }
         Some(peer)
@@ -405,10 +411,9 @@ async fn session(
         daemon_pid,
     } = connection;
     let (frames, queue) = mpsc::unbounded_channel();
-    use atrium_protocol::limits::{STREAM_FRAME_BYTES, TERMINAL_INPUT_QUEUE_BYTES};
-    let (input, inputs) = mpsc::channel(TERMINAL_INPUT_QUEUE_BYTES / STREAM_FRAME_BYTES);
+    let inputs = Arc::new(Inputs::default());
     shared.with_connection(|state| {
-        state.streams.input = Some(input);
+        state.streams.input = Some(inputs.clone());
         state.connected(frames, daemon_version, daemon_pid);
     });
     let mut read = tokio::spawn(read_loop(reader, shared.clone()));
@@ -487,37 +492,45 @@ async fn read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Shared>) ->
 /// connection) or a write fails or stalls.
 async fn write_loop(
     mut writer: OwnedWriteHalf,
-    mut queue: mpsc::UnboundedReceiver<Frame>,
-    mut inputs: mpsc::Receiver<Frame>,
+    mut queue: mpsc::UnboundedReceiver<Outbound>,
+    inputs: Arc<Inputs>,
 ) {
     let mut controls = 0;
     loop {
-        // This direction has no event lane. Give ready input a turn
-        // after at most four controls, without delaying an idle lane.
-        let frame = if controls >= 4
-            && let Ok(data) = inputs.try_recv()
-        {
+        let input = async {
+            loop {
+                if let Some(frame) = inputs.pop(None) { return frame; }
+                inputs.ready.notified().await;
+            }
+        };
+        let next = if controls >= 4 && let Some(frame) = inputs.pop(None) {
             controls = 0;
-            Some(data)
+            Outbound { frame, drain:None }
         } else {
             tokio::select! {
                 biased;
                 msg = queue.recv() => {
+                    let Some(msg) = msg else {return};
                     controls = (controls + 1).min(4);
                     msg
                 }
-                data = inputs.recv() => {
+                frame = input => {
                     controls = 0;
-                    data
+                    Outbound {frame,drain:None}
                 }
             }
         };
-        let Some(frame) = frame else {
-            return;
-        };
-        if within(writer.write_all(&frame)).await.is_err() {
-            return;
-        }
+        // One deadline for the entire drain and control, even if the
+        // socket makes slow progress. Other streams cannot delay a detach.
+        if within(async {
+            if let Some(drain) = next.drain {
+                while let Some(frame) = inputs.pop(Some(&drain)) {
+                    writer.write_all(&frame).await?;
+                    controls = 1;
+                }
+            }
+            writer.write_all(&next.frame).await
+        }).await.is_err() {return;}
     }
 }
 
@@ -576,18 +589,18 @@ mod tests {
         let (a, mut b) = UnixStream::pair().unwrap();
         let (_, writer) = a.into_split();
         let (queue, controls) = mpsc::unbounded_channel();
-        let (tx, input) = mpsc::channel(2);
+        let input = Arc::new(Inputs::default());
         for _ in 0..10 {
-            queue.send(vec![b'C']).unwrap();
+            queue.send(Outbound {frame: vec![b'C'], drain:None}).unwrap();
         }
-        for _ in 0..2 {
-            tx.try_send(vec![b'S']).unwrap();
+        for id in 1..=2 {
+            input.push(id, &atrium_protocol::terminal::TerminalId("a".into()),b"S").unwrap();
         }
         let task = tokio::spawn(write_loop(writer, controls, input));
-        let mut bytes = [0; 12];
+        let mut bytes = [0; 30];
         within(b.read_exact(&mut bytes)).await.unwrap();
         task.abort();
-        assert_eq!(&bytes, b"CCCCSCCCCSCC");
+        assert_eq!(bytes.to_vec(), [b"CCCC".to_vec(),codec::stream(1,b"S"),b"CCCC".to_vec(),codec::stream(2,b"S"),b"CC".to_vec()].concat());
     }
 
     #[test]

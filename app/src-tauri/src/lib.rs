@@ -609,6 +609,7 @@ fn bridge_stream_input(
     let invalid = || CommandFailure::Rejected {
         code: atrium_protocol::wire::ErrorCode::Invalid,
         message: "expected binary stream input".into(),
+        unaccepted: None,
     };
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err(invalid());

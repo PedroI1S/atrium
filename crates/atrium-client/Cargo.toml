@@ -22,6 +22,7 @@ specta = { version = "=2.0.0-rc.26", features = ["derive", "serde_json"], option
 ts = ["dep:specta", "atrium-protocol/ts"]
 
 [dev-dependencies]
+rustix = { version = "1", features = ["net"] }
 tempfile = "3"
 
 [lints]

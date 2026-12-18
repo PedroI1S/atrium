@@ -32,13 +32,7 @@ async fn stream_frames_reach_the_subscriber_of_their_stream() {
     let (b, ()) = tokio::join!(soon(h.open_stream(check)), p.opened(9));
     let mut b = b.unwrap();
     assert!(h.stream_input(b.token(), b"x").is_err());
-    assert!(
-        h.stream_input(
-            a.token(),
-            &vec![0; atrium_protocol::limits::STREAM_FRAME_BYTES + 1]
-        )
-        .is_err()
-    );
+    // Input larger than one frame is covered by the paste test below.
     p.data(99, b"ignored").await;
     p.data(9, b"check").await;
     p.data(7, &[255, 0]).await;
@@ -65,14 +59,13 @@ async fn stream_frames_reach_the_subscriber_of_their_stream() {
         soon(b.recv()).await,
         Some(StreamEvent::Data(b"check".to_vec()))
     );
-    p.data(9, &vec![0; atrium_protocol::limits::STREAM_FRAME_BYTES + 1])
-        .await;
-    soon(
-        c.connection()
-            .wait_for(|s| matches!(s, ConnectionState::Failed { .. })),
-    )
-    .await
-    .unwrap();
+    #[cfg(target_os = "linux")]
+    rustix::net::sockopt::set_socket_send_buffer_size(&p.0, 4096).unwrap();
+    let mut body = 9u32.to_be_bytes().to_vec();
+    body.extend(vec![0; atrium_protocol::limits::STREAM_FRAME_BYTES + 1]);
+    p.refused_frame(1, &body).await;
+    assert!(matches!(&*soon(c.connection().wait_for(|s| matches!(s, ConnectionState::Failed { .. }))).await.unwrap(),
+        ConnectionState::Failed {message} if message.contains("invalid stream length")));
 }
 
 /// §3.4: `SubscribeWorkspaces`'s snapshot, `WorkspacesSynced`, then updates.
@@ -154,7 +147,7 @@ async fn s16_fabricated_handshake_pid_is_dropped() {
             p.read().await,
             ClientMessage::Hello { replace: None, .. }
         ));
-        p.send(answer).await;
+        p.refused(answer).await;
         assert_eq!(
             settled(&c).await,
             ConnectionState::Failed {
@@ -311,7 +304,7 @@ async fn s14_oversized_workspace_update_is_a_protocol_failure() {
     let w = c.open_window("a");
     w.handle().subscribe_workspaces();
     let mut p = d.welcome().await;
-    p.send(ServerMessage::WorkspaceRemoved {
+    p.refused(ServerMessage::WorkspaceRemoved {
         workspace_id: atrium_protocol::workspace::WorkspaceId(
             "x".repeat(atrium_protocol::limits::MAX_RESPONSE_BYTES),
         ),
@@ -322,9 +315,173 @@ async fn s14_oversized_workspace_update_is_a_protocol_failure() {
         let mut w = w;
         tokio::select! {
             state = states.wait_for(|s|matches!(s, ConnectionState::Failed{..})) =>
-                assert!(matches!(&*state.unwrap(), ConnectionState::Failed{ message } if message.contains("size"))),
+                assert!(matches!(&*state.unwrap(), ConnectionState::Failed{ message } if message.contains("control message size limit"))),
             _ = next_update(&mut w) => panic!("oversize update reached the window"),
         }
     }).await;
     p.eof().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s16_linux_requires_a_pid_even_when_the_checker_returns_ok() {
+    let d = Daemon::new();
+    let c = Client::start_checked(d.options(ClientRole::App), Arc::new(|_| Ok(CheckedPeer {
+        pid: None, executable: "/safe/atriumd".into()
+    })));
+    d.accept().await.eof().await;
+    assert_eq!(settled(&c).await, ConnectionState::Failed { message: atrium_client::unverified(std::path::Path::new("/safe/atriumd")) });
+}
+
+#[tokio::test]
+async fn workspace_refusal_preserves_inbox_and_threads_and_retries_on_reconnect() {
+    use atrium_protocol::wire::{CommandResult, ErrorCode, ThreadId};
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let mut w = c.open_window("a");
+    let h = w.handle();
+    h.show_inbox(true);
+    h.subscribe_workspaces();
+    let (mut p, request_id) = d.subscribe().await;
+    p.send(ServerMessage::Response {request_id, result:CommandResult::Err{code:ErrorCode::Internal,message:"not implemented yet".into()}}).await;
+    p.send(ServerMessage::InboxUpdated {items: vec![]}).await;
+    let thread_id = ThreadId("thread".into());
+    h.view(thread_id.clone());
+    let ClientMessage::Subscribe { request_id, .. } = p.read().await else {panic!()};
+    p.ok(request_id,json!({"replay_until":null})).await;
+    p.send(ServerMessage::ReplayDone {thread_id, last:None}).await;
+    let mut inbox = false;
+    let mut reset = false;
+    soon(async {
+        loop {
+            let item = w.recv().await.unwrap();
+            h.ack(item.seq);
+            let value:serde_json::Value = serde_json::from_str(&item.json).unwrap();
+            match value["type"].as_str().unwrap() {
+                "inbox_updated" => inbox=true,
+                "workspaces_reset" => reset=true,
+                "workspaces_synced" => panic!("refused subscription was marked synced"),
+                "snapshot" => break,
+                _ => {}
+            }
+        }
+    }).await;
+    assert!(inbox && reset && matches!(settled(&c).await,ConnectionState::Connected{..}));
+    drop(p);
+    let mut p = d.welcome().await;
+    p.send(ServerMessage::WorkspacesSynced).await;
+    assert_eq!(next_update(&mut w).await, ServerMessage::WorkspacesSynced);
+}
+
+#[tokio::test]
+async fn malformed_workspace_success_fails_the_connection() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    w.handle().subscribe_workspaces();
+    let (mut p, request_id) = d.subscribe().await;
+    p.refused(ServerMessage::Response {request_id, result:atrium_protocol::wire::CommandResult::Ok{value:json!({"unexpected":true})}}).await;
+    assert!(matches!(&*soon(c.connection().wait_for(|s| matches!(s, ConnectionState::Failed { .. }))).await.unwrap(),
+        ConnectionState::Failed {message} if message.contains("malformed")));
+}
+
+async fn attached(h:&atrium_client::WindowHandle, p:&mut Peer, id:u32, name:&str) -> atrium_client::Stream {
+    let cmd = DaemonCommand::AttachTerminal { terminal_id: atrium_protocol::terminal::TerminalId(name.into()),cols:80,rows:24 };
+    let (stream, ()) = tokio::join!(soon(h.open_stream(cmd)), p.opened(id));
+    stream.unwrap()
+}
+
+async fn read_input(p:&mut Peer,id:u32) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let len = soon(p.0.read_u32()).await.unwrap() as usize;
+    assert!((6..=5+atrium_protocol::limits::STREAM_FRAME_BYTES).contains(&len));
+    assert_eq!(soon(p.0.read_u8()).await.unwrap(),1);
+    assert_eq!(soon(p.0.read_u32()).await.unwrap(),id);
+    let mut data = vec![0;len-5];
+    soon(p.0.read_exact(&mut data)).await.unwrap();
+    data
+}
+
+#[tokio::test]
+async fn terminal_paste_is_split_in_order_and_reports_the_exact_unaccepted_tail() {
+    use atrium_protocol::limits::TERMINAL_INPUT_QUEUE_BYTES as LIMIT;
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    let h = w.handle();
+    h.subscribe_workspaces();
+    let mut p = d.welcome().await;
+    let a = attached(&h,&mut p,1,"a").await;
+    let same = attached(&h,&mut p,2,"a").await;
+    let b = attached(&h,&mut p,3,"b").await;
+    // No await until all input is queued on this current-thread runtime.
+    for _ in 0..2000 {h.stream_input(a.token(),b"k").unwrap();}
+    let paste: Vec<_> = (0..LIMIT-2000+13).map(|i| (i%251) as u8).collect();
+    let err = h.stream_input(a.token(),&paste).unwrap_err();
+    assert!(err.to_string().contains("13 bytes"),"{err}");
+    assert!(h.stream_input(same.token(),b"x").is_err());
+    h.stream_input(b.token(), b"other").unwrap();
+    let mut got = vec![];
+    while got.len()<LIMIT {got.extend(read_input(&mut p,1).await);}
+    assert_eq!(got,[vec![b'k';2000],paste[..paste.len()-13].to_vec()].concat());
+    assert_eq!(read_input(&mut p,3).await,b"other");
+    h.stream_input(same.token(),b"x").unwrap();
+}
+
+#[tokio::test]
+async fn detach_drains_only_its_own_accepted_input() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    let h = w.handle();
+    h.subscribe_workspaces();
+    let mut p = d.welcome().await;
+    let a = attached(&h,&mut p,1,"a").await;
+    let b = attached(&h,&mut p,2,"b").await;
+    h.stream_input(b.token(),b"other").unwrap();
+    h.stream_input(a.token(),b"exit\n").unwrap();
+    h.detach_stream(a.token()).unwrap();
+    assert_eq!(read_input(&mut p,1).await,b"exit\n");
+    assert!(matches!(p.read().await,ClientMessage::Command{command:DaemonCommand::DetachStream{stream_id:1},..}));
+    assert_eq!(read_input(&mut p,2).await,b"other");
+}
+
+#[tokio::test]
+async fn close_terminal_follows_accepted_input() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    let h = w.handle();
+    h.subscribe_workspaces();
+    let mut p = d.welcome().await;
+    let a = attached(&h,&mut p,1,"a").await;
+    h.stream_input(a.token(),b"exit\n").unwrap();
+    let close = c.command(DaemonCommand::CloseTerminal{terminal_id:atrium_protocol::terminal::TerminalId("a".into())});
+    let (answer,()) = tokio::join!(biased; soon(close),async {
+        assert_eq!(read_input(&mut p,1).await,b"exit\n");
+        let ClientMessage::Command{request_id, command:DaemonCommand::CloseTerminal{..}} = p.read().await else {panic!()};
+        p.ok(request_id,json!({})).await;
+    });
+    answer.unwrap();
+}
+
+#[tokio::test]
+async fn stream_limit_counts_open_and_pending_attachments() {
+    use atrium_protocol::limits::MAX_STREAMS_PER_CONNECTION as LIMIT;
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    let h = w.handle();
+    h.subscribe_workspaces();
+    let mut p = d.welcome().await;
+    let mut streams = vec![];
+    for id in 1..LIMIT {streams.push(attached(&h,&mut p,id as u32,"a").await);}
+    let last = h.open_stream(terminal());
+    let (stream,()) = tokio::join!(biased;soon(last),async {
+        let ClientMessage::Command{request_id,..}=p.read().await else {panic!()};
+        assert!(matches!(soon(h.open_stream(terminal())).await,Err(atrium_client::CommandError::Rejected{code:atrium_protocol::wire::ErrorCode::LimitReached,..})));
+        p.ok(request_id,json!({"stream_id":LIMIT})).await;
+    });
+    let _last=stream.unwrap();
+    assert!(matches!(soon(h.open_stream(terminal())).await,Err(atrium_client::CommandError::Rejected{code:atrium_protocol::wire::ErrorCode::LimitReached,..})));
 }

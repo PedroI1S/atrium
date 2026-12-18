@@ -50,7 +50,9 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::StreamEvent;
 use crate::cache::ThreadCache;
-use crate::codec::{self, Frame};
+use crate::codec;
+use crate::connection::Outbound;
+use crate::streams::Drain;
 use crate::streams::{Route, Streams, invalid};
 use crate::{CommandError, ConnectionState, Delivery, MAX_CACHED_THREAD_BYTES, Outgoing, Page};
 use atrium_protocol::terminal::{StreamEnd, StreamOpened};
@@ -228,7 +230,7 @@ pub(crate) struct State {
     windows: BTreeMap<String, WindowState>,
     generations: u64,
     /// Frames to the daemon; `None` while there is no connection.
-    writer: Option<mpsc::UnboundedSender<Frame>>,
+    writer: Option<mpsc::UnboundedSender<Outbound>>,
     pub(crate) streams: Streams,
     requests: u64,
     commands: HashMap<u64, PendingCommand>,
@@ -236,6 +238,7 @@ pub(crate) struct State {
     inbox_request: Option<u64>,
     workspace_request: Option<u64>,
     workspace_enabled: bool,
+    workspace_subscribed: bool,
     closed: bool,
 }
 
@@ -385,6 +388,7 @@ impl State {
             inbox_request: None,
             workspace_request: None,
             workspace_enabled: false,
+            workspace_subscribed: false,
             closed: false,
         }
     }
@@ -404,7 +408,7 @@ impl State {
         {
             // A closed channel means the connection is going down; the
             // disconnect that follows cleans up.
-            let _ = writer.send(frame);
+            let _ = writer.send(Outbound { frame, drain: None });
         }
     }
 
@@ -433,7 +437,7 @@ impl State {
     /// from where their caches end.
     pub(crate) fn connected(
         &mut self,
-        writer: mpsc::UnboundedSender<Frame>,
+        writer: mpsc::UnboundedSender<Outbound>,
         daemon_version: String,
         daemon_pid: u32,
     ) {
@@ -475,6 +479,7 @@ impl State {
         self.subscribes.clear();
         self.inbox_request = None;
         self.workspace_request = None;
+        self.workspace_subscribed = false;
         self.known.workspace = Default::default();
         for window in self.windows.values_mut() {
             if !matches!(window.workspace, WorkspaceView::Off) {
@@ -615,7 +620,7 @@ impl State {
             | ServerMessage::GitOpUpdated { .. }
             | ServerMessage::TerminalUpdated { .. }
             | ServerMessage::WorkspacesSynced => {
-                if !self.workspace_enabled || self.workspace_request.is_some() {
+                if !self.workspace_subscribed {
                     return Err("unsolicited workspace update".into());
                 }
                 let synced = matches!(message, ServerMessage::WorkspacesSynced);
@@ -713,8 +718,14 @@ impl State {
         if self.workspace_request == Some(request) {
             self.workspace_request = None;
             return match result {
-                CommandResult::Ok { value } if value.is_object() => Ok(()),
-                _ => Err("workspace subscription refused or malformed".into()),
+                CommandResult::Ok { value } if value.as_object().is_some_and(|o| o.is_empty()) => {
+                    self.workspace_subscribed = true;
+                    Ok(())
+                }
+                CommandResult::Ok { .. } => Err("malformed workspace subscription response".into()),
+                // Keep M1 usable with a daemon that doesn't implement workspaces yet.
+                // The reset remains unsynced until the next connection subscribes.
+                CommandResult::Err { .. } => Ok(()),
             };
         }
         if self.inbox_request == Some(request) {
@@ -878,12 +889,17 @@ impl State {
             return Err(CommandError::NotConnected);
         };
         let request = self.requests + 1;
+        let drain = match &command {
+            DaemonCommand::DetachStream {stream_id} => Some(Drain::Stream(*stream_id)),
+            DaemonCommand::CloseTerminal {terminal_id} => Some(Drain::Terminal(terminal_id.clone())),
+            _ => None,
+        };
         let frame = codec::encode(&ClientMessage::Command {
             request_id: request,
             command,
         })
         .map_err(|bytes| CommandError::TooLarge { bytes })?;
-        writer.send(frame).map_err(|_| CommandError::NotConnected)?;
+        writer.send(Outbound {frame,drain}).map_err(|_| CommandError::NotConnected)?;
         self.requests = request;
         self.commands
             .insert(request, PendingCommand { reply, route });
@@ -903,18 +919,8 @@ impl State {
         bytes: &[u8],
     ) -> Result<(), CommandError> {
         let id = self.streams.owned(generation, token)?;
-        if !self.streams.routes[&id].1.terminal {
-            return Err(invalid("check output is read-only"));
-        }
-        self.streams
-            .input
-            .as_ref()
-            .ok_or(CommandError::NotConnected)?
-            .try_send(codec::stream(id, bytes))
-            .map_err(|_| CommandError::Rejected {
-                code: ErrorCode::Busy,
-                message: "terminal input queue full".into(),
-            })
+        let terminal = self.streams.routes[&id].1.terminal.as_ref().ok_or_else(|| invalid("check output is read-only"))?;
+        self.streams.input.as_ref().ok_or(CommandError::NotConnected)?.push(id,terminal,bytes)
     }
 
     pub(crate) fn detach_stream(
@@ -1285,7 +1291,7 @@ mod tests {
     /// A state with a connection whose frames the test reads.
     struct Rig {
         state: State,
-        frames: mpsc::UnboundedReceiver<Frame>,
+        frames: mpsc::UnboundedReceiver<Outbound>,
     }
 
     impl Rig {
@@ -1313,7 +1319,7 @@ mod tests {
         fn sent(&mut self) -> Vec<ClientMessage> {
             let mut messages = Vec::new();
             while let Ok(frame) = self.frames.try_recv() {
-                messages.push(serde_json::from_slice(&frame[5..]).expect("a client message"));
+                messages.push(serde_json::from_slice(&frame.frame[5..]).expect("a client message"));
             }
             messages
         }
