@@ -47,6 +47,24 @@ mod codec;
 mod connection;
 mod delivery;
 mod state;
+mod streams;
+mod workspaces;
+pub use streams::{Stream, StreamEvent};
+
+pub use connection::replace_hello;
+
+/// The app supplies the platform check and retains its process pin. A
+/// missing pid is permitted only during the macOS interim rule.
+pub struct CheckedPeer {
+    pub pid: Option<u32>,
+    pub executable: PathBuf,
+}
+pub type PeerCheck =
+    Arc<dyn Fn(&tokio::net::UnixStream) -> Result<CheckedPeer, PathBuf> + Send + Sync>;
+
+pub fn unverified(path: &std::path::Path) -> String {
+    format!("Atrium couldn't verify its daemon ({})", path.display())
+}
 
 pub use delivery::{CommandError, ConnectionState, Delivery, Outgoing, Page};
 
@@ -130,18 +148,20 @@ impl Client {
     /// Starts connecting, in a task on the current Tokio runtime, and
     /// returns at once.
     pub fn start(options: ClientOptions) -> Self {
-        Self::start_with(options, Limits::default())
+        // Test harnesses use Dev. App always needs a verifier.
+        let path = options.socket.clone();
+        Self::start_checked(options, Arc::new(move |_| Err(path.clone())))
     }
 
-    fn start_with(options: ClientOptions, limits: Limits) -> Self {
-        let state = State::new(limits);
+    pub fn start_checked(options: ClientOptions, check: PeerCheck) -> Self {
+        let state = State::new(Limits::default());
         let (connection, _) = watch::channel(state.connection().clone());
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
             connection,
         });
         let (control, commands) = mpsc::unbounded_channel();
-        tokio::spawn(connection::run(shared.clone(), options, commands));
+        tokio::spawn(connection::run(shared.clone(), options, check, commands));
         Self { shared, control }
     }
 
@@ -275,6 +295,13 @@ impl WindowHandle {
     pub fn show_inbox(&self, show: bool) {
         self.shared
             .with(|state| state.show_inbox(&self.label, self.generation, show));
+    }
+
+    /// Subscribe this window to workspace updates on the ordinary JSON
+    /// queue. A local workspaces_reset starts each replacement snapshot.
+    pub fn subscribe_workspaces(&self) {
+        self.shared
+            .with(|s| s.subscribe_workspaces(&self.label, self.generation));
     }
 
     /// Starts viewing a thread: a [`Delivery::Snapshot`] follows once the

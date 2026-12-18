@@ -570,7 +570,7 @@ async fn an_unsafe_socket_is_never_connected_to_and_starts_nothing() {
 async fn a_daemon_that_breaks_the_protocol_fails_the_connection_until_asked() {
     let bad: [(u8, &[u8], &str); 4] = [
         (9, b"{}", "invalid frame"),
-        (1, b"\0\0\0\x01x", "invalid frame"),
+        (1, b"\0\0\0", "invalid frame"),
         (0, b"{\"type\":\"nonsense\"}", "can't read"),
         (
             0,

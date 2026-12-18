@@ -207,6 +207,7 @@ pub async fn forward(mut window: Window, sink: impl Sink) {
 
 /// The process's client and the forwarding task of each attached webview.
 pub struct Bridge {
+    upgrade: Option<Arc<crate::upgrade::Upgrade>>,
     client: Client,
     /// The runtime the client runs on. Webviews attach from synchronous
     /// commands, which have no runtime of their own.
@@ -217,8 +218,39 @@ pub struct Bridge {
 impl Bridge {
     /// Must be called on a Tokio runtime.
     pub fn start(options: ClientOptions) -> Self {
+        if options.role == ClientRole::App
+            && let Ok(install) = peer::own_install()
+        {
+            let lock = options.socket.with_file_name("daemon.lock");
+            return Self::start_for_install(options, lock, install);
+        }
+        Self::with_client(Client::start(options), None)
+    }
+
+    pub fn start_for_install(
+        options: ClientOptions,
+        lock: PathBuf,
+        install: peer::DaemonInstall,
+    ) -> Self {
+        let upgrade = crate::upgrade::Upgrade::new(options.clone(), lock, install);
+        let client = Client::start_checked(options, upgrade.checker());
+        Self::with_client(client, Some(upgrade))
+    }
+
+    pub async fn replace(&self, mode: atrium_protocol::wire::StopMode) -> Result<(), String> {
+        let upgrade = self
+            .upgrade
+            .as_ref()
+            .ok_or("replacement requires an App connection")?;
+        upgrade.replace(&self.client, mode).await?;
+        self.client.reconnect();
+        Ok(())
+    }
+
+    fn with_client(client: Client, upgrade: Option<Arc<crate::upgrade::Upgrade>>) -> Self {
         Self {
-            client: Client::start(options),
+            client,
+            upgrade,
             runtime: tokio::runtime::Handle::current(),
             forwarders: Mutex::new(HashMap::new()),
         }
@@ -233,6 +265,7 @@ impl Bridge {
     /// client replaces the window and the old task ends.
     pub fn attach(&self, label: &str, sink: impl Sink) {
         let window = self.client.open_window(label);
+        window.handle().subscribe_workspaces();
         let task = self.runtime.spawn(forward(window, sink));
         let previous = self
             .forwarders
@@ -267,6 +300,10 @@ impl Bridge {
     pub fn connection(&self) -> ConnectionState {
         self.client.connection().borrow().clone()
     }
+}
+
+pub fn daemon_check_active() -> bool {
+    peer::daemon_check_active()
 }
 
 /// `atriumd` ships next to the app's executable. A debug build may point

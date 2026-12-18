@@ -19,7 +19,7 @@ vi.mock("../platform", () => ({
   inTauri: true,
 }));
 
-import { attach, daemon, viewThread } from "./client";
+import { attach, daemon, viewThread, openStream, daemonCheckActive } from "./client";
 
 const baseSummary: ThreadSummary = {
   thread_id: "t-old",
@@ -191,4 +191,26 @@ describe("bridge client batch receive path", () => {
       errSpy.mockRestore();
     }
   });
+});
+
+it("keeps hostile terminal bytes on the stream channel, including OSC links and a megabyte title", async () => {
+  invokeMock.mockReset().mockResolvedValue(7);
+  const chunks: Uint8Array[] = [];
+  const notices: unknown[] = [];
+  const stream = await openStream({type:"attach_terminal",terminal_id:"term_1",cols:80,rows:24}, {
+    data: bytes => chunks.push(bytes), dropped: count => notices.push(count), closed: reason => notices.push(reason),
+  });
+  const channel = activeChannel!;
+  const bytes = new TextEncoder().encode("\x1b]52;c;eA==\x07\x1b]8;;file:///private\x07\x1b]8;;javascript:alert(1)\x07\x1b]0;"+"x".repeat(1024*1024)+"\x07");
+  for(let i=0;i<bytes.length;i+=65536) channel.onmessage!(bytes.slice(i,i+65536).buffer);
+  expect(chunks.reduce((sum,c)=>sum+c.byteLength,0)).toBe(bytes.length);
+  expect(chunks[0]).toEqual(bytes.slice(0,65536));
+  await stream.input(new Uint8Array([0,255]));
+  channel.onmessage!({type:"stream_input_dropped",bytes:2});
+  channel.onmessage!({type:"stream_closed",reason:{type:"terminal_exited"}});
+  expect(notices).toEqual([2,{type:"terminal_exited"}]);
+  expect(new Set(invokeMock.mock.calls.map(([name])=>name))).toEqual(new Set(["bridge_open_stream","bridge_stream_input","bridge_stream_ack"]));
+  invokeMock.mockResolvedValueOnce(false);
+  expect(await daemonCheckActive()).toBe(false);
+  expect(invokeMock).toHaveBeenLastCalledWith("daemon_check_active",undefined);
 });

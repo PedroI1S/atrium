@@ -3,40 +3,174 @@
 //! The orchestrator wrote these stubs; their bodies are M2S1-09's, which
 //! un-ignores each one as it implements it (contract §8).
 
+mod support;
+use atrium_client::{CheckedPeer, Client, ConnectionState, StreamEvent};
+use atrium_protocol::{
+    PROTOCOL_VERSION,
+    terminal::StreamEnd,
+    wire::{ClientMessage, ClientRole, DaemonCommand, ServerMessage},
+};
+use serde_json::json;
+use std::sync::Arc;
+use support::*;
+
 /// §3.4: binary stream frames, `StreamClosed` and `StreamInputDropped` are delivered per stream id.
-#[test]
-#[ignore = "M2S1-09"]
-fn stream_frames_reach_the_subscriber_of_their_stream() {
-    unimplemented!("M2S1-09")
+#[tokio::test]
+async fn stream_frames_reach_the_subscriber_of_their_stream() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    let h = w.handle();
+    h.subscribe_workspaces();
+    let mut p = d.welcome().await;
+    let (a, ()) = tokio::join!(soon(h.open_stream(terminal())), p.opened(7));
+    let mut a = a.unwrap();
+    let check = DaemonCommand::OpenCheckOutput {
+        run_id: atrium_protocol::checks::CheckRunId("run_1".into()),
+        position: 1,
+    };
+    let (b, ()) = tokio::join!(soon(h.open_stream(check)), p.opened(9));
+    let mut b = b.unwrap();
+    assert!(h.stream_input(b.token(), b"x").is_err());
+    assert!(
+        h.stream_input(
+            a.token(),
+            &vec![0; atrium_protocol::limits::STREAM_FRAME_BYTES + 1]
+        )
+        .is_err()
+    );
+    p.data(99, b"ignored").await;
+    p.data(9, b"check").await;
+    p.data(7, &[255, 0]).await;
+    p.send(ServerMessage::StreamInputDropped {
+        stream_id: 7,
+        bytes: 12,
+    })
+    .await;
+    p.send(ServerMessage::StreamClosed {
+        stream_id: 7,
+        reason: StreamEnd::TerminalExited,
+    })
+    .await;
+    p.data(7, b"late").await;
+    assert_eq!(soon(a.recv()).await, Some(StreamEvent::Data(vec![255, 0])));
+    assert_eq!(soon(a.recv()).await, Some(StreamEvent::InputDropped(12)));
+    assert_eq!(
+        soon(a.recv()).await,
+        Some(StreamEvent::Closed(StreamEnd::TerminalExited))
+    );
+    assert_eq!(soon(a.recv()).await, None);
+    assert!(h.stream_input(a.token(), b"x").is_err());
+    assert_eq!(
+        soon(b.recv()).await,
+        Some(StreamEvent::Data(b"check".to_vec()))
+    );
+    p.data(9, &vec![0; atrium_protocol::limits::STREAM_FRAME_BYTES + 1])
+        .await;
+    soon(
+        c.connection()
+            .wait_for(|s| matches!(s, ConnectionState::Failed { .. })),
+    )
+    .await
+    .unwrap();
 }
 
 /// §3.4: `SubscribeWorkspaces`'s snapshot, `WorkspacesSynced`, then updates.
-#[test]
-#[ignore = "M2S1-09"]
-fn workspace_updates_are_delivered() {
-    unimplemented!("M2S1-09")
+#[tokio::test]
+async fn workspace_updates_are_delivered() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let mut w = c.open_window("a");
+    w.handle().subscribe_workspaces();
+    let mut p = d.welcome().await;
+    for msg in [ServerMessage::TerminalUpdated{terminal:serde_json::from_value(json!({"terminal_id":"term_1","worktree_id":"wt_1","state":{"type":"running"},"created_at_ms":1})).unwrap()},ServerMessage::WorkspacesSynced,ServerMessage::WorkspaceRemoved{workspace_id:atrium_protocol::workspace::WorkspaceId("gone".into())}]{
+p.send(msg.clone()).await;
+loop{
+let item=soon(w.recv()).await.unwrap();
+w.handle().ack(item.seq);
+if let Ok(update)=serde_json::from_str::<ServerMessage>(&item.json){
+assert_eq!(update,msg);break;
+}
+}
+}
 }
 
 /// S16: a `Welcome` or `Incompatible` whose `daemon_pid` differs from the verified peer drops the connection; no command is sent and nothing is signalled.
-#[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
+#[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
-fn s16_fabricated_handshake_pid_is_dropped() {
-    unimplemented!("M2S1-09; on macOS, M2S1-18")
+async fn s16_fabricated_handshake_pid_is_dropped() {
+    for answer in [
+        ServerMessage::Welcome {
+            role: ClientRole::App,
+            protocol_version: PROTOCOL_VERSION,
+            daemon_pid: 9001,
+            daemon_version: "v".into(),
+        },
+        ServerMessage::Incompatible {
+            protocol_version: 2,
+            daemon_pid: 9001,
+            daemon_version: "v".into(),
+            running_turns: 0,
+            message: "replace me".into(),
+        },
+    ] {
+        let d = Daemon::new();
+        let c = Client::start_checked(
+            d.options(ClientRole::App),
+            Arc::new(|_| {
+                Ok(CheckedPeer {
+                    pid: Some(42),
+                    executable: "/safe/atriumd".into(),
+                })
+            }),
+        );
+        let mut p = d.accept().await;
+        assert!(matches!(
+            p.read().await,
+            ClientMessage::Hello { replace: None, .. }
+        ));
+        p.send(answer).await;
+        assert_eq!(
+            settled(&c).await,
+            ConnectionState::Failed {
+                message: "Atrium couldn't verify its daemon (/safe/atriumd)".into()
+            }
+        );
+        p.eof().await;
+    }
 }
 
 /// S16: the lock file only corroborates; one naming another process never stands in for a failed check.
-#[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
+#[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
-fn s16_lock_file_naming_another_process_doesnt_help() {
-    unimplemented!("M2S1-09; on macOS, M2S1-18")
+async fn s16_lock_file_naming_another_process_doesnt_help() {
+    let d = Daemon::new();
+    std::fs::write(
+        d.dir.path().join("daemon.lock"),
+        serde_json::to_vec(&json!({"pid":1,"start_time":2,"pgid":1,"executable":"/safe/atriumd"}))
+            .unwrap(),
+    )
+    .unwrap();
+    let c = Client::start_checked(
+        d.options(ClientRole::App),
+        Arc::new(|_| Err("/outside/atriumd".into())),
+    );
+    let mut p = d.accept().await;
+    assert!(
+        matches!(settled(&c).await,ConnectionState::Failed{message} if message.contains("/outside/atriumd"))
+    );
+    p.eof().await;
 }
 
 /// S16: on a failed check no command is sent and `Incompatible` isn't acted on.
-#[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "M2S1-09")]
+#[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
-fn s16_unverified_daemon_gets_no_command() {
-    unimplemented!("M2S1-09; on macOS, M2S1-18")
+async fn s16_unverified_daemon_gets_no_command() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::App));
+    assert!(matches!(settled(&c).await, ConnectionState::Failed { .. }));
+    assert_eq!(
+        c.command(DaemonCommand::ListThreads).await,
+        Err(atrium_client::CommandError::NotConnected)
+    );
 }

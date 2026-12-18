@@ -48,9 +48,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::StreamEvent;
 use crate::cache::ThreadCache;
 use crate::codec::{self, Frame};
+use crate::streams::{Route, Streams, invalid};
 use crate::{CommandError, ConnectionState, Delivery, MAX_CACHED_THREAD_BYTES, Outgoing, Page};
+use atrium_protocol::terminal::{StreamEnd, StreamOpened};
 
 /// The byte bounds, changeable so tests don't need megabytes.
 #[derive(Debug, Clone, Copy)]
@@ -118,7 +121,15 @@ struct Queued {
     bytes: usize,
 }
 
+enum WorkspaceView {
+    Off,
+    Reset,
+    Snapshot(VecDeque<crate::workspaces::Key>),
+    Live,
+}
+
 struct WindowState {
+    workspace: WorkspaceView,
     /// Tells this window's handles from those of an earlier window with the
     /// same label.
     generation: u64,
@@ -161,6 +172,9 @@ impl WindowState {
     }
 
     fn fall_behind(&mut self) {
+        if !matches!(self.workspace, WorkspaceView::Off) {
+            self.workspace = WorkspaceView::Reset;
+        }
         self.waiting.clear();
         self.waiting_bytes = 0;
         self.connection_stale = true;
@@ -174,18 +188,23 @@ impl WindowState {
     }
 
     fn is_stale(&self) -> bool {
-        self.connection_stale
+        matches!(
+            self.workspace,
+            WorkspaceView::Reset | WorkspaceView::Snapshot(_)
+        ) || self.connection_stale
             || self.inbox_stale
             || self.threads.values().any(|view| *view == View::Stale)
     }
 }
 
 struct PendingCommand {
+    route: Option<Route>,
     reply: oneshot::Sender<Result<Value, CommandError>>,
 }
 
 /// What windows are shown, as opposed to the windows themselves.
 struct Known {
+    workspace: crate::workspaces::Cache,
     limits: Limits,
     connection: ConnectionState,
     threads: BTreeMap<ThreadId, Listed>,
@@ -210,10 +229,13 @@ pub(crate) struct State {
     generations: u64,
     /// Frames to the daemon; `None` while there is no connection.
     writer: Option<mpsc::UnboundedSender<Frame>>,
+    pub(crate) streams: Streams,
     requests: u64,
     commands: HashMap<u64, PendingCommand>,
     subscribes: HashMap<u64, ThreadId>,
     inbox_request: Option<u64>,
+    workspace_request: Option<u64>,
+    workspace_enabled: bool,
     closed: bool,
 }
 
@@ -243,6 +265,36 @@ fn pump(window: &mut WindowState, known: &Known) {
         };
         window.inbox_stale = false;
         window.push(json, bytes);
+    }
+    if matches!(window.workspace, WorkspaceView::Reset) {
+        let reset = r#"{"type":"workspaces_reset"}"#;
+        if !window.fits(reset.len(), max) {
+            return;
+        }
+        window.push(Arc::from(reset), reset.len());
+        window.workspace = WorkspaceView::Snapshot(known.workspace.keys().collect());
+    }
+    while let WorkspaceView::Snapshot(keys) = &mut window.workspace {
+        let next = keys.front().cloned();
+        let json = if let Some(ref key) = next {
+            known.workspace.get(key)
+        } else if known.workspace.synced {
+            Some(Arc::from(r#"{"type":"workspaces_synced"}"#))
+        } else {
+            None
+        };
+        if let Some(json) = json {
+            if !window.fits(json.len(), max) {
+                return;
+            }
+            let bytes = json.len();
+            window.push(json, bytes);
+        }
+        if next.is_none() {
+            window.workspace = WorkspaceView::Live;
+        } else if let WorkspaceView::Snapshot(keys) = &mut window.workspace {
+            keys.pop_front();
+        }
     }
     let stale: Vec<ThreadId> = window
         .threads
@@ -314,6 +366,7 @@ impl State {
     pub(crate) fn new(limits: Limits) -> Self {
         Self {
             known: Known {
+                workspace: Default::default(),
                 limits,
                 connection: ConnectionState::Connecting { attempt: 1 },
                 threads: BTreeMap::new(),
@@ -325,10 +378,13 @@ impl State {
             windows: BTreeMap::new(),
             generations: 0,
             writer: None,
+            streams: Streams::default(),
             requests: 0,
             commands: HashMap::new(),
             subscribes: HashMap::new(),
             inbox_request: None,
+            workspace_request: None,
+            workspace_enabled: false,
             closed: false,
         }
     }
@@ -390,6 +446,9 @@ impl State {
         self.send(&ClientMessage::SubscribeInbox {
             request_id: request,
         });
+        if self.workspace_enabled {
+            self.request_workspaces();
+        }
         let threads: Vec<ThreadId> = self.known.subs.keys().cloned().collect();
         for thread_id in threads {
             self.subscribe(&thread_id);
@@ -404,11 +463,24 @@ impl State {
     /// unknown outcome; caches and what windows show stay as they are.
     pub(crate) fn disconnected(&mut self, state: ConnectionState) {
         self.writer = None;
+        for (_, (_, route)) in self.streams.routes.drain() {
+            let _ = route.tx.send(StreamEvent::Closed(StreamEnd::Error {
+                message: "connection closed".into(),
+            }));
+        }
+        self.streams.input = None;
         for (_, pending) in self.commands.drain() {
             let _ = pending.reply.send(Err(CommandError::UnknownOutcome));
         }
         self.subscribes.clear();
         self.inbox_request = None;
+        self.workspace_request = None;
+        self.known.workspace = Default::default();
+        for window in self.windows.values_mut() {
+            if !matches!(window.workspace, WorkspaceView::Off) {
+                window.workspace = WorkspaceView::Reset;
+            }
+        }
         for sub in self.known.subs.values_mut() {
             if !matches!(sub.phase, Phase::Failed { .. }) {
                 sub.phase = Phase::Detached;
@@ -532,7 +604,7 @@ impl State {
             ServerMessage::Welcome { .. } | ServerMessage::Incompatible { .. } => {
                 return Err("a handshake message after the handshake".into());
             }
-            // M2 stage 1: routed by M2S1-09. Not subscribed to before then.
+
             ServerMessage::WorkspaceUpdated { .. }
             | ServerMessage::WorkspaceRemoved { .. }
             | ServerMessage::WorktreeUpdated { .. }
@@ -542,9 +614,30 @@ impl State {
             | ServerMessage::CheckRunUpdated { .. }
             | ServerMessage::GitOpUpdated { .. }
             | ServerMessage::TerminalUpdated { .. }
-            | ServerMessage::WorkspacesSynced
-            | ServerMessage::StreamClosed { .. }
-            | ServerMessage::StreamInputDropped { .. } => {}
+            | ServerMessage::WorkspacesSynced => {
+                if !self.workspace_enabled || self.workspace_request.is_some() {
+                    return Err("unsolicited workspace update".into());
+                }
+                let synced = matches!(message, ServerMessage::WorkspacesSynced);
+                self.known.workspace.update(message, json.clone());
+                for window in self.windows.values_mut() {
+                    match window.workspace {
+                        WorkspaceView::Off | WorkspaceView::Reset => continue,
+                        WorkspaceView::Snapshot(_) if synced => continue,
+                        _ => window.send(
+                            json.clone(),
+                            json.len(),
+                            self.known.limits.window_queue_bytes,
+                        ),
+                    }
+                }
+            }
+            ServerMessage::StreamClosed { stream_id, reason } => {
+                self.stream_event(stream_id, StreamEvent::Closed(reason))
+            }
+            ServerMessage::StreamInputDropped { stream_id, bytes } => {
+                self.stream_event(stream_id, StreamEvent::InputDropped(bytes))
+            }
         }
         Ok(())
     }
@@ -591,12 +684,38 @@ impl State {
                     Err(CommandError::Rejected { code, message })
                 }
             };
+            if let (Some(route), Ok(value)) = (pending.route, &result) {
+                let StreamOpened { stream_id } =
+                    StreamOpened::deserialize(value).map_err(|_| "invalid stream response")?;
+                if self.streams.routes.contains_key(&stream_id) {
+                    return Err("duplicate stream id".into());
+                }
+                if route.tx.is_closed()
+                    || !self
+                        .windows
+                        .values()
+                        .any(|w| w.generation == route.generation)
+                {
+                    self.detach_id(stream_id);
+                    let _ = pending.reply.send(Err(invalid("window closed")));
+                    return Ok(());
+                }
+                // Publish before waking the caller or reading the next frame.
+                self.streams.routes.insert(stream_id, (request, route));
+            }
             // The caller may have stopped waiting; the command ran anyway.
             let _ = pending.reply.send(result);
             return Ok(());
         }
         if let Some(thread_id) = self.subscribes.remove(&request) {
             return self.on_subscribed(thread_id, request, result);
+        }
+        if self.workspace_request == Some(request) {
+            self.workspace_request = None;
+            return match result {
+                CommandResult::Ok { value } if value.is_object() => Ok(()),
+                _ => Err("workspace subscription refused or malformed".into()),
+            };
         }
         if self.inbox_request == Some(request) {
             self.inbox_request = None;
@@ -717,6 +836,44 @@ impl State {
         command: DaemonCommand,
         reply: oneshot::Sender<Result<Value, CommandError>>,
     ) -> Result<(), CommandError> {
+        if matches!(
+            command,
+            DaemonCommand::AttachTerminal { .. }
+                | DaemonCommand::OpenCheckOutput { .. }
+                | DaemonCommand::DetachStream { .. }
+        ) {
+            return Err(invalid("stream commands need a window"));
+        }
+        self.issue(command, reply, None).map(|_| ())
+    }
+
+    pub(crate) fn open_stream(
+        &mut self,
+        label: &str,
+        generation: u64,
+        command: DaemonCommand,
+        reply: oneshot::Sender<Result<Value, CommandError>>,
+        route: Route,
+    ) -> Result<u64, CommandError> {
+        self.window(label, generation)
+            .ok_or_else(|| invalid("window closed"))?;
+        if self.streams.routes.len() + self.commands.values().filter(|p| p.route.is_some()).count()
+            >= limits::MAX_STREAMS_PER_CONNECTION
+        {
+            return Err(CommandError::Rejected {
+                code: ErrorCode::LimitReached,
+                message: "too many streams".into(),
+            });
+        }
+        self.issue(command, reply, Some(route))
+    }
+
+    fn issue(
+        &mut self,
+        command: DaemonCommand,
+        reply: oneshot::Sender<Result<Value, CommandError>>,
+        route: Option<Route>,
+    ) -> Result<u64, CommandError> {
         let Some(writer) = &self.writer else {
             return Err(CommandError::NotConnected);
         };
@@ -728,8 +885,66 @@ impl State {
         .map_err(|bytes| CommandError::TooLarge { bytes })?;
         writer.send(frame).map_err(|_| CommandError::NotConnected)?;
         self.requests = request;
-        self.commands.insert(request, PendingCommand { reply });
+        self.commands
+            .insert(request, PendingCommand { reply, route });
+        Ok(request)
+    }
+
+    pub(crate) fn stream_event(&mut self, id: u32, event: StreamEvent) {
+        if !self.streams.deliver(id, event) {
+            self.detach_id(id);
+        }
+    }
+
+    pub(crate) fn stream_input(
+        &mut self,
+        generation: u64,
+        token: u64,
+        bytes: &[u8],
+    ) -> Result<(), CommandError> {
+        let id = self.streams.owned(generation, token)?;
+        if !self.streams.routes[&id].1.terminal {
+            return Err(invalid("check output is read-only"));
+        }
+        self.streams
+            .input
+            .as_ref()
+            .ok_or(CommandError::NotConnected)?
+            .try_send(codec::stream(id, bytes))
+            .map_err(|_| CommandError::Rejected {
+                code: ErrorCode::Busy,
+                message: "terminal input queue full".into(),
+            })
+    }
+
+    pub(crate) fn detach_stream(
+        &mut self,
+        generation: u64,
+        token: u64,
+    ) -> Result<(), CommandError> {
+        let id = self.streams.owned(generation, token)?;
+        self.detach_id(id);
         Ok(())
+    }
+
+    fn detach_id(&mut self, id: u32) {
+        if let Some((_, route)) = self.streams.routes.remove(&id) {
+            let _ = route.tx.send(StreamEvent::Closed(StreamEnd::Detached));
+        }
+        let (reply, _) = oneshot::channel();
+        let _ = self.issue(DaemonCommand::DetachStream { stream_id: id }, reply, None);
+    }
+
+    fn drop_streams(&mut self, generation: u64) {
+        let ids: Vec<_> = self
+            .streams
+            .routes
+            .iter()
+            .filter_map(|(&id, (_, r))| (r.generation == generation).then_some(id))
+            .collect();
+        for id in ids {
+            self.detach_id(id);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -740,12 +955,14 @@ impl State {
     /// dead). Returns the new window's generation and wake-up.
     pub(crate) fn open_window(&mut self, label: &str) -> (u64, Arc<Notify>) {
         if let Some(old) = self.windows.remove(label) {
+            self.drop_streams(old.generation);
             self.drop_views(label, old.threads.into_keys().collect());
             old.notify.notify_one();
         }
         self.generations += 1;
         let notify = Arc::new(Notify::new());
         let mut window = WindowState {
+            workspace: WorkspaceView::Off,
             generation: self.generations,
             notify: notify.clone(),
             seq: 0,
@@ -781,6 +998,7 @@ impl State {
             return;
         }
         if let Some(window) = self.windows.remove(label) {
+            self.drop_streams(window.generation);
             self.drop_views(label, window.threads.into_keys().collect());
             window.notify.notify_one();
         }
@@ -831,6 +1049,26 @@ impl State {
             window.in_flight_bytes -= bytes;
         }
         pump(window, &self.known);
+    }
+
+    fn request_workspaces(&mut self) {
+        let request_id = self.request();
+        self.workspace_request = Some(request_id);
+        self.send(&ClientMessage::SubscribeWorkspaces { request_id });
+    }
+
+    pub(crate) fn subscribe_workspaces(&mut self, label: &str, generation: u64) {
+        let Some(w) = self.window(label, generation) else {
+            return;
+        };
+        w.workspace = WorkspaceView::Reset;
+        if !self.workspace_enabled {
+            self.workspace_enabled = true;
+            if self.writer.is_some() {
+                self.request_workspaces();
+            }
+        }
+        self.pump_all();
     }
 
     pub(crate) fn show_inbox(&mut self, label: &str, generation: u64, show: bool) {

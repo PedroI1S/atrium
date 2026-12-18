@@ -6,8 +6,12 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { batch as solidBatch, createSignal } from "solid-js";
 import { inTauri } from "../platform";
 import { timed } from "../chat/perf";
-import { initialDaemonState, isThreadDelivery, reduce, threadOf } from "./reduce";
-import type { DaemonCommand, Delivery, Frame, Page, ThreadDelivery } from "./types";
+import { initialDaemonState, isThreadDelivery, reduce, threadOf, type WindowDelivery } from "./reduce";
+import type { DaemonCommand, Page, ThreadDelivery } from "./types";
+
+import type { StreamEnd } from "../../../crates/atrium-protocol/bindings/protocol";
+
+interface Frame { seq: number; delivery: WindowDelivery }
 
 export const [daemon, setDaemon] = createSignal(initialDaemonState());
 
@@ -35,7 +39,7 @@ function scheduleAck(): void {
 }
 
 /** Applies one delivery. Exported for tests of the routing. */
-export function apply(delivery: Delivery): void {
+export function apply(delivery: WindowDelivery): void {
   if (isThreadDelivery(delivery)) {
     for (const listener of listeners.get(threadOf(delivery)) ?? []) listener(delivery);
   } else {
@@ -146,4 +150,59 @@ export function reconnect(): void {
 /** Asks the older daemon that refused this app to stop: when idle, or now (`force`). */
 export function replaceDaemon(force: boolean): Promise<void> {
   return inTauri ? invoke("replace_daemon", { force }) : Promise.resolve();
+}
+
+export function daemonCheckActive(): Promise<boolean> {
+  return inTauri ? invoke<boolean>("daemon_check_active") : Promise.resolve(false);
+}
+
+type OpenStream = Extract<DaemonCommand, {type: "attach_terminal" | "open_check_output"}>;
+type StreamFrame = ArrayBuffer | {type: "stream_input_dropped"; bytes: number} | {type: "stream_closed"; reason: StreamEnd};
+
+export interface StreamListener {
+  data(bytes: Uint8Array): void;
+  dropped(bytes: number): void;
+  closed(reason: StreamEnd): void;
+}
+
+/** A channel per attachment preserves the order of bytes, notices and EOF.
+ * The first frame can arrive before the invoke returns its token. */
+export async function openStream(cmd: OpenStream, listener: StreamListener) {
+  if (!inTauri) throw { kind: "not_connected", message: "not running in the app" };
+  const channel = new Channel<StreamFrame>();
+  let token: number | undefined;
+  let pending = 0;
+  let closed = false;
+  function acknowledge() {
+    if (token === undefined || pending === 0) return;
+    void invoke("bridge_stream_ack", { token, count: pending });
+    pending = 0;
+  }
+  channel.onmessage = (frame) => {
+    if (closed) return;
+    try {
+      if (frame instanceof ArrayBuffer) listener.data(new Uint8Array(frame));
+      else if (frame.type === "stream_input_dropped") listener.dropped(frame.bytes);
+      else {
+        closed = true;
+        listener.closed(frame.reason);
+      }
+    } finally {
+      if (!closed) {
+        pending++;
+        acknowledge();
+      }
+    }
+  };
+  token = await invoke<number>("bridge_open_stream", { command: cmd, channel });
+  acknowledge();
+  return {
+    async input(bytes: Uint8Array): Promise<void> {
+      if (closed || cmd.type !== "attach_terminal") throw new Error("No writable terminal stream");
+      await invoke("bridge_stream_input", bytes, { headers: { "x-atrium-stream": String(token) } });
+    },
+    async detach(): Promise<void> {
+      if (!closed) await invoke("bridge_detach_stream", { token });
+    },
+  };
 }

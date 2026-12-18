@@ -118,3 +118,18 @@ describe("ages", () => {
     expect(ageLabel(t, t - 1000)).toBe("now");
   });
 });
+
+it("updates terminals, marks the snapshot complete and clears stale workspace state on resync",()=>{
+  const terminal = {terminal_id:"t1",worktree_id:"w1",thread_id:null,state:{type:"running" as const},created_at_ms:0};
+  let s=reduce(initialDaemonState(),{type:"terminal_updated",terminal});
+  expect(s.terminals.t1).toEqual(terminal);
+  expect(s.workspacesSynced).toBe(false);
+  s=reduce(s,{type:"workspaces_synced"});
+  expect(s.workspacesSynced).toBe(true);
+  s=reduce(s,{type:"worktree_removed",worktree_id:"w1"});
+  expect(s.terminals).toEqual({});
+  s=reduce(s,{type:"terminal_updated",terminal});
+  s=reduce(s,{type:"workspaces_reset"});
+  expect(s.terminals).toEqual({});
+  expect(s.workspacesSynced).toBe(false);
+});

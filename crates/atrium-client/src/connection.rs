@@ -21,14 +21,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atrium_protocol::PROTOCOL_VERSION;
-use atrium_protocol::wire::{ClientMessage, ServerMessage};
+use atrium_protocol::wire::{ClientMessage, ClientRole, ServerMessage, StopMode};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
 use crate::codec::{self, Frame};
-use crate::{ClientOptions, ConnectionState, Shared};
+use crate::{ClientOptions, ConnectionState, PeerCheck, Shared, unverified};
 
 pub(crate) enum Control {
     Reconnect,
@@ -115,6 +115,7 @@ struct Connection {
 pub(crate) async fn run(
     shared: Arc<Shared>,
     options: ClientOptions,
+    check: PeerCheck,
     mut control: mpsc::UnboundedReceiver<Control>,
 ) {
     let mut attempt: u32 = 0;
@@ -131,7 +132,7 @@ pub(crate) async fn run(
                 Some(Control::Reconnect) => Ended::Retry,
                 Some(Control::Shutdown) | None => Ended::Shutdown,
             },
-            connection = connect(&options) => match connection {
+            connection = connect(&options,&check,None) => match connection {
                 Ok(connection) => {
                     attempt = 0;
                     let since = Instant::now();
@@ -227,7 +228,11 @@ pub(crate) async fn run(
 }
 
 /// Connects and shakes hands.
-async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
+async fn connect(
+    options: &ClientOptions,
+    check: &PeerCheck,
+    replace: Option<StopMode>,
+) -> Result<Connection, Ended> {
     match verify_socket(&options.socket) {
         Ok(()) => {}
         Err(SocketError::Missing) => return Err(Ended::Unreachable),
@@ -258,6 +263,15 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
             )));
         }
     }
+    let checked = if options.role == ClientRole::App {
+        let peer = check(&stream).map_err(|path| failed(unverified(&path)))?;
+        if !cfg!(target_os = "macos") && peer.pid.is_none() {
+            return Err(failed(unverified(&peer.executable)));
+        }
+        Some(peer)
+    } else {
+        None
+    };
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
 
@@ -265,8 +279,7 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
         protocol_version: PROTOCOL_VERSION,
         client_name: options.name.clone(),
         role: options.role.clone(),
-        // M2S1-09: S16's replacement.
-        replace: None,
+        replace,
     })
     .map_err(|_| failed("the client's name is too long for a frame"))?;
     within(writer.write_all(&hello))
@@ -282,7 +295,18 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
         // shutting down.
         Err(_) => return Err(Ended::Unreachable),
     };
-    match serde_json::from_slice::<ServerMessage>(&answer) {
+    let response = serde_json::from_slice::<ServerMessage>(&answer);
+    if let Some(peer) = checked
+        && let Some(pid) = peer.pid
+        && let Ok(
+            ServerMessage::Welcome { daemon_pid, .. }
+            | ServerMessage::Incompatible { daemon_pid, .. },
+        ) = &response
+        && *daemon_pid != pid
+    {
+        return Err(failed(unverified(&peer.executable)));
+    }
+    match response {
         Ok(ServerMessage::Welcome {
             protocol_version,
             daemon_version,
@@ -319,6 +343,33 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
     }
 }
 
+/// A single fresh App handshake. Never enters a session, subscribes,
+/// retries, or starts a process. The verifier must bind the fresh peer
+/// to the original target before permitting the replacement Hello.
+pub async fn replace_hello(
+    options: &ClientOptions,
+    check: PeerCheck,
+    mode: StopMode,
+    expected_protocol: u32,
+    expected_pid: u32,
+) -> Result<(), String> {
+    if options.role != ClientRole::App
+        || expected_protocol < 3
+        || expected_protocol == PROTOCOL_VERSION
+    {
+        return Err("not an incompatible App connection".into());
+    }
+    match connect(options, &check, Some(mode)).await {
+        Err(Ended::Refused(ConnectionState::Incompatible {
+            protocol_version,
+            daemon_pid,
+            ..
+        })) if protocol_version == expected_protocol && daemon_pid == expected_pid => Ok(()),
+        Err(Ended::Refused(ConnectionState::Failed { message })) => Err(message),
+        _ => Err(unverified(&options.socket)),
+    }
+}
+
 async fn within<T>(io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
     tokio::time::timeout(IO_TIMEOUT, io)
         .await
@@ -339,9 +390,14 @@ async fn session(
         daemon_pid,
     } = connection;
     let (frames, queue) = mpsc::unbounded_channel();
-    shared.with_connection(|state| state.connected(frames, daemon_version, daemon_pid));
+    use atrium_protocol::limits::{STREAM_FRAME_BYTES, TERMINAL_INPUT_QUEUE_BYTES};
+    let (input, inputs) = mpsc::channel(TERMINAL_INPUT_QUEUE_BYTES / STREAM_FRAME_BYTES);
+    shared.with_connection(|state| {
+        state.streams.input = Some(input);
+        state.connected(frames, daemon_version, daemon_pid);
+    });
     let mut read = tokio::spawn(read_loop(reader, shared.clone()));
-    let mut write = tokio::spawn(write_loop(writer, queue));
+    let mut write = tokio::spawn(write_loop(writer, queue, inputs));
     let mut reading = true;
     let ended = loop {
         tokio::select! {
@@ -376,8 +432,12 @@ async fn session(
 /// cancelled between frames except with the connection.
 async fn read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Shared>) -> Ended {
     loop {
-        let payload = match codec::read_control(&mut reader).await {
-            Ok(payload) => payload,
+        let payload = match codec::read_frame(&mut reader).await {
+            Ok(codec::Incoming::Control(payload)) => payload,
+            Ok(codec::Incoming::Stream(id, bytes)) => {
+                shared.with(|s| s.stream_event(id, crate::StreamEvent::Data(bytes)));
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 return failed(format!("the daemon sent an invalid frame: {e}"));
             }
@@ -403,8 +463,30 @@ async fn read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Shared>) ->
 
 /// Writes queued frames. Ends when the queue closes (the state dropped the
 /// connection) or a write fails or stalls.
-async fn write_loop(mut writer: OwnedWriteHalf, mut queue: mpsc::UnboundedReceiver<Frame>) {
-    while let Some(frame) = queue.recv().await {
+async fn write_loop(
+    mut writer: OwnedWriteHalf,
+    mut queue: mpsc::UnboundedReceiver<Frame>,
+    mut inputs: mpsc::Receiver<Frame>,
+) {
+    let mut controls = 0;
+    loop {
+        // This direction has no event lane. Give ready input a turn
+        // after at most four controls, without delaying an idle lane.
+        let frame = if controls >= 4
+            && let Ok(data) = inputs.try_recv()
+        {
+            controls = 0;
+            Some(data)
+        } else {
+            tokio::select! {
+                biased;
+                msg=queue.recv()=>{controls=(controls+1).min(4);msg}
+                data=inputs.recv()=>{controls=0;data}
+            }
+        };
+        let Some(frame) = frame else {
+            return;
+        };
         if within(writer.write_all(&frame)).await.is_err() {
             return;
         }

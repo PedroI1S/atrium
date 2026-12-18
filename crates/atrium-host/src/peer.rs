@@ -104,7 +104,7 @@ pub fn current_app_identity() -> std::io::Result<AppIdentity> {
 /// Whether [`verify_daemon_peer`] checks the daemon on Linux. M2S1-09 sets it.
 /// `scripts/install-stable` reads this line at the commit it installs (S17):
 /// keep it on one line, in this form.
-pub const LINUX_DAEMON_CHECK: bool = false;
+pub const LINUX_DAEMON_CHECK: bool = true;
 /// The same for macOS. M2S1-18 sets it; until then S16's interim rule applies
 /// (D-245).
 pub const MACOS_DAEMON_CHECK: bool = false;
@@ -141,15 +141,33 @@ pub struct VerifiedDaemon {
 
 /// The pidfd (Linux) or audit token (macOS). M2S1-09 defines it.
 #[derive(Debug)]
-struct DaemonPin;
+struct DaemonPin {
+    #[cfg(target_os = "linux")]
+    pidfd: std::os::fd::OwnedFd,
+}
 
 #[cfg(target_os = "linux")]
 impl VerifiedDaemon {
     /// `pidfd_send_signal` only; `ESRCH` once it has exited. There is no
     /// macOS signal (S16).
     pub fn signal(&self, sig: i32) -> std::io::Result<()> {
-        let _ = (sig, &self.pin);
-        unimplemented!("M2S1-09")
+        use std::os::fd::AsRawFd;
+        // SAFETY: the peer pidfd remains owned throughout this syscall.
+        // With flags zero the kernel supplies the signal information.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pin.pidfd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::c_void>(),
+                0u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 }
 
@@ -161,13 +179,58 @@ pub fn verify_daemon_peer(
     stream: &tokio::net::UnixStream,
     install: &DaemonInstall,
 ) -> Result<VerifiedDaemon, PeerError> {
-    let _ = (stream, install);
-    unimplemented!("M2S1-09")
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (stream, install);
+        Err(PeerError::Unsupported)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::verify_daemon(stream, install)
+    }
 }
 
 /// This app's own install, from its executable's canonical path.
 pub fn own_install() -> std::io::Result<DaemonInstall> {
-    unimplemented!("M2S1-09")
+    let exe = std::env::current_exe()?.canonicalize()?;
+    install_for(&exe)
+}
+
+fn commit_folder(dir: &std::path::Path) -> bool {
+    dir.file_name().is_some_and(|name| {
+        let bytes = name.as_encoded_bytes();
+        bytes.len() == 40 && bytes.iter().all(u8::is_ascii_hexdigit)
+    })
+}
+
+fn install_for(exe: &std::path::Path) -> std::io::Result<DaemonInstall> {
+    let dir = exe
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no executable directory"))?;
+    #[cfg(target_os = "linux")]
+    let version = Some(dir);
+    #[cfg(target_os = "macos")]
+    let version = dir
+        .ends_with("Atrium.app/Contents/MacOS")
+        .then(|| dir.ancestors().nth(3))
+        .flatten();
+    if let Some(version) = version
+        && let Some(root) = version.parent()
+    {
+        match root.join(".atrium-install-root").symlink_metadata() {
+            Ok(meta) if meta.is_file() && commit_folder(version) => {
+                return Ok(DaemonInstall::Stable {
+                    root: root.to_owned(),
+                });
+            }
+            Ok(_) => return Err(std::io::Error::other("invalid stable installation")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(DaemonInstall::Dev {
+        dir: dir.to_owned(),
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -763,6 +826,125 @@ mod platform {
                 io::Error::last_os_error()
             )))
         }
+    }
+
+    // S16. Share the socket pinning primitive with M1. A pathname, even
+    // if it still exists, cannot tell us the mode of a replaced binary.
+    fn trusted(owner: u32, mode: u32, uid: u32) -> bool {
+        (owner == 0 || owner == uid) && mode & 0o022 == 0
+    }
+
+    fn inspect(e: io::Error) -> PeerError {
+        PeerError::Inspect(e.to_string())
+    }
+
+    fn directory(path: &Path, uid: u32) -> Result<std::fs::File, PeerError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)
+            .map_err(inspect)?;
+        let meta = file.metadata().map_err(inspect)?;
+        if !trusted(meta.uid(), meta.mode(), uid) {
+            return Err(PeerError::Inspect("unsafe daemon directory".into()));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn verify_daemon(
+        stream: &tokio::net::UnixStream,
+        install: &super::DaemonInstall,
+    ) -> Result<super::VerifiedDaemon, PeerError> {
+        use super::DaemonInstall;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let uid = crate::current_euid();
+        let cred = stream.peer_cred().map_err(inspect)?;
+        if cred.uid() != uid {
+            return Err(PeerError::OtherUser(cred.uid()));
+        }
+        let pidfd = peer_pidfd(stream.as_fd())?;
+        let pid =
+            cred.pid()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| PeerError::Inspect("missing daemon pid".into()))? as u32;
+
+        let proc_exe = format!("/proc/{pid}/exe");
+        let binary = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(&proc_exe)
+            .map_err(inspect)?;
+        let meta = binary.metadata().map_err(inspect)?;
+        if !meta.is_file() || !trusted(meta.uid(), meta.mode(), uid) {
+            return Err(PeerError::Inspect("unsafe daemon executable".into()));
+        }
+        let pinned = format!("/proc/self/fd/{}", binary.as_raw_fd());
+        let reported = std::fs::read_link(&pinned).map_err(inspect)?;
+        let mut identity = crate::supervise::identify(pid)
+            .map_err(inspect)?
+            .ok_or_else(|| PeerError::Inspect("daemon exited".into()))?;
+        if identity.executable != reported {
+            return Err(PeerError::Inspect("daemon changed executable".into()));
+        }
+        let dir = reported
+            .parent()
+            .ok_or_else(|| PeerError::Inspect("missing daemon directory".into()))?;
+        let executable = dir.join("atriumd");
+        // A literal filename ending in " (deleted)" is not sufficient.
+        if reported != executable
+            && !(meta.nlink() == 0 && reported == dir.join("atriumd (deleted)"))
+        {
+            return Err(PeerError::Inspect("unexpected daemon name".into()));
+        }
+        let folder = match install {
+            DaemonInstall::Dev { dir: expected } if dir == expected => directory(dir, uid)?,
+            DaemonInstall::Stable { root }
+                if dir.parent() == Some(root) && super::commit_folder(dir) =>
+            {
+                let base = directory(root, uid)?;
+                let relative = Path::new(&format!("/proc/self/fd/{}", base.as_raw_fd()))
+                    .join(dir.file_name().unwrap());
+                directory(&relative, uid)?
+            }
+            _ => return Err(PeerError::Inspect("unexpected daemon installation".into())),
+        };
+        let at = format!("/proc/self/fd/{}", folder.as_raw_fd());
+        if std::fs::read_link(&at).map_err(inspect)? != dir {
+            return Err(PeerError::Inspect("daemon directory changed".into()));
+        }
+        if reported == executable {
+            let disk =
+                std::fs::symlink_metadata(Path::new(&at).join("atriumd")).map_err(inspect)?;
+            if (disk.dev(), disk.ino()) != (meta.dev(), meta.ino()) {
+                return Err(PeerError::Inspect("daemon file changed".into()));
+            }
+        }
+        let current = std::fs::metadata(&proc_exe).map_err(inspect)?;
+        if (current.dev(), current.ino()) != (meta.dev(), meta.ino())
+            || std::fs::read_link(&proc_exe).map_err(inspect)? != reported
+        {
+            return Err(PeerError::Inspect(
+                "daemon changed during verification".into(),
+            ));
+        }
+        verify_pidfd_alive(pidfd.as_fd())?;
+        // The lock was written before a possible unlink.
+        identity.executable = executable.clone();
+        Ok(super::VerifiedDaemon {
+            pid,
+            executable,
+            identity,
+            pin: super::DaemonPin { pidfd },
+        })
+    }
+
+    #[test]
+    fn daemon_foreign_owner_is_refused_even_with_safe_mode() {
+        assert!(!trusted(1234, 0o755, 1235));
+        assert!(trusted(0, 0o755, 1235));
+        assert!(trusted(1235, 0o755, 1235));
     }
 
     fn check_root_owned_tree(
