@@ -203,16 +203,31 @@ struct Home {
 impl Home {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "pty-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp home");
-        Self {
-            dir: std::fs::canonicalize(dir).expect("canonical temp home"),
-            owned: true,
-            sid: None,
+        Self::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), &NEXT)
+    }
+
+    /// Makes `pty-<pid>-<n>` in `parent`, for the next `n` that isn't taken
+    /// (by a folder, a file or a link): only a folder made here is removed.
+    fn new_in(parent: &Path, next: &AtomicU32) -> Self {
+        std::fs::create_dir_all(parent).expect("create the temp folder");
+        let parent = std::fs::canonicalize(parent).expect("canonical temp folder");
+        loop {
+            let dir = parent.join(format!(
+                "pty-{}-{}",
+                std::process::id(),
+                next.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    return Self {
+                        dir,
+                        owned: true,
+                        sid: None,
+                    };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("create temp home {}: {err}", dir.display()),
+            }
         }
     }
 
@@ -1330,6 +1345,56 @@ async fn spawn_reports_a_missing_program_and_folder() {
     missing.cwd.push("missing");
     let err = Pty::spawn(missing.spec.clone()).expect_err("missing folder");
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
+/// A `Home` only ever owns a folder it made: names that are taken by a folder
+/// with a file in it and by a link to a folder are skipped, and dropping the
+/// `Home` leaves both, and what they hold, alone.
+#[test]
+fn a_home_never_removes_a_folder_it_didnt_make() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Its own parent and counter: independent of the other tests' homes.
+    let parent =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pty-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&parent);
+    std::fs::create_dir_all(&parent).expect("create the scratch folder");
+    let _scratch = Scratch(parent.clone());
+    let pid = std::process::id();
+    let taken = parent.join(format!("pty-{pid}-0"));
+    std::fs::create_dir(&taken).expect("a folder");
+    std::fs::write(taken.join("keep"), "folder").expect("a file");
+    let linked = parent.join("linked");
+    std::fs::create_dir(&linked).expect("the link's target");
+    std::fs::write(linked.join("keep"), "link").expect("a file");
+    let link = parent.join(format!("pty-{pid}-1"));
+    std::os::unix::fs::symlink(&linked, &link).expect("a link");
+
+    let next = AtomicU32::new(0);
+    let home = Home::new_in(&parent, &next);
+    let made = home.dir.clone();
+    assert_eq!(
+        made.file_name(),
+        Some(OsString::from(format!("pty-{pid}-2")).as_os_str())
+    );
+    assert!(home.owned && made.read_dir().expect("read").next().is_none());
+    drop(home);
+
+    assert!(!made.exists(), "its own folder is removed");
+    assert_eq!(
+        std::fs::read_to_string(taken.join("keep")).unwrap(),
+        "folder"
+    );
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(linked.join("keep")).unwrap(),
+        "link"
+    );
 }
 
 #[test]
