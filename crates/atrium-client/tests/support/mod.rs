@@ -50,7 +50,7 @@ impl Daemon {
         p.ok(request_id, json!({})).await;
         p
     }
-    pub async fn subscribe(&self) -> (Peer,u64) {
+    pub async fn subscribe(&self) -> (Peer, u64) {
         let mut p = self.accept().await;
         assert!(matches!(
             p.read().await,
@@ -74,7 +74,7 @@ impl Daemon {
         let ClientMessage::SubscribeWorkspaces { request_id } = p.read().await else {
             panic!()
         };
-        (p,request_id)
+        (p, request_id)
     }
 }
 pub struct Peer(pub UnixStream);
@@ -93,14 +93,25 @@ impl Peer {
     pub async fn frame(&mut self, kind: u8, bytes: &[u8]) {
         self.write_frame(kind, bytes).await.unwrap();
     }
-    // A client can reject the length before the writer finishes the body.
-    pub async fn refused_frame(&mut self, kind: u8, bytes: &[u8]) {
-        if let Err(error) = self.write_frame(kind, bytes).await {
-            assert!(matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{error}");
-        }
+    /// Sends a frame the client must refuse. It can close as soon as it has
+    /// read the length, before the body is written, so a closed connection
+    /// is not an error here (and only here). Returns whether that happened.
+    pub async fn refused_frame(&mut self, kind: u8, bytes: &[u8]) -> bool {
+        let Err(error) = self.write_frame(kind, bytes).await else {
+            return false;
+        };
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "{error}"
+        );
+        true
     }
     pub async fn refused(&mut self, message: ServerMessage) {
-        self.refused_frame(0, &serde_json::to_vec(&message).unwrap()).await;
+        self.refused_frame(0, &serde_json::to_vec(&message).unwrap())
+            .await;
     }
     async fn write_frame(&mut self, kind: u8, bytes: &[u8]) -> std::io::Result<()> {
         let mut out = (bytes.len() as u32 + 1).to_be_bytes().to_vec();

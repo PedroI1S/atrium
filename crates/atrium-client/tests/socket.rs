@@ -81,13 +81,20 @@ impl Peer {
 
     async fn refused(&mut self, kind: u8, payload: &[u8]) {
         if let Err(error) = self.send_bytes(kind, payload).await {
-            assert!(matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{error}");
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "{error}"
+            );
         }
     }
 
     async fn send(&mut self, message: &ServerMessage) {
         self.send_bytes(0, &serde_json::to_vec(message).expect("json"))
-            .await.expect("writes");
+            .await
+            .expect("writes");
     }
 
     async fn ok(&mut self, request_id: u64, value: Value) {
@@ -326,12 +333,16 @@ async fn a_welcome_for_another_version_or_role_fails() {
         let client = Client::start(options(daemon.socket.clone()));
         let mut peer = daemon.accept().await;
         peer.read().await;
-        peer.refused(0, &serde_json::to_vec(&ServerMessage::Welcome {
-            protocol_version,
-            daemon_version: "0.1.0".into(),
-            daemon_pid: 42,
-            role,
-        }).unwrap())
+        peer.refused(
+            0,
+            &serde_json::to_vec(&ServerMessage::Welcome {
+                protocol_version,
+                daemon_version: "0.1.0".into(),
+                daemon_pid: 42,
+                role,
+            })
+            .unwrap(),
+        )
         .await;
         let state = state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
         assert!(
@@ -510,6 +521,32 @@ async fn nothing_listening_calls_the_start_hook_once_and_connects_when_it_can() 
     drop(listener);
     soon(starts.recv()).await.expect("the hook ran again");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// The app's hook refuses an `ATRIUM_DAEMON` that S16 would refuse later. A
+/// dead daemon's socket file must not make that look like a daemon starting.
+#[tokio::test]
+async fn a_hook_that_refuses_to_start_fails_the_connection_despite_a_stale_socket() {
+    let folder = folder();
+    let socket = folder.path().join("atriumd.sock");
+    drop(UnixListener::bind(&socket).expect("binds"));
+    assert!(socket.exists());
+    let client = Client::start(ClientOptions {
+        start_daemon: Some(Arc::new(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not that daemon",
+            ))
+        })),
+        ..options(socket)
+    });
+    let state = state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
+    assert_eq!(
+        state,
+        ConnectionState::Failed {
+            message: "not that daemon".into()
+        }
+    );
 }
 
 #[tokio::test]

@@ -2,13 +2,16 @@
 //! token is the open request number, unique even across reconnects.
 use crate::{CommandError, WindowHandle};
 use atrium_protocol::{
-    limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES,TERMINAL_INPUT_QUEUE_BYTES,MAX_STREAMS_PER_CONNECTION},
-    terminal::{StreamEnd,TerminalId},
+    limits::{
+        MAX_STREAM_QUEUE_BYTES, MAX_STREAMS_PER_CONNECTION, STREAM_FRAME_BYTES,
+        TERMINAL_INPUT_QUEUE_BYTES,
+    },
+    terminal::{StreamEnd, TerminalId},
     wire::{DaemonCommand, ErrorCode},
 };
 use std::collections::{HashMap, VecDeque};
-use tokio::sync::{mpsc, oneshot,Notify};
 use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamEvent {
@@ -54,7 +57,7 @@ pub(crate) fn invalid(message: &str) -> CommandError {
 impl WindowHandle {
     pub async fn open_stream(&self, command: DaemonCommand) -> Result<Stream, CommandError> {
         let terminal = match &command {
-            DaemonCommand::AttachTerminal { terminal_id,.. } => Some(terminal_id.clone()),
+            DaemonCommand::AttachTerminal { terminal_id, .. } => Some(terminal_id.clone()),
             DaemonCommand::OpenCheckOutput { .. } => None,
             _ => return Err(invalid("expected a stream command")),
         };
@@ -156,8 +159,9 @@ impl Streams {
     }
 }
 
-// One buffer per stream, even for a burst of single-byte keystrokes.
-// Attachments to the same terminal share the byte budget.
+/// Terminal input accepted and not yet written (S10). One buffer per stream,
+/// however many single keystrokes fill it, so the limit in bytes also bounds
+/// the memory. Attachments to the same terminal share its budget.
 struct Buffer {
     id: u32,
     terminal: TerminalId,
@@ -170,45 +174,69 @@ pub(crate) struct Inputs {
     pub ready: Notify,
 }
 
+/// Whose input a control frame must follow.
 pub(crate) enum Drain {
     Stream(u32),
     Terminal(TerminalId),
 }
 
 impl Inputs {
-    pub fn push(&self, id:u32, terminal:&TerminalId, bytes:&[u8]) -> Result<(),CommandError> {
-        if bytes.is_empty() { return Ok(()); }
+    /// Queues what fits. `InputFull` says how many bytes at the end were not.
+    pub fn push(&self, id: u32, terminal: &TerminalId, bytes: &[u8]) -> Result<(), CommandError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let mut buffers = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
-        let used:usize = buffers.iter().filter(|b| &b.terminal==terminal).map(|b| b.bytes.len()).sum();
+        let used: usize = buffers
+            .iter()
+            .filter(|b| &b.terminal == terminal)
+            .map(|b| b.bytes.len())
+            .sum();
         let accepted = bytes.len().min(TERMINAL_INPUT_QUEUE_BYTES - used);
         if accepted != 0 {
-            if let Some(b) = buffers.iter_mut().find(|b| b.id==id) {
+            if let Some(b) = buffers.iter_mut().find(|b| b.id == id) {
                 b.bytes.extend(&bytes[..accepted]);
             } else {
                 if buffers.len() >= MAX_STREAMS_PER_CONNECTION {
-                    return Err(CommandError::InputFull{unaccepted:bytes.len()});
+                    return Err(CommandError::InputFull {
+                        unaccepted: bytes.len(),
+                    });
                 }
-                buffers.push_back(Buffer{id,terminal:terminal.clone(),bytes:VecDeque::from(bytes[..accepted].to_vec())});
+                buffers.push_back(Buffer {
+                    id,
+                    terminal: terminal.clone(),
+                    bytes: VecDeque::from(bytes[..accepted].to_vec()),
+                });
             }
             self.ready.notify_one();
         }
-        if accepted == bytes.len() {Ok(())} else {Err(CommandError::InputFull{unaccepted:bytes.len()-accepted})}
+        if accepted == bytes.len() {
+            Ok(())
+        } else {
+            Err(CommandError::InputFull {
+                unaccepted: bytes.len() - accepted,
+            })
+        }
     }
 
-    // The only consumer is the socket writer. Pick one frame, or only
-    // frames preceding a particular detach/close. Never hold across I/O.
-    pub fn pop(&self, drain:Option<&Drain>) -> Option<Vec<u8>> {
+    /// The next frame, or with `drain` only one that a detach or a close has
+    /// to follow. A stream with more to send goes behind the others, so a
+    /// long paste doesn't hold up another terminal's keys. The socket writer
+    /// is the only caller, and the lock is never held across a write.
+    pub fn pop(&self, drain: Option<&Drain>) -> Option<Vec<u8>> {
         let mut buffers = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         let pos = buffers.iter().position(|b| match drain {
             None => true,
-            Some(Drain::Stream(id)) => b.id==*id,
-            Some(Drain::Terminal(t)) => &b.terminal==t,
+            Some(Drain::Stream(id)) => b.id == *id,
+            Some(Drain::Terminal(t)) => &b.terminal == t,
         })?;
-        let b = &mut buffers[pos];
+        let mut b = buffers.remove(pos)?;
         let n = b.bytes.len().min(STREAM_FRAME_BYTES);
-        let frame = crate::codec::stream(b.id,&b.bytes.make_contiguous()[..n]);
+        let frame = crate::codec::stream(b.id, &b.bytes.make_contiguous()[..n]);
         b.bytes.drain(..n);
-        if b.bytes.is_empty() { buffers.remove(pos); }
+        if !b.bytes.is_empty() {
+            buffers.push_back(b);
+        }
         Some(frame)
     }
 }

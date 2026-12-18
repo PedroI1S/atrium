@@ -890,8 +890,10 @@ impl State {
         };
         let request = self.requests + 1;
         let drain = match &command {
-            DaemonCommand::DetachStream {stream_id} => Some(Drain::Stream(*stream_id)),
-            DaemonCommand::CloseTerminal {terminal_id} => Some(Drain::Terminal(terminal_id.clone())),
+            DaemonCommand::DetachStream { stream_id } => Some(Drain::Stream(*stream_id)),
+            DaemonCommand::CloseTerminal { terminal_id } => {
+                Some(Drain::Terminal(terminal_id.clone()))
+            }
             _ => None,
         };
         let frame = codec::encode(&ClientMessage::Command {
@@ -899,7 +901,9 @@ impl State {
             command,
         })
         .map_err(|bytes| CommandError::TooLarge { bytes })?;
-        writer.send(Outbound {frame,drain}).map_err(|_| CommandError::NotConnected)?;
+        writer
+            .send(Outbound { frame, drain })
+            .map_err(|_| CommandError::NotConnected)?;
         self.requests = request;
         self.commands
             .insert(request, PendingCommand { reply, route });
@@ -919,8 +923,16 @@ impl State {
         bytes: &[u8],
     ) -> Result<(), CommandError> {
         let id = self.streams.owned(generation, token)?;
-        let terminal = self.streams.routes[&id].1.terminal.as_ref().ok_or_else(|| invalid("check output is read-only"))?;
-        self.streams.input.as_ref().ok_or(CommandError::NotConnected)?.push(id,terminal,bytes)
+        let terminal = self.streams.routes[&id]
+            .1
+            .terminal
+            .as_ref()
+            .ok_or_else(|| invalid("check output is read-only"))?;
+        self.streams
+            .input
+            .as_ref()
+            .ok_or(CommandError::NotConnected)?
+            .push(id, terminal, bytes)
     }
 
     pub(crate) fn detach_stream(

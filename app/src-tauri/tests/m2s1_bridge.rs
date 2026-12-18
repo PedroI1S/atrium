@@ -397,30 +397,46 @@ async fn req3_binary_data_over_the_channel() {
 
 #[tokio::test]
 async fn bridge_reports_the_unaccepted_input_suffix() {
-    let (b,mut p) = windows().await;
-    let (token,_rx) = open(&b,&mut p,"main",4).await;
-    let error = b.input("main",token,&vec![1;atrium_protocol::limits::TERMINAL_INPUT_QUEUE_BYTES+17]).unwrap_err();
+    let (b, mut p) = windows().await;
+    let (token, _rx) = open(&b, &mut p, "main", 4).await;
+    let error = b
+        .input(
+            "main",
+            token,
+            &vec![1; atrium_protocol::limits::TERMINAL_INPUT_QUEUE_BYTES + 17],
+        )
+        .unwrap_err();
     let failure = serde_json::to_value(error).unwrap();
-    assert_eq!(failure["unaccepted"],17);
-    assert_eq!(failure["code"],"busy");
+    assert_eq!(failure["unaccepted"], 17);
+    assert_eq!(failure["code"], "busy");
 }
 
 #[tokio::test]
 async fn webview_must_ack_to_release_its_output_budget() {
     use atrium_protocol::limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES};
-    let (b,mut p) = windows().await;
-    let (token,mut rx) = open(&b,&mut p,"main",4).await;
-    let data = vec![1;STREAM_FRAME_BYTES];
-    for _ in 0..MAX_STREAM_QUEUE_BYTES/STREAM_FRAME_BYTES {
-        p.data(4,&data).await;
-        assert!(matches!(soon(rx.recv()).await,Some(InvokeResponseBody::Raw(bytes)) if bytes==data));
+    let (b, mut p) = windows().await;
+    let (token, mut rx) = open(&b, &mut p, "main", 4).await;
+    let data = vec![1; STREAM_FRAME_BYTES];
+    for _ in 0..MAX_STREAM_QUEUE_BYTES / STREAM_FRAME_BYTES {
+        p.data(4, &data).await;
+        assert!(
+            matches!(soon(rx.recv()).await,Some(InvokeResponseBody::Raw(bytes)) if bytes==data)
+        );
     }
-    b.client().window("main").unwrap().ack_stream(token,1);
-    p.data(4,&data).await;
+    b.client().window("main").unwrap().ack_stream(token, 1);
+    p.data(4, &data).await;
     assert!(matches!(soon(rx.recv()).await,Some(InvokeResponseBody::Raw(bytes)) if bytes==data));
-    p.data(4,b"x").await;
-    assert!(matches!(soon(rx.recv()).await,Some(InvokeResponseBody::Json(text)) if text.contains("lagged")));
-    assert!(matches!(p.read().await, ClientMessage::Command{command:DaemonCommand::DetachStream{stream_id:4},..}));
+    p.data(4, b"x").await;
+    assert!(
+        matches!(soon(rx.recv()).await,Some(InvokeResponseBody::Json(text)) if text.contains("lagged"))
+    );
+    assert!(matches!(
+        p.read().await,
+        ClientMessage::Command {
+            command: DaemonCommand::DetachStream { stream_id: 4 },
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

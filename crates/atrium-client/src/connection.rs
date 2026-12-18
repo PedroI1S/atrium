@@ -28,13 +28,16 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
 use crate::codec::{self, Frame};
-use crate::streams::{Inputs, Drain};
+use crate::streams::{Drain, Inputs};
+use crate::{ClientOptions, ConnectionState, PeerCheck, Shared, unverified};
 
+/// A control frame for the daemon. `drain` is the terminal input that was
+/// accepted before it and must be written first (S10): a detach or a close
+/// never overtakes it.
 pub(crate) struct Outbound {
     pub frame: Frame,
     pub drain: Option<Drain>,
 }
-use crate::{ClientOptions, ConnectionState, PeerCheck, Shared, unverified};
 
 pub(crate) enum Control {
     Reconnect,
@@ -73,7 +76,13 @@ enum Ended {
     Refused(ConnectionState),
 }
 
+/// `InvalidInput` is the hook refusing to start anything (the app's
+/// `ATRIUM_DAEMON`): trying again gives the same answer, whatever an earlier
+/// daemon left at the socket's path.
 fn is_transient_start_error(error: &io::Error, socket: &Path) -> bool {
+    if error.kind() == io::ErrorKind::InvalidInput {
+        return false;
+    }
     error.kind() == io::ErrorKind::AddrInUse
         || error
             .to_string()
@@ -109,6 +118,17 @@ fn failed(message: impl Into<String>) -> Ended {
     Ended::Refused(ConnectionState::Failed {
         message: message.into(),
     })
+}
+
+/// The daemon isn't the one S16 accepts. The window says only that; the log
+/// says why. A refusal by the [`PeerCheck`] itself is logged by whoever made
+/// the check.
+fn refused(why: &str, path: &Path) -> Ended {
+    eprintln!(
+        "atrium: the daemon check failed: {why} ({})",
+        path.display()
+    );
+    failed(unverified(path))
 }
 
 struct Connection {
@@ -256,7 +276,9 @@ async fn connect(
     // itself, whatever the path named by the time it was made.
     match stream.peer_cred() {
         Ok(peer) if peer.uid() == rustix::process::geteuid().as_raw() => {}
-        _ if options.role == ClientRole::App => return Err(failed(unverified(&options.socket))),
+        _ if options.role == ClientRole::App => {
+            return Err(refused("it isn't a process of this user", &options.socket));
+        }
         Ok(_) => {
             return Err(failed(format!(
                 "the process answering on {} belongs to another user",
@@ -272,8 +294,9 @@ async fn connect(
     }
     let checked = if options.role == ClientRole::App {
         let peer = check(&stream).map_err(|path| failed(unverified(&path)))?;
-        if false {
-            return Err(failed(unverified(&peer.executable)));
+        // Only macOS's interim rule connects without a verified pid (S16).
+        if !cfg!(target_os = "macos") && peer.pid.is_none() {
+            return Err(refused("the check gave no pid", &peer.executable));
         }
         Some(peer)
     } else {
@@ -314,7 +337,10 @@ async fn connect(
         ) = &response
     {
         if *daemon_pid != pid {
-            return Err(failed(unverified(&peer.executable)));
+            return Err(refused(
+                "its greeting names another process",
+                &peer.executable,
+            ));
         }
         // Waiting for the greeting can take seconds. Recheck the same
         // connected socket and lock before publishing authority or sending
@@ -323,7 +349,10 @@ async fn connect(
             let current =
                 check(reader.get_ref().as_ref()).map_err(|path| failed(unverified(&path)))?;
             if current.pid != Some(pid) || current.executable != peer.executable {
-                return Err(failed(unverified(&peer.executable)));
+                return Err(refused(
+                    "it changed while it was greeting",
+                    &peer.executable,
+                ));
             }
         }
     }
@@ -499,13 +528,17 @@ async fn write_loop(
     loop {
         let input = async {
             loop {
-                if let Some(frame) = inputs.pop(None) { return frame; }
+                if let Some(frame) = inputs.pop(None) {
+                    return frame;
+                }
                 inputs.ready.notified().await;
             }
         };
-        let next = if controls >= 4 && let Some(frame) = inputs.pop(None) {
+        let next = if controls >= 4
+            && let Some(frame) = inputs.pop(None)
+        {
             controls = 0;
-            Outbound { frame, drain:None }
+            Outbound { frame, drain: None }
         } else {
             tokio::select! {
                 biased;
@@ -530,7 +563,12 @@ async fn write_loop(
                 }
             }
             writer.write_all(&next.frame).await
-        }).await.is_err() {return;}
+        })
+        .await
+        .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -591,16 +629,33 @@ mod tests {
         let (queue, controls) = mpsc::unbounded_channel();
         let input = Arc::new(Inputs::default());
         for _ in 0..10 {
-            queue.send(Outbound {frame: vec![b'C'], drain:None}).unwrap();
+            queue
+                .send(Outbound {
+                    frame: vec![b'C'],
+                    drain: None,
+                })
+                .unwrap();
         }
         for id in 1..=2 {
-            input.push(id, &atrium_protocol::terminal::TerminalId("a".into()),b"S").unwrap();
+            input
+                .push(id, &atrium_protocol::terminal::TerminalId("a".into()), b"S")
+                .unwrap();
         }
         let task = tokio::spawn(write_loop(writer, controls, input));
         let mut bytes = [0; 30];
         within(b.read_exact(&mut bytes)).await.unwrap();
         task.abort();
-        assert_eq!(bytes.to_vec(), [b"CCCC".to_vec(),codec::stream(1,b"S"),b"CCCC".to_vec(),codec::stream(2,b"S"),b"CC".to_vec()].concat());
+        assert_eq!(
+            bytes.to_vec(),
+            [
+                b"CCCC".to_vec(),
+                codec::stream(1, b"S"),
+                b"CCCC".to_vec(),
+                codec::stream(2, b"S"),
+                b"CC".to_vec()
+            ]
+            .concat()
+        );
     }
 
     #[test]

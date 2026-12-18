@@ -67,8 +67,10 @@ pub enum CommandFailure {
     /// repeating it.
     UnknownOutcome { message: String },
     /// The daemon's answer.
-    Rejected { code: ErrorCode, message: String,
-        #[serde(skip_serializing_if="Option::is_none")]
+    Rejected {
+        code: ErrorCode,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         unaccepted: Option<usize>,
     },
 }
@@ -80,8 +82,16 @@ impl From<CommandError> for CommandFailure {
             CommandError::NotConnected => Self::NotConnected { message },
             CommandError::TooLarge { .. } => Self::TooLarge { message },
             CommandError::UnknownOutcome => Self::UnknownOutcome { message },
-            CommandError::Rejected { code, message } => Self::Rejected { code, message, unaccepted:None },
-            CommandError::InputFull {unaccepted} => Self::Rejected {code:ErrorCode::Busy,message,unaccepted:Some(unaccepted)},
+            CommandError::Rejected { code, message } => Self::Rejected {
+                code,
+                message,
+                unaccepted: None,
+            },
+            CommandError::InputFull { unaccepted } => Self::Rejected {
+                code: ErrorCode::Busy,
+                message,
+                unaccepted: Some(unaccepted),
+            },
         }
     }
 }
@@ -870,7 +880,8 @@ mod tests {
             refused,
             Err(CommandFailure::Rejected {
                 code: ErrorCode::UnknownThread,
-                message: "no such thread".into(),unaccepted:None
+                message: "no such thread".into(),
+                unaccepted: None
             })
         );
     }
