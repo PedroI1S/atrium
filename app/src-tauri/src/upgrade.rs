@@ -1,36 +1,84 @@
-//! S16 replacement. The original connection owns the authority to stop
-//! an M1 daemon. Newer daemons stop themselves on a fresh App connection.
+//! The app's check of its daemon, and replacing an older one (S16).
+//!
+//! An older daemon refused this app with `Incompatible`. The connection it
+//! answered on was verified and its process pinned; that pin is the only
+//! authority to stop it. Protocol 3 and later stop themselves when a fresh,
+//! verified App connection asks. Protocol 2 (development only) is signalled
+//! through the pin on Linux, and on macOS the user is asked to quit it.
+//!
+//! What [`Upgrade::replace`] does is decided by [`next`] from three facts:
+//! whether the old process has exited, who holds the daemon lock, and the
+//! system's rule. A daemon that has gone is success: nothing is sent, and the
+//! app connects again. That never vouches for what answers next, which passes
+//! the whole check from the beginning.
+
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use atrium_client::{CheckedPeer, ClientOptions, ConnectionState, PeerCheck, unverified};
+use atrium_client::{
+    CheckedPeer, Client, ClientOptions, ConnectionState, PeerCheck, replace_hello, unverified,
+};
 use atrium_host::peer::{self, DaemonInstall, PeerError, VerifiedDaemon};
 use atrium_host::supervise::ProcessIdentity;
+use atrium_protocol::PROTOCOL_VERSION;
 use atrium_protocol::wire::StopMode;
 use tokio::net::UnixStream;
+use tokio::sync::watch;
+use tokio::task::{AbortHandle, JoinHandle};
 
 const MAX_LOCK_BYTES: u64 = 8192;
 
-fn read_lock(path: &Path) -> io::Result<(File, ProcessIdentity)> {
+/// How long [`Upgrade::replace`] waits for the older daemon before it
+/// answers. The wait itself goes on: a running turn can take hours.
+pub const REPLACE_LIMIT: Duration = Duration::from_secs(45);
+
+/// How often the lock is looked at, until and after [`REPLACE_LIMIT`].
+const POLL: Duration = Duration::from_millis(25);
+const SLOW_POLL: Duration = Duration::from_millis(250);
+
+/// The daemon lock: free, or held by the process it names. The file is kept
+/// open, so a wait polls the lock that was read and never a reopened path.
+#[derive(Debug)]
+enum Lock {
+    Free,
+    Held(File, ProcessIdentity),
+}
+
+fn read_lock(path: &Path) -> io::Result<Lock> {
     use rustix::fs::OFlags;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .open(path)?;
-    if !file.metadata()?.is_file() || !matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
-        return Err(io::Error::other("expected a held daemon lock"));
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it isn't a regular file"));
+    }
+    if released(&file)? {
+        return Ok(Lock::Free);
     }
     let mut bytes = Vec::new();
     (&file).take(MAX_LOCK_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_LOCK_BYTES {
-        return Err(io::Error::other("oversized lock"));
+        return Err(io::Error::other("it is too large"));
     }
-    let id = serde_json::from_slice(&bytes)?;
-    Ok((file, id))
+    // The parser's own message can quote the file, and this one is logged.
+    let identity = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::other("it doesn't hold a process identity"))?;
+    Ok(Lock::Held(file, identity))
+}
+
+/// Whether nobody holds the lock. Looking takes it, so it is given back at
+/// once: a daemon that starts needs it.
+fn released(lock: &File) -> io::Result<bool> {
+    match lock.try_lock() {
+        Ok(()) => lock.unlock().map(|()| true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// The sole exception to verification, removed with the macOS interim rule.
@@ -40,20 +88,159 @@ pub fn interim(error: &PeerError) -> bool {
         && matches!(error, PeerError::Unsupported)
 }
 
+/// What S16 lets this app do to an older daemon.
+#[derive(Debug, Clone, Copy)]
+struct Rule {
+    /// `daemon_check_active()`: a daemon without a pin is refused.
+    active: bool,
+    /// Protocol 2 may be signalled, through the pin: a development install
+    /// on Linux.
+    signals: bool,
+    /// Protocol 2 is the user's to quit: macOS.
+    asks_to_quit: bool,
+}
+
+impl Rule {
+    fn of(install: &DaemonInstall) -> Self {
+        Self {
+            active: peer::daemon_check_active(),
+            signals: cfg!(target_os = "linux") && matches!(install, DaemonInstall::Dev { .. }),
+            asks_to_quit: cfg!(target_os = "macos"),
+        }
+    }
+}
+
+/// The daemon that answered `Incompatible`, as that refusal and the check of
+/// its connection describe it.
+struct Old {
+    pin: Option<Arc<VerifiedDaemon>>,
+    protocol: u32,
+    pid: u32,
+    running_turns: u32,
+}
+
+impl Old {
+    /// Whether the process is known to have exited. Only an answer that can
+    /// mean nothing else counts.
+    fn gone(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let esrch = rustix::io::Errno::SRCH.raw_os_error();
+            self.pin.as_ref().is_some_and(
+                |pin| matches!(pin.signal(0), Err(error) if error.raw_os_error() == Some(esrch)),
+            )
+        }
+        // No pin to ask (S16). That no process has the pid proves the exit;
+        // a process that has it proves nothing.
+        #[cfg(target_os = "macos")]
+        {
+            matches!(atrium_host::supervise::identify(self.pid), Ok(None))
+        }
+    }
+}
+
+/// What [`Upgrade::replace`] does next.
+#[derive(Debug)]
+enum Next {
+    /// It has gone, or is going: nothing to stop. Connect again.
+    Reconnect,
+    /// Stop it, then wait for this lock.
+    Stop(File),
+    /// Only the user may stop it. The lock and its holder, when the lock is
+    /// that daemon's.
+    Quit(Option<(File, ProcessIdentity)>),
+    /// Not proven to be the daemon. The reason is for the log.
+    Refuse(&'static str),
+}
+
+/// S16's decision, for every state of the old process (`gone`) and the lock.
+/// `pinned` is the identity that was verified; without one (macOS's interim
+/// rule) the lock is compared with `pid`, the refusal's.
+///
+/// `lock` must be read before `gone` is asked. The other way around, a daemon
+/// that exits in between and is followed by another would look like a process
+/// that answers without holding the lock.
+fn next(
+    rule: Rule,
+    protocol: u32,
+    pid: u32,
+    pinned: Option<&ProcessIdentity>,
+    lock: io::Result<Lock>,
+    gone: bool,
+) -> Next {
+    if rule.active && pinned.is_none() {
+        return Next::Refuse("no verified daemon is pinned");
+    }
+    // Never signal a process that has exited, whatever the lock says: the
+    // holder is then another daemon, and the next connection checks it.
+    if gone {
+        return Next::Reconnect;
+    }
+    let held = match lock {
+        // It gave the lock up and is about to exit. A free lock is no reason
+        // to signal anybody.
+        Ok(Lock::Free) => return Next::Reconnect,
+        Ok(Lock::Held(file, holder))
+            if holder.pid == pid && pinned.is_none_or(|pinned| *pinned == holder) =>
+        {
+            Ok((file, holder))
+        }
+        Ok(Lock::Held(..)) => Err("the lock names another process"),
+        Err(_) => Err("the lock file can't be read"),
+    };
+    if protocol == 2 && rule.asks_to_quit {
+        return Next::Quit(held.ok());
+    }
+    match held {
+        Err(why) => Next::Refuse(why),
+        Ok((lock, _)) if protocol == 2 && rule.signals => Next::Stop(lock),
+        Ok((lock, _)) if protocol >= 3 && protocol != PROTOCOL_VERSION => Next::Stop(lock),
+        Ok(_) => Next::Refuse("its protocol can't be replaced from here"),
+    }
+}
+
+/// The wait for an older daemon to exit. At most one, and only the newest
+/// [`Upgrade::replace`] has it.
+#[derive(Default)]
+struct Wait {
+    turn: u64,
+    task: Option<AbortHandle>,
+}
+
+type Log = Box<dyn Fn(&str) + Send + Sync>;
+
 pub(crate) struct Upgrade {
     options: ClientOptions,
     install: DaemonInstall,
     lock: PathBuf,
     pin: Mutex<Option<Arc<VerifiedDaemon>>>,
+    wait: Mutex<Wait>,
+    log: Log,
 }
 
 impl Upgrade {
     pub fn new(options: ClientOptions, lock: PathBuf, install: DaemonInstall) -> Arc<Self> {
+        Self::with_log(
+            options,
+            lock,
+            install,
+            Box::new(|line| eprintln!("atrium: {line}")),
+        )
+    }
+
+    fn with_log(
+        options: ClientOptions,
+        lock: PathBuf,
+        install: DaemonInstall,
+        log: Log,
+    ) -> Arc<Self> {
         Arc::new(Self {
             options,
             lock,
             install,
             pin: Mutex::new(None),
+            wait: Mutex::default(),
+            log,
         })
     }
 
@@ -64,19 +251,31 @@ impl Upgrade {
         }
     }
 
+    /// The window only says that the daemon at `path` wasn't verified (S16);
+    /// the log says which step failed. `why` must not quote a file's content.
+    fn refuse(&self, path: PathBuf, step: &str, why: &dyn std::fmt::Display) -> PathBuf {
+        (self.log)(&format!(
+            "the daemon check failed at {step} ({}): {why}",
+            path.display()
+        ));
+        path
+    }
+
     fn verify(&self, stream: &UnixStream) -> Result<Option<VerifiedDaemon>, PathBuf> {
         match peer::verify_daemon_peer(stream, &self.install) {
             Ok(peer) => {
-                let (_, recorded) = read_lock(&self.lock).map_err(|_| peer.executable.clone())?;
-                if recorded != peer.identity {
-                    return Err(peer.executable);
-                }
-                Ok(Some(peer))
+                let why = match read_lock(&self.lock) {
+                    Ok(Lock::Held(_, holder)) if holder == peer.identity => return Ok(Some(peer)),
+                    Ok(Lock::Held(..)) => "it names another process".to_string(),
+                    Ok(Lock::Free) => "nobody holds it".to_string(),
+                    Err(error) => error.to_string(),
+                };
+                Err(self.refuse(peer.executable, "its lock file", &why))
             }
             Err(error) if interim(&error) && matches!(self.install, DaemonInstall::Dev { .. }) => {
                 Ok(None)
             }
-            Err(_) => Err(self.path()),
+            Err(error) => Err(self.refuse(self.path(), "its process", &error)),
         }
     }
 
@@ -95,111 +294,236 @@ impl Upgrade {
         })
     }
 
+    /// The check of the fresh connection that asks a daemon to stop: the
+    /// whole check again, and the very process that was refused before.
+    fn same_daemon(self: &Arc<Self>, pin: Option<Arc<VerifiedDaemon>>) -> PeerCheck {
+        let this = self.clone();
+        Arc::new(move |stream| {
+            let fresh = this.verify(stream)?;
+            match (&pin, fresh) {
+                (Some(original), Some(next)) if original.identity == next.identity => {
+                    #[cfg(target_os = "linux")]
+                    original.signal(0).map_err(|error| {
+                        this.refuse(original.executable.clone(), "its first connection", &error)
+                    })?;
+                    Ok(CheckedPeer {
+                        pid: Some(next.pid),
+                        executable: next.executable,
+                    })
+                }
+                #[cfg(target_os = "macos")]
+                (None, None) if !peer::daemon_check_active() => Ok(CheckedPeer {
+                    pid: None,
+                    executable: this.path(),
+                }),
+                _ => Err(this.refuse(
+                    this.path(),
+                    "its first connection",
+                    &"another process answers now",
+                )),
+            }
+        })
+    }
+
+    /// Stops the older daemon that refused `client`, and connects again once
+    /// it has exited. Answers after at most about `limit`; the wait goes on
+    /// until the daemon exits, or a newer call, a reconnect or the end of
+    /// the client cancels it.
+    ///
+    /// `Ok` means the app is connecting again, that this call was cancelled,
+    /// or that the daemon was asked to finish its running turns first and is
+    /// still at it.
     pub async fn replace(
         self: &Arc<Self>,
-        client: &atrium_client::Client,
+        client: &Client,
         mode: StopMode,
+        limit: Duration,
     ) -> Result<(), String> {
+        let turn = self.cancel();
+        let mut connection = client.connection();
         // The connection task publishes Connecting before updating the pin.
         // Read the refusal while holding the same lock to capture its pin.
         let (pin, state) = {
             let guard = self.pin.lock().unwrap_or_else(PoisonError::into_inner);
-            let state = client.connection().borrow().clone();
+            let state = connection.borrow_and_update().clone();
             (guard.clone(), state)
         };
         let ConnectionState::Incompatible {
-            protocol_version,
-            daemon_pid,
+            protocol_version: protocol,
+            daemon_pid: pid,
+            running_turns,
             ..
         } = state
         else {
             return Err("the daemon is not an older one".into());
         };
-        let path = pin
+        let old = Arc::new(Old {
+            pin,
+            protocol,
+            pid,
+            running_turns,
+        });
+        let path = old
+            .pin
             .as_ref()
             .map_or_else(|| self.path(), |p| p.executable.clone());
-        let refused = || unverified(&path);
-        #[cfg(target_os = "macos")]
-        if protocol_version == 2 {
-            let name = read_lock(&self.lock)
-                .ok()
-                .map(|(_, id)| id)
-                .filter(|id| id.pid == daemon_pid)
-                .map_or_else(|| path.clone(), |id| id.executable);
-            return Err(format!(
-                "Please quit the older Atrium daemon (pid {daemon_pid}, {})",
-                name.display()
-            ));
-        }
-        let (lock, recorded) = read_lock(&self.lock).map_err(|_| refused())?;
-        if recorded.pid != daemon_pid
-            || pin
-                .as_ref()
-                .map_or(peer::daemon_check_active(), |p| p.identity != recorded)
-        {
-            return Err(refused());
-        }
-        match protocol_version {
-            #[cfg(target_os = "linux")]
-            2 if matches!(self.install, DaemonInstall::Dev { .. }) => {
-                use rustix::process::Signal;
-                let signal = match mode {
-                    StopMode::WhenIdle => Signal::TERM,
-                    StopMode::Now => Signal::INT,
-                };
-                pin.as_ref()
-                    .ok_or_else(refused)?
-                    .signal(signal.as_raw())
-                    .map_err(|_| refused())?;
+
+        let lock = match self.next(&old) {
+            Next::Reconnect => {
+                self.reconnect(turn, client);
+                return Ok(());
             }
-            version if version >= 3 && version != atrium_protocol::PROTOCOL_VERSION => {
-                let this = self.clone();
-                let check: PeerCheck = Arc::new(move |stream| {
-                    let fresh = this.verify(stream)?;
-                    match (&pin, fresh) {
-                        (Some(original), Some(next)) if original.identity == next.identity => {
-                            #[cfg(target_os = "linux")]
-                            original
-                                .signal(0)
-                                .map_err(|_| original.executable.clone())?;
-                            Ok(CheckedPeer {
-                                pid: Some(next.pid),
-                                executable: next.executable,
-                            })
-                        }
-                        #[cfg(target_os = "macos")]
-                        (None, None) if !peer::daemon_check_active() => Ok(CheckedPeer {
-                            pid: None,
-                            executable: this.path(),
-                        }),
-                        _ => Err(this.path()),
-                    }
-                });
-                atrium_client::replace_hello(&self.options, check, mode, version, daemon_pid)
-                    .await?;
+            Next::Refuse(why) => {
+                return Err(unverified(&self.refuse(path, "replacing it", &why)));
             }
-            _ => return Err(refused()),
+            Next::Quit(held) => {
+                let name = held
+                    .as_ref()
+                    .map_or(path, |(_, holder)| holder.executable.clone());
+                if let Some((lock, _)) = held {
+                    self.wait_for_exit(turn, client, connection, old, lock, limit);
+                }
+                return Err(format!(
+                    "Please quit the older Atrium daemon (pid {pid}, {})",
+                    name.display()
+                ));
+            }
+            Next::Stop(lock) => lock,
+        };
+        if let Err(error) = self.stop(&old, mode).await {
+            // It may have exited by itself before it could be asked.
+            return match self.next(&old) {
+                Next::Reconnect => {
+                    self.reconnect(turn, client);
+                    Ok(())
+                }
+                _ => Err(error),
+            };
         }
-        // Poll the descriptor we corroborated, never a reopened path.
-        tokio::time::timeout(Duration::from_secs(45), async {
+        let finishing = mode == StopMode::WhenIdle && old.running_turns > 0;
+        let Some(mut wait) = self.wait_for_exit(turn, client, connection, old, lock, limit) else {
+            return Ok(());
+        };
+        match tokio::time::timeout(limit, &mut wait).await {
+            Ok(Ok(exited)) => exited,
+            Ok(Err(error)) if error.is_cancelled() => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) if finishing => Ok(()),
+            Err(_) => {
+                Err("the older daemon is still running; Atrium connects again when it stops".into())
+            }
+        }
+    }
+
+    fn next(&self, old: &Old) -> Next {
+        let lock = read_lock(&self.lock);
+        let pinned = old.pin.as_ref().map(|pin| &pin.identity);
+        next(
+            Rule::of(&self.install),
+            old.protocol,
+            old.pid,
+            pinned,
+            lock,
+            old.gone(),
+        )
+    }
+
+    /// Asks `old` to stop. Only after [`next`] said `Stop`.
+    async fn stop(self: &Arc<Self>, old: &Old, mode: StopMode) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if old.protocol == 2 {
+            use rustix::process::Signal;
+            let signal = match mode {
+                StopMode::WhenIdle => Signal::TERM,
+                StopMode::Now => Signal::INT,
+            };
+            let pin = old.pin.as_ref().ok_or_else(|| unverified(&self.path()))?;
+            return pin.signal(signal.as_raw()).map_err(|error| {
+                unverified(&self.refuse(pin.executable.clone(), "stopping it", &error))
+            });
+        }
+        let check = self.same_daemon(old.pin.clone());
+        replace_hello(&self.options, check, mode, old.protocol, old.pid).await
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Wait> {
+        self.wait.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends the wait, if any. Returns the turn of the caller, who alone may
+    /// start the next one.
+    pub fn cancel(&self) -> u64 {
+        let mut wait = self.waiting();
+        if let Some(task) = wait.task.take() {
+            task.abort();
+        }
+        wait.turn += 1;
+        wait.turn
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.waiting()
+            .task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    /// Connects again, unless the turn has passed. Under the same lock as
+    /// [`Upgrade::cancel`], because aborting a task doesn't stop one that is
+    /// already past its last wait.
+    fn reconnect(&self, turn: u64, client: &Client) {
+        let wait = self.waiting();
+        if wait.turn == turn {
+            client.reconnect();
+        }
+    }
+
+    /// Waits in a task until `old` has released `lock` or exited, then
+    /// connects again. `None` when the turn has passed. Any change of the
+    /// connection ends it too: somebody reconnected, or the client is
+    /// closing.
+    fn wait_for_exit(
+        self: &Arc<Self>,
+        turn: u64,
+        client: &Client,
+        mut connection: watch::Receiver<ConnectionState>,
+        old: Arc<Old>,
+        lock: File,
+        limit: Duration,
+    ) -> Option<JoinHandle<Result<(), String>>> {
+        let mut wait = self.waiting();
+        if wait.turn != turn {
+            return None;
+        }
+        let (this, client) = (self.clone(), client.clone());
+        let task = tokio::spawn(async move {
+            let since = Instant::now();
             loop {
-                match lock.try_lock() {
-                    Ok(()) => return Ok(()),
-                    Err(TryLockError::WouldBlock) => {
-                        tokio::time::sleep(Duration::from_millis(25)).await
-                    }
-                    Err(TryLockError::Error(e)) => return Err(e.to_string()),
+                if released(&lock).map_err(|error| error.to_string())? || old.gone() {
+                    this.reconnect(turn, &client);
+                    return Ok(());
+                }
+                let pause = if since.elapsed() < limit {
+                    POLL
+                } else {
+                    SLOW_POLL
+                };
+                tokio::select! {
+                    biased;
+                    _ = connection.changed() => return Ok(()),
+                    () = tokio::time::sleep(pause) => {}
                 }
             }
-        })
-        .await
-        .map_err(|_| "the older daemon is still running".to_string())?
+        });
+        wait.task = Some(task.abort_handle());
+        Some(task)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn only_unsupported_on_interim_macos_skips_verification() {
         assert_eq!(
@@ -210,24 +534,275 @@ mod tests {
         assert!(!interim(&PeerError::Inspect("failed".into())));
     }
 
+    fn identity() -> ProcessIdentity {
+        atrium_host::supervise::identify(std::process::id())
+            .unwrap()
+            .unwrap()
+    }
+
     #[test]
     fn a_lock_file_that_is_missing_unreadable_or_a_link_is_refused() {
         let folder = tempfile::tempdir().unwrap();
         let lock = folder.path().join("daemon.lock");
         assert!(read_lock(&lock).is_err());
+        assert!(read_lock(folder.path()).is_err());
         let held = File::create(&lock).unwrap();
         held.try_lock().unwrap();
-        std::fs::write(&lock, b"not json").unwrap();
+        std::fs::write(&lock, b"\"a secret\"").unwrap();
+        let why = read_lock(&lock).unwrap_err().to_string();
+        assert!(!why.contains("secret"), "{why}");
+        std::fs::write(&lock, vec![b' '; MAX_LOCK_BYTES as usize + 1]).unwrap();
         assert!(read_lock(&lock).is_err());
-        let identity = atrium_host::supervise::identify(std::process::id())
-            .unwrap()
-            .unwrap();
+        let identity = identity();
         std::fs::write(&lock, serde_json::to_vec(&identity).unwrap()).unwrap();
-        assert_eq!(read_lock(&lock).unwrap().1, identity);
+        assert!(matches!(read_lock(&lock), Ok(Lock::Held(_, id)) if id == identity));
         let link = folder.path().join("link");
         std::os::unix::fs::symlink(&lock, &link).unwrap();
         assert!(read_lock(&link).is_err());
-        drop(held);
-        assert!(read_lock(&lock).is_err());
+        held.unlock().unwrap();
+        assert!(matches!(read_lock(&lock), Ok(Lock::Free)));
+        // Looking at a free lock leaves it free for a daemon that starts.
+        held.try_lock().unwrap();
+    }
+
+    const LINUX: Rule = Rule {
+        active: true,
+        signals: true,
+        asks_to_quit: false,
+    };
+    const LINUX_STABLE: Rule = Rule {
+        signals: false,
+        ..LINUX
+    };
+    const MACOS_INTERIM: Rule = Rule {
+        active: false,
+        signals: false,
+        asks_to_quit: true,
+    };
+
+    /// The whole table of finding 2, for both systems. The Linux states that
+    /// can occur are also run against real processes in
+    /// `tests/m2s1_bridge.rs`.
+    #[test]
+    fn what_replacing_does_in_every_state() {
+        let mine = identity();
+        let mut reused = mine.clone();
+        reused.start_time += 1;
+        let mut other = mine.clone();
+        other.pid += 1;
+        let file = || tempfile::tempfile().unwrap();
+        let held = |id: &ProcessIdentity| Ok(Lock::Held(file(), id.clone()));
+        let unreadable = || Err(io::Error::other("unreadable"));
+        let decide = |rule: Rule, protocol, lock, gone| {
+            let pinned = rule.active.then_some(&mine);
+            match next(rule, protocol, mine.pid, pinned, lock, gone) {
+                Next::Reconnect => "reconnect",
+                Next::Stop(_) => "stop",
+                Next::Quit(Some(_)) => "quit, wait",
+                Next::Quit(None) => "quit",
+                Next::Refuse(_) => "refuse",
+            }
+        };
+        let older = [3, 4].map(|v| if v == PROTOCOL_VERSION { v + 2 } else { v });
+        for rule in [LINUX, LINUX_STABLE, MACOS_INTERIM] {
+            for protocol in [2, older[0], older[1]] {
+                for lock in [held(&mine), held(&reused), held(&other), unreadable()] {
+                    assert_eq!(decide(rule, protocol, lock, true), "reconnect", "{rule:?}");
+                }
+                for gone in [true, false] {
+                    assert_eq!(decide(rule, protocol, Ok(Lock::Free), gone), "reconnect");
+                }
+            }
+            for protocol in older {
+                assert_eq!(decide(rule, protocol, held(&mine), false), "stop");
+                assert_eq!(decide(rule, protocol, held(&other), false), "refuse");
+                assert_eq!(decide(rule, protocol, unreadable(), false), "refuse");
+            }
+            for protocol in [0, 1, PROTOCOL_VERSION] {
+                assert_eq!(decide(rule, protocol, held(&mine), false), "refuse");
+            }
+        }
+        // Without a pin the lock can only be compared by pid.
+        for protocol in older {
+            assert_eq!(decide(LINUX, protocol, held(&reused), false), "refuse");
+            assert_eq!(
+                decide(MACOS_INTERIM, protocol, held(&reused), false),
+                "stop"
+            );
+        }
+        for (rule, when_held, when_not) in [
+            (LINUX, "stop", "refuse"),
+            (LINUX_STABLE, "refuse", "refuse"),
+            (MACOS_INTERIM, "quit, wait", "quit"),
+        ] {
+            assert_eq!(decide(rule, 2, held(&mine), false), when_held, "{rule:?}");
+            assert_eq!(decide(rule, 2, held(&other), false), when_not, "{rule:?}");
+            assert_eq!(decide(rule, 2, unreadable(), false), when_not, "{rule:?}");
+        }
+        // The check is active and nothing was verified: not even a dead
+        // process or a free lock makes that a success.
+        for (lock, gone) in [(Ok(Lock::Free), true), (held(&mine), false)] {
+            assert!(matches!(
+                next(LINUX, older[0], mine.pid, None, lock, gone),
+                Next::Refuse(_)
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+
+        use atrium_protocol::wire::ClientRole;
+        use tokio::net::UnixListener;
+
+        use super::*;
+
+        fn options(socket: PathBuf) -> ClientOptions {
+            ClientOptions {
+                socket,
+                name: "upgrade-test".into(),
+                role: ClientRole::App,
+                start_daemon: None,
+            }
+        }
+
+        fn logged(lock: PathBuf, dir: &Path) -> (Arc<Upgrade>, mpsc::Receiver<String>) {
+            let (lines, log) = mpsc::channel();
+            let upgrade = Upgrade::with_log(
+                options(dir.join("daemon.sock")),
+                lock,
+                DaemonInstall::Dev { dir: dir.into() },
+                Box::new(move |line| lines.send(line.into()).unwrap()),
+            );
+            (upgrade, log)
+        }
+
+        /// A process that fails the check is refused by the check itself,
+        /// not only by the client's own guard against a missing pid, and
+        /// the log says what failed and where.
+        #[tokio::test]
+        async fn a_failed_check_is_an_error_and_its_reason_is_logged() {
+            let folder = tempfile::tempdir().unwrap();
+            let lock = folder.path().join("daemon.lock");
+            let (upgrade, log) = logged(lock, folder.path());
+            // This test's own process: right user, wrong executable.
+            let (stream, _other) = UnixStream::pair().unwrap();
+            let path = folder.path().join("atriumd");
+            assert_eq!(upgrade.checker()(&stream).err(), Some(path.clone()));
+            let line = log.try_recv().unwrap();
+            assert!(line.contains("its process"), "{line}");
+            assert!(line.contains(&path.display().to_string()), "{line}");
+            assert!(line.contains("unexpected daemon name"), "{line}");
+            assert!(log.try_recv().is_err(), "one line for each failure");
+        }
+
+        #[test]
+        fn daemon_fixture() {
+            use std::io::Read;
+            if let Some(socket) = std::env::var_os("ATRIUM_UPGRADE_TEST_SOCKET") {
+                let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let _ = stream.read(&mut [0]);
+            }
+        }
+
+        struct Fixture {
+            folder: tempfile::TempDir,
+            dir: PathBuf,
+            listener: UnixListener,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let folder = tempfile::tempdir().unwrap();
+                let dir = folder.path().canonicalize().unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let exe = dir.join("atriumd");
+                std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let listener = UnixListener::bind(dir.join("daemon.sock")).unwrap();
+                Self {
+                    folder,
+                    dir,
+                    listener,
+                }
+            }
+
+            /// A process that passes the check, connected.
+            async fn daemon(&self) -> (tokio::process::Child, UnixStream) {
+                let mut command = tokio::process::Command::new(self.dir.join("atriumd"));
+                command
+                    .args(["--exact", "upgrade::tests::linux::daemon_fixture"])
+                    .env_clear()
+                    .env("ATRIUM_UPGRADE_TEST_SOCKET", self.dir.join("daemon.sock"))
+                    .stdout(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                let child = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        // Another test's fork may hold the copy's writable
+                        // descriptor until its own exec (ETXTBSY).
+                        match command.spawn() {
+                            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            child => return child.unwrap(),
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                let (stream, _) =
+                    tokio::time::timeout(Duration::from_secs(10), self.listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                (child, stream)
+            }
+        }
+
+        /// The connection that asks for the stop must be to the process that
+        /// was refused. Another daemon can pass the whole check and hold the
+        /// lock by then; it was never the one to replace.
+        #[tokio::test]
+        async fn another_verified_daemon_is_not_the_one_to_replace() {
+            let fixture = Fixture::new();
+            let lock = fixture.folder.path().join("daemon.lock");
+            let held = File::create(&lock).unwrap();
+            held.try_lock().unwrap();
+            let name = |child: &tokio::process::Child| {
+                let id = atrium_host::supervise::identify(child.id().unwrap());
+                std::fs::write(&lock, serde_json::to_vec(&id.unwrap().unwrap()).unwrap()).unwrap();
+            };
+            let (upgrade, log) = logged(lock.clone(), &fixture.dir);
+            let (mut first, to_first) = fixture.daemon().await;
+            name(&first);
+            let pin = Arc::new(upgrade.verify(&to_first).unwrap().unwrap());
+            let check = upgrade.same_daemon(Some(pin));
+            assert_eq!(check(&to_first).unwrap().pid, first.id());
+
+            let (mut second, to_second) = fixture.daemon().await;
+            name(&second);
+            assert_eq!(
+                upgrade.verify(&to_second).unwrap().unwrap().pid,
+                second.id().unwrap()
+            );
+            assert!(check(&to_second).is_err());
+            assert!(log.try_recv().unwrap().contains("another process"));
+
+            // The lock's own refusals name the step and quote nothing.
+            std::fs::write(&lock, b"\"a secret\"").unwrap();
+            assert!(upgrade.verify(&to_second).is_err());
+            let line = log.try_recv().unwrap();
+            assert!(line.contains("its lock file"), "{line}");
+            assert!(!line.contains("secret"), "{line}");
+            assert!(first.try_wait().unwrap().is_none());
+            assert!(second.try_wait().unwrap().is_none());
+            first.kill().await.unwrap();
+            second.kill().await.unwrap();
+        }
     }
 }

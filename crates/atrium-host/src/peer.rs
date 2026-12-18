@@ -838,7 +838,19 @@ mod platform {
         PeerError::Inspect(e.to_string())
     }
 
-    fn directory(path: &Path, uid: u32) -> Result<std::fs::File, PeerError> {
+    /// The reason the app logs. A umask of 002 makes Cargo's folders
+    /// group-writable, so it says what it found.
+    fn unsafe_file(what: &str, meta: &std::fs::Metadata) -> PeerError {
+        PeerError::Inspect(format!(
+            "{what} must belong to you or root and be writable only by its owner, \
+             but it has uid {} and mode {:04o}",
+            meta.uid(),
+            meta.mode() & 0o7777
+        ))
+    }
+
+    /// `path` is opened, `shown` is what the reason calls it.
+    fn directory(path: &Path, shown: &Path, uid: u32) -> Result<std::fs::File, PeerError> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -847,7 +859,10 @@ mod platform {
             .map_err(inspect)?;
         let meta = file.metadata().map_err(inspect)?;
         if !trusted(meta.uid(), meta.mode(), uid) {
-            return Err(PeerError::Inspect("unsafe daemon directory".into()));
+            return Err(unsafe_file(
+                &format!("the daemon's folder {}", shown.display()),
+                &meta,
+            ));
         }
         Ok(file)
     }
@@ -894,7 +909,7 @@ mod platform {
             .map_err(inspect)?;
         let meta = binary.metadata().map_err(inspect)?;
         if !meta.is_file() || !trusted(meta.uid(), meta.mode(), uid) {
-            return Err(PeerError::Inspect("unsafe daemon executable".into()));
+            return Err(unsafe_file("the daemon's executable", &meta));
         }
         let pinned = format!("/proc/self/fd/{}", binary.as_raw_fd());
         let reported = std::fs::read_link(&pinned).map_err(inspect)?;
@@ -912,16 +927,21 @@ mod platform {
             return Err(PeerError::Inspect("unexpected daemon name".into()));
         }
         let folder = match install {
-            DaemonInstall::Dev { dir: expected } if dir == expected => directory(dir, uid)?,
+            DaemonInstall::Dev { dir: expected } if dir == expected => directory(dir, dir, uid)?,
             DaemonInstall::Stable { root }
                 if dir.parent() == Some(root) && super::commit_folder(dir) =>
             {
-                let base = directory(root, uid)?;
+                let base = directory(root, root, uid)?;
                 let relative = Path::new(&format!("/proc/self/fd/{}", base.as_raw_fd()))
                     .join(dir.file_name().unwrap());
-                directory(&relative, uid)?
+                directory(&relative, dir, uid)?
             }
-            _ => return Err(PeerError::Inspect("unexpected daemon installation".into())),
+            _ => {
+                return Err(PeerError::Inspect(format!(
+                    "it runs from {}, which isn't this app's install",
+                    dir.display()
+                )));
+            }
         };
         let at = format!("/proc/self/fd/{}", folder.as_raw_fd());
         if std::fs::read_link(&at).map_err(inspect)? != dir {
@@ -996,19 +1016,30 @@ mod platform {
             let dir = std::env::temp_dir().join(format!("atrium-pin-{}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
             let _cleanup = Folder(dir.clone());
+            let dir = dir.canonicalize().unwrap();
             let exe = dir.join("atriumd");
             fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
             fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
             let socket = dir.join("sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let spawn = || {
-                tokio::process::Command::new(&exe)
+                let mut command = tokio::process::Command::new(&exe);
+                command
                     .args(["--exact", "peer::platform::daemon_tests::fixture"])
                     .env_clear()
                     .env("ATRIUM_PIN_TEST_SOCKET", &socket)
-                    .kill_on_drop(true)
-                    .spawn()
-                    .unwrap()
+                    .kill_on_drop(true);
+                // Another test's fork may hold the copy's writable descriptor
+                // until its own exec (ETXTBSY).
+                for _ in 0..500 {
+                    match command.spawn() {
+                        Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        child => return child.unwrap(),
+                    }
+                }
+                panic!("the fixture's executable stayed busy");
             };
             let install = DaemonInstall::Dev { dir: dir.clone() };
             tokio::time::timeout(Duration::from_secs(15), async {
@@ -1021,8 +1052,10 @@ mod platform {
                 let valid = super::super::verify_daemon_peer(&live, &install).unwrap();
                 assert_eq!(Some(valid.pid), next.id());
                 let uid = crate::current_euid();
-                // Simulate the kernel assigning the number to a new process.
-                // Its /proc entry, executable, and directory all pass.
+                // As if the kernel had given the dead peer's pid to `next`,
+                // whose /proc entry, executable and folder all pass. Only
+                // the pin can tell: its liveness (H1), and that it comes
+                // from the socket and not from the pid (H2).
                 assert!(matches!(inspect_daemon(pin,valid.pid,&install),
                     Err(PeerError::Inspect(reason)) if reason.contains("pidfd_send_signal")));
                 assert!(check_socket(&stale, uid, Some(valid.pid as i32), &install).is_err());

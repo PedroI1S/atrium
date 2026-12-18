@@ -30,7 +30,7 @@ use atrium_client::{
 };
 use atrium_host::lifecycle::{self, Paths};
 use atrium_host::peer;
-use atrium_protocol::wire::{ClientRole, DaemonCommand, ErrorCode};
+use atrium_protocol::wire::{ClientRole, DaemonCommand, ErrorCode, StopMode};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -237,12 +237,28 @@ impl Bridge {
     }
 
     pub(crate) fn start_with_lock(options: ClientOptions, lock: PathBuf) -> Self {
-        if options.role == ClientRole::App
-            && let Ok(install) = peer::own_install()
-        {
-            return Self::start_for_install(options, lock, install);
+        if options.role == ClientRole::App {
+            return Self::start_app(options, lock, peer::own_install());
         }
         Self::with_client(Client::start(options), None)
+    }
+
+    /// Without an install there is no daemon to accept: `Client::start`
+    /// refuses every App connection before `Hello` (S16).
+    fn start_app(
+        options: ClientOptions,
+        lock: PathBuf,
+        install: io::Result<peer::DaemonInstall>,
+    ) -> Self {
+        match install {
+            Ok(install) => Self::start_for_install(options, lock, install),
+            Err(error) => {
+                eprintln!(
+                    "atrium: no daemon will be accepted: this app's own install is unknown: {error}"
+                );
+                Self::with_client(Client::start(options), None)
+            }
+        }
     }
 
     pub fn start_for_install(
@@ -255,14 +271,26 @@ impl Bridge {
         Self::with_client(client, Some(upgrade))
     }
 
-    pub async fn replace(&self, mode: atrium_protocol::wire::StopMode) -> Result<(), String> {
+    /// Stops the older daemon that refused this app and connects again
+    /// (`crate::upgrade`).
+    pub async fn replace(&self, mode: StopMode) -> Result<(), String> {
+        self.replace_within(mode, crate::upgrade::REPLACE_LIMIT)
+            .await
+    }
+
+    /// [`Bridge::replace`] with another limit, for tests.
+    pub async fn replace_within(&self, mode: StopMode, limit: Duration) -> Result<(), String> {
         let upgrade = self
             .upgrade
             .as_ref()
             .ok_or("replacement requires an App connection")?;
-        upgrade.replace(&self.client, mode).await?;
-        self.client.reconnect();
-        Ok(())
+        upgrade.replace(&self.client, mode, limit).await
+    }
+
+    /// Whether an older daemon was asked to stop (or the user was) and the
+    /// app still waits for it to exit.
+    pub fn awaits_exit(&self) -> bool {
+        self.upgrade.as_ref().is_some_and(|u| u.is_waiting())
     }
 
     fn with_client(client: Client, upgrade: Option<Arc<crate::upgrade::Upgrade>>) -> Self {
@@ -321,22 +349,62 @@ impl Bridge {
     }
 }
 
+/// A wait for an older daemon holds the client: without this it would
+/// outlive the bridge.
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        if let Some(upgrade) = &self.upgrade {
+            upgrade.cancel();
+        }
+    }
+}
+
 pub fn daemon_check_active() -> bool {
     peer::daemon_check_active()
 }
 
 /// `atriumd` ships next to the app's executable. A debug build may point
-/// somewhere else with `ATRIUM_DAEMON`.
+/// somewhere else with `ATRIUM_DAEMON`, where the app doesn't check its
+/// daemon.
 pub fn daemon_executable() -> io::Result<PathBuf> {
-    #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("ATRIUM_DAEMON").filter(|path| !path.is_empty()) {
-        return Ok(PathBuf::from(path));
-    }
     let app = std::env::current_exe()?;
     let folder = app
         .parent()
         .ok_or_else(|| io::Error::other("the app's executable has no folder"))?;
-    Ok(folder.join("atriumd"))
+    let sibling = folder.join("atriumd");
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("ATRIUM_DAEMON").filter(|path| !path.is_empty()) {
+        return chosen_daemon(PathBuf::from(path), sibling, daemon_check_active());
+    }
+    Ok(sibling)
+}
+
+/// With the check active, the app would start the daemon at `chosen` and then
+/// refuse to talk to it (S16): don't start it. Only `sibling` itself passes,
+/// by whatever path it is named.
+#[cfg(debug_assertions)]
+fn chosen_daemon(chosen: PathBuf, sibling: PathBuf, checked: bool) -> io::Result<PathBuf> {
+    if !checked {
+        return Ok(chosen);
+    }
+    // The folder may be reached through a link, the file may not be one: the
+    // check compares the path of the process that runs.
+    let accepted = sibling
+        .parent()
+        .and_then(|folder| folder.canonicalize().ok())
+        .map(|folder| folder.join("atriumd"));
+    match (chosen.canonicalize(), accepted) {
+        (Ok(path), Some(accepted)) if path == accepted => Ok(sibling),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "ATRIUM_DAEMON points to {}, but this app only accepts the daemon at {}: \
+                 unset it, or build the daemon there",
+                chosen.display(),
+                sibling.display()
+            ),
+        )),
+    }
 }
 
 /// The hook the client runs when nothing listens on the socket.
@@ -719,6 +787,77 @@ mod tests {
         } else {
             vec![(frame["seq"].as_u64().unwrap(), frame["delivery"].clone())]
         }
+    }
+
+    /// S16: an app that doesn't know its own install has no daemon to accept,
+    /// so it accepts none, on any system.
+    #[tokio::test]
+    async fn without_an_install_no_daemon_gets_a_hello() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = folder.path().join("atriumd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let options = ClientOptions {
+            socket: socket.clone(),
+            name: "bridge-test".into(),
+            role: ClientRole::App,
+            start_daemon: None,
+        };
+        let lock = folder.path().join("daemon.lock");
+        let bridge = Bridge::start_app(options, lock, Err(io::Error::other("no install")));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0, "nothing is sent");
+            let mut states = bridge.client().connection();
+            let state = states
+                .wait_for(|s| !matches!(s, ConnectionState::Connecting { .. }))
+                .await
+                .unwrap()
+                .clone();
+            let message = atrium_client::unverified(&socket);
+            assert_eq!(state, ConnectionState::Failed { message });
+            assert!(bridge.replace(StopMode::Now).await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_chosen_daemon_must_be_the_one_the_check_accepts() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().join("app");
+        let other = folder.path().join("other");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let sibling = dir.join("atriumd");
+        let copy = other.join("atriumd");
+        std::fs::write(&sibling, b"").unwrap();
+        std::fs::write(&copy, b"").unwrap();
+        let choose =
+            |chosen: &Path, checked| chosen_daemon(chosen.into(), sibling.clone(), checked);
+
+        let error = choose(&copy, true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        for path in [&copy, &sibling] {
+            assert!(error.to_string().contains(&path.display().to_string()));
+        }
+        assert!(choose(&folder.path().join("missing"), true).is_err());
+        // Without a check it works as it did.
+        assert_eq!(choose(&copy, false).unwrap(), copy);
+
+        // The accepted file by another name is still that file.
+        assert_eq!(choose(&sibling, true).unwrap(), sibling);
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(choose(&link.join("atriumd"), true).unwrap(), sibling);
+
+        // The sibling itself being a link elsewhere: the process would run
+        // from there, and the check would refuse it.
+        std::fs::remove_file(&sibling).unwrap();
+        std::os::unix::fs::symlink(&copy, &sibling).unwrap();
+        assert!(choose(&sibling, true).is_err());
     }
 
     #[test]
