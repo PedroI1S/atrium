@@ -505,6 +505,25 @@ pub(super) fn check_on_reserve<S: AsRef<str>>(
     m: &mut ComputeBudget,
     out: &mut Vec<PartResult>,
 ) {
+    let shares = &HARD_DENY_RESERVE;
+    check_in_steps(
+        shares, lines, units, start_cwd, kind, protected, hooks, m, out,
+    );
+}
+
+/// [`check_on_reserve`] with the steps' `shares` as given.
+#[allow(clippy::too_many_arguments)]
+fn check_in_steps<S: AsRef<str>>(
+    shares: &[(u64, usize); 6],
+    lines: &[S],
+    units: &[BestEffortUnit],
+    start_cwd: &[u8],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    hooks: &Hooks,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+) {
     let home = path_of(&protected.home);
     let cwd = path_of(&protected.cwd);
     let start = path_of(start_cwd);
@@ -517,10 +536,13 @@ pub(super) fn check_on_reserve<S: AsRef<str>>(
         hooks,
     };
     let literal = !hooks.read_in_full;
-    let mut steps = Steps {
-        m,
-        shares: &HARD_DENY_RESERVE,
-    };
+    // A later step has a budget of its own, so it would trust whatever an
+    // earlier one left: what was read only in part, its share spent, is
+    // never kept.
+    if m.is_exhausted() {
+        return;
+    }
+    let mut steps = Steps { m, shares };
     // each text's commands, as the steps so far left them
     let mut read: Vec<deny::Analysis> = vec![];
 
@@ -545,6 +567,9 @@ pub(super) fn check_on_reserve<S: AsRef<str>>(
         for line in lines {
             // (an unknown wrapper's words only ever ask: not read here)
             let a = deny::lex_line(line.as_ref(), &start, None, literal, m);
+            if m.is_exhausted() {
+                return finish(m);
+            }
             if a.overflow {
                 continue;
             }
@@ -562,6 +587,10 @@ pub(super) fn check_on_reserve<S: AsRef<str>>(
         for a in &mut read {
             let units = std::mem::take(a);
             *a = deny::read_again(units, &home, literal, Reading::CommandsInPlace, m);
+            if m.is_exhausted() {
+                a.unit_cwd.clear();
+                return finish(m);
+            }
             record(deny::hard_deny(&facts, a, &s, m), out, m)?;
         }
         finish(m)
@@ -606,7 +635,7 @@ pub(super) fn check_on_reserve<S: AsRef<str>>(
 struct Steps<'a> {
     m: &'a mut ComputeBudget,
     /// The shares of the steps still to run.
-    shares: &'static [(u64, usize)],
+    shares: &'a [(u64, usize)],
 }
 
 impl Steps<'_> {

@@ -2993,7 +2993,7 @@ struct Ctx<'a> {
 }
 
 /// Where each text stands among a unit's argv words.
-type Positions<'a> = HashMap<&'a str, Vec<usize>>;
+type Positions<'a> = HashMap<&'a str, Rc<Vec<usize>>>;
 
 /// D-217 sweep (M1-52 round 23; Neon round 22, finding 1): on a call not
 /// read in full, P2 follows no `cd` it can't model (D-201), while `dev`'s
@@ -3671,12 +3671,15 @@ impl<'a> Ctx<'a> {
             let at = self.positions(i, m)?;
             let n = x.seg.argv.len();
             let start = v.k0.max(n.saturating_sub(x.eff.len())).min(n);
-            let many = at.get(word).map_or(0, Vec::len);
-            (!spent(m, word.len() + 1 + many)).then_some((v, at, start, many))
+            if spent(m, word.len() + 1) {
+                return None;
+            }
+            let at = Rc::clone(at.get(word)?);
+            (!spent(m, at.len())).then_some((v, at, start))
         });
-        found.into_iter().flat_map(move |(v, at, start, many)| {
-            (0..many).filter_map(move |n| {
-                let k = *at.get(word)?.get(n)?;
+        found.into_iter().flat_map(|(v, at, start)| {
+            (0..at.len()).filter_map(move |n| {
+                let k = *at.get(n)?;
                 (k >= start).then(|| v.get(k)).flatten()
             })
         })
@@ -3690,17 +3693,18 @@ impl<'a> Ctx<'a> {
         }
         let a: &'a Analysis = self.a;
         let argv = &a.units.get(i)?.seg.argv;
-        // a slot of the table (at most half empty) and a list per word, and
-        // the units' own table
-        let slot =
-            2 * (std::mem::size_of::<(&str, Vec<usize>)>() + 1) + 4 * std::mem::size_of::<usize>();
+        // a slot of the table (at most half empty) and a shared list per
+        // word, and the units' own table
+        let slot = 2 * (std::mem::size_of::<(&str, Rc<Vec<usize>>)>() + 1)
+            + std::mem::size_of::<Vec<usize>>()
+            + 6 * std::mem::size_of::<usize>();
         if spent(m, strings_bytes(argv) + argv.len() + 1) || spent_alloc(m, (argv.len() + 1) * slot)
         {
             return None;
         }
         let mut at: Positions<'a> = HashMap::with_capacity(argv.len());
         for (k, w) in argv.iter().enumerate() {
-            at.entry(w.as_str()).or_default().push(k);
+            Rc::make_mut(at.entry(w.as_str()).or_default()).push(k);
         }
         let at = Rc::new(at);
         self.positions.borrow_mut().insert(i, Rc::clone(&at));

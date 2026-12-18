@@ -50,13 +50,13 @@ The slowest of the 19 kinds of line measured takes 118 ms. The bytes are the sum
 - In `evaluate/tests.rs`:
   - `hard_denies_are_matched_on_the_reserve_wherever_the_budget_ends`: 17 calls on real files, each with its budget cut at 602 places (301 in compute, 301 in storage). The hard deny is there at every place, or at none;
   - `an_unknown_tools_long_words_keep_its_hard_denies`.
-- In `dev/tests.rs`: `m1_67_r2_each_step_of_the_reserve_keeps_its_share`, with no units from P1.
+- In `dev/tests.rs`: `m1_67_r2_each_step_of_the_reserve_keeps_its_share`, with no units from P1, and `m1_67_r3_a_step_cut_short_lends_nothing_to_the_next`: lines with nothing to block, with the steps' budget cut at 402 places (201 in compute, 201 in storage) for each step it can end in.
 
 Round 1's gate tests were run on `dev`: five of the six fail there, and the sixth, `an_exhausted_line_with_nothing_to_block_asks`, guards against false blocks. The tests added in rework round 1 were run on round 1's code (below), not on `dev`.
 
 **One older test changed:** `r10_f3_repeated_redirects_globs_and_merged_cwds_stay_linear` (`m1_gate_bypasses.rs`) pinned this very gap. Its line of 241 commands ended in `sudo id` and was expected to ask, because the budget ran out first. It is now a hard deny.
 
-Full run on macOS after rework round 2: format and clippy clean, 1,737 tests passed, none failed. The commits of round 1 and of its rework passed CI on macOS; see the pull request for Linux.
+Full run on macOS after rework round 3: format and clippy clean, 1,738 tests passed, none failed. The commits of round 1 and of its rework passed CI on macOS; see the pull request for Linux.
 
 ## Rework round 1 (`docs/agents/reviews/M1-67-long-word-deny-round1.md`)
 All 7 findings are correct and fixed. The new tests for 1 to 6 fail on round 1's code.
@@ -84,6 +84,12 @@ Points 1 and 4 also change calls within their budget, in cost only. To check it,
 The new tests for 64 folders and for 3,000 operands fail on round 1's rework.
 
 The review's two new bugs on `dev` (quadratic reading of the raw text) were added to issue 48.
+
+## Rework round 3 (`docs/agents/reviews/M1-67-long-word-deny-round3.md`)
+Both findings are correct and fixed.
+
+1. **False blocks from a line read in part:** when a step's share ran out inside the lexer, the next step, with its own share, trusted the commands read so far. A `cd` in a here-doc that wasn't placed yet was missing, so `rm -rf ../ok` after `cd sub` looked outside the project. `check_on_reserve` now keeps nothing a step read only in part: a text lexed in part, folders found in part, or the protected paths. The new test finds 55 false blocks without the fix and none with it.
+2. **`word_hooks`' index:** each text's list of places is shared and looked up once, after its cost is charged.
 
 ## What stays an Ask
 Only on a call that spent its budget:
