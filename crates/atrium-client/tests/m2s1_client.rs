@@ -83,16 +83,41 @@ async fn workspace_updates_are_delivered() {
     let mut w = c.open_window("a");
     w.handle().subscribe_workspaces();
     let mut p = d.welcome().await;
-    for msg in [ServerMessage::TerminalUpdated{terminal:serde_json::from_value(json!({"terminal_id":"term_1","worktree_id":"wt_1","state":{"type":"running"},"created_at_ms":1})).unwrap()},ServerMessage::WorkspacesSynced,ServerMessage::WorkspaceRemoved{workspace_id:atrium_protocol::workspace::WorkspaceId("gone".into())}]{
-p.send(msg.clone()).await;
-loop{
-let item=soon(w.recv()).await.unwrap();
-w.handle().ack(item.seq);
-if let Ok(update)=serde_json::from_str::<ServerMessage>(&item.json){
-assert_eq!(update,msg);break;
+    let updated = ServerMessage::TerminalUpdated {
+        terminal: serde_json::from_value(json!({
+            "terminal_id":"term_1","worktree_id":"wt_1",
+            "state":{"type":"running"},"created_at_ms":1
+        }))
+        .unwrap(),
+    };
+    let removed = ServerMessage::WorkspaceRemoved {
+        workspace_id: atrium_protocol::workspace::WorkspaceId("gone".into()),
+    };
+    for msg in [updated.clone(), ServerMessage::WorkspacesSynced, removed] {
+        p.send(msg.clone()).await;
+        assert_eq!(next_update(&mut w).await, msg);
+    }
+    // A late window must get the current snapshot, without another subscription.
+    let mut late = c.open_window("late");
+    late.handle().subscribe_workspaces();
+    assert_eq!(next_update(&mut late).await, updated);
+    assert_eq!(
+        next_update(&mut late).await,
+        ServerMessage::WorkspacesSynced
+    );
 }
-}
-}
+
+async fn next_update(w: &mut atrium_client::Window) -> ServerMessage {
+    soon(async {
+        loop {
+            let item = w.recv().await.unwrap();
+            w.handle().ack(item.seq);
+            if let Ok(update) = serde_json::from_str(&item.json) {
+                return update;
+            }
+        }
+    })
+    .await
 }
 
 /// S16: a `Welcome` or `Incompatible` whose `daemon_pid` differs from the verified peer drops the connection; no command is sent and nothing is signalled.
@@ -156,10 +181,13 @@ async fn s16_lock_file_naming_another_process_doesnt_help() {
         Arc::new(|_| Err("/outside/atriumd".into())),
     );
     let mut p = d.accept().await;
-    assert!(
-        matches!(settled(&c).await,ConnectionState::Failed{message} if message.contains("/outside/atriumd"))
-    );
     p.eof().await;
+    assert_eq!(
+        settled(&c).await,
+        ConnectionState::Failed {
+            message: "Atrium couldn't verify its daemon (/outside/atriumd)".into()
+        }
+    );
 }
 
 /// S16: on a failed check no command is sent and `Incompatible` isn't acted on.
@@ -168,9 +196,135 @@ async fn s16_lock_file_naming_another_process_doesnt_help() {
 async fn s16_unverified_daemon_gets_no_command() {
     let d = Daemon::new();
     let c = Client::start(d.options(ClientRole::App));
-    assert!(matches!(settled(&c).await, ConnectionState::Failed { .. }));
+    let mut peer = d.accept().await;
+    peer.eof().await;
     assert_eq!(
-        c.command(DaemonCommand::ListThreads).await,
+        settled(&c).await,
+        ConnectionState::Failed {
+            message: atrium_client::unverified(&d.socket)
+        }
+    );
+    assert_eq!(
+        soon(c.command(DaemonCommand::ListThreads)).await,
         Err(atrium_client::CommandError::NotConnected)
     );
+}
+
+#[tokio::test]
+async fn a_slow_stream_closes_once_and_does_not_stall_a_sibling() {
+    use atrium_protocol::limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES};
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    let h = w.handle();
+    h.subscribe_workspaces();
+    let mut p = d.welcome().await;
+    let (slow, ()) = tokio::join!(soon(h.open_stream(terminal())), p.opened(5));
+    let (fast, ()) = tokio::join!(soon(h.open_stream(terminal())), p.opened(6));
+    let (mut slow, mut fast) = (slow.unwrap(), fast.unwrap());
+    let frame = vec![0x80; STREAM_FRAME_BYTES];
+    let capacity = MAX_STREAM_QUEUE_BYTES / STREAM_FRAME_BYTES;
+    for _ in 0..=capacity {
+        p.data(5, &frame).await;
+        p.data(6, &frame).await;
+        assert!(matches!(soon(fast.recv()).await, Some(StreamEvent::Data(bytes)) if bytes==frame));
+    }
+    let ClientMessage::Command {
+        request_id,
+        command: DaemonCommand::DetachStream { stream_id: 5 },
+    } = p.read().await
+    else {
+        panic!("expected detach")
+    };
+    p.ok(request_id, json!({})).await;
+    for _ in 0..capacity {
+        assert!(
+            matches!(soon(slow.recv_unacked()).await, Some(StreamEvent::Data(bytes)) if bytes==frame)
+        );
+    }
+    assert_eq!(
+        soon(slow.recv()).await,
+        Some(StreamEvent::Closed(StreamEnd::Lagged))
+    );
+    assert_eq!(soon(slow.recv()).await, None);
+    h.stream_input(fast.token(), b"ok").unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_cannot_retarget_a_token_even_when_the_wire_id_repeats() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    let h = w.handle();
+    h.subscribe_workspaces();
+    let mut p = d.welcome().await;
+    let (old, ()) = tokio::join!(soon(h.open_stream(terminal())), p.opened(1));
+    let mut old = old.unwrap();
+    drop(p);
+    assert!(matches!(
+        soon(old.recv()).await,
+        Some(StreamEvent::Closed(StreamEnd::Error { .. }))
+    ));
+    let mut p = d.welcome().await;
+    let (new, ()) = tokio::join!(soon(h.open_stream(terminal())), p.opened(1));
+    let mut new = new.unwrap();
+    assert_ne!(old.token(), new.token());
+    assert!(h.stream_input(old.token(), b"wrong").is_err());
+    assert!(h.detach_stream(old.token()).is_err());
+    p.data(1, b"new").await;
+    assert_eq!(
+        soon(new.recv()).await,
+        Some(StreamEvent::Data(b"new".to_vec()))
+    );
+}
+
+#[tokio::test]
+async fn a_late_open_for_a_replaced_window_is_detached() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    let h = w.handle();
+    h.subscribe_workspaces();
+    let mut p = d.welcome().await;
+    let missed = async {
+        let ClientMessage::Command { request_id, .. } = p.read().await else {
+            panic!()
+        };
+        let _replacement = c.open_window("a");
+        p.ok(request_id, json!({"stream_id":8})).await;
+        assert!(matches!(
+            p.read().await,
+            ClientMessage::Command {
+                command: DaemonCommand::DetachStream { stream_id: 8 },
+                ..
+            }
+        ));
+    };
+    let (result, ()) = tokio::join!(soon(h.open_stream(terminal())), missed);
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn s14_oversized_workspace_update_is_a_protocol_failure() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let w = c.open_window("a");
+    w.handle().subscribe_workspaces();
+    let mut p = d.welcome().await;
+    p.send(ServerMessage::WorkspaceRemoved {
+        workspace_id: atrium_protocol::workspace::WorkspaceId(
+            "x".repeat(atrium_protocol::limits::MAX_RESPONSE_BYTES),
+        ),
+    })
+    .await;
+    soon(async {
+        let mut states = c.connection();
+        let mut w = w;
+        tokio::select! {
+            state = states.wait_for(|s|matches!(s, ConnectionState::Failed{..})) =>
+                assert!(matches!(&*state.unwrap(), ConnectionState::Failed{ message } if message.contains("size"))),
+            _ = next_update(&mut w) => panic!("oversize update reached the window"),
+        }
+    }).await;
+    p.eof().await;
 }

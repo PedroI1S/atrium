@@ -14,7 +14,7 @@
 //!
 //! # For the bridge (M1-09a)
 //!
-//! - [`Client::start`] once. It connects in the background and keeps
+//! - [`Client::start_checked`] once for the app. It connects in the background and keeps
 //!   reconnecting; [`Client::connection`] and the `Connection` deliveries say
 //!   where it stands.
 //! - For each webview, [`Client::open_window`] and a task that forwards
@@ -147,12 +147,15 @@ pub struct Client {
 impl Client {
     /// Starts connecting, in a task on the current Tokio runtime, and
     /// returns at once.
+    /// Use this for Dev connections. An App connection without a verifier
+    /// always fails before Hello.
     pub fn start(options: ClientOptions) -> Self {
-        // Test harnesses use Dev. App always needs a verifier.
         let path = options.socket.clone();
         Self::start_checked(options, Arc::new(move |_| Err(path.clone())))
     }
 
+    /// Check each App connection before Hello and corroborate the peer
+    /// again after its reply. The bridge keeps the pin for replacement.
     pub fn start_checked(options: ClientOptions, check: PeerCheck) -> Self {
         let state = State::new(Limits::default());
         let (connection, _) = watch::channel(state.connection().clone());
@@ -263,10 +266,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        let handle = &self.handle;
-        handle
-            .shared
-            .with(|state| state.close_window(&handle.label, handle.generation));
+        self.handle.close();
     }
 }
 
@@ -280,6 +280,13 @@ pub struct WindowHandle {
 }
 
 impl WindowHandle {
+    /// Revoke this generation immediately, even if its receiver is still
+    /// waiting for the runtime to cancel the forwarding task.
+    pub fn close(&self) {
+        self.shared
+            .with(|state| state.close_window(&self.label, self.generation));
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }

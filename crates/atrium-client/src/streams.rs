@@ -149,6 +149,7 @@ impl Streams {
         };
         if r.bytes + size > MAX_STREAM_QUEUE_BYTES {
             let _ = r.tx.send(StreamEvent::Closed(StreamEnd::Lagged));
+            self.routes.remove(&id);
             return false;
         }
         r.bytes += size;

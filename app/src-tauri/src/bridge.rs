@@ -218,10 +218,14 @@ pub struct Bridge {
 impl Bridge {
     /// Must be called on a Tokio runtime.
     pub fn start(options: ClientOptions) -> Self {
+        let lock = options.socket.with_file_name("daemon.lock");
+        Self::start_with_lock(options, lock)
+    }
+
+    pub(crate) fn start_with_lock(options: ClientOptions, lock: PathBuf) -> Self {
         if options.role == ClientRole::App
             && let Ok(install) = peer::own_install()
         {
-            let lock = options.socket.with_file_name("daemon.lock");
             return Self::start_for_install(options, lock, install);
         }
         Self::with_client(Client::start(options), None)
@@ -264,14 +268,14 @@ impl Bridge {
     /// deliveries. Attaching again (the webview reloaded) starts over: the
     /// client replaces the window and the old task ends.
     pub fn attach(&self, label: &str, sink: impl Sink) {
+        let mut forwarders = self
+            .forwarders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let window = self.client.open_window(label);
         window.handle().subscribe_workspaces();
         let task = self.runtime.spawn(forward(window, sink));
-        let previous = self
-            .forwarders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(label.into(), task);
+        let previous = forwarders.insert(label.into(), task);
         if let Some(previous) = previous {
             previous.abort();
         }
@@ -279,13 +283,14 @@ impl Bridge {
 
     /// The webview is gone: its client window is closed and its queue freed.
     pub fn detach(&self, label: &str) {
-        let task = self
+        let mut forwarders = self
             .forwarders
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(label);
-        if let Some(task) = task {
-            // Aborting drops the `Window`, which closes it in the client.
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(task) = forwarders.remove(label) {
+            if let Some(window) = self.client.window(label) {
+                window.close();
+            }
             task.abort();
         }
     }

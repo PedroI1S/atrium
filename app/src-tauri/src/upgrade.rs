@@ -73,7 +73,9 @@ impl Upgrade {
                 }
                 Ok(Some(peer))
             }
-            Err(error) if interim(&error) => Ok(None),
+            Err(error) if interim(&error) && matches!(self.install, DaemonInstall::Dev { .. }) => {
+                Ok(None)
+            }
             Err(_) => Err(self.path()),
         }
     }

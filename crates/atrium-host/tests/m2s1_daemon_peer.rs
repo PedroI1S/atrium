@@ -49,22 +49,31 @@ impl Fixture {
         fs::create_dir_all(&dir).unwrap();
         chmod(&dir, 0o755);
         let exe = dir.join(name);
-        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        chmod(&exe, 0o755);
+
         let sock = dir.join("s");
         let listener = UnixListener::bind(&sock).unwrap();
-        let child = Command::new(&exe)
-            .args(["--exact", "daemon_fixture"])
-            .env_clear()
-            .env("S16_SOCKET", sock)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
+        // No concurrent fork may inherit the copy's writable descriptor
+        // before exec, even briefly (ETXTBSY).
+        static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let mut child = {
+            let _guard = LAUNCH.lock().unwrap();
+            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            chmod(&exe, 0o755);
+            Command::new(&exe)
+                .args(["--exact", "daemon_fixture"])
+                .env_clear()
+                .env("S16_SOCKET", sock)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let Ok(Ok((stream, _))) =
+            tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+        else {
+            stop(&mut child);
+            panic!("fixture never connected");
+        };
         Peer { child, exe, stream }
     }
 }
@@ -77,8 +86,20 @@ impl Drop for Fixture {
 #[test]
 fn daemon_fixture() {
     if let Some(socket) = std::env::var_os("S16_SOCKET") {
-        let _stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
-        let _ = std::io::stdin().read_exact(&mut [0]);
+        let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let _ = (&stream).read_exact(&mut [0]);
+    }
+}
+
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < until, "fixture did not exit");
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -96,8 +117,7 @@ impl Peer {
         self.alive();
     }
     fn exit(&mut self) {
-        let _ = self.child.kill();
-        self.child.wait().unwrap();
+        stop(&mut self.child);
     }
 }
 impl Drop for Peer {
@@ -207,6 +227,18 @@ async fn s16_rebuilt_dev_daemon() {
         }
         peer.alive();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s16_rebuild_can_leave_a_hard_link_to_the_old_binary() {
+    let f = Fixture::new();
+    let peer = f.peer("dev", "atriumd").await;
+    fs::hard_link(&peer.exe, f.0.join("old-build")).unwrap();
+    fs::remove_file(&peer.exe).unwrap();
+    fs::write(&peer.exe, b"replacement").unwrap();
+    let verified = verify_daemon_peer(&peer.stream, &f.dev()).unwrap();
+    assert_eq!(verified.identity.executable, peer.exe);
 }
 
 /// S16: pid reused between accept and inspection.

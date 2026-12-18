@@ -643,7 +643,7 @@ fn daemon_check_active() -> bool {
     bridge::daemon_check_active()
 }
 
-/// The one way a webview sends a command to the daemon. `command` is decoded
+/// Non-stream commands from the webview. `command` is decoded
 /// by serde into a [`DaemonCommand`]: anything else is refused before this
 /// function runs.
 #[tauri::command]
@@ -964,12 +964,8 @@ fn setup(
     }
     let options = bridge::client_options(&paths);
     let lock = paths.lock.clone();
-    let bridge = tauri::async_runtime::block_on(async move {
-        match atrium_host::peer::own_install() {
-            Ok(install) => Bridge::start_for_install(options, lock, install),
-            Err(_) => Bridge::start(options),
-        }
-    });
+    let bridge =
+        tauri::async_runtime::block_on(async move { Bridge::start_with_lock(options, lock) });
     startup_marks.insert("bridgeStarted", epoch_ms());
 
     app.manage(AppState {

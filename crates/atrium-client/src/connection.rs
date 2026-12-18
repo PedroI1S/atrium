@@ -132,7 +132,7 @@ pub(crate) async fn run(
                 Some(Control::Reconnect) => Ended::Retry,
                 Some(Control::Shutdown) | None => Ended::Shutdown,
             },
-            connection = connect(&options,&check,None) => match connection {
+            connection = connect(&options, &check, None) => match connection {
                 Ok(connection) => {
                     attempt = 0;
                     let since = Instant::now();
@@ -250,6 +250,7 @@ async fn connect(
     // itself, whatever the path named by the time it was made.
     match stream.peer_cred() {
         Ok(peer) if peer.uid() == rustix::process::geteuid().as_raw() => {}
+        _ if options.role == ClientRole::App => return Err(failed(unverified(&options.socket))),
         Ok(_) => {
             return Err(failed(format!(
                 "the process answering on {} belongs to another user",
@@ -295,6 +296,9 @@ async fn connect(
         // shutting down.
         Err(_) => return Err(Ended::Unreachable),
     };
+    if answer.len() > atrium_protocol::limits::MAX_RESPONSE_BYTES {
+        return Err(failed("the daemon exceeded the handshake size limit"));
+    }
     let response = serde_json::from_slice::<ServerMessage>(&answer);
     if let Some(peer) = checked
         && let Some(pid) = peer.pid
@@ -302,9 +306,20 @@ async fn connect(
             ServerMessage::Welcome { daemon_pid, .. }
             | ServerMessage::Incompatible { daemon_pid, .. },
         ) = &response
-        && *daemon_pid != pid
     {
-        return Err(failed(unverified(&peer.executable)));
+        if *daemon_pid != pid {
+            return Err(failed(unverified(&peer.executable)));
+        }
+        // Waiting for the greeting can take seconds. Recheck the same
+        // connected socket and lock before publishing authority or sending
+        // subscriptions. A replacement Hello can itself release the lock.
+        if replace.is_none() {
+            let current =
+                check(reader.get_ref().as_ref()).map_err(|path| failed(unverified(&path)))?;
+            if current.pid != Some(pid) || current.executable != peer.executable {
+                return Err(failed(unverified(&peer.executable)));
+            }
+        }
     }
     match response {
         Ok(ServerMessage::Welcome {
@@ -455,6 +470,13 @@ async fn read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Shared>) ->
                 ));
             }
         };
+        // M1 event frames can carry a 10 MiB stored event. All control
+        // responses and updates must fit the smaller S14 bound.
+        if json.len() > atrium_protocol::limits::MAX_RESPONSE_BYTES
+            && !matches!(message, ServerMessage::Event { .. })
+        {
+            return failed("the daemon exceeded the control message size limit");
+        }
         if let Err(violation) = shared.with(|state| state.on_message(message, Arc::from(json))) {
             return failed(format!("the daemon broke the protocol: {violation}"));
         }
@@ -480,8 +502,14 @@ async fn write_loop(
         } else {
             tokio::select! {
                 biased;
-                msg=queue.recv()=>{controls=(controls+1).min(4);msg}
-                data=inputs.recv()=>{controls=0;data}
+                msg = queue.recv() => {
+                    controls = (controls + 1).min(4);
+                    msg
+                }
+                data = inputs.recv() => {
+                    controls = 0;
+                    data
+                }
             }
         };
         let Some(frame) = frame else {
@@ -541,6 +569,26 @@ fn verify_socket(socket: &Path) -> Result<(), SocketError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn s14_input_gets_a_turn_after_four_ready_controls() {
+        use tokio::io::AsyncReadExt;
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let (_, writer) = a.into_split();
+        let (queue, controls) = mpsc::unbounded_channel();
+        let (tx, input) = mpsc::channel(2);
+        for _ in 0..10 {
+            queue.send(vec![b'C']).unwrap();
+        }
+        for _ in 0..2 {
+            tx.try_send(vec![b'S']).unwrap();
+        }
+        let task = tokio::spawn(write_loop(writer, controls, input));
+        let mut bytes = [0; 12];
+        within(b.read_exact(&mut bytes)).await.unwrap();
+        task.abort();
+        assert_eq!(&bytes, b"CCCCSCCCCSCC");
+    }
 
     #[test]
     fn one_line_failure_picks_relevant_single_line() {

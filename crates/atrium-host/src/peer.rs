@@ -892,10 +892,7 @@ mod platform {
             .parent()
             .ok_or_else(|| PeerError::Inspect("missing daemon directory".into()))?;
         let executable = dir.join("atriumd");
-        // A literal filename ending in " (deleted)" is not sufficient.
-        if reported != executable
-            && !(meta.nlink() == 0 && reported == dir.join("atriumd (deleted)"))
-        {
+        if reported != executable && reported != dir.join("atriumd (deleted)") {
             return Err(PeerError::Inspect("unexpected daemon name".into()));
         }
         let folder = match install {
@@ -913,6 +910,16 @@ mod platform {
         let at = format!("/proc/self/fd/{}", folder.as_raw_fd());
         if std::fs::read_link(&at).map_err(inspect)? != dir {
             return Err(PeerError::Inspect("daemon directory changed".into()));
+        }
+        if reported != executable && meta.nlink() != 0 {
+            // A rebuild can unlink this dentry but leave a hard link in
+            // Cargo's deps folder. Rule out a literal suffixed filename
+            // relative to the checked directory. The process path and
+            // inode must still agree below, after the lookup.
+            match std::fs::symlink_metadata(Path::new(&at).join("atriumd (deleted)")) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(PeerError::Inspect("ambiguous deleted executable".into())),
+            }
         }
         if reported == executable {
             let disk =

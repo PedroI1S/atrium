@@ -119,17 +119,46 @@ describe("ages", () => {
   });
 });
 
-it("updates terminals, marks the snapshot complete and clears stale workspace state on resync",()=>{
-  const terminal = {terminal_id:"t1",worktree_id:"w1",thread_id:null,state:{type:"running" as const},created_at_ms:0};
-  let s=reduce(initialDaemonState(),{type:"terminal_updated",terminal});
+it("updates terminals, marks the snapshot complete and clears stale workspace state on resync", () => {
+  const terminal = {
+    terminal_id: "t1", worktree_id: "w1", thread_id: null, state: { type: "running" as const }, created_at_ms: 0,
+  };
+  let s = reduce(initialDaemonState(), { type: "terminal_updated", terminal });
   expect(s.terminals.t1).toEqual(terminal);
   expect(s.workspacesSynced).toBe(false);
-  s=reduce(s,{type:"workspaces_synced"});
+  s = reduce(s, { type: "workspaces_synced" });
   expect(s.workspacesSynced).toBe(true);
-  s=reduce(s,{type:"worktree_removed",worktree_id:"w1"});
+  s = reduce(s, { type: "worktree_removed", worktree_id: "w1" });
   expect(s.terminals).toEqual({});
-  s=reduce(s,{type:"terminal_updated",terminal});
-  s=reduce(s,{type:"workspaces_reset"});
+  s = reduce(s, { type: "terminal_updated", terminal });
+  s = reduce(s, { type: "workspaces_reset" });
   expect(s.terminals).toEqual({});
   expect(s.workspacesSynced).toBe(false);
+});
+
+it("keeps bounded finished history while preserving running items", () => {
+  let state = initialDaemonState();
+  for (let i = 0; i < 35; ++i) {
+    state = reduce(state, {
+      type: "terminal_updated",
+      terminal: {
+        terminal_id: String(i), worktree_id: "wt", created_at_ms: i, thread_id: null,
+        state: i === 0 ? { type: "running" } : { type: "exited", code: 0, end: "closed", cleanup: "verified" },
+      },
+    });
+    state = reduce(state, {
+      type: "git_op_updated",
+      op: {
+        op_id: String(i), worktree_id: "wt", kind: "commit", started_at_ms: i,
+        finished_at_ms: i === 0 ? null : i,
+        state: i === 0 ? { type: "running" } : { type: "finished", outcome: { type: "committed", commit: "abc" } },
+      },
+    });
+  }
+  expect(Object.keys(state.terminals)).toHaveLength(33);
+  expect(Object.keys(state.gitOps)).toHaveLength(21);
+  expect(state.terminals[0]?.state.type).toBe("running");
+  expect(state.gitOps[0]?.state.type).toBe("running");
+  expect(state.terminals[1]).toBeUndefined();
+  expect(state.gitOps[1]).toBeUndefined();
 });

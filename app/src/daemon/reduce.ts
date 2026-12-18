@@ -47,6 +47,25 @@ function keep<T>(items: Readonly<Record<string, T>>, test: (item: T) => boolean)
   return Object.fromEntries(Object.entries(items).filter(([, item]) => test(item)));
 }
 
+// Mirror the snapshot cache's retention rules in long-lived windows.
+// Active items do not count against finished history.
+function withHistory<T>(
+  items: Readonly<Record<string, T>>, id: string, item: T, limit: number, order: (entry: T) => number | null,
+): Record<string, T> {
+  const updated = { ...items, [id]: item };
+  if (order(item) === null) return updated;
+  const history: [string, number][] = [];
+  for (const [key, value] of Object.entries(updated)) {
+    const position = order(value);
+    if (position !== null) history.push([key, position]);
+  }
+  if (history.length > limit) {
+    history.sort(([a, x], [b, y]) => x - y || (a < b ? -1 : a > b ? 1 : 0));
+    for (const [key] of history.slice(0, -limit)) delete updated[key];
+  }
+  return updated;
+}
+
 function removeTrees(state: DaemonState, ids: Set<string>): DaemonState {
   const retain = (item: {worktree_id: string}) => !ids.has(item.worktree_id);
   return {
@@ -76,12 +95,24 @@ export function reduce(state: DaemonState, delivery: WindowDelivery): DaemonStat
       return { ...state, blocks: { ...state.blocks, [delivery.block.block_id]: delivery.block } };
     case "block_removed":
       return { ...state, blocks: keep(state.blocks, b => b.block_id !== delivery.block_id) };
-    case "terminal_updated":
-      return { ...state, terminals: { ...state.terminals, [delivery.terminal.terminal_id]: delivery.terminal } };
-    case "git_op_updated":
-      return { ...state, gitOps: { ...state.gitOps, [delivery.op.op_id]: delivery.op } };
-    case "check_run_updated":
-      return { ...state, checkRuns: { ...state.checkRuns, [delivery.run.run_id]: delivery.run } };
+    case "terminal_updated": {
+      const t = delivery.terminal;
+      const terminals = withHistory(state.terminals, t.terminal_id, t, 32,
+        item => item.state.type === "exited" ? item.created_at_ms : null);
+      return { ...state, terminals };
+    }
+    case "git_op_updated": {
+      const op = delivery.op;
+      const gitOps = withHistory(state.gitOps, op.op_id, op, 20,
+        item => item.worktree_id === op.worktree_id && item.finished_at_ms !== null ? item.started_at_ms : null);
+      return { ...state, gitOps };
+    }
+    case "check_run_updated": {
+      const run = delivery.run;
+      const checkRuns = withHistory(state.checkRuns, run.run_id, run, 20,
+        item => item.worktree_id === run.worktree_id && item.finished_at_ms !== null ? item.seq : null);
+      return { ...state, checkRuns };
+    }
     case "connection":
       return { ...state, connection: delivery.state };
     case "inbox": {

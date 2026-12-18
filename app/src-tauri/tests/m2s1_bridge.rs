@@ -59,7 +59,11 @@ struct Old {
 impl Drop for Old {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while matches!(self.child.try_wait(), Ok(None)) {
+            assert!(std::time::Instant::now() < until, "fixture did not exit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 impl Old {
@@ -77,28 +81,34 @@ impl Old {
             (DaemonInstall::Dev { dir: root.clone() }, root.clone())
         };
         let exe = folder.join("atriumd");
-        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut cmd = Command::new(&exe);
-        cmd.env_clear()
-            .env("S16_SCRIPT", script)
-            .current_dir(&root)
-            .args(["--exact", "old_daemon_fixture"]);
-        let child =
+        // Serialize copy through exec. A concurrent fork could inherit the
+        // writable copy descriptor and cause ETXTBSY in this child.
+        static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let child = {
+            let _guard = LAUNCH.lock().unwrap();
+            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            #[cfg(target_os = "linux")]
+            fs::write(
+                root.join("app.json"),
+                serde_json::to_vec(&atrium_host::peer::current_app_identity().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let mut cmd = Command::new(&exe);
+            cmd.env_clear()
+                .env("S16_SCRIPT", script)
+                .current_dir(&root)
+                .args(["--exact", "old_daemon_fixture"]);
             atrium_host::process::test_support::spawn_with_default_stop_signals(&mut cmd, true)
-                .unwrap();
-        let old = Self {
+                .unwrap()
+        };
+        let mut old = Self {
             dir,
             exe,
             child,
             install,
         };
-        soon(async {
-            while !root.join("daemon.sock").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        old.expect_marker("daemon.sock").await;
         old
     }
     fn bridge(&self) -> Bridge {
@@ -118,6 +128,17 @@ impl Old {
             matches!(settled(b.client()).await,ConnectionState::Incompatible{daemon_pid,..} if daemon_pid==self.child.id())
         );
     }
+    async fn expect_marker(&mut self, marker: &str) {
+        soon(async {
+            while !self.dir.path().join(marker).exists() {
+                assert!(self.child.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(self.child.try_wait().unwrap().is_none());
+    }
+
     async fn status(&mut self) -> std::process::ExitStatus {
         soon(async {
             loop {
@@ -136,11 +157,23 @@ async fn old_daemon_fixture() {
     let Ok(script) = std::env::var("S16_SCRIPT") else {
         return;
     };
+    #[cfg(target_os = "linux")]
+    {
+        let root = std::env::current_dir().unwrap();
+        let expected = if root.join(".atrium-install-root").exists() {
+            DaemonInstall::Stable { root }
+        } else {
+            DaemonInstall::Dev { dir: root }
+        };
+        assert_eq!(atrium_host::peer::own_install().unwrap(), expected);
+    }
     let mut id = atrium_host::supervise::identify(std::process::id())
         .unwrap()
         .unwrap();
     if script == "wrong-lock" {
         id.start_time += 1;
+    } else if script == "other-pid" {
+        id.pid += 1;
     }
     let lock = fs::File::create("daemon.lock").unwrap();
     lock.try_lock().unwrap();
@@ -148,14 +181,63 @@ async fn old_daemon_fixture() {
     let listener = tokio::net::UnixListener::bind("daemon.sock").unwrap();
     for replace in [None, Some(StopMode::WhenIdle)] {
         let mut p = Peer(soon(listener.accept()).await.unwrap().0);
+        #[cfg(target_os = "linux")]
+        atrium_host::peer::verify_app_peer(
+            &p.0,
+            &serde_json::from_slice(&fs::read("app.json").unwrap()).unwrap(),
+        )
+        .unwrap();
+        if matches!(script.as_str(), "wrong-lock" | "other-pid")
+            || (replace.is_some() && script == "unsafe-again")
+        {
+            p.eof().await;
+            fs::write("refused", b"").unwrap();
+            // Keep the process alive until the parent asserts no signal.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            return;
+        }
         if replace.is_some() {
             fs::write("replacement", b"").unwrap();
         }
         assert!(
             matches!(p.read().await,ClientMessage::Hello{role:ClientRole::App,replace:r,..} if r==replace)
         );
+        if script == "lock-during-hello" {
+            id.start_time += 1;
+            fs::write("daemon.lock", serde_json::to_vec(&id).unwrap()).unwrap();
+        }
+        if script == "welcome" || script == "lock-during-hello" {
+            p.send(ServerMessage::Welcome {
+                protocol_version: atrium_protocol::PROTOCOL_VERSION,
+                daemon_version: "current".into(),
+                daemon_pid: if cfg!(target_os = "macos") {
+                    id.pid + 1
+                } else {
+                    id.pid
+                },
+                role: ClientRole::App,
+            })
+            .await;
+            if script == "lock-during-hello" {
+                p.eof().await;
+                fs::write("refused", b"").unwrap();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                return;
+            }
+            let ClientMessage::SubscribeInbox { request_id } = p.read().await else {
+                panic!()
+            };
+            p.ok(request_id, json!({"threads":[],"inbox":[]})).await;
+            fs::write("subscribed", b"").unwrap();
+            p.eof().await;
+            return;
+        }
         p.send(ServerMessage::Incompatible {
-            protocol_version: script.parse().unwrap(),
+            protocol_version: if script == "unsafe-again" {
+                4
+            } else {
+                script.parse().unwrap()
+            },
             daemon_version: "old".into(),
             daemon_pid: id.pid,
             message: "old".into(),
@@ -169,8 +251,26 @@ async fn old_daemon_fixture() {
     drop(lock);
 }
 
+async fn app_handshake() {
+    let mut old = Old::start("welcome", false).await;
+    let b = old.bridge();
+    assert!(matches!(
+        settled(b.client()).await,
+        ConnectionState::Connected { .. }
+    ));
+    old.expect_marker("subscribed").await;
+    b.client().shutdown();
+    assert!(old.status().await.success());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s16_verified_welcome_allows_subscription() {
+    app_handshake().await;
+}
+
 async fn replacement() {
-    let mut old = Old::start("4", true).await;
+    let mut old = Old::start("4", cfg!(target_os = "linux")).await;
     let b = old.bridge();
     old.incompatible(&b).await;
     soon(b.replace(StopMode::WhenIdle)).await.unwrap();
@@ -184,10 +284,32 @@ async fn s16_lock_changed_after_incompatible_prevents_replacement() {
     let mut old = Old::start("4", true).await;
     let b = old.bridge();
     old.incompatible(&b).await;
-    fs::write(old.dir.path().join("daemon.lock"), b"{}").unwrap();
-    assert!(b.replace(StopMode::WhenIdle).await.is_err());
+    let mut changed = atrium_host::supervise::identify(old.child.id())
+        .unwrap()
+        .unwrap();
+    changed.start_time += 1;
+    fs::write(
+        old.dir.path().join("daemon.lock"),
+        serde_json::to_vec(&changed).unwrap(),
+    )
+    .unwrap();
+    assert!(soon(b.replace(StopMode::WhenIdle)).await.is_err());
     assert!(!old.dir.path().join("replacement").exists());
     assert!(old.child.try_wait().unwrap().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s16_lock_changed_while_waiting_for_welcome_blocks_subscriptions() {
+    let mut old = Old::start("lock-during-hello", false).await;
+    let b = old.bridge();
+    assert_eq!(
+        settled(b.client()).await,
+        ConnectionState::Failed {
+            message: atrium_client::unverified(&old.exe),
+        }
+    );
+    old.expect_marker("refused").await;
 }
 
 /// Requirement 1: output only to the window that attached; input accepted only from it.
@@ -208,7 +330,7 @@ async fn req1_stream_routed_to_the_attaching_window_only() {
     assert!(bridge.input("main", b, b"x").is_err());
     assert!(bridge.detach_stream("view-b", a).is_err());
     for command in [terminal(), DaemonCommand::DetachStream { stream_id: 1 }] {
-        assert!(bridge.client().command(command).await.is_err());
+        assert!(soon(bridge.client().command(command)).await.is_err());
     }
     bridge.input("main", a, b"ok").unwrap();
     let mut frame = [0; 11];
@@ -244,6 +366,14 @@ async fn req2_terminal_survives_needs_resync() {
     );
     assert!(h.resyncs() > 0 && h.needs_resync());
     bridge.input("main", token, b"x").unwrap();
+    // Resume acknowledgements and verify that recovery didn't reattach.
+    h.ack(u64::MAX);
+    assert!(!h.needs_resync());
+    p.data(11, b"after recovery").await;
+    assert!(
+        matches!(soon(frames.recv()).await, Some(InvokeResponseBody::Raw(bytes)) if bytes == b"after recovery")
+    );
+    bridge.input("main", token, b"y").unwrap();
 }
 
 /// Requirement 3: stream bytes over the Tauri channel, not JSON.
@@ -262,6 +392,47 @@ async fn req3_binary_data_over_the_channel() {
     assert!(
         matches!(soon(frames.recv()).await,Some(InvokeResponseBody::Json(text)) if text.contains("output_ended"))
     );
+}
+
+#[tokio::test]
+async fn detach_revokes_input_before_the_forwarding_task_runs_again() {
+    let (bridge, mut p) = windows().await;
+    let (token, _frames) = open(&bridge, &mut p, "main", 3).await;
+    bridge.detach("main");
+    assert!(bridge.input("main", token, b"late").is_err());
+    assert!(matches!(
+        p.read().await,
+        ClientMessage::Command {
+            command: DaemonCommand::DetachStream { stream_id: 3 },
+            ..
+        }
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s16_replacement_checks_the_fresh_peer_before_hello() {
+    let mut old = Old::start("unsafe-again", true).await;
+    let b = old.bridge();
+    old.incompatible(&b).await;
+    fs::set_permissions(&old.exe, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(
+        soon(b.replace(StopMode::WhenIdle))
+            .await
+            .unwrap_err()
+            .contains("couldn't verify")
+    );
+    old.expect_marker("refused").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s16_protocol_2_never_signals_a_stable_daemon() {
+    let mut old = Old::start("2", true).await;
+    let b = old.bridge();
+    old.incompatible(&b).await;
+    assert!(soon(b.replace(StopMode::Now)).await.is_err());
+    assert!(old.child.try_wait().unwrap().is_none());
 }
 
 /// Requirement 4: every new bridge command is in `lib.rs`'s handler list and the capability file.
@@ -333,6 +504,8 @@ async fn s16_replace_through_upgrade_path() {
 #[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 async fn s16_protocol_2_daemon_replacement() {
+    #[cfg(target_os = "macos")]
+    macos_quit_message().await;
     #[cfg(target_os = "linux")]
     for (mode, sig) in [(StopMode::Now, 2), (StopMode::WhenIdle, 15)] {
         use std::os::unix::process::ExitStatusExt;
@@ -348,24 +521,26 @@ async fn s16_protocol_2_daemon_replacement() {
 #[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "M2S1-18")]
 async fn s16_failed_check_names_the_path() {
-    let mut old = Old::start("wrong-lock", false).await;
-    let b = old.bridge();
-    assert_eq!(
-        settled(b.client()).await,
-        ConnectionState::Failed {
-            message: format!("Atrium couldn't verify its daemon ({})", old.exe.display())
-        }
-    );
-    assert!(b.replace(StopMode::Now).await.is_err());
-    assert!(old.child.try_wait().unwrap().is_none());
+    for script in ["wrong-lock", "other-pid"] {
+        let mut old = Old::start(script, false).await;
+        let b = old.bridge();
+        assert_eq!(
+            settled(b.client()).await,
+            ConnectionState::Failed {
+                message: format!("Atrium couldn't verify its daemon ({})", old.exe.display())
+            }
+        );
+        old.expect_marker("refused").await;
+        assert!(soon(b.replace(StopMode::Now)).await.is_err());
+        assert!(old.child.try_wait().unwrap().is_none());
+    }
 }
 
 /// S16, the interim rule: only `Unsupported` connects; any other error is refused. Removed by M2S1-18.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn s16_interim_macos_connects_without_a_check() {
-    let old = Old::start("4", false).await;
-    old.incompatible(&old.bridge()).await;
+    app_handshake().await;
     assert!(!atrium_app::upgrade::interim(
         &atrium_host::peer::PeerError::Inspect("failure".into())
     ));
@@ -382,10 +557,15 @@ async fn s16_interim_macos_replaces_protocol_3_without_a_check() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn s16_interim_macos_sends_nothing_to_protocol_2() {
+    macos_quit_message().await;
+}
+
+#[cfg(target_os = "macos")]
+async fn macos_quit_message() {
     let mut old = Old::start("2", false).await;
     let b = old.bridge();
     old.incompatible(&b).await;
-    let message = b.replace(StopMode::Now).await.unwrap_err();
+    let message = soon(b.replace(StopMode::Now)).await.unwrap_err();
     assert!(
         message.contains("quit")
             && message.contains(&old.child.id().to_string())
