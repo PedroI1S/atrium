@@ -463,6 +463,26 @@ fn scenarios() -> Vec<Scenario> {
     s.extra_args = vec!["--plugin-dir".into(), "{scratch}/plugin".into()];
     s.must_exist_after_hook = vec!["plugin-hook-ran.marker"];
     v.push(s);
+
+    // M2S1-17: thinking with its text, and with its time only. The flag is
+    // given here, so both record what they say whatever
+    // `THINKING_DISPLAY_VERSIONS` lists.
+    let thought = "Without using any tools, work out how many times the digit 7 is written in the whole numbers from 1 to 200. Think it through, then answer with just the number.";
+    let mut s = base(
+        "thinking-text",
+        "Thinking with its text: `--thinking-display summarized`. A run that starts and records non-empty thinking deltas shows that this CLI version accepts the flag.",
+        vec![thought],
+    );
+    s.extra_args = vec!["--thinking-display".into(), "summarized".into()];
+    v.push(s);
+
+    let mut s = base(
+        "thinking-time-only",
+        "Thinking with no text (`--thinking-display omitted`): only its time can be shown.",
+        vec![thought],
+    );
+    s.extra_args = vec!["--thinking-display".into(), "omitted".into()];
+    v.push(s);
     v
 }
 

@@ -37,11 +37,12 @@ pub fn read(path: &Path) -> io::Result<Vec<FixtureLine>> {
         .collect()
 }
 
-/// Runs every input through `normalizer`, in order.
+/// Runs every input through `normalizer`, in order, each with its recorded
+/// time, so a replay always gives the same events.
 pub fn normalize(lines: &[FixtureLine], normalizer: &mut impl Normalizer) -> Vec<AgentEvent> {
     lines
         .iter()
-        .flat_map(|l| normalizer.on_input(&l.input))
+        .flat_map(|l| normalizer.on_input_at(&l.input, Some(l.ms)))
         .collect()
 }
 

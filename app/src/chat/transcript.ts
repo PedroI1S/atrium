@@ -37,6 +37,8 @@ export interface MessageItem extends Base {
   open: boolean;
   /** The incarnation ended before the message completed. */
   cut: boolean;
+  /** Reasoning only: how long it took, when the agent's records tell it (never guessed). */
+  elapsedMs: number | null;
 }
 
 export interface ToolItem extends Base {
@@ -95,10 +97,14 @@ export interface NoteItem extends Base {
 
 export type Item = MessageItem | ToolItem | ApprovalItem | QuestionItem | NoteItem;
 
+/** Whether a message holds any words (not only blank lines). */
+export const hasText = (m: MessageItem) => m.splitter.blocks.some((b) => b.text.trim() !== "");
+
 /** What the view shows, one entry per visual row (a message has one row per block). */
 export type Row =
   | { type: "user"; key: string; item: MessageItem }
   | { type: "block"; key: string; item: MessageItem; block: BlockText; index: number }
+  | { type: "thinking"; key: string; item: MessageItem }
   | { type: "tool"; key: string; item: ToolItem }
   | { type: "request"; key: string; item: RequestItem }
   | { type: "note"; key: string; item: NoteItem };
@@ -222,6 +228,10 @@ export class Transcript {
       switch (item.kind) {
         case "message":
           if (item.role === "user") rows.push({ type: "user", key: item.key, item });
+          else if (item.role === "reasoning") {
+            // One section for the whole thought; with neither text nor time there is nothing to show.
+            if (hasText(item) || item.elapsedMs !== null) rows.push({ type: "thinking", key: item.key, item });
+          }
           else item.splitter.blocks.forEach((block, index) => rows.push({ type: "block", key: `${item.key}#${index}`, item, block, index }));
           break;
         case "tool":
@@ -358,10 +368,14 @@ export class Transcript {
         const id = this.scoped(ev.message_id);
         let m = this.messages.get(id);
         if (!m) {
-          m = this.add<MessageItem>({ ...this.base(e, `${id}:m`, 0), kind: "message", role: ev.kind, messageId: ev.message_id, splitter: new BlockSplitter(), chars: 0, open: true, cut: false });
+          m = this.add<MessageItem>({ ...this.base(e, `${id}:m`, 0), kind: "message", role: ev.kind, messageId: ev.message_id, splitter: new BlockSplitter(), chars: 0, open: true, cut: false, elapsedMs: null });
           this.messages.set(id, m);
         }
+        const hadText = m.role === "reasoning" && hasText(m);
         m.splitter.feed(ev.text);
+        // A thought's row appears with its first visible text, which can be an open block
+        // growing in place: the splitter doesn't call that structural.
+        if (m.role === "reasoning" && !hadText && hasText(m)) this.structure++;
         m.chars += ev.text.length;
         m.last = e.id;
         m.v++;
@@ -373,7 +387,7 @@ export class Transcript {
         let m = this.messages.get(id);
         if (!m) {
           // A completion-only message (or one whose deltas the view doesn't hold).
-          m = this.add<MessageItem>({ ...this.base(e, `${id}:m`, 0), kind: "message", role: ev.kind, messageId: ev.message_id, splitter: new BlockSplitter(), chars: 0, open: true, cut: false });
+          m = this.add<MessageItem>({ ...this.base(e, `${id}:m`, 0), kind: "message", role: ev.kind, messageId: ev.message_id, splitter: new BlockSplitter(), chars: 0, open: true, cut: false, elapsedMs: null });
           if (ev.body.type === "inline") {
             m.splitter.feed(ev.body.text);
             m.chars = ev.body.text.length;
@@ -382,6 +396,11 @@ export class Transcript {
         }
         m.splitter.seal();
         m.open = false;
+        if (m.role === "reasoning") {
+          m.elapsedMs = ev.elapsed_ms ?? null;
+          // A thought with no text gets its row only now, with its time.
+          this.structure++;
+        }
         m.last = e.id;
         m.v++;
         this.messages.delete(id);

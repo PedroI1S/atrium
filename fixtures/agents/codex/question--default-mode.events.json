@@ -301,6 +301,16 @@
     ]
   },
   {
+    "type": "message_completed",
+    "message_id": "rs_0a5e8d3d3ae47d64016b102fee301887d2adf8c0c414f2338e",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 8
+  },
+  {
     "type": "tool_call_started",
     "call_id": "call_c1e4103368a34d418de5422a6eb80fa5",
     "name": "sleep",
@@ -321,6 +331,16 @@
     "output": null,
     "error": null,
     "truncated_bytes": 0
+  },
+  {
+    "type": "message_completed",
+    "message_id": "rs_0a5e8d3d3ae47d64016b10302d2fec87d28c87aef9a4b2267c",
+    "kind": "reasoning",
+    "body": {
+      "type": "inline",
+      "text": ""
+    },
+    "elapsed_ms": 15
   },
   {
     "type": "message_delta",

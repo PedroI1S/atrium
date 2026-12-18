@@ -18,9 +18,22 @@ pub struct Inspection {
     /// read). An `allow` prefix rule runs matching commands without an
     /// approval request (`fixtures/agents/codex/x3-rules`).
     pub exec_rules: bool,
+    /// The user's Codex configuration (a `config.toml` layer, the active
+    /// profile, or a `-c` / `--config` override) sets
+    /// `model_reasoning_summary`.
+    pub reasoning_summary_set: bool,
 }
 
+/// The configuration key that chooses Codex's reasoning summaries.
+const SUMMARY_KEY: &str = "model_reasoning_summary";
+
 impl Inspection {
+    /// The `summary` to send with `turn/start`: "auto", unless the user's
+    /// Codex configuration sets one, which then stays in charge.
+    pub fn turn_summary(&self) -> Option<&'static str> {
+        (!self.reasoning_summary_set).then_some("auto")
+    }
+
     /// Hooks outside Atrium may run: a hooks file with entries, a config or
     /// profile that enables hooks, or a plugin that ships hooks.
     pub fn external_hooks(&self) -> bool {
@@ -234,6 +247,13 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
     }
 
     let active_profile = cli_profile.or(config_profile);
+    out.reasoning_summary_set = args_set_summary(input.args)
+        || parsed_configs
+            .iter()
+            .any(|(_, table)| table.contains_key(SUMMARY_KEY))
+        || active_profile
+            .as_deref()
+            .is_some_and(|name| profile_sets_summary(name, &parsed_configs, user_dir.as_deref()));
     if let Some(profile_name) = active_profile {
         out.active_profile = Some(profile_name.clone());
         record_profile(&mut out, &profile_name, &parsed_configs);
@@ -754,6 +774,53 @@ fn record_profile(out: &mut Inspection, name: &str, parsed_configs: &[(String, t
     }
 }
 
+/// The active profile sets the summary: in a `[profiles.<name>]` table, or in
+/// its own `<name>.config.toml` file in the user folder.
+fn profile_sets_summary(
+    name: &str,
+    parsed_configs: &[(String, toml::Table)],
+    user_dir: Option<&Path>,
+) -> bool {
+    let in_table = parsed_configs.iter().any(|(_, table)| {
+        table
+            .get("profiles")
+            .and_then(|p| p.get(name))
+            .and_then(|p| p.get(SUMMARY_KEY))
+            .is_some()
+    });
+    // The name can come from a project's config: only a plain file name is looked up, so it
+    // can't point outside the user folder.
+    let plain = !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != "..";
+    in_table
+        || user_dir
+            .filter(|_| plain)
+            .and_then(|dir| fs::read(dir.join(format!("{name}.config.toml"))).ok())
+            .and_then(|bytes| parse_toml(&bytes))
+            .is_some_and(|table| table.contains_key(SUMMARY_KEY))
+}
+
+/// A `-c` / `--config` override on the command line sets the summary.
+fn args_set_summary(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let pair = if arg == "-c" || arg == "--config" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--config=").or_else(|| {
+                arg.strip_prefix("-c")
+                    .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+            })
+        };
+        if pair
+            .and_then(|pair| pair.split_once('='))
+            .is_some_and(|(key, _)| key.trim() == SUMMARY_KEY)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn cli_profile_override(profile: Option<&str>, args: &[String]) -> Option<String> {
     if let Some(p) = profile
         && !p.is_empty()
@@ -865,6 +932,52 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Whether a session whose profile is `profile` counts the summary as set by the user,
+    /// with the user folder at `root/codex`.
+    fn summary_set(root: &Path, profile: &str) -> bool {
+        inspect(InspectInput {
+            cwd: &root.join("work"),
+            env: &[],
+            profile: Some(profile),
+            args: &[],
+            user_dir: Some(&root.join("codex").display().to_string()),
+            system_dir: Some(&root.join("system")),
+        })
+        .reasoning_summary_set
+    }
+
+    #[test]
+    fn a_profile_file_in_the_user_folder_can_set_the_summary() {
+        let root = tmp_dir("profile-file");
+        fs::create_dir_all(root.join("codex")).unwrap();
+        fs::create_dir_all(root.join("work")).unwrap();
+        fs::write(
+            root.join("codex/quiet.config.toml"),
+            "model_reasoning_summary = \"none\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("codex/other.config.toml"), "model = \"gpt-5\"\n").unwrap();
+        assert!(summary_set(&root, "quiet"));
+        assert!(!summary_set(&root, "other"));
+        assert!(!summary_set(&root, "absent"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_profile_name_never_reads_outside_the_user_folder() {
+        let root = tmp_dir("profile-escape");
+        fs::create_dir_all(root.join("codex/nested")).unwrap();
+        fs::create_dir_all(root.join("work")).unwrap();
+        for file in ["outside.config.toml", "codex/nested/inner.config.toml"] {
+            fs::write(root.join(file), "model_reasoning_summary = \"none\"\n").unwrap();
+        }
+        let absolute = root.join("outside").display().to_string();
+        for name in ["../outside", "nested/inner", absolute.as_str()] {
+            assert!(!summary_set(&root, name), "{name}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
