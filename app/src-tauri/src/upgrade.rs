@@ -649,6 +649,64 @@ mod tests {
         }
     }
 
+    /// A cancelled wait can be past its last pause already, where aborting
+    /// its task is too late. Its turn still stops it.
+    #[tokio::test]
+    async fn a_turn_that_has_passed_neither_waits_nor_connects() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().canonicalize().unwrap();
+        // Nothing listens and nothing may be started, so the client gives up
+        // until it is asked again.
+        let options = ClientOptions {
+            socket: dir.join("daemon.sock"),
+            name: "upgrade-test".into(),
+            role: atrium_protocol::wire::ClientRole::App,
+            start_daemon: Some(Arc::new(|| {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "no daemon"))
+            })),
+        };
+        let lock = dir.join("daemon.lock");
+        let upgrade = Upgrade::new(options.clone(), lock, DaemonInstall::Dev { dir });
+        let client = Client::start_checked(options, upgrade.checker());
+        let mut states = client.connection();
+        let gave_up = |s: &ConnectionState| matches!(s, ConnectionState::Failed { .. });
+        let limit = Duration::from_secs(10);
+        let settled = tokio::time::timeout(limit, states.wait_for(gave_up)).await;
+        drop(settled.unwrap().unwrap());
+
+        let passed = upgrade.cancel();
+        let current = upgrade.cancel();
+        upgrade.reconnect(passed, &client);
+        let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;
+        assert!(quiet.is_err(), "a passed turn connected");
+        let old = || {
+            Arc::new(Old {
+                pin: None,
+                protocol: 4,
+                pid: std::process::id(),
+                running_turns: 0,
+            })
+        };
+        let held = tempfile::NamedTempFile::new().unwrap();
+        held.as_file().try_lock().unwrap();
+        let wait = |turn| {
+            let lock = File::open(held.path()).unwrap();
+            upgrade.wait_for_exit(turn, &client, client.connection(), old(), lock, limit)
+        };
+        assert!(wait(passed).is_none());
+        assert!(!upgrade.is_waiting());
+        let waiting = wait(current).unwrap();
+        assert!(upgrade.is_waiting());
+
+        upgrade.reconnect(current, &client);
+        let changed = tokio::time::timeout(limit, states.changed()).await;
+        changed.unwrap().unwrap();
+        // That change of the connection ended the wait.
+        let ended = tokio::time::timeout(limit, waiting).await;
+        ended.unwrap().unwrap().unwrap();
+        client.shutdown();
+    }
+
     #[cfg(target_os = "linux")]
     mod linux {
         use std::os::unix::fs::PermissionsExt;

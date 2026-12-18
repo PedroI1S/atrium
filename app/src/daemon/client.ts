@@ -7,7 +7,7 @@ import { batch as solidBatch, createSignal } from "solid-js";
 import { inTauri } from "../platform";
 import { timed } from "../chat/perf";
 import { initialDaemonState, isThreadDelivery, reduce, threadOf, type WindowDelivery } from "./reduce";
-import type { DaemonCommand, Page, ThreadDelivery } from "./types";
+import type { CommandFailure, DaemonCommand, Page, ThreadDelivery } from "./types";
 
 import type { StreamEnd } from "../../../crates/atrium-protocol/bindings/protocol";
 
@@ -165,6 +165,10 @@ export interface StreamListener {
   closed(reason: StreamEnd): void;
 }
 
+/** Why terminal input was refused. With `unaccepted`, the queue was full: that many bytes at
+ * the end weren't queued, and the ones before them were. */
+export type InputFailure = CommandFailure & { unaccepted?: number };
+
 /** A channel per attachment preserves the order of bytes, notices and EOF.
  * The first frame can arrive before the invoke returns its token. */
 export async function openStream(cmd: OpenStream, listener: StreamListener) {
@@ -197,6 +201,7 @@ export async function openStream(cmd: OpenStream, listener: StreamListener) {
   token = await invoke<number>("bridge_open_stream", { command: cmd, channel });
   acknowledge();
   return {
+    /** Any size, in order. Rejects with an `InputFailure`. */
     async input(bytes: Uint8Array): Promise<void> {
       if (closed || cmd.type !== "attach_terminal") throw new Error("No writable terminal stream");
       await invoke("bridge_stream_input", bytes, { headers: { "x-atrium-stream": String(token) } });

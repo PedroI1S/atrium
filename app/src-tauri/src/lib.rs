@@ -657,9 +657,11 @@ async fn daemon_command(
 }
 
 /// Asks the older daemon that refused this app to stop (contract §10): once
-/// no turn is running, or now when `force` (the user confirmed). The pid is
-/// the one the client holds, not one the webview names, and it is checked
-/// against the daemon's lock file before anything is sent.
+/// no turn is running, or now when `force` (the user confirmed). The daemon
+/// is the one whose connection the client verified, not one the webview
+/// names, and it must still hold its lock before anything is sent (S16). One
+/// that has already exited is success. The app connects again by itself when
+/// the daemon stops, also after this has answered (`upgrade.rs`).
 #[tauri::command]
 async fn replace_daemon(
     window: WebviewWindow,

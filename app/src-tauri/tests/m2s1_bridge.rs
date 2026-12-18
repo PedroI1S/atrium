@@ -139,6 +139,7 @@ impl Old {
     fn lock(&self) -> PathBuf {
         self.dir.path().join("daemon.lock")
     }
+    #[cfg(target_os = "linux")]
     fn identity(&self) -> atrium_host::supervise::ProcessIdentity {
         atrium_host::supervise::identify(self.child.id())
             .unwrap()
