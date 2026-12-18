@@ -1302,3 +1302,81 @@ fn m1_52_r11_by_word_set_is_linear_in_its_paths() {
         "alloc: {n_alloc} for 200, {two_n_alloc} for 400"
     );
 }
+
+/// M1-67 (issue 29): a call whose budget is gone before its line is read (by
+/// discovery, say), or that spends it in an unknown tool's strings, still has
+/// its commands matched on the reserve, from the directory the call names.
+/// With nothing to block it asks, and a budget without a reserve finds none.
+#[test]
+fn hard_denies_are_matched_on_the_reserve() {
+    let eval = |subject: ToolSubject, value: serde_json::Value, budget: &mut ComputeBudget| {
+        let check = ToolCheck {
+            input: value,
+            subject,
+            ..cmd_check("")
+        };
+        let thread = ThreadId("t1".into());
+        let input = PolicyInput {
+            check: &check,
+            thread: &thread,
+            provider: Provider::Claude,
+            preset: Preset::FullAccess,
+            cwd: Path::new("/h/u/proj"),
+            home: Path::new("/h/u"),
+            atrium_data_paths: &[],
+            atrium_protected_paths: &[],
+            resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
+        };
+        let protected = ProtectedSet {
+            cwd: b"/h/u/proj".to_vec(),
+            ..default_protected()
+        };
+        evaluate_call_with_budget(&input, &[], &protected, &VirtualTestResolver, budget).verdict
+    };
+    // spent, but for the reserve
+    let spent = || {
+        let mut b = ComputeBudget::with_default_limits();
+        b.reserve_for_deny();
+        let _ = b.charge(b.remaining_units() - 8);
+        b
+    };
+    let command = |line: &str, cwd: Option<&str>| ToolSubject::Command {
+        line: line.into(),
+        cwd: cwd.map(Into::into),
+    };
+    let denied = |v: &PolicyVerdict| matches!(v, PolicyVerdict::HardDeny { .. });
+    let asks = |v: &PolicyVerdict| matches!(v, PolicyVerdict::Ask);
+
+    for (line, cwd, hard) in [
+        ("sudo id", None, true),
+        ("rm -rf ../x", None, true),
+        ("rm -rf ../x", Some("sub"), false),
+        ("rm -rf ../../x", Some("sub"), true),
+        ("rm -rf x", Some("/h/u/proj/sub"), false),
+        ("rm -rf x", Some("/opt"), true),
+        ("echo sudo id", None, false),
+    ] {
+        let v = eval(command(line, cwd), json!({}), &mut spent());
+        assert!(
+            if hard { denied(&v) } else { asks(&v) },
+            "{line:?} in {cwd:?}: {v:?}"
+        );
+    }
+    let mut none = ComputeBudget::new(8, 8);
+    assert!(asks(&eval(command("sudo id", None), json!({}), &mut none)));
+
+    let words = vec![format!("-e{}", "/a".repeat(2040)); 20].join(" ");
+    for (tail, hard) in [("sudo id", true), ("true", false)] {
+        let script = json!({ "script": format!("echo {words}; {tail}") });
+        let mut b = ComputeBudget::with_default_limits();
+        let v = eval(ToolSubject::Unknown, script, &mut b);
+        assert!(b.is_exhausted());
+        assert!(
+            if hard { denied(&v) } else { asks(&v) },
+            "unknown tool, {tail:?}: {v:?}"
+        );
+    }
+}

@@ -41,6 +41,8 @@ use crate::policy::model::{
 use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
+use words::Words;
+
 pub(crate) use deny::{ExactUnit, GlobExpand, Hooks, UnitHooks, UnitPaths, ValueKey, WordHook};
 
 /// Charges `n` units of work before it runs (§8). `true` once the budget is
@@ -441,7 +443,7 @@ pub(super) fn check_command_noting_cd(
         if conv.is_empty() {
             return finish(m);
         }
-        let a = deny::analyze_units(conv, &start, &home, m);
+        let a = deny::analyze_units(conv, &start, &home, Words::All, m);
         // D-218, on the tolerant lexer's units too
         if let Some(c) = changes_dir
             && !*c
@@ -460,6 +462,89 @@ pub(super) fn check_command_noting_cd(
                 PartOutcome::Exhausted(ExhaustReason::ComputeBudget)
             };
             push_part(out, PartId::WholeCall, outcome, m)?;
+        }
+    }
+    finish(m)
+}
+
+/// M1-67 (issue 29): the hard denies of a call that spent its budget, on the
+/// reserve `m` set aside from that budget (§1 step 2 before step 5, §8), so
+/// a line whose own words cost too much (one `-e…` word of 4 KB holds 64
+/// values of up to 4 KB) doesn't lose the `sudo` or `rm -rf /` beside it.
+///
+/// What costs least runs first: the commands of P1's tolerant units, which
+/// are lexed already (a nested script's too), without reading a word as a
+/// path; then each text's, lexed again by `dev` with its directories; then
+/// each text's words read as paths, but not the values inside a short-option
+/// cluster, and its raw text. Only hits are recorded, and only those found
+/// before the reserve ran out (`deny::Hits`): the call is Exhausted already,
+/// so whatever is left unread asks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_on_reserve<S: AsRef<str>>(
+    lines: &[S],
+    units: &[BestEffortUnit],
+    start_cwd: &[u8],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    hooks: &Hooks,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+) {
+    // (the error is the reserve's own exhaustion: the call has one already)
+    let _ = reserve_hits(lines, units, start_cwd, kind, protected, hooks, m, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_hits<S: AsRef<str>>(
+    lines: &[S],
+    units: &[BestEffortUnit],
+    start_cwd: &[u8],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    hooks: &Hooks,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    let home = path_of(&protected.home);
+    let cwd = path_of(&protected.cwd);
+    let start = path_of(start_cwd);
+    let s = deny::Sensitive::new(protected, m);
+    let facts = deny::CallFacts {
+        kind,
+        cwd: &cwd,
+        home: &home,
+        search: None,
+        hooks,
+    };
+    let literal = !hooks.read_in_full;
+    let mut conv = Vec::with_capacity(units.len().min(shell::MAX_UNITS + 1));
+    for u in units.iter().take(shell::MAX_UNITS + 1) {
+        let Some(c) = convert(u, literal, m) else {
+            return finish(m);
+        };
+        conv.push(c);
+    }
+    let a = deny::analyze_units(conv, &start, &home, Words::Skip, m);
+    if !a.overflow {
+        record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
+    }
+    let mut read: Vec<(deny::Analysis, Vec<String>)> = vec![];
+    for line in lines {
+        let mut a = deny::analyze_line(line.as_ref(), &start, &home, &s, literal, Words::Skip, m);
+        if a.overflow {
+            continue;
+        }
+        // the raw text is read last
+        let raw = std::mem::take(&mut a.raw);
+        record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
+        finish(m)?;
+        read.push((a, raw));
+    }
+    for (mut a, raw) in read {
+        a.raw = raw;
+        let a = deny::walk_again(a, &home, literal, Words::NoClusters, m);
+        if !a.overflow {
+            record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
         }
     }
     finish(m)

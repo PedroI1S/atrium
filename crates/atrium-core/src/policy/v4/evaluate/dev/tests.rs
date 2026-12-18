@@ -1202,6 +1202,7 @@ fn walk_uses(line: &str, literal_tilde: bool) -> Vec<(String, Vec<std::path::Pat
         words::WalkOpts {
             fixed_cwd: false,
             literal_tilde,
+            words: words::Words::All,
         },
         &mut m,
     );

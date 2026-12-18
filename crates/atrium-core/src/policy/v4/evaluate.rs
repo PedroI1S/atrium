@@ -618,7 +618,25 @@ fn evaluate_command(
                     // (by discovery, say), so the line is read and
                     // classified on the first half of the Deny reserve set
                     // aside from that same budget, and the rules run on the
-                    // second (integrated review 1, finding 3)
+                    // second (integrated review 1, finding 3). Its hard
+                    // denies come first, on their own reserve (step 2;
+                    // M1-67), from the directory the call names (read
+                    // lexically: P2 never ran)
+                    let start = match cwd_override {
+                        Some(c) if c.starts_with('/') => c.as_bytes().to_vec(),
+                        Some(c) => [&protected.cwd[..], b"/", c.as_bytes()].concat(),
+                        None => protected.cwd.clone(),
+                    };
+                    dev::check_on_reserve(
+                        &[line],
+                        &[],
+                        &start,
+                        input.check.kind,
+                        protected,
+                        &dev::Hooks::default(),
+                        &mut budget.take_hard_deny_reserve(),
+                        &mut outcome.parts,
+                    );
                     return deny_after_parse_exhaustion(
                         input,
                         rules,
@@ -935,6 +953,21 @@ fn evaluate_command(
             )
         {
             record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+        // M1-67 (§1 step 2 before step 5): the budget was spent before or
+        // inside that pass, so the commands it didn't reach are matched on
+        // the reserve
+        if budget.is_exhausted() {
+            dev::check_on_reserve(
+                &parsed.best_effort.raw_texts,
+                &parsed.best_effort.units,
+                &effective_start_cwd,
+                input.check.kind,
+                protected,
+                &hooks,
+                &mut budget.take_hard_deny_reserve(),
+                &mut outcome.parts,
+            );
         }
         fs_caps.add_padding_of(&expander.caps.borrow());
     }
@@ -4661,6 +4694,19 @@ fn evaluate_unknown(
                     &mut outcome.parts,
                 ) {
                     record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+                }
+                // M1-67, as for a command line
+                if budget.is_exhausted() {
+                    dev::check_on_reserve(
+                        &best_effort.raw_texts,
+                        &best_effort.units,
+                        &protected.cwd,
+                        input.check.kind,
+                        protected,
+                        &dev::Hooks::default(),
+                        &mut budget.take_hard_deny_reserve(),
+                        &mut outcome.parts,
+                    );
                 }
             }
             Err(PartOutcome::TooLarge(cap)) => {

@@ -34,7 +34,7 @@ use crate::policy::v4::paths::sensitive::{
 };
 
 use super::shell::{self, Unit, base, own};
-use super::words::{self, CwdState, Role, Use, Walk, WalkOpts, lexical_resolve};
+use super::words::{self, CwdState, Role, Use, Walk, WalkOpts, Words, lexical_resolve};
 use super::{spent, spent_alloc, strings_bytes};
 
 pub(super) const MAX_BYTES: usize = 128 * 1024;
@@ -969,13 +969,14 @@ fn resolve(word: &str, cwd: &Path, home: &Path, m: &mut ComputeBudget) -> PathBu
 /// each string of `ToolSubject::Unknown`), resolved lexically. `literal`:
 /// the call is not read in full (D-213), so `dev` also reads a `~` with
 /// quoting near it literally (D-212, `WalkOpts::literal_tilde`); otherwise
-/// its units keep no marks (`Unit::tilde`).
+/// its units keep no marks (`Unit::tilde`). `words`: the words read as paths.
 pub(super) fn analyze_line(
     line: &str,
     start: &Path,
     home: &Path,
     s: &Sensitive,
     literal: bool,
+    words: Words,
     m: &mut ComputeBudget,
 ) -> Analysis {
     let mut a = Analysis {
@@ -1003,6 +1004,7 @@ pub(super) fn analyze_line(
     let opts = WalkOpts {
         fixed_cwd: false,
         literal_tilde: literal,
+        words,
     };
     let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
     finish(a, walk, m)
@@ -1018,6 +1020,30 @@ fn drop_marks(units: &mut [Unit], m: &mut ComputeBudget) {
     }
 }
 
+/// [`analyze_line`]'s analysis `a` again, with other `words` read as paths:
+/// the line is not lexed again (M1-67).
+pub(super) fn walk_again(
+    a: Analysis,
+    home: &Path,
+    literal: bool,
+    words: Words,
+    m: &mut ComputeBudget,
+) -> Analysis {
+    let a = Analysis {
+        units: a.units,
+        raw: a.raw,
+        start: a.start,
+        ..Analysis::default()
+    };
+    let opts = WalkOpts {
+        fixed_cwd: false,
+        literal_tilde: literal,
+        words,
+    };
+    let walk = words::walk(&a.units, &a.start, home, &resolve, opts, m);
+    finish(a, walk, m)
+}
+
 /// The same analysis over units given by the caller (P1's tolerant units,
 /// converted), with no raw text: see `WalkOpts::fixed_cwd`. (On a call read
 /// in full the caller dropped the units' marks, D-212, D-213.)
@@ -1025,6 +1051,7 @@ pub(super) fn analyze_units(
     units: Vec<Unit>,
     start: &Path,
     home: &Path,
+    words: Words,
     m: &mut ComputeBudget,
 ) -> Analysis {
     let mut a = Analysis {
@@ -1042,6 +1069,7 @@ pub(super) fn analyze_units(
     let opts = WalkOpts {
         fixed_cwd: true,
         literal_tilde: false,
+        words,
     };
     let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
     finish(a, walk, m)
@@ -1279,7 +1307,7 @@ pub(super) fn analyze_line_kept(
         return a;
     }
     let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
-    let a = analyze_line(line, start, home, s, literal, m);
+    let a = analyze_line(line, start, home, s, literal, Words::All, m);
     let a = if a.overflow {
         let units_change_dir = shell::changes_dir(&a.units, m);
         Analysis {

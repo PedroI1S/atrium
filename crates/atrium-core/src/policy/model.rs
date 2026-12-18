@@ -1486,6 +1486,10 @@ pub(crate) struct ComputeBudget {
     /// finding 3): `None` until [`ComputeBudget::reserve_for_deny`], then
     /// what is left of it.
     deny_reserve: Option<(u64, usize)>,
+    /// The part of the call's budget kept for its hard denies past
+    /// exhaustion (§1 step 2 before step 5, §8; M1-67,
+    /// `limits::HARD_DENY_RESERVE_UNITS`): zero once taken.
+    hard_deny_reserve: (u64, usize),
 }
 
 impl ComputeBudget {
@@ -1495,6 +1499,7 @@ impl ComputeBudget {
             remaining_alloc_bytes: max_alloc_bytes,
             exhausted: None,
             deny_reserve: None,
+            hard_deny_reserve: (0, 0),
         }
     }
 
@@ -1514,6 +1519,13 @@ impl ComputeBudget {
         self.deny_reserve = Some((units, alloc));
     }
 
+    /// The hard-deny reserve as a budget (M1-67); empty once taken, and for
+    /// a budget not made by [`ComputeBudget::with_default_limits`].
+    pub(crate) fn take_hard_deny_reserve(&mut self) -> ComputeBudget {
+        let (units, alloc) = std::mem::take(&mut self.hard_deny_reserve);
+        ComputeBudget::new(units, alloc)
+    }
+
     /// The reserve as the two budgets the Deny pass runs on (every rule,
     /// then each Deny rule alone), half each; empty once taken or when
     /// nothing was reserved.
@@ -1529,10 +1541,15 @@ impl ComputeBudget {
     }
 
     pub(crate) const fn with_default_limits() -> Self {
-        Self::new(
+        let mut budget = Self::new(
             super::limits::COMPUTE_BUDGET_UNITS,
             super::limits::COMPUTE_BUDGET_ALLOC_BYTES,
-        )
+        );
+        budget.hard_deny_reserve = (
+            super::limits::HARD_DENY_RESERVE_UNITS,
+            super::limits::HARD_DENY_RESERVE_ALLOC_BYTES,
+        );
+        budget
     }
 
     pub(crate) const fn is_exhausted(&self) -> bool {

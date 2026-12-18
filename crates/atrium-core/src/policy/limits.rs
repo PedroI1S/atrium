@@ -138,6 +138,23 @@ pub(crate) const COMPUTE_BUDGET_UNITS: u64 = (MAX_BYTES as u64) * 128;
 /// walk entries, while preventing memory exhaustion from adversarial inputs.
 pub(crate) const COMPUTE_BUDGET_ALLOC_BYTES: usize = MAX_BYTES * 64;
 
+/// The part of a check's budget kept for its hard denies once
+/// [`COMPUTE_BUDGET_UNITS`] or [`COMPUTE_BUDGET_ALLOC_BYTES`] is spent (contract
+/// §1 step 2 before step 5, §8; M1-67, issue 29), so a line can't choose a
+/// cost that hides its `sudo`. It is added to those two, not taken from them:
+/// a call that fits them today still does.
+///
+/// Sized for the worst line measured: 122 KB of 4 KB words inside six nested
+/// `bash -c` (`MAX_DEPTH`). Matching its commands takes 138 units and 13 bytes
+/// per byte of `MAX_BYTES` on P1's units, and 545 and 189 in all with `dev`'s
+/// own reading of the text. What is left goes to the line's paths and raw
+/// text, read last. That call takes about 35 ms in a release build; only a call
+/// that spent its budget ever uses this.
+pub(crate) const HARD_DENY_RESERVE_UNITS: u64 = (MAX_BYTES as u64) * 640;
+
+/// The allocation part of [`HARD_DENY_RESERVE_UNITS`].
+pub(crate) const HARD_DENY_RESERVE_ALLOC_BYTES: usize = MAX_BYTES * 224;
+
 #[cfg(test)]
 mod tests {
     use super::*;

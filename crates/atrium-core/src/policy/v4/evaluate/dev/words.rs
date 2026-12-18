@@ -112,6 +112,22 @@ pub(super) struct WalkOpts {
     /// units carry no marks and this is `false`: `dev` adds no literal
     /// reading of its own there.
     pub(super) literal_tilde: bool,
+    /// Which words are read as paths (M1-67).
+    pub(super) words: Words,
+}
+
+/// Which of a unit's words [`walk`] reads as paths. Everything, except on
+/// the hard-deny reserve (M1-67, `check_on_reserve`), where a word's cost
+/// must not hide the commands after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Words {
+    #[default]
+    All,
+    /// Not the values a short-option cluster may hold (up to 64 suffixes of
+    /// one word, each up to `SUFFIX_MAX_BYTES`).
+    NoClusters,
+    /// None: only where each unit runs.
+    Skip,
 }
 
 pub(super) const MAX_USES: usize = 4096;
@@ -640,17 +656,22 @@ fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
 type PathWord = (String, Role, Src, Option<TildeLit>);
 
 /// Words that name paths, in the order the gate and the engine both use.
-/// With `literal` (D-212: a call not read in full), a word or value
+/// With `opts.literal_tilde` (D-212: a call not read in full), a word or value
 /// that may hold a literal `~` keeps its mark on each brace branch that
 /// starts with a `~`; otherwise no word has one.
 fn words_of(
     unit: &Unit,
-    literal: bool,
+    opts: WalkOpts,
     overflow: &mut bool,
     m: &mut ComputeBudget,
 ) -> Vec<PathWord> {
     let mut out = vec![];
-    for (w, role, src, tilde) in raw_words_of(unit, literal, m) {
+    if opts.words == Words::Skip {
+        return out;
+    }
+    let literal = opts.literal_tilde;
+    let clusters = opts.words == Words::All;
+    for (w, role, src, tilde) in raw_words_of(unit, literal, clusters, m) {
         // M1-57 round 3 (review round 2, finding 3): a word whose brace
         // expansion is over `dev`'s limit (`{1..20}{1..20}`, `{1..1000}`)
         // is read as written (one word) and the walk goes on: ending it
@@ -885,8 +906,14 @@ fn split_tilde(v: &str, literal: bool, m: &mut ComputeBudget) -> Option<TildeLit
 }
 
 /// `words_of`'s words of `unit` before brace expansion; `literal` is
-/// `words_of`'s (`split_tilde`).
-fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWord> {
+/// `words_of`'s (`split_tilde`). Without `clusters`, the values a
+/// short-option word may hold are left out (`Words::NoClusters`).
+fn raw_words_of(
+    unit: &Unit,
+    literal: bool,
+    clusters: bool,
+    m: &mut ComputeBudget,
+) -> Vec<PathWord> {
     let mut out = vec![];
     // each mark is passed once by each cursor below (round 19)
     if spent(m, unit.tilde.len().saturating_mul(2)) {
@@ -949,6 +976,9 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
                 }
             }
         } else if w.starts_with('-') && w.len() > 1 {
+            if !clusters {
+                continue;
+            }
             // every suffix after a flag letter: `-uf.npmrc` is `-u -f .npmrc`
             // (§8: `dev` copies every suffix of the cluster, up to 64 of
             // them; charged as it is, see the handoff)
@@ -1623,7 +1653,7 @@ pub(super) fn walk(
                 return w;
             }
             w.unit_cwd.push(CwdState::Known(vec![start.to_path_buf()]));
-            for (word, role, src, _) in words_of(unit, opts.literal_tilde, &mut w.overflow, m) {
+            for (word, role, src, _) in words_of(unit, opts, &mut w.overflow, m) {
                 // a literal `~` names `./~…`, which depends on the folder
                 // (round 19): only the home reading is read here
                 if !fixed_cwd_word(&word, home, start, m) {
@@ -1794,7 +1824,7 @@ pub(super) fn walk(
         } else {
             CwdState::Known(c)
         });
-        for (word, role, src, tilde) in words_of(unit, opts.literal_tilde, &mut w.overflow, m) {
+        for (word, role, src, tilde) in words_of(unit, opts, &mut w.overflow, m) {
             let paths = resolutions(&word, tilde, &lv.cands, home, resolve, m);
             w.total += paths.len();
             if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
