@@ -2,36 +2,76 @@
 
 ## Status
 
-Implemented requirements 1–5 in the assigned paths. The Linux task suites pass. One existing host lifecycle assertion fails in the sandbox. macOS and live daemon verification remain outstanding. No contract edits or commits in this run.
+Requirements 1–5 are implemented, and the eleven findings of review round 1 and the CI finding are closed. Every Linux suite passes. Not run: anything on a real Mac, and anything against the live daemon (below). No contract change, no new dependency, `Cargo.lock` unchanged.
 
-## Implementation and coverage
+GPT-6.3 Astra did round 1 and began this rework; Claude Opus 5.5 finished it. **The checkpoint `e388dde9` had a mutant left in it:** `if false` in place of the client's refusal of a check that gives no pid on Linux (`connection.rs`, S16). It is restored in `2b30cc22`, and a test fails without it.
 
-- Requirements 1–4 and §3.4. `app/src-tauri/tests/m2s1_bridge.rs` checks two-window routing, input and detach authority, immediate revocation on window close, survival through queue overflow and recovery, raw Tauri channel bytes, command registration and workspace fan-out. The existing capability covers main and view-* windows. Application commands are registered in the handler list.
-- §3.4, S10 and S14. `crates/atrium-client/tests/m2s1_client.rs` checks binary framing, read-only check output, size limits, dropped-input notices, one terminal close on lag, sibling progress, reconnect with reused wire ID, late opens and workspace snapshot, sync, updates and late-window replay. `connection.rs` tests four ready controls per ready input frame. The client has no outbound event lane. The bridge bounds new commands at 10 seconds. Existing M1 session and export deadlines are unchanged.
-- S11 and §3.4. `app/src/daemon/client.test.ts` checks OSC 52, OSC 8 file and JavaScript links and a 1 MiB title as opaque bytes, fixed command names and raw input with the attachment token. `reduce.test.ts` covers reset, removal, sync and bounded history. Terminal emulation and link handling belong to the terminal UI task.
-- Requirement 5 and S16. `crates/atrium-host/tests/m2s1_daemon_peer.rs` exercises real copied children, dev and stable layouts, wrong roots and names, unsafe modes, replacement including an old hard link, exit before inspection and ESRCH on the retained pidfd. Numeric reuse is modeled by substituting another live child's PID after exit. The kernel was not forced to recycle a PID. The unprivileged run exercised the foreign-owner predicate in `peer.rs`. The real chown branch requires root.
-- S16. The bridge supplies host verification through the client's callback to preserve the dependency graph. Linux checks the connected process and held lock before Hello and again before publishing a normal handshake. `m2s1_client.rs` rejects fabricated Welcome and Incompatible PIDs and refuses unchecked App connections. `m2s1_bridge.rs` exercises verified App traffic, wrong and changing lock identities, fresh peer refusal before replacement Hello, lock release, both protocol 2 stop modes through the original pidfd, stable protocol 2 refusal, failure text and the active-check flag. The Linux scripted daemon runs M1 app verification. `upgrade.rs` tests lock refusal and the Unsupported exception.
+## Findings
+
+| # | What changed | Test that closes it |
+|---|---|---|
+| 1 | A refused `SubscribeWorkspaces` keeps the connection, workspaces stay unsynced, and the next connection asks again. Only an `Ok` other than `{}` breaks the protocol | `workspace_refusal_preserves_inbox_and_threads_and_retries_on_reconnect`, `malformed_workspace_success_fails_the_connection`; `reduce.test.ts`, "distinguishes an empty snapshot from an unsynced connection" |
+| 2 | One decision (`upgrade.rs`, `next`), see the table below | listed there |
+| 3 | 256 KiB for each terminal, counted in bytes, in one buffer for each stream (so keystrokes can't grow memory). Large input is split in order. A refusal carries `unaccepted`, the bytes at the end that weren't queued. Streams take turns | `terminal_paste_is_split_in_order_and_reports_the_exact_unaccepted_tail`, `bridge_reports_the_unaccepted_input_suffix` |
+| 4 | The body of the check is a private function that takes the pidfd and the pid; `verify_daemon_peer` stays the only way in | `socket_pin_outlives_the_pid_and_rejects_a_valid_substitute` (`peer.rs`) |
+| 5 | Tests only, plus a seam for `own_install()`'s failure | `s16_an_unverified_daemon_gets_no_hello_from_the_app`, `s16_linux_requires_a_pid_even_when_the_checker_returns_ok`, `without_an_install_no_daemon_gets_a_hello` |
+| 6 | A stream's queued input is written before its detach, and a terminal's before its close, in one 5 s deadline. Other streams' input doesn't delay them | `detach_drains_only_its_own_accepted_input`, `close_terminal_follows_accepted_input` |
+| 7 | A5, A3, A12, A13 | `s16_a_live_daemon_without_its_lock_is_never_stopped`, `another_verified_daemon_is_not_the_one_to_replace`, `webview_must_ack_to_release_its_output_budget`, `stream_limit_counts_open_and_pending_attachments` |
+| 8 | T1 to T7 | `client.test.ts` and `reduce.test.ts`, 25 tests |
+| 9 | With the check active, `ATRIUM_DAEMON` is refused unless it is the sibling `atriumd`, and nothing is started. A dead daemon's socket file doesn't hide that error | `atrium_daemon_is_refused_up_front_when_the_check_is_active`, `a_chosen_daemon_must_be_the_one_the_check_accepts`, `a_hook_that_refuses_to_start_fails_the_connection_despite_a_stale_socket` |
+| 10 | One line on stderr with the step, the path and the reason (for a folder or file, its uid and mode). A lock file's content is never quoted | `a_failed_check_is_an_error_and_its_reason_is_logged`, `a_lock_file_that_is_missing_unreadable_or_a_link_is_refused` |
+| 11 | This file | |
+| CI | A frame the client must refuse may end in `BrokenPipe` or `ConnectionReset`; ordinary sends stay strict. Reproduced on Linux with a write larger than any socket buffer, which needs no `rustix` in the tests | `stream_frames_reach_the_subscriber_of_their_stream` |
+
+## Replacing an older daemon (finding 2)
+
+The lock is read before the process is asked, so that a daemon that exits in between and is followed by another doesn't look like an impostor. "Gone" is `ESRCH` from the pinned pidfd on Linux. On macOS, where there is no pin, it is that no process has the pid; a process that has it proves nothing. "Reconnect" sends nothing to anybody, returns `Ok`, and the next daemon passes the whole S16 check from the beginning.
+
+| Old process | Lock | Linux, protocol ≥ 3 | Linux, protocol 2 (dev) | Linux, protocol 2 (stable) | macOS interim, ≥ 3 | macOS interim, 2 |
+|---|---|---|---|---|---|---|
+| gone | free, held by its identity, held by another, unreadable | reconnect | reconnect | reconnect | reconnect | reconnect |
+| alive | free | reconnect | reconnect, **no signal** | reconnect | reconnect | reconnect |
+| alive | held by it | fresh verified connection, `Hello { replace }`, wait | signal through the pidfd, wait | refuse | fresh connection, `Hello { replace }`, wait | ask the user to quit it, wait |
+| alive | held by another, unreadable or missing | refuse | refuse | refuse | refuse | ask the user to quit it |
+| no pin with an active check | any | refuse | refuse | refuse | n/a | n/a |
+
+- **Tests:** `what_replacing_does_in_every_state` runs the whole table for both systems on the pure function. With real processes: `s16_replacing_a_daemon_that_has_exited_connects_again` (gone; free, its own, another's), `s16_whoever_answers_after_a_dead_daemon_is_checked_from_the_beginning`, `s16_a_free_lock_signals_nobody_and_accepts_nobody`, `s16_a_live_daemon_without_its_lock_is_never_stopped` (another start time, another pid, garbage, missing; protocols 2 and 4), `s16_replace_through_upgrade_path`, `s16_protocol_2_daemon_replacement`, `s16_protocol_2_never_signals_a_stable_daemon`. Exit during the request: `s16_a_daemon_that_exits_while_being_asked_is_gone`.
+- **The wait** polls the lock file that was read and the pin. The call answers after 45 s and the wait goes on: `Ok` if the daemon was asked to finish running turns, otherwise an error that says it is still running. A new replacement, any change of the connection (a reconnect, the client closing) or dropping the bridge ends it: `s16_a_long_turn_outlasts_the_call_and_the_app_still_connects`, `s16_the_wait_for_an_old_daemon_is_cancelled`, `s16_a_newer_replacement_ends_the_call_before_it`, `a_turn_that_has_passed_neither_waits_nor_connects`.
+- **A limit of "free lock, alive":** if that daemon still accepts connections, the app refuses it (nobody holds the lock) and shows "couldn't verify", with "Try again". That is S16 failing closed.
+
+## What the next reader needs to know
+
+- M1's `stop_old_daemon` and its tests are gone, with its pid-directed signal. `s16_replacing_a_daemon_that_has_exited_connects_again` replaces `a_daemon_that_already_exited_is_reported_as_gone`.
+- **`s16_peer_exiting_before_inspection_is_refused` doesn't prove the pin.** It passes because `/proc/<pid>` has gone. The pin is proven by finding 4's test, which gives the check a dead peer's pidfd or socket with the pid of a live, valid daemon. The kernel wasn't forced to reuse a pid.
+- `ATRIUM_DAEMON` works only where the check is inactive (macOS on `dev`). On Linux, build the daemon next to the app.
+- Until M2S1-07a, `dev`'s daemon refuses the workspace subscription. The app stays connected and `workspacesSynced` stays false.
+- With umask 002, Cargo's folders are group-writable and S16 refuses the app's own daemon. The log now says so; `chmod g-w` on the folder and `atriumd` fixes it.
+- `CommandFailure` in `app/src/daemon/types.ts` (not owned here) doesn't have `unaccepted`. `client.ts` exports `InputFailure` for the terminal view (M2S1-12).
+
+## Where the promises are tested
+
+- Requirements 1–4, §3.4: `app/src-tauri/tests/m2s1_bridge.rs`. S10, S14 and the wire: `crates/atrium-client/tests/m2s1_client.rs`, `connection.rs`. S11: `app/src/daemon/client.test.ts`; the terminal emulator and links belong to the terminal view.
+- S16: `crates/atrium-host/tests/m2s1_daemon_peer.rs` and `peer.rs` (the check), `m2s1_client.rs` (the handshake), `m2s1_bridge.rs` and `upgrade.rs` (the app). The chown branch of `s16_writable_or_foreign_executable_is_refused` needs root; unprivileged, only the owner predicate is tested.
 
 ## Verification on Linux
 
-Rust 1.99.1, offline, with `CARGO_TARGET_DIR=target` and `CARGO_BUILD_JOBS=8`. Counts exclude nested invocations of fixture children.
+Rust 1.99.1, `--offline --locked`. Counts are libtest's and include the fixture entry points, which do nothing on their own: two in the bridge suite, one each in `atrium-app`'s and `atrium-host`'s unit tests and in the daemon peer suite.
 
 | Suite | Passed | Failed | Ignored or todo |
-| --- | ---: | ---: | ---: |
-| atrium-app | 90 | 0 | 0 |
-| atrium-client | 51 | 0 | 0 |
-| atrium-host | 88 | 1 | 8 |
-| Rust total | 229 | 1 | 8 |
-| pnpm test | 398 | 0 | 42 |
+|---|---:|---:|---:|
+| atrium-app (79 unit, 2 shapes, 29 bridge) | 110 | 0 | 0 |
+| atrium-client (31 unit, 16 client, 12 socket) | 59 | 0 | 0 |
+| atrium-host (33 unit, 58 in six suites) | 91 | 0 | 8 (M2S1-04's) |
+| **Rust total** | **260** | **0** | **8** |
+| `pnpm test` | 402 | 0 | 42 |
 
-- Compiled with `cargo test --no-run`. The final three-crate run used `env CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=8 cargo test --offline -p atrium-host -p atrium-client -p atrium-app --no-fail-fast`. The eight ignored host tests belong to M2S1-04. No M2S1-09 stubs remain ignored.
-- The only failure was `secure_dir_creates_0700_and_refuses_symlink_0755_and_other_owner` at `crates/atrium-host/tests/lifecycle.rs:115`. The host refused /usr correctly. Its owner appears as UID 65534 in this namespace, while the assertion requires the text “owned by uid 0”. This file is outside the brief. Recheck on a Linux runner where /usr reports UID 0.
-- Five consecutive passes of all three focused suites, 35 entries per run including two fixture entry points. The breakdown was 16 bridge, 9 client and 10 daemon peer. The two frontend daemon test files passed 21 tests. Full Vitest ran 23 passing files with 5 skipped.
-- Passed `cargo fmt --all -- --check`, `cargo clippy --offline -p atrium-host -p atrium-client -p atrium-app --all-targets -- -D warnings`, `git diff --check origin/dev`, and `pnpm typecheck` in app.
-- Temporary defects made the Linux tests fail on unsafe modes and owners, bad layout, substituted identity, ignored ESRCH, fabricated greeting PIDs, ignored lock mismatches, wrong refusal text, skipped fresh verification and lock wait, wrong stop signal, cross-window input, lost resync attachment, JSON output, missing handler, lost workspace sync or replay, wrong dropped-byte count, reused tokens and input starvation. All mutations were removed. New red tests also reproduced the extra Detached after Lagged, input after detach, oversized workspace delivery, a mid-handshake lock change, a hard-linked rebuild and unbounded webview history.
-- Reviewed the diff for races, waits and ineffective assertions. Copy through exec is serialized within each test binary after reproducing ETXTBSY. Fixture waits and lock release are bounded. Idle streams end on close, window teardown or disconnect. No worker processes left running.
+- `cargo fmt --all -- --check`, clippy with `-D warnings` on all targets of the three crates, and `pnpm typecheck` pass. No M2S1-09 stub is ignored on Linux.
+- Focused suites (the three crates' unit tests, bridge, client, socket, daemon peer): five rounds of six copies at once, 30 of 30 for each.
+- **Mutants**, in scratch copies. Killed: H1, H2, H9, A1, A3, A5, A10, A12, A13, A17, A18, A10+A17, T1 to T7, and 32 new ones for findings 1, 2, 3, 6, 7, 9 and 10 and the greeting's pid.
+- **Survives: H10**, the last look at the executable. It needs an `exec` between two reads inside the check. The pin and the inode comparison before it cover an exit and a replaced file; an `exec` by the same user is within S16's stated limit. H9 (another user) is killed by giving the check another uid; no second user was used.
 
 ## Pending verification
 
-- Before M2S1-18, run the same three-crate command on a Mac. No Apple target was available here. The four interim rows are `s16_interim_macos_check_is_unsupported`, `s16_interim_macos_connects_without_a_check`, `s16_interim_macos_replaces_protocol_3_without_a_check` and `s16_interim_macos_sends_nothing_to_protocol_2`. Also check `only_unsupported_on_interim_macos_skips_verification` and `s16_bridge_reports_whether_the_check_is_active`. Only Unsupported in dev skips verification. The protocol 3+ row uses incompatible version 4. Protocol 2 must show PID, path and a quit request without sending a signal. MACOS_DAEMON_CHECK remains false. Full macOS identity checks belong to M2S1-18.
-- After M2S1-07b, repeat against the live daemon with verified App and refused peers. Cover workspace subscription and reconnect, terminal and check streams across windows, resync, input overflow and closure, replay under a control flood, and fresh replacement restricted to verified App connections. This run used scripted peers and Tauri channels without a live desktop webview.
+- **On a Mac, before M2S1-18:** `env CARGO_TARGET_DIR=target cargo test -p atrium-host -p atrium-client -p atrium-app --no-fail-fast`. The interim rows are `s16_interim_macos_check_is_unsupported`, `s16_interim_macos_connects_without_a_check`, `s16_interim_macos_replaces_protocol_3_without_a_check`, `s16_interim_macos_sends_nothing_to_protocol_2` (it now also covers the app connecting after the user quits the daemon), `only_unsupported_on_interim_macos_skips_verification` and `s16_bridge_reports_whether_the_check_is_active`. New and not specific to Linux: the dead daemon, the long turn, the cancelled wait, the newer replacement, the exit while being asked, and `atrium_daemon_is_refused_up_front_when_the_check_is_active`, which there checks that the override still starts.
+- With the `cfg`s swapped in a scratch copy, `atrium-app`'s macOS arm compiled on Linux, clippy was clean, and its tests passed (76 unit; 20 bridge, 3 ignored for M2S1-18). That isn't a Mac build.
+- **After M2S1-07b, against the live daemon:** workspace subscription and reconnect, terminal and check streams across windows, resync, input overflow and close, replay under a control flood, and replacement from a verified App connection only. No live webview was used here.
