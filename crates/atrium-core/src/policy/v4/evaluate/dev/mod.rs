@@ -34,6 +34,7 @@ use std::path::PathBuf;
 
 use atrium_protocol::agent::ToolKind;
 
+use crate::policy::limits::HARD_DENY_RESERVE;
 use crate::policy::model::{
     BestEffortRedirectKind, BestEffortUnit, ComputeBudget, ExhaustReason, Exhausted, Hit, HitMatch,
     HitSource, PartId, PartOutcome, PartResult, ProtectedSet, UnreadReason,
@@ -41,6 +42,7 @@ use crate::policy::model::{
 use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
+use deny::Reading;
 use words::Words;
 
 pub(crate) use deny::{ExactUnit, GlobExpand, Hooks, UnitHooks, UnitPaths, ValueKey, WordHook};
@@ -472,13 +474,26 @@ pub(super) fn check_command_noting_cd(
 /// a line whose own words cost too much (one `-e…` word of 4 KB holds 64
 /// values of up to 4 KB) doesn't lose the `sudo` or `rm -rf /` beside it.
 ///
-/// What costs least runs first: the commands of P1's tolerant units, which
-/// are lexed already (a nested script's too), without reading a word as a
-/// path; then each text's, lexed again by `dev` with its directories; then
-/// each raw text, whatever `dev` made of it; then each text's words read as
-/// paths, but not the values inside a short-option cluster. Only hits are
-/// recorded, and only those found before the reserve ran out (`deny::Hits`):
-/// the call is Exhausted already, so whatever is left unread asks.
+/// What finds the most for the least runs first, each step on a share of
+/// the reserve that the steps before it can't spend (`HARD_DENY_RESERVE`):
+/// 1. the commands of P1's tolerant units, which are lexed already (a nested
+///    script's too), without reading a word as a path or following a `cd`;
+/// 2. the same for each text as `dev` lexes it;
+/// 3. those commands again, each where the text's `cd`s leave it;
+/// 4. each raw text, whatever `dev` made of it;
+/// 5. each text's words read as paths, but not the values inside a
+///    short-option cluster: those that name the same path wherever the
+///    command runs;
+/// 6. the same words, each where step 3 found its command.
+///
+/// Steps 3 and 6 cost the commands (or words) times the folders the line
+/// changes to, and no share covers every such line; the others' cost grows
+/// with the line alone, so what doesn't depend on a `cd` is never lost to
+/// one.
+///
+/// Only hits are recorded, and only those found before a step's share ran
+/// out (`deny::Hits`): the call is Exhausted already, so whatever is left
+/// unread asks. The words read before `dev` gives up on their number count.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_on_reserve<S: AsRef<str>>(
     lines: &[S],
@@ -490,21 +505,6 @@ pub(super) fn check_on_reserve<S: AsRef<str>>(
     m: &mut ComputeBudget,
     out: &mut Vec<PartResult>,
 ) {
-    // (the error is the reserve's own exhaustion: the call has one already)
-    let _ = reserve_hits(lines, units, start_cwd, kind, protected, hooks, m, out);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reserve_hits<S: AsRef<str>>(
-    lines: &[S],
-    units: &[BestEffortUnit],
-    start_cwd: &[u8],
-    kind: ToolKind,
-    protected: &ProtectedSet,
-    hooks: &Hooks,
-    m: &mut ComputeBudget,
-    out: &mut Vec<PartResult>,
-) -> Result<(), Exhausted> {
     let home = path_of(&protected.home);
     let cwd = path_of(&protected.cwd);
     let start = path_of(start_cwd);
@@ -517,52 +517,117 @@ fn reserve_hits<S: AsRef<str>>(
         hooks,
     };
     let literal = !hooks.read_in_full;
-    let mut conv = vec![];
-    for u in units.iter().take(shell::MAX_UNITS + 1) {
-        let Some(c) = convert(u, literal, m) else {
-            return finish(m);
-        };
-        if grow(&mut conv, m) {
+    let mut steps = Steps {
+        m,
+        shares: &HARD_DENY_RESERVE,
+    };
+    // each text's commands, as the steps so far left them
+    let mut read: Vec<deny::Analysis> = vec![];
+
+    steps.run(|m| {
+        let mut conv = vec![];
+        for u in units.iter().take(shell::MAX_UNITS + 1) {
+            let Some(c) = convert(u, literal, m) else {
+                return finish(m);
+            };
+            if grow(&mut conv, m) {
+                return finish(m);
+            }
+            conv.push(c);
+        }
+        let a = deny::analyze_units(conv, &start, &home, Words::Skip, m);
+        if a.overflow {
             return finish(m);
         }
-        conv.push(c);
-    }
-    let a = deny::analyze_units(conv, &start, &home, Words::Skip, m);
-    if !a.overflow {
-        record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
-    }
-    let mut read: Vec<deny::Analysis> = vec![];
-    let mut raw: Vec<String> = vec![];
-    for line in lines {
-        let mut a = deny::analyze_line(line.as_ref(), &start, &home, &s, literal, Words::Skip, m);
-        // the raw texts are read after every text's commands
-        for t in std::mem::take(&mut a.raw) {
+        record(deny::hard_deny(&facts, &a, &s, m), out, m)
+    });
+    steps.run(|m| {
+        for line in lines {
+            // (an unknown wrapper's words only ever ask: not read here)
+            let a = deny::lex_line(line.as_ref(), &start, None, literal, m);
+            if a.overflow {
+                continue;
+            }
+            if grow(&mut read, m) {
+                return finish(m);
+            }
+            let a = deny::read_again(a, &home, literal, Reading::Commands, m);
+            let ids = deny::hard_deny(&facts, &a, &s, m);
+            read.push(a);
+            record(ids, out, m)?;
+        }
+        finish(m)
+    });
+    steps.run(|m| {
+        for a in &mut read {
+            let units = std::mem::take(a);
+            *a = deny::read_again(units, &home, literal, Reading::CommandsInPlace, m);
+            record(deny::hard_deny(&facts, a, &s, m), out, m)?;
+        }
+        finish(m)
+    });
+    steps.run(|m| {
+        let mut raw = vec![];
+        for line in lines {
             if grow(&mut raw, m) {
                 return finish(m);
             }
-            raw.push(t);
+            raw.push(shell::own(line.as_ref(), m));
         }
-        if a.overflow {
-            continue;
+        let a = deny::raw_only(raw, &start);
+        record(deny::hard_deny(&facts, &a, &s, m), out, m)
+    });
+    steps.run(|m| {
+        for a in &mut read {
+            let (placed, unit_cwd) = (a.is_placed(), std::mem::take(&mut a.unit_cwd));
+            let units = std::mem::take(a);
+            *a = deny::read_again(units, &home, literal, Reading::Words, m);
+            let ids = deny::hard_deny(&facts, a, &s, m);
+            // (left as step 3 did, for step 6)
+            a.fixed_cwd = !placed;
+            a.unit_cwd = unit_cwd;
+            record(ids, out, m)?;
         }
-        record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
-        if grow(&mut read, m) {
-            return finish(m);
-        }
-        read.push(a);
-    }
-    record(
-        deny::hard_deny(&facts, &deny::raw_only(raw, &start), &s, m),
-        out,
-        m,
-    )?;
-    for a in read {
-        let a = deny::walk_again(a, &home, literal, Words::NoClusters, m);
-        if !a.overflow {
+        finish(m)
+    });
+    steps.run(|m| {
+        for a in std::mem::take(&mut read) {
+            if !a.is_placed() {
+                continue;
+            }
+            let a = deny::read_again(a, &home, literal, Reading::WordsInPlace, m);
             record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
         }
+        finish(m)
+    });
+}
+
+/// The reserve, spent step by step (`HARD_DENY_RESERVE`).
+struct Steps<'a> {
+    m: &'a mut ComputeBudget,
+    /// The shares of the steps still to run.
+    shares: &'static [(u64, usize)],
+}
+
+impl Steps<'_> {
+    /// Runs the next step on what is left but the later steps' shares, and
+    /// charges what it spent. Its error is its share's exhaustion, which the
+    /// call has already.
+    fn run(&mut self, step: impl FnOnce(&mut ComputeBudget) -> Result<(), Exhausted>) {
+        self.shares = self.shares.get(1..).unwrap_or_default();
+        let units = self
+            .m
+            .remaining_units()
+            .saturating_sub(self.shares.iter().map(|s| s.0).sum());
+        let alloc = self
+            .m
+            .remaining_alloc_bytes()
+            .saturating_sub(self.shares.iter().map(|s| s.1).sum());
+        let mut share = ComputeBudget::new(units, alloc);
+        let _ = step(&mut share);
+        let _ = self.m.charge(units - share.remaining_units());
+        let _ = self.m.charge_alloc(alloc - share.remaining_alloc_bytes());
     }
-    finish(m)
 }
 
 /// The best-effort pass for a search filter (`Paths` with a glob): `dev`'s

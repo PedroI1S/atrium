@@ -969,14 +969,36 @@ fn resolve(word: &str, cwd: &Path, home: &Path, m: &mut ComputeBudget) -> PathBu
 /// each string of `ToolSubject::Unknown`), resolved lexically. `literal`:
 /// the call is not read in full (D-213), so `dev` also reads a `~` with
 /// quoting near it literally (D-212, `WalkOpts::literal_tilde`); otherwise
-/// its units keep no marks (`Unit::tilde`). `words`: the words read as paths.
+/// its units keep no marks (`Unit::tilde`).
 pub(super) fn analyze_line(
     line: &str,
     start: &Path,
     home: &Path,
     s: &Sensitive,
     literal: bool,
-    words: Words,
+    m: &mut ComputeBudget,
+) -> Analysis {
+    let a = lex_line(line, start, Some((home, s)), literal, m);
+    if a.overflow {
+        return a;
+    }
+    let opts = WalkOpts {
+        fixed_cwd: false,
+        literal_tilde: literal,
+        words: Words::All,
+    };
+    let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
+    finish(a, walk, m)
+}
+
+/// [`analyze_line`]'s units and raw text, before any word is read or any
+/// directory followed. `unknown`: what the unknown wrappers' words are
+/// checked against (`Analysis::unbounded_unknown_dangerous`), if they are.
+pub(super) fn lex_line(
+    line: &str,
+    start: &Path,
+    unknown: Option<(&Path, &Sensitive)>,
+    literal: bool,
     m: &mut ComputeBudget,
 ) -> Analysis {
     let mut a = Analysis {
@@ -989,7 +1011,9 @@ pub(super) fn analyze_line(
         return a;
     }
     let l = shell::lex(line, m);
-    if !l.unbounded_unknown_words.is_empty() {
+    if let Some((home, s)) = unknown
+        && !l.unbounded_unknown_words.is_empty()
+    {
         a.unbounded_unknown_dangerous =
             unknown_words_could_be_dangerous(&l.unbounded_unknown_words, start, home, s, m);
     }
@@ -1001,13 +1025,7 @@ pub(super) fn analyze_line(
     if !literal {
         drop_marks(&mut a.units, m);
     }
-    let opts = WalkOpts {
-        fixed_cwd: false,
-        literal_tilde: literal,
-        words,
-    };
-    let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
-    finish(a, walk, m)
+    a
 }
 
 /// D-212 (M1-52 round 21): on a call read in full, `dev` adds no
@@ -1020,6 +1038,13 @@ fn drop_marks(units: &mut [Unit], m: &mut ComputeBudget) {
     }
 }
 
+impl Analysis {
+    /// Whether a walk that followed the `cd`s placed every unit (M1-67).
+    pub(super) fn is_placed(&self) -> bool {
+        !self.fixed_cwd && self.unit_cwd.len() == self.units.len()
+    }
+}
+
 /// Raw texts alone, with no units and no words (M1-67).
 pub(super) fn raw_only(raw: Vec<String>, start: &Path) -> Analysis {
     Analysis {
@@ -1029,26 +1054,52 @@ pub(super) fn raw_only(raw: Vec<String>, start: &Path) -> Analysis {
     }
 }
 
-/// [`analyze_line`]'s analysis `a` again, with other `words` read as paths:
-/// the line is not lexed again, and its raw text is left out (M1-67).
-pub(super) fn walk_again(
+/// How [`read_again`] reads the units of a text (M1-67).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// The commands alone, following no `cd`: what they do wherever they
+    /// run.
+    Commands,
+    /// The commands, each where the text's `cd`s leave it.
+    CommandsInPlace,
+    /// Their words as paths, but not the values inside a short-option
+    /// cluster: only a word that names the same path wherever it is read.
+    Words,
+    /// Those words, each where `CommandsInPlace` found its command.
+    WordsInPlace,
+}
+
+/// The units of `a` read again as `r` says, without lexing them or following
+/// their `cd`s again, and without the raw text (M1-67). `WordsInPlace` is
+/// only for a whole `CommandsInPlace` (`Analysis::is_placed`).
+pub(super) fn read_again(
     a: Analysis,
     home: &Path,
     literal: bool,
-    words: Words,
+    r: Reading,
     m: &mut ComputeBudget,
 ) -> Analysis {
-    let a = Analysis {
+    let (unit_cwd, unknown) = (a.unit_cwd, a.cwd_unknown);
+    let mut a = Analysis {
         units: a.units,
         start: a.start,
         ..Analysis::default()
     };
+    a.fixed_cwd = matches!(r, Reading::Commands | Reading::Words);
     let opts = WalkOpts {
-        fixed_cwd: false,
-        literal_tilde: literal,
-        words,
+        fixed_cwd: a.fixed_cwd,
+        literal_tilde: literal && !a.fixed_cwd,
+        words: if matches!(r, Reading::Words | Reading::WordsInPlace) {
+            Words::NoClusters
+        } else {
+            Words::Skip
+        },
     };
-    let walk = words::walk(&a.units, &a.start, home, &resolve, opts, m);
+    let walk = if r == Reading::WordsInPlace {
+        words::walk_words(&a.units, unit_cwd, unknown, home, &resolve, opts, m)
+    } else {
+        words::walk(&a.units, &a.start, home, &resolve, opts, m)
+    };
     finish(a, walk, m)
 }
 
@@ -1315,7 +1366,7 @@ pub(super) fn analyze_line_kept(
         return a;
     }
     let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
-    let a = analyze_line(line, start, home, s, literal, Words::All, m);
+    let a = analyze_line(line, start, home, s, literal, m);
     let a = if a.overflow {
         let units_change_dir = shell::changes_dir(&a.units, m);
         Analysis {
@@ -2929,7 +2980,7 @@ struct Ctx<'a> {
     units: Vec<UnitFacts<'a>>,
     /// `real_cwds`: per unit, `dev`'s cwds as P2 resolves them on disk
     /// (empty on a call read in full).
-    real: Vec<Vec<PathBuf>>,
+    real: Vec<Rc<Vec<PathBuf>>>,
     /// `Ctx::through_links`'s resolutions, each path (and reading: as a
     /// literal or as a glob) once.
     linked: std::cell::RefCell<[HashMap<PathBuf, Rc<[PathBuf]>>; 2]>,
@@ -2937,7 +2988,12 @@ struct Ctx<'a> {
     no_links: Rc<[PathBuf]>,
     /// `Ctx::at_start`: some unit of the text changes directory.
     moves: std::cell::OnceCell<bool>,
+    /// `Ctx::positions`, per unit asked for.
+    positions: std::cell::RefCell<HashMap<usize, Rc<Positions<'a>>>>,
 }
+
+/// Where each text stands among a unit's argv words.
+type Positions<'a> = HashMap<&'a str, Vec<usize>>;
 
 /// D-217 sweep (M1-52 round 23; Neon round 22, finding 1): on a call not
 /// read in full, P2 follows no `cd` it can't model (D-201), while `dev`'s
@@ -2949,41 +3005,48 @@ struct Ctx<'a> {
 /// paths. Each distinct folder is resolved once (a table, its hashing and
 /// the escaped copy charged first; P2's resolution charges itself). Empty
 /// on a call read in full, under `fixed_cwd`, and without P2's resolver.
-fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<Vec<PathBuf>> {
+fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<Rc<Vec<PathBuf>>> {
     let Some(x) = facts.hooks.expand else {
         return vec![];
     };
     if facts.hooks.read_in_full || a.fixed_cwd {
         return vec![];
     }
-    // nothing to read (and nothing allocated) unless some unit may be in a
-    // folder other than the start (Neon round 23, finding 5): one look per
-    // candidate, charged first
-    let n: usize = a.unit_cwd.iter().map(|c| c.as_slice().len()).sum();
-    if spent(m, n + a.unit_cwd.len() + 1) {
+    // the units that run in the same directories share one list (M1-67):
+    // each list is read once, here and below
+    let key = |c: &CwdState| Rc::as_ptr(c.list());
+    let set = 2 * std::mem::size_of::<*const words::DirList>() + 1;
+    if spent(m, a.unit_cwd.len() + 1) || spent_alloc(m, a.unit_cwd.len() * set) {
         return vec![];
     }
-    // each comparison with the start reads up to the candidate's bytes
-    // (Neon round 24, finding 5)
-    let bytes: usize = a
-        .unit_cwd
-        .iter()
-        .flat_map(CwdState::as_slice)
-        .map(|p| p.as_os_str().len())
-        .sum();
-    if spent(m, bytes + n + 1)
-        || !a
-            .unit_cwd
-            .iter()
-            .any(|c| c.as_slice().iter().any(|p| *p != a.start))
-    {
+    let mut lists = HashSet::with_capacity(a.unit_cwd.len());
+    // nothing to read unless some unit may be in a folder other than the
+    // start (Neon round 23, finding 5): each comparison with the start reads
+    // up to the candidate's bytes, charged first (Neon round 24, finding 5)
+    let mut elsewhere = false;
+    for c in &a.unit_cwd {
+        if !lists.insert(key(c)) {
+            continue;
+        }
+        let bytes: usize = c.as_slice().iter().map(|p| p.as_os_str().len() + 1).sum();
+        if spent(m, bytes + 1) {
+            return vec![];
+        }
+        elsewhere = elsewhere || c.as_slice().iter().any(|p| *p != a.start);
+    }
+    if !elsewhere {
         return vec![];
     }
-    let mut out: Vec<Vec<PathBuf>> = vec![];
+    let mut out: Vec<Rc<Vec<PathBuf>>> = vec![];
+    let mut of_list: HashMap<*const words::DirList, Rc<Vec<PathBuf>>> = HashMap::new();
     let mut table: HashMap<&PathBuf, Vec<PathBuf>> = HashMap::new();
     for c in &a.unit_cwd {
         if super::grow(&mut out, m) {
             return out;
+        }
+        if let Some(v) = of_list.get(&key(c)) {
+            out.push(Rc::clone(v));
+            continue;
         }
         let mut v: Vec<PathBuf> = vec![];
         for p in c.as_slice() {
@@ -3034,6 +3097,11 @@ fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<
                 v.push(r.clone());
             }
         }
+        if spent_alloc(m, 2 * set + 3 * std::mem::size_of::<Vec<PathBuf>>()) {
+            return out;
+        }
+        let v = Rc::new(v);
+        of_list.insert(key(c), Rc::clone(&v));
         out.push(v);
     }
     out
@@ -3380,7 +3448,7 @@ impl Target {
     }
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     fn home(&self) -> &Path {
         self.facts.home
     }
@@ -3546,7 +3614,8 @@ impl Ctx<'_> {
             return false;
         }
         match self.a.unit_cwd.get(i) {
-            Some(CwdState::Known(v)) => {
+            Some(c @ CwdState::Known(_)) => {
+                let v = c.as_slice();
                 v.len() == 1
                     && !spent(m, self.a.start.as_os_str().len() + 1)
                     && v[0] == self.a.start
@@ -3588,28 +3657,54 @@ impl Ctx<'_> {
     /// The wrapper words before `eff` are skipped, while `k0` may start the
     /// facts at them (round 13, finding 3: `~/env rm -rf ''~/env` reads
     /// `rm`'s operand's facts, not the wrapper's).
+    ///
+    /// Found by the unit's index of its words, so a command with thousands
+    /// of operands isn't read again for each (M1-67).
     fn word_hooks<'s>(
         &'s self,
         i: usize,
         word: &'s str,
         m: &mut ComputeBudget,
-    ) -> impl Iterator<Item = &'s WordHook> + use<'s> {
-        let unit = self.a.units.get(i);
-        let hooks = self.units.get(i).and_then(|f| f.hooks);
-        if let Some(x) = unit {
-            let _ = spent(m, strings_bytes(&x.seg.argv));
-        }
-        hooks.into_iter().flat_map(move |v| {
-            unit.into_iter().flat_map(move |x| {
-                let n = x.seg.argv.len();
-                let start = v.k0.max(n.saturating_sub(x.eff.len())).min(n);
-                x.seg.argv[start..]
-                    .iter()
-                    .zip(v.tail_from(start))
-                    .filter(move |(w, _)| w.as_str() == word)
-                    .map(|(_, h)| h)
+    ) -> impl Iterator<Item = &'s WordHook> + use<'s, 'a> {
+        let found = self.units.get(i).and_then(|f| f.hooks).and_then(|v| {
+            let x = self.a.units.get(i)?;
+            let at = self.positions(i, m)?;
+            let n = x.seg.argv.len();
+            let start = v.k0.max(n.saturating_sub(x.eff.len())).min(n);
+            let many = at.get(word).map_or(0, Vec::len);
+            (!spent(m, word.len() + 1 + many)).then_some((v, at, start, many))
+        });
+        found.into_iter().flat_map(move |(v, at, start, many)| {
+            (0..many).filter_map(move |n| {
+                let k = *at.get(word)?.get(n)?;
+                (k >= start).then(|| v.get(k)).flatten()
             })
         })
+    }
+
+    /// Unit `i`'s words by text, made once and charged first (§8). `None`
+    /// when the budget is spent.
+    fn positions(&self, i: usize, m: &mut ComputeBudget) -> Option<Rc<Positions<'a>>> {
+        if let Some(at) = self.positions.borrow().get(&i) {
+            return Some(Rc::clone(at));
+        }
+        let a: &'a Analysis = self.a;
+        let argv = &a.units.get(i)?.seg.argv;
+        // a slot of the table (at most half empty) and a list per word, and
+        // the units' own table
+        let slot =
+            2 * (std::mem::size_of::<(&str, Vec<usize>)>() + 1) + 4 * std::mem::size_of::<usize>();
+        if spent(m, strings_bytes(argv) + argv.len() + 1) || spent_alloc(m, (argv.len() + 1) * slot)
+        {
+            return None;
+        }
+        let mut at: Positions<'a> = HashMap::with_capacity(argv.len());
+        for (k, w) in argv.iter().enumerate() {
+            at.entry(w.as_str()).or_default().push(k);
+        }
+        let at = Rc::new(at);
+        self.positions.borrow_mut().insert(i, Rc::clone(&at));
+        Some(at)
     }
 
     /// The exact model's facts for word `j` of unit `i`'s effective argv
@@ -3755,8 +3850,8 @@ impl Ctx<'_> {
         let rel = format!("./{word}");
         match self.a.unit_cwd.get(i) {
             Some(c) => c
-                .candidates()
-                .into_iter()
+                .as_slice()
+                .iter()
                 .map(|c| lexical_resolve(&rel, c, self.home(), m))
                 .collect(),
             None => vec![lexical_resolve(&rel, &self.a.start, self.home(), m)],
@@ -3881,8 +3976,7 @@ impl Ctx<'_> {
         // a call not read in full, a word of the unit with this text
         // never hides P2's paths for a text with a `~` (`of=~/devlink` next
         // to `~''/devlink`). A text with none has one reading wherever it
-        // is, so the lookup there could add nothing and is skipped (its
-        // scan is the one charged above).
+        // is, so the lookup there could add nothing and is skipped.
         // Round 23 sweep: a unit with no facts of its own (one P1 didn't
         // parse, `eval "shred devlink"`) has no hook for the word, so its
         // text never hides P2's paths either.
@@ -3890,11 +3984,7 @@ impl Ctx<'_> {
             || (!t.by_word
                 && !(self.literal() && word.contains('~'))
                 && self.units.get(i).is_some_and(|f| f.hooks.is_some())
-                && self
-                    .a
-                    .units
-                    .get(i)
-                    .is_some_and(|x| x.seg.argv.iter().any(|w| w == word)));
+                && self.positions(i, m).is_some_and(|at| at.contains_key(word)));
         // the lookup's hashing, charged first (round 11, finding 5)
         if !in_unit && spent(m, word.len() + 1) {
             return out;
@@ -3942,7 +4032,7 @@ impl Ctx<'_> {
                 };
                 // (and on a call not read in full, `dev`'s own cwds as
                 // P2 resolves them, `real_cwds`)
-                let real = self.real.get(i).into_iter().flatten();
+                let real = self.real.get(i).into_iter().flat_map(|r| r.iter());
                 for c in self
                     .unit_paths(i, !call_wide)
                     .flat_map(|u| u.cwds.iter())
@@ -4799,7 +4889,7 @@ impl Ctx<'_> {
         if !relative && !literal_tilde && !own_literal {
             return hits.ids;
         }
-        for r in real {
+        for r in real.iter() {
             // (word, pattern) pairs: the home reading, then the `./~…` one
             let mut names: Vec<(PathBuf, Option<PathBuf>)> = vec![];
             for lit in [false, true] {
@@ -5885,6 +5975,7 @@ pub(super) fn hard_deny(
         linked: std::cell::RefCell::new([HashMap::new(), HashMap::new()]),
         no_links: Rc::from(Vec::new()),
         moves: std::cell::OnceCell::new(),
+        positions: std::cell::RefCell::default(),
     };
     let hits = ctx.check(m);
     HARD_DENY_DEFAULTS

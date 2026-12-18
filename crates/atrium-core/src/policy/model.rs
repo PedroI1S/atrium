@@ -1488,7 +1488,7 @@ pub(crate) struct ComputeBudget {
     deny_reserve: Option<(u64, usize)>,
     /// The part of the call's budget kept for its hard denies past
     /// exhaustion (§1 step 2 before step 5, §8; M1-67,
-    /// `limits::HARD_DENY_RESERVE_UNITS`): zero once taken.
+    /// `limits::HARD_DENY_RESERVE`): zero once taken.
     hard_deny_reserve: (u64, usize),
 }
 
@@ -1545,10 +1545,7 @@ impl ComputeBudget {
             super::limits::COMPUTE_BUDGET_UNITS,
             super::limits::COMPUTE_BUDGET_ALLOC_BYTES,
         );
-        budget.hard_deny_reserve = (
-            super::limits::HARD_DENY_RESERVE_UNITS,
-            super::limits::HARD_DENY_RESERVE_ALLOC_BYTES,
-        );
+        budget.hard_deny_reserve = super::limits::hard_deny_reserve();
         budget
     }
 

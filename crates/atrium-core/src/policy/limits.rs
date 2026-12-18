@@ -144,17 +144,44 @@ pub(crate) const COMPUTE_BUDGET_ALLOC_BYTES: usize = MAX_BYTES * 64;
 /// cost that hides its `sudo`. It is added to those two, not taken from them:
 /// a call that fits them today still does.
 ///
+/// One share, in compute and in allocated bytes, for each step of
+/// `dev::check_on_reserve`; a step also has what those before it left, and
+/// never a later one's.
+///
 /// Sized for the worst lines measured, each as long as a line can be and
 /// inside six nested `bash -c` (`MAX_DEPTH`), with one character wider than a
-/// byte: 4 KB words, and 490 small commands. Per byte of `MAX_BYTES`, the
-/// second takes 708 units and 276 bytes for its commands and raw text, and
-/// 1,230 and 708 with its words read as paths. The whole call takes about
-/// 105 ms in a release build; only a call that spent its budget ever uses
-/// this.
-pub(crate) const HARD_DENY_RESERVE_UNITS: u64 = (MAX_BYTES as u64) * 1344;
+/// byte, or changing to 64 folders with 2 KB names. Per byte of
+/// `MAX_BYTES`, the most each step took is given beside it.
+pub(crate) const HARD_DENY_RESERVE: [(u64, usize); 6] = [
+    // 1. the commands P1 lexed: 142 and 16
+    reserve_share(192, 32),
+    // 2. the commands of each text: 495 and 253
+    reserve_share(640, 352),
+    // 3. those commands where the line's `cd`s leave them: 230 and 99
+    reserve_share(256, 160),
+    // 4. the raw text: 73 and 6
+    reserve_share(96, 16),
+    // 5. the words as paths: 284 and 59
+    reserve_share(352, 80),
+    // 6. those words where the line's `cd`s leave them: 632 and 431, most
+    //    of it from what the others leave
+    reserve_share(512, 384),
+];
 
-/// The allocation part of [`HARD_DENY_RESERVE_UNITS`].
-pub(crate) const HARD_DENY_RESERVE_ALLOC_BYTES: usize = MAX_BYTES * 768;
+const fn reserve_share(units: u64, alloc: usize) -> (u64, usize) {
+    (MAX_BYTES as u64 * units, MAX_BYTES * alloc)
+}
+
+/// All of [`HARD_DENY_RESERVE`].
+pub(crate) const fn hard_deny_reserve() -> (u64, usize) {
+    let (mut units, mut alloc, mut k) = (0, 0, 0);
+    while k < HARD_DENY_RESERVE.len() {
+        units += HARD_DENY_RESERVE[k].0;
+        alloc += HARD_DENY_RESERVE[k].1;
+        k += 1;
+    }
+    (units, alloc)
+}
 
 #[cfg(test)]
 mod tests {

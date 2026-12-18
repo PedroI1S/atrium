@@ -357,6 +357,89 @@ fn the_raw_text_is_read_whatever_the_words_cost() {
     w.finish();
 }
 
+/// `n` `cd`s, each to another folder with a name of some 1,900 bytes.
+fn long_cds(n: usize) -> String {
+    let long = "/a".repeat(950);
+    (0..n).map(|k| format!("cd /a{k:02}{long}; ")).collect()
+}
+
+/// A line that changes to many long folders spends the reserve's steps that
+/// follow them, and no other (review round 2, finding 1): each command, the
+/// raw text and the words keep their own share.
+#[test]
+fn many_long_folders_keep_the_hard_deny() {
+    let mut w = World::new();
+    let delete = "recursive-delete-outside-cwd";
+    let sudo = "privilege-escalation";
+    let key = "credential-read";
+    let cds = long_cds(64);
+    for (join, name) in [("&& ", "and"), ("; ", "semicolon")] {
+        let many = format!("a{join}").repeat(440);
+        for (tail, id) in [
+            ("rm -rf ../other", delete),
+            ("sudo id", sudo),
+            ("true; cat ~/.ssh/id_rsa", key),
+            // (not in the raw text)
+            ("true; cat ~/.ss''h/id_rsa", key),
+        ] {
+            w.blocked(
+                &format!("64 folders, {name}, {tail:?}"),
+                &format!("for x in 1; do {cds}{many}{tail}; done"),
+                id,
+            );
+        }
+    }
+    // the key is named by where an earlier `cd` left the shell
+    w.blocked(
+        "a relative key after 63 folders",
+        &format!(
+            "for x in 1; do cd ~/.ssh; {}{}cat id_rsa; done",
+            long_cds(63),
+            "a; ".repeat(300)
+        ),
+        key,
+    );
+    // folders inside folders: no share covers following them
+    let chain = format!("{}{}", long_cds(31), "cd a&& ".repeat(440));
+    for (tail, id) in [
+        ("rm -rf /", delete),
+        ("sudo id", sudo),
+        ("cat ~/.ssh/id_rsa", key),
+        ("cat ~/.ss''h/id_rsa", key),
+    ] {
+        w.blocked(
+            &format!("a chain of folders, {tail:?}"),
+            &format!("{chain}{tail}"),
+            id,
+        );
+    }
+    w.finish();
+}
+
+/// A command with thousands of operands reads each of them once, not all of
+/// them again for each.
+#[test]
+fn thousands_of_operands_keep_a_later_hard_deny() {
+    let mut w = World::new();
+    let words = vec![path_cluster(); 12].join(" ");
+    let operands: String = (0..3000).map(|k| format!(" b{k}")).collect();
+    for command in ["rm", "rm -rf", "shred", "tee", "mv", "sed -i", "cat"] {
+        for (tail, id) in [
+            ("sudo id", "privilege-escalation"),
+            ("rm -rf ../other", "recursive-delete-outside-cwd"),
+            ("cat ~/.ss''h/id_rsa", "credential-read"),
+        ] {
+            for line in [
+                format!("echo {words}; {command}{operands}; {tail}"),
+                format!("for x in 1; do echo {words}; {command}{operands}; {tail}; done"),
+            ] {
+                w.blocked(&format!("{command}, {tail:?}"), &line, id);
+            }
+        }
+    }
+    w.finish();
+}
+
 /// The reserve adds no hit that the line doesn't hold: an exhausted line
 /// with nothing to block still asks, also when its text names a blocked
 /// command that nothing runs.
