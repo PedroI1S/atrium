@@ -863,14 +863,13 @@ mod tests {
     fn the_persister_writes_a_burst_once_and_the_last_value_on_shutdown() {
         let writes = Arc::new(Mutex::new(Vec::<u32>::new()));
         let sink = writes.clone();
-        // A debounce no loop can outlast, so the whole burst is one burst
-        // however the thread is scheduled; only `shutdown` writes.
-        let persister = Arc::new(Persister::spawn(
-            Duration::from_secs(60),
-            move |value: &u32| {
-                sink.lock().unwrap().push(*value);
-            },
-        ));
+        // No threshold at all: std's `recv_timeout` has no deadline when
+        // `Instant::now() + Duration::MAX` overflows, so the quiet period
+        // never ends, however long the producer is paused, and only
+        // `shutdown` writes.
+        let persister = Arc::new(Persister::spawn(Duration::MAX, move |value: &u32| {
+            sink.lock().unwrap().push(*value);
+        }));
         for value in 0..100 {
             persister.save(value);
         }
@@ -880,18 +879,17 @@ mod tests {
     }
 
     /// `shutdown` on a helper thread, so that a persister that hangs fails
-    /// the test (after 30 s) instead of hanging it.
+    /// the test (after 30 s) instead of hanging it. When it returns, the
+    /// helper thread is gone.
     fn shutdown_within_limit<T: Send + 'static>(persister: &Arc<Persister<T>>) {
-        let (done, finished) = mpsc::channel::<()>();
         let persister = persister.clone();
-        std::thread::spawn(move || {
-            persister.shutdown();
-            let _ = done.send(());
-        });
-        assert!(
-            finished.recv_timeout(Duration::from_secs(30)).is_ok(),
-            "shutdown did not return within 30 s"
-        );
+        let helper = std::thread::spawn(move || persister.shutdown());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !helper.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(helper.is_finished(), "shutdown did not return within 30 s");
+        helper.join().expect("the shutdown thread panicked");
     }
 
     #[test]

@@ -26,3 +26,18 @@
 
 ## Gotchas
 - The mutant checks take 30 s each, because of the generous limits.
+
+## Round 3 (review round 2: request changes, 2 findings, both fixed; F2 of round 2 was already closed)
+Built in `target/after-outage` (inside the worktree, git-ignored).
+- Burst test (Medium): the debounce is now `Duration::MAX`. The quiet period has no deadline, because `Instant::now() + Duration::MAX` overflows and std's `recv_timeout` then waits without one (checked by running it: the test passes and does not panic; I had no std source on this machine). Only `shutdown` writes, so there is no time threshold. The test comment says why.
+- `shutdown_within_limit` (Low): keeps the thread's `JoinHandle`, polls `is_finished()` for up to 30 s, asserts it finished, then `join()`s it so a panic in it fails the test. The channel is gone. When the helper returns, its thread is gone.
+- Mutants (scratch, persister and test restored after each):
+  - (a) `Duration::MAX` with a 2 s pause after `save(0)`: passes (2.00 s). The same pause with a 1 s debounce gives `[0, 99]`, so the pause does test it.
+  - (b) A 500 ms sleep at the end of the helper's thread: thread count over three calls stays `[2, 2, 2, 2]` (the helper waited for the thread: 1.50 s for three calls).
+  - (c) `shutdown` that hangs: the burst test fails with "shutdown did not return within 30 s" (30.00 s). A persister that writes every value fails it (`right: [99]`). One that keeps only the first value fails it (`left: [0]`).
+- Fmt check and clippy `-D warnings` clean. `atrium-app` tests: 75 lib + 2 integration passed, 0 failed.
+- Burst, quiet-period and crash tests, 20 runs each alone: 20/20, 20/20, 20/20. `shell::` tests with 6 copies at once: 17/17 in each.
+
+## Gotchas
+- A mutant that hangs makes its test take 30 s.
+- The thread-count and pause checks used scratch tests that are not committed.
