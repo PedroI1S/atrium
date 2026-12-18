@@ -379,6 +379,10 @@ async fn s10_close_kills_jobs_and_pipeline() {
     let mut terminal = Terminal::open(interactive_bash_spec());
     let sid = terminal.sid();
     let (stopped, ignoring) = terminal.start_background_jobs().await;
+    // Interactive bash resends SIGHUP to its jobs (and SIGCONT to stopped
+    // ones) when it gets SIGHUP, which would kill them without `Pty::close`
+    // reaching them. `disown -h -a` turns that off, so only `close` can.
+    terminal.run_interactive("disown -h -a").await;
     // The foreground job, itself a pipeline.
     terminal.type_line("sleep 600 | sleep 600").await;
 
