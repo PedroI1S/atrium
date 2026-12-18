@@ -286,7 +286,7 @@ fn long_words_elsewhere_keep_the_hard_deny() {
 
 /// The worst line the reserve is sized for: as much as a line can hold, in
 /// up to six nested scripts (the most Atrium reads), each level reading all of
-/// it again.
+/// it again. A character wider than a byte (`é`) costs each level more.
 #[test]
 fn a_full_line_in_nested_scripts_keeps_the_hard_deny() {
     let mut w = World::new();
@@ -296,15 +296,64 @@ fn a_full_line_in_nested_scripts_keeps_the_hard_deny() {
             ("sudo id", "privilege-escalation"),
             ("rm -rf /", "recursive-delete-outside-cwd"),
             ("rm -rf ../other", "recursive-delete-outside-cwd"),
+            ("cd ~/.ssh; cat id_rsa", "credential-read"),
         ] {
-            let mut line = format!("echo {words}; {tail}");
-            for _ in 0..depth {
-                let inner = line.replace('\\', "\\\\").replace('"', "\\\"");
-                line = format!("bash -c \"{inner}\"");
+            for first in ["a", "é"] {
+                let mut line = format!("echo {first} {words}; {tail}");
+                for _ in 0..depth {
+                    let inner = line.replace('\\', "\\\\").replace('"', "\\\"");
+                    line = format!("bash -c \"{inner}\"");
+                }
+                w.blocked(&format!("depth {depth}, {first}, {tail:?}"), &line, id);
             }
-            w.blocked(&format!("depth {depth}, {tail:?}"), &line, id);
         }
     }
+    w.finish();
+}
+
+/// A raw text is read on the reserve whatever `dev` makes of the line, and
+/// before its words (review round 1, finding 5): more units than `dev` reads,
+/// more words than it takes on, and words whose paths alone would spend the
+/// reserve.
+#[test]
+fn the_raw_text_is_read_whatever_the_words_cost() {
+    let mut w = World::new();
+    let id = "credential-read";
+    let key = "cat ~/.ssh/id_rsa";
+    let p = "/a".repeat(2000);
+    // (P1 runs out on the words first; a line it reads is "too large")
+    w.blocked(
+        "too many units",
+        &format!(
+            "cat {}; eval 'true; {}{key}'",
+            vec![format!("-e{}", "/é".repeat(1300)); 28].join(" "),
+            "true; ".repeat(513)
+        ),
+        id,
+    );
+    w.blocked(
+        "too many words",
+        &format!(
+            "for x in 1; do echo {}; echo {}; {key}; done",
+            cluster(),
+            vec!["{1..100}"; 42].join(" ")
+        ),
+        id,
+    );
+    w.blocked(
+        "costly braces",
+        &format!(
+            "for x in 1; do echo {}; {key}; done",
+            vec![format!("{p}{{a,b}}{{c,d}}{{e,f}}{{g,h}}{{i,j}}"); 30].join(" ")
+        ),
+        id,
+    );
+    let mut line = format!("echo {}; {key}", vec![p.as_str(); 30].join(" "));
+    for _ in 0..6 {
+        let inner = line.replace('\\', "\\\\").replace('"', "\\\"");
+        line = format!("bash -c \"{inner}\"");
+    }
+    w.blocked("nested long paths", &line, id);
     w.finish();
 }
 

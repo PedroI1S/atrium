@@ -144,16 +144,17 @@ pub(crate) const COMPUTE_BUDGET_ALLOC_BYTES: usize = MAX_BYTES * 64;
 /// cost that hides its `sudo`. It is added to those two, not taken from them:
 /// a call that fits them today still does.
 ///
-/// Sized for the worst line measured: 122 KB of 4 KB words inside six nested
-/// `bash -c` (`MAX_DEPTH`). Matching its commands takes 138 units and 13 bytes
-/// per byte of `MAX_BYTES` on P1's units, and 545 and 189 in all with `dev`'s
-/// own reading of the text. What is left goes to the line's paths and raw
-/// text, read last. That call takes about 35 ms in a release build; only a call
-/// that spent its budget ever uses this.
-pub(crate) const HARD_DENY_RESERVE_UNITS: u64 = (MAX_BYTES as u64) * 640;
+/// Sized for the worst lines measured, each as long as a line can be and
+/// inside six nested `bash -c` (`MAX_DEPTH`), with one character wider than a
+/// byte: 4 KB words, and 490 small commands. Per byte of `MAX_BYTES`, the
+/// second takes 708 units and 276 bytes for its commands and raw text, and
+/// 1,230 and 708 with its words read as paths. The whole call takes about
+/// 105 ms in a release build; only a call that spent its budget ever uses
+/// this.
+pub(crate) const HARD_DENY_RESERVE_UNITS: u64 = (MAX_BYTES as u64) * 1344;
 
 /// The allocation part of [`HARD_DENY_RESERVE_UNITS`].
-pub(crate) const HARD_DENY_RESERVE_ALLOC_BYTES: usize = MAX_BYTES * 224;
+pub(crate) const HARD_DENY_RESERVE_ALLOC_BYTES: usize = MAX_BYTES * 768;
 
 #[cfg(test)]
 mod tests {

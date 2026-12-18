@@ -1020,8 +1020,17 @@ fn drop_marks(units: &mut [Unit], m: &mut ComputeBudget) {
     }
 }
 
+/// Raw texts alone, with no units and no words (M1-67).
+pub(super) fn raw_only(raw: Vec<String>, start: &Path) -> Analysis {
+    Analysis {
+        raw,
+        start: start.to_path_buf(),
+        ..Analysis::default()
+    }
+}
+
 /// [`analyze_line`]'s analysis `a` again, with other `words` read as paths:
-/// the line is not lexed again (M1-67).
+/// the line is not lexed again, and its raw text is left out (M1-67).
 pub(super) fn walk_again(
     a: Analysis,
     home: &Path,
@@ -1031,7 +1040,6 @@ pub(super) fn walk_again(
 ) -> Analysis {
     let a = Analysis {
         units: a.units,
-        raw: a.raw,
         start: a.start,
         ..Analysis::default()
     };
@@ -3980,12 +3988,21 @@ impl Ctx<'_> {
             }
         }
         if !found {
-            let cwd = match self.a.unit_cwd.get(i) {
-                Some(c) => c.clone(),
-                None => CwdState::Known(vec![self.a.start.clone()]),
+            // (the cwds read in place, and an absolute word, the same in
+            // each, resolved once: on the hard-deny reserve every target
+            // comes here; M1-67)
+            let cwds = match self.a.unit_cwd.get(i) {
+                Some(c) => c.as_slice(),
+                None => std::slice::from_ref(&self.a.start),
             };
-            for c in cwd.candidates() {
+            for c in cwds {
+                if spent_alloc(m, std::mem::size_of::<PathBuf>()) {
+                    return out;
+                }
                 out.push(lexical_resolve(word, c, self.home(), m));
+                if word.starts_with('/') {
+                    break;
+                }
             }
         }
         out

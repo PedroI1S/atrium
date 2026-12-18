@@ -620,13 +620,10 @@ fn evaluate_command(
                     // aside from that same budget, and the rules run on the
                     // second (integrated review 1, finding 3). Its hard
                     // denies come first, on their own reserve (step 2;
-                    // M1-67), from the directory the call names (read
-                    // lexically: P2 never ran)
-                    let start = match cwd_override {
-                        Some(c) if c.starts_with('/') => c.as_bytes().to_vec(),
-                        Some(c) => [&protected.cwd[..], b"/", c.as_bytes()].concat(),
-                        None => protected.cwd.clone(),
-                    };
+                    // M1-67), from the directory the call names
+                    let mut reserve = budget.take_hard_deny_reserve();
+                    let start =
+                        start_on_reserve(cwd_override, protected, resolver, fs_caps, &mut reserve);
                     dev::check_on_reserve(
                         &[line],
                         &[],
@@ -634,7 +631,7 @@ fn evaluate_command(
                         input.check.kind,
                         protected,
                         &dev::Hooks::default(),
-                        &mut budget.take_hard_deny_reserve(),
+                        &mut reserve,
                         &mut outcome.parts,
                     );
                     return deny_after_parse_exhaustion(
@@ -719,12 +716,19 @@ fn evaluate_command(
 
     // Resolve optional per-call `cwd` override relative to `protected.cwd`.
     let mut effective_start_cwd: Vec<u8> = protected.cwd.clone();
+    // whether that is settled; if the budget runs out first, the reserve
+    // settles it (M1-67)
+    let mut start_settled = cwd_override.is_none();
     if let Some(sub_cwd) = cwd_override
         && !budget.is_exhausted()
     {
         match resolve_command_cwd_override(sub_cwd, protected, resolver, fs_caps, budget) {
-            Ok(Ok(canon)) => effective_start_cwd = canon,
+            Ok(Ok(canon)) => {
+                effective_start_cwd = canon;
+                start_settled = true;
+            }
             Ok(Err(unread)) => {
+                start_settled = true;
                 record_part_preserving(
                     &mut outcome.parts,
                     PartResult {
@@ -925,6 +929,13 @@ fn evaluate_command(
             (&unit_cwds, &unit_last_known_cwds),
             budget,
         );
+        // M1-67: facts that stop halfway (P2's, or these) can lend one
+        // unit's path to another unit's word of the same text (`by_word`,
+        // when the unit's own facts are missing), so the pass on the
+        // reserve takes none of them
+        if budget.is_exhausted() {
+            hooks = dev::Hooks::default();
+        }
         hooks.expand = Some(&expander);
         // D-212, D-213 (M1-52 round 22): `dev` adds no literal reading of a
         // `~` of its own only on a call read in full: P1 read the line in
@@ -956,16 +967,22 @@ fn evaluate_command(
         }
         // M1-67 (§1 step 2 before step 5): the budget was spent before or
         // inside that pass, so the commands it didn't reach are matched on
-        // the reserve
+        // the reserve. The line itself, not P1's copy of it, which is
+        // missing when the budget ran out inside P1.
         if budget.is_exhausted() {
+            let mut reserve = budget.take_hard_deny_reserve();
+            if !start_settled {
+                effective_start_cwd =
+                    start_on_reserve(cwd_override, protected, resolver, fs_caps, &mut reserve);
+            }
             dev::check_on_reserve(
-                &parsed.best_effort.raw_texts,
+                &[line],
                 &parsed.best_effort.units,
                 &effective_start_cwd,
                 input.check.kind,
                 protected,
                 &hooks,
-                &mut budget.take_hard_deny_reserve(),
+                &mut reserve,
                 &mut outcome.parts,
             );
         }
@@ -2941,6 +2958,30 @@ fn resolve_command_cwd_override(
     }
 }
 
+/// M1-67: the directory a command starts in, for a call that spent its budget
+/// before that was settled: resolved on the hard-deny reserve `m` as
+/// [`resolve_command_cwd_override`] does, with caps of its own. A `cwd` that
+/// can't be resolved, or is longer than any command line Atrium reads, leaves
+/// the thread's, as it does on a call within its budget.
+fn start_on_reserve(
+    cwd_override: Option<&str>,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    fs_caps: &mut FsCaps,
+    m: &mut ComputeBudget,
+) -> Vec<u8> {
+    let Some(c) = cwd_override.filter(|c| c.len() <= limits::MAX_BYTES) else {
+        return protected.cwd.clone();
+    };
+    let mut caps = FsCaps::with_default_limits();
+    let start = resolve_command_cwd_override(c, protected, resolver, &mut caps, m);
+    fs_caps.add_padding_of(&caps);
+    match start {
+        Ok(Ok(canon)) => canon,
+        _ => protected.cwd.clone(),
+    }
+}
+
 fn modeled_nested_shell_effects(unit: &CommandUnit, shell_name: &'static str) -> ToolEffects {
     let argc = unit.argv.len();
     let mut roles = Vec::with_capacity(argc);
@@ -4695,19 +4736,6 @@ fn evaluate_unknown(
                 ) {
                     record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
                 }
-                // M1-67, as for a command line
-                if budget.is_exhausted() {
-                    dev::check_on_reserve(
-                        &best_effort.raw_texts,
-                        &best_effort.units,
-                        &protected.cwd,
-                        input.check.kind,
-                        protected,
-                        &dev::Hooks::default(),
-                        &mut budget.take_hard_deny_reserve(),
-                        &mut outcome.parts,
-                    );
-                }
             }
             Err(PartOutcome::TooLarge(cap)) => {
                 outcome.parts.push(PartResult {
@@ -4727,6 +4755,20 @@ fn evaluate_unknown(
                 );
             }
         }
+    }
+    // M1-67, as for a command line, wherever the budget ran out: before this
+    // call, in P1's lexer or in the pass
+    if budget.is_exhausted() && !strings.is_empty() {
+        dev::check_on_reserve(
+            &strings,
+            &best_effort.units,
+            &protected.cwd,
+            input.check.kind,
+            protected,
+            &dev::Hooks::default(),
+            &mut budget.take_hard_deny_reserve(),
+            &mut outcome.parts,
+        );
     }
 
     // Also resolve single-token strings and best-effort operands via `resolver`

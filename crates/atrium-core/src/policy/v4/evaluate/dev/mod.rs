@@ -475,10 +475,10 @@ pub(super) fn check_command_noting_cd(
 /// What costs least runs first: the commands of P1's tolerant units, which
 /// are lexed already (a nested script's too), without reading a word as a
 /// path; then each text's, lexed again by `dev` with its directories; then
-/// each text's words read as paths, but not the values inside a short-option
-/// cluster, and its raw text. Only hits are recorded, and only those found
-/// before the reserve ran out (`deny::Hits`): the call is Exhausted already,
-/// so whatever is left unread asks.
+/// each raw text, whatever `dev` made of it; then each text's words read as
+/// paths, but not the values inside a short-option cluster. Only hits are
+/// recorded, and only those found before the reserve ran out (`deny::Hits`):
+/// the call is Exhausted already, so whatever is left unread asks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_on_reserve<S: AsRef<str>>(
     lines: &[S],
@@ -517,31 +517,46 @@ fn reserve_hits<S: AsRef<str>>(
         hooks,
     };
     let literal = !hooks.read_in_full;
-    let mut conv = Vec::with_capacity(units.len().min(shell::MAX_UNITS + 1));
+    let mut conv = vec![];
     for u in units.iter().take(shell::MAX_UNITS + 1) {
         let Some(c) = convert(u, literal, m) else {
             return finish(m);
         };
+        if grow(&mut conv, m) {
+            return finish(m);
+        }
         conv.push(c);
     }
     let a = deny::analyze_units(conv, &start, &home, Words::Skip, m);
     if !a.overflow {
         record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
     }
-    let mut read: Vec<(deny::Analysis, Vec<String>)> = vec![];
+    let mut read: Vec<deny::Analysis> = vec![];
+    let mut raw: Vec<String> = vec![];
     for line in lines {
         let mut a = deny::analyze_line(line.as_ref(), &start, &home, &s, literal, Words::Skip, m);
+        // the raw texts are read after every text's commands
+        for t in std::mem::take(&mut a.raw) {
+            if grow(&mut raw, m) {
+                return finish(m);
+            }
+            raw.push(t);
+        }
         if a.overflow {
             continue;
         }
-        // the raw text is read last
-        let raw = std::mem::take(&mut a.raw);
         record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
-        finish(m)?;
-        read.push((a, raw));
+        if grow(&mut read, m) {
+            return finish(m);
+        }
+        read.push(a);
     }
-    for (mut a, raw) in read {
-        a.raw = raw;
+    record(
+        deny::hard_deny(&facts, &deny::raw_only(raw, &start), &s, m),
+        out,
+        m,
+    )?;
+    for a in read {
         let a = deny::walk_again(a, &home, literal, Words::NoClusters, m);
         if !a.overflow {
             record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
