@@ -2,7 +2,7 @@
 
 ## Status
 
-Requirements 1–5 are implemented, and the eleven findings of review round 1 and the CI finding are closed. Every Linux suite passes. Not run: anything on a real Mac, and anything against the live daemon (below). No contract change, no new dependency, `Cargo.lock` unchanged.
+Requirements 1–5 are implemented, and the eleven findings of review round 1, the CI finding and the two findings of round 2 are closed. Every Linux suite passes. Not run: anything on a real Mac, and anything against the live daemon (below). No contract change, no new dependency, `Cargo.lock` unchanged.
 
 GPT-6.3 Astra did round 1 and began this rework; Claude Opus 5.5 finished it. **The checkpoint `e388dde9` had a mutant left in it:** `if false` in place of the client's refusal of a check that gives no pid on Linux (`connection.rs`, S16). It is restored in `2b30cc22`, and a test fails without it.
 
@@ -23,7 +23,16 @@ GPT-6.3 Astra did round 1 and began this rework; Claude Opus 5.5 finished it. **
 | 11 | This file | |
 | CI | A frame the client must refuse may end in `BrokenPipe` or `ConnectionReset`; ordinary sends stay strict. Reproduced on Linux with a write larger than any socket buffer, which needs no `rustix` in the tests | `stream_frames_reach_the_subscriber_of_their_stream` |
 
-## Replacing an older daemon (finding 2)
+## Findings of round 2
+
+| # | What changed | Test that closes it |
+|---|---|---|
+| 1 | A replacement connects again only from the refusal it answers. `Client::reconnect_from` names that refusal by a version that every change of the connection replaces, and the connection task itself skips a request whose version has passed. So there is no gap between the check and the request. `upgrade.rs` also looks after `stop()` and on each pass of the wait, and a superseded call returns `Ok` | The request is answered, ends with the daemon, or fails with the daemon alive: `s16_a_newer_connection_stays_when_the_old_daemon_answers`, `…_leaves`, `…_declines`. The later wait: `a_wait_that_saw_the_exit_leaves_a_newer_connection_alone`, `s16_a_newer_connection_stays_when_the_wait_ends`. Each part alone: `a_call_whose_refusal_has_passed_neither_waits_nor_connects`, `a_reconnect_meant_for_an_earlier_refusal_is_ignored` (client) |
+| 2 | `daemon_override_fixture` and `atrium_daemon_is_refused_up_front_when_the_check_is_active` are built only with `debug_assertions`, like the code that reads `ATRIUM_DAEMON` | The release run below |
+
+If a window reconnects while a replacement is at work and the older daemon refuses that connection too, the app stays at that newer refusal after the daemon exits. One more click on "Restart it" or "Try again" connects. That is the price of never acting on a connection the user didn't ask to replace.
+
+## Replacing an older daemon (finding 2 of round 1)
 
 The lock is read before the process is asked, so that a daemon that exits in between and is followed by another doesn't look like an impostor. "Gone" is `ESRCH` from the pinned pidfd on Linux. On macOS, where there is no pin, it is that no process has the pid; a process that has it proves nothing. "Reconnect" sends nothing to anybody, returns `Ok`, and the next daemon passes the whole S16 check from the beginning.
 
@@ -36,7 +45,7 @@ The lock is read before the process is asked, so that a daemon that exits in bet
 | no pin with an active check | any | refuse | refuse | refuse | n/a | n/a |
 
 - **Tests:** `what_replacing_does_in_every_state` runs the whole table for both systems on the pure function. With real processes: `s16_replacing_a_daemon_that_has_exited_connects_again` (gone; free, its own, another's), `s16_whoever_answers_after_a_dead_daemon_is_checked_from_the_beginning`, `s16_a_free_lock_signals_nobody_and_accepts_nobody`, `s16_a_live_daemon_without_its_lock_is_never_stopped` (another start time, another pid, garbage, missing; protocols 2 and 4), `s16_replace_through_upgrade_path`, `s16_protocol_2_daemon_replacement`, `s16_protocol_2_never_signals_a_stable_daemon`. Exit during the request: `s16_a_daemon_that_exits_while_being_asked_is_gone`.
-- **The wait** polls the lock file that was read and the pin. The call answers after 45 s and the wait goes on: `Ok` if the daemon was asked to finish running turns, otherwise an error that says it is still running. A new replacement, any change of the connection (a reconnect, the client closing) or dropping the bridge ends it: `s16_a_long_turn_outlasts_the_call_and_the_app_still_connects`, `s16_the_wait_for_an_old_daemon_is_cancelled`, `s16_a_newer_replacement_ends_the_call_before_it`, `a_turn_that_has_passed_neither_waits_nor_connects`.
+- **The wait** polls the lock file that was read and the pin. The call answers after 45 s and the wait goes on: `Ok` if the daemon was asked to finish running turns, otherwise an error that says it is still running. A new replacement, any change of the connection (a reconnect, the client closing) or dropping the bridge ends it, also when the change comes before the wait begins or together with the daemon's exit: the tests of round 2's finding 1, `s16_a_long_turn_outlasts_the_call_and_the_app_still_connects`, `s16_the_wait_for_an_old_daemon_is_cancelled`, `s16_a_newer_replacement_ends_the_call_before_it`, `a_turn_that_has_passed_neither_waits_nor_connects`.
 - **A limit of "free lock, alive":** if that daemon still accepts connections, the app refuses it (nobody holds the lock) and shows "couldn't verify", with "Try again". That is S16 failing closed.
 
 ## What the next reader needs to know
@@ -59,19 +68,22 @@ Rust 1.99.1, `--offline --locked`. Counts are libtest's and include the fixture 
 
 | Suite | Passed | Failed | Ignored or todo |
 |---|---:|---:|---:|
-| atrium-app (79 unit, 2 shapes, 29 bridge) | 110 | 0 | 0 |
-| atrium-client (31 unit, 16 client, 12 socket) | 59 | 0 | 0 |
+| atrium-app (81 unit, 2 shapes, 33 bridge) | 116 | 0 | 0 |
+| atrium-client (31 unit, 17 client, 12 socket) | 60 | 0 | 0 |
 | atrium-host (33 unit, 58 in six suites) | 91 | 0 | 8 (M2S1-04's) |
-| **Rust total** | **260** | **0** | **8** |
-| `pnpm test` | 402 | 0 | 42 |
+| **Rust total** | **267** | **0** | **8** |
+| `pnpm test` (at `f3231604`; the frontend hasn't changed since) | 402 | 0 | 42 |
 
-- `cargo fmt --all -- --check`, clippy with `-D warnings` on all targets of the three crates, and `pnpm typecheck` pass. No M2S1-09 stub is ignored on Linux.
-- Focused suites (the three crates' unit tests, bridge, client, socket, daemon peer): five rounds of six copies at once, 30 of 30 for each.
-- **Mutants**, in scratch copies. Killed: H1, H2, H9, A1, A3, A5, A10, A12, A13, A17, A18, A10+A17, T1 to T7, and 32 new ones for findings 1, 2, 3, 6, 7, 9 and 10 and the greeting's pid.
+- `cargo fmt --all -- --check`, clippy with `-D warnings` on all targets of the three crates, and `pnpm typecheck` (at `f3231604`) pass. No M2S1-09 stub is ignored on Linux.
+- **Release build:** clippy with `--release --tests` is clean, and `m2s1_bridge` passes with `--release`: 31, the two `ATRIUM_DAEMON` tests aren't built. The three crates passed in release too, before the last change to `upgrade.rs` and the scripted daemon.
+- Focused suites (the three crates' unit tests, bridge, client, socket, daemon peer): five rounds of six copies at once, while two other builds ran, 30 of 30 for each. An earlier set had one failure in 30 of `s16_a_daemon_that_exits_while_being_asked_is_gone`. The scripted daemon gave its lock up with the socket still listening; the real one removes the socket first (`InstanceLock::drop`), and the script now does too. A slower exit made the old script fail every time it was tried and the new one pass.
+- **Mutants of round 1**, in scratch copies. Killed: H1, H2, H9, A1, A3, A5, A10, A12, A13, A17, A18, A10+A17, T1 to T7, and 32 new ones for findings 1, 2, 3, 6, 7, 9 and 10 and the greeting's pid. Not run again in round 2.
+- **Mutants of round 2.** With the old request, the old loop and no look after `stop()` put back, five of finding 1's tests fail: the three for the request, `a_wait_that_saw_the_exit_…` for the later wait, and `a_call_whose_refusal_has_passed_…`. `s16_a_newer_connection_stays_when_the_wait_ends` passes with the old code too, because a change during a pause already ended that wait; it guards the ordinary case. Each part removed alone is killed (11 mutants).
+- **Survives:** the look at the connection when the call's 45 s run out. Without it, a call could say "still running" if a newer connection began in the last moments before the limit. It can't connect or start anything.
 - **Survives: H10**, the last look at the executable. It needs an `exec` between two reads inside the check. The pin and the inode comparison before it cover an exit and a replaced file; an `exec` by the same user is within S16's stated limit. H9 (another user) is killed by giving the check another uid; no second user was used.
 
 ## Pending verification
 
-- **On a Mac, before M2S1-18:** `env CARGO_TARGET_DIR=target cargo test -p atrium-host -p atrium-client -p atrium-app --no-fail-fast`. The interim rows are `s16_interim_macos_check_is_unsupported`, `s16_interim_macos_connects_without_a_check`, `s16_interim_macos_replaces_protocol_3_without_a_check`, `s16_interim_macos_sends_nothing_to_protocol_2` (it now also covers the app connecting after the user quits the daemon), `only_unsupported_on_interim_macos_skips_verification` and `s16_bridge_reports_whether_the_check_is_active`. New and not specific to Linux: the dead daemon, the long turn, the cancelled wait, the newer replacement, the exit while being asked, and `atrium_daemon_is_refused_up_front_when_the_check_is_active`, which there checks that the override still starts.
-- With the `cfg`s swapped in a scratch copy, `atrium-app`'s macOS arm compiled on Linux, clippy was clean, and its tests passed (76 unit; 20 bridge, 3 ignored for M2S1-18). That isn't a Mac build.
+- **On a Mac, before M2S1-18:** `env CARGO_TARGET_DIR=target cargo test -p atrium-host -p atrium-client -p atrium-app --no-fail-fast`. The interim rows are `s16_interim_macos_check_is_unsupported`, `s16_interim_macos_connects_without_a_check`, `s16_interim_macos_replaces_protocol_3_without_a_check`, `s16_interim_macos_sends_nothing_to_protocol_2` (it now also covers the app connecting after the user quits the daemon), `only_unsupported_on_interim_macos_skips_verification` and `s16_bridge_reports_whether_the_check_is_active`. New and not specific to Linux: the dead daemon, the long turn, the cancelled wait, the newer replacement, the exit while being asked, the newer connection that stays, and `atrium_daemon_is_refused_up_front_when_the_check_is_active`, which there checks that the override still starts.
+- With the `cfg`s swapped in a scratch copy, `atrium-app`'s macOS arm compiled on Linux, clippy was clean, and its tests passed (78 unit; 24 bridge, 3 ignored for M2S1-18). That isn't a Mac build.
 - **After M2S1-07b, against the live daemon:** workspace subscription and reconnect, terminal and check streams across windows, resync, input overflow and close, replay under a control flood, and replacement from a verified App connection only. No live webview was used here.
