@@ -731,8 +731,9 @@ async fn probe(inner: &Arc<Inner>, preset: Preset) -> Result<Value, Failure> {
 }
 
 async fn create_rule(inner: &Arc<Inner>, draft: RuleDraft) -> Result<Value, Failure> {
-    if let RuleScope::Workspace { workspace_id } = &draft.scope {
-        let workspaces = inner.store.workspaces().workspaces().await;
+    let _edit = if let RuleScope::Workspace { workspace_id } = &draft.scope {
+        let edit = inner.ws.edit(inner).await?;
+        let workspaces = inner.ws.store.workspaces().await;
         if !workspaces
             .map_err(store_failure)?
             .iter()
@@ -743,7 +744,10 @@ async fn create_rule(inner: &Arc<Inner>, draft: RuleDraft) -> Result<Value, Fail
                 "the rule's workspace doesn't exist",
             ));
         }
-    }
+        Some(edit)
+    } else {
+        None
+    };
     if let RuleScope::Thread { thread_id } = &draft.scope
         && thread_id.0.is_empty()
     {

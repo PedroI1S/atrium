@@ -3,13 +3,24 @@
 //! same bytes. A trusted hash is never copied from a cached summary.
 use super::*;
 use atrium_checks::AtriumToml;
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 
 pub(crate) struct Loaded {
     pub(crate) file: ConfigFile,
     pub(crate) parsed: Option<AtriumToml>,
+}
+
+impl Loaded {
+    fn apply_trust(&mut self, root: &RootRecord) {
+        if let ConfigState::Present {
+            trusted, sha256, ..
+        } = &mut self.file.state
+        {
+            *trusted = self.parsed.is_some() && root.trusted_sha256.as_ref() == Some(sha256);
+        }
+    }
 }
 
 fn empty(state: ConfigState) -> Loaded {
@@ -28,8 +39,10 @@ fn empty(state: ConfigState) -> Loaded {
 /// its .git entry invalidates the probe, including a separate gitdir file.
 pub(super) struct Checkout {
     path: PathBuf,
-    dir: Arc<File>,
-    git: std::fs::Metadata,
+    dir: File,
+    git: File,
+    gitfile_changed: Option<(i64, i64)>,
+    gitfile: Option<Vec<u8>>,
 }
 
 impl Checkout {
@@ -45,16 +58,61 @@ impl Checkout {
             }
             Ok(File::from(dir))
         };
-        let dir = Arc::new(open_dir().map_err(|_| invalid("Root unavailable"))?);
-        let git = std::fs::symlink_metadata(path.join(".git"))
+        Self::from_dir(path, open_dir().map_err(|_| invalid("Root unavailable"))?)
+    }
+
+    fn from_dir(path: &Path, dir: File) -> Result<Self, Failure> {
+        // Keep the descriptor for both files and directories so the inode
+        // can't be recycled between the two probes.
+        let bad = |_| invalid("Invalid .git entry");
+        let entry = statat(&dir, ".git", AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| invalid("Expected a git checkout"))?;
-        if !git.is_file() && !git.is_dir() {
+        if !matches!(
+            FileType::from_raw_mode(entry.st_mode),
+            FileType::RegularFile | FileType::Directory
+        ) {
             return Err(invalid("Invalid .git entry"));
         }
+        let git = File::from(
+            openat(
+                &dir,
+                ".git",
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+            .map_err(|_| invalid("Expected a git checkout"))?,
+        );
+        let meta = git.metadata().map_err(bad)?;
+        if (entry.st_dev as u64, entry.st_ino as u64) != (meta.dev(), meta.ino()) {
+            return Err(invalid("Changing .git entry"));
+        }
+        let gitfile = if meta.is_dir() {
+            None
+        } else {
+            const LIMIT: u64 = 1024 * 1024;
+            if !meta.is_file() || meta.len() > LIMIT {
+                return Err(invalid("Invalid .git entry"));
+            }
+            let mut bytes = Vec::new();
+            (&git)
+                .take(LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(bad)?;
+            if bytes.len() as u64 != meta.len() {
+                return Err(invalid("Changing .git entry"));
+            }
+            Some(bytes)
+        };
         Ok(Self {
             path: path.into(),
             dir,
             git,
+            gitfile_changed: meta.is_file().then(|| (meta.ctime(), meta.ctime_nsec())),
+            gitfile,
         })
     }
 
@@ -62,12 +120,11 @@ impl Checkout {
         let changed = || failure(ErrorCode::Precondition, "Checkout changed during probe");
         let now = Self::open(&self.path).map_err(|_| changed())?;
         let identity = |m: &std::fs::Metadata| (m.dev(), m.ino());
-        let directory = |f: &File| f.metadata().map(|m| identity(&m)).map_err(|_| changed());
-        if directory(&self.dir)? != directory(&now.dir)?
-            || identity(&self.git) != identity(&now.git)
-            || (self.git.is_file()
-                && (self.git.ctime(), self.git.ctime_nsec())
-                    != (now.git.ctime(), now.git.ctime_nsec()))
+        let pinned = |f: &File| f.metadata().map(|m| identity(&m)).map_err(|_| changed());
+        if pinned(&self.dir)? != pinned(&now.dir)?
+            || pinned(&self.git)? != pinned(&now.git)?
+            || self.gitfile_changed != now.gitfile_changed
+            || self.gitfile != now.gitfile
         {
             return Err(changed());
         }
@@ -75,7 +132,7 @@ impl Checkout {
     }
 }
 
-fn read(root: &RootRecord, dir: &File) -> io::Result<Loaded> {
+fn read(dir: &File) -> io::Result<Loaded> {
     let fd = match openat(
         dir,
         "atrium.toml",
@@ -125,7 +182,7 @@ fn read(root: &RootRecord, dir: &File) -> io::Result<Loaded> {
         Err(errors) => (None, errors),
     };
     let state = ConfigState::Present {
-        trusted: parsed.is_some() && root.trusted_sha256.as_ref() == Some(&sha256),
+        trusted: false,
         sha256: sha256.clone(),
         errors,
         checks: parsed
@@ -150,17 +207,12 @@ fn read(root: &RootRecord, dir: &File) -> io::Result<Loaded> {
 }
 
 /// Only for roots just verified as the main checkout by discovery.
-pub(super) async fn load(root: &RootRecord, checkout: &Checkout) -> Result<Loaded, Failure> {
-    let root = root.clone();
-    let dir = checkout.dir.clone();
-    timeout(
-        COMMAND_DEADLINE,
-        tokio::task::spawn_blocking(move || read(&root, &dir)),
-    )
-    .await
-    .map_err(|_| deadline())?
-    .map_err(internal)?
-    .map_err(|e| failure(ErrorCode::Precondition, e.to_string()))
+pub(super) fn load(checkout: &Checkout, root: &RootRecord) -> ConfigState {
+    let Ok(mut loaded) = read(&checkout.dir) else {
+        return ConfigState::Missing;
+    };
+    loaded.apply_trust(root);
+    loaded.file.state
 }
 
 /// Shared by B and C. Use the returned Edit to persist the decision
@@ -172,6 +224,16 @@ pub(crate) async fn current<'a>(
     id: &RootId,
     until: Instant,
 ) -> Result<(Edit<'a>, Loaded), Failure> {
+    current_with(inner, ws, id, until, read).await
+}
+
+async fn current_with<'a>(
+    inner: &'a Arc<Inner>,
+    ws: &WorkspaceId,
+    id: &RootId,
+    until: Instant,
+    read_file: impl FnOnce(&File) -> io::Result<Loaded> + Send + 'static,
+) -> Result<(Edit<'a>, Loaded), Failure> {
     validate_id(&id.0, "rt_")?;
     let lookup = |w: WorkspaceRecord| {
         w.roots
@@ -179,16 +241,27 @@ pub(crate) async fn current<'a>(
             .find(|r| &r.root_id == id)
             .ok_or_else(unknown)
     };
-    let root = {
+    let snapshot = || async {
         let edit = inner.ws.edit(inner).await?;
-        lookup(edit.workspace(ws).await?)?
+        let root = lookup(edit.workspace(ws).await?)?;
+        Ok((edit, root))
     };
-    let checkout = Checkout::open(&root.path)?;
+    let (_, root) = before(until, snapshot()).await?;
+    let path = root.path.clone();
+    let checkout = disk(until, move || Checkout::open(&path)).await?;
     discovery::verify(inner, &root, until).await?;
-    let edit = inner.ws.edit(inner).await?;
-    let current = lookup(edit.workspace(ws).await?)?;
-    let loaded = load(&current, &checkout).await?;
-    checkout.verify()?;
+    let mut loaded = disk(until, move || {
+        let loaded = read_file(&checkout.dir)
+            .map_err(|e| failure(ErrorCode::Precondition, e.to_string()))?;
+        checkout.verify()?;
+        Ok(loaded)
+    })
+    .await?;
+    let (edit, current) = before(until, snapshot()).await?;
+    if current.path != root.path || current.common_dir != root.common_dir {
+        return Err(failure(ErrorCode::Precondition, "Repository changed"));
+    }
+    loaded.apply_trust(&current);
     available(inner, until)?;
     Ok((edit, loaded))
 }
@@ -235,4 +308,137 @@ pub(super) async fn command(
         edit.post(ServerMessage::WorkspaceUpdated { workspace: summary });
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspaces::tests::start;
+
+    #[test]
+    fn gitfile_is_read_from_the_pinned_directory_and_compared_by_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: old\n").unwrap();
+        let dir = std::fs::File::open(&root).unwrap();
+        let saved = root.with_file_name("saved");
+        std::fs::rename(&root, &saved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: new\n").unwrap();
+        let checkout = Checkout::from_dir(&root, dir).unwrap();
+        assert_eq!(
+            checkout.gitfile.as_deref(),
+            Some(b"gitdir: old\n".as_slice())
+        );
+        let mut now = Checkout::open(&root).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: old\n").unwrap();
+        // Model a same-inode, same-timestamp rewrite without relying on clock resolution.
+        now.gitfile_changed = Checkout::open(&root).unwrap().gitfile_changed;
+        assert_eq!(now.verify().unwrap_err().0, ErrorCode::Precondition);
+        std::fs::write(root.join(".git"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        assert!(Checkout::open(&root).is_err());
+    }
+
+    #[tokio::test]
+    async fn config_read_releases_edit_and_uses_the_latest_trust() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let path = dir.join("repo");
+        assert!(
+            timeout(
+                COMMAND_DEADLINE,
+                tokio::process::Command::new("git")
+                    .args(["init", "-b", "main"])
+                    .arg(&path)
+                    .env_clear()
+                    .env("HOME", &dir)
+                    .env("PATH", std::env::var_os("PATH").unwrap())
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .kill_on_drop(true)
+                    .output()
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .success()
+        );
+        let daemon = start(&dir).await;
+        let inner = &daemon.inner;
+        let ws: WorkspaceSummary = serde_json::from_value(
+            crate::workspaces::command(
+                inner,
+                DaemonCommand::AddWorkspace {
+                    name: None,
+                    roots: vec![path.display().to_string()],
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let root = &ws.roots[0].root_id;
+        let text = "[checks]\nx='true'";
+        std::fs::write(path.join("atrium.toml"), text).unwrap();
+        let hash = atrium_checks::sha256_hex(text.as_bytes());
+        let runtime_thread = std::thread::current().id();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let until = Instant::now() + COMMAND_DEADLINE;
+        let pending = current_with(inner, &ws.workspace_id, root, until, move |dir| {
+            assert_ne!(std::thread::current().id(), runtime_thread);
+            let result = read(dir);
+            started.send(()).unwrap();
+            wait.recv_timeout(COMMAND_DEADLINE).unwrap();
+            result
+        });
+        let change = async {
+            ready.await.unwrap();
+            let guard = inner.ws.gate.try_lock().expect("read must not hold Edit");
+            inner.ws.store.set_trusted(root, &hash).await.unwrap();
+            drop(guard);
+            std::fs::write(path.join("atrium.toml"), "[checks]\nx='false'").unwrap();
+            release.send(()).unwrap();
+        };
+        let (snapshot, ()) = timeout(COMMAND_DEADLINE, async { tokio::join!(pending, change) })
+            .await
+            .unwrap();
+        let (edit, loaded) = snapshot.unwrap();
+        assert!(inner.ws.gate.try_lock().is_err());
+        assert_eq!(loaded.file.text.as_deref(), Some(text));
+        assert!(matches!(
+            loaded.file.state,
+            ConfigState::Present { trusted: true, sha256, .. } if sha256 == hash
+        ));
+        assert!(loaded.parsed.is_some());
+        drop(edit);
+
+        // Removal can also win during a read. The old root cannot authorize
+        // a later decision even if its trusted bytes remain on disk.
+        let owner = inner.clone();
+        let id = ws.workspace_id.clone();
+        let removed = root.clone();
+        std::fs::write(path.join("atrium.toml"), text).unwrap();
+        let result = current_with(
+            inner,
+            &ws.workspace_id,
+            root,
+            Instant::now() + COMMAND_DEADLINE,
+            move |dir| {
+                let loaded = read(dir);
+                tokio::runtime::Handle::current().block_on(async {
+                    let edit = owner.ws.edit(&owner).await.unwrap();
+                    edit.store().remove_root(&id, &removed).await.unwrap();
+                });
+                loaded
+            },
+        )
+        .await;
+        assert!(matches!(result, Err((ErrorCode::UnknownTarget, _))));
+        drop(result);
+        daemon.stop(true);
+        timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    }
 }

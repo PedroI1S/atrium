@@ -248,11 +248,26 @@ fn hex(s: &str, len: usize) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 pub(crate) fn cut(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
+    let mut used = 2; // JSON string quotes
+    let mut end = 0;
+    for (offset, ch) in text.char_indices() {
+        used += match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        if used > max {
+            return if max >= 2 + "…".len() {
+                format!("{}…", &text[..end])
+            } else {
+                String::new()
+            };
+        }
+        if used + "…".len() <= max {
+            end = offset + ch.len_utf8();
+        }
     }
-    let end = text.floor_char_boundary(max - "…".len());
-    format!("{}…", &text[..end])
+    text.to_owned()
 }
 pub(crate) fn invalid(msg: &str) -> Failure {
     failure(ErrorCode::Invalid, msg)
@@ -263,6 +278,38 @@ pub(crate) fn unknown() -> Failure {
 pub(crate) fn deadline() -> Failure {
     failure(ErrorCode::DeadlineExceeded, "Command deadline exceeded")
 }
+
+// Only for cancellable waits and reads. A submitted write or a git
+// process still owns its cleanup even after the response deadline.
+async fn before<T>(
+    until: Instant,
+    work: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    if Instant::now() >= until {
+        return Err(deadline());
+    }
+    tokio::time::timeout_at(until.into(), work)
+        .await
+        .map_err(|_| deadline())?
+}
+
+async fn disk<T: Send + 'static>(
+    until: Instant,
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    before(until, async move {
+        tokio::task::spawn_blocking(move || {
+            if Instant::now() >= until {
+                return Err(deadline());
+            }
+            work()
+        })
+        .await
+        .map_err(internal)?
+    })
+    .await
+}
+
 fn internal(e: impl std::fmt::Display) -> Failure {
     failure(ErrorCode::Internal, e.to_string())
 }

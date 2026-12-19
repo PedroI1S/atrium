@@ -1264,11 +1264,12 @@ impl Daemon {
             let inner = inner.clone();
             async move {
                 server::serve(inner.clone(), listener).await;
-                // No client is left: end the sessions, storing their
-                // closing events.
-                workspaces::stop_all(&inner).await;
-                sessions::stop_all(&inner).await;
-                terminals::stop_all(&inner).await;
+                // Signal each owner immediately, then wait for all closing writes.
+                tokio::join!(
+                    sessions::stop_all(&inner),
+                    workspaces::stop_all(&inner),
+                    terminals::stop_all(&inner),
+                );
             }
         });
         Ok(Self {

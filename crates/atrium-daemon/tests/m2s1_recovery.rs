@@ -383,6 +383,127 @@ async fn recovery_verifies_identity_before_signalling_or_clearing() {
 }
 
 #[tokio::test]
+async fn terminal_recovery_ends_the_other_process_group_too() {
+    use atrium_host::supervise::identify;
+    use atrium_protocol::terminal::TerminalId;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    const READY: &str = "ATRIUM_TEST_TERMINAL_READY";
+    if let Some(ready) = std::env::var_os(READY) {
+        rustix::process::setsid().unwrap();
+        // The parent holds the only writer. Even if recovery misses this
+        // group, closing that pipe releases the child.
+        let mut job = tokio::process::Command::new("/bin/cat")
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        std::fs::write(ready, b"").unwrap();
+        soon(job.wait()).await.unwrap();
+        return;
+    }
+    let mut rig = Rig::start().await;
+    add(&mut rig.dev().await, &repo(&rig, "main").await).await;
+    let worktree = view(&rig).await.trees.remove(0).worktree_id;
+    rig.stop(true).await;
+    let ready = rig.home.join("ready");
+    let mut leader = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "terminal_recovery_ends_the_other_process_group_too",
+        ])
+        .env_clear()
+        .env("HOME", &rig.home)
+        .env(READY, &ready)
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut pipe = leader.stdin.take().unwrap();
+    common::until(|| ready.exists()).await;
+    let identity = identify(leader.id().unwrap()).unwrap().unwrap();
+    let store = db(&rig).await;
+    let id = store
+        .process_intent(&ProcessOwner::Terminal {
+            terminal: TerminalId("term_1111111111111111".into()),
+            worktree,
+        })
+        .await
+        .unwrap();
+    store.process_confirm(id, &identity).await.unwrap();
+    drop(store);
+    #[cfg(target_os = "macos")]
+    {
+        // S10 requires refusal on systems without versioned process signals.
+        let os = soon(
+            tokio::process::Command::new("/usr/bin/sw_vers")
+                .arg("-productVersion")
+                .env_clear()
+                .env("HOME", &rig.home)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap();
+        assert!(os.status.success());
+        let version = String::from_utf8(os.stdout).unwrap();
+        let mut parts = version.trim().split('.').map(|n| n.parse::<u32>().unwrap());
+        if (parts.next().unwrap(), parts.next().unwrap_or(0)) < (14, 2) {
+            rig.boot(|_| {}).await;
+            assert_eq!(view(&rig).await.blocks.len(), 1);
+            assert!(leader.try_wait().unwrap().is_none());
+            drop(pipe);
+            assert!(soon(leader.wait()).await.unwrap().success());
+            rig.stop(true).await;
+            return;
+        }
+    }
+    let (_, status) = tokio::join!(rig.boot(|_| {}), soon(leader.wait()));
+    assert!(!status.unwrap().success());
+    let result = soon(pipe.write_all(b"still there?")).await;
+    drop(pipe);
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(view(&rig).await.blocks.is_empty());
+    rig.stop(true).await;
+    assert!(db(&rig).await.processes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn missing_checkout_on_full_disk_keeps_the_stored_tree() {
+    use atrium_protocol::thread::{InboxItem, InboxReason};
+    use std::sync::atomic::Ordering;
+    let mut rig = Rig::start().await;
+    let root = repo(&rig, "main").await;
+    add(&mut rig.dev().await, &root).await;
+    let tree = view(&rig).await.trees.remove(0);
+    rig.stop(true).await;
+    std::fs::rename(root, rig.home.join("moved")).unwrap();
+    rig.free_bytes.store(0, Ordering::Relaxed);
+    rig.boot(|_| {}).await;
+    let snap = view(&rig).await;
+    assert_eq!(snap.trees[0].worktree_id, tree.worktree_id);
+    assert_eq!(snap.trees[0].state, WorktreeState::Ready);
+    let mut c = rig.dev().await;
+    soon(async {
+        loop {
+            let items: Vec<InboxItem> = serde_json::from_value(c.ok(Cmd::ListInbox).await).unwrap();
+            if items.iter().any(|i| i.reason == InboxReason::StorageFull) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    rig.stop(true).await;
+    rig.free_bytes.store(u64::MAX, Ordering::Relaxed);
+    rig.boot(|_| {}).await;
+    assert_eq!(view(&rig).await.trees[0].state, WorktreeState::Missing);
+    rig.stop(true).await;
+}
+
+#[tokio::test]
 async fn subscription_includes_only_latest_finished_op_and_retained_terminals() {
     use atrium_protocol::git::*;
     use atrium_protocol::terminal::*;

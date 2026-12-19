@@ -31,6 +31,11 @@ async fn req1_root_validation() {
     .await;
     fs::create_dir(root.join("sub")).unwrap();
     let private = repo(&rig, "../data/private").await;
+    let runtime = repo(&rig, "../run/private").await;
+    #[cfg(target_os = "macos")]
+    let slots = repo(&rig, "Library/Caches/Atrium/atrium/private").await;
+    #[cfg(not(target_os = "macos"))]
+    let slots = repo(&rig, ".cache/atrium/private").await;
     let home = repo(&rig, "").await;
     for bad in [
         "/".into(),
@@ -38,6 +43,8 @@ async fn req1_root_validation() {
         alias,
         root.join("sub"),
         private,
+        runtime,
+        slots,
         home,
         linked.canonicalize().unwrap(),
         root.join("sub/.."),
@@ -57,6 +64,25 @@ async fn req1_root_validation() {
     assert_eq!(ws.name, "main");
     assert_eq!(ws.settings, WorkspaceSettings::default());
     assert_eq!(c.refused(add_cmd(&root)).await, Code::Precondition);
+    // A second main checkout with a gitfile pointing at the same
+    // separate git directory passes both the path and main-tree checks.
+    let first = repo(&rig, "separate").await;
+    let admin = rig.home.join("admin");
+    fs::rename(first.join(".git"), &admin).unwrap();
+    let second = rig.home.join("second");
+    fs::create_dir(&second).unwrap();
+    for checkout in [&first, &second] {
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+    }
+    add(&mut c, &first).await;
+    assert_eq!(
+        c.refused(add_cmd(&second.canonicalize().unwrap())).await,
+        Code::Precondition
+    );
     assert_eq!(
         c.refused(Cmd::AddRoot {
             workspace_id: ws.workspace_id,
@@ -64,6 +90,33 @@ async fn req1_root_validation() {
         })
         .await,
         Code::Precondition
+    );
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn workspace_and_root_caps_refuse_the_next_registration() {
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let first = add(&mut c, &repo(&rig, "first").await).await;
+    for i in 1..MAX_WORKSPACES {
+        add(&mut c, &repo(&rig, &format!("ws{i}")).await).await;
+    }
+    let extra = repo(&rig, "extra").await;
+    assert_eq!(c.refused(add_cmd(&extra)).await, Code::LimitReached);
+    let root = |path: &std::path::Path| Cmd::AddRoot {
+        workspace_id: first.workspace_id.clone(),
+        path: path.display().to_string(),
+    };
+    for i in 1..MAX_ROOTS_PER_WORKSPACE {
+        c.ok(root(&repo(&rig, &format!("root{i}")).await)).await;
+    }
+    assert_eq!(c.refused(root(&extra)).await, Code::LimitReached);
+    let snap = view(&rig).await;
+    assert_eq!(snap.workspaces.len(), MAX_WORKSPACES);
+    assert_eq!(
+        snap.trees.len(),
+        MAX_WORKSPACES + MAX_ROOTS_PER_WORKSPACE - 1
     );
     rig.stop(true).await;
 }
@@ -501,6 +554,83 @@ async fn failed_writes_never_reach_a_subscriber() {
     assert_eq!(db(&rig).await.workspaces().await.unwrap()[0].name, "stored");
 }
 
+// Refuse the next write once the reader pool sees the committed prefix.
+// No dependency on the number of git intents or other startup writes.
+async fn full_after_trees(rig: &mut Rig, limit: usize) {
+    use std::sync::{Arc, OnceLock, Weak};
+    let runtime = tokio::runtime::Handle::current();
+    rig.boot(|opts| {
+        let db = Arc::new(OnceLock::<Weak<dyn atrium_core::Store>>::new());
+        let read = db.clone();
+        let runtime = runtime.clone();
+        opts.store.free_space = Arc::new(move || {
+            if std::thread::current().name() == Some("atrium-store-writer")
+                && let Some(store) = read.get().and_then(Weak::upgrade)
+                && runtime
+                    .block_on(common::soon(store.workspaces().worktrees()))
+                    .unwrap()
+                    .len()
+                    >= limit
+            {
+                return 0;
+            }
+            u64::MAX
+        });
+        opts.store_wrapper = Some(Arc::new(move |s| {
+            db.set(Arc::downgrade(&s)).unwrap();
+            s
+        }));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn registration_and_restart_publish_every_committed_tree_on_disk_full() {
+    use atrium_protocol::wire::ClientMessage;
+    let mut rig = Rig::in_folder(common::folder());
+    let main = repo(&rig, "main").await;
+    for branch in ["alpha", "beta"] {
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                rig.home.join(branch).to_str().unwrap(),
+            ],
+        )
+        .await;
+    }
+    full_after_trees(&mut rig, 1).await;
+    let mut follower = rig.dev().await;
+    snapshot(&mut follower).await;
+    let mut c = rig.dev().await;
+    let request_id = c.request_id();
+    c.send(&ClientMessage::Command {
+        request_id,
+        command: add_cmd(&main),
+    })
+    .await;
+    assert!(matches!(
+        follower.next().await,
+        Msg::WorkspaceUpdated { workspace } if workspace.roots[0].omitted_worktrees == 2
+    ));
+    let Msg::WorktreeUpdated { worktree } = follower.next().await else {
+        panic!("missing committed tree")
+    };
+    common::soon(rig.daemon.take().unwrap().stopped()).await;
+    let rows = db(&rig).await.worktrees().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].worktree_id, worktree.worktree_id);
+    full_after_trees(&mut rig, 2).await;
+    let snap = view(&rig).await;
+    assert_eq!(snap.trees.len(), 2);
+    assert_eq!(snap.workspaces[0].roots[0].omitted_worktrees, 1);
+    rig.stop(true).await;
+    assert_eq!(db(&rig).await.worktrees().await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn simultaneous_registration_has_one_winner() {
     let mut rig = Rig::start().await;
@@ -729,4 +859,95 @@ async fn old_git_is_refused_and_overdue_probes_are_reaped() {
             .unwrap()
             .is_none_or(|now| now != identity)
     );
+}
+
+#[tokio::test]
+async fn shutdown_signals_the_session_while_git_is_still_running() {
+    use atrium_protocol::{agent::SessionCommand, wire::ClientMessage};
+    use std::io::Write;
+    const CHILD: &str = "ATRIUM_TEST_SHUTDOWN_GIT";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = common::folder();
+        let git = dir.path().join("git");
+        fs::write(
+            &git,
+            "#!/bin/sh\ntrap '' TERM\n: > ready\nread line < release\n",
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = common::soon(
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shutdown_signals_the_session_while_git_is_still_running",
+                ])
+                .env_clear()
+                .env("PATH", dir.path())
+                .env("HOME", dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut rig = Rig::in_folder(common::folder());
+    let store = boot_with_store(&mut rig).await;
+    let root = rig.home.canonicalize().unwrap().join("main");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let fifo = root.join("release");
+    assert!(
+        common::soon(
+            tokio::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .env_clear()
+                .env("HOME", &rig.home)
+                .kill_on_drop(true)
+                .status()
+        )
+        .await
+        .unwrap()
+        .success()
+    );
+    let mut release = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .unwrap();
+    let mut client = rig.dev().await;
+    client.start_thread(common::native(), None).await;
+    let mut agent = rig.script().await;
+    agent.started("test").await;
+    let request_id = client.request_id();
+    client
+        .send(&ClientMessage::Command {
+            request_id,
+            command: add_cmd(&root),
+        })
+        .await;
+    common::until(|| root.join("ready").exists()).await;
+    common::soon(async {
+        while !store
+            .processes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.identity.is_some())
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    rig.daemon.as_ref().unwrap().stop(true);
+    assert_eq!(agent.command().await, SessionCommand::Shutdown);
+    let pending = store.processes().await.unwrap();
+    writeln!(release, "done").unwrap();
+    agent.ended(Some(0)).await;
+    rig.stop(true).await;
+    assert_eq!(pending.len(), 1, "git drained before session shutdown");
+    assert!(store.processes().await.unwrap().is_empty());
 }

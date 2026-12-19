@@ -5,7 +5,11 @@ use crate::Daemon;
 use atrium_host::lifecycle::Paths;
 use atrium_host::supervise::{ProcessOwner, ProcessRecorder};
 
-async fn start(dir: &Path) -> Daemon {
+pub(super) async fn start(dir: &Path) -> Daemon {
+    Daemon::start(options(dir)).await.unwrap()
+}
+
+fn options(dir: &Path) -> Options {
     let paths = Paths {
         runtime_dir: dir.join("run"),
         data_dir: dir.join("data"),
@@ -18,7 +22,112 @@ async fn start(dir: &Path) -> Daemon {
     };
     let mut options = Options::new(paths, dir.into());
     options.unit_paths_runner = None;
-    Daemon::start(options).await.unwrap()
+    options
+}
+
+#[test]
+fn cut_budgets_json_quotes_escapes_and_the_ellipsis() {
+    for ch in ['a', '界', '🦀', '\n', '"', '\\', '\x01', '\x08', '\x0c'] {
+        let exact = ch.to_string().repeat(12);
+        let size = serde_json::to_vec(&exact).unwrap().len();
+        assert_eq!(cut(&exact, size), exact);
+        let shortened = cut(&exact, size - 1);
+        assert!(serde_json::to_vec(&shortened).unwrap().len() < size);
+        assert!(exact.starts_with(shortened.strip_suffix('…').unwrap()));
+        let message = cut(&ch.to_string().repeat(MAX_TEXT_BYTES), MAX_TEXT_BYTES);
+        assert!(serde_json::to_vec(&message).unwrap().len() <= MAX_TEXT_BYTES);
+    }
+}
+
+#[tokio::test]
+async fn workspace_rule_uses_the_real_workspace_store_and_holds_edit_through_write() {
+    use atrium_core::store::{SqliteStore, StoreOptions};
+    use atrium_protocol::{agent::ToolKind, policy::*, wire::ClientRole};
+    use std::sync::{Mutex as SyncMutex, OnceLock};
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let mut opts = options(temp.path());
+    let daemon_ref = Arc::new(OnceLock::<Weak<Inner>>::new());
+    let writes = Arc::new(SyncMutex::new(Vec::new()));
+    let probe = daemon_ref.clone();
+    let results = writes.clone();
+    // Give the M1 wrapper an empty workspace table. Its writer observes
+    // the lock at the actual rule transaction's free-space check.
+    let wrapped = Arc::new(
+        SqliteStore::open(
+            &temp.path().join("wrapped"),
+            StoreOptions {
+                free_space: Arc::new(move || {
+                    if std::thread::current().name() == Some("atrium-store-writer")
+                        && let Some(inner) = probe.get().and_then(Weak::upgrade)
+                    {
+                        results
+                            .lock()
+                            .unwrap()
+                            .push(inner.ws.gate.try_lock().is_err());
+                    }
+                    u64::MAX
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    opts.store_wrapper = Some(Arc::new(move |_| wrapped.clone()));
+    let daemon = Daemon::start(opts).await.unwrap();
+    let inner = &daemon.inner;
+    daemon_ref.set(Arc::downgrade(inner)).unwrap();
+    let id = WorkspaceId("ws_1111111111111111".into());
+    inner
+        .ws
+        .store
+        .create_workspace(WorkspaceRecord {
+            workspace_id: id.clone(),
+            name: "test".into(),
+            settings: Default::default(),
+            roots: vec![],
+            created_ms: 1,
+            updated_ms: 1,
+        })
+        .await
+        .unwrap();
+    let conn = Arc::new(Conn::with_limit(1, ClientRole::Dev, 1024));
+    let create = || {
+        crate::commands::run(
+            inner,
+            &conn,
+            DaemonCommand::CreateRule {
+                rule: RuleDraft {
+                    scope: RuleScope::Workspace {
+                        workspace_id: id.clone(),
+                    },
+                    tool_kind: ToolKind::Execute,
+                    tool_name: None,
+                    matcher: RuleMatcher::CommandPrefix {
+                        argv: vec!["git".into()],
+                    },
+                    path_scope: None,
+                    decision: RuleDecision::Deny,
+                },
+            },
+        )
+    };
+    create().await.unwrap();
+    assert_eq!(&*writes.lock().unwrap(), &[true]);
+    {
+        let edit = inner.ws.edit(inner).await.unwrap();
+        let pending = create();
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("bypassed Edit: {result:?}"),
+            result = edit.store().remove_workspace(&id) => { result.unwrap(); }
+        }
+        drop(edit);
+        assert_eq!(pending.await.unwrap_err().0, ErrorCode::Invalid);
+    }
+    daemon.stop(true);
+    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
 }
 
 #[tokio::test]
@@ -136,4 +245,17 @@ fn directory_swap_invalidates_a_probe() {
     std::fs::rename(&dir, temp.path().join("saved")).unwrap();
     std::fs::create_dir_all(dir.join(".git")).unwrap();
     assert_eq!(checkout.verify().unwrap_err().0, ErrorCode::Precondition);
+}
+
+#[tokio::test]
+async fn expired_disk_work_is_never_started() {
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = called.clone();
+    let result = disk(Instant::now(), move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    })
+    .await;
+    assert_eq!(result, Err(deadline()));
+    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
 }

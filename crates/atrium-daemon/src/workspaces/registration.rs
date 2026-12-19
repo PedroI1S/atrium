@@ -5,7 +5,6 @@ use atrium_protocol::wire::ServerMessage::*;
 fn root_path(inner: &Inner, raw: &str) -> Result<PathBuf, Failure> {
     let path = Path::new(raw);
     if raw.len() > MAX_PATH_BYTES
-        || path.starts_with(crate::resolved(&inner.ws.slots_root))
         || !path.is_absolute()
         || path.parent().is_none()
         || path == inner.home
@@ -17,6 +16,13 @@ fn root_path(inner: &Inner, raw: &str) -> Result<PathBuf, Failure> {
     {
         return Err(invalid("Invalid workspace root"));
     }
+    Ok(path.into())
+}
+
+fn validate_disk_path(slots_root: &Path, path: &Path) -> Result<(), Failure> {
+    if path.starts_with(crate::resolved(slots_root)) {
+        return Err(invalid("Invalid workspace root"));
+    }
     if path
         .canonicalize()
         .map_err(|_| invalid("Root unavailable"))?
@@ -25,7 +31,7 @@ fn root_path(inner: &Inner, raw: &str) -> Result<PathBuf, Failure> {
     {
         return Err(invalid("Root must be canonical"));
     }
-    Ok(path.into())
+    Ok(())
 }
 
 fn check_add(edit: &Edit<'_>, id: Option<&WorkspaceId>, paths: &[PathBuf]) -> Result<(), Failure> {
@@ -81,30 +87,49 @@ pub(super) async fn add(
     if id.is_none() {
         validate_name(&name)?;
     }
+    let slots = inner.ws.slots_root.clone();
+    let paths = disk(until, move || {
+        for path in &paths {
+            validate_disk_path(&slots, path)?;
+        }
+        Ok(paths)
+    })
+    .await?;
     // Serialize unregistered probes only. In particular two probes of
     // one path cannot straddle a registration and leave a late Path block.
     let _registration = tokio::time::timeout_at(until.into(), inner.ws.registration.lock())
         .await
         .map_err(|_| deadline())?;
     {
-        let edit = inner.ws.edit(inner).await?;
+        let edit = before(until, inner.ws.edit(inner)).await?;
         check_add(&edit, id.as_ref(), &paths)?;
     }
     let mut scans = Vec::new();
     for path in &paths {
         scans.push(discovery::scan(inner, path.clone(), None, until).await?);
     }
-    let edit = inner.ws.edit(inner).await?;
-    check_add(&edit, id.as_ref(), &paths)?;
-    let mut known = edit.store().worktrees().await.map_err(store_failure)?;
-    let existing = edit.store().workspaces().await.map_err(store_failure)?;
+    let slots = inner.ws.slots_root.clone();
+    let (scans, workspace_id) = disk(until, move || {
+        for s in &scans {
+            validate_disk_path(&slots, &s.root.path)?;
+            s.checkout.verify()?;
+        }
+        Ok((scans, WorkspaceId(new_id("ws_").map_err(internal)?)))
+    })
+    .await?;
+    let (edit, mut known, existing) = before(until, async {
+        let edit = inner.ws.edit(inner).await?;
+        check_add(&edit, id.as_ref(), &paths)?;
+        let known = edit.store().worktrees().await.map_err(store_failure)?;
+        let existing = edit.store().workspaces().await.map_err(store_failure)?;
+        Ok((edit, known, existing))
+    })
+    .await?;
     let mut used: std::collections::HashSet<_> = existing
         .iter()
         .flat_map(|w| w.roots.iter().map(|r| &r.common_dir))
         .collect();
-    for (raw, s) in roots.iter().zip(&scans) {
-        root_path(inner, raw)?;
-        s.checkout.verify()?;
+    for s in &scans {
         if !used.insert(&s.root.common_dir) {
             return Err(failure(
                 ErrorCode::Precondition,
@@ -137,7 +162,7 @@ pub(super) async fn add(
     } else {
         let now = now_ms();
         let ws = WorkspaceRecord {
-            workspace_id: WorkspaceId(new_id("ws_").map_err(internal)?),
+            workspace_id,
             name,
             settings: Default::default(),
             roots: scans
@@ -160,27 +185,27 @@ pub(super) async fn add(
         (ws, summary)
     };
     let mut updates = Vec::new();
+    let mut failed = false;
     for scan in scans {
         // §3.6 exposes registration and discovery as distinct transactions.
         // Once registered never report a failed Add. If a projection fails,
         // stop before admitting more work and rebuild from disk on restart.
-        let fallback = RootSummary {
-            root_id: scan.root.root_id.clone(),
-            path: scan.root.path.display().to_string(),
-            config: scan.config.clone(),
-            omitted_worktrees: 0,
-        };
-        match discovery::reconcile(edit.store(), &ws.workspace_id, scan, &mut known).await {
-            Ok((root, trees)) => {
-                summary.roots.push(root);
-                updates.extend(trees);
-            }
-            Err(e) => {
-                eprintln!("atriumd: discovery failed after registration: {e}");
-                summary.roots.push(fallback);
-                inner.request_stop(true);
-            }
+        let mut root = scan.summary();
+        if !failed
+            && let Err(e) = discovery::reconcile(
+                edit.store(),
+                &ws.workspace_id,
+                scan,
+                &mut known,
+                &mut root,
+                &mut updates,
+            )
+            .await
+        {
+            eprintln!("atriumd: discovery failed after registration: {e}");
+            failed = true;
         }
+        summary.roots.push(root);
     }
     {
         let mut hub = inner.hub();
@@ -191,7 +216,11 @@ pub(super) async fn add(
             hub.ws.post(WorktreeUpdated { worktree });
         }
     }
-    crate::checks::settings_changed(inner, &ws);
+    if failed {
+        inner.request_stop(true);
+    } else {
+        crate::checks::settings_changed(inner, &ws);
+    }
     Ok(json!(summary))
 }
 

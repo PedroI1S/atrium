@@ -2,7 +2,7 @@
 //! refresh status, run a filter or probe an untrusted linked checkout.
 use super::*;
 use crate::now_ms;
-use atrium_core::{StoreResult, WorktreeRecord};
+use atrium_core::{StoreError, StoreResult, WorktreeRecord};
 use atrium_git::{GitCtx, GitError, RepoInfo, WorktreeEntry};
 use atrium_host::supervise::ProcessOwner;
 use atrium_protocol::terminal::TerminalSummary;
@@ -13,6 +13,20 @@ pub(super) struct Scan {
     pub root: RootRecord,
     pub config: ConfigState,
     entries: Vec<WorktreeEntry>,
+    ids: Vec<WorktreeId>,
+}
+
+impl Scan {
+    // Count an entry until its projection is durable. On a partial
+    // failure the caller can still publish the committed prefix.
+    pub(super) fn summary(&self) -> RootSummary {
+        RootSummary {
+            root_id: self.root.root_id.clone(),
+            path: self.root.path.display().to_string(),
+            config: self.config.clone(),
+            omitted_worktrees: self.entries.len() as u32,
+        }
+    }
 }
 
 fn git_error(inner: &Inner, error: GitError) -> Failure {
@@ -51,11 +65,24 @@ fn context(inner: &Inner, path: &Path, id: Option<RootId>, deadline: Instant) ->
     }
 }
 
-async fn discover(inner: &Arc<Inner>, ctx: &GitCtx, path: &Path) -> Result<RepoInfo, Failure> {
-    let info = git_read(inner)
-        .discover(ctx, path)
+// Both Git methods canonicalize paths between subprocesses. Poll those
+// futures off the runtime workers; GitCtx bounds each process and we
+// still join the probe through cancellation and verified cleanup.
+async fn probe<T: Send + 'static>(
+    inner: &Arc<Inner>,
+    work: impl Future<Output = Result<T, GitError>> + Send + 'static,
+) -> Result<T, Failure> {
+    tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(work))
         .await
-        .map_err(|e| git_error(inner, e))?;
+        .map_err(internal)?
+        .map_err(|e| git_error(inner, e))
+}
+
+async fn discover(inner: &Arc<Inner>, ctx: &GitCtx, path: &Path) -> Result<RepoInfo, Failure> {
+    let git = git_read(inner);
+    let ctx = ctx.clone();
+    let target = path.to_owned();
+    let info = probe(inner, async move { git.discover(&ctx, &target).await }).await?;
     if !info.is_main || info.repo.main != path {
         return Err(invalid("Expected the main checkout"));
     }
@@ -83,7 +110,8 @@ pub(super) async fn scan(
     until: Instant,
 ) -> Result<Scan, Failure> {
     blocks::can_spawn(inner)?;
-    let checkout = config::Checkout::open(&path)?;
+    let target = path.clone();
+    let checkout = disk(until, move || config::Checkout::open(&target)).await?;
     let ctx = context(inner, &path, known.map(|r| r.root_id.clone()), until);
     let info = discover(inner, &ctx, &path).await?;
     let root = if let Some(root) = known {
@@ -93,33 +121,39 @@ pub(super) async fn scan(
         root.clone()
     } else {
         RootRecord {
-            root_id: RootId(new_id("rt_").map_err(internal)?),
+            root_id: disk(until, || new_id("rt_").map(RootId).map_err(internal)).await?,
             position: 0,
             path,
             common_dir: info.repo.common_dir.clone(),
             trusted_sha256: None,
         }
     };
-    let entries = git_read(inner)
-        .worktrees(&ctx, &info.repo)
-        .await
-        .map_err(|e| git_error(inner, e))?;
+    let git = git_read(inner);
+    let entries = probe(inner, async move { git.worktrees(&ctx, &info.repo).await }).await?;
     if entries
         .first()
         .is_none_or(|e| e.bare || e.path != root.path)
     {
         return Err(invalid("Main checkout changed"));
     }
-    let config = config::load(&root, &checkout)
-        .await
-        .map_or(ConfigState::Missing, |c| c.file.state);
-    checkout.verify()?;
-    Ok(Scan {
-        checkout,
-        root,
-        config,
-        entries,
+    disk(until, move || {
+        let config = config::load(&checkout, &root);
+        // IDs read /dev/urandom. Reserve at most one per possible insert
+        // before taking Edit, even if other roots claim capacity later.
+        let ids = (0..entries.len().min(MAX_WORKTREES_TOTAL))
+            .map(|_| new_id("wt_").map(WorktreeId))
+            .collect::<io::Result<_>>()
+            .map_err(internal)?;
+        checkout.verify()?;
+        Ok(Scan {
+            checkout,
+            root,
+            config,
+            entries,
+            ids,
+        })
     })
+    .await
 }
 
 fn summary(ws: &WorkspaceId, t: &WorktreeRecord, head: Option<String>) -> WorktreeSummary {
@@ -167,10 +201,11 @@ pub(super) async fn reconcile(
     ws: &WorkspaceId,
     scan: Scan,
     known: &mut Vec<WorktreeRecord>,
-) -> StoreResult<(RootSummary, Vec<WorktreeSummary>)> {
+    output: &mut RootSummary,
+    trees: &mut Vec<WorktreeSummary>,
+) -> StoreResult<()> {
     let root = scan.root;
-    let mut omitted = 0;
-    let mut trees = Vec::new();
+    let mut ids = scan.ids.into_iter();
     let mut seen = std::collections::HashSet::new();
     let base = scan.entries.first().and_then(|main| {
         let name = main.branch.as_ref()?;
@@ -189,7 +224,6 @@ pub(super) async fn reconcile(
             || e.branch.as_ref().is_some_and(|b| b.len() > MAX_REF_BYTES)
             || !seen.insert(e.path.clone())
         {
-            omitted += 1;
             continue;
         }
         let prior = known.iter().find(|t| t.path == e.path);
@@ -200,10 +234,10 @@ pub(super) async fn reconcile(
         };
         let mut t = if let Some(old) = prior {
             if old.root_id != root.root_id {
-                omitted += 1;
                 continue;
             }
             if old.op.is_some() || matches!(old.state, WorktreeState::Failed { .. }) {
+                output.omitted_worktrees -= 1;
                 continue;
             }
             let mut t = old.clone();
@@ -214,12 +248,11 @@ pub(super) async fn reconcile(
             t
         } else {
             if known.len() >= MAX_WORKTREES_TOTAL {
-                omitted += 1;
                 continue;
             }
             let main = e.path == root.path;
             WorktreeRecord {
-                worktree_id: WorktreeId(new_id("wt_")?),
+                worktree_id: ids.next().expect("one id per possible insert"),
                 root_id: root.root_id.clone(),
                 path: e.path,
                 kind: if main {
@@ -242,6 +275,7 @@ pub(super) async fn reconcile(
             store.put_worktree(&t).await?;
         }
         trees.push(summary(ws, &t, e.head));
+        output.omitted_worktrees -= 1;
         if prior.is_none() {
             known.push(t);
         }
@@ -252,20 +286,29 @@ pub(super) async fn reconcile(
             && t.state == WorktreeState::Ready
             && t.op.is_none()
     }) {
-        old.state = WorktreeState::Missing;
-        old.updated_ms = now_ms();
-        store.put_worktree(old).await?;
+        mark_missing(store, old).await?;
         trees.push(summary(ws, old, None));
     }
-    Ok((
-        RootSummary {
-            root_id: root.root_id,
-            path: root.path.display().to_string(),
-            config: scan.config,
-            omitted_worktrees: omitted,
-        },
-        trees,
-    ))
+    Ok(())
+}
+
+async fn mark_missing(store: &dyn WorkspaceStore, old: &mut WorktreeRecord) -> StoreResult<()> {
+    let mut next = old.clone();
+    next.state = WorktreeState::Missing;
+    next.updated_ms = now_ms();
+    store.put_worktree(&next).await?;
+    *old = next;
+    Ok(())
+}
+
+fn recovery_write(result: StoreResult<()>) -> StoreResult<bool> {
+    match result {
+        Err(StoreError::ReadOnly { .. }) => {
+            eprintln!("atriumd: discovery write skipped while storage is full");
+            Ok(false)
+        }
+        other => other.map(|()| true),
+    }
 }
 
 pub(super) async fn seed(inner: &Inner) -> Result<(), StartError> {
@@ -318,9 +361,9 @@ pub(super) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
                                 && t.state == WorktreeState::Ready
                                 && t.op.is_none()
                         }) {
-                            t.state = WorktreeState::Missing;
-                            t.updated_ms = now_ms();
-                            store.put_worktree(t).await?;
+                            if !recovery_write(mark_missing(store.as_ref(), t).await)? {
+                                break;
+                            }
                             inner.hub().ws.post(WorktreeUpdated {
                                 worktree: self::summary(&ws.workspace_id, t, None),
                             });
@@ -329,9 +372,19 @@ pub(super) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
                     continue;
                 }
             };
-            let (root, trees) =
-                reconcile(store.as_ref(), &ws.workspace_id, scan, &mut known).await?;
-            *output = root;
+            let mut trees = Vec::new();
+            *output = scan.summary();
+            recovery_write(
+                reconcile(
+                    store.as_ref(),
+                    &ws.workspace_id,
+                    scan,
+                    &mut known,
+                    output,
+                    &mut trees,
+                )
+                .await,
+            )?;
             let mut hub = inner.hub();
             for worktree in trees {
                 hub.ws.post(WorktreeUpdated { worktree });

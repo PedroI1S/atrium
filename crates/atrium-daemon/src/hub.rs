@@ -12,7 +12,7 @@ use std::sync::Arc;
 use atrium_core::attention;
 use atrium_protocol::git::{GitOpId, GitOpState, GitOpSummary};
 use atrium_protocol::limits::MAX_THREADS_LISTED_PER_WORKTREE;
-use atrium_protocol::terminal::{TerminalId, TerminalSummary};
+use atrium_protocol::terminal::TerminalSummary;
 use atrium_protocol::thread::Location;
 use atrium_protocol::thread::{InboxItem, ThreadId, ThreadState, ThreadSummary};
 use atrium_protocol::wire::{ServerMessage, StoredEvent};
@@ -408,7 +408,9 @@ pub(crate) struct WorkspaceFeed {
     pub(crate) spaces: BTreeMap<WorkspaceId, WorkspaceSummary>,
     pub(crate) trees: BTreeMap<WorktreeId, WorktreeSummary>,
     pub(crate) blocks: BTreeMap<BlockId, Block>,
-    terminals: BTreeMap<TerminalId, TerminalSummary>,
+    // SQLite loads in (created_ms, rowid) order. Preserve insertion
+    // order within a timestamp, including across Running → Exited.
+    terminals: Vec<TerminalSummary>,
     running: BTreeMap<GitOpId, GitOpSummary>,
     latest: BTreeMap<WorktreeId, GitOpSummary>,
 }
@@ -447,7 +449,7 @@ impl WorkspaceFeed {
         for worktree in self.trees.values().cloned() {
             send(WorktreeUpdated { worktree });
         }
-        for terminal in self.terminals.values().cloned() {
+        for terminal in self.terminals.iter().cloned() {
             send(TerminalUpdated { terminal });
         }
         for block in self.blocks.values().cloned() {
@@ -475,16 +477,24 @@ impl WorkspaceFeed {
             }
             WorktreeRemoved { worktree_id } => {
                 self.trees.remove(worktree_id);
-                self.terminals.retain(|_, t| &t.worktree_id != worktree_id);
+                self.terminals.retain(|t| &t.worktree_id != worktree_id);
                 self.latest.remove(worktree_id);
                 self.running.retain(|_, op| &op.worktree_id != worktree_id);
             }
             TerminalUpdated { terminal: t } => {
-                self.terminals.insert(t.terminal_id.clone(), t.clone());
+                if let Some(old) = self
+                    .terminals
+                    .iter_mut()
+                    .find(|v| v.terminal_id == t.terminal_id)
+                {
+                    *old = t.clone();
+                } else {
+                    self.terminals.push(t.clone());
+                }
                 // Match the store's global exited-history bound. 07b can
                 // also post recovered summaries through this same feed.
                 let exited = || {
-                    self.terminals.values().filter(|t| {
+                    self.terminals.iter().enumerate().filter(|(_, t)| {
                         matches!(
                             t.state,
                             atrium_protocol::terminal::TerminalState::Exited { .. }
@@ -492,11 +502,9 @@ impl WorkspaceFeed {
                     })
                 };
                 if exited().count() > atrium_protocol::limits::TERMINALS_EXITED_KEPT
-                    && let Some(old) = exited()
-                        .min_by_key(|t| t.created_at_ms)
-                        .map(|t| t.terminal_id.clone())
+                    && let Some((old, _)) = exited().min_by_key(|(_, t)| t.created_at_ms)
                 {
-                    self.terminals.remove(&old);
+                    self.terminals.remove(old);
                 }
             }
             BlockUpdated { block: b } => {
@@ -530,4 +538,37 @@ impl WorkspaceFeed {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exited_terminal_ties_use_insertion_order_even_after_updates() {
+    use atrium_protocol::terminal::{TerminalEnd, TerminalId, TerminalState};
+    use atrium_protocol::thread::Cleanup;
+    let mut feed = WorkspaceFeed::default();
+    let count = atrium_protocol::limits::TERMINALS_EXITED_KEPT;
+    let terminal = |n: usize| TerminalSummary {
+        terminal_id: TerminalId(format!("term_{n:016x}")),
+        worktree_id: WorktreeId("wt_0000000000000001".into()),
+        thread_id: None,
+        state: TerminalState::Running,
+        created_at_ms: 42,
+    };
+    for n in (0..=count).rev() {
+        feed.post(ServerMessage::TerminalUpdated {
+            terminal: terminal(n),
+        });
+    }
+    for n in 0..=count {
+        let mut terminal = terminal(n);
+        terminal.state = TerminalState::Exited {
+            code: Some(0),
+            end: TerminalEnd::Closed,
+            cleanup: Cleanup::Verified,
+        };
+        feed.post(ServerMessage::TerminalUpdated { terminal });
+    }
+    assert_eq!(feed.terminals.len(), count);
+    let oldest = terminal(count).terminal_id;
+    assert!(feed.terminals.iter().all(|t| t.terminal_id != oldest));
 }
