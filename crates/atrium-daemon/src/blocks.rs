@@ -208,7 +208,14 @@ impl Recorder {
                     Some(scope) if scope.permits(r, worktree.as_ref()) => {
                         check(inner, Action::Write(r, worktree.as_ref()))
                     }
-                    None if *op == self.op => can_spawn(inner),
+                    None if *op == self.op => {
+                        // A read of several processes can be overtaken by a
+                        // removal, which saw none of them running.
+                        if let Some(id) = worktree {
+                            crate::worktrees::not_changing(inner, id)?;
+                        }
+                        can_spawn(inner)
+                    }
                     _ => Err(unknown()),
                 }
             }

@@ -1,74 +1,154 @@
-# M2S1-07a-daemon-workspaces · issue #9 · stage A
+# M2S1-07a-daemon-workspaces · issue #9
 
-Stage A implemented in the assigned worktree, 2026-12-19. No commit, push, merge, PR, schema, dependency, contract or other crate changes. Stage B and C implementations are separate and their stubs are still ignored in this worktree. The socket now handles AddWorkspace, UpdateWorkspace, AddRoot, RemoveRoot, RemoveWorkspace, GetConfig, TrustConfig, AcknowledgeBlock and SubscribeWorkspaces.
+2026-12-19. The entry point for the whole task: workspaces, worktrees, git operations and checks in the daemon. The three stages are merged on `agent/astra/M2S1-07a-daemon-workspaces` (`f336ab3c`). On top of it, not committed yet: the integration work described here, and the rework of stage B's first review, described in its handoff.
 
-## Stub inventory
+No contract, schema, dependency or other crate was changed.
 
-Compared each original function and ignore attribute with HEAD. All 43 names accounted for. The 31 pending stubs retain their original ignored bodies.
+## What each part does
 
-| Stage | Test file | Stubs |
+| Part | Files in `crates/atrium-daemon/src/` | Details |
 |---|---|---|
-| A · 6 implemented | m2s1_workspaces.rs | `req1_root_validation`, `default_preset_refuses_home_and_full_access`, `s13_remove_workspace_refused_while_active_or_blocked`, `s14_get_config_returns_the_complete_file_and_its_hash`, `config_over_max_bytes_or_non_utf8_is_refused_at_load`, `subscribe_workspaces_snapshot_then_synced` |
-| A · 6 implemented | m2s1_recovery.rs | `s13_killed_between_intent_and_confirm`, `s13_each_block_stops_exactly_its_resources`, `s13_acknowledging_one_block_leaves_the_others`, `s13_acknowledge_then_restart_doesnt_recreate`, `s13_two_unverified_processes_give_two_root_blocks`, `s13_blocks_past_stop_all_are_all_recorded` |
-| B · 7 | m2s1_worktrees.rs | `req2_discovery_up_to_cap_with_default_base`, `s7_create_and_remove_owned_worktree`, `s7_removal_refused_while_live`, `s7_replaced_folder_is_refused_before_removal`, `s9_no_content_read_without_user_action`, `s18_set_worktree_base`, `s14_oversized_inputs_are_refused_not_truncated` |
-| B · 8 | m2s1_git.rs | `s3_reused_expired_or_changed_preview_is_refused`, `s3_commit_between_prepare_merge_and_merge`, `s3_two_commits_with_the_same_expected_head`, `s3_unborn_head`, `s6_merge_residue_block_when_not_cleaned`, `s14_long_writes_answer_at_once`, `s14_get_diff_hits_the_deadline`, `every_command_and_error_code` |
-| B · 1 | m2s1_recovery.rs | `s7_crash_at_each_create_and_remove_step` |
-| C · 5 | m2s1_workspaces.rs | `s2_linked_worktree_config_never_runs`, `s2_edited_config_runs_nothing_until_trusted`, `s2_retrusted_file_rejects_queued_run`, `s2_automatic_runs_need_auto_checks_turn_and_completed_turn`, `s2_run_checks_errors` |
-| C · 3 | m2s1_checks.rs | `s12_failed_after_turn_reaches_the_inbox_once`, `s12_turn_started_and_mark_read_clear`, `run_checks_selection_and_complete` |
-| C · 4 | m2s1_sessions.rs | `req4_worktree_thread_cwd_and_gate_fields`, `req4_permission_policy_ask_for_careful_normal_trusted`, `workspace_threads_refuse_home_preset`, `start_thread_in_new_worktree` |
-| C · 3 | m2s1_recovery.rs | `s13_killed_during_check_commit_and_terminal`, `s15_crash_between_row_delete_and_unlink_is_swept`, `req6_recovery_order` |
+| A: the foundation. Workspaces and roots, discovery, config and trust, safety blocks, process records, recovery, `SubscribeWorkspaces` | `workspaces.rs`, `workspaces/`, `blocks.rs`, part of `hub.rs` | Here |
+| B: worktrees, reads, commit, push, pull request, merge | `worktrees.rs`, `worktrees/`, `git_ops.rs`, `git_ops/` | [M2S1-07a-b.md](M2S1-07a-b.md) |
+| C: checks, and sessions in a worktree | `checks.rs`, `checks/`, `sessions/place.rs`, part of `sessions.rs` | [M2S1-07a-c.md](M2S1-07a-c.md), written before the merge |
 
-C owns the combined crash and order tests at integration, including the commit and worktree steps from B and terminal lifecycle from 07b. B owns the original discovery stub even though A exercises discovery separately. Both workers can add tests in their own files. Keep changes to m2s1_recovery.rs local to the assigned rows and private helpers to minimize overlap.
+Reviews: `docs/agents/reviews/M2S1-07a-a-neon-r1.md` and `-r2.md` (stage A), `M2S1-07a-b-neon-r1.md` (stage B: changes requested, now reworked and not reviewed again). C has none yet.
 
-## Rework round 1
+## How to use the shared parts
 
-Reviewed Neon’s findings against Stage A and the store and supervisor implementations. All assigned findings reproduced or were supported by the code. B and C are separate worktrees. Their changes have not been tested together here.
+**A command**
+- Run it through `run_command(inner, |inner, until| …)`. It answers by `until` and keeps the work alive if the client leaves. Pass the same `until` to everything the command waits for, and call `available` before a late change.
+- Edit: `inner.ws.edit_until(inner, until)`. The deadline and a stop end the wait.
+- The disk: `disk(stop, until, work)`, off the runtime's threads. `work` only reads and owns no lock, permit or `Inner`, because it can outlive the wait. In stage B, `check_checkout(&ctx, …)` and `look(&ctx, …)` take both from the git context.
+- Git: `git_read(inner)`, with `stop_token()` as the cancel and `op: None`.
+- A command whose work goes on after its answer stores the first state, answers, and continues in a task of its own with `git_ops::track`.
 
-| Finding | Change and regression evidence |
+**What must be stored whatever happens** (the end of an operation, a process row, recovery)
+- Edit: `inner.ws.edit(inner)`. It has its own 8 s, and a stop doesn't end it.
+
+**A git write**
+- `RootWrite::acquire(inner, &root, tree, until)` first, then Edit. Use `guard.git()` for every git call, and keep the guard until the outcome is stored. `until` covers both waits, and a stop ends them.
+- A pull request is no write: `git_op_read(inner, &op_id)`.
+
+**Locks and posting**
+- Order: at most one root lock, then Edit, then the hub for a moment. Never wait for a root, git, the disk or a recorder while holding Edit, and never `await` while holding the hub.
+- Store first, then post (`store_then_post`, or `edit.post` after the write).
+- `ArchiveThread` changes a worktree's threads without Edit. So clone a worktree's summary under the same hub lock that posts it, after the store write.
+- Use `inner.ws.store` for workspace records. The M1 test wrapper of `Store` doesn't have them.
+
+**Processes**
+- `Recorder::new(inner, None)` for checks and terminals. `intent` before the spawn, then `confirm`. Then `clear` if the cleanup was verified, else `unverified`.
+- What may start: while Running everything, while Draining what the daemon waits for, while Stopping only the cleanup of a write that holds its root. After `stop_all` nothing.
+
+**Config**
+- `config::current(inner, &ws, &root, until)`, called without Edit. It returns Edit and the bytes it read, with their trust decided under that Edit.
+
+**Start order:** processes, operations, runs, worktrees, lock files, logs, discovery, then checks may run.
+
+## How the daemon stops
+
+Sessions, workspaces and terminals are told at the same time, so the whole stop takes as long as the slowest one.
+
+1. As soon as the phase is Stopping (`request_stop` calls `workspaces::stop_now`), the stop token ends every wait, disk look and short read of a command. The answer is `Busy` "Daemon stopping". Every operation is cancelled at the same moment, because closing the connections can take 2 s more.
+2. Each operation cleans up and stores its outcome. Checks are interrupted.
+3. When all have ended, or the time is over, `cleanup_token()` is cancelled. It ends the daemon's own overdue cleanups. Use it for whatever has to run after a cancel.
+4. `closed` is set last, under Edit (waiting at most 1 s for it). No process starts after it.
+
+| Limit | Value |
 |---|---|
-| 1 | B owns admission during drain and cleanup. No change or test in A this round. |
-| 2 | Joined all three shutdown futures in lib.rs. `shutdown_signals_the_session_while_git_is_still_running` receives Shutdown while the confirmed Git probe is waiting on a FIFO. B owns the workspace timeout and closing flag. |
-| 3 | Config and registration perform disk checks and reads on the blocking pool before the final Edit. The same absolute deadline covers the waits. `config_read_releases_edit_and_uses_the_latest_trust` checks thread, lock, concurrent trust, exact bytes and removal of just the root. `expired_disk_work_is_never_started` catches a reset deadline. |
-| 4 | B owns recording a non-writing Git op with its ID. No change or test in A this round. |
-| 5 | B owns access to the shared cancellation token. No change or test in A this round. |
-| 6 | Startup tolerates ReadOnly during missing-tree updates and reconciliation. `missing_checkout_on_full_disk_keeps_the_stored_tree` checks inbox access and a later writable restart. `registration_and_restart_publish_every_committed_tree_on_disk_full` exercises a partial scan. |
-| 7 | Pin .git with descriptor-relative statat and openat, retain identity and change-time checks and compare bounded gitfile bytes. `gitfile_is_read_from_the_pinned_directory_and_compared_by_content` swaps the parent path and models equal timestamps on a same-inode rewrite. |
-| 8 | `cut` counts the quotes, JSON escapes, UTF-8 and ellipsis. `cut_budgets_json_quotes_escapes_and_the_ellipsis` checks actual serde_json lengths and exact fits. |
-| 9 | `terminal_recovery_ends_the_other_process_group_too` exercises a confirmed session with a separate job group. `req1_root_validation` adds runtime, slots and a shared separate git directory. `workspace_and_root_caps_refuse_the_next_registration` checks workspace 17 and root 5. |
-| 10 | `exited_terminal_ties_use_insertion_order_even_after_updates` covers SQLite rowid ties. `registration_and_restart_publish_every_committed_tree_on_disk_full` checks committed updates and omissions on both sides of restart. Integration details follow below. |
-| dev 1 | Workspace rule creation looks up the workspace through inner.ws.store and retains Edit until the write returns. `workspace_rule_uses_the_real_workspace_store_and_holds_edit_through_write` gives the M1 wrapper a different table, observes the lock in the writer and races removal. |
+| `workspaces::stop_all` | 60 s: the write ends (7), `atrium-git` cleans up (8 + 7), the daemon cleans up or looks again (8 + 7), `atrium-git` checks a branch it deleted (8 + 7), storing (8). It was 8 s, which cut off a slow `merge --abort`. |
+| `sessions::stop_all` | 17 s, as before |
+| `Daemon::stopped`, for the last holder of the state | 2 s |
+| `run_to_end`, for the runtime | 2 s |
 
-**Shutdown order.** Checked the three owners before joining them. After server::serve finishes, sessions signal their own Live handles and wait on quieter. Workspace shutdown cancels the Git token and drains commands and operation owners. Terminal stop is a stub here, with PTY close and terminal records assigned to 07b. None waits for another owner to finish. Inner, the store and hub live through the join. The original serial order let Git drain before the agent received Shutdown.
+`atrium-git` makes the context of its own cleanups, so the daemon can't cancel those. Each ends by itself within 8 + 7 s.
 
-**Mutation checks.** In a disposable copy under `target/round1`, ran the new tests against the original code or reintroduced the defect by disabling the relevant guard. Each assigned fix had a failing regression test in that copy. Covered early Edit release in rule creation, stale trust, reuse of a removed root, a read on the runtime thread or under Edit, a fresh deadline, pathname lookup, timestamp-only comparison, both read-only paths, discarded committed updates, each registration guard and group-only terminal cleanup. Removed the copy after verification.
+The limit is only used up by git that ignores its signals or by a disk that hangs. Past it, the stored intents are left to the next start.
 
-**Diff review.** Rechecked neighboring store and hub ordering, admission, shutdown ownership, deadlines, checkout replacement and error paths. Git discovery and worktree listing canonicalize paths internally, so their futures run on the blocking pool too. GitCtx carries the original deadline and the worker still awaits cleanup. A timed-out blocking filesystem call may finish later without Edit or authority to publish. Registration reserves random IDs before Edit. The separate .git file read is capped at 1 MiB. No change to the separate atrium-checks truncation finding.
+- **The lock:** `stopped` lets go of it if everything ended in time. If an operation overran the 60 s, it still holds the state, and the lock goes when the process ends 2 to 4 s later.
+- **A hanging disk look** doesn't keep the process: `main` now ends through `atrium_daemon::run_to_end`. Dropping the runtime would have waited for it without a limit.
+- **Who waits for the daemon:** the app answers after 45 s (`REPLACE_LIMIT`) and goes on waiting. The systemd and launchd files set no stop timeout, so the system's own applies. I know them as 90 s for systemd and 20 s for launchd, and checked neither here. A launchd stop could then kill the daemon during a very slow cleanup. The next start handles that like a crash.
 
-## Integration guide
+## Integration work: findings of stage A's second review
 
-- `Inner.ws` is constructed from the opened SQLite store before the M1 test wrapper. The M1 snapshot wrapper inherits a panicking default `Store::workspaces`. Use `inner.ws.store` for workspace records. Private state belongs in B's `worktrees::State` and `git_ops::State`, C's `checks::State` and session objects in sessions.rs. Default construction happens before Inner exists. Use a weak reference for callbacks that live in Inner.
-- The server may drop a slow command on disconnect or shutdown. Use `workspaces::run_command(inner, move |inner, until| async move { ... })` for the initial command. It bounds the response and keeps ownership of pending writes. Propagate the same absolute deadline into GitCtx and check `workspaces::available` before a delayed mutation. Long writes must return their durable initial state immediately and transfer their guard, cancel token and completion to a separately tracked operation task.
-- B waits for `RootWrite::acquire(inner, &root_id, tree_id.as_ref(), until)` **before** Edit, revalidates inputs while holding it, and uses `guard.git()` for all W methods including recovery. Keep the guard through the entire git future. To stop, cancel its token and await it. For a tree-specific guard the ProcessOwner must include that tree. For creation take a root-only guard, persist and publish Creating before using its new ID. For ordinary reads use `workspaces::git_read(inner)` with `op: None`. Keep the correct registered root and tree on reads too. Only pre-registration probes use no root. The recorder checks every intent again. For filesystem-only steps check `blocks::check` with `Action::Write` just before acting under the root lock.
-- Use `let edit = inner.ws.edit(inner).await?;` to serialize final target, capacity and block checks, store transactions and posting. For a known update use `edit.store_then_post(edit.store().put_git_op(&op), message).await?`. For a value returned by the store, await the successful write first, build the message and use `edit.post(message)` before dropping Edit. For several messages take the hub once after persistence. Never await with the hub, sessions map or lock registry held. Never wait for a root, git, runner or recorder with Edit held. Multi-root removal only tries locks and returns Busy. C must reserve the session against root and workspace removal under Edit for both StartThread (including start_in) and ResumeThread. Keep store writes and publication in a task whose future the socket cannot cancel.
-- `inner.hub().ws` holds current summaries, blocks and subscription projections. ArchiveThread changes hub threads and worktree membership without Edit. After persistence, take the hub lock, clone the latest hub.ws.trees entry there, change only the owned fields and post under that same lock. Cloning before awaiting SQLite can overwrite membership, Git or check changes. Thread membership is maintained from the hub's unarchived threads. Startup loads records needed for lookups, recovers processes, checks empty-hooks, calls git_ops::recover and checks::recover, then worktrees::recover, worktrees::recover_locks, checks::sweep_logs, discovery and checks::ready. 07b recovers terminal records next and should post the stored new state. Each stage supplies its own stop_all. B records merge residue and interrupted-write locks and clears a lock block only on refresh proving absence. Acknowledgement already refuses LockFile.
-- For checks and terminals use `blocks::Recorder::new(inner, None)`. Await intent before spawn, then confirm. On confirm failure kill and verify cleanup. Clear only when no spawn occurred or supervision verified cleanup. Otherwise await unverified, which retires the row and adds independent durable blocks atomically. A failed retirement stops the daemon. For may_start use `blocks::check(inner, Action::Run(...))` and the latest trust and storage state. For terminal starts use Action::Terminal. `checks::wake` is called after acknowledgement. C also needs to wake on slot changes and storage recovery. `checks::settings_changed`, `unlink_logs`, `ready` and the pure hub callback `should_notify` are no-ops for C to fill. Use `inner.ws.slots_root` for the cache path.
-- B and C call `workspaces::config::current(inner, &workspace_id, &root_id, until)` **without** Edit. It verifies the main checkout, reads and parses once, reacquires Edit, checks the workspace, root, path and common directory again and applies current trust to that digest. The caller receives the guard and snapshot together. Check Present with trusted true before enqueue, build the frozen config from that parse and digest, persist and publish under Edit, then release it before enqueue. Do not run the linked checkout's copy. The StartThread arm now forwards agent, message and location to C's sessions::start_in. B supplies worktrees::create_for_session to C for NewWorktree.
-- Tests declare `mod common;` and `mod m2s1_support;`. Reuse Rig and Wire, `repo`, `git`, `add`, `config`, `trust_cmd`, `snapshot` on a fresh connection and `view` for a one-off subscription. `db` opens a stopped rig, `boot_with_store` captures the same writer for fixtures after recovery. For check processes that inherit process-wide HOME, use isolated child tests as in the old-git test with private HOME and git config. When process HOME equals options.home, workspaces::git leaves system and global configuration enabled. In an isolated child set both `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`. All waits for events have deadlines.
-- The active `s13_each_block_stops_exactly_its_resources` covers Path and Slot at the socket. B and C still need socket cases for Root and Worktree stopping real Git writes, worktree operations and runs, and Slot stopping assignment to that slot. Exercise unaffected resources as controls.
+| Finding | Judgement | Change |
+|---|---|---|
+| 1. `RootWrite::acquire` waited a fresh 8 s for Edit, and the others had no Edit wait with a deadline | Valid | `edit_until`, used by `acquire`, `dispatch`, `config::current`, `registration::add` and all of stage B's commands. `PreparePush` and `PrepareMerge` didn't pass their deadline on at all. |
+| 2. The waits ignored a stop | Valid | `before` and `disk` take the stop token, and so do the waits for the registration, the root and Edit. An operation that waited for its root is `Interrupted{cleaned: true}`, whichever of its two cancels comes first. |
+| 2, in stage B | Valid, and worse than described | Stage B looked at the disk on the runtime's threads, and for lock files under Edit, once even under the hub's lock. One disk that hangs could have stopped the whole daemon. These looks now go through `disk`, outside Edit. |
+| 3. Stored worktrees were counted as omitted | Valid | A stored worktree is never counted, also when its update wasn't stored. |
 
-## Decisions and review
+Also done:
+- `stop_all`'s limit (above), and `run_to_end`.
+- `discovery::git_error` gives `Busy` "Daemon stopping" for a process refused or cancelled by a stop, before it looks at the blocks.
 
-- Require canonical input spelling, reject symlinks to a checkout, root subfolders, duplicate paths or common directories, home, /, Atrium data, runtime and slots. An unnamed workspace uses the first root's basename. Creation requires at least one root. Removing the last root leaves an empty workspace. A slot block protects its workspace and conservatively all root removals there.
-- The main checkout and .git entry are checked across the probe. Config is read relative to the pinned directory, without following symlinks or blocking on FIFOs. A malformed UTF-8 file has a diagnostic and no review text or usable top-level hash. Trust refuses invalid files and mismatched digests. A file can change after review, so authority is always tied to the bytes, and enqueue must use the fresh snapshot. A failed config read in discovery never confers trust. GetConfig reports an unsafe file as Precondition.
-- Registration and discovery are separate transactions in the frozen store. Registration is definitive once committed. If discovery persistence then fails, the daemon posts the committed prefix with unprocessed entries counted as omitted, requests stop and rebuilds projections at restart. On read-only startup, discovery keeps seeded rows and any writes that already succeeded. Other store errors propagate. An already submitted store transaction can finish after a response deadline. The worker drains it so a committed change cannot disappear from the hub through cancellation. Missing checkouts retain their records. Existing bases, ownership, intents and failure evidence survive discovery.
-- The final diff review checked stale targets and hashes, store-before-post ordering, automatic git method selection, deadlines, lock order, cleanup evidence and test sensitivity. The review tightened write-owner matching, rechecked shutdown after durable intent and made failed retirement stop admissions before releasing Edit. Discovery uses only automatic-safe discover and worktrees. No status is run automatically.
-- 07b owns conn.rs. Its current Coalesce enum has no workspace keys and the existing control queue closes above 8 MiB. The feed uses Keep to preserve the exact snapshot boundary and update order. Large queued snapshots and live coalescing need 07b's lane work. No edits to the connection or server files. 07b also owns terminal record transitions. A handles terminal **process** rows with kill_recorded_session.
+**Left as it is:** `create_leaf` and `remove_empty_leaf` of `atrium-git` are synchronous and change the disk, so they still run on a runtime thread, while the root's lock is held. So do the looks of the recovery, when nothing else runs yet.
 
-## Coverage and verification
+## Shared changes of the integration work
 
-- Requirements 1 and 2, S1, S2 config, S9, S14, S18 discovery and §3.4 are covered by the six workspace stubs above and `invalid_inputs_and_missing_targets_change_nothing`, `simultaneous_registration_has_one_winner`, `discovery_counts_overflow_and_oversize_without_truncation`, `discovery_is_automatic_safe_and_preserves_the_original_base`, `nonempty_hooks_directory_refuses_start`, `config_cannot_follow_a_replaced_checkout`, `old_git_is_refused_and_overdue_probes_are_reaped`, `failed_writes_never_reach_a_subscriber` and the directory-swap unit test.
-- Requirement 3 and S3 lock foundations are covered by `root_write_rechecks_blocks_and_excludes_only_its_root`, including the live recorder and a block arriving after acquisition. Requirements 5 and 6, S13 and snapshot replay are covered by the six recovery stubs, `admission_matrix`, `queued_rows_block_both_removals_until_finished`, `lock_files_are_never_acknowledged_or_unlinked`, `recovery_verifies_identity_before_signalling_or_clearing` and `subscription_includes_only_latest_finished_op_and_retained_terminals`. The SIGKILL test stages a durable unconfirmed intent directly in a child daemon. The stalled git test observes an actual confirmed row and verifies cleanup. The matrix tests exact admission before B/C supply commands. Requirement 4 belongs to C.
-- Before rework, mutation runs on temporary working copies produced 10, 3 and 5 expected failed tests, then restored the sources. Defects included home and preset acceptance, disabled root exclusion, missing late write checks, incorrect block coverage or threshold, acknowledging LockFile, clearing uncertain processes, publishing a refused edit, premature Synced, skipped checkout identity and digest comparisons, over-limit config and worktrees, missing default base, and an automatic status read. The latter produced the clean-filter marker.
-- Linux, Rust 1.99.1, git 2.56.1. The round 1 full daemon run passed 200 tests, zero failed, 65 ignored, excluding nested re-executions. Stage A contributes 29 socket tests (18 workspaces and 11 recovery) plus 9 unit tests. The final config unit rerun passed both tests after strengthening the removal case. Clippy with warnings denied, formatting and diff checks passed. Of the ignored tests, 16 belong to B, 15 to C and 34 to other tasks.
-- Commands run in this worktree include `env CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=8 timeout 300 cargo test --offline --locked -p atrium-daemon --no-fail-fast`, `env CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=8 timeout 300 cargo clippy --offline --locked -p atrium-daemon --all-targets -- -D warnings`, `env CARGO_TARGET_DIR=target CARGO_BUILD_JOBS=8 timeout 300 cargo fmt --all -- --check` and `git diff --check`.
-- Still to run on macOS are the daemon suite and Clippy, particularly process/session recovery, private temporary directories, checkout identity and socket ordering. Repeat the two socket suites with real git 2.39 on PATH. The private version fixture only simulates a rejected 2.38.9.
+`main.rs` (one line) and `lib.rs` (`run_to_end`). From the rework of stage B: `lib.rs`, where `request_stop` calls `workspaces::stop_now`. Nothing in `checks*`, `sessions*`, `commands.rs` or `hub.rs`.
+
+For the worker on those files: these still wait for Edit with `edit`, so a stop doesn't end them, and they wait up to 8 s more. Each should use `edit_until` if it is a command's wait:
+- `commands.rs`, `create_rule`
+- `sessions.rs`, the launch, when it has an `until`
+- `checks/sink.rs`, `may_start`: a stop could end it too
+
+`checks.rs`, where the state of a run is stored, is right with `edit`.
+
+## Tests
+
+See "Verification" for what was run.
+
+| Test | Promise |
+|---|---|
+| `an_expired_command_waits_for_nothing`, `an_expired_command_doesnt_wait_for_edit` | One deadline for all waits of a command |
+| `a_root_is_let_go_at_the_deadline_while_edit_is_held` | `RootWrite::acquire` |
+| `a_stop_ends_every_wait_of_a_command` | Edit, registration, root, disk. `edit` goes on waiting. |
+| `a_stop_leaves_a_look_at_the_disk_that_hangs` | Command, daemon and runtime end while the look still hangs |
+| `a_stop_interrupts_an_operation_that_waits_for_its_root` | Its outcome |
+| `a_stop_is_bounded_and_closes_at_its_end`, `a_stop_waits_for_a_slow_cleanup` | `stop_all` |
+| `a_probe_that_a_stop_refused_says_so` | `git_error` |
+| `a_stored_tree_whose_update_found_the_disk_full_isnt_omitted` | Finding 3 |
+| `a_refresh_doesnt_undo_a_commit_that_ended_meanwhile`, `a_stop_cancels_a_short_read` | The two gaps that stage B's handoff named |
+
+Without a test: that a look at the disk is off the runtime and outside Edit in each of stage B's places. No test can make a local disk hang there. `SetWorktreeBase`, `CreateWorktree`, `RemoveWorktree` and `RefreshWorktree` wait for Edit with `edit_until` after their reads, which was checked by reading.
+
+## Verification
+
+On the final code, with the integration work and the rework of stage B (Linux, Rust 1.99.1):
+- `cargo fmt --all -- --check`, `git diff --check` and clippy `--all-targets -- -D warnings`: clean.
+- All `atrium-daemon` tests: 319 passed, 0 failed, 38 ignored (34 belong to other tasks, the other 4 are under "Still to run").
+- The unit tests, `m2s1_git`, `m2s1_worktrees`, `m2s1_recovery` and `m2s1_workspaces` 12 more times, 4 copies at once: no failure.
+
+Defects put back one at a time in a copy, each making its test fail: 21 for the integration work, 29 for the rework. Stage B's handoff lists its own.
+
+## Decisions of stage A
+
+- A root must be spelled canonically. Refused: a symlink to a checkout, a folder inside a root, duplicate paths or common directories, home, `/`, and Atrium's data, runtime and slots folders.
+- A workspace needs at least one root when it is created. Removing the last one leaves it empty. Without a name it gets that of its first root's folder.
+- Registration is final once it is stored. If storing what was discovered then fails, the daemon posts what was stored, counts the rest as omitted and stops.
+- With a full disk the daemon starts and shows what is stored.
+- Trust belongs to the bytes that were read. A failed read never gives trust.
+- Discovery never runs `status`, filters or hooks.
+- A slot block also protects its workspace and the removal of each of its roots.
+
+## Known limits
+
+- **A folder that was deleted and made again** is now known by when it was born, and Atrium leaves it alone. Not seen: one made again within about 5 minutes of the creation, with the same inode. Closing that needs a birth time in `LeafId` (a CR, in `atrium-core`). On a file system without birth times Atrium removes no worktree. Stage B's handoff has the details. `sessions/place.rs` compares only the `LeafId`.
+- The subscription never merges updates (`Keep`). A queue above 8 MiB closes the connection until M2S1-07b's work on `conn.rs`.
+- Stage C's known limits are in its handoff.
+
+## Still to run
+
+| What | Where |
+|---|---|
+| The daemon's tests and clippy | macOS |
+| `m2s1_git`, `m2s1_worktrees`, `m2s1_recovery`, `m2s1_workspaces` | git 2.39. The tests here only fake the version check. |
+| `start_thread_in_new_worktree`, `draining_lets_a_run_start_its_next_check`, `req6_recovery_order` | Here. They waited for stage B, which is merged now, and are still ignored. They are stage C's. |
+| `s13_killed_during_check_commit_and_terminal` | After M2S1-07b (its terminal part) |
+
+## For M2S1-07b
+
+- `terminals::recover` runs after `workspaces::recover` and posts the state that it stored. Process rows of terminals are already handled by `blocks::recover`.
+- `terminals::stop_all` runs at the same time as the other two.
+- `checks::logs::output` is what `OpenCheckOutput` needs. See stage C's handoff.

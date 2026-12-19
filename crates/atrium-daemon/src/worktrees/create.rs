@@ -91,8 +91,9 @@ fn folder(inner: &Inner, root: &RootRecord, dir: Option<&str>, slug: &str) -> Pa
     dir.join(slug).components().collect()
 }
 
-/// Before anything is stored. `create_leaf` walks the ancestors and checks
-/// who owns them.
+/// Before anything is stored, and without the disk, so it can run under Edit.
+/// `create_leaf` walks the ancestors, checks who owns them and refuses a
+/// folder that exists.
 fn check_folder(inner: &Inner, path: &Path) -> Result<(), Failure> {
     let refuse = |why: &str| Err(failure(ErrorCode::Precondition, why));
     if path.to_str().is_none_or(|p| p.len() > MAX_PATH_BYTES) {
@@ -126,9 +127,6 @@ fn check_folder(inner: &Inner, path: &Path) -> Result<(), Failure> {
     if taken.any(|t| path.starts_with(t)) {
         return refuse("The worktree folder is taken, or inside a registered checkout");
     }
-    if !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-        return refuse("The worktree folder exists already");
-    }
     Ok(())
 }
 
@@ -152,11 +150,22 @@ pub(super) async fn create(
     let path = folder(inner, &root, settings.dir.as_deref(), &slug);
     check_folder(inner, &path)?;
     let branch = format!("{}{slug}", settings.prefix);
-    // Git is also given the full name of the branch, within the same cap.
+    // Git is given the branch with its full name too, within the same cap.
+    check_ref(&branch)?;
     check_ref(&format!("{BRANCHES}{branch}"))?;
 
     let stop = inner.ws.stop_token();
     let ctx = context(&root_id, None, &root.path, None, until, stop);
+    let target = path.clone();
+    let free = look(&ctx, move || {
+        std::fs::symlink_metadata(&target).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    });
+    if !free.await.map_err(|e| git_failure(inner, e))? {
+        return Err(failure(
+            ErrorCode::Precondition,
+            "The worktree folder exists already",
+        ));
+    }
     let git = git_read(inner);
     let (name, revision) = match base.or(settings.base) {
         Some(name) => (name.clone(), name),
@@ -188,7 +197,7 @@ pub(super) async fn create(
         Err(error) => return Err(git_failure(inner, error)),
     }
 
-    let edit = inner.ws.edit(inner).await?;
+    let edit = inner.ws.edit_until(inner, until).await?;
     let summary = edit.summary(&workspace)?;
     if !summary.roots.iter().any(|r| r.root_id == root_id) {
         return Err(unknown());
@@ -238,6 +247,7 @@ async fn run(
     tracked: Tracked,
 ) {
     let cancel = &tracked.cancel;
+    let branch = t.branch.clone();
     let until = Instant::now() + GIT_WORKTREE_TIMEOUT;
     let guard = tokio::select! {
         biased;
@@ -269,7 +279,7 @@ async fn run(
         Err(Stop::Leave) => return,
     };
     t.op = None;
-    settle(&inner, &workspace, &root, &mut t, cancel, |s| {
+    settle(&inner, &workspace, &root, &mut t, branch, cancel, |s| {
         s.head = head.clone()
     })
     .await;
@@ -292,8 +302,8 @@ async fn make(
     };
     // The cleanup doesn't listen to the cancel that may have caused it.
     let until = Instant::now() + COMMAND_DEADLINE;
-    let late = CancelToken::default();
-    let ctx = context(&t.root_id, Some(&id), &t.path, None, until, &late);
+    let late = inner.ws.cleanup_token();
+    let ctx = context(&t.root_id, Some(&id), &t.path, None, until, late);
     let Some(WorktreeOp::Create {
         branch,
         branch_created,
@@ -320,7 +330,7 @@ async fn make(
     }
 }
 
-async fn steps(
+pub(super) async fn steps(
     inner: &Arc<Inner>,
     git: &Git,
     ctx: &GitCtx,
@@ -329,7 +339,8 @@ async fn steps(
     t: &mut WorktreeRecord,
 ) -> Result<WorktreeEntry, Failure> {
     let failed = |e| git_failure(inner, e);
-    git_dir(root, &root.path)?;
+    // Nothing is made once it is cancelled: this look says so too.
+    check_checkout(ctx, root, &root.path).await?;
     check_folder_again(inner, t)?;
     // No process: the recorder doesn't ask about this one.
     blocks::check(inner, Action::Write(&t.root_id, Some(&t.worktree_id)))?;
@@ -405,13 +416,25 @@ async fn undo(
 ) -> Result<&'static str, GitError> {
     t.branch = branch_created.then(|| branch.clone());
     let mut left = "";
-    if let Some(leaf) = t.leaf {
-        git.remove_empty_leaf(&t.path, (leaf.dev, leaf.ino))?;
-        if leaf_of(&t.path) == t.leaf {
-            left = ". Its folder isn't empty and was left in place";
+    if let Some(id) = t.leaf {
+        if let Leaf::Ours(_) = look_at_leaf(ctx, t).await? {
+            git.remove_empty_leaf(&t.path, (id.dev, id.ino))?;
         }
+        left = match look_at_leaf(ctx, t).await? {
+            Leaf::Nothing => "",
+            Leaf::Ours(_) => ". Its folder isn't empty and was left in place",
+            Leaf::Foreign(_) => {
+                ". The folder there may not be the one that Atrium made, and was left in place"
+            }
+        };
     }
     if !branch_created {
+        return Ok(left);
+    }
+    // Gone already: the user did it, or a crash came after the deletion.
+    // Asked first, because git's failure to delete it looks the same.
+    if tip(git, ctx, root, &branch).await?.is_none() {
+        t.branch = None;
         return Ok(left);
     }
     match git
@@ -419,13 +442,12 @@ async fn undo(
         .await
     {
         Ok(()) => t.branch = None,
-        // Somebody's commits are on it, it is checked out, or it is gone.
+        // Somebody's commits are on it, or it is checked out.
         Err(GitError::Changed(_) | GitError::Precondition(_)) => {
             if left.is_empty() {
                 left = ". Its branch is in use and was kept";
             }
         }
-        Err(GitError::Failed { .. }) => {}
         Err(error) => return Err(error),
     }
     Ok(left)

@@ -8,14 +8,14 @@ pub(crate) mod config;
 mod discovery;
 mod registration;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use atrium_core::{RootRecord, WorkspaceRecord, WorkspaceStore};
 use atrium_git::Git;
@@ -42,7 +42,9 @@ pub(crate) struct State {
     pub(crate) slots_root: PathBuf,
     jobs: Arc<Semaphore>,
     stop: CancelToken,
-    /// Set when `stop_all` is over: no process starts any more.
+    /// Cancelled when `stop_all` waits no longer.
+    over: CancelToken,
+    /// Set, under Edit, when `stop_all` is over: no process starts any more.
     closed: AtomicBool,
     // Private stage state stays in the owning module. No callbacks from
     // those modules may keep a strong reference back to Inner.
@@ -78,6 +80,7 @@ impl State {
             hooks,
             jobs: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             stop: Default::default(),
+            over: Default::default(),
             closed: Default::default(),
             worktrees: Default::default(),
             git_ops: Default::default(),
@@ -85,8 +88,23 @@ impl State {
         })
     }
 
+    /// For a command: its own deadline bounds the wait, and a stop ends it.
     /// Serialize the final checks, store transaction and synchronous post.
     /// Release before calling git, the runner, or a long-running task.
+    pub(crate) async fn edit_until<'a>(
+        &'a self,
+        inner: &'a Inner,
+        until: Instant,
+    ) -> Result<Edit<'a>, Failure> {
+        let guard = before(&self.stop, until, async { Ok(self.gate.lock().await) }).await?;
+        Ok(Edit {
+            inner,
+            _guard: guard,
+        })
+    }
+
+    /// The same for what must be stored whatever the client or a stop does:
+    /// a process, the end of an operation or a run, recovery.
     pub(crate) async fn edit<'a>(&'a self, inner: &'a Inner) -> Result<Edit<'a>, Failure> {
         let guard = timeout(COMMAND_DEADLINE, self.gate.lock())
             .await
@@ -100,6 +118,11 @@ impl State {
     /// Cancelled when the daemon stops. The cancel of a command's reads.
     pub(crate) fn stop_token(&self) -> &CancelToken {
         &self.stop
+    }
+    /// The cancel of a cleanup: a stop doesn't end it, but it doesn't outlive
+    /// the time that the stop has for it either.
+    pub(crate) fn cleanup_token(&self) -> &CancelToken {
+        &self.over
     }
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
@@ -146,18 +169,18 @@ pub(crate) struct RootWrite {
 }
 
 impl RootWrite {
+    /// `until` bounds both waits, and a stop ends them.
     pub(crate) async fn acquire(
         inner: &Arc<Inner>,
         id: &RootId,
         tree: Option<&WorktreeId>,
         until: Instant,
     ) -> Result<Self, Failure> {
-        let lock = tokio::time::timeout_at(until.into(), inner.ws.root_lock(id).lock_owned())
-            .await
-            .map_err(|_| deadline())?;
+        let lock = inner.ws.root_lock(id).lock_owned();
+        let lock = before(&inner.ws.stop, until, async { Ok(lock.await) }).await?;
         // A removal may have won while we waited for this root. Check
         // again under the same gate that protects the store deletion.
-        let _edit = inner.ws.edit(inner).await?;
+        let _edit = inner.ws.edit_until(inner, until).await?;
         available(inner, until)?;
         blocks::write_target(inner, id, tree)?;
         blocks::check(inner, Action::Write(id, tree))?;
@@ -263,15 +286,36 @@ fn hex(s: &str, len: usize) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
+/// What a character takes in a JSON string: S14 counts serialized bytes.
+fn json_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => ch.len_utf8(),
+    }
+}
+const JSON_QUOTES: usize = 2;
+
+/// [`cut`], but it keeps the end of the text.
+pub(crate) fn cut_start(text: &str, max: usize) -> String {
+    if text.chars().map(json_len).sum::<usize>() + JSON_QUOTES <= max {
+        return text.to_owned();
+    }
+    let mut used = JSON_QUOTES + "…".len();
+    let kept = text.char_indices().rev().take_while(|(_, ch)| {
+        used += json_len(*ch);
+        used <= max
+    });
+    let start = kept.last().map_or(text.len(), |(offset, _)| offset);
+    format!("…{}", &text[start..])
+}
+
+/// A display text of at most `max` bytes as JSON. A longer one ends in `…`.
 pub(crate) fn cut(text: &str, max: usize) -> String {
-    let mut used = 2; // JSON string quotes
+    let mut used = JSON_QUOTES;
     let mut end = 0;
     for (offset, ch) in text.char_indices() {
-        used += match ch {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            '\0'..='\u{1f}' => 6,
-            _ => ch.len_utf8(),
-        };
+        used += json_len(ch);
         if used > max {
             return if max >= 2 + "…".len() {
                 format!("{}…", &text[..end])
@@ -295,25 +339,32 @@ pub(crate) fn deadline() -> Failure {
     failure(ErrorCode::DeadlineExceeded, "Command deadline exceeded")
 }
 
-// Only for cancellable waits and reads. A submitted write or a git
-// process still owns its cleanup even after the response deadline.
+/// Only for waits and reads that can be dropped. A submitted write or a git
+/// process still owns its cleanup even after the response deadline. `stop`
+/// is [`State::stop_token`], or the token of the operation that waits.
 async fn before<T>(
+    stop: &CancelToken,
     until: Instant,
     work: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, Failure> {
     if Instant::now() >= until {
         return Err(deadline());
     }
-    tokio::time::timeout_at(until.into(), work)
-        .await
-        .map_err(|_| deadline())?
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(blocks::stopping()),
+        done = tokio::time::timeout_at(until.into(), work) => done.map_err(|_| deadline())?,
+    }
 }
 
-async fn disk<T: Send + 'static>(
+/// Looks at the disk off the runtime's threads. The look may outlive the
+/// wait for it, so `work` only reads, and owns no lock, permit or `Inner`.
+pub(crate) async fn disk<T: Send + 'static>(
+    stop: &CancelToken,
     until: Instant,
     work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
-    before(until, async move {
+    before(stop, until, async move {
         tokio::task::spawn_blocking(move || {
             if Instant::now() >= until {
                 return Err(deadline());
@@ -388,7 +439,7 @@ pub(crate) fn available(inner: &Inner, until: Instant) -> Result<(), Failure> {
         return Err(deadline());
     }
     if inner.phase() != Phase::Running {
-        return Err(failure(ErrorCode::Busy, "Daemon stopping"));
+        return Err(blocks::stopping());
     }
     Ok(())
 }
@@ -414,7 +465,7 @@ async fn dispatch(
             sha256,
         } => config::command(inner, workspace_id, root_id, Some(sha256), until).await,
         _ => {
-            let edit = inner.ws.edit(inner).await?;
+            let edit = inner.ws.edit_until(inner, until).await?;
             available(inner, until)?;
             match command {
                 UpdateWorkspace {
@@ -487,8 +538,51 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
     crate::checks::ready(inner).await
 }
 
+/// How long a cancelled git process and its group may take to be gone:
+/// `atrium-git`'s grace after SIGTERM, and what SIGKILL is given to empty the
+/// group. Both are private to their crates.
+const GIT_ENDS: Duration = Duration::from_secs(5 + 2);
+/// What a cancelled write may need after that: a deadline of its own for the
+/// git commands of one cleanup, the last of which may have to be ended too.
+const GIT_CLEANS_UP: Duration = COMMAND_DEADLINE.saturating_add(GIT_ENDS);
+/// The longest wait of [`stop_all`], for work that ends as soon as it can:
+/// 1. the write itself ends (7 s);
+/// 2. `atrium-git` cleans up after it: aborts the merge, restores the index
+///    or looks whether the checkout was finished. After a removal, the daemon
+///    looks at what is left instead (8 + 7 s);
+/// 3. the daemon cleans up: takes back a creation, ends a removal, or asks
+///    whether a merge left anything (8 + 7 s);
+/// 4. `atrium-git` looks whether the branch that step 3 deleted is gone
+///    (8 + 7 s);
+/// 5. the daemon waits for Edit and stores the outcome and its blocks (8 s).
+///
+/// So 60 s, which only git that ignores its signals, or a disk that hangs,
+/// can use up. Checks need less: `CHECK_KILL_GRACE` and the 2 s of the group.
+/// Past it the stored intents are left to the next start.
+const STOP_LIMIT: Duration = GIT_ENDS
+    .saturating_add(GIT_CLEANS_UP)
+    .saturating_add(GIT_CLEANS_UP)
+    .saturating_add(GIT_CLEANS_UP)
+    .saturating_add(COMMAND_DEADLINE);
+
+/// The wait for Edit to close under it. It is held for longer only if the
+/// store hangs, and then nothing gets a process recorded either.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
 pub(crate) async fn stop_all(inner: &Arc<Inner>) {
+    stop_within(inner, STOP_LIMIT).await;
+}
+
+/// Ends the waits and reads of commands, and cancels every operation: as
+/// soon as the phase is `Stopping`, so that none starts anything but its
+/// cleanup while the connections are still closing (S3, S14).
+pub(crate) fn stop_now(inner: &Inner) {
     inner.ws.stop.cancel();
+    crate::git_ops::cancel_all(inner);
+}
+
+async fn stop_within(inner: &Arc<Inner>, limit: Duration) {
+    stop_now(inner);
     let state = inner.clone();
     // An overdue worker keeps ownership of its git future and lock.
     // Never use a timeout that drops a cleanup future.
@@ -504,8 +598,14 @@ pub(crate) async fn stop_all(inner: &Arc<Inner>) {
             crate::checks::stop_all(&inner)
         );
     });
-    if !matches!(timeout(COMMAND_DEADLINE, drain).await, Ok(Ok(()))) {
+    if !matches!(timeout(limit, drain).await, Ok(Ok(()))) {
         eprintln!("atriumd: incomplete workspace shutdown, recover durable intents on restart");
     }
+    // First the token: whoever has a process recorded, and not started yet,
+    // sees it before the start. Then the flag, under the lock that records
+    // them, so that no record is being made meanwhile.
+    state.ws.over.cancel();
+    let edit = timeout(CLOSE_LIMIT, state.ws.gate.lock()).await;
     state.ws.closed.store(true, Ordering::SeqCst);
+    drop(edit);
 }

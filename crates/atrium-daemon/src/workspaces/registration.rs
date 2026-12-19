@@ -87,8 +87,9 @@ pub(super) async fn add(
     if id.is_none() {
         validate_name(&name)?;
     }
+    let stop = inner.ws.stop_token();
     let slots = inner.ws.slots_root.clone();
-    let paths = disk(until, move || {
+    let paths = disk(stop, until, move || {
         for path in &paths {
             validate_disk_path(&slots, path)?;
         }
@@ -97,11 +98,12 @@ pub(super) async fn add(
     .await?;
     // Serialize unregistered probes only. In particular two probes of
     // one path cannot straddle a registration and leave a late Path block.
-    let _registration = tokio::time::timeout_at(until.into(), inner.ws.registration.lock())
-        .await
-        .map_err(|_| deadline())?;
+    let _registration = before(stop, until, async {
+        Ok(inner.ws.registration.lock().await)
+    })
+    .await?;
     {
-        let edit = before(until, inner.ws.edit(inner)).await?;
+        let edit = inner.ws.edit_until(inner, until).await?;
         check_add(&edit, id.as_ref(), &paths)?;
     }
     let mut scans = Vec::new();
@@ -109,7 +111,7 @@ pub(super) async fn add(
         scans.push(discovery::scan(inner, path.clone(), None, until).await?);
     }
     let slots = inner.ws.slots_root.clone();
-    let (scans, workspace_id) = disk(until, move || {
+    let (scans, workspace_id) = disk(stop, until, move || {
         for s in &scans {
             validate_disk_path(&slots, &s.root.path)?;
             s.checkout.verify()?;
@@ -117,8 +119,8 @@ pub(super) async fn add(
         Ok((scans, WorkspaceId(new_id("ws_").map_err(internal)?)))
     })
     .await?;
-    let (edit, mut known, existing) = before(until, async {
-        let edit = inner.ws.edit(inner).await?;
+    let (edit, mut known, existing) = before(stop, until, async {
+        let edit = inner.ws.edit_until(inner, until).await?;
         check_add(&edit, id.as_ref(), &paths)?;
         let known = edit.store().worktrees().await.map_err(store_failure)?;
         let existing = edit.store().workspaces().await.map_err(store_failure)?;

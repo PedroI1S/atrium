@@ -14,16 +14,6 @@ pub(super) fn refused(code: ErrorCode, message: &str) -> GitOpOutcome {
     }
 }
 
-/// The end of a message, which is where git says why.
-fn cut_start(text: &str, max: usize) -> String {
-    let text = text.trim();
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    let start = text.ceil_char_boundary(text.len() - (max - "…".len()));
-    format!("…{}", &text[start..])
-}
-
 /// Paths are never cut (S14): one over its cap is left out and counted.
 fn conflict(mut paths: Vec<String>, cleaned: bool) -> GitOpOutcome {
     let all = paths.len();
@@ -99,7 +89,8 @@ impl Op {
                 stderr_tail,
                 cleaned,
             } => {
-                let mut message = cut_start(&stderr_tail, MAX_TEXT_BYTES);
+                // Its end is where git says why.
+                let mut message = cut_start(stderr_tail.trim(), MAX_TEXT_BYTES);
                 if message.is_empty() {
                     message = match code {
                         Some(code) => format!("exited with {code}"),
@@ -154,15 +145,29 @@ pub(super) fn url_display(url: &str) -> String {
     shown
 }
 
-/// A hook or a helper may print the URL it was given.
-pub(super) fn redact(mut outcome: GitOpOutcome, url: &str) -> GitOpOutcome {
-    use GitOpOutcome::*;
+/// A hook or a helper may print the URL it was given. `atrium-git` keeps only
+/// the end of what they print, so the text can also begin inside the
+/// credentials.
+pub(super) fn redact(mut error: GitError, url: &str) -> GitError {
+    use GitError::*;
     if let Some(range) = userinfo(url)
-        && let Failed { message, .. } | Unknown { message } | Refused { message, .. } = &mut outcome
+        && let Failed {
+            stderr_tail: text, ..
+        }
+        | Invalid(text)
+        | Precondition(text)
+        | Unknown(text)
+        | Record(text) = &mut error
     {
-        *message = message.replace(&url[range], "");
+        let secret = &url[range];
+        // What is left of a character that was cut.
+        let start = text.trim_start_matches(char::REPLACEMENT_CHARACTER);
+        let cut = secret
+            .char_indices()
+            .find_map(|(at, _)| start.strip_prefix(&secret[at..]));
+        *text = cut.unwrap_or(text).replace(secret, "");
     }
-    outcome
+    error
 }
 
 #[cfg(test)]
@@ -187,23 +192,51 @@ mod tests {
 
     #[test]
     fn a_hooks_message_loses_the_credentials() {
-        let url = "https://me:secret@host/a.git";
-        let outcome = GitOpOutcome::Failed {
-            message: format!("pre-push {url} said me:secret@ twice"),
-            cleaned: false,
+        let url = "https://me:s3cret@host/a.git";
+        let shown = |stderr: &str| {
+            let error = GitError::Failed {
+                code: Some(1),
+                stderr_tail: stderr.into(),
+                cleaned: false,
+            };
+            match redact(error, url) {
+                GitError::Failed { stderr_tail, .. } => stderr_tail,
+                _ => panic!(),
+            }
         };
-        let GitOpOutcome::Failed { message, .. } = redact(outcome, url) else {
+        assert_eq!(
+            shown(&format!("pre-push {url} said me:s3cret@ twice")),
+            "pre-push https://host/a.git said  twice"
+        );
+        // Wherever `atrium-git` cut it.
+        let printed = format!("{url} refused");
+        for start in 0..printed.len() {
+            let shown = shown(&printed[start..]);
+            assert!(!shown.contains('@'), "{shown}");
+            assert!("https://host/a.git refused".ends_with(&shown), "{shown}");
+        }
+        let GitError::Unknown(text) = redact(GitError::Unknown(url.into()), url) else {
             panic!()
         };
-        assert_eq!(message, "pre-push https://host/a.git said  twice");
+        assert_eq!(text, "https://host/a.git");
+    }
+
+    /// S14 counts the bytes of the JSON.
+    #[test]
+    fn messages_keep_their_end_and_are_cut_by_their_json() {
+        for long in ["é", "\u{1}", "\"", "a\n"] {
+            let text = format!("{}é reason", long.repeat(MAX_TEXT_BYTES));
+            let shown = cut_start(&text, MAX_TEXT_BYTES);
+            assert!(shown.starts_with('…') && shown.ends_with("é reason"));
+            let json = json!(shown).to_string().len();
+            assert!((MAX_TEXT_BYTES - 6..=MAX_TEXT_BYTES).contains(&json));
+        }
+        let whole = "\u{1}".repeat((MAX_TEXT_BYTES - 2) / 6);
+        assert_eq!(cut_start(&whole, MAX_TEXT_BYTES), whole);
     }
 
     #[test]
-    fn messages_keep_their_end_and_paths_are_counted_not_cut() {
-        let text = format!("{}é reason", "é".repeat(MAX_TEXT_BYTES));
-        let shown = cut_start(&text, MAX_TEXT_BYTES);
-        assert!(shown.starts_with('…') && shown.ends_with("é reason"));
-        assert!(shown.len() <= MAX_TEXT_BYTES);
+    fn paths_are_counted_not_cut() {
         let mut paths = vec!["x".repeat(MAX_PATH_BYTES + 1), "y".repeat(MAX_PATH_BYTES)];
         paths.extend((0..MAX_CONFLICT_PATHS).map(|i| i.to_string()));
         let GitOpOutcome::Conflict { paths, omitted, .. } = conflict(paths, true) else {

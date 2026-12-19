@@ -21,7 +21,7 @@ mod outcome;
 mod tests;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ use tokio::sync::Notify;
 
 use crate::blocks::{self, Action};
 use crate::workspaces::*;
-use crate::worktrees::{self, git_dir, ready, root_record};
+use crate::worktrees::{self, check_checkout, ready, root_record};
 use crate::{Failure, Inner, Phase, StartError, failure, now_ms, store_failure};
 use outcome::{redact, refused, url_display};
 
@@ -48,15 +48,25 @@ const MAX_PREVIEWS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct State {
-    /// Git operations, worktree creations and removals, by id.
-    running: Mutex<HashMap<String, CancelToken>>,
+    running: Mutex<Running>,
     ended: Notify,
     previews: Mutex<HashMap<PreviewId, Preview>>,
+}
+
+/// Git operations, worktree creations and removals. Each has a number of its
+/// own: a worktree's removal can start while the task that created it, or
+/// that failed to remove it, still ends, and both have the worktree's id.
+#[derive(Default)]
+struct Running {
+    last: u64,
+    all: HashMap<u64, (String, CancelToken)>,
 }
 
 struct Preview {
     expires: Instant,
     used: bool,
+    /// It showed a safety block, which isn't in the spec.
+    blocked: bool,
     /// The worktree that the operation is recorded against.
     worktree: WorktreeId,
     spec: Spec,
@@ -76,25 +86,27 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// stops. Keep it until the outcome is stored.
 pub(crate) struct Tracked {
     inner: Arc<Inner>,
-    id: String,
+    number: u64,
     pub(crate) cancel: CancelToken,
 }
 
-/// The phase is read under the lock that [`stop_all`] takes after the phase
+/// The phase is read under the lock that [`cancel_all`] takes after the phase
 /// changed, so no operation is missed by it.
 pub(crate) fn track(inner: &Arc<Inner>, id: &str) -> Result<Tracked, Failure> {
     let mut running = locked(&inner.ws.git_ops.running);
     if inner.phase() != Phase::Running {
         return Err(blocks::stopping());
     }
-    if running.len() >= MAX_RUNNING {
+    if running.all.len() >= MAX_RUNNING {
         return Err(failure(ErrorCode::Busy, "Too many operations are running"));
     }
     let cancel = CancelToken::default();
-    running.insert(id.to_owned(), cancel.clone());
+    running.last += 1;
+    let number = running.last;
+    running.all.insert(number, (id.to_owned(), cancel.clone()));
     Ok(Tracked {
         inner: inner.clone(),
-        id: id.to_owned(),
+        number,
         cancel,
     })
 }
@@ -102,7 +114,7 @@ pub(crate) fn track(inner: &Arc<Inner>, id: &str) -> Result<Tracked, Failure> {
 impl Drop for Tracked {
     fn drop(&mut self) {
         let state = &self.inner.ws.git_ops;
-        locked(&state.running).remove(&self.id);
+        locked(&state.running).all.remove(&self.number);
         state.ended.notify_waiters();
         // A draining daemon may stop now.
         self.inner.quieter.notify_waiters();
@@ -110,23 +122,24 @@ impl Drop for Tracked {
 }
 
 pub(crate) fn running(inner: &Inner) -> usize {
-    locked(&inner.ws.git_ops.running).len()
+    locked(&inner.ws.git_ops.running).all.len()
 }
 
-/// Cancels every operation and returns once each has stored its outcome.
-/// The caller bounds the wait.
+pub(crate) fn cancel_all(inner: &Inner) {
+    let running = locked(&inner.ws.git_ops.running);
+    running.all.values().for_each(|(_, cancel)| cancel.cancel());
+}
+
+/// Returns once every operation, cancelled by [`cancel_all`], has stored its
+/// outcome. The caller bounds the wait.
 pub(crate) async fn stop_all(inner: &Arc<Inner>) {
     let state = &inner.ws.git_ops;
     loop {
         let ended = state.ended.notified();
         tokio::pin!(ended);
         ended.as_mut().enable();
-        {
-            let running = locked(&state.running);
-            if running.is_empty() {
-                return;
-            }
-            running.values().for_each(CancelToken::cancel);
+        if running(inner) == 0 {
+            return;
         }
         ended.await;
     }
@@ -223,9 +236,12 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
 
 async fn cancel(inner: &Arc<Inner>, id: GitOpId) -> Result<Value, Failure> {
     validate_id(&id.0, "op_")?;
-    if let Some(token) = locked(&inner.ws.git_ops.running).get(&id.0) {
-        token.cancel();
-        return Ok(Value::Null);
+    {
+        let running = locked(&inner.ws.git_ops.running);
+        if let Some((_, token)) = running.all.values().find(|(known, _)| *known == id.0) {
+            token.cancel();
+            return Ok(Value::Null);
+        }
     }
     let ops = inner.ws.store.git_ops();
     let ops = tokio::time::timeout(COMMAND_DEADLINE, ops)
@@ -270,6 +286,8 @@ pub(crate) fn check_file(file: &FileId) -> Result<(), Failure> {
 struct Op {
     summary: GitOpSummary,
     tree: WorktreeSummary,
+    /// The branches it may write, for the lock files it may leave.
+    branches: Vec<String>,
     root: RootRecord,
     tracked: Tracked,
 }
@@ -303,8 +321,8 @@ impl Op {
         self.context_until(limit + COMMAND_DEADLINE, &self.tracked.cancel)
     }
     /// For what has to happen after a cancel.
-    fn late_context(&self) -> GitCtx {
-        self.context_until(COMMAND_DEADLINE, &CancelToken::default())
+    fn late_context(&self, inner: &Inner) -> GitCtx {
+        self.context_until(COMMAND_DEADLINE, inner.ws.cleanup_token())
     }
     fn context_until(&self, limit: Duration, cancel: &CancelToken) -> GitCtx {
         context(
@@ -330,21 +348,35 @@ impl Op {
                 Instant::now() + limit,
             ) => guard.map_err(|(code, message)| {
                 if code == ErrorCode::DeadlineExceeded {
-                    refused(ErrorCode::Busy, "Another operation is using the repository")
+                    self.not_run(inner, ErrorCode::Busy, "Another operation is using the repository")
                 } else {
-                    refused(code, &message)
+                    self.not_run(inner, code, &message)
                 }
             })?,
         };
-        self.still_there(inner)?;
+        self.still_there(inner).await?;
         Ok(guard)
     }
 
-    fn still_there(&self, inner: &Inner) -> Result<(), GitOpOutcome> {
-        let now = ready(inner, &self.tree.worktree_id);
-        now.and_then(|_| git_dir(&self.root, self.path()))
-            .map(|_| ())
-            .map_err(|(code, message)| refused(code, &message))
+    async fn still_there(&self, inner: &Inner) -> Result<(), GitOpOutcome> {
+        let look = async {
+            ready(inner, &self.tree.worktree_id)?;
+            let ctx = self.context(Duration::ZERO);
+            check_checkout(&ctx, &self.root, self.path()).await
+        };
+        look.await
+            .map_err(|(code, message)| self.not_run(inner, code, &message))
+    }
+
+    /// Why it ended before git ran. A stop ends the waits by the daemon's
+    /// token or by the operation's own, whichever is seen first, and the
+    /// outcome is the same.
+    fn not_run(&self, inner: &Inner, code: ErrorCode, message: &str) -> GitOpOutcome {
+        if self.tracked.cancel.is_cancelled() || inner.phase() == Phase::Stopping {
+            self.cancelled(inner, true)
+        } else {
+            refused(code, message)
+        }
     }
 
     fn cancelled(&self, inner: &Inner, cleaned: bool) -> GitOpOutcome {
@@ -391,6 +423,7 @@ async fn begin(
     .await?;
     Ok(Op {
         summary,
+        branches: tree.branch.iter().cloned().collect(),
         tree,
         root,
         tracked,
@@ -427,7 +460,7 @@ async fn finish(inner: &Arc<Inner>, op: &Op, ended: Ended) {
         (GitOpOutcome::Committed { .. } | GitOpOutcome::Merged { .. }, Some(guard)) => {
             // Where HEAD is now: a hook may have committed on top.
             let repo = repo(&op.root);
-            let entries = guard.git().worktrees(&op.late_context(), &repo).await;
+            let entries = guard.git().worktrees(&op.late_context(inner), &repo).await;
             entries
                 .ok()
                 .and_then(|entries| entries.into_iter().find(|e| e.path == op.path()))
@@ -441,6 +474,13 @@ async fn finish(inner: &Arc<Inner>, op: &Op, ended: Ended) {
     summary.state = GitOpState::Finished {
         outcome: ended.outcome,
     };
+    // Before Edit, and while the guard keeps other writers of ours away.
+    let locks = if untidy {
+        let pushed = summary.kind == GitOpKind::Push;
+        worktrees::find_locks(&op.root, op.path(), op.branches.clone(), pushed).await
+    } else {
+        Ok(Vec::new())
+    };
     let Some(edit) = patient_edit(inner).await else {
         return;
     };
@@ -450,11 +490,7 @@ async fn finish(inner: &Arc<Inner>, op: &Op, ended: Ended) {
         if let Some(message) = ended.residue {
             add_residue(&edit, &summary, &message).await?;
         }
-        if untidy {
-            let branch = op.tree.branch.as_deref();
-            worktrees::record_locks(&edit, &op.root, &op.tree.worktree_id, op.path(), branch)
-                .await?;
-        }
+        worktrees::record_locks(&edit, &op.tree.root_id, &op.tree.worktree_id, &locks?).await?;
         edit.store()
             .put_git_op(&summary)
             .await
@@ -502,6 +538,8 @@ fn untidy(outcome: &GitOpOutcome) -> bool {
             | Cancelled { cleaned: false }
             | TimedOut { cleaned: false }
             | Interrupted { cleaned: false }
+            // Where the push is noted may be what failed.
+            | Pushed { upstream_set: false, .. }
     )
 }
 
@@ -562,7 +600,7 @@ async fn commit(
         check_ref(head)?;
     }
     request.files.iter().try_for_each(check_file)?;
-    let edit = inner.ws.edit(inner).await?;
+    let edit = inner.ws.edit_until(inner, until).await?;
     let op = begin(&edit, inner, &worktree, GitOpKind::Commit, until).await?;
     Ok(launch(inner, op, move |inner, op| async move {
         let guard = match op.lock(&inner, GIT_COMMIT_TIMEOUT).await {
@@ -603,6 +641,7 @@ fn new_preview(
     inner: &Inner,
     worktree: WorktreeId,
     spec: Spec,
+    blocked: bool,
 ) -> Result<(PreviewId, u64), Failure> {
     let id = PreviewId(new_id("pv_").map_err(internal)?);
     let ttl = inner.options.preview_ttl;
@@ -611,6 +650,7 @@ fn new_preview(
         Preview {
             expires: Instant::now() + ttl,
             used: false,
+            blocked,
             worktree,
             spec,
         },
@@ -618,18 +658,23 @@ fn new_preview(
     Ok((id, now_ms() + ttl.as_millis() as u64))
 }
 
-/// What a preview reads: a `Ready` worktree and its root, as registered.
+/// What a preview reads: a `Ready` worktree and its root, as registered, and
+/// the context of the reads in the worktree.
 async fn preview_target(
     inner: &Arc<Inner>,
     worktree: &WorktreeId,
-) -> Result<(WorktreeSummary, RootRecord), Failure> {
-    let edit = inner.ws.edit(inner).await?;
+    until: Instant,
+) -> Result<(WorktreeSummary, RootRecord, GitCtx), Failure> {
+    let edit = inner.ws.edit_until(inner, until).await?;
     let tree = ready(inner, worktree)?;
     blocks::check(inner, Action::Read)?;
     let root = root_record(edit.store(), &tree.root_id).await?;
     drop(edit);
-    git_dir(&root, Path::new(&tree.path))?;
-    Ok((tree, root))
+    let path = Path::new(&tree.path);
+    let stop = inner.ws.stop_token();
+    let ctx = context(&tree.root_id, Some(worktree), path, None, until, stop);
+    check_checkout(&ctx, &root, path).await?;
+    Ok((tree, root, ctx))
 }
 
 async fn prepare_push(
@@ -644,22 +689,14 @@ async fn prepare_push(
     {
         return Err(invalid("Invalid remote name"));
     }
-    let (tree, _) = preview_target(inner, &worktree).await?;
-    let path = PathBuf::from(&tree.path);
-    let ctx = context(
-        &tree.root_id,
-        Some(&worktree),
-        &path,
-        None,
-        until,
-        inner.ws.stop_token(),
-    );
+    let (tree, _, ctx) = preview_target(inner, &worktree, until).await?;
     let spec = git_read(inner)
-        .push_spec(&ctx, &path, remote.as_deref())
+        .push_spec(&ctx, Path::new(&tree.path), remote.as_deref())
         .await
-        .map_err(|e| git_failure(inner, e))?;
+        .map_err(|e| worktrees::read_failure(inner, &worktree, e))?;
     available(inner, until)?;
-    let (preview_id, expires_at_ms) = new_preview(inner, worktree, Spec::Push(spec.clone()))?;
+    let held = Spec::Push(spec.clone());
+    let (preview_id, expires_at_ms) = new_preview(inner, worktree, held, false)?;
     Ok(json!(PushPreview {
         preview_id,
         url_display: cut(&url_display(&spec.url), MAX_TEXT_BYTES),
@@ -681,7 +718,7 @@ async fn prepare_merge(
     until: Instant,
 ) -> Result<Value, Failure> {
     check_ref(&into)?;
-    let (tree, root) = preview_target(inner, &worktree).await?;
+    let (tree, root, _) = preview_target(inner, &worktree, until).await?;
     let main = {
         let hub = inner.hub();
         let mut trees = hub.ws.trees.values();
@@ -714,20 +751,22 @@ async fn prepare_merge(
         .await
         .map_err(|e| match e {
             GitError::Failed { .. } => failure(ErrorCode::Precondition, "Unknown branch"),
-            e => git_failure(inner, e),
+            e => worktrees::read_failure(inner, &worktree, e),
         })?;
     let mut blockers: Vec<_> = spec
         .blockers
         .iter()
         .map(|b| cut(b, MAX_TEXT_BYTES))
         .collect();
-    if blocks::check(inner, Action::Write(&tree.root_id, Some(&main))).is_err() {
+    let blocked = blocks::check(inner, Action::Write(&tree.root_id, Some(&main))).is_err();
+    if blocked {
         blockers.push("a safety block must be resolved first".into());
     }
     let omitted_blockers = blockers.len().saturating_sub(MAX_BLOCKERS) as u32;
     blockers.truncate(MAX_BLOCKERS);
     available(inner, until)?;
-    let (preview_id, expires_at_ms) = new_preview(inner, main.clone(), Spec::Merge(spec.clone()))?;
+    let held = Spec::Merge(spec.clone());
+    let (preview_id, expires_at_ms) = new_preview(inner, main.clone(), held, blocked)?;
     Ok(json!(MergePreview {
         preview_id,
         branch: spec.branch,
@@ -751,8 +790,8 @@ async fn run_preview(
     until: Instant,
 ) -> Result<Value, Failure> {
     validate_id(&id.0, "pv_")?;
-    let edit = inner.ws.edit(inner).await?;
-    let (worktree, spec, expires, used) = {
+    let edit = inner.ws.edit_until(inner, until).await?;
+    let (worktree, spec, expires, used, blocked) = {
         let previews = locked(&inner.ws.git_ops.previews);
         let p = previews.get(&id).ok_or_else(unknown)?;
         let same = matches!(
@@ -762,9 +801,12 @@ async fn run_preview(
         if !same {
             return Err(unknown());
         }
-        (p.worktree.clone(), p.spec.clone(), p.expires, p.used)
+        let spec = p.spec.clone();
+        (p.worktree.clone(), spec, p.expires, p.used, p.blocked)
     };
-    let op = begin(&edit, inner, &worktree, kind, until).await?;
+    let mut op = begin(&edit, inner, &worktree, kind, until).await?;
+    let (Spec::Push(PushSpec { branch, .. }) | Spec::Merge(MergeSpec { into: branch, .. })) = &spec;
+    op.branches.push(branch.clone());
     // Under Edit, like the look above: of two commands with one preview,
     // one finds it used.
     if let Some(preview) = locked(&inner.ws.git_ops.previews).get_mut(&id) {
@@ -774,6 +816,15 @@ async fn run_preview(
     Ok(launch(inner, op, move |inner, op| async move {
         if used {
             return expired("The preview was already used").into();
+        }
+        if blocked {
+            // It is gone now, or `begin` would have refused. A preview with
+            // a blocker never merges, whatever became of the blocker.
+            return GitOpOutcome::Refused {
+                code: GitRefusal::PreviewChanged,
+                message: "The safety block of the preview was resolved since".into(),
+            }
+            .into();
         }
         match spec {
             Spec::Push(spec) => push(&inner, &op, &spec, expires).await,
@@ -789,17 +840,23 @@ fn expired(message: &str) -> GitOpOutcome {
     }
 }
 
-/// The lock first, then the time: a preview can expire in the line for it.
+/// The time is asked twice: an expired preview doesn't get in the line for
+/// the lock, and one can expire in it.
 async fn lock_preview(
     inner: &Arc<Inner>,
     op: &Op,
     limit: Duration,
     expires: Instant,
 ) -> Result<RootWrite, GitOpOutcome> {
+    let in_time = || {
+        if Instant::now() >= expires {
+            return Err(expired("The preview has expired"));
+        }
+        Ok(())
+    };
+    in_time()?;
     let guard = op.lock(inner, limit).await?;
-    if Instant::now() >= expires {
-        return Err(expired("The preview has expired"));
-    }
+    in_time()?;
     Ok(guard)
 }
 
@@ -837,20 +894,22 @@ async fn push(inner: &Arc<Inner>, op: &Op, spec: &PushSpec, expires: Instant) ->
         Err(outcome) => return outcome.into(),
     };
     let ctx = op.context(GIT_PUSH_TIMEOUT);
+    // Before any message is made of an error, because that may cut it.
+    let redact = |error| redact(error, &spec.url);
     let now = guard.git().push_spec(&ctx, op.path(), Some(&spec.remote));
-    let outcome = match changed(inner, op, now.await, spec) {
+    let outcome = match changed(inner, op, now.await.map_err(redact), spec) {
         Some(outcome) => outcome,
         None => match guard.git().push(&ctx, op.path(), spec).await {
             Ok(upstream_set) => GitOpOutcome::Pushed {
                 commit: spec.commit.clone(),
                 upstream_set,
             },
-            Err(error) => op.outcome(inner, error, None),
+            Err(error) => op.outcome(inner, redact(error), None),
         },
     };
     Ended {
         guard: Some(guard),
-        outcome: redact(outcome, &spec.url),
+        outcome,
         residue: None,
     }
 }
@@ -892,7 +951,7 @@ async fn merge(inner: &Arc<Inner>, op: &Op, spec: &MergeSpec, expires: Instant) 
                         | GitError::Cancelled { cleaned: true }
                 );
                 let clean = checked
-                    || spec_now(op.late_context())
+                    || spec_now(op.late_context(inner))
                         .await
                         .is_ok_and(|now| now == *spec);
                 if !clean {
@@ -932,10 +991,10 @@ async fn pull_request(
     {
         return Err(invalid("Invalid pull request title or body"));
     }
-    let edit = inner.ws.edit(inner).await?;
+    let edit = inner.ws.edit_until(inner, until).await?;
     let op = begin(&edit, inner, &worktree, GitOpKind::PullRequest, until).await?;
     Ok(launch(inner, op, move |inner, op| async move {
-        if let Err(outcome) = op.still_there(&inner) {
+        if let Err(outcome) = op.still_there(&inner).await {
             return outcome.into();
         }
         let ctx = op.context(GH_TIMEOUT);

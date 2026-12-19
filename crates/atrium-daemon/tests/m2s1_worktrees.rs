@@ -7,8 +7,8 @@ mod common;
 mod m2s1_git_support;
 mod m2s1_support;
 
-use atrium_core::Store;
 use atrium_core::store::SqliteStore;
+use atrium_core::{Store, WorktreeRecord};
 use atrium_protocol::agent::{AgentEvent, AgentEventEnvelope, Provider, ToolKind};
 use atrium_protocol::git::*;
 use atrium_protocol::limits::*;
@@ -18,6 +18,7 @@ use common::{Rig, native, soon};
 use m2s1_git_support::*;
 use m2s1_support::*;
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 fn refresh_cmd(tree: &WorktreeId) -> Cmd {
@@ -558,6 +559,396 @@ async fn s7_replaced_folder_is_refused_before_removal() {
     rig.stop(true).await;
 }
 
+/// The record as it would be if its worktree had been made an hour earlier,
+/// and the folder there now had got the inode of the one that Atrium made.
+/// Many file systems do that at once. The store keeps a record's first time,
+/// so the record is put in again.
+async fn an_hour_older(rig: &Rig, id: &WorktreeId, change: impl Fn(&mut WorktreeRecord)) {
+    let store = db(rig).await;
+    let records = store.worktrees().await.unwrap();
+    let mut t = records.into_iter().find(|t| t.worktree_id == *id).unwrap();
+    let meta = fs::symlink_metadata(&t.path).unwrap();
+    t.leaf = Some(atrium_core::LeafId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    });
+    t.created_ms -= 3_600_000;
+    change(&mut t);
+    store.remove_worktree_record(id).await.unwrap();
+    store.put_worktree(&t).await.unwrap();
+}
+
+/// S7: the user deleted the worktree and made something of their own at its
+/// path: an empty folder, or a worktree of the same repository. Neither is
+/// Atrium's to delete, not even after a crash, and the user is told how to go
+/// on.
+#[tokio::test]
+async fn s7_a_folder_made_again_at_the_same_path_is_never_removed() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let mut made = Vec::new();
+    for name in ["empty", "worktree"] {
+        let tree = created(&mut c, &mut w, &ws, name).await;
+        fs::remove_dir_all(&tree.path).unwrap();
+        git(&root, &["worktree", "prune"]).await;
+        fs::create_dir(&tree.path).unwrap();
+        made.push(tree);
+    }
+    let [empty, worktree] = &made[..] else {
+        panic!()
+    };
+    git(
+        &root,
+        &["worktree", "add", "-b", "theirs", &worktree.path, "dev"],
+    )
+    .await;
+    let theirs = Path::new(&worktree.path);
+    fs::write(theirs.join("work"), "not committed").unwrap();
+    let before = contents(theirs);
+    let kept = || Path::new(&empty.path).is_dir() && contents(theirs) == before;
+    rig.stop(true).await;
+    for tree in &made {
+        an_hour_older(&rig, &tree.worktree_id, |_| {}).await;
+    }
+    rig.boot(|_| {}).await;
+    let mut c = rig.dev().await;
+    for tree in &made {
+        for discard in [false, true] {
+            let remove = remove_cmd(&tree.worktree_id, discard, BranchDeletion::Force);
+            let (code, message) = c.command(remove).await.unwrap_err();
+            assert_eq!(code, Code::Precondition);
+            assert!(message.contains("replaced"), "{message}");
+            assert!(message.contains("git worktree prune"), "{message}");
+        }
+    }
+    assert!(kept());
+
+    // A crash during a removal, and during a creation.
+    let base = head(&root).await;
+    for creating in [false, true] {
+        rig.stop(true).await;
+        for tree in &made {
+            an_hour_older(&rig, &tree.worktree_id, |t| {
+                // The hour is already in the record.
+                t.created_ms += 3_600_000;
+                t.state = match creating {
+                    true => WorktreeState::Creating,
+                    false => WorktreeState::Removing,
+                };
+                t.op = Some(match creating {
+                    true => atrium_core::WorktreeOp::Create {
+                        branch: t.branch.clone().unwrap(),
+                        branch_created: false,
+                        base_commit: base.clone(),
+                    },
+                    false => atrium_core::WorktreeOp::Remove {
+                        discard_changes: true,
+                        branch: BranchDeletion::Keep,
+                        branch_tip: None,
+                    },
+                });
+            })
+            .await;
+        }
+        rig.boot(|_| {}).await;
+        let w = Watch::new(&rig).await;
+        for tree in &made {
+            let state = &w.trees[&tree.worktree_id].state;
+            assert!(matches!(state, WorktreeState::Failed { .. }), "{state:?}");
+        }
+        assert!(kept());
+    }
+
+    // What the message says works: the folder goes elsewhere, and then
+    // Atrium's record can go.
+    let elsewhere = theirs.with_file_name("elsewhere");
+    let moved = elsewhere.to_str().unwrap();
+    git(&root, &["worktree", "move", &worktree.path, moved]).await;
+    let mut c = rig.dev().await;
+    let mut w = Watch::new(&rig).await;
+    let id = &worktree.worktree_id;
+    c.ok(remove_cmd(id, true, BranchDeletion::Keep)).await;
+    w.forget_failure(id);
+    w.removed(id).await.unwrap();
+    assert_eq!(fs::read(elsewhere.join("work")).unwrap(), b"not committed");
+    rig.stop(true).await;
+}
+
+/// S7: the folder is Atrium's, but the worktree that its `.git` names isn't.
+/// And a worktree whose agent switched the branch is still Atrium's.
+#[tokio::test]
+async fn s7_only_the_worktree_that_atrium_registered_is_removed() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let tree = created(&mut c, &mut w, &ws, "mine").await;
+    let other = created(&mut c, &mut w, &ws, "other").await;
+    let (path, other) = (Path::new(&tree.path), Path::new(&other.path));
+    let remove = remove_cmd(&tree.worktree_id, true, BranchDeletion::Keep);
+    let own = fs::read(path.join(".git")).unwrap();
+    fs::copy(other.join(".git"), path.join(".git")).unwrap();
+    let (code, message) = c.command(remove.clone()).await.unwrap_err();
+    assert_eq!(code, Code::Precondition);
+    assert!(message.contains("another"), "{message}");
+    assert!(path.join(".git").exists());
+    fs::write(path.join(".git"), own).unwrap();
+
+    git(path, &["checkout", "-b", "switched"]).await;
+    commit_file(path, "more", "").await;
+    c.ok(remove).await;
+    w.removed(&tree.worktree_id).await.unwrap();
+    assert!(!path.exists());
+    assert!(other.exists());
+    rig.stop(true).await;
+}
+
+/// S13: a read has a process there. Its folder stays until that ended.
+#[tokio::test]
+async fn a_removal_is_refused_while_a_read_runs_in_the_worktree() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    commit_file(&root, ".gitattributes", "big filter=slow\n").await;
+    commit_file(&root, "big", "one").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let tree = created(&mut c, &mut w, &ws, "read").await;
+    let path = Path::new(&tree.path);
+    let gate = Gate::new(&rig, "filter");
+    let filter = rig.folder.path().canonicalize().unwrap().join("slow");
+    script(&filter, &format!("{}\nexec cat", gate.body()));
+    let filter = filter.to_str().unwrap();
+    git(&root, &["config", "filter.slow.clean", filter]).await;
+    fs::write(path.join("big"), "two").unwrap();
+    let diff = Cmd::GetDiff {
+        worktree_id: tree.worktree_id.clone(),
+        scope: DiffScope::Uncommitted,
+    };
+    let mut reader = rig.dev().await;
+    let remove = remove_cmd(&tree.worktree_id, true, BranchDeletion::Force);
+    let refused = async {
+        gate.started().await;
+        let refused = c.command(remove.clone()).await;
+        gate.go();
+        refused
+    };
+    let (_, refused) = tokio::join!(reader.command(diff), refused);
+    let (code, message) = refused.unwrap_err();
+    assert_eq!(code, Code::Busy);
+    assert!(message.contains("command"), "{message}");
+    assert_eq!(fs::read(path.join("big")).unwrap(), b"two");
+    c.ok(remove).await;
+    w.removed(&tree.worktree_id).await.unwrap();
+    rig.stop(true).await;
+}
+
+/// S7, S13: the branch of a creation that git couldn't finish is locked. It
+/// is said that the branch is still there, and the lock blocks the root.
+#[tokio::test]
+async fn a_branch_that_couldnt_be_taken_back_is_shown_and_its_lock_blocks() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    commit_file(&root, ".gitattributes", "big filter=bad\n").await;
+    commit_file(&root, "big", "one").await;
+    // The checkout fails, and by then the branch is locked.
+    let lock = root.join(".git/refs/heads/atrium/half.lock");
+    let filter = rig.folder.path().canonicalize().unwrap().join("bad");
+    script(&filter, &format!(": > '{}'; exit 1", lock.display()));
+    let filter = filter.to_str().unwrap();
+    git(&root, &["config", "filter.bad.smudge", filter]).await;
+    git(&root, &["config", "filter.bad.required", "true"]).await;
+    git(&root, &["config", "filter.bad.clean", "cat"]).await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let tree = c.ok(create_cmd(&ws, "half", None)).await;
+    let tree: WorktreeSummary = serde_json::from_value(tree).unwrap();
+    let tree = w.settled(&tree.worktree_id).await;
+    let WorktreeState::Failed { message } = &tree.state else {
+        panic!("{tree:?}")
+    };
+    assert!(message.contains("Not cleaned up"), "{message}");
+    assert_eq!(tree.branch.as_deref(), Some("atrium/half"));
+    assert_eq!(branches(&root).await, ["atrium/half", "dev"]);
+    let block = w.block().await;
+    assert!(matches!(block.resource, BlockedResource::Root { .. }));
+    let shown = lock.to_str().unwrap();
+    assert!(matches!(&block.kind, BlockKind::LockFile { path } if path == shown));
+    let id = &tree.worktree_id;
+    let remove = || remove_cmd(id, true, BranchDeletion::Force);
+    assert_eq!(c.refused(remove()).await, Code::Blocked);
+
+    // Once the lock is gone, the user can end it.
+    fs::remove_file(&lock).unwrap();
+    c.ok(refresh_cmd(&main_of(&w))).await;
+    c.ok(remove()).await;
+    w.forget_failure(id);
+    w.removed(id).await.unwrap();
+    assert_eq!(branches(&root).await, ["dev"]);
+
+    // Locked before git made the branch: the record names none.
+    let lock = lock.with_file_name("early.lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    let tree = c.ok(create_cmd(&ws, "early", None)).await;
+    let tree: WorktreeSummary = serde_json::from_value(tree).unwrap();
+    let tree = w.settled(&tree.worktree_id).await;
+    assert!(matches!(tree.state, WorktreeState::Failed { .. }));
+    assert_eq!(tree.branch, None);
+    let blocks = view(&rig).await.blocks;
+    let shown = lock.to_str().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert!(matches!(&blocks[0].kind, BlockKind::LockFile { path } if path == shown));
+    rig.stop(true).await;
+}
+
+/// The same for a removal, also if the branch was only to go if merged: it
+/// is, and it was kept for another reason.
+#[tokio::test]
+async fn a_merged_branch_that_couldnt_be_deleted_is_not_called_unmerged() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let tree = created(&mut c, &mut w, &ws, "merged").await;
+    let id = &tree.worktree_id;
+    let lock = root.join(".git/refs/heads/atrium/merged.lock");
+    fs::write(&lock, "").unwrap();
+    let remove = || remove_cmd(id, false, BranchDeletion::IfMerged);
+    c.ok(remove()).await;
+    let message = w.removed(id).await.unwrap_err();
+    assert!(message.contains("was kept"), "{message}");
+    assert_eq!(branches(&root).await, ["atrium/merged", "dev"]);
+    fs::remove_file(&lock).unwrap();
+    c.ok(refresh_cmd(&main_of(&w))).await;
+    c.ok(remove()).await;
+    w.forget_failure(id);
+    w.removed(id).await.unwrap();
+    assert_eq!(branches(&root).await, ["dev"]);
+    rig.stop(true).await;
+}
+
+/// Requirement 6: a crash while git made the branch leaves it locked, and
+/// nothing else says that this creation ever named it. Another creation in
+/// the same root is still taken back.
+#[tokio::test]
+async fn the_lock_of_a_crashed_creation_blocks_and_others_are_still_cleaned() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let whole = created(&mut c, &mut w, &ws, "whole").await;
+    rig.stop(true).await;
+    let base = head(&root).await;
+    git(&root, &["branch", "atrium/second"]).await;
+    let lock = root.join(".git/refs/heads/atrium/first.lock");
+    fs::write(&lock, "").unwrap();
+    let store = db(&rig).await;
+    let mut t = store.worktrees().await.unwrap();
+    t.retain(|t| t.worktree_id == whole.worktree_id);
+    let mut t = t.remove(0);
+    for (n, name) in [(1, "first"), (2, "second")] {
+        let branch = format!("atrium/{name}");
+        t.worktree_id = WorktreeId(format!("wt_{n:016x}"));
+        t.path = t.path.with_file_name(name);
+        t.leaf = None;
+        t.state = WorktreeState::Creating;
+        t.branch = Some(branch.clone());
+        t.op = Some(atrium_core::WorktreeOp::Create {
+            branch,
+            branch_created: n == 2,
+            base_commit: base.clone(),
+        });
+        store.put_worktree(&t).await.unwrap();
+    }
+    drop(store);
+    rig.boot(|_| {}).await;
+    let snap = view(&rig).await;
+    let shown = lock.to_str().unwrap();
+    assert_eq!(snap.blocks.len(), 1);
+    assert!(matches!(&snap.blocks[0].kind, BlockKind::LockFile { path } if path == shown));
+    assert_eq!(branches(&root).await, ["atrium/whole", "dev"]);
+    rig.stop(true).await;
+}
+
+/// S14: refused before anything is stored or made.
+#[tokio::test]
+async fn a_branch_that_looks_like_an_option_is_refused_at_once() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let text = "[worktree]\nbranch_prefix = \"-bad/\"\n";
+    fs::write(root.join("atrium.toml"), text).unwrap();
+    let sha256 = config(&mut c, &ws).await.sha256.unwrap();
+    c.ok(trust_cmd(&ws, sha256)).await;
+    let create = create_cmd(&ws, "one", None);
+    assert_eq!(c.refused(create).await, Code::Invalid);
+    assert_eq!(view(&rig).await.trees.len(), 1);
+    assert!(!root.with_file_name("main-wt").exists());
+    rig.stop(true).await;
+}
+
+/// S7: ancestors that others could change, or that lead elsewhere. An
+/// ancestor of another user takes another user: `atrium-git` tests that rule.
+#[tokio::test]
+async fn s7_unsafe_ancestors_are_refused() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let home = root.parent().unwrap();
+    let real = home.join("real");
+    let open = home.join("open");
+    for dir in [&real, &open] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o770)).unwrap();
+    std::os::unix::fs::symlink(&real, home.join("link")).unwrap();
+    for (n, dir, at_once) in [
+        (0, "~/link", false),
+        (1, "~/link/below", false),
+        (2, "~/open", false),
+        (3, "~/open/below", false),
+        (4, "~/real/../real", true),
+    ] {
+        let text = format!("[worktree]\ndir = \"{dir}\"\n");
+        fs::write(root.join("atrium.toml"), text).unwrap();
+        let sha256 = config(&mut c, &ws).await.sha256.unwrap();
+        c.ok(trust_cmd(&ws, sha256)).await;
+        let create = create_cmd(&ws, &format!("tree {n}"), None);
+        if at_once {
+            assert_eq!(c.refused(create).await, Code::Precondition, "{dir}");
+        } else {
+            let tree = c.ok(create).await;
+            let tree: WorktreeSummary = serde_json::from_value(tree).unwrap();
+            let tree = w.settled(&tree.worktree_id).await;
+            let WorktreeState::Failed { message } = &tree.state else {
+                panic!("{dir}: {tree:?}")
+            };
+            assert!(message.contains("ancestor"), "{dir}: {message}");
+        }
+        assert!(contents(&real).is_empty() && contents(&open).is_empty());
+        assert!(!real.join("below").exists() && !open.join("below").exists());
+    }
+    assert_eq!(branches(&root).await, ["dev"]);
+    // Positive control.
+    fs::write(root.join("atrium.toml"), "[worktree]\ndir = \"~/real\"\n").unwrap();
+    let sha256 = config(&mut c, &ws).await.sha256.unwrap();
+    c.ok(trust_cmd(&ws, sha256)).await;
+    created(&mut c, &mut w, &ws, "fine").await;
+    assert!(real.join("fine").exists());
+    rig.stop(true).await;
+}
+
 /// Atrium never prunes, so a folder that the user deleted is the user's to
 /// tell git about.
 #[tokio::test]
@@ -599,6 +990,11 @@ async fn s9_no_content_read_without_user_action() {
     let mut w = Watch::new(&rig).await;
     let tree = created(&mut c, &mut w, &ws, "owned").await;
     let path = PathBuf::from(&tree.path);
+    // Two branches that the recovery below deletes: that of a creation, and
+    // that of a removal whose folder git had already removed.
+    let gone = created(&mut c, &mut w, &ws, "gone").await;
+    git(&root, &["worktree", "remove", &gone.path]).await;
+    git(&root, &["branch", "atrium/other"]).await;
     let marks = rig.folder.path().canonicalize().unwrap().join("marks");
     let mark = rig.folder.path().canonicalize().unwrap().join("mark");
     script(&mark, &format!("echo \"$0 $*\" >> '{}'", marks.display()));
@@ -608,6 +1004,7 @@ async fn s9_no_content_read_without_user_action() {
         "filter.m.process",
         "diff.external",
         "diff.m.command",
+        "diff.m.textconv",
         "core.pager",
         "core.editor",
         "core.sshCommand",
@@ -651,27 +1048,38 @@ async fn s9_no_content_read_without_user_action() {
             .unwrap();
     }
     let records = store.worktrees().await.unwrap();
-    let owned = records.iter().find(|t| t.kind == WorktreeKind::Owned);
-    let mut half = owned.unwrap().clone();
-    half.state = WorktreeState::Removing;
-    half.op = Some(atrium_core::WorktreeOp::Remove {
-        discard_changes: true,
-        branch: BranchDeletion::Force,
-        branch_tip: tree.head.clone(),
-    });
-    store.put_worktree(&half).await.unwrap();
+    let mut half = None;
+    for id in [&gone.worktree_id, &tree.worktree_id] {
+        let mut t = records
+            .iter()
+            .find(|t| t.worktree_id == *id)
+            .unwrap()
+            .clone();
+        t.state = WorktreeState::Removing;
+        t.op = Some(atrium_core::WorktreeOp::Remove {
+            discard_changes: true,
+            branch: BranchDeletion::Force,
+            branch_tip: tree.head.clone(),
+        });
+        store.put_worktree(&t).await.unwrap();
+        half = Some(t);
+    }
+    let mut half = half.unwrap();
     half.worktree_id = WorktreeId("wt_0000000000000001".into());
     half.path = path.with_file_name("other");
     half.leaf = None;
     half.state = WorktreeState::Creating;
     half.op = Some(atrium_core::WorktreeOp::Create {
         branch: "atrium/other".into(),
-        branch_created: false,
+        branch_created: true,
         base_commit: tree.head.clone().unwrap(),
     });
     store.put_worktree(&half).await.unwrap();
     drop(store);
     rig.boot(|_| {}).await;
+    let refs = fs::read_dir(root.join(".git/refs/heads/atrium")).unwrap();
+    let refs: Vec<_> = refs.map(|r| r.unwrap().file_name()).collect();
+    assert_eq!(refs, ["owned"], "positive control: branches were deleted");
     let mut c = rig.dev().await;
     let snap = view(&rig).await;
     assert_eq!(snap.trees.len(), 3);
@@ -754,8 +1162,18 @@ async fn s18_set_worktree_base() {
     ] {
         let now: WorktreeSummary = serde_json::from_value(c.ok(set(id, name)).await).unwrap();
         assert_eq!(now.base, base(name, commit));
-        c.ok(diff(id)).await;
+        let summary: DiffSummary = serde_json::from_value(c.ok(diff(id)).await).unwrap();
+        let files: Vec<_> = summary.files.iter().map(|f| f.path.as_str()).collect();
+        let committed: &[&str] = if id == &tree { &["feature.txt"] } else { &[] };
+        assert_eq!(files, committed, "exactly what was committed");
     }
+    // Two histories with nothing in common.
+    let files = git(&root, &["rev-parse", "dev^{tree}"]).await;
+    let orphan = git(&root, &["commit-tree", "-m", "orphan", &files]).await;
+    git(&root, &["branch", "orphan", &orphan]).await;
+    c.ok(set(&tree, "orphan")).await;
+    assert_eq!(c.refused(diff(&tree)).await, Code::Precondition);
+    c.ok(set(&tree, "dev")).await;
     let now: WorktreeSummary = serde_json::from_value(c.ok(refresh_cmd(&tree)).await).unwrap();
     assert_eq!(now.git.unwrap().ahead_of_base, Some(1));
     // The commit is the one of the moment: the branch moving changes nothing.
@@ -908,6 +1326,56 @@ async fn s14_oversized_inputs_are_refused_not_truncated() {
     assert_eq!(large.state, ConfigState::TooLarge { bytes: 257 * 1024 });
     let create = create_cmd(&ws, "b", None);
     assert_eq!(c.refused(create).await, Code::Precondition);
+    rig.stop(true).await;
+}
+
+/// A commit that ended while a refresh was reading: the refresh, which read
+/// the old HEAD, doesn't put it back.
+#[tokio::test]
+async fn a_refresh_doesnt_undo_a_commit_that_ended_meanwhile() {
+    // The first `status` with a gate there waits. By then the refresh has
+    // the HEAD from the list of worktrees.
+    let also = "case \" $* \" in *' status '*) \
+                if mv \"$HOME/gate\" \"$HOME/reached\" 2>/dev/null; then n=0; \
+                while ! test -e \"$HOME/go\" && test $n -lt 6000; \
+                do sleep 0.02; n=$((n+1)); done; fi;; esac";
+    let name = "a_refresh_doesnt_undo_a_commit_that_ended_meanwhile";
+    if isolated(name, also, "exit 9").await.is_none() {
+        return;
+    }
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let main = main_of(&w);
+    let before = head(&root).await;
+    let refreshed: WorktreeSummary =
+        serde_json::from_value(c.ok(refresh_cmd(&main)).await).unwrap();
+    assert_eq!(refreshed.head.as_ref(), Some(&before));
+
+    // Git runs with the rig's HOME.
+    let home = rig.home.clone();
+    fs::write(home.join("gate"), "").unwrap();
+    fs::write(root.join("a"), "a").unwrap();
+    let mut other = rig.dev().await;
+    let commits = async {
+        until_async(async || home.join("reached").exists()).await;
+        let commit = commit_cmd(&main, &["a"], Some(&before));
+        let outcome = run(&mut other, &mut w, commit).await;
+        fs::write(home.join("go"), "").unwrap();
+        outcome
+    };
+    let (refreshed, outcome) = tokio::join!(c.ok(refresh_cmd(&main)), commits);
+    let commit = head(&root).await;
+    assert_ne!(commit, before);
+    let expected = GitOpOutcome::Committed {
+        commit: commit.clone(),
+    };
+    assert_eq!(outcome, expected);
+    let refreshed: WorktreeSummary = serde_json::from_value(refreshed).unwrap();
+    assert_eq!(refreshed.head.as_ref(), Some(&commit));
+    assert_eq!(view(&rig).await.trees[0].head, Some(commit));
     rig.stop(true).await;
 }
 

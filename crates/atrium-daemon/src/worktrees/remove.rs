@@ -27,35 +27,40 @@ async fn place(
     t: &WorktreeRecord,
 ) -> Result<Place, GitError> {
     let refuse = |why: &str| Err(GitError::Precondition(why.into()));
-    let exists = match std::fs::symlink_metadata(&t.path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return refuse(&format!("the folder can't be read: {error}")),
-    };
-    if exists && t.leaf.is_none() && t.state != WorktreeState::Ready {
-        // The creation ended before it made a folder: this one is foreign.
-        return Ok(Place::Gone);
-    }
-    if exists && (t.leaf.is_none() || leaf_of(&t.path) != t.leaf) {
-        return refuse("the folder was replaced");
+    let leaf = look_at_leaf(ctx, t).await?;
+    if let Leaf::Foreign(why) = leaf {
+        if t.leaf.is_none() && t.state != WorktreeState::Ready {
+            // The creation ended before it made a folder.
+            return Ok(Place::Gone);
+        }
+        return refuse(why);
     }
     let registered = entries(git, ctx, root)
         .await?
         .iter()
         .any(|e| e.path == t.path);
-    match (exists, registered) {
-        (true, true) => Ok(Place::Present),
-        (true, false) => Ok(Place::Unregistered),
-        (false, false) => Ok(Place::Gone),
-        // Atrium never prunes.
-        (false, true) => refuse(
-            "the folder is gone, but git still has the worktree: run `git worktree prune`, \
-             then remove it again",
-        ),
+    match (leaf, registered) {
+        (Leaf::Ours(born), true) => {
+            let (root, t) = (root.clone(), t.clone());
+            let ours = look(ctx, move || registered_here(&root, &t, born));
+            ours.await?.map_err(GitError::Precondition)?;
+            Ok(Place::Present)
+        }
+        (_, true) => {
+            // Atrium never prunes.
+            refuse(
+                "the folder is gone, but git still has the worktree: run `git worktree prune`, \
+                 then remove it again",
+            )
+        }
+        (Leaf::Ours(_), false) => Ok(Place::Unregistered),
+        (_, false) => Ok(Place::Gone),
     }
 }
 
-/// S7: no live session, terminal, run or operation. Call it under Edit.
+/// S7, S13: no live session, terminal, run, operation or process. Call it
+/// under Edit. Once the removal is stored under that same Edit, no read gets
+/// a process there any more (`Recorder::admit`).
 async fn idle(edit: &Edit<'_>, id: &WorktreeId) -> Result<(), Failure> {
     let busy = |what: &str| Err(failure(ErrorCode::Busy, format!("{what} in the worktree")));
     let live: Vec<_> = edit.inner.sessions().keys().cloned().collect();
@@ -96,6 +101,14 @@ async fn idle(edit: &Edit<'_>, id: &WorktreeId) -> Result<(), Failure> {
     {
         return busy("A git operation is running");
     }
+    use atrium_host::supervise::ProcessOwner::*;
+    let processes = store.processes().await.map_err(store_failure)?;
+    if processes.iter().any(|row| match &row.owner {
+        Git { worktree, .. } => worktree.as_ref() == Some(id),
+        CheckRun { worktree, .. } | Terminal { worktree, .. } => worktree == id,
+    }) {
+        return busy("A command is still running");
+    }
     Ok(())
 }
 
@@ -132,7 +145,7 @@ pub(super) async fn remove(
 ) -> Result<Value, Failure> {
     validate_id(&id.0, "wt_")?;
     let (t, root) = {
-        let edit = inner.ws.edit(inner).await?;
+        let edit = inner.ws.edit_until(inner, until).await?;
         let t = removable(inner, &edit, &id).await?;
         let root = root_record(edit.store(), &t.root_id).await?;
         (t, root)
@@ -144,7 +157,7 @@ pub(super) async fn remove(
     let failed = |e| git_failure(inner, e);
     match place(&git, &ctx, &root, &t).await.map_err(failed)? {
         Place::Present if !discard_changes => {
-            git_dir(&root, &t.path)?;
+            check_checkout(&ctx, &root, &t.path).await?;
             let status = git.status(&ctx, &t.path, None).await.map_err(failed)?;
             if status.changed_files + status.untracked + status.conflicted > 0
                 || status.overflow
@@ -163,7 +176,7 @@ pub(super) async fn remove(
         (Some(branch), _) => tip(&git, &ctx, &root, branch).await.map_err(failed)?,
     };
 
-    let edit = inner.ws.edit(inner).await?;
+    let edit = inner.ws.edit_until(inner, until).await?;
     let now = removable(inner, &edit, &id).await?;
     if now.leaf != t.leaf || now.branch != t.branch {
         return Err(failure(ErrorCode::Precondition, "The worktree changed"));
@@ -237,8 +250,9 @@ impl Removal {
         };
         self.t.op = None;
         let cancel = self.tracked.cancel.clone();
-        let (workspace, root) = (&self.workspace, &self.root);
-        settle(&self.inner, workspace, root, &mut self.t, &cancel, |_| {}).await;
+        let (workspace, root, t) = (&self.workspace, &self.root, &mut self.t);
+        let branch = t.branch.clone();
+        settle(&self.inner, workspace, root, t, branch, &cancel, |_| {}).await;
     }
 
     async fn unmake(&self, git: &Git) -> Result<(), Stop> {
@@ -251,7 +265,7 @@ impl Removal {
                 .remove_worktree(&ctx, &repo(root), &t.path, self.discard_changes)
                 .await;
             // However git ended, what counts is what is there now.
-            let late = self.context(COMMAND_DEADLINE, &CancelToken::default());
+            let late = self.context(COMMAND_DEADLINE, self.inner.ws.cleanup_token());
             match (place(git, &late, root, t).await, removed) {
                 (Ok(Place::Gone | Place::Unregistered), _) => {}
                 (_, Err(error)) => {
@@ -265,7 +279,7 @@ impl Removal {
                 }
             }
         }
-        let late = self.context(COMMAND_DEADLINE, &CancelToken::default());
+        let late = self.context(COMMAND_DEADLINE, self.inner.ws.cleanup_token());
         let cancel = &self.tracked.cancel;
         let tip = self.branch_tip.clone();
         complete(&self.inner, git, &late, root, t, self.deletion, tip, cancel).await
@@ -280,21 +294,6 @@ impl Removal {
             Instant::now() + limit,
             cancel,
         )
-    }
-}
-
-/// The commit of a local branch, or `None` if there is no such branch.
-async fn tip(
-    git: &Git,
-    ctx: &GitCtx,
-    root: &RootRecord,
-    branch: &str,
-) -> Result<Option<String>, GitError> {
-    let name = format!("refs/heads/{branch}");
-    match git.resolve(ctx, &repo(root), &name).await {
-        Ok(commit) => Ok(Some(commit)),
-        Err(GitError::Failed { .. }) => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
@@ -315,7 +314,7 @@ async fn complete(
     if let Place::Unregistered = place(git, ctx, root, t).await.map_err(failed)? {
         let leaf = t.leaf.map(|l| (l.dev, l.ino)).unwrap_or_default();
         let removed = git.remove_empty_leaf(&t.path, leaf).map_err(failed)?;
-        if !removed && leaf_of(&t.path).is_some() {
+        if !removed && look_at_leaf(ctx, t).await.map_err(failed)? != Leaf::Nothing {
             return Err(Stop::Failed(
                 "git no longer has the worktree, but its folder still has files. Delete the \
                  folder, then remove the worktree again"
@@ -351,23 +350,25 @@ async fn delete_branch(
             return Ok(());
         }
         // The base as a branch, if there is one: git prefers a tag.
-        let local = match into {
-            Some(into) => tip(git, ctx, root, into).await?,
+        let into = match into {
+            Some(into) => match tip(git, ctx, root, into).await? {
+                Some(commit) => Some(commit),
+                None => match git.resolve(ctx, &repo(root), into).await {
+                    // Nothing to compare with: it isn't known to be merged.
+                    Err(GitError::Failed { .. }) => return Ok(()),
+                    commit => Some(commit?),
+                },
+            },
             None => None,
         };
-        let into = local.as_deref().or(into);
-        git.delete_branch(ctx, &repo(root), branch, expected, into)
+        git.delete_branch(ctx, &repo(root), branch, expected, into.as_deref())
             .await
     }
     .await;
     match result {
         Ok(()) => Ok(()),
         // Not merged, or moved since: `IfMerged` keeps it.
-        Err(GitError::Precondition(_) | GitError::Changed(_) | GitError::Failed { .. })
-            if into.is_some() =>
-        {
-            Ok(())
-        }
+        Err(GitError::Precondition(_) | GitError::Changed(_)) if into.is_some() => Ok(()),
         Err(_) if inner.phase() == Phase::Stopping => Err(Stop::Leave),
         Err(error) => Err(Stop::Failed(format!(
             "The folder was removed, but the branch {branch} was kept: {error}"

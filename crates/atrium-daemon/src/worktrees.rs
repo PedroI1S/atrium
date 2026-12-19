@@ -9,13 +9,15 @@
 mod create;
 mod locks;
 mod remove;
+#[cfg(test)]
+mod tests;
 
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use atrium_core::{LeafId, RootRecord, StoreError, WorkspaceStore, WorktreeOp, WorktreeRecord};
 use atrium_git::{GitCtx, GitError, WorktreeEntry};
@@ -33,7 +35,7 @@ use crate::git_ops::{
 use crate::workspaces::*;
 use crate::{Failure, Inner, Phase, StartError, failure, now_ms, store_failure};
 
-pub(crate) use locks::{record as record_locks, recover as recover_locks};
+pub(crate) use locks::{find as find_locks, record as record_locks, recover as recover_locks};
 
 /// Running creations and removals are counted in `git_ops::State`.
 #[derive(Default)]
@@ -72,7 +74,7 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
                 let diff = git.diff_summary(&read.ctx, &read.path, scope, base.as_deref());
                 diff.await
                     .map(|diff| json!(diff))
-                    .map_err(|e| git_failure(&inner, e))
+                    .map_err(|e| read_failure(&inner, &worktree_id, e))
             }
             GetFileDiff {
                 worktree_id,
@@ -84,7 +86,7 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
                 let read = reader(&inner, &worktree_id, until).await?;
                 let info = git_read(&inner).commit_info(&read.ctx, &read.path).await;
                 info.map(|info| json!(info))
-                    .map_err(|e| git_failure(&inner, e))
+                    .map_err(|e| read_failure(&inner, &worktree_id, e))
             }
             _ => unreachable!("worktree dispatch"),
         }
@@ -127,6 +129,20 @@ pub(crate) fn ready(inner: &Inner, id: &WorktreeId) -> Result<WorktreeSummary, F
     }
 }
 
+/// `Busy` while the worktree is being created or removed.
+pub(crate) fn not_changing(inner: &Inner, id: &WorktreeId) -> Result<(), Failure> {
+    match ready(inner, id) {
+        Err(failure) if failure.0 == ErrorCode::Busy => Err(failure),
+        _ => Ok(()),
+    }
+}
+
+/// A failed read in a worktree. If a removal overtook it, that is the reason.
+pub(crate) fn read_failure(inner: &Inner, id: &WorktreeId, error: GitError) -> Failure {
+    let busy = not_changing(inner, id).err();
+    busy.unwrap_or_else(|| git_failure(inner, error))
+}
+
 pub(crate) async fn root_record(
     store: &dyn WorkspaceStore,
     id: &RootId,
@@ -159,10 +175,14 @@ fn small_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// The git folder of a checkout of this root, found from git's files alone
-/// (no process, no content). An error says that the checkout is gone or
-/// belongs to another repository, so it is asked before git runs there.
+/// (no process, no content). An error says that the checkout is gone, or
+/// belongs to another repository or to another worktree of this one, so it is
+/// asked before git runs there: git itself would go along with each of these.
 pub(crate) fn git_dir(root: &RootRecord, checkout: &Path) -> Result<PathBuf, Failure> {
-    let find = || -> io::Result<(PathBuf, PathBuf)> {
+    let find = || -> io::Result<(PathBuf, bool)> {
+        if !std::fs::symlink_metadata(checkout)?.is_dir() {
+            return Err(io::Error::other("not a folder"));
+        }
         let dot = checkout.join(".git");
         let dir = if std::fs::symlink_metadata(&dot)?.is_dir() {
             dot
@@ -182,11 +202,24 @@ pub(crate) fn git_dir(root: &RootRecord, checkout: &Path) -> Result<PathBuf, Fai
             Err(error) if error.kind() == io::ErrorKind::NotFound => dir.clone(),
             Err(error) => return Err(error),
         };
-        Ok((dir, common))
+        let own = if common != root.common_dir {
+            false
+        } else if dir == common {
+            checkout == root.path
+        } else {
+            // Git's own note of where this worktree is. It can be relative.
+            let back = small_file(&dir.join("gitdir"))?;
+            let back = dir.join(std::ffi::OsStr::from_bytes(back.trim_ascii_end()));
+            back.canonicalize()? == checkout.join(".git").canonicalize()?
+        };
+        Ok((dir, own))
     };
     match find() {
-        Ok((dir, common)) if common == root.common_dir => Ok(dir),
-        Ok(_) => Err(failure(ErrorCode::Precondition, "Repository changed")),
+        Ok((dir, true)) => Ok(dir),
+        Ok((_, false)) => Err(failure(
+            ErrorCode::Precondition,
+            "The folder belongs to another repository or worktree now",
+        )),
         Err(_) => Err(failure(
             ErrorCode::Precondition,
             "The checkout is missing or isn't a git worktree",
@@ -194,12 +227,135 @@ pub(crate) fn git_dir(root: &RootRecord, checkout: &Path) -> Result<PathBuf, Fai
     }
 }
 
-fn leaf_of(path: &Path) -> Option<LeafId> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.is_dir().then(|| LeafId {
+/// [`git_dir`] off the runtime's threads, until the context's deadline or
+/// cancel: the folder can be on a disk that doesn't answer.
+pub(crate) async fn check_checkout(
+    ctx: &GitCtx,
+    root: &RootRecord,
+    checkout: &Path,
+) -> Result<(), Failure> {
+    let (root, checkout) = (root.clone(), checkout.to_owned());
+    disk(&ctx.cancel, ctx.deadline, move || {
+        git_dir(&root, &checkout).map(|_| ())
+    })
+    .await
+}
+
+/// The same for any other look at the disk.
+async fn look<T: Send + 'static>(
+    ctx: &GitCtx,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, GitError> {
+    disk(&ctx.cancel, ctx.deadline, move || Ok(work()))
+        .await
+        .map_err(|(code, message)| match code {
+            ErrorCode::Busy => GitError::Cancelled { cleaned: true },
+            ErrorCode::DeadlineExceeded => GitError::Deadline,
+            _ => GitError::Precondition(message),
+        })
+}
+
+// ---- What Atrium made (S7) ----
+//
+// A path and a `LeafId` aren't enough to know a folder again: many file
+// systems give a new folder the inode of one that was just deleted. So the
+// times when things were born count too. Atrium makes the folder soon after
+// the record, and git makes its own folder for the worktree soon after that,
+// and neither is ever made again for the same worktree. Whatever doesn't fit
+// is taken for somebody else's, a clock that jumped included: then Atrium
+// leaves the folder alone and says what the user can do.
+
+/// From the record to its folder: the wait for the root's lock, and the looks
+/// before the folder is made.
+const LEAF_WITHIN: Duration = GIT_WORKTREE_TIMEOUT.saturating_add(COMMAND_DEADLINE);
+/// From the folder to git's folder for it: the context of the creation.
+const REGISTERED_WITHIN: Duration = GIT_WORKTREE_TIMEOUT.saturating_add(COMMAND_DEADLINE);
+/// A file system's clock is a little behind the one that stamps the record.
+const CLOCK_SLACK: Duration = Duration::from_secs(2);
+
+const REPLACED: &str = "the folder was replaced: it isn't the one that Atrium made. Move or \
+                        delete it, run `git worktree prune`, then remove it here again";
+const NO_BIRTH: &str = "this file system doesn't say when a folder was made, so Atrium can't \
+                        tell whether the folder was replaced. Remove it with `git worktree \
+                        remove`, then remove it here again";
+
+/// When the folder at `path` was made. `None` if its file system doesn't say.
+fn born(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    meta.created().ok()
+}
+
+fn soon_after(first: SystemTime, then: SystemTime, limit: Duration) -> bool {
+    then + CLOCK_SLACK >= first && then <= first + limit
+}
+
+/// What is at the path of a record whose folder Atrium made, or tried to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    Nothing,
+    /// The folder that Atrium made, born then.
+    Ours(SystemTime),
+    /// Or it can't be told, for this reason.
+    Foreign(&'static str),
+}
+
+fn leaf(t: &WorktreeRecord) -> io::Result<Leaf> {
+    let meta = match std::fs::symlink_metadata(&t.path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Leaf::Nothing),
+        Err(error) => return Err(error),
+    };
+    let id = LeafId {
         dev: meta.dev(),
         ino: meta.ino(),
+    };
+    if !meta.is_dir() || t.leaf != Some(id) {
+        return Ok(Leaf::Foreign(REPLACED));
+    }
+    let recorded = UNIX_EPOCH + Duration::from_millis(t.created_ms);
+    Ok(match born(&meta) {
+        Some(born) if soon_after(recorded, born, LEAF_WITHIN) => Leaf::Ours(born),
+        Some(_) => Leaf::Foreign(REPLACED),
+        None => Leaf::Foreign(NO_BIRTH),
     })
+}
+
+async fn look_at_leaf(ctx: &GitCtx, t: &WorktreeRecord) -> Result<Leaf, GitError> {
+    let t = t.clone();
+    let looked = look(ctx, move || leaf(&t)).await?;
+    looked.map_err(|e| GitError::Precondition(format!("the folder can't be read: {e}")))
+}
+
+/// Whether the worktree that git has in Atrium's folder is Atrium's too. The
+/// user can empty the folder, prune, and add a worktree of their own there.
+/// Its branch says nothing: an agent may switch it.
+fn registered_here(root: &RootRecord, t: &WorktreeRecord, leaf: SystemTime) -> Result<(), String> {
+    let dir = git_dir(root, &t.path).map_err(|(_, message)| {
+        format!(
+            "{message}. Move or delete the folder, run `git worktree prune`, then remove it \
+             here again"
+        )
+    })?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    match born(&meta) {
+        Some(born) if soon_after(leaf, born, REGISTERED_WITHIN) => Ok(()),
+        Some(_) => Err(REPLACED.into()),
+        None => Err(NO_BIRTH.into()),
+    }
+}
+
+/// The commit of a local branch, or `None` if there is no such branch.
+async fn tip(
+    git: &atrium_git::Git,
+    ctx: &GitCtx,
+    root: &RootRecord,
+    branch: &str,
+) -> Result<Option<String>, GitError> {
+    let name = format!("refs/heads/{branch}");
+    match git.resolve(ctx, &repo(root), &name).await {
+        Ok(commit) => Ok(Some(commit)),
+        Err(GitError::Failed { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// The entries of the root's repository, main checkout first.
@@ -220,8 +376,7 @@ async fn entries(
 fn is_complete(root: &RootRecord, t: &WorktreeRecord, entry: &WorktreeEntry) -> bool {
     !entry.locked
         && !entry.prunable
-        && t.leaf.is_some()
-        && leaf_of(&t.path) == t.leaf
+        && matches!(leaf(t), Ok(Leaf::Ours(born)) if registered_here(root, t, born).is_ok())
         && git_dir(root, &t.path).is_ok_and(|dir| dir.join("index").is_file())
 }
 
@@ -272,7 +427,8 @@ const STORE_RETRY: Duration = Duration::from_millis(200);
 const RECORD_PATIENCE: Duration = Duration::from_secs(30);
 
 /// Stores how a creation or a removal ended, after the lock files that a
-/// failed one left. While the disk is full the worktree stays as it is
+/// failed one left. `branch` is the one it was about, which `t` may not have
+/// any more. While the disk is full the worktree stays as it is
 /// shown, with its intent stored, until the store takes writes again or the
 /// daemon drains or stops.
 async fn settle(
@@ -280,20 +436,30 @@ async fn settle(
     workspace: &WorkspaceId,
     root: &RootRecord,
     t: &mut WorktreeRecord,
+    branch: Option<String>,
     cancel: &CancelToken,
     change: impl Fn(&mut WorktreeSummary),
 ) {
     t.updated_ms = now_ms();
+    // The next start looks for what isn't found or stored here.
+    let missed = |(_, error): Failure| eprintln!("atriumd: a lock file wasn't blocked: {error}");
+    let left = match t.state {
+        WorktreeState::Failed { .. } => {
+            let branches = branch.into_iter().collect();
+            let found = locks::find(root, &t.path, branches, false).await;
+            found.unwrap_or_else(|error| {
+                missed(error);
+                Vec::new()
+            })
+        }
+        _ => Vec::new(),
+    };
     loop {
         let Some(edit) = patient_edit(inner).await else {
             return;
         };
-        if matches!(t.state, WorktreeState::Failed { .. })
-            && let Err((_, error)) =
-                locks::record(&edit, root, &t.worktree_id, &t.path, t.branch.as_deref()).await
-        {
-            // The next start looks for them again.
-            eprintln!("atriumd: a lock file's block wasn't stored: {error}");
+        if let Err(error) = locks::record(&edit, &t.root_id, &t.worktree_id, &left).await {
+            missed(error);
         }
         match save(&edit, workspace, t, &change).await {
             Ok(_) => return,
@@ -338,9 +504,9 @@ async fn reader(inner: &Arc<Inner>, id: &WorktreeId, until: Instant) -> Result<R
     blocks::check(inner, Action::Read)?;
     let root = root_record(inner.ws.store.as_ref(), &tree.root_id).await?;
     let path = PathBuf::from(&tree.path);
-    git_dir(&root, &path)?;
     let stop = inner.ws.stop_token();
     let ctx = context(&tree.root_id, Some(id), &path, None, until, stop);
+    check_checkout(&ctx, &root, &path).await?;
     Ok(Reader { tree, path, ctx })
 }
 
@@ -359,7 +525,7 @@ async fn file_diff(
         .file_diff(&read.ctx, &read.path, scope, base.as_deref(), &file, lines)
         .await
         .map(|diff| json!(diff))
-        .map_err(|e| git_failure(inner, e))
+        .map_err(|e| read_failure(inner, &id, e))
 }
 
 /// S18. Any kind of worktree.
@@ -373,7 +539,7 @@ async fn set_base(
     let read = reader(inner, &id, until).await?;
     let root = root_record(inner.ws.store.as_ref(), &read.tree.root_id).await?;
     let commit = resolve(inner, &git_read(inner), &read.ctx, &root, &name).await?;
-    let edit = inner.ws.edit(inner).await?;
+    let edit = inner.ws.edit_until(inner, until).await?;
     let tree = ready(inner, &id)?;
     let mut t = record(edit.store(), &id).await?;
     available(inner, until)?;
@@ -419,39 +585,46 @@ async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<V
         Ok(())
     };
     let (t, root, seen) = {
-        let edit = inner.ws.edit(inner).await?;
+        let edit = inner.ws.edit_until(inner, until).await?;
         let t = record(edit.store(), &id).await?;
         settled(&t)?;
         let root = root_record(edit.store(), &t.root_id).await?;
-        locks::clear(&edit, &t).await?;
         let seen = inner.hub().ws.trees.get(&id).and_then(|t| t.head.clone());
         (t, root, seen)
     };
+    locks::clear(inner, &t, until).await?;
     blocks::check(inner, Action::Read)?;
     let stop = inner.ws.stop_token();
     let ctx = context(&t.root_id, Some(&id), &t.path, None, until, stop);
     let git = git_read(inner);
-    git_dir(&root, &root.path)?;
+    check_checkout(&ctx, &root, &root.path).await?;
     let entry = entries(&git, &ctx, &root)
         .await
-        .map_err(|e| git_failure(inner, e))?
+        .map_err(|e| read_failure(inner, &id, e))?
         .into_iter()
         .find(|e| e.path == t.path && !e.bare);
-    let failed = matches!(t.state, WorktreeState::Failed { .. });
-    let here = entry.as_ref().is_some_and(|entry| {
-        !entry.prunable
-            && git_dir(&root, &t.path).is_ok()
-            // A failed one is usable again only if git finished it.
-            && (!failed || t.kind != WorktreeKind::Owned || is_complete(&root, &t, entry))
-    });
+    let here = {
+        let (root, t, entry) = (root.clone(), t.clone(), entry.clone());
+        let failed = matches!(t.state, WorktreeState::Failed { .. });
+        look(&ctx, move || {
+            entry.is_some_and(|entry| {
+                !entry.prunable
+                    && git_dir(&root, &t.path).is_ok()
+                    // A failed one is usable again only if git finished it.
+                    && (!failed || t.kind != WorktreeKind::Owned || is_complete(&root, &t, &entry))
+            })
+        })
+        .await
+        .map_err(|e| git_failure(inner, e))?
+    };
     let status = if here {
         let base = t.base.as_ref().map(|b| b.commit.as_str());
         let status = git.status(&ctx, &t.path, base).await;
-        Some(status.map_err(|e| git_failure(inner, e))?)
+        Some(status.map_err(|e| read_failure(inner, &id, e))?)
     } else {
         None
     };
-    let edit = inner.ws.edit(inner).await?;
+    let edit = inner.ws.edit_until(inner, until).await?;
     let mut now = record(edit.store(), &id).await?;
     settled(&now)?;
     available(inner, until)?;
@@ -505,9 +678,13 @@ async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<V
 /// interrupted. Acts only on a record's own `op`, leaf and branch, and runs
 /// only automatic-safe git (S7, S9).
 pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
+    let mut ended_now = Vec::new();
     for workspace in inner.ws.store.workspaces().await? {
         for mut t in inner.ws.store.worktrees().await? {
             let Some(op) = t.op.clone() else { continue };
+            // A creation that is taken back forgets its branch, but git may
+            // have left it locked.
+            let branch = t.branch.clone();
             let mut roots = workspace.roots.iter();
             let Some(root) = roots.find(|r| r.root_id == t.root_id) else {
                 continue;
@@ -564,24 +741,40 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
                     )))
                 }
             };
+            let mut left = Vec::new();
             match ended {
                 Ok(()) => t.state = WorktreeState::Ready,
                 Err(Stop::Failed(message)) => {
                     t.state = WorktreeState::Failed {
                         message: cut(&message, MAX_TEXT_BYTES),
                     };
+                    let branches = branch.into_iter().collect();
+                    let found = locks::find(root, &t.path, branches, false).await;
+                    left = found.map_err(start_error)?;
                 }
                 Err(Stop::Leave) => continue,
             }
             t.op = None;
             t.updated_ms = now_ms();
-            let edit = inner.ws.edit(inner).await.map_err(start_error)?;
-            match save(&edit, id, &t, |_| {}).await {
-                // A full disk doesn't stop the daemon from starting. The
-                // intent is still stored, for the next start.
-                Ok(_) | Err(StoreError::ReadOnly { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
+            ended_now.push((id.clone(), t, left));
+        }
+    }
+    // Only now: a block of one would keep the others from being cleaned up.
+    // And before the intents go, which are what finds these files again.
+    let edit = inner.ws.edit(inner).await.map_err(start_error)?;
+    for (_, t, left) in &ended_now {
+        match locks::record(&edit, &t.root_id, &t.worktree_id, left).await {
+            // As below.
+            Ok(()) | Err((ErrorCode::StorageReadOnly, _)) => {}
+            Err(failure) => return Err(start_error(failure)),
+        }
+    }
+    for (id, t, _) in &ended_now {
+        match save(&edit, id, t, |_| {}).await {
+            // A full disk doesn't stop the daemon from starting. The intent
+            // is still stored, for the next start.
+            Ok(_) | Err(StoreError::ReadOnly { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())

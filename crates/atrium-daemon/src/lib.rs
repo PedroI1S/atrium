@@ -733,7 +733,7 @@ impl Inner {
     }
 
     pub(crate) fn request_stop(&self, force: bool) {
-        self.phase.send_if_modified(|phase| {
+        let changed = self.phase.send_if_modified(|phase| {
             let next = match (*phase, force) {
                 (Phase::Stopping, _) => return false,
                 (_, true) => Phase::Stopping,
@@ -743,6 +743,9 @@ impl Inner {
             *phase = next;
             true
         });
+        if changed && force {
+            workspaces::stop_now(self);
+        }
         self.quieter.notify_waiters();
     }
 }
@@ -1356,6 +1359,16 @@ impl Daemon {
         }
         eprintln!("atriumd: something still held the daemon's state at exit");
     }
+}
+
+/// Runs `work`, then lets the runtime go. Dropping it would wait without a
+/// limit for a look at a disk that doesn't answer (`workspaces::disk`), which
+/// a stop leaves behind. The process ends next, and the kernel with it frees
+/// what such a look still holds.
+pub fn run_to_end<T>(runtime: tokio::runtime::Runtime, work: impl Future<Output = T>) -> T {
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
 }
 
 #[cfg(test)]

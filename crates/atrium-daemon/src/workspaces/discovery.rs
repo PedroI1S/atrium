@@ -29,9 +29,10 @@ impl Scan {
     }
 }
 
-fn git_error(inner: &Inner, error: GitError) -> Failure {
+pub(super) fn git_error(inner: &Inner, error: GitError) -> Failure {
     match error {
         GitError::Deadline | GitError::Timeout { .. } => deadline(),
+        GitError::Cancelled { .. } => blocks::stopping(),
         GitError::NotARepository | GitError::NotMainWorktree | GitError::Invalid(_) => {
             invalid("Expected the main checkout of a git repository")
         }
@@ -46,6 +47,8 @@ fn git_error(inner: &Inner, error: GitError) -> Failure {
         {
             failure(ErrorCode::StorageReadOnly, "Storage is full")
         }
+        // Before the blocks, as the recorder looks at them.
+        GitError::Record(_) if inner.phase() != Phase::Running => blocks::stopping(),
         GitError::Record(_) if blocks::can_spawn(inner).is_err() => blocks::blocked(),
         GitError::Record(_) => failure(ErrorCode::Internal, error.to_string()),
         _ => failure(ErrorCode::GitFailed, error.to_string()),
@@ -110,8 +113,9 @@ pub(super) async fn scan(
     until: Instant,
 ) -> Result<Scan, Failure> {
     blocks::can_spawn(inner)?;
+    let stop = inner.ws.stop_token();
     let target = path.clone();
-    let checkout = disk(until, move || config::Checkout::open(&target)).await?;
+    let checkout = disk(stop, until, move || config::Checkout::open(&target)).await?;
     let ctx = context(inner, &path, known.map(|r| r.root_id.clone()), until);
     let info = discover(inner, &ctx, &path).await?;
     let root = if let Some(root) = known {
@@ -121,7 +125,7 @@ pub(super) async fn scan(
         root.clone()
     } else {
         RootRecord {
-            root_id: disk(until, || new_id("rt_").map(RootId).map_err(internal)).await?,
+            root_id: disk(stop, until, || new_id("rt_").map(RootId).map_err(internal)).await?,
             position: 0,
             path,
             common_dir: info.repo.common_dir.clone(),
@@ -136,7 +140,7 @@ pub(super) async fn scan(
     {
         return Err(invalid("Main checkout changed"));
     }
-    disk(until, move || {
+    disk(stop, until, move || {
         let config = config::load(&checkout, &root);
         // IDs read /dev/urandom. Reserve at most one per possible insert
         // before taking Edit, even if other roots claim capacity later.
@@ -217,15 +221,20 @@ pub(super) async fn reconcile(
             commit: main.head.clone()?,
         })
     });
-    for e in scan.entries {
-        if e.bare
-            || !e.path.is_absolute()
-            || e.path.to_str().is_none_or(|p| p.len() > MAX_PATH_BYTES)
-            || e.branch.as_ref().is_some_and(|b| b.len() > MAX_REF_BYTES)
-            || !seen.insert(e.path.clone())
-        {
-            continue;
-        }
+    let mut entries = scan.entries;
+    entries.retain(|e| {
+        !e.bare
+            && e.path.is_absolute()
+            && e.path.to_str().is_some_and(|p| p.len() <= MAX_PATH_BYTES)
+            && e.branch.as_ref().is_none_or(|b| b.len() <= MAX_REF_BYTES)
+            && seen.insert(e.path.clone())
+    });
+    // What is stored already is shown, even if its update isn't stored.
+    output.omitted_worktrees -= known
+        .iter()
+        .filter(|t| t.root_id == root.root_id && seen.contains(&t.path))
+        .count() as u32;
+    for e in entries {
         let prior = known.iter().find(|t| t.path == e.path);
         let state = if e.prunable {
             WorktreeState::Missing
@@ -237,7 +246,6 @@ pub(super) async fn reconcile(
                 continue;
             }
             if old.op.is_some() || matches!(old.state, WorktreeState::Failed { .. }) {
-                output.omitted_worktrees -= 1;
                 continue;
             }
             let mut t = old.clone();
@@ -275,8 +283,8 @@ pub(super) async fn reconcile(
             store.put_worktree(&t).await?;
         }
         trees.push(summary(ws, &t, e.head));
-        output.omitted_worktrees -= 1;
         if prior.is_none() {
+            output.omitted_worktrees -= 1;
             known.push(t);
         }
     }

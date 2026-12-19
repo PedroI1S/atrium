@@ -833,20 +833,28 @@ async fn failed_writes_never_reach_a_subscriber() {
 // Refuse the next write once the reader pool sees the committed prefix.
 // No dependency on the number of git intents or other startup writes.
 async fn full_after_trees(rig: &mut Rig, limit: usize) {
+    full_once(rig, move |trees| trees.len() >= limit).await;
+}
+
+async fn full_once(
+    rig: &mut Rig,
+    full: impl Fn(&[atrium_core::WorktreeRecord]) -> bool + Clone + Send + Sync + 'static,
+) {
     use std::sync::{Arc, OnceLock, Weak};
     let runtime = tokio::runtime::Handle::current();
     rig.boot(|opts| {
         let db = Arc::new(OnceLock::<Weak<dyn atrium_core::Store>>::new());
         let read = db.clone();
         let runtime = runtime.clone();
+        let full = full.clone();
         opts.store.free_space = Arc::new(move || {
             if std::thread::current().name() == Some("atrium-store-writer")
                 && let Some(store) = read.get().and_then(Weak::upgrade)
-                && runtime
-                    .block_on(common::soon(store.workspaces().worktrees()))
-                    .unwrap()
-                    .len()
-                    >= limit
+                && full(
+                    &runtime
+                        .block_on(common::soon(store.workspaces().worktrees()))
+                        .unwrap(),
+                )
             {
                 return 0;
             }
@@ -905,6 +913,32 @@ async fn registration_and_restart_publish_every_committed_tree_on_disk_full() {
     assert_eq!(snap.workspaces[0].roots[0].omitted_worktrees, 1);
     rig.stop(true).await;
     assert_eq!(db(&rig).await.worktrees().await.unwrap().len(), 2);
+}
+
+/// S14: `omitted_worktrees` counts what isn't shown. A stored worktree is,
+/// also when a full disk kept its new branch from being stored.
+#[tokio::test]
+async fn a_stored_tree_whose_update_found_the_disk_full_isnt_omitted() {
+    let mut rig = Rig::start().await;
+    let main = repo(&rig, "main").await;
+    let alpha = rig.home.join("alpha");
+    let shown = alpha.to_str().unwrap();
+    git(&main, &["worktree", "add", "-b", "alpha", shown]).await;
+    add(&mut rig.dev().await, &main).await;
+    rig.stop(true).await;
+    for tree in [&main, &alpha] {
+        let name = tree.file_name().unwrap().to_str().unwrap();
+        git(tree, &["checkout", "-b", &format!("{name}-new")]).await;
+    }
+    // The main checkout is listed first, so the disk is full for the other.
+    let main_new = |t: &atrium_core::WorktreeRecord| t.branch.as_deref() == Some("main-new");
+    full_once(&mut rig, move |trees| trees.iter().any(main_new)).await;
+    let snap = view(&rig).await;
+    let branches: Vec<_> = snap.trees.iter().map(|t| t.branch.as_deref()).collect();
+    assert_eq!(branches.len(), 2);
+    assert!(branches.contains(&Some("main-new")) && branches.contains(&Some("alpha")));
+    assert_eq!(snap.workspaces[0].roots[0].omitted_worktrees, 0);
+    rig.stop(true).await;
 }
 
 #[tokio::test]

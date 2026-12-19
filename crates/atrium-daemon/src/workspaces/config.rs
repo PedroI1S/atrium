@@ -242,22 +242,23 @@ async fn current_with<'a>(
             .ok_or_else(unknown)
     };
     let snapshot = || async {
-        let edit = inner.ws.edit(inner).await?;
+        let edit = inner.ws.edit_until(inner, until).await?;
         let root = lookup(edit.workspace(ws).await?)?;
         Ok((edit, root))
     };
-    let (_, root) = before(until, snapshot()).await?;
+    let stop = inner.ws.stop_token();
+    let (_, root) = before(stop, until, snapshot()).await?;
     let path = root.path.clone();
-    let checkout = disk(until, move || Checkout::open(&path)).await?;
+    let checkout = disk(stop, until, move || Checkout::open(&path)).await?;
     discovery::verify(inner, &root, until).await?;
-    let mut loaded = disk(until, move || {
+    let mut loaded = disk(stop, until, move || {
         let loaded = read_file(&checkout.dir)
             .map_err(|e| failure(ErrorCode::Precondition, e.to_string()))?;
         checkout.verify()?;
         Ok(loaded)
     })
     .await?;
-    let (edit, current) = before(until, snapshot()).await?;
+    let (edit, current) = before(stop, until, snapshot()).await?;
     if current.path != root.path || current.common_dir != root.common_dir {
         return Err(failure(ErrorCode::Precondition, "Repository changed"));
     }
