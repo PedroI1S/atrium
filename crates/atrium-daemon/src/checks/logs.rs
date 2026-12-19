@@ -183,7 +183,7 @@ pub(crate) async fn output(
     ) {
         return Err(failure(
             ErrorCode::Precondition,
-            "The check has no output yet",
+            "The check has no output to show",
         ));
     }
     let base = super::logs_dir(inner).ok_or_else(unknown)?;

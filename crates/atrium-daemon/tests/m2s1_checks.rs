@@ -3,23 +3,534 @@
 //! The orchestrator wrote these stubs; their bodies are M2S1-07a's, which
 //! un-ignores each one as it implements it (contract §8).
 
-/// S12.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s12_failed_after_turn_reaches_the_inbox_once() {
-    unimplemented!("M2S1-07a")
+mod common;
+mod m2s1_support;
+
+use std::sync::atomic::Ordering;
+
+use atrium_daemon::NotifyReason;
+use atrium_protocol::agent::{AgentEvent, TurnOutcome};
+use atrium_protocol::checks::*;
+use atrium_protocol::limits::*;
+use atrium_protocol::policy::Preset;
+use atrium_protocol::thread::{Cleanup, ThreadId};
+use atrium_protocol::wire::{DaemonCommand as Cmd, ErrorCode as Code, ServerMessage as Msg};
+use atrium_protocol::workspace::*;
+use common::{Rig, Script};
+use m2s1_support::checks::*;
+use m2s1_support::*;
+
+const FAILED: CheckStatus = CheckStatus::Failed {
+    exit_code: Some(1),
+    signal: None,
+};
+
+/// Automatic checks on, with `run_after = "turn"`.
+async fn automatic(checks: &str) -> Project {
+    let mut p = Project::new(&format!(
+        "[checks]\n{checks}\n[checks.policy]\nrun_after = \"turn\""
+    ))
+    .await;
+    p.settings(|s| {
+        s.auto_checks = true;
+        s.notify_checks_failed = true;
+    })
+    .await;
+    p
+}
+
+async fn turn(script: &mut Script, turn: u32) {
+    script.turn(turn).await;
+    script.turn_done(turn).await;
+}
+
+/// The run of a completed turn, once it is listed.
+async fn run_of(p: &mut Project, thread: &ThreadId, turn: u32) -> CheckRunSummary {
+    common::soon(async {
+        loop {
+            let found = p.runs().await.into_iter().find(|run| {
+                matches!(&run.trigger, CheckTrigger::AfterTurn { thread_id, turn: t, .. }
+                    if thread_id == thread && *t == turn)
+            });
+            if let Some(run) = found {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
 }
 
 /// S12.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s12_turn_started_and_mark_read_clear() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s12_failed_after_turn_reaches_the_inbox_once() {
+    if !isolated("s12_failed_after_turn_reaches_the_inbox_once").await {
+        return;
+    }
+    let mut p = automatic("bad = 'exit 1'").await;
+    let (thread, mut script) = p.thread().await;
+    let id = thread.thread_id;
+    let mut inbox = p.rig.dev().await;
+    inbox.subscribe_inbox().await;
+    turn(&mut script, 1).await;
+    let run = run_of(&mut p, &id, 1).await;
+    let run = p.finished(&run.run_id).await;
+    assert_eq!(outcome(&run), Some(&RunOutcome::Failed));
+    assert_eq!(run.thread_id.as_ref(), Some(&id));
+    assert!(run.complete);
+    let shown = p.wire.thread_when(&id, |t| t.checks_failed.is_some()).await;
+    assert_eq!(shown.checks_failed.as_ref(), Some(&run.run_id));
+    assert!(shown.attention_detail.unwrap().contains("bad"));
+    let note = |rig: &Rig| {
+        let notes = rig.notes().into_iter();
+        notes
+            .filter(|note| note.reason == NotifyReason::ChecksFailed && note.thread_id == id)
+            .count()
+    };
+    assert_eq!(note(&p.rig), 1);
+    // The worktree shows its newest run.
+    let shown = view(&p.rig).await.trees.remove(0).checks.unwrap();
+    assert_eq!(shown.run_id, run.run_id);
+    assert_eq!(shown.outcome, Some(RunOutcome::Failed));
+
+    // A later failure, of a run nobody's turn asked for, flags nothing new.
+    let manual = p.run(None).await;
+    let manual = p.finished(&manual.run_id).await;
+    assert_eq!(outcome(&manual), Some(&RunOutcome::Failed));
+    let shown = p.wire.thread_when(&id, |t| t.checks_failed.is_none()).await;
+    assert_eq!(shown.checks_failed, None);
+    assert_eq!(note(&p.rig), 1);
+
+    // Every subscriber of the inbox saw the flag, and then that it went.
+    let mut flags = Vec::new();
+    while flags.last() != Some(&None) || flags.len() < 2 {
+        if let Msg::ThreadUpdated { summary } = inbox.next().await
+            && (flags.last() != Some(&summary.checks_failed))
+            && (summary.checks_failed.is_some() || !flags.is_empty())
+        {
+            flags.push(summary.checks_failed);
+        }
+    }
+    assert_eq!(flags, [Some(run.run_id), None]);
+    p.rig.stop(true).await;
+}
+
+/// S12: the workspace can turn the notification off; the inbox still says it.
+#[tokio::test]
+async fn s12_notification_follows_the_workspaces_switch() {
+    if !isolated("s12_notification_follows_the_workspaces_switch").await {
+        return;
+    }
+    let mut p = automatic("bad = 'exit 1'").await;
+    p.settings(|s| {
+        s.auto_checks = true;
+        s.notify_checks_failed = false;
+    })
+    .await;
+    let (thread, mut script) = p.thread().await;
+    turn(&mut script, 1).await;
+    p.wire
+        .thread_when(&thread.thread_id, |t| t.checks_failed.is_some())
+        .await;
+    assert!(p.rig.notes().is_empty());
+    p.rig.stop(true).await;
+}
+
+/// S12.
+#[tokio::test]
+async fn s12_turn_started_and_mark_read_clear() {
+    if !isolated("s12_turn_started_and_mark_read_clear").await {
+        return;
+    }
+    let mut p = automatic("bad = 'exit 1'").await;
+    let (thread, mut script) = p.thread().await;
+    let id = thread.thread_id;
+    turn(&mut script, 1).await;
+    let flagged = |t: &atrium_protocol::thread::ThreadSummary| t.checks_failed.is_some();
+    p.wire.thread_when(&id, flagged).await;
+    script.turn(2).await;
+    p.wire.thread_when(&id, |t| !flagged(t)).await;
+    script.turn_done(2).await;
+    let shown = p.wire.thread_when(&id, flagged).await;
+    assert_eq!(
+        shown.checks_failed,
+        Some(run_of(&mut p, &id, 2).await.run_id)
+    );
+    p.wire
+        .ok(Cmd::MarkRead {
+            thread_id: id.clone(),
+        })
+        .await;
+    p.wire.thread_when(&id, |t| !flagged(t)).await;
+    p.rig.stop(true).await;
+}
+
+/// S12: a result that comes when the thread is already in its next turn says
+/// nothing about that turn.
+#[tokio::test]
+async fn s12_a_late_result_for_an_old_turn_sets_nothing() {
+    if !isolated("s12_a_late_result_for_an_old_turn_sets_nothing").await {
+        return;
+    }
+    let mut p = automatic(&format!("bad = '{}; exit 1'", waits("go"))).await;
+    let (thread, mut script) = p.thread().await;
+    let id = thread.thread_id;
+    turn(&mut script, 1).await;
+    let first = run_of(&mut p, &id, 1).await.run_id;
+    p.when(&first, |run| run.started_at_ms.is_some()).await;
+    turn(&mut script, 2).await;
+    let second = run_of(&mut p, &id, 2).await.run_id;
+    open("go");
+    p.finished(&first).await;
+    assert_eq!(
+        p.wire
+            .thread_when(&id, |t| t.checks_failed.is_some())
+            .await
+            .checks_failed,
+        Some(second)
+    );
+    assert_eq!(p.rig.notes().len(), 1);
+    p.rig.stop(true).await;
 }
 
 /// §3.7: `checks: None` runs every check; a selection sets `complete` only if it names all.
-#[test]
-#[ignore = "M2S1-07a"]
-fn run_checks_selection_and_complete() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn run_checks_selection_and_complete() {
+    if !isolated("run_checks_selection_and_complete").await {
+        return;
+    }
+    let mut p = Project::new(
+        "[checks]\nb = 'exit 1'\na = 'echo a'\nc = 'echo c'\n[checks.prepare]\ncommand = 'echo p'\ntimeout = '1m'",
+    )
+    .await;
+    let cases: [(Option<&[&str]>, &[&str], bool); 4] = [
+        (None, &["prepare", "b", "a", "c"], true),
+        (Some(&["c", "a", "b"]), &["prepare", "b", "a", "c"], true),
+        (Some(&["c", "a"]), &["prepare", "a", "c"], false),
+        (Some(&["b"]), &["prepare", "b"], false),
+    ];
+    let mut last = 0;
+    for (asked, ran, complete) in cases {
+        let run = p.run(asked).await;
+        assert_eq!(names(&run), ran, "{asked:?}");
+        assert_eq!(run.complete, complete, "{asked:?}");
+        assert_eq!(run.state, CheckRunState::Queued);
+        assert_eq!(run.trigger, CheckTrigger::Manual);
+        assert!(run.seq > last);
+        last = run.seq;
+        let done = p.finished(&run.run_id).await;
+        assert_eq!(names(&done), ran);
+        assert_eq!(done.complete, complete);
+        assert_eq!(done.queued_at_ms, run.queued_at_ms);
+        assert_eq!(done.cleanup, Some(Cleanup::Verified));
+        assert_eq!(done.changed_during_run, Some(false));
+        for result in &done.results {
+            let expected = if result.name == "b" {
+                FAILED
+            } else {
+                CheckStatus::Passed
+            };
+            assert_eq!(result.status, expected, "{asked:?}");
+        }
+    }
+    // Newest first.
+    let seqs: Vec<_> = p.runs().await.iter().map(|run| run.seq).collect();
+    assert_eq!(seqs, [last, last - 1, last - 2, last - 3]);
+    p.rig.stop(true).await;
+    assert!(db(&p.rig).await.processes().await.unwrap().is_empty());
+}
+
+/// §3.4 `CancelCheckRun`, `ListCheckRuns`: every error, and both kinds of run
+/// that can be cancelled.
+#[tokio::test]
+async fn cancel_and_list_errors() {
+    if !isolated("cancel_and_list_errors").await {
+        return;
+    }
+    let mut p = Project::new(&format!("[checks]\nslow = '{}'", waits("never"))).await;
+    let cancel = |id: &str| Cmd::CancelCheckRun {
+        run_id: CheckRunId(id.into()),
+    };
+    let list = |id: &str| Cmd::ListCheckRuns {
+        worktree_id: WorktreeId(id.into()),
+    };
+    assert_eq!(p.wire.refused(cancel("run_x")).await, Code::Invalid);
+    assert_eq!(p.wire.refused(list("../x")).await, Code::Invalid);
+    assert_eq!(
+        p.wire.refused(cancel("run_0000000000000001")).await,
+        Code::UnknownTarget
+    );
+    assert_eq!(
+        p.wire.refused(list("wt_0000000000000001")).await,
+        Code::UnknownTarget
+    );
+    let running = p.run(None).await.run_id;
+    let queued = p.run(None).await.run_id;
+    p.when(&running, |run| {
+        run.results[0].status == CheckStatus::Running
+    })
+    .await;
+    p.wire.ok(cancel(&queued.0)).await;
+    let done = p.finished(&queued).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Cancelled));
+    assert_eq!(done.results[0].status, CheckStatus::Skipped);
+    assert_eq!(done.started_at_ms, None);
+    p.wire.ok(cancel(&running.0)).await;
+    let done = p.finished(&running).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Cancelled));
+    assert_eq!(done.results[0].status, CheckStatus::Cancelled);
+    assert_eq!(done.cleanup, Some(Cleanup::Verified));
+    for id in [&running, &queued] {
+        assert_eq!(p.wire.refused(cancel(&id.0)).await, Code::Precondition);
+    }
+    p.rig.stop(true).await;
+}
+
+/// A run belongs to the daemon: a client that leaves changes nothing.
+#[tokio::test]
+async fn a_client_that_leaves_doesnt_stop_its_run() {
+    if !isolated("a_client_that_leaves_doesnt_stop_its_run").await {
+        return;
+    }
+    let mut p = Project::new(&format!("[checks]\nslow = '{}'", waits("go"))).await;
+    let mut other = p.rig.dev().await;
+    let run = other.ok(run_cmd(&p.tree, None)).await;
+    let run: CheckRunSummary = serde_json::from_value(run).unwrap();
+    drop(other);
+    p.when(&run.run_id, |run| {
+        run.results[0].status == CheckStatus::Running
+    })
+    .await;
+    open("go");
+    let done = p.finished(&run.run_id).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Passed));
+    p.rig.stop(true).await;
+}
+
+/// S13: a run held by a block starts once the last block on it is gone.
+#[tokio::test]
+async fn a_blocked_run_waits_for_every_block_on_it() {
+    if !isolated("a_blocked_run_waits_for_every_block_on_it").await {
+        return;
+    }
+    let mut p = Project::new("[checks]\nok = 'true'").await;
+    let root_id = p.ws.roots[0].root_id.clone();
+    let workspace_id = p.ws.workspace_id.clone();
+    p.rig.stop(true).await;
+    let store = db(&p.rig).await;
+    let resources = [
+        BlockedResource::Worktree {
+            worktree_id: p.tree.clone(),
+        },
+        BlockedResource::Root { root_id },
+        BlockedResource::Slot {
+            workspace_id,
+            slot: 0,
+        },
+    ];
+    for (n, resource) in resources.into_iter().enumerate() {
+        let block = Block {
+            block_id: BlockId(format!("blk_{n:016x}")),
+            resource,
+            kind: BlockKind::CleanupUnverified {
+                message: "unverified".into(),
+            },
+            since_ms: 1,
+        };
+        store.add_block(&block).await.unwrap();
+    }
+    drop(store);
+    p.reboot().await;
+    let run = p.run(None).await;
+    for n in 0..3 {
+        // Another command that takes the same lock: the runner has asked.
+        p.settings(|s| s.runner_slots = 1).await;
+        assert_eq!(p.runs().await[0].state, CheckRunState::Queued, "{n}");
+        p.wire
+            .ok(Cmd::AcknowledgeBlock {
+                block_id: BlockId(format!("blk_{n:016x}")),
+            })
+            .await;
+    }
+    let done = p.finished(&run.run_id).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Passed));
+    p.rig.stop(true).await;
+}
+
+/// S2, S13: while the store can't be written nothing starts, the end of a
+/// run that was already going is kept, and both go on by themselves.
+#[tokio::test]
+async fn full_storage_holds_runs_and_keeps_their_ends() {
+    if !isolated("full_storage_holds_runs_and_keeps_their_ends").await {
+        return;
+    }
+    let ran = format!("[checks]\nslow = 'echo >> $HOME/ran; {}'", waits("go"));
+    let mut p = Project::new(&ran).await;
+    let running = p.run(None).await.run_id;
+    let queued = p.run(None).await.run_id;
+    p.when(&running, |run| {
+        run.results[0].status == CheckStatus::Running
+    })
+    .await;
+    p.rig.free_bytes.store(0, Ordering::Relaxed);
+    assert_eq!(p.refused(None).await, Code::StorageReadOnly);
+    open("go");
+    // The check's own result can't be stored: the run says no more than it
+    // knows, and doesn't stay open.
+    let done = p.finished(&running).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Interrupted));
+    assert_eq!(done.results[0].status, CheckStatus::Passed);
+    let waiting = p.when(&queued, |_| true).await;
+    assert_eq!(waiting.state, CheckRunState::Queued);
+    assert_eq!(std::fs::read(home("ran")).unwrap(), b"\n");
+    p.rig.free_bytes.store(u64::MAX, Ordering::Relaxed);
+    let done = p.finished(&queued).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Passed));
+    p.rig.stop(true).await;
+}
+
+/// A stop isn't a cancel: nobody cancelled the runs.
+#[tokio::test]
+async fn a_stop_interrupts_runs_and_leaves_no_process() {
+    if !isolated("a_stop_interrupts_runs_and_leaves_no_process").await {
+        return;
+    }
+    let mut p = Project::new(&format!(
+        "[checks]\nslow = 'echo $$ > $HOME/pid.part; mv $HOME/pid.part $HOME/pid; {}'",
+        waits("never")
+    ))
+    .await;
+    let running = p.run(None).await.run_id;
+    let queued = p.run(None).await.run_id;
+    common::until(|| home("pid").exists()).await;
+    let pid = std::fs::read_to_string(home("pid")).unwrap();
+    let pid = pid.trim().parse().unwrap();
+    p.rig.stop(true).await;
+    assert_eq!(atrium_host::supervise::identify(pid).unwrap(), None);
+    let store = db(&p.rig).await;
+    assert!(store.open_runs().await.unwrap().is_empty());
+    assert!(store.processes().await.unwrap().is_empty());
+    assert!(store.blocks().await.unwrap().is_empty());
+    let runs = store.runs(&p.tree).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        assert_eq!(outcome(run), Some(&RunOutcome::Interrupted));
+    }
+    assert_eq!(runs[0].run_id, queued);
+    assert_eq!(runs[0].results[0].status, CheckStatus::Skipped);
+    assert_eq!(runs[1].run_id, running);
+    assert_eq!(runs[1].results[0].status, CheckStatus::Cancelled);
+    assert_eq!(runs[1].cleanup, Some(Cleanup::Verified));
+    drop(store);
+    // Nothing starts by itself afterwards.
+    p.reboot().await;
+    assert_eq!(p.runs().await, runs);
+    p.rig.stop(true).await;
+}
+
+/// S15: rows past the cap go with their folders; an active run never does.
+#[tokio::test]
+async fn s15_pruning_removes_rows_and_folders_but_no_active_run() {
+    if !isolated("s15_pruning_removes_rows_and_folders_but_no_active_run").await {
+        return;
+    }
+    let mut p = Project::new(&format!(
+        "[checks]\nquick = 'echo out'\nslow = '{}'",
+        waits("go")
+    ))
+    .await;
+    p.settings(|s| s.runner_slots = 2).await;
+    let active = p.run(Some(&["slow"])).await.run_id;
+    let mut finished = Vec::new();
+    for _ in 0..CHECK_RUNS_KEPT_PER_WORKTREE + 2 {
+        let run = p.run(Some(&["quick"])).await;
+        p.finished(&run.run_id).await;
+        finished.push(run.run_id);
+    }
+    let kept = finished.split_off(2);
+    let listed: Vec<_> = p.runs().await.into_iter().map(|run| run.run_id).collect();
+    assert_eq!(listed[0], active);
+    assert!(listed[1..].iter().eq(kept.iter().rev()));
+    let logs = p.rig.paths.data_dir.join("checks");
+    common::until(|| finished.iter().all(|id| !logs.join(&id.0).exists())).await;
+    assert!(kept.iter().all(|id| logs.join(&id.0).join("0.log").exists()));
+    // Once it ends it is the oldest finished run, and goes as one.
+    assert!(logs.join(&active.0).exists());
+    open("go");
+    common::until(|| !logs.join(&active.0).exists()).await;
+    let listed: Vec<_> = p.runs().await.into_iter().map(|run| run.run_id).collect();
+    assert!(listed.iter().eq(kept.iter().rev()));
+    p.rig.stop(true).await;
+}
+
+/// S15: the folder of the logs is one of the paths every gate protects.
+#[tokio::test]
+async fn s15_agents_cant_read_check_logs() {
+    use atrium_agents::{GateDecision, ToolCheck};
+    use atrium_protocol::agent::ToolKind;
+    use atrium_protocol::policy::ToolSubject;
+    if !isolated("s15_agents_cant_read_check_logs").await {
+        return;
+    }
+    let mut p = Project::new("[checks]\nquick = 'echo out'").await;
+    let run = p.run(None).await.run_id;
+    p.finished(&run).await;
+    let log = p.rig.paths.data_dir.join("checks").join(&run.0);
+    let line = format!("cat {}", log.join("0.log").display());
+    let start = in_tree(Preset::FullAccess, &p.tree);
+    p.wire.ok(start).await;
+    let script = p.rig.script().await;
+    let verdict = script
+        .config
+        .gate
+        .check(&ToolCheck {
+            call_id: None,
+            name: "Bash".into(),
+            kind: ToolKind::Execute,
+            title: None,
+            input: serde_json::json!({ "command": line }),
+            subject: ToolSubject::Command { line, cwd: None },
+            turn: 1,
+        })
+        .await;
+    assert!(matches!(verdict, GateDecision::Deny { .. }), "{verdict:?}");
+    p.rig.stop(true).await;
+}
+
+/// S2: of several turns, only the newest one's run stays queued.
+#[tokio::test]
+async fn a_newer_turn_supersedes_the_queued_run_of_an_older_one() {
+    if !isolated("a_newer_turn_supersedes_the_queued_run_of_an_older_one").await {
+        return;
+    }
+    let mut p = automatic(&format!("slow = '{}'", waits("go"))).await;
+    let (thread, mut script) = p.thread().await;
+    let id = thread.thread_id;
+    let running = p.run(None).await.run_id;
+    p.when(&running, |run| run.started_at_ms.is_some()).await;
+    turn(&mut script, 1).await;
+    let old = run_of(&mut p, &id, 1).await.run_id;
+    turn(&mut script, 2).await;
+    let new = run_of(&mut p, &id, 2).await.run_id;
+    let old = p.finished(&old).await;
+    assert_eq!(
+        outcome(&old),
+        Some(&RunOutcome::Superseded { by: new.clone() })
+    );
+    // A turn the agent didn't complete asks for nothing.
+    script.turn(3).await;
+    script
+        .emit(AgentEvent::TurnCompleted {
+            turn: 3,
+            outcome: TurnOutcome::Interrupted,
+            usage: None,
+        })
+        .await;
+    open("go");
+    assert_eq!(
+        outcome(&p.finished(&new).await),
+        Some(&RunOutcome::Passed)
+    );
+    assert_eq!(p.runs().await.len(), 3);
+    p.rig.stop(true).await;
 }

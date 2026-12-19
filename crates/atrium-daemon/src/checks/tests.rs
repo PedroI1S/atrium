@@ -1,15 +1,248 @@
-//! What a socket can't reach: the files of the logs, and the output that
-//! M2S1-07b streams.
+//! What a socket can't reach: the files of the logs, the output that M2S1-07b
+//! streams, and a daemon that is kept from answering.
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::symlink;
+use std::path::Path;
 
+use atrium_host::lifecycle::Paths;
 use atrium_protocol::limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 use tokio::sync::broadcast::error::TryRecvError;
 
-use super::logs::{Live, remove, sweep};
+use super::logs::{Live, Output, output, remove, sweep};
 use super::*;
+use crate::{Daemon, Options};
+
+/// How long something may take that should happen at once.
+pub(crate) const SOON: Duration = Duration::from_secs(20);
+
+/// A daemon in `dir`, and the main and the linked worktree of a repository
+/// that is registered in it.
+pub(crate) async fn project(dir: &Path) -> (Daemon, WorktreeSummary, WorktreeSummary) {
+    let paths = Paths {
+        runtime_dir: dir.join("run"),
+        data_dir: dir.join("data"),
+        socket: dir.join("run/d.sock"),
+        lock: dir.join("run/lock"),
+        store: dir.join("data/db"),
+        snapshots_dir: dir.join("data/snapshots"),
+        logs_dir: dir.join("data/logs"),
+        app_identity: dir.join("data/app"),
+    };
+    let home = dir.join("home");
+    let root = home.join("main");
+    fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    git(&root, &["init", "-b", "dev"]);
+    git(&root, &["commit", "--allow-empty", "-m", "base"]);
+    git(&root, &["worktree", "add", "-b", "agent", "../linked"]);
+    let mut options = Options::new(paths, home);
+    options.unit_paths_runner = None;
+    options.dev_socket = true;
+    let daemon = Daemon::start(options).await.unwrap();
+    let add = DaemonCommand::AddWorkspace {
+        name: None,
+        roots: vec![root.to_str().unwrap().into()],
+    };
+    workspaces::command(&daemon.inner, add).await.unwrap();
+    let tree = |kind| {
+        let hub = daemon.inner.hub();
+        let found = hub.ws.trees.values().find(|tree| tree.kind == kind);
+        found.unwrap().clone()
+    };
+    let (main, linked) = (tree(WorktreeKind::Main), tree(WorktreeKind::Discovered));
+    (daemon, main, linked)
+}
+
+pub(crate) fn git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?} {output:?}");
+}
+
+pub(crate) async fn stop(daemon: Daemon) {
+    daemon.stop(true);
+    tokio::time::timeout(SOON, daemon.stopped()).await.unwrap();
+}
+
+async fn send(stream: &mut UnixStream, message: Value) {
+    let payload = serde_json::to_vec(&message).unwrap();
+    let length = payload.len() as u32 + 1;
+    stream.write_all(&length.to_be_bytes()).await.unwrap();
+    stream.write_all(&[0]).await.unwrap();
+    stream.write_all(&payload).await.unwrap();
+}
+
+async fn receive(stream: &mut UnixStream) -> ServerMessage {
+    tokio::time::timeout(SOON, async {
+        let length = stream.read_u32().await.unwrap() as usize;
+        let mut frame = vec![0; length];
+        stream.read_exact(&mut frame).await.unwrap();
+        serde_json::from_slice(&frame[1..]).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// `DeadlineExceeded` means that nothing was started, and nothing starts
+/// afterwards either.
+#[tokio::test]
+async fn past_its_deadline_a_command_starts_nothing() {
+    use atrium_protocol::wire::{AgentLaunch, ClientMessage, ClientRole, CommandResult};
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let (daemon, main, _) = project(temp.path()).await;
+    let inner = &daemon.inner;
+    let mut client = UnixStream::connect(&inner.options.paths.socket)
+        .await
+        .unwrap();
+    let hello = ClientMessage::Hello {
+        protocol_version: atrium_protocol::PROTOCOL_VERSION,
+        client_name: "test".into(),
+        role: ClientRole::Dev,
+        replace: None,
+    };
+    send(&mut client, json!(hello)).await;
+    assert!(matches!(
+        receive(&mut client).await,
+        ServerMessage::Welcome { .. }
+    ));
+    let held = inner.ws.edit(inner).await.unwrap();
+    let commands = [
+        DaemonCommand::RunChecks {
+            worktree_id: main.worktree_id.clone(),
+            checks: None,
+            thread_id: None,
+        },
+        DaemonCommand::StartThread {
+            agent: AgentLaunch::Fake {
+                tokens_per_second: 100,
+                chunk_chars: 8,
+                duration_ms: 10,
+                tool_call_every_ms: 0,
+                approval_at_ms: None,
+                question_at_ms: None,
+            },
+            message: None,
+            location: atrium_protocol::wire::LocationRequest::Existing {
+                worktree_id: main.worktree_id.clone(),
+            },
+        },
+    ];
+    for (n, command) in commands.into_iter().enumerate() {
+        let command = ClientMessage::Command {
+            request_id: n as u64 + 1,
+            command,
+        };
+        send(&mut client, json!(command)).await;
+    }
+    for _ in 0..2 {
+        let answer = receive(&mut client).await;
+        assert!(
+            matches!(
+                &answer,
+                ServerMessage::Response {
+                    result: CommandResult::Err {
+                        code: ErrorCode::DeadlineExceeded,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+    }
+    drop(held);
+    // The thread was stored before it could wait: it goes again.
+    let tree = main.worktree_id.clone();
+    tokio::time::timeout(SOON, async {
+        while !inner.hub().members(&tree).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(inner.sessions().is_empty());
+    assert!(inner.ws.store.run_ids().await.unwrap().is_empty());
+    stop(daemon).await;
+}
+
+/// What M2S1-07b opens for `OpenCheckOutput`.
+#[tokio::test]
+async fn stored_output_is_the_checks_own_file_or_refused() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let (daemon, main, _) = project(temp.path()).await;
+    let inner = &daemon.inner;
+    let mut run = run(&[CheckStatus::Pending, CheckStatus::Pending]);
+    run.workspace_id = main.workspace_id.clone();
+    run.worktree_id = main.worktree_id.clone();
+    run.state = CheckRunState::Queued;
+    let record = RunRecord {
+        config: RunConfig {
+            sha256: "0".repeat(64),
+            checks: vec![],
+            prepare: None,
+            env: vec![],
+            fail_fast: false,
+        },
+        selected: vec![],
+        summary: run.clone(),
+    };
+    inner.ws.store.insert_run(&record).await.unwrap();
+    let code = async |id: &CheckRunId, position| match output(inner, id, position).await {
+        Ok(_) => panic!("there is no output"),
+        Err((code, _)) => code,
+    };
+    assert_eq!(code(&run.run_id, 0).await, ErrorCode::Precondition);
+    run.results[0].status = CheckStatus::Passed;
+    run.results[0].dropped_bytes = 7;
+    let run = interrupted(run);
+    inner.ws.store.finish_run(&run).await.unwrap();
+    assert_eq!(code(&run.run_id, 1).await, ErrorCode::Precondition);
+    assert_eq!(code(&run.run_id, 2).await, ErrorCode::Invalid);
+    assert_eq!(
+        code(&CheckRunId("../x".into()), 0).await,
+        ErrorCode::Invalid
+    );
+    assert_eq!(
+        code(&CheckRunId(id(9)), 0).await,
+        ErrorCode::UnknownTarget
+    );
+    // Lost, replaced by a link, and there.
+    assert_eq!(code(&run.run_id, 0).await, ErrorCode::Precondition);
+    let log = logs_dir(inner).unwrap().join(&run.run_id.0).join("0.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let outside = temp.path().join("outside");
+    fs::write(&outside, "not a log").unwrap();
+    symlink(&outside, &log).unwrap();
+    assert_eq!(code(&run.run_id, 0).await, ErrorCode::Precondition);
+    fs::remove_file(&log).unwrap();
+    fs::write(&log, "the log").unwrap();
+    let Ok(Output::Stored { mut log, result }) = output(inner, &run.run_id, 0).await else {
+        panic!("a stored log");
+    };
+    // Open, it outlives pruning.
+    remove(&logs_dir(inner).unwrap(), OsStr::new(&run.run_id.0)).unwrap();
+    let mut text = String::new();
+    log.read_to_string(&mut text).unwrap();
+    assert_eq!((text.as_str(), result.dropped_bytes), ("the log", 7));
+    stop(daemon).await;
+}
 
 fn id(n: u32) -> String {
     format!("run_{n:016x}")

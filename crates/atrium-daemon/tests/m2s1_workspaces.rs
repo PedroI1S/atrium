@@ -8,6 +8,7 @@ mod m2s1_support;
 
 use atrium_protocol::limits::*;
 use atrium_protocol::policy::Preset;
+use atrium_protocol::thread::{ThreadState, ThreadSummary};
 use atrium_protocol::wire::{DaemonCommand as Cmd, ErrorCode as Code, ServerMessage as Msg};
 use atrium_protocol::workspace::*;
 use common::Rig;
@@ -68,39 +69,314 @@ async fn req1_root_validation() {
     rig.stop(true).await;
 }
 
-/// S2.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s2_linked_worktree_config_never_runs() {
-    unimplemented!("M2S1-07a")
+/// A repository with a linked worktree, both known to a new daemon.
+async fn linked() -> (checks::Project, std::path::PathBuf, WorktreeId) {
+    let rig = Rig::start().await;
+    let root = repo(&rig, "main").await;
+    let linked = root.parent().unwrap().join("linked");
+    let path = linked.to_str().unwrap();
+    git(&root, &["worktree", "add", "-b", "agent", path]).await;
+    let mut p = checks::Project::on(rig, "[checks]\ngood = 'pwd >> $HOME/ran'").await;
+    let tree = |kind| {
+        move |trees: &[WorktreeSummary]| {
+            let found = trees.iter().find(|t| t.kind == kind).unwrap();
+            found.worktree_id.clone()
+        }
+    };
+    let trees = view(&p.rig).await.trees;
+    p.tree = tree(WorktreeKind::Main)(&trees);
+    let id = tree(WorktreeKind::Discovered)(&trees);
+    (p, linked, id)
 }
 
 /// S2.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s2_edited_config_runs_nothing_until_trusted() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s2_linked_worktree_config_never_runs() {
+    use atrium_protocol::checks::*;
+    if !checks::isolated("s2_linked_worktree_config_never_runs").await {
+        return;
+    }
+    let (mut p, linked, tree) = linked().await;
+    let evil = "[checks]\ngood = 'touch $HOME/evil'\nevil = 'touch $HOME/evil'";
+    fs::write(linked.join("atrium.toml"), evil).unwrap();
+    // The main checkout's commands run, in the linked worktree.
+    let run = p.wire.ok(checks::run_cmd(&tree, None)).await;
+    let run: CheckRunSummary = serde_json::from_value(run).unwrap();
+    assert_eq!(checks::names(&run), ["good"]);
+    let done = checks::run_when(&mut p.wire, &tree, &run.run_id, |run| {
+        checks::outcome(run).is_some()
+    })
+    .await;
+    assert_eq!(checks::outcome(&done), Some(&RunOutcome::Passed));
+    assert_eq!(
+        fs::read_to_string(checks::home("ran")).unwrap().trim_end(),
+        linked.to_str().unwrap()
+    );
+    let only = checks::run_cmd(&tree, Some(&["evil"]));
+    assert_eq!(p.wire.refused(only).await, Code::Invalid);
+    // With nothing in the main checkout, the linked copy isn't used instead.
+    fs::remove_file(p.path.join("atrium.toml")).unwrap();
+    assert_eq!(
+        p.wire.refused(checks::run_cmd(&tree, None)).await,
+        Code::Precondition
+    );
+    assert!(!checks::home("evil").exists());
+    p.rig.stop(true).await;
 }
 
 /// S2.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s2_retrusted_file_rejects_queued_run() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s2_edited_config_runs_nothing_until_trusted() {
+    if !checks::isolated("s2_edited_config_runs_nothing_until_trusted").await {
+        return;
+    }
+    let mut p = checks::Project::new("[checks]\nold = 'true'").await;
+    let edited = "[checks]\nnew = 'touch $HOME/new'";
+    p.write(edited);
+    assert_eq!(p.refused(None).await, Code::Untrusted);
+    assert_eq!(p.refused(Some(&["new"])).await, Code::Untrusted);
+    assert_eq!(p.refused(Some(&["old"])).await, Code::Untrusted);
+    assert!(p.runs().await.is_empty());
+    assert!(!checks::home("new").exists());
+    p.trust(edited).await;
+    let run = p.run(None).await;
+    p.finished(&run.run_id).await;
+    assert!(checks::home("new").exists());
+    p.rig.stop(true).await;
+}
+
+/// S2: a run executes what was trusted when it was queued, whatever the file
+/// says when it starts.
+#[tokio::test]
+async fn s2_queued_run_executes_its_snapshot() {
+    use atrium_protocol::checks::RunOutcome;
+    if !checks::isolated("s2_queued_run_executes_its_snapshot").await {
+        return;
+    }
+    let waits = checks::waits("go");
+    let toml = format!("[checks]\nslow = '{waits}'\nlast = 'echo old > $HOME/last'");
+    let mut p = checks::Project::new(&toml).await;
+    p.run(Some(&["slow"])).await;
+    let queued = p.run(Some(&["last"])).await;
+    // Edited but not trusted: the trusted hash is still the run's.
+    p.write("[checks]\nlast = 'echo new > $HOME/last'");
+    checks::open("go");
+    let done = p.finished(&queued.run_id).await;
+    assert_eq!(checks::outcome(&done), Some(&RunOutcome::Passed));
+    assert_eq!(fs::read(checks::home("last")).unwrap(), b"old\n");
+    p.rig.stop(true).await;
 }
 
 /// S2.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s2_automatic_runs_need_auto_checks_turn_and_completed_turn() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s2_retrusted_file_rejects_queued_run() {
+    use atrium_protocol::checks::*;
+    if !checks::isolated("s2_retrusted_file_rejects_queued_run").await {
+        return;
+    }
+    let waits = checks::waits("go");
+    let toml = format!("[checks]\nslow = '{waits}'\nlast = 'touch $HOME/last'");
+    let mut p = checks::Project::new(&toml).await;
+    let running = p.run(Some(&["slow"])).await;
+    p.when(&running.run_id, |run| run.started_at_ms.is_some())
+        .await;
+    let queued = p.run(Some(&["last"])).await;
+    p.trust("[checks]\nother = 'true'").await;
+    checks::open("go");
+    let done = p.finished(&queued.run_id).await;
+    assert_eq!(
+        checks::outcome(&done),
+        Some(&RunOutcome::Error {
+            message: "configuration changed since it was queued".into()
+        })
+    );
+    assert_eq!(done.results[0].status, CheckStatus::Skipped);
+    assert!(!checks::home("last").exists());
+    // The one that had started wasn't touched.
+    let done = p.finished(&running.run_id).await;
+    assert_eq!(checks::outcome(&done), Some(&RunOutcome::Passed));
+    p.rig.stop(true).await;
+}
+
+/// S2.
+#[tokio::test]
+async fn s2_automatic_runs_need_auto_checks_turn_and_completed_turn() {
+    use atrium_protocol::agent::{AgentEvent, TurnOutcome};
+    use atrium_protocol::checks::*;
+    if !checks::isolated("s2_automatic_runs_need_auto_checks_turn_and_completed_turn").await {
+        return;
+    }
+    let toml =
+        |when: &str| format!("[checks]\nok = 'true'\n[checks.policy]\nrun_after = \"{when}\"");
+    let mut p = checks::Project::new(&toml("turn")).await;
+    let (thread, mut script) = p.thread().await;
+    let mut manual = 0;
+    for (n, (auto, when, outcome)) in [
+        (None, "turn", TurnOutcome::Completed),
+        (Some(false), "turn", TurnOutcome::Completed),
+        (Some(true), "manual", TurnOutcome::Completed),
+        (Some(true), "done", TurnOutcome::Completed),
+        (Some(true), "turn", TurnOutcome::Interrupted),
+        (Some(true), "turn", TurnOutcome::Failed),
+        // Edited after it was trusted.
+        (Some(true), "edited", TurnOutcome::Completed),
+        (Some(true), "turn", TurnOutcome::Completed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turn = n as u32 + 1;
+        if let Some(auto) = auto {
+            p.settings(|s| s.auto_checks = auto).await;
+        }
+        if when == "edited" {
+            p.write(&format!("{}\n# edited", toml("turn")));
+        } else {
+            p.trust(&toml(when)).await;
+        }
+        script.turn(turn).await;
+        let running = |t: &ThreadSummary| t.state == ThreadState::Running;
+        p.wire.thread_when(&thread.thread_id, running).await;
+        let done = AgentEvent::TurnCompleted {
+            turn,
+            outcome,
+            usage: None,
+        };
+        script.emit(done).await;
+        p.wire
+            .thread_when(&thread.thread_id, |t| !running(t))
+            .await;
+        if turn == 8 {
+            break;
+        }
+        // A run of its own, start to end: an automatic one that shouldn't
+        // be there would be listed before it.
+        // The daemon looks at the file shortly after the turn: until then it
+        // mustn't become one that does ask for a run.
+        p.trust(&toml(if when == "edited" { "manual" } else { when }))
+            .await;
+        let run = p.run(None).await;
+        p.finished(&run.run_id).await;
+        manual += 1;
+    }
+    let runs = common::soon(async {
+        loop {
+            let runs = p.runs().await;
+            if runs.len() > manual {
+                return runs;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(runs.len(), manual + 1);
+    assert_eq!(
+        runs[0].trigger,
+        CheckTrigger::AfterTurn {
+            thread_id: thread.thread_id.clone(),
+            incarnation: 1,
+            turn: 8
+        }
+    );
+    assert_eq!(runs[0].thread_id, Some(thread.thread_id));
+    assert!(runs[1..].iter().all(|r| r.trigger == CheckTrigger::Manual));
+    p.rig.stop(true).await;
 }
 
 /// S2: Precondition, Untrusted, Invalid.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s2_run_checks_errors() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s2_run_checks_errors() {
+    if !checks::isolated("s2_run_checks_errors").await {
+        return;
+    }
+    let (mut p, linked, gone) = linked().await;
+    for (n, (names, code)) in [
+        (Some(&[][..]), Code::Invalid),
+        (Some(&["missing"][..]), Code::Invalid),
+        (Some(&["good", "missing"][..]), Code::Invalid),
+        // The whole selection counts, not what is left of it.
+        (Some(&["good"; MAX_CHECKS_PER_ROOT + 1][..]), Code::Invalid),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(p.refused(names).await, code, "{n}");
+    }
+    let run = |tree: &str, thread: Option<&str>| Cmd::RunChecks {
+        worktree_id: WorktreeId(tree.into()),
+        checks: None,
+        thread_id: thread.map(|id| atrium_protocol::thread::ThreadId(id.into())),
+    };
+    assert_eq!(p.wire.refused(run("wt_../../x", None)).await, Code::Invalid);
+    assert_eq!(
+        p.wire.refused(run("wt_0000000000000001", None)).await,
+        Code::UnknownTarget
+    );
+    let tree = p.tree.0.clone();
+    assert_eq!(
+        p.wire.refused(run(&tree, Some("nobody"))).await,
+        Code::UnknownThread
+    );
+    let home = p.wire.start_thread(common::native(), None).await.thread_id;
+    assert_eq!(
+        p.wire.refused(run(&tree, Some(&home.0))).await,
+        Code::Invalid
+    );
+
+    let file = p.path.join("atrium.toml");
+    p.write("[checks]\ngood = 1");
+    assert_eq!(p.refused(None).await, Code::Precondition);
+    fs::write(&file, vec![b'#'; ATRIUM_TOML_MAX_BYTES + 1]).unwrap();
+    assert_eq!(p.refused(None).await, Code::Precondition);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(p.refused(None).await, Code::Precondition);
+    symlink(p.rig.home.join("elsewhere"), &file).unwrap();
+    assert_eq!(p.refused(None).await, Code::Precondition);
+    fs::remove_file(&file).unwrap();
+    p.write("[checks]\ngood = 'touch $HOME/edited'");
+    assert_eq!(p.refused(None).await, Code::Untrusted);
+    p.trust("").await;
+    assert_eq!(p.refused(None).await, Code::Precondition);
+    assert!(p.runs().await.is_empty());
+
+    // Full: the refused run leaves nothing behind, and cancels nothing.
+    p.trust(&format!("[checks]\nslow = '{}'", checks::waits("never")))
+        .await;
+    let first = p.run(None).await.run_id;
+    p.when(&first, |run| run.started_at_ms.is_some()).await;
+    for _ in 0..MAX_QUEUED_RUNS_PER_WORKSPACE {
+        p.run(None).await;
+    }
+    assert_eq!(p.refused(None).await, Code::LimitReached);
+    assert_eq!(p.runs().await.len(), 1 + MAX_QUEUED_RUNS_PER_WORKSPACE);
+
+    p.rig.stop(true).await;
+    fs::remove_dir_all(linked).unwrap();
+    p.reboot().await;
+    assert_eq!(
+        p.wire.refused(checks::run_cmd(&gone, None)).await,
+        Code::Precondition
+    );
+    p.rig.stop(true).await;
+}
+
+/// A daemon that waits for its sessions to stop takes no new run.
+#[tokio::test]
+async fn run_checks_while_draining_is_busy() {
+    let mut p = checks::Project::new("[checks]\nok = 'true'").await;
+    let (thread, mut script) = p.thread().await;
+    script.turn(1).await;
+    p.wire
+        .thread_when(&thread.thread_id, |t| t.state == ThreadState::Running)
+        .await;
+    p.rig.daemon.as_ref().unwrap().stop(false);
+    assert_eq!(p.refused(None).await, Code::Busy);
+    let list = Cmd::ListCheckRuns {
+        worktree_id: p.tree.clone(),
+    };
+    assert_eq!(p.wire.refused(list).await, Code::Busy);
+    p.rig.stop(true).await;
+    assert!(db(&p.rig).await.run_ids().await.unwrap().is_empty());
 }
 
 /// §3.1 [D-013].

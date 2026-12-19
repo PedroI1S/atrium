@@ -226,7 +226,7 @@ pub(crate) async fn run(
             }
             if location.is_home() {
                 let start = prepare(inner, agent, true)?;
-                start_thread(inner, start, message, Location::Home).await
+                start_thread(inner, start, message, Location::Home, None).await
             } else {
                 crate::sessions::start_in(inner, agent, message, location).await
             }
@@ -568,6 +568,7 @@ pub(crate) async fn start_thread(
     start: Start,
     message: Option<String>,
     location: Location,
+    until: Option<std::time::Instant>,
 ) -> Result<Value, Failure> {
     let Start {
         agent,
@@ -601,6 +602,7 @@ pub(crate) async fn start_thread(
         effort,
         preset,
         location,
+        until,
         resume: None,
         message,
     };
@@ -678,6 +680,7 @@ async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, F
         effort: stored.effort,
         preset: stored.preset,
         location: stored.location,
+        until: None,
         resume: Some(resume),
         message: None,
     };

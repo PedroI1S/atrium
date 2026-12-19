@@ -19,6 +19,10 @@ use atrium_protocol::workspace::{
 
 use crate::Inner;
 
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug)]
 pub(super) struct Place {
     /// Absolute, symlinks resolved.
     pub(super) cwd: PathBuf,

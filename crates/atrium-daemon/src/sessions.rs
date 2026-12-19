@@ -182,6 +182,8 @@ pub(crate) struct Launch {
     pub(crate) preset: Preset,
     /// The thread's own.
     pub(crate) location: Location,
+    /// Past it the client was told that nothing started.
+    pub(crate) until: Option<std::time::Instant>,
     /// The native session id to resume.
     pub(crate) resume: Option<String>,
     /// Sent as the first user message once the session has started.
@@ -275,6 +277,9 @@ impl Inner {
                     Location::Home => None,
                     Location::Worktree { worktree_id, .. } => {
                         let edit = self.ws.edit(self).await?;
+                        if let Some(until) = launch.until {
+                            crate::workspaces::available(self, until)?;
+                        }
                         self.usable(worktree_id)?;
                         Some(edit)
                     }
@@ -1022,7 +1027,7 @@ pub(crate) async fn start_in(
             workspace_id: worktree.workspace_id,
             worktree_id: worktree.worktree_id,
         };
-        commands::start_thread(&inner, start, message, location).await
+        commands::start_thread(&inner, start, message, location, Some(until)).await
     })
     .await
 }
