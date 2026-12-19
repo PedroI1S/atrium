@@ -4,7 +4,7 @@
 //! un-ignores each one as it implements it (contract §8).
 
 mod support;
-use atrium_client::{CheckedPeer, Client, ConnectionState, StreamEvent};
+use atrium_client::{CheckedPeer, Client, ConnectionState, ConnectionVersion, StreamEvent};
 use atrium_protocol::{
     PROTOCOL_VERSION,
     terminal::StreamEnd,
@@ -359,9 +359,12 @@ async fn a_reconnect_meant_for_an_earlier_refusal_is_ignored() {
     let window = c.open_window("a");
     // `Daemon::welcome` expects it.
     window.handle().subscribe_workspaces();
-    let refuse = async || {
+    let refuse = async |meanwhile: Option<ConnectionVersion>| {
         let mut p = d.accept().await;
         assert!(matches!(p.read().await, ClientMessage::Hello { .. }));
+        if let Some(version) = meanwhile {
+            c.reconnect_from(version);
+        }
         p.send(ServerMessage::Incompatible {
             protocol_version: 2,
             daemon_version: "old".into(),
@@ -374,13 +377,13 @@ async fn a_reconnect_meant_for_an_earlier_refusal_is_ignored() {
         settled(&c).await;
         c.connection_now()
     };
-    let (first, earlier) = refuse().await;
+    let (first, earlier) = refuse(None).await;
     assert!(matches!(first, ConnectionState::Incompatible { .. }));
 
-    // Both requests are queued before the newer attempt is answered.
+    // Once right behind the newer request, and once in its handshake.
     c.reconnect();
     c.reconnect_from(earlier);
-    let (second, current) = refuse().await;
+    let (second, current) = refuse(Some(earlier)).await;
     assert_eq!(first, second);
     assert_ne!(earlier, current);
 
