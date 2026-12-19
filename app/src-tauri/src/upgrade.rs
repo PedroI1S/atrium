@@ -503,8 +503,8 @@ impl Upgrade {
 
     /// Waits in a task until `old` has released `lock` or exited, then
     /// connects again. `None` when the turn has passed. Any change of the
-    /// connection ends it too: somebody reconnected, or the client is
-    /// closing.
+    /// connection ends it too, at the next look: somebody reconnected, or
+    /// the client is closing.
     fn wait_for_exit(
         self: &Arc<Self>,
         call: &Call,
@@ -517,8 +517,6 @@ impl Upgrade {
             return None;
         }
         let (this, call) = (self.clone(), call.clone());
-        // Watched from here on; `superseded` sees what changed before.
-        let mut connection = call.client.connection();
         let task = tokio::spawn(async move {
             let since = Instant::now();
             loop {
@@ -534,11 +532,7 @@ impl Upgrade {
                 } else {
                     SLOW_POLL
                 };
-                tokio::select! {
-                    biased;
-                    _ = connection.changed() => return Ok(()),
-                    () = tokio::time::sleep(pause) => {}
-                }
+                tokio::time::sleep(pause).await;
             }
         });
         wait.task = Some(task.abort_handle());

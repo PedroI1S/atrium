@@ -286,9 +286,9 @@ async fn old_daemon_fixture() {
             }
         }
         if replace.is_some() && (late || script == "leaves") {
-            // The lock first, so that whoever sees the connection end also
-            // sees the lock free.
-            drop(lock);
+            // The lock before the answer, so that whoever sees the connection
+            // end also sees the lock free.
+            release(lock);
             if script == "answers-late" {
                 p.send(ServerMessage::Incompatible {
                     protocol_version: 4,
@@ -357,6 +357,13 @@ async fn old_daemon_fixture() {
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
     fs::write("releasing", b"").unwrap();
+    release(lock);
+}
+
+/// Like a daemon that stops: the socket goes while the lock is still held,
+/// so nobody who sees the lock free connects to a process that is leaving.
+fn release(lock: fs::File) {
+    fs::remove_file("daemon.sock").unwrap();
     drop(lock);
 }
 
