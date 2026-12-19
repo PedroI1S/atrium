@@ -18,18 +18,22 @@ use atrium_agents::{
 };
 use atrium_core::policy::{SessionGate, SessionGateConfig, StoreRules};
 use atrium_core::{ApprovalLedger, RequestKey, Signal, StoreError, StoreResult};
-use atrium_host::supervise::{self, ProcessIdentity};
+use atrium_host::supervise::{self, CancelToken, ProcessIdentity};
 use atrium_protocol::agent::{
     AgentEvent, AgentEventEnvelope, MessageBody, MessageKind, Provider, RequestOutcome,
     SessionCommand, ToolStatus, TurnOutcome,
 };
 use atrium_protocol::policy::Preset;
-use atrium_protocol::thread::{Cleanup, ThreadId, ThreadSummary};
-use atrium_protocol::wire::{ErrorCode, EventId, StoredEvent};
+use atrium_protocol::thread::{Cleanup, Location, ThreadId, ThreadSummary};
+use atrium_protocol::wire::{AgentLaunch, ErrorCode, EventId, LocationRequest, StoredEvent};
+use atrium_protocol::workspace::{WorktreeId, WorktreeState, WorktreeSummary};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::{Failure, Inner, failure, fake, now_ms, store_failure};
+use crate::{Failure, Inner, commands, failure, fake, now_ms, store_failure};
+use place::Place;
+
+mod place;
 
 /// Events stored per transaction, at most.
 const BATCH_EVENTS: usize = 256;
@@ -176,6 +180,8 @@ pub(crate) struct Launch {
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) preset: Preset,
+    /// The thread's own.
+    pub(crate) location: Location,
     /// The native session id to resume.
     pub(crate) resume: Option<String>,
     /// Sent as the first user message once the session has started.
@@ -230,6 +236,25 @@ impl Inner {
         }
     }
 
+    /// A worktree that a session can start in. One that is being created
+    /// counts: the session waits for it.
+    fn usable(&self, worktree: &WorktreeId) -> Result<WorktreeSummary, Failure> {
+        let tree = self
+            .hub()
+            .ws
+            .trees
+            .get(worktree)
+            .cloned()
+            .ok_or_else(crate::workspaces::unknown)?;
+        match tree.state {
+            WorktreeState::Ready | WorktreeState::Creating => Ok(tree),
+            _ => Err(failure(
+                ErrorCode::Precondition,
+                "the worktree isn't ready",
+            )),
+        }
+    }
+
     /// Begins a new incarnation of `thread` and starts its session in the
     /// background. Returns the thread as it is while starting.
     pub(crate) async fn launch(
@@ -243,6 +268,17 @@ impl Inner {
         let live = Arc::new(Live::new());
         loop {
             let waiting = {
+                // Removing a worktree looks for sessions under the same
+                // lock: either it finds this one, or the worktree is gone
+                // here (S13). Never held while a session ends.
+                let _edit = match &launch.location {
+                    Location::Home => None,
+                    Location::Worktree { worktree_id, .. } => {
+                        let edit = self.ws.edit(self).await?;
+                        self.usable(worktree_id)?;
+                        Some(edit)
+                    }
+                };
                 let mut sessions = self.sessions();
                 match sessions.get(thread) {
                     Some(existing) if existing.is_terminal() => Some(existing.clone()),
@@ -298,22 +334,25 @@ impl Inner {
         incarnation: u32,
         preset: Preset,
         provider: Provider,
+        place: &Place,
     ) -> Arc<dyn atrium_agents::ToolGate> {
+        let mut data_paths = self.data_paths.clone();
+        // S15: check logs are never readable by agents.
+        data_paths.extend(crate::checks::logs_dir(self));
         Arc::new(
             SessionGate::new(
                 SessionGateConfig {
                     thread: thread.clone(),
                     incarnation,
-                    cwd: self.home.clone(),
+                    cwd: place.cwd.clone(),
                     home: self.home.clone(),
-                    atrium_data_paths: self.data_paths.clone(),
+                    atrium_data_paths: data_paths,
                     atrium_protected_paths: self.protected_paths.clone(),
                     preset,
                     provider,
-                    // M2S1-07a: set for workspace threads (S1).
-                    folder: None,
-                    git_dirs: Vec::new(),
-                    workspace_id: None,
+                    folder: place.folder.clone(),
+                    git_dirs: place.git_dirs.clone(),
+                    workspace_id: place.workspace_id.clone(),
                 },
                 self.ledger.clone(),
                 Arc::new(StoreRules(self.store.clone())),
@@ -329,8 +368,9 @@ impl Inner {
         incarnation: u32,
         launch: &Launch,
         process: &Arc<Process>,
+        place: &Place,
     ) -> SessionConfig {
-        let gate = self.session_gate(thread, incarnation, launch.preset, launch.provider);
+        let gate = self.session_gate(thread, incarnation, launch.preset, launch.provider, place);
         // The process is recorded as soon as it exists, before the
         // handshake, so a daemon that dies meanwhile finds it at its next
         // start. The callback can't wait, so a task does the write.
@@ -348,7 +388,7 @@ impl Inner {
         });
         let slot = process.clone();
         SessionConfig {
-            cwd: self.home.clone(),
+            cwd: place.cwd.clone(),
             model: launch.model.clone(),
             effort: launch.effort.clone(),
             permissions: match launch.preset {
@@ -441,6 +481,19 @@ impl Inner {
         let unread = self.hub().thread(thread).is_some_and(|shown| shown.unread);
         if shows_in_summary(&stored, unread) {
             self.refresh_thread(thread).await;
+        }
+        // S2: only a turn that a running session completed.
+        if live.is_some() {
+            for event in &stored {
+                if let AgentEvent::TurnCompleted {
+                    turn,
+                    outcome: TurnOutcome::Completed,
+                    ..
+                } = event.envelope.event
+                {
+                    crate::checks::turn_completed(self, thread, incarnation, turn);
+                }
+            }
         }
         Ok(stored)
     }
@@ -714,16 +767,41 @@ async fn run(
     };
     let mut stop = live.stop.subscribe();
     let process = Arc::new(Process::default());
-    let started = match &launch.agent {
-        Agent::Fake(params) => {
-            let gate = inner.session_gate(&thread, incarnation, launch.preset, launch.provider);
+    let place = if launch.location == Location::Home {
+        Some(Ok(Place::home(&inner)))
+    } else {
+        let cancel = CancelToken::default();
+        let resolving = place::resolve(&inner, &launch.location, cancel.clone());
+        tokio::pin!(resolving);
+        let resolved = tokio::select! {
+            place = &mut resolving => Some(place),
+            _ = stop.wait_for(|stop| *stop) => None,
+        };
+        if resolved.is_none() {
+            // Never drop it: its git process is still being cleaned up.
+            cancel.cancel();
+            let _ = resolving.await;
+        }
+        resolved
+    };
+    let started = match (&launch.agent, &place) {
+        (_, None) => Started::Stopped,
+        (_, Some(Err(error))) => Started::Failed(error.clone()),
+        (Agent::Fake(params), Some(Ok(place))) => {
+            let gate = inner.session_gate(
+                &thread,
+                incarnation,
+                launch.preset,
+                launch.provider,
+                place,
+            );
             Started::Session(fake::start(*params, launch.message.take(), gate))
         }
-        Agent::Native(_) if crate::blocks::can_spawn(&inner).is_err() => {
+        (Agent::Native(_), _) if crate::blocks::can_spawn(&inner).is_err() => {
             Started::Failed("Process starts blocked pending cleanup".into())
         }
-        Agent::Native(adapter) => {
-            let config = inner.session_config(&thread, incarnation, &launch, &process);
+        (Agent::Native(adapter), Some(Ok(place))) => {
+            let config = inner.session_config(&thread, incarnation, &launch, &process, place);
             tokio::select! {
                 started = adapter.start(config, Transport::Local) => match started {
                     Ok(session) => Started::Session(session),
@@ -905,12 +983,46 @@ pub(crate) async fn stop_all(inner: &Arc<Inner>) {
     }
 }
 
-// Stage C resolves the location before launching a workspace session.
+/// `StartThread` in a worktree (§3.4). Answers as soon as the thread is
+/// starting: for a new worktree, the session itself waits until that is ready
+/// ([`place::resolve`]), and a creation that fails ends as the thread's error.
+///
+/// Everything that can refuse the thread is asked before the worktree is
+/// created. Past that, a failure leaves the worktree: only the user removes
+/// one (S3).
 pub(crate) async fn start_in(
-    _inner: &Arc<Inner>,
-    _agent: atrium_protocol::wire::AgentLaunch,
-    _message: Option<String>,
-    _location: atrium_protocol::wire::LocationRequest,
+    inner: &Arc<Inner>,
+    agent: AgentLaunch,
+    message: Option<String>,
+    location: LocationRequest,
 ) -> Result<serde_json::Value, Failure> {
-    Err(crate::not_implemented("M2S1-07a"))
+    use crate::workspaces;
+    // Its own task: a client that leaves must not stop between the new
+    // worktree and its thread.
+    workspaces::run_command(inner, move |inner, until| async move {
+        let start = commands::prepare(&inner, agent, false)?;
+        let worktree = match location {
+            LocationRequest::Home => return Err(workspaces::invalid("Not a worktree")),
+            LocationRequest::Existing { worktree_id } => {
+                workspaces::validate_id(&worktree_id.0, "wt_")?;
+                inner.usable(&worktree_id)?
+            }
+            LocationRequest::NewWorktree {
+                workspace_id,
+                root_id,
+                name,
+                base,
+            } => {
+                crate::worktrees::create_for_session(&inner, workspace_id, root_id, name, base)
+                    .await?
+            }
+        };
+        workspaces::available(&inner, until)?;
+        let location = Location::Worktree {
+            workspace_id: worktree.workspace_id,
+            worktree_id: worktree.worktree_id,
+        };
+        commands::start_thread(&inner, start, message, location).await
+    })
+    .await
 }

@@ -378,6 +378,9 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
         } else {
             Cleanup::Unverified
         };
+        if let ProcessOwner::CheckRun { run, .. } = &row.owner {
+            crate::checks::recovered(inner, run, cleanup);
+        }
         match cleanup {
             Cleanup::Verified => inner.ws.store.process_clear(row.id).await?,
             Cleanup::Unverified => {
