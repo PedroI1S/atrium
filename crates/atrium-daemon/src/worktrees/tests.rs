@@ -1,6 +1,7 @@
 //! What can't be arranged through the socket.
 use super::*;
 use crate::blocks::Recorder;
+use crate::checks::tests::git;
 use crate::workspaces::tests::{registered, start, with_git};
 use atrium_host::supervise::ProcessRecorder;
 
@@ -61,20 +62,118 @@ fn a_folder_is_atriums_only_if_it_was_born_with_its_record() {
     // It waited for the root's lock.
     let waited = GIT_WORKTREE_TIMEOUT / 2;
     assert_eq!(found(waited, Some(id)), Leaf::Ours(made));
-    assert_eq!(found(HOUR, Some(id)), Leaf::Foreign(REPLACED));
+    assert_eq!(found(HOUR, Some(id)), Leaf::Replaced);
     let other = LeafId { ino: 1, ..id };
     for id in [None, Some(other)] {
-        assert_eq!(found(Duration::ZERO, id), Leaf::Foreign(REPLACED));
+        assert_eq!(found(Duration::ZERO, id), Leaf::Replaced);
     }
     // Older than its record: the clock was changed, and nothing is sure.
     let mut t = record(Duration::ZERO);
     t.leaf = Some(id);
     t.created_ms += ms(HOUR);
-    assert_eq!(leaf(&t).unwrap(), Leaf::Foreign(REPLACED));
+    assert_eq!(leaf(&t).unwrap(), Leaf::Unsure(OLDER));
+    // A removal needs to be sure that it is Atrium's, a session only that it
+    // isn't another one.
+    assert_eq!(leaf(&t).unwrap().foreign(), Some(OLDER));
+    assert!(!made_again(&t));
+    t.created_ms -= ms(HOUR * 2);
+    assert_eq!(leaf(&t).unwrap().foreign(), Some(REPLACED));
+    assert!(made_again(&t));
+    // Atrium didn't make this one, so it knows nothing about its folder.
+    t.leaf = None;
+    assert!(!made_again(&t));
     // A link there isn't followed.
     std::fs::remove_dir(&path).unwrap();
     std::os::unix::fs::symlink(temp.path(), &path).unwrap();
-    assert_eq!(found(Duration::ZERO, None), Leaf::Foreign(REPLACED));
+    assert_eq!(found(Duration::ZERO, None), Leaf::Replaced);
+}
+
+/// `/proc` is such a file system. A worktree there couldn't be removed, but
+/// its sessions and checks would work.
+#[cfg(target_os = "linux")]
+#[test]
+fn without_birth_times_a_folder_is_used_but_not_removed() {
+    let path = Path::new("/proc/sys");
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    assert_eq!(born(&meta), None);
+    let root = RootId("rt_1111111111111111".into());
+    let mut t = creation(&root, path.into(), "c", now_ms());
+    let (dev, ino) = (meta.dev(), meta.ino());
+    t.leaf = Some(LeafId { dev, ino });
+    assert_eq!(leaf(&t).unwrap(), Leaf::Unsure(NO_BIRTH));
+    assert_eq!(leaf(&t).unwrap().foreign(), Some(NO_BIRTH));
+    assert!(!made_again(&t));
+    t.leaf = Some(LeafId { dev, ino: ino + 1 });
+    assert!(made_again(&t));
+}
+
+/// [`git_dir`] says what is in a worktree's place, because what the user can
+/// do about it differs.
+#[test]
+fn the_refusal_of_a_folder_says_what_is_there() {
+    let temp = private_folder();
+    let base = temp.path().canonicalize().unwrap();
+    let repository = |name: &str| {
+        let path = base.join(name);
+        std::fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-b", "dev"]);
+        git(&path, &["commit", "--allow-empty", "-m", "base"]);
+        path
+    };
+    let (main, other) = (repository("main"), repository("other"));
+    let (leaf, sibling) = (base.join("leaf"), base.join("sibling"));
+    for path in [&leaf, &sibling] {
+        let branch = path.file_name().unwrap().to_str().unwrap();
+        let path = path.to_str().unwrap();
+        git(&main, &["worktree", "add", "-b", branch, path]);
+    }
+    let root = RootRecord {
+        root_id: RootId("rt_1111111111111111".into()),
+        position: 0,
+        path: main.clone(),
+        common_dir: main.join(".git"),
+        trusted_sha256: None,
+    };
+    let dir = git_dir(&root, &leaf).unwrap();
+    assert_eq!(dir, main.join(".git/worktrees/leaf"));
+    assert_eq!(git_dir(&root, &main).unwrap(), main.join(".git"));
+    let refused = |checkout: &Path, why: &str| {
+        let (code, message) = git_dir(&root, checkout).unwrap_err();
+        assert_eq!(code, ErrorCode::Precondition);
+        assert!(message.contains(why), "{message:?} isn't {why:?}");
+    };
+    let own = std::fs::read(leaf.join(".git")).unwrap();
+    let points_to = |git_dir: &Path| {
+        let text = format!("gitdir: {}\n", git_dir.display());
+        std::fs::write(leaf.join(".git"), text).unwrap();
+    };
+    points_to(&main.join(".git/worktrees/sibling"));
+    refused(&leaf, "another worktree");
+    points_to(&main.join(".git"));
+    refused(&leaf, "another worktree");
+    points_to(&other.join(".git"));
+    refused(&leaf, "another repository");
+    points_to(&base.join("nowhere"));
+    refused(&leaf, "git knows");
+    // It says everything that git's own folder says, and isn't in its place.
+    let made_up = base.join("made-up");
+    std::fs::create_dir(&made_up).unwrap();
+    let note = |name: &str, path: PathBuf| {
+        std::fs::write(made_up.join(name), path.to_str().unwrap()).unwrap();
+    };
+    note("commondir", main.join(".git"));
+    note("gitdir", leaf.join(".git"));
+    points_to(&made_up);
+    refused(&leaf, "git knows");
+    std::fs::remove_file(leaf.join(".git")).unwrap();
+    refused(&leaf, "git knows");
+    std::fs::write(leaf.join(".git"), own).unwrap();
+    git_dir(&root, &leaf).unwrap();
+    let moved = base.join("moved");
+    std::fs::rename(&leaf, &moved).unwrap();
+    refused(&leaf, "is gone");
+    std::os::unix::fs::symlink(&moved, &leaf).unwrap();
+    refused(&leaf, "was replaced");
 }
 
 /// A creation that is cancelled before it made anything makes nothing. One

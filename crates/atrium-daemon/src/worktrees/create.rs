@@ -423,7 +423,7 @@ async fn undo(
         left = match look_at_leaf(ctx, t).await? {
             Leaf::Nothing => "",
             Leaf::Ours(_) => ". Its folder isn't empty and was left in place",
-            Leaf::Foreign(_) => {
+            Leaf::Replaced | Leaf::Unsure(_) => {
                 ". The folder there may not be the one that Atrium made, and was left in place"
             }
         };

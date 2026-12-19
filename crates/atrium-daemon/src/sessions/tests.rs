@@ -86,6 +86,27 @@ async fn a_start_the_store_refuses_is_taken_back() {
     stop(bench.daemon).await;
 }
 
+/// A start that waits for `Edit` has nothing to wait for once the daemon
+/// stops, and leaves nothing.
+#[tokio::test]
+async fn a_stop_ends_a_start_that_waits_for_the_edit() {
+    let mut bench = bench().await;
+    let linked = bench.linked.clone();
+    let inner = bench.inner().clone();
+    let edit = inner.ws.edit(&inner).await.unwrap();
+    let start = bench.start(&linked);
+    until(async || !inner.store.threads().await.unwrap().is_empty()).await;
+    let stopped = Instant::now();
+    bench.daemon.stop(true);
+    let refused = start.await.unwrap().unwrap_err();
+    assert_eq!(refused.0, ErrorCode::Busy);
+    assert!(stopped.elapsed() < COMMAND_DEADLINE / 2);
+    drop(edit);
+    assert!(inner.sessions().is_empty());
+    assert!(bench.agents.try_recv().is_err());
+    stop(bench.daemon).await;
+}
+
 /// D2: the session before can take longer to end than a command may.
 #[tokio::test]
 async fn a_resume_answers_by_its_deadline_and_starts_nothing_after_it() {

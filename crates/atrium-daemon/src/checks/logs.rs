@@ -8,13 +8,14 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use atrium_protocol::checks::*;
 use atrium_protocol::limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES};
 use tokio::sync::broadcast;
 
 use super::files;
-use crate::workspaces::{invalid, unknown, validate_id};
+use crate::workspaces::{disk, invalid, unknown, validate_id};
 use crate::{Failure, Inner, failure, store_failure};
 
 // ---------------------------------------------------------------------------
@@ -169,12 +170,13 @@ async fn result(inner: &Inner, run: &CheckRunId, position: u32) -> Result<CheckR
 
 /// A check's channel is open from right after its start is stored until right
 /// after its result is. A look that falls between the two steps is taken
-/// again under `Edit`, which is held across both.
+/// again under `Edit`, which is held across both. `until` is the command's.
 #[allow(dead_code)]
 pub(crate) async fn output(
     inner: &Arc<Inner>,
     run: &CheckRunId,
     position: u32,
+    until: Instant,
 ) -> Result<Output, Failure> {
     use atrium_protocol::wire::ErrorCode;
     validate_id(&run.0, "run_")?;
@@ -184,7 +186,7 @@ pub(crate) async fn output(
     }
     let mut found = result(inner, run, position).await?;
     if found.status == CheckStatus::Running {
-        let _edit = inner.ws.edit(inner).await?;
+        let _edit = inner.ws.edit_until(inner, until).await?;
         if let Some(live) = live() {
             return Ok(Output::Live(live));
         }
@@ -200,11 +202,13 @@ pub(crate) async fn output(
         ));
     }
     let base = super::logs_dir(inner).ok_or_else(unknown)?;
-    let log = open_log(&base, run, position).map_err(|error| {
-        failure(
-            ErrorCode::Precondition,
-            format!("The log can't be read: {error}"),
-        )
-    })?;
+    let run = run.clone();
+    let log = disk(inner.ws.stop_token(), until, move || {
+        open_log(&base, &run, position).map_err(|error| {
+            let why = format!("The log can't be read: {error}");
+            failure(ErrorCode::Precondition, why)
+        })
+    })
+    .await?;
     Ok(Output::Stored { log, result: found })
 }

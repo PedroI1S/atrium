@@ -23,6 +23,7 @@ use atrium_protocol::agent::{
     AgentEvent, AgentEventEnvelope, MessageBody, MessageKind, Provider, RequestOutcome,
     SessionCommand, ToolStatus, TurnOutcome,
 };
+use atrium_protocol::limits::COMMAND_DEADLINE;
 use atrium_protocol::policy::Preset;
 use atrium_protocol::thread::{Cleanup, Location, ThreadId, ThreadSummary};
 use atrium_protocol::wire::{AgentLaunch, ErrorCode, EventId, LocationRequest, StoredEvent};
@@ -288,7 +289,11 @@ impl Inner {
                 let _edit = match &launch.location {
                     Location::Home => None,
                     Location::Worktree { worktree_id, .. } => {
-                        let edit = self.ws.edit(self).await?;
+                        let until = decision.map_or_else(
+                            || std::time::Instant::now() + COMMAND_DEADLINE,
+                            |decision| decision.until,
+                        );
+                        let edit = self.ws.edit_until(self, until).await?;
                         if let Some(decision) = decision {
                             crate::workspaces::available(self, decision.until)?;
                         }

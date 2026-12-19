@@ -28,7 +28,7 @@ async fn place(
 ) -> Result<Place, GitError> {
     let refuse = |why: &str| Err(GitError::Precondition(why.into()));
     let leaf = look_at_leaf(ctx, t).await?;
-    if let Leaf::Foreign(why) = leaf {
+    if let Some(why) = leaf.foreign() {
         if t.leaf.is_none() && t.state != WorktreeState::Ready {
             // The creation ended before it made a folder.
             return Ok(Place::Gone);

@@ -16,8 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::broadcast::error::TryRecvError;
 
-use super::logs::{Live, Output, output, remove, sweep};
+use super::logs::{Live, Output, remove, sweep};
 use super::*;
+use crate::conn::Conn;
 use crate::{Daemon, Options};
 
 pub(crate) mod gates;
@@ -397,13 +398,102 @@ async fn past_its_deadline_a_command_starts_nothing() {
     stop(daemon).await;
 }
 
+/// What only asks, or would start something, has nothing to wait for once the
+/// daemon stops. `Edit` is busy for as long as they would wait.
+#[tokio::test]
+async fn a_stop_ends_the_waits_for_the_edit() {
+    use atrium_protocol::agent::ToolKind;
+    use atrium_protocol::policy::{RuleDecision, RuleDraft, RuleMatcher, RuleScope};
+    use atrium_protocol::wire::ClientRole;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let (daemon, main, _) = project(temp.path()).await;
+    let inner = &daemon.inner.clone();
+    // For the store its check runs, and it has no channel.
+    let mut run = run(&[CheckStatus::Running]);
+    run.workspace_id = main.workspace_id.clone();
+    run.worktree_id = main.worktree_id.clone();
+    inner.ws.store.insert_run(&stored(&run)).await.unwrap();
+    // For the runner it hasn't started.
+    run.state = CheckRunState::Queued;
+    opened(inner, &run, folder(inner, &main).await);
+    let sink = super::sink::Sink(Arc::downgrade(inner));
+    let conn = Arc::new(Conn::with_limit(1, ClientRole::Dev, 1024));
+    let rule = DaemonCommand::CreateRule {
+        rule: RuleDraft {
+            scope: RuleScope::Workspace {
+                workspace_id: main.workspace_id.clone(),
+            },
+            tool_kind: ToolKind::Execute,
+            tool_name: None,
+            matcher: RuleMatcher::CommandPrefix {
+                argv: vec!["git".into()],
+            },
+            path_scope: None,
+            decision: RuleDecision::Deny,
+        },
+    };
+    let edit = inner.ws.edit(inner).await.unwrap();
+    let mut asked = std::pin::pin!(async {
+        tokio::join!(
+            sink.may_start(&run.run_id, &main.worktree_id, 0, ""),
+            crate::commands::run(inner, &conn, rule),
+            output(inner, &run.run_id, 0),
+        )
+    });
+    // The sink looks at the folder first. After as many looks from here its
+    // own is over too.
+    let looks = async {
+        for _ in 0..10 {
+            folder(inner, &main).await;
+        }
+    };
+    tokio::select! {
+        answers = &mut asked => panic!("bypassed Edit: {:?}", (answers.0, answers.1)),
+        () = looks => {}
+    }
+    let stopped = Instant::now();
+    daemon.stop(true);
+    let (start, rule, output) = asked.await;
+    assert!(stopped.elapsed() < atrium_protocol::limits::COMMAND_DEADLINE / 2);
+    assert_eq!(start, StartDecision::Hold);
+    assert_eq!(rule.unwrap_err().0, ErrorCode::Busy);
+    assert_eq!(output.err().unwrap().0, ErrorCode::Busy);
+    drop(edit);
+    inner.ws.checks.book().open.clear();
+    stop(daemon).await;
+}
+
+/// `run` as the store takes it, with a configuration that nobody looks at.
+fn stored(run: &CheckRunSummary) -> RunRecord {
+    RunRecord {
+        config: RunConfig {
+            sha256: "0".repeat(64),
+            checks: vec![],
+            prepare: None,
+            env: vec![],
+            fail_fast: false,
+        },
+        selected: vec![],
+        summary: run.clone(),
+    }
+}
+
 fn by(until: Instant) -> Decision {
     Decision::new(until)
 }
 
 async fn folder(inner: &Inner, tree: &WorktreeSummary) -> Folder {
     let registered = Registered::load(inner, &tree.worktree_id).await.unwrap();
-    registered.find().unwrap()
+    let soon = Instant::now() + SOON;
+    registered
+        .look(&CancelToken::default(), soon)
+        .await
+        .unwrap()
+}
+
+/// [`logs::output`] for a client that waits long enough.
+async fn output(inner: &Arc<Inner>, run: &CheckRunId, position: u32) -> Result<Output, Failure> {
+    logs::output(inner, run, position, Instant::now() + SOON).await
 }
 
 /// `run` as an accepted one, which the runner doesn't know.
@@ -472,6 +562,9 @@ async fn a_run_starts_only_while_everything_still_holds() {
     let unready = ask(tree, &sha256).await;
     assert!(matches!(unready, StartDecision::Reject { .. }));
     let refused = enqueue(inner, tree, None, None, CheckTrigger::Manual, &by(soon)).await;
+    assert_eq!(refused.unwrap_err().0, ErrorCode::Busy);
+    state(WorktreeState::Missing);
+    let refused = enqueue(inner, tree, None, None, CheckTrigger::Manual, &by(soon)).await;
     assert_eq!(refused.unwrap_err().0, ErrorCode::Precondition);
     state(WorktreeState::Ready);
     inner.ws.checks.book().open.clear();
@@ -493,18 +586,7 @@ async fn stored_output_is_the_checks_own_file_or_refused() {
     run.workspace_id = main.workspace_id.clone();
     run.worktree_id = main.worktree_id.clone();
     run.state = CheckRunState::Queued;
-    let record = RunRecord {
-        config: RunConfig {
-            sha256: "0".repeat(64),
-            checks: vec![],
-            prepare: None,
-            env: vec![],
-            fail_fast: false,
-        },
-        selected: vec![],
-        summary: run.clone(),
-    };
-    inner.ws.store.insert_run(&record).await.unwrap();
+    inner.ws.store.insert_run(&stored(&run)).await.unwrap();
     let code = async |id: &CheckRunId, position| match output(inner, id, position).await {
         Ok(_) => panic!("there is no output"),
         Err((code, _)) => code,

@@ -17,7 +17,7 @@ use atrium_core::{
 };
 use atrium_host::lifecycle;
 use atrium_protocol::agent::{Provider, SessionCommand};
-use atrium_protocol::limits::REPLAY_PAGE_EVENTS;
+use atrium_protocol::limits::{COMMAND_DEADLINE, REPLAY_PAGE_EVENTS};
 use atrium_protocol::policy::{
     ListedRule, Preset, RememberScope, Rule, RuleDraft, RuleId, RuleOrigin, RuleScope,
 };
@@ -872,7 +872,8 @@ async fn probe(inner: &Arc<Inner>, preset: Preset) -> Result<Value, Failure> {
 
 async fn create_rule(inner: &Arc<Inner>, draft: RuleDraft) -> Result<Value, Failure> {
     let _edit = if let RuleScope::Workspace { workspace_id } = &draft.scope {
-        let edit = inner.ws.edit(inner).await?;
+        let until = std::time::Instant::now() + COMMAND_DEADLINE;
+        let edit = inner.ws.edit_until(inner, until).await?;
         let workspaces = inner.ws.store.workspaces().await;
         if !workspaces
             .map_err(store_failure)?

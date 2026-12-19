@@ -151,7 +151,10 @@ pub(crate) async fn root_record(
     roots.find(|r| r.root_id == *id).ok_or_else(unknown)
 }
 
-async fn record(store: &dyn WorkspaceStore, id: &WorktreeId) -> Result<WorktreeRecord, Failure> {
+pub(crate) async fn record(
+    store: &dyn WorkspaceStore,
+    id: &WorktreeId,
+) -> Result<WorktreeRecord, Failure> {
     let trees = store.worktrees().await.map_err(store_failure)?;
     let mut trees = trees.into_iter();
     trees.find(|t| t.worktree_id == *id).ok_or_else(unknown)
@@ -174,14 +177,23 @@ fn small_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// The git folder of a checkout of this root, found from git's files alone
-/// (no process, no content). An error says that the checkout is gone, or
-/// belongs to another repository or to another worktree of this one, so it is
-/// asked before git runs there: git itself would go along with each of these.
+/// (no process, no content). It is asked before git runs there, because git
+/// itself would go along with whatever is in the checkout's place. The error
+/// says which it is: nothing, something else, a folder that git doesn't know,
+/// or one of another repository or of another worktree of this one.
 pub(crate) fn git_dir(root: &RootRecord, checkout: &Path) -> Result<PathBuf, Failure> {
-    let find = || -> io::Result<(PathBuf, bool)> {
-        if !std::fs::symlink_metadata(checkout)?.is_dir() {
-            return Err(io::Error::other("not a folder"));
+    let refuse = |why: &str| Err(failure(ErrorCode::Precondition, why));
+    match std::fs::symlink_metadata(checkout) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return refuse("The worktree's folder was replaced"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return refuse("The worktree's folder is gone");
         }
+        Err(error) => return refuse(&format!("The worktree's folder can't be read: {error}")),
+    }
+    // Git's folder for it, its repository, and for a linked worktree the
+    // `.git` file that git has noted as its own.
+    let read = || -> io::Result<(PathBuf, PathBuf, Option<PathBuf>)> {
         let dot = checkout.join(".git");
         let dir = if std::fs::symlink_metadata(&dot)?.is_dir() {
             dot
@@ -201,29 +213,43 @@ pub(crate) fn git_dir(root: &RootRecord, checkout: &Path) -> Result<PathBuf, Fai
             Err(error) if error.kind() == io::ErrorKind::NotFound => dir.clone(),
             Err(error) => return Err(error),
         };
-        let own = if common != root.common_dir {
-            false
-        } else if dir == common {
-            checkout == root.path
+        let noted = if dir == common {
+            None
         } else {
-            // Git's own note of where this worktree is. It can be relative.
-            let back = small_file(&dir.join("gitdir"))?;
-            let back = dir.join(std::ffi::OsStr::from_bytes(back.trim_ascii_end()));
-            back.canonicalize()? == checkout.join(".git").canonicalize()?
+            // It can be relative.
+            let text = small_file(&dir.join("gitdir"))?;
+            Some(dir.join(std::ffi::OsStr::from_bytes(text.trim_ascii_end())))
         };
-        Ok((dir, own))
+        Ok((dir, common, noted))
     };
-    match find() {
-        Ok((dir, true)) => Ok(dir),
-        Ok((_, false)) => Err(failure(
-            ErrorCode::Precondition,
-            "The folder belongs to another repository or worktree now",
-        )),
-        Err(_) => Err(failure(
-            ErrorCode::Precondition,
-            "The checkout is missing or isn't a git worktree",
-        )),
+    let unknown = "The worktree's folder isn't one that git knows";
+    let Ok((dir, common, noted)) = read() else {
+        return refuse(unknown);
+    };
+    if common != root.common_dir {
+        return refuse("The worktree's folder belongs to another repository now");
     }
+    // Git keeps its folders for linked worktrees nowhere else.
+    if noted.is_some() && dir.parent() != Some(&common.join("worktrees")) {
+        return refuse(unknown);
+    }
+    let own = match &noted {
+        // The main checkout, which is the only one to have the repository
+        // itself.
+        None => checkout == root.path,
+        // If the place that git has noted is gone, it isn't this one.
+        Some(noted) => {
+            checkout != root.path
+                && noted.canonicalize().is_ok_and(|noted| {
+                    let dot = checkout.join(".git").canonicalize();
+                    dot.is_ok_and(|dot| dot == noted)
+                })
+        }
+    };
+    if !own {
+        return refuse("The worktree's folder is another worktree of its repository now");
+    }
+    Ok(dir)
 }
 
 /// [`git_dir`] off the runtime's threads, until the context's deadline or
@@ -260,15 +286,26 @@ async fn look<T: Send + 'static>(
 // systems give a new folder the inode of one that was just deleted. So the
 // times when things were born count too. Atrium makes the folder soon after
 // the record, and git makes its own folder for the worktree soon after that,
-// and neither is ever made again for the same worktree. Whatever doesn't fit
-// is taken for somebody else's, a clock that jumped included: then Atrium
-// leaves the folder alone and says what the user can do.
+// and neither is ever made again for the same worktree.
+//
+// Sometimes the times prove nothing: there is no birth time, or the folder is
+// older than its record. What doubt means depends on what is at stake. A
+// removal and a cleanup would delete somebody's files, so they leave the
+// folder alone and say what the user can do ([`Leaf::foreign`]). A session or
+// a check works in the worktree that git has at this path, as the user could
+// themselves, so only proof of another folder stops it ([`made_again`]).
 
 /// From the record to its folder: the wait for the root's lock, and the looks
 /// before the folder is made.
 const LEAF_WITHIN: Duration = GIT_WORKTREE_TIMEOUT.saturating_add(COMMAND_DEADLINE);
 /// From the folder to git's folder for it: the context of the creation.
 const REGISTERED_WITHIN: Duration = GIT_WORKTREE_TIMEOUT.saturating_add(COMMAND_DEADLINE);
+/// From the record to the end of its creation: both, and what is taken back
+/// or stored at the end. For who waits for a worktree to be ready.
+pub(crate) const CREATED_WITHIN: Duration = LEAF_WITHIN
+    .saturating_add(REGISTERED_WITHIN)
+    .saturating_add(COMMAND_DEADLINE)
+    .saturating_add(COMMAND_DEADLINE);
 /// A file system's clock is a little behind the one that stamps the record.
 const CLOCK_SLACK: Duration = Duration::from_secs(2);
 
@@ -277,9 +314,12 @@ const REPLACED: &str = "the folder was replaced: it isn't the one that Atrium ma
 const NO_BIRTH: &str = "this file system doesn't say when a folder was made, so Atrium can't \
                         tell whether the folder was replaced. Remove it with `git worktree \
                         remove`, then remove it here again";
+const OLDER: &str = "the folder is older than Atrium's record of it, as after a change of the \
+                     clock, so Atrium can't tell whether the folder was replaced. Remove it with \
+                     `git worktree remove`, then remove it here again";
 
-/// When the folder at `path` was made. `None` if its file system doesn't say.
-fn born(meta: &std::fs::Metadata) -> Option<SystemTime> {
+/// When a folder was made. `None` if its file system doesn't say.
+pub(crate) fn born(meta: &std::fs::Metadata) -> Option<SystemTime> {
     meta.created().ok()
 }
 
@@ -293,8 +333,21 @@ enum Leaf {
     Nothing,
     /// The folder that Atrium made, born then.
     Ours(SystemTime),
-    /// Or it can't be told, for this reason.
-    Foreign(&'static str),
+    /// Something else.
+    Replaced,
+    /// It has the recorded inode, and it can't be told for this reason.
+    Unsure(&'static str),
+}
+
+impl Leaf {
+    /// Why it may not be Atrium's to delete.
+    fn foreign(self) -> Option<&'static str> {
+        match self {
+            Self::Nothing | Self::Ours(_) => None,
+            Self::Replaced => Some(REPLACED),
+            Self::Unsure(why) => Some(why),
+        }
+    }
 }
 
 fn leaf(t: &WorktreeRecord) -> io::Result<Leaf> {
@@ -308,14 +361,29 @@ fn leaf(t: &WorktreeRecord) -> io::Result<Leaf> {
         ino: meta.ino(),
     };
     if !meta.is_dir() || t.leaf != Some(id) {
-        return Ok(Leaf::Foreign(REPLACED));
+        return Ok(Leaf::Replaced);
     }
     let recorded = UNIX_EPOCH + Duration::from_millis(t.created_ms);
     Ok(match born(&meta) {
         Some(born) if soon_after(recorded, born, LEAF_WITHIN) => Leaf::Ours(born),
-        Some(_) => Leaf::Foreign(REPLACED),
-        None => Leaf::Foreign(NO_BIRTH),
+        Some(born) if born > recorded => Leaf::Replaced,
+        Some(_) => Leaf::Unsure(OLDER),
+        None => Leaf::Unsure(NO_BIRTH),
     })
+}
+
+/// For a session or a check: whether the folder at the record's path is
+/// certainly another one than Atrium made. Never for a worktree that Atrium
+/// didn't make: nothing is stored about its folder.
+pub(crate) fn made_again(t: &WorktreeRecord) -> bool {
+    t.leaf.is_some() && matches!(leaf(t), Ok(Leaf::Replaced))
+}
+
+/// The same for two looks at one path, whoever made the folder. An earlier
+/// birth proves nothing: on macOS setting an older modification time moves
+/// the birth back too.
+pub(crate) fn born_later(before: Option<SystemTime>, now: Option<SystemTime>) -> bool {
+    before.zip(now).is_some_and(|(before, now)| now > before)
 }
 
 async fn look_at_leaf(ctx: &GitCtx, t: &WorktreeRecord) -> Result<Leaf, GitError> {

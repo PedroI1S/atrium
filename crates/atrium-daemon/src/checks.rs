@@ -45,7 +45,7 @@ use tokio::sync::{Notify, watch};
 use crate::commands::{Decision, run_decided};
 use crate::sessions::place::{Folder, Registered};
 use crate::workspaces::{self, Edit, invalid, new_id, unknown, validate_id};
-use crate::{Failure, Inner, Phase, StartError, failure, now_ms, store_failure};
+use crate::{Failure, Inner, Phase, StartError, failure, now_ms, store_failure, worktrees};
 
 /// How often a refused store write or a held run is tried again while the
 /// store doesn't take it. `upkeep::watch_storage` looks as often.
@@ -100,8 +100,6 @@ pub(crate) struct State {
     retry: AtomicBool,
     settling: tokio::sync::Mutex<()>,
     work: Arc<Notify>,
-    /// Ends the fingerprints that are being taken.
-    stop: CancelToken,
 }
 
 impl State {
@@ -149,15 +147,6 @@ fn precondition(message: &str) -> Failure {
     failure(ErrorCode::Precondition, message)
 }
 
-fn ready_tree(inner: &Inner, id: &WorktreeId) -> Result<WorktreeSummary, Failure> {
-    validate_id(&id.0, "wt_")?;
-    let tree = inner.hub().ws.trees.get(id).cloned().ok_or_else(unknown)?;
-    if tree.state != WorktreeState::Ready {
-        return Err(precondition("The worktree isn't ready"));
-    }
-    Ok(tree)
-}
-
 /// The names to run, in file order, and whether that is every check (§3.7).
 fn select(toml: &AtriumToml, names: Option<&[String]>) -> Result<(Vec<String>, bool), Failure> {
     let all = || toml.checks.iter().map(|check| &check.name);
@@ -203,7 +192,13 @@ async fn enqueue(
     {
         return Err(invalid("Invalid identifier"));
     }
-    let asked = ready_tree(inner, worktree)?;
+    let asked = worktrees::ready(inner, worktree)?;
+    // The folder that the run is for. Looked at before `Edit`: a disk can
+    // hang. It is compared again before anything runs there.
+    let folder = Registered::load(inner, worktree)
+        .await?
+        .look(inner.ws.stop_token(), decision.until)
+        .await?;
     let (edit, loaded) =
         workspaces::config::current(inner, &asked.workspace_id, &asked.root_id, decision.until)
             .await
@@ -212,7 +207,7 @@ async fn enqueue(
                 ErrorCode::Invalid => precondition(&message),
                 _ => (code, message),
             })?;
-    let tree = ready_tree(inner, worktree)?;
+    let tree = worktrees::ready(inner, worktree)?;
     let workspace = edit.summary(&tree.workspace_id)?;
     let root = workspace
         .roots
@@ -256,10 +251,6 @@ async fn enqueue(
     if room(inner, &tree, after_turn) == 0 {
         return Err(failure(ErrorCode::LimitReached, "The check queue is full"));
     }
-    let folder = Registered::load(inner, worktree)
-        .await
-        .and_then(|registered| registered.find())
-        .map_err(|message| precondition(&message))?;
     let mut run = CheckRunSummary {
         run_id: CheckRunId(
             new_id("run_").map_err(|error| failure(ErrorCode::Internal, error.to_string()))?,
@@ -781,10 +772,10 @@ pub(crate) fn wake(inner: &Inner) {
     }
 }
 
-/// Ends every run. `workspaces::stop_all` bounds it.
+/// Ends every run. `workspaces::stop_all` bounds it. The fingerprints and the
+/// waits of the sink have ended already, with `stop_token`.
 pub(crate) async fn stop_all(inner: &Arc<Inner>) {
     let state = &inner.ws.checks;
-    state.stop.cancel();
     if let Some(runner) = state.runner() {
         runner.shutdown(CHECK_KILL_GRACE).await;
     }

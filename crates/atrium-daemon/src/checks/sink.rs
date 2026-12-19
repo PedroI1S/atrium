@@ -12,18 +12,18 @@ use std::time::{Duration, Instant};
 
 use atrium_checks::{RunSink, StartDecision};
 use atrium_core::StorageStatus;
-use atrium_git::GitCtx;
 use atrium_host::BoxFuture;
 use atrium_host::supervise::{self, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder};
 use atrium_protocol::checks::*;
 use atrium_protocol::limits::{COMMAND_DEADLINE, MAX_CHECK_ERROR_BYTES};
+use atrium_protocol::wire::ErrorCode;
 use atrium_protocol::workspace::{WorktreeId, WorktreeState};
 
 use super::{ended, interrupted, record, settled, slot, unsettled};
 use crate::blocks::{self, Action};
-use crate::sessions::place::Registered;
-use crate::workspaces::{Edit, cut};
-use crate::{Failure, Inner, Phase};
+use crate::sessions::place::{Folder, Registered};
+use crate::workspaces::{Edit, cut, disk};
+use crate::{Failure, Inner, Phase, failure};
 
 /// One look at the whole tree, before and after a run. Past it the run says
 /// it can't tell whether the tree changed (`changed_during_run: None`).
@@ -33,16 +33,34 @@ const FINGERPRINT_DEADLINE: Duration = Duration::from_secs(60);
 /// was being recorded. [`honest`] never lets it out.
 const CUT: &str = "The check was stopped";
 
+const REPLACED: &str = "The worktree's folder was replaced";
+
 pub(super) struct Sink(pub(super) Weak<Inner>);
 
 fn gone() -> String {
     "The daemon has stopped".into()
 }
 
+/// The worktree's folder as it is now. Asked before `Edit` is taken, which
+/// nobody holds while a disk answers.
+async fn look(inner: &Inner, worktree: &WorktreeId, until: Instant) -> Result<Folder, Failure> {
+    let registered = Registered::load(inner, worktree).await?;
+    registered.look(inner.ws.stop_token(), until).await
+}
+
+fn within(limit: Duration) -> Instant {
+    Instant::now() + limit
+}
+
 /// How a queued run ends instead of starting, or `None`: it may start. What
 /// the run was accepted for can have changed since, and can't while `Edit` is
-/// held, but for the disk.
-async fn refusal(edit: &Edit<'_>, id: &CheckRunId) -> Option<RunOutcome> {
+/// held, but for the disk: `found` is what was there right before, and
+/// [`Recorder::last_look`] looks again.
+async fn refusal(
+    edit: &Edit<'_>,
+    id: &CheckRunId,
+    found: Result<Folder, Failure>,
+) -> Option<RunOutcome> {
     let error = |message: &str| {
         Some(RunOutcome::Error {
             message: cut(message, MAX_CHECK_ERROR_BYTES),
@@ -61,7 +79,7 @@ async fn refusal(edit: &Edit<'_>, id: &CheckRunId) -> Option<RunOutcome> {
     };
     let registered = match Registered::load(edit.inner, &run.worktree_id).await {
         Ok(registered) => registered,
-        Err(message) => return error(&message),
+        Err((_, message)) => return error(&message),
     };
     if registered.tree.state != WorktreeState::Ready {
         return error("the worktree isn't ready");
@@ -69,27 +87,33 @@ async fn refusal(edit: &Edit<'_>, id: &CheckRunId) -> Option<RunOutcome> {
     if registered.root.trusted_sha256.as_ref() != Some(&run.config_sha256) {
         return error("configuration changed since it was queued");
     }
-    match registered.find() {
-        Ok(found) if found == folder => None,
-        Ok(_) => error("the worktree's folder was replaced"),
-        Err(message) => error(&message),
+    match found {
+        Ok(found) if found.is(&folder) => None,
+        Ok(_) => error(REPLACED),
+        Err((_, message)) => error(&message),
     }
 }
 
-/// S2's questions, before the runner prepares anything for the run.
+/// S2's questions, before the runner prepares anything for the run. A stop
+/// ends the waits: nothing starts any more.
 async fn may_start(
     inner: &Arc<Inner>,
     id: &CheckRunId,
     worktree: &WorktreeId,
     slot: u32,
 ) -> Result<StartDecision, Failure> {
-    let edit = inner.ws.edit(inner).await?;
+    let until = within(COMMAND_DEADLINE);
+    let found = match look(inner, worktree, until).await {
+        Err(undecided) if undecided.0 != ErrorCode::Precondition => return Err(undecided),
+        found => found,
+    };
+    let edit = inner.ws.edit_until(inner, until).await?;
     // Draining or stopping: no new run. The stop ends it as `Interrupted`.
     // Nor while an end waits to be stored: its run still counts as running.
     if inner.phase() != Phase::Running || !inner.ws.checks.book().ends.is_empty() {
         return Ok(StartDecision::Hold);
     }
-    match refusal(&edit, id).await {
+    match refusal(&edit, id, found).await {
         None => {}
         Some(RunOutcome::Error { message }) => return Ok(StartDecision::Reject { message }),
         // The runner is about to hear of the cancel.
@@ -145,6 +169,19 @@ async fn updated(inner: &Arc<Inner>, run: CheckRunSummary) -> Result<(), String>
     let state = &inner.ws.checks;
     let id = run.run_id.clone();
     let mut run = honest(inner, run);
+    let starts = |before: &CheckRunState| {
+        *before == CheckRunState::Queued && matches!(run.state, CheckRunState::Running { .. })
+    };
+    let queued = state
+        .book()
+        .open
+        .get(&id)
+        .map(|open| open.run.state.clone());
+    let found = if queued.as_ref().is_some_and(starts) {
+        Some(look(inner, &run.worktree_id, within(COMMAND_DEADLINE)).await)
+    } else {
+        None
+    };
     let stored = async {
         let edit = inner.ws.edit(inner).await.map_err(|error| error.1)?;
         let Some(before) = state.book().open.get(&id).map(|open| open.run.clone()) else {
@@ -153,11 +190,11 @@ async fn updated(inner: &Arc<Inner>, run: CheckRunSummary) -> Result<(), String>
         };
         // The runner's own clock, a moment after the stored one.
         run.queued_at_ms = before.queued_at_ms;
-        if before.state == CheckRunState::Queued
-            && matches!(run.state, CheckRunState::Running { .. })
-        {
+        // Only this task, one report after the other, changes a run's state
+        // but for its end.
+        if let Some(found) = found {
             let refused = if inner.phase() == Phase::Running {
-                refusal(&edit, &id).await
+                refusal(&edit, &id, found).await
             } else {
                 Some(RunOutcome::Interrupted)
             };
@@ -217,9 +254,12 @@ impl RunSink for Sink {
             may_start(&inner, &run, &worktree, slot)
                 .await
                 .unwrap_or_else(|(_, message)| {
-                    // It couldn't be decided: asked again soon.
-                    eprintln!("atriumd: a check run waits: {message}");
-                    inner.ws.checks.retry_later();
+                    // It couldn't be decided: asked again soon, unless the
+                    // daemon stops.
+                    if inner.phase() != Phase::Stopping {
+                        eprintln!("atriumd: a check run waits: {message}");
+                        inner.ws.checks.retry_later();
+                    }
                     StartDecision::Hold
                 })
         })
@@ -248,18 +288,16 @@ impl RunSink for Sink {
         Box::pin(async move {
             let inner = self.0.upgrade().ok_or_else(gone)?;
             // Git reads the whole tree, so never another one than the run's.
-            let registered = Registered::load(&inner, &worktree).await?;
-            registered.find()?;
-            let ctx = GitCtx {
-                owner: ProcessOwner::Git {
-                    op: None,
-                    root: Some(registered.root.root_id),
-                    worktree: Some(worktree),
-                    path: path.clone(),
-                },
-                deadline: Instant::now() + FINGERPRINT_DEADLINE,
-                cancel: inner.ws.checks.stop.clone(),
-            };
+            let (until, stop) = (within(FINGERPRINT_DEADLINE), inner.ws.stop_token());
+            let registered = Registered::load(&inner, &worktree)
+                .await
+                .map_err(|error| error.1)?;
+            registered
+                .look(stop, until)
+                .await
+                .map_err(|error| error.1)?;
+            let root = &registered.root.root_id;
+            let ctx = crate::git_ops::context(root, Some(&worktree), &path, None, until, stop);
             crate::workspaces::git_read(&inner)
                 .tree_fingerprint(&ctx, &path)
                 .await
@@ -345,24 +383,35 @@ impl Recorder {
         worktree: &WorktreeId,
         slot: u32,
     ) -> Result<(), String> {
-        let registered = Registered::load(inner, worktree).await?;
+        let ended = || "the run has already ended".to_owned();
         let state = &inner.ws.checks;
-        let folder = {
-            let mut book = state.book();
-            let open = book.open.get_mut(run).ok_or("the run has already ended")?;
-            if open.cancelled {
-                open.cut = true;
-                return Err(CUT.into());
-            }
-            open.folder.clone()
+        let until = within(COMMAND_DEADLINE);
+        let found = look(inner, worktree, until).await.map_err(|e| e.1)?;
+        let (folder, workspace) = {
+            let book = state.book();
+            let open = book.open.get(run).ok_or_else(ended)?;
+            (open.folder.clone(), open.run.workspace_id.clone())
         };
-        if registered.find()? != folder {
-            return Err("the worktree's folder was replaced".into());
+        if !found.is(&folder) {
+            return Err(REPLACED.into());
         }
-        let data_dir = &state.parts.get().ok_or_else(gone)?.data_dir;
-        let slots = &inner.ws.slots_root;
-        slot::verify(data_dir, slots, &registered.tree.workspace_id, slot)
-            .map_err(|error| format!("the build slot can't be used: {error}"))
+        let data_dir = state.parts.get().ok_or_else(gone)?.data_dir.clone();
+        let slots = inner.ws.slots_root.clone();
+        let verify = move || {
+            slot::verify(&data_dir, &slots, &workspace, slot).map_err(|error| {
+                let why = format!("the build slot can't be used: {error}");
+                failure(ErrorCode::Precondition, why)
+            })
+        };
+        let stop = inner.ws.stop_token();
+        disk(stop, until, verify).await.map_err(|e| e.1)?;
+        let mut book = state.book();
+        let open = book.open.get_mut(run).ok_or_else(ended)?;
+        if open.cancelled {
+            open.cut = true;
+            return Err(CUT.into());
+        }
+        Ok(())
     }
 
     /// Remembers that the run's last check was cut short, not failed.
@@ -395,7 +444,10 @@ impl ProcessRecorder for Recorder {
             };
             if let Err(message) = Self::last_look(&inner, run, worktree, *slot).await {
                 self.blocks.clear(id).await;
-                return Err(message);
+                return Err(match inner.phase() {
+                    Phase::Stopping => Self::cut(&inner, run),
+                    _ => message,
+                });
             }
             self.rows.lock().insert(id, run.clone());
             Ok(id)
@@ -434,7 +486,7 @@ impl ProcessRecorder for Recorder {
             };
             tokio::select! {
                 confirmed = confirmed => confirmed,
-                () = state.stop.cancelled() => Err(Self::cut(&inner, &run)),
+                () = inner.ws.stop_token().cancelled() => Err(Self::cut(&inner, &run)),
                 () = cancelled => Err(Self::cut(&inner, &run)),
                 () = tokio::time::sleep(COMMAND_DEADLINE) => {
                     Err("the process couldn't be recorded in time".into())

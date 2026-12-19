@@ -814,6 +814,37 @@ async fn a_replaced_worktree_runs_no_check() {
     p.rig.stop(true).await;
 }
 
+/// The same for a folder that git itself takes for the worktree, between two
+/// checks. Only a look at which folder it is tells.
+#[tokio::test]
+async fn a_worktree_made_again_during_a_run_gets_no_further_check() {
+    if !isolated("a_worktree_made_again_during_a_run_gets_no_further_check").await {
+        return;
+    }
+    let toml = format!(
+        "[checks]\none = 'echo >> $HOME/one; {}'\ntwo = 'echo >> $HOME/two'",
+        waits("go")
+    );
+    let (mut p, [tree]) = Project::with_trees(&toml, ["again"]).await;
+    let run = p.run_in(&tree).await.run_id;
+    wait("the first check", || home("one").exists()).await;
+    let moved = format!("{}-moved", tree.path);
+    std::fs::rename(&tree.path, &moved).unwrap();
+    std::fs::create_dir(&tree.path).unwrap();
+    let git_file = |path: &str| std::path::Path::new(path).join(".git");
+    std::fs::copy(git_file(&moved), git_file(&tree.path)).unwrap();
+    open("go");
+    let done = p.finished_in(&tree, &run).await;
+    assert_eq!(done.results[0].status, CheckStatus::Passed);
+    let refused = &done.results[1].status;
+    assert!(
+        matches!(refused, CheckStatus::Error { message } if message.contains("replaced")),
+        "{refused:?}"
+    );
+    assert!(!home("two").exists());
+    p.rig.stop(true).await;
+}
+
 /// S8: the same for the build slot, which the runner verifies only before the
 /// run's first fingerprint.
 #[tokio::test]

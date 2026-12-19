@@ -3,6 +3,7 @@
 use std::pin::Pin;
 use std::task::Poll;
 
+use atrium_core::LeafId;
 use atrium_protocol::wire::ServerMessage;
 
 use super::*;
@@ -218,14 +219,24 @@ async fn a_folder_that_another_one_replaces_is_no_place() {
         .unwrap();
     let before = registered.find().unwrap();
     let (dev, ino) = before.id;
-    registered.leaf = Some(LeafId { dev, ino });
-    assert_eq!(registered.find().unwrap(), before);
+    registered.record.leaf = Some(LeafId { dev, ino });
+    assert!(registered.find().unwrap().is(&before));
+    // It has the inode of one that was made long before: it was made again.
+    let recorded = registered.record.created_ms;
+    registered.record.created_ms = recorded - 60 * 60 * 1000;
+    let refused = registered.find().unwrap_err();
+    assert_eq!(refused.0, ErrorCode::Precondition);
+    assert!(refused.1.contains("replaced"), "{refused:?}");
+    // Older than its record, as after a change of the clock: no proof.
+    registered.record.created_ms = recorded + 60 * 60 * 1000;
+    assert!(registered.find().unwrap().is(&before));
+    registered.record.created_ms = recorded;
     fs::rename(folder, &moved).unwrap();
     fs::create_dir(folder).unwrap();
     fs::copy(moved.join(".git"), folder.join(".git")).unwrap();
-    assert!(registered.find().unwrap_err().contains("replaced"));
-    registered.leaf = None;
-    assert_ne!(registered.find().unwrap(), before);
+    assert!(registered.find().unwrap_err().1.contains("replaced"));
+    registered.record.leaf = None;
+    assert!(!registered.find().unwrap().is(&before));
 
     // A link above a main checkout, whose git directory is somewhere else.
     let mut registered = Registered::load(inner, &bench.main.worktree_id)
@@ -243,6 +254,28 @@ async fn a_folder_that_another_one_replaces_is_no_place() {
     registered.find().unwrap();
     fs::rename(parent, &real).unwrap();
     std::os::unix::fs::symlink(&real, parent).unwrap();
-    assert!(registered.find().unwrap_err().contains("replaced"));
+    assert!(registered.find().unwrap_err().1.contains("replaced"));
     stop(bench.daemon).await;
+}
+
+/// A new folder can get the inode of the one before. Without birth times, as
+/// on some file systems, the inode has to do, and nothing is refused.
+#[test]
+fn a_folder_born_later_is_another_one() {
+    let at = |seconds| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    let folder = |born, ino, git_dir: &str| Folder {
+        id: (1, ino),
+        born,
+        git_dir: git_dir.into(),
+    };
+    let before = folder(Some(at(5)), 2, "/git");
+    assert!(before.is(&before));
+    assert!(!folder(Some(at(6)), 2, "/git").is(&before));
+    assert!(!folder(Some(at(5)), 3, "/git").is(&before));
+    assert!(!folder(Some(at(5)), 2, "/other").is(&before));
+    // macOS moves a birth back with the modification time.
+    assert!(folder(Some(at(4)), 2, "/git").is(&before));
+    let unknown = folder(None, 2, "/git");
+    assert!(unknown.is(&unknown) && unknown.is(&before) && before.is(&unknown));
+    assert!(!folder(None, 3, "/git").is(&unknown));
 }
