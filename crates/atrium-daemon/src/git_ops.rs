@@ -16,3 +16,11 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
     let _ = (inner, command);
     Err(not_implemented("M2S1-07a"))
 }
+
+// Stage B owns these hooks and the state behind them.
+#[derive(Default)]
+pub(crate) struct State {}
+pub(crate) async fn recover(_inner: &Arc<Inner>) -> Result<(), crate::StartError> {
+    Ok(())
+}
+pub(crate) async fn stop_all(_inner: &Arc<Inner>) {}

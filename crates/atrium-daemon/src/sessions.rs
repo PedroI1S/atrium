@@ -237,6 +237,9 @@ impl Inner {
         thread: &ThreadId,
         launch: Launch,
     ) -> Result<ThreadSummary, Failure> {
+        if matches!(launch.agent, Agent::Native(_)) {
+            crate::blocks::can_spawn(self)?;
+        }
         let live = Arc::new(Live::new());
         loop {
             let waiting = {
@@ -716,6 +719,9 @@ async fn run(
             let gate = inner.session_gate(&thread, incarnation, launch.preset, launch.provider);
             Started::Session(fake::start(*params, launch.message.take(), gate))
         }
+        Agent::Native(_) if crate::blocks::can_spawn(&inner).is_err() => {
+            Started::Failed("Process starts blocked pending cleanup".into())
+        }
         Agent::Native(adapter) => {
             let config = inner.session_config(&thread, incarnation, &launch, &process);
             tokio::select! {
@@ -897,4 +903,14 @@ pub(crate) async fn stop_all(inner: &Arc<Inner>) {
             return;
         }
     }
+}
+
+// Stage C resolves the location before launching a workspace session.
+pub(crate) async fn start_in(
+    _inner: &Arc<Inner>,
+    _agent: atrium_protocol::wire::AgentLaunch,
+    _message: Option<String>,
+    _location: atrium_protocol::wire::LocationRequest,
+) -> Result<serde_json::Value, Failure> {
+    Err(crate::not_implemented("M2S1-07a"))
 }

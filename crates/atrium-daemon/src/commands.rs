@@ -63,7 +63,25 @@ const PROBE_PATIENCE: Duration = Duration::from_secs(15);
 pub(crate) fn is_slow(command: &DaemonCommand) -> bool {
     matches!(
         command,
-        DaemonCommand::ExportThread { .. } | DaemonCommand::ProbeProviders { .. }
+        DaemonCommand::ExportThread { .. }
+            | DaemonCommand::ProbeProviders { .. }
+            | DaemonCommand::AddWorkspace { .. }
+            | DaemonCommand::UpdateWorkspace { .. }
+            | DaemonCommand::AddRoot { .. }
+            | DaemonCommand::RemoveRoot { .. }
+            | DaemonCommand::RemoveWorkspace { .. }
+            | DaemonCommand::GetConfig { .. }
+            | DaemonCommand::TrustConfig { .. }
+            | DaemonCommand::AcknowledgeBlock { .. }
+            | DaemonCommand::RefreshWorktree { .. }
+            | DaemonCommand::GetDiff { .. }
+            | DaemonCommand::GetFileDiff { .. }
+            | DaemonCommand::GetCommitInfo { .. }
+            | DaemonCommand::PreparePush { .. }
+            | DaemonCommand::PrepareMerge { .. }
+            | DaemonCommand::SetWorktreeBase { .. }
+            | DaemonCommand::RunChecks { .. }
+            | DaemonCommand::ListCheckRuns { .. }
     )
 }
 
@@ -203,19 +221,23 @@ pub(crate) async fn run(
             message,
             location,
         } => {
+            if matches!(agent, AgentLaunch::Native { .. }) {
+                crate::blocks::can_spawn(inner)?;
+            }
             if location.is_home() {
                 start_thread(inner, agent, message).await
             } else {
-                // M2S1-07a: the worktree, then `start_thread` there.
-                let _ = (agent, message);
-                crate::workspaces::start_in(inner, location).await
+                crate::sessions::start_in(inner, agent, message, location).await
             }
         }
         DaemonCommand::ListThreads => {
             let threads = inner.store.threads().await.map_err(store_failure)?;
             value(&threads)
         }
-        DaemonCommand::ProbeProviders { preset } => probe(inner, preset).await,
+        DaemonCommand::ProbeProviders { preset } => {
+            crate::blocks::can_spawn(inner)?;
+            probe(inner, preset).await
+        }
         DaemonCommand::RenameThread { thread_id, title } => {
             inner.listed(&thread_id)?;
             let title = title_from(&title)
@@ -460,7 +482,7 @@ pub(crate) async fn run(
         | DaemonCommand::CancelCheckRun { .. }
         | DaemonCommand::ListCheckRuns { .. }) => crate::checks::command(inner, command).await,
         command @ DaemonCommand::AcknowledgeBlock { .. } => {
-            crate::blocks::command(inner, command).await
+            crate::workspaces::command(inner, command).await
         }
         command @ (DaemonCommand::OpenCheckOutput { .. }
         | DaemonCommand::AttachTerminal { .. }

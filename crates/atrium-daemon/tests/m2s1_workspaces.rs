@@ -3,11 +3,69 @@
 //! The orchestrator wrote these stubs; their bodies are M2S1-07a's, which
 //! un-ignores each one as it implements it (contract §8).
 
+mod common;
+mod m2s1_support;
+
+use atrium_protocol::limits::*;
+use atrium_protocol::policy::Preset;
+use atrium_protocol::wire::{DaemonCommand as Cmd, ErrorCode as Code, ServerMessage as Msg};
+use atrium_protocol::workspace::*;
+use common::Rig;
+use m2s1_support::*;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
 /// Requirement 1: absolute, canonical, a main worktree, git >= 2.39, not `/`, `~` or Atrium's folders, not already in a live workspace.
-#[test]
-#[ignore = "M2S1-07a"]
-fn req1_root_validation() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn req1_root_validation() {
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let root = repo(&rig, "main").await;
+    let alias = rig.home.join("alias");
+    symlink(&root, &alias).unwrap();
+    let linked = rig.home.join("linked");
+    git(
+        &root,
+        &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+    )
+    .await;
+    fs::create_dir(root.join("sub")).unwrap();
+    let private = repo(&rig, "../data/private").await;
+    let home = repo(&rig, "").await;
+    for bad in [
+        "/".into(),
+        ".".into(),
+        alias,
+        root.join("sub"),
+        private,
+        home,
+        linked.canonicalize().unwrap(),
+        root.join("sub/.."),
+    ] {
+        assert_eq!(c.refused(add_cmd(&bad)).await, Code::Invalid, "{bad:?}");
+    }
+    assert_eq!(
+        c.refused(Cmd::AddWorkspace {
+            name: None,
+            roots: vec![root.display().to_string(); 2]
+        })
+        .await,
+        Code::Invalid
+    );
+    assert!(view(&rig).await.workspaces.is_empty());
+    let ws = add(&mut c, &root).await;
+    assert_eq!(ws.name, "main");
+    assert_eq!(ws.settings, WorkspaceSettings::default());
+    assert_eq!(c.refused(add_cmd(&root)).await, Code::Precondition);
+    assert_eq!(
+        c.refused(Cmd::AddRoot {
+            workspace_id: ws.workspace_id,
+            path: root.display().to_string()
+        })
+        .await,
+        Code::Precondition
+    );
+    rig.stop(true).await;
 }
 
 /// S2.
@@ -46,36 +104,629 @@ fn s2_run_checks_errors() {
 }
 
 /// §3.1 [D-013].
-#[test]
-#[ignore = "M2S1-07a"]
-fn default_preset_refuses_home_and_full_access() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn default_preset_refuses_home_and_full_access() {
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &repo(&rig, "main").await).await;
+    let update = |default_preset, runner_slots| Cmd::UpdateWorkspace {
+        workspace_id: ws.workspace_id.clone(),
+        name: Some("changed".into()),
+        settings: Some(WorkspaceSettings {
+            default_preset,
+            runner_slots,
+            ..Default::default()
+        }),
+    };
+    for (preset, slots) in [
+        (Preset::Home, 1),
+        (Preset::FullAccess, 1),
+        (Preset::Normal, 0),
+        (Preset::Normal, MAX_RUNNER_SLOTS + 1),
+    ] {
+        assert_eq!(c.refused(update(preset, slots)).await, Code::Invalid);
+    }
+    assert_eq!(view(&rig).await.workspaces, std::slice::from_ref(&ws));
+    for preset in [Preset::Careful, Preset::Normal, Preset::Trusted] {
+        let saved: WorkspaceSummary =
+            serde_json::from_value(c.ok(update(preset, MAX_RUNNER_SLOTS)).await).unwrap();
+        assert_eq!(saved.settings.default_preset, preset);
+        assert_eq!(saved.settings.runner_slots, MAX_RUNNER_SLOTS);
+    }
+    rig.stop(true).await;
 }
 
 /// S13.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s13_remove_workspace_refused_while_active_or_blocked() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s13_remove_workspace_refused_while_active_or_blocked() {
+    use atrium_protocol::terminal::*;
+    use atrium_protocol::thread::Cleanup;
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &repo(&rig, "main").await).await;
+    let wt = view(&rig).await.trees.remove(0);
+    let rm = || Cmd::RemoveWorkspace {
+        workspace_id: ws.workspace_id.clone(),
+    };
+    let rr = || Cmd::RemoveRoot {
+        workspace_id: ws.workspace_id.clone(),
+        root_id: wt.root_id.clone(),
+    };
+    rig.stop(true).await;
+    let mut terminal = atrium_core::TerminalRecord {
+        terminal_id: TerminalId("term_123456789abcdef0".into()),
+        worktree_id: wt.worktree_id.clone(),
+        thread_id: None,
+        state: TerminalState::Running,
+        created_ms: 1,
+    };
+    boot_with_store(&mut rig)
+        .await
+        .put_terminal(&terminal)
+        .await
+        .unwrap();
+    let mut c = rig.dev().await;
+    assert_eq!(c.refused(rm()).await, Code::Busy);
+    assert_eq!(c.refused(rr()).await, Code::Busy);
+    rig.stop(true).await;
+    terminal.state = TerminalState::Exited {
+        code: Some(0),
+        end: TerminalEnd::Closed,
+        cleanup: Cleanup::Verified,
+    };
+    let store = db(&rig).await;
+    store.put_terminal(&terminal).await.unwrap();
+    let block = Block {
+        block_id: BlockId("blk_123456789abcdef0".into()),
+        kind: BlockKind::CleanupUnverified {
+            message: "unverified".into(),
+        },
+        resource: BlockedResource::Worktree {
+            worktree_id: wt.worktree_id.clone(),
+        },
+        since_ms: 1,
+    };
+    store.add_block(&block).await.unwrap();
+    drop(store);
+    rig.boot(|_| {}).await;
+    let mut c = rig.dev().await;
+    assert_eq!(c.refused(rm()).await, Code::Blocked);
+    assert_eq!(c.refused(rr()).await, Code::Blocked);
+    c.ok(Cmd::AcknowledgeBlock {
+        block_id: block.block_id,
+    })
+    .await;
+    c.ok(rr()).await;
+    let snap = view(&rig).await;
+    assert!(
+        snap.trees.is_empty() && snap.terminals.is_empty() && snap.workspaces[0].roots.is_empty()
+    );
+    c.ok(rm()).await;
+    assert!(view(&rig).await.workspaces.is_empty());
+    rig.stop(true).await;
 }
 
 /// S14.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s14_get_config_returns_the_complete_file_and_its_hash() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s14_get_config_returns_the_complete_file_and_its_hash() {
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let path = repo(&rig, "main").await;
+    let ws = add(&mut c, &path).await;
+    assert_eq!(config(&mut c, &ws).await.state, ConfigState::Missing);
+    let mut text = String::from("[checks]\nfmt = 'true'\n[checks.policy]\nrun_after = 'turn'\n#");
+    text.push_str(&"\\".repeat(ATRIUM_TOML_MAX_BYTES - text.len()));
+    let file = path.join("atrium.toml");
+    fs::write(&file, &text).unwrap();
+    let cfg = config(&mut c, &ws).await;
+    let hash = common::sha256_hex(&text);
+    assert_eq!(cfg.sha256.as_ref(), Some(&hash));
+    assert_eq!(cfg.text, Some(text.clone()));
+    assert!(
+        matches!(cfg.state,ConfigState::Present{trusted:false,checks,run_after:RunAfter::Turn,..} if checks==["fmt"])
+    );
+    fs::write(&file, "[checks]\nother='false'").unwrap();
+    assert_eq!(
+        c.refused(trust_cmd(&ws, hash.clone())).await,
+        Code::Precondition
+    );
+    fs::write(&file, &text).unwrap();
+    assert!(matches!(
+        config(&mut c, &ws).await.state,
+        ConfigState::Present { trusted: false, .. }
+    ));
+    let trusted = c.ok(trust_cmd(&ws, hash)).await;
+    assert_eq!(trusted["trusted"], true);
+    rig.stop(true).await;
+    rig.boot(|_| {}).await;
+    let mut c = rig.dev().await;
+    assert!(matches!(
+        config(&mut c, &ws).await.state,
+        ConfigState::Present { trusted: true, .. }
+    ));
+    fs::write(&file, "[checks]\nother='false'").unwrap();
+    assert!(matches!(
+        config(&mut c, &ws).await.state,
+        ConfigState::Present { trusted: false, .. }
+    ));
+    rig.stop(true).await;
 }
 
 /// §3.7: `ConfigState::TooLarge` past `ATRIUM_TOML_MAX_BYTES`; non-UTF-8 bytes give a `ConfigError` before `parse`.
-#[test]
-#[ignore = "M2S1-07a"]
-fn config_over_max_bytes_or_non_utf8_is_refused_at_load() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn config_over_max_bytes_or_non_utf8_is_refused_at_load() {
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let root = repo(&rig, "main").await;
+    let file = root.join("atrium.toml");
+    fs::write(&file, vec![b' '; ATRIUM_TOML_MAX_BYTES + 1]).unwrap();
+    let ws = add(&mut c, &root).await;
+    let large = config(&mut c, &ws).await;
+    assert_eq!(
+        large,
+        ConfigFile {
+            text: None,
+            sha256: None,
+            state: ConfigState::TooLarge {
+                bytes: ATRIUM_TOML_MAX_BYTES as u64 + 1
+            }
+        }
+    );
+    fs::write(&file, [0xff]).unwrap();
+    let bad = config(&mut c, &ws).await;
+    assert!(bad.text.is_none() && bad.sha256.is_none());
+    assert!(
+        matches!(bad.state,ConfigState::Present{errors,trusted:false,..} if !errors.is_empty())
+    );
+    fs::write(&file, "[bad").unwrap();
+    let cfg = config(&mut c, &ws).await;
+    assert_eq!(
+        c.refused(trust_cmd(&ws, cfg.sha256.unwrap())).await,
+        Code::Precondition
+    );
+    fs::remove_file(&file).unwrap();
+    symlink(root.join("other"), &file).unwrap();
+    fs::write(root.join("other"), "[checks]\nx='true'").unwrap();
+    assert_eq!(
+        c.refused(Cmd::GetConfig {
+            workspace_id: ws.workspace_id,
+            root_id: ws.roots[0].root_id.clone()
+        })
+        .await,
+        Code::Precondition
+    );
+    rig.stop(true).await;
 }
 
 /// §3.4: one item per message, then `WorkspacesSynced`, nothing lost or reordered.
-#[test]
-#[ignore = "M2S1-07a"]
-fn subscribe_workspaces_snapshot_then_synced() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn subscribe_workspaces_snapshot_then_synced() {
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &repo(&rig, "main").await).await;
+    let mut stream = rig.dev().await;
+    let s = snapshot(&mut stream).await;
+    assert_eq!(s.workspaces, std::slice::from_ref(&ws));
+    assert_eq!(s.trees.len(), 1);
+    let path = repo(&rig, "second").await;
+    let cmd = || Cmd::AddRoot {
+        workspace_id: ws.workspace_id.clone(),
+        path: path.display().to_string(),
+    };
+    let updated: WorkspaceSummary = serde_json::from_value(c.ok(cmd()).await).unwrap();
+    assert_eq!(updated.roots.len(), 2);
+    assert!(matches!(stream.next().await,Msg::WorkspaceUpdated{workspace} if workspace==updated));
+    assert!(
+        matches!(stream.next().await,Msg::WorktreeUpdated{worktree} if worktree.root_id==updated.roots[1].root_id)
+    );
+    c.ok(Cmd::RemoveRoot {
+        workspace_id: ws.workspace_id.clone(),
+        root_id: updated.roots[0].root_id.clone(),
+    })
+    .await;
+    assert!(
+        matches!(stream.next().await,Msg::WorktreeRemoved{worktree_id} if worktree_id==s.trees[0].worktree_id)
+    );
+    assert!(
+        matches!(stream.next().await,Msg::WorkspaceUpdated{workspace} if workspace.roots==updated.roots[1..])
+    );
+    // The free position is before the remaining root.
+    c.ok(Cmd::AddRoot {
+        workspace_id: ws.workspace_id.clone(),
+        path: ws.roots[0].path.clone(),
+    })
+    .await;
+    assert_eq!(view(&rig).await.trees.len(), 2);
+    c.ok(Cmd::RemoveWorkspace {
+        workspace_id: ws.workspace_id.clone(),
+    })
+    .await;
+    assert!(view(&rig).await.workspaces.is_empty());
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn discovery_is_automatic_safe_and_preserves_the_original_base() {
+    let mut rig = Rig::start().await;
+    let root = repo(&rig, "main").await;
+    let linked = rig.home.join("linked");
+    git(
+        &root,
+        &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+    )
+    .await;
+    fs::write(root.join("tracked"), "old").unwrap();
+    git(&root, &["add", "tracked"]).await;
+    git(&root, &["commit", "-m", "tracked"]).await;
+    let base = git(&root, &["rev-parse", "HEAD"]).await;
+    fs::write(root.join(".gitattributes"), "tracked filter=marker\n").unwrap();
+    git(
+        &root,
+        &["config", "filter.marker.clean", "touch filtered && cat"],
+    )
+    .await;
+    fs::write(root.join("tracked"), "new").unwrap();
+    let filtered = root.join("filtered");
+    let marker = root.join("marker");
+    let hook = root.join(".git/hooks/reference-transaction");
+    fs::write(&hook, "#!/bin/sh\ntouch marker\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    git(&root, &["config", "core.fsmonitor", hook.to_str().unwrap()]).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let snap = view(&rig).await;
+    assert_eq!(snap.trees.len(), 2);
+    let main = snap
+        .trees
+        .iter()
+        .find(|t| t.kind == WorktreeKind::Main)
+        .unwrap();
+    assert!(main.base.is_none() && main.git.is_none());
+    let other = snap
+        .trees
+        .iter()
+        .find(|t| t.kind == WorktreeKind::Discovered)
+        .unwrap();
+    assert_eq!(
+        other.base,
+        Some(BaseRef {
+            name: "dev".into(),
+            commit: base
+        })
+    );
+    assert!(!marker.exists());
+    assert!(!filtered.exists());
+    rig.stop(true).await;
+    git(&root, &["commit", "--allow-empty", "-m", "next"]).await;
+    assert!(marker.exists(), "positive control");
+    git(&root, &["status", "--porcelain"]).await;
+    assert!(
+        filtered.exists(),
+        "a content read would run the clean filter"
+    );
+    fs::remove_file(&filtered).unwrap();
+    fs::remove_file(&marker).unwrap();
+    rig.boot(|_| {}).await;
+    let snap = view(&rig).await;
+    let same = snap
+        .trees
+        .iter()
+        .find(|t| t.worktree_id == other.worktree_id)
+        .unwrap();
+    assert_eq!(same.base, other.base);
+    assert!(!marker.exists());
+    assert!(!filtered.exists());
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn invalid_inputs_and_missing_targets_change_nothing() {
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let root = repo(&rig, "main").await;
+    for cmd in [
+        Cmd::AddWorkspace {
+            name: None,
+            roots: vec![],
+        },
+        Cmd::AddWorkspace {
+            name: Some("n".repeat(MAX_NAME_CHARS + 1)),
+            roots: vec![root.display().to_string()],
+        },
+        Cmd::AddWorkspace {
+            name: None,
+            roots: vec!["/".repeat(MAX_PATH_BYTES + 1)],
+        },
+        Cmd::AddWorkspace {
+            name: None,
+            roots: vec!["/".into(); MAX_ROOTS_PER_WORKSPACE + 1],
+        },
+    ] {
+        assert_eq!(c.refused(cmd).await, Code::Invalid);
+    }
+    let ws = add(&mut c, &root).await;
+    assert_eq!(
+        c.refused(trust_cmd(&ws, "0".repeat(65))).await,
+        Code::Invalid
+    );
+    assert_eq!(
+        c.refused(Cmd::RemoveRoot {
+            workspace_id: ws.workspace_id.clone(),
+            root_id: RootId("rt_0000000000000000".into())
+        })
+        .await,
+        Code::UnknownTarget
+    );
+    assert_eq!(
+        c.refused(Cmd::RemoveWorkspace {
+            workspace_id: WorkspaceId("ws_00000000000000000".into())
+        })
+        .await,
+        Code::Invalid
+    );
+    assert_eq!(view(&rig).await.workspaces, [ws]);
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn failed_writes_never_reach_a_subscriber() {
+    use std::sync::atomic::Ordering;
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let path = repo(&rig, "main").await;
+    let ws = add(&mut c, &path).await;
+    let mut stream = rig.dev().await;
+    snapshot(&mut stream).await;
+    rig.free_bytes.store(0, Ordering::Relaxed);
+    let change = |name: &str| Cmd::UpdateWorkspace {
+        workspace_id: ws.workspace_id.clone(),
+        name: Some(name.into()),
+        settings: None,
+    };
+    assert_eq!(c.refused(change("refused")).await, Code::StorageReadOnly);
+    assert_eq!(
+        c.refused(Cmd::RemoveWorkspace {
+            workspace_id: ws.workspace_id.clone()
+        })
+        .await,
+        Code::StorageReadOnly
+    );
+    assert_eq!(view(&rig).await.workspaces, std::slice::from_ref(&ws));
+    rig.free_bytes.store(u64::MAX, Ordering::Relaxed);
+    c.ok(change("stored")).await;
+    assert!(
+        matches!(stream.next().await,Msg::WorkspaceUpdated{workspace} if workspace.name=="stored")
+    );
+    rig.stop(true).await;
+    assert_eq!(db(&rig).await.workspaces().await.unwrap()[0].name, "stored");
+}
+
+#[tokio::test]
+async fn simultaneous_registration_has_one_winner() {
+    let mut rig = Rig::start().await;
+    let path = repo(&rig, "main").await;
+    let (mut a, mut b) = (rig.dev().await, rig.dev().await);
+    let (a, b) = tokio::join!(a.command(add_cmd(&path)), b.command(add_cmd(&path)));
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err((Code::Precondition, _))) | (Err((Code::Precondition, _)), Ok(_))
+    ));
+    let snap = view(&rig).await;
+    assert_eq!(snap.workspaces.len(), 1);
+    assert_eq!(snap.trees.len(), 1);
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn discovery_counts_overflow_and_oversize_without_truncation() {
+    let mut rig = Rig::start().await;
+    let root = repo(&rig, "main").await;
+    let head = git(&root, &["rev-parse", "HEAD"]).await;
+    // Build git's linked-admin metadata directly for a large, deterministic
+    // porcelain list. All checkout paths stay in this test's temporary home.
+    for i in 0..MAX_WORKTREES_TOTAL + 2 {
+        let wt = root.parent().unwrap().join(format!("link{i:04}"));
+        let admin = root.join(format!(".git/worktrees/link{i:04}"));
+        fs::create_dir_all(&admin).unwrap();
+        fs::create_dir(&wt).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(admin.join("gitdir"), format!("{}/.git\n", wt.display())).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let reference = if i == 0 {
+            let name = format!(
+                "feature/{}",
+                "x".repeat(MAX_REF_BYTES + 1 - "feature/".len())
+            );
+            git(&root, &["branch", &name]).await;
+            format!("ref: refs/heads/{name}")
+        } else {
+            head.clone()
+        };
+        fs::write(admin.join("HEAD"), format!("{reference}\n")).unwrap();
+    }
+    let ws = add(&mut rig.dev().await, &root).await;
+    assert_eq!(ws.roots[0].omitted_worktrees, 3);
+    let snap = view(&rig).await;
+    assert_eq!(snap.trees.len(), MAX_WORKTREES_TOTAL);
+    assert!(snap.trees.iter().all(|t| !t.path.ends_with("link0000")));
+    assert!(
+        snap.trees
+            .iter()
+            .filter(|t| t.kind == WorktreeKind::Discovered)
+            .all(|t| t
+                .base
+                .as_ref()
+                .is_some_and(|b| b.name == "dev" && b.commit == head))
+    );
+    rig.stop(true).await;
+    assert_eq!(
+        db(&rig).await.worktrees().await.unwrap().len(),
+        MAX_WORKTREES_TOTAL
+    );
+}
+
+#[tokio::test]
+async fn nonempty_hooks_directory_refuses_start() {
+    let rig = Rig::in_folder(common::folder());
+    let dir = rig.paths.data_dir.join("empty-hooks");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&rig.paths.data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.join("pre-commit"), "foreign").unwrap();
+    assert!(
+        matches!(atrium_daemon::Daemon::start(rig.options()).await,Err(atrium_daemon::StartError::Io(e)) if e.to_string().contains("empty-hooks"))
+    );
+}
+
+#[tokio::test]
+async fn config_cannot_follow_a_replaced_checkout() {
+    let mut rig = Rig::start().await;
+    let mut c = rig.dev().await;
+    let path = repo(&rig, "main").await;
+    let ws = add(&mut c, &path).await;
+    let moved = rig.home.join("moved");
+    fs::rename(&path, &moved).unwrap();
+    git(
+        &moved,
+        &["worktree", "add", "-b", "linked", path.to_str().unwrap()],
+    )
+    .await;
+    let text = "[checks]\nlinked='true'";
+    fs::write(path.join("atrium.toml"), text).unwrap();
+    assert_eq!(
+        c.refused(trust_cmd(&ws, common::sha256_hex(text))).await,
+        Code::Invalid
+    );
+    rig.stop(true).await;
+    assert_eq!(
+        db(&rig).await.workspaces().await.unwrap()[0].roots[0].trusted_sha256,
+        None
+    );
+}
+
+#[tokio::test]
+async fn queued_rows_block_both_removals_until_finished() {
+    use atrium_protocol::checks::*;
+    let mut rig = Rig::in_folder(common::folder());
+    let store = boot_with_store(&mut rig).await;
+    let mut client = rig.dev().await;
+    let ws = add(&mut client, &repo(&rig, "main").await).await;
+    let tree = view(&rig).await.trees.remove(0);
+    let mut run = atrium_core::RunRecord {
+        config: RunConfig {
+            sha256: "1".repeat(64),
+            checks: vec![],
+            prepare: None,
+            env: vec![],
+            fail_fast: false,
+        },
+        selected: vec![],
+        summary: CheckRunSummary {
+            run_id: CheckRunId("run_123456789abcdef0".into()),
+            seq: 0,
+            workspace_id: ws.workspace_id.clone(),
+            worktree_id: tree.worktree_id,
+            thread_id: None,
+            trigger: CheckTrigger::Manual,
+            state: CheckRunState::Queued,
+            results: vec![],
+            complete: true,
+            config_sha256: "1".repeat(64),
+            slot: None,
+            changed_during_run: None,
+            cleanup: None,
+            queued_at_ms: 1,
+            started_at_ms: None,
+            finished_at_ms: None,
+        },
+    };
+    run.summary.seq = store.insert_run(&run).await.unwrap();
+    let remove = || Cmd::RemoveRoot {
+        workspace_id: ws.workspace_id.clone(),
+        root_id: tree.root_id.clone(),
+    };
+    assert_eq!(client.refused(remove()).await, Code::Busy);
+    assert_eq!(
+        client
+            .refused(Cmd::RemoveWorkspace {
+                workspace_id: ws.workspace_id.clone()
+            })
+            .await,
+        Code::Busy
+    );
+    run.summary.state = CheckRunState::Finished {
+        outcome: RunOutcome::Cancelled,
+    };
+    run.summary.finished_at_ms = Some(2);
+    store.finish_run(&run.summary).await.unwrap();
+    client.ok(remove()).await;
+    assert!(store.run_ids().await.unwrap().is_empty());
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn old_git_is_refused_and_overdue_probes_are_reaped() {
+    // Re-exec to give just this daemon a private PATH.
+    const CHILD: &str = "ATRIUM_TEST_GIT_PROBE";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = common::folder();
+        let git = dir.path().join("git");
+        fs::write(
+            &git,
+            "#!/bin/sh\nif test -f stall; then exec /bin/sleep 60; fi\necho 'git version 2.38.9'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = common::soon(
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "old_git_is_refused_and_overdue_probes_are_reaped",
+                ])
+                .env_clear()
+                .env("PATH", dir.path())
+                .env("HOME", dir.path())
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut rig = Rig::in_folder(common::folder());
+    let store = boot_with_store(&mut rig).await;
+    let root = rig.home.canonicalize().unwrap().join("git-test");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let mut client = rig.dev().await;
+    let (code, message) = client.command(add_cmd(&root)).await.unwrap_err();
+    assert_eq!(code, Code::Precondition);
+    assert!(message.contains("2.38.9"));
+    fs::write(root.join("stall"), "").unwrap();
+    let pending = client.refused(add_cmd(&root));
+    let confirmed = async {
+        loop {
+            if let Some(row) = store
+                .processes()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|r| r.identity.is_some())
+            {
+                return row.identity.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let (code, identity) = common::soon(async { tokio::join!(pending, confirmed) }).await;
+    assert_eq!(code, Code::DeadlineExceeded);
+    assert!(view(&rig).await.workspaces.is_empty());
+    rig.stop(true).await;
+    assert!(store.processes().await.unwrap().is_empty());
+    assert!(
+        atrium_host::supervise::identify(identity.pid)
+            .unwrap()
+            .is_none_or(|now| now != identity)
+    );
 }

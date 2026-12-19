@@ -621,6 +621,7 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 pub(crate) struct Inner {
+    pub(crate) ws: workspaces::State,
     pub(crate) options: Options,
     pub(crate) store: Arc<dyn Store>,
     pub(crate) ledger: Arc<Ledger>,
@@ -1135,6 +1136,8 @@ impl Daemon {
         let lock = InstanceLock::acquire(&paths)?;
         let store: Arc<SqliteStore> =
             Arc::new(SqliteStore::open(&paths.store, options.store.clone()).await?);
+        // M1 test wrappers only implement the M1 store interface.
+        let ws = workspaces::State::new(store.workspaces(), &options)?;
         let store: Arc<dyn Store> = match &options.store_wrapper {
             Some(wrap) => wrap(store),
             None => store,
@@ -1216,6 +1219,7 @@ impl Daemon {
         let (phase, _) = watch::channel(Phase::Running);
         let refusals = Arc::new(tokio::sync::Semaphore::new(options.max_refusals));
         let inner = Arc::new(Inner {
+            ws,
             options,
             store,
             ledger,
@@ -1262,6 +1266,7 @@ impl Daemon {
                 server::serve(inner.clone(), listener).await;
                 // No client is left: end the sessions, storing their
                 // closing events.
+                workspaces::stop_all(&inner).await;
                 sessions::stop_all(&inner).await;
                 terminals::stop_all(&inner).await;
             }
