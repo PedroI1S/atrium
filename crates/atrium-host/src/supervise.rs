@@ -737,11 +737,12 @@ fn identify_after_vfork_exec(
     pid: u32,
     expected_exe: &std::path::Path,
 ) -> io::Result<Option<ProcessIdentity>> {
+    parse_raw_pid(pid)?;
     let self_exe = std::fs::read_link("/proc/self/exe").ok();
     let deadline = std::time::Instant::now() + VFORK_EXEC_POLL;
     let mut first_try = true;
     loop {
-        let Some(id) = identify(pid)? else {
+        let Some(id) = linux_identify(pid, Some(expected_exe))? else {
             return Ok(None);
         };
         let Some(self_exe) = self_exe.as_deref() else {
@@ -1356,8 +1357,46 @@ fn read_linux_exe(pid: u32, first: &LinuxStat) -> io::Result<PathBuf> {
     }
     own
 }
+
+/// The leader can drop its mm while other threads keep running. Even a
+/// zombie leader with threads left only gives us reason to wait.
+#[cfg(any(target_os = "linux", test))]
+fn can_wait_for_spawned_exit(
+    pid: u32,
+    error: io::ErrorKind,
+    first: &LinuxStat,
+    after: &LinuxStat,
+) -> bool {
+    error == io::ErrorKind::NotFound
+        && first.pgid == pid
+        && after.pgid == first.pgid
+        && after.start_time == first.start_time
+        && after.flags & PF_EXITING != 0
+        && after.num_threads > 1
+}
+
+/// Check ownership *after* reading the final timings. `peek_exit` also
+/// reports ECHILD as an exit, but without a status. That cannot prove we
+/// still hold the unreaped child whose pid pinned these reads.
+#[cfg(any(target_os = "linux", test))]
+fn spawned_exit_confirmed(
+    first: &LinuxStat,
+    timings: (u32, u64),
+    exit: Option<LeaderExit>,
+) -> bool {
+    timings == (first.pgid, first.start_time)
+        && exit.is_some_and(|status| status.exit_code.is_some() || status.signal.is_some())
+}
+
 #[cfg(target_os = "linux")]
 fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdentity>> {
+    linux_identify(pid, None)
+}
+
+/// Only `identify_spawned` can supply a fallback executable for a child
+/// we just started and have not reaped.
+#[cfg(target_os = "linux")]
+fn linux_identify(pid: u32, spawned_exe: Option<&Path>) -> io::Result<Option<ProcessIdentity>> {
     let Some(first) = read_linux_stat(pid)? else {
         return Ok(None);
     };
@@ -1373,19 +1412,37 @@ fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdenti
         &first,
         after.as_ref(),
     );
-    match (verdict, exe) {
-        (ExeVerdict::Identity, Ok(executable)) => Ok(Some(ProcessIdentity {
-            pid,
-            pgid: first.pgid,
-            start_time: first.start_time,
-            executable,
-        })),
-        (ExeVerdict::NoProcess, _) => Ok(None),
-        (_, Err(err)) => Err(err),
-        (_, Ok(_)) => Err(io::Error::other(format!(
-            "pid {pid} changed while its identity was being read"
-        ))),
-    }
+    let executable = match (verdict, exe) {
+        (ExeVerdict::Identity, Ok(executable)) => executable,
+        (ExeVerdict::NoProcess, _) => return Ok(None),
+        (ExeVerdict::Unverifiable, Err(err))
+            if let (Some(expected), Some(after)) = (spawned_exe, after)
+                && can_wait_for_spawned_exit(pid, err.kind(), &first, &after) =>
+        {
+            // Linux delays reporting the leader's exit to waitid until all
+            // its threads are gone. Keep the wait short on the caller's thread.
+            if !wait_until_exited_no_reap_sync(pid, Duration::from_millis(50))? {
+                return Err(err);
+            }
+            let timings = platform_zombie_timings(parse_raw_pid(pid)?)?;
+            if !spawned_exit_confirmed(&first, timings, peek_exit(pid)?) {
+                return Err(err);
+            }
+            expected.to_path_buf()
+        }
+        (_, Err(err)) => return Err(err),
+        (_, Ok(_)) => {
+            return Err(io::Error::other(format!(
+                "pid {pid} changed while its identity was being read"
+            )));
+        }
+    };
+    Ok(Some(ProcessIdentity {
+        pid,
+        pgid: first.pgid,
+        start_time: first.start_time,
+        executable,
+    }))
 }
 
 /// Looks for living members of group `pgid`. The unreaped leader pins the group
@@ -2508,6 +2565,68 @@ mod unit_tests {
     const LIVE: u64 = 0x0040_0000; // PF_RANDOMIZE, an ordinary task
     const ENOENT: Result<(), io::ErrorKind> = Err(io::ErrorKind::NotFound);
     const EACCES: Result<(), io::ErrorKind> = Err(io::ErrorKind::PermissionDenied);
+
+    #[test]
+    fn only_a_missing_exe_on_the_same_exiting_leader_allows_waiting() {
+        use io::ErrorKind::{NotFound, PermissionDenied};
+
+        let first = with_threads(stat('R', LIVE, 500), 3);
+        let exiting = with_threads(stat('R', LIVE | PF_EXITING, 500), 2);
+        let zombie = LinuxStat {
+            state: 'Z',
+            ..exiting
+        };
+        let reused = LinuxStat {
+            start_time: 501,
+            ..zombie
+        };
+        for (error, after, wait) in [
+            (NotFound, exiting, true),
+            (NotFound, zombie, true),
+            (NotFound, first, false),
+            (NotFound, reused, false),
+            (NotFound, in_group(zombie, 200), false),
+            (PermissionDenied, zombie, false),
+        ] {
+            assert_eq!(
+                can_wait_for_spawned_exit(100, error, &first, &after),
+                wait,
+                "{error:?}, {after:?}"
+            );
+            // The ordinary lookup, including recovery, has no such fallback.
+            assert_eq!(
+                judge_exe_read(Err(error), &first, Some(&after)),
+                ExeVerdict::Unverifiable
+            );
+        }
+        assert!(!can_wait_for_spawned_exit(200, NotFound, &first, &zombie));
+    }
+
+    #[test]
+    fn spawned_exit_requires_the_whole_child_to_be_waitable_and_still_match() {
+        let first = with_threads(stat('Z', LIVE | PF_EXITING, 500), 2);
+        let exited = Some(LeaderExit {
+            exit_code: Some(0),
+            signal: None,
+        });
+        let killed = Some(LeaderExit {
+            exit_code: None,
+            signal: Some(libc::SIGKILL),
+        });
+        let same = (first.pgid, first.start_time);
+        assert!(spawned_exit_confirmed(&first, same, exited));
+        assert!(spawned_exit_confirmed(&first, same, killed));
+        // Only the leader exited. waitid has no status while workers live.
+        assert!(!spawned_exit_confirmed(&first, same, None));
+        // Someone reaped it (ECHILD), the pid was reused, or the group changed.
+        assert!(!spawned_exit_confirmed(
+            &first,
+            same,
+            Some(LeaderExit::default())
+        ));
+        assert!(!spawned_exit_confirmed(&first, (100, 501), exited));
+        assert!(!spawned_exit_confirmed(&first, (200, 500), exited));
+    }
 
     #[test]
     fn dead_states_table() {
