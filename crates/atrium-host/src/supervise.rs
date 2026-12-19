@@ -13,6 +13,8 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use atrium_protocol::thread::Cleanup;
@@ -247,13 +249,27 @@ pub fn request_stop(child: &SupervisedChild) -> io::Result<()> {
 /// It never returns early: a look that can't rule out a living member counts as
 /// one. So it can return late, and never where other processes can't be seen
 /// (Linux `hidepid`): always give it a deadline.
+///
+/// Once it is dropped, by a deadline or otherwise, the look that is under way
+/// on another thread ends within one read of `/proc`, so it doesn't hold up a
+/// runtime that is shutting down.
 pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
     let (_, pgid) = check_unreaped_leader(child)?;
     wait_exited(child).await?;
+    wait_until_dead(move |stop| platform_look_at_group(pgid, stop)).await
+}
+
+/// Looks, with pauses, until one look says [`GroupLook::Dead`].
+async fn wait_until_dead(
+    look: impl Fn(&LookStop) -> io::Result<GroupLook> + Clone + Send + 'static,
+) -> io::Result<()> {
+    let waiting = StopOnDrop::default();
     let mut step = Duration::from_millis(1);
     loop {
         // Looking reads every process's entry on Linux: not on a runtime thread.
-        let look = tokio::task::spawn_blocking(move || platform_look_at_group(pgid));
+        // There it can't be interrupted, only told to stop.
+        let (look, stop) = (look.clone(), waiting.0.clone());
+        let look = tokio::task::spawn_blocking(move || look(&stop));
         match look.await.map_err(io::Error::other)?? {
             GroupLook::Dead => return Ok(()),
             GroupLook::Alive => {
@@ -264,6 +280,32 @@ pub async fn wait_group_exited(child: &SupervisedChild) -> io::Result<()> {
             #[cfg(target_os = "linux")]
             GroupLook::Unsure => tokio::time::sleep(Duration::from_millis(1)).await,
         }
+    }
+}
+
+/// Tells a look that nobody waits for it any more.
+#[derive(Debug, Clone, Default)]
+struct LookStop(Arc<AtomicBool>);
+
+impl LookStop {
+    /// An error once nobody waits any more, to leave a look with: half a look
+    /// proves nothing.
+    fn check(&self) -> io::Result<()> {
+        if self.0.load(Ordering::Acquire) {
+            Err(io::Error::other("nobody waits for this look any more"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Held by the wait that the looks are for.
+#[derive(Debug, Default)]
+struct StopOnDrop(LookStop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.0.store(true, Ordering::Release);
     }
 }
 
@@ -782,21 +824,61 @@ fn resolve_spawn_executable(
     program.to_path_buf()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const MACOS_SZOMB: u32 = 5;
+
+/// `PROC_FLAG_INEXIT` (`sys/proc_info.h`), which libc doesn't define.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_PROC_FLAG_INEXIT: u32 = 4;
+
+/// Non-zero `arg` tells XNU's `proc_pidinfo` (`bsd/kern/proc_info.c`) to fall
+/// back to `proc_find_zombref` for exited zombies when `proc_find` misses them.
+#[cfg(target_os = "macos")]
+const MACOS_INCLUDE_ZOMBIES: u64 = 1;
+
+/// Bounded retry window for [`platform_zombie_timings`] when XNU transiently
+/// returns `ESRCH` for a still-owned, unreaped child mid-exit (`proc_refdrain`
+/// before it is inserted into `zombproc`).
+#[cfg(any(target_os = "macos", test))]
+const MACOS_ZOMBIE_TIMINGS_POLL: Duration = Duration::from_millis(50);
+
+/// Relevant fields extracted from XNU's `proc_bsdinfo`, kept platform-neutral
+/// so the macOS exit-race and zombie-fallback logic is unit-tested on every OS.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacosBsdSummary {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    status: u32,
+    flags: u32,
+    start_time: u64,
+}
 
 #[cfg(target_os = "macos")]
 fn proc_bsd_info(raw_pid: i32) -> io::Result<Option<libc::proc_bsdinfo>> {
+    proc_bsd_info_with_arg(raw_pid, 0)
+}
+
+#[cfg(target_os = "macos")]
+fn proc_bsd_info_allowing_zombies(raw_pid: i32) -> io::Result<Option<libc::proc_bsdinfo>> {
+    proc_bsd_info_with_arg(raw_pid, MACOS_INCLUDE_ZOMBIES)
+}
+
+#[cfg(target_os = "macos")]
+fn proc_bsd_info_with_arg(raw_pid: i32, arg: u64) -> io::Result<Option<libc::proc_bsdinfo>> {
     let size = std::mem::size_of::<libc::proc_bsdinfo>();
-    // SAFETY: `proc_bsdinfo` contains only integer and fixed-size array fields,
-    // so zero-initialization is valid. `proc_pidinfo` with `PROC_PIDTBSDINFO`
-    // writes at most `size` bytes to `&mut info`.
+    // SAFETY: `__error` returns this thread's valid `errno`. `proc_bsdinfo`
+    // contains only integer and fixed-size array fields, so zero-initialization
+    // is valid. `proc_pidinfo` with `PROC_PIDTBSDINFO` writes at most `size`
+    // bytes to `&mut info`.
     let (ret, info) = unsafe {
+        *libc::__error() = 0;
         let mut info: libc::proc_bsdinfo = std::mem::zeroed();
         let ret = libc::proc_pidinfo(
             raw_pid,
             libc::PROC_PIDTBSDINFO,
-            0,
+            arg,
             (&raw mut info).cast::<libc::c_void>(),
             size as libc::c_int,
         );
@@ -804,10 +886,11 @@ fn proc_bsd_info(raw_pid: i32) -> io::Result<Option<libc::proc_bsdinfo>> {
     };
     if ret <= 0 {
         let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(None);
-        }
-        return Err(err);
+        return match err.raw_os_error() {
+            Some(libc::ESRCH) => Ok(None),
+            None | Some(0) => Err(io::Error::other("empty proc_bsdinfo response")),
+            Some(_) => Err(err),
+        };
     }
     if (ret as usize) < size {
         return Err(io::Error::other("short proc_bsdinfo response"));
@@ -821,9 +904,11 @@ fn proc_exe_path(raw_pid: i32) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
 
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: `buf` is a mutable stack buffer of `PROC_PIDPATHINFO_MAXSIZE`
-    // (4096) bytes, matching `proc_pidpath`'s required buffer capacity.
+    // SAFETY: `__error` returns this thread's valid `errno`. `buf` is a
+    // mutable stack buffer of `PROC_PIDPATHINFO_MAXSIZE` (4096) bytes,
+    // matching `proc_pidpath`'s required buffer capacity.
     let ret = unsafe {
+        *libc::__error() = 0;
         libc::proc_pidpath(
             raw_pid,
             buf.as_mut_ptr().cast::<libc::c_void>(),
@@ -831,7 +916,14 @@ fn proc_exe_path(raw_pid: i32) -> io::Result<PathBuf> {
         )
     };
     if ret <= 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), None | Some(0)) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "empty proc_pidpath",
+            ));
+        }
+        return Err(err);
     }
     let len = (ret as usize).min(buf.len());
     let slice = match buf[..len].iter().position(|&b| b == 0) {
@@ -839,7 +931,10 @@ fn proc_exe_path(raw_pid: i32) -> io::Result<PathBuf> {
         None => &buf[..len],
     };
     if slice.is_empty() {
-        return Err(io::Error::other("empty proc_pidpath"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "empty proc_pidpath",
+        ));
     }
     Ok(PathBuf::from(OsStr::from_bytes(slice)))
 }
@@ -852,28 +947,66 @@ fn bsd_start_time(info: &libc::proc_bsdinfo) -> u64 {
 }
 
 #[cfg(target_os = "macos")]
+fn bsd_summary(info: &libc::proc_bsdinfo) -> MacosBsdSummary {
+    MacosBsdSummary {
+        pid: info.pbi_pid,
+        ppid: info.pbi_ppid,
+        pgid: info.pbi_pgid,
+        status: info.pbi_status,
+        flags: info.pbi_flags,
+        start_time: bsd_start_time(info),
+    }
+}
+
+/// Whether a `proc_pidpath` failure during macOS `identify` means the process
+/// is gone or exiting (`Ok(None)`) rather than an unverifiable error (`Err`).
+///
+/// Mirrors Linux's [`judge_exe_read`]: if the follow-up live `proc_bsdinfo`
+/// sees a different `start_time` or `pgid`, the PID changed in flight and we
+/// fail closed (`false`). For the same process, `SZOMB` is gone for any error
+/// and `PROC_FLAG_INEXIT` is gone for `NotFound` (`ENOENT` or empty path while
+/// `p_textvp` is torn down); other errors (such as `EPERM`) stay errors.
+#[cfg(any(target_os = "macos", test))]
+fn macos_exe_error_is_exiting(
+    err_kind: io::ErrorKind,
+    first: &MacosBsdSummary,
+    after: Option<&MacosBsdSummary>,
+) -> bool {
+    let Some(after) = after else {
+        return true;
+    };
+    if after.start_time != first.start_time || after.pgid != first.pgid {
+        return false;
+    }
+    after.status == MACOS_SZOMB
+        || (err_kind == io::ErrorKind::NotFound && after.flags & MACOS_PROC_FLAG_INEXIT != 0)
+}
+
+#[cfg(target_os = "macos")]
 fn platform_identify(pid: u32, raw_pid: i32) -> io::Result<Option<ProcessIdentity>> {
     let Some(info) = proc_bsd_info(raw_pid)? else {
         return Ok(None);
     };
-    if info.pbi_status == MACOS_SZOMB {
+    let first = bsd_summary(&info);
+    if first.status == MACOS_SZOMB {
         return Ok(None);
     }
     match proc_exe_path(raw_pid) {
         Ok(executable) => Ok(Some(ProcessIdentity {
             pid,
-            pgid: info.pbi_pgid,
-            start_time: bsd_start_time(&info),
+            pgid: first.pgid,
+            start_time: first.start_time,
             executable,
         })),
         Err(err) => {
             if err.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(None);
             }
-            match proc_bsd_info(raw_pid)? {
-                None => Ok(None),
-                Some(after) if after.pbi_status == MACOS_SZOMB => Ok(None),
-                Some(_) => Err(err),
+            let after = proc_bsd_info(raw_pid)?.map(|info| bsd_summary(&info));
+            if macos_exe_error_is_exiting(err.kind(), &first, after.as_ref()) {
+                Ok(None)
+            } else {
+                Err(err)
             }
         }
     }
@@ -888,8 +1021,14 @@ fn platform_identify(pid: u32, raw_pid: i32) -> io::Result<Option<ProcessIdentit
 /// one could fork and exit in between. Another member's zombie counts as alive
 /// until its parent reaps it. The list is empty if the leader moved to another
 /// group before it exited.
+///
+/// One system call, so there is nothing to stop in between; if the waiter
+/// already went away before the call started, it is skipped.
 #[cfg(target_os = "macos")]
-fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
+fn platform_look_at_group(pgid: u32, stop: &LookStop) -> io::Result<GroupLook> {
+    if stop.check().is_err() {
+        return Ok(GroupLook::Alive);
+    }
     /// `PROC_PGRP_ONLY` (`sys/proc_info.h`), which libc doesn't define.
     const PROC_PGRP_ONLY: u32 = 2;
     // The leader and one more are enough to tell.
@@ -921,11 +1060,106 @@ fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
     })
 }
 
+/// Whether `raw_pid` is still a child of this process that has not been reaped
+/// yet (running, mid-exit, or zombie), without reaping it (`WNOWAIT`).
+#[cfg(target_os = "macos")]
+fn owned_unreaped_child(raw_pid: i32) -> io::Result<bool> {
+    loop {
+        // SAFETY: `siginfo_t` is a C POD struct/union valid when all-bits-zero,
+        // `&mut info` is valid for the duration of `waitid`, and `WNOWAIT`
+        // leaves any exited child unreaped so `tokio::process::Child` remains
+        // sole reaper.
+        let rc = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                raw_pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => return Ok(false),
+            _ => return Err(err),
+        }
+    }
+}
+
+/// Zombie-aware macOS fallback core for just-spawned, still-owned, unreaped
+/// children, extracted so every ownership check, transient-exit retry, and
+/// fail-closed path is unit-tested on every platform.
+#[cfg(any(target_os = "macos", test))]
+fn macos_zombie_timings_with(
+    expected_pid: u32,
+    current_pid: u32,
+    max_wait: Duration,
+    mut query_bsd: impl FnMut() -> io::Result<Option<MacosBsdSummary>>,
+    mut is_owned_unreaped: impl FnMut() -> io::Result<bool>,
+    mut pause: impl FnMut(Duration),
+) -> io::Result<(u32, u64)> {
+    let vanished = || io::Error::new(io::ErrorKind::NotFound, "spawned child vanished");
+    let deadline = std::time::Instant::now() + max_wait;
+    let mut first_retry = true;
+    let mut step = Duration::from_millis(1);
+    loop {
+        if let Some(info) = query_bsd()? {
+            // Confirm AFTER reading `proc_bsdinfo` that `expected_pid` is still
+            // our unreaped child (and matches PID/PPID). Because our unreaped
+            // child pins its PID until we reap it, holding it afterwards proves
+            // the metadata read above belongs to this child rather than a
+            // recycled PID.
+            if info.pid == expected_pid && info.ppid == current_pid && is_owned_unreaped()? {
+                return Ok((info.pgid, info.start_time));
+            }
+            return Err(vanished());
+        }
+
+        // `ESRCH` from zombie-aware `proc_pidinfo`: either the child was
+        // already reaped (fail closed immediately) or it is transiently
+        // mid-exit in XNU's `proc_refdrain` window before entering `zombproc`.
+        if !is_owned_unreaped()? {
+            return Err(vanished());
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(vanished());
+        }
+        if first_retry {
+            first_retry = false;
+            pause(Duration::ZERO);
+        } else {
+            pause(step.min(deadline - now));
+            step = (step * 2).min(Duration::from_millis(5));
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn platform_zombie_timings(raw_pid: i32) -> io::Result<(u32, u64)> {
-    let info = proc_bsd_info(raw_pid)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "spawned child vanished"))?;
-    Ok((info.pbi_pgid, bsd_start_time(&info)))
+    let expected_pid = u32::try_from(raw_pid)
+        .ok()
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"))?;
+    let current_pid = std::process::id();
+    macos_zombie_timings_with(
+        expected_pid,
+        current_pid,
+        MACOS_ZOMBIE_TIMINGS_POLL,
+        || Ok(proc_bsd_info_allowing_zombies(raw_pid)?.map(|info| bsd_summary(&info))),
+        || owned_unreaped_child(raw_pid),
+        |dur| {
+            if dur.is_zero() {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(dur);
+            }
+        },
+    )
 }
 
 /// `PF_EXITING`: the task is being torn down (`include/linux/sched.h`).
@@ -1156,28 +1390,34 @@ fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdenti
 
 /// Looks for living members of group `pgid`. The unreaped leader pins the group
 /// id, so it can't be another group's. Whatever can't be read is doubt, not an
-/// error: the caller's deadline settles it.
+/// error: the caller's deadline settles it. So is a look that was stopped.
 #[cfg(target_os = "linux")]
-fn platform_look_at_group(pgid: u32) -> io::Result<GroupLook> {
-    Ok(linux_look_at_group(pgid).unwrap_or(GroupLook::Alive))
+fn platform_look_at_group(pgid: u32, stop: &LookStop) -> io::Result<GroupLook> {
+    Ok(linux_look_at_group(pgid, stop).unwrap_or(GroupLook::Alive))
 }
 
 #[cfg(target_os = "linux")]
-fn linux_look_at_group(pgid: u32) -> io::Result<GroupLook> {
+fn linux_look_at_group(pgid: u32, stop: &LookStop) -> io::Result<GroupLook> {
+    stop.check()?;
     let mountinfo = std::fs::read("/proc/self/mountinfo")?;
+    stop.check()?;
     if hides_processes(&mountinfo) || !proc_shows_our_pids(&std::fs::read("/proc/self/status")?) {
         return Ok(GroupLook::Alive);
     }
+    stop.check()?;
     let Some(last_pid) = last_pid_source(Path::new(NS_LAST_PID).exists(), &mountinfo) else {
         return Ok(GroupLook::Alive);
     };
+    stop.check()?;
     // `look_for_living` compares pids, which wrap around at `pid_max`.
     let pid_max: u64 = std::fs::read_to_string("/proc/sys/kernel/pid_max")?
         .trim()
         .parse()
         .map_err(io::Error::other)?;
+    stop.check()?;
     let before = linux_processes_started()?;
-    let look = look_for_living(&mut LinuxGroup { pgid, last_pid })?;
+    let look = look_for_living(&mut LinuxGroup { pgid, last_pid }, stop)?;
+    stop.check()?;
     let started = linux_processes_started()?.wrapping_sub(before);
     if look == GroupLook::Dead && started >= pid_max / 2 {
         return Ok(GroupLook::Unsure);
@@ -1190,10 +1430,12 @@ fn linux_look_at_group(pgid: u32) -> io::Result<GroupLook> {
 trait GroupView {
     /// The last pid the kernel gave out, to a process or a thread.
     fn last_pid(&mut self) -> io::Result<u32>;
-    /// Whether any process listed now is, or could be, a living member.
-    fn any_living(&mut self) -> io::Result<bool>;
-    /// Whether `pid` is now, or could be, a living member.
-    fn is_living(&mut self, pid: u32) -> io::Result<bool>;
+    /// Whether any process listed now is, or could be, a living member. An
+    /// error if it is stopped before it has looked at all of them.
+    fn any_living(&mut self, stop: &LookStop) -> io::Result<bool>;
+    /// Whether `pid` is now, or could be, a living member. An error if it is
+    /// stopped before it finishes checking.
+    fn is_living(&mut self, pid: u32, stop: &LookStop) -> io::Result<bool>;
 }
 
 /// How many times [`look_for_living`] follows up on new pids.
@@ -1221,15 +1463,21 @@ const FOLLOW_UPS: usize = 1000;
 ///
 /// A process allowed to choose its own pid (`CAP_CHECKPOINT_RESTORE`) is outside
 /// this.
+///
+/// Where processes keep starting this can take long, so `stop` is asked before
+/// each process of a scan or a pass. Then it ends with an error.
 #[cfg(target_os = "linux")]
-fn look_for_living(group: &mut impl GroupView) -> io::Result<GroupLook> {
+fn look_for_living(group: &mut impl GroupView, stop: &LookStop) -> io::Result<GroupLook> {
+    stop.check()?;
     let mut done = group.last_pid()?;
-    if group.any_living()? || group.any_living()? {
+    if group.any_living(stop)? || group.any_living(stop)? {
         return Ok(GroupLook::Alive);
     }
     for _ in 0..FOLLOW_UPS {
+        stop.check()?;
         let last = group.last_pid()?;
         if last == done {
+            stop.check()?;
             return Ok(GroupLook::Dead);
         }
         if last < done {
@@ -1237,7 +1485,8 @@ fn look_for_living(group: &mut impl GroupView) -> io::Result<GroupLook> {
             return Ok(GroupLook::Unsure);
         }
         for pid in done + 1..=last {
-            if group.is_living(pid)? {
+            stop.check()?;
+            if group.is_living(pid, stop)? {
                 return Ok(GroupLook::Alive);
             }
         }
@@ -1295,11 +1544,13 @@ impl GroupView for LinuxGroup {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("malformed {path}")))
     }
 
-    fn any_living(&mut self) -> io::Result<bool> {
+    fn any_living(&mut self, stop: &LookStop) -> io::Result<bool> {
+        stop.check()?;
         for entry in std::fs::read_dir("/proc")? {
+            stop.check()?;
             let name = entry?.file_name();
             if let Some(pid) = name.to_str().and_then(|n| n.parse().ok())
-                && self.is_living(pid)?
+                && self.is_living(pid, stop)?
             {
                 return Ok(true);
             }
@@ -1311,10 +1562,12 @@ impl GroupView for LinuxGroup {
     /// to be gone. The process has one thread after that, so it can't happen
     /// again before a new thread gets a pid: gone twice, with no new pid, is
     /// gone.
-    fn is_living(&mut self, pid: u32) -> io::Result<bool> {
+    fn is_living(&mut self, pid: u32, stop: &LookStop) -> io::Result<bool> {
         for _ in 0..8 {
+            stop.check()?;
             let last = self.last_pid()?;
             for _ in 0..2 {
+                stop.check()?;
                 match std::fs::read(format!("/proc/{pid}/stat")) {
                     Ok(stat) => return may_be_living_member(&stat, self.pgid),
                     Err(err)
@@ -1323,6 +1576,7 @@ impl GroupView for LinuxGroup {
                     Err(err) => return Err(err),
                 }
             }
+            stop.check()?;
             if self.last_pid()? == last {
                 return Ok(false);
             }
@@ -1407,6 +1661,86 @@ fn platform_zombie_timings(raw_pid: i32) -> io::Result<(u32, u64)> {
 // M2 stage 1 (contract `m2-stage1.md` §3.5, S13). Declarations are the
 // contract's; bodies (and private fields) are M2S1-04's.
 // ---------------------------------------------------------------------------
+
+/// How long a terminal's session may take to empty after `SIGKILL`: the same
+/// as a process group.
+pub(crate) const SESSION_DRAIN_TIMEOUT: Duration = GROUP_DRAIN_TIMEOUT;
+
+/// For [`crate::pty`]: the identity of a shell this process has just spawned
+/// and not reaped.
+pub(crate) fn identify_shell(
+    pid: u32,
+    program: &std::path::Path,
+    cwd: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> io::Result<ProcessIdentity> {
+    identify_spawned(pid, program, Some(cwd), path_env)
+}
+
+/// For [`crate::pty`]: how the shell, an unreaped child of this process,
+/// exited, or `None` while it runs. Doesn't reap it. The default value if
+/// something else did.
+#[cfg(target_os = "macos")]
+pub(crate) fn shell_exit(pid: u32) -> io::Result<Option<LeaderExit>> {
+    peek_exit(pid)
+}
+
+/// For [`crate::pty`]: whether a pid means the same process in `/proc` (mounted
+/// at `proc`) as in this process's system calls.
+#[cfg(target_os = "linux")]
+pub(crate) fn proc_has_our_pids(proc: &Path) -> io::Result<bool> {
+    Ok(proc_shows_our_pids(&std::fs::read(
+        proc.join("self/status"),
+    )?))
+}
+
+/// For [`crate::pty`]: the start time of a running process, as in
+/// [`ProcessIdentity`]. `None` if it has exited.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_start_time(raw_pid: i32) -> io::Result<Option<u64>> {
+    Ok(proc_bsd_info(raw_pid)?
+        .filter(|info| info.pbi_status != MACOS_SZOMB)
+        .map(|info| bsd_start_time(&info)))
+}
+
+/// For [`crate::pty`]: whether the process is there but can't begin to start
+/// another any more: a zombie, or one that is being torn down.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_is_past_exit(raw_pid: i32) -> io::Result<bool> {
+    /// `PROC_FLAG_INEXIT` (`sys/proc_info.h`), which libc doesn't define.
+    const PROC_FLAG_INEXIT: u32 = 4;
+    // The short form also answers about other users' processes, and a
+    // non-zero argument makes it look among zombies. `proc_bsd_info` does
+    // neither.
+    const INCLUDE_ZOMBIES: u64 = 1;
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>();
+    // SAFETY: `proc_bsdshortinfo` holds only integers and an array of them,
+    // so zero is a valid value, and `proc_pidinfo` writes at most `size`
+    // bytes to it.
+    let (written, info) = unsafe {
+        let mut info: libc::proc_bsdshortinfo = std::mem::zeroed();
+        let written = libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            INCLUDE_ZOMBIES,
+            (&raw mut info).cast::<libc::c_void>(),
+            size as libc::c_int,
+        );
+        (written, info)
+    };
+    if written <= 0 {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(err)
+        };
+    }
+    if (written as usize) < size {
+        return Err(io::Error::other("short proc_bsdshortinfo response"));
+    }
+    Ok(info.pbsi_status == MACOS_SZOMB || info.pbsi_flags & PROC_FLAG_INEXIT != 0)
+}
 
 /// A `processes` row (S13). Persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1575,17 +1909,17 @@ mod unit_tests {
         }
 
         /// The entries are read in one batch and looked at one by one after it.
-        fn any_living(&mut self) -> io::Result<bool> {
+        fn any_living(&mut self, stop: &LookStop) -> io::Result<bool> {
             self.run();
             for pid in [Some(self.member), self.newborn].into_iter().flatten() {
-                if self.is_living(pid)? {
+                if self.is_living(pid, stop)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
 
-        fn is_living(&mut self, pid: u32) -> io::Result<bool> {
+        fn is_living(&mut self, pid: u32, _: &LookStop) -> io::Result<bool> {
             self.run();
             Ok(self.member == pid || self.newborn == Some(pid))
         }
@@ -1611,15 +1945,15 @@ mod unit_tests {
         for (unborn, newborn) in starts {
             let mut schedule = Vec::new();
             loop {
-                let look = look_for_living(&mut Lineage {
+                let mut lineage = Lineage {
                     member: 17,
                     unborn,
                     newborn,
                     last_pid: 23,
                     schedule: &mut schedule,
                     step: 0,
-                })
-                .unwrap();
+                };
+                let look = look_for_living(&mut lineage, &LookStop::default()).unwrap();
                 looks += 1;
                 assert_ne!(look, GroupLook::Dead, "{unborn:?} {newborn:?} {schedule:?}");
                 // The next schedule, as an odometer whose last wheel is the last
@@ -1657,10 +1991,10 @@ mod unit_tests {
                 }
                 Ok(self.last_pid)
             }
-            fn any_living(&mut self) -> io::Result<bool> {
+            fn any_living(&mut self, _: &LookStop) -> io::Result<bool> {
                 Ok(false)
             }
-            fn is_living(&mut self, _: u32) -> io::Result<bool> {
+            fn is_living(&mut self, _: u32, _: &LookStop) -> io::Result<bool> {
                 Ok(false)
             }
         }
@@ -1673,7 +2007,323 @@ mod unit_tests {
                 last_pid: 50,
                 others,
             };
-            assert_eq!(look_for_living(&mut group).unwrap(), look, "{others}");
+            let seen = look_for_living(&mut group, &LookStop::default()).unwrap();
+            assert_eq!(seen, look, "{others}");
+        }
+    }
+
+    /// A look that would go on for ever ends soon after nobody waits for it any
+    /// more: after a drop, a timeout, and with its runtime. Whatever it was
+    /// doing, it doesn't say that the group is dead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_ends_when_nobody_waits_for_it_any_more() {
+        #[derive(Debug, Clone, Copy)]
+        enum Stage {
+            Scan,
+            FollowUp,
+            IsLiving,
+        }
+        /// Nobody is alive, and there is always one more process to look at: in
+        /// a scan, among the new pids of one pass, or inside `is_living`'s
+        /// retry loop.
+        struct Endless {
+            stage: Stage,
+            last_pid: u32,
+            begun: CancelToken,
+        }
+        impl GroupView for Endless {
+            fn last_pid(&mut self) -> io::Result<u32> {
+                Ok(std::mem::replace(&mut self.last_pid, u32::MAX))
+            }
+            fn any_living(&mut self, stop: &LookStop) -> io::Result<bool> {
+                if !matches!(self.stage, Stage::Scan) {
+                    return Ok(false);
+                }
+                self.begun.cancel();
+                loop {
+                    stop.check()?;
+                    std::thread::sleep(Duration::from_micros(10));
+                }
+            }
+            fn is_living(&mut self, _: u32, stop: &LookStop) -> io::Result<bool> {
+                self.begun.cancel();
+                if matches!(self.stage, Stage::IsLiving) {
+                    loop {
+                        stop.check()?;
+                        std::thread::sleep(Duration::from_micros(10));
+                    }
+                }
+                // So that even 2^32 pids take for ever.
+                std::thread::sleep(Duration::from_micros(10));
+                Ok(false)
+            }
+        }
+        #[derive(Debug, Clone, Copy)]
+        enum End {
+            Drop,
+            Timeout,
+            Runtime,
+        }
+
+        for stage in [Stage::Scan, Stage::FollowUp, Stage::IsLiving] {
+            for end in [End::Drop, End::Timeout, End::Runtime] {
+                let case = format!("{stage:?}, {end:?}");
+                let begun = CancelToken::default();
+                let (sender, looks) = std::sync::mpsc::channel();
+                let begin = begun.clone();
+                let mut wait = Box::pin(wait_until_dead(move |stop| {
+                    let mut group = Endless {
+                        stage,
+                        last_pid: 1,
+                        begun: begin.clone(),
+                    };
+                    let look = look_for_living(&mut group, stop);
+                    let _ = sender.send(look.as_ref().ok().copied());
+                    look
+                }));
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_time()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async {
+                    tokio::select! {
+                        _ = &mut wait => panic!("{case}: the look ended by itself"),
+                        () = begun.cancelled() => {}
+                    }
+                    match end {
+                        End::Drop => drop(wait),
+                        End::Timeout => {
+                            let wait = tokio::time::timeout(Duration::from_millis(1), wait);
+                            assert!(wait.await.is_err(), "{case}");
+                        }
+                        End::Runtime => drop(tokio::spawn(wait)),
+                    }
+                });
+                // Bounded shutdown: must not stall waiting on the cancelled look.
+                runtime.shutdown_timeout(Duration::from_secs(5));
+                let look = looks.recv_timeout(Duration::from_secs(5));
+                assert_eq!(look, Ok(None), "{case}");
+            }
+        }
+    }
+
+    /// The same for a look at the real `/proc`: what was stopped is doubt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_look_at_proc_is_doubt() {
+        let pgid = 1 << 30;
+        let waiting = StopOnDrop::default();
+        let stop = waiting.0.clone();
+        let mut group = LinuxGroup {
+            pgid,
+            last_pid: LastPid::Loadavg,
+        };
+        assert!(stop.check().is_ok());
+        drop(waiting);
+        assert!(group.any_living(&stop).is_err());
+        assert!(group.is_living(1, &stop).is_err());
+        let look = platform_look_at_group(pgid, &stop).expect("look");
+        assert_eq!(look, GroupLook::Alive);
+    }
+
+    /// Stopping at any stage of `look_for_living` returns an error rather than
+    /// `Dead`, and I/O errors from the view propagate rather than saying `Dead`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn look_for_living_stops_at_every_stage_and_propagates_errors() {
+        #[derive(Debug, Clone, Copy)]
+        enum Fault {
+            AlreadyStopped,
+            StopInFirstScan,
+            StopInSecondScan,
+            StopInFollowUpLastPid,
+            ErrorInLastPid,
+            ErrorInScan,
+            ErrorInIsLiving,
+        }
+        struct Scripted {
+            fault: Fault,
+            stop_flag: Arc<AtomicBool>,
+            last_pid_calls: u32,
+            scan_calls: u32,
+            is_living_calls: u32,
+        }
+        impl GroupView for Scripted {
+            fn last_pid(&mut self) -> io::Result<u32> {
+                self.last_pid_calls += 1;
+                match self.fault {
+                    Fault::ErrorInLastPid => {
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "last_pid"))
+                    }
+                    Fault::StopInFollowUpLastPid if self.last_pid_calls == 2 => {
+                        self.stop_flag.store(true, Ordering::Release);
+                        Ok(10)
+                    }
+                    Fault::ErrorInIsLiving => Ok(if self.last_pid_calls == 1 { 10 } else { 11 }),
+                    _ => Ok(10),
+                }
+            }
+            fn any_living(&mut self, stop: &LookStop) -> io::Result<bool> {
+                stop.check()?;
+                self.scan_calls += 1;
+                match self.fault {
+                    Fault::ErrorInScan => {
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "scan"))
+                    }
+                    Fault::StopInFirstScan if self.scan_calls == 1 => {
+                        self.stop_flag.store(true, Ordering::Release);
+                        Ok(false)
+                    }
+                    Fault::StopInSecondScan if self.scan_calls == 2 => {
+                        self.stop_flag.store(true, Ordering::Release);
+                        Ok(false)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            fn is_living(&mut self, _: u32, stop: &LookStop) -> io::Result<bool> {
+                stop.check()?;
+                self.is_living_calls += 1;
+                if matches!(self.fault, Fault::ErrorInIsLiving) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "is_living"));
+                }
+                Ok(false)
+            }
+        }
+
+        for fault in [
+            Fault::AlreadyStopped,
+            Fault::StopInFirstScan,
+            Fault::StopInSecondScan,
+            Fault::StopInFollowUpLastPid,
+            Fault::ErrorInLastPid,
+            Fault::ErrorInScan,
+            Fault::ErrorInIsLiving,
+        ] {
+            let stop = LookStop::default();
+            if matches!(fault, Fault::AlreadyStopped) {
+                stop.0.store(true, Ordering::Release);
+            }
+            let mut group = Scripted {
+                fault,
+                stop_flag: Arc::clone(&stop.0),
+                last_pid_calls: 0,
+                scan_calls: 0,
+                is_living_calls: 0,
+            };
+            let err = look_for_living(&mut group, &stop)
+                .expect_err(&format!("{fault:?}: must not succeed"));
+            match fault {
+                Fault::AlreadyStopped => {
+                    assert_eq!(
+                        (
+                            group.last_pid_calls,
+                            group.scan_calls,
+                            group.is_living_calls
+                        ),
+                        (0, 0, 0)
+                    );
+                }
+                Fault::ErrorInLastPid | Fault::ErrorInScan | Fault::ErrorInIsLiving => {
+                    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{fault:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Cross-platform: `wait_until_dead` retries `Alive`, succeeds on `Dead`,
+    /// propagates errors and blocking panics, and a stopped platform look is
+    /// always doubt (`Alive`).
+    #[tokio::test]
+    async fn wait_until_dead_propagates_errors_and_retries_until_dead() {
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let calls_clone = Arc::clone(&calls);
+        wait_until_dead(move |stop| {
+            stop.check()?;
+            let n = calls_clone.fetch_add(1, Ordering::Relaxed);
+            Ok(if n < 2 {
+                GroupLook::Alive
+            } else {
+                GroupLook::Dead
+            })
+        })
+        .await
+        .expect("eventually dead");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        let err = wait_until_dead(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "boom")))
+            .await
+            .expect_err("error propagates");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let err = wait_until_dead(|_| -> io::Result<GroupLook> { panic!("simulated look panic") })
+            .await
+            .expect_err("panic becomes io::Error");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        let waiting = StopOnDrop::default();
+        let stop = waiting.0.clone();
+        drop(waiting);
+        assert!(stop.check().is_err());
+        assert_eq!(
+            platform_look_at_group(1 << 30, &stop).expect("stopped look"),
+            GroupLook::Alive
+        );
+    }
+
+    /// Cross-platform: dropping, timing out, or shutting down the runtime stops
+    /// an in-flight blocking look in `wait_until_dead` promptly.
+    #[test]
+    fn wait_until_dead_stops_look_on_drop_timeout_and_runtime_shutdown() {
+        #[derive(Debug, Clone, Copy)]
+        enum End {
+            Drop,
+            Timeout,
+            Runtime,
+        }
+        for end in [End::Drop, End::Timeout, End::Runtime] {
+            let begun = CancelToken::default();
+            let (sender, done) = std::sync::mpsc::channel();
+            let begin = begun.clone();
+            let mut wait = Box::pin(wait_until_dead(move |stop| {
+                begin.cancel();
+                let res = loop {
+                    if let Err(err) = stop.check() {
+                        break Err(err);
+                    }
+                    std::thread::sleep(Duration::from_micros(50));
+                };
+                let _ = sender.send(res.is_err());
+                res
+            }));
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_time()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = &mut wait => panic!("{end:?}: ended by itself"),
+                    () = begun.cancelled() => {}
+                }
+                match end {
+                    End::Drop => drop(wait),
+                    End::Timeout => {
+                        let res = tokio::time::timeout(Duration::from_millis(1), wait).await;
+                        assert!(res.is_err(), "{end:?}");
+                    }
+                    End::Runtime => drop(tokio::spawn(wait)),
+                }
+            });
+            runtime.shutdown_timeout(Duration::from_secs(5));
+            assert_eq!(
+                done.recv_timeout(Duration::from_secs(5)),
+                Ok(true),
+                "{end:?}"
+            );
         }
     }
 
@@ -1687,14 +2337,14 @@ mod unit_tests {
                 self.0 -= 1;
                 Ok(self.0)
             }
-            fn any_living(&mut self) -> io::Result<bool> {
+            fn any_living(&mut self, _: &LookStop) -> io::Result<bool> {
                 Ok(false)
             }
-            fn is_living(&mut self, _: u32) -> io::Result<bool> {
+            fn is_living(&mut self, _: u32, _: &LookStop) -> io::Result<bool> {
                 Ok(false)
             }
         }
-        let look = look_for_living(&mut Wraps(500)).unwrap();
+        let look = look_for_living(&mut Wraps(500), &LookStop::default()).unwrap();
         assert_eq!(look, GroupLook::Unsure);
     }
 
@@ -2178,5 +2828,425 @@ mod unit_tests {
         assert!(is_pre_exec_vfork_exe(self_exe, self_exe, sleep_exe));
         assert!(!is_pre_exec_vfork_exe(sleep_exe, self_exe, sleep_exe));
         assert!(!is_pre_exec_vfork_exe(self_exe, self_exe, self_exe));
+    }
+
+    #[test]
+    fn macos_exe_error_decision_table() {
+        let first = MacosBsdSummary {
+            pid: 4242,
+            ppid: 1000,
+            pgid: 4242,
+            status: 2, // SRUN
+            flags: 0,
+            start_time: 1_700_000_000_123_456,
+        };
+        let same = |status, flags| MacosBsdSummary {
+            status,
+            flags,
+            ..first
+        };
+        let reused = |status, flags| MacosBsdSummary {
+            status,
+            flags,
+            start_time: first.start_time + 1,
+            ..first
+        };
+        let moved_pgid = |status, flags| MacosBsdSummary {
+            status,
+            flags,
+            pgid: 9999,
+            ..first
+        };
+
+        for (name, kind, after, expected) in [
+            ("gone + NotFound", io::ErrorKind::NotFound, None, true),
+            (
+                "gone + PermissionDenied",
+                io::ErrorKind::PermissionDenied,
+                None,
+                true,
+            ),
+            (
+                "same zombie + NotFound",
+                io::ErrorKind::NotFound,
+                Some(same(MACOS_SZOMB, 0)),
+                true,
+            ),
+            (
+                "same zombie + PermissionDenied",
+                io::ErrorKind::PermissionDenied,
+                Some(same(MACOS_SZOMB, 0)),
+                true,
+            ),
+            (
+                "same exiting + NotFound",
+                io::ErrorKind::NotFound,
+                Some(same(2, MACOS_PROC_FLAG_INEXIT)),
+                true,
+            ),
+            (
+                "same exiting + PermissionDenied stays error",
+                io::ErrorKind::PermissionDenied,
+                Some(same(2, MACOS_PROC_FLAG_INEXIT)),
+                false,
+            ),
+            (
+                "same live + NotFound stays error",
+                io::ErrorKind::NotFound,
+                Some(same(2, 0)),
+                false,
+            ),
+            (
+                "reused zombie fails closed",
+                io::ErrorKind::NotFound,
+                Some(reused(MACOS_SZOMB, 0)),
+                false,
+            ),
+            (
+                "reused exiting fails closed",
+                io::ErrorKind::NotFound,
+                Some(reused(2, MACOS_PROC_FLAG_INEXIT)),
+                false,
+            ),
+            (
+                "changed pgid zombie fails closed",
+                io::ErrorKind::NotFound,
+                Some(moved_pgid(MACOS_SZOMB, 0)),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                macos_exe_error_is_exiting(kind, &first, after.as_ref()),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_zombie_timings_fallback_handles_zombies_races_and_errors() {
+        let zombie = MacosBsdSummary {
+            pid: 4242,
+            ppid: 1000,
+            pgid: 4242,
+            status: MACOS_SZOMB,
+            flags: MACOS_PROC_FLAG_INEXIT,
+            start_time: 1_700_000_000_654_321,
+        };
+
+        // 1. Immediate zombie hit for an owned, unreaped child: no retries.
+        let mut pauses = Vec::new();
+        let mut owned_checks = 0;
+        let got = macos_zombie_timings_with(
+            4242,
+            1000,
+            MACOS_ZOMBIE_TIMINGS_POLL,
+            || Ok(Some(zombie)),
+            || {
+                owned_checks += 1;
+                Ok(true)
+            },
+            |dur| pauses.push(dur),
+        )
+        .expect("immediate zombie hit");
+        assert_eq!(got, (4242, zombie.start_time));
+        assert_eq!(owned_checks, 1);
+        assert!(pauses.is_empty());
+
+        // 2. Live/exiting owned child (e.g. `identify` saw `PROC_FLAG_INEXIT`).
+        let exiting = MacosBsdSummary {
+            status: 2,
+            ..zombie
+        };
+        let got = macos_zombie_timings_with(
+            4242,
+            1000,
+            MACOS_ZOMBIE_TIMINGS_POLL,
+            || Ok(Some(exiting)),
+            || Ok(true),
+            |_| panic!("must not pause"),
+        )
+        .expect("exiting owned child");
+        assert_eq!(got, (4242, zombie.start_time));
+
+        // 3. Transient `ESRCH` during mid-exit (`proc_refdrain`), then zombie.
+        let mut attempts = 0;
+        let mut pauses = Vec::new();
+        let got = macos_zombie_timings_with(
+            4242,
+            1000,
+            MACOS_ZOMBIE_TIMINGS_POLL,
+            || {
+                attempts += 1;
+                Ok(if attempts < 3 { None } else { Some(zombie) })
+            },
+            || Ok(true),
+            |dur| pauses.push(dur),
+        )
+        .expect("transient ESRCH then zombie");
+        assert_eq!(got, (4242, zombie.start_time));
+        assert_eq!(attempts, 3);
+        assert_eq!(pauses.len(), 2);
+        assert_eq!(pauses[0], Duration::ZERO);
+        assert!(pauses[1] > Duration::ZERO);
+
+        // 4. Already reaped (`ESRCH` + `ECHILD`): fails closed immediately.
+        let err = macos_zombie_timings_with(
+            4242,
+            1000,
+            MACOS_ZOMBIE_TIMINGS_POLL,
+            || Ok(None),
+            || Ok(false),
+            |_| panic!("already-reaped child must fail closed without retrying"),
+        )
+        .expect_err("reaped child must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // 5. Reaped before ownership confirmation (even if `proc_bsdinfo` hit).
+        let err = macos_zombie_timings_with(
+            4242,
+            1000,
+            MACOS_ZOMBIE_TIMINGS_POLL,
+            || Ok(Some(zombie)),
+            || Ok(false),
+            |_| panic!("must fail closed immediately"),
+        )
+        .expect_err("lost ownership must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // 6. PID reused by another parent or PID mismatch: fails closed.
+        for bad in [
+            MacosBsdSummary {
+                ppid: 999,
+                ..zombie
+            },
+            MacosBsdSummary {
+                pid: 4243,
+                ..zombie
+            },
+        ] {
+            let err = macos_zombie_timings_with(
+                4242,
+                1000,
+                MACOS_ZOMBIE_TIMINGS_POLL,
+                || Ok(Some(bad)),
+                || panic!("mismatched pid/ppid must fail before waitid"),
+                |_| panic!("must not pause"),
+            )
+            .expect_err("mismatched identity must fail");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        }
+
+        // 7. Real OS errors from `proc_pidinfo` and `waitid` propagate directly.
+        let err = macos_zombie_timings_with(
+            4242,
+            1000,
+            MACOS_ZOMBIE_TIMINGS_POLL,
+            || Err(io::Error::new(io::ErrorKind::PermissionDenied, "eperm")),
+            || panic!("must not call waitid after proc_pidinfo error"),
+            |_| panic!("must not pause"),
+        )
+        .expect_err("proc_pidinfo error propagates");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        for bsd_result in [Some(zombie), None] {
+            let err = macos_zombie_timings_with(
+                4242,
+                1000,
+                MACOS_ZOMBIE_TIMINGS_POLL,
+                || Ok(bsd_result),
+                || Err(io::Error::new(io::ErrorKind::InvalidInput, "einval")),
+                |_| panic!("must not pause"),
+            )
+            .expect_err("waitid error propagates");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // 8. Persistent transient `None` past deadline fails closed with NotFound.
+        let mut timed_out_pauses = 0;
+        let err = macos_zombie_timings_with(
+            4242,
+            1000,
+            Duration::from_millis(3),
+            || Ok(None),
+            || Ok(true),
+            |dur| {
+                timed_out_pauses += 1;
+                if dur.is_zero() {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(dur);
+                }
+            },
+        )
+        .expect_err("persistent ESRCH must time out fail-closed");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(timed_out_pauses >= 1);
+    }
+
+    /// Regression for PR #30 macOS run 49625606570: when an owned child has
+    /// certainly exited and is not yet reaped (`waitid(WNOWAIT)`), ordinary
+    /// `identify` stays live-only (`None`) while `platform_zombie_timings` and
+    /// `identify_spawned` recover the zombie's kernel `pgid` and `start_time`
+    /// without reaping it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_zombie_fallback_identifies_unreaped_exited_child() {
+        use std::os::unix::process::CommandExt;
+        use std::path::Path;
+        use std::process::Stdio;
+
+        struct ReapGuard(Option<std::process::Child>);
+        impl Drop for ReapGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("read _; exit 7")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn owned child");
+        let mut guard = ReapGuard(Some(child));
+        let pid = guard.0.as_ref().expect("child").id();
+        let raw_pid = i32::try_from(pid).expect("pid fits i32");
+
+        // Capture live identity while blocked on stdin to verify exact PID,
+        // PGID, and start-time provenance once the child becomes a zombie.
+        let live = identify(pid)
+            .expect("identify live child")
+            .expect("child must be alive while stdin is open");
+        assert_eq!(live.pid, pid);
+        assert_eq!(live.pgid, pid);
+        assert!(live.start_time > 0, "live start_time must be non-zero");
+
+        // Close stdin so the child exits with status 7, then wait with
+        // `WEXITED | WNOWAIT` so it is guaranteed exited and still unreaped.
+        drop(guard.0.as_mut().expect("child").stdin.take());
+        let (si_pid, si_code, si_status) = loop {
+            // SAFETY: `siginfo_t` is a C POD struct/union valid when
+            // all-bits-zero, `&mut info` is valid for the duration of `waitid`,
+            // and `WNOWAIT` leaves the exited child unreaped.
+            let (rc, si_pid, si_code, si_status) = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let rc = libc::waitid(
+                    libc::P_PID,
+                    raw_pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                );
+                (rc, info.si_pid, info.si_code, info.si_status)
+            };
+            if rc == 0 {
+                break (si_pid, si_code, si_status);
+            }
+            let err = io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::EINTR),
+                "waitid(WNOWAIT) failed: {err}"
+            );
+        };
+        assert_eq!(si_pid, raw_pid, "waitid must report the exited child");
+        assert_eq!(si_code, libc::CLD_EXITED);
+        assert_eq!(si_status & 0xff, 7);
+
+        // Ordinary `identify` and live-only helpers must stay live-only.
+        assert_eq!(identify(pid).expect("identify zombie"), None);
+        assert!(
+            proc_bsd_info(raw_pid)
+                .expect("live proc_bsd_info")
+                .is_none()
+        );
+        assert_eq!(
+            macos_start_time(raw_pid).expect("macos_start_time zombie"),
+            None
+        );
+
+        // Zombie-aware fallback must recover the exact kernel pgid and
+        // start_time for our still-owned, unreaped child.
+        let (pgid, start_time) =
+            platform_zombie_timings(raw_pid).expect("platform_zombie_timings for unreaped zombie");
+        assert_eq!(pgid, live.pgid);
+        assert_eq!(start_time, live.start_time);
+
+        let sh = Path::new("/bin/sh");
+        let expected_exe = resolve_spawn_executable(sh, None, None);
+        let fallback_id = identify_spawned(pid, sh, None, None)
+            .expect("identify_spawned must succeed for unreaped zombie");
+        assert_eq!(fallback_id.pid, live.pid);
+        assert_eq!(fallback_id.pgid, live.pgid);
+        assert_eq!(fallback_id.start_time, live.start_time);
+        assert_eq!(fallback_id.executable, expected_exe);
+
+        // Sole reaping preserved: the child is still awaiting reaping and
+        // `Child::try_wait` reaps it with its real exit status.
+        assert_eq!(
+            peek_exit(pid).expect("peek_exit still unreaped"),
+            Some(LeaderExit {
+                exit_code: Some(7),
+                signal: None,
+            })
+        );
+        let status = guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait after fallback")
+            .expect("child must still be awaiting reap");
+        guard.0 = None;
+        assert_eq!(status.code(), Some(7));
+
+        // After reaping, both ordinary `identify` and zombie fallback fail
+        // closed.
+        assert_eq!(identify(pid).expect("identify after reap"), None);
+        let err = platform_zombie_timings(raw_pid).expect_err("reaped child must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let err = identify_spawned(pid, sh, None, None)
+            .expect_err("identify_spawned after reap must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Non-child processes must also fail closed even though `proc_pidinfo`
+        // can inspect our own PID.
+        let self_pid = i32::try_from(std::process::id()).expect("self pid fits i32");
+        let err = platform_zombie_timings(self_pid)
+            .expect_err("non-child pid must fail closed in zombie fallback");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// Regression for PR #30 macOS run 49625606570: fast-exiting commands
+    /// spawned via `spawn_recorded` must not fail with
+    /// `NotFound("spawned child vanished")` and must still clean up through
+    /// `terminate`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_spawn_recorded_handles_fast_exiting_children() {
+        for _ in 0..8 {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg("exit 0")
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut child = spawn_recorded(cmd).expect("spawn_recorded fast child");
+            assert_eq!(child.identity.pgid, child.identity.pid);
+            assert!(child.identity.start_time > 0);
+            let term = terminate(&mut child, Duration::from_secs(5))
+                .await
+                .expect("terminate fast child");
+            assert_eq!(term.exit_code, Some(0));
+            assert!(!term.killed);
+        }
     }
 }
