@@ -11,12 +11,14 @@ mod tests;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use atrium_core::{RootRecord, WorkspaceRecord, WorkspaceStore};
 use atrium_git::Git;
 use atrium_host::supervise::CancelToken;
+use atrium_protocol::git::GitOpId;
 use atrium_protocol::limits::*;
 use atrium_protocol::policy::Preset;
 use atrium_protocol::wire::{DaemonCommand, ErrorCode, ServerMessage};
@@ -38,11 +40,12 @@ pub(crate) struct State {
     pub(crate) slots_root: PathBuf,
     jobs: Arc<Semaphore>,
     stop: CancelToken,
+    /// Set when `stop_all` is over: no process starts any more.
+    closed: AtomicBool,
     // Private stage state stays in the owning module. No callbacks from
     // those modules may keep a strong reference back to Inner.
     #[allow(dead_code)]
     pub(crate) worktrees: crate::worktrees::State,
-    #[allow(dead_code)]
     pub(crate) git_ops: crate::git_ops::State,
     #[allow(dead_code)]
     pub(crate) checks: crate::checks::State,
@@ -73,6 +76,7 @@ impl State {
             hooks,
             jobs: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             stop: Default::default(),
+            closed: Default::default(),
             worktrees: Default::default(),
             git_ops: Default::default(),
             checks: Default::default(),
@@ -89,6 +93,14 @@ impl State {
             inner,
             _guard: guard,
         })
+    }
+
+    /// Cancelled when the daemon stops. The cancel of a command's reads.
+    pub(crate) fn stopping(&self) -> &CancelToken {
+        &self.stop
+    }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     fn root_lock(&self, id: &RootId) -> Arc<Mutex<()>> {
@@ -126,13 +138,11 @@ impl WriteScope {
 /// B moves this guard into the operation task. Cancel the GitCtx token and
 /// await the git future to completion before dropping the guard (CR-38).
 #[must_use]
-#[allow(dead_code)]
 pub(crate) struct RootWrite {
     _lock: OwnedMutexGuard<()>,
     git: Git,
 }
 
-#[allow(dead_code)] // B
 impl RootWrite {
     pub(crate) async fn acquire(
         inner: &Arc<Inner>,
@@ -153,10 +163,13 @@ impl RootWrite {
             _lock: lock,
             git: git(
                 inner,
-                Some(WriteScope {
-                    root: id.clone(),
-                    tree: tree.cloned(),
-                }),
+                Recorder::new(
+                    inner,
+                    Some(WriteScope {
+                        root: id.clone(),
+                        tree: tree.cloned(),
+                    }),
+                ),
             ),
         })
     }
@@ -165,7 +178,7 @@ impl RootWrite {
     }
 }
 
-fn git(inner: &Arc<Inner>, write: Option<WriteScope>) -> Git {
+fn git(inner: &Arc<Inner>, recorder: Arc<Recorder>) -> Git {
     let mut env = vec![("HOME".into(), inner.options.home.as_os_str().to_owned())];
     // Embedded daemons with a private home must not consult the host's
     // system/global git configuration (including XDG overrides).
@@ -173,16 +186,17 @@ fn git(inner: &Arc<Inner>, write: Option<WriteScope>) -> Git {
         env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
         env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
     }
-    Git::new(
-        None,
-        env,
-        inner.ws.hooks.clone(),
-        Recorder::new(inner, write),
-    )
+    Git::new(None, env, inner.ws.hooks.clone(), recorder)
 }
 
 pub(crate) fn git_read(inner: &Arc<Inner>) -> Git {
-    git(inner, None)
+    git(inner, Recorder::new(inner, None))
+}
+
+/// For an operation without a root lock. The caller was admitted by
+/// `git_ops::track` and still holds what it returned.
+pub(crate) fn git_op(inner: &Arc<Inner>, op: &GitOpId) -> Git {
+    git(inner, Recorder::for_op(inner, op))
 }
 
 pub(crate) struct Edit<'a> {
@@ -263,7 +277,7 @@ pub(crate) fn unknown() -> Failure {
 pub(crate) fn deadline() -> Failure {
     failure(ErrorCode::DeadlineExceeded, "Command deadline exceeded")
 }
-fn internal(e: impl std::fmt::Display) -> Failure {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Failure {
     failure(ErrorCode::Internal, e.to_string())
 }
 
@@ -424,8 +438,13 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
     crate::checks::ready(inner).await
 }
 
+/// What a cancelled write gets: git's 5 s to end, the 8 s of a cleanup such
+/// as `merge --abort`, and the time to store the outcome.
+const STOP_PATIENCE: Duration = Duration::from_secs(5 + COMMAND_DEADLINE.as_secs() + 3);
+
 pub(crate) async fn stop_all(inner: &Arc<Inner>) {
     inner.ws.stop.cancel();
+    let state = inner.clone();
     // An overdue worker keeps ownership of its git future and lock.
     // Never use a timeout that drops a cleanup future.
     let inner = inner.clone();
@@ -440,7 +459,8 @@ pub(crate) async fn stop_all(inner: &Arc<Inner>) {
             crate::checks::stop_all(&inner)
         );
     });
-    if !matches!(timeout(COMMAND_DEADLINE, drain).await, Ok(Ok(()))) {
+    if !matches!(timeout(STOP_PATIENCE, drain).await, Ok(Ok(()))) {
         eprintln!("atriumd: incomplete workspace shutdown, recover durable intents on restart");
     }
+    state.ws.closed.store(true, Ordering::SeqCst);
 }

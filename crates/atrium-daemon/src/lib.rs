@@ -513,6 +513,9 @@ pub struct Options {
     /// once; past it, one is closed at once, unanswered. A test seam;
     /// production uses [`Options::new`]'s [`MAX_REFUSALS`].
     pub max_refusals: usize,
+    /// How long a push or merge preview can be used. A test seam;
+    /// production uses [`Options::new`]'s `PREVIEW_TTL`.
+    pub preview_ttl: std::time::Duration,
     /// The daemon's own executable, which the protected paths are found
     /// from (it and its app). A test seam; production uses
     /// [`Options::new`]'s `None`, meaning `std::env::current_exe()`.
@@ -559,6 +562,7 @@ impl Options {
             snapshot_check_every: std::time::Duration::from_secs(10 * 60),
             store_wrapper: None,
             max_refusals: MAX_REFUSALS,
+            preview_ttl: atrium_protocol::limits::PREVIEW_TTL,
             daemon_executable: None,
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
             xdg_data_home: std::env::var_os("XDG_DATA_HOME"),
@@ -587,7 +591,7 @@ pub enum StartError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Running,
-    /// Asked to stop: it does once no turn is running.
+    /// Asked to stop: it does once no turn and no git operation is running.
     Draining,
     Stopping,
 }
@@ -645,7 +649,7 @@ pub(crate) struct Inner {
     pub(crate) conn_ids: AtomicU64,
     pub(crate) rule_ids: AtomicU64,
     pub(crate) phase: watch::Sender<Phase>,
-    /// A turn or a session ended.
+    /// A turn, a session or a git operation ended.
     pub(crate) quieter: Notify,
     /// Home, with symlinks resolved.
     pub(crate) home: PathBuf,
@@ -672,12 +676,16 @@ impl Inner {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sessions with a turn open.
+    /// The work that a draining daemon finishes before it stops: sessions
+    /// with a turn open, and git operations (creations and removals of
+    /// worktrees too). New work of either kind is refused meanwhile.
     pub(crate) fn running_turns(&self) -> u32 {
-        self.sessions()
+        let turns = self
+            .sessions()
             .values()
             .filter(|live| live.turn_running())
-            .count() as u32
+            .count();
+        (turns + git_ops::running(self)) as u32
     }
 
     pub(crate) fn phase(&self) -> Phase {

@@ -1,60 +1,1018 @@
-//! M2 stage 1 test stubs (contract `docs/contracts/m2-stage1.md`): Daemon: git operations (S3-S6, S14).
+//! M2 stage 1 tests (contract `docs/contracts/m2-stage1.md`): Daemon: git operations (S3-S6, S14).
 //!
-//! The orchestrator wrote these stubs; their bodies are M2S1-07a's, which
+//! The orchestrator wrote the stubs; their bodies are M2S1-07a's, which
 //! un-ignores each one as it implements it (contract §8).
 
+mod common;
+mod m2s1_git_support;
+mod m2s1_support;
+
+use atrium_protocol::git::*;
+use atrium_protocol::limits::*;
+use atrium_protocol::wire::{DaemonCommand as Cmd, ErrorCode as Code};
+use atrium_protocol::workspace::*;
+use common::{Rig, soon};
+use m2s1_git_support::*;
+use m2s1_support::*;
+use std::fs;
+use std::sync::atomic::Ordering;
+
+fn refusal(outcome: &GitOpOutcome) -> GitRefusal {
+    match outcome {
+        GitOpOutcome::Refused { code, .. } => *code,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+fn ran(calls: &[String], what: &str) -> bool {
+    let word = format!(" {what} ");
+    calls.iter().any(|c| format!("{c} ").contains(&word))
+}
+
 /// S3: argv asserted absent.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s3_reused_expired_or_changed_preview_is_refused() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s3_reused_expired_or_changed_preview_is_refused() {
+    let name = "s3_reused_expired_or_changed_preview_is_refused";
+    let Some(tools) = isolated(name, "", "exit 9").await else {
+        return;
+    };
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let bare = remote(&rig, &root).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let main = main_of(&w);
+
+    let preview = push_preview(&mut c, &main).await;
+    let push = |p: &PushPreview| Cmd::Push {
+        preview_id: p.preview_id.clone(),
+    };
+    tools.calls();
+    let outcome = run(&mut c, &mut w, push(&preview)).await;
+    let commit = head(&root).await;
+    assert_eq!(
+        outcome,
+        GitOpOutcome::Pushed {
+            commit: commit.clone(),
+            upstream_set: true
+        }
+    );
+    assert!(ran(&tools.calls(), "push"), "positive control");
+    assert_eq!(git(&bare, &["rev-parse", "dev"]).await, commit);
+
+    // Used.
+    tools.calls();
+    let outcome = run(&mut c, &mut w, push(&preview)).await;
+    assert_eq!(refusal(&outcome), GitRefusal::PreviewExpired);
+    assert!(tools.calls().is_empty(), "not even a read");
+
+    // Changed: another commit, then another place to push to.
+    let preview = push_preview(&mut c, &main).await;
+    git(&root, &["commit", "--allow-empty", "-m", "more"]).await;
+    tools.calls();
+    let outcome = run(&mut c, &mut w, push(&preview)).await;
+    assert_eq!(refusal(&outcome), GitRefusal::PreviewChanged);
+    assert!(!ran(&tools.calls(), "push"));
+    let preview = push_preview(&mut c, &main).await;
+    let elsewhere = format!("file://{}/elsewhere", rig.home.display());
+    git(&root, &["remote", "set-url", "--push", "origin", &elsewhere]).await;
+    tools.calls();
+    let outcome = run(&mut c, &mut w, push(&preview)).await;
+    assert_eq!(refusal(&outcome), GitRefusal::PreviewChanged);
+    assert!(!ran(&tools.calls(), "push"));
+    assert_eq!(git(&bare, &["rev-parse", "dev"]).await, commit);
+
+    // A preview is for one kind of operation, and for one daemon.
+    let other = Cmd::Merge {
+        preview_id: preview.preview_id.clone(),
+    };
+    assert_eq!(c.refused(other).await, Code::UnknownTarget);
+    rig.stop(true).await;
+    rig.boot(|options| options.preview_ttl = std::time::Duration::ZERO)
+        .await;
+    let mut c = rig.dev().await;
+    assert_eq!(c.refused(push(&preview)).await, Code::UnknownTarget);
+
+    // Expired.
+    let mut w = Watch::new(&rig).await;
+    git(&root, &["config", "--unset", "remote.origin.pushurl"]).await;
+    let preview = push_preview(&mut c, &main).await;
+    tools.calls();
+    let outcome = run(&mut c, &mut w, push(&preview)).await;
+    assert_eq!(refusal(&outcome), GitRefusal::PreviewExpired);
+    assert!(!ran(&tools.calls(), "push"));
+    assert_eq!(git(&bare, &["rev-parse", "dev"]).await, commit);
+    rig.stop(true).await;
 }
 
 /// S3: `PreviewChanged`.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s3_commit_between_prepare_merge_and_merge() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s3_commit_between_prepare_merge_and_merge() {
+    let mut rig = private_rig().await;
+    let (root, feature) = with_feature(&rig).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let (main, tree) = (main_of(&w), tree_at(&w, &feature));
+    let merge = |p: &MergePreview| Cmd::Merge {
+        preview_id: p.preview_id.clone(),
+    };
+    for (changed, name) in [(&feature, "one"), (&root, "two")] {
+        let preview = merge_preview(&mut c, &tree, "dev").await;
+        assert_eq!((preview.blockers.len(), &preview.main_worktree_id), (0, &main));
+        commit_file(changed, name, "text").await;
+        let before = head(&root).await;
+        let op = start(&mut c, merge(&preview)).await;
+        assert_eq!(op.worktree_id, main);
+        let outcome = w.outcome(&op.op_id).await;
+        assert_eq!(refusal(&outcome), GitRefusal::PreviewChanged);
+        assert_eq!(head(&root).await, before);
+    }
+    // A blocker that came up since is a change too.
+    let preview = merge_preview(&mut c, &tree, "dev").await;
+    fs::write(root.join("two"), "edited").unwrap();
+    let outcome = run(&mut c, &mut w, merge(&preview)).await;
+    assert_eq!(refusal(&outcome), GitRefusal::PreviewChanged);
+    // One that was shown refuses the merge itself.
+    let preview = merge_preview(&mut c, &tree, "dev").await;
+    assert_eq!(preview.blockers.len(), 1, "{preview:?}");
+    let outcome = run(&mut c, &mut w, merge(&preview)).await;
+    assert_eq!(refusal(&outcome), GitRefusal::Precondition);
+    git(&root, &["checkout", "two"]).await;
+
+    let preview = merge_preview(&mut c, &tree, "dev").await;
+    let outcome = run(&mut c, &mut w, merge(&preview)).await;
+    let commit = head(&root).await;
+    assert_eq!(
+        outcome,
+        GitOpOutcome::Merged {
+            commit: commit.clone()
+        }
+    );
+    assert_eq!(w.trees[&main].head, Some(commit));
+    assert!(root.join("feature.txt").exists());
+    rig.stop(true).await;
 }
 
 /// S3: the second is refused.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s3_two_commits_with_the_same_expected_head() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s3_two_commits_with_the_same_expected_head() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let (mut a, mut b) = (rig.dev().await, rig.dev().await);
+    add(&mut a, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let main = main_of(&w);
+    let before = head(&root).await;
+    fs::write(root.join("a"), "a").unwrap();
+    fs::write(root.join("b"), "b").unwrap();
+    let (first, second) = tokio::join!(
+        start(&mut a, commit_cmd(&main, &["a"], Some(&before))),
+        start(&mut b, commit_cmd(&main, &["b"], Some(&before)))
+    );
+    let outcomes = [
+        w.outcome(&first.op_id).await,
+        w.outcome(&second.op_id).await,
+    ];
+    let commit = head(&root).await;
+    let done = GitOpOutcome::Committed {
+        commit: commit.clone(),
+    };
+    let won = outcomes.iter().position(|o| *o == done).expect("one won");
+    assert_eq!(refusal(&outcomes[1 - won]), GitRefusal::Precondition);
+    assert_eq!(git(&root, &["rev-parse", "HEAD^"]).await, before);
+    assert_eq!(w.trees[&main].head, Some(commit));
+    let left = git(&root, &["status", "--porcelain"]).await;
+    assert_eq!(left, ["?? b", "?? a"][won]);
+    rig.stop(true).await;
 }
 
 /// S3.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s3_unborn_head() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s3_unborn_head() {
+    let mut rig = private_rig().await;
+    let other = repo(&rig, "other").await;
+    let root = rig.home.canonicalize().unwrap().join("new");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-b", "dev"]).await;
+    git(&root, &["config", "user.email", "test@example.invalid"]).await;
+    git(&root, &["config", "user.name", "Test"]).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let main = main_of(&w);
+    assert_eq!(w.trees[&main].head, None);
+    fs::write(root.join("a"), "a").unwrap();
+    let wrong = head(&other).await;
+    let outcome = run(&mut c, &mut w, commit_cmd(&main, &["a"], Some(&wrong))).await;
+    assert_eq!(refusal(&outcome), GitRefusal::Precondition);
+    let outcome = run(&mut c, &mut w, commit_cmd(&main, &["a"], None)).await;
+    let commit = head(&root).await;
+    assert_eq!(outcome, GitOpOutcome::Committed { commit });
+    fs::write(root.join("a"), "b").unwrap();
+    let outcome = run(&mut c, &mut w, commit_cmd(&main, &["a"], None)).await;
+    assert_eq!(refusal(&outcome), GitRefusal::Precondition);
+    rig.stop(true).await;
 }
 
 /// S6.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s6_merge_residue_block_when_not_cleaned() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s6_merge_residue_block_when_not_cleaned() {
+    // `merge --abort` fails while the test asks for it.
+    let also = "case \" $* \" in *' --abort '*) \
+                if test -e \"$HOME/no-abort\"; then echo no >&2; exit 1; fi;; esac";
+    let name = "s6_merge_residue_block_when_not_cleaned";
+    let Some(tools) = isolated(name, also, "exit 9").await else {
+        return;
+    };
+    let mut rig = private_rig().await;
+    let (root, feature) = with_feature(&rig).await;
+    commit_file(&root, "feature.txt", "other\n").await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let (main, tree) = (main_of(&w), tree_at(&w, &feature));
+    let merge = |p: MergePreview| Cmd::Merge {
+        preview_id: p.preview_id,
+    };
+    let before = head(&root).await;
+    let preview = merge_preview(&mut c, &tree, "dev").await;
+    let outcome = run(&mut c, &mut w, merge(preview)).await;
+    let conflict = |cleaned| GitOpOutcome::Conflict {
+        paths: vec!["feature.txt".into()],
+        omitted: 0,
+        cleaned,
+    };
+    assert_eq!(outcome, conflict(true));
+    assert!(!root.join(".git/MERGE_HEAD").exists());
+    assert!(w.blocks.is_empty());
+
+    // The daemon's HOME is the rig's; git runs in the child with it.
+    fs::write(rig.home.join("no-abort"), "").unwrap();
+    let preview = merge_preview(&mut c, &tree, "dev").await;
+    let op = start(&mut c, merge(preview)).await;
+    let outcome = w.outcome(&op.op_id).await;
+    assert!(ran(&tools.calls(), "--abort"), "positive control");
+    assert_eq!(outcome, conflict(false));
+    assert!(root.join(".git/MERGE_HEAD").exists());
+    // It was posted before the outcome.
+    let block = w.blocks.values().next().unwrap().clone();
+    assert_eq!(
+        block.resource,
+        BlockedResource::Worktree {
+            worktree_id: main.clone()
+        }
+    );
+    assert!(matches!(&block.kind, BlockKind::MergeResidue { op_id, .. } if *op_id == op.op_id));
+    let commit = commit_cmd(&main, &["feature.txt"], Some(&before));
+    assert_eq!(c.refused(commit.clone()).await, Code::Blocked);
+    // Only the main worktree is blocked, and the preview says so.
+    let preview = merge_preview(&mut c, &tree, "dev").await;
+    assert!(preview.blockers.iter().any(|b| b.contains("safety block")));
+    assert_eq!(c.refused(merge(preview)).await, Code::Blocked);
+
+    rig.stop(true).await;
+    rig.boot(|_| {}).await;
+    let mut c = rig.dev().await;
+    assert_eq!(view(&rig).await.blocks, [block.clone()]);
+    assert_eq!(c.refused(commit).await, Code::Blocked);
+    git(&root, &["reset", "--merge"]).await;
+    c.ok(Cmd::AcknowledgeBlock {
+        block_id: block.block_id,
+    })
+    .await;
+    fs::write(root.join("new"), "").unwrap();
+    let mut w = Watch::new(&rig).await;
+    let outcome = run(&mut c, &mut w, commit_cmd(&main, &["new"], Some(&before))).await;
+    assert!(matches!(outcome, GitOpOutcome::Committed { .. }));
+    rig.stop(true).await;
 }
 
 /// S14: outcomes through `GitOpUpdated`.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s14_long_writes_answer_at_once() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s14_long_writes_answer_at_once() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    remote(&rig, &root).await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let main = main_of(&w);
+    let gate = Gate::hook(&rig, &root, "pre-commit");
+    let before = head(&root).await;
+    fs::write(root.join("a"), "a").unwrap();
+    // The answer comes while the hook waits for the test.
+    let first = start(&mut c, commit_cmd(&main, &["a"], Some(&before))).await;
+    gate.started().await;
+    // The connection, and the root's reads, go on.
+    c.ok(Cmd::GetCommitInfo {
+        worktree_id: main.clone(),
+    })
+    .await;
+    // The next one waits for the root's lock, and can be cancelled there.
+    let second = start(&mut c, commit_cmd(&main, &["a"], Some(&before))).await;
+    let cancel = |op: &GitOpSummary| Cmd::CancelGitOperation {
+        op_id: op.op_id.clone(),
+    };
+    c.ok(cancel(&second)).await;
+    assert_eq!(
+        w.outcome(&second.op_id).await,
+        GitOpOutcome::Cancelled { cleaned: true }
+    );
+    assert_eq!(w.ops[&first.op_id].state, GitOpState::Running);
+    assert_eq!(c.refused(cancel(&second)).await, Code::Precondition);
+    // The worktree is in use, and a client that leaves changes nothing.
+    let remove = Cmd::RemoveWorkspace {
+        workspace_id: ws.workspace_id.clone(),
+    };
+    assert_eq!(c.refused(remove).await, Code::Busy);
+    drop(c);
+    gate.go();
+    let outcome = w.outcome(&first.op_id).await;
+    let commit = head(&root).await;
+    assert_ne!(commit, before);
+    assert_eq!(outcome, GitOpOutcome::Committed { commit });
+    let op = &w.ops[&first.op_id];
+    assert!(op.finished_at_ms.unwrap() >= op.started_at_ms);
+
+    // A running hook is cancelled too, with its processes.
+    let mut c = rig.dev().await;
+    gate.again();
+    let before = head(&root).await;
+    fs::write(root.join("new"), "").unwrap();
+    let op = start(&mut c, commit_cmd(&main, &["new"], Some(&before))).await;
+    let hook = gate.started().await;
+    c.ok(cancel(&op)).await;
+    assert_eq!(
+        w.outcome(&op.op_id).await,
+        GitOpOutcome::Cancelled { cleaned: true }
+    );
+    process_gone(hook).await;
+    assert_eq!(head(&root).await, before);
+    assert_eq!(git(&root, &["status", "--porcelain"]).await, "?? new");
+
+    // A push that was started and cancelled says that it can't know.
+    let gate = Gate::hook(&rig, &root, "pre-push");
+    let preview = push_preview(&mut c, &main).await;
+    let push = Cmd::Push {
+        preview_id: preview.preview_id,
+    };
+    let op = start(&mut c, push).await;
+    gate.started().await;
+    c.ok(cancel(&op)).await;
+    let outcome = w.outcome(&op.op_id).await;
+    assert!(matches!(outcome, GitOpOutcome::Unknown { .. }), "{outcome:?}");
+    rig.stop(true).await;
 }
 
 /// S14: a 1 GB repository gives `DeadlineExceeded`.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s14_get_diff_hits_the_deadline() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s14_get_diff_hits_the_deadline() {
+    // What takes long in a large repository is reading its content. A clean
+    // filter that never ends stands for it: no disk is that slow for sure.
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    commit_file(&root, "big", "one").await;
+    commit_file(&root, ".gitattributes", "big filter=slow\n").await;
+    let gate = Gate::new(&rig, "filter");
+    let filter = rig.folder.path().canonicalize().unwrap().join("slow");
+    script(&filter, &gate.body());
+    git(&root, &["config", "filter.slow.clean", filter.to_str().unwrap()]).await;
+    fs::write(root.join("big"), "other").unwrap();
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let main = main_of(&Watch::new(&rig).await);
+    let diff = Cmd::GetDiff {
+        worktree_id: main.clone(),
+        scope: DiffScope::Uncommitted,
+    };
+    let (code, pid) = tokio::join!(c.refused(diff.clone()), gate.started());
+    assert_eq!(code, Code::DeadlineExceeded);
+    process_gone(pid).await;
+    // The daemon is as usable as before.
+    git(&root, &["config", "filter.slow.clean", "cat"]).await;
+    let summary: DiffSummary = serde_json::from_value(c.ok(diff).await).unwrap();
+    assert_eq!(summary.files.len(), 1);
+    rig.stop(true).await;
+    assert!(db(&rig).await.processes().await.unwrap().is_empty());
 }
 
 /// Requirement 5: socket tests for every command and error code.
-#[test]
-#[ignore = "M2S1-07a"]
-fn every_command_and_error_code() {
-    unimplemented!("M2S1-07a")
+///
+/// Elsewhere: `Untrusted` and `LimitReached` in `m2s1_worktrees.rs`,
+/// `DeadlineExceeded` above, the checks' and terminals' commands with them.
+#[tokio::test]
+async fn every_command_and_error_code() {
+    let mut rig = private_rig().await;
+    let (root, feature) = with_feature(&rig).await;
+    remote(&rig, &root).await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let (main, tree) = (main_of(&w), tree_at(&w, &feature));
+    let commands = |tree: &WorktreeId| {
+        let id = tree.clone();
+        vec![
+            Cmd::RefreshWorktree {
+                worktree_id: id.clone(),
+            },
+            remove_cmd(&id, false, BranchDeletion::Keep),
+            Cmd::SetWorktreeBase {
+                worktree_id: id.clone(),
+                base: "dev".into(),
+            },
+            Cmd::GetDiff {
+                worktree_id: id.clone(),
+                scope: DiffScope::Uncommitted,
+            },
+            Cmd::GetFileDiff {
+                worktree_id: id.clone(),
+                scope: DiffScope::Uncommitted,
+                file: file_id("a"),
+                context: DiffContext::Lines { n: 3 },
+            },
+            Cmd::GetCommitInfo {
+                worktree_id: id.clone(),
+            },
+            commit_cmd(&id, &["a"], None),
+            Cmd::PreparePush {
+                worktree_id: id.clone(),
+                remote: None,
+            },
+            Cmd::CreatePullRequest {
+                worktree_id: id.clone(),
+                request: PullRequestRequest {
+                    base: "dev".into(),
+                    title: "a title".into(),
+                    body: String::new(),
+                    draft: false,
+                },
+            },
+            Cmd::PrepareMerge {
+                worktree_id: id,
+                into: "dev".into(),
+                mode: MergeMode::NoFf,
+            },
+        ]
+    };
+    let by_id = |id: &str| {
+        [
+            Cmd::Push {
+                preview_id: PreviewId(format!("pv_{id}")),
+            },
+            Cmd::Merge {
+                preview_id: PreviewId(format!("pv_{id}")),
+            },
+            Cmd::CancelGitOperation {
+                op_id: GitOpId(format!("op_{id}")),
+            },
+            create_cmd(
+                &WorkspaceSummary {
+                    workspace_id: WorkspaceId(format!("ws_{id}")),
+                    ..ws.clone()
+                },
+                "a",
+                None,
+            ),
+        ]
+    };
+    for (id, code) in [
+        ("0000000000000000", Code::UnknownTarget),
+        ("000000000000000G", Code::Invalid),
+    ] {
+        let mut all = commands(&WorktreeId(format!("wt_{id}")));
+        all.extend(by_id(id));
+        for command in all {
+            let shown = format!("{command:?}");
+            assert_eq!(c.refused(command).await, code, "{shown}");
+        }
+    }
+
+    // Precondition: each command's own.
+    for command in [
+        remove_cmd(&main, true, BranchDeletion::Keep),
+        Cmd::SetWorktreeBase {
+            worktree_id: main.clone(),
+            base: "missing".into(),
+        },
+        Cmd::GetDiff {
+            worktree_id: main.clone(),
+            scope: DiffScope::SinceBase,
+        },
+        Cmd::PreparePush {
+            worktree_id: main.clone(),
+            remote: Some("missing".into()),
+        },
+        Cmd::PrepareMerge {
+            worktree_id: tree.clone(),
+            into: "missing".into(),
+            mode: MergeMode::FfOnly,
+        },
+        create_cmd(&ws, "feature two", Some("missing")),
+    ] {
+        let shown = format!("{command:?}");
+        assert_eq!(c.refused(command).await, Code::Precondition, "{shown}");
+    }
+
+    // Each read's answer.
+    fs::write(root.join("a"), "a\n").unwrap();
+    for command in commands(&main).into_iter().skip(2) {
+        if matches!(command, Cmd::Commit { .. } | Cmd::CreatePullRequest { .. }) {
+            continue;
+        }
+        c.ok(command).await;
+    }
+    let outcome = run(&mut c, &mut w, {
+        let before = head(&root).await;
+        commit_cmd(&main, &["a"], Some(&before))
+    })
+    .await;
+    assert!(matches!(outcome, GitOpOutcome::Committed { .. }));
+
+    // GitFailed: git itself ends with an error.
+    let index = root.join(".git/index");
+    let good = fs::read(&index).unwrap();
+    fs::write(&index, "broken").unwrap();
+    for command in [
+        Cmd::RefreshWorktree {
+            worktree_id: main.clone(),
+        },
+        Cmd::GetDiff {
+            worktree_id: main.clone(),
+            scope: DiffScope::Uncommitted,
+        },
+    ] {
+        assert_eq!(c.refused(command).await, Code::GitFailed);
+    }
+    fs::write(&index, good).unwrap();
+
+    // Busy: a worktree that is being removed, and one operation more than
+    // may wait.
+    let gate = Gate::hook(&rig, &root, "pre-commit");
+    fs::write(root.join("a"), "b\n").unwrap();
+    let before = head(&root).await;
+    let op = start(&mut c, commit_cmd(&main, &["a"], Some(&before))).await;
+    gate.started().await;
+    let mut waiting = Vec::new();
+    loop {
+        match c.command(commit_cmd(&main, &["a"], Some(&before))).await {
+            Ok(op) => waiting.push(serde_json::from_value::<GitOpSummary>(op).unwrap().op_id),
+            Err((code, _)) => {
+                assert_eq!(code, Code::Busy);
+                break;
+            }
+        }
+    }
+    assert_eq!(waiting.len(), 31);
+    for op_id in &waiting {
+        c.ok(Cmd::CancelGitOperation {
+            op_id: op_id.clone(),
+        })
+        .await;
+        w.outcome(op_id).await;
+    }
+    gate.go();
+    assert!(matches!(
+        w.outcome(&op.op_id).await,
+        GitOpOutcome::Committed { .. }
+    ));
+
+    // StorageReadOnly: nothing is started that can't be recorded.
+    rig.free_bytes.store(1024, Ordering::Relaxed);
+    until_async(async || {
+        let refresh = Cmd::RefreshWorktree {
+            worktree_id: main.clone(),
+        };
+        c.command(refresh).await.is_err()
+    })
+    .await;
+    let before = head(&root).await;
+    fs::write(root.join("a"), "c\n").unwrap();
+    for command in [
+        commit_cmd(&main, &["a"], Some(&before)),
+        create_cmd(&ws, "full", None),
+        Cmd::SetWorktreeBase {
+            worktree_id: main.clone(),
+            base: "dev".into(),
+        },
+    ] {
+        assert_eq!(c.refused(command).await, Code::StorageReadOnly);
+    }
+    assert_eq!(head(&root).await, before);
+    rig.free_bytes.store(u64::MAX, Ordering::Relaxed);
+    rig.stop(true).await;
+
+    // Blocked: the root.
+    let store = db(&rig).await;
+    store
+        .add_block(&Block {
+            block_id: BlockId("blk_0000000000000001".into()),
+            resource: BlockedResource::Root {
+                root_id: ws.roots[0].root_id.clone(),
+            },
+            kind: BlockKind::CleanupUnverified {
+                message: "test".into(),
+            },
+            since_ms: 1,
+        })
+        .await
+        .unwrap();
+    drop(store);
+    rig.boot(|_| {}).await;
+    let mut c = rig.dev().await;
+    for command in [
+        commit_cmd(&main, &["a"], Some(&before)),
+        create_cmd(&ws, "blocked", None),
+    ] {
+        assert_eq!(c.refused(command).await, Code::Blocked);
+    }
+    rig.stop(true).await;
+}
+
+/// The shared defect of stage A: a draining daemon refused every process of
+/// the operation it was waiting for.
+#[tokio::test]
+async fn a_draining_daemon_finishes_the_running_operation_and_refuses_others() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let main = main_of(&w);
+    let gate = Gate::hook(&rig, &root, "pre-commit");
+    let before = head(&root).await;
+    fs::write(root.join("a"), "a").unwrap();
+    let op = start(&mut c, commit_cmd(&main, &["a"], Some(&before))).await;
+    gate.started().await;
+    // It counts as work, so this is refused as for a turn.
+    let stop = Cmd::ShutdownDaemon { force: false };
+    assert_eq!(c.refused(stop).await, Code::TurnsRunning);
+    rig.daemon.as_ref().unwrap().stop(false);
+    let again = commit_cmd(&main, &["a"], Some(&before));
+    assert_eq!(c.refused(again).await, Code::Busy);
+    let info = Cmd::GetCommitInfo {
+        worktree_id: main.clone(),
+    };
+    assert_eq!(c.refused(info).await, Code::Busy);
+    gate.go();
+    // The commit still has processes to start after its hook.
+    let outcome = w.outcome(&op.op_id).await;
+    let commit = head(&root).await;
+    assert_ne!(commit, before);
+    assert_eq!(outcome, GitOpOutcome::Committed { commit });
+    w.disconnected().await;
+    soon(rig.daemon.take().unwrap().stopped()).await;
+    assert!(db(&rig).await.processes().await.unwrap().is_empty());
+}
+
+/// The same while it stops: the cleanup is made of new processes.
+#[tokio::test]
+async fn a_stopping_daemon_cancels_and_cleans_up_a_merge() {
+    let (mut rig, root, op) = stopped_in_hook("prepare-commit-msg").await;
+    assert_eq!(git(&root, &["status", "--porcelain"]).await, "");
+    assert!(!root.join(".git/MERGE_HEAD").exists());
+    let store = db(&rig).await;
+    assert_eq!(
+        store.git_ops().await.unwrap()[0].state,
+        GitOpState::Finished {
+            outcome: GitOpOutcome::Interrupted { cleaned: true }
+        }
+    );
+    assert_eq!(store.git_ops().await.unwrap()[0].op_id, op);
+    assert!(store.blocks().await.unwrap().is_empty());
+    assert!(store.processes().await.unwrap().is_empty());
+    drop(store);
+    rig.boot(|_| {}).await;
+    assert!(view(&rig).await.blocks.is_empty());
+    rig.stop(true).await;
+}
+
+/// Git has changed the files by then, but has no `MERGE_HEAD` to abort: the
+/// merge isn't called clean, and the block is stored with the outcome.
+#[tokio::test]
+async fn a_merge_that_cant_be_aborted_at_a_stop_is_blocked() {
+    let (rig, root, op) = stopped_in_hook("pre-merge-commit").await;
+    assert_ne!(git(&root, &["status", "--porcelain"]).await, "");
+    let store = db(&rig).await;
+    assert_eq!(
+        store.git_ops().await.unwrap()[0].state,
+        GitOpState::Finished {
+            outcome: GitOpOutcome::Interrupted { cleaned: false }
+        }
+    );
+    let blocks = store.blocks().await.unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert!(matches!(&blocks[0].kind, BlockKind::MergeResidue { op_id, .. } if *op_id == op));
+}
+
+/// A merge whose hook was waiting when the daemon was told to stop.
+async fn stopped_in_hook(hook: &str) -> (Rig, std::path::PathBuf, GitOpId) {
+    let mut rig = private_rig().await;
+    let (root, feature) = with_feature(&rig).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let w = Watch::new(&rig).await;
+    let tree = tree_at(&w, &feature);
+    let gate = Gate::hook(&rig, &root, hook);
+    let before = head(&root).await;
+    let preview = merge_preview(&mut c, &tree, "dev").await;
+    let merge = Cmd::Merge {
+        preview_id: preview.preview_id,
+    };
+    let op = start(&mut c, merge).await;
+    let hook = gate.started().await;
+    assert!(root.join("feature.txt").exists(), "half merged");
+    rig.stop(true).await;
+    process_gone(hook).await;
+    assert_eq!(head(&root).await, before);
+    (rig, root, op.op_id)
+}
+
+/// Requirement 6: what a crash left of each kind of operation.
+#[tokio::test]
+async fn operations_that_a_crash_ended_are_never_called_clean() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    add(&mut rig.dev().await, &root).await;
+    let main = main_of(&Watch::new(&rig).await);
+    for (n, kind) in [
+        GitOpKind::Commit,
+        GitOpKind::Push,
+        GitOpKind::PullRequest,
+        GitOpKind::Merge,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.stop(true).await;
+        let store = db(&rig).await;
+        let op_id = GitOpId(format!("op_{n:016x}"));
+        store
+            .put_git_op(&GitOpSummary {
+                op_id: op_id.clone(),
+                worktree_id: main.clone(),
+                kind,
+                state: GitOpState::Running,
+                started_at_ms: n as u64 + 1,
+                finished_at_ms: None,
+            })
+            .await
+            .unwrap();
+        drop(store);
+        rig.boot(|_| {}).await;
+        let snap = view(&rig).await;
+        let GitOpState::Finished { outcome } = &snap.ops[0].state else {
+            panic!("{:?}", snap.ops);
+        };
+        match kind {
+            GitOpKind::Commit | GitOpKind::Merge => {
+                assert_eq!(*outcome, GitOpOutcome::Interrupted { cleaned: false });
+            }
+            _ => assert!(matches!(outcome, GitOpOutcome::Unknown { .. })),
+        }
+        let residue = kind == GitOpKind::Merge;
+        assert_eq!(snap.blocks.len(), usize::from(residue));
+        if residue {
+            assert!(matches!(
+                &snap.blocks[0].kind,
+                BlockKind::MergeResidue { op_id: id, .. } if *id == op_id
+            ));
+        }
+    }
+    rig.stop(true).await;
+}
+
+/// S13 for git: a lock file that an interrupted write left blocks until a
+/// refresh finds it gone. Atrium never deletes it.
+#[tokio::test]
+async fn an_interrupted_writes_lock_files_block_until_they_are_gone() {
+    let mut rig = private_rig().await;
+    let (root, feature) = with_feature(&rig).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let w = Watch::new(&rig).await;
+    let (main, tree) = (main_of(&w), tree_at(&w, &feature));
+    let index = root.join(".git/worktrees/feature/index.lock");
+    // Not from a write of ours: nothing is blocked.
+    fs::write(&index, "").unwrap();
+    rig.stop(true).await;
+    rig.boot(|_| {}).await;
+    assert!(view(&rig).await.blocks.is_empty());
+    rig.stop(true).await;
+    let store = db(&rig).await;
+    store
+        .put_git_op(&GitOpSummary {
+            op_id: GitOpId("op_0000000000000001".into()),
+            worktree_id: tree.clone(),
+            kind: GitOpKind::Commit,
+            state: GitOpState::Running,
+            started_at_ms: 1,
+            finished_at_ms: None,
+        })
+        .await
+        .unwrap();
+    drop(store);
+    let packed = root.join(".git/packed-refs.lock");
+    fs::write(&packed, "").unwrap();
+    // Twice: the second start finds the same locks and the same blocks.
+    for _ in 0..2 {
+        rig.boot(|_| {}).await;
+        let blocks = view(&rig).await.blocks;
+        let of = |path: &std::path::Path| {
+            let found = blocks.iter().find(|b| {
+                matches!(&b.kind, BlockKind::LockFile { path: p }
+                    if std::path::Path::new(p) == path)
+            });
+            found.unwrap().resource.clone()
+        };
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            matches!(of(&index), BlockedResource::Worktree { worktree_id } if worktree_id == tree)
+        );
+        assert!(matches!(of(&packed), BlockedResource::Root { .. }));
+        rig.stop(true).await;
+    }
+    rig.boot(|_| {}).await;
+    let mut c = rig.dev().await;
+    let refresh = |id: &WorktreeId| Cmd::RefreshWorktree {
+        worktree_id: id.clone(),
+    };
+    // Still there: the block stays, and so does the file.
+    c.ok(refresh(&main)).await;
+    assert_eq!(view(&rig).await.blocks.len(), 2);
+    assert!(packed.exists() && index.exists());
+    fs::remove_file(&packed).unwrap();
+    c.ok(refresh(&main)).await;
+    let blocks = view(&rig).await.blocks;
+    assert_eq!(blocks.len(), 1);
+    fs::write(root.join("a"), "").unwrap();
+    let mut w = Watch::new(&rig).await;
+    let before = head(&root).await;
+    let outcome = run(&mut c, &mut w, commit_cmd(&main, &["a"], Some(&before))).await;
+    assert!(matches!(outcome, GitOpOutcome::Committed { .. }));
+    let head = head(&feature).await;
+    let commit = commit_cmd(&tree, &["b"], Some(&head));
+    assert_eq!(c.refused(commit).await, Code::Blocked);
+    fs::remove_file(&index).unwrap();
+    c.ok(refresh(&tree)).await;
+    assert!(view(&rig).await.blocks.is_empty());
+    rig.stop(true).await;
+}
+
+/// The fake `gh` does what a file in its folder says.
+#[tokio::test]
+async fn pull_request_outcomes() {
+    let name = "pull_request_outcomes";
+    let gh = "printf '%s\\n' \"$@\" > \"$HOME/gh-args\"\n\
+              if test -e \"$HOME/gh-fail\"; then echo 'no such repository' >&2; exit 1; fi\n\
+              if test -e \"$HOME/gh-wait\"; then echo $$ > \"$HOME/gh-pid\"; exec sleep 120; fi\n\
+              echo https://example.invalid/pull/1";
+    if isolated(name, "", gh).await.is_none() {
+        return;
+    }
+    let mut rig = private_rig().await;
+    let (root, feature) = with_feature(&rig).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let tree = tree_at(&w, &feature);
+    let cmd = |draft| Cmd::CreatePullRequest {
+        worktree_id: tree.clone(),
+        request: PullRequestRequest {
+            base: "dev".into(),
+            title: "--web".into(),
+            body: "line\nline".into(),
+            draft,
+        },
+    };
+    assert_eq!(
+        run(&mut c, &mut w, cmd(true)).await,
+        GitOpOutcome::PullRequest {
+            url: "https://example.invalid/pull/1".into()
+        }
+    );
+    let args = fs::read_to_string(rig.home.join("gh-args")).unwrap();
+    assert!(args.contains("--head\nfeature\n--title\n--web\n--body\nline\nline\n--draft\n"));
+    fs::write(rig.home.join("gh-fail"), "").unwrap();
+    let outcome = run(&mut c, &mut w, cmd(false)).await;
+    assert!(
+        matches!(&outcome, GitOpOutcome::Failed { message, .. } if message == "no such repository"),
+        "{outcome:?}"
+    );
+    fs::remove_file(rig.home.join("gh-fail")).unwrap();
+    fs::write(rig.home.join("gh-wait"), "").unwrap();
+    let op = start(&mut c, cmd(false)).await;
+    let pid = rig.home.join("gh-pid");
+    common::until(|| fs::read_to_string(&pid).is_ok_and(|p| p.ends_with('\n'))).await;
+    // It holds no root lock.
+    fs::write(feature.join("a"), "").unwrap();
+    let before = head(&feature).await;
+    let commit = run(&mut c, &mut w, commit_cmd(&tree, &["a"], Some(&before))).await;
+    assert!(matches!(commit, GitOpOutcome::Committed { .. }));
+    c.ok(Cmd::CancelGitOperation {
+        op_id: op.op_id.clone(),
+    })
+    .await;
+    let outcome = w.outcome(&op.op_id).await;
+    assert!(matches!(outcome, GitOpOutcome::Unknown { .. }), "{outcome:?}");
+    process_gone(fs::read_to_string(&pid).unwrap().trim().parse().unwrap()).await;
+    rig.stop(true).await;
+}
+
+/// S4: the URL's credentials are in no preview and no message.
+#[tokio::test]
+async fn a_pushs_credentials_are_never_shown() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let main = main_of(&w);
+    // Never reached: the hook refuses before git connects, with what git
+    // tells it. `remote.origin.vcs` isn't involved, and port 1 is closed.
+    let url = "http://me:secret@127.0.0.1:1/a.git";
+    git(&root, &["remote", "add", "origin", url]).await;
+    script(&root.join(".git/hooks/pre-push"), "echo \"to $2\" >&2; exit 1");
+    let preview = push_preview(&mut c, &main).await;
+    assert_eq!(preview.url_display, "http://127.0.0.1:1/a.git");
+    let push = Cmd::Push {
+        preview_id: preview.preview_id,
+    };
+    let outcome = run(&mut c, &mut w, push).await;
+    assert!(!format!("{outcome:?}").contains("secret"), "{outcome:?}");
+    assert!(!matches!(outcome, GitOpOutcome::Pushed { .. }));
+    rig.stop(true).await;
+}
+
+/// Two clients, one preview: it is used once.
+#[tokio::test]
+async fn a_preview_serves_one_of_two_simultaneous_commands() {
+    let mut rig = Rig::in_folder(private_folder());
+    rig.boot(|_| {}).await;
+    let root = repo(&rig, "main").await;
+    remote(&rig, &root).await;
+    let (mut a, mut b) = (rig.dev().await, rig.dev().await);
+    add(&mut a, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let preview = push_preview(&mut a, &main_of(&w)).await;
+    let push = || Cmd::Push {
+        preview_id: preview.preview_id.clone(),
+    };
+    let (first, second) = tokio::join!(start(&mut a, push()), start(&mut b, push()));
+    let outcomes = [
+        w.outcome(&first.op_id).await,
+        w.outcome(&second.op_id).await,
+    ];
+    let pushed = |o: &&GitOpOutcome| matches!(o, GitOpOutcome::Pushed { .. });
+    let expired = |o: &&GitOpOutcome| {
+        matches!(
+            o,
+            GitOpOutcome::Refused {
+                code: GitRefusal::PreviewExpired,
+                ..
+            }
+        )
+    };
+    assert_eq!(outcomes.iter().filter(pushed).count(), 1, "{outcomes:?}");
+    assert_eq!(outcomes.iter().filter(expired).count(), 1, "{outcomes:?}");
+    rig.stop(true).await;
+}
+
+/// S14, the limits of this file's commands.
+#[tokio::test]
+async fn commit_and_pull_request_limits() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let main = main_of(&Watch::new(&rig).await);
+    let request = CommitRequest {
+        files: vec![file_id("a")],
+        message: "m".into(),
+        expected_head: None,
+    };
+    let bad = [
+        CommitRequest {
+            files: vec![],
+            ..request.clone()
+        },
+        CommitRequest {
+            files: vec![file_id("a"); MAX_COMMIT_FILES + 1],
+            ..request.clone()
+        },
+        CommitRequest {
+            message: " \n".into(),
+            ..request.clone()
+        },
+    ];
+    for request in bad {
+        let cmd = Cmd::Commit {
+            worktree_id: main.clone(),
+            request,
+        };
+        assert_eq!(c.refused(cmd).await, Code::Invalid);
+    }
+    assert!(view(&rig).await.ops.is_empty(), "nothing was started");
+    rig.stop(true).await;
 }

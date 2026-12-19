@@ -449,7 +449,9 @@ async fn finish(inner: &Arc<Inner>, op: &Op, ended: Ended) {
             add_residue(&edit, &summary, &message).await?;
         }
         if untidy {
-            worktrees::record_locks(&edit, &op.root, &op.tree).await?;
+            let branch = op.tree.branch.as_deref();
+            worktrees::record_locks(&edit, &op.root, &op.tree.worktree_id, op.path(), branch)
+                .await?;
         }
         edit.store()
             .put_git_op(&summary)
@@ -500,9 +502,10 @@ fn untidy(outcome: &GitOpOutcome) -> bool {
 }
 
 async fn add_residue(edit: &Edit<'_>, op: &GitOpSummary, message: &str) -> Result<(), Failure> {
-    let known = edit.inner.hub().ws.blocks.values().any(
-        |b| matches!(&b.kind, BlockKind::MergeResidue { op_id, .. } if *op_id == op.op_id),
-    );
+    let known =
+        edit.inner.hub().ws.blocks.values().any(
+            |b| matches!(&b.kind, BlockKind::MergeResidue { op_id, .. } if *op_id == op.op_id),
+        );
     if known {
         return Ok(());
     }
@@ -720,8 +723,7 @@ async fn prepare_merge(
     let omitted_blockers = blockers.len().saturating_sub(MAX_BLOCKERS) as u32;
     blockers.truncate(MAX_BLOCKERS);
     available(inner, until)?;
-    let (preview_id, expires_at_ms) =
-        new_preview(inner, main.clone(), Spec::Merge(spec.clone()))?;
+    let (preview_id, expires_at_ms) = new_preview(inner, main.clone(), Spec::Merge(spec.clone()))?;
     Ok(json!(MergePreview {
         preview_id,
         branch: spec.branch,

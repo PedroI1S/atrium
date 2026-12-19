@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use atrium_core::{ProcessRecord, StoreResult};
 use atrium_host::BoxFuture;
 use atrium_host::supervise::{self, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder};
+use atrium_protocol::git::GitOpId;
 use atrium_protocol::limits::{BLOCKS_STOP_ALL, COMMAND_DEADLINE, MAX_TEXT_BYTES};
 use atrium_protocol::thread::Cleanup;
 use atrium_protocol::wire::{ErrorCode, ServerMessage};
@@ -132,6 +133,9 @@ pub(crate) async fn acknowledge(edit: &Edit<'_>, id: BlockId) -> Result<(), Fail
 pub(crate) struct Recorder {
     inner: Weak<Inner>,
     write: Option<WriteScope>,
+    /// An operation that takes no root lock (a pull request), admitted by
+    /// `git_ops::track`. Only its own processes may use this recorder.
+    op: Option<GitOpId>,
 }
 
 impl Recorder {
@@ -139,6 +143,14 @@ impl Recorder {
         Arc::new(Self {
             inner: Arc::downgrade(inner),
             write,
+            op: None,
+        })
+    }
+    pub(crate) fn for_op(inner: &Arc<Inner>, op: &GitOpId) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::downgrade(inner),
+            write: None,
+            op: Some(op.clone()),
         })
     }
     fn inner(&self) -> Result<Arc<Inner>, String> {
@@ -147,11 +159,21 @@ impl Recorder {
             .ok_or_else(|| "daemon stopped".to_owned())
     }
 
+    /// A lock or an operation is only given out while the daemon runs, so
+    /// whoever has one was admitted before the stop. It may go on starting
+    /// processes: while the daemon drains, to finish; while it stops, for
+    /// its cleanup (its cancel keeps anything else from starting), until
+    /// `workspaces::stop_all` is over. Everything else ends with `Running`.
+    fn may_start(&self, inner: &Inner) -> bool {
+        inner.phase() == Phase::Running
+            || ((self.write.is_some() || self.op.is_some()) && !inner.ws.is_closed())
+    }
+
     /// Runs for EACH intent, including subsequent processes of a single
     /// git call. Registration/removal cannot race this check and insert.
     fn admit(&self, inner: &Inner, owner: &ProcessOwner) -> Result<(), Failure> {
         use ProcessOwner::*;
-        if inner.phase() != Phase::Running {
+        if !self.may_start(inner) {
             return Err(blocked());
         }
         match owner {
@@ -172,7 +194,7 @@ impl Recorder {
                     Some(scope) if scope.permits(r, worktree.as_ref()) => {
                         check(inner, Action::Write(r, worktree.as_ref()))
                     }
-                    None if op.is_none() => can_spawn(inner),
+                    None if *op == self.op => can_spawn(inner),
                     _ => Err(unknown()),
                 }
             }
@@ -214,7 +236,7 @@ impl ProcessRecorder for Recorder {
                 .map_err(|e| e.to_string())?;
             // The phase can change even while the edit lock excludes
             // new blocks. No spawn is possible until we return the id.
-            if inner.phase() != Phase::Running {
+            if !self.may_start(&inner) {
                 edit.store()
                     .process_clear(id)
                     .await
