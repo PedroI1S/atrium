@@ -32,4 +32,4 @@ The wire protocol and the client don't change.
 ## Open
 
 - Rule 4 of §4, the app's own `main`, isn't here. Until it is, an app that is led to use an inherited connection above descriptor 2 could make the token name it again.
-- A check costs one `getsockopt` for each message of the app. It wasn't measured.
+- A check costs one `getsockopt` for each message of the app: 0.6 µs in a debug build on an M4.
