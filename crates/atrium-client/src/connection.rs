@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::codec::{self, Frame};
 use crate::streams::{Drain, Inputs};
-use crate::{ClientOptions, ConnectionState, PeerCheck, Shared, unverified};
+use crate::{ClientOptions, ConnectionState, ConnectionVersion, PeerCheck, Shared, unverified};
 
 /// A control frame for the daemon. `drain` is the terminal input that was
 /// accepted before it and must be written first (S10): a detach or a close
@@ -40,8 +40,27 @@ pub(crate) struct Outbound {
 }
 
 pub(crate) enum Control {
-    Reconnect,
+    /// Only while the connection is still at this version, if one is given.
+    Reconnect(Option<ConnectionVersion>),
     Shutdown,
+}
+
+/// The next request that still applies. Every place that reads `control`
+/// reads it here: a reconnect meant for an earlier state must not cut an
+/// attempt or a wait short, nor retry a refusal. Only this task changes the
+/// connection state, so what is compared here stays true until the request
+/// is carried out. Cancellation-safe: what is dropped didn't apply anyway.
+async fn request(
+    control: &mut mpsc::UnboundedReceiver<Control>,
+    shared: &Shared,
+) -> Option<Control> {
+    loop {
+        match control.recv().await {
+            Some(Control::Reconnect(Some(version)))
+                if version != shared.with(|state| state.connection_version()) => {}
+            request => return request,
+        }
+    }
 }
 
 /// For connecting, each handshake step and each write. Reads have no
@@ -154,8 +173,8 @@ pub(crate) async fn run(
         });
         let ended = tokio::select! {
             biased;
-            message = control.recv() => match message {
-                Some(Control::Reconnect) => Ended::Retry,
+            message = request(&mut control, &shared) => match message {
+                Some(Control::Reconnect(_)) => Ended::Retry,
                 Some(Control::Shutdown) | None => Ended::Shutdown,
             },
             connection = connect(&options, &check, None) => match connection {
@@ -188,8 +207,8 @@ pub(crate) async fn run(
                 // daemon is accepting and dropping, and attempts are spaced.
                 if early > 1 {
                     tokio::select! {
-                        message = control.recv() => match message {
-                            Some(Control::Reconnect) => early = 0,
+                        message = request(&mut control, &shared) => match message {
+                            Some(Control::Reconnect(_)) => early = 0,
                             Some(Control::Shutdown) | None => break,
                         },
                         () = tokio::time::sleep(backoff(early)) => {}
@@ -217,8 +236,8 @@ pub(crate) async fn run(
                         shared.with_connection(|s| {
                             s.disconnected(ConnectionState::Failed { message });
                         });
-                        match control.recv().await {
-                            Some(Control::Reconnect) => {
+                        match request(&mut control, &shared).await {
+                            Some(Control::Reconnect(_)) => {
                                 attempt = 0;
                                 early = 0;
                                 continue;
@@ -228,8 +247,8 @@ pub(crate) async fn run(
                     }
                 }
                 tokio::select! {
-                    message = control.recv() => match message {
-                        Some(Control::Reconnect) => {
+                    message = request(&mut control, &shared) => match message {
+                        Some(Control::Reconnect(_)) => {
                             attempt = 0;
                             early = 0;
                         }
@@ -240,8 +259,8 @@ pub(crate) async fn run(
             }
             Ended::Refused(state) => {
                 shared.with_connection(|s| s.disconnected(state));
-                match control.recv().await {
-                    Some(Control::Reconnect) => {
+                match request(&mut control, &shared).await {
+                    Some(Control::Reconnect(_)) => {
                         attempt = 0;
                         early = 0;
                     }
@@ -456,10 +475,10 @@ async fn session(
                 break ended.unwrap_or(Ended::Lost);
             }
             _ = &mut write => break Ended::Lost,
-            message = control.recv() => match message {
+            message = request(control, shared) => match message {
                 // Already connected. Being asked still clears the record
                 // of early drops: the next reconnect is at once.
-                Some(Control::Reconnect) => *early = 0,
+                Some(Control::Reconnect(_)) => *early = 0,
                 Some(Control::Shutdown) | None => break Ended::Shutdown,
             },
         }

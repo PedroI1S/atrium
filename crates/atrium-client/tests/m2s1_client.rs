@@ -348,6 +348,60 @@ async fn s16_linux_requires_a_pid_even_when_the_checker_returns_ok() {
     );
 }
 
+/// Replacing an older daemon asks to connect again because of a refusal it
+/// saw earlier. If the connection has moved on by then, the request neither
+/// cuts the newer attempt short nor retries the newer refusal, even one that
+/// reads the same.
+#[tokio::test]
+async fn a_reconnect_meant_for_an_earlier_refusal_is_ignored() {
+    let d = Daemon::new();
+    let c = Client::start(d.options(ClientRole::Dev));
+    let window = c.open_window("a");
+    // `Daemon::welcome` expects it.
+    window.handle().subscribe_workspaces();
+    let refuse = async || {
+        let mut p = d.accept().await;
+        assert!(matches!(p.read().await, ClientMessage::Hello { .. }));
+        p.send(ServerMessage::Incompatible {
+            protocol_version: 2,
+            daemon_version: "old".into(),
+            daemon_pid: 1,
+            message: "old".into(),
+            running_turns: 0,
+        })
+        .await;
+        p.eof().await;
+        settled(&c).await;
+        c.connection_now()
+    };
+    let (first, earlier) = refuse().await;
+    assert!(matches!(first, ConnectionState::Incompatible { .. }));
+
+    // Both requests are queued before the newer attempt is answered.
+    c.reconnect();
+    c.reconnect_from(earlier);
+    let (second, current) = refuse().await;
+    assert_eq!(first, second);
+    assert_ne!(earlier, current);
+
+    c.reconnect_from(earlier);
+    let quiet = std::time::Duration::from_millis(200);
+    assert!(
+        tokio::time::timeout(quiet, d.listener.accept())
+            .await
+            .is_err(),
+        "a newer refusal was retried"
+    );
+    assert_eq!(c.connection_now(), (second, current));
+
+    c.reconnect_from(current);
+    let _peer = d.welcome().await;
+    assert!(matches!(
+        settled(&c).await,
+        ConnectionState::Connected { .. }
+    ));
+}
+
 #[tokio::test]
 async fn workspace_refusal_preserves_inbox_and_threads_and_retries_on_reconnect() {
     use atrium_protocol::wire::{CommandResult, ErrorCode, ThreadId};

@@ -207,7 +207,12 @@ async fn until(mut met: impl FnMut() -> bool) {
 ///   until the file `finish` exists;
 /// - `unlocks`: protocol 2. After its refusal it gives the lock up, stays
 ///   alive, and expects no `Hello` on the next connection;
-/// - `leaves`: protocol 4. It exits by itself when the replacement connects.
+/// - `leaves`: protocol 4. It exits by itself when the replacement connects;
+/// - `answers-late`, `leaves-late`: protocol 4. Asked to stop, it writes
+///   `asked` and waits for the file `answer`. Then it gives the lock up,
+///   answers or doesn't, and exits;
+/// - `declines-late`: the same, but it hangs up, and keeps the lock until the
+///   file `finish` exists.
 #[tokio::test]
 async fn old_daemon_fixture() {
     let Ok(script) = std::env::var("S16_SCRIPT") else {
@@ -270,10 +275,30 @@ async fn old_daemon_fixture() {
         if turns.is_none() {
             assert_eq!(asked, replace);
         }
-        if replace.is_some() && script == "leaves" {
+        let late = script.ends_with("-late");
+        if replace.is_some() && late {
+            fs::write("asked", b"").unwrap();
+            until(|| std::path::Path::new("answer").exists()).await;
+            if script == "declines-late" {
+                drop(p);
+                until(|| std::path::Path::new("finish").exists()).await;
+                return;
+            }
+        }
+        if replace.is_some() && (late || script == "leaves") {
             // The lock first, so that whoever sees the connection end also
             // sees the lock free.
             drop(lock);
+            if script == "answers-late" {
+                p.send(ServerMessage::Incompatible {
+                    protocol_version: 4,
+                    daemon_version: "old".into(),
+                    daemon_pid: id.pid,
+                    message: "old".into(),
+                    running_turns: 0,
+                })
+                .await;
+            }
             return;
         }
         if script == "lock-during-hello" {
@@ -310,6 +335,7 @@ async fn old_daemon_fixture() {
         p.send(ServerMessage::Incompatible {
             protocol_version: match script.as_str() {
                 "unsafe-again" | "leaves" => 4,
+                _ if late => 4,
                 "unlocks" => 2,
                 _ if turns.is_some() => 4,
                 protocol => protocol.parse().unwrap(),
@@ -634,6 +660,70 @@ async fn s16_a_newer_replacement_ends_the_call_before_it() {
     old.alive();
 }
 
+/// A window reconnects while a replacement is at work, and that newer
+/// connection is refused. The refusal is the newer connection's, and only the
+/// user may retry it: the older daemon's exit neither connects again nor
+/// starts a daemon, and the superseded call has no error to report.
+async fn newer_connection_stays(script: &str, asked: &str, answer: &str) {
+    let mut old = Old::start(script, false).await;
+    let b = old.bridge();
+    old.incompatible(&b).await;
+    let mut states = b.client().connection();
+    let (replaced, ()) = tokio::join!(
+        soon(b.replace_within(StopMode::WhenIdle, Duration::from_secs(60))),
+        async {
+            old.expect_marker(asked).await;
+            if asked == "replacement" {
+                until(|| b.awaits_exit()).await;
+            }
+            // Refused on every system, whatever rule the check follows.
+            let open = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(old.dir.path(), open).unwrap();
+            b.client().reconnect();
+            let refused = |s: &ConnectionState| matches!(s, ConnectionState::Failed { .. });
+            drop(soon(states.wait_for(refused)).await.unwrap());
+            let private = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(old.dir.path(), private).unwrap();
+            fs::write(old.dir.path().join(answer), b"").unwrap();
+        }
+    );
+    assert_eq!(replaced, Ok(()));
+    fs::write(old.dir.path().join("finish"), b"").unwrap();
+    assert!(old.status().await.success());
+    let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;
+    assert!(quiet.is_err(), "the newer connection was replaced");
+    assert!(matches!(*states.borrow(), ConnectionState::Failed { .. }));
+    assert_eq!(old.starts(), 0);
+    assert!(!b.awaits_exit());
+
+    // The user isn't stuck: asking again connects.
+    b.client().reconnect();
+    old.reconnected().await;
+}
+
+#[tokio::test]
+async fn s16_a_newer_connection_stays_when_the_old_daemon_answers() {
+    newer_connection_stays("answers-late", "asked", "answer").await;
+}
+
+#[tokio::test]
+async fn s16_a_newer_connection_stays_when_the_old_daemon_leaves() {
+    newer_connection_stays("leaves-late", "asked", "answer").await;
+}
+
+/// The request failed, but nobody is waiting for its error any more.
+#[tokio::test]
+async fn s16_a_newer_connection_stays_when_the_old_daemon_declines() {
+    newer_connection_stays("declines-late", "asked", "answer").await;
+}
+
+/// The wait has begun already. `upgrade.rs` tests the moment where it sees
+/// the exit and the connection changes before it asks to connect.
+#[tokio::test]
+async fn s16_a_newer_connection_stays_when_the_wait_ends() {
+    newer_connection_stays("turns-1", "replacement", "finish").await;
+}
+
 /// S16's "On failure: no command is sent", on the app's first connection: a
 /// daemon that holds its lock, runs from a place the app doesn't accept or
 /// from a file others can write, and is an `atriumd` in every other way.
@@ -671,6 +761,8 @@ async fn s16_an_unverified_daemon_gets_no_hello_from_the_app() {
     }
 }
 
+/// Release builds don't read `ATRIUM_DAEMON`.
+#[cfg(debug_assertions)]
 #[test]
 fn daemon_override_fixture() {
     let Some(root) = std::env::var_os("ATRIUM_OVERRIDE_TEST").map(PathBuf::from) else {
@@ -702,6 +794,7 @@ fn daemon_override_fixture() {
 
 /// With the check active, a daemon from `ATRIUM_DAEMON` would be started and
 /// then refused. It isn't started. In a child, which has its own environment.
+#[cfg(debug_assertions)]
 #[test]
 fn atrium_daemon_is_refused_up_front_when_the_check_is_active() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();

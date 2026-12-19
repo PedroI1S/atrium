@@ -20,14 +20,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use atrium_client::{
-    CheckedPeer, Client, ClientOptions, ConnectionState, PeerCheck, replace_hello, unverified,
+    CheckedPeer, Client, ClientOptions, ConnectionState, ConnectionVersion, PeerCheck,
+    replace_hello, unverified,
 };
 use atrium_host::peer::{self, DaemonInstall, PeerError, VerifiedDaemon};
 use atrium_host::supervise::ProcessIdentity;
 use atrium_protocol::PROTOCOL_VERSION;
 use atrium_protocol::wire::StopMode;
 use tokio::net::UnixStream;
-use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle};
 
 const MAX_LOCK_BYTES: u64 = 8192;
@@ -207,6 +207,15 @@ struct Wait {
     task: Option<AbortHandle>,
 }
 
+/// One call of [`Upgrade::replace`], and what it answers: the refusal that
+/// `client` was at. It may connect again only while both are current.
+#[derive(Clone)]
+struct Call {
+    turn: u64,
+    client: Client,
+    refusal: ConnectionVersion,
+}
+
 type Log = Box<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) struct Upgrade {
@@ -340,13 +349,16 @@ impl Upgrade {
         limit: Duration,
     ) -> Result<(), String> {
         let turn = self.cancel();
-        let mut connection = client.connection();
         // The connection task publishes Connecting before updating the pin.
         // Read the refusal while holding the same lock to capture its pin.
-        let (pin, state) = {
+        let (pin, (state, refusal)) = {
             let guard = self.pin.lock().unwrap_or_else(PoisonError::into_inner);
-            let state = connection.borrow_and_update().clone();
-            (guard.clone(), state)
+            (guard.clone(), client.connection_now())
+        };
+        let call = Call {
+            turn,
+            client: client.clone(),
+            refusal,
         };
         let ConnectionState::Incompatible {
             protocol_version: protocol,
@@ -370,7 +382,7 @@ impl Upgrade {
 
         let lock = match self.next(&old) {
             Next::Reconnect => {
-                self.reconnect(turn, client);
+                self.reconnect(&call);
                 return Ok(());
             }
             Next::Refuse(why) => {
@@ -381,7 +393,7 @@ impl Upgrade {
                     .as_ref()
                     .map_or(path, |(_, holder)| holder.executable.clone());
                 if let Some((lock, _)) = held {
-                    self.wait_for_exit(turn, client, connection, old, lock, limit);
+                    self.wait_for_exit(&call, old, lock, limit);
                 }
                 return Err(format!(
                     "Please quit the older Atrium daemon (pid {pid}, {})",
@@ -390,25 +402,29 @@ impl Upgrade {
             }
             Next::Stop(lock) => lock,
         };
-        if let Err(error) = self.stop(&old, mode).await {
+        let stopped = self.stop(&old, mode).await;
+        if self.superseded(&call) {
+            return Ok(());
+        }
+        if let Err(error) = stopped {
             // It may have exited by itself before it could be asked.
             return match self.next(&old) {
                 Next::Reconnect => {
-                    self.reconnect(turn, client);
+                    self.reconnect(&call);
                     Ok(())
                 }
                 _ => Err(error),
             };
         }
         let finishing = mode == StopMode::WhenIdle && old.running_turns > 0;
-        let Some(mut wait) = self.wait_for_exit(turn, client, connection, old, lock, limit) else {
+        let Some(mut wait) = self.wait_for_exit(&call, old, lock, limit) else {
             return Ok(());
         };
         match tokio::time::timeout(limit, &mut wait).await {
             Ok(Ok(exited)) => exited,
             Ok(Err(error)) if error.is_cancelled() => Ok(()),
             Ok(Err(error)) => Err(error.to_string()),
-            Err(_) if finishing => Ok(()),
+            Err(_) if finishing || self.superseded(&call) => Ok(()),
             Err(_) => {
                 Err("the older daemon is still running; Atrium connects again when it stops".into())
             }
@@ -468,13 +484,20 @@ impl Upgrade {
             .is_some_and(|task| !task.is_finished())
     }
 
-    /// Connects again, unless the turn has passed. Under the same lock as
-    /// [`Upgrade::cancel`], because aborting a task doesn't stop one that is
-    /// already past its last wait.
-    fn reconnect(&self, turn: u64, client: &Client) {
+    /// Whether `call` has nothing left to do or to report: a newer one took
+    /// its turn, or the connection is no longer the refusal it answers.
+    fn superseded(&self, call: &Call) -> bool {
+        self.waiting().turn != call.turn || call.client.connection_now().1 != call.refusal
+    }
+
+    /// Connects again, unless `call` is superseded. The turn is compared
+    /// under the same lock as in [`Upgrade::cancel`], because aborting a task
+    /// doesn't stop one that is already past its last wait. The refusal is
+    /// compared by the connection task, when it carries the request out.
+    fn reconnect(&self, call: &Call) {
         let wait = self.waiting();
-        if wait.turn == turn {
-            client.reconnect();
+        if wait.turn == call.turn {
+            call.client.reconnect_from(call.refusal);
         }
     }
 
@@ -484,23 +507,26 @@ impl Upgrade {
     /// closing.
     fn wait_for_exit(
         self: &Arc<Self>,
-        turn: u64,
-        client: &Client,
-        mut connection: watch::Receiver<ConnectionState>,
+        call: &Call,
         old: Arc<Old>,
         lock: File,
         limit: Duration,
     ) -> Option<JoinHandle<Result<(), String>>> {
         let mut wait = self.waiting();
-        if wait.turn != turn {
+        if wait.turn != call.turn {
             return None;
         }
-        let (this, client) = (self.clone(), client.clone());
+        let (this, call) = (self.clone(), call.clone());
+        // Watched from here on; `superseded` sees what changed before.
+        let mut connection = call.client.connection();
         let task = tokio::spawn(async move {
             let since = Instant::now();
             loop {
+                if this.superseded(&call) {
+                    return Ok(());
+                }
                 if released(&lock).map_err(|error| error.to_string())? || old.gone() {
-                    this.reconnect(turn, &client);
+                    this.reconnect(&call);
                     return Ok(());
                 }
                 let pause = if since.elapsed() < limit {
@@ -649,14 +675,12 @@ mod tests {
         }
     }
 
-    /// A cancelled wait can be past its last pause already, where aborting
-    /// its task is too late. Its turn still stops it.
-    #[tokio::test]
-    async fn a_turn_that_has_passed_neither_waits_nor_connects() {
-        let folder = tempfile::tempdir().unwrap();
-        let dir = folder.path().canonicalize().unwrap();
-        // Nothing listens and nothing may be started, so the client gives up
-        // until it is asked again.
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// A client that has given up until it is asked again: nothing listens,
+    /// and nothing may be started.
+    async fn given_up(folder: &Path) -> (Arc<Upgrade>, Client) {
+        let dir = folder.canonicalize().unwrap();
         let options = ClientOptions {
             socket: dir.join("daemon.sock"),
             name: "upgrade-test".into(),
@@ -670,40 +694,134 @@ mod tests {
         let client = Client::start_checked(options, upgrade.checker());
         let mut states = client.connection();
         let gave_up = |s: &ConnectionState| matches!(s, ConnectionState::Failed { .. });
-        let limit = Duration::from_secs(10);
-        let settled = tokio::time::timeout(limit, states.wait_for(gave_up)).await;
+        let settled = tokio::time::timeout(LIMIT, states.wait_for(gave_up)).await;
         drop(settled.unwrap().unwrap());
+        (upgrade, client)
+    }
 
-        let passed = upgrade.cancel();
-        let current = upgrade.cancel();
-        upgrade.reconnect(passed, &client);
+    /// A call that answers what `client` is at now.
+    fn call(turn: u64, client: &Client) -> Call {
+        Call {
+            turn,
+            client: client.clone(),
+            refusal: client.connection_now().1,
+        }
+    }
+
+    /// An older daemon that never goes: this process.
+    fn old() -> Arc<Old> {
+        Arc::new(Old {
+            pin: None,
+            protocol: 4,
+            pid: std::process::id(),
+            running_turns: 0,
+        })
+    }
+
+    /// A cancelled wait can be past its last pause already, where aborting
+    /// its task is too late. Its turn still stops it.
+    #[tokio::test]
+    async fn a_turn_that_has_passed_neither_waits_nor_connects() {
+        let folder = tempfile::tempdir().unwrap();
+        let (upgrade, client) = given_up(folder.path()).await;
+        let mut states = client.connection();
+        let passed = call(upgrade.cancel(), &client);
+        let current = call(upgrade.cancel(), &client);
+        assert!(upgrade.superseded(&passed));
+        assert!(!upgrade.superseded(&current));
+        upgrade.reconnect(&passed);
         let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;
         assert!(quiet.is_err(), "a passed turn connected");
-        let old = || {
-            Arc::new(Old {
-                pin: None,
-                protocol: 4,
-                pid: std::process::id(),
-                running_turns: 0,
-            })
-        };
         let held = tempfile::NamedTempFile::new().unwrap();
         held.as_file().try_lock().unwrap();
-        let wait = |turn| {
+        let wait = |call| {
             let lock = File::open(held.path()).unwrap();
-            upgrade.wait_for_exit(turn, &client, client.connection(), old(), lock, limit)
+            upgrade.wait_for_exit(call, old(), lock, LIMIT)
         };
-        assert!(wait(passed).is_none());
+        assert!(wait(&passed).is_none());
         assert!(!upgrade.is_waiting());
-        let waiting = wait(current).unwrap();
+        let waiting = wait(&current).unwrap();
         assert!(upgrade.is_waiting());
 
-        upgrade.reconnect(current, &client);
-        let changed = tokio::time::timeout(limit, states.changed()).await;
+        upgrade.reconnect(&current);
+        let changed = tokio::time::timeout(LIMIT, states.changed()).await;
         changed.unwrap().unwrap();
+        assert!(upgrade.superseded(&current));
         // That change of the connection ended the wait.
-        let ended = tokio::time::timeout(limit, waiting).await;
+        let ended = tokio::time::timeout(LIMIT, waiting).await;
         ended.unwrap().unwrap().unwrap();
+        client.shutdown();
+    }
+
+    /// Nobody replaced again, but the connection isn't at the refusal that
+    /// the call answers any more. Its turn alone lets it do nothing.
+    #[tokio::test]
+    async fn a_call_whose_refusal_has_passed_neither_waits_nor_connects() {
+        let folder = tempfile::tempdir().unwrap();
+        let (upgrade, client) = given_up(folder.path()).await;
+        let call = call(upgrade.cancel(), &client);
+        client.reconnect();
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let (state, version) = client.connection_now();
+                if version != call.refusal && matches!(state, ConnectionState::Failed { .. }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut states = client.connection();
+        assert!(upgrade.superseded(&call));
+        upgrade.reconnect(&call);
+        let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;
+        assert!(quiet.is_err(), "the newer connection was replaced");
+        // The older daemon still has its lock, and nothing changes any more.
+        let held = tempfile::NamedTempFile::new().unwrap();
+        held.as_file().try_lock().unwrap();
+        let lock = File::open(held.path()).unwrap();
+        let waiting = upgrade.wait_for_exit(&call, old(), lock, LIMIT).unwrap();
+        let ended = tokio::time::timeout(LIMIT, waiting).await;
+        ended.unwrap().unwrap().unwrap();
+        client.shutdown();
+    }
+
+    /// The old daemon goes and somebody reconnects at the same moment, so
+    /// the wait finds its lock free and the connection changed. The newer
+    /// connection's refusal stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wait_that_saw_the_exit_leaves_a_newer_connection_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let (upgrade, client) = given_up(folder.path()).await;
+        let call = call(upgrade.cancel(), &client);
+        let held = tempfile::NamedTempFile::new().unwrap();
+        held.as_file().try_lock().unwrap();
+        let lock = File::open(held.path()).unwrap();
+        let waiting = upgrade.wait_for_exit(&call, old(), lock, LIMIT).unwrap();
+
+        let mut states = {
+            // The wait can't connect without this lock. It is held back
+            // there until the newer connection has been refused.
+            let _hold = upgrade.waiting();
+            held.as_file().unlock().unwrap();
+            std::thread::sleep(POLL * 8);
+            client.reconnect();
+            let until = Instant::now() + LIMIT;
+            loop {
+                let (state, version) = client.connection_now();
+                if version != call.refusal && matches!(state, ConnectionState::Failed { .. }) {
+                    break;
+                }
+                assert!(Instant::now() < until, "{state:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            client.connection()
+        };
+        let ended = tokio::time::timeout(LIMIT, waiting).await;
+        ended.unwrap().unwrap().unwrap();
+        let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;
+        assert!(quiet.is_err(), "the newer connection was replaced");
         client.shutdown();
     }
 

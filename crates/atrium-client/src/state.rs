@@ -54,7 +54,10 @@ use crate::codec;
 use crate::connection::Outbound;
 use crate::streams::Drain;
 use crate::streams::{Route, Streams, invalid};
-use crate::{CommandError, ConnectionState, Delivery, MAX_CACHED_THREAD_BYTES, Outgoing, Page};
+use crate::{
+    CommandError, ConnectionState, ConnectionVersion, Delivery, MAX_CACHED_THREAD_BYTES, Outgoing,
+    Page,
+};
 use atrium_protocol::terminal::{StreamEnd, StreamOpened};
 
 /// The byte bounds, changeable so tests don't need megabytes.
@@ -239,6 +242,8 @@ pub(crate) struct State {
     workspace_request: Option<u64>,
     workspace_enabled: bool,
     workspace_subscribed: bool,
+    /// How often the connection state changed.
+    connection_changes: u64,
     closed: bool,
 }
 
@@ -389,12 +394,17 @@ impl State {
             workspace_request: None,
             workspace_enabled: false,
             workspace_subscribed: false,
+            connection_changes: 0,
             closed: false,
         }
     }
 
     pub(crate) fn connection(&self) -> &ConnectionState {
         &self.known.connection
+    }
+
+    pub(crate) fn connection_version(&self) -> ConnectionVersion {
+        ConnectionVersion(self.connection_changes)
     }
 
     fn request(&mut self) -> u64 {
@@ -499,6 +509,7 @@ impl State {
             return;
         }
         self.known.connection = state;
+        self.connection_changes += 1;
         for window in self.windows.values_mut() {
             window.connection_stale = true;
         }

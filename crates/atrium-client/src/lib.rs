@@ -103,6 +103,12 @@ impl fmt::Debug for ClientOptions {
     }
 }
 
+/// Names one state of the connection. Every change makes a new one, so a
+/// state that comes back (refused again by the same daemon) isn't mistaken
+/// for the earlier one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionVersion(u64);
+
 pub(crate) struct Shared {
     state: Mutex<State>,
     connection: watch::Sender<ConnectionState>,
@@ -173,6 +179,13 @@ impl Client {
         self.shared.connection.subscribe()
     }
 
+    /// The connection's state now and the version that names it, for
+    /// [`Client::reconnect_from`].
+    pub fn connection_now(&self) -> (ConnectionState, ConnectionVersion) {
+        self.shared
+            .with(|state| (state.connection().clone(), state.connection_version()))
+    }
+
     /// Sends a command and waits for the daemon's answer: its value, or why
     /// it was refused.
     ///
@@ -214,7 +227,15 @@ impl Client {
     /// Tries to connect again now: after `Incompatible` or `Failed`, which
     /// are not retried on their own, or to cut a backoff short.
     pub fn reconnect(&self) {
-        let _ = self.control.send(Control::Reconnect);
+        let _ = self.control.send(Control::Reconnect(None));
+    }
+
+    /// Like [`Client::reconnect`], for whoever decided it from an earlier
+    /// look at the connection: does nothing if the connection has changed
+    /// since `version`. The connection task itself compares them, so nothing
+    /// can change between the comparison and the attempt.
+    pub fn reconnect_from(&self, version: ConnectionVersion) {
+        let _ = self.control.send(Control::Reconnect(Some(version)));
     }
 
     /// Closes the connection. Windows receive what is queued, then end.
