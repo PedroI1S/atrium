@@ -724,8 +724,9 @@ async fn s16_a_newer_connection_stays_when_the_old_daemon_declines() {
     newer_connection_stays("declines-late", "asked", "answer").await;
 }
 
-/// The wait has begun already. `upgrade.rs` tests the moment where it sees
-/// the exit and the connection changes before it asks to connect.
+/// The wait has begun already, and its next look at the connection ends it.
+/// A change after its last look, when it has seen the exit, is tested in
+/// `upgrade.rs` (`a_wait_that_saw_the_exit_leaves_a_newer_connection_alone`).
 #[tokio::test]
 async fn s16_a_newer_connection_stays_when_the_wait_ends() {
     newer_connection_stays("turns-1", "replacement", "finish").await;

@@ -512,6 +512,20 @@ impl Upgrade {
         lock: File,
         limit: Duration,
     ) -> Option<JoinHandle<Result<(), String>>> {
+        self.wait_for_exit_with(call, old, lock, limit, std::future::ready(()))
+    }
+
+    /// [`Upgrade::wait_for_exit`], with something to await between seeing
+    /// the exit and connecting again. Only the tests hold it up there, where
+    /// the connection can still change.
+    fn wait_for_exit_with(
+        self: &Arc<Self>,
+        call: &Call,
+        old: Arc<Old>,
+        lock: File,
+        limit: Duration,
+        saw_exit: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<JoinHandle<Result<(), String>>> {
         let mut wait = self.waiting();
         if wait.turn != call.turn {
             return None;
@@ -524,6 +538,7 @@ impl Upgrade {
                     return Ok(());
                 }
                 if released(&lock).map_err(|error| error.to_string())? || old.gone() {
+                    saw_exit.await;
                     this.reconnect(&call);
                     return Ok(());
                 }
@@ -674,7 +689,11 @@ mod tests {
     /// A client that has given up until it is asked again: nothing listens,
     /// and nothing may be started.
     async fn given_up(folder: &Path) -> (Arc<Upgrade>, Client) {
+        use std::os::unix::fs::PermissionsExt;
         let dir = folder.canonicalize().unwrap();
+        // A temporary folder follows the umask. One that others can read is
+        // refused before anything would be started.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = ClientOptions {
             socket: dir.join("daemon.sock"),
             name: "upgrade-test".into(),
@@ -689,7 +708,11 @@ mod tests {
         let mut states = client.connection();
         let gave_up = |s: &ConnectionState| matches!(s, ConnectionState::Failed { .. });
         let settled = tokio::time::timeout(LIMIT, states.wait_for(gave_up)).await;
-        drop(settled.unwrap().unwrap());
+        let message = "no daemon".into();
+        assert_eq!(
+            *settled.unwrap().unwrap(),
+            ConnectionState::Failed { message }
+        );
         (upgrade, client)
     }
 
@@ -700,6 +723,23 @@ mod tests {
             client: client.clone(),
             refusal: client.connection_now().1,
         }
+    }
+
+    /// Somebody else reconnects, and that newer connection fails too.
+    /// Returns what watches it from there.
+    async fn newer_failure(client: &Client) -> tokio::sync::watch::Receiver<ConnectionState> {
+        let mut states = client.connection();
+        client.reconnect();
+        let failed_again = async {
+            loop {
+                states.changed().await.unwrap();
+                if matches!(*states.borrow_and_update(), ConnectionState::Failed { .. }) {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(LIMIT, failed_again).await.unwrap();
+        states
     }
 
     /// An older daemon that never goes: this process.
@@ -754,19 +794,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let (upgrade, client) = given_up(folder.path()).await;
         let call = call(upgrade.cancel(), &client);
-        client.reconnect();
-        tokio::time::timeout(LIMIT, async {
-            loop {
-                let (state, version) = client.connection_now();
-                if version != call.refusal && matches!(state, ConnectionState::Failed { .. }) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let mut states = client.connection();
+        let mut states = newer_failure(&client).await;
         assert!(upgrade.superseded(&call));
         upgrade.reconnect(&call);
         let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;
@@ -781,10 +809,10 @@ mod tests {
         client.shutdown();
     }
 
-    /// The old daemon goes and somebody reconnects at the same moment, so
-    /// the wait finds its lock free and the connection changed. The newer
-    /// connection's refusal stays.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// The wait saw the older daemon go and is past every look at the
+    /// connection when somebody reconnects. Its own request is all that is
+    /// left, and the newer connection's failure stays.
+    #[tokio::test]
     async fn a_wait_that_saw_the_exit_leaves_a_newer_connection_alone() {
         let folder = tempfile::tempdir().unwrap();
         let (upgrade, client) = given_up(folder.path()).await;
@@ -792,26 +820,22 @@ mod tests {
         let held = tempfile::NamedTempFile::new().unwrap();
         held.as_file().try_lock().unwrap();
         let lock = File::open(held.path()).unwrap();
-        let waiting = upgrade.wait_for_exit(&call, old(), lock, LIMIT).unwrap();
-
-        let mut states = {
-            // The wait can't connect without this lock. It is held back
-            // there until the newer connection has been refused.
-            let _hold = upgrade.waiting();
-            held.as_file().unlock().unwrap();
-            std::thread::sleep(POLL * 8);
-            client.reconnect();
-            let until = Instant::now() + LIMIT;
-            loop {
-                let (state, version) = client.connection_now();
-                if version != call.refusal && matches!(state, ConnectionState::Failed { .. }) {
-                    break;
-                }
-                assert!(Instant::now() < until, "{state:?}");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            client.connection()
+        let (exit_seen, sees_exit) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        let hold = async move {
+            exit_seen.send(()).unwrap();
+            resumed.await.unwrap();
         };
+        let waiting = upgrade
+            .wait_for_exit_with(&call, old(), lock, LIMIT, hold)
+            .unwrap();
+        held.as_file().unlock().unwrap();
+        tokio::time::timeout(LIMIT, sees_exit)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut states = newer_failure(&client).await;
+        resume.send(()).unwrap();
         let ended = tokio::time::timeout(LIMIT, waiting).await;
         ended.unwrap().unwrap().unwrap();
         let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;
