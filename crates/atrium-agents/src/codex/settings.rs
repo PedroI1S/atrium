@@ -827,7 +827,7 @@ fn cli_profile_override(profile: Option<&str>, args: &[String]) -> Option<String
     {
         return Some(p.to_owned());
     }
-    let mut iter = args.iter().peekable();
+    let mut iter = args.iter();
     let mut from_args = None;
     while let Some(arg) = iter.next() {
         if matches!(arg.as_str(), "-p" | "--profile") {
@@ -836,18 +836,23 @@ fn cli_profile_override(profile: Option<&str>, args: &[String]) -> Option<String
             {
                 from_args = Some((*val).clone());
             }
-        } else if let Some(val) = arg.strip_prefix("--profile=") {
+        } else if let Some(val) = arg.strip_prefix("--profile=").or_else(|| {
+            arg.strip_prefix("-p")
+                .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+        }) {
             if !val.is_empty() {
                 from_args = Some(val.to_owned());
             }
-        } else if arg == "-c" {
+        } else if matches!(arg.as_str(), "-c" | "--config") {
             if let Some(kv) = iter.next()
                 && let Some(val) = parse_profile_kv(kv)
             {
                 from_args = Some(val);
             }
-        } else if let Some(kv) = arg.strip_prefix("-c=")
-            && let Some(val) = parse_profile_kv(kv)
+        } else if let Some(kv) = arg.strip_prefix("--config=").or_else(|| {
+            arg.strip_prefix("-c")
+                .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+        }) && let Some(val) = parse_profile_kv(kv)
         {
             from_args = Some(val);
         }
@@ -923,6 +928,125 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile_args(name: &str) -> Vec<Vec<String>> {
+        vec![
+            vec!["--config".into(), format!("profile={name}")],
+            vec![format!("--config=profile={name}")],
+            vec!["-p".into(), name.into()],
+            vec!["--profile".into(), name.into()],
+            vec![format!("--profile={name}")],
+            vec![format!("-p{name}")],
+            vec![format!("-p={name}")],
+            vec!["-c".into(), format!("profile={name}")],
+            vec![format!("-c=profile={name}")],
+            vec![format!("-cprofile={name}")],
+        ]
+    }
+
+    #[test]
+    fn cli_profile_all_spellings_select_the_profile() {
+        for args in profile_args("strict") {
+            assert_eq!(
+                cli_profile_override(None, &args).as_deref(),
+                Some("strict"),
+                "{args:?}"
+            );
+        }
+        for value in [
+            "profile=\"strict\"",
+            "profile='strict'",
+            " profile = strict ",
+        ] {
+            for flag in ["-c", "--config"] {
+                let args = vec![flag.into(), value.into()];
+                assert_eq!(
+                    cli_profile_override(None, &args).as_deref(),
+                    Some("strict"),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_profile_last_valid_occurrence_wins() {
+        for first in profile_args("first") {
+            for last in profile_args("last") {
+                let args: Vec<_> = first.iter().chain(&last).cloned().collect();
+                assert_eq!(
+                    cli_profile_override(None, &args).as_deref(),
+                    Some("last"),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_profile_empty_values_and_other_keys_name_nothing() {
+        let mut cases = profile_args("");
+        for value in ["profile=\"\"", "profile=''"] {
+            cases.push(vec!["--config".into(), value.into()]);
+            cases.push(vec![format!("--config={value}")]);
+        }
+        for key in [
+            "sandbox_mode",
+            "approval_policy",
+            "profiles.strict",
+            "other",
+        ] {
+            for args in profile_args("strict") {
+                // Only config pairs have a key to replace.
+                if args.iter().any(|arg| arg.contains("profile=")) {
+                    cases.push(
+                        args.iter()
+                            .map(|arg| arg.replace("profile=", &format!("{key}=")))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        for args in cases {
+            assert_eq!(cli_profile_override(None, &args), None, "{args:?}");
+            let mut after_valid = vec!["--profile=strict".into()];
+            after_valid.extend(args);
+            assert_eq!(
+                cli_profile_override(None, &after_valid).as_deref(),
+                Some("strict"),
+                "{after_valid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_profile_missing_argument_is_ignored() {
+        for flag in ["-c", "--config", "-p", "--profile"] {
+            assert_eq!(cli_profile_override(None, &[flag.into()]), None);
+            let args = vec!["--config=profile=strict".into(), flag.into()];
+            assert_eq!(
+                cli_profile_override(None, &args).as_deref(),
+                Some("strict"),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_profile_explicit_option_keeps_precedence() {
+        for args in profile_args("from-args") {
+            assert_eq!(
+                cli_profile_override(Some("explicit"), &args).as_deref(),
+                Some("explicit"),
+                "{args:?}"
+            );
+            assert_eq!(
+                cli_profile_override(Some(""), &args).as_deref(),
+                Some("from-args"),
+                "{args:?}"
+            );
+        }
+    }
 
     fn tmp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(

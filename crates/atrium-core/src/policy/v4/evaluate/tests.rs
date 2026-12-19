@@ -1302,3 +1302,165 @@ fn m1_52_r11_by_word_set_is_linear_in_its_paths() {
         "alloc: {n_alloc} for 200, {two_n_alloc} for 400"
     );
 }
+
+/// M1-67 (issue 29): wherever the budget runs out, a hard deny the call
+/// holds is found on the reserve, and one it doesn't hold never appears. Each
+/// call runs with its budget cut short at some 300 places, from nothing left
+/// to all it needs, in compute and in storage: before the line is read (by
+/// discovery, say), inside P1 and P2, halfway through the facts P2 lends the
+/// best-effort pass, in an unknown tool's lexer. The directory a call names
+/// is read the same at every place. Real files: `f` leaves the project, and
+/// `sub/f` doesn't.
+#[cfg(unix)]
+#[test]
+fn hard_denies_are_matched_on_the_reserve_wherever_the_budget_ends() {
+    use crate::policy::v4::paths::FsResolver;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(dir.path()).unwrap().join("home");
+    let proj = home.join("proj");
+    for d in ["proj/sub", ".ssh", "outside"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    std::fs::write(home.join(".ssh/id_rsa"), "PRIVATE KEY").unwrap();
+    std::fs::write(proj.join("sub/f"), "").unwrap();
+    std::os::unix::fs::symlink(home.join("outside"), proj.join("f")).unwrap();
+    let bytes = |p: &Path| p.as_os_str().as_encoded_bytes().to_vec();
+    let protected = ProtectedSet {
+        home: bytes(&home),
+        cwd: bytes(&proj),
+        ..default_protected()
+    };
+    let eval = |subject: &ToolSubject, value: &serde_json::Value, budget: &mut ComputeBudget| {
+        let check = ToolCheck {
+            input: value.clone(),
+            subject: subject.clone(),
+            ..cmd_check("")
+        };
+        let thread = ThreadId("t1".into());
+        let input = PolicyInput {
+            check: &check,
+            thread: &thread,
+            provider: Provider::Claude,
+            preset: Preset::FullAccess,
+            cwd: &proj,
+            home: &home,
+            atrium_data_paths: &[],
+            atrium_protected_paths: &[],
+            resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
+        };
+        evaluate_call_with_budget(&input, &[], &protected, &FsResolver::new(), budget).verdict
+    };
+    // a call's budget, all but `units` and `alloc` of it spent
+    let left = |units: u64, alloc: usize| {
+        let mut b = ComputeBudget::with_default_limits();
+        b.reserve_for_deny();
+        let (u, a) = (b.remaining_units(), b.remaining_alloc_bytes());
+        b.charge(u - units.min(u)).unwrap();
+        b.charge_alloc(a - alloc.min(a)).unwrap();
+        b
+    };
+
+    let command = |line: &str, cwd: Option<&str>| {
+        let subject = ToolSubject::Command {
+            line: line.into(),
+            cwd: cwd.map(Into::into),
+        };
+        (subject, json!({}))
+    };
+    let unknown = |value| (ToolSubject::Unknown, value);
+    let sub = bytes(&proj.join("sub"));
+    let sub = std::str::from_utf8(&sub).unwrap();
+    let mut wrong = vec![];
+    for ((subject, value), hard) in [
+        (command("sudo id", None), true),
+        (command("rm -rf ../x", None), true),
+        (command("rm -rf ../x", Some("sub")), false),
+        (command("rm -rf ../../x", Some("sub")), true),
+        (command("rm -rf x", Some(sub)), false),
+        (command("rm -rf x", Some("/opt")), true),
+        (command("rm -rf x", Some("~")), true),
+        (command("rm -rf x", Some("$HOME")), true),
+        (command("cat id_rsa", Some("~/.ssh")), true),
+        (command("rm -rf ../x", Some("$PWD/sub")), false),
+        (command("rm -rf ../../x", Some("${PWD}/sub")), true),
+        (command("echo sudo id", None), false),
+        // `f` in `sub` is not the `f` that leaves the project (review
+        // round 1, finding 1)
+        (command("cat f; cd sub && rm -rf f", None), false),
+        (command("cat f; sh -c 'cd sub && rm -rf f'", None), false),
+        (unknown(json!({ "script": "sudo id" })), true),
+        (unknown(json!(["echo a b c", "ls", "rm -rf /"])), true),
+        (unknown(json!({ "script": "rm -rf sub/x" })), false),
+    ] {
+        let mut full = left(u64::MAX, usize::MAX);
+        let (u, a) = (full.remaining_units(), full.remaining_alloc_bytes());
+        let _ = eval(&subject, &value, &mut full);
+        let (u, a) = (u - full.remaining_units(), a - full.remaining_alloc_bytes());
+        assert!(!full.is_exhausted());
+        let places = 300;
+        let cuts = (0..=places).flat_map(|k| {
+            [
+                (u * k / places, usize::MAX),
+                (u64::MAX, a * k as usize / places as usize),
+            ]
+        });
+        for (units, alloc) in cuts {
+            let v = eval(&subject, &value, &mut left(units, alloc));
+            if matches!(v, PolicyVerdict::HardDeny { .. }) != hard {
+                wrong.push(format!(
+                    "{subject:?} {value} of {u}/{a}, left {units}/{alloc}: {v:?}"
+                ));
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+
+    // a budget without a reserve finds none
+    let (subject, value) = command("sudo id", None);
+    let v = eval(&subject, &value, &mut ComputeBudget::new(8, 8));
+    assert!(matches!(v, PolicyVerdict::Ask), "{v:?}");
+}
+
+/// M1-67: a string of an unknown tool that costs too much keeps the hard
+/// denies beside it, and without one it asks.
+#[test]
+fn an_unknown_tools_long_words_keep_its_hard_denies() {
+    let words = vec![format!("-e{}", "/a".repeat(2040)); 20].join(" ");
+    for (tail, hard) in [("sudo id", true), ("true", false)] {
+        let check = ToolCheck {
+            input: json!({ "script": format!("echo {words}; {tail}") }),
+            subject: ToolSubject::Unknown,
+            ..cmd_check("")
+        };
+        let thread = ThreadId("t1".into());
+        let input = PolicyInput {
+            check: &check,
+            thread: &thread,
+            provider: Provider::Claude,
+            preset: Preset::FullAccess,
+            cwd: Path::new("/h/u"),
+            home: Path::new("/h/u"),
+            atrium_data_paths: &[],
+            atrium_protected_paths: &[],
+            resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
+        };
+        let mut b = ComputeBudget::with_default_limits();
+        let protected = default_protected();
+        let v = evaluate_call_with_budget(&input, &[], &protected, &VirtualTestResolver, &mut b);
+        assert!(b.is_exhausted());
+        assert_eq!(
+            matches!(v.verdict, PolicyVerdict::HardDeny { .. }),
+            hard,
+            "{tail:?}: {:?}",
+            v.verdict
+        );
+    }
+}
