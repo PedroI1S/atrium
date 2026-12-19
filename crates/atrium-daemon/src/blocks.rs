@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use atrium_core::{ProcessRecord, StoreResult};
 use atrium_host::BoxFuture;
 use atrium_host::supervise::{self, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder};
+use atrium_protocol::git::GitOpId;
 use atrium_protocol::limits::{BLOCKS_STOP_ALL, COMMAND_DEADLINE, MAX_TEXT_BYTES};
 use atrium_protocol::thread::Cleanup;
 use atrium_protocol::wire::{ErrorCode, ServerMessage};
@@ -54,6 +55,11 @@ pub(crate) fn check(inner: &Inner, action: Action<'_>) -> Result<(), Failure> {
         return Err(blocked());
     }
     Ok(())
+}
+
+/// Never the text of a safety block, which the user would look for.
+pub(crate) fn stopping() -> Failure {
+    failure(ErrorCode::Busy, "Daemon stopping")
 }
 
 pub(crate) fn can_spawn(inner: &Inner) -> Result<(), Failure> {
@@ -132,6 +138,9 @@ pub(crate) async fn acknowledge(edit: &Edit<'_>, id: BlockId) -> Result<(), Fail
 pub(crate) struct Recorder {
     inner: Weak<Inner>,
     write: Option<WriteScope>,
+    /// An operation that takes no root lock (a pull request), admitted by
+    /// `git_ops::track`. Only its own processes may use this recorder.
+    op: Option<GitOpId>,
 }
 
 impl Recorder {
@@ -139,6 +148,14 @@ impl Recorder {
         Arc::new(Self {
             inner: Arc::downgrade(inner),
             write,
+            op: None,
+        })
+    }
+    pub(crate) fn for_op(inner: &Arc<Inner>, op: &GitOpId) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::downgrade(inner),
+            write: None,
+            op: Some(op.clone()),
         })
     }
     fn inner(&self) -> Result<Arc<Inner>, String> {
@@ -147,13 +164,32 @@ impl Recorder {
             .ok_or_else(|| "daemon stopped".to_owned())
     }
 
+    /// The phase rule, the same before and after the intent is stored.
+    /// - `Draining`: git in a root and check runs go on. They were admitted
+    ///   before: `available`, `RootWrite::acquire` and `track` refuse new
+    ///   ones. Terminals and probes start something new.
+    /// - `Stopping`: only who holds a root's lock, for its cleanup. Its
+    ///   cancel keeps anything else from starting. Nothing at all once
+    ///   `workspaces::stop_all` is over.
+    fn may_start(&self, inner: &Inner, owner: &ProcessOwner) -> Result<(), Failure> {
+        use ProcessOwner::*;
+        let allowed = match inner.phase() {
+            Phase::Running => true,
+            Phase::Draining => matches!(owner, Git { root: Some(_), .. } | CheckRun { .. }),
+            Phase::Stopping => {
+                matches!(owner, Git { root: Some(_), .. })
+                    && self.write.is_some()
+                    && !inner.ws.is_closed()
+            }
+        };
+        if allowed { Ok(()) } else { Err(stopping()) }
+    }
+
     /// Runs for EACH intent, including subsequent processes of a single
     /// git call. Registration/removal cannot race this check and insert.
     fn admit(&self, inner: &Inner, owner: &ProcessOwner) -> Result<(), Failure> {
         use ProcessOwner::*;
-        if inner.phase() != Phase::Running {
-            return Err(blocked());
-        }
+        self.may_start(inner, owner)?;
         match owner {
             Git {
                 root: None,
@@ -172,7 +208,7 @@ impl Recorder {
                     Some(scope) if scope.permits(r, worktree.as_ref()) => {
                         check(inner, Action::Write(r, worktree.as_ref()))
                     }
-                    None if op.is_none() => can_spawn(inner),
+                    None if *op == self.op => can_spawn(inner),
                     _ => Err(unknown()),
                 }
             }
@@ -214,12 +250,11 @@ impl ProcessRecorder for Recorder {
                 .map_err(|e| e.to_string())?;
             // The phase can change even while the edit lock excludes
             // new blocks. No spawn is possible until we return the id.
-            if inner.phase() != Phase::Running {
-                edit.store()
-                    .process_clear(id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Err("Daemon stopping".into());
+            if let Err((_, message)) = self.may_start(&inner, &owner) {
+                // Stops the daemon if the row can't be deleted: it would
+                // read as a process that was never accounted for.
+                self.clear(id).await;
+                return Err(message);
             }
             Ok(id)
         })
