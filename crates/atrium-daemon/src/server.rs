@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use atrium_host::peer::{self, AppIdentity};
+use atrium_host::peer::{self, AppIdentity, VerifiedApp};
 use atrium_protocol::PROTOCOL_VERSION;
 use atrium_protocol::limits::{HELLO_TIMEOUT, MAX_CONNECTIONS, REPLAY_PAGE_EVENTS};
 use atrium_protocol::thread::ThreadId;
@@ -203,13 +203,18 @@ fn read_identity(path: &Path) -> Result<AppIdentity, String> {
 }
 
 /// Whether the connection gets the role it asked for (contract §4). There
-/// is no lesser role to fall back to.
-fn grant(inner: &Inner, stream: &UnixStream, role: &ClientRole) -> Result<(), String> {
+/// is no lesser role to fall back to. For the app it answers what each later
+/// message is checked against.
+fn grant(
+    inner: &Inner,
+    stream: &UnixStream,
+    role: &ClientRole,
+) -> Result<Option<VerifiedApp>, String> {
     match role {
         ClientRole::App => {
             let identity = known_app_identity(inner)?;
-            peer::verify_app_peer(stream, &identity)
-                .map(|_| ())
+            peer::verify_app_connection(stream, &identity)
+                .map(Some)
                 .map_err(|error| error.to_string())
         }
         ClientRole::Dev => {
@@ -220,7 +225,7 @@ fn grant(inner: &Inner, stream: &UnixStream, role: &ClientRole) -> Result<(), St
             if peer.uid() != rustix::process::geteuid().as_raw() {
                 return Err("the peer is another user".into());
             }
-            Ok(())
+            Ok(None)
         }
         ClientRole::Agent { .. } => Err("agent connections aren't accepted".into()),
     }
@@ -243,10 +248,13 @@ async fn connection(inner: Arc<Inner>, mut stream: UnixStream, _slot: OwnedSemap
     if protocol_version != PROTOCOL_VERSION {
         return refuse(inner, stream, "protocol version mismatch").await;
     }
-    if let Err(why) = grant(&inner, &stream, &role) {
-        eprintln!("atriumd: refused a connection: {why}");
-        return refuse(inner, stream, "unverified client").await;
-    }
+    let app = match grant(&inner, &stream, &role) {
+        Ok(app) => app,
+        Err(why) => {
+            eprintln!("atriumd: refused a connection: {why}");
+            return refuse(inner, stream, "unverified client").await;
+        }
+    };
     if inner.phase() == Phase::Stopping {
         return;
     }
@@ -282,6 +290,13 @@ async fn connection(inner: Arc<Inner>, mut stream: UnixStream, _slot: OwnedSemap
                 Err(_) => break,
             },
         };
+        // Contract §4: only what the app itself sent is acted on.
+        if let Some(app) = &app
+            && let Err(why) = app.still_holds(reader.as_ref())
+        {
+            eprintln!("atriumd: closed the app's connection: {why}");
+            break;
+        }
         let Ok(message) = serde_json::from_slice::<ClientMessage>(&payload) else {
             break;
         };

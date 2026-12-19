@@ -30,8 +30,10 @@ fn main() {
 }
 "#;
 
-/// `stranger <socket> <app> <hello frame> <command frame> <child | before>`:
-/// who sends the command, the child or the stranger before its `exec`.
+/// `stranger <socket> <app> <hello frame> <command frame> <how>`. The command
+/// comes from the `child`, or from the stranger `before` its `exec`. With
+/// `stderr` it comes from the child, and the connection is the app's standard
+/// error.
 const STRANGER: &str = r#"
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -42,6 +44,7 @@ use std::time::{Duration, Instant};
 unsafe extern "C" {
     fn fork() -> i32;
     fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -115,8 +118,15 @@ fn main() {
             };
             println!("command {answer}");
         }
-        // The connection closes here, at `exec`. The child's copy stays.
-        _ => panic!("{}", std::process::Command::new(&args[1]).exec()),
+        // The connection closes here, at `exec`, unless it is also a
+        // standard stream. The child's copy stays.
+        _ => {
+            if args[4] == "stderr" {
+                // SAFETY: a live descriptor, and one that only a panic uses.
+                unsafe { dup2(stream.as_raw_fd(), 2) };
+            }
+            panic!("{}", std::process::Command::new(&args[1]).exec())
+        }
     }
 }
 "#;
@@ -265,6 +275,7 @@ async fn the_stranger_gets(who_commands: &str) -> (String, String) {
     (first, answer)
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "current_thread")]
 async fn a_stranger_that_becomes_the_app_gets_nothing_for_its_child() {
     let (first, answer) = the_stranger_gets("child").await;
@@ -274,11 +285,37 @@ async fn a_stranger_that_becomes_the_app_gets_nothing_for_its_child() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "current_thread")]
 async fn what_a_stranger_sent_before_it_became_the_app_is_not_obeyed() {
     let (first, answer) = the_stranger_gets("before").await;
     assert!(
-        !answer.contains("\"request_id\":77"),
+        first.contains("\"unverified client\"") && !answer.contains("\"request_id\":77"),
         "the daemon obeyed what a stranger sent:\n{first}\n{answer}"
     );
+}
+
+/// There one log line of the app would make the kernel name it again.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_that_is_the_apps_standard_error_is_refused() {
+    let (first, answer) = the_stranger_gets("stderr").await;
+    assert!(
+        first.contains("\"unverified client\"") && !answer.contains("\"request_id\":77"),
+        "the daemon took the app's standard error for its connection:\n{first}\n{answer}"
+    );
+}
+
+/// The limit that contract §4 states (D-P014), not a wish: when this fails,
+/// the limit is gone, and the contract's text with it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn on_linux_the_stranger_is_still_taken_for_the_app() {
+    for how in ["child", "before"] {
+        let (first, answer) = the_stranger_gets(how).await;
+        assert!(
+            first.contains("\"welcome\"") && answer.contains("\"request_id\":77"),
+            "{how}:\n{first}\n{answer}"
+        );
+    }
 }
