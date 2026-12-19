@@ -74,6 +74,8 @@ pub(crate) fn is_slow(command: &DaemonCommand) -> bool {
             | DaemonCommand::TrustConfig { .. }
             | DaemonCommand::AcknowledgeBlock { .. }
             | DaemonCommand::RefreshWorktree { .. }
+            | DaemonCommand::CreateWorktree { .. }
+            | DaemonCommand::RemoveWorktree { .. }
             | DaemonCommand::GetDiff { .. }
             | DaemonCommand::GetFileDiff { .. }
             | DaemonCommand::GetCommitInfo { .. }
@@ -446,7 +448,7 @@ pub(crate) async fn run(
                 if turns > 0 {
                     return Err(failure(
                         ErrorCode::TurnsRunning,
-                        format!("{turns} turns are running"),
+                        format!("{turns} turns or git operations are running"),
                     ));
                 }
             }

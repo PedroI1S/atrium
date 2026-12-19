@@ -4,6 +4,7 @@
 //! un-ignores each one as it implements it (contract §8).
 
 mod common;
+mod m2s1_git_support;
 mod m2s1_support;
 
 use atrium_host::supervise::ProcessOwner;
@@ -451,10 +452,251 @@ async fn s13_blocks_past_stop_all_are_all_recorded() {
 }
 
 /// S7: no foreign folder or branch touched.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s7_crash_at_each_create_and_remove_step() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s7_crash_at_each_create_and_remove_step() {
+    use atrium_core::{LeafId, WorktreeOp, WorktreeRecord};
+    use m2s1_git_support::{commit_file, contents, created, head, private_rig, remove_cmd};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::path::Path;
+
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let base = commit_file(&root, "tracked", "one\n").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = m2s1_git_support::Watch::new(&rig).await;
+    // A real worktree for each case of a removal, and for the two creations
+    // that git had finished.
+    let mut made = std::collections::HashMap::new();
+    for name in [
+        "whole", "swapped", "kept", "done", "moved", "unwanted", "lost", "foreign", "empty",
+    ] {
+        let tree = created(&mut c, &mut w, &ws, name).await;
+        made.insert(name, tree.worktree_id);
+    }
+    rig.stop(true).await;
+    let dir = root.with_file_name("main-wt");
+    let leaf = |path: &Path| {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        Some(LeafId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    };
+    let mkdir = |path: &Path| {
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    };
+    let store = db(&rig).await;
+    let records = store.worktrees().await.unwrap();
+    let record = |id: &WorktreeId| {
+        let mut records = records.iter();
+        records.find(|t| t.worktree_id == *id).unwrap().clone()
+    };
+    let creating = |name: &str, n: u32, branch_created| WorktreeRecord {
+        worktree_id: WorktreeId(format!("wt_{n:016x}")),
+        path: dir.join(name),
+        branch: Some(format!("atrium/{name}")),
+        leaf: None,
+        state: WorktreeState::Creating,
+        op: Some(WorktreeOp::Create {
+            branch: format!("atrium/{name}"),
+            branch_created,
+            base_commit: base.clone(),
+        }),
+        ..record(&made["whole"])
+    };
+    let branch = async |name: &str| {
+        git(&root, &["branch", &format!("atrium/{name}"), &base]).await;
+    };
+    let mut crashed = Vec::new();
+
+    // ---- Creation ----
+    // 1. The intent alone. The folder and the branch are somebody else's.
+    crashed.push(creating("intent", 1, false));
+    mkdir(&dir.join("intent"));
+    std::fs::write(dir.join("intent/theirs"), "theirs").unwrap();
+    branch("intent").await;
+    // 2. The folder was made, and that isn't stored.
+    crashed.push(creating("unstored", 2, false));
+    mkdir(&dir.join("unstored"));
+    // 3. The folder is stored. The branch isn't: it isn't known to be ours.
+    let mut t = creating("folder", 3, false);
+    mkdir(&t.path);
+    t.leaf = leaf(&t.path);
+    crashed.push(t);
+    branch("folder").await;
+    // 4. Both are, and git was not started.
+    let mut t = creating("branch", 4, true);
+    mkdir(&t.path);
+    t.leaf = leaf(&t.path);
+    crashed.push(t);
+    branch("branch").await;
+    // 5. As 4, but the branch has the user's commits.
+    let mut t = creating("used", 5, true);
+    mkdir(&t.path);
+    t.leaf = leaf(&t.path);
+    crashed.push(t);
+    let tree = format!("{base}^{{tree}}");
+    let used = git(&root, &["commit-tree", "-p", &base, "-m", "used", &tree]).await;
+    git(&root, &["branch", "atrium/used", &used]).await;
+    // 6. Git had begun to write files.
+    let mut t = creating("half", 6, true);
+    mkdir(&t.path);
+    std::fs::write(t.path.join("tracked"), "on").unwrap();
+    t.leaf = leaf(&t.path);
+    crashed.push(t);
+    branch("half").await;
+    // 7. Git was done, and that isn't stored.
+    let create = |name: &str| {
+        let mut t = record(&made[name]);
+        t.state = WorktreeState::Creating;
+        t.op = Some(WorktreeOp::Create {
+            branch: format!("atrium/{name}"),
+            branch_created: true,
+            base_commit: base.clone(),
+        });
+        t
+    };
+    crashed.push(create("whole"));
+    // 8. As 7, but the folder was replaced by a copy since.
+    crashed.push(create("swapped"));
+    let swapped = dir.join("swapped");
+    std::fs::rename(&swapped, dir.join("original")).unwrap();
+    mkdir(&swapped);
+    std::fs::copy(dir.join("original/.git"), swapped.join(".git")).unwrap();
+
+    // ---- Removal ----
+    let remove = |name: &str, deletion| {
+        let mut t = record(&made[name]);
+        t.state = WorktreeState::Removing;
+        t.op = Some(WorktreeOp::Remove {
+            discard_changes: true,
+            branch: deletion,
+            branch_tip: Some(base.clone()),
+        });
+        t
+    };
+    let gone = async |name: &str| {
+        let path = dir.join(name);
+        let path = path.to_str().unwrap();
+        git(&root, &["worktree", "remove", "--force", path]).await;
+    };
+    // 1. Git was not started: nothing is deleted without the user.
+    crashed.push(remove("kept", BranchDeletion::Force));
+    std::fs::write(dir.join("kept/work"), "work").unwrap();
+    // 2. Git was done.
+    crashed.push(remove("done", BranchDeletion::IfMerged));
+    gone("done").await;
+    // 3. As 2, and the branch moved since.
+    crashed.push(remove("moved", BranchDeletion::Force));
+    gone("moved").await;
+    git(&root, &["branch", "-f", "atrium/moved", &used]).await;
+    // 4. As 2, and the branch was deleted too.
+    crashed.push(remove("unwanted", BranchDeletion::Force));
+    gone("unwanted").await;
+    git(&root, &["branch", "-D", "atrium/unwanted"]).await;
+    // 5. The folder is gone, and git still has the worktree.
+    crashed.push(remove("lost", BranchDeletion::Force));
+    std::fs::remove_dir_all(dir.join("lost")).unwrap();
+    // 6. As 2, and somebody made a folder there.
+    crashed.push(remove("foreign", BranchDeletion::Force));
+    // It was made before the other went: the filesystem may give a new folder
+    // the inode that was just freed, and then it would be the same `LeafId`.
+    mkdir(&dir.join("theirs"));
+    std::fs::write(dir.join("theirs/theirs"), "theirs").unwrap();
+    gone("foreign").await;
+    std::fs::rename(dir.join("theirs"), dir.join("foreign")).unwrap();
+    // 7. Git forgot it, and the empty folder is still the one Atrium made.
+    crashed.push(remove("empty", BranchDeletion::Force));
+    std::fs::rename(dir.join("empty"), dir.join("aside")).unwrap();
+    git(&root, &["worktree", "prune", "--expire", "now"]).await;
+    std::fs::rename(dir.join("aside"), dir.join("empty")).unwrap();
+    for entry in std::fs::read_dir(dir.join("empty")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    // `prune` took the registrations of 5 and, for the folder that was
+    // replaced, nothing: give 5 its own back.
+    let lost = root.join(".git/worktrees/lost");
+    std::fs::create_dir_all(&lost).unwrap();
+    let back = format!("{}/.git\n", dir.join("lost").display());
+    std::fs::write(lost.join("gitdir"), back).unwrap();
+    std::fs::write(lost.join("commondir"), "../..\n").unwrap();
+    std::fs::write(lost.join("HEAD"), "ref: refs/heads/atrium/lost\n").unwrap();
+
+    for t in &crashed {
+        store.put_worktree(t).await.unwrap();
+    }
+    drop(store);
+    let foreign = ["intent", "unstored", "half", "swapped", "kept", "foreign"];
+    let before = foreign.map(|name| contents(&dir.join(name)));
+
+    // Twice: a second start finds nothing to do.
+    for _ in 0..2 {
+        rig.boot(|_| {}).await;
+        let snap = view(&rig).await;
+        assert!(snap.blocks.is_empty(), "{:?}", snap.blocks);
+        assert_eq!(foreign.map(|name| contents(&dir.join(name))), before);
+        let mut kept = git(&root, &["branch", "--format=%(refname:short)"]).await;
+        kept.push('\n');
+        let state = |name: &str| {
+            let path = dir.join(name);
+            let mut trees = snap.trees.iter();
+            let tree = trees.find(|t| Path::new(&t.path) == path)?;
+            let branch = tree.branch.is_some();
+            assert_eq!(tree.kind, WorktreeKind::Owned);
+            Some((tree.state.clone(), branch))
+        };
+        // Each case: whether the record claims a branch, whether there is
+        // one of that name, and what the message says.
+        for (name, claimed, exists, says) in [
+            ("intent", false, true, "interrupted"),
+            ("unstored", false, false, "interrupted"),
+            ("folder", false, true, "interrupted"),
+            ("branch", false, false, "interrupted"),
+            ("used", true, true, "kept"),
+            ("half", false, false, "left in place"),
+            ("swapped", true, true, "interrupted"),
+            ("kept", true, true, "still there"),
+            ("moved", true, true, "kept"),
+            ("lost", true, true, "git worktree prune"),
+            ("foreign", true, true, "replaced"),
+        ] {
+            let (state, branch) = state(name).expect(name);
+            let WorktreeState::Failed { message } = state else {
+                panic!("{name}: {state:?}");
+            };
+            assert!(message.contains(says), "{name}: {message}");
+            assert_eq!(branch, claimed, "{name}");
+            assert_eq!(kept.contains(&format!("atrium/{name}\n")), exists, "{name}");
+        }
+        assert_eq!(state("whole"), Some((WorktreeState::Ready, true)));
+        for name in ["done", "unwanted", "empty"] {
+            assert_eq!(state(name), None, "{name}");
+            assert!(!kept.contains(&format!("atrium/{name}\n")), "{name}");
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        for name in ["folder", "branch", "used"] {
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        rig.stop(true).await;
+        let store = db(&rig).await;
+        assert!(store.processes().await.unwrap().is_empty());
+        let trees = store.worktrees().await.unwrap();
+        assert!(trees.iter().all(|t| t.op.is_none()));
+    }
+    assert_eq!(git(&root, &["rev-parse", "atrium/used"]).await, used);
+    assert_eq!(git(&root, &["rev-parse", "atrium/moved"]).await, used);
+    assert_eq!(head(&dir.join("whole")).await, base);
+
+    // What was adopted is a worktree like any other.
+    rig.boot(|_| {}).await;
+    let mut c = rig.dev().await;
+    let mut w = m2s1_git_support::Watch::new(&rig).await;
+    let whole = &made["whole"];
+    c.ok(remove_cmd(whole, false, BranchDeletion::Force)).await;
+    w.removed(whole).await.unwrap();
+    assert!(!dir.join("whole").exists());
+    rig.stop(true).await;
 }
 
 /// S15: a crash after the run's rows are deleted and before its log folder is unlinked; the next start sweeps the orphan folder.

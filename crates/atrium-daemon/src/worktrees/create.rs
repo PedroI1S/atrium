@@ -1,0 +1,500 @@
+//! Creating an owned worktree (S7). Each step is stored before the next one,
+//! so a crash leaves a record that says exactly what Atrium made:
+//! 1. the intent, which the client gets as `Creating`;
+//! 2. the empty leaf, then its `LeafId`;
+//! 3. the branch, then `branch_created`;
+//! 4. the checkout, then `Ready`.
+
+use super::*;
+use crate::git_ops::{Tracked, track};
+use atrium_checks::AtriumToml;
+use atrium_git::Git;
+
+const DEFAULT_PREFIX: &str = "atrium/";
+const BRANCHES: &str = "refs/heads/";
+
+/// The folder and branch name of a worktree. Never cut: a name that gives
+/// too long a slug is refused.
+fn slug(name: &str) -> Result<String, Failure> {
+    if name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
+        return Err(invalid("Invalid worktree name"));
+    }
+    let mut slug = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() || slug.len() > WORKTREE_SLUG_MAX {
+        return Err(invalid(
+            "The worktree name must give 1 to 40 letters, digits and dashes",
+        ));
+    }
+    Ok(slug.to_owned())
+}
+
+struct Settings {
+    dir: Option<String>,
+    prefix: String,
+    base: Option<String>,
+}
+
+/// `[worktree]` decides where files are written, so like the checks it is
+/// used only from a file that the user trusts. A file that changes nothing
+/// here needs no trust.
+fn settings(loaded: config::Loaded, own_base: bool) -> Result<Settings, Failure> {
+    let trusted = match loaded.file.state {
+        ConfigState::Missing => {
+            return Ok(Settings {
+                dir: None,
+                prefix: DEFAULT_PREFIX.into(),
+                base: None,
+            });
+        }
+        ConfigState::Present { trusted, .. } => trusted,
+        ConfigState::TooLarge { .. } => false,
+    };
+    let Some(AtriumToml { worktree, .. }) = loaded.parsed else {
+        return Err(failure(ErrorCode::Precondition, "atrium.toml has errors"));
+    };
+    let base = worktree.base.filter(|_| !own_base);
+    let plain = worktree.dir.is_none() && worktree.branch_prefix == DEFAULT_PREFIX;
+    if !trusted && !(plain && base.is_none()) {
+        return Err(failure(
+            ErrorCode::Untrusted,
+            "atrium.toml says where worktrees go: trust it first",
+        ));
+    }
+    Ok(Settings {
+        dir: worktree.dir,
+        prefix: worktree.branch_prefix,
+        base,
+    })
+}
+
+fn folder(inner: &Inner, root: &RootRecord, dir: Option<&str>, slug: &str) -> PathBuf {
+    let dir = match dir {
+        Some(dir) => match dir.strip_prefix("~/") {
+            Some(rest) => inner.home.join(rest),
+            None => dir.into(),
+        },
+        None => {
+            let mut name = root.path.file_name().unwrap_or_default().to_owned();
+            name.push("-wt");
+            root.path.with_file_name(name)
+        }
+    };
+    // Spelled as git reports it: no doubled or trailing slashes.
+    dir.join(slug).components().collect()
+}
+
+/// Before anything is stored. `create_leaf` walks the ancestors and checks
+/// who owns them.
+fn check_folder(inner: &Inner, path: &Path) -> Result<(), Failure> {
+    let refuse = |why: &str| Err(failure(ErrorCode::Precondition, why));
+    if path.to_str().is_none_or(|p| p.len() > MAX_PATH_BYTES) {
+        return Err(invalid("The worktree's path is too long"));
+    }
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return refuse("The worktree folder must be absolute, without ..");
+    }
+    if path.starts_with(&inner.ws.slots_root)
+        || inner
+            .protected_paths
+            .iter()
+            .chain(&inner.data_paths)
+            .chain(&inner.protected_prefixes)
+            .any(|p| path.starts_with(p))
+    {
+        return refuse("The worktree folder is inside a protected folder");
+    }
+    let hub = inner.hub();
+    let mut taken = hub.ws.trees.values().map(|t| &t.path).chain(
+        hub.ws
+            .spaces
+            .values()
+            .flat_map(|w| &w.roots)
+            .map(|r| &r.path),
+    );
+    if taken.any(|t| path.starts_with(t)) {
+        return refuse("The worktree folder is taken, or inside a registered checkout");
+    }
+    if !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return refuse("The worktree folder exists already");
+    }
+    Ok(())
+}
+
+pub(super) async fn create(
+    inner: &Arc<Inner>,
+    workspace: WorkspaceId,
+    root_id: RootId,
+    name: String,
+    base: Option<String>,
+    until: Instant,
+) -> Result<WorktreeSummary, Failure> {
+    let slug = slug(&name)?;
+    if let Some(base) = &base {
+        check_ref(base)?;
+    }
+    let (edit, loaded) = config::current(inner, &workspace, &root_id, until).await?;
+    blocks::check(inner, Action::Write(&root_id, None))?;
+    let root = root_record(edit.store(), &root_id).await?;
+    drop(edit);
+    let settings = settings(loaded, base.is_some())?;
+    let path = folder(inner, &root, settings.dir.as_deref(), &slug);
+    check_folder(inner, &path)?;
+    let branch = format!("{}{slug}", settings.prefix);
+    // Git is also given the full name of the branch, within the same cap.
+    check_ref(&format!("{BRANCHES}{branch}"))?;
+
+    let stop = inner.ws.stop_token();
+    let ctx = context(&root_id, None, &root.path, None, until, stop);
+    let git = git_read(inner);
+    let (name, revision) = match base.or(settings.base) {
+        Some(name) => (name.clone(), name),
+        None => {
+            let main = entries(&git, &ctx, &root).await;
+            let main = main.map_err(|e| git_failure(inner, e))?.swap_remove(0);
+            let name = main.branch.ok_or_else(|| {
+                failure(
+                    ErrorCode::Precondition,
+                    "The main checkout is on no branch: choose a base",
+                )
+            })?;
+            let revision = format!("{BRANCHES}{name}");
+            (name, revision)
+        }
+    };
+    let commit = resolve(inner, &git, &ctx, &root, &revision).await?;
+    match git
+        .resolve(&ctx, &repo(&root), &format!("{BRANCHES}{branch}"))
+        .await
+    {
+        Ok(_) => {
+            return Err(failure(
+                ErrorCode::Precondition,
+                "The branch exists already",
+            ));
+        }
+        Err(GitError::Failed { .. }) => {}
+        Err(error) => return Err(git_failure(inner, error)),
+    }
+
+    let edit = inner.ws.edit(inner).await?;
+    let summary = edit.summary(&workspace)?;
+    if !summary.roots.iter().any(|r| r.root_id == root_id) {
+        return Err(unknown());
+    }
+    if inner.hub().ws.trees.len() >= MAX_WORKTREES_TOTAL {
+        return Err(failure(ErrorCode::LimitReached, "Worktree limit reached"));
+    }
+    blocks::check(inner, Action::Write(&root_id, None))?;
+    check_folder(inner, &path)?;
+    available(inner, until)?;
+    let now = now_ms();
+    let t = WorktreeRecord {
+        worktree_id: WorktreeId(new_id("wt_").map_err(internal)?),
+        root_id,
+        path,
+        kind: WorktreeKind::Owned,
+        branch: Some(branch.clone()),
+        base: Some(BaseRef {
+            name,
+            commit: commit.clone(),
+        }),
+        leaf: None,
+        state: WorktreeState::Creating,
+        op: Some(WorktreeOp::Create {
+            branch,
+            branch_created: false,
+            base_commit: commit,
+        }),
+        verdict_seq: 0,
+        created_ms: now,
+        updated_ms: now,
+    };
+    let tracked = track(inner, &t.worktree_id.0)?;
+    let summary = save(&edit, &workspace, &t, |_| {})
+        .await
+        .map_err(store_failure)?;
+    drop(edit);
+    tokio::spawn(run(inner.clone(), workspace, root, t, tracked));
+    Ok(summary)
+}
+
+async fn run(
+    inner: Arc<Inner>,
+    workspace: WorkspaceId,
+    root: RootRecord,
+    mut t: WorktreeRecord,
+    tracked: Tracked,
+) {
+    let cancel = &tracked.cancel;
+    let until = Instant::now() + GIT_WORKTREE_TIMEOUT;
+    let guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(failure(ErrorCode::Busy, "Daemon stopping")),
+        guard = RootWrite::acquire(&inner, &t.root_id, Some(&t.worktree_id), until) => guard,
+    };
+    let (ended, _guard) = match guard {
+        Ok(guard) => {
+            let ended = make(&inner, &guard, &workspace, &root, &mut t, cancel).await;
+            (ended, Some(guard))
+        }
+        Err((_, message)) => {
+            // Nothing was made, so the branch, if there is one, isn't ours.
+            t.branch = None;
+            (Err(Stop::Failed(message)), None)
+        }
+    };
+    let head = match ended {
+        Ok(head) => {
+            t.state = WorktreeState::Ready;
+            head
+        }
+        Err(Stop::Failed(message)) => {
+            t.state = WorktreeState::Failed {
+                message: cut(&message, MAX_TEXT_BYTES),
+            };
+            None
+        }
+        Err(Stop::Leave) => return,
+    };
+    t.op = None;
+    settle(&inner, &workspace, &root, &mut t, cancel, |s| {
+        s.head = head.clone()
+    })
+    .await;
+}
+
+async fn make(
+    inner: &Arc<Inner>,
+    guard: &RootWrite,
+    workspace: &WorkspaceId,
+    root: &RootRecord,
+    t: &mut WorktreeRecord,
+    cancel: &CancelToken,
+) -> Result<Option<String>, Stop> {
+    let until = Instant::now() + GIT_WORKTREE_TIMEOUT + COMMAND_DEADLINE;
+    let id = t.worktree_id.clone();
+    let ctx = context(&t.root_id, Some(&id), &t.path, None, until, cancel);
+    let error = match steps(inner, guard.git(), &ctx, workspace, root, t).await {
+        Ok(entry) => return Ok(entry.head),
+        Err((_, message)) => message,
+    };
+    // The cleanup doesn't listen to the cancel that may have caused it.
+    let until = Instant::now() + COMMAND_DEADLINE;
+    let late = CancelToken::default();
+    let ctx = context(&t.root_id, Some(&id), &t.path, None, until, &late);
+    let Some(WorktreeOp::Create {
+        branch,
+        branch_created,
+        base_commit,
+    }) = t.op.clone()
+    else {
+        return Err(Stop::Failed(error));
+    };
+    match undo(
+        guard.git(),
+        &ctx,
+        root,
+        t,
+        branch,
+        branch_created,
+        &base_commit,
+    )
+    .await
+    {
+        Ok(left) => Err(Stop::Failed(format!("{error}{left}"))),
+        // The daemon is going: the next start reads the intent.
+        Err(_) if inner.phase() == Phase::Stopping => Err(Stop::Leave),
+        Err(undone) => Err(Stop::Failed(format!("{error}. Not cleaned up: {undone}"))),
+    }
+}
+
+async fn steps(
+    inner: &Arc<Inner>,
+    git: &Git,
+    ctx: &GitCtx,
+    workspace: &WorkspaceId,
+    root: &RootRecord,
+    t: &mut WorktreeRecord,
+) -> Result<WorktreeEntry, Failure> {
+    let failed = |e| git_failure(inner, e);
+    git_dir(root, &root.path)?;
+    check_folder_again(inner, t)?;
+    // No process: the recorder doesn't ask about this one.
+    blocks::check(inner, Action::Write(&t.root_id, Some(&t.worktree_id)))?;
+    let (dev, ino) = git.create_leaf(&repo(root), &t.path).map_err(failed)?;
+    t.leaf = Some(LeafId { dev, ino });
+    store_step(inner, workspace, t).await?;
+
+    let Some(WorktreeOp::Create {
+        branch,
+        base_commit,
+        ..
+    }) = t.op.clone()
+    else {
+        return Err(internal("a creation without its intent"));
+    };
+    git.create_branch(ctx, &repo(root), &branch, &base_commit)
+        .await
+        .map_err(failed)?;
+    t.op = Some(WorktreeOp::Create {
+        branch: branch.clone(),
+        branch_created: true,
+        base_commit,
+    });
+    store_step(inner, workspace, t).await?;
+
+    git.add_worktree(ctx, &repo(root), &t.path, &branch)
+        .await
+        .map_err(failed)
+}
+
+/// Another worktree can have been registered around this folder since.
+fn check_folder_again(inner: &Inner, t: &WorktreeRecord) -> Result<(), Failure> {
+    let hub = inner.hub();
+    let mut others = hub
+        .ws
+        .trees
+        .values()
+        .filter(|o| o.worktree_id != t.worktree_id);
+    if others.any(|o| t.path.starts_with(&o.path)) {
+        return Err(failure(
+            ErrorCode::Precondition,
+            "The worktree folder is inside a registered checkout",
+        ));
+    }
+    Ok(())
+}
+
+async fn store_step(
+    inner: &Arc<Inner>,
+    workspace: &WorkspaceId,
+    t: &mut WorktreeRecord,
+) -> Result<(), Failure> {
+    let edit = inner.ws.edit(inner).await?;
+    t.updated_ms = now_ms();
+    save(&edit, workspace, t, |_| {})
+        .await
+        .map(|_| ())
+        .map_err(store_failure)
+}
+
+/// Takes back what this creation made, and only that: the leaf if it is
+/// still that folder and empty, and the branch if it is still where Atrium
+/// put it. Automatic-safe. Says what is left, for the user, and keeps
+/// `t.branch` only if the branch is Atrium's and still there.
+async fn undo(
+    git: &Git,
+    ctx: &GitCtx,
+    root: &RootRecord,
+    t: &mut WorktreeRecord,
+    branch: String,
+    branch_created: bool,
+    base_commit: &str,
+) -> Result<&'static str, GitError> {
+    t.branch = branch_created.then(|| branch.clone());
+    let mut left = "";
+    if let Some(leaf) = t.leaf {
+        git.remove_empty_leaf(&t.path, (leaf.dev, leaf.ino))?;
+        if leaf_of(&t.path) == t.leaf {
+            left = ". Its folder isn't empty and was left in place";
+        }
+    }
+    if !branch_created {
+        return Ok(left);
+    }
+    match git
+        .delete_branch(ctx, &repo(root), &branch, base_commit, None)
+        .await
+    {
+        Ok(()) => t.branch = None,
+        // Somebody's commits are on it, it is checked out, or it is gone.
+        Err(GitError::Changed(_) | GitError::Precondition(_)) => {
+            if left.is_empty() {
+                left = ". Its branch is in use and was kept";
+            }
+        }
+        Err(GitError::Failed { .. }) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(left)
+}
+
+/// After a crash: a checkout that git finished is adopted, anything else is
+/// taken back.
+pub(super) async fn recover(
+    git: &Git,
+    ctx: &GitCtx,
+    root: &RootRecord,
+    t: &mut WorktreeRecord,
+    branch: String,
+    branch_created: bool,
+    base_commit: &str,
+) -> Result<(), Stop> {
+    const INTERRUPTED: &str = "The creation was interrupted by a restart";
+    let finished = async {
+        git_dir(root, &root.path).map_err(|(_, message)| GitError::Precondition(message))?;
+        let entries = entries(git, ctx, root).await?;
+        Ok::<_, GitError>(entries.iter().any(|entry| {
+            entry.path == t.path
+                && entry.branch.as_ref() == Some(&branch)
+                && is_complete(root, t, entry)
+        }))
+    }
+    .await;
+    let error = match finished {
+        Ok(true) if branch_created => {
+            t.branch = Some(branch);
+            return Ok(());
+        }
+        Ok(_) => match undo(git, ctx, root, t, branch, branch_created, base_commit).await {
+            Ok(left) => return Err(Stop::Failed(format!("{INTERRUPTED}{left}"))),
+            Err(error) => error,
+        },
+        Err(error) => {
+            t.branch = branch_created.then_some(branch);
+            error
+        }
+    };
+    Err(Stop::Failed(format!(
+        "{INTERRUPTED}. Not cleaned up: {error}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slug_is_plain_and_never_cut() {
+        for (name, expected) in [
+            ("Fix login", "fix-login"),
+            ("  ../..//a b--c! ", "a-b-c"),
+            ("Ação 2", "a-o-2"),
+        ] {
+            assert_eq!(slug(name).unwrap(), expected);
+        }
+        assert_eq!(slug(&"a".repeat(WORKTREE_SLUG_MAX)).unwrap().len(), 40);
+        for bad in [
+            "",
+            "  ",
+            "..",
+            "é",
+            "a\nb",
+            &"a".repeat(WORKTREE_SLUG_MAX + 1),
+        ] {
+            assert_eq!(slug(bad).unwrap_err().0, ErrorCode::Invalid, "{bad:?}");
+        }
+    }
+}
