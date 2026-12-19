@@ -335,6 +335,17 @@ S14 requires a test that builds "the largest legal instance of every new respons
 
 **Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2, §3.5 and M2S1-03's requirement 7.
 
+## CR-32 — M2S1-02-git — 2026-12-13 — filesystem safety boundary and temporary-index dependency
+
+**Accepted by the orchestrator under D-226 (D-251): use rustix 1.1.5 (fs/process) and tempfile; no unsafe in atrium-git, including tests.**
+
+1. `crates/atrium-git/src/worktree.rs` implements S7's descriptor-relative `openat(O_NOFOLLOW)`/`mkdirat` walk and owner checks using narrowly scoped, SAFETY-commented unsafe libc calls. §2 permits unsafe only in `atrium-host` and the named macOS app module. CR-29 removes the need for the git runner's private unsafe wait probe (now removed), but provides no filesystem primitives. The Linux-only descendant test also uses unsafe `prctl`/`waitpid` to adopt and reap exactly its orphaned grandchild; it restores its subreaper flag.
+   **Requested:** move these filesystem primitives and the test-only adoption helper behind safe `atrium-host` APIs, with orchestrator-owned declarations and host-task ownership of implementations. Alternatively, explicitly approve the existing worktree module and this one Linux test as narrow exceptions to §2 after security review. Do not broadly allow unsafe in atrium-git. Until the decision, work on this boundary stops; the existing implementation is retained for review, not claimed compliant.
+2. `atrium-git` already uses `tempfile = "3"` for private temporary indexes and isolated repository tests. It is already locked, but is not in §2's explicit dependency allowlist for the new crates. No package was downloaded and Cargo.lock was not changed.
+   **Requested:** permit the existing locked `tempfile` dependency for atrium-git (production snapshot lifetime and dev fixtures). Removing it requires a replacement secure temporary-directory lifetime implementation; substituting predictable shared filenames would weaken S5 and requirement 5.
+
+All work independent of these decisions continues under the frozen interfaces: CR-29 group shutdown with grace; missing rename validation; bounded push outcomes; complete runtime worktree/conflict lists for the daemon's wire omission counters; tests and the complete audit handoff. S7's stored LeafId, ownership classification, write locks, and crash-recovery journal remain the daemon's responsibility under its existing frozen API, not a proposed transfer to this crate.
+
 ## CR-30 — M2S1-04-pty — 2026-12-13 — the daemon can't see a terminal's shell exit, nor find the login shell
 
 **Accepted by the orchestrator under D-226 (D-248).** Implemented in M2S1-04 round 2. Two things that S10 and §3.3 ask of the daemon need code that §2 allows only in `atrium-host`, and §3.5 doesn't offer them:
@@ -406,6 +417,16 @@ S14 requires a test that builds "the largest legal instance of every new respons
 **Change:** S4, S5, S7, S9, S13 and requirement 2 of M2S1-02 say so; two new functions, `create_leaf` and `remove_empty_leaf`, in `atrium-git`. `WorktreeEntry.branch` is `None` for a name that isn't UTF-8.
 
 **Affected:** contract §3.5, §4 and §8; `atrium-git` (M2S1-02); the daemon's worktree creation and recovery (M2S1-07a), which calls the two functions.
+
+## CR-37 — M2S1-02 worker, round 2 — 2026-12-13 — pairing unstaged renames without hashing unselected content
+
+**Settled by the orchestrator under D-226 (D-253): the first of the two options below. The contract's S5 says so.** S5 says a rename requires both ids. The round-2 instruction for findings 6/7 says commit must not snapshot or hash files that are not selected. Those rules conflict when an unstaged rename is represented by a tracked deletion plus an unselected untracked destination: Git's rename classification depends on the destination's content, which is outside the selection.
+
+Concrete case: commit `old`; copy its bytes to untracked `new` and remove `old`, without staging either. A full Changes snapshot classifies this as a rename. A commit request selecting only `old` has no rename metadata in CommitRequest. Its selected-only snapshot sees a deletion, while detecting that `new` is a rename requires inspecting/hashing that unselected content. Git status does not pair this untracked destination with the deletion. An inode comparison cannot settle it: copy-and-delete, or a similar-content rename, has different inodes.
+
+**Requested decision:** either define S5's server-side pairing as renames present in the real index or detected from selected destinations against tracked deletions, or extend the validated commit input/preview with rename-pair metadata so the server can enforce the full Changes selection without hashing unselected content. Restoring a whole-worktree snapshot in commit would reintroduce finding 6 and is not proposed.
+
+The implementation enforces indexed rename pairs and pairs found in the selected-only snapshot. Work on the unresolved unstaged/unselected-destination case stops here, as instructed; other round-2 changes and verification continue. A complete S5 conformance claim is blocked on this decision.
 
 ## CR-38 — orchestrator, from M2S1-02's review — 2026-12-14 — git: what a success has to prove
 
