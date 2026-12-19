@@ -411,6 +411,9 @@ pub(crate) struct WorkspaceFeed {
     terminals: BTreeMap<TerminalId, TerminalSummary>,
     running: BTreeMap<GitOpId, GitOpSummary>,
     latest: BTreeMap<WorktreeId, GitOpSummary>,
+    /// A worktree was posted or removed: for a session that waits for its
+    /// worktree to be created.
+    pub(crate) trees_changed: Arc<tokio::sync::Notify>,
 }
 
 impl Hub {
@@ -472,9 +475,11 @@ impl WorkspaceFeed {
             }
             WorktreeUpdated { worktree: t } => {
                 self.trees.insert(t.worktree_id.clone(), t.clone());
+                self.trees_changed.notify_waiters();
             }
             WorktreeRemoved { worktree_id } => {
                 self.trees.remove(worktree_id);
+                self.trees_changed.notify_waiters();
                 self.terminals.retain(|_, t| &t.worktree_id != worktree_id);
                 self.latest.remove(worktree_id);
                 self.running.retain(|_, op| &op.worktree_id != worktree_id);
