@@ -16,7 +16,7 @@ use atrium_core::{
     ApprovalLedger, LedgerError, NewThread, RequestKey, Signal, StorageStatus, Store,
 };
 use atrium_host::lifecycle;
-use atrium_protocol::agent::SessionCommand;
+use atrium_protocol::agent::{Provider, SessionCommand};
 use atrium_protocol::limits::REPLAY_PAGE_EVENTS;
 use atrium_protocol::policy::{
     ListedRule, Preset, RememberScope, Rule, RuleDraft, RuleId, RuleOrigin, RuleScope,
@@ -82,7 +82,7 @@ pub(crate) fn is_slow(command: &DaemonCommand) -> bool {
             | DaemonCommand::SetWorktreeBase { .. }
             | DaemonCommand::RunChecks { .. }
             | DaemonCommand::ListCheckRuns { .. }
-    )
+    ) || matches!(command, DaemonCommand::StartThread { location, .. } if !location.is_home())
 }
 
 fn value<T: serde::Serialize>(of: &T) -> Result<Value, Failure> {
@@ -225,7 +225,8 @@ pub(crate) async fn run(
                 crate::blocks::can_spawn(inner)?;
             }
             if location.is_home() {
-                start_thread(inner, agent, message).await
+                let start = prepare(inner, agent, true)?;
+                start_thread(inner, start, message, Location::Home, None).await
             } else {
                 crate::sessions::start_in(inner, agent, message, location).await
             }
@@ -495,14 +496,28 @@ pub(crate) async fn run(
     }
 }
 
-async fn start_thread(
-    inner: &Arc<Inner>,
-    agent: AgentLaunch,
-    message: Option<String>,
-) -> Result<Value, Failure> {
+/// What a `StartThread` starts, checked before anything is created.
+pub(crate) struct Start {
+    agent: Agent,
+    provider: Provider,
+    model: Option<String>,
+    effort: Option<String>,
+    preset: Preset,
+}
+
+pub(crate) fn prepare(inner: &Inner, agent: AgentLaunch, home: bool) -> Result<Start, Failure> {
     inner.can_start_turns()?;
-    let message = message.filter(|text| !text.trim().is_empty());
     let (agent, provider, model, effort, preset) = match agent {
+        AgentLaunch::Native {
+            preset: Preset::Home,
+            ..
+        } if !home => {
+            // m2-stage1 S1.
+            return Err(failure(
+                ErrorCode::Invalid,
+                "a workspace thread can't use the Home preset",
+            ));
+        }
         AgentLaunch::Native {
             provider,
             model,
@@ -536,9 +551,33 @@ async fn start_thread(
             fake::PROVIDER,
             None,
             None,
-            Preset::Home,
+            if home { Preset::Home } else { Preset::Normal },
         ),
     };
+    Ok(Start {
+        agent,
+        provider,
+        model,
+        effort,
+        preset,
+    })
+}
+
+pub(crate) async fn start_thread(
+    inner: &Arc<Inner>,
+    start: Start,
+    message: Option<String>,
+    location: Location,
+    until: Option<std::time::Instant>,
+) -> Result<Value, Failure> {
+    let Start {
+        agent,
+        provider,
+        model,
+        effort,
+        preset,
+    } = start;
+    let message = message.filter(|text| !text.trim().is_empty());
     let created = inner
         .store
         .create_thread(NewThread {
@@ -546,7 +585,7 @@ async fn start_thread(
             model: model.clone(),
             effort: effort.clone(),
             preset,
-            location: Location::Home,
+            location: location.clone(),
             title: message
                 .as_deref()
                 .and_then(title_from)
@@ -562,6 +601,8 @@ async fn start_thread(
         model,
         effort,
         preset,
+        location,
+        until,
         resume: None,
         message,
     };
@@ -638,6 +679,8 @@ async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, F
         model: stored.model,
         effort: stored.effort,
         preset: stored.preset,
+        location: stored.location,
+        until: None,
         resume: Some(resume),
         message: None,
     };
@@ -1025,7 +1068,6 @@ async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atrium_protocol::agent::Provider;
     use atrium_protocol::thread::ThreadState;
     use atrium_protocol::workspace::{WorkspaceId, WorktreeId};
 

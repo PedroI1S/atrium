@@ -2,6 +2,8 @@
 //! `mod m2s1_support;` in each test binary. No process-global env changes.
 #![allow(dead_code)]
 
+pub mod checks;
+
 use crate::common::{Rig, Wire, soon};
 use atrium_core::store::SqliteStore;
 use atrium_core::{Store, WorkspaceStore};

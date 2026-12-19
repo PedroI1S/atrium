@@ -98,11 +98,173 @@ async fn s13_killed_between_intent_and_confirm() {
     assert!(db(&rig).await.processes().await.unwrap().is_empty());
 }
 
+/// A daemon in a process of its own, for a test to kill: it opens `folder` as
+/// [`Rig`] would, and runs until then.
+async fn daemon_to_kill(folder: &std::path::Path) {
+    let mut options =
+        atrium_daemon::Options::new(common::paths(folder), folder.join("home").to_path_buf());
+    options.unit_paths_runner = None;
+    options.xdg_config_home = None;
+    options.dev_socket = true;
+    let _daemon = atrium_daemon::Daemon::start(options).await.unwrap();
+    soon(std::future::pending::<()>()).await;
+}
+
+/// SIGKILL while a check runs: the check outlives the daemon, and the next
+/// start ends it and says so.
+async fn killed_during_a_check(test: &str) {
+    use atrium_protocol::checks::*;
+    use atrium_protocol::thread::Cleanup;
+    use checks::*;
+    const FOLDER: &str = "ATRIUM_TEST_DAEMON_TO_KILL";
+    if let Some(folder) = std::env::var_os(FOLDER) {
+        return daemon_to_kill(std::path::Path::new(&folder)).await;
+    }
+    let rig = Rig::in_folder(common::folder());
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--include-ignored"])
+        .env(FOLDER, rig.folder.path())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    common::listening(&rig.paths.socket).await;
+    let mut p = Project::on(
+        rig,
+        &format!(
+            "[checks]\nslow = 'echo $$ > $HOME/part; mv $HOME/part $HOME/pid; {}'\nlast = 'true'",
+            waits("go")
+        ),
+    )
+    .await;
+    let running = p.run(None).await.run_id;
+    let queued = p.run(None).await.run_id;
+    common::until(|| home("pid").exists()).await;
+    let pid = std::fs::read_to_string(home("pid")).unwrap();
+    let pid = pid.trim().parse().unwrap();
+    soon(child.kill()).await.unwrap();
+    assert!(
+        atrium_host::supervise::identify(pid).unwrap().is_some(),
+        "the check outlived its daemon"
+    );
+    p.reboot().await;
+    common::until(|| atrium_host::supervise::identify(pid).unwrap().is_none()).await;
+    let runs = p.runs().await;
+    assert_eq!([&runs[0].run_id, &runs[1].run_id], [&queued, &running]);
+    for run in &runs {
+        assert_eq!(outcome(run), Some(&RunOutcome::Interrupted));
+        assert!(run.finished_at_ms.is_some());
+    }
+    let statuses = |run: &CheckRunSummary| -> Vec<_> {
+        run.results.iter().map(|r| r.status.clone()).collect()
+    };
+    assert_eq!(
+        statuses(&runs[0]),
+        [CheckStatus::Skipped, CheckStatus::Skipped]
+    );
+    assert_eq!(
+        statuses(&runs[1]),
+        [CheckStatus::Cancelled, CheckStatus::Skipped]
+    );
+    assert_eq!(runs[0].cleanup, None);
+    assert_eq!(runs[1].cleanup, Some(Cleanup::Verified));
+    let snap = view(&p.rig).await;
+    assert!(snap.blocks.is_empty());
+    let shown = snap.trees[0].checks.as_ref().unwrap();
+    assert_eq!(shown.run_id, queued);
+    assert_eq!(shown.outcome, Some(RunOutcome::Interrupted));
+    // Nothing holds the worktree or the slot.
+    open("go");
+    let run = p.run(None).await.run_id;
+    let done = p.finished(&run).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Passed));
+    p.rig.stop(true).await;
+    assert!(db(&p.rig).await.processes().await.unwrap().is_empty());
+}
+
+/// S13, the part of `s13_killed_during_check_commit_and_terminal` that needs
+/// only checks.
+#[tokio::test]
+async fn s13_killed_during_a_check() {
+    if checks::isolated("s13_killed_during_a_check").await {
+        killed_during_a_check("s13_killed_during_a_check").await;
+    }
+}
+
 /// S13.
-#[test]
+///
+/// Missing: the same kill during a `Commit` (stage B) and with a terminal open
+/// (M2S1-07b).
+#[tokio::test]
 #[ignore = "M2S1-07a"]
-fn s13_killed_during_check_commit_and_terminal() {
-    unimplemented!("M2S1-07a")
+async fn s13_killed_during_check_commit_and_terminal() {
+    const TEST: &str = "s13_killed_during_check_commit_and_terminal";
+    if checks::isolated(TEST).await {
+        killed_during_a_check(TEST).await;
+        unimplemented!("M2S1-07a: a commit (stage B) and a terminal (M2S1-07b)")
+    }
+}
+
+/// S13: a check whose process can't be found again. Its run says so, and what
+/// it could touch is blocked until the user says it is fine.
+#[tokio::test]
+async fn s13_a_check_with_unknown_cleanup_blocks_its_resources() {
+    use atrium_protocol::checks::*;
+    use atrium_protocol::thread::Cleanup;
+    let rig = Rig::start().await;
+    let mut p = checks::Project::on(rig, "[checks]\nok = 'true'").await;
+    p.rig.stop(true).await;
+    let store = db(&p.rig).await;
+    let mut unknown = checks::record(&p.ws, &p.tree, 1);
+    unknown.summary.state = CheckRunState::Running { position: 0 };
+    unknown.summary.results[0].status = CheckStatus::Running;
+    // An earlier check of the same run was cleaned up. That says nothing
+    // about this one.
+    unknown.summary.cleanup = Some(Cleanup::Verified);
+    // This one lost its process record too.
+    let mut lost = unknown.clone();
+    lost.summary.run_id = CheckRunId("run_0000000000000002".into());
+    for run in [&unknown, &lost] {
+        store.insert_run(run).await.unwrap();
+    }
+    store
+        .process_intent(&ProcessOwner::CheckRun {
+            run: unknown.summary.run_id.clone(),
+            worktree: p.tree.clone(),
+            slot: 0,
+        })
+        .await
+        .unwrap();
+    drop(store);
+    p.reboot().await;
+    let runs = p.runs().await;
+    let cleanups: Vec<_> = runs.iter().map(|run| run.cleanup).collect();
+    assert_eq!(cleanups, [None, Some(Cleanup::Unverified)]);
+    for run in &runs {
+        assert_eq!(checks::outcome(run), Some(&RunOutcome::Interrupted));
+        assert_eq!(run.results[0].status, CheckStatus::Cancelled);
+    }
+    let resources: Vec<_> = view(&p.rig)
+        .await
+        .blocks
+        .into_iter()
+        .map(|block| block.resource)
+        .collect();
+    assert_eq!(resources.len(), 3);
+    for resource in [
+        BlockedResource::Worktree {
+            worktree_id: p.tree.clone(),
+        },
+        BlockedResource::Root {
+            root_id: p.ws.roots[0].root_id.clone(),
+        },
+        BlockedResource::Slot {
+            workspace_id: p.ws.workspace_id.clone(),
+            slot: 0,
+        },
+    ] {
+        assert!(resources.contains(&resource), "{resource:?}");
+    }
+    p.rig.stop(true).await;
 }
 
 /// S13.
@@ -296,17 +458,122 @@ fn s7_crash_at_each_create_and_remove_step() {
 }
 
 /// S15: a crash after the run's rows are deleted and before its log folder is unlinked; the next start sweeps the orphan folder.
-#[test]
-#[ignore = "M2S1-07a"]
-fn s15_crash_between_row_delete_and_unlink_is_swept() {
-    unimplemented!("M2S1-07a")
+#[tokio::test]
+async fn s15_crash_between_row_delete_and_unlink_is_swept() {
+    use atrium_protocol::limits::CHECK_RUNS_KEPT_PER_WORKTREE;
+    let rig = Rig::start().await;
+    let mut p = checks::Project::on(rig, "[checks]\nok = 'true'").await;
+    p.rig.stop(true).await;
+    let logs = p.rig.paths.data_dir.join("checks");
+    let folder = |n: u64| logs.join(format!("run_{n:016x}"));
+    let store = db(&p.rig).await;
+    let count = CHECK_RUNS_KEPT_PER_WORKTREE as u64 + 1;
+    let mut unlinked = Vec::new();
+    for n in 1..=count {
+        std::fs::create_dir_all(folder(n)).unwrap();
+        std::fs::write(folder(n).join("0.log"), "log").unwrap();
+        // The crash: the row's deletion is stored, and the folder it asks
+        // to be unlinked is left.
+        unlinked.extend(checks::passed(&*store, &checks::record(&p.ws, &p.tree, n)).await);
+    }
+    assert_eq!(unlinked.len(), 1);
+    assert_eq!(unlinked[0].file_name(), folder(1).file_name());
+    drop(store);
+    // Not Atrium's: it stays.
+    std::fs::create_dir(logs.join("notes")).unwrap();
+    assert!(folder(1).exists());
+    p.reboot().await;
+    assert!(!folder(1).exists());
+    assert!((2..=count).all(|n| folder(n).join("0.log").exists()));
+    assert!(logs.join("notes").exists());
+    assert_eq!(p.runs().await.len(), CHECK_RUNS_KEPT_PER_WORKTREE);
+    p.rig.stop(true).await;
+}
+
+/// Requirement 6, for what stages A and C recover: the process, then the run
+/// that takes its cleanup from it, then the logs, whose row that end pruned,
+/// and last discovery, which the runs' worktree comes out of.
+async fn recovery_order() {
+    use atrium_protocol::checks::*;
+    use atrium_protocol::limits::CHECK_RUNS_KEPT_PER_WORKTREE;
+    use atrium_protocol::thread::Cleanup;
+    let rig = Rig::start().await;
+    let root = repo(&rig, "main").await;
+    let linked = root.parent().unwrap().join("linked");
+    let path = linked.to_str().unwrap();
+    git(&root, &["worktree", "add", "-b", "agent", path]).await;
+    let mut p = checks::Project::on(rig, "[checks]\nok = 'true'").await;
+    let trees = view(&p.rig).await.trees;
+    let id = |kind| {
+        let tree = trees.iter().find(|tree| tree.kind == kind).unwrap();
+        tree.worktree_id.clone()
+    };
+    let (main, gone) = (id(WorktreeKind::Main), id(WorktreeKind::Discovered));
+    p.rig.stop(true).await;
+    let logs = p.rig.paths.data_dir.join("checks");
+    let folder = |n: u64| logs.join(format!("run_{n:016x}"));
+    let store = db(&p.rig).await;
+    // The oldest run is open, with as many finished ones as are kept.
+    let open = |tree: &WorktreeId, n| {
+        let mut run = checks::record(&p.ws, tree, n);
+        run.summary.state = CheckRunState::Running { position: 0 };
+        run.summary.results[0].status = CheckStatus::Running;
+        run
+    };
+    store.insert_run(&open(&main, 1)).await.unwrap();
+    for n in 2..2 + CHECK_RUNS_KEPT_PER_WORKTREE as u64 {
+        let unlink = checks::passed(&*store, &checks::record(&p.ws, &main, n)).await;
+        assert!(unlink.is_empty(), "an open run isn't pruned");
+    }
+    store.insert_run(&open(&gone, 99)).await.unwrap();
+    store
+        .process_intent(&ProcessOwner::CheckRun {
+            run: CheckRunId("run_0000000000000063".into()),
+            worktree: gone.clone(),
+            slot: 0,
+        })
+        .await
+        .unwrap();
+    drop(store);
+    for n in [1, 2, 99] {
+        std::fs::create_dir_all(folder(n)).unwrap();
+    }
+    std::fs::remove_dir_all(&linked).unwrap();
+    p.reboot().await;
+    // Runs before logs: ending run 1 pruned it, and the same start swept it.
+    assert!(!folder(1).exists());
+    assert!(folder(2).exists() && folder(99).exists());
+    // Processes before runs.
+    let run = checks::runs(&mut p.wire, &gone).await.remove(0);
+    assert_eq!(checks::outcome(&run), Some(&RunOutcome::Interrupted));
+    assert_eq!(run.cleanup, Some(Cleanup::Unverified));
+    // Discovery, and each worktree's newest run on top of it.
+    let trees = view(&p.rig).await.trees;
+    let tree = |id| trees.iter().find(|tree| tree.worktree_id == id).unwrap();
+    let missing = tree(gone);
+    assert_eq!(missing.state, WorktreeState::Missing);
+    assert_eq!(missing.checks.as_ref().unwrap().run_id, run.run_id);
+    let newest = tree(main).checks.as_ref().unwrap();
+    assert_eq!(newest.outcome, Some(RunOutcome::Passed));
+    p.rig.stop(true).await;
+}
+
+/// The part of `req6_recovery_order` that needs no worktree or git operation.
+#[tokio::test]
+async fn req6_processes_then_runs_then_logs_then_discovery() {
+    recovery_order().await;
 }
 
 /// Requirement 6: processes, operations, worktree intents, lock files, orphan logs, discovery.
-#[test]
+///
+/// Missing, from stage B: an interrupted operation, whose process row has to be
+/// retired before its outcome is decided; a worktree intent of a crashed
+/// creation; and the lock file that one of them left.
+#[tokio::test]
 #[ignore = "M2S1-07a"]
-fn req6_recovery_order() {
-    unimplemented!("M2S1-07a")
+async fn req6_recovery_order() {
+    recovery_order().await;
+    unimplemented!("M2S1-07a: operations, worktree intents and lock files (stage B)")
 }
 
 #[tokio::test]
