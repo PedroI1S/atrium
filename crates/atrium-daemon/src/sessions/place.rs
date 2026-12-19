@@ -2,13 +2,16 @@
 //! `m2-stage1.md` S1, M2S1-07a requirement 4). Resolved for every
 //! incarnation, a resume included, right before its agent starts: the folder
 //! and its git directories can have changed since the last one.
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use atrium_core::{LeafId, RootRecord};
 use atrium_git::GitCtx;
 use atrium_host::supervise::{CancelToken, ProcessOwner};
 use atrium_protocol::limits::{COMMAND_DEADLINE, GIT_WORKTREE_TIMEOUT, MAX_PATH_BYTES};
@@ -73,44 +76,104 @@ async fn ready(inner: &Inner, id: &WorktreeId) -> Result<WorktreeSummary, String
     }
 }
 
-/// The worktree's own git directory, from its `.git` entry: the folder
-/// itself, or the one a linked worktree's file names.
-fn git_dir(folder: &Path) -> Result<PathBuf, String> {
-    let entry = folder.join(".git");
-    let error = |error: std::io::Error| format!("{}: {error}", entry.display());
+/// What the store and the hub say about a worktree.
+pub(crate) struct Registered {
+    pub(crate) tree: WorktreeSummary,
+    pub(crate) root: RootRecord,
+    leaf: Option<LeafId>,
+}
+
+/// A worktree's folder as it was found. Two that are equal are the same
+/// folder with the same git directory, not only the same path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Folder {
+    id: (u64, u64),
+    git_dir: PathBuf,
+}
+
+impl Registered {
+    pub(crate) async fn load(inner: &Inner, id: &WorktreeId) -> Result<Self, String> {
+        let gone = || "the worktree is gone".to_owned();
+        let store = &inner.ws.store;
+        let records = store.worktrees().await.map_err(|error| error.to_string())?;
+        let workspaces = store
+            .workspaces()
+            .await
+            .map_err(|error| error.to_string())?;
+        let tree = inner.hub().ws.trees.get(id).cloned().ok_or_else(gone)?;
+        let record = records
+            .into_iter()
+            .find(|record| record.worktree_id == *id)
+            .ok_or_else(gone)?;
+        let root = workspaces
+            .into_iter()
+            .filter(|workspace| workspace.workspace_id == tree.workspace_id)
+            .flat_map(|workspace| workspace.roots)
+            .find(|root| root.root_id == tree.root_id)
+            .ok_or("the worktree's repository isn't in the workspace any more")?;
+        Ok(Self {
+            tree,
+            root,
+            leaf: record.leaf,
+        })
+    }
+
+    /// Shows, from the disk alone, that the worktree's folder is the one that
+    /// was registered: no link and no replacement, a checkout of its
+    /// repository, and for a linked worktree the one that git has at this
+    /// path. Without it, whatever is at the path now would be used in the
+    /// worktree's name. Nothing holds the folder afterwards, so this is asked
+    /// right before each use.
+    pub(crate) fn find(&self) -> Result<Folder, String> {
+        let replaced = || "the worktree's folder was replaced".to_owned();
+        let path = Path::new(&self.tree.path);
+        let found = fs::symlink_metadata(path).map_err(|_| "the worktree's folder is gone")?;
+        let id = (found.dev(), found.ino());
+        if !found.is_dir()
+            || fs::canonicalize(path).ok().as_deref() != Some(path)
+            || self.leaf.is_some_and(|leaf| (leaf.dev, leaf.ino) != id)
+        {
+            return Err(replaced());
+        }
+        let git_dir = crate::worktrees::git_dir(&self.root, path)
+            .map_err(|_| "the folder isn't a worktree of its repository any more")?;
+        // A main checkout's git directory is the common one. A linked one's
+        // is inside it and names the folder it belongs to: another
+        // worktree's, copied here, names another.
+        let own = if self.tree.kind == WorktreeKind::Main {
+            path == self.root.path && git_dir == self.root.common_dir
+        } else {
+            git_dir.starts_with(self.root.common_dir.join("worktrees"))
+                && owner(&git_dir).is_ok_and(|owner| owner == path.join(".git"))
+        };
+        if !own {
+            return Err("the folder is another worktree of its repository now".into());
+        }
+        Ok(Folder { id, git_dir })
+    }
+}
+
+/// The `.git` file that a linked worktree's git directory says is its own.
+fn owner(git_dir: &Path) -> io::Result<PathBuf> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&entry)
-        .map_err(error)?;
-    let found = file.metadata().map_err(error)?;
-    if found.is_dir() {
-        return fs::canonicalize(&entry).map_err(error);
-    }
-    let unusable = || format!("{} doesn't name a git directory", entry.display());
-    if !found.is_file() {
-        return Err(unusable());
-    }
-    let limit = MAX_PATH_BYTES + "gitdir: \n".len();
+        .open(git_dir.join("gitdir"))?;
+    let limit = MAX_PATH_BYTES + "/.git\n".len();
     let mut text = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut text)
-        .map_err(error)?;
-    if text.len() > limit {
-        return Err(unusable());
+    if !file.metadata()?.is_file() || file.take(limit as u64 + 1).read_to_end(&mut text)? > limit {
+        return Err(io::Error::other("not a gitdir file"));
     }
-    let text = String::from_utf8(text).map_err(|_| unusable())?;
-    let named = text
-        .strip_prefix("gitdir: ")
-        .map(|path| path.trim_end_matches(['\n', '\r']))
-        .filter(|path| !path.is_empty())
-        .ok_or_else(unusable)?;
-    fs::canonicalize(folder.join(named)).map_err(error)
+    // Relative to the git directory with `worktree.useRelativePaths`.
+    git_dir
+        .join(OsStr::from_bytes(text.trim_ascii_end()))
+        .canonicalize()
 }
 
 /// Home at once; a worktree once it is ready and shown to be the recorded
 /// folder of the recorded repository. A session in another folder would have
-/// a gate that guards the wrong one.
+/// a gate that guards the wrong one. The folder is looked at last, and the
+/// agent starts with nothing to wait for in between.
 pub(super) async fn resolve(
     inner: &Arc<Inner>,
     location: &Location,
@@ -123,36 +186,17 @@ pub(super) async fn resolve(
     else {
         return Ok(Place::home(inner));
     };
-    let tree = tokio::select! {
+    tokio::select! {
         tree = ready(inner, worktree_id) => tree?,
         () = cancel.cancelled() => return Err("stopped".into()),
     };
-    let store = &inner.ws.store;
-    let root = store
-        .workspaces()
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|workspace| workspace.workspace_id == *workspace_id)
-        .flat_map(|workspace| workspace.roots)
-        .find(|root| root.root_id == tree.root_id)
-        .ok_or("the worktree's repository isn't in the workspace any more")?;
-    let leaf = store
-        .worktrees()
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|record| record.worktree_id == *worktree_id)
-        .ok_or("the worktree is gone")?
-        .leaf;
-    let folder = PathBuf::from(&tree.path);
-    let found = fs::symlink_metadata(&folder).map_err(|error| format!("{}: {error}", tree.path))?;
-    if !found.is_dir()
-        || fs::canonicalize(&folder).ok().as_ref() != Some(&folder)
-        || leaf.is_some_and(|leaf| (leaf.dev, leaf.ino) != (found.dev(), found.ino()))
-    {
-        return Err("the worktree's folder was replaced".into());
+    let registered = Registered::load(inner, worktree_id).await?;
+    let before = registered.find()?;
+    let (tree, root) = (&registered.tree, &registered.root);
+    if tree.workspace_id != *workspace_id {
+        return Err("the worktree isn't in the workspace any more".into());
     }
+    let folder = PathBuf::from(&tree.path);
     // Automatic-safe: it reads no content of the repository (S9).
     let ctx = GitCtx {
         owner: ProcessOwner::Git {
@@ -168,20 +212,15 @@ pub(super) async fn resolve(
         .discover(&ctx, &folder)
         .await
         .map_err(|error| format!("the worktree can't be used: {error}"))?;
-    let git_dir = git_dir(&folder)?;
-    // A main checkout's git directory is the common one; a linked one's is
-    // inside it. Anything else isn't the worktree that was registered.
-    let own = if tree.kind == WorktreeKind::Main {
-        info.is_main && git_dir == root.common_dir
-    } else {
-        !info.is_main && git_dir.starts_with(root.common_dir.join("worktrees"))
-    };
-    if info.repo.common_dir != root.common_dir || !own {
-        return Err("the folder belongs to another repository now".into());
+    if info.repo.common_dir != root.common_dir
+        || info.is_main != (tree.kind == WorktreeKind::Main)
+        || registered.find()? != before
+    {
+        return Err("the folder was replaced, or belongs to another repository now".into());
     }
-    let mut git_dirs = vec![git_dir];
+    let mut git_dirs = vec![before.git_dir];
     if git_dirs[0] != root.common_dir {
-        git_dirs.push(root.common_dir);
+        git_dirs.push(root.common_dir.clone());
     }
     Ok(Place {
         cwd: folder.clone(),

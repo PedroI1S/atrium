@@ -1,12 +1,19 @@
-//! The exact fields, and the wait for a worktree that is being created, which
-//! until stage B nothing but a test can start.
-use std::time::Duration;
+//! The exact fields, the wait for a worktree that is being created, and what
+//! can take the folder's place.
+use std::pin::Pin;
+use std::task::Poll;
 
 use atrium_protocol::wire::ServerMessage;
 
 use super::*;
 use crate::Daemon;
-use crate::checks::tests::{SOON, git, project, stop};
+use crate::checks::tests::{Bench, SOON, git, project, stop};
+
+/// Runs `what` as far as it goes without anything else happening: whether it
+/// waits now. There is no moment at which it only hasn't begun yet.
+async fn waits<T>(mut what: Pin<&mut impl Future<Output = T>>) -> bool {
+    std::future::poll_fn(|cx| Poll::Ready(what.as_mut().poll(cx).is_pending())).await
+}
 
 fn location(tree: &WorktreeSummary) -> Location {
     Location::Worktree {
@@ -98,16 +105,15 @@ async fn a_launch_that_meets_a_removal_starts_nothing() {
         effort: None,
         preset,
         location: location(&linked),
-        until: None,
+        decision: None,
+        unlisted: true,
         resume: Some("native".into()),
         message: None,
     };
     let edit = inner.ws.edit(inner).await.unwrap();
-    let launching = tokio::spawn({
-        let inner = inner.clone();
-        async move { inner.launch(&thread, launch).await.map(|_| ()) }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut launching = Box::pin(inner.launch(&thread, launch));
+    // It goes as far as it can without `Edit`.
+    assert!(waits(launching.as_mut()).await);
     // The removal sees no session yet, so it goes through.
     assert!(inner.sessions().is_empty());
     let worktree_id = linked.worktree_id.clone();
@@ -116,7 +122,7 @@ async fn a_launch_that_meets_a_removal_starts_nothing() {
     drop(edit);
     let refused = tokio::time::timeout(SOON, launching).await.unwrap();
     assert_eq!(
-        refused.unwrap().unwrap_err().0,
+        refused.map(|_| ()).unwrap_err().0,
         atrium_protocol::wire::ErrorCode::UnknownTarget
     );
     assert!(inner.sessions().is_empty());
@@ -130,35 +136,113 @@ async fn a_session_waits_for_its_worktree_and_for_nothing_else() {
     let start = |cancel: &CancelToken| {
         post(&daemon, &linked, WorktreeState::Creating);
         let (inner, location, cancel) = (daemon.inner.clone(), location(&linked), cancel.clone());
-        tokio::spawn(async move { resolve(&inner, &location, cancel).await })
+        Box::pin(async move { resolve(&inner, &location, cancel).await })
     };
+    // Each one has looked at the worktree, and waits, before it changes.
     let never = CancelToken::default();
     let mut waiting = start(&never);
+    assert!(waits(waiting.as_mut()).await);
     // An update that doesn't end the creation doesn't end the wait.
     post(&daemon, &linked, WorktreeState::Creating);
-    let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
-    assert!(early.is_err(), "{early:?}");
+    assert!(waits(waiting.as_mut()).await);
     post(&daemon, &linked, WorktreeState::Ready);
-    let place = tokio::time::timeout(SOON, waiting).await.unwrap().unwrap();
+    let place = tokio::time::timeout(SOON, waiting).await.unwrap();
     assert_eq!(place.unwrap().cwd, Path::new(&linked.path));
 
-    let waiting = start(&never);
+    let mut waiting = start(&never);
+    assert!(waits(waiting.as_mut()).await);
     let message = "no such base".to_owned();
     post(&daemon, &linked, WorktreeState::Failed { message });
-    let failed = tokio::time::timeout(SOON, waiting).await.unwrap().unwrap();
+    let failed = tokio::time::timeout(SOON, waiting).await.unwrap();
     assert!(failed.unwrap_err().contains("no such base"));
 
-    let waiting = start(&never);
+    let mut waiting = start(&never);
+    assert!(waits(waiting.as_mut()).await);
     let worktree_id = linked.worktree_id.clone();
     let gone = ServerMessage::WorktreeRemoved { worktree_id };
     daemon.inner.hub().ws.post(gone);
-    let gone = tokio::time::timeout(SOON, waiting).await.unwrap().unwrap();
+    let gone = tokio::time::timeout(SOON, waiting).await.unwrap();
     assert!(gone.unwrap_err().contains("gone"));
 
     let stopped = CancelToken::default();
-    let waiting = start(&stopped);
+    let mut waiting = start(&stopped);
+    assert!(waits(waiting.as_mut()).await);
     stopped.cancel();
-    let stopped = tokio::time::timeout(SOON, waiting).await.unwrap().unwrap();
+    let stopped = tokio::time::timeout(SOON, waiting).await.unwrap();
     assert_eq!(stopped.unwrap_err(), "stopped");
     stop(daemon).await;
+}
+
+/// S1: a linked worktree's folder is told by what git says is its own, not by
+/// any worktree's `.git` file in it, and is looked at again after git has.
+#[tokio::test]
+async fn a_folder_that_another_one_replaces_is_no_place() {
+    let bench = Bench::new("[checks]\na = 'true'").await;
+    let inner = bench.inner();
+    let folder = Path::new(&bench.linked.path);
+    let place = location(&bench.linked);
+    let find = || resolve(inner, &place, CancelToken::default());
+    let sibling = folder.with_file_name("sibling");
+    let main = Path::new(&bench.main.path);
+    let path = sibling.to_str().unwrap();
+    git(main, &["worktree", "add", "-b", "sibling", path]);
+    let own = fs::read(folder.join(".git")).unwrap();
+    fs::copy(sibling.join(".git"), folder.join(".git")).unwrap();
+    let refused = find().await.unwrap_err();
+    assert!(refused.contains("another worktree"), "{refused}");
+    fs::write(folder.join(".git"), own).unwrap();
+    assert_eq!(find().await.unwrap().cwd, folder);
+
+    // While git looks, a link to the real worktree takes its place.
+    let held = bench.gates.before("confirm_git");
+    let mut finding = Box::pin(find());
+    tokio::select! {
+        found = &mut finding => panic!("{found:?}"),
+        () = held.reached() => {}
+    }
+    let moved = folder.with_file_name("moved");
+    fs::rename(folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, folder).unwrap();
+    bench.gates.clear("confirm_git");
+    drop(held);
+    let refused = tokio::time::timeout(SOON, finding).await.unwrap();
+    assert!(refused.unwrap_err().contains("replaced"));
+    fs::remove_file(folder).unwrap();
+    fs::rename(&moved, folder).unwrap();
+
+    // Another folder with the same `.git` file. Of a folder that Atrium made
+    // the store knows which one it was; of any other, a caller that looked
+    // before does.
+    let mut registered = Registered::load(inner, &bench.linked.worktree_id)
+        .await
+        .unwrap();
+    let before = registered.find().unwrap();
+    let (dev, ino) = before.id;
+    registered.leaf = Some(LeafId { dev, ino });
+    assert_eq!(registered.find().unwrap(), before);
+    fs::rename(folder, &moved).unwrap();
+    fs::create_dir(folder).unwrap();
+    fs::copy(moved.join(".git"), folder.join(".git")).unwrap();
+    assert!(registered.find().unwrap_err().contains("replaced"));
+    registered.leaf = None;
+    assert_ne!(registered.find().unwrap(), before);
+
+    // A link above a main checkout, whose git directory is somewhere else.
+    let mut registered = Registered::load(inner, &bench.main.worktree_id)
+        .await
+        .unwrap();
+    let parent = main.parent().unwrap();
+    let (apart, real) = (
+        parent.with_file_name("apart"),
+        parent.with_file_name("real"),
+    );
+    fs::rename(main.join(".git"), &apart).unwrap();
+    let text = format!("gitdir: {}\n", apart.display());
+    fs::write(main.join(".git"), text).unwrap();
+    registered.root.common_dir = apart;
+    registered.find().unwrap();
+    fs::rename(parent, &real).unwrap();
+    std::os::unix::fs::symlink(&real, parent).unwrap();
+    assert!(registered.find().unwrap_err().contains("replaced"));
+    stop(bench.daemon).await;
 }

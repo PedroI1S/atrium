@@ -1,24 +1,37 @@
 //! What the runner asks of the daemon. Every future here runs in the runner's
 //! own tasks, so no client can drop one.
+//!
+//! The runner asks once whether a run may start, and then takes a fingerprint
+//! and waits for locks and for the store before each process. So the same
+//! questions are asked again where something happens: when the run's start is
+//! stored ([`updated`]), and before each process ([`Recorder::last_look`]).
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use atrium_checks::{RunSink, StartDecision};
 use atrium_core::StorageStatus;
 use atrium_git::GitCtx;
 use atrium_host::BoxFuture;
-use atrium_host::supervise::{ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder};
+use atrium_host::supervise::{self, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder};
 use atrium_protocol::checks::*;
+use atrium_protocol::limits::{COMMAND_DEADLINE, MAX_CHECK_ERROR_BYTES};
 use atrium_protocol::workspace::{WorktreeId, WorktreeState};
 
-use super::{interrupted, store};
+use super::{ended, interrupted, record, settled, slot, unsettled};
 use crate::blocks::{self, Action};
+use crate::sessions::place::Registered;
+use crate::workspaces::{Edit, cut};
 use crate::{Failure, Inner, Phase};
 
 /// One look at the whole tree, before and after a run. Past it the run says
 /// it can't tell whether the tree changed (`changed_during_run: None`).
 const FINGERPRINT_DEADLINE: Duration = Duration::from_secs(60);
+
+/// What a check says that a stop or the user's cancel ended while its process
+/// was being recorded. [`honest`] never lets it out.
+const CUT: &str = "The check was stopped";
 
 pub(super) struct Sink(pub(super) Weak<Inner>);
 
@@ -26,38 +39,65 @@ fn gone() -> String {
     "The daemon has stopped".into()
 }
 
-/// S2's three questions, right before the run starts.
-async fn may_start(
-    inner: &Arc<Inner>,
-    worktree: &WorktreeId,
-    slot: u32,
-    sha256: &str,
-) -> Result<StartDecision, Failure> {
-    let reject = |message: &str| {
-        Ok(StartDecision::Reject {
-            message: message.into(),
+/// How a queued run ends instead of starting, or `None`: it may start. What
+/// the run was accepted for can have changed since, and can't while `Edit` is
+/// held, but for the disk.
+async fn refusal(edit: &Edit<'_>, id: &CheckRunId) -> Option<RunOutcome> {
+    let error = |message: &str| {
+        Some(RunOutcome::Error {
+            message: cut(message, MAX_CHECK_ERROR_BYTES),
         })
     };
+    let state = &edit.inner.ws.checks;
+    let (run, folder) = {
+        let book = state.book();
+        let Some(open) = book.open.get(id) else {
+            return error("the run has already ended");
+        };
+        if open.cancelled {
+            return Some(RunOutcome::Cancelled);
+        }
+        (open.run.clone(), open.folder.clone())
+    };
+    let registered = match Registered::load(edit.inner, &run.worktree_id).await {
+        Ok(registered) => registered,
+        Err(message) => return error(&message),
+    };
+    if registered.tree.state != WorktreeState::Ready {
+        return error("the worktree isn't ready");
+    }
+    if registered.root.trusted_sha256.as_ref() != Some(&run.config_sha256) {
+        return error("configuration changed since it was queued");
+    }
+    match registered.find() {
+        Ok(found) if found == folder => None,
+        Ok(_) => error("the worktree's folder was replaced"),
+        Err(message) => error(&message),
+    }
+}
+
+/// S2's questions, before the runner prepares anything for the run.
+async fn may_start(
+    inner: &Arc<Inner>,
+    id: &CheckRunId,
+    worktree: &WorktreeId,
+    slot: u32,
+) -> Result<StartDecision, Failure> {
+    let edit = inner.ws.edit(inner).await?;
     // Draining or stopping: no new run. The stop ends it as `Interrupted`.
-    if inner.phase() != Phase::Running {
+    // Nor while an end waits to be stored: its run still counts as running.
+    if inner.phase() != Phase::Running || !inner.ws.checks.book().ends.is_empty() {
         return Ok(StartDecision::Hold);
     }
-    let edit = inner.ws.edit(inner).await?;
+    match refusal(&edit, id).await {
+        None => {}
+        Some(RunOutcome::Error { message }) => return Ok(StartDecision::Reject { message }),
+        // The runner is about to hear of the cancel.
+        Some(_) => return Ok(StartDecision::Hold),
+    }
     let Some(tree) = inner.hub().ws.trees.get(worktree).cloned() else {
-        return reject("the worktree is gone");
+        return Ok(StartDecision::Hold);
     };
-    if tree.state != WorktreeState::Ready {
-        return reject("the worktree isn't ready");
-    }
-    let workspace = edit.workspace(&tree.workspace_id).await?;
-    let trusted = workspace
-        .roots
-        .iter()
-        .find(|root| root.root_id == tree.root_id)
-        .and_then(|root| root.trusted_sha256.as_deref());
-    if trusted != Some(sha256) {
-        return reject("configuration changed since it was queued");
-    }
     let run = Action::Run(&tree.workspace_id, &tree.root_id, worktree, slot);
     if blocks::check(inner, run).is_err() {
         // `blocks::acknowledge` wakes the runner.
@@ -70,61 +110,75 @@ async fn may_start(
     Ok(StartDecision::Start)
 }
 
-/// The end to store. Only a run the user cancelled is `Cancelled`.
+/// The end to store. Only a run the user cancelled is `Cancelled`, and a check
+/// that a stop or a cancel cut short didn't fail.
 pub(super) fn honest(inner: &Inner, mut run: CheckRunSummary) -> CheckRunSummary {
-    if let CheckRunState::Finished { outcome } = &mut run.state
-        && let Some(open) = inner.ws.checks.book().open.get(&run.run_id)
-        && !open.cancelled
-        && match outcome {
-            RunOutcome::Cancelled => inner.phase() != Phase::Running,
-            RunOutcome::Error { .. } => open.stopped,
-            _ => false,
+    let book = inner.ws.checks.book();
+    let Some(open) = book.open.get(&run.run_id) else {
+        return run;
+    };
+    if open.cut {
+        for result in &mut run.results {
+            if matches!(&result.status, CheckStatus::Error { message } if message == CUT) {
+                result.status = CheckStatus::Cancelled;
+            }
         }
-    {
-        *outcome = RunOutcome::Interrupted;
+    }
+    if let CheckRunState::Finished { outcome } = &mut run.state {
+        let cut = open.cut && matches!(outcome, RunOutcome::Error { .. });
+        if open.cancelled && cut {
+            *outcome = RunOutcome::Cancelled;
+        } else if !open.cancelled
+            && (cut || *outcome == RunOutcome::Cancelled && inner.phase() != Phase::Running)
+        {
+            *outcome = RunOutcome::Interrupted;
+        }
     }
     run
 }
 
-impl RunSink for Sink {
-    fn may_start(
-        &self,
-        _: &CheckRunId,
-        worktree: &WorktreeId,
-        slot: u32,
-        config_sha256: &str,
-    ) -> BoxFuture<'_, StartDecision> {
-        let (worktree, sha256) = (worktree.clone(), config_sha256.to_owned());
-        Box::pin(async move {
-            let Some(inner) = self.0.upgrade() else {
-                return StartDecision::Hold;
+/// Stores what the runner reports. The report that a queued run starts is
+/// where it is decided, under the `Edit` that stores it: a change of trust, of
+/// the settings or of the worktree is either before it, and the run ends
+/// here, or after it, and the run keeps the configuration it started with.
+async fn updated(inner: &Arc<Inner>, run: CheckRunSummary) -> Result<(), String> {
+    let state = &inner.ws.checks;
+    let id = run.run_id.clone();
+    let mut run = honest(inner, run);
+    let stored = async {
+        let edit = inner.ws.edit(inner).await.map_err(|error| error.1)?;
+        let Some(before) = state.book().open.get(&id).map(|open| open.run.clone()) else {
+            // It was ended here already. The runner is letting go of it.
+            return Ok(Vec::new());
+        };
+        // The runner's own clock, a moment after the stored one.
+        run.queued_at_ms = before.queued_at_ms;
+        if before.state == CheckRunState::Queued
+            && matches!(run.state, CheckRunState::Running { .. })
+        {
+            let refused = if inner.phase() == Phase::Running {
+                refusal(&edit, &id).await
+            } else {
+                Some(RunOutcome::Interrupted)
             };
-            may_start(&inner, &worktree, slot, &sha256)
-                .await
-                .unwrap_or_else(|(_, message)| {
-                    // It couldn't be decided: asked again soon.
-                    eprintln!("atriumd: a check run waits: {message}");
-                    inner.ws.checks.retry_later();
-                    StartDecision::Hold
-                })
-        })
-    }
-
-    fn updated(&self, run: &CheckRunSummary) -> BoxFuture<'_, Result<(), String>> {
-        let run = run.clone();
-        Box::pin(async move {
-            let inner = self.0.upgrade().ok_or_else(gone)?;
-            let state = &inner.ws.checks;
-            let mut run = honest(&inner, run);
-            if let Some(open) = state.book().open.get(&run.run_id) {
-                // The runner's own clock, a moment after the stored one.
-                run.queued_at_ms = open.run.queued_at_ms;
+            if let Some(outcome) = refused {
+                run = ended(before, outcome);
+                // Nothing it does from here on is stored, or starts.
+                if let Some(runner) = state.runner() {
+                    runner.cancel(&id);
+                }
             }
-            // Before the runner hears of it, and so before the first byte.
-            state.output.follow(&run);
-            let Err(error) = store(&inner, &run).await else {
-                return Ok(());
-            };
+        }
+        record(&edit, &run).await.map_err(|error| error.to_string())
+    }
+    .await;
+    match stored {
+        Ok(pruned) => {
+            settled(inner, &run, pruned).await;
+            Ok(())
+        }
+        Err(_) if !state.book().open.contains_key(&id) => Ok(()),
+        Err(error) => {
             // The runner lets go of the run now and nobody else will end it.
             // Its last process is already accounted for: a check's update
             // comes before its start or after its cleanup.
@@ -141,10 +195,41 @@ impl RunSink for Sink {
                     end
                 }
             };
-            state.output.follow(&end);
-            state.book().ends.push(end);
-            state.retry_later();
+            unsettled(inner, end);
             Err(error)
+        }
+    }
+}
+
+impl RunSink for Sink {
+    fn may_start(
+        &self,
+        run: &CheckRunId,
+        worktree: &WorktreeId,
+        slot: u32,
+        _: &str,
+    ) -> BoxFuture<'_, StartDecision> {
+        let (run, worktree) = (run.clone(), worktree.clone());
+        Box::pin(async move {
+            let Some(inner) = self.0.upgrade() else {
+                return StartDecision::Hold;
+            };
+            may_start(&inner, &run, &worktree, slot)
+                .await
+                .unwrap_or_else(|(_, message)| {
+                    // It couldn't be decided: asked again soon.
+                    eprintln!("atriumd: a check run waits: {message}");
+                    inner.ws.checks.retry_later();
+                    StartDecision::Hold
+                })
+        })
+    }
+
+    fn updated(&self, run: &CheckRunSummary) -> BoxFuture<'_, Result<(), String>> {
+        let run = run.clone();
+        Box::pin(async move {
+            let inner = self.0.upgrade().ok_or_else(gone)?;
+            updated(&inner, run).await
         })
     }
 
@@ -162,17 +247,13 @@ impl RunSink for Sink {
         let (worktree, path) = (worktree.clone(), path.to_owned());
         Box::pin(async move {
             let inner = self.0.upgrade().ok_or_else(gone)?;
-            let root = inner
-                .hub()
-                .ws
-                .trees
-                .get(&worktree)
-                .map(|tree| tree.root_id.clone())
-                .ok_or("the worktree is gone")?;
+            // Git reads the whole tree, so never another one than the run's.
+            let registered = Registered::load(&inner, &worktree).await?;
+            registered.find()?;
             let ctx = GitCtx {
                 owner: ProcessOwner::Git {
                     op: None,
-                    root: Some(root),
+                    root: Some(registered.root.root_id),
                     worktree: Some(worktree),
                     path: path.clone(),
                 },
@@ -187,11 +268,63 @@ impl RunSink for Sink {
     }
 }
 
-/// `blocks::Recorder`, which refuses every process once the daemon is
-/// stopping. A run that ends on that is `Interrupted`, not a failed check.
+/// The processes that have a row, and their runs.
+#[derive(Default)]
+struct Rows(Mutex<HashMap<ProcessId, CheckRunId>>);
+
+impl Rows {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ProcessId, CheckRunId>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Keeps a check's row naming the program that its process runs. A shell
+/// replaces itself with the last command it is given (`cargo test`), and
+/// macOS's `/bin/sh` with another shell; the process stays the same one. If
+/// the daemon dies, the next start kills only what the row still describes,
+/// so with the first program in it the check would go on for ever.
+///
+/// Nothing reports an `exec`, so this looks: often at first, when the shell
+/// does it, then once a second. A daemon that dies in between leaves a row
+/// that names the program before, and the next start blocks what the check
+/// could touch, as for any process it can't be sure of.
+///
+/// A row that the runner clears meanwhile stays gone: its number is never
+/// given to another one, and an update of it changes nothing.
+async fn follow(inner: Weak<Inner>, rows: Weak<Rows>, id: ProcessId, mut known: ProcessIdentity) {
+    let mut pause = Duration::from_millis(5);
+    loop {
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(1));
+        let Some((inner, rows)) = inner.upgrade().zip(rows.upgrade()) else {
+            return;
+        };
+        if !rows.lock().contains_key(&id) {
+            return;
+        }
+        let now = match supervise::identify(known.pid) {
+            Ok(Some(now)) => now,
+            Ok(None) => return,
+            // It can't be read in the middle of an `exec`.
+            Err(_) => continue,
+        };
+        // The pid is another process's once the runner has reaped this one.
+        if (now.pgid, now.start_time) != (known.pgid, known.start_time) {
+            return;
+        }
+        if now != known && inner.ws.store.process_confirm(id, &now).await.is_ok() {
+            known = now;
+        }
+    }
+}
+
+/// `blocks::Recorder`, plus what only a check run has: its worktree and its
+/// slot are looked at once more before each process, a stop or a cancel
+/// doesn't wait for the store, and the row follows the process ([`follow`]).
 pub(super) struct Recorder {
     inner: Weak<Inner>,
     blocks: Arc<blocks::Recorder>,
+    rows: Arc<Rows>,
 }
 
 impl Recorder {
@@ -199,7 +332,45 @@ impl Recorder {
         Arc::new(Self {
             inner: Arc::downgrade(inner),
             blocks: blocks::Recorder::new(inner, None),
+            rows: Arc::default(),
         })
+    }
+
+    /// The last thing before the runner spawns: the run still goes on, and its
+    /// folder and its slot are the ones it was started with. The folder can be
+    /// replaced at any time, also between two checks of one run.
+    async fn last_look(
+        inner: &Inner,
+        run: &CheckRunId,
+        worktree: &WorktreeId,
+        slot: u32,
+    ) -> Result<(), String> {
+        let registered = Registered::load(inner, worktree).await?;
+        let state = &inner.ws.checks;
+        let folder = {
+            let mut book = state.book();
+            let open = book.open.get_mut(run).ok_or("the run has already ended")?;
+            if open.cancelled {
+                open.cut = true;
+                return Err(CUT.into());
+            }
+            open.folder.clone()
+        };
+        if registered.find()? != folder {
+            return Err("the worktree's folder was replaced".into());
+        }
+        let data_dir = &state.parts.get().ok_or_else(gone)?.data_dir;
+        let slots = &inner.ws.slots_root;
+        slot::verify(data_dir, slots, &registered.tree.workspace_id, slot)
+            .map_err(|error| format!("the build slot can't be used: {error}"))
+    }
+
+    /// Remembers that the run's last check was cut short, not failed.
+    fn cut(inner: &Inner, run: &CheckRunId) -> String {
+        if let Some(open) = inner.ws.checks.book().open.get_mut(run) {
+            open.cut = true;
+        }
+        CUT.into()
     }
 }
 
@@ -207,36 +378,78 @@ impl ProcessRecorder for Recorder {
     fn intent(&self, owner: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
         let owner = owner.clone();
         Box::pin(async move {
-            let refused = match self.blocks.intent(&owner).await {
-                Ok(id) => return Ok(id),
-                Err(refused) => refused,
+            let inner = self.inner.upgrade().ok_or_else(gone)?;
+            let ProcessOwner::CheckRun {
+                run,
+                worktree,
+                slot,
+            } = &owner
+            else {
+                return self.blocks.intent(&owner).await;
             };
-            if let ProcessOwner::CheckRun { run, .. } = &owner
-                && let Some(inner) = self.inner.upgrade()
-                && inner.phase() == Phase::Stopping
-            {
-                if let Some(open) = inner.ws.checks.book().open.get_mut(run) {
-                    open.stopped = true;
-                }
-                return Err("The daemon is stopping".into());
+            // Refuses every process once the daemon is stopping.
+            let id = match self.blocks.intent(&owner).await {
+                Ok(id) => id,
+                Err(_) if inner.phase() == Phase::Stopping => return Err(Self::cut(&inner, run)),
+                Err(refused) => return Err(refused),
+            };
+            if let Err(message) = Self::last_look(&inner, run, worktree, *slot).await {
+                self.blocks.clear(id).await;
+                return Err(message);
             }
-            Err(refused)
+            self.rows.lock().insert(id, run.clone());
+            Ok(id)
         })
     }
 
+    /// The process runs, and until this returns the runner watches neither its
+    /// timeout nor a cancel. After an error the runner kills the group and
+    /// only then asks for its row to be cleared. A confirmation that the store
+    /// takes late comes before that, in the order they were sent.
     fn confirm(
         &self,
         id: ProcessId,
         identity: &ProcessIdentity,
     ) -> BoxFuture<'_, Result<(), String>> {
-        self.blocks.confirm(id, identity)
+        let confirmed = self.blocks.confirm(id, identity);
+        let identity = identity.clone();
+        Box::pin(async move {
+            let run = self.rows.lock().get(&id).cloned();
+            let Some((inner, run)) = self.inner.upgrade().zip(run) else {
+                return confirmed.await;
+            };
+            let confirmed = async {
+                confirmed.await?;
+                let (inner, rows) = (self.inner.clone(), Arc::downgrade(&self.rows));
+                tokio::spawn(follow(inner, rows, id, identity));
+                Ok(())
+            };
+            let state = &inner.ws.checks;
+            let cancel = state.book().open.get(&run).map(|open| open.cancel.clone());
+            let cancelled = async {
+                match &cancel {
+                    Some(cancel) => cancel.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                confirmed = confirmed => confirmed,
+                () = state.stop.cancelled() => Err(Self::cut(&inner, &run)),
+                () = cancelled => Err(Self::cut(&inner, &run)),
+                () = tokio::time::sleep(COMMAND_DEADLINE) => {
+                    Err("the process couldn't be recorded in time".into())
+                }
+            }
+        })
     }
 
     fn clear(&self, id: ProcessId) -> BoxFuture<'_, ()> {
+        self.rows.lock().remove(&id);
         self.blocks.clear(id)
     }
 
     fn unverified(&self, id: ProcessId, message: &str) -> BoxFuture<'_, ()> {
+        self.rows.lock().remove(&id);
         self.blocks.unverified(id, message)
     }
 }

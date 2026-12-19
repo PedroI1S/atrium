@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use atrium_agents::{
@@ -91,7 +91,7 @@ fn value<T: serde::Serialize>(of: &T) -> Result<Value, Failure> {
     serde_json::to_value(of).map_err(|error| failure(ErrorCode::Internal, error.to_string()))
 }
 
-fn unknown_thread() -> Failure {
+pub(crate) fn unknown_thread() -> Failure {
     failure(ErrorCode::UnknownThread, "unknown thread")
 }
 
@@ -212,6 +212,60 @@ impl Inner {
     }
 }
 
+/// Whether a command still acts. It is decided once, by whoever comes first:
+/// the command right before the one thing that can't be taken back, or its
+/// deadline. So `DeadlineExceeded` means that nothing was started, and that
+/// nothing starts later.
+pub(crate) struct Decision {
+    pub(crate) until: std::time::Instant,
+    acts: Arc<OnceLock<bool>>,
+}
+
+impl Decision {
+    #[cfg(test)]
+    pub(crate) fn new(until: std::time::Instant) -> Self {
+        let acts = Arc::default();
+        Self { until, acts }
+    }
+
+    /// Ask it after the last wait. After `Ok` the client gets the command's
+    /// own answer, even a moment late.
+    pub(crate) fn act(&self, inner: &Inner) -> Result<(), Failure> {
+        crate::workspaces::available(inner, self.until)?;
+        if *self.acts.get_or_init(|| true) {
+            Ok(())
+        } else {
+            Err(crate::workspaces::deadline())
+        }
+    }
+}
+
+/// `workspaces::run_command` for a command that starts something.
+pub(crate) async fn run_decided<F>(
+    inner: &Arc<Inner>,
+    run: impl FnOnce(Arc<Inner>, Decision) -> F + Send + 'static,
+) -> Result<Value, Failure>
+where
+    F: Future<Output = Result<Value, Failure>> + Send + 'static,
+{
+    let acts = Arc::new(OnceLock::new());
+    let (done, result) = tokio::sync::oneshot::channel();
+    let decision = acts.clone();
+    let answer = crate::workspaces::run_command(inner, move |inner, until| async move {
+        let acts = decision;
+        let result = run(inner, Decision { until, acts }).await;
+        let _ = done.send(result.clone());
+        result
+    })
+    .await;
+    match answer {
+        Err((ErrorCode::DeadlineExceeded, _)) if *acts.get_or_init(|| false) => {
+            result.await.unwrap_or(answer)
+        }
+        answer => answer,
+    }
+}
+
 pub(crate) async fn run(
     inner: &Arc<Inner>,
     conn: &Arc<Conn>,
@@ -233,10 +287,7 @@ pub(crate) async fn run(
                 crate::sessions::start_in(inner, agent, message, location).await
             }
         }
-        DaemonCommand::ListThreads => {
-            let threads = inner.store.threads().await.map_err(store_failure)?;
-            value(&threads)
-        }
+        DaemonCommand::ListThreads => value(&list_threads(inner).await?),
         DaemonCommand::ProbeProviders { preset } => {
             crate::blocks::can_spawn(inner)?;
             probe(inner, preset).await
@@ -376,22 +427,7 @@ pub(crate) async fn run(
             Ok(Value::Null)
         }
         DaemonCommand::ResumeThread { thread_id } => resume_thread(inner, &thread_id).await,
-        DaemonCommand::ArchiveThread { thread_id } => {
-            inner.listed(&thread_id)?;
-            // Its session, if any, ends on its own time; the thread leaves
-            // the list now.
-            if let Ok(live) = inner.session_of(&thread_id, None) {
-                let _ = inner.store.signal(&thread_id, Signal::Stopped).await;
-                live.stop();
-            }
-            inner
-                .store
-                .archive(&thread_id)
-                .await
-                .map_err(store_failure)?;
-            inner.thread_removed(&thread_id).await;
-            Ok(Value::Null)
-        }
+        DaemonCommand::ArchiveThread { thread_id } => archive_thread(inner, &thread_id).await,
         DaemonCommand::MarkRead { thread_id } => {
             inner.listed(&thread_id)?;
             inner
@@ -570,7 +606,7 @@ pub(crate) async fn start_thread(
     start: Start,
     message: Option<String>,
     location: Location,
-    until: Option<std::time::Instant>,
+    decision: Option<Decision>,
 ) -> Result<Value, Failure> {
     let Start {
         agent,
@@ -596,7 +632,10 @@ pub(crate) async fn start_thread(
         .await
         .map_err(store_failure)?;
     let thread = created.thread_id.clone();
-    inner.thread_added(created).await;
+    let home = location == Location::Home;
+    if home {
+        inner.thread_added(created).await;
+    }
     let launch = Launch {
         agent,
         provider,
@@ -604,7 +643,8 @@ pub(crate) async fn start_thread(
         effort,
         preset,
         location,
-        until,
+        decision,
+        unlisted: !home,
         resume: None,
         message,
     };
@@ -612,7 +652,9 @@ pub(crate) async fn start_thread(
         Ok(summary) => value(&summary),
         Err(error) => {
             // Nothing ever ran in it: it doesn't stay in the list.
-            if inner.store.archive(&thread).await.is_ok() {
+            if !home {
+                inner.undo(&thread, None, true).await;
+            } else if inner.store.archive(&thread).await.is_ok() {
                 inner.thread_removed(&thread).await;
             }
             Err(error)
@@ -620,7 +662,59 @@ pub(crate) async fn start_thread(
     }
 }
 
-async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, Failure> {
+/// A workspace thread is stored before it can start, and isn't there for
+/// anybody until it does (`Launch::unlisted`).
+pub(crate) async fn list_threads(inner: &Inner) -> Result<Vec<ThreadSummary>, Failure> {
+    let mut threads = inner.store.threads().await.map_err(store_failure)?;
+    let hub = inner.hub();
+    threads.retain(|thread| {
+        thread.location == Location::Home || hub.thread(&thread.thread_id).is_some()
+    });
+    Ok(threads)
+}
+
+pub(crate) async fn archive_thread(
+    inner: &Arc<Inner>,
+    thread: &ThreadId,
+) -> Result<Value, Failure> {
+    inner.listed(thread)?;
+    // Its session, if any, ends on its own time; the thread leaves the list
+    // now.
+    let stopped = inner.session_of(thread, None).ok();
+    if let Some(live) = &stopped {
+        let _ = inner.store.signal(thread, Signal::Stopped).await;
+        live.stop();
+    }
+    inner.store.archive(thread).await.map_err(store_failure)?;
+    inner.thread_removed(thread).await;
+    // A resume that took its place meanwhile, before the thread left the
+    // list. One that comes later sees that it did (`launch`).
+    if let Ok(live) = inner.session_of(thread, None)
+        && stopped.is_none_or(|stopped| !Arc::ptr_eq(&stopped, &live))
+    {
+        live.stop();
+    }
+    Ok(Value::Null)
+}
+
+pub(crate) async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, Failure> {
+    if inner.listed(thread)?.location == Location::Home {
+        return resume(inner, thread, None).await;
+    }
+    // S14: a workspace thread's command answers within its deadline, however
+    // long the session before takes to end.
+    let thread = thread.clone();
+    run_decided(inner, move |inner, decision| async move {
+        resume(&inner, &thread, Some(decision)).await
+    })
+    .await
+}
+
+async fn resume(
+    inner: &Arc<Inner>,
+    thread: &ThreadId,
+    decision: Option<Decision>,
+) -> Result<Value, Failure> {
     let summary = inner.listed(thread)?;
     inner.can_start_turns()?;
     let resume = inner
@@ -658,7 +752,7 @@ async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, F
         })?;
     // Wait for any already-ending session on this thread to complete its final
     // teardown before checking/closing open items or launching the next one.
-    inner.wait_if_ending(thread).await?;
+    inner.wait_if_ending(thread, decision.as_ref()).await?;
     // The incarnation before is closed first. It is, unless storing its
     // closing events failed when its session ended: that is tried again
     // here, and the thread isn't resumed until it succeeds, or the open
@@ -682,7 +776,8 @@ async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, F
         effort: stored.effort,
         preset: stored.preset,
         location: stored.location,
-        until: None,
+        decision,
+        unlisted: false,
         resume: Some(resume),
         message: None,
     };

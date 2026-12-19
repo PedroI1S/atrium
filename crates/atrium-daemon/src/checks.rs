@@ -3,17 +3,25 @@
 //!
 //! **Order.** A run is stored, handed to the runner and published under one
 //! `Edit`, so `seq` is also the runner's order and nobody is told about a run
-//! that can't be cancelled yet. `Runner::enqueue` is synchronous: it never
-//! waits for the sink, whose own steps take `Edit` after us.
+//! that can't be cancelled yet. `Runner::enqueue` is synchronous: it doesn't
+//! wait for the sink, whose own steps take `Edit` after us, but at most for
+//! the runner's own lock, which it holds while it starts a process.
+//!
+//! **Decisions.** Between a request and a process lie the queue, locks, the
+//! store and a fingerprint of the tree. So what a run depends on is asked
+//! where the run is stored, where its start is stored, and before each
+//! process (`sink`); the last answer counts.
 //!
 //! **Ends.** A run's end is stored as the runner reported it, except that a
 //! run the daemon's stop cut short is `Interrupted`, not `Cancelled`: nobody
 //! cancelled it. An end the store refuses is kept and tried again
-//! ([`settle`]); if the daemon goes first, [`recover`] ends it at the next
-//! start.
+//! ([`settle`]), and no other run starts meanwhile; if the daemon goes first,
+//! [`recover`] ends it at the next start.
 
+mod files;
 mod logs;
 mod sink;
+mod slot;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -21,10 +29,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use atrium_checks::{AtriumToml, RunRequest, Runner, RunnerConfig};
-use atrium_core::{RunRecord, StorageStatus, WorkspaceRecord};
+use atrium_core::{RunRecord, StorageStatus, StoreResult, WorkspaceRecord};
 use atrium_host::supervise::CancelToken;
 use atrium_protocol::checks::*;
 use atrium_protocol::limits::*;
@@ -34,6 +42,8 @@ use atrium_protocol::workspace::*;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
+use crate::commands::{Decision, run_decided};
+use crate::sessions::place::{Folder, Registered};
 use crate::workspaces::{self, Edit, invalid, new_id, unknown, validate_id};
 use crate::{Failure, Inner, Phase, StartError, failure, now_ms, store_failure};
 
@@ -46,7 +56,9 @@ const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// they hold it weakly.
 struct Parts {
     runner: Runner,
-    /// `<canonical data dir>/checks` (S15).
+    /// Canonical, as the runner has it: the names of the slots depend on it.
+    data_dir: PathBuf,
+    /// `<data_dir>/checks` (S15).
     logs: PathBuf,
 }
 
@@ -54,10 +66,15 @@ struct Parts {
 struct Open {
     /// As last stored.
     run: CheckRunSummary,
+    /// The worktree's folder when the run was accepted. It runs there or not
+    /// at all.
+    folder: Folder,
     /// The user cancelled it.
     cancelled: bool,
-    /// The daemon's stop refused it a process.
-    stopped: bool,
+    /// Ends the wait for the store while a process is being recorded.
+    cancel: CancelToken,
+    /// A stop or a cancel ended its check before that was recorded.
+    cut: bool,
 }
 
 #[derive(Default)]
@@ -108,7 +125,7 @@ impl State {
 
 /// `RunChecks`, `CancelCheckRun`, `ListCheckRuns`.
 pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Result<Value, Failure> {
-    workspaces::run_command(inner, move |inner, until| async move {
+    run_decided(inner, move |inner, decision| async move {
         match command {
             DaemonCommand::RunChecks {
                 worktree_id,
@@ -116,7 +133,8 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
                 thread_id,
             } => {
                 let trigger = CheckTrigger::Manual;
-                let run = enqueue(&inner, &worktree_id, checks, thread_id, trigger, until).await?;
+                let run =
+                    enqueue(&inner, &worktree_id, checks, thread_id, trigger, &decision).await?;
                 Ok(json!(run))
             }
             DaemonCommand::CancelCheckRun { run_id } => cancel(&inner, &run_id).await,
@@ -169,17 +187,25 @@ async fn enqueue(
     names: Option<Vec<String>>,
     thread_id: Option<ThreadId>,
     trigger: CheckTrigger,
-    until: Instant,
+    decision: &Decision,
 ) -> Result<CheckRunSummary, Failure> {
-    let asked = ready_tree(inner, worktree)?;
-    if names
-        .as_ref()
-        .is_some_and(|names| names.is_empty() || names.len() > MAX_CHECKS_PER_ROOT)
-    {
+    // The sizes first: what is too long is `Invalid`, whatever else is wrong.
+    if names.as_ref().is_some_and(|names| {
+        names.is_empty()
+            || names.len() > MAX_CHECKS_PER_ROOT
+            || names.iter().any(|name| name.len() > MAX_CHECK_NAME_BYTES)
+    }) {
         return Err(invalid("Invalid selection of checks"));
     }
+    if thread_id
+        .as_ref()
+        .is_some_and(|thread| thread.0.len() > MAX_TEXT_BYTES)
+    {
+        return Err(invalid("Invalid identifier"));
+    }
+    let asked = ready_tree(inner, worktree)?;
     let (edit, loaded) =
-        workspaces::config::current(inner, &asked.workspace_id, &asked.root_id, until)
+        workspaces::config::current(inner, &asked.workspace_id, &asked.root_id, decision.until)
             .await
             .map_err(|(code, message)| match code {
                 // The request is fine: it is the checkout that can't be read.
@@ -230,6 +256,10 @@ async fn enqueue(
     if room(inner, &tree, after_turn) == 0 {
         return Err(failure(ErrorCode::LimitReached, "The check queue is full"));
     }
+    let folder = Registered::load(inner, worktree)
+        .await
+        .and_then(|registered| registered.find())
+        .map_err(|message| precondition(&message))?;
     let mut run = CheckRunSummary {
         run_id: CheckRunId(
             new_id("run_").map_err(|error| failure(ErrorCode::Internal, error.to_string()))?,
@@ -262,8 +292,6 @@ async fn enqueue(
         started_at_ms: None,
         finished_at_ms: None,
     };
-    // `config::current` looked at the deadline and the phase under this same
-    // `Edit`, and nothing has waited since.
     let record = RunRecord {
         summary: run.clone(),
         config,
@@ -274,47 +302,15 @@ async fn enqueue(
         .insert_run(&record)
         .await
         .map_err(store_failure)?;
-    start(&edit, &run, record, &tree.path, &root.path).await?;
-    publish(inner, &run);
-    Ok(run)
-}
-
-/// Places left in the workspace's queue, not counting the automatic runs that
-/// this one would replace. Decided before the run is stored. What the store
-/// has queued is never less than what the runner has, so it can't refuse.
-fn room(inner: &Inner, tree: &WorktreeSummary, after_turn: bool) -> usize {
-    let queued = inner
-        .ws
-        .checks
-        .book()
-        .open
-        .values()
-        .filter(|open| {
-            open.run.workspace_id == tree.workspace_id
-                && open.run.state == CheckRunState::Queued
-                && !(after_turn
-                    && open.run.worktree_id == tree.worktree_id
-                    && matches!(open.run.trigger, CheckTrigger::AfterTurn { .. }))
-        })
-        .count();
-    MAX_QUEUED_RUNS_PER_WORKSPACE.saturating_sub(queued)
-}
-
-/// Hands a stored run to the runner, still under its `Edit`.
-async fn start(
-    edit: &Edit<'_>,
-    run: &CheckRunSummary,
-    record: RunRecord,
-    worktree_path: &str,
-    root_path: &str,
-) -> Result<(), Failure> {
-    let state = &edit.inner.ws.checks;
+    let state = &inner.ws.checks;
     state.book().open.insert(
         run.run_id.clone(),
         Open {
             run: run.clone(),
+            folder,
             cancelled: false,
-            stopped: false,
+            cancel: CancelToken::default(),
+            cut: false,
         },
     );
     let request = RunRequest {
@@ -323,42 +319,90 @@ async fn start(
         workspace_id: run.workspace_id.clone(),
         worktree_id: run.worktree_id.clone(),
         thread_id: run.thread_id.clone(),
-        worktree_path: worktree_path.into(),
-        root_path: root_path.into(),
+        worktree_path: tree.path.into(),
+        root_path: root.path.clone().into(),
         trigger: run.trigger.clone(),
         selected: record.selected,
         complete: run.complete,
         config: record.config,
     };
-    if state
-        .runner()
-        .is_some_and(|runner| runner.enqueue(request).is_ok())
-    {
-        return Ok(());
+    // The store can have taken long. From `act` on the run is accepted, and
+    // nothing is waited for until the runner has it. `room` left a place, so
+    // a runner that refuses is closed: the daemon is stopping.
+    let accepted = decision.act(inner).and_then(|()| {
+        match state.runner().map(|runner| runner.enqueue(request)) {
+            Some(Ok(_)) => Ok(()),
+            _ => Err(crate::blocks::stopping()),
+        }
+    });
+    if let Err(refused) = accepted {
+        abandon(edit, run).await;
+        return Err(refused);
     }
-    // `room` left a place, so the runner is closed: the daemon is stopping.
-    // Nobody was told about the run. If its end can't be stored, the next
-    // start stores it.
-    state.book().open.remove(&run.run_id);
-    let _ = edit.store().finish_run(&interrupted(run.clone())).await;
-    Err(failure(ErrorCode::Busy, "Daemon stopping"))
+    publish(inner, &run);
+    Ok(run)
+}
+
+/// Ends a stored run that the runner never got. Its row stays, as that of any
+/// run that was interrupted.
+async fn abandon(edit: Edit<'_>, run: CheckRunSummary) {
+    let inner = edit.inner;
+    let end = interrupted(run);
+    let stored = record(&edit, &end).await;
+    drop(edit);
+    match stored {
+        Ok(pruned) => settled(inner, &end, pruned).await,
+        Err(_) => unsettled(inner, end),
+    }
+}
+
+/// Places left in the workspace's queue, not counting the automatic runs that
+/// this one would replace. Decided before the run is stored. What the store
+/// has queued is never less than what the runner has, so it can't refuse.
+/// While the store refuses ends, a replaced run would keep its row: it counts.
+fn room(inner: &Inner, tree: &WorktreeSummary, after_turn: bool) -> usize {
+    let book = inner.ws.checks.book();
+    let replaces = after_turn && book.ends.is_empty();
+    let queued = book
+        .open
+        .values()
+        .filter(|open| {
+            open.run.workspace_id == tree.workspace_id
+                && open.run.state == CheckRunState::Queued
+                && !(replaces
+                    && open.run.worktree_id == tree.worktree_id
+                    && matches!(open.run.trigger, CheckTrigger::AfterTurn { .. }))
+        })
+        .count();
+    MAX_QUEUED_RUNS_PER_WORKSPACE.saturating_sub(queued)
+}
+
+/// Cancels a queued or running run. `false`: the runner doesn't have it.
+fn cancel_run(state: &State, id: &CheckRunId) -> bool {
+    let mark = |cancelled| {
+        let mut book = state.book();
+        book.open.get_mut(id).map(|open| {
+            let before = std::mem::replace(&mut open.cancelled, cancelled);
+            (before, open.cancel.clone())
+        })
+    };
+    // Marked first: the end can be stored before `cancel` returns.
+    let Some((before, token)) = mark(true) else {
+        return false;
+    };
+    let cancelled = state.runner().is_some_and(|runner| runner.cancel(id));
+    if cancelled {
+        token.cancel();
+    } else {
+        mark(before);
+    }
+    cancelled
 }
 
 async fn cancel(inner: &Arc<Inner>, id: &CheckRunId) -> Result<Value, Failure> {
     validate_id(&id.0, "run_")?;
-    let state = &inner.ws.checks;
-    let mark = |cancelled| {
-        let mut book = state.book();
-        book.open
-            .get_mut(id)
-            .map(|open| std::mem::replace(&mut open.cancelled, cancelled))
-    };
-    // Marked first: the end can be stored before `cancel` returns.
-    if let Some(before) = mark(true) {
-        if state.runner().is_some_and(|runner| runner.cancel(id)) {
-            return Ok(Value::Null);
-        }
-        mark(before);
+    if cancel_run(&inner.ws.checks, id) {
+        return Ok(Value::Null);
     }
     let known = inner.ws.store.run_ids().await.map_err(store_failure)?;
     Err(if known.contains(id) {
@@ -420,55 +464,62 @@ fn summary(run: &CheckRunSummary) -> ChecksSummary {
     }
 }
 
-/// Stores a run's new state, then shows it. `Err` changed nothing a client
-/// can see.
-async fn store(inner: &Arc<Inner>, run: &CheckRunSummary) -> Result<(), String> {
-    let state = &inner.ws.checks;
+/// Stores a run's new state, then shows it: to who follows the running check,
+/// and to the clients. `Err` changed nothing that anybody can see. Returns
+/// the log folders for [`settled`].
+async fn record(edit: &Edit<'_>, run: &CheckRunSummary) -> StoreResult<Vec<PathBuf>> {
+    let state = &edit.inner.ws.checks;
     let finished = matches!(run.state, CheckRunState::Finished { .. });
-    let pruned = {
-        let edit = inner.ws.edit(inner).await.map_err(|error| error.1)?;
-        let stored = if finished {
-            edit.store().finish_run(run).await
-        } else {
-            edit.store().update_run(run).await.map(|()| Vec::new())
-        };
-        let pruned = stored.map_err(|error| error.to_string())?;
-        {
-            let mut book = state.book();
-            if finished {
-                book.open.remove(&run.run_id);
-            } else if let Some(open) = book.open.get_mut(&run.run_id) {
-                open.run = run.clone();
-            }
-        }
-        publish(inner, run);
-        pruned
+    let pruned = if finished {
+        edit.store().finish_run(run).await?
+    } else {
+        edit.store().update_run(run).await?;
+        Vec::new()
     };
-    if finished {
-        // S15: the rows are gone, now the files.
-        unlink_logs(inner, pruned);
-        // S12: the verdict, or the pruning, may have set or cleared flags.
-        let threads: Vec<ThreadId> = {
-            let hub = inner.hub();
-            let flagged = |id: &ThreadId| {
-                run.thread_id.as_ref() == Some(id)
-                    || hub
-                        .thread(id)
-                        .is_some_and(|thread| thread.checks_failed.is_some())
-            };
-            let members = hub.members(&run.worktree_id);
-            members.into_iter().filter(flagged).collect()
-        };
-        for thread in &threads {
-            inner.refresh_thread(thread).await;
+    {
+        let mut book = state.book();
+        if finished {
+            book.open.remove(&run.run_id);
+        } else if let Some(open) = book.open.get_mut(&run.run_id) {
+            open.run = run.clone();
         }
     }
-    Ok(())
+    // A check's start is stored before its process exists, so this comes
+    // before its first byte.
+    state.output.follow(run);
+    publish(edit.inner, run);
+    Ok(pruned)
+}
+
+/// What a stored end leaves to do, once its `Edit` is released.
+async fn settled(inner: &Inner, run: &CheckRunSummary, pruned: Vec<PathBuf>) {
+    if !matches!(run.state, CheckRunState::Finished { .. }) {
+        return;
+    }
+    // S15: the rows are gone, now the files.
+    unlink_logs(inner, pruned);
+    // S12: the verdict, or the pruning, may have set or cleared flags. Of any
+    // thread in the worktree: what the list shows can be older than the store.
+    let threads = inner.hub().members(&run.worktree_id);
+    for thread in &threads {
+        inner.refresh_thread(thread).await;
+    }
+}
+
+/// Keeps an end that the store refused for [`settle`].
+fn unsettled(inner: &Inner, end: CheckRunSummary) {
+    let state = &inner.ws.checks;
+    state.book().ends.push(end);
+    state.retry_later();
 }
 
 /// The run as it ends when something other than itself ended it. A check that
 /// was running is `Cancelled`, as an interrupted tool call is in M1.
-fn interrupted(mut run: CheckRunSummary) -> CheckRunSummary {
+fn interrupted(run: CheckRunSummary) -> CheckRunSummary {
+    ended(run, RunOutcome::Interrupted)
+}
+
+fn ended(mut run: CheckRunSummary, outcome: RunOutcome) -> CheckRunSummary {
     for result in &mut run.results {
         match result.status {
             CheckStatus::Pending => result.status = CheckStatus::Skipped,
@@ -476,9 +527,7 @@ fn interrupted(mut run: CheckRunSummary) -> CheckRunSummary {
             _ => {}
         }
     }
-    run.state = CheckRunState::Finished {
-        outcome: RunOutcome::Interrupted,
-    };
+    run.state = CheckRunState::Finished { outcome };
     run.finished_at_ms = Some(now_ms());
     run
 }
@@ -492,18 +541,30 @@ async fn settle(inner: &Arc<Inner>) {
     if !state.retry.swap(false, Ordering::AcqRel) {
         return;
     }
-    let ends = std::mem::take(&mut state.book().ends);
+    // They stay in the book until they are stored: no run starts before
+    // (`may_start`), or the runs that still count as running would pile up.
+    let ends = state.book().ends.clone();
     for run in ends {
-        if let Err(error) = store(inner, &run).await {
-            eprintln!(
+        let stored = match inner.ws.edit(inner).await {
+            Ok(edit) => record(&edit, &run).await.map_err(|error| error.to_string()),
+            Err((_, message)) => Err(message),
+        };
+        match stored {
+            Ok(pruned) => {
+                {
+                    let ends = &mut state.book().ends;
+                    ends.retain(|end| end.run_id != run.run_id);
+                }
+                settled(inner, &run, pruned).await;
+            }
+            Err(error) => eprintln!(
                 "atriumd: the end of {:?} isn't stored yet: {error}",
                 run.run_id
-            );
-            state.book().ends.push(run);
-            state.retry_later();
+            ),
         }
     }
-    if matches!(inner.store.storage_status(), StorageStatus::ReadOnly { .. }) {
+    let waiting = !state.book().ends.is_empty();
+    if waiting || matches!(inner.store.storage_status(), StorageStatus::ReadOnly { .. }) {
         // Held runs wait for this too.
         state.retry_later();
     } else if inner.phase() != Phase::Stopping {
@@ -556,8 +617,8 @@ async fn automatic(inner: &Arc<Inner>, worktree: WorktreeId, trigger: CheckTrigg
         return;
     };
     let thread = Some(thread_id.clone());
-    let queued = workspaces::run_command(inner, move |inner, until| async move {
-        enqueue(&inner, &worktree, None, thread, trigger, until).await?;
+    let queued = run_decided(inner, move |inner, decision| async move {
+        enqueue(&inner, &worktree, None, thread, trigger, &decision).await?;
         Ok(Value::Null)
     })
     .await;
@@ -620,6 +681,7 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
     let weak = Arc::downgrade(inner);
     let parts = Parts {
         logs: data_dir.join("checks"),
+        data_dir: data_dir.clone(),
         runner: Runner::new(
             RunnerConfig {
                 data_dir,
@@ -685,9 +747,29 @@ pub(crate) fn logs_dir(inner: &Inner) -> Option<PathBuf> {
     inner.ws.checks.parts.get().map(|parts| parts.logs.clone())
 }
 
-/// `set_slots` also re-asks for held runs.
+/// Called under the `Edit` that stored the settings. Turning automatic checks
+/// off cancels the automatic runs that haven't started, so none is left that
+/// could start later. `set_slots` also re-asks for held runs.
 pub(crate) fn settings_changed(inner: &Inner, ws: &WorkspaceRecord) {
-    if let Some(runner) = inner.ws.checks.runner() {
+    let state = &inner.ws.checks;
+    if !ws.settings.auto_checks {
+        let waiting: Vec<CheckRunId> = {
+            let book = state.book();
+            let automatic = |run: &CheckRunSummary| {
+                run.workspace_id == ws.workspace_id
+                    && run.state == CheckRunState::Queued
+                    && matches!(run.trigger, CheckTrigger::AfterTurn { .. })
+            };
+            let runs = book.open.values().map(|open| &open.run);
+            runs.filter(|run| automatic(run))
+                .map(|run| run.run_id.clone())
+                .collect()
+        };
+        for run in &waiting {
+            cancel_run(state, run);
+        }
+    }
+    if let Some(runner) = state.runner() {
         runner.set_slots(&ws.workspace_id, ws.settings.runner_slots);
     }
 }

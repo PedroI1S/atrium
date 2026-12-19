@@ -4,6 +4,7 @@
 //! un-ignores each one as it implements it (contract §8).
 
 mod common;
+mod m2s1_git_support;
 mod m2s1_support;
 
 use std::path::{Path, PathBuf};
@@ -64,7 +65,10 @@ struct Trees {
 }
 
 async fn trees() -> Trees {
-    let rig = Rig::start().await;
+    trees_of(Rig::start().await).await
+}
+
+async fn trees_of(rig: Rig) -> Trees {
     let root = repo(&rig, "main").await;
     let linked = root.parent().unwrap().join("linked");
     let path = linked.to_str().unwrap();
@@ -192,7 +196,8 @@ async fn req4_permission_policy_ask_for_careful_normal_trusted() {
     t.wire.start_thread(native(), None).await;
     let script = t.rig.script().await;
     assert_eq!(script.config.permissions, PermissionPolicy::ReadOnly);
-    assert_eq!(script.config.cwd, t.rig.home);
+    // The daemon follows the links of its home: `/tmp` is one on macOS.
+    assert_eq!(script.config.cwd, t.rig.home.canonicalize().unwrap());
     drop(script);
     t.rig.stop(true).await;
 }
@@ -414,13 +419,9 @@ async fn a_live_session_refuses_the_removal_of_its_workspace() {
 }
 
 /// §3.4 `LocationRequest::NewWorktree`.
-///
-/// Written against `worktrees::create_for_session`, which stage B implements:
-/// un-ignore it after the merge.
 #[tokio::test]
-#[ignore = "M2S1-07a"]
 async fn start_thread_in_new_worktree() {
-    let mut t = trees().await;
+    let mut t = trees_of(m2s1_git_support::private_rig().await).await;
     let start = |name: &str, base: Option<&str>| Cmd::StartThread {
         agent: agent(Preset::Normal),
         message: Some("go".into()),
@@ -475,5 +476,6 @@ async fn start_thread_in_new_worktree() {
         assert!(matches!(failed.state, ThreadState::Failed { .. }));
     }
     assert!(t.rig.scripts.try_recv().is_err());
+    drop(script);
     t.rig.stop(true).await;
 }

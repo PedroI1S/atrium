@@ -538,10 +538,8 @@ async fn draining_lets_a_run_finish_and_starts_no_other() {
 }
 
 /// The same with a second check, whose process the recorder has to admit
-/// while draining. Stage B changes that in `blocks.rs`: un-ignore it after
-/// the merge.
+/// while draining, and that of the last fingerprint.
 #[tokio::test]
-#[ignore = "needs stage B's change to the recorder while draining"]
 async fn draining_lets_a_run_start_its_next_check() {
     if !isolated("draining_lets_a_run_start_its_next_check").await {
         return;
@@ -567,10 +565,8 @@ async fn full_storage_holds_runs_and_keeps_their_ends() {
     let mut p = Project::new(&ran).await;
     let running = p.run(None).await.run_id;
     let queued = p.run(None).await.run_id;
-    p.when(&running, |run| {
-        run.results[0].status == CheckStatus::Running
-    })
-    .await;
+    // Not its status, which is stored before its process starts.
+    wait("the check's first line", || home("ran").exists()).await;
     p.rig.free_bytes.store(0, Ordering::Relaxed);
     assert_eq!(p.refused(None).await, Code::StorageReadOnly);
     open("go");
@@ -757,6 +753,345 @@ async fn s15_agents_cant_read_check_logs() {
         .await;
     assert!(matches!(verdict, GateDecision::Deny { .. }), "{verdict:?}");
     drop(script);
+    p.rig.stop(true).await;
+}
+
+/// Puts a link to another repository where `tree` was.
+async fn replace(tree: &WorktreeSummary) {
+    let foreign = format!("{}-foreign", tree.path);
+    std::fs::create_dir(&foreign).unwrap();
+    git(foreign.as_ref(), &["init", "-b", "dev"]).await;
+    std::fs::rename(&tree.path, format!("{}-moved", tree.path)).unwrap();
+    std::os::unix::fs::symlink(&foreign, &tree.path).unwrap();
+}
+
+/// S1, S13: a check runs in the folder that was registered or not at all,
+/// whenever another one takes its place.
+#[tokio::test]
+async fn a_replaced_worktree_runs_no_check() {
+    if !isolated("a_replaced_worktree_runs_no_check").await {
+        return;
+    }
+    let toml = format!(
+        "[checks]\none = 'echo >> $HOME/one; {}'\ntwo = 'echo >> $HOME/two'",
+        waits("go")
+    );
+    let names = ["between", "queued", "foreign", "copied"];
+    let (mut p, [between, queued, foreign, copied]) = Project::with_trees(&toml, names).await;
+    let running = p.run_in(&between).await.run_id;
+    let waiting = p.run_in(&queued).await.run_id;
+    wait("the first check", || home("one").exists()).await;
+    replace(&between).await;
+    replace(&queued).await;
+    open("go");
+    let done = p.finished_in(&between, &running).await;
+    assert!(matches!(outcome(&done), Some(RunOutcome::Error { .. })));
+    // The other repository isn't what it is compared with.
+    assert_eq!(done.changed_during_run, None);
+    assert_eq!(done.results[0].status, CheckStatus::Passed);
+    assert!(matches!(done.results[1].status, CheckStatus::Error { .. }));
+    let done = p.finished_in(&queued, &waiting).await;
+    assert!(matches!(outcome(&done), Some(RunOutcome::Error { .. })));
+    let skipped = |result: &CheckResult| result.status == CheckStatus::Skipped;
+    assert!(done.results.iter().all(skipped));
+
+    // Asked for once it is replaced: by a folder that isn't a worktree, and
+    // by one that says it is another worktree of the same repository.
+    replace(&foreign).await;
+    let git_file = |path: &str| std::path::Path::new(path).join(".git");
+    let moved = format!("{}-moved", between.path);
+    std::fs::copy(git_file(&moved), git_file(&copied.path)).unwrap();
+    for tree in [&foreign, &copied] {
+        let refused = p.wire.refused(run_cmd(&tree.worktree_id, None)).await;
+        assert_eq!(refused, Code::Precondition);
+        assert!(runs(&mut p.wire, &tree.worktree_id).await.is_empty());
+    }
+    assert_eq!(std::fs::read(home("one")).unwrap(), b"\n");
+    assert!(!home("two").exists());
+    // The next run of another worktree isn't in its way.
+    let main = p.run(None).await.run_id;
+    assert_eq!(outcome(&p.finished(&main).await), Some(&RunOutcome::Passed));
+    p.rig.stop(true).await;
+}
+
+/// S8: the same for the build slot, which the runner verifies only before the
+/// run's first fingerprint.
+#[tokio::test]
+async fn a_replaced_slot_runs_no_check() {
+    if !isolated("a_replaced_slot_runs_no_check").await {
+        return;
+    }
+    let mut p = Project::new(&format!(
+        "[checks]\none = 'echo $ATRIUM_SHARED_DIR > $HOME/part; mv $HOME/part $HOME/slot; {}'\n\
+         two = 'touch $ATRIUM_SHARED_DIR/ran'",
+        waits("go")
+    ))
+    .await;
+    let run = p.run(None).await.run_id;
+    wait("the first check", || home("slot").exists()).await;
+    let slot = std::fs::read_to_string(home("slot")).unwrap();
+    let slot = std::path::Path::new(slot.trim());
+    let (moved, foreign) = (slot.with_file_name("moved"), home("foreign"));
+    std::fs::rename(slot, &moved).unwrap();
+    std::fs::create_dir(&foreign).unwrap();
+    std::fs::copy(moved.join(".atrium-slot"), foreign.join(".atrium-slot")).unwrap();
+    std::os::unix::fs::symlink(&foreign, slot).unwrap();
+    open("go");
+    let done = p.finished(&run).await;
+    assert!(matches!(outcome(&done), Some(RunOutcome::Error { .. })));
+    assert!(matches!(done.results[1].status, CheckStatus::Error { .. }));
+    assert!(!foreign.join("ran").exists());
+    std::fs::remove_file(slot).unwrap();
+    std::fs::rename(&moved, slot).unwrap();
+    let run = p.run(None).await.run_id;
+    assert_eq!(outcome(&p.finished(&run).await), Some(&RunOutcome::Passed));
+    assert!(slot.join("ran").exists());
+    p.rig.stop(true).await;
+}
+
+/// S2: the first fingerprint can take a minute. What the user decides while it
+/// is taken counts: nothing has started yet.
+#[tokio::test]
+async fn a_decision_during_the_first_fingerprint_counts() {
+    if !isolated("a_decision_during_the_first_fingerprint_counts").await {
+        return;
+    }
+    let mut p = automatic("ran = 'echo >> $HOME/ran'").await;
+    // Git gives a changed file to a filter before it hashes it.
+    std::fs::write(p.path.join("held"), "one\n").unwrap();
+    git(&p.path, &["add", "held"]).await;
+    git(&p.path, &["commit", "-m", "held"]).await;
+    let (filtering, go) = (home("filtering"), home("filter"));
+    let filter = format!(
+        "echo > '{}'; while test -d '{}' && ! test -e '{}'; do sleep 0.02; done; cat",
+        filtering.display(),
+        home("").display(),
+        go.display()
+    );
+    git(&p.path, &["config", "filter.hold.clean", &filter]).await;
+    std::fs::write(p.path.join(".git/info/attributes"), "held filter=hold\n").unwrap();
+    std::fs::write(p.path.join("held"), "two, and longer\n").unwrap();
+
+    let run = p.run(None).await.run_id;
+    wait("the first fingerprint", || filtering.exists()).await;
+    let queued = p.when(&run, |_| true).await;
+    assert_eq!(queued.state, CheckRunState::Queued);
+    p.trust(
+        "[checks]\nother = 'echo >> $HOME/other'\n\
+         [checks.policy]\nrun_after = \"turn\"",
+    )
+    .await;
+    open("filter");
+    let done = p.finished(&run).await;
+    let Some(RunOutcome::Error { message }) = outcome(&done) else {
+        panic!("{done:?}");
+    };
+    assert!(message.contains("configuration changed"), "{message}");
+    assert_eq!(done.results[0].status, CheckStatus::Skipped);
+
+    std::fs::remove_file(&go).unwrap();
+    std::fs::remove_file(&filtering).unwrap();
+    let (thread, mut script) = p.thread().await;
+    turn(&mut script, 1).await;
+    let run = run_of(&mut p, &thread.thread_id, 1).await.run_id;
+    wait("the second fingerprint", || filtering.exists()).await;
+    p.settings(|s| s.auto_checks = false).await;
+    open("filter");
+    let done = p.finished(&run).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Cancelled));
+    assert_eq!(done.results[0].status, CheckStatus::Skipped);
+    assert!(!home("ran").exists() && !home("other").exists());
+
+    let run = p.run(None).await.run_id;
+    assert_eq!(outcome(&p.finished(&run).await), Some(&RunOutcome::Passed));
+    assert!(home("other").exists());
+    drop(script);
+    p.rig.stop(true).await;
+}
+
+/// S2, S9: off means off, for the automatic runs that already wait too.
+#[tokio::test]
+async fn turning_automatic_checks_off_cancels_the_ones_that_wait() {
+    if !isolated("turning_automatic_checks_off_cancels_the_ones_that_wait").await {
+        return;
+    }
+    let mut p = automatic(&format!("slow = 'echo >> $HOME/ran; {}'", waits("go"))).await;
+    let (thread, mut script) = p.thread().await;
+    turn(&mut script, 1).await;
+    let running = run_of(&mut p, &thread.thread_id, 1).await.run_id;
+    wait("the running check", || home("ran").exists()).await;
+    turn(&mut script, 2).await;
+    let waiting = run_of(&mut p, &thread.thread_id, 2).await.run_id;
+    let manual = p.run(None).await.run_id;
+    p.settings(|s| s.auto_checks = false).await;
+    // At once: the slot is still taken.
+    let done = p.finished(&waiting).await;
+    assert_eq!(outcome(&done), Some(&RunOutcome::Cancelled));
+    let state = p.when(&manual, |_| true).await.state;
+    assert_eq!(state, CheckRunState::Queued);
+    open("go");
+    // Neither the one that had started nor the user's own is touched.
+    for run in [&running, &manual] {
+        assert_eq!(outcome(&p.finished(run).await), Some(&RunOutcome::Passed));
+    }
+    assert_eq!(std::fs::read(home("ran")).unwrap(), b"\n\n");
+    drop(script);
+    p.rig.stop(true).await;
+}
+
+/// S14: over its cap, an input is `Invalid`, whatever else is wrong with it.
+#[tokio::test]
+async fn what_is_too_long_is_invalid_first() {
+    if !isolated("what_is_too_long_is_invalid_first").await {
+        return;
+    }
+    let longest = "a".repeat(MAX_CHECK_NAME_BYTES);
+    let longer = "a".repeat(MAX_CHECK_NAME_BYTES + 1);
+    let mut p = Project::new(&format!("[checks]\n{longest} = 'true'")).await;
+    let thread = |p: &Project, length| Cmd::RunChecks {
+        worktree_id: p.tree.clone(),
+        checks: None,
+        thread_id: Some(ThreadId("t".repeat(length))),
+    };
+    for trusted in [true, false] {
+        if !trusted {
+            p.write("[checks]\nother = 'true'");
+        }
+        assert_eq!(p.refused(Some(&[&longer])).await, Code::Invalid);
+        let too_long = thread(&p, MAX_TEXT_BYTES + 1);
+        assert_eq!(p.wire.refused(too_long).await, Code::Invalid);
+        let unknown = thread(&p, MAX_TEXT_BYTES);
+        assert_eq!(p.wire.refused(unknown).await, Code::UnknownThread);
+        if trusted {
+            let run = p.run(Some(&[&longest])).await.run_id;
+            assert_eq!(outcome(&p.finished(&run).await), Some(&RunOutcome::Passed));
+        } else {
+            assert_eq!(p.refused(Some(&[&longest])).await, Code::Untrusted);
+        }
+    }
+    p.rig.stop(true).await;
+}
+
+/// S12: two threads share a worktree and runs end in any order. Only the
+/// newest verdict counts, also once its row is pruned; what isn't a verdict
+/// changes nothing; and a flag outlives a restart, but not its run.
+#[tokio::test]
+async fn s12_the_newest_verdict_counts_in_any_order() {
+    if !isolated("s12_the_newest_verdict_counts_in_any_order").await {
+        return;
+    }
+    // A run that finds `slow` takes it, is slow and fails. The others are
+    // quick, and pass unless `bad` is there.
+    let mut p = automatic(&format!(
+        "all = 'if rm $HOME/slow 2>/dev/null; then {}; exit 1; fi; ! test -e $HOME/bad'\n\
+         quick = 'true'\nhold = 'if test -e $HOME/hold; then {}; fi'",
+        waits("go"),
+        waits("release")
+    ))
+    .await;
+    let settings = async |p: &mut Project, slots| {
+        p.settings(|s| {
+            s.auto_checks = true;
+            s.notify_checks_failed = true;
+            s.runner_slots = slots;
+        })
+        .await;
+    };
+    settings(&mut p, 2).await;
+    let (a, mut script_a) = p.thread().await;
+    let (b, mut script_b) = p.thread().await;
+    let (a, b) = (a.thread_id, b.thread_id);
+    let flag = async |p: &mut Project, id: &ThreadId| p.wire.thread(id).await.checks_failed;
+
+    for (number, pruned) in [(1, false), (2, true)] {
+        open("slow");
+        turn(&mut script_a, number).await;
+        let slow = run_of(&mut p, &a, number).await.run_id;
+        wait("the slow run", || !home("slow").exists()).await;
+        turn(&mut script_b, number).await;
+        let newer = run_of(&mut p, &b, number).await.run_id;
+        assert_eq!(
+            outcome(&p.finished(&newer).await),
+            Some(&RunOutcome::Passed)
+        );
+        if !pruned {
+            open("go");
+            let slow = p.finished(&slow).await;
+            assert_eq!(outcome(&slow), Some(&RunOutcome::Failed));
+            std::fs::remove_file(home("go")).unwrap();
+            continue;
+        }
+        // The newer verdict's row goes before the older run ends.
+        for _ in 0..CHECK_RUNS_KEPT_PER_WORKTREE {
+            let run = p.run(Some(&["quick"])).await.run_id;
+            p.finished(&run).await;
+        }
+        assert!(p.runs().await.iter().all(|run| run.run_id != newer));
+        open("go");
+        // It is the oldest, so its end prunes it, and nothing else says it
+        // ended.
+        let listed = async |p: &mut Project| p.runs().await.iter().any(|run| run.run_id == slow);
+        common::soon(async {
+            while listed(&mut p).await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+
+    // This one is a failure that counts, of the thread whose turn it was.
+    open("bad");
+    turn(&mut script_b, 3).await;
+    let failed = run_of(&mut p, &b, 3).await.run_id;
+    let shown = p.wire.thread_when(&b, |t| t.checks_failed.is_some()).await;
+    assert_eq!(shown.checks_failed, Some(failed.clone()));
+    assert_eq!(flag(&mut p, &a).await, None, "an older run's failure");
+
+    // A superseded run and a cancelled one are no verdicts.
+    settings(&mut p, 1).await;
+    open("hold");
+    let holding = p.run(Some(&["hold"])).await.run_id;
+    p.when(&holding, |run| run.started_at_ms.is_some()).await;
+    turn(&mut script_a, 3).await;
+    let replaced = run_of(&mut p, &a, 3).await.run_id;
+    turn(&mut script_a, 4).await;
+    let cancelled = run_of(&mut p, &a, 4).await.run_id;
+    let by = cancelled.clone();
+    assert_eq!(
+        outcome(&p.finished(&replaced).await),
+        Some(&RunOutcome::Superseded { by })
+    );
+    let cancel = Cmd::CancelCheckRun {
+        run_id: cancelled.clone(),
+    };
+    p.wire.ok(cancel).await;
+    assert_eq!(
+        outcome(&p.finished(&cancelled).await),
+        Some(&RunOutcome::Cancelled)
+    );
+    open("release");
+    p.finished(&holding).await;
+    assert_eq!(flag(&mut p, &a).await, None);
+    assert_eq!(flag(&mut p, &b).await, Some(failed.clone()));
+
+    drop((script_a, script_b));
+    p.rig.stop(true).await;
+    let notes: Vec<_> = p
+        .rig
+        .notes()
+        .into_iter()
+        .map(|note| note.thread_id)
+        .collect();
+    assert!(notes.iter().eq([&b]), "{notes:?}");
+    p.reboot().await;
+    assert_eq!(flag(&mut p, &a).await, None);
+    assert_eq!(flag(&mut p, &b).await, Some(failed.clone()));
+    // Runs of one check aren't verdicts, but they push the failed one out.
+    while p.runs().await.iter().any(|run| run.run_id == failed) {
+        let run = p.run(Some(&["quick"])).await.run_id;
+        p.finished(&run).await;
+    }
+    p.wire.thread_when(&b, |t| t.checks_failed.is_none()).await;
     p.rig.stop(true).await;
 }
 

@@ -97,15 +97,14 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
 /// The creation that `CreateWorktree` runs, for `sessions::start_in`. Returns
 /// the durable `Creating` summary. Wait for `Ready` outside the command
 /// reader and check again under Edit before launching.
-#[allow(dead_code)] // C
 pub(crate) async fn create_for_session(
     inner: &Arc<Inner>,
     workspace: WorkspaceId,
     root: RootId,
     name: String,
     base: Option<String>,
+    until: Instant,
 ) -> Result<WorktreeSummary, Failure> {
-    let until = Instant::now() + COMMAND_DEADLINE;
     create::create(inner, workspace, root, name, base, until).await
 }
 

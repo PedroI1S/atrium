@@ -101,14 +101,73 @@ async fn s13_killed_between_intent_and_confirm() {
 
 /// A daemon in a process of its own, for a test to kill: it opens `folder` as
 /// [`Rig`] would, and runs until then.
+/// Writes `recorded` once it was asked to `look` and the row of every process
+/// names the program that the process runs then: from there on a crash is one
+/// that recovery can clean up after.
 async fn daemon_to_kill(folder: &std::path::Path) {
     let mut options =
         atrium_daemon::Options::new(common::paths(folder), folder.join("home").to_path_buf());
     options.unit_paths_runner = None;
     options.xdg_config_home = None;
     options.dev_socket = true;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    options.store_wrapper = Some(std::sync::Arc::new(move |store| {
+        tx.send(store.workspaces()).unwrap();
+        store
+    }));
     let _daemon = atrium_daemon::Daemon::start(options).await.unwrap();
-    soon(std::future::pending::<()>()).await;
+    let store = rx.recv().await.unwrap();
+    let recorded = |row: &atrium_core::ProcessRecord| {
+        let row = row.identity.as_ref();
+        row.is_some_and(|row| {
+            let now = atrium_host::supervise::identify(row.pid);
+            matches!(now, Ok(Some(now)) if now == *row)
+        })
+    };
+    // As long as its parent has patience for: it is killed.
+    for _ in 0..12_000 {
+        let rows = store.processes().await.unwrap();
+        if folder.join("look").exists() && !rows.is_empty() && rows.iter().all(recorded) {
+            std::fs::write(folder.join("recorded"), "").unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A daemon in a process of its own, which runs `test` again.
+async fn daemon_in_a_child(test: &str) -> (Rig, tokio::process::Child) {
+    let rig = Rig::in_folder(common::folder());
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(DAEMON_TO_KILL, rig.folder.path())
+        // What a killed daemon leaves there goes with the test's folder: the
+        // commit has a file of its paths (`atrium-git`, `commit.rs`).
+        .env("TMPDIR", rig.folder.path())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    checks::step("the daemon's socket");
+    common::listening(&rig.paths.socket).await;
+    (rig, child)
+}
+
+const DAEMON_TO_KILL: &str = "ATRIUM_TEST_DAEMON_TO_KILL";
+
+/// SIGKILL, once the rows of its processes are complete. `pid` is one of those
+/// processes, or a child of one, and outlives the daemon.
+async fn kill_daemon(rig: &Rig, mut child: tokio::process::Child, pid: u32) {
+    let folder = rig.folder.path();
+    std::fs::write(folder.join("look"), "").unwrap();
+    checks::wait("the rows of the running processes", || {
+        folder.join("recorded").exists()
+    })
+    .await;
+    checks::step("the killed daemon's end");
+    soon(child.kill()).await.unwrap();
+    assert!(
+        atrium_host::supervise::identify(pid).unwrap().is_some(),
+        "the process outlived its daemon"
+    );
 }
 
 /// SIGKILL while a check runs: the check outlives the daemon, and the next
@@ -117,18 +176,8 @@ async fn killed_during_a_check(test: &str) {
     use atrium_protocol::checks::*;
     use atrium_protocol::thread::Cleanup;
     use checks::*;
-    const FOLDER: &str = "ATRIUM_TEST_DAEMON_TO_KILL";
-    if let Some(folder) = std::env::var_os(FOLDER) {
-        return daemon_to_kill(std::path::Path::new(&folder)).await;
-    }
-    let rig = Rig::in_folder(common::folder());
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--include-ignored"])
-        .env(FOLDER, rig.folder.path())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    common::listening(&rig.paths.socket).await;
+    let (rig, child) = daemon_in_a_child(test).await;
+    step("a workspace with a trusted configuration");
     let mut p = Project::on(
         rig,
         &format!(
@@ -137,18 +186,18 @@ async fn killed_during_a_check(test: &str) {
         ),
     )
     .await;
+    step("two accepted runs");
     let running = p.run(None).await.run_id;
     let queued = p.run(None).await.run_id;
-    common::until(|| home("pid").exists()).await;
+    wait("the check's pid", || home("pid").exists()).await;
     let pid = std::fs::read_to_string(home("pid")).unwrap();
     let pid = pid.trim().parse().unwrap();
-    soon(child.kill()).await.unwrap();
-    assert!(
-        atrium_host::supervise::identify(pid).unwrap().is_some(),
-        "the check outlived its daemon"
-    );
+    kill_daemon(&p.rig, child, pid).await;
+    step("the next daemon");
     p.reboot().await;
-    common::until(|| atrium_host::supervise::identify(pid).unwrap().is_none()).await;
+    let gone = || matches!(atrium_host::supervise::identify(pid), Ok(None));
+    wait("the orphaned check's end", gone).await;
+    step("the runs after the restart");
     let runs = p.runs().await;
     assert_eq!([&runs[0].run_id, &runs[1].run_id], [&queued, &running]);
     for run in &runs {
@@ -182,26 +231,89 @@ async fn killed_during_a_check(test: &str) {
     assert!(db(&p.rig).await.processes().await.unwrap().is_empty());
 }
 
+/// SIGKILL while a commit's hook runs. The next start ends git and the hook,
+/// never says that the commit is clean, and blocks what git left locked.
+async fn killed_during_a_commit(test: &str) {
+    use atrium_protocol::git::*;
+    use checks::step;
+    use m2s1_git_support::*;
+    let (mut rig, child) = daemon_in_a_child(test).await;
+    let root = repo(&rig, "main").await;
+    let before = head(&root).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let tree = view(&rig).await.trees.remove(0).worktree_id;
+    let gate = Gate::hook(&rig, &root, "pre-commit");
+    std::fs::write(root.join("a"), "a\n").unwrap();
+    let op = start(&mut c, commit_cmd(&tree, &["a"], Some(&before))).await;
+    step("the commit's hook");
+    let hook = gate.started().await;
+    kill_daemon(&rig, child, hook).await;
+    step("the next daemon");
+    rig.boot(|_| {}).await;
+    let gone = || matches!(atrium_host::supervise::identify(hook), Ok(None));
+    checks::wait("the orphaned hook's end", gone).await;
+    assert_eq!(head(&root).await, before);
+    let snap = view(&rig).await;
+    let ended = snap.ops.iter().find(|known| known.op_id == op.op_id);
+    assert_eq!(
+        ended.unwrap().state,
+        GitOpState::Finished {
+            outcome: GitOpOutcome::Interrupted { cleaned: false }
+        }
+    );
+    // Its cleanup is verified: all that is left is what git had locked.
+    for block in &snap.blocks {
+        let BlockKind::LockFile { path } = &block.kind else {
+            panic!("{block:?}");
+        };
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut c = rig.dev().await;
+    c.ok(Cmd::RefreshWorktree {
+        worktree_id: tree.clone(),
+    })
+    .await;
+    gate.go();
+    let mut w = Watch::new(&rig).await;
+    assert!(w.blocks.is_empty());
+    let outcome = run(&mut c, &mut w, commit_cmd(&tree, &["a"], Some(&before))).await;
+    assert!(
+        matches!(outcome, GitOpOutcome::Committed { .. }),
+        "{outcome:?}"
+    );
+    rig.stop(true).await;
+    assert!(db(&rig).await.processes().await.unwrap().is_empty());
+}
+
 /// S13, the part of `s13_killed_during_check_commit_and_terminal` that needs
 /// only checks.
 #[tokio::test]
 async fn s13_killed_during_a_check() {
-    if checks::isolated("s13_killed_during_a_check").await {
-        killed_during_a_check("s13_killed_during_a_check").await;
+    const TEST: &str = "s13_killed_during_a_check";
+    if let Some(folder) = std::env::var_os(DAEMON_TO_KILL) {
+        return daemon_to_kill(folder.as_ref()).await;
+    }
+    if checks::isolated(TEST).await {
+        killed_during_a_check(TEST).await;
     }
 }
 
-/// S13.
-///
-/// Missing: the same kill during a `Commit` (stage B) and with a terminal open
-/// (M2S1-07b).
+/// S13. No daemon opens a terminal before M2S1-07b, so that part has the row
+/// that one leaves, with a real session behind it.
 #[tokio::test]
-#[ignore = "M2S1-07a"]
 async fn s13_killed_during_check_commit_and_terminal() {
     const TEST: &str = "s13_killed_during_check_commit_and_terminal";
+    if let Some(folder) = std::env::var_os(DAEMON_TO_KILL) {
+        return daemon_to_kill(folder.as_ref()).await;
+    }
+    if std::env::var_os(TERMINAL_READY).is_some() {
+        return terminal_recovery(TEST).await;
+    }
     if checks::isolated(TEST).await {
         killed_during_a_check(TEST).await;
-        unimplemented!("M2S1-07a: a commit (stage B) and a terminal (M2S1-07b)")
+        killed_during_a_commit(TEST).await;
+        terminal_recovery(TEST).await;
     }
 }
 
@@ -732,14 +844,20 @@ async fn s15_crash_between_row_delete_and_unlink_is_swept() {
     p.rig.stop(true).await;
 }
 
-/// Requirement 6, for what stages A and C recover: the process, then the run
-/// that takes its cleanup from it, then the logs, whose row that end pruned,
-/// and last discovery, which the runs' worktree comes out of.
-async fn recovery_order() {
+/// Requirement 6: the process, then the run that takes its cleanup from it,
+/// then the logs, whose row that end pruned, and last discovery, which the
+/// runs' worktree comes out of. With `tools`, whose git says at each call
+/// whether those logs are still there, also what stage B recovers in between.
+async fn recovery_order(tools: Option<&m2s1_git_support::Tools>) {
+    use atrium_core::{WorktreeOp, WorktreeRecord};
     use atrium_protocol::checks::*;
+    use atrium_protocol::git::*;
     use atrium_protocol::limits::CHECK_RUNS_KEPT_PER_WORKTREE;
     use atrium_protocol::thread::Cleanup;
-    let rig = Rig::start().await;
+    let mut rig = Rig::in_folder(m2s1_git_support::private_folder());
+    rig.boot(|_| {}).await;
+    let other = repo(&rig, "other").await;
+    let other = add(&mut rig.dev().await, &other).await;
     let root = repo(&rig, "main").await;
     let linked = root.parent().unwrap().join("linked");
     let path = linked.to_str().unwrap();
@@ -747,8 +865,9 @@ async fn recovery_order() {
     let mut p = checks::Project::on(rig, "[checks]\nok = 'true'").await;
     let trees = view(&p.rig).await.trees;
     let id = |kind| {
-        let tree = trees.iter().find(|tree| tree.kind == kind).unwrap();
-        tree.worktree_id.clone()
+        let mut trees = trees.iter();
+        let tree = trees.find(|tree| tree.kind == kind && tree.workspace_id == p.ws.workspace_id);
+        tree.unwrap().worktree_id.clone()
     };
     let (main, gone) = (id(WorktreeKind::Main), id(WorktreeKind::Discovered));
     p.rig.stop(true).await;
@@ -776,12 +895,71 @@ async fn recovery_order() {
         })
         .await
         .unwrap();
+    let op_id = GitOpId("op_0000000000000001".into());
+    let lock = root.join(".git/index.lock");
+    if tools.is_some() {
+        // An operation that a crash ended, and the lock file of its git.
+        let op = GitOpSummary {
+            op_id: op_id.clone(),
+            worktree_id: main.clone(),
+            kind: GitOpKind::Commit,
+            state: GitOpState::Running,
+            started_at_ms: 1,
+            finished_at_ms: None,
+        };
+        store.put_git_op(&op).await.unwrap();
+        let owner = ProcessOwner::Git {
+            op: Some(op_id.clone()),
+            root: Some(p.ws.roots[0].root_id.clone()),
+            worktree: Some(main.clone()),
+            path: root.clone(),
+        };
+        store.process_intent(&owner).await.unwrap();
+        std::fs::write(&lock, "").unwrap();
+        // A creation that a crash ended in each repository, before git ran.
+        let records = store.worktrees().await.unwrap();
+        for (n, ws) in [&p.ws, &other].into_iter().enumerate() {
+            let root = &ws.roots[0];
+            let mut records = records.iter();
+            let of = records.find(|t| t.root_id == root.root_id).unwrap();
+            let base_commit = git(&of.path, &["rev-parse", "HEAD"]).await;
+            let creating = WorktreeRecord {
+                worktree_id: WorktreeId(format!("wt_{n:016x}")),
+                path: std::path::Path::new(&root.path).with_file_name(format!("new-{n}")),
+                kind: WorktreeKind::Owned,
+                branch: Some("atrium/new".into()),
+                leaf: None,
+                state: WorktreeState::Creating,
+                op: Some(WorktreeOp::Create {
+                    branch: "atrium/new".into(),
+                    branch_created: false,
+                    base_commit,
+                }),
+                ..of.clone()
+            };
+            store.put_worktree(&creating).await.unwrap();
+        }
+    }
     drop(store);
     for n in [1, 2, 99] {
         std::fs::create_dir_all(folder(n)).unwrap();
     }
     std::fs::remove_dir_all(&linked).unwrap();
+    if let Some(tools) = tools {
+        std::fs::write(tools.path("watch"), folder(1).to_str().unwrap()).unwrap();
+    }
     p.reboot().await;
+    if let Some(tools) = tools {
+        let seen = std::fs::read_to_string(tools.path("seen")).unwrap();
+        std::fs::remove_file(tools.path("watch")).unwrap();
+        // The creation in `other` was taken back before the logs went, and
+        // discovery, which is all that runs git later, came after it.
+        let seen: Vec<&str> = seen.lines().collect();
+        let swept = seen.iter().position(|seen| *seen == "gone").unwrap();
+        assert!(swept > 0, "{seen:?}");
+        assert!(seen[swept..].iter().all(|seen| *seen == "gone"));
+        assert!(seen[..swept].iter().all(|seen| *seen == "left"));
+    }
     // Runs before logs: ending run 1 pruned it, and the same start swept it.
     assert!(!folder(1).exists());
     assert!(folder(2).exists() && folder(99).exists());
@@ -790,32 +968,60 @@ async fn recovery_order() {
     assert_eq!(checks::outcome(&run), Some(&RunOutcome::Interrupted));
     assert_eq!(run.cleanup, Some(Cleanup::Unverified));
     // Discovery, and each worktree's newest run on top of it.
-    let trees = view(&p.rig).await.trees;
+    let snap = view(&p.rig).await;
+    let trees = &snap.trees;
     let tree = |id| trees.iter().find(|tree| tree.worktree_id == id).unwrap();
     let missing = tree(gone);
     assert_eq!(missing.state, WorktreeState::Missing);
     assert_eq!(missing.checks.as_ref().unwrap().run_id, run.run_id);
-    let newest = tree(main).checks.as_ref().unwrap();
+    let newest = tree(main.clone()).checks.as_ref().unwrap();
     assert_eq!(newest.outcome, Some(RunOutcome::Passed));
+    if tools.is_some() {
+        let op = snap.ops.iter().find(|op| op.op_id == op_id).unwrap();
+        let outcome = GitOpOutcome::Interrupted { cleaned: false };
+        assert_eq!(op.state, GitOpState::Finished { outcome });
+        let failed = |n: usize| {
+            let tree = tree(WorktreeId(format!("wt_{n:016x}")));
+            let WorktreeState::Failed { message } = &tree.state else {
+                panic!("{tree:?}");
+            };
+            message.clone()
+        };
+        // Processes before intents: nobody knows what the operation's git
+        // still does in `main`, so nothing is cleaned up there.
+        assert!(failed(0).contains("not cleaned up"), "{}", failed(0));
+        assert!(!failed(1).contains("not cleaned up"), "{}", failed(1));
+        // Operations before lock files: one of no operation blocks nothing.
+        let locked = |block: &Block| {
+            matches!(&block.kind, BlockKind::LockFile { path } if *path == lock.display().to_string())
+                && block.resource
+                    == BlockedResource::Worktree {
+                        worktree_id: main.clone(),
+                    }
+        };
+        assert!(snap.blocks.iter().any(locked), "{:?}", snap.blocks);
+        assert!(lock.exists());
+    }
     p.rig.stop(true).await;
 }
 
 /// The part of `req6_recovery_order` that needs no worktree or git operation.
 #[tokio::test]
 async fn req6_processes_then_runs_then_logs_then_discovery() {
-    recovery_order().await;
+    recovery_order(None).await;
 }
 
 /// Requirement 6: processes, operations, worktree intents, lock files, orphan logs, discovery.
-///
-/// Missing, from stage B: an interrupted operation, whose process row has to be
-/// retired before its outcome is decided; a worktree intent of a crashed
-/// creation; and the lock file that one of them left.
 #[tokio::test]
-#[ignore = "M2S1-07a"]
 async fn req6_recovery_order() {
-    recovery_order().await;
-    unimplemented!("M2S1-07a: operations, worktree intents and lock files (stage B)")
+    const SAY: &str = "dir=\"${0%/bin/git}\"\n\
+        if test -e \"$dir/watch\"; then\n\
+        if test -e \"$(cat \"$dir/watch\")\"; then echo left; else echo gone; fi >> \"$dir/seen\"\n\
+        fi";
+    let tools = m2s1_git_support::isolated("req6_recovery_order", SAY, "exit 1").await;
+    if let Some(tools) = &tools {
+        recovery_order(Some(tools)).await;
+    }
 }
 
 #[tokio::test]
@@ -891,14 +1097,20 @@ async fn recovery_verifies_identity_before_signalling_or_clearing() {
     assert!(db(&rig).await.processes().await.unwrap().is_empty());
 }
 
+const TERMINAL_READY: &str = "ATRIUM_TEST_TERMINAL_READY";
+
 #[tokio::test]
 async fn terminal_recovery_ends_the_other_process_group_too() {
+    terminal_recovery("terminal_recovery_ends_the_other_process_group_too").await;
+}
+
+/// `test` calls this first when [`TERMINAL_READY`] is set: it is the terminal.
+async fn terminal_recovery(test: &str) {
     use atrium_host::supervise::identify;
     use atrium_protocol::terminal::TerminalId;
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
-    const READY: &str = "ATRIUM_TEST_TERMINAL_READY";
-    if let Some(ready) = std::env::var_os(READY) {
+    if let Some(ready) = std::env::var_os(TERMINAL_READY) {
         rustix::process::setsid().unwrap();
         // The parent holds the only writer. Even if recovery misses this
         // group, closing that pipe releases the child.
@@ -919,13 +1131,10 @@ async fn terminal_recovery_ends_the_other_process_group_too() {
     rig.stop(true).await;
     let ready = rig.home.join("ready");
     let mut leader = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "terminal_recovery_ends_the_other_process_group_too",
-        ])
+        .args(["--exact", test])
         .env_clear()
         .env("HOME", &rig.home)
-        .env(READY, &ready)
+        .env(TERMINAL_READY, &ready)
         .stdin(Stdio::piped())
         .kill_on_drop(true)
         .spawn()

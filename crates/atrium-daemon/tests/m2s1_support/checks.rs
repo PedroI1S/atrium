@@ -58,6 +58,22 @@ pub fn waits(gate: &str) -> String {
     format!("while test -d $HOME && ! test -e $HOME/{gate}; do sleep 0.02; done")
 }
 
+/// Says what an isolated test waits for next. The parent shows it if the test
+/// fails, so a wait that runs out somewhere else has a name.
+pub fn step(what: &str) {
+    eprintln!("next: {what}");
+}
+
+/// Polls until `check` holds, and says what didn't come.
+pub async fn wait(what: &str, mut check: impl FnMut() -> bool) {
+    let held = tokio::time::timeout(crate::common::SOON, async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    assert!(held.await.is_ok(), "still waiting for {what}");
+}
+
 /// A queued run that no daemon made, number `n`, with one check.
 pub fn record(ws: &WorkspaceSummary, tree: &WorktreeId, n: u64) -> atrium_core::RunRecord {
     let sha256 = "1".repeat(64);
@@ -138,7 +154,11 @@ impl Project {
         let mut wire = rig.dev().await;
         let path = repo(&rig, "main").await;
         let ws = add(&mut wire, &path).await;
-        let tree = view(&rig).await.trees.remove(0).worktree_id;
+        let trees = view(&rig).await.trees;
+        let main = trees
+            .into_iter()
+            .find(|tree| tree.kind == WorktreeKind::Main && tree.workspace_id == ws.workspace_id);
+        let tree = main.unwrap().worktree_id;
         let mut project = Self {
             rig,
             wire,
@@ -148,6 +168,42 @@ impl Project {
         };
         project.trust(toml).await;
         project
+    }
+
+    /// Its repository also has linked worktrees, one for each name.
+    pub async fn with_trees<const N: usize>(
+        toml: &str,
+        names: [&str; N],
+    ) -> (Self, [WorktreeSummary; N]) {
+        let rig = Rig::start().await;
+        let root = repo(&rig, "main").await;
+        for name in names {
+            let path = root.with_file_name(name);
+            let path = path.to_str().unwrap();
+            git(&root, &["worktree", "add", "-b", name, path]).await;
+        }
+        let project = Self::on(rig, toml).await;
+        let trees = view(&project.rig).await.trees;
+        let named = names.map(|name| {
+            let mut trees = trees.iter();
+            let tree = trees.find(|tree| Path::new(&tree.path).ends_with(name));
+            tree.unwrap().clone()
+        });
+        (project, named)
+    }
+
+    pub async fn run_in(&mut self, tree: &WorktreeSummary) -> CheckRunSummary {
+        let run = self.wire.ok(run_cmd(&tree.worktree_id, None)).await;
+        serde_json::from_value(run).unwrap()
+    }
+
+    pub async fn finished_in(
+        &mut self,
+        tree: &WorktreeSummary,
+        id: &CheckRunId,
+    ) -> CheckRunSummary {
+        let tree = &tree.worktree_id;
+        run_when(&mut self.wire, tree, id, |run| outcome(run).is_some()).await
     }
 
     pub fn write(&self, toml: &str) {
