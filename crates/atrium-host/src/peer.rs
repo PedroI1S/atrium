@@ -1,8 +1,11 @@
 //! Peer verification for the daemon socket (contract §4, D-045).
 //!
 //! `App` authority is granted only when the connecting process is the Atrium
-//! app. The check is done once per connection, at `Hello`, and pins the
-//! process (audit token on macOS, pidfd on Linux) so pid reuse can't swap it.
+//! app. [`verify_app_connection`] checks that at `Hello`, and pins the process
+//! (audit token on macOS, pidfd on Linux) so pid reuse can't swap it. On macOS
+//! it also checks that the app holds the connection, and
+//! [`VerifiedApp::still_holds`] checks that again for each later message. On
+//! Linux that is a stated limit (D-P014).
 //!
 //! Platform minimums:
 //! - **macOS 11+**: requires `LOCAL_PEERTOKEN`, `SecCodeCopyGuestWithAttributes`
@@ -88,7 +91,63 @@ pub fn verify_app_peer(
     if ucred.uid() != my_uid {
         return Err(PeerError::OtherUser(ucred.uid()));
     }
-    platform::verify_peer(stream, my_uid, ucred.pid(), expected)
+    platform::verify_peer(stream, my_uid, ucred.pid(), expected).map(|(peer, _)| peer)
+}
+
+/// The app, verified on one connection, kept for that connection.
+///
+/// On macOS the kernel names the process that last used the app's end, and
+/// says so when it is asked. [`verify_app_peer`] therefore shows which
+/// process that is, not that it holds the connection: a stranger can leave
+/// the connection to a child, or send its commands at once, and then become
+/// the app by `exec` (contract §4, rev 3.2). On Linux that stays a limit
+/// (D-P014), and the two checks here add nothing.
+#[derive(Debug)]
+pub struct VerifiedApp {
+    pub peer: PeerInfo,
+    #[cfg(target_os = "macos")]
+    pin: platform::Pin,
+}
+
+/// [`verify_app_peer`] for a connection that said `Hello { role: App }`, to
+/// be called once `Hello` is read whole and before `Welcome` is written. On
+/// macOS it also refuses a connection on which more already waits, or which
+/// is one of the app's standard streams.
+pub fn verify_app_connection(
+    stream: &tokio::net::UnixStream,
+    expected: &AppIdentity,
+) -> Result<VerifiedApp, PeerError> {
+    let my_uid = crate::current_euid();
+    let ucred = stream
+        .peer_cred()
+        .map_err(|e| PeerError::Inspect(format!("peer_cred failed: {e}")))?;
+    if ucred.uid() != my_uid {
+        return Err(PeerError::OtherUser(ucred.uid()));
+    }
+    let (peer, _pin) = platform::verify_peer(stream, my_uid, ucred.pid(), expected)?;
+    #[cfg(target_os = "macos")]
+    platform::before_welcome(stream, peer.pid, &_pin)?;
+    Ok(VerifiedApp {
+        peer,
+        #[cfg(target_os = "macos")]
+        pin: _pin,
+    })
+}
+
+impl VerifiedApp {
+    /// Whether the app is still the last process that used its end. To be
+    /// called once a message is read whole, before anything in it is acted
+    /// on. An app that closed the connection can't be named any more, and
+    /// that is an error too.
+    pub fn still_holds(&self, stream: &tokio::net::UnixStream) -> Result<(), PeerError> {
+        #[cfg(target_os = "macos")]
+        return platform::same_user(stream, &self.pin);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = stream;
+            Ok(())
+        }
+    }
 }
 
 /// The identity of the running executable, for the app to write at install.
@@ -204,10 +263,38 @@ mod platform {
     const ERR_SEC_CS_UNSIGNED: OSStatus = -67062;
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct AuditToken {
         val: [u32; 8],
     }
+
+    /// The whole token that the app was verified by.
+    #[derive(Debug)]
+    pub(super) struct Pin(AuditToken);
+
+    /// The start of `struct socket_fdinfo` (`<sys/proc_info.h>`), up to the
+    /// Unix socket's `unsi_conn_so`. The asserts hold the layout that a C
+    /// program built against the SDK prints.
+    #[repr(C)]
+    struct SocketFdInfo {
+        file_and_stat: [u64; 20],
+        /// The kernel's name for this socket, the same for every copy of it.
+        soi_so: u64,
+        /// `soi_pcb` to the second `sockbuf_info`, which the check ignores.
+        middle: [u64; 11],
+        soi_kind: i32,
+        rfu_1: u32,
+        /// The name of the socket this one is connected to; 0 without one.
+        unsi_conn_so: u64,
+        rest: [u64; 65],
+    }
+
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_UN: i32 = 3;
+    const _: () = assert!(size_of::<SocketFdInfo>() == 792);
+    const _: () = assert!(std::mem::offset_of!(SocketFdInfo, soi_so) == 160);
+    const _: () = assert!(std::mem::offset_of!(SocketFdInfo, soi_kind) == 256);
+    const _: () = assert!(std::mem::offset_of!(SocketFdInfo, unsi_conn_so) == 264);
 
     #[repr(C)]
     struct CFDictionaryKeyCallBacks {
@@ -394,6 +481,101 @@ mod platform {
             .filter(|&p| p > 0)
             .ok_or_else(|| PeerError::Inspect(format!("invalid peer pid {pid}")))?;
         Ok((token, euid, pid_u32))
+    }
+
+    /// The Unix socket that descriptor `fd` of process `pid` is. `None`: it
+    /// isn't open, or it is something else.
+    fn unix_socket(pid: u32, fd: libc::c_int) -> Result<Option<SocketFdInfo>, PeerError> {
+        let failed = |why: String| PeerError::Inspect(format!("descriptor {fd} of {pid}: {why}"));
+        let pid = libc::pid_t::try_from(pid).map_err(|_| failed("an invalid pid".into()))?;
+        let size = size_of::<SocketFdInfo>();
+        // SAFETY: the struct is plain integers, for which zero is valid;
+        // `__error` is this thread's own `errno`; and the kernel writes at
+        // most the length it is given.
+        let (info, got) = unsafe {
+            let mut info: SocketFdInfo = std::mem::zeroed();
+            *libc::__error() = 0;
+            let got = libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDSOCKETINFO,
+                (&raw mut info).cast(),
+                size as libc::c_int,
+            );
+            (info, got)
+        };
+        // A failure is 0 as well as -1.
+        if got <= 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::EBADF | libc::ENOTSOCK) => Ok(None),
+                _ => Err(failed(error.to_string())),
+            };
+        }
+        if usize::try_from(got) != Ok(size) {
+            return Err(failed(format!("an answer of {got} bytes")));
+        }
+        Ok((info.soi_kind == SOCKINFO_UN).then_some(info))
+    }
+
+    /// Contract §4, rev 3.2, rule 1: what must hold between `Hello` and
+    /// `Welcome`.
+    pub(super) fn before_welcome(
+        stream: &tokio::net::UnixStream,
+        app: u32,
+        pin: &Pin,
+    ) -> Result<(), PeerError> {
+        let mut byte = 0u8;
+        // SAFETY: the descriptor is live, and one byte may be written to
+        // `byte`. Nothing is taken out of the socket.
+        let waiting = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&raw mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        match waiting {
+            0 => return Err(PeerError::Inspect("the peer closed".into())),
+            1.. => {
+                return Err(PeerError::NotApp(
+                    "the peer sent more before it was welcomed".into(),
+                ));
+            }
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    return Err(PeerError::Inspect(format!("recv failed: {error}")));
+                }
+            }
+        }
+
+        let own = unix_socket(std::process::id(), stream.as_raw_fd())?
+            .ok_or_else(|| PeerError::Inspect("the connection isn't a Unix socket".into()))?;
+        if own.unsi_conn_so == 0 {
+            return Err(PeerError::Inspect("the peer closed".into()));
+        }
+        for fd in 0..=2 {
+            if unix_socket(app, fd)?.is_some_and(|stream| stream.soi_so == own.unsi_conn_so) {
+                return Err(PeerError::NotApp(format!(
+                    "the connection is the app's descriptor {fd}"
+                )));
+            }
+        }
+        // Last, so that the bare pid above was the verified process's.
+        same_user(stream, pin)
+    }
+
+    /// Whether the kernel still names the process that was verified.
+    pub(super) fn same_user(stream: &tokio::net::UnixStream, pin: &Pin) -> Result<(), PeerError> {
+        let (token, _, pid) = peer_audit_token(stream.as_fd())?;
+        if token != pin.0 {
+            return Err(PeerError::NotApp(format!(
+                "another process used the connection (pid {pid})"
+            )));
+        }
+        Ok(())
     }
 
     fn sec_code_from_token(token: &AuditToken) -> Result<CfRef, PeerError> {
@@ -588,7 +770,7 @@ mod platform {
         my_uid: u32,
         _cred_pid: Option<libc::pid_t>,
         expected: &AppIdentity,
-    ) -> Result<PeerInfo, PeerError> {
+    ) -> Result<(PeerInfo, Pin), PeerError> {
         let (token, token_euid, pid) = peer_audit_token(stream.as_fd())?;
         if token_euid != my_uid {
             return Err(PeerError::OtherUser(token_euid));
@@ -607,11 +789,12 @@ mod platform {
                         .map(|i| i.executable)
                         .ok_or_else(|| PeerError::Inspect("peer executable unavailable".into()))?,
                 };
-                Ok(PeerInfo {
+                let peer = PeerInfo {
                     pid,
                     uid: my_uid,
                     executable,
-                })
+                };
+                Ok((peer, Pin(token)))
             }
             AppIdentity::MacUnsigned {
                 executable: expected_exe,
@@ -649,11 +832,12 @@ mod platform {
                         executable.display()
                     )));
                 }
-                Ok(PeerInfo {
+                let peer = PeerInfo {
                     pid,
                     uid: my_uid,
                     executable,
-                })
+                };
+                Ok((peer, Pin(token)))
             }
             AppIdentity::Linux { .. } => Err(PeerError::NotApp(
                 "Linux app identity cannot verify a macOS peer".into(),
@@ -841,7 +1025,7 @@ mod platform {
         my_uid: u32,
         cred_pid: Option<libc::pid_t>,
         expected: &AppIdentity,
-    ) -> Result<PeerInfo, PeerError> {
+    ) -> Result<(PeerInfo, ()), PeerError> {
         let raw_pid = cred_pid
             .filter(|&p| p > 0)
             .ok_or_else(|| PeerError::Inspect("SO_PEERCRED returned no pid".into()))?;
@@ -892,11 +1076,12 @@ mod platform {
         // exact process pinned by `SO_PEERPIDFD` at connect time.
         verify_pidfd_alive(pidfd.as_fd())?;
 
-        Ok(PeerInfo {
+        let peer = PeerInfo {
             pid,
             uid: my_uid,
             executable: actual_exe,
-        })
+        };
+        Ok((peer, ()))
     }
 
     pub(super) fn current_identity() -> io::Result<AppIdentity> {
