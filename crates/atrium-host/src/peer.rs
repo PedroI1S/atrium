@@ -1,8 +1,11 @@
 //! Peer verification for the daemon socket (contract §4, D-045).
 //!
 //! `App` authority is granted only when the connecting process is the Atrium
-//! app. The check is done once per connection, at `Hello`, and pins the
-//! process (audit token on macOS, pidfd on Linux) so pid reuse can't swap it.
+//! app. [`verify_app_connection`] checks that at `Hello`, and pins the process
+//! (audit token on macOS, pidfd on Linux) so pid reuse can't swap it. On macOS
+//! it also checks that the app holds the connection, and
+//! [`VerifiedApp::still_holds`] checks that again for each later message. On
+//! Linux that is a stated limit (D-P014).
 //!
 //! Platform minimums:
 //! - **macOS 11+**: requires `LOCAL_PEERTOKEN`, `SecCodeCopyGuestWithAttributes`

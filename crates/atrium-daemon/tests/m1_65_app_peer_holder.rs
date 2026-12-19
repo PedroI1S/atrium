@@ -8,14 +8,17 @@
 mod common;
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use atrium_daemon::AppIdentitySource;
 use atrium_host::peer::AppIdentity;
 use atrium_protocol::PROTOCOL_VERSION;
 use atrium_protocol::wire::{ClientMessage, ClientRole, DaemonCommand};
 use common::{Rig, soon};
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 
 /// The app: says that it runs, then does nothing until its input ends. It
 /// never touches the connection.
@@ -137,9 +140,16 @@ struct Stranger {
 }
 
 impl Drop for Stranger {
+    /// Ends the stranger's whole group: the app, and the child it left.
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // The leader isn't reaped yet, so the group's number is still its own.
+        let group = Pid::from_child(&self.child);
+        let _ = kill_process_group(group, Signal::KILL);
         let _ = self.child.wait();
+        let start = Instant::now();
+        while test_kill_process_group(group).is_ok() && start.elapsed() < common::SOON {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -263,6 +273,7 @@ async fn the_stranger_gets(who_commands: &str) -> (String, String) {
         .arg(who_commands)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .process_group(0)
         .spawn()
         .expect("the stranger starts");
     let lines = child.stdout.take().map(BufReader::new);
@@ -279,8 +290,9 @@ async fn the_stranger_gets(who_commands: &str) -> (String, String) {
 #[tokio::test(flavor = "current_thread")]
 async fn a_stranger_that_becomes_the_app_gets_nothing_for_its_child() {
     let (first, answer) = the_stranger_gets("child").await;
+    // It gets past `Hello`, and its first message ends the connection.
     assert!(
-        !answer.contains("\"request_id\":77"),
+        first.contains("\"welcome\"") && answer.starts_with("command closed"),
         "the daemon obeyed a stranger's child:\n{first}\n{answer}"
     );
 }

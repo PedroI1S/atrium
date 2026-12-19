@@ -24,7 +24,7 @@ The wire protocol and the client don't change.
 
 ## Tests
 
-- `atrium-daemon/tests/m1_65_app_peer_holder.rs`, macOS: the two ways above, and a connection that is the app's standard error. The last one fails when the check of the streams is taken out.
+- `atrium-daemon/tests/m1_65_app_peer_holder.rs`, macOS: the two ways above, and a connection that is the app's standard error. The last one fails when the check of the streams is taken out. The first one fails when rule 2 is taken out. Each test ends the whole process group it started.
 - The same file, Linux: the limit. It fails when the limit is gone, and then the contract's text has to change too.
 - `atrium-host/tests/m1_65_app_connection.rs`: the honest app over several messages; on macOS also a byte that waits, and an app that closed.
 - The whole workspace on macOS: 1,749 passed, 0 failed, 154 ignored. The app with a full daemon is covered by `socket.rs`. The real window wasn't started.
