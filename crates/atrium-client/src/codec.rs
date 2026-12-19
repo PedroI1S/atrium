@@ -13,27 +13,50 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Reads one control frame's JSON payload.
-///
-/// Not cancellation-safe: dropping the future can leave half a frame read.
-/// The connection reads from one task that is only dropped with the
-/// connection.
-///
-/// `InvalidData` for a frame that is empty, longer than `MAX_FRAME_LEN`, of
-/// an unknown kind, or a stream frame (M1 announces no streams).
-pub(crate) async fn read_control<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+pub(crate) enum Incoming {
+    Control(Vec<u8>),
+    Stream(u32, Vec<u8>),
+}
+
+/// Cancellation is safe only when closing the connection.
+pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Incoming> {
     let len = reader.read_u32().await?;
     if len == 0 || len > MAX_FRAME_LEN {
         return Err(invalid("frame length out of range"));
     }
     match FrameKind::try_from(reader.read_u8().await?) {
-        Ok(FrameKind::Control) => {}
-        Ok(FrameKind::Stream) => return Err(invalid("stream frame without an announced stream")),
-        Err(_) => return Err(invalid("unknown frame kind")),
+        Ok(FrameKind::Control) => {
+            let mut payload = vec![0; len as usize - 1];
+            reader.read_exact(&mut payload).await?;
+            Ok(Incoming::Control(payload))
+        }
+        Ok(FrameKind::Stream) => {
+            if len < 5 || len as usize - 5 > atrium_protocol::limits::STREAM_FRAME_BYTES {
+                return Err(invalid("invalid stream length"));
+            }
+            let id = reader.read_u32().await?;
+            let mut bytes = vec![0; len as usize - 5];
+            reader.read_exact(&mut bytes).await?;
+            Ok(Incoming::Stream(id, bytes))
+        }
+        Err(_) => Err(invalid("unknown frame kind")),
     }
-    let mut payload = vec![0; len as usize - 1];
-    reader.read_exact(&mut payload).await?;
-    Ok(payload)
+}
+
+pub(crate) async fn read_control<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+    match read_frame(reader).await? {
+        Incoming::Control(bytes) => Ok(bytes),
+        Incoming::Stream(..) => Err(invalid("expected control frame")),
+    }
+}
+
+pub(crate) fn stream(id: u32, bytes: &[u8]) -> Frame {
+    let mut frame = Vec::with_capacity(bytes.len() + 9);
+    frame.extend_from_slice(&(bytes.len() as u32 + 5).to_be_bytes());
+    frame.push(FrameKind::Stream as u8);
+    frame.extend_from_slice(&id.to_be_bytes());
+    frame.extend_from_slice(bytes);
+    frame
 }
 
 /// The message as a control frame. `Err` with the frame's size when it is

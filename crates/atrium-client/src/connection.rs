@@ -21,18 +21,46 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atrium_protocol::PROTOCOL_VERSION;
-use atrium_protocol::wire::{ClientMessage, ServerMessage};
+use atrium_protocol::wire::{ClientMessage, ClientRole, ServerMessage, StopMode};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
 use crate::codec::{self, Frame};
-use crate::{ClientOptions, ConnectionState, Shared};
+use crate::streams::{Drain, Inputs};
+use crate::{ClientOptions, ConnectionState, ConnectionVersion, PeerCheck, Shared, unverified};
+
+/// A control frame for the daemon. `drain` is the terminal input that was
+/// accepted before it and must be written first (S10): a detach or a close
+/// never overtakes it.
+pub(crate) struct Outbound {
+    pub frame: Frame,
+    pub drain: Option<Drain>,
+}
 
 pub(crate) enum Control {
-    Reconnect,
+    /// Only while the connection is still at this version, if one is given.
+    Reconnect(Option<ConnectionVersion>),
     Shutdown,
+}
+
+/// The next request that still applies. Every place that reads `control`
+/// reads it here: a reconnect meant for an earlier state must not cut an
+/// attempt or a wait short, nor retry a refusal. Only this task changes the
+/// connection state, so what is compared here stays true until the request
+/// is carried out. Cancellation-safe: what is dropped didn't apply anyway.
+async fn request(
+    control: &mut mpsc::UnboundedReceiver<Control>,
+    shared: &Shared,
+) -> Option<Control> {
+    loop {
+        match control.recv().await {
+            Some(Control::Reconnect(Some(version)))
+                if version != shared.with(|state| state.connection_version()) => {}
+            request => return request,
+        }
+    }
 }
 
 /// For connecting, each handshake step and each write. Reads have no
@@ -67,7 +95,13 @@ enum Ended {
     Refused(ConnectionState),
 }
 
+/// `InvalidInput` is the hook refusing to start anything (the app's
+/// `ATRIUM_DAEMON`): trying again gives the same answer, whatever an earlier
+/// daemon left at the socket's path.
 fn is_transient_start_error(error: &io::Error, socket: &Path) -> bool {
+    if error.kind() == io::ErrorKind::InvalidInput {
+        return false;
+    }
     error.kind() == io::ErrorKind::AddrInUse
         || error
             .to_string()
@@ -105,6 +139,17 @@ fn failed(message: impl Into<String>) -> Ended {
     })
 }
 
+/// The daemon isn't the one S16 accepts. The window says only that; the log
+/// says why. A refusal by the [`PeerCheck`] itself is logged by whoever made
+/// the check.
+fn refused(why: &str, path: &Path) -> Ended {
+    eprintln!(
+        "atrium: the daemon check failed: {why} ({})",
+        path.display()
+    );
+    failed(unverified(path))
+}
+
 struct Connection {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -115,6 +160,7 @@ struct Connection {
 pub(crate) async fn run(
     shared: Arc<Shared>,
     options: ClientOptions,
+    check: PeerCheck,
     mut control: mpsc::UnboundedReceiver<Control>,
 ) {
     let mut attempt: u32 = 0;
@@ -127,11 +173,11 @@ pub(crate) async fn run(
         });
         let ended = tokio::select! {
             biased;
-            message = control.recv() => match message {
-                Some(Control::Reconnect) => Ended::Retry,
+            message = request(&mut control, &shared) => match message {
+                Some(Control::Reconnect(_)) => Ended::Retry,
                 Some(Control::Shutdown) | None => Ended::Shutdown,
             },
-            connection = connect(&options) => match connection {
+            connection = connect(&options, &check, None) => match connection {
                 Ok(connection) => {
                     attempt = 0;
                     let since = Instant::now();
@@ -161,8 +207,8 @@ pub(crate) async fn run(
                 // daemon is accepting and dropping, and attempts are spaced.
                 if early > 1 {
                     tokio::select! {
-                        message = control.recv() => match message {
-                            Some(Control::Reconnect) => early = 0,
+                        message = request(&mut control, &shared) => match message {
+                            Some(Control::Reconnect(_)) => early = 0,
                             Some(Control::Shutdown) | None => break,
                         },
                         () = tokio::time::sleep(backoff(early)) => {}
@@ -190,8 +236,8 @@ pub(crate) async fn run(
                         shared.with_connection(|s| {
                             s.disconnected(ConnectionState::Failed { message });
                         });
-                        match control.recv().await {
-                            Some(Control::Reconnect) => {
+                        match request(&mut control, &shared).await {
+                            Some(Control::Reconnect(_)) => {
                                 attempt = 0;
                                 early = 0;
                                 continue;
@@ -201,8 +247,8 @@ pub(crate) async fn run(
                     }
                 }
                 tokio::select! {
-                    message = control.recv() => match message {
-                        Some(Control::Reconnect) => {
+                    message = request(&mut control, &shared) => match message {
+                        Some(Control::Reconnect(_)) => {
                             attempt = 0;
                             early = 0;
                         }
@@ -213,8 +259,8 @@ pub(crate) async fn run(
             }
             Ended::Refused(state) => {
                 shared.with_connection(|s| s.disconnected(state));
-                match control.recv().await {
-                    Some(Control::Reconnect) => {
+                match request(&mut control, &shared).await {
+                    Some(Control::Reconnect(_)) => {
                         attempt = 0;
                         early = 0;
                     }
@@ -227,7 +273,11 @@ pub(crate) async fn run(
 }
 
 /// Connects and shakes hands.
-async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
+async fn connect(
+    options: &ClientOptions,
+    check: &PeerCheck,
+    replace: Option<StopMode>,
+) -> Result<Connection, Ended> {
     match verify_socket(&options.socket) {
         Ok(()) => {}
         Err(SocketError::Missing) => return Err(Ended::Unreachable),
@@ -245,6 +295,9 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
     // itself, whatever the path named by the time it was made.
     match stream.peer_cred() {
         Ok(peer) if peer.uid() == rustix::process::geteuid().as_raw() => {}
+        _ if options.role == ClientRole::App => {
+            return Err(refused("it isn't a process of this user", &options.socket));
+        }
         Ok(_) => {
             return Err(failed(format!(
                 "the process answering on {} belongs to another user",
@@ -258,6 +311,16 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
             )));
         }
     }
+    let checked = if options.role == ClientRole::App {
+        let peer = check(&stream).map_err(|path| failed(unverified(&path)))?;
+        // Only macOS's interim rule connects without a verified pid (S16).
+        if !cfg!(target_os = "macos") && peer.pid.is_none() {
+            return Err(refused("the check gave no pid", &peer.executable));
+        }
+        Some(peer)
+    } else {
+        None
+    };
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
 
@@ -265,8 +328,7 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
         protocol_version: PROTOCOL_VERSION,
         client_name: options.name.clone(),
         role: options.role.clone(),
-        // M2S1-09: S16's replacement.
-        replace: None,
+        replace,
     })
     .map_err(|_| failed("the client's name is too long for a frame"))?;
     within(writer.write_all(&hello))
@@ -282,7 +344,38 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
         // shutting down.
         Err(_) => return Err(Ended::Unreachable),
     };
-    match serde_json::from_slice::<ServerMessage>(&answer) {
+    if answer.len() > atrium_protocol::limits::MAX_RESPONSE_BYTES {
+        return Err(failed("the daemon exceeded the handshake size limit"));
+    }
+    let response = serde_json::from_slice::<ServerMessage>(&answer);
+    if let Some(peer) = checked
+        && let Some(pid) = peer.pid
+        && let Ok(
+            ServerMessage::Welcome { daemon_pid, .. }
+            | ServerMessage::Incompatible { daemon_pid, .. },
+        ) = &response
+    {
+        if *daemon_pid != pid {
+            return Err(refused(
+                "its greeting names another process",
+                &peer.executable,
+            ));
+        }
+        // Waiting for the greeting can take seconds. Recheck the same
+        // connected socket and lock before publishing authority or sending
+        // subscriptions. A replacement Hello can itself release the lock.
+        if replace.is_none() {
+            let current =
+                check(reader.get_ref().as_ref()).map_err(|path| failed(unverified(&path)))?;
+            if current.pid != Some(pid) || current.executable != peer.executable {
+                return Err(refused(
+                    "it changed while it was greeting",
+                    &peer.executable,
+                ));
+            }
+        }
+    }
+    match response {
         Ok(ServerMessage::Welcome {
             protocol_version,
             daemon_version,
@@ -319,6 +412,33 @@ async fn connect(options: &ClientOptions) -> Result<Connection, Ended> {
     }
 }
 
+/// A single fresh App handshake. Never enters a session, subscribes,
+/// retries, or starts a process. The verifier must bind the fresh peer
+/// to the original target before permitting the replacement Hello.
+pub async fn replace_hello(
+    options: &ClientOptions,
+    check: PeerCheck,
+    mode: StopMode,
+    expected_protocol: u32,
+    expected_pid: u32,
+) -> Result<(), String> {
+    if options.role != ClientRole::App
+        || expected_protocol < 3
+        || expected_protocol == PROTOCOL_VERSION
+    {
+        return Err("not an incompatible App connection".into());
+    }
+    match connect(options, &check, Some(mode)).await {
+        Err(Ended::Refused(ConnectionState::Incompatible {
+            protocol_version,
+            daemon_pid,
+            ..
+        })) if protocol_version == expected_protocol && daemon_pid == expected_pid => Ok(()),
+        Err(Ended::Refused(ConnectionState::Failed { message })) => Err(message),
+        _ => Err(unverified(&options.socket)),
+    }
+}
+
 async fn within<T>(io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
     tokio::time::timeout(IO_TIMEOUT, io)
         .await
@@ -339,9 +459,13 @@ async fn session(
         daemon_pid,
     } = connection;
     let (frames, queue) = mpsc::unbounded_channel();
-    shared.with_connection(|state| state.connected(frames, daemon_version, daemon_pid));
+    let inputs = Arc::new(Inputs::default());
+    shared.with_connection(|state| {
+        state.streams.input = Some(inputs.clone());
+        state.connected(frames, daemon_version, daemon_pid);
+    });
     let mut read = tokio::spawn(read_loop(reader, shared.clone()));
-    let mut write = tokio::spawn(write_loop(writer, queue));
+    let mut write = tokio::spawn(write_loop(writer, queue, inputs));
     let mut reading = true;
     let ended = loop {
         tokio::select! {
@@ -351,10 +475,10 @@ async fn session(
                 break ended.unwrap_or(Ended::Lost);
             }
             _ = &mut write => break Ended::Lost,
-            message = control.recv() => match message {
+            message = request(control, shared) => match message {
                 // Already connected. Being asked still clears the record
                 // of early drops: the next reconnect is at once.
-                Some(Control::Reconnect) => *early = 0,
+                Some(Control::Reconnect(_)) => *early = 0,
                 Some(Control::Shutdown) | None => break Ended::Shutdown,
             },
         }
@@ -376,8 +500,12 @@ async fn session(
 /// cancelled between frames except with the connection.
 async fn read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Shared>) -> Ended {
     loop {
-        let payload = match codec::read_control(&mut reader).await {
-            Ok(payload) => payload,
+        let payload = match codec::read_frame(&mut reader).await {
+            Ok(codec::Incoming::Control(payload)) => payload,
+            Ok(codec::Incoming::Stream(id, bytes)) => {
+                shared.with(|s| s.stream_event(id, crate::StreamEvent::Data(bytes)));
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 return failed(format!("the daemon sent an invalid frame: {e}"));
             }
@@ -395,6 +523,13 @@ async fn read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Shared>) ->
                 ));
             }
         };
+        // M1 event frames can carry a 10 MiB stored event. All control
+        // responses and updates must fit the smaller S14 bound.
+        if json.len() > atrium_protocol::limits::MAX_RESPONSE_BYTES
+            && !matches!(message, ServerMessage::Event { .. })
+        {
+            return failed("the daemon exceeded the control message size limit");
+        }
         if let Err(violation) = shared.with(|state| state.on_message(message, Arc::from(json))) {
             return failed(format!("the daemon broke the protocol: {violation}"));
         }
@@ -403,9 +538,54 @@ async fn read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Shared>) ->
 
 /// Writes queued frames. Ends when the queue closes (the state dropped the
 /// connection) or a write fails or stalls.
-async fn write_loop(mut writer: OwnedWriteHalf, mut queue: mpsc::UnboundedReceiver<Frame>) {
-    while let Some(frame) = queue.recv().await {
-        if within(writer.write_all(&frame)).await.is_err() {
+async fn write_loop(
+    mut writer: OwnedWriteHalf,
+    mut queue: mpsc::UnboundedReceiver<Outbound>,
+    inputs: Arc<Inputs>,
+) {
+    let mut controls = 0;
+    loop {
+        let input = async {
+            loop {
+                if let Some(frame) = inputs.pop(None) {
+                    return frame;
+                }
+                inputs.ready.notified().await;
+            }
+        };
+        let next = if controls >= 4
+            && let Some(frame) = inputs.pop(None)
+        {
+            controls = 0;
+            Outbound { frame, drain: None }
+        } else {
+            tokio::select! {
+                biased;
+                msg = queue.recv() => {
+                    let Some(msg) = msg else {return};
+                    controls = (controls + 1).min(4);
+                    msg
+                }
+                frame = input => {
+                    controls = 0;
+                    Outbound {frame,drain:None}
+                }
+            }
+        };
+        // One deadline for the entire drain and control, even if the
+        // socket makes slow progress. Other streams cannot delay a detach.
+        if within(async {
+            if let Some(drain) = next.drain {
+                while let Some(frame) = inputs.pop(Some(&drain)) {
+                    writer.write_all(&frame).await?;
+                    controls = 1;
+                }
+            }
+            writer.write_all(&next.frame).await
+        })
+        .await
+        .is_err()
+        {
             return;
         }
     }
@@ -459,6 +639,43 @@ fn verify_socket(socket: &Path) -> Result<(), SocketError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn s14_input_gets_a_turn_after_four_ready_controls() {
+        use tokio::io::AsyncReadExt;
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let (_, writer) = a.into_split();
+        let (queue, controls) = mpsc::unbounded_channel();
+        let input = Arc::new(Inputs::default());
+        for _ in 0..10 {
+            queue
+                .send(Outbound {
+                    frame: vec![b'C'],
+                    drain: None,
+                })
+                .unwrap();
+        }
+        for id in 1..=2 {
+            input
+                .push(id, &atrium_protocol::terminal::TerminalId("a".into()), b"S")
+                .unwrap();
+        }
+        let task = tokio::spawn(write_loop(writer, controls, input));
+        let mut bytes = [0; 30];
+        within(b.read_exact(&mut bytes)).await.unwrap();
+        task.abort();
+        assert_eq!(
+            bytes.to_vec(),
+            [
+                b"CCCC".to_vec(),
+                codec::stream(1, b"S"),
+                b"CCCC".to_vec(),
+                codec::stream(2, b"S"),
+                b"CC".to_vec()
+            ]
+            .concat()
+        );
+    }
 
     #[test]
     fn one_line_failure_picks_relevant_single_line() {

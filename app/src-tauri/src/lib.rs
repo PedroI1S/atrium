@@ -21,6 +21,7 @@ pub mod presence;
 pub mod save;
 pub mod shell;
 pub mod snapshot;
+mod streams;
 pub mod upgrade;
 
 use std::collections::{BTreeMap, HashMap};
@@ -115,7 +116,6 @@ struct AppState {
     /// profile (M1-14b, L3). Written once, in [`setup`].
     startup_marks: Mutex<BTreeMap<&'static str, f64>>,
     harness: bool,
-    paths: Paths,
     shell: Mutex<ShellState>,
     settings_file: Option<Persister<Settings>>,
     session_file: Option<Persister<Session>>,
@@ -587,7 +587,64 @@ fn bridge_reconnect(state: State<'_, AppState>) {
     state.bridge.client().reconnect();
 }
 
-/// The one way a webview sends a command to the daemon. `command` is decoded
+#[tauri::command]
+async fn bridge_open_stream(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    command: DaemonCommand,
+    channel: Channel<InvokeResponseBody>,
+) -> Result<u64, CommandFailure> {
+    state
+        .bridge
+        .open_stream(window.label(), command, channel)
+        .await
+}
+
+#[tauri::command]
+fn bridge_stream_input(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), CommandFailure> {
+    let invalid = || CommandFailure::Rejected {
+        code: atrium_protocol::wire::ErrorCode::Invalid,
+        message: "expected binary stream input".into(),
+        unaccepted: None,
+    };
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(invalid());
+    };
+    let token = request
+        .headers()
+        .get("x-atrium-stream")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(invalid)?;
+    state.bridge.input(window.label(), token, bytes)
+}
+
+#[tauri::command]
+fn bridge_stream_ack(window: WebviewWindow, state: State<'_, AppState>, token: u64, count: usize) {
+    if let Some(handle) = state.bridge.client().window(window.label()) {
+        handle.ack_stream(token, count);
+    }
+}
+
+#[tauri::command]
+fn bridge_detach_stream(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    token: u64,
+) -> Result<(), CommandFailure> {
+    state.bridge.detach_stream(window.label(), token)
+}
+
+#[tauri::command]
+fn daemon_check_active() -> bool {
+    bridge::daemon_check_active()
+}
+
+/// Non-stream commands from the webview. `command` is decoded
 /// by serde into a [`DaemonCommand`]: anything else is refused before this
 /// function runs.
 #[tauri::command]
@@ -600,11 +657,13 @@ async fn daemon_command(
 }
 
 /// Asks the older daemon that refused this app to stop (contract §10): once
-/// no turn is running, or now when `force` (the user confirmed). The pid is
-/// the one the client holds, not one the webview names, and it is checked
-/// against the daemon's lock file before anything is sent.
+/// no turn is running, or now when `force` (the user confirmed). The daemon
+/// is the one whose connection the client verified, not one the webview
+/// names, and it must still hold its lock before anything is sent (S16). One
+/// that has already exited is success. The app connects again by itself when
+/// the daemon stops, also after this has answered (`upgrade.rs`).
 #[tauri::command]
-fn replace_daemon(
+async fn replace_daemon(
     window: WebviewWindow,
     state: State<'_, AppState>,
     force: bool,
@@ -612,27 +671,15 @@ fn replace_daemon(
     if window.label() != MAIN {
         return Err("only the main window replaces the daemon".into());
     }
-    let atrium_client::ConnectionState::Incompatible { daemon_pid, .. } = state.bridge.connection()
-    else {
-        return Err("the daemon is not an older one".into());
-    };
-    let how = if force {
-        upgrade::Stop::Now
-    } else {
-        upgrade::Stop::WhenIdle
-    };
-    match upgrade::stop_old_daemon(&state.paths.lock, daemon_pid, how) {
-        // Already gone: the next connection attempt starts the new one.
-        Ok(()) | Err(upgrade::UpgradeError::Gone) => {
-            // With `WhenIdle` an old daemon with running turns is still up:
-            // this attempt meets `Incompatible` again and the banner shows
-            // "Waiting for its running turns to finish…". The client's
-            // backoff keeps trying and connects once the old daemon exits.
-            state.bridge.client().reconnect();
-            Ok(())
-        }
-        Err(error) => Err(error.to_string()),
-    }
+    use atrium_protocol::wire::StopMode;
+    state
+        .bridge
+        .replace(if force {
+            StopMode::Now
+        } else {
+            StopMode::WhenIdle
+        })
+        .await
 }
 
 #[tauri::command]
@@ -919,14 +966,15 @@ fn setup(
         eprintln!("atrium: the development identity wasn't written: {error}");
     }
     let options = bridge::client_options(&paths);
-    let bridge = tauri::async_runtime::block_on(async move { Bridge::start(options) });
+    let lock = paths.lock.clone();
+    let bridge =
+        tauri::async_runtime::block_on(async move { Bridge::start_with_lock(options, lock) });
     startup_marks.insert("bridgeStarted", epoch_ms());
 
     app.manage(AppState {
         main_epoch_ms,
         startup_marks: Mutex::new(startup_marks),
         harness,
-        paths: paths.clone(),
         shell: Mutex::new(ShellState::restore(settings.clone(), &session)),
         settings_file: (!harness).then(|| shell::json_persister(app_dir.join(SETTINGS_FILE))),
         session_file: (!harness).then(|| shell::json_persister(app_dir.join(SESSION_FILE))),
@@ -994,6 +1042,11 @@ pub fn run() -> ExitCode {
             bridge_unview,
             bridge_page_before,
             bridge_reconnect,
+            bridge_open_stream,
+            bridge_stream_input,
+            bridge_stream_ack,
+            bridge_detach_stream,
+            daemon_check_active,
             daemon_command,
             replace_daemon,
             open_link,
