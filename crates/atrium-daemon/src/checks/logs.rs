@@ -3,9 +3,9 @@
 //! output on.
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -13,6 +13,7 @@ use atrium_protocol::checks::*;
 use atrium_protocol::limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES};
 use tokio::sync::broadcast;
 
+use super::files;
 use crate::workspaces::{invalid, unknown, validate_id};
 use crate::{Failure, Inner, failure, store_failure};
 
@@ -20,13 +21,12 @@ use crate::{Failure, Inner, failure, store_failure};
 // Files
 // ---------------------------------------------------------------------------
 
-/// `checks` itself must be the daemon's own folder: through a link, removing
-/// a run's logs would remove something else.
-fn own_folder(base: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(base) {
-        Ok(found) if found.is_dir() => Ok(true),
-        Ok(_) => Err(io::Error::other("the checks folder isn't a folder")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+/// `checks` itself, unless there is none yet. Through a link, removing a run's
+/// logs would remove something else.
+fn base_folder(base: &Path) -> io::Result<Option<File>> {
+    match files::folder(base) {
+        Ok(base) => Ok(Some(base)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -39,17 +39,8 @@ fn is_run(name: &OsStr) -> bool {
 /// Removes one run's folder. Links inside it, or in its place, are removed
 /// and never followed. A folder that is gone is fine.
 pub(super) fn remove(base: &Path, run: &OsStr) -> io::Result<()> {
-    if !is_run(run) || !own_folder(base)? {
-        return Ok(());
-    }
-    let path = base.join(run);
-    let removed = match fs::symlink_metadata(&path) {
-        Ok(found) if found.is_dir() => fs::remove_dir_all(&path),
-        Ok(_) => fs::remove_file(&path),
-        Err(error) => Err(error),
-    };
-    match removed {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+    match base_folder(base)? {
+        Some(base) if is_run(run) => files::remove(&base, run),
         _ => Ok(()),
     }
 }
@@ -58,21 +49,33 @@ pub(super) fn remove(base: &Path, run: &OsStr) -> io::Result<()> {
 /// isn't a run's is left alone. One that can't be removed doesn't keep the
 /// others; the first error is returned.
 pub(super) fn sweep(base: &Path, kept: &HashSet<CheckRunId>) -> io::Result<()> {
-    if !own_folder(base)? {
+    let Some(base) = base_folder(base)? else {
         return Ok(());
-    }
+    };
     let mut result = Ok(());
-    for entry in fs::read_dir(base)? {
-        let removed = entry.and_then(|entry| {
-            let name = entry.file_name();
-            let known = name
-                .to_str()
-                .is_some_and(|name| kept.contains(&CheckRunId(name.into())));
-            if known { Ok(()) } else { remove(base, &name) }
-        });
-        result = result.and(removed);
+    for name in files::names(&base)? {
+        let known = name
+            .to_str()
+            .is_some_and(|name| kept.contains(&CheckRunId(name.into())));
+        if is_run(&name) && !known {
+            result = result.and(files::remove(&base, &name));
+        }
     }
     result
+}
+
+/// A check's log as the runner wrote it, and nothing that was put in its
+/// place.
+fn open_log(base: &Path, run: &CheckRunId, position: u32) -> io::Result<File> {
+    let base = files::folder(base)?;
+    files::private(&base)?;
+    let folder = files::folder_in(&base, &run.0)?;
+    files::private(&folder)?;
+    let (log, found) = files::file_in(&folder, &format!("{position}.log"))?;
+    if found.mode() & 0o7777 != 0o600 || found.nlink() != 1 {
+        return Err(io::Error::other("not the log that was written"));
+    }
+    Ok(log)
 }
 
 // ---------------------------------------------------------------------------
@@ -147,8 +150,26 @@ pub(crate) enum Output {
     Stored { log: File, result: CheckResult },
 }
 
-/// Subscribes first and reads the store second, so a check that ends in
-/// between is found in one of the two.
+/// The stored result of one check.
+async fn result(inner: &Inner, run: &CheckRunId, position: u32) -> Result<CheckResult, Failure> {
+    // The store finds runs by worktree only.
+    let trees: Vec<_> = inner.hub().ws.trees.keys().cloned().collect();
+    for tree in trees {
+        let runs = inner.ws.store.runs(&tree).await.map_err(store_failure)?;
+        if let Some(stored) = runs.into_iter().find(|stored| stored.run_id == *run) {
+            return stored
+                .results
+                .into_iter()
+                .nth(position as usize)
+                .ok_or_else(|| invalid("No such check in this run"));
+        }
+    }
+    Err(unknown())
+}
+
+/// A check's channel is open from right after its start is stored until right
+/// after its result is. A look that falls between the two steps is taken
+/// again under `Edit`, which is held across both.
 #[allow(dead_code)]
 pub(crate) async fn output(
     inner: &Arc<Inner>,
@@ -157,28 +178,20 @@ pub(crate) async fn output(
 ) -> Result<Output, Failure> {
     use atrium_protocol::wire::ErrorCode;
     validate_id(&run.0, "run_")?;
-    let state = &inner.ws.checks;
-    if let Some(live) = state.output.subscribe(run, position) {
+    let live = || inner.ws.checks.output.subscribe(run, position);
+    if let Some(live) = live() {
         return Ok(Output::Live(live));
     }
-    // The store finds runs by worktree only.
-    let trees: Vec<_> = inner.hub().ws.trees.keys().cloned().collect();
-    let mut found = None;
-    for tree in trees {
-        let runs = inner.ws.store.runs(&tree).await.map_err(store_failure)?;
-        found = runs.into_iter().find(|stored| stored.run_id == *run);
-        if found.is_some() {
-            break;
+    let mut found = result(inner, run, position).await?;
+    if found.status == CheckStatus::Running {
+        let _edit = inner.ws.edit(inner).await?;
+        if let Some(live) = live() {
+            return Ok(Output::Live(live));
         }
+        found = result(inner, run, position).await?;
     }
-    let result = found
-        .ok_or_else(unknown)?
-        .results
-        .into_iter()
-        .nth(position as usize)
-        .ok_or_else(|| invalid("No such check in this run"))?;
     if matches!(
-        result.status,
+        found.status,
         CheckStatus::Pending | CheckStatus::Running | CheckStatus::Skipped
     ) {
         return Err(failure(
@@ -187,22 +200,11 @@ pub(crate) async fn output(
         ));
     }
     let base = super::logs_dir(inner).ok_or_else(unknown)?;
-    let log = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(base.join(&run.0).join(format!("{position}.log")))
-        .and_then(|file| {
-            if file.metadata()?.is_file() {
-                Ok(file)
-            } else {
-                Err(io::Error::other("not a file"))
-            }
-        })
-        .map_err(|error| {
-            failure(
-                ErrorCode::Precondition,
-                format!("The log can't be read: {error}"),
-            )
-        })?;
-    Ok(Output::Stored { log, result })
+    let log = open_log(&base, run, position).map_err(|error| {
+        failure(
+            ErrorCode::Precondition,
+            format!("The log can't be read: {error}"),
+        )
+    })?;
+    Ok(Output::Stored { log, result: found })
 }
