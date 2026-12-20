@@ -107,17 +107,20 @@ pub(crate) async fn find(root: &RootRecord, checkout: &Path) -> Vec<Left> {
         message: cut(&what, MAX_TEXT_BYTES),
     };
     let until = Instant::now() + COMMAND_DEADLINE;
-    let (root, checkout) = (root.clone(), checkout.to_owned());
+    let (record, checkout) = (root.clone(), checkout.to_owned());
     let never = CancelToken::default();
-    let found = disk(&never, until, move || {
-        lock_files(&root, &checkout).map_err(internal)
+    let found = disk_at(&root.path, &never, until, move || {
+        lock_files(&record, &checkout).map_err(internal)
     });
     match found.await {
         Ok(found) => found
             .into_iter()
             .map(|(path, whole_root)| {
                 let kind = match path.into_os_string().into_string() {
-                    Ok(path) => BlockKind::LockFile { path },
+                    Ok(path) if fits(&path, MAX_PATH_BYTES) => BlockKind::LockFile { path },
+                    Ok(path) => unsure(format!(
+                        "An interrupted git command left a lock file whose path is too long: {path}"
+                    )),
                     // It can't be shown whole, nor looked for again.
                     Err(path) => unsure(format!(
                         "An interrupted git command left a lock file with an unreadable name: {}",
@@ -180,38 +183,39 @@ pub(crate) async fn record(
 /// back.
 pub(super) async fn clear(
     inner: &Arc<Inner>,
-    root: &RootRecord,
-    t: &WorktreeRecord,
+    id: &WorktreeId,
     until: Instant,
 ) -> Result<(), Failure> {
-    let files: Vec<_> = {
+    let (folder, files) = {
         let hub = inner.hub();
+        let t = hub.ws.trees.get(id).ok_or_else(unknown)?;
         let blocks = hub.ws.blocks.values().filter(|b| match &b.resource {
             BlockedResource::Worktree { worktree_id } => *worktree_id == t.worktree_id,
             BlockedResource::Root { root_id } => *root_id == t.root_id,
             _ => false,
         });
-        blocks
+        let files: Vec<_> = blocks
             .filter_map(|b| match &b.kind {
                 BlockKind::LockFile { path } => Some((b.block_id.clone(), path.clone())),
                 _ => None,
             })
-            .collect()
+            .collect();
+        (t.path.clone(), files)
     };
     if files.is_empty() {
         return Ok(());
     }
-    let common = root.common_dir.clone();
-    let gone = disk(inner.ws.stop_token(), until, move || {
-        if std::fs::metadata(common).is_err() {
-            // The whole repository is out of reach, and may come back.
-            return Ok(Vec::new());
-        }
-        let gone = files
-            .into_iter()
-            .filter(|(_, path)| std::fs::symlink_metadata(path).is_err_and(|e| absent(&e)));
-        Ok(gone.map(|(id, _)| id).collect())
-    })
+    let gone = disk_at(
+        Path::new(&folder),
+        inner.ws.stop_token(),
+        until,
+        move || {
+            let gone = files.into_iter().filter(|(_, path)| {
+                std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            });
+            Ok(gone.map(|(id, _)| id).collect::<Vec<_>>())
+        },
+    )
     .await?;
     let edit = inner.ws.edit_until(inner, until).await?;
     available(inner, until)?;

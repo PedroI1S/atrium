@@ -39,12 +39,53 @@ use crate::worktrees::locks::Left;
 use crate::{Failure, Inner, Phase, StartError, failure, now_ms, store_failure};
 
 /// For `sessions::start_in`, whose session waits for the worktree.
-pub(crate) use create::reserve;
+pub(crate) use create::{Creation, plan};
 pub(crate) use locks::{find as find_locks, record as record_locks, recover as recover_locks};
 
 /// Running creations and removals are counted in `git_ops::State`.
 #[derive(Default)]
-pub(crate) struct State {}
+pub(crate) struct State {
+    // Protected by Edit. A full disk can accept a block but refuse the
+    // corresponding end. Close that intent before deleting its block.
+    pending: std::sync::Mutex<Vec<(WorkspaceId, WorktreeRecord)>>,
+}
+
+impl Edit<'_> {
+    fn pending_ends(&self) -> std::sync::MutexGuard<'_, Vec<(WorkspaceId, WorktreeRecord)>> {
+        self.inner
+            .ws
+            .worktrees
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) async fn close_before_ack(&self, resource: &BlockedResource) -> Result<(), Failure> {
+        loop {
+            let next = self
+                .pending_ends()
+                .iter()
+                .find(|(_, t)| match resource {
+                    BlockedResource::Root { root_id } => *root_id == t.root_id,
+                    BlockedResource::Worktree { worktree_id } => *worktree_id == t.worktree_id,
+                    _ => false,
+                })
+                .cloned();
+            let Some((workspace, t)) = next else {
+                return Ok(());
+            };
+            save(self, &workspace, &t, |_| {})
+                .await
+                .map_err(store_failure)?;
+            self.pending_ends().retain(|(_, old)| *old != t);
+        }
+    }
+}
+
+fn uncertain(left: &[Left]) -> bool {
+    left.iter()
+        .any(|(kind, _)| matches!(kind, BlockKind::CleanupUnverified { .. }))
+}
 
 /// `git_ops::stop_all` stops creations and removals too.
 pub(crate) async fn stop_all(_inner: &Arc<Inner>) {}
@@ -278,7 +319,7 @@ pub(crate) async fn check_checkout(
     checkout: &Path,
 ) -> Result<(), Failure> {
     let (root, checkout) = (root.clone(), checkout.to_owned());
-    disk(&ctx.cancel, ctx.deadline, move || {
+    disk_at(&checkout.clone(), &ctx.cancel, ctx.deadline, move || {
         git_dir(&root, &checkout).map(|_| ())
     })
     .await
@@ -289,10 +330,14 @@ async fn look<T: Send + 'static>(
     ctx: &GitCtx,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, GitError> {
-    disk(&ctx.cancel, ctx.deadline, move || Ok(work()))
+    let path = match &ctx.owner {
+        atrium_host::supervise::ProcessOwner::Git { path, .. } => path.as_path(),
+        _ => Path::new(""),
+    };
+    disk_at(path, &ctx.cancel, ctx.deadline, move || Ok(work()))
         .await
         .map_err(|(code, message)| match code {
-            ErrorCode::Busy => GitError::Cancelled { cleaned: true },
+            ErrorCode::Busy if ctx.cancel.is_cancelled() => GitError::Cancelled { cleaned: true },
             ErrorCode::DeadlineExceeded => GitError::Deadline,
             _ => GitError::Precondition(message),
         })
@@ -530,26 +575,48 @@ async fn save(
     edit.store().put_worktree(t).await?;
     let mut hub = edit.inner.hub();
     let old = hub.ws.trees.get(&t.worktree_id).cloned();
-    let mut summary = WorktreeSummary {
-        worktree_id: t.worktree_id.clone(),
-        workspace_id: workspace.clone(),
-        root_id: t.root_id.clone(),
-        path: t.path.display().to_string(),
-        kind: t.kind,
-        branch: t.branch.clone(),
-        head: old.as_ref().and_then(|o| o.head.clone()),
-        base: t.base.clone(),
-        state: t.state.clone(),
-        git: old.as_ref().and_then(|o| o.git.clone()),
-        checks: old.as_ref().and_then(|o| o.checks.clone()),
-        threads: old.map(|o| o.threads).unwrap_or_default(),
-        updated_at_ms: t.updated_ms,
-    };
+    let mut summary = tree_summary(workspace, t, None);
+    if let Some(old) = old {
+        summary.head = old.head;
+        summary.git = old.git;
+        summary.checks = old.checks;
+        summary.threads = old.threads;
+    }
     change(&mut summary);
     hub.ws.post(ServerMessage::WorktreeUpdated {
         worktree: summary.clone(),
     });
     Ok(summary)
+}
+
+/// End a creation or removal that couldn't start. A late write failure
+/// needs an outcome even if the store also refuses that outcome.
+pub(crate) async fn report_failure(
+    edit: &Edit<'_>,
+    workspace: &WorkspaceId,
+    t: &mut WorktreeRecord,
+    error: &Failure,
+) {
+    if matches!(t.op, Some(WorktreeOp::Create { .. })) {
+        t.branch = None;
+    }
+    t.state = failed(&error.1);
+    t.op = None;
+    t.updated_ms = now_ms();
+    if let Err(e) = save(edit, workspace, t, |_| {}).await {
+        eprintln!("atriumd: couldn't store the worktree failure: {e}");
+        let hub = edit.inner.hub();
+        let mut worktree = hub
+            .ws
+            .trees
+            .get(&t.worktree_id)
+            .cloned()
+            .unwrap_or_else(|| tree_summary(workspace, t, None));
+        worktree.state = t.state.clone();
+        worktree.updated_at_ms = t.updated_ms;
+        hub.ws
+            .broadcast(&ServerMessage::WorktreeUpdated { worktree });
+    }
 }
 
 fn failed(message: &str) -> WorktreeState {
@@ -595,17 +662,24 @@ async fn settle(
     change: impl Fn(&mut WorktreeSummary),
 ) {
     t.updated_ms = now_ms();
+    let Some(mut edit) = patient_edit(inner).await else {
+        return;
+    };
+    if !block_left(inner, &edit, t, left).await {
+        return;
+    }
     loop {
-        let Some(edit) = patient_edit(inner).await else {
-            return;
-        };
-        if !block_left(inner, &edit, t, left).await {
-            return;
-        }
         match save(&edit, workspace, t, &change).await {
             Ok(_) => return,
-            Err(StoreError::ReadOnly { .. }) if inner.phase() == Phase::Running => drop(edit),
-            Err(StoreError::ReadOnly { .. }) => return,
+            Err(StoreError::ReadOnly { .. }) => {
+                if uncertain(left) {
+                    edit.pending_ends().push((workspace.clone(), t.clone()));
+                }
+                if inner.phase() != Phase::Running {
+                    return;
+                }
+                drop(edit);
+            }
             Err(error) => {
                 eprintln!("atriumd: a worktree's state wasn't stored: {error}");
                 inner.request_stop(true);
@@ -615,6 +689,18 @@ async fn settle(
         tokio::select! {
             () = tokio::time::sleep(STORE_RETRY) => {}
             () = cancel.cancelled() => return,
+        }
+        let Some(next) = patient_edit(inner).await else {
+            return;
+        };
+        edit = next;
+        if uncertain(left) {
+            let mut pending = edit.pending_ends();
+            // An acknowledgement may already have stored this result.
+            let Some(i) = pending.iter().position(|(_, old)| old == t) else {
+                return;
+            };
+            pending.swap_remove(i);
         }
     }
 }
@@ -717,6 +803,8 @@ async fn resolve(
 /// lifts the blocks of lock files that are gone (S13).
 async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<Value, Failure> {
     validate_id(&id.0, "wt_")?;
+    // Clearing a lock doesn't need git, an idle tree or permission to spawn.
+    locks::clear(inner, &id, until).await?;
     let settled = |t: &WorktreeRecord| {
         if t.op.is_some() {
             return Err(failure(
@@ -734,7 +822,6 @@ async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<V
         let seen = inner.hub().ws.trees.get(&id).and_then(|t| t.head.clone());
         (t, root, seen)
     };
-    locks::clear(inner, &root, &t, until).await?;
     blocks::check(inner, Action::Read)?;
     let stop = inner.ws.stop_token();
     let ctx = context(&t.root_id, Some(&id), &t.path, None, until, stop);
@@ -763,8 +850,20 @@ async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<V
         let base = t.base.as_ref().map(|b| b.commit.as_str());
         let status = git.status(&ctx, &t.path, base).await;
         let status = status.map_err(|e| read_failure(inner, &id, e))?;
-        let upstream = status.upstream.as_ref();
-        upstream.map_or(Ok(()), |upstream| shown_ref(&upstream.name))?;
+        if status
+            .upstream
+            .as_ref()
+            .is_some_and(|u| !fits(&u.name, MAX_REF_BYTES))
+        {
+            let branch = entry
+                .as_ref()
+                .and_then(|e| e.branch.as_deref())
+                .unwrap_or("HEAD");
+            return Err(failure(
+                ErrorCode::Precondition,
+                format!("The upstream name for branch {branch} is too long for Atrium"),
+            ));
+        }
         Some(status)
     } else {
         None
@@ -825,11 +924,11 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
     for workspace in inner.ws.store.workspaces().await? {
         for mut t in inner.ws.store.worktrees().await? {
             if t.state == WorktreeState::Removing && t.op.is_none() {
-                // It was never accepted, so there is nothing to end. A
-                // refresh shows what the worktree is.
+                // Legacy row from before single-write admission. Without
+                // an intent, recovery must not continue a removal.
                 let root = |r: &RootRecord| r.root_id == t.root_id;
                 if workspace.roots.iter().any(root) {
-                    t.state = failed("The removal was never started: the daemon ended before it");
+                    t.state = failed("No removal intent was recorded. Refresh the worktree.");
                     t.updated_ms = now_ms();
                     ended_now.push((workspace.workspace_id.clone(), t, Vec::new()));
                 }
@@ -901,8 +1000,12 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
             }
             // However it ended now: the crash is what can have left them.
             let left = locks::find(root, &t.path).await;
+            if gone && !left.is_empty() {
+                t.state = failed(remove::BLOCKED_RECORD);
+                gone = false;
+            }
             if gone {
-                removed.push((id.clone(), t, left));
+                removed.push((id.clone(), t));
             } else {
                 t.op = None;
                 t.updated_ms = now_ms();
@@ -914,7 +1017,7 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
     // And before the intents go, which are what finds these files again.
     {
         let edit = inner.ws.edit(inner).await.map_err(start_error)?;
-        for (_, t, left) in ended_now.iter().chain(&removed) {
+        for (_, t, left) in &ended_now {
             let recorded = locks::record(&edit, &t.root_id, &t.worktree_id, left).await;
             recorded.map_err(start_error)?;
         }
@@ -923,19 +1026,22 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
     // full disk is left to the next start.
     let now = CancelToken::default();
     now.cancel();
-    for (id, mut t, left) in removed {
+    for (id, mut t) in removed {
         if let Err(Stop::Failed(message)) = remove::forget(inner, &t.worktree_id, &now).await {
             t.state = failed(&message);
             t.op = None;
             t.updated_ms = now_ms();
-            ended_now.push((id, t, left));
+            ended_now.push((id, t, Vec::new()));
         }
     }
     let edit = inner.ws.edit(inner).await.map_err(start_error)?;
-    for (id, t, _) in &ended_now {
+    for (id, t, left) in &ended_now {
         match save(&edit, id, t, |_| {}).await {
             // A full disk doesn't stop the daemon from starting. The intent
             // is still stored, for the next start.
+            Err(StoreError::ReadOnly { .. }) if uncertain(left) => {
+                edit.pending_ends().push((id.clone(), t.clone()));
+            }
             Ok(_) | Err(StoreError::ReadOnly { .. }) => {}
             Err(error) => return Err(error.into()),
         }

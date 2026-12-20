@@ -283,10 +283,21 @@ impl Inner {
         thread: &ThreadId,
         launch: Launch,
     ) -> Result<ThreadSummary, Failure> {
+        self.launch_in(thread, launch, None).await
+    }
+
+    pub(crate) async fn launch_in(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        launch: Launch,
+        creation: Option<crate::worktrees::Creation>,
+    ) -> Result<ThreadSummary, Failure> {
         let live = Arc::new(Live::new(&launch.location));
         let mut begun = None;
         let starting = async {
-            self.reserve(thread, &launch, &live).await?;
+            if creation.is_none() {
+                self.reserve(thread, &launch, &live).await?;
+            }
             let incarnation = self
                 .store
                 .begin_incarnation(thread)
@@ -298,6 +309,36 @@ impl Inner {
                 .signal(thread, Signal::Starting)
                 .await
                 .map_err(store_failure)?;
+            if let Some(mut creation) = creation {
+                // The empty title still hides this thread, even on restart.
+                // No worktree or session has been published yet.
+                let decision = launch.decision.as_ref().expect("workspace start");
+                let title = launch.pending_title.as_ref().expect("new thread");
+                let edit = self.ws.edit_until(self, decision.until).await?;
+                if matches!(launch.agent, Agent::Native(_)) {
+                    crate::blocks::can_spawn(self)?;
+                }
+                let tracked = creation.admit(self, &edit, decision, true).await?;
+                // The two stores have no joint transaction. A title failure
+                // must end the accepted creation without touching the disk.
+                let summary = match self.store.rename(thread, title).await {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        let error = store_failure(error);
+                        crate::worktrees::report_failure(
+                            &edit,
+                            &creation.workspace,
+                            &mut creation.t,
+                            &error,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+                self.sessions().insert(thread.clone(), live.clone());
+                creation.start(self, &edit, tracked);
+                return Ok((incarnation, summary));
+            }
             if let Some(decision) = &launch.decision {
                 decision.act(self)?;
             }
@@ -1134,9 +1175,8 @@ pub(crate) async fn stop_all(inner: &Arc<Inner>) {
 /// starting: for a new worktree, the session itself waits until that is ready
 /// ([`place::resolve`]), and a creation that fails ends as the thread's error.
 ///
-/// Everything that can refuse the thread is asked before the worktree is
-/// created. Past that, a failure leaves the worktree: only the user removes
-/// one (S3).
+/// One decision covers a new worktree and the session. After admission
+/// a failed title write leaves a failed record. Only the user removes it.
 pub(crate) async fn start_in(
     inner: &Arc<Inner>,
     agent: AgentLaunch,
@@ -1148,11 +1188,11 @@ pub(crate) async fn start_in(
     // worktree and its thread.
     commands::run_decided(inner, move |inner, decision| async move {
         let start = commands::prepare(&inner, agent, false)?;
-        let (worktree, reserved) = match location {
+        let (workspace_id, worktree_id, creation) = match location {
             LocationRequest::Home => return Err(workspaces::invalid("Not a worktree")),
             LocationRequest::Existing { worktree_id } => {
                 workspaces::validate_id(&worktree_id.0, "wt_")?;
-                (inner.usable(&worktree_id)?, None)
+                (inner.usable(&worktree_id)?.workspace_id, worktree_id, None)
             }
             LocationRequest::NewWorktree {
                 workspace_id,
@@ -1160,32 +1200,24 @@ pub(crate) async fn start_in(
                 name,
                 base,
             } => {
-                let until = decision.until;
-                let reserved =
-                    crate::worktrees::reserve(&inner, workspace_id, root_id, name, base, until)
-                        .await?;
-                (reserved.summary.clone(), Some(reserved))
+                let creation = crate::worktrees::plan(
+                    &inner,
+                    workspace_id.clone(),
+                    root_id,
+                    name,
+                    base,
+                    decision.until,
+                )
+                .await?;
+                (workspace_id, creation.t.worktree_id.clone(), Some(creation))
             }
         };
         let location = Location::Worktree {
-            workspace_id: worktree.workspace_id,
-            worktree_id: worktree.worktree_id,
+            workspace_id,
+            worktree_id,
         };
-        let until = decision.until;
-        let started = match workspaces::available(&inner, until) {
-            Ok(()) => {
-                commands::start_thread(&inner, start, message, location, Some(decision)).await
-            }
-            Err(refused) => Err(refused),
-        };
-        // One decision for both: the worktree is made only for a session that
-        // was accepted.
-        match (reserved, &started) {
-            (Some(reserved), Ok(_)) => reserved.start(&inner),
-            (Some(reserved), Err(_)) => reserved.undo(&inner),
-            (None, _) => {}
-        }
-        started
+        workspaces::available(&inner, decision.until)?;
+        commands::start_thread(&inner, start, message, location, Some((decision, creation))).await
     })
     .await
 }

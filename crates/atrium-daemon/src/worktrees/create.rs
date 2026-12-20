@@ -131,37 +131,62 @@ fn check_folder(inner: &Inner, path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// A creation that is stored and shown, and has made nothing yet: neither has
-/// the recovery of one after a crash. [`Reserved::start`] it once the command
-/// that wants it was accepted, or [`Reserved::undo`] it.
-pub(crate) struct Reserved {
-    pub(crate) summary: WorktreeSummary,
+/// Only in memory until the command (possibly StartThread) is accepted.
+pub(crate) struct Creation {
+    pub(crate) workspace: WorkspaceId,
+    pub(crate) t: WorktreeRecord,
     root: RootRecord,
-    t: WorktreeRecord,
-    tracked: Tracked,
-    /// It has this long to get the root's lock, from when it was stored.
-    until: Instant,
 }
 
-impl Reserved {
-    pub(crate) fn start(self, inner: &Arc<Inner>) {
-        tokio::spawn(run(inner.clone(), self));
+impl Creation {
+    pub(crate) async fn admit(
+        &mut self,
+        inner: &Arc<Inner>,
+        edit: &Edit<'_>,
+        decision: &Decision,
+        session: bool,
+    ) -> Result<Tracked, Failure> {
+        let summary = edit.summary(&self.workspace)?;
+        let t = &mut self.t;
+        if !summary.roots.iter().any(|r| r.root_id == t.root_id) {
+            return Err(unknown());
+        }
+        if inner.hub().ws.trees.len() >= MAX_WORKTREES_TOTAL {
+            return Err(failure(ErrorCode::LimitReached, "Worktree limit reached"));
+        }
+        blocks::check(inner, Action::Write(&t.root_id, None))?;
+        check_folder(inner, &t.path)?;
+        let tracked = track(inner, &t.worktree_id.0)?;
+        t.created_ms = now_ms();
+        t.updated_ms = t.created_ms;
+        if session {
+            decision.act(inner)?;
+        } else {
+            decision.accept(inner, json!(tree_summary(&self.workspace, t, None)))?;
+        }
+        if let Err(error) = edit.store().put_worktree(t).await {
+            let error = store_failure(error);
+            if decision.needs_outcome(&error) {
+                report_failure(edit, &self.workspace, t, &error).await;
+            }
+            return Err(error);
+        }
+        Ok(tracked)
     }
 
-    /// In a task of its own: a full disk can keep it, and not the answer.
-    pub(crate) fn undo(mut self, inner: &Arc<Inner>) {
-        let inner = inner.clone();
-        tokio::spawn(async move {
-            let (id, cancel) = (&self.t.worktree_id, &self.tracked.cancel);
-            let Err(Stop::Failed(message)) = remove::forget(&inner, id, cancel).await else {
-                return;
-            };
-            self.t.state = failed(&message);
-            self.t.op = None;
-            self.t.branch = None;
-            let workspace = &self.summary.workspace_id;
-            settle(&inner, workspace, &mut self.t, &[], cancel, |_| {}).await;
+    // For a session, publish only once its title is durable too.
+    pub(crate) fn start(
+        self,
+        inner: &Arc<Inner>,
+        edit: &Edit<'_>,
+        tracked: Tracked,
+    ) -> WorktreeSummary {
+        let worktree = tree_summary(&self.workspace, &self.t, None);
+        edit.post(ServerMessage::WorktreeUpdated {
+            worktree: worktree.clone(),
         });
+        tokio::spawn(run(inner.clone(), self, tracked));
+        worktree
     }
 }
 
@@ -173,24 +198,20 @@ pub(super) async fn create(
     base: Option<String>,
     decision: &Decision,
 ) -> Result<Value, Failure> {
-    let reserved = reserve(inner, workspace, root_id, name, base, decision.until).await?;
-    let answer = json!(reserved.summary);
-    if let Err(refused) = decision.accept(inner, answer.clone()) {
-        reserved.undo(inner);
-        return Err(refused);
-    }
-    reserved.start(inner);
-    Ok(answer)
+    let mut creation = plan(inner, workspace, root_id, name, base, decision.until).await?;
+    let edit = inner.ws.edit_until(inner, decision.until).await?;
+    let tracked = creation.admit(inner, &edit, decision, false).await?;
+    Ok(json!(creation.start(inner, &edit, tracked)))
 }
 
-pub(crate) async fn reserve(
+pub(crate) async fn plan(
     inner: &Arc<Inner>,
     workspace: WorkspaceId,
     root_id: RootId,
     name: String,
     base: Option<String>,
     until: Instant,
-) -> Result<Reserved, Failure> {
+) -> Result<Creation, Failure> {
     let slug = slug(&name)?;
     if let Some(base) = &base {
         check_ref(base)?;
@@ -234,6 +255,12 @@ pub(crate) async fn reserve(
             (name, revision)
         }
     };
+    if !fits(&name, MAX_REF_BYTES) {
+        return Err(failure(
+            ErrorCode::Precondition,
+            "The base name is too long for Atrium",
+        ));
+    }
     let commit = resolve(inner, &git, &ctx, &root, &revision).await?;
     match tip(&git, &ctx, &root, &branch).await {
         Ok(Some(_)) => {
@@ -246,18 +273,7 @@ pub(crate) async fn reserve(
         Err(error) => return Err(git_failure(inner, error)),
     }
 
-    let edit = inner.ws.edit_until(inner, until).await?;
-    let summary = edit.summary(&workspace)?;
-    if !summary.roots.iter().any(|r| r.root_id == root_id) {
-        return Err(unknown());
-    }
-    if inner.hub().ws.trees.len() >= MAX_WORKTREES_TOTAL {
-        return Err(failure(ErrorCode::LimitReached, "Worktree limit reached"));
-    }
-    blocks::check(inner, Action::Write(&root_id, None))?;
-    check_folder(inner, &path)?;
     available(inner, until)?;
-    let now = now_ms();
     let t = WorktreeRecord {
         worktree_id: WorktreeId(new_id("wt_").map_err(internal)?),
         root_id,
@@ -276,31 +292,21 @@ pub(crate) async fn reserve(
             base_commit: commit,
         }),
         verdict_seq: 0,
-        created_ms: now,
-        updated_ms: now,
+        // Both timestamps are set at admission.
+        created_ms: 0,
+        updated_ms: 0,
     };
-    let tracked = track(inner, &t.worktree_id.0)?;
-    let summary = save(&edit, &workspace, &t, |_| {})
-        .await
-        .map_err(store_failure)?;
-    Ok(Reserved {
-        summary,
-        root,
-        t,
-        tracked,
-        until: Instant::now() + GIT_WORKTREE_TIMEOUT,
-    })
+    Ok(Creation { workspace, root, t })
 }
 
-async fn run(inner: Arc<Inner>, reserved: Reserved) {
-    let Reserved {
-        summary: WorktreeSummary { workspace_id, .. },
+async fn run(inner: Arc<Inner>, creation: Creation, tracked: Tracked) {
+    let Creation {
+        workspace,
         root,
         mut t,
-        tracked,
-        until,
-    } = reserved;
-    let (workspace, cancel) = (workspace_id, &tracked.cancel);
+    } = creation;
+    let until = Instant::now() + GIT_WORKTREE_TIMEOUT;
+    let cancel = &tracked.cancel;
     let guard = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(failure(ErrorCode::Busy, "Daemon stopping")),

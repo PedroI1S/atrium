@@ -1271,3 +1271,131 @@ async fn subscription_includes_only_latest_finished_op_and_retained_terminals() 
     assert_eq!(snap.ops[0].op_id.0, "op_0000000000000002");
     rig.stop(true).await;
 }
+
+#[tokio::test]
+async fn acknowledging_a_failed_lock_scan_closes_the_recovered_intent() {
+    use std::sync::atomic::Ordering;
+    let mut rig = Rig::start().await;
+    let root = repo(&rig, "main").await;
+    add(&mut rig.dev().await, &root).await;
+    rig.stop(true).await;
+    let store = db(&rig).await;
+    let mut tree = store.worktrees().await.unwrap().remove(0);
+    tree.kind = WorktreeKind::Owned;
+    tree.worktree_id = WorktreeId("wt_3333333333333333".into());
+    tree.path = rig.home.join("missing");
+    tree.state = WorktreeState::Creating;
+    tree.branch = Some("topic".into());
+    tree.op = Some(atrium_core::WorktreeOp::Create {
+        branch: "topic".into(),
+        branch_created: false,
+        base_commit: "a".repeat(40),
+    });
+    store.put_worktree(&tree).await.unwrap();
+    drop(store);
+    std::fs::rename(&root, rig.home.join("away")).unwrap();
+    rig.free_bytes.store(0, Ordering::Relaxed);
+    rig.boot(|_| {}).await;
+    let blocks = view(&rig).await.blocks;
+    assert_eq!(blocks.len(), 1);
+    assert!(matches!(
+        blocks[0].kind,
+        BlockKind::CleanupUnverified { .. }
+    ));
+    rig.free_bytes.store(u64::MAX, Ordering::Relaxed);
+    rig.dev().await.ok(ack(&blocks[0])).await;
+    rig.stop(true).await;
+    rig.boot(|_| {}).await;
+    let after = view(&rig).await;
+    assert!(after.blocks.is_empty(), "{:?}", after.blocks);
+    assert!(
+        after.trees.iter().any(|t| t.worktree_id == tree.worktree_id
+            && matches!(t.state, WorktreeState::Failed { .. }))
+    );
+    rig.stop(true).await;
+
+    // A removal that got as far as deleting the folder also keeps its
+    // record if the scan finds a lock, but no longer has an open intent.
+    std::fs::rename(rig.home.join("away"), &root).unwrap();
+    std::fs::write(root.join(".git/refs/heads/topic.lock"), "").unwrap();
+    tree.state = WorktreeState::Removing;
+    tree.op = Some(atrium_core::WorktreeOp::Remove {
+        discard_changes: true,
+        branch: BranchDeletion::Keep,
+        branch_tip: None,
+    });
+    db(&rig).await.put_worktree(&tree).await.unwrap();
+    rig.boot(|_| {}).await;
+    let after = view(&rig).await;
+    assert_eq!(after.blocks.len(), 1);
+    assert!(after.trees.iter().any(|t| t.worktree_id == tree.worktree_id
+        && matches!(&t.state, WorktreeState::Failed {message} if message.contains("safety block"))));
+    rig.stop(true).await;
+    assert!(
+        db(&rig)
+            .await
+            .worktrees()
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.op.is_none())
+    );
+}
+
+#[tokio::test]
+async fn refresh_lifts_missing_locks_before_refusing_a_busy_tree() {
+    let mut rig = Rig::start().await;
+    let root = repo(&rig, "main").await;
+    let ws = add(&mut rig.dev().await, &root).await;
+    let worktree_id = view(&rig).await.trees.remove(0).worktree_id;
+    rig.stop(true).await;
+    let store = db(&rig).await;
+    for (i, resource) in [
+        BlockedResource::Root {
+            root_id: ws.roots[0].root_id.clone(),
+        },
+        BlockedResource::Worktree {
+            worktree_id: worktree_id.clone(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .add_block(&Block {
+                block_id: BlockId(format!("blk_{i:016x}")),
+                resource,
+                kind: BlockKind::LockFile {
+                    path: root.join(".git/index.lock").display().to_string(),
+                },
+                since_ms: 1,
+            })
+            .await
+            .unwrap();
+    }
+    drop(store);
+    let store = boot_with_store(&mut rig).await;
+    let mut t = store.worktrees().await.unwrap().remove(0);
+    let op = atrium_core::WorktreeOp::Remove {
+        discard_changes: false,
+        branch: BranchDeletion::Keep,
+        branch_tip: None,
+    };
+    t.op = Some(op);
+    store.put_worktree(&t).await.unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    let mut c = rig.dev().await;
+    assert_eq!(
+        c.refused(Cmd::RefreshWorktree { worktree_id }).await,
+        Code::Busy
+    );
+    assert!(view(&rig).await.blocks.is_empty());
+    t.op = None;
+    store.put_worktree(&t).await.unwrap();
+    c.ok(Cmd::RemoveWorkspace {
+        workspace_id: ws.workspace_id,
+    })
+    .await;
+    drop(store);
+    rig.stop(true).await;
+}

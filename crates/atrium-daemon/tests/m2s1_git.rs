@@ -815,6 +815,8 @@ async fn every_command_and_error_code() {
     ));
 
     // StorageReadOnly: nothing is started that can't be recorded.
+    let latest = Watch::new(&rig).await.ops;
+    assert!(!latest.is_empty());
     rig.free_bytes.store(1024, Ordering::Relaxed);
     until_async(async || {
         let refresh = Cmd::RefreshWorktree {
@@ -836,6 +838,7 @@ async fn every_command_and_error_code() {
         assert_eq!(c.refused(command).await, Code::StorageReadOnly);
     }
     assert_eq!(head(&root).await, before);
+    assert_eq!(Watch::new(&rig).await.ops, latest);
     rig.free_bytes.store(u64::MAX, Ordering::Relaxed);
     rig.stop(true).await;
 
@@ -1381,6 +1384,7 @@ async fn pull_request_outcomes() {
     let name = "pull_request_outcomes";
     let gh = "printf '%s\\n' \"$@\" > \"$HOME/gh-args\"\n\
               if test -e \"$HOME/gh-fail\"; then echo 'no such repository' >&2; exit 1; fi\n\
+              if test -e \"$HOME/gh-url\"; then cat \"$HOME/gh-url\"; exit; fi\n\
               if test -e \"$HOME/gh-wait\"; then echo $$ > \"$HOME/gh-pid\"; exec sleep 120; fi\n\
               echo https://example.invalid/pull/1";
     if isolated(name, "", gh).await.is_none() {
@@ -1409,6 +1413,11 @@ async fn pull_request_outcomes() {
     );
     let args = fs::read_to_string(rig.home.join("gh-args")).unwrap();
     assert!(args.contains("--head\nfeature\n--title\n--web\n--body\nline\nline\n--draft\n"));
+    let url = rig.home.join("gh-url");
+    fs::write(&url, format!("https://{}", "a".repeat(MAX_PATH_BYTES - 9))).unwrap();
+    assert!(matches!(run(&mut c, &mut w, cmd(false)).await,
+        GitOpOutcome::Unknown { message } if message.contains("URL")));
+    fs::remove_file(url).unwrap();
     fs::write(rig.home.join("gh-fail"), "").unwrap();
     let outcome = run(&mut c, &mut w, cmd(false)).await;
     assert!(
@@ -1726,7 +1735,32 @@ async fn a_failed_look_for_locks_is_not_an_absence() {
     rig.dev().await.ok(ack).await;
     rig.stop(true).await;
 
+    // A path that fits on disk but not on the wire cannot be refreshed
+    // by a partial name. The uncertainty must still be acknowledgeable.
     crash(&rig, 2).await;
+    let long = hidden
+        .join("\"".repeat(180))
+        .join("\"".repeat(180))
+        .join(format!("{}.lock", "\"".repeat(180)));
+    fs::create_dir_all(long.parent().unwrap()).unwrap();
+    fs::write(&long, "").unwrap();
+    rig.boot(|_| {}).await;
+    let blocks = view(&rig).await.blocks;
+    assert_eq!(blocks.len(), 1);
+    assert!(matches!(
+        blocks[0].kind,
+        BlockKind::CleanupUnverified { .. }
+    ));
+    assert!(long.exists());
+    fs::remove_file(long).unwrap();
+    rig.dev()
+        .await
+        .ok(Cmd::AcknowledgeBlock {
+            block_id: blocks[0].block_id.clone(),
+        })
+        .await;
+    rig.stop(true).await;
+    crash(&rig, 3).await;
     let lock = root.join(".git/refs/heads/dev.lock");
     fs::write(&lock, "").unwrap();
     rig.boot(|_| {}).await;
@@ -1735,9 +1769,15 @@ async fn a_failed_look_for_locks_is_not_an_absence() {
     let away = root.with_file_name("away");
     fs::rename(&root, &away).unwrap();
     let refresh = Cmd::RefreshWorktree { worktree_id: main };
+    // ENOTDIR is not proof of absence. ENOENT is, even for an ancestor.
+    fs::write(&root, "not a directory").unwrap();
     rig.dev().await.refused(refresh.clone()).await;
     assert_eq!(root_locks(&view(&rig).await.blocks), locks);
+    fs::remove_file(&root).unwrap();
+    rig.dev().await.refused(refresh.clone()).await;
+    assert!(view(&rig).await.blocks.is_empty());
     fs::rename(&away, &root).unwrap();
+    assert!(lock.exists());
     fs::remove_file(&lock).unwrap();
     rig.dev().await.ok(refresh).await;
     assert!(view(&rig).await.blocks.is_empty());

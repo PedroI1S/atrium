@@ -1,9 +1,12 @@
-//! What can't be arranged through the socket.
+//! Socket commands with store and Git barriers, and internal ownership checks.
 use super::*;
 use crate::blocks::Recorder;
-use crate::checks::tests::{Bench, git, isolated, native, stop, until};
+use crate::checks::tests::gates::Gates;
+use crate::checks::tests::{Bench, connect, git, isolated, native, receive, send, stop, until};
 use crate::workspaces::tests::{registered, start, with_git};
 use atrium_host::supervise::ProcessRecorder;
+use atrium_protocol::wire::{ClientMessage, CommandResult};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -66,52 +69,71 @@ async fn deadline_wins_during_initial_store() {
 
         let (workspace_id, root_id) = (bench.main.workspace_id.clone(), bench.main.root_id.clone());
         let (name, base) = ("other".to_owned(), None);
-        let held = bench.gates.after("put_worktree");
-        let long = async {
-            match what {
-                "removal" => {
-                    let removal = DaemonCommand::RemoveWorktree {
-                        worktree_id: WorktreeId(MINE.into()),
-                        discard_changes: true,
-                        branch: BranchDeletion::Force,
-                    };
-                    command(inner, removal).await
-                }
-                "creation" => {
-                    let creation = DaemonCommand::CreateWorktree {
-                        workspace_id,
-                        root_id,
-                        name,
-                        base,
-                    };
-                    command(inner, creation).await
-                }
-                _ => {
-                    let location = LocationRequest::NewWorktree {
-                        workspace_id,
-                        root_id,
-                        name,
-                        base,
-                    };
-                    let agent = native(atrium_protocol::policy::Preset::Normal);
-                    crate::sessions::start_in(inner, agent, None, location).await
-                }
-            }
+        let call = match what {
+            "removal" => "worktrees",
+            "creation" => "workspaces",
+            _ => "signal",
         };
-        let answer = tokio::join!(long, held.reached()).0;
-        assert_eq!(answer, Err(deadline()), "{what}");
-        bench.gates.clear("put_worktree");
-        for t in inner.ws.store.worktrees().await.unwrap() {
-            let nothing = match &t.op {
-                None => true,
-                Some(WorktreeOp::Create { branch_created, .. }) => {
-                    t.leaf.is_none() && !branch_created
+        let held = bench.gates.after(call);
+        let command = match what {
+            "removal" => DaemonCommand::RemoveWorktree {
+                worktree_id: WorktreeId(MINE.into()),
+                discard_changes: true,
+                branch: BranchDeletion::Force,
+            },
+            "creation" => DaemonCommand::CreateWorktree {
+                workspace_id,
+                root_id,
+                name,
+                base,
+            },
+            _ => DaemonCommand::StartThread {
+                agent: native(atrium_protocol::policy::Preset::Normal),
+                message: None,
+                location: LocationRequest::NewWorktree {
+                    workspace_id,
+                    root_id,
+                    name,
+                    base,
+                },
+            },
+        };
+        let mut client = subscribed(inner).await;
+        send(
+            &mut client,
+            json!(ClientMessage::Command {
+                request_id: 2,
+                command
+            }),
+        )
+        .await;
+        held.reached().await;
+        let answer = receive(&mut client).await;
+        assert!(
+            matches!(
+                answer,
+                ServerMessage::Response {
+                    result: CommandResult::Err {
+                        code: ErrorCode::DeadlineExceeded,
+                        ..
+                    },
+                    ..
                 }
-                Some(WorktreeOp::Remove { .. }) => false,
-            };
-            assert!(nothing, "{what}: {t:?}");
-        }
+            ),
+            "{what}: {answer:?}"
+        );
+        bench.gates.clear(call);
+        assert_eq!(inner.ws.store.worktrees().await.unwrap(), before, "{what}");
+        assert_eq!(inner.hub().ws.trees.len(), before.len());
+        assert!(
+            crate::commands::list_threads(inner)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         drop(held);
+        drop(inner.ws.edit(inner).await.unwrap());
+        until(async || inner.store.threads().await.unwrap().is_empty()).await;
         until(async || crate::git_ops::running(inner) == 0).await;
         let now = inner.ws.store.worktrees().await.unwrap();
         assert_eq!(now, before, "{what}");
@@ -123,6 +145,83 @@ async fn deadline_wins_during_initial_store() {
         stop(bench.daemon).await;
     };
     tokio::join!(late("removal"), late("creation"), late("session"));
+}
+
+async fn subscribed(inner: &Inner) -> tokio::net::UnixStream {
+    let mut stream = connect(inner).await;
+    send(
+        &mut stream,
+        json!(ClientMessage::SubscribeWorkspaces { request_id: 1 }),
+    )
+    .await;
+    while !matches!(receive(&mut stream).await, ServerMessage::WorkspacesSynced) {}
+    stream
+}
+
+#[tokio::test]
+async fn a_new_session_publishes_only_after_both_writes() {
+    use atrium_protocol::wire::LocationRequest;
+    if !isolated("worktrees::tests::a_new_session_publishes_only_after_both_writes").await {
+        return;
+    }
+    for call in ["put_worktree", "rename"] {
+        let mut bench = Bench::new("[checks]\nx='true'").await;
+        let inner = bench.inner();
+        let before = inner.ws.store.worktrees().await.unwrap();
+        let mut stream = subscribed(inner).await;
+        let command = DaemonCommand::StartThread {
+            agent: native(atrium_protocol::policy::Preset::Normal),
+            message: None,
+            location: LocationRequest::NewWorktree {
+                workspace_id: bench.main.workspace_id.clone(),
+                root_id: bench.main.root_id.clone(),
+                name: "other".into(),
+                base: None,
+            },
+        };
+        bench.gates.fail(call);
+        send(
+            &mut stream,
+            json!(ClientMessage::Command {
+                request_id: 2,
+                command
+            }),
+        )
+        .await;
+        if call == "rename" {
+            let ServerMessage::WorktreeUpdated { worktree } = receive(&mut stream).await else {
+                panic!("missing end for accepted creation")
+            };
+            assert!(matches!(worktree.state, WorktreeState::Failed { .. }));
+            assert!(worktree.branch.is_none());
+            assert!(!Path::new(&worktree.path).exists());
+        }
+        let answer = receive(&mut stream).await;
+        assert!(
+            matches!(
+                answer,
+                ServerMessage::Response {
+                    result: CommandResult::Err {
+                        code: ErrorCode::Internal,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+        let after = inner.ws.store.worktrees().await.unwrap();
+        if call == "put_worktree" {
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(after.len(), before.len() + 1);
+            assert!(after.iter().all(|t| t.op.is_none()));
+        }
+        assert!(inner.store.threads().await.unwrap().is_empty());
+        assert!(inner.sessions().is_empty());
+        assert!(bench.agents.try_recv().is_err());
+        stop(bench.daemon).await;
+    }
 }
 
 /// The same inode isn't the same folder: it has to be as old as its record.
@@ -270,6 +369,12 @@ fn the_refusal_of_a_folder_says_what_is_there() {
 #[tokio::test]
 async fn an_overdue_cleanup_is_ended() {
     let name = "worktrees::tests::an_overdue_cleanup_is_ended";
+    if std::env::var_os("ATRIUM_TEST_ISOLATED").is_none() {
+        return with_held_git(name).await;
+    }
+    for action in ["commit", "create", "remove"] {
+        cancel_during_cleanup(action).await;
+    }
     let Some(dir) = with_git(name).await else {
         return;
     };
@@ -338,6 +443,366 @@ async fn an_overdue_cleanup_is_ended() {
     tokio::time::timeout(COMMAND_DEADLINE, daemon.stopped())
         .await
         .unwrap();
+}
+
+/// Run in a private home with a Git wrapper. Only the final HEAD read and
+/// branch deletion wait on the FIFO. A failed add makes creation undo its
+/// branch, and a normal removal deletes its branch by request.
+async fn with_held_git(name: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let script = home.path().join("git");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+PATH=${PATH#*:}
+if test -f "$HOME/armed"; then
+    case " $* " in
+        *" worktree add "*) exit 1 ;;
+        *" update-ref -d "*|*" HEAD^{commit} "*)
+            mkfifo "$HOME/held" || exit 2
+            read -r release < "$HOME/held" ;;
+    esac
+fi
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let dirs = std::iter::once(home.path().to_owned()).chain(std::env::split_paths(&path));
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env_clear()
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("HOME", home.path())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("ATRIUM_TEST_ISOLATED", "1")
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(12 * COMMAND_DEADLINE, child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn cancel_during_cleanup(action: &str) {
+    use atrium_protocol::git::{CommitRequest, GitOpOutcome, GitOpState};
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let mut options = crate::workspaces::tests::options(home.path());
+    options.dev_socket = true;
+    let daemon = crate::Daemon::start(options).await.unwrap();
+    let inner = &daemon.inner;
+    let folder = private_folder();
+    let root = folder.path().canonicalize().unwrap().join("main");
+    let (root_id, main) = registered(inner, &root).await;
+    let tree = inner.hub().ws.trees[&main].clone();
+    let create = DaemonCommand::CreateWorktree {
+        workspace_id: tree.workspace_id,
+        root_id,
+        name: "other".into(),
+        base: None,
+    };
+    let command = match action {
+        "commit" => {
+            git(&root, &["config", "user.name", "test"]);
+            git(&root, &["config", "user.email", "test@example.invalid"]);
+            std::fs::write(root.join("file"), "new").unwrap();
+            DaemonCommand::Commit {
+                worktree_id: main,
+                request: CommitRequest {
+                    files: vec![FileId("66696c65".into())],
+                    expected_head: tree.head,
+                    message: "change".into(),
+                },
+            }
+        }
+        "create" => create,
+        _ => {
+            let t: WorktreeSummary =
+                serde_json::from_value(command(inner, create).await.unwrap()).unwrap();
+            until(async || inner.hub().ws.trees[&t.worktree_id].state != WorktreeState::Creating)
+                .await;
+            assert_eq!(
+                inner.hub().ws.trees[&t.worktree_id].state,
+                WorktreeState::Ready
+            );
+            DaemonCommand::RemoveWorktree {
+                worktree_id: t.worktree_id,
+                discard_changes: true,
+                branch: BranchDeletion::Force,
+            }
+        }
+    };
+    let mut stream = subscribed(inner).await;
+    std::fs::write(home.path().join("armed"), "").unwrap();
+    send(
+        &mut stream,
+        json!(ClientMessage::Command {
+            request_id: 2,
+            command
+        }),
+    )
+    .await;
+    let ended = async {
+        loop {
+            match receive(&mut stream).await {
+                ServerMessage::GitOpUpdated { op }
+                    if matches!(
+                        op.state,
+                        GitOpState::Finished {
+                            outcome: GitOpOutcome::Committed { .. }
+                        }
+                    ) =>
+                {
+                    break;
+                }
+                ServerMessage::WorktreeUpdated { worktree }
+                    if matches!(worktree.state, WorktreeState::Failed { .. }) =>
+                {
+                    break;
+                }
+                ServerMessage::Response {
+                    result: CommandResult::Ok { .. },
+                    ..
+                }
+                | ServerMessage::GitOpUpdated { .. }
+                | ServerMessage::WorktreeUpdated { .. } => {}
+                other => panic!("{action}: {other:?}"),
+            }
+        }
+    };
+    tokio::pin!(ended);
+    tokio::select! {
+        () = &mut ended => panic!("{action} ended before its cleanup"),
+        () = until(async || home.path().join("held").exists()) => {}
+    }
+    assert_eq!(inner.ws.store.processes().await.unwrap().len(), 1);
+    inner.ws.cleanup_token().cancel();
+    // The independent Git deadline must not be what ends this process.
+    let prompt = tokio::time::timeout(COMMAND_DEADLINE / 2, &mut ended)
+        .await
+        .is_ok();
+    if !prompt {
+        ended.await;
+    }
+    assert!(inner.ws.store.processes().await.unwrap().is_empty());
+    stop(daemon).await;
+    assert!(prompt, "{action} ignored cleanup cancellation");
+}
+
+async fn gated_store(home: &Path) -> (crate::Daemon, Arc<Gates>, Arc<AtomicU64>) {
+    let mut options = crate::workspaces::tests::options(home);
+    options.dev_socket = true;
+    let free = Arc::new(AtomicU64::new(u64::MAX));
+    let space = free.clone();
+    options.store.free_space = Arc::new(move || space.load(Ordering::Relaxed));
+    let gates = Gates::install(&mut options);
+    let daemon = crate::Daemon::start(options).await.unwrap();
+    (daemon, gates, free)
+}
+
+#[tokio::test]
+async fn acknowledging_during_a_retry_retires_the_uncertainty() {
+    if !isolated("worktrees::tests::acknowledging_during_a_retry_retires_the_uncertainty").await {
+        return;
+    }
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let (daemon, gates, free) = gated_store(&home).await;
+    let inner = &daemon.inner;
+    let (root, main) = registered(inner, &home.join("main")).await;
+    let workspace = inner.hub().ws.trees[&main].workspace_id.clone();
+    let mut t = creation(&root, home.join("gone"), "c", now_ms());
+    let edit = inner.ws.edit(inner).await.unwrap();
+    save(&edit, &workspace, &t, |_| {}).await.unwrap();
+    drop(edit);
+    t.state = failed("failed");
+    t.op = None;
+    let mut client = connect(inner).await;
+    free.store(0, Ordering::Relaxed);
+    let held = gates.after("put_worktree");
+    let left = [(
+        BlockKind::CleanupUnverified {
+            message: "scan".into(),
+        },
+        true,
+    )];
+    let cancel = CancelToken::default();
+    let done = settle(inner, &workspace, &mut t, &left, &cancel, |_| {});
+    let ack = async {
+        held.reached().await;
+        gates.clear("put_worktree");
+        let block_id = inner.ws.store.blocks().await.unwrap().remove(0).block_id;
+        free.store(u64::MAX, Ordering::Relaxed);
+        let command = DaemonCommand::AcknowledgeBlock { block_id };
+        send(
+            &mut client,
+            json!(ClientMessage::Command {
+                request_id: 1,
+                command
+            }),
+        )
+        .await;
+        drop(held);
+        assert!(matches!(
+            receive(&mut client).await,
+            ServerMessage::Response {
+                result: CommandResult::Ok { .. },
+                ..
+            }
+        ));
+    };
+    tokio::join!(done, ack);
+    assert!(inner.ws.store.blocks().await.unwrap().is_empty());
+    assert!(
+        inner
+            .ws
+            .store
+            .worktrees()
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.op.is_none())
+    );
+    stop(daemon).await;
+}
+
+/// Hold the first durable write until after the socket answer, then fail
+/// it and every retry. Even without storage the subscriber must see an end.
+#[tokio::test]
+async fn a_late_store_failure_reaches_the_subscriber() {
+    use atrium_protocol::git::{CommitRequest, GitOpOutcome, GitOpState};
+    if !isolated("worktrees::tests::a_late_store_failure_reaches_the_subscriber").await {
+        return;
+    }
+    let exercise = async |what: &str| {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let (daemon, gates, free) = gated_store(&home).await;
+        let inner = &daemon.inner;
+        let (root_id, worktree_id) = registered(inner, &home.join("main")).await;
+        let workspace_id = inner.hub().ws.trees[&worktree_id].workspace_id.clone();
+        let command = match what {
+            "commit" => DaemonCommand::Commit {
+                worktree_id,
+                request: CommitRequest {
+                    files: vec![FileId("61".into())],
+                    expected_head: None,
+                    message: "commit".into(),
+                },
+            },
+            "create" => DaemonCommand::CreateWorktree {
+                workspace_id,
+                root_id,
+                name: "new".into(),
+                base: None,
+            },
+            _ => {
+                let mut t = creation(&root_id, home.join("gone"), "c", now_ms());
+                t.op = None;
+                t.state = failed("no checkout");
+                let edit = inner.ws.edit(inner).await.unwrap();
+                save(&edit, &workspace_id, &t, |_| {}).await.unwrap();
+                DaemonCommand::RemoveWorktree {
+                    worktree_id: t.worktree_id,
+                    discard_changes: true,
+                    branch: BranchDeletion::Keep,
+                }
+            }
+        };
+        let mut stream = subscribed(inner).await;
+        let held = gates.before(if what == "commit" {
+            "put_git_op"
+        } else {
+            "put_worktree"
+        });
+        send(
+            &mut stream,
+            json!(ClientMessage::Command {
+                request_id: 2,
+                command
+            }),
+        )
+        .await;
+        held.reached().await;
+        let reply = receive(&mut stream).await;
+        let ServerMessage::Response {
+            result: CommandResult::Ok { value },
+            ..
+        } = reply
+        else {
+            panic!("{what}: {reply:?}")
+        };
+        free.store(0, Ordering::Relaxed);
+        // Finished git ops normally bypass the free-space check.
+        gates.fail("put_git_op");
+        drop(held);
+        match receive(&mut stream).await {
+            ServerMessage::GitOpUpdated { op } => {
+                assert_eq!(value["op_id"], json!(op.op_id));
+                assert!(matches!(
+                    op.state,
+                    GitOpState::Finished {
+                        outcome: GitOpOutcome::Refused { .. }
+                    }
+                ));
+                assert!(op.finished_at_ms.is_some());
+                let mut snapshot = connect(inner).await;
+                send(
+                    &mut snapshot,
+                    json!(ClientMessage::SubscribeWorkspaces { request_id: 1 }),
+                )
+                .await;
+                loop {
+                    match receive(&mut snapshot).await {
+                        ServerMessage::WorkspacesSynced => break,
+                        ServerMessage::GitOpUpdated { .. } => {
+                            panic!("unstored refusal in snapshot")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ServerMessage::WorktreeUpdated { worktree } => {
+                assert!(matches!(worktree.state, WorktreeState::Failed { .. }));
+                if what == "create" {
+                    assert_eq!(value["worktree_id"], json!(worktree.worktree_id));
+                } else {
+                    assert_eq!(worktree.worktree_id.0, "wt_2222222222222222");
+                }
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(
+            inner
+                .ws
+                .store
+                .git_ops()
+                .await
+                .unwrap()
+                .iter()
+                .all(|op| matches!(op.state, GitOpState::Finished { .. }))
+        );
+        assert!(
+            inner
+                .ws
+                .store
+                .worktrees()
+                .await
+                .unwrap()
+                .iter()
+                .all(|t| t.op.is_none())
+        );
+        stop(daemon).await;
+    };
+    tokio::join!(exercise("commit"), exercise("remove"), exercise("create"));
 }
 
 /// A creation that is cancelled before it made anything makes nothing. One

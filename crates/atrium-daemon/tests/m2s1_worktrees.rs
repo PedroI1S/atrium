@@ -180,7 +180,12 @@ async fn a_branch_that_cant_be_read_is_not_absent() {
 
 #[tokio::test]
 async fn lookup_error_keeps_record() {
-    let script = r#"case "$*" in *'refs/heads/atrium/mine^{commit}'*) if test -f "$HOME/fail"; then echo "fatal: I/O error" >&2; exit 128; fi;; esac"#;
+    let script = r#"case "$*" in
+        *'refs/heads/atrium/mine^{commit}'*) if test -f "$HOME/fail"; then echo "fatal: I/O error" >&2; exit 128; fi ;;
+        *'worktree remove '*) "$real" "$@" || exit 2
+            touch .git/refs/heads/mine.lock
+            exit 1 ;;
+    esac"#;
     let Some(_) = isolated("lookup_error_keeps_record", script, "exit 9").await else {
         return;
     };
@@ -200,7 +205,25 @@ async fn lookup_error_keeps_record() {
     assert!(Path::new(&tree.path).exists());
     assert!(Watch::new(&rig).await.trees.contains_key(&id));
     assert!(branches(&root).await.contains(&"atrium/mine".into()));
+    // Git removed the folder but returned failure and left a lock.
+    // Report the block and the end together, without trying to delete
+    // the record that the block protects.
+    fs::remove_file(rig.home.join("fail")).unwrap();
+    c.ok(remove_cmd(&id, true, BranchDeletion::Keep)).await;
+    let message = w.removed(&id).await.unwrap_err();
+    assert!(message.contains("safety block"), "{message}");
+    assert_eq!(w.blocks.len(), 1);
+    assert!(!Path::new(&tree.path).exists());
     rig.stop(true).await;
+    assert!(
+        db(&rig)
+            .await
+            .worktrees()
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.op.is_none())
+    );
 }
 
 #[tokio::test]
@@ -308,6 +331,70 @@ async fn escaped_semantic_boundaries() {
         Code::Precondition
     );
     assert_eq!(c.refused(refresh_cmd(&tree)).await, Code::Precondition);
+    assert_eq!(
+        c.refused(create_cmd(&ws, "default", None)).await,
+        Code::Precondition
+    );
+    git(&root, &["checkout", "dev"]).await;
+    fs::write(
+        root.join("atrium.toml"),
+        format!("[worktree]\nbase = '{branch}'\n"),
+    )
+    .unwrap();
+    let sha256 = config(&mut c, &ws).await.sha256.unwrap();
+    c.ok(trust_cmd(&ws, sha256)).await;
+    assert_eq!(
+        c.refused(create_cmd(&ws, "configured", None)).await,
+        Code::Precondition
+    );
+    assert_eq!(view(&rig).await.trees.len(), 1);
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn configured_push_and_upstream_names_fit_on_the_wire() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let tree = main_of(&Watch::new(&rig).await);
+    let push = Cmd::PreparePush {
+        worktree_id: tree.clone(),
+        remote: None,
+    };
+    let name = "x".repeat(MAX_REMOTE_NAME_BYTES - 1);
+    git(&root, &["remote", "add", &name, "file:///unused"]).await;
+    git(&root, &["config", "branch.dev.remote", &name]).await;
+    assert_eq!(c.refused(push.clone()).await, Code::Precondition);
+    let url = format!("file:///{}", "x".repeat(MAX_PATH_BYTES - 9));
+    git(&root, &["remote", "add", "origin", &url]).await;
+    git(&root, &["config", "branch.dev.remote", "origin"]).await;
+    assert_eq!(c.refused(push).await, Code::Precondition);
+    let remote_branch = "x".repeat(248);
+    git(
+        &root,
+        &[
+            "update-ref",
+            &format!("refs/remotes/origin/{remote_branch}"),
+            "HEAD",
+        ],
+    )
+    .await;
+    git(
+        &root,
+        &[
+            "config",
+            "branch.dev.merge",
+            &format!("refs/heads/{remote_branch}"),
+        ],
+    )
+    .await;
+    let (code, message) = c.command(refresh_cmd(&tree)).await.unwrap_err();
+    assert_eq!(code, Code::Precondition);
+    assert!(
+        message.contains("upstream") && message.contains("dev"),
+        "{message}"
+    );
     rig.stop(true).await;
 }
 

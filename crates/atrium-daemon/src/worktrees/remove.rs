@@ -7,7 +7,6 @@ use crate::git_ops::{Tracked, track};
 use atrium_git::Git;
 use atrium_protocol::git::GitOpState;
 use atrium_protocol::terminal::TerminalState;
-use atrium_protocol::thread::Location;
 
 /// Where a removal stands, from the folder and from git's list.
 enum Place {
@@ -64,24 +63,15 @@ async fn place(
 /// a process there any more (`Recorder::admit`).
 async fn idle(edit: &Edit<'_>, id: &WorktreeId) -> Result<(), Failure> {
     let busy = |what: &str| Err(failure(ErrorCode::Busy, format!("{what} in the worktree")));
-    let live: Vec<_> = edit.inner.sessions().keys().cloned().collect();
-    for thread in live {
-        let listed = edit.inner.hub().thread(&thread).cloned();
-        let summary = match listed {
-            Some(summary) => Some(summary),
-            // Archived, and its session is still ending.
-            None => edit
-                .inner
-                .store
-                .thread(&thread)
-                .await
-                .map_err(store_failure)?,
-        };
-        if summary.is_some_and(
-            |s| matches!(&s.location, Location::Worktree { worktree_id, .. } if worktree_id == id),
-        ) {
-            return busy("A session is live");
-        }
+    // The reservation spans both the hidden start and any teardown after
+    // archive. The list of visible threads covers neither.
+    if edit
+        .inner
+        .sessions()
+        .values()
+        .any(|live| live.worktree.as_ref() == Some(id))
+    {
+        return busy("A session is live");
     }
     let store = edit.store();
     let terminals = store.terminals().await.map_err(store_failure)?;
@@ -191,29 +181,21 @@ pub(super) async fn remove(
     };
     available(inner, until)?;
     let tracked = track(inner, &id.0)?;
-    // What says what to delete is stored only once the removal is accepted.
-    // A crash before that leaves a worktree that nothing was done to.
-    let mut t = now.clone();
+    let mut t = now;
     t.state = WorktreeState::Removing;
     t.updated_ms = now_ms();
-    let store = edit.store();
-    store.put_worktree(&t).await.map_err(store_failure)?;
-    let mut accepted = decision.accept(inner, Value::Null);
-    if accepted.is_ok() {
-        t.op = Some(WorktreeOp::Remove {
-            discard_changes,
-            branch: deletion,
-            branch_tip: branch_tip.clone(),
-        });
-        let saved = save(&edit, &workspace, &t, |_| {}).await;
-        accepted = saved.map(|_| ()).map_err(store_failure);
-    }
-    if let Err(refused) = accepted {
-        // It was shown to nobody, and a refresh stores the state again.
-        if let Err(error) = store.put_worktree(&now).await {
-            eprintln!("atriumd: a refused removal wasn't taken back: {error}");
+    t.op = Some(WorktreeOp::Remove {
+        discard_changes,
+        branch: deletion,
+        branch_tip: branch_tip.clone(),
+    });
+    decision.accept(inner, Value::Null)?;
+    if let Err(error) = save(&edit, &workspace, &t, |_| {}).await {
+        let error = store_failure(error);
+        if decision.needs_outcome(&error) {
+            report_failure(&edit, &workspace, &mut t, &error).await;
         }
-        return Err(refused);
+        return Err(error);
     }
     drop(edit);
     let task = Removal {
@@ -241,6 +223,9 @@ struct Removal {
     tracked: Tracked,
 }
 
+pub(super) const BLOCKED_RECORD: &str =
+    "The folder was removed. Resolve the safety block, then remove the record again.";
+
 impl Removal {
     async fn run(mut self) {
         let until = Instant::now() + GIT_WORKTREE_TIMEOUT;
@@ -263,7 +248,13 @@ impl Removal {
                     left = locks::find(&self.root, &self.t.path).await;
                 }
                 if ended.is_ok() {
-                    ended = self.forget(&left).await;
+                    // A block on this root or worktree forbids forgetting
+                    // the record. End it with the block in one place.
+                    ended = if left.is_empty() {
+                        forget(&self.inner, &self.t.worktree_id, &self.tracked.cancel).await
+                    } else {
+                        Err(Stop::Failed(BLOCKED_RECORD.into()))
+                    };
                 }
                 ended
             }
@@ -277,20 +268,6 @@ impl Removal {
         let cancel = self.tracked.cancel.clone();
         let (workspace, t) = (&self.workspace, &mut self.t);
         settle(&self.inner, workspace, t, &left, &cancel, |_| {}).await;
-    }
-
-    /// The last step. What git left is blocked first, and a block keeps the
-    /// record too.
-    async fn forget(&self, left: &[Left]) -> Result<(), Stop> {
-        if !left.is_empty() {
-            let Some(edit) = patient_edit(&self.inner).await else {
-                return Err(Stop::Leave);
-            };
-            if !block_left(&self.inner, &edit, &self.t, left).await {
-                return Err(Stop::Leave);
-            }
-        }
-        forget(&self.inner, &self.t.worktree_id, &self.tracked.cancel).await
     }
 
     /// `broke_off` says that git's removal failed, whatever is gone by then.

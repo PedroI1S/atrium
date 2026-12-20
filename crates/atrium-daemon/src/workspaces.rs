@@ -6,6 +6,7 @@
 mod admission_tests;
 pub(crate) mod config;
 mod discovery;
+pub(crate) use discovery::summary as tree_summary;
 mod registration;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -48,7 +49,6 @@ pub(crate) struct State {
     closed: AtomicBool,
     // Private stage state stays in the owning module. No callbacks from
     // those modules may keep a strong reference back to Inner.
-    #[allow(dead_code)]
     pub(crate) worktrees: crate::worktrees::State,
     pub(crate) git_ops: crate::git_ops::State,
     #[allow(dead_code)]
@@ -375,6 +375,47 @@ async fn before<T>(
     }
 }
 
+// One daemon per process. The slot belongs to the thread, including after
+// the command or even the runtime that launched it has gone away.
+const MAX_LOOKS: usize = 32;
+const PER_FOLDER: usize = 8;
+static LOOKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+struct Look(PathBuf);
+
+impl Look {
+    fn take(path: &Path) -> Result<Self, Failure> {
+        let mut all = LOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if all.len() >= MAX_LOOKS {
+            return Err(failure(
+                ErrorCode::Busy,
+                "Too many filesystem reads are still pending",
+            ));
+        }
+        if all.iter().filter(|p| *p == path).count() >= PER_FOLDER {
+            return Err(failure(
+                ErrorCode::Busy,
+                "Too many filesystem reads are still pending for this location",
+            ));
+        }
+        all.push(path.to_owned());
+        Ok(Self(path.to_owned()))
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        let mut all = LOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = all.iter().position(|p| *p == self.0) {
+            all.swap_remove(i);
+        }
+    }
+}
+
 /// Looks at the disk off the runtime's threads. The look may outlive the
 /// wait for it, so `work` only reads, and owns no lock, permit or `Inner`.
 /// And it has a thread that isn't the runtime's, which waits at its end for
@@ -385,7 +426,17 @@ pub(crate) async fn disk<T: Send + 'static>(
     until: Instant,
     work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
+    disk_at(Path::new(""), stop, until, work).await
+}
+
+pub(crate) async fn disk_at<T: Send + 'static>(
+    path: &Path,
+    stop: &CancelToken,
+    until: Instant,
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
     before(stop, until, async move {
+        let slot = Look::take(path)?;
         let (done, found) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("disk".into())
@@ -395,6 +446,7 @@ pub(crate) async fn disk<T: Send + 'static>(
                 } else {
                     work()
                 };
+                drop(slot);
                 let _ = done.send(found);
             })
             .map_err(internal)?;

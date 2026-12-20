@@ -123,6 +123,9 @@ pub(crate) async fn acknowledge(edit: &Edit<'_>, id: BlockId) -> Result<(), Fail
             "Refresh after the lock file is gone",
         ));
     }
+    if matches!(block.kind, BlockKind::CleanupUnverified { .. }) {
+        edit.close_before_ack(&block.resource).await?;
+    }
     edit.store_then_post(
         edit.store().remove_block(&id),
         ServerMessage::BlockRemoved {
@@ -143,7 +146,22 @@ pub(crate) struct Recorder {
     /// `git_ops::track`. Only its own processes may use this recorder.
     op: Option<GitOpId>,
     /// Its processes that aren't accounted for yet.
-    running: watch::Sender<Vec<ProcessId>>,
+    running: watch::Sender<Activity>,
+}
+
+#[derive(Default)]
+struct Activity {
+    closed: bool,
+    recording: usize,
+    rows: Vec<ProcessId>,
+}
+
+struct Recording<'a>(&'a watch::Sender<Activity>);
+
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|a| a.recording -= 1);
+    }
 }
 
 impl Recorder {
@@ -163,12 +181,19 @@ impl Recorder {
             running: Default::default(),
         })
     }
-    /// Once none of its processes is left, nor the cleanup of one.
+    /// Seal this probe's recorder before releasing registration. Git may
+    /// have handed off an intent to a task that hasn't been polled yet.
     pub(crate) async fn idle(&self) {
-        let _ = self.running.subscribe().wait_for(Vec::is_empty).await;
+        self.running.send_modify(|a| a.closed = true);
+        let _ = self
+            .running
+            .subscribe()
+            .wait_for(|a| a.recording == 0 && a.rows.is_empty())
+            .await;
     }
     fn ended(&self, id: ProcessId) {
-        self.running.send_modify(|all| all.retain(|one| *one != id));
+        self.running
+            .send_modify(|all| all.rows.retain(|one| *one != id));
     }
     fn inner(&self) -> Result<Arc<Inner>, String> {
         self.inner
@@ -260,6 +285,16 @@ impl ProcessRecorder for Recorder {
         let owner = owner.clone();
         Box::pin(async move {
             let inner = self.inner()?;
+            if !self.running.send_if_modified(|a| {
+                if a.closed {
+                    return false;
+                }
+                a.recording += 1;
+                true
+            }) {
+                return Err("The probe has ended".into());
+            }
+            let recording = Recording(&self.running);
             // As `may_start` has it: who holds a root cleans up after a stop.
             let stop = match self.write {
                 Some(_) => inner.ws.cleanup_token(),
@@ -273,7 +308,8 @@ impl ProcessRecorder for Recorder {
                 .process_intent(&owner)
                 .await
                 .map_err(|e| e.to_string())?;
-            self.running.send_modify(|all| all.push(id));
+            self.running.send_modify(|all| all.rows.push(id));
+            drop(recording);
             // The phase can change even while the edit lock excludes
             // new blocks. No spawn is possible until we return the id, and
             // nothing waits between this last look and that. What happens
@@ -304,12 +340,14 @@ impl ProcessRecorder for Recorder {
     }
     fn clear(&self, id: ProcessId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if let Ok(inner) = self.inner()
-                && let Err(e) = inner.ws.store.process_clear(id).await
-            {
-                // The row is still durable. Restart handles it conservatively.
-                eprintln!("atriumd: could not clear verified process {id:?}: {e}");
-                inner.request_stop(true);
+            if let Ok(inner) = self.inner() {
+                let clear = inner.ws.store.process_clear(id);
+                let result = tokio::time::timeout(COMMAND_DEADLINE, clear).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    // Restart handles any row still present conservatively.
+                    eprintln!("atriumd: could not clear verified process {id:?}: {result:?}");
+                    inner.request_stop(true);
+                }
             }
             self.ended(id);
         })

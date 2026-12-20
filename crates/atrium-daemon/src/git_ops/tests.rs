@@ -60,24 +60,14 @@ async fn deadline_wins_during_initial_store() {
                 .await,
             },
         };
-        let held = bench.gates.after("put_git_op");
+        let held = bench.gates.after("workspaces");
         let answer = tokio::join!(command(inner, long), held.reached()).0;
         assert_eq!(answer, Err(deadline()), "{kind:?}");
-        bench.gates.clear("put_git_op");
-        // What a crash would find now, and what there is at the end: the
-        // command has Edit until then.
-        let outcome = async || {
-            let mut ops = inner.ws.store.git_ops().await.unwrap();
-            assert_eq!(ops.len(), 1);
-            ops.remove(0).state
-        };
-        let never = GitOpState::Finished {
-            outcome: refused(ErrorCode::Busy, "It was never started"),
-        };
-        assert_eq!(outcome().await, never, "{kind:?}");
+        bench.gates.clear("workspaces");
+        assert!(inner.ws.store.git_ops().await.unwrap().is_empty());
         drop(held);
         drop(inner.ws.edit(inner).await.unwrap());
-        assert_eq!(outcome().await, never, "{kind:?}");
+        assert!(inner.ws.store.git_ops().await.unwrap().is_empty());
         let unused = |p: &Preview| !p.used;
         assert!(locked(&inner.ws.git_ops.previews).values().all(unused));
         assert_eq!(running(inner), 0);

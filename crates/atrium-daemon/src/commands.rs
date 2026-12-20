@@ -228,7 +228,12 @@ enum Made {
     /// The command acts, and its answer is still to come.
     Acts,
     /// The command goes on by itself, and this is its answer.
-    Accepted(Value),
+    Accepted {
+        answer: Value,
+        // The first write failed before the answer (Some), or the deadline
+        // sent the answer while the write was pending (None).
+        failure: OnceLock<Option<Failure>>,
+    },
 }
 
 impl Decision {
@@ -244,18 +249,29 @@ impl Decision {
         self.make(inner, Made::Acts)
     }
 
-    /// For a long operation, once it is stored in a way that starts nothing,
-    /// not even after a crash. After `Ok` the client gets `answer` at the
-    /// deadline, whatever the command still waits for.
+    /// Decide under Edit, immediately before the first durable intent.
     pub(crate) fn accept(&self, inner: &Inner, answer: Value) -> Result<(), Failure> {
-        self.make(inner, Made::Accepted(answer))
+        self.make(
+            inner,
+            Made::Accepted {
+                answer,
+                failure: OnceLock::new(),
+            },
+        )
+    }
+
+    /// Race a store error against the deadline response. Only a client
+    /// already promised a running operation needs a separate outcome.
+    pub(crate) fn needs_outcome(&self, error: &Failure) -> bool {
+        matches!(self.made.get(), Some(Made::Accepted { failure, .. })
+            if failure.get_or_init(|| Some(error.clone())).is_none())
     }
 
     fn make(&self, inner: &Inner, acts: Made) -> Result<(), Failure> {
         crate::workspaces::available(inner, self.until)?;
         match self.made.get_or_init(|| acts) {
             Made::Late => Err(crate::workspaces::deadline()),
-            Made::Acts | Made::Accepted(_) => Ok(()),
+            Made::Acts | Made::Accepted { .. } => Ok(()),
         }
     }
 }
@@ -284,7 +300,10 @@ where
     match made.get_or_init(|| Made::Late) {
         Made::Late => answer,
         Made::Acts => result.await.unwrap_or(answer),
-        Made::Accepted(answer) => Ok(answer.clone()),
+        Made::Accepted { answer, failure } => match failure.get_or_init(|| None) {
+            Some(error) => Err(error.clone()),
+            None => Ok(answer.clone()),
+        },
     }
 }
 
@@ -629,8 +648,9 @@ pub(crate) async fn start_thread(
     start: Start,
     message: Option<String>,
     location: Location,
-    decision: Option<Decision>,
+    workspace: Option<(Decision, Option<crate::worktrees::Creation>)>,
 ) -> Result<Value, Failure> {
+    let (decision, creation) = workspace.map_or((None, None), |(d, c)| (Some(d), c));
     let Start {
         agent,
         provider,
@@ -679,7 +699,7 @@ pub(crate) async fn start_thread(
         resume: None,
         message,
     };
-    match inner.launch(&thread, launch).await {
+    match inner.launch_in(&thread, launch, creation).await {
         Ok(summary) => value(&summary),
         Err(error) => {
             // Nothing ever ran in it: it doesn't stay in the list.

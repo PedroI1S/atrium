@@ -1,7 +1,7 @@
 //! Commit, push, pull requests and merges as asynchronous operations
 //! (contract `m2-stage1.md` §3.4, S3–S6, S13, S14).
 //!
-//! A command checks its input, stores the operation, has it accepted once
+//! A command checks its input, decides once, stores the operation
 //! ([`begin`]) and answers. A task that no client can drop then waits for the root's
 //! write lock, revalidates, runs git to the end and stores what was proved,
 //! still under the lock. Everything that can go wrong after the answer is an
@@ -412,9 +412,8 @@ impl Op {
     }
 }
 
-/// Stores the operation and has it accepted. Until then the row says that it
-/// was never started, so neither a late answer of the store nor a crash makes
-/// more of it. `Running` is stored before anything is run.
+/// A refused command has no history. Only an accepted operation can be
+/// recovered as interrupted.
 async fn begin(
     edit: &Edit<'_>,
     inner: &Arc<Inner>,
@@ -433,30 +432,34 @@ async fn begin(
     let op_id = GitOpId(new_id("op_").map_err(internal)?);
     let tracked = track(inner, &op_id.0)?;
     let now = now_ms();
-    let reserved = GitOpSummary {
+    let mut summary = GitOpSummary {
         op_id,
         worktree_id: worktree.clone(),
         kind,
-        state: GitOpState::Finished {
-            outcome: refused(ErrorCode::Busy, "It was never started"),
-        },
-        started_at_ms: now,
-        finished_at_ms: Some(now),
-    };
-    let summary = GitOpSummary {
         state: GitOpState::Running,
+        started_at_ms: now,
         finished_at_ms: None,
-        ..reserved.clone()
     };
-    let store = edit.store();
-    store.put_git_op(&reserved).await.map_err(store_failure)?;
-    let mut accepted = decision.accept(inner, json!(summary));
-    if accepted.is_ok() {
-        accepted = store.put_git_op(&summary).await.map_err(store_failure);
-    }
-    if let Err(failure) = accepted {
-        edit.post(ServerMessage::GitOpUpdated { op: reserved });
-        return Err(failure);
+    decision.accept(inner, json!(summary))?;
+    if let Err(error) = edit.store().put_git_op(&summary).await {
+        let error = store_failure(error);
+        if decision.needs_outcome(&error) {
+            summary.state = GitOpState::Finished {
+                outcome: refused(error.0, &error.1),
+            };
+            summary.finished_at_ms = Some(now_ms().max(now));
+            match edit.store().put_git_op(&summary).await {
+                Ok(()) => edit.post(ServerMessage::GitOpUpdated { op: summary }),
+                Err(e) => {
+                    eprintln!("atriumd: couldn't store the refusal: {e}");
+                    inner
+                        .hub()
+                        .ws
+                        .broadcast(&ServerMessage::GitOpUpdated { op: summary });
+                }
+            }
+        }
+        return Err(error);
     }
     edit.post(ServerMessage::GitOpUpdated {
         op: summary.clone(),
@@ -743,6 +746,15 @@ async fn prepare_push(
         .map_err(|e| worktrees::read_failure(inner, &worktree, unprinted(e, READ_REMOTE)))?;
     shown_ref(&spec.branch)?;
     shown_ref(&spec.dest_ref)?;
+    if !fits(&spec.remote, MAX_REMOTE_NAME_BYTES) {
+        return Err(failure(
+            ErrorCode::Precondition,
+            "The configured remote name is too long",
+        ));
+    }
+    if !fits(&spec.url, MAX_PATH_BYTES) {
+        return Err(failure(ErrorCode::Precondition, "The push URL is too long"));
+    }
     available(inner, until)?;
     let held = Spec::Push(spec.clone());
     let (preview_id, expires_at_ms) = new_preview(inner, worktree, held, false)?;
@@ -1042,7 +1054,10 @@ async fn pull_request(
             .create_pr(&ctx, op.path(), &request)
             .await;
         match result {
-            Ok(url) => GitOpOutcome::PullRequest { url },
+            Ok(url) if fits(&url, MAX_PATH_BYTES) => GitOpOutcome::PullRequest { url },
+            Ok(_) => GitOpOutcome::Unknown {
+                message: "The pull request may exist, but its URL is too long for Atrium".into(),
+            },
             Err(error) => op.outcome(&inner, error, None),
         }
         .into()

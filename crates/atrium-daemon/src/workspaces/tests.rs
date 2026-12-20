@@ -74,7 +74,7 @@ pub(crate) async fn registered(inner: &Arc<Inner>, path: &Path) -> (RootId, Work
     (ws.roots[0].root_id.clone(), tree)
 }
 
-fn options(dir: &Path) -> Options {
+pub(crate) fn options(dir: &Path) -> Options {
     let paths = Paths {
         runtime_dir: dir.join("run"),
         data_dir: dir.join("data"),
@@ -573,7 +573,7 @@ async fn stalled_probe_releases_registration() {
                     hang.recv().ok();
                     Ok(())
                 };
-                discovery::probe_with(&inner, given, until, work).await
+                discovery::probe_with(&inner, given, Path::new("probe"), until, work).await
             }
         });
         process.await.unwrap();
@@ -778,4 +778,189 @@ async fn a_stop_cancels_a_short_read() {
     daemon.stop(true);
     assert_eq!(diff.await.unwrap(), Err(blocks::stopping()));
     timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+}
+
+/// A detached look continues to occupy its place until the OS thread exits.
+/// Fill the process-wide budget in an isolated child.
+#[tokio::test]
+async fn stalled_reads_and_probes_share_a_bound() {
+    use crate::checks::tests::{connect, receive, send, stop, until};
+    use atrium_protocol::wire::{ClientMessage, CommandResult};
+    if !isolated("workspaces::tests::stalled_reads_and_probes_share_a_bound").await {
+        return;
+    }
+    let bench = Bench::new("[checks]\nx='true'").await;
+    let inner = bench.inner();
+    let mut client = connect(inner).await;
+    let mut release = Vec::new();
+    let limit = Instant::now() + 10 * COMMAND_DEADLINE;
+    let first = Path::new(&bench.main.path);
+    let mut requests = 0;
+    for n in 0..MAX_LOOKS {
+        let path = if n < PER_FOLDER {
+            first.to_owned()
+        } else {
+            PathBuf::from(n.to_string())
+        };
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        release.push(go);
+        let hang = move || {
+            started.send(()).unwrap();
+            wait.recv().ok();
+        };
+        let work = async {
+            if n % 2 == 0 {
+                disk_at(&path, inner.ws.stop_token(), limit, move || {
+                    hang();
+                    Ok(())
+                })
+                .await
+            } else {
+                discovery::probe_with(
+                    inner,
+                    Recorder::new(inner, None),
+                    &path,
+                    limit,
+                    async move |_| {
+                        hang();
+                        Ok(())
+                    },
+                )
+                .await
+            }
+        };
+        tokio::select! {
+            result = work => panic!("look {n}: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+        if n + 1 == PER_FOLDER || n + 1 == MAX_LOOKS {
+            let other = Path::new("healthy");
+            let saturated = n + 1 == MAX_LOOKS;
+            let key = if saturated { other } else { first };
+            let probe = discovery::probe_with(
+                inner,
+                Recorder::new(inner, None),
+                key,
+                limit,
+                async move |_| Ok(()),
+            );
+            assert_eq!(at_once(probe).await.unwrap_err().0, ErrorCode::Busy);
+            if !saturated {
+                disk_at(other, inner.ws.stop_token(), limit, || Ok(()))
+                    .await
+                    .unwrap();
+            }
+            let command = DaemonCommand::GetConfig {
+                workspace_id: bench.main.workspace_id.clone(),
+                root_id: bench.main.root_id.clone(),
+            };
+            requests += 1;
+            send(
+                &mut client,
+                json!(ClientMessage::Command {
+                    request_id: requests,
+                    command
+                }),
+            )
+            .await;
+            let reply = receive(&mut client).await;
+            assert!(
+                matches!(&reply,ServerMessage::Response{ result:CommandResult::Err{code:ErrorCode::Busy,message},..} if message.contains("filesystem")),
+                "{reply:?}"
+            );
+        }
+    }
+    drop(release);
+    until(async || LOOKS.lock().unwrap().is_empty()).await;
+    disk_at(first, inner.ws.stop_token(), limit, || Ok(()))
+        .await
+        .unwrap();
+    stop(bench.daemon).await;
+}
+
+#[tokio::test]
+async fn a_probe_waits_for_the_intent_and_its_clear() {
+    use crate::checks::tests::stop;
+    if !isolated("workspaces::tests::a_probe_waits_for_the_intent_and_its_clear").await {
+        return;
+    }
+    let bench = Bench::new("[checks]\nx='true'").await;
+    let inner = bench.inner();
+    let path = Path::new(&bench.main.path);
+    let owner = ProcessOwner::Git {
+        root: None,
+        worktree: None,
+        op: None,
+        path: path.into(),
+    };
+    let recorder = Recorder::new(inner, None);
+    let by = Instant::now() + 10 * COMMAND_DEADLINE;
+    // An intent first polled after the probe returned cannot start.
+    let ended = Recorder::new(inner, None);
+    discovery::probe_with(inner, ended.clone(), path, by, async move |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(ended.intent(&owner).await.is_err());
+    let held = bench.gates.after("process_intent");
+    let clearing = bench.gates.before("process_clear");
+    let given = recorder.clone();
+    let work = async move |_: Git| {
+        let id = recorder.intent(&owner).await.unwrap();
+        recorder.clear(id).await;
+        Ok(())
+    };
+    {
+        let probe = discovery::probe_with(inner, given, path, by, work);
+        tokio::pin!(probe);
+        tokio::select! {
+            result = &mut probe => panic!("early: {result:?}"),
+            () = held.reached() => {}
+        }
+        inner.ws.stop_token().cancel();
+        assert_eq!(inner.ws.store.processes().await.unwrap().len(), 1);
+        tokio::select! {
+            biased;
+            result = &mut probe => panic!("still recording: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(held);
+        clearing.reached().await;
+        tokio::select! {
+            biased;
+            result = &mut probe => panic!("still clearing: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(clearing);
+        assert_eq!(probe.await, Err(blocks::stopping()));
+    }
+    assert!(inner.ws.store.processes().await.unwrap().is_empty());
+    stop(bench.daemon).await;
+}
+
+#[tokio::test]
+async fn a_stuck_clear_ends_the_daemon() {
+    use crate::checks::tests::stop;
+    if !isolated("workspaces::tests::a_stuck_clear_ends_the_daemon").await {
+        return;
+    }
+    let bench = Bench::new("[checks]\nx='true'").await;
+    let inner = bench.inner();
+    let recorder = Recorder::new(inner, None);
+    let owner = ProcessOwner::Git {
+        root: None,
+        worktree: None,
+        op: None,
+        path: PathBuf::from(&bench.main.path),
+    };
+    let id = recorder.intent(&owner).await.unwrap();
+    let held = bench.gates.before("process_clear");
+    let clear = timeout(2 * COMMAND_DEADLINE, recorder.clear(id));
+    tokio::join!(held.reached(), clear)
+        .1
+        .expect("bounded clear");
+    assert_eq!(inner.phase(), Phase::Stopping);
+    at_once(recorder.idle()).await;
+    drop(held);
+    stop(bench.daemon).await;
 }

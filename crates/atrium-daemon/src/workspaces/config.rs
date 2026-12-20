@@ -249,9 +249,9 @@ async fn current_with<'a>(
     let stop = inner.ws.stop_token();
     let (_, root) = before(stop, until, snapshot()).await?;
     let path = root.path.clone();
-    let checkout = disk(stop, until, move || Checkout::open(&path)).await?;
+    let checkout = disk_at(&root.path, stop, until, move || Checkout::open(&path)).await?;
     discovery::verify(inner, &root, until).await?;
-    let mut loaded = disk(stop, until, move || {
+    let mut loaded = disk_at(&root.path, stop, until, move || {
         let loaded = read_file(&checkout.dir)
             .map_err(|e| failure(ErrorCode::Precondition, e.to_string()))?;
         checkout.verify()?;

@@ -535,8 +535,14 @@ impl WorkspaceFeed {
             CheckRunUpdated { .. } => {}
             _ => unreachable!("not a workspace update"),
         }
+        self.broadcast(&message);
+    }
+
+    /// A failed write can end an already answered operation without
+    /// changing the durable snapshot.
+    pub(crate) fn broadcast(&self, message: &ServerMessage) {
         if !self.followers.is_empty()
-            && let Some(frame) = codec::encode(&message)
+            && let Some(frame) = codec::encode(message)
         {
             for conn in self.followers.values() {
                 conn.control_frame(frame.clone(), Coalesce::Keep);

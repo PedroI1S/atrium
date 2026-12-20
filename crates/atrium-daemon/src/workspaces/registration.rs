@@ -89,7 +89,8 @@ pub(super) async fn add(
     }
     let stop = inner.ws.stop_token();
     let slots = inner.ws.slots_root.clone();
-    let paths = disk(stop, until, move || {
+    let first = paths[0].clone();
+    let paths = disk_at(&first, stop, until, move || {
         for path in &paths {
             validate_disk_path(&slots, path)?;
         }
@@ -111,7 +112,7 @@ pub(super) async fn add(
         scans.push(discovery::scan(inner, path.clone(), None, until).await?);
     }
     let slots = inner.ws.slots_root.clone();
-    let (scans, workspace_id) = disk(stop, until, move || {
+    let (scans, workspace_id) = disk_at(&first, stop, until, move || {
         for s in &scans {
             validate_disk_path(&slots, &s.root.path)?;
             s.checkout.verify()?;

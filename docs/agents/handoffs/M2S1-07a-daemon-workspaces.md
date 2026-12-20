@@ -1,6 +1,6 @@
 # M2S1-07a-daemon-workspaces · issue #9
 
-2026-12-20. The entry point for the whole task: workspaces, worktrees, git operations and checks in the daemon. All of it is on `agent/astra/M2S1-07a-daemon-workspaces`: the three stages, their first reworks, integration round 2, and the part of the third review of A and B that the daemon can do alone. **A later round is needed before it can merge:** it changes `atrium-git` and the contract. [Stage B's handoff](M2S1-07a-b.md) has both, what was done and what is open.
+2026-12-20. This handoff covers the three stages of issue #9. The fourth review of A and B read `076c06e2`. This rework starts at `bb5aa96b`, which includes stage C's revised session recovery. [Stage B's handoff](M2S1-07a-b.md) explains the admission decision, the store limits, the tests and what still needs work in `atrium-git` before merge.
 
 No contract, schema, dependency or other crate was changed.
 
@@ -21,18 +21,31 @@ No contract, schema, dependency or other crate was changed.
 | `M2S1-07a-c-astra-r1.md` | C | Reworked |
 | `M2S1-07a-ab-astra-r3.md` | A and B, at `697f6b75` | **Changes requested.** Done: 4, 6, 8, 10, 11, 12, 14, 15, and of 7, 9 and 13 what is in the daemon. Open: 1, 2, 3, 5, 16, and the rest of those three. |
 | `M2S1-07a-ab-astra-design.md` | The design for the two rounds after it | Its daemon part is followed, with the differences that stage B's handoff lists |
-| Gemini 4 Neon's second look at C | C, at `ea88c197` | Running |
+| `M2S1-07a-c-neon-r2.md` | C | Stage C reworked the session and check paths. Its handoff describes those changes. |
+| `M2S1-07a-ab-neon-r4.md` | A and B | All nine findings addressed in this tree. The previously deferred findings remain open. |
+
+## Fourth review of A and B
+
+**Admission and publication (1–3).** A long operation decides under Edit before writing its intent. Only an admitted command can write a row. A client waiting for an answer gets a store error directly. If the deadline already returned success, subscribers get the failure as the outcome. When even that write fails, the hub broadcasts the outcome without replacing the snapshot. A new worktree session uses stage C's empty title to keep the thread private until admission. It has one decision for both the creation and the session.
+
+**Disk reads (4).** Discovery and filesystem reads use the same limit of 32 unfinished reads per process. Eight may belong to the same path. A command beyond either limit gets an immediate `Busy` explaining the pending reads. The thread owns its place until the read ends, even after the client, deadline or runtime goes away. This leaves room for other folders when one path hangs. Paths on the same volume can have different keys. Calls without a path share one key. The test `stalled_reads_and_probes_share_a_bound` holds real threads at barriers and checks the refusal over the socket.
+
+**Blocks and refresh (5 and 7).** A worktree operation records its scan once. If the store accepts a block while full, the daemon remembers the corresponding end and saves it before allowing acknowledgement. Recovery reconstructs that end from any intent still on disk. Refresh checks the lock paths first, without Git, even if another part of refresh will refuse the command. Only `NotFound` lifts a block. This includes a missing parent and can include an unmounted volume. Git still enforces a lock if it reappears.
+
+**Registration (6).** A probe closes its recorder to new intents and waits for both outstanding recordings and process rows. A verified process whose row cannot be cleared within the command deadline triggers a stop. Recovery accounts for any remaining row. See `a_probe_waits_for_the_intent_and_its_clear`, `a_stuck_clear_ends_the_daemon` and `stalled_probe_releases_registration`. A store that does not return from the intent itself can still hold registration. Dropping that future would lose the process ID. The command deadline and the daemon's stop limit still apply.
+
+**Serialized sizes and cleanup (8 and 9).** Stage B's handoff lists the input and output checks and the three subprocess barriers. No check or session runner changed in this round.
 
 ## How to use the shared parts
 
 **A command**
 - Run it through `run_command(inner, |inner, until| …)`. It answers by `until` and keeps the work alive if the client leaves. Pass the same `until` to everything the command waits for, and call `available` before a late change.
 - Edit: `inner.ws.edit_until(inner, until)`. The deadline and a stop end the wait.
-- A command that starts something after its answer: `commands::run_decided`. Store what starts nothing, not even after a crash, then ask `decision.accept(inner, answer)`, and start only after `Ok`. After `Err` take back what was stored.
-- The disk: `disk(stop, until, work)`, on a thread that isn't the runtime's. `work` only reads and owns no lock, permit or `Inner`, because it can outlive the wait, and even the runtime. What changes something goes on `spawn_blocking`, and is waited for (`worktrees::change`). In stage B, `check_checkout(&ctx, …)` and `look(&ctx, …)` take both from the git context. In stage C, `Registered::look(stop, until)`.
+- Use `commands::run_decided` for a long operation. Call `decision.accept(inner, answer)` under Edit immediately before the first write. On error, `decision.needs_outcome` decides whether subscribers also need an end. Start work only after storing and posting the intent.
+- Use `disk_at(path, stop, until, work)` when the folder is known and `disk(stop, until, work)` otherwise. The work only reads and owns no daemon lock or `Inner`. The thread can outlive the wait and the runtime. Use `worktrees::change` for changes that must finish before releasing a root.
 - Git: `git_read(inner)`, with `stop_token()` as the cancel and `op: None`. Name the checkout where the process runs, whatever it is for: `worktrees::in_main` for one in the main checkout. After a cancel: `git_ops::late_context`.
 - A text with a meaning (a path, a name, a message to commit) has its limit in `fits`, which counts JSON. `cut` is only for what is shown.
-- A command whose work goes on after its answer stores the first state, answers, and continues in a task of its own with `git_ops::track`.
+- Keep `git_ops::track` alive through the outcome of a background operation.
 
 **What must be stored whatever happens** (the end of an operation, a process row, recovery)
 - Edit: `inner.ws.edit(inner)`. It has its own 8 s, and a stop doesn't end it.
@@ -132,7 +145,7 @@ Each was checked by reading the code. All are met, and the lists are gone from t
 - `stop_all` ends the runs, within its 60 s. `recover` keeps its order.
 - A saved or discovered worktree keeps `checks` and `threads`. `trees_changed` fires for every update and removal.
 - Lifting a block wakes the runner, also when a lock file has gone.
-- A creation for a session answers `Creating`. A removal looks for sessions, runs, terminals, operations and processes under `Edit`.
+- A creation for a session posts `Creating` after the title is stored. The caller gets the starting thread. A removal looks for sessions, runs, terminals, operations and processes under `Edit`.
 - The recorder lets a run go on while the daemon drains.
 
 ## Shared changes of the integration work
@@ -140,6 +153,7 @@ Each was checked by reading the code. All are met, and the lists are gone from t
 - First round: `lib.rs` (`request_stop` calls `workspaces::stop_now`). Its `run_to_end` is gone again, and `main.rs` is as on `dev`.
 - Round 2: `commands.rs` (`create_rule`).
 - The third review's rework: in stage B's handoff.
+- Round 4 changed `commands.rs` for the admission response and for passing the planned creation, `sessions.rs` for `start_in` and its launch, and `hub.rs` for broadcasting an outcome when the store fails. `blocks.rs` handles the recorder and acknowledgement. `workspaces.rs` and its config, registration and discovery modules share the disk limit and the worktree summary builder. Stage B supplies the creation plan, pending ends and the live session check. The shared test change exposes the workspace test options to the worktree tests. No changes to `lib.rs`, `main.rs`, the server, checks or the stage C tests.
 
 ## Tests
 
@@ -164,6 +178,43 @@ See "Verification" for what was run.
 Without a test: that a look at the disk is off the runtime and outside Edit in each of stage B's and C's places, and how long a session waits for its worktree. No test can make a local disk hang there. `SetWorktreeBase`, `CreateWorktree`, `RemoveWorktree` and `RefreshWorktree` wait for Edit with `edit_until` after their reads, which was checked by reading.
 
 ## Verification
+
+### Fourth review
+
+I ran the daemon suite on Linux with eight build jobs, locked and offline. Formatting, the whitespace check and all-target daemon Clippy with warnings denied passed. The sandbox reports another owner for the filesystem root and the parent of the user homes. S7 rejects these ancestors before it creates a worktree. Some tests then fail on missing files or time out waiting for a hook.
+
+| Daemon suite | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| Unchanged `bb5aa96b` | 352 | 24 | 34 |
+| Reworked A and B | 361 | 24 | 34 |
+| Reworked A and B with the owner fixture | 385 | 0 | 34 |
+
+The two sandbox runs failed the same tests. In a disposable copy I linked a fixture that reports root ownership only for the two ancestor directory identities. It preserves permissions and the owners of the test directories. All 24 passed there. The ignored tests belong to adversarial, streams and terminal work. After sharing the fixture setup for two library tests and making their temporary paths canonical, I repeated the library runs. [Stage B's handoff](M2S1-07a-b.md) lists the mutation results. The host run, macOS and Git 2.39 remain with the orchestrator.
+
+The two library failures were `worktrees::tests::a_cancelled_creation_makes_nothing_and_a_late_registration_isnt_ours` and `worktrees::tests::an_overdue_cleanup_is_ended`. Recovery failed in `s7_crash_at_each_create_and_remove_step`. Sessions failed in `start_thread_in_new_worktree`. The other 20 were in `m2s1_worktrees`.
+
+- `a_branch_that_cant_be_read_is_not_absent`
+- `a_branch_that_couldnt_be_taken_back_is_shown_and_its_lock_blocks`
+- `a_deleted_folder_is_missing_until_git_forgets_it`
+- `a_merged_branch_that_couldnt_be_deleted_is_not_called_unmerged`
+- `a_removal_is_refused_while_a_read_runs_in_the_worktree`
+- `a_stop_takes_back_a_half_made_worktree`
+- `changes_base_cannot_authorize_deletion`
+- `creation_follows_only_a_trusted_config`
+- `lookup_error_keeps_record`
+- `req2_discovery_up_to_cap_with_default_base`
+- `s14_oversized_inputs_are_refused_not_truncated`
+- `s18_set_worktree_base`
+- `s7_a_folder_made_again_at_the_same_path_is_never_removed`
+- `s7_create_and_remove_owned_worktree`
+- `s7_only_the_worktree_that_atrium_registered_is_removed`
+- `s7_removal_refused_while_live`
+- `s7_replaced_folder_is_refused_before_removal`
+- `s7_unsafe_ancestors_are_refused`
+- `s9_no_content_read_without_user_action`
+- `the_lock_of_a_crashed_creation_blocks_and_others_are_still_cleaned`
+
+### Earlier rounds
 
 After the rework of the third review (Linux, Rust 1.99.1):
 - `cargo fmt --all -- --check`, `git diff --check` and clippy `-p atrium-daemon --all-targets -- -D warnings`: clean.

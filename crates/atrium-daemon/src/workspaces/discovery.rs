@@ -77,6 +77,7 @@ fn unregistered(inner: &Inner, path: &Path, deadline: Instant) -> GitCtx {
 /// `atrium-git` asks both again before it starts another one.
 async fn probe<T, F>(
     inner: &Arc<Inner>,
+    path: &Path,
     until: Instant,
     work: impl FnOnce(Git) -> F + Send + 'static,
 ) -> Result<T, Failure>
@@ -84,12 +85,13 @@ where
     T: Send + 'static,
     F: Future<Output = Result<T, GitError>>,
 {
-    probe_with(inner, Recorder::new(inner, None), until, work).await
+    probe_with(inner, Recorder::new(inner, None), path, until, work).await
 }
 
 pub(super) async fn probe_with<T, F>(
     inner: &Arc<Inner>,
     recorder: Arc<Recorder>,
+    path: &Path,
     until: Instant,
     work: impl FnOnce(Git) -> F + Send + 'static,
 ) -> Result<T, Failure>
@@ -99,29 +101,18 @@ where
 {
     let git = git(inner, recorder.clone());
     let runtime = tokio::runtime::Handle::current();
-    let (done, mut found) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("probe".into())
-        .spawn(move || {
-            let _ = done.send(runtime.block_on(work(git)));
-        })
-        .map_err(internal)?;
-    let stop = inner.ws.stop_token();
-    let found = match before(stop, until, async { Ok((&mut found).await) }).await {
-        Ok(found) => found,
-        Err(late) => tokio::select! {
-            biased;
-            found = &mut found => found,
-            () = recorder.idle() => return Err(late),
-        },
-    };
-    let found = found.map_err(internal)?;
-    found.map_err(|e| git_error(inner, e))
+    let found = disk_at(path, inner.ws.stop_token(), until, move || {
+        Ok(runtime.block_on(work(git)))
+    })
+    .await;
+    // Even a returned git future can have a detached intent or clear.
+    recorder.idle().await;
+    found?.map_err(|e| git_error(inner, e))
 }
 
 async fn discover(inner: &Arc<Inner>, ctx: &GitCtx, path: &Path) -> Result<RepoInfo, Failure> {
     let (probed, target) = (ctx.clone(), path.to_owned());
-    let info = probe(inner, ctx.deadline, async move |git: Git| {
+    let info = probe(inner, path, ctx.deadline, async move |git: Git| {
         git.discover(&probed, &target).await
     })
     .await?;
@@ -154,7 +145,7 @@ pub(super) async fn scan(
     blocks::can_spawn(inner)?;
     let stop = inner.ws.stop_token();
     let target = path.clone();
-    let checkout = disk(stop, until, move || config::Checkout::open(&target)).await?;
+    let checkout = disk_at(&path, stop, until, move || config::Checkout::open(&target)).await?;
     let ctx = match known {
         Some(root) => in_main(inner, root, until),
         None => unregistered(inner, &path, until),
@@ -167,14 +158,14 @@ pub(super) async fn scan(
         root.clone()
     } else {
         RootRecord {
-            root_id: disk(stop, until, || new_id("rt_").map(RootId).map_err(internal)).await?,
+            root_id: RootId(new_id("rt_").map_err(internal)?),
             position: 0,
             path,
             common_dir: info.repo.common_dir.clone(),
             trusted_sha256: None,
         }
     };
-    let entries = probe(inner, until, async move |git: Git| {
+    let entries = probe(inner, &root.path, until, async move |git: Git| {
         git.worktrees(&ctx, &info.repo).await
     })
     .await?;
@@ -184,7 +175,7 @@ pub(super) async fn scan(
     {
         return Err(invalid("Main checkout changed"));
     }
-    disk(stop, until, move || {
+    disk_at(&root.path.clone(), stop, until, move || {
         let config = config::load(&checkout, &root);
         // IDs read /dev/urandom. Reserve at most one per possible insert
         // before taking Edit, even if other roots claim capacity later.
@@ -204,7 +195,11 @@ pub(super) async fn scan(
     .await
 }
 
-fn summary(ws: &WorkspaceId, t: &WorktreeRecord, head: Option<String>) -> WorktreeSummary {
+pub(crate) fn summary(
+    ws: &WorkspaceId,
+    t: &WorktreeRecord,
+    head: Option<String>,
+) -> WorktreeSummary {
     WorktreeSummary {
         worktree_id: t.worktree_id.clone(),
         workspace_id: ws.clone(),
