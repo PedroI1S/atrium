@@ -1267,6 +1267,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let isolated = crate::checks::tests::isolated("commands::tests::shutdown_drains_export");
+        if !runtime.block_on(isolated) {
+            return;
+        }
         let held = runtime.block_on(async move {
             let bench = crate::checks::tests::Bench::new("").await;
             let inner = bench.inner().clone();
