@@ -55,6 +55,9 @@ const COMMAND_PATIENCE: Duration = Duration::from_secs(5);
 
 /// A thread's running session, as the rest of the daemon sees it.
 pub(crate) struct Live {
+    /// Removal must see even a session whose thread isn't listed yet, or
+    /// whose thread was archived while the session was ending.
+    pub(crate) worktree: Option<WorktreeId>,
     incarnation: AtomicU32,
     /// `None` until the adapter has started.
     commands: Mutex<Option<mpsc::Sender<SessionCommand>>>,
@@ -76,8 +79,12 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    fn new() -> Self {
+    fn new(location: &Location) -> Self {
         Self {
+            worktree: match location {
+                Location::Home => None,
+                Location::Worktree { worktree_id, .. } => Some(worktree_id.clone()),
+            },
             incarnation: AtomicU32::new(0),
             commands: Mutex::new(None),
             turn: AtomicBool::new(false),
@@ -194,7 +201,7 @@ pub(crate) struct Launch {
     /// The thread isn't in the list yet. It is shown once its session has its
     /// place and its first state is stored, so whoever sees the thread can
     /// also stop it, and one that can't start is never seen.
-    pub(crate) unlisted: bool,
+    pub(crate) pending_title: Option<String>,
     /// The native session id to resume.
     pub(crate) resume: Option<String>,
     /// Sent as the first user message once the session has started.
@@ -276,10 +283,65 @@ impl Inner {
         thread: &ThreadId,
         launch: Launch,
     ) -> Result<ThreadSummary, Failure> {
+        let live = Arc::new(Live::new(&launch.location));
+        let mut begun = None;
+        let starting = async {
+            self.reserve(thread, &launch, &live).await?;
+            let incarnation = self
+                .store
+                .begin_incarnation(thread)
+                .await
+                .map_err(store_failure)?;
+            begun = Some(incarnation);
+            let summary = self
+                .store
+                .signal(thread, Signal::Starting)
+                .await
+                .map_err(store_failure)?;
+            if let Some(decision) = &launch.decision {
+                decision.act(self)?;
+            }
+            let summary = match &launch.pending_title {
+                Some(title) => self
+                    .store
+                    .rename(thread, title)
+                    .await
+                    .map_err(store_failure)?,
+                None => summary,
+            };
+            Ok((incarnation, summary))
+        }
+        .await;
+        let (incarnation, summary) = match starting {
+            Ok(started) => started,
+            Err(refused) => {
+                if launch.location != Location::Home {
+                    self.undo(thread, begun, launch.pending_title.is_some())
+                        .await;
+                }
+                self.release(thread, &live);
+                return Err(refused);
+            }
+        };
+        live.incarnation.store(incarnation, Ordering::Relaxed);
+        if launch.pending_title.is_some() {
+            self.thread_added(summary.clone()).await;
+        } else {
+            self.refresh_thread(thread).await;
+        }
+        tokio::spawn(run(self.clone(), thread.clone(), incarnation, live, launch));
+        Ok(summary)
+    }
+
+    async fn reserve(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        launch: &Launch,
+        live: &Arc<Live>,
+    ) -> Result<(), Failure> {
         if matches!(launch.agent, Agent::Native(_)) {
             crate::blocks::can_spawn(self)?;
         }
-        let live = Arc::new(Live::new());
         let decision = launch.decision.as_ref();
         loop {
             let waiting = {
@@ -288,7 +350,10 @@ impl Inner {
                 // here (S13). Never held while a session ends.
                 let _edit = match &launch.location {
                     Location::Home => None,
-                    Location::Worktree { worktree_id, .. } => {
+                    Location::Worktree {
+                        workspace_id,
+                        worktree_id,
+                    } => {
                         let until = decision.map_or_else(
                             || std::time::Instant::now() + COMMAND_DEADLINE,
                             |decision| decision.until,
@@ -297,7 +362,9 @@ impl Inner {
                         if let Some(decision) = decision {
                             crate::workspaces::available(self, decision.until)?;
                         }
-                        self.usable(worktree_id)?;
+                        if self.usable(worktree_id)?.workspace_id != *workspace_id {
+                            return Err(crate::workspaces::unknown());
+                        }
                         Some(edit)
                     }
                 };
@@ -323,44 +390,10 @@ impl Inner {
         }
         // The other half is in `ArchiveThread`: it takes the thread off the
         // list and then looks for a session. One of the two sees the other.
-        if !launch.unlisted && self.hub().thread(thread).is_none() {
-            self.release(thread, &live);
+        if launch.pending_title.is_none() && self.hub().thread(thread).is_none() {
             return Err(commands::unknown_thread());
         }
-        let incarnation = match self.store.begin_incarnation(thread).await {
-            Ok(incarnation) => incarnation,
-            Err(error) => {
-                self.release(thread, &live);
-                return Err(store_failure(error));
-            }
-        };
-        let begun = self.store.signal(thread, Signal::Starting).await;
-        let begun = begun.map_err(store_failure).and_then(|summary| {
-            // The store can have taken long. From here on the session starts.
-            match decision {
-                Some(decision) => decision.act(self).map(|()| summary),
-                None => Ok(summary),
-            }
-        });
-        let summary = match begun {
-            Ok(summary) => summary,
-            Err(refused) => {
-                if launch.location != Location::Home {
-                    // An incarnation that stays open would keep its worktree.
-                    self.undo(thread, Some(incarnation), false).await;
-                }
-                self.release(thread, &live);
-                return Err(refused);
-            }
-        };
-        live.incarnation.store(incarnation, Ordering::Relaxed);
-        if launch.unlisted {
-            self.thread_added(summary.clone()).await;
-        } else {
-            self.refresh_thread(thread).await;
-        }
-        tokio::spawn(run(self.clone(), thread.clone(), incarnation, live, launch));
-        Ok(summary)
+        Ok(())
     }
 
     /// Gives up the thread's place, if `live` still has it.
@@ -381,12 +414,7 @@ impl Inner {
     /// Takes back what a workspace thread that didn't start has stored: its
     /// incarnation, and with `archive` the thread itself, which was never
     /// listed. What the store refuses now is tried again until it doesn't.
-    pub(crate) async fn undo(
-        self: &Arc<Self>,
-        thread: &ThreadId,
-        incarnation: Option<u32>,
-        archive: bool,
-    ) {
+    async fn undo(self: &Arc<Self>, thread: &ThreadId, incarnation: Option<u32>, archive: bool) {
         if self.try_undo(thread, incarnation, archive).await {
             return;
         }
@@ -411,13 +439,10 @@ impl Inner {
         let undone = async {
             if let Some(incarnation) = incarnation {
                 let reason = Some("it didn't start in time".into());
-                let closed = self.close_incarnation(thread, incarnation, None, reason, None);
-                // Closed by a resume meanwhile: its state is that one's.
-                if closed.await? {
-                    self.store
-                        .signal(thread, Signal::Exited { code: None })
-                        .await?;
-                }
+                // SessionEnded also sets ended_ms in the same transaction.
+                // A later signal could instead hit the next incarnation.
+                self.close_incarnation(thread, incarnation, None, reason, None)
+                    .await?;
             }
             if archive {
                 self.store.archive(thread).await?;
@@ -425,9 +450,6 @@ impl Inner {
             StoreResult::Ok(())
         }
         .await;
-        if incarnation.is_some() {
-            self.refresh_thread(thread).await;
-        }
         match undone {
             Ok(()) | Err(StoreError::UnknownThread(_) | StoreError::StaleIncarnation { .. }) => {
                 true
@@ -1069,6 +1091,22 @@ async fn run(
             inner.refresh_thread(&thread).await;
         }
     }
+}
+
+pub(crate) fn pending_start(thread: &ThreadSummary) -> bool {
+    thread.location != Location::Home && thread.title.is_empty()
+}
+
+/// M1 recovery has closed every listed incarnation, including those without
+/// events. Finish the rollback before the hub loads its list. An accepted
+/// start has a title even if the adapter hadn't sent its first event yet.
+pub(crate) async fn recover_starts(inner: &Inner) -> StoreResult<()> {
+    for thread in inner.store.threads().await? {
+        if pending_start(&thread) {
+            inner.store.archive(&thread.thread_id).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Stops every session and waits for them to end (the daemon is stopping).

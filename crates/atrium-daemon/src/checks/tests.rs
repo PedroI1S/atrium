@@ -85,6 +85,7 @@ pub(crate) struct Bench {
 impl Bench {
     /// `@` in `toml` is a folder for what the checks leave.
     pub(crate) async fn new(toml: &str) -> Self {
+        assert!(std::env::var_os("ATRIUM_TEST_ISOLATED").is_some());
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (mut gates, mut agents) = (None, None);
         let (daemon, main, linked) = project_with(temp.path(), |options| {
@@ -297,7 +298,7 @@ pub(crate) async fn stop(daemon: Daemon) {
     tokio::time::timeout(SOON, daemon.stopped()).await.unwrap();
 }
 
-async fn send(stream: &mut UnixStream, message: Value) {
+pub(crate) async fn send(stream: &mut UnixStream, message: Value) {
     let payload = serde_json::to_vec(&message).unwrap();
     let length = payload.len() as u32 + 1;
     stream.write_all(&length.to_be_bytes()).await.unwrap();
@@ -305,7 +306,7 @@ async fn send(stream: &mut UnixStream, message: Value) {
     stream.write_all(&payload).await.unwrap();
 }
 
-async fn receive(stream: &mut UnixStream) -> ServerMessage {
+pub(crate) async fn receive(stream: &mut UnixStream) -> ServerMessage {
     tokio::time::timeout(SOON, async {
         let length = stream.read_u32().await.unwrap() as usize;
         let mut frame = vec![0; length];
@@ -316,14 +317,8 @@ async fn receive(stream: &mut UnixStream) -> ServerMessage {
     .unwrap()
 }
 
-/// `DeadlineExceeded` means that nothing was started, and nothing starts
-/// afterwards either.
-#[tokio::test]
-async fn past_its_deadline_a_command_starts_nothing() {
-    use atrium_protocol::wire::{AgentLaunch, ClientMessage, ClientRole, CommandResult};
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let (daemon, main, _) = project(temp.path()).await;
-    let inner = &daemon.inner;
+pub(crate) async fn connect(inner: &Inner) -> UnixStream {
+    use atrium_protocol::wire::{ClientMessage, ClientRole};
     let mut client = UnixStream::connect(&inner.options.paths.socket)
         .await
         .unwrap();
@@ -338,6 +333,18 @@ async fn past_its_deadline_a_command_starts_nothing() {
         receive(&mut client).await,
         ServerMessage::Welcome { .. }
     ));
+    client
+}
+
+/// `DeadlineExceeded` means that nothing was started, and nothing starts
+/// afterwards either.
+#[tokio::test]
+async fn past_its_deadline_a_command_starts_nothing() {
+    use atrium_protocol::wire::{AgentLaunch, ClientMessage, CommandResult};
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let (daemon, main, _) = project(temp.path()).await;
+    let inner = &daemon.inner;
+    let mut client = connect(inner).await;
     let held = inner.ws.edit(inner).await.unwrap();
     let commands = [
         DaemonCommand::RunChecks {
@@ -501,6 +508,7 @@ fn opened(inner: &Inner, run: &CheckRunSummary, folder: Folder) {
     let open = Open {
         run: run.clone(),
         folder,
+        task: None,
         cancelled: false,
         cancel: CancelToken::default(),
         cut: false,
@@ -952,6 +960,93 @@ async fn ends_that_cant_be_stored_hold_every_start() {
     stop(bench.daemon).await;
 }
 
+/// S14 counts the old automatic run until its end is durable. Keep all
+/// four slots occupied and hold the end so the socket sees any extra row.
+#[tokio::test]
+async fn a_pending_supersession_does_not_buy_an_extra_place() {
+    use atrium_protocol::wire::{ClientMessage, CommandResult};
+    if !isolated("checks::tests::a_pending_supersession_does_not_buy_an_extra_place").await {
+        return;
+    }
+    let mut bench = Bench::new(&format!(
+        "[checks]\na = 'echo >> @/ran; {}'\n[checks.policy]\nrun_after = \"turn\"",
+        waits("go")
+    ))
+    .await;
+    bench
+        .settings(|s| {
+            s.auto_checks = true;
+            s.runner_slots = MAX_RUNNER_SLOTS;
+        })
+        .await;
+    let main = bench.main.clone();
+    let thread = bench.start(&main).await.unwrap().unwrap().thread_id;
+    let agent = bench.agent().await;
+    let store = &bench.inner().ws.store;
+    for n in 0..CHECK_RUNS_KEPT_PER_WORKTREE {
+        let mut old = run(&[CheckStatus::Passed]);
+        old.worktree_id = main.worktree_id.clone();
+        old.workspace_id = main.workspace_id.clone();
+        old.run_id = CheckRunId(id(n as u32));
+        old.seq = store.insert_run(&stored(&old)).await.unwrap();
+        store
+            .finish_run(&ended(old, RunOutcome::Passed))
+            .await
+            .unwrap();
+    }
+    for _ in 0..MAX_RUNNER_SLOTS {
+        bench.run().await;
+    }
+    until(async || bench.lines("ran") == MAX_RUNNER_SLOTS as usize).await;
+    for _ in 1..MAX_QUEUED_RUNS_PER_WORKSPACE {
+        bench.run().await;
+    }
+    let auto = async |turn| {
+        let trigger = CheckTrigger::AfterTurn {
+            thread_id: thread.clone(),
+            incarnation: 1,
+            turn,
+        };
+        enqueue(
+            bench.inner(),
+            &main.worktree_id,
+            None,
+            Some(thread.clone()),
+            trigger,
+            &by(Instant::now() + SOON),
+        )
+        .await
+    };
+    auto(1).await.unwrap();
+    let held = bench.gates.before("finish_run");
+    let next = auto(2).await;
+    let mut client = connect(bench.inner()).await;
+    let command = DaemonCommand::ListCheckRuns {
+        worktree_id: main.worktree_id.clone(),
+    };
+    send(
+        &mut client,
+        json!(ClientMessage::Command {
+            request_id: 1,
+            command
+        }),
+    )
+    .await;
+    let ServerMessage::Response {
+        result: CommandResult::Ok { value },
+        ..
+    } = receive(&mut client).await
+    else {
+        panic!("expected a run list")
+    };
+    let list: CheckRunList = serde_json::from_value(value).unwrap();
+    assert_eq!(list.runs.len(), 56);
+    assert_eq!(next.unwrap_err().0, ErrorCode::LimitReached);
+    drop(held);
+    drop(agent);
+    stop(bench.daemon).await;
+}
+
 /// S12: the list can show a flag later than the store has cleared it. The
 /// verdict that cleared it is the one that corrects the list.
 #[tokio::test]
@@ -994,6 +1089,51 @@ async fn a_flag_that_was_cleared_before_it_was_shown_goes_again() {
     let stored = inner.store.thread(&thread).await.unwrap().unwrap();
     assert_eq!(stored.checks_failed, None);
     drop(agent);
+    stop(bench.daemon).await;
+}
+
+#[tokio::test]
+async fn a_log_lookup_waits_without_edit_and_only_until_its_deadline() {
+    if !isolated("checks::tests::a_log_lookup_waits_without_edit_and_only_until_its_deadline").await
+    {
+        return;
+    }
+    let bench = Bench::new("[checks]\na = 'true'").await;
+    let inner = bench.inner();
+    // One tree, so the second read is necessarily the recheck after Edit.
+    inner.hub().ws.trees.remove(&bench.linked.worktree_id);
+    let mut run = run(&[CheckStatus::Running]);
+    run.workspace_id = bench.main.workspace_id.clone();
+    run.worktree_id = bench.main.worktree_id.clone();
+    inner.ws.store.insert_run(&stored(&run)).await.unwrap();
+    let first = bench.gates.after("runs");
+    let lookup = tokio::spawn({
+        let inner = inner.clone();
+        let id = run.run_id.clone();
+        async move { output(&inner, &id, 0).await }
+    });
+    first.reached().await;
+    let second = bench.gates.before("runs");
+    drop(first);
+    second.reached().await;
+    let available = {
+        let mut edit = std::pin::pin!(inner.ws.edit(inner));
+        std::future::poll_fn(|cx| std::task::Poll::Ready(edit.as_mut().poll(cx).is_ready())).await
+    };
+    assert!(available, "lookup kept Edit while waiting for the store");
+    drop(second);
+    assert_eq!(
+        lookup.await.unwrap().err().unwrap().0,
+        ErrorCode::Precondition
+    );
+    let held = bench.gates.before("runs");
+    let expired = logs::output(inner, &run.run_id, 0, Instant::now());
+    let refused = tokio::select! {
+        result = expired => result.err().unwrap(),
+        () = held.reached() => panic!("started a read past the deadline"),
+    };
+    assert_eq!(refused.0, ErrorCode::DeadlineExceeded);
+    drop(held);
     stop(bench.daemon).await;
 }
 

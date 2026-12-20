@@ -17,7 +17,14 @@ pub(super) fn verify(
 ) -> io::Result<()> {
     let data = data_dir.as_os_str().as_encoded_bytes();
     let hash = atrium_checks::sha256_hex(&[data, workspace.0.as_bytes()].concat());
-    let base = files::folder_in(&files::folder(&slots.canonicalize()?)?, &hash[..12])?;
+    // The cache parent is already resolved. Follow no new link on the
+    // way to the root, including one at the root itself.
+    let mut root = files::folder(Path::new("/"))?;
+    for name in slots.strip_prefix("/").map_err(io::Error::other)? {
+        root = files::folder_in(&root, name)?;
+    }
+    files::private(&root)?;
+    let base = files::folder_in(&root, &hash[..12])?;
     files::private(&base)?;
     let folder = files::folder_in(&base, slot.to_string())?;
     files::private(&folder)?;

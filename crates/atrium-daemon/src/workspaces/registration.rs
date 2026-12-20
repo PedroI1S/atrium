@@ -267,7 +267,12 @@ pub(super) async fn remove(
         (trees, threads)
     };
     blocks::check_removal(inner, &ws, &roots, &trees)?;
-    if threads.iter().any(|t| inner.sessions().contains_key(t))
+    let live_session = inner.sessions().values().any(|live| {
+        live.worktree
+            .as_ref()
+            .is_some_and(|tree| trees.contains(tree))
+    });
+    if live_session
         || edit
             .store()
             .worktrees()

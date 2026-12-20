@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use atrium_checks::{RunSink, StartDecision};
-use atrium_core::StorageStatus;
+use atrium_core::{StorageStatus, WorkspaceStore};
 use atrium_host::BoxFuture;
-use atrium_host::supervise::{self, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder};
+use atrium_host::supervise::{
+    self, CancelToken, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder,
+};
 use atrium_protocol::checks::*;
 use atrium_protocol::limits::{COMMAND_DEADLINE, MAX_CHECK_ERROR_BYTES};
 use atrium_protocol::wire::ErrorCode;
 use atrium_protocol::workspace::{WorktreeId, WorktreeState};
+use tokio::sync::watch;
 
 use super::{ended, interrupted, record, settled, slot, unsettled};
 use crate::blocks::{self, Action};
@@ -130,6 +133,9 @@ async fn may_start(
     if matches!(inner.store.storage_status(), StorageStatus::ReadOnly { .. }) {
         inner.ws.checks.retry_later();
         return Ok(StartDecision::Hold);
+    }
+    if let Some(open) = inner.ws.checks.book().open.get_mut(id) {
+        open.task = tokio::task::try_id();
     }
     Ok(StartDecision::Start)
 }
@@ -287,15 +293,32 @@ impl RunSink for Sink {
         let (worktree, path) = (worktree.clone(), path.to_owned());
         Box::pin(async move {
             let inner = self.0.upgrade().ok_or_else(gone)?;
+            // Even after a refused start, the runner asks for a closing
+            // fingerprint. Only the task of a still open run may read.
+            let task = tokio::task::try_id().ok_or_else(gone)?;
+            let folder = inner
+                .ws
+                .checks
+                .book()
+                .open
+                .values()
+                .find(|open| {
+                    open.task == Some(task) && open.run.worktree_id == worktree && !open.cancelled
+                })
+                .map(|open| open.folder.clone())
+                .ok_or(CUT)?;
             // Git reads the whole tree, so never another one than the run's.
             let (until, stop) = (within(FINGERPRINT_DEADLINE), inner.ws.stop_token());
             let registered = Registered::load(&inner, &worktree)
                 .await
                 .map_err(|error| error.1)?;
-            registered
+            let found = registered
                 .look(stop, until)
                 .await
                 .map_err(|error| error.1)?;
+            if !found.is(&folder) {
+                return Err(REPLACED.into());
+            }
             let root = &registered.root.root_id;
             let ctx = crate::git_ops::context(root, Some(&worktree), &path, None, until, stop);
             crate::workspaces::git_read(&inner)
@@ -306,12 +329,58 @@ impl RunSink for Sink {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn following_a_process_ends_with_its_row_or_the_daemon() {
+    use super::tests::{Bench, isolated, stop};
+    if !isolated("checks::sink::following_a_process_ends_with_its_row_or_the_daemon").await {
+        return;
+    }
+    let bench = Bench::new("[checks]\na = 'true'").await;
+    let mut known = supervise::identify(std::process::id()).unwrap().unwrap();
+    known.executable.clear();
+    for stopping in [false, true] {
+        let held = bench.gates.before("confirm_git");
+        let (row, done) = watch::channel(());
+        let token = CancelToken::default();
+        let mut following = std::pin::pin!(follow(
+            bench.inner().ws.store.clone(),
+            done,
+            token.clone(),
+            ProcessId(-1),
+            known.clone()
+        ));
+        // The program changed and the store hasn't answered.
+        tokio::select! {
+            () = held.reached() => {}
+            () = &mut following => panic!("lost the process"),
+        }
+        if stopping {
+            token.cancel();
+        } else {
+            drop(row);
+        }
+        std::future::poll_fn(|cx| {
+            assert!(following.as_mut().poll(cx).is_ready(), "still following");
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    stop(bench.daemon).await;
+}
+
 /// The processes that have a row, and their runs.
 #[derive(Default)]
-struct Rows(Mutex<HashMap<ProcessId, CheckRunId>>);
+struct Rows(Mutex<HashMap<ProcessId, Row>>);
+
+struct Row {
+    run: CheckRunId,
+    /// Removing the row closes this channel, including during a store wait.
+    alive: watch::Sender<()>,
+}
 
 impl Rows {
-    fn lock(&self) -> MutexGuard<'_, HashMap<ProcessId, CheckRunId>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ProcessId, Row>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -329,30 +398,46 @@ impl Rows {
 ///
 /// A row that the runner clears meanwhile stays gone: its number is never
 /// given to another one, and an update of it changes nothing.
-async fn follow(inner: Weak<Inner>, rows: Weak<Rows>, id: ProcessId, mut known: ProcessIdentity) {
-    let mut pause = Duration::from_millis(5);
-    loop {
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(Duration::from_secs(1));
-        let Some((inner, rows)) = inner.upgrade().zip(rows.upgrade()) else {
-            return;
-        };
-        if !rows.lock().contains_key(&id) {
-            return;
+async fn follow(
+    store: Arc<dyn WorkspaceStore>,
+    mut done: watch::Receiver<()>,
+    stop: CancelToken,
+    id: ProcessId,
+    mut known: ProcessIdentity,
+) {
+    let tracking = async {
+        let mut pause = Duration::from_millis(5);
+        loop {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(1));
+            let pid = known.pid;
+            #[cfg(test)]
+            let caller = std::thread::current().id();
+            let identify = move || {
+                #[cfg(test)]
+                assert_ne!(caller, std::thread::current().id());
+                supervise::identify(pid)
+            };
+            let now = match tokio::task::spawn_blocking(identify).await {
+                Ok(Ok(Some(now))) => now,
+                Ok(Ok(None)) | Err(_) => return,
+                // It can't be read in the middle of an `exec`.
+                Ok(Err(_)) => continue,
+            };
+            // The pid is another process's once the runner has reaped this one.
+            if (now.pgid, now.start_time) != (known.pgid, known.start_time) {
+                return;
+            }
+            if now != known && store.process_confirm(id, &now).await.is_ok() {
+                known = now;
+            }
         }
-        let now = match supervise::identify(known.pid) {
-            Ok(Some(now)) => now,
-            Ok(None) => return,
-            // It can't be read in the middle of an `exec`.
-            Err(_) => continue,
-        };
-        // The pid is another process's once the runner has reaped this one.
-        if (now.pgid, now.start_time) != (known.pgid, known.start_time) {
-            return;
-        }
-        if now != known && inner.ws.store.process_confirm(id, &now).await.is_ok() {
-            known = now;
-        }
+    };
+    tokio::select! {
+        biased;
+        _ = done.changed() => {}
+        () = stop.cancelled() => {}
+        () = tracking => {}
     }
 }
 
@@ -362,7 +447,7 @@ async fn follow(inner: Weak<Inner>, rows: Weak<Rows>, id: ProcessId, mut known: 
 pub(super) struct Recorder {
     inner: Weak<Inner>,
     blocks: Arc<blocks::Recorder>,
-    rows: Arc<Rows>,
+    rows: Rows,
 }
 
 impl Recorder {
@@ -370,7 +455,7 @@ impl Recorder {
         Arc::new(Self {
             inner: Arc::downgrade(inner),
             blocks: blocks::Recorder::new(inner, None),
-            rows: Arc::default(),
+            rows: Rows::default(),
         })
     }
 
@@ -449,7 +534,13 @@ impl ProcessRecorder for Recorder {
                     _ => message,
                 });
             }
-            self.rows.lock().insert(id, run.clone());
+            self.rows.lock().insert(
+                id,
+                Row {
+                    run: run.clone(),
+                    alive: watch::channel(()).0,
+                },
+            );
             Ok(id)
         })
     }
@@ -466,14 +557,23 @@ impl ProcessRecorder for Recorder {
         let confirmed = self.blocks.confirm(id, identity);
         let identity = identity.clone();
         Box::pin(async move {
-            let run = self.rows.lock().get(&id).cloned();
-            let Some((inner, run)) = self.inner.upgrade().zip(run) else {
+            let row = self
+                .rows
+                .lock()
+                .get(&id)
+                .map(|row| (row.run.clone(), row.alive.subscribe()));
+            let Some((inner, (run, done))) = self.inner.upgrade().zip(row) else {
                 return confirmed.await;
             };
             let confirmed = async {
                 confirmed.await?;
-                let (inner, rows) = (self.inner.clone(), Arc::downgrade(&self.rows));
-                tokio::spawn(follow(inner, rows, id, identity));
+                tokio::spawn(follow(
+                    inner.ws.store.clone(),
+                    done,
+                    inner.ws.stop_token().clone(),
+                    id,
+                    identity,
+                ));
                 Ok(())
             };
             let state = &inner.ws.checks;

@@ -107,7 +107,7 @@ async fn a_launch_that_meets_a_removal_starts_nothing() {
         preset,
         location: location(&linked),
         decision: None,
-        unlisted: true,
+        pending_title: Some("thread".into()),
         resume: Some("native".into()),
         message: None,
     };
@@ -178,6 +178,13 @@ async fn a_session_waits_for_its_worktree_and_for_nothing_else() {
 /// any worktree's `.git` file in it, and is looked at again after git has.
 #[tokio::test]
 async fn a_folder_that_another_one_replaces_is_no_place() {
+    if !crate::checks::tests::isolated(
+        "sessions::place::tests::a_folder_that_another_one_replaces_is_no_place",
+    )
+    .await
+    {
+        return;
+    }
     let bench = Bench::new("[checks]\na = 'true'").await;
     let inner = bench.inner();
     let folder = Path::new(&bench.linked.path);

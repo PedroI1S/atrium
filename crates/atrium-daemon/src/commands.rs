@@ -64,6 +64,7 @@ pub(crate) fn is_slow(command: &DaemonCommand) -> bool {
     matches!(
         command,
         DaemonCommand::ExportThread { .. }
+            | DaemonCommand::ResumeThread { .. }
             | DaemonCommand::ProbeProviders { .. }
             | DaemonCommand::AddWorkspace { .. }
             | DaemonCommand::UpdateWorkspace { .. }
@@ -331,6 +332,7 @@ pub(crate) async fn run(
                 .thread(&thread_id)
                 .await
                 .map_err(store_failure)?
+                .filter(|thread| !crate::sessions::pending_start(thread))
                 .ok_or_else(unknown_thread)?;
             value(&summary)
         }
@@ -637,6 +639,18 @@ pub(crate) async fn start_thread(
         preset,
     } = start;
     let message = message.filter(|text| !text.trim().is_empty());
+    let home = location == Location::Home;
+    let title = message
+        .as_deref()
+        .and_then(title_from)
+        .unwrap_or_else(|| UNTITLED.to_owned());
+    let (title, pending_title) = if home {
+        (title, None)
+    } else {
+        // An empty title is impossible through either Start or Rename.
+        // It identifies an unpublished start across restarts.
+        (String::new(), Some(title))
+    };
     let created = inner
         .store
         .create_thread(NewThread {
@@ -645,15 +659,11 @@ pub(crate) async fn start_thread(
             effort: effort.clone(),
             preset,
             location: location.clone(),
-            title: message
-                .as_deref()
-                .and_then(title_from)
-                .unwrap_or_else(|| UNTITLED.to_owned()),
+            title,
         })
         .await
         .map_err(store_failure)?;
     let thread = created.thread_id.clone();
-    let home = location == Location::Home;
     if home {
         inner.thread_added(created).await;
     }
@@ -665,7 +675,7 @@ pub(crate) async fn start_thread(
         preset,
         location,
         decision,
-        unlisted: !home,
+        pending_title,
         resume: None,
         message,
     };
@@ -673,9 +683,7 @@ pub(crate) async fn start_thread(
         Ok(summary) => value(&summary),
         Err(error) => {
             // Nothing ever ran in it: it doesn't stay in the list.
-            if !home {
-                inner.undo(&thread, None, true).await;
-            } else if inner.store.archive(&thread).await.is_ok() {
+            if home && inner.store.archive(&thread).await.is_ok() {
                 inner.thread_removed(&thread).await;
             }
             Err(error)
@@ -684,12 +692,13 @@ pub(crate) async fn start_thread(
 }
 
 /// A workspace thread is stored before it can start, and isn't there for
-/// anybody until it does (`Launch::unlisted`).
+/// anybody until it does (`Launch::pending_title`).
 pub(crate) async fn list_threads(inner: &Inner) -> Result<Vec<ThreadSummary>, Failure> {
     let mut threads = inner.store.threads().await.map_err(store_failure)?;
     let hub = inner.hub();
     threads.retain(|thread| {
-        thread.location == Location::Home || hub.thread(&thread.thread_id).is_some()
+        thread.location == Location::Home
+            || (!crate::sessions::pending_start(thread) && hub.thread(&thread.thread_id).is_some())
     });
     Ok(threads)
 }
@@ -720,7 +729,12 @@ pub(crate) async fn archive_thread(
 
 pub(crate) async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, Failure> {
     if inner.listed(thread)?.location == Location::Home {
-        return resume(inner, thread, None).await;
+        // The slow-command waiter can be dropped on disconnect. Home
+        // already ran to completion in the reader, including its writes.
+        let (inner, thread) = (inner.clone(), thread.clone());
+        return tokio::spawn(async move { resume(&inner, &thread, None).await })
+            .await
+            .map_err(crate::workspaces::internal)?;
     }
     // S14: a workspace thread's command answers within its deadline, however
     // long the session before takes to end.
@@ -798,7 +812,7 @@ async fn resume(
         preset: stored.preset,
         location: stored.location,
         decision,
-        unlisted: false,
+        pending_title: None,
         resume: Some(resume),
         message: None,
     };

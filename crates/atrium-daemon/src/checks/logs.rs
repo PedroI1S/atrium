@@ -152,11 +152,24 @@ pub(crate) enum Output {
 }
 
 /// The stored result of one check.
-async fn result(inner: &Inner, run: &CheckRunId, position: u32) -> Result<CheckResult, Failure> {
+async fn result(
+    inner: &Inner,
+    run: &CheckRunId,
+    position: u32,
+    until: Instant,
+) -> Result<CheckResult, Failure> {
     // The store finds runs by worktree only.
     let trees: Vec<_> = inner.hub().ws.trees.keys().cloned().collect();
     for tree in trees {
-        let runs = inner.ws.store.runs(&tree).await.map_err(store_failure)?;
+        if Instant::now() >= until {
+            return Err(crate::workspaces::deadline());
+        }
+        let runs = tokio::select! {
+            biased;
+            () = inner.ws.stop_token().cancelled() => return Err(crate::blocks::stopping()),
+            () = tokio::time::sleep_until(until.into()) => return Err(crate::workspaces::deadline()),
+            runs = inner.ws.store.runs(&tree) => runs.map_err(store_failure)?,
+        };
         if let Some(stored) = runs.into_iter().find(|stored| stored.run_id == *run) {
             return stored
                 .results
@@ -184,13 +197,15 @@ pub(crate) async fn output(
     if let Some(live) = live() {
         return Ok(Output::Live(live));
     }
-    let mut found = result(inner, run, position).await?;
+    let mut found = result(inner, run, position, until).await?;
     if found.status == CheckStatus::Running {
-        let _edit = inner.ws.edit_until(inner, until).await?;
+        let edit = inner.ws.edit_until(inner, until).await?;
         if let Some(live) = live() {
             return Ok(Output::Live(live));
         }
-        found = result(inner, run, position).await?;
+        // A position never runs twice. Its result is now final or pruned.
+        drop(edit);
+        found = result(inner, run, position, until).await?;
     }
     if matches!(
         found.status,
