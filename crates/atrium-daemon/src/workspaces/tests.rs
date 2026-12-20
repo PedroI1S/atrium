@@ -2,6 +2,7 @@
 //! daemon, store and recorder even before B has a command that writes git.
 use super::*;
 use crate::Daemon;
+use crate::checks::tests::{Bench, isolated};
 use atrium_git::GitError;
 use atrium_host::lifecycle::Paths;
 use atrium_host::supervise::{ProcessOwner, ProcessRecorder};
@@ -19,33 +20,25 @@ pub(crate) async fn at_once<T>(work: impl Future<Output = T>) -> T {
     }
 }
 
+/// For a test that takes a future's steps itself.
+#[derive(Default)]
+struct Woken(tokio::sync::Notify);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 /// Git reads its user's settings, so a test that lets the daemon run it goes
 /// on in a process of its own, with an empty home. `None` in the parent, once
 /// the child passed.
 pub(crate) async fn with_git(test: &str) -> Option<PathBuf> {
-    const CHILD: &str = "ATRIUM_TEST_GIT_HOME";
-    if let Some(dir) = std::env::var_os(CHILD) {
-        return Some(dir.into());
+    if !isolated(test).await {
+        return None;
     }
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let dir = temp.path().canonicalize().unwrap();
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-    child.args(["--exact", test, "--nocapture"]);
-    let child = child
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", &dir)
-        .env(CHILD, &dir)
-        .kill_on_drop(true)
-        .status();
-    assert!(
-        timeout(10 * COMMAND_DEADLINE, child)
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
-    None
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    Some(home.canonicalize().unwrap())
 }
 
 /// In the child of [`with_git`].
@@ -403,7 +396,17 @@ async fn a_stop_ends_every_wait_of_a_command() {
     std::fs::create_dir(&path).unwrap();
     let paths = vec![path.display().to_string()];
     let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (looks, looking) = tokio::sync::oneshot::channel();
     let stop = inner.ws.stop_token();
+    let recorder = Recorder::new(inner, None);
+    let probe = ProcessOwner::Git {
+        op: None,
+        root: None,
+        worktree: None,
+        path: path.clone(),
+    };
+    // It is woken once: when it has looked at its path.
+    let woken = Arc::new(Woken::default());
     let mut waits: Vec<std::pin::Pin<Box<dyn Future<Output = Failure> + '_>>> = vec![
         Box::pin(async { inner.ws.edit_until(inner, until).await.err().unwrap() }),
         Box::pin(async {
@@ -415,29 +418,41 @@ async fn a_stop_ends_every_wait_of_a_command() {
             root.err().unwrap()
         }),
         Box::pin(async {
-            let added = registration::add(inner, None, None, paths, until).await;
-            added.unwrap_err()
+            let refused = recorder.intent(&probe).await.unwrap_err();
+            failure(ErrorCode::Busy, refused)
         }),
         Box::pin(async {
-            let looked = disk(stop, until, move || Ok(wait.recv().is_ok())).await;
-            looked.unwrap_err()
+            let look = move || {
+                looks.send(()).unwrap();
+                Ok(wait.recv().is_ok())
+            };
+            disk(stop, until, look).await.unwrap_err()
+        }),
+        Box::pin(async {
+            let added = registration::add(inner, None, None, paths, until).await;
+            added.unwrap_err()
         }),
     ];
     let outcome = tokio::spawn({
         let inner = inner.clone();
         async move { inner.ws.edit(&inner).await.map(drop) }
     });
-    // Rounds of the blocking pool, for the registration to have looked at
-    // its path and be at its lock.
-    for _ in 0..20 {
-        for work in &mut waits {
-            tokio::select! {
-                biased;
-                ended = work => panic!("it doesn't wait: {ended:?}"),
-                done = tokio::task::spawn_blocking(|| ()) => done.unwrap(),
-            }
-        }
-    }
+    // Each goes as far as its wait. The registration, which is the last, first
+    // looks at its path, and the next step brings it to its lock.
+    let waker = woken.clone().into();
+    let mut step = |work: &mut std::pin::Pin<Box<dyn Future<Output = Failure> + '_>>| {
+        let waits = work
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker));
+        assert!(waits.is_pending(), "it doesn't wait: {waits:?}");
+    };
+    waits.iter_mut().for_each(&mut step);
+    let looked = timeout(COMMAND_DEADLINE, async {
+        looking.await.unwrap();
+        woken.0.notified().await;
+    });
+    looked.await.unwrap();
+    step(waits.last_mut().unwrap());
     stop.cancel();
     for work in waits {
         let ended = timeout(COMMAND_DEADLINE, work).await;
@@ -449,6 +464,32 @@ async fn a_stop_ends_every_wait_of_a_command() {
     drop((registration, root_lock, release));
     daemon.stop(true);
     timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+}
+
+/// S14: one deadline for the whole registration. Its last step doesn't get a
+/// new one.
+#[tokio::test]
+async fn a_registrations_last_step_has_the_commands_deadline() {
+    let name = "workspaces::tests::a_registrations_last_step_has_the_commands_deadline";
+    if !isolated(name).await {
+        return;
+    }
+    let bench = Bench::new("[checks]\nx = 'true'").await;
+    let inner = bench.inner();
+    let other = Path::new(&bench.main.path).with_file_name("other");
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "dev"]).await;
+    let paths = vec![other.display().to_string()];
+    // The store's list of worktrees is read after the probe, under Edit.
+    let held = bench.gates.before("worktrees");
+    let until = Instant::now() + COMMAND_DEADLINE / 2;
+    let adding = registration::add(inner, None, None, paths, until);
+    let (added, ()) = tokio::join!(adding, held.reached());
+    assert_eq!(added, Err(deadline()));
+    assert!(until.elapsed() < COMMAND_DEADLINE / 2);
+    drop(held);
+    bench.gates.clear("worktrees");
+    crate::checks::tests::stop(bench.daemon).await;
 }
 
 /// A disk that doesn't answer keeps neither the command, nor the daemon, nor
@@ -463,7 +504,7 @@ fn a_stop_leaves_a_look_at_the_disk_that_hangs() {
             .enable_all()
             .build()
             .unwrap();
-        let answer = crate::run_to_end(runtime, async move {
+        let answer = runtime.block_on(async move {
             let temp = tempfile::tempdir_in("/tmp").unwrap();
             let daemon = start(temp.path()).await;
             let (started, ready) = tokio::sync::oneshot::channel();
@@ -484,12 +525,79 @@ fn a_stop_leaves_a_look_at_the_disk_that_hangs() {
             daemon.stopped().await;
             command.await.unwrap()
         });
+        // As at the end of `main`.
+        drop(runtime);
         ended.send(answer).unwrap();
     });
     let answer = end.recv_timeout(4 * COMMAND_DEADLINE);
     let look_is_over = release.send(()).is_err();
     assert_eq!(answer.unwrap(), Err(blocks::stopping()));
     assert!(!look_is_over);
+}
+
+/// A repository whose disk hangs between two of the probe's processes keeps
+/// nobody else from registering one. A process that still runs at the deadline
+/// is waited for.
+#[tokio::test]
+async fn stalled_probe_releases_registration() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let daemon = start(temp.path()).await;
+    let inner = daemon.inner.clone();
+    for stopped in [false, true] {
+        let until = match stopped {
+            false => Instant::now() + Duration::from_millis(50),
+            true => Instant::now() + 10 * COMMAND_DEADLINE,
+        };
+        let (recorded, process) = tokio::sync::oneshot::channel();
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        let recorder = Recorder::new(&inner, None);
+        let probing = tokio::spawn({
+            let (inner, recorder) = (inner.clone(), recorder.clone());
+            let path = temp.path().to_owned();
+            async move {
+                let _registration = inner.ws.registration.lock().await;
+                let given = recorder.clone();
+                let work = async move |_: Git| {
+                    let owner = ProcessOwner::Git {
+                        op: None,
+                        root: None,
+                        worktree: None,
+                        path,
+                    };
+                    let id = recorder.intent(&owner).await.unwrap();
+                    recorded.send(()).unwrap();
+                    ended.await.unwrap();
+                    recorder.clear(id).await;
+                    // The disk, on the thread that polls git.
+                    hang.recv().ok();
+                    Ok(())
+                };
+                discovery::probe_with(&inner, given, until, work).await
+            }
+        });
+        process.await.unwrap();
+        match stopped {
+            false => tokio::time::sleep_until(until.into()).await,
+            true => daemon.stop(true),
+        }
+        // Its process hasn't ended.
+        let still = timeout(Duration::from_millis(50), inner.ws.registration.lock());
+        assert!(still.await.is_err());
+        end.send(()).unwrap();
+        let free = timeout(COMMAND_DEADLINE, inner.ws.registration.lock());
+        drop(free.await.expect("another one can be registered"));
+        let late = if stopped {
+            blocks::stopping()
+        } else {
+            deadline()
+        };
+        assert_eq!(probing.await.unwrap(), Err(late));
+        assert!(inner.ws.store.processes().await.unwrap().is_empty());
+        assert!(release.send(()).is_ok(), "the look still hangs");
+    }
+    drop(inner);
+    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
 }
 
 /// A process refused because the daemon is stopping says so, even if there
@@ -545,28 +653,88 @@ async fn a_stop_is_bounded_and_closes_at_its_end() {
     timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
 }
 
-/// Whoever is getting a process recorded has Edit: it is closed after that,
-/// and a cleanup that is overdue is told before.
+/// S13: the time of the stop is over while a process is being recorded. The
+/// record is refused and deleted, however late the store is with it.
 #[tokio::test]
-async fn a_stop_ends_overdue_cleanups_and_closes_under_edit() {
+async fn closed_between_intent_and_spawn() {
+    if !isolated("workspaces::tests::closed_between_intent_and_spawn").await {
+        return;
+    }
+    let bench = Bench::new("[checks]\nx = 'true'").await;
+    let inner = bench.inner();
+    let root_id = &bench.main.root_id;
+    let until = Instant::now() + 10 * COMMAND_DEADLINE;
+    let guard = RootWrite::acquire(inner, root_id, None, until)
+        .await
+        .unwrap();
+    // Nothing but the closing tells this one to stop.
+    let never = CancelToken::default();
+    let path = Path::new(&bench.main.path);
+    let ctx = crate::git_ops::context(root_id, None, path, None, until, &never);
+    let held = bench.gates.after("process_intent");
+    // One process, so whether it was started is whether this works.
+    let repo = atrium_git::Repo {
+        main: path.into(),
+        common_dir: path.join(".git"),
+    };
+    let cleanup = guard.git().resolve(&ctx, &repo, "dev");
+    let closing = async {
+        held.reached().await;
+        inner.phase.send_replace(Phase::Stopping);
+        let late = async {
+            inner.ws.cleanup_token().cancelled().await;
+            drop(held);
+        };
+        tokio::join!(stop_within(inner, Duration::ZERO), late);
+    };
+    let (ended, ()) = tokio::join!(cleanup, closing);
+    assert!(matches!(ended, Err(GitError::Record(_))), "{ended:?}");
+    assert!(inner.ws.store.processes().await.unwrap().is_empty());
+    drop(guard);
+    crate::checks::tests::stop(bench.daemon).await;
+}
+
+/// A cleanup that is overdue is told, and so is whoever waits to record a
+/// process for one. What is being recorded has Edit, and is waited for.
+#[tokio::test]
+async fn a_stop_ends_overdue_cleanups_and_waits_for_edit() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let daemon = start(temp.path()).await;
     let inner = &daemon.inner;
     let running = crate::git_ops::track(inner, "op_1111111111111111").unwrap();
     let edit = inner.ws.edit(inner).await.unwrap();
     let cleanup = inner.ws.cleanup_token();
+    let root = RootId(ROOT.into());
+    let recorder = Recorder::new(inner, Some(WriteScope { root, tree: None }));
+    let owner = ProcessOwner::Git {
+        op: None,
+        root: Some(RootId(ROOT.into())),
+        worktree: None,
+        path: temp.path().into(),
+    };
+    let mut record = recorder.intent(&owner);
+    let (seen, mut closed) = tokio::sync::oneshot::channel();
     let overdue = async {
         running.cancel.cancelled().await;
         assert!(!cleanup.is_cancelled(), "it has its time");
-        cleanup.cancelled().await;
-        assert!(!inner.ws.is_closed(), "Edit is held");
+        tokio::select! {
+            biased;
+            () = cleanup.cancelled() => {}
+            ended = &mut record => panic!("it waits for Edit: {ended:?}"),
+        }
+        assert!(inner.ws.is_closed());
+        assert_eq!(at_once(record).await, Err(blocks::stopping().1));
+        assert!(closed.try_recv().is_err(), "Edit is held");
         drop(edit);
     };
-    let work = stop_within(inner, Duration::from_millis(50));
+    let work = async {
+        stop_within(inner, Duration::from_millis(50)).await;
+        seen.send(()).unwrap();
+    };
     timeout(COMMAND_DEADLINE, async { tokio::join!(work, overdue) })
         .await
         .unwrap();
-    assert!(inner.ws.is_closed());
+    assert!(closed.try_recv().is_ok());
     drop(running);
     daemon.stop(true);
     timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();

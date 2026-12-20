@@ -14,6 +14,26 @@ use atrium_protocol::workspace::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Runs one test of this program again, in an environment of its own. One that
+/// no test has the name of would succeed too.
+pub async fn passes(test: &str, env: &[(&str, &std::ffi::OsStr)], limit: std::time::Duration) {
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env_clear()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(env.iter().copied())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(limit, child).await.unwrap().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 pub async fn git(dir: &Path, args: &[&str]) -> String {
     let output = soon(
         tokio::process::Command::new("git")

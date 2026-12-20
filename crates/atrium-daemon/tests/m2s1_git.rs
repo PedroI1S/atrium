@@ -15,6 +15,7 @@ use common::{Rig, soon};
 use m2s1_git_support::*;
 use m2s1_support::*;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 
 fn refusal(outcome: &GitOpOutcome) -> GitRefusal {
@@ -295,35 +296,43 @@ async fn a_preview_that_expires_in_the_line_is_refused() {
     let root = repo(&rig, "main").await;
     let bare = remote(&rig, &root).await;
     rig.stop(true).await;
-    // On a busy machine it may expire before the line, which is right too.
-    rig.boot(|options| options.preview_ttl = std::time::Duration::from_secs(4))
-        .await;
+    let ttl = std::time::Duration::from_secs(2);
+    rig.boot(|options| options.preview_ttl = ttl).await;
     let mut c = rig.dev().await;
     add(&mut c, &root).await;
     let mut w = Watch::new(&rig).await;
     let main = main_of(&w);
-    let gate = Gate::hook(&rig, &root, "post-commit");
-    let pushed = head(&root).await;
-    let preview = push_preview(&mut c, &main).await;
-    // The commit is there already when its hook waits, so the push would
-    // find another commit. It is refused for the time, which is asked first.
-    fs::write(root.join("a"), "").unwrap();
-    let commit = start(&mut c, commit_cmd(&main, &["a"], Some(&pushed))).await;
-    gate.started().await;
-    let push = Cmd::Push {
-        preview_id: preview.preview_id,
-    };
-    let push = start(&mut c, push).await;
-    until_async(async || {
-        let now = std::time::SystemTime::now();
-        let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
-        now.as_millis() as u64 > preview.expires_at_ms
-    })
-    .await;
-    gate.go();
-    let outcome = w.outcome(&push.op_id).await;
-    assert_eq!(refusal(&outcome), GitRefusal::PreviewExpired);
-    w.outcome(&commit.op_id).await;
+    // On a busy machine one can expire before the line. Then it is done
+    // again: the push was in it if it still ran when the commit had ended.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        assert!(tries < 20, "none gets to the line in time");
+        let gate = Gate::hook(&rig, &root, "post-commit");
+        let pushed = head(&root).await;
+        let preview = push_preview(&mut c, &main).await;
+        let expired = tokio::time::Instant::now() + ttl;
+        // The commit is there already when its hook waits, so the push would
+        // find another commit. It is refused for the time, which is asked
+        // first.
+        fs::write(root.join("a"), tries.to_string()).unwrap();
+        let commit = start(&mut c, commit_cmd(&main, &["a"], Some(&pushed))).await;
+        gate.started().await;
+        let push = Cmd::Push {
+            preview_id: preview.preview_id,
+        };
+        let push = start(&mut c, push).await;
+        tokio::time::sleep_until(expired).await;
+        gate.go();
+        w.outcome(&commit.op_id).await;
+        let in_line = w.ops[&push.op_id].state == GitOpState::Running;
+        let outcome = w.outcome(&push.op_id).await;
+        assert_eq!(refusal(&outcome), GitRefusal::PreviewExpired);
+        if in_line {
+            break;
+        }
+        gate.again();
+    }
     assert_eq!(git(&bare, &["branch", "--list"]).await, "");
     rig.stop(true).await;
 }
@@ -1454,7 +1463,7 @@ async fn a_pushs_credentials_are_never_shown() {
     git(&root, &["remote", "set-url", "origin", &url]).await;
     script(
         &root.join(".git/hooks/pre-push"),
-        "for i in 1 2 3 4 5 6; do for j in 1 2 3 4 5; do echo \"to $2\" >&2; done; done; exit 1",
+        "touch hook-ran; for i in 1 2 3 4 5 6; do for j in 1 2 3 4 5; do echo \"to $2\" >&2; done; done; exit 1",
     );
     let preview = push_preview(&mut c, &main).await;
     assert_eq!(preview.url_display, shown);
@@ -1465,7 +1474,8 @@ async fn a_pushs_credentials_are_never_shown() {
     let GitOpOutcome::Failed { message, .. } = outcome else {
         panic!("{outcome:?}")
     };
-    assert!(message.contains(&format!("to {shown}")), "it was printed");
+    assert!(!message.contains(&shown), "no hook output");
+    assert!(root.join("hook-ran").exists());
     assert!(!message.contains("secret"), "{message}");
     assert!(!message.contains('@'), "{message}");
     rig.stop(true).await;
@@ -1540,5 +1550,236 @@ async fn commit_and_pull_request_limits() {
         assert_eq!(c.refused(cmd).await, Code::Invalid);
     }
     assert!(view(&rig).await.ops.is_empty(), "nothing was started");
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn decoded_push_secret_never_persists() {
+    let script_body = r#"case " $* " in *' get-url '*) if test -f "$HOME/fail"; then echo sensitive >&2; exit 128; fi;; esac"#;
+    let Some(_tools) = isolated("decoded_push_secret_never_persists", script_body, "exit 9").await
+    else {
+        return;
+    };
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    git(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "ssh://me%3Asecret@host.invalid/a",
+        ],
+    )
+    .await;
+    let ssh = rig.home.join("ssh");
+    script(
+        &ssh,
+        r#"echo "$1" > "$HOME/argument"; echo "$1" >&2; exit 1"#,
+    );
+    git(&root, &["config", "core.sshCommand", ssh.to_str().unwrap()]).await;
+    git(&root, &["config", "ssh.variant", "simple"]).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let main = main_of(&w);
+    let push = async |c: &mut common::Wire| Cmd::Push {
+        preview_id: push_preview(c, &main).await.preview_id,
+    };
+    let cmd = push(&mut c).await;
+    let result = run(&mut c, &mut w, cmd).await;
+    assert!(
+        fs::read_to_string(rig.home.join("argument"))
+            .unwrap()
+            .contains("me:secret")
+    );
+    assert!(
+        matches!(&result, GitOpOutcome::Failed{message,..} if !message.contains("secret") && message.contains("128")),
+        "{result:?}"
+    );
+    let cmd = push(&mut c).await;
+    fs::write(rig.home.join("fail"), "").unwrap();
+    let error = c
+        .command(Cmd::PreparePush {
+            worktree_id: main,
+            remote: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(!error.1.contains("sensitive"));
+    let result = run(&mut c, &mut w, cmd).await;
+    assert_eq!(refusal(&result), GitRefusal::PreviewChanged);
+    assert!(!format!("{result:?}").contains("sensitive"));
+    rig.stop(true).await;
+    let history = format!("{:?}", db(&rig).await.git_ops().await.unwrap());
+    assert!(!history.contains("secret") && !history.contains("sensitive"));
+}
+
+#[tokio::test]
+async fn preview_expires_during_git_revalidation() {
+    let barrier = r#"case " $* " in *' get-url '*|*' status '*)
+    if test -f "$HOME/hold"; then
+        touch "$HOME/held"; while test -f "$HOME/hold"; do sleep 0.02; done
+    fi;; esac"#;
+    let Some(tools) = isolated("preview_expires_during_git_revalidation", barrier, "exit 9").await
+    else {
+        return;
+    };
+    let mut rig = Rig::in_folder(private_folder());
+    let ttl = std::time::Duration::from_secs(2);
+    rig.boot(|opts| opts.preview_ttl = ttl).await;
+    let (root, linked) = with_feature(&rig).await;
+    remote(&rig, &root).await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let before = head(&root).await;
+    for verb in ["push", "merge"] {
+        let cmd = if verb == "push" {
+            Cmd::Push {
+                preview_id: push_preview(&mut c, &main_of(&w)).await.preview_id,
+            }
+        } else {
+            Cmd::Merge {
+                preview_id: merge_preview(&mut c, &tree_at(&w, &linked), "dev")
+                    .await
+                    .preview_id,
+            }
+        };
+        let by = tokio::time::Instant::now() + ttl;
+        tools.calls();
+        fs::write(rig.home.join("hold"), "").unwrap();
+        let op = start(&mut c, cmd).await;
+        soon(common::until(|| rig.home.join("held").exists())).await;
+        tokio::time::sleep_until(by).await;
+        fs::remove_file(rig.home.join("hold")).unwrap();
+        let outcome = w.outcome(&op.op_id).await;
+        assert_eq!(refusal(&outcome), GitRefusal::PreviewExpired);
+        assert!(!ran(&tools.calls(), verb));
+        fs::remove_file(rig.home.join("held")).unwrap();
+    }
+    assert_eq!(head(&root).await, before);
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn cleaned_write_can_leave_locks() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let gate = Gate::hook(&rig, &root, "pre-commit");
+    fs::write(root.join("a"), "new").unwrap();
+    let op = start(
+        &mut c,
+        commit_cmd(&main_of(&w), &["a"], Some(&head(&root).await)),
+    )
+    .await;
+    gate.started().await;
+    let lock = root.join(".git/refs/heads/dev.lock");
+    fs::write(&lock, "").unwrap();
+    c.ok(Cmd::CancelGitOperation {
+        op_id: op.op_id.clone(),
+    })
+    .await;
+    let outcome = w.outcome(&op.op_id).await;
+    assert_eq!(outcome, GitOpOutcome::Cancelled { cleaned: true });
+    assert_eq!(root_locks(&view(&rig).await.blocks), [lock]);
+    rig.stop(true).await;
+}
+
+/// Where Atrium can't look for the lock files of a crashed write, it says so
+/// in a block, and a lock's block outlives a repository that is out of reach.
+#[tokio::test]
+async fn a_failed_look_for_locks_is_not_an_absence() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    add(&mut rig.dev().await, &root).await;
+    let main = main_of(&Watch::new(&rig).await);
+    rig.stop(true).await;
+    let crash = async |rig: &Rig, n: u64| {
+        let op = GitOpSummary {
+            op_id: GitOpId(format!("op_{n:016x}")),
+            worktree_id: main.clone(),
+            kind: GitOpKind::Commit,
+            state: GitOpState::Running,
+            started_at_ms: n,
+            finished_at_ms: None,
+        };
+        db(rig).await.put_git_op(&op).await.unwrap();
+    };
+    crash(&rig, 1).await;
+    let hidden = root.join(".git/refs/tags");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    rig.boot(|_| {}).await;
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+    let blocks = view(&rig).await.blocks;
+    let [block] = &blocks[..] else {
+        panic!("{blocks:?}");
+    };
+    assert!(matches!(block.resource, BlockedResource::Root { .. }));
+    assert!(matches!(block.kind, BlockKind::CleanupUnverified { .. }));
+    let ack = Cmd::AcknowledgeBlock {
+        block_id: block.block_id.clone(),
+    };
+    rig.dev().await.ok(ack).await;
+    rig.stop(true).await;
+
+    crash(&rig, 2).await;
+    let lock = root.join(".git/refs/heads/dev.lock");
+    fs::write(&lock, "").unwrap();
+    rig.boot(|_| {}).await;
+    let locks = std::slice::from_ref(&lock);
+    assert_eq!(root_locks(&view(&rig).await.blocks), locks);
+    let away = root.with_file_name("away");
+    fs::rename(&root, &away).unwrap();
+    let refresh = Cmd::RefreshWorktree { worktree_id: main };
+    rig.dev().await.refused(refresh.clone()).await;
+    assert_eq!(root_locks(&view(&rig).await.blocks), locks);
+    fs::rename(&away, &root).unwrap();
+    fs::remove_file(&lock).unwrap();
+    rig.dev().await.ok(refresh).await;
+    assert!(view(&rig).await.blocks.is_empty());
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn older_interrupted_writer_survives_pruning() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    add(&mut rig.dev().await, &root).await;
+    let main = main_of(&Watch::new(&rig).await);
+    rig.stop(true).await;
+    let store = db(&rig).await;
+    for i in 0..=GIT_OPS_KEPT_PER_WORKTREE + 1 {
+        store
+            .put_git_op(&GitOpSummary {
+                worktree_id: main.clone(),
+                op_id: GitOpId(format!("op_{i:016x}")),
+                kind: if i == 0 {
+                    GitOpKind::Push
+                } else {
+                    GitOpKind::Commit
+                },
+                started_at_ms: i as u64 + 1,
+                finished_at_ms: (i > 0).then_some(i as u64 + 2),
+                state: if i == 0 {
+                    GitOpState::Running
+                } else {
+                    GitOpState::Finished {
+                        outcome: GitOpOutcome::Cancelled { cleaned: true },
+                    }
+                },
+            })
+            .await
+            .unwrap();
+    }
+    drop(store);
+    let lock = root.join(".git/refs/remotes/origin/dev.lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    rig.boot(|_| {}).await;
+    assert_eq!(root_locks(&view(&rig).await.blocks), [lock]);
     rig.stop(true).await;
 }

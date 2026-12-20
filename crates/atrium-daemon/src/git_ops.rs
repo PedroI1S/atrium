@@ -1,8 +1,8 @@
 //! Commit, push, pull requests and merges as asynchronous operations
 //! (contract `m2-stage1.md` §3.4, S3–S6, S13, S14).
 //!
-//! A command checks its input, stores the operation as `Running`, posts it
-//! and answers. A task that no client can drop then waits for the root's
+//! A command checks its input, stores the operation, has it accepted once
+//! ([`begin`]) and answers. A task that no client can drop then waits for the root's
 //! write lock, revalidates, runs git to the end and stores what was proved,
 //! still under the lock. Everything that can go wrong after the answer is an
 //! outcome of the operation, `Refused` if nothing was run.
@@ -36,10 +36,11 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::blocks::{self, Action};
+use crate::commands::{Decision, run_decided};
 use crate::workspaces::*;
 use crate::worktrees::{self, check_checkout, ready, root_record};
 use crate::{Failure, Inner, Phase, StartError, failure, now_ms, store_failure};
-use outcome::{redact, refused, url_display};
+use outcome::{push_failed, refused, unprinted, url_display};
 
 /// Operations at once, the ones that wait for a lock included.
 const MAX_RUNNING: usize = 32;
@@ -166,6 +167,20 @@ pub(crate) fn context(
     }
 }
 
+/// For what has to happen after a cancel: that of the operation doesn't end
+/// it, and a stop only when it waits no longer.
+pub(crate) fn late_context(
+    inner: &Inner,
+    root: &RootId,
+    worktree: &WorktreeId,
+    path: &Path,
+    op: Option<&GitOpId>,
+) -> GitCtx {
+    let until = Instant::now() + COMMAND_DEADLINE;
+    let cancel = inner.ws.cleanup_token();
+    context(root, Some(worktree), path, op, until, cancel)
+}
+
 /// A failed read, or a failed step of a command, as the command's answer.
 pub(crate) fn git_failure(inner: &Inner, error: GitError) -> Failure {
     let code = match &error {
@@ -207,12 +222,13 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
         // operations, so cancelling them has to work then too.
         return cancel(inner, op_id).await;
     }
-    run_command(inner, move |inner, until| async move {
+    run_decided(inner, move |inner, decision| async move {
+        let (until, decision) = (decision.until, &decision);
         match command {
             Commit {
                 worktree_id,
                 request,
-            } => commit(&inner, worktree_id, request, until).await,
+            } => commit(&inner, worktree_id, request, decision).await,
             PreparePush {
                 worktree_id,
                 remote,
@@ -220,14 +236,16 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
             CreatePullRequest {
                 worktree_id,
                 request,
-            } => pull_request(&inner, worktree_id, request, until).await,
+            } => pull_request(&inner, worktree_id, request, decision).await,
             PrepareMerge {
                 worktree_id,
                 into,
                 mode,
             } => prepare_merge(&inner, worktree_id, into, mode, until).await,
-            Push { preview_id } => run_preview(&inner, preview_id, GitOpKind::Push, until).await,
-            Merge { preview_id } => run_preview(&inner, preview_id, GitOpKind::Merge, until).await,
+            Push { preview_id } => run_preview(&inner, preview_id, GitOpKind::Push, decision).await,
+            Merge { preview_id } => {
+                run_preview(&inner, preview_id, GitOpKind::Merge, decision).await
+            }
             _ => unreachable!("git dispatch"),
         }
     })
@@ -259,11 +277,21 @@ async fn cancel(inner: &Arc<Inner>, id: GitOpId) -> Result<Value, Failure> {
 
 pub(crate) fn check_ref(name: &str) -> Result<(), Failure> {
     if name.is_empty()
-        || name.len() > MAX_REF_BYTES
+        || !fits(name, MAX_REF_BYTES)
         || name.starts_with('-')
         || name.bytes().any(|b| b.is_ascii_control())
     {
         return Err(invalid("Invalid ref name"));
+    }
+    Ok(())
+}
+
+/// A name that git gave and an answer would show. Without it the answer
+/// would say something else, such as that there is no branch.
+pub(crate) fn shown_ref(name: &str) -> Result<(), Failure> {
+    if !fits(name, MAX_REF_BYTES) {
+        let why = "The name of the branch is too long for Atrium";
+        return Err(failure(ErrorCode::Precondition, why));
     }
     Ok(())
 }
@@ -286,8 +314,6 @@ pub(crate) fn check_file(file: &FileId) -> Result<(), Failure> {
 struct Op {
     summary: GitOpSummary,
     tree: WorktreeSummary,
-    /// The branches it may write, for the lock files it may leave.
-    branches: Vec<String>,
     root: RootRecord,
     tracked: Tracked,
 }
@@ -318,21 +344,19 @@ impl Op {
     fn context(&self, limit: Duration) -> GitCtx {
         // Each command has its own limit in atrium-git. This one covers the
         // reads around it too.
-        self.context_until(limit + COMMAND_DEADLINE, &self.tracked.cancel)
-    }
-    /// For what has to happen after a cancel.
-    fn late_context(&self, inner: &Inner) -> GitCtx {
-        self.context_until(COMMAND_DEADLINE, inner.ws.cleanup_token())
-    }
-    fn context_until(&self, limit: Duration, cancel: &CancelToken) -> GitCtx {
         context(
             &self.tree.root_id,
             Some(&self.tree.worktree_id),
             self.path(),
             Some(&self.summary.op_id),
-            Instant::now() + limit,
-            cancel,
+            Instant::now() + limit + COMMAND_DEADLINE,
+            &self.tracked.cancel,
         )
+    }
+    fn late_context(&self, inner: &Inner) -> GitCtx {
+        let (root, worktree) = (&self.tree.root_id, &self.tree.worktree_id);
+        let op = Some(&self.summary.op_id);
+        late_context(inner, root, worktree, self.path(), op)
     }
 
     /// The root's lock, and then everything again that can have changed
@@ -388,13 +412,15 @@ impl Op {
     }
 }
 
-/// Stores and posts the operation as `Running`. Nothing is run yet.
+/// Stores the operation and has it accepted. Until then the row says that it
+/// was never started, so neither a late answer of the store nor a crash makes
+/// more of it. `Running` is stored before anything is run.
 async fn begin(
     edit: &Edit<'_>,
     inner: &Arc<Inner>,
     worktree: &WorktreeId,
     kind: GitOpKind,
-    until: Instant,
+    decision: &Decision,
 ) -> Result<Op, Failure> {
     let tree = ready(inner, worktree)?;
     let action = match kind {
@@ -403,27 +429,40 @@ async fn begin(
     };
     blocks::check(inner, action)?;
     let root = root_record(edit.store(), &tree.root_id).await?;
-    available(inner, until)?;
+    available(inner, decision.until)?;
     let op_id = GitOpId(new_id("op_").map_err(internal)?);
     let tracked = track(inner, &op_id.0)?;
-    let summary = GitOpSummary {
+    let now = now_ms();
+    let reserved = GitOpSummary {
         op_id,
         worktree_id: worktree.clone(),
         kind,
-        state: GitOpState::Running,
-        started_at_ms: now_ms(),
-        finished_at_ms: None,
-    };
-    edit.store_then_post(
-        edit.store().put_git_op(&summary),
-        ServerMessage::GitOpUpdated {
-            op: summary.clone(),
+        state: GitOpState::Finished {
+            outcome: refused(ErrorCode::Busy, "It was never started"),
         },
-    )
-    .await?;
+        started_at_ms: now,
+        finished_at_ms: Some(now),
+    };
+    let summary = GitOpSummary {
+        state: GitOpState::Running,
+        finished_at_ms: None,
+        ..reserved.clone()
+    };
+    let store = edit.store();
+    store.put_git_op(&reserved).await.map_err(store_failure)?;
+    let mut accepted = decision.accept(inner, json!(summary));
+    if accepted.is_ok() {
+        accepted = store.put_git_op(&summary).await.map_err(store_failure);
+    }
+    if let Err(failure) = accepted {
+        edit.post(ServerMessage::GitOpUpdated { op: reserved });
+        return Err(failure);
+    }
+    edit.post(ServerMessage::GitOpUpdated {
+        op: summary.clone(),
+    });
     Ok(Op {
         summary,
-        branches: tree.branch.iter().cloned().collect(),
         tree,
         root,
         tracked,
@@ -458,28 +497,30 @@ where
 async fn finish(inner: &Arc<Inner>, op: &Op, ended: Ended) {
     let head = match (&ended.outcome, &ended.guard) {
         (GitOpOutcome::Committed { .. } | GitOpOutcome::Merged { .. }, Some(guard)) => {
-            // Where HEAD is now: a hook may have committed on top.
-            let repo = repo(&op.root);
-            let entries = guard.git().worktrees(&op.late_context(inner), &repo).await;
-            entries
-                .ok()
-                .and_then(|entries| entries.into_iter().find(|e| e.path == op.path()))
+            // Where HEAD is now: a hook may have committed on top. Asked in
+            // the checkout that the context names.
+            let here = Repo {
+                main: op.path().into(),
+                common_dir: op.root.common_dir.clone(),
+            };
+            let ctx = op.late_context(inner);
+            guard.git().resolve(&ctx, &here, "HEAD").await.ok()
         }
         _ => None,
     };
     let mut summary = op.summary.clone();
     summary.finished_at_ms = Some(now_ms().max(summary.started_at_ms));
-    // A pull request writes nothing in the repository.
-    let untidy = summary.kind != GitOpKind::PullRequest && untidy(&ended.outcome);
+    // Before Edit, and while the guard keeps other writers of ours away. A
+    // pull request writes nothing in the repository.
+    let left = if summary.kind != GitOpKind::PullRequest
+        && may_leave(&ended.outcome, ended.guard.is_some())
+    {
+        worktrees::find_locks(&op.root, op.path()).await
+    } else {
+        Vec::new()
+    };
     summary.state = GitOpState::Finished {
         outcome: ended.outcome,
-    };
-    // Before Edit, and while the guard keeps other writers of ours away.
-    let locks = if untidy {
-        let pushed = summary.kind == GitOpKind::Push;
-        worktrees::find_locks(&op.root, op.path(), op.branches.clone(), pushed).await
-    } else {
-        Ok(Vec::new())
     };
     let Some(edit) = patient_edit(inner).await else {
         return;
@@ -490,7 +531,7 @@ async fn finish(inner: &Arc<Inner>, op: &Op, ended: Ended) {
         if let Some(message) = ended.residue {
             add_residue(&edit, &summary, &message).await?;
         }
-        worktrees::record_locks(&edit, &op.tree.root_id, &op.tree.worktree_id, &locks?).await?;
+        worktrees::record_locks(&edit, &op.tree.root_id, &op.tree.worktree_id, &left).await?;
         edit.store()
             .put_git_op(&summary)
             .await
@@ -502,12 +543,12 @@ async fn finish(inner: &Arc<Inner>, op: &Op, ended: Ended) {
         inner.request_stop(true);
         return;
     }
-    if let Some(entry) = head {
+    if head.is_some() {
         // Read and posted under one lock: `ArchiveThread` changes the
         // summary's threads without Edit.
         let mut hub = inner.hub();
         if let Some(mut worktree) = hub.ws.trees.get(&op.tree.worktree_id).cloned() {
-            worktree.head = entry.head;
+            worktree.head = head;
             hub.ws.post(ServerMessage::WorktreeUpdated { worktree });
         }
     }
@@ -527,20 +568,24 @@ pub(crate) async fn patient_edit(inner: &Arc<Inner>) -> Option<Edit<'_>> {
     None
 }
 
-/// Outcomes after which git may have left a lock file (S13).
-fn untidy(outcome: &GitOpOutcome) -> bool {
+/// Whether git may have left a lock file (S13). `cleaned` says nothing about
+/// them: what is checked for it is the index and the files.
+fn may_leave(outcome: &GitOpOutcome, locked: bool) -> bool {
     use GitOpOutcome::*;
-    matches!(
-        outcome,
-        Unknown { .. }
-            | Conflict { cleaned: false, .. }
-            | Failed { cleaned: false, .. }
-            | Cancelled { cleaned: false }
-            | TimedOut { cleaned: false }
-            | Interrupted { cleaned: false }
-            // Where the push is noted may be what failed.
-            | Pushed { upstream_set: false, .. }
-    )
+    match outcome {
+        // Also what is said when nobody knows how far it got.
+        Unknown { .. } => true,
+        // Where the push is noted may be what failed.
+        Pushed { upstream_set, .. } => !upstream_set,
+        Committed { .. } | Merged { .. } | PullRequest { .. } | Refused { .. } => false,
+        // Without the root's lock nothing was run, and the lock files of
+        // whoever has it are in use.
+        Conflict { .. }
+        | Failed { .. }
+        | Cancelled { .. }
+        | TimedOut { .. }
+        | Interrupted { .. } => locked,
+    }
 }
 
 async fn add_residue(edit: &Edit<'_>, op: &GitOpSummary, message: &str) -> Result<(), Failure> {
@@ -584,14 +629,14 @@ async fn commit(
     inner: &Arc<Inner>,
     worktree: WorktreeId,
     request: CommitRequest,
-    until: Instant,
+    decision: &Decision,
 ) -> Result<Value, Failure> {
     validate_id(&worktree.0, "wt_")?;
     if request.files.is_empty() || request.files.len() > MAX_COMMIT_FILES {
         return Err(invalid("Invalid number of files"));
     }
     if request.message.trim().is_empty()
-        || request.message.len() > MAX_COMMIT_MESSAGE_BYTES
+        || !fits(&request.message, MAX_COMMIT_MESSAGE_BYTES)
         || request.message.contains('\0')
     {
         return Err(invalid("Invalid commit message"));
@@ -600,8 +645,8 @@ async fn commit(
         check_ref(head)?;
     }
     request.files.iter().try_for_each(check_file)?;
-    let edit = inner.ws.edit_until(inner, until).await?;
-    let op = begin(&edit, inner, &worktree, GitOpKind::Commit, until).await?;
+    let edit = inner.ws.edit_until(inner, decision.until).await?;
+    let op = begin(&edit, inner, &worktree, GitOpKind::Commit, decision).await?;
     Ok(launch(inner, op, move |inner, op| async move {
         let guard = match op.lock(&inner, GIT_COMMIT_TIMEOUT).await {
             Ok(guard) => guard,
@@ -677,6 +722,8 @@ async fn preview_target(
     Ok((tree, root, ctx))
 }
 
+const READ_REMOTE: &str = "Reading what to push, and where to,";
+
 async fn prepare_push(
     inner: &Arc<Inner>,
     worktree: WorktreeId,
@@ -685,7 +732,7 @@ async fn prepare_push(
 ) -> Result<Value, Failure> {
     if remote
         .as_ref()
-        .is_some_and(|r| r.len() > MAX_REMOTE_NAME_BYTES)
+        .is_some_and(|r| !fits(r, MAX_REMOTE_NAME_BYTES))
     {
         return Err(invalid("Invalid remote name"));
     }
@@ -693,7 +740,9 @@ async fn prepare_push(
     let spec = git_read(inner)
         .push_spec(&ctx, Path::new(&tree.path), remote.as_deref())
         .await
-        .map_err(|e| worktrees::read_failure(inner, &worktree, e))?;
+        .map_err(|e| worktrees::read_failure(inner, &worktree, unprinted(e, READ_REMOTE)))?;
+    shown_ref(&spec.branch)?;
+    shown_ref(&spec.dest_ref)?;
     available(inner, until)?;
     let held = Spec::Push(spec.clone());
     let (preview_id, expires_at_ms) = new_preview(inner, worktree, held, false)?;
@@ -719,23 +768,10 @@ async fn prepare_merge(
 ) -> Result<Value, Failure> {
     check_ref(&into)?;
     let (tree, root, _) = preview_target(inner, &worktree, until).await?;
-    let main = {
-        let hub = inner.hub();
-        let mut trees = hub.ws.trees.values();
-        trees
-            .find(|t| t.root_id == tree.root_id && t.kind == WorktreeKind::Main)
-            .map(|t| t.worktree_id.clone())
-            .ok_or_else(|| failure(ErrorCode::Precondition, "The main checkout is missing"))?
-    };
+    let main = worktrees::main_of(inner, &tree.root_id)
+        .ok_or_else(|| failure(ErrorCode::Precondition, "The main checkout is missing"))?;
     ready(inner, &main)?;
-    let ctx = context(
-        &tree.root_id,
-        Some(&worktree),
-        &root.path,
-        None,
-        until,
-        inner.ws.stop_token(),
-    );
+    let ctx = worktrees::in_main(inner, &root, until);
     let git = git_read(inner);
     // The branch that is checked out now: the user may have switched it.
     let branch = git
@@ -746,6 +782,7 @@ async fn prepare_merge(
         .find(|e| e.path == Path::new(&tree.path))
         .and_then(|e| e.branch)
         .ok_or_else(|| failure(ErrorCode::Precondition, "The worktree is on no branch"))?;
+    shown_ref(&branch)?;
     let spec = git
         .merge_spec(&ctx, &root.path, &branch, &into, mode)
         .await
@@ -787,10 +824,10 @@ async fn run_preview(
     inner: &Arc<Inner>,
     id: PreviewId,
     kind: GitOpKind,
-    until: Instant,
+    decision: &Decision,
 ) -> Result<Value, Failure> {
     validate_id(&id.0, "pv_")?;
-    let edit = inner.ws.edit_until(inner, until).await?;
+    let edit = inner.ws.edit_until(inner, decision.until).await?;
     let (worktree, spec, expires, used, blocked) = {
         let previews = locked(&inner.ws.git_ops.previews);
         let p = previews.get(&id).ok_or_else(unknown)?;
@@ -804,9 +841,7 @@ async fn run_preview(
         let spec = p.spec.clone();
         (p.worktree.clone(), spec, p.expires, p.used, p.blocked)
     };
-    let mut op = begin(&edit, inner, &worktree, kind, until).await?;
-    let (Spec::Push(PushSpec { branch, .. }) | Spec::Merge(MergeSpec { into: branch, .. })) = &spec;
-    op.branches.push(branch.clone());
+    let op = begin(&edit, inner, &worktree, kind, decision).await?;
     // Under Edit, like the look above: of two commands with one preview,
     // one finds it used.
     if let Some(preview) = locked(&inner.ws.git_ops.previews).get_mut(&id) {
@@ -848,16 +883,19 @@ async fn lock_preview(
     limit: Duration,
     expires: Instant,
 ) -> Result<RootWrite, GitOpOutcome> {
-    let in_time = || {
-        if Instant::now() >= expires {
-            return Err(expired("The preview has expired"));
-        }
-        Ok(())
-    };
-    in_time()?;
+    in_time(expires)?;
     let guard = op.lock(inner, limit).await?;
-    in_time()?;
+    in_time(expires)?;
     Ok(guard)
+}
+
+/// Asked again after the revalidation, right before git writes: that runs a
+/// dozen processes, so a preview can expire in it too.
+fn in_time(expires: Instant) -> Result<(), GitOpOutcome> {
+    if Instant::now() >= expires {
+        return Err(expired("The preview has expired"));
+    }
+    Ok(())
 }
 
 /// S3's revalidation. `None` if the spec is what it was.
@@ -894,17 +932,17 @@ async fn push(inner: &Arc<Inner>, op: &Op, spec: &PushSpec, expires: Instant) ->
         Err(outcome) => return outcome.into(),
     };
     let ctx = op.context(GIT_PUSH_TIMEOUT);
-    // Before any message is made of an error, because that may cut it.
-    let redact = |error| redact(error, &spec.url);
     let now = guard.git().push_spec(&ctx, op.path(), Some(&spec.remote));
-    let outcome = match changed(inner, op, now.await.map_err(redact), spec) {
+    let now = now.await.map_err(|e| unprinted(e, READ_REMOTE));
+    let refused = changed(inner, op, now, spec).or_else(|| in_time(expires).err());
+    let outcome = match refused {
         Some(outcome) => outcome,
         None => match guard.git().push(&ctx, op.path(), spec).await {
             Ok(upstream_set) => GitOpOutcome::Pushed {
                 commit: spec.commit.clone(),
                 upstream_set,
             },
-            Err(error) => op.outcome(inner, redact(error), None),
+            Err(error) => op.outcome(inner, push_failed(error), None),
         },
     };
     Ended {
@@ -932,6 +970,8 @@ async fn merge(inner: &Arc<Inner>, op: &Op, spec: &MergeSpec, expires: Instant) 
         outcome
     } else if !spec.blockers.is_empty() {
         refused(ErrorCode::Precondition, &spec.blockers.join("; "))
+    } else if let Err(outcome) = in_time(expires) {
+        outcome
     } else {
         let ctx = op.context(GIT_MERGE_TIMEOUT);
         match git.merge(&ctx, op.path(), spec).await {
@@ -979,20 +1019,20 @@ async fn pull_request(
     inner: &Arc<Inner>,
     worktree: WorktreeId,
     request: PullRequestRequest,
-    until: Instant,
+    decision: &Decision,
 ) -> Result<Value, Failure> {
     validate_id(&worktree.0, "wt_")?;
     check_ref(&request.base)?;
     if request.title.trim().is_empty()
-        || request.title.len() > MAX_PR_TITLE_BYTES
+        || !fits(&request.title, MAX_PR_TITLE_BYTES)
         || request.title.chars().any(char::is_control)
-        || request.body.len() > MAX_PR_BODY_BYTES
+        || !fits(&request.body, MAX_PR_BODY_BYTES)
         || request.body.contains('\0')
     {
         return Err(invalid("Invalid pull request title or body"));
     }
-    let edit = inner.ws.edit_until(inner, until).await?;
-    let op = begin(&edit, inner, &worktree, GitOpKind::PullRequest, until).await?;
+    let edit = inner.ws.edit_until(inner, decision.until).await?;
+    let op = begin(&edit, inner, &worktree, GitOpKind::PullRequest, decision).await?;
     Ok(launch(inner, op, move |inner, op| async move {
         if let Err(outcome) = op.still_there(&inner).await {
             return outcome.into();
@@ -1012,9 +1052,12 @@ async fn pull_request(
 // ---- Start ----
 
 /// Requirement 6, after the processes: an operation that a crash ended is
-/// never called clean, because looking would read content (S9).
-pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
+/// never called clean, because looking would read content (S9). Returns how
+/// each one is to be stored once its lock files are blocked: until then
+/// `Running` is what says that there may be some.
+pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<Vec<GitOpSummary>, StartError> {
     let edit = inner.ws.edit(inner).await.map_err(start_error)?;
+    let mut interrupted = Vec::new();
     for mut op in edit.store().git_ops().await? {
         if op.state != GitOpState::Running {
             continue;
@@ -1037,10 +1080,9 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
         }
         op.finished_at_ms = Some(now_ms().max(op.started_at_ms));
         op.state = GitOpState::Finished { outcome };
-        // Discovery posts every operation once it has read them all.
-        edit.store().put_git_op(&op).await?;
+        interrupted.push(op);
     }
-    Ok(())
+    Ok(interrupted)
 }
 
 pub(crate) fn start_error((_, message): Failure) -> StartError {

@@ -12,6 +12,7 @@ use atrium_protocol::limits::{BLOCKS_STOP_ALL, COMMAND_DEADLINE, MAX_TEXT_BYTES}
 use atrium_protocol::thread::Cleanup;
 use atrium_protocol::wire::{ErrorCode, ServerMessage};
 use atrium_protocol::workspace::*;
+use tokio::sync::watch;
 
 use crate::workspaces::{Edit, WriteScope, cut, new_id, unknown, validate_id};
 use crate::{Failure, Inner, Phase, StartError, failure, now_ms};
@@ -141,6 +142,8 @@ pub(crate) struct Recorder {
     /// An operation that takes no root lock (a pull request), admitted by
     /// `git_ops::track`. Only its own processes may use this recorder.
     op: Option<GitOpId>,
+    /// Its processes that aren't accounted for yet.
+    running: watch::Sender<Vec<ProcessId>>,
 }
 
 impl Recorder {
@@ -149,6 +152,7 @@ impl Recorder {
             inner: Arc::downgrade(inner),
             write,
             op: None,
+            running: Default::default(),
         })
     }
     pub(crate) fn for_op(inner: &Arc<Inner>, op: &GitOpId) -> Arc<Self> {
@@ -156,7 +160,15 @@ impl Recorder {
             inner: Arc::downgrade(inner),
             write: None,
             op: Some(op.clone()),
+            running: Default::default(),
         })
+    }
+    /// Once none of its processes is left, nor the cleanup of one.
+    pub(crate) async fn idle(&self) {
+        let _ = self.running.subscribe().wait_for(Vec::is_empty).await;
+    }
+    fn ended(&self, id: ProcessId) {
+        self.running.send_modify(|all| all.retain(|one| *one != id));
     }
     fn inner(&self) -> Result<Arc<Inner>, String> {
         self.inner
@@ -248,15 +260,24 @@ impl ProcessRecorder for Recorder {
         let owner = owner.clone();
         Box::pin(async move {
             let inner = self.inner()?;
-            let edit = inner.ws.edit(&inner).await.map_err(|e| e.1)?;
+            // As `may_start` has it: who holds a root cleans up after a stop.
+            let stop = match self.write {
+                Some(_) => inner.ws.cleanup_token(),
+                None => inner.ws.stop_token(),
+            };
+            let edit = inner.ws.edit_to_start(&inner, stop).await;
+            let edit = edit.map_err(|e| e.1)?;
             self.admit(&inner, &owner).map_err(|e| e.1)?;
             let id = edit
                 .store()
                 .process_intent(&owner)
                 .await
                 .map_err(|e| e.to_string())?;
+            self.running.send_modify(|all| all.push(id));
             // The phase can change even while the edit lock excludes
-            // new blocks. No spawn is possible until we return the id.
+            // new blocks. No spawn is possible until we return the id, and
+            // nothing waits between this last look and that. What happens
+            // from there to the spawn is `atrium-git`'s.
             if let Err((_, message)) = self.may_start(&inner, &owner) {
                 // Stops the daemon if the row can't be deleted: it would
                 // read as a process that was never accounted for.
@@ -290,12 +311,16 @@ impl ProcessRecorder for Recorder {
                 eprintln!("atriumd: could not clear verified process {id:?}: {e}");
                 inner.request_stop(true);
             }
+            self.ended(id);
         })
     }
     fn unverified(&self, id: ProcessId, message: &str) -> BoxFuture<'_, ()> {
         let message = cut(message, MAX_TEXT_BYTES);
         Box::pin(async move {
-            let Ok(inner) = self.inner() else { return };
+            let Ok(inner) = self.inner() else {
+                self.ended(id);
+                return;
+            };
             // Retiring is one transaction. A failed retirement must leave
             // the process row in place and prevent any further starts.
             let worker = inner.clone();
@@ -316,6 +341,7 @@ impl ProcessRecorder for Recorder {
                 eprintln!("atriumd: failed to retire {id:?}: {result:?}");
                 inner.request_stop(true);
             }
+            self.ended(id);
         })
     }
 }

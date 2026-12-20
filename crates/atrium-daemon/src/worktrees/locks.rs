@@ -1,110 +1,166 @@
 //! Lock files that an interrupted write left (S13). Atrium never deletes
 //! one: it blocks what the lock stops until a refresh finds the file gone.
+//!
+//! What says that a write was interrupted stays stored until the blocks are:
+//! an operation is `Running`, and a creation or a removal has its intent. And
+//! only an absence that was seen is one. Where Atrium can't look, that is
+//! blocked too, until the user says that it is fine.
 
 use super::*;
-use atrium_protocol::git::{GitOpKind, GitOpOutcome, GitOpState};
 
-/// The branch that is checked out now. The one in the worktree's summary can
-/// be older: the user switches branches without telling Atrium.
-fn checked_out(dir: &Path) -> Option<PathBuf> {
+use atrium_protocol::git::{GitOpKind, GitOpSummary};
+
+/// A block for what a write left, and whether it concerns the whole root.
+pub(crate) type Left = (BlockKind, bool);
+
+/// The branch that HEAD names. Git itself lists the one behind an alias.
+pub(super) fn checked_out(dir: &Path) -> Option<PathBuf> {
     let head = small_file(&dir.join("HEAD")).ok()?;
     let name = head.strip_prefix(b"ref: refs/heads/")?.trim_ascii_end();
     Some(std::ffi::OsStr::from_bytes(name).into())
 }
 
-/// The lock files that a write in this checkout can leave. `branches` are
-/// those that it named, and `pushed` says that it also set where a remote has
-/// them. What is in the common folder stops the whole root. Without a
-/// checkout (`dir`) there is no index or HEAD of its own.
-fn candidates(
-    dir: Option<&Path>,
-    common: &Path,
-    branches: Vec<String>,
-    pushed: bool,
-) -> Vec<(PathBuf, bool)> {
-    let mut branches: Vec<_> = branches.into_iter().map(PathBuf::from).collect();
-    let now = dir.and_then(checked_out);
-    branches.extend(now.filter(|now| !branches.contains(now)));
-    let mut paths: Vec<_> = dir
-        .iter()
-        .flat_map(|dir| ["index.lock", "HEAD.lock"].map(|name| (dir.join(name), false)))
-        .collect();
-    paths.extend(
-        ["packed-refs.lock", "config.lock"]
-            .iter()
-            .map(|name| (common.join(name), true)),
-    );
-    let mut folders = vec![common.join("refs/heads")];
-    if pushed {
-        // Every remote: after a crash nothing says which one it was.
-        let remotes = std::fs::read_dir(common.join("refs/remotes"));
-        folders.extend(remotes.into_iter().flatten().flatten().map(|r| r.path()));
+/// The files in a folder of git's. None if there is no such folder.
+fn files(dir: &Path) -> io::Result<Vec<std::fs::DirEntry>> {
+    match std::fs::read_dir(dir) {
+        Ok(files) => files.collect(),
+        Err(error) if absent(&error) => Ok(Vec::new()),
+        Err(error) => Err(error),
     }
-    for folder in folders {
-        paths.extend(branches.iter().map(|branch| {
-            let mut lock = folder.join(branch).into_os_string();
-            lock.push(".lock");
-            (lock.into(), true)
-        }));
-    }
-    paths
 }
 
-/// The lock files there are, each with whether it concerns the whole root.
+/// Git's own folder for a checkout, as git has noted it: the checkout may be
+/// gone, or something else may be in its place. `None` if git has none.
+fn own_dir(root: &RootRecord, checkout: &Path) -> io::Result<Option<PathBuf>> {
+    if checkout == root.path {
+        return Ok(Some(root.common_dir.clone()));
+    }
+    for entry in files(&root.common_dir.join("worktrees"))? {
+        let dir = entry.path();
+        let noted = match small_file(&dir.join("gitdir")) {
+            // It can be relative.
+            Ok(text) => dir.join(std::ffi::OsStr::from_bytes(text.trim_ascii_end())),
+            Err(error) if absent(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        // Ends in `.git`.
+        let Some(noted) = noted.parent() else {
+            continue;
+        };
+        let real = match std::fs::canonicalize(noted) {
+            Ok(real) => real,
+            Err(error) if absent(&error) => noted.to_owned(),
+            Err(error) => return Err(error),
+        };
+        if real == checkout {
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
+}
+
+/// The lock files there are now that a write in this checkout can have left,
+/// each with whether it stops the whole root. Every ref counts: after a crash
+/// nothing says which ones it was about, and hooks write others.
+fn lock_files(root: &RootRecord, checkout: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
+    let common = &root.common_dir;
+    // Of a repository that isn't there, nothing can be told.
+    std::fs::metadata(common)?;
+    let mut found = Vec::new();
+    let own = own_dir(root, checkout)?;
+    let own = own.iter().flat_map(|dir| {
+        ["index.lock", "HEAD.lock", "ORIG_HEAD.lock"].map(|name| (dir.join(name), false))
+    });
+    let shared = [
+        "packed-refs.lock",
+        "config.lock",
+        "reftable/tables.list.lock",
+    ];
+    let shared = shared.map(|name| (common.join(name), true));
+    for (path, whole_root) in own.chain(shared) {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => found.push((path, whole_root)),
+            Err(error) if absent(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut folders = vec![common.join("refs")];
+    while let Some(folder) = folders.pop() {
+        for entry in files(&folder)? {
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|ending| ending == "lock") {
+                // No ref can have such a name.
+                found.push((path, true));
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Looked for before Edit is taken, while the writer's root lock is held or
-/// nothing else runs yet. A stop doesn't end it: it belongs to the outcome.
-pub(crate) async fn find(
-    root: &RootRecord,
-    checkout: &Path,
-    branches: Vec<String>,
-    pushed: bool,
-) -> Result<Vec<(String, bool)>, Failure> {
-    let (root, checkout) = (root.clone(), checkout.to_owned());
+/// nothing else runs yet: what another writer of ours has locked isn't left.
+/// A stop doesn't end it, because it belongs to the outcome.
+pub(crate) async fn find(root: &RootRecord, checkout: &Path) -> Vec<Left> {
+    let unsure = |what: String| BlockKind::CleanupUnverified {
+        message: cut(&what, MAX_TEXT_BYTES),
+    };
     let until = Instant::now() + COMMAND_DEADLINE;
-    disk(&CancelToken::default(), until, move || {
-        let dir = git_dir(&root, &checkout).ok();
-        Ok(
-            candidates(dir.as_deref(), &root.common_dir, branches, pushed)
-                .into_iter()
-                .filter(|(path, _)| std::fs::symlink_metadata(path).is_ok())
-                // A path that can't be shown whole can't be found by the user.
-                .filter_map(|(path, whole_root)| Some((path.to_str()?.to_owned(), whole_root)))
-                .collect(),
-        )
-    })
-    .await
+    let (root, checkout) = (root.clone(), checkout.to_owned());
+    let never = CancelToken::default();
+    let found = disk(&never, until, move || {
+        lock_files(&root, &checkout).map_err(internal)
+    });
+    match found.await {
+        Ok(found) => found
+            .into_iter()
+            .map(|(path, whole_root)| {
+                let kind = match path.into_os_string().into_string() {
+                    Ok(path) => BlockKind::LockFile { path },
+                    // It can't be shown whole, nor looked for again.
+                    Err(path) => unsure(format!(
+                        "An interrupted git command left a lock file with an unreadable name: {}",
+                        path.display()
+                    )),
+                };
+                (kind, whole_root)
+            })
+            .collect(),
+        Err((_, error)) => vec![(
+            unsure(format!(
+                "Atrium couldn't look for the lock files of an interrupted git command: {error}"
+            )),
+            true,
+        )],
+    }
 }
 
-/// Adds a block for each lock file that [`find`] found, and none twice.
+/// Adds a block for each thing that [`find`] found, and none twice.
 pub(crate) async fn record(
     edit: &Edit<'_>,
     root: &RootId,
     worktree: &WorktreeId,
-    found: &[(String, bool)],
+    found: &[Left],
 ) -> Result<(), Failure> {
-    for (path, whole_root) in found {
-        let known = edit
-            .inner
-            .hub()
-            .ws
-            .blocks
-            .values()
-            .any(|b| matches!(&b.kind, BlockKind::LockFile { path: p } if p == path));
-        if known {
+    for (kind, whole_root) in found {
+        let resource = if *whole_root {
+            BlockedResource::Root {
+                root_id: root.clone(),
+            }
+        } else {
+            BlockedResource::Worktree {
+                worktree_id: worktree.clone(),
+            }
+        };
+        let is_known = |b: &Block| b.kind == *kind && b.resource == resource;
+        if edit.inner.hub().ws.blocks.values().any(is_known) {
             continue;
         }
         let block = Block {
             block_id: BlockId(new_id("blk_").map_err(internal)?),
-            resource: if *whole_root {
-                BlockedResource::Root {
-                    root_id: root.clone(),
-                }
-            } else {
-                BlockedResource::Worktree {
-                    worktree_id: worktree.clone(),
-                }
-            },
-            kind: BlockKind::LockFile { path: path.clone() },
+            resource,
+            kind: kind.clone(),
             since_ms: now_ms(),
         };
         edit.store_then_post(
@@ -124,6 +180,7 @@ pub(crate) async fn record(
 /// back.
 pub(super) async fn clear(
     inner: &Arc<Inner>,
+    root: &RootRecord,
     t: &WorktreeRecord,
     until: Instant,
 ) -> Result<(), Failure> {
@@ -144,11 +201,16 @@ pub(super) async fn clear(
     if files.is_empty() {
         return Ok(());
     }
+    let common = root.common_dir.clone();
     let gone = disk(inner.ws.stop_token(), until, move || {
-        let gone = files.into_iter().filter(|(_, path)| {
-            std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        });
-        Ok(gone.map(|(id, _)| id).collect::<Vec<_>>())
+        if std::fs::metadata(common).is_err() {
+            // The whole repository is out of reach, and may come back.
+            return Ok(Vec::new());
+        }
+        let gone = files
+            .into_iter()
+            .filter(|(_, path)| std::fs::symlink_metadata(path).is_err_and(|e| absent(&e)));
+        Ok(gone.map(|(id, _)| id).collect())
     })
     .await?;
     let edit = inner.ws.edit_until(inner, until).await?;
@@ -170,49 +232,32 @@ pub(super) async fn clear(
     Ok(())
 }
 
-/// Requirement 6, after the worktree intents. Which writes were interrupted
-/// is read from what is stored, so a crash during recovery loses none: the
-/// worktrees whose last operation didn't end cleanly, and the failed ones.
-pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
-    let edit = inner.ws.edit(inner).await.map_err(start_error)?;
-    let mut last = std::collections::HashMap::new();
-    for op in edit.store().git_ops().await? {
-        if op.kind == GitOpKind::PullRequest {
-            continue; // It writes nothing in the repository.
-        }
-        let newest = last.entry(op.worktree_id.clone()).or_insert(op.clone());
-        if newest.started_at_ms <= op.started_at_ms {
-            *newest = op;
-        }
-    }
-    let trees: Vec<_> = inner.hub().ws.trees.values().cloned().collect();
-    for tree in trees {
-        let interrupted = last.get(&tree.worktree_id).is_some_and(|op| {
-            matches!(
-                op.state,
-                GitOpState::Finished {
-                    outcome: GitOpOutcome::Interrupted { cleaned: false }
-                        | GitOpOutcome::Cancelled { cleaned: false }
-                        | GitOpOutcome::TimedOut { cleaned: false }
-                        | GitOpOutcome::Unknown { .. }
-                }
-            )
-        });
-        if interrupted || matches!(tree.state, WorktreeState::Failed { .. }) {
-            let root = root_record(edit.store(), &tree.root_id)
-                .await
-                .map_err(start_error)?;
-            let pushed = last
-                .get(&tree.worktree_id)
-                .is_some_and(|op| op.kind == GitOpKind::Push);
-            let branches = tree.branch.iter().cloned().collect();
-            let found = find(&root, Path::new(&tree.path), branches, pushed)
-                .await
-                .map_err(start_error)?;
-            record(&edit, &tree.root_id, &tree.worktree_id, &found)
-                .await
-                .map_err(start_error)?;
-        }
+/// Requirement 6, after the worktree intents, which a block of these would
+/// keep from being ended. `interrupted` are the operations that a crash
+/// ended, each as it is to be stored once what it left is blocked.
+pub(crate) async fn recover(
+    inner: &Arc<Inner>,
+    interrupted: Vec<GitOpSummary>,
+) -> Result<(), StartError> {
+    let store = &*inner.ws.store;
+    let trees = store.worktrees().await?;
+    for op in interrupted {
+        // Its history goes with a worktree.
+        let Some(t) = trees.iter().find(|t| t.worktree_id == op.worktree_id) else {
+            continue;
+        };
+        let root = root_record(store, &t.root_id).await.map_err(start_error)?;
+        let found = match op.kind {
+            // It writes nothing in the repository.
+            GitOpKind::PullRequest => Vec::new(),
+            _ => find(&root, &t.path).await,
+        };
+        let edit = inner.ws.edit(inner).await.map_err(start_error)?;
+        record(&edit, &t.root_id, &t.worktree_id, &found)
+            .await
+            .map_err(start_error)?;
+        // Discovery posts every operation once it has read them all.
+        edit.store().put_git_op(&op).await?;
     }
     Ok(())
 }

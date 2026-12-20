@@ -422,6 +422,8 @@ mod tests {
         let id = ws.workspace_id.clone();
         let removed = root.clone();
         std::fs::write(path.join("atrium.toml"), text).unwrap();
+        // The read has a thread that isn't the runtime's.
+        let runtime = tokio::runtime::Handle::current();
         let result = current_with(
             inner,
             &ws.workspace_id,
@@ -429,7 +431,7 @@ mod tests {
             Instant::now() + COMMAND_DEADLINE,
             move |dir| {
                 let loaded = read(dir);
-                tokio::runtime::Handle::current().block_on(async {
+                runtime.block_on(async {
                     let edit = owner.ws.edit(&owner).await.unwrap();
                     edit.store().remove_root(&id, &removed).await.unwrap();
                 });

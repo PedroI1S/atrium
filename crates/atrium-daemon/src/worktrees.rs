@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use atrium_core::{LeafId, RootRecord, StoreError, WorkspaceStore, WorktreeOp, WorktreeRecord};
-use atrium_git::{GitCtx, GitError, WorktreeEntry};
+use atrium_git::{Git, GitCtx, GitError, WorktreeEntry};
 use atrium_host::supervise::CancelToken;
 use atrium_protocol::git::{DiffContext, DiffScope, FileId};
 use atrium_protocol::limits::*;
@@ -29,12 +29,17 @@ use atrium_protocol::workspace::*;
 use serde_json::{Value, json};
 
 use crate::blocks::{self, Action};
+use crate::commands::run_decided;
 use crate::git_ops::{
-    check_file, check_ref, context, git_failure, patient_edit, repo, start_error,
+    check_file, check_ref, context, git_failure, late_context, patient_edit, repo, shown_ref,
+    start_error,
 };
 use crate::workspaces::*;
+use crate::worktrees::locks::Left;
 use crate::{Failure, Inner, Phase, StartError, failure, now_ms, store_failure};
 
+/// For `sessions::start_in`, whose session waits for the worktree.
+pub(crate) use create::reserve;
 pub(crate) use locks::{find as find_locks, record as record_locks, recover as recover_locks};
 
 /// Running creations and removals are counted in `git_ops::State`.
@@ -48,7 +53,8 @@ pub(crate) async fn stop_all(_inner: &Arc<Inner>) {}
 /// `GetDiff`, `GetFileDiff`, `GetCommitInfo`.
 pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Result<Value, Failure> {
     use DaemonCommand::*;
-    run_command(inner, move |inner, until| async move {
+    run_decided(inner, move |inner, decision| async move {
+        let until = decision.until;
         match command {
             RefreshWorktree { worktree_id } => refresh(&inner, worktree_id, until).await,
             CreateWorktree {
@@ -56,14 +62,12 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
                 root_id,
                 name,
                 base,
-            } => create::create(&inner, workspace_id, root_id, name, base, until)
-                .await
-                .map(|worktree| json!(worktree)),
+            } => create::create(&inner, workspace_id, root_id, name, base, &decision).await,
             RemoveWorktree {
                 worktree_id,
                 discard_changes,
                 branch,
-            } => remove::remove(&inner, worktree_id, discard_changes, branch, until).await,
+            } => remove::remove(&inner, worktree_id, discard_changes, branch, &decision).await,
             SetWorktreeBase { worktree_id, base } => {
                 set_base(&inner, worktree_id, base, until).await
             }
@@ -72,9 +76,17 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
                 let base = read.base(scope)?;
                 let git = git_read(&inner);
                 let diff = git.diff_summary(&read.ctx, &read.path, scope, base.as_deref());
-                diff.await
-                    .map(|diff| json!(diff))
-                    .map_err(|e| read_failure(&inner, &worktree_id, e))
+                let mut diff = diff
+                    .await
+                    .map_err(|e| read_failure(&inner, &worktree_id, e))?;
+                // `atrium-git` left out those that are too long as they are.
+                let all = diff.files.len();
+                diff.files.retain(|file| {
+                    let mut paths = std::iter::once(&file.path).chain(&file.old_path);
+                    paths.all(|path| fits(path, MAX_PATH_BYTES))
+                });
+                diff.omitted_files += (all - diff.files.len()) as u32;
+                Ok(json!(diff))
             }
             GetFileDiff {
                 worktree_id,
@@ -85,27 +97,14 @@ pub(crate) async fn command(inner: &Arc<Inner>, command: DaemonCommand) -> Resul
             GetCommitInfo { worktree_id } => {
                 let read = reader(&inner, &worktree_id, until).await?;
                 let info = git_read(&inner).commit_info(&read.ctx, &read.path).await;
-                info.map(|info| json!(info))
-                    .map_err(|e| read_failure(&inner, &worktree_id, e))
+                let info = info.map_err(|e| read_failure(&inner, &worktree_id, e))?;
+                info.branch.as_deref().map_or(Ok(()), shown_ref)?;
+                Ok(json!(info))
             }
             _ => unreachable!("worktree dispatch"),
         }
     })
     .await
-}
-
-/// The creation that `CreateWorktree` runs, for `sessions::start_in`. Returns
-/// the durable `Creating` summary. Wait for `Ready` outside the command
-/// reader and check again under Edit before launching.
-pub(crate) async fn create_for_session(
-    inner: &Arc<Inner>,
-    workspace: WorkspaceId,
-    root: RootId,
-    name: String,
-    base: Option<String>,
-    until: Instant,
-) -> Result<WorktreeSummary, Failure> {
-    create::create(inner, workspace, root, name, base, until).await
 }
 
 // ---- What the rest shares ----
@@ -140,6 +139,25 @@ pub(crate) fn not_changing(inner: &Inner, id: &WorktreeId) -> Result<(), Failure
 pub(crate) fn read_failure(inner: &Inner, id: &WorktreeId, error: GitError) -> Failure {
     let busy = not_changing(inner, id).err();
     busy.unwrap_or_else(|| git_failure(inner, error))
+}
+
+/// The root's main checkout, which is registered with it.
+pub(crate) fn main_of(inner: &Inner, root: &RootId) -> Option<WorktreeId> {
+    let hub = inner.hub();
+    let mut trees = hub.ws.trees.values();
+    let main = trees.find(|t| t.root_id == *root && t.kind == WorktreeKind::Main);
+    main.map(|t| t.worktree_id.clone())
+}
+
+/// For a read in the main checkout, whichever worktree it is for. A process
+/// is recorded with the checkout where it runs, because that is what is
+/// blocked if nobody knows what became of it (S13). A creation and a removal
+/// write under their own worktree's name, also in main: main's blocks don't
+/// stop them.
+pub(crate) fn in_main(inner: &Inner, root: &RootRecord, until: Instant) -> GitCtx {
+    let main = main_of(inner, &root.root_id);
+    let stop = inner.ws.stop_token();
+    context(&root.root_id, main.as_ref(), &root.path, None, until, stop)
 }
 
 pub(crate) async fn root_record(
@@ -280,6 +298,18 @@ async fn look<T: Send + 'static>(
         })
 }
 
+/// A change to the disk, off the runtime's threads too. It is waited for
+/// however long it takes, and the runtime waits for it at its end: whoever
+/// holds the root's lock for it must not let go before it is done.
+async fn change<T: Send + 'static>(
+    git: &Arc<Git>,
+    work: impl FnOnce(&Git) -> Result<T, GitError> + Send + 'static,
+) -> Result<T, GitError> {
+    let git = git.clone();
+    let done = tokio::task::spawn_blocking(move || work(&git)).await;
+    done.map_err(|e| GitError::Unknown(e.to_string()))?
+}
+
 // ---- What Atrium made (S7) ----
 //
 // A path and a `LeafId` aren't enough to know a folder again: many file
@@ -418,11 +448,53 @@ async fn tip(
     branch: &str,
 ) -> Result<Option<String>, GitError> {
     let name = format!("refs/heads/{branch}");
-    match git.resolve(ctx, &repo(root), &name).await {
-        Ok(commit) => Ok(Some(commit)),
-        Err(GitError::Failed { .. }) => Ok(None),
-        Err(error) => Err(error),
+    let error = match git.resolve(ctx, &repo(root), &name).await {
+        Ok(commit) => return Ok(Some(commit)),
+        Err(error) => error,
+    };
+    // Git says the same of a name that it has and can't read.
+    let GitError::Failed { stderr_tail, .. } = &error else {
+        return Err(error);
+    };
+    if stderr_tail.trim() != "fatal: Needed a single revision" {
+        return Err(error);
     }
+    let common = root.common_dir.clone();
+    match look(ctx, move || has_no_ref(&common, &name)).await? {
+        Ok(true) => Ok(None),
+        _ => Err(error),
+    }
+}
+
+/// Whether git's files show that it has no ref of this name.
+fn has_no_ref(common: &Path, name: &str) -> io::Result<bool> {
+    if std::fs::metadata(common)?.is_dir() && common.join("reftable").try_exists()? {
+        // Its tables can't be read here. Git refuses to go on with a broken
+        // one, and says so in other words.
+        return Ok(true);
+    }
+    // In this order: git packs a ref before it deletes its own file.
+    match std::fs::symlink_metadata(common.join(name)) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if absent(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let packed = match std::fs::read(common.join("packed-refs")) {
+        Ok(packed) => packed,
+        Err(error) if absent(&error) => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let mut lines = packed.split(|b| *b == b'\n');
+    Ok(!lines.any(|line| line.splitn(2, |b| *b == b' ').nth(1) == Some(name.as_bytes())))
+}
+
+/// Nothing is there. Any other error says nothing about it.
+fn absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 /// The entries of the root's repository, main checkout first.
@@ -480,6 +552,12 @@ async fn save(
     Ok(summary)
 }
 
+fn failed(message: &str) -> WorktreeState {
+    WorktreeState::Failed {
+        message: cut(message, MAX_TEXT_BYTES),
+    }
+}
+
 /// Why a creation or a removal isn't done.
 enum Stop {
     /// Stored as `Failed`: nothing is under way any more.
@@ -493,40 +571,36 @@ const STORE_RETRY: Duration = Duration::from_millis(200);
 /// end: the store refuses while one has a process recorded (S13).
 const RECORD_PATIENCE: Duration = Duration::from_secs(30);
 
-/// Stores how a creation or a removal ended, after the lock files that a
-/// failed one left. `branch` is the one it was about, which `t` may not have
-/// any more. While the disk is full the worktree stays as it is
-/// shown, with its intent stored, until the store takes writes again or the
-/// daemon drains or stops.
+/// Stores blocks for what git left, and says whether they are. Otherwise the
+/// daemon ends, and the intent stays stored for the next start.
+async fn block_left(inner: &Inner, edit: &Edit<'_>, t: &WorktreeRecord, left: &[Left]) -> bool {
+    let recorded = locks::record(edit, &t.root_id, &t.worktree_id, left).await;
+    if let Err((_, error)) = &recorded {
+        eprintln!("atriumd: what git left wasn't blocked: {error}");
+        inner.request_stop(true);
+    }
+    recorded.is_ok()
+}
+
+/// Stores how a creation or a removal ended, after blocks for what its git
+/// `left`. While the disk is full the worktree stays as it is shown, with its
+/// intent stored, until the store takes writes again or the daemon drains or
+/// stops.
 async fn settle(
     inner: &Arc<Inner>,
     workspace: &WorkspaceId,
-    root: &RootRecord,
     t: &mut WorktreeRecord,
-    branch: Option<String>,
+    left: &[Left],
     cancel: &CancelToken,
     change: impl Fn(&mut WorktreeSummary),
 ) {
     t.updated_ms = now_ms();
-    // The next start looks for what isn't found or stored here.
-    let missed = |(_, error): Failure| eprintln!("atriumd: a lock file wasn't blocked: {error}");
-    let left = match t.state {
-        WorktreeState::Failed { .. } => {
-            let branches = branch.into_iter().collect();
-            let found = locks::find(root, &t.path, branches, false).await;
-            found.unwrap_or_else(|error| {
-                missed(error);
-                Vec::new()
-            })
-        }
-        _ => Vec::new(),
-    };
     loop {
         let Some(edit) = patient_edit(inner).await else {
             return;
         };
-        if let Err(error) = locks::record(&edit, &t.root_id, &t.worktree_id, &left).await {
-            missed(error);
+        if !block_left(inner, &edit, t, left).await {
+            return;
         }
         match save(&edit, workspace, t, &change).await {
             Ok(_) => return,
@@ -603,9 +677,10 @@ async fn set_base(
     until: Instant,
 ) -> Result<Value, Failure> {
     check_ref(&name)?;
-    let read = reader(inner, &id, until).await?;
-    let root = root_record(inner.ws.store.as_ref(), &read.tree.root_id).await?;
-    let commit = resolve(inner, &git_read(inner), &read.ctx, &root, &name).await?;
+    let tree = reader(inner, &id, until).await?.tree;
+    let root = root_record(inner.ws.store.as_ref(), &tree.root_id).await?;
+    let ctx = in_main(inner, &root, until);
+    let commit = resolve(inner, &git_read(inner), &ctx, &root, &name).await?;
     let edit = inner.ws.edit_until(inner, until).await?;
     let tree = ready(inner, &id)?;
     let mut t = record(edit.store(), &id).await?;
@@ -659,13 +734,13 @@ async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<V
         let seen = inner.hub().ws.trees.get(&id).and_then(|t| t.head.clone());
         (t, root, seen)
     };
-    locks::clear(inner, &t, until).await?;
+    locks::clear(inner, &root, &t, until).await?;
     blocks::check(inner, Action::Read)?;
     let stop = inner.ws.stop_token();
     let ctx = context(&t.root_id, Some(&id), &t.path, None, until, stop);
     let git = git_read(inner);
     check_checkout(&ctx, &root, &root.path).await?;
-    let entry = entries(&git, &ctx, &root)
+    let entry = entries(&git, &in_main(inner, &root, until), &root)
         .await
         .map_err(|e| read_failure(inner, &id, e))?
         .into_iter()
@@ -687,7 +762,10 @@ async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<V
     let status = if here {
         let base = t.base.as_ref().map(|b| b.commit.as_str());
         let status = git.status(&ctx, &t.path, base).await;
-        Some(status.map_err(|e| read_failure(inner, &id, e))?)
+        let status = status.map_err(|e| read_failure(inner, &id, e))?;
+        let upstream = status.upstream.as_ref();
+        upstream.map_or(Ok(()), |upstream| shown_ref(&upstream.name))?;
+        Some(status)
     } else {
         None
     };
@@ -709,11 +787,8 @@ async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<V
     if let Some(entry) = &entry
         && now.kind != WorktreeKind::Owned
     {
-        // A branch over its cap isn't shown cut (S14).
-        now.branch = entry
-            .branch
-            .clone()
-            .filter(|branch| branch.len() <= MAX_REF_BYTES);
+        entry.branch.as_deref().map_or(Ok(()), shown_ref)?;
+        now.branch = entry.branch.clone();
     }
     if now != before {
         now.updated_ms = now_ms();
@@ -746,12 +821,21 @@ async fn refresh(inner: &Arc<Inner>, id: WorktreeId, until: Instant) -> Result<V
 /// only automatic-safe git (S7, S9).
 pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
     let mut ended_now = Vec::new();
+    let mut removed = Vec::new();
     for workspace in inner.ws.store.workspaces().await? {
         for mut t in inner.ws.store.worktrees().await? {
+            if t.state == WorktreeState::Removing && t.op.is_none() {
+                // It was never accepted, so there is nothing to end. A
+                // refresh shows what the worktree is.
+                let root = |r: &RootRecord| r.root_id == t.root_id;
+                if workspace.roots.iter().any(root) {
+                    t.state = failed("The removal was never started: the daemon ended before it");
+                    t.updated_ms = now_ms();
+                    ended_now.push((workspace.workspace_id.clone(), t, Vec::new()));
+                }
+                continue;
+            }
             let Some(op) = t.op.clone() else { continue };
-            // A creation that is taken back forgets its branch, but git may
-            // have left it locked.
-            let branch = t.branch.clone();
             let mut roots = workspace.roots.iter();
             let Some(root) = roots.find(|r| r.root_id == t.root_id) else {
                 continue;
@@ -761,6 +845,7 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
             let stop = inner.ws.stop_token();
             let guard = RootWrite::acquire(inner, &root.root_id, Some(&t.worktree_id), until).await;
             let ctx = context(&t.root_id, Some(&t.worktree_id), &t.path, None, until, stop);
+            let mut gone = false;
             let ended = match (&guard, op) {
                 (
                     Ok(guard),
@@ -787,12 +872,8 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
                         branch, branch_tip, ..
                     },
                 ) => {
-                    let ended =
-                        remove::recover(inner, guard.git(), &ctx, root, &t, branch, branch_tip);
-                    match ended.await {
-                        Ok(()) => continue,
-                        Err(stop) => Err(stop),
-                    }
+                    gone = true;
+                    remove::recover(inner, guard.git(), &ctx, root, &t, branch, branch_tip).await
                 }
                 (Err((_, message)), op) => {
                     if let WorktreeOp::Create {
@@ -808,34 +889,49 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
                     )))
                 }
             };
-            let mut left = Vec::new();
             match ended {
+                // Its record goes, once what it left is blocked.
+                Ok(()) if gone => {}
                 Ok(()) => t.state = WorktreeState::Ready,
                 Err(Stop::Failed(message)) => {
-                    t.state = WorktreeState::Failed {
-                        message: cut(&message, MAX_TEXT_BYTES),
-                    };
-                    let branches = branch.into_iter().collect();
-                    let found = locks::find(root, &t.path, branches, false).await;
-                    left = found.map_err(start_error)?;
+                    t.state = failed(&message);
+                    gone = false;
                 }
                 Err(Stop::Leave) => continue,
             }
-            t.op = None;
-            t.updated_ms = now_ms();
-            ended_now.push((id.clone(), t, left));
+            // However it ended now: the crash is what can have left them.
+            let left = locks::find(root, &t.path).await;
+            if gone {
+                removed.push((id.clone(), t, left));
+            } else {
+                t.op = None;
+                t.updated_ms = now_ms();
+                ended_now.push((id.clone(), t, left));
+            }
         }
     }
     // Only now: a block of one would keep the others from being cleaned up.
     // And before the intents go, which are what finds these files again.
-    let edit = inner.ws.edit(inner).await.map_err(start_error)?;
-    for (_, t, left) in &ended_now {
-        match locks::record(&edit, &t.root_id, &t.worktree_id, left).await {
-            // As below.
-            Ok(()) | Err((ErrorCode::StorageReadOnly, _)) => {}
-            Err(failure) => return Err(start_error(failure)),
+    {
+        let edit = inner.ws.edit(inner).await.map_err(start_error)?;
+        for (_, t, left) in ended_now.iter().chain(&removed) {
+            let recorded = locks::record(&edit, &t.root_id, &t.worktree_id, left).await;
+            recorded.map_err(start_error)?;
         }
     }
+    // Nothing else runs yet, so a record in use is blocked for good, and a
+    // full disk is left to the next start.
+    let now = CancelToken::default();
+    now.cancel();
+    for (id, mut t, left) in removed {
+        if let Err(Stop::Failed(message)) = remove::forget(inner, &t.worktree_id, &now).await {
+            t.state = failed(&message);
+            t.op = None;
+            t.updated_ms = now_ms();
+            ended_now.push((id, t, left));
+        }
+    }
+    let edit = inner.ws.edit(inner).await.map_err(start_error)?;
     for (id, t, _) in &ended_now {
         match save(&edit, id, t, |_| {}).await {
             // A full disk doesn't stop the daemon from starting. The intent

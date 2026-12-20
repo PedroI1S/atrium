@@ -2,6 +2,7 @@
 //! then the branch, if asked and still at the recorded tip, then the record.
 
 use super::*;
+use crate::commands::Decision;
 use crate::git_ops::{Tracked, track};
 use atrium_git::Git;
 use atrium_protocol::git::GitOpState;
@@ -141,9 +142,10 @@ pub(super) async fn remove(
     id: WorktreeId,
     discard_changes: bool,
     deletion: BranchDeletion,
-    until: Instant,
+    decision: &Decision,
 ) -> Result<Value, Failure> {
     validate_id(&id.0, "wt_")?;
+    let until = decision.until;
     let (t, root) = {
         let edit = inner.ws.edit_until(inner, until).await?;
         let t = removable(inner, &edit, &id).await?;
@@ -154,8 +156,9 @@ pub(super) async fn remove(
     let git = git_read(inner);
     let stop = inner.ws.stop_token();
     let ctx = context(&t.root_id, Some(&id), &t.path, None, until, stop);
+    let main = in_main(inner, &root, until);
     let failed = |e| git_failure(inner, e);
-    match place(&git, &ctx, &root, &t).await.map_err(failed)? {
+    match place(&git, &main, &root, &t).await.map_err(failed)? {
         Place::Present if !discard_changes => {
             check_checkout(&ctx, &root, &t.path).await?;
             let status = git.status(&ctx, &t.path, None).await.map_err(failed)?;
@@ -173,7 +176,7 @@ pub(super) async fn remove(
     }
     let branch_tip = match (&t.branch, deletion) {
         (None, _) | (_, BranchDeletion::Keep) => None,
-        (Some(branch), _) => tip(&git, &ctx, &root, branch).await.map_err(failed)?,
+        (Some(branch), _) => tip(&git, &main, &root, branch).await.map_err(failed)?,
     };
 
     let edit = inner.ws.edit_until(inner, until).await?;
@@ -188,17 +191,30 @@ pub(super) async fn remove(
     };
     available(inner, until)?;
     let tracked = track(inner, &id.0)?;
-    let mut t = now;
+    // What says what to delete is stored only once the removal is accepted.
+    // A crash before that leaves a worktree that nothing was done to.
+    let mut t = now.clone();
     t.state = WorktreeState::Removing;
-    t.op = Some(WorktreeOp::Remove {
-        discard_changes,
-        branch: deletion,
-        branch_tip: branch_tip.clone(),
-    });
     t.updated_ms = now_ms();
-    save(&edit, &workspace, &t, |_| {})
-        .await
-        .map_err(store_failure)?;
+    let store = edit.store();
+    store.put_worktree(&t).await.map_err(store_failure)?;
+    let mut accepted = decision.accept(inner, Value::Null);
+    if accepted.is_ok() {
+        t.op = Some(WorktreeOp::Remove {
+            discard_changes,
+            branch: deletion,
+            branch_tip: branch_tip.clone(),
+        });
+        let saved = save(&edit, &workspace, &t, |_| {}).await;
+        accepted = saved.map(|_| ()).map_err(store_failure);
+    }
+    if let Err(refused) = accepted {
+        // It was shown to nobody, and a refresh stores the state again.
+        if let Err(error) = store.put_worktree(&now).await {
+            eprintln!("atriumd: a refused removal wasn't taken back: {error}");
+        }
+        return Err(refused);
+    }
     drop(edit);
     let task = Removal {
         inner: inner.clone(),
@@ -238,35 +254,60 @@ impl Removal {
                 until,
             ) => guard,
         };
+        let mut left = Vec::new();
         let ended = match &guard {
-            Ok(guard) => self.unmake(guard.git()).await,
+            Ok(guard) => {
+                let mut broke_off = false;
+                let mut ended = self.unmake(guard.git(), &mut broke_off).await;
+                if broke_off || ended.is_err() {
+                    left = locks::find(&self.root, &self.t.path).await;
+                }
+                if ended.is_ok() {
+                    ended = self.forget(&left).await;
+                }
+                ended
+            }
             Err((_, message)) => Err(Stop::Failed(format!("Not removed: {message}"))),
         };
         let Err(Stop::Failed(message)) = ended else {
             return;
         };
-        self.t.state = WorktreeState::Failed {
-            message: cut(&message, MAX_TEXT_BYTES),
-        };
+        self.t.state = failed(&message);
         self.t.op = None;
         let cancel = self.tracked.cancel.clone();
-        let (workspace, root, t) = (&self.workspace, &self.root, &mut self.t);
-        let branch = t.branch.clone();
-        settle(&self.inner, workspace, root, t, branch, &cancel, |_| {}).await;
+        let (workspace, t) = (&self.workspace, &mut self.t);
+        settle(&self.inner, workspace, t, &left, &cancel, |_| {}).await;
     }
 
-    async fn unmake(&self, git: &Git) -> Result<(), Stop> {
+    /// The last step. What git left is blocked first, and a block keeps the
+    /// record too.
+    async fn forget(&self, left: &[Left]) -> Result<(), Stop> {
+        if !left.is_empty() {
+            let Some(edit) = patient_edit(&self.inner).await else {
+                return Err(Stop::Leave);
+            };
+            if !block_left(&self.inner, &edit, &self.t, left).await {
+                return Err(Stop::Leave);
+            }
+        }
+        forget(&self.inner, &self.t.worktree_id, &self.tracked.cancel).await
+    }
+
+    /// `broke_off` says that git's removal failed, whatever is gone by then.
+    async fn unmake(&self, git: &Arc<Git>, broke_off: &mut bool) -> Result<(), Stop> {
         let (root, t) = (&self.root, &self.t);
-        let limit = GIT_WORKTREE_TIMEOUT + COMMAND_DEADLINE;
-        let ctx = self.context(limit, &self.tracked.cancel);
+        let (id, cancel) = (&t.worktree_id, &self.tracked.cancel);
+        let until = Instant::now() + GIT_WORKTREE_TIMEOUT + COMMAND_DEADLINE;
+        let ctx = context(&t.root_id, Some(id), &t.path, None, until, cancel);
+        let late = || late_context(&self.inner, &t.root_id, id, &t.path, None);
         let not_removed = |e: GitError| Stop::Failed(format!("Not removed: {e}"));
         if let Place::Present = place(git, &ctx, root, t).await.map_err(not_removed)? {
             let removed = git
                 .remove_worktree(&ctx, &repo(root), &t.path, self.discard_changes)
                 .await;
+            *broke_off = removed.is_err();
             // However git ended, what counts is what is there now.
-            let late = self.context(COMMAND_DEADLINE, self.inner.ws.cleanup_token());
-            match (place(git, &late, root, t).await, removed) {
+            match (place(git, &late(), root, t).await, removed) {
                 (Ok(Place::Gone | Place::Unregistered), _) => {}
                 (_, Err(error)) => {
                     return Err(Stop::Failed(format!(
@@ -279,42 +320,29 @@ impl Removal {
                 }
             }
         }
-        let late = self.context(COMMAND_DEADLINE, self.inner.ws.cleanup_token());
-        let cancel = &self.tracked.cancel;
         let tip = self.branch_tip.clone();
-        complete(&self.inner, git, &late, root, t, self.deletion, tip, cancel).await
-    }
-
-    fn context(&self, limit: Duration, cancel: &CancelToken) -> GitCtx {
-        context(
-            &self.t.root_id,
-            Some(&self.t.worktree_id),
-            &self.t.path,
-            None,
-            Instant::now() + limit,
-            cancel,
-        )
+        complete(&self.inner, git, &late(), root, t, self.deletion, tip).await
     }
 }
 
 /// The steps after git's own removal, all of them automatic-safe, so that
-/// recovery can end a removal here too.
-#[allow(clippy::too_many_arguments)]
+/// recovery can end a removal here too. Only [`forget`] is left then.
 async fn complete(
     inner: &Arc<Inner>,
-    git: &Git,
+    git: &Arc<Git>,
     ctx: &GitCtx,
     root: &RootRecord,
     t: &WorktreeRecord,
     deletion: BranchDeletion,
     branch_tip: Option<String>,
-    cancel: &CancelToken,
 ) -> Result<(), Stop> {
     let failed = |e: GitError| Stop::Failed(format!("Not removed: {e}"));
     if let Place::Unregistered = place(git, ctx, root, t).await.map_err(failed)? {
         let leaf = t.leaf.map(|l| (l.dev, l.ino)).unwrap_or_default();
-        let removed = git.remove_empty_leaf(&t.path, leaf).map_err(failed)?;
-        if !removed && look_at_leaf(ctx, t).await.map_err(failed)? != Leaf::Nothing {
+        let path = t.path.clone();
+        let removed = change(git, move |git| git.remove_empty_leaf(&path, leaf)).await;
+        if !removed.map_err(failed)? && look_at_leaf(ctx, t).await.map_err(failed)? != Leaf::Nothing
+        {
             return Err(Stop::Failed(
                 "git no longer has the worktree, but its folder still has files. Delete the \
                  folder, then remove the worktree again"
@@ -323,52 +351,44 @@ async fn complete(
         }
     }
     if let (Some(branch), Some(expected)) = (&t.branch, branch_tip) {
-        delete_branch(inner, git, ctx, root, t, branch, &expected, deletion).await?;
+        delete_branch(inner, git, ctx, root, branch, &expected, deletion).await?;
     }
-    forget(inner, &t.worktree_id, cancel).await
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn delete_branch(
     inner: &Inner,
     git: &Git,
     ctx: &GitCtx,
     root: &RootRecord,
-    t: &WorktreeRecord,
     branch: &str,
     expected: &str,
     deletion: BranchDeletion,
 ) -> Result<(), Stop> {
-    let into = match (deletion, &t.base) {
-        (BranchDeletion::Force, _) => None,
-        (BranchDeletion::IfMerged, Some(base)) => Some(base.name.as_str()),
-        _ => return Ok(()),
-    };
+    if deletion == BranchDeletion::Keep {
+        return Ok(());
+    }
     let result = async {
         // Gone already: a crash came after the deletion, or the user did it.
         if tip(git, ctx, root, branch).await?.is_none() {
             return Ok(());
         }
-        // The base as a branch, if there is one: git prefers a tag.
-        let into = match into {
-            Some(into) => match tip(git, ctx, root, into).await? {
-                Some(commit) => Some(commit),
-                None => match git.resolve(ctx, &repo(root), into).await {
-                    // Nothing to compare with: it isn't known to be merged.
-                    Err(GitError::Failed { .. }) => return Ok(()),
-                    commit => Some(commit?),
-                },
-            },
-            None => None,
+        let into = match deletion {
+            BranchDeletion::IfMerged => Some(merged_into(git, ctx, root, branch).await?),
+            _ => None,
         };
-        git.delete_branch(ctx, &repo(root), branch, expected, into.as_deref())
-            .await
+        let deleted = git
+            .delete_branch(ctx, &repo(root), branch, expected, into.as_deref())
+            .await;
+        match deleted {
+            // Not merged, which is what the user asked about.
+            Err(GitError::Precondition(_)) if into.is_some() => Ok(()),
+            deleted => deleted,
+        }
     }
     .await;
     match result {
         Ok(()) => Ok(()),
-        // Not merged, or moved since: `IfMerged` keeps it.
-        Err(GitError::Precondition(_) | GitError::Changed(_)) if into.is_some() => Ok(()),
         Err(_) if inner.phase() == Phase::Stopping => Err(Stop::Leave),
         Err(error) => Err(Stop::Failed(format!(
             "The folder was removed, but the branch {branch} was kept: {error}"
@@ -376,8 +396,40 @@ async fn delete_branch(
     }
 }
 
+/// What `IfMerged` compares with: the commit of the branch that is checked out
+/// in the main checkout now. Never the worktree's base, which can be any
+/// revision, also this branch. Without such a branch nothing says that the
+/// commits are kept anywhere.
+async fn merged_into(
+    git: &Git,
+    ctx: &GitCtx,
+    root: &RootRecord,
+    branch: &str,
+) -> Result<String, GitError> {
+    let keep = |why: String| Err(GitError::Precondition(why));
+    let entries = entries(git, ctx, root).await?;
+    if let Some(here) = entries.iter().find(|e| e.branch.as_deref() == Some(branch)) {
+        return keep(format!("it is checked out in {}", here.path.display()));
+    }
+    let main = entries.into_iter().next().map(|e| (e.branch, e.head));
+    let Some((Some(main), Some(commit))) = main else {
+        return keep("the main checkout is on no branch that it could be merged into".into());
+    };
+    // Git lists the branch that another name stands for. HEAD has that name.
+    let dir = root.common_dir.clone();
+    let named = look(ctx, move || locks::checked_out(&dir)).await?;
+    if named != Some(main.into()) {
+        return keep("Atrium can't tell that the main checkout is directly on a branch".into());
+    }
+    Ok(commit)
+}
+
 /// Deletes the record and its history, and shows it once that is stored.
-async fn forget(inner: &Arc<Inner>, id: &WorktreeId, cancel: &CancelToken) -> Result<(), Stop> {
+pub(super) async fn forget(
+    inner: &Arc<Inner>,
+    id: &WorktreeId,
+    cancel: &CancelToken,
+) -> Result<(), Stop> {
     let patience = Instant::now() + RECORD_PATIENCE;
     loop {
         let Some(edit) = patient_edit(inner).await else {
@@ -426,7 +478,7 @@ async fn forget(inner: &Arc<Inner>, id: &WorktreeId, cancel: &CancelToken) -> Re
 /// again: that would be git deleting files with no user action (S3, S9).
 pub(super) async fn recover(
     inner: &Arc<Inner>,
-    git: &Git,
+    git: &Arc<Git>,
     ctx: &GitCtx,
     root: &RootRecord,
     t: &WorktreeRecord,
@@ -435,7 +487,8 @@ pub(super) async fn recover(
 ) -> Result<(), Stop> {
     let interrupted =
         |why: &str| Stop::Failed(format!("The removal was interrupted by a restart: {why}"));
-    git_dir(root, &root.path).map_err(|(_, message)| interrupted(&message))?;
+    let main = check_checkout(ctx, root, &root.path).await;
+    main.map_err(|(_, message)| interrupted(&message))?;
     match place(git, ctx, root, t).await {
         Ok(Place::Present) => {
             return Err(interrupted(
@@ -445,9 +498,5 @@ pub(super) async fn recover(
         Ok(Place::Gone | Place::Unregistered) => {}
         Err(error) => return Err(interrupted(&error.to_string())),
     }
-    // Nothing else runs yet, so a record in use is blocked for good, and a
-    // full disk is left to the next start.
-    let now = CancelToken::default();
-    now.cancel();
-    complete(inner, git, ctx, root, t, deletion, branch_tip, &now).await
+    complete(inner, git, ctx, root, t, deletion, branch_tip).await
 }

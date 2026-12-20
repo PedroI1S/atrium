@@ -65,7 +65,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match atrium_daemon::run_to_end(runtime, run(dev_socket)) {
+    match runtime.block_on(run(dev_socket)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("atriumd: {error}");

@@ -17,7 +17,7 @@ pub(super) fn refused(code: ErrorCode, message: &str) -> GitOpOutcome {
 /// Paths are never cut (S14): one over its cap is left out and counted.
 fn conflict(mut paths: Vec<String>, cleaned: bool) -> GitOpOutcome {
     let all = paths.len();
-    paths.retain(|p| p.len() <= MAX_PATH_BYTES);
+    paths.retain(|p| fits(p, MAX_PATH_BYTES));
     paths.truncate(MAX_CONFLICT_PATHS);
     GitOpOutcome::Conflict {
         omitted: (all - paths.len()) as u32,
@@ -145,27 +145,39 @@ pub(super) fn url_display(url: &str) -> String {
     shown
 }
 
-/// A hook or a helper may print the URL it was given. `atrium-git` keeps only
-/// the end of what they print, so the text can also begin inside the
-/// credentials.
-pub(super) fn redact(mut error: GitError, url: &str) -> GitError {
-    use GitError::*;
-    if let Some(range) = userinfo(url)
-        && let Failed {
-            stderr_tail: text, ..
-        }
-        | Invalid(text)
-        | Precondition(text)
-        | Unknown(text)
-        | Record(text) = &mut error
+/// For whatever reads or uses a push URL. Git, its hooks and its helpers print
+/// the credentials in it in forms of their own, so nothing that they print is
+/// shown or stored. What is left is the exit code.
+pub(super) fn unprinted(mut error: GitError, doing: &str) -> GitError {
+    // Only this one has what git printed.
+    if let GitError::Failed {
+        code, stderr_tail, ..
+    } = &mut error
     {
-        let secret = &url[range];
-        // What is left of a character that was cut.
-        let start = text.trim_start_matches(char::REPLACEMENT_CHARACTER);
-        let cut = secret
-            .char_indices()
-            .find_map(|(at, _)| start.strip_prefix(&secret[at..]));
-        *text = cut.unwrap_or(text).replace(secret, "");
+        let how = match code {
+            Some(code) => format!("with exit code {code}"),
+            None => "by a signal".into(),
+        };
+        *stderr_tail = format!("{doing} ended {how}");
+    }
+    error
+}
+
+/// The same for the push itself, with the usual reasons for its exit codes.
+pub(super) fn push_failed(error: GitError) -> GitError {
+    let usual = match &error {
+        GitError::Failed { code: Some(1), .. } => {
+            ". Usually the remote has rejected it, or a hook has"
+        }
+        GitError::Failed {
+            code: Some(128), ..
+        } => ". Usually the remote can't be reached, or it refuses the sign-in",
+        _ => "",
+    };
+    let mut error = unprinted(error, "git push");
+    if let GitError::Failed { stderr_tail, .. } = &mut error {
+        stderr_tail.push_str(usual);
+        stderr_tail.push_str(". Push in a terminal to see what git says");
     }
     error
 }
@@ -191,34 +203,23 @@ mod tests {
     }
 
     #[test]
-    fn a_hooks_message_loses_the_credentials() {
-        let url = "https://me:s3cret@host/a.git";
-        let shown = |stderr: &str| {
-            let error = GitError::Failed {
-                code: Some(1),
-                stderr_tail: stderr.into(),
+    fn a_failed_push_says_its_exit_code_and_nothing_that_git_printed() {
+        for (code, says) in [
+            (Some(1), "rejected"),
+            (Some(128), "sign-in"),
+            (Some(9), "exit code 9. Push"),
+            (None, "by a signal"),
+        ] {
+            let failed = || GitError::Failed {
+                code,
+                stderr_tail: "s3cret".into(),
                 cleaned: false,
             };
-            match redact(error, url) {
-                GitError::Failed { stderr_tail, .. } => stderr_tail,
-                _ => panic!(),
-            }
-        };
-        assert_eq!(
-            shown(&format!("pre-push {url} said me:s3cret@ twice")),
-            "pre-push https://host/a.git said  twice"
-        );
-        // Wherever `atrium-git` cut it.
-        let printed = format!("{url} refused");
-        for start in 0..printed.len() {
-            let shown = shown(&printed[start..]);
-            assert!(!shown.contains('@'), "{shown}");
-            assert!("https://host/a.git refused".ends_with(&shown), "{shown}");
+            let push = push_failed(failed()).to_string();
+            assert!(push.contains(says) && !push.contains("s3cret"), "{push}");
+            let read = unprinted(failed(), "A read").to_string();
+            assert!(read.contains("A read ended") && !read.contains("s3cret"));
         }
-        let GitError::Unknown(text) = redact(GitError::Unknown(url.into()), url) else {
-            panic!()
-        };
-        assert_eq!(text, "https://host/a.git");
     }
 
     /// S14 counts the bytes of the JSON.
@@ -237,12 +238,15 @@ mod tests {
 
     #[test]
     fn paths_are_counted_not_cut() {
-        let mut paths = vec!["x".repeat(MAX_PATH_BYTES + 1), "y".repeat(MAX_PATH_BYTES)];
+        // As JSON, so with the quotes and what is escaped.
+        let fits = format!("{}\"\\", "y".repeat(MAX_PATH_BYTES - 6));
+        assert_eq!(json!(fits).to_string().len(), MAX_PATH_BYTES);
+        let mut paths = vec![format!("{fits}x"), fits.clone()];
         paths.extend((0..MAX_CONFLICT_PATHS).map(|i| i.to_string()));
         let GitOpOutcome::Conflict { paths, omitted, .. } = conflict(paths, true) else {
             panic!()
         };
         assert_eq!((paths.len(), omitted), (MAX_CONFLICT_PATHS, 2));
-        assert_eq!(paths[0].len(), MAX_PATH_BYTES);
+        assert_eq!(paths[0], fits);
     }
 }

@@ -44,7 +44,7 @@ pub(crate) struct State {
     stop: CancelToken,
     /// Cancelled when `stop_all` waits no longer.
     over: CancelToken,
-    /// Set, under Edit, when `stop_all` is over: no process starts any more.
+    /// Set when `stop_all` waits no longer: no process is recorded any more.
     closed: AtomicBool,
     // Private stage state stays in the owning module. No callbacks from
     // those modules may keep a strong reference back to Inner.
@@ -115,6 +115,17 @@ impl State {
         })
     }
 
+    /// The same for who records a process. `stop` ends the wait at once, as
+    /// the record would be refused.
+    pub(crate) async fn edit_to_start<'a>(
+        &'a self,
+        inner: &'a Inner,
+        stop: &CancelToken,
+    ) -> Result<Edit<'a>, Failure> {
+        let until = Instant::now() + COMMAND_DEADLINE;
+        before(stop, until, self.edit(inner)).await
+    }
+
     /// Cancelled when the daemon stops. The cancel of a command's reads.
     pub(crate) fn stop_token(&self) -> &CancelToken {
         &self.stop
@@ -165,7 +176,7 @@ impl WriteScope {
 #[must_use]
 pub(crate) struct RootWrite {
     _lock: OwnedMutexGuard<()>,
-    git: Git,
+    git: Arc<Git>,
 }
 
 impl RootWrite {
@@ -186,7 +197,7 @@ impl RootWrite {
         blocks::check(inner, Action::Write(id, tree))?;
         Ok(Self {
             _lock: lock,
-            git: git(
+            git: Arc::new(git(
                 inner,
                 Recorder::new(
                     inner,
@@ -195,10 +206,10 @@ impl RootWrite {
                         tree: tree.cloned(),
                     }),
                 ),
-            ),
+            )),
         })
     }
-    pub(crate) fn git(&self) -> &Git {
+    pub(crate) fn git(&self) -> &Arc<Git> {
         &self.git
     }
 }
@@ -296,9 +307,16 @@ fn json_len(ch: char) -> usize {
 }
 const JSON_QUOTES: usize = 2;
 
+/// Whether a text takes at most `max` bytes as JSON. What has a meaning (a
+/// path, a name, a message to commit) is never cut (S14): one that doesn't
+/// fit is refused if it was given, and left out and counted in a list.
+pub(crate) fn fits(text: &str, max: usize) -> bool {
+    text.chars().map(json_len).sum::<usize>() + JSON_QUOTES <= max
+}
+
 /// [`cut`], but it keeps the end of the text.
 pub(crate) fn cut_start(text: &str, max: usize) -> String {
-    if text.chars().map(json_len).sum::<usize>() + JSON_QUOTES <= max {
+    if fits(text, max) {
         return text.to_owned();
     }
     let mut used = JSON_QUOTES + "…".len();
@@ -359,20 +377,28 @@ async fn before<T>(
 
 /// Looks at the disk off the runtime's threads. The look may outlive the
 /// wait for it, so `work` only reads, and owns no lock, permit or `Inner`.
+/// And it has a thread that isn't the runtime's, which waits at its end for
+/// its own: a disk that hangs keeps no daemon from ending. What must be
+/// waited for belongs in `spawn_blocking`.
 pub(crate) async fn disk<T: Send + 'static>(
     stop: &CancelToken,
     until: Instant,
     work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
     before(stop, until, async move {
-        tokio::task::spawn_blocking(move || {
-            if Instant::now() >= until {
-                return Err(deadline());
-            }
-            work()
-        })
-        .await
-        .map_err(internal)?
+        let (done, found) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("disk".into())
+            .spawn(move || {
+                let found = if Instant::now() >= until {
+                    Err(deadline())
+                } else {
+                    work()
+                };
+                let _ = done.send(found);
+            })
+            .map_err(internal)?;
+        found.await.map_err(internal)?
     })
     .await
 }
@@ -529,10 +555,10 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
     {
         return Err(io::Error::other("empty-hooks is not empty").into());
     }
-    crate::git_ops::recover(inner).await?;
+    let interrupted = crate::git_ops::recover(inner).await?;
     crate::checks::recover(inner).await?;
     crate::worktrees::recover(inner).await?;
-    crate::worktrees::recover_locks(inner).await?;
+    crate::worktrees::recover_locks(inner, interrupted).await?;
     crate::checks::sweep_logs(inner).await?;
     discovery::recover(inner).await?;
     crate::checks::ready(inner).await
@@ -565,8 +591,8 @@ const STOP_LIMIT: Duration = GIT_ENDS
     .saturating_add(GIT_CLEANS_UP)
     .saturating_add(COMMAND_DEADLINE);
 
-/// The wait for Edit to close under it. It is held for longer only if the
-/// store hangs, and then nothing gets a process recorded either.
+/// The wait for a recording that is under way when it closes. One takes longer
+/// only if the store hangs, and it is refused then too.
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 pub(crate) async fn stop_all(inner: &Arc<Inner>) {
@@ -601,11 +627,11 @@ async fn stop_within(inner: &Arc<Inner>, limit: Duration) {
     if !matches!(timeout(limit, drain).await, Ok(Ok(()))) {
         eprintln!("atriumd: incomplete workspace shutdown, recover durable intents on restart");
     }
-    // First the token: whoever has a process recorded, and not started yet,
-    // sees it before the start. Then the flag, under the lock that records
-    // them, so that no record is being made meanwhile.
-    state.ws.over.cancel();
-    let edit = timeout(CLOSE_LIMIT, state.ws.gate.lock()).await;
+    // First the flag, so that no recording under way is passed any more: each
+    // asks for it last, whether it can be waited for here or not. Then the
+    // token, for who has a process recorded and not started yet.
     state.ws.closed.store(true, Ordering::SeqCst);
-    drop(edit);
+    state.ws.over.cancel();
+    // Whoever records has Edit, also until a refused record is gone again.
+    let _ = timeout(CLOSE_LIMIT, state.ws.gate.lock()).await;
 }

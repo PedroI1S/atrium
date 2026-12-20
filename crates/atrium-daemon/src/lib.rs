@@ -1361,16 +1361,6 @@ impl Daemon {
     }
 }
 
-/// Runs `work`, then lets the runtime go. Dropping it would wait without a
-/// limit for a look at a disk that doesn't answer (`workspaces::disk`), which
-/// a stop leaves behind. The process ends next, and the kernel with it frees
-/// what such a look still holds.
-pub fn run_to_end<T>(runtime: tokio::runtime::Runtime, work: impl Future<Output = T>) -> T {
-    let result = runtime.block_on(work);
-    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

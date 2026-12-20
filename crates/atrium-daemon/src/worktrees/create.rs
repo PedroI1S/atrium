@@ -6,6 +6,7 @@
 //! 4. the checkout, then `Ready`.
 
 use super::*;
+use crate::commands::Decision;
 use crate::git_ops::{Tracked, track};
 use atrium_checks::AtriumToml;
 use atrium_git::Git;
@@ -96,7 +97,7 @@ fn folder(inner: &Inner, root: &RootRecord, dir: Option<&str>, slug: &str) -> Pa
 /// folder that exists.
 fn check_folder(inner: &Inner, path: &Path) -> Result<(), Failure> {
     let refuse = |why: &str| Err(failure(ErrorCode::Precondition, why));
-    if path.to_str().is_none_or(|p| p.len() > MAX_PATH_BYTES) {
+    if path.to_str().is_none_or(|p| !fits(p, MAX_PATH_BYTES)) {
         return Err(invalid("The worktree's path is too long"));
     }
     if !path.is_absolute()
@@ -130,14 +131,66 @@ fn check_folder(inner: &Inner, path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+/// A creation that is stored and shown, and has made nothing yet: neither has
+/// the recovery of one after a crash. [`Reserved::start`] it once the command
+/// that wants it was accepted, or [`Reserved::undo`] it.
+pub(crate) struct Reserved {
+    pub(crate) summary: WorktreeSummary,
+    root: RootRecord,
+    t: WorktreeRecord,
+    tracked: Tracked,
+    /// It has this long to get the root's lock, from when it was stored.
+    until: Instant,
+}
+
+impl Reserved {
+    pub(crate) fn start(self, inner: &Arc<Inner>) {
+        tokio::spawn(run(inner.clone(), self));
+    }
+
+    /// In a task of its own: a full disk can keep it, and not the answer.
+    pub(crate) fn undo(mut self, inner: &Arc<Inner>) {
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            let (id, cancel) = (&self.t.worktree_id, &self.tracked.cancel);
+            let Err(Stop::Failed(message)) = remove::forget(&inner, id, cancel).await else {
+                return;
+            };
+            self.t.state = failed(&message);
+            self.t.op = None;
+            self.t.branch = None;
+            let workspace = &self.summary.workspace_id;
+            settle(&inner, workspace, &mut self.t, &[], cancel, |_| {}).await;
+        });
+    }
+}
+
 pub(super) async fn create(
     inner: &Arc<Inner>,
     workspace: WorkspaceId,
     root_id: RootId,
     name: String,
     base: Option<String>,
+    decision: &Decision,
+) -> Result<Value, Failure> {
+    let reserved = reserve(inner, workspace, root_id, name, base, decision.until).await?;
+    let answer = json!(reserved.summary);
+    if let Err(refused) = decision.accept(inner, answer.clone()) {
+        reserved.undo(inner);
+        return Err(refused);
+    }
+    reserved.start(inner);
+    Ok(answer)
+}
+
+pub(crate) async fn reserve(
+    inner: &Arc<Inner>,
+    workspace: WorkspaceId,
+    root_id: RootId,
+    name: String,
+    base: Option<String>,
     until: Instant,
-) -> Result<WorktreeSummary, Failure> {
+) -> Result<Reserved, Failure> {
     let slug = slug(&name)?;
     if let Some(base) = &base {
         check_ref(base)?;
@@ -154,8 +207,7 @@ pub(super) async fn create(
     check_ref(&branch)?;
     check_ref(&format!("{BRANCHES}{branch}"))?;
 
-    let stop = inner.ws.stop_token();
-    let ctx = context(&root_id, None, &root.path, None, until, stop);
+    let ctx = in_main(inner, &root, until);
     let target = path.clone();
     let free = look(&ctx, move || {
         std::fs::symlink_metadata(&target).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -183,17 +235,14 @@ pub(super) async fn create(
         }
     };
     let commit = resolve(inner, &git, &ctx, &root, &revision).await?;
-    match git
-        .resolve(&ctx, &repo(&root), &format!("{BRANCHES}{branch}"))
-        .await
-    {
-        Ok(_) => {
+    match tip(&git, &ctx, &root, &branch).await {
+        Ok(Some(_)) => {
             return Err(failure(
                 ErrorCode::Precondition,
                 "The branch exists already",
             ));
         }
-        Err(GitError::Failed { .. }) => {}
+        Ok(None) => {}
         Err(error) => return Err(git_failure(inner, error)),
     }
 
@@ -234,27 +283,30 @@ pub(super) async fn create(
     let summary = save(&edit, &workspace, &t, |_| {})
         .await
         .map_err(store_failure)?;
-    drop(edit);
-    tokio::spawn(run(inner.clone(), workspace, root, t, tracked));
-    Ok(summary)
+    Ok(Reserved {
+        summary,
+        root,
+        t,
+        tracked,
+        until: Instant::now() + GIT_WORKTREE_TIMEOUT,
+    })
 }
 
-async fn run(
-    inner: Arc<Inner>,
-    workspace: WorkspaceId,
-    root: RootRecord,
-    mut t: WorktreeRecord,
-    tracked: Tracked,
-) {
-    let cancel = &tracked.cancel;
-    let branch = t.branch.clone();
-    let until = Instant::now() + GIT_WORKTREE_TIMEOUT;
+async fn run(inner: Arc<Inner>, reserved: Reserved) {
+    let Reserved {
+        summary: WorktreeSummary { workspace_id, .. },
+        root,
+        mut t,
+        tracked,
+        until,
+    } = reserved;
+    let (workspace, cancel) = (workspace_id, &tracked.cancel);
     let guard = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(failure(ErrorCode::Busy, "Daemon stopping")),
         guard = RootWrite::acquire(&inner, &t.root_id, Some(&t.worktree_id), until) => guard,
     };
-    let (ended, _guard) = match guard {
+    let (ended, guard) = match guard {
         Ok(guard) => {
             let ended = make(&inner, &guard, &workspace, &root, &mut t, cancel).await;
             (ended, Some(guard))
@@ -271,21 +323,23 @@ async fn run(
             head
         }
         Err(Stop::Failed(message)) => {
-            t.state = WorktreeState::Failed {
-                message: cut(&message, MAX_TEXT_BYTES),
-            };
+            t.state = failed(&message);
             None
         }
         Err(Stop::Leave) => return,
     };
     t.op = None;
-    settle(&inner, &workspace, &root, &mut t, branch, cancel, |s| {
+    let left = match (&t.state, &guard) {
+        (WorktreeState::Failed { .. }, Some(_)) => locks::find(&root, &t.path).await,
+        _ => Vec::new(),
+    };
+    settle(&inner, &workspace, &mut t, &left, cancel, |s| {
         s.head = head.clone()
     })
     .await;
 }
 
-async fn make(
+pub(super) async fn make(
     inner: &Arc<Inner>,
     guard: &RootWrite,
     workspace: &WorkspaceId,
@@ -301,9 +355,7 @@ async fn make(
         Err((_, message)) => message,
     };
     // The cleanup doesn't listen to the cancel that may have caused it.
-    let until = Instant::now() + COMMAND_DEADLINE;
-    let late = inner.ws.cleanup_token();
-    let ctx = context(&t.root_id, Some(&id), &t.path, None, until, late);
+    let ctx = late_context(inner, &t.root_id, &id, &t.path, None);
     let Some(WorktreeOp::Create {
         branch,
         branch_created,
@@ -332,7 +384,7 @@ async fn make(
 
 pub(super) async fn steps(
     inner: &Arc<Inner>,
-    git: &Git,
+    git: &Arc<Git>,
     ctx: &GitCtx,
     workspace: &WorkspaceId,
     root: &RootRecord,
@@ -344,7 +396,9 @@ pub(super) async fn steps(
     check_folder_again(inner, t)?;
     // No process: the recorder doesn't ask about this one.
     blocks::check(inner, Action::Write(&t.root_id, Some(&t.worktree_id)))?;
-    let (dev, ino) = git.create_leaf(&repo(root), &t.path).map_err(failed)?;
+    let (repository, path) = (repo(root), t.path.clone());
+    let made = change(git, move |git| git.create_leaf(&repository, &path)).await;
+    let (dev, ino) = made.map_err(failed)?;
     t.leaf = Some(LeafId { dev, ino });
     store_step(inner, workspace, t).await?;
 
@@ -406,7 +460,7 @@ async fn store_step(
 /// put it. Automatic-safe. Says what is left, for the user, and keeps
 /// `t.branch` only if the branch is Atrium's and still there.
 async fn undo(
-    git: &Git,
+    git: &Arc<Git>,
     ctx: &GitCtx,
     root: &RootRecord,
     t: &mut WorktreeRecord,
@@ -418,7 +472,11 @@ async fn undo(
     let mut left = "";
     if let Some(id) = t.leaf {
         if let Leaf::Ours(_) = look_at_leaf(ctx, t).await? {
-            git.remove_empty_leaf(&t.path, (id.dev, id.ino))?;
+            let path = t.path.clone();
+            change(git, move |git| {
+                git.remove_empty_leaf(&path, (id.dev, id.ino))
+            })
+            .await?;
         }
         left = match look_at_leaf(ctx, t).await? {
             Leaf::Nothing => "",
@@ -456,7 +514,7 @@ async fn undo(
 /// After a crash: a checkout that git finished is adopted, anything else is
 /// taken back.
 pub(super) async fn recover(
-    git: &Git,
+    git: &Arc<Git>,
     ctx: &GitCtx,
     root: &RootRecord,
     t: &mut WorktreeRecord,
@@ -466,13 +524,16 @@ pub(super) async fn recover(
 ) -> Result<(), Stop> {
     const INTERRUPTED: &str = "The creation was interrupted by a restart";
     let finished = async {
-        git_dir(root, &root.path).map_err(|(_, message)| GitError::Precondition(message))?;
+        let main = check_checkout(ctx, root, &root.path).await;
+        main.map_err(|(_, message)| GitError::Precondition(message))?;
         let entries = entries(git, ctx, root).await?;
-        Ok::<_, GitError>(entries.iter().any(|entry| {
-            entry.path == t.path
-                && entry.branch.as_ref() == Some(&branch)
-                && is_complete(root, t, entry)
-        }))
+        let mut entries = entries.into_iter();
+        let ours = |e: &WorktreeEntry| e.path == t.path && e.branch.as_ref() == Some(&branch);
+        let Some(entry) = entries.find(ours) else {
+            return Ok::<_, GitError>(false);
+        };
+        let (root, t) = (root.clone(), t.clone());
+        look(ctx, move || is_complete(&root, &t, &entry)).await
     }
     .await;
     let error = match finished {

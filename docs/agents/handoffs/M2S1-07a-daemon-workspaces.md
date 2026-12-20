@@ -1,6 +1,6 @@
 # M2S1-07a-daemon-workspaces · issue #9
 
-2026-12-19. The entry point for the whole task: workspaces, worktrees, git operations and checks in the daemon. The three stages and their first reworks are merged on `agent/astra/M2S1-07a-daemon-workspaces` (`db0330d1`). On top of it, not committed yet: integration round 2, described below.
+2026-12-20. The entry point for the whole task: workspaces, worktrees, git operations and checks in the daemon. All of it is on `agent/astra/M2S1-07a-daemon-workspaces`: the three stages, their first reworks, integration round 2, and the part of the third review of A and B that the daemon can do alone. **A later round is needed before it can merge:** it changes `atrium-git` and the contract. [Stage B's handoff](M2S1-07a-b.md) has both, what was done and what is open.
 
 No contract, schema, dependency or other crate was changed.
 
@@ -19,7 +19,8 @@ No contract, schema, dependency or other crate was changed.
 | `M2S1-07a-a-neon-r1.md`, `-r2.md` | A | Reworked |
 | `M2S1-07a-b-neon-r1.md` | B | Reworked |
 | `M2S1-07a-c-astra-r1.md` | C | Reworked |
-| `M2S1-07a-ab-astra-r3.md` | A and B, at `697f6b75` | **Changes requested. Nothing of it is done yet.** It came while round 2 was being finished. |
+| `M2S1-07a-ab-astra-r3.md` | A and B, at `697f6b75` | **Changes requested.** Done: 4, 6, 8, 10, 11, 12, 14, 15, and of 7, 9 and 13 what is in the daemon. Open: 1, 2, 3, 5, 16, and the rest of those three. |
+| `M2S1-07a-ab-astra-design.md` | The design for the two rounds after it | Its daemon part is followed, with the differences that stage B's handoff lists |
 | Gemini 4 Neon's second look at C | C, at `ea88c197` | Running |
 
 ## How to use the shared parts
@@ -27,8 +28,10 @@ No contract, schema, dependency or other crate was changed.
 **A command**
 - Run it through `run_command(inner, |inner, until| …)`. It answers by `until` and keeps the work alive if the client leaves. Pass the same `until` to everything the command waits for, and call `available` before a late change.
 - Edit: `inner.ws.edit_until(inner, until)`. The deadline and a stop end the wait.
-- The disk: `disk(stop, until, work)`, off the runtime's threads. `work` only reads and owns no lock, permit or `Inner`, because it can outlive the wait. In stage B, `check_checkout(&ctx, …)` and `look(&ctx, …)` take both from the git context. In stage C, `Registered::look(stop, until)`.
-- Git: `git_read(inner)`, with `stop_token()` as the cancel and `op: None`.
+- A command that starts something after its answer: `commands::run_decided`. Store what starts nothing, not even after a crash, then ask `decision.accept(inner, answer)`, and start only after `Ok`. After `Err` take back what was stored.
+- The disk: `disk(stop, until, work)`, on a thread that isn't the runtime's. `work` only reads and owns no lock, permit or `Inner`, because it can outlive the wait, and even the runtime. What changes something goes on `spawn_blocking`, and is waited for (`worktrees::change`). In stage B, `check_checkout(&ctx, …)` and `look(&ctx, …)` take both from the git context. In stage C, `Registered::look(stop, until)`.
+- Git: `git_read(inner)`, with `stop_token()` as the cancel and `op: None`. Name the checkout where the process runs, whatever it is for: `worktrees::in_main` for one in the main checkout. After a cancel: `git_ops::late_context`.
+- A text with a meaning (a path, a name, a message to commit) has its limit in `fits`, which counts JSON. `cut` is only for what is shown.
 - A command whose work goes on after its answer stores the first state, answers, and continues in a task of its own with `git_ops::track`.
 
 **What must be stored whatever happens** (the end of an operation, a process row, recovery)
@@ -46,7 +49,7 @@ No contract, schema, dependency or other crate was changed.
 
 **Processes**
 - `Recorder::new(inner, None)` for checks and terminals. `intent` before the spawn, then `confirm`. Then `clear` if the cleanup was verified, else `unverified`.
-- What may start: while Running everything, while Draining what the daemon waits for, while Stopping only the cleanup of a write that holds its root. After `stop_all` nothing.
+- What may be recorded: while Running everything, while Draining what the daemon waits for, while Stopping only who holds a root, for its cleanup. After `stop_all` nothing. A process that was recorded just before can still be started, see stage B's handoff.
 
 **Config**
 - `config::current(inner, &ws, &root, until)`, called without Edit. It returns Edit and the bytes it read, with their trust decided under that Edit.
@@ -59,22 +62,23 @@ Sessions, workspaces and terminals are told at the same time, so the whole stop 
 
 1. As soon as the phase is Stopping (`request_stop` calls `workspaces::stop_now`), the stop token ends every wait, disk look and short read of a command. The answer is `Busy` "Daemon stopping". Every operation is cancelled at the same moment, because closing the connections can take 2 s more.
 2. Each operation cleans up and stores its outcome. Checks are interrupted.
-3. When all have ended, or the time is over, `cleanup_token()` is cancelled. It ends the daemon's own overdue cleanups. Use it for whatever has to run after a cancel.
-4. `closed` is set last, under Edit (waiting at most 1 s for it). No process starts after it.
+3. When all have ended, or the time is over, `closed` is set. No process is recorded after it, also not one whose recording is under way: each asks for it last.
+4. At the same moment `cleanup_token()` is cancelled. It ends the daemon's own overdue cleanups. Then the stop waits for Edit, at most 1 s, so that a refused record is gone.
 
 | Limit | Value |
 |---|---|
 | `workspaces::stop_all` | 60 s: the write ends (7), `atrium-git` cleans up (8 + 7), the daemon cleans up or looks again (8 + 7), `atrium-git` checks a branch it deleted (8 + 7), storing (8). It was 8 s, which cut off a slow `merge --abort`. |
 | `sessions::stop_all` | 17 s, as before |
 | `Daemon::stopped`, for the last holder of the state | 2 s |
-| `run_to_end`, for the runtime | 2 s |
+| The runtime's own end | None. It waits for its blocking threads, as on `dev`: exports, service jobs, changes of the disk. |
 
 `atrium-git` makes the context of its own cleanups, so the daemon can't cancel those. Each ends by itself within 8 + 7 s.
 
 The limit is only used up by git that ignores its signals or by a disk that hangs. Past it, the stored intents are left to the next start.
 
-- **The lock:** `stopped` lets go of it if everything ended in time. If an operation overran the 60 s, it still holds the state, and the lock goes when the process ends 2 to 4 s later.
-- **A hanging disk look** doesn't keep the process: `main` now ends through `atrium_daemon::run_to_end`. Dropping the runtime would have waited for it without a limit.
+- **The lock:** `stopped` lets go of it if everything ended in time. If an operation overran the 60 s, it still holds the state, and the lock goes when the process ends.
+- **A hanging look at the disk** of the daemon's own doesn't keep the process, because its thread isn't the runtime's. A snapshot read of `atrium-git`, or a change, that hangs still does.
+- **60 s is no limit for the whole end.** Draining has none, and neither have the export and a hanging change. The review lists the other waits that add up.
 - **Who waits for the daemon:** the app answers after 45 s (`REPLACE_LIMIT`) and goes on waiting. The systemd and launchd files set no stop timeout, so the system's own applies. I know them as 90 s for systemd and 20 s for launchd, and checked neither here. A launchd stop could then kill the daemon during a very slow cleanup. The next start handles that like a crash.
 
 ## Integration work: findings of stage A's second review
@@ -87,10 +91,10 @@ The limit is only used up by git that ignores its signals or by a disk that hang
 | 3. Stored worktrees were counted as omitted | Valid | A stored worktree is never counted, also when its update wasn't stored. |
 
 Also done:
-- `stop_all`'s limit (above), and `run_to_end`.
+- `stop_all`'s limit (above).
 - `discovery::git_error` gives `Busy` "Daemon stopping" for a process refused or cancelled by a stop, before it looks at the blocks.
 
-**Left as it is:** `create_leaf` and `remove_empty_leaf` of `atrium-git` are synchronous and change the disk, so they still run on a runtime thread, while the root's lock is held. So do the looks of the recovery, when nothing else runs yet.
+`create_leaf` and `remove_empty_leaf` of `atrium-git` are synchronous and change the disk, so they run on a blocking thread and are waited for, while the root's lock is held. The third review found that discovery's probe and registration still waited without an end. That is done too, but `atrium-git` itself still looks at paths on the thread that polls it.
 
 ## Integration round 2: the stages together
 
@@ -133,8 +137,9 @@ Each was checked by reading the code. All are met, and the lists are gone from t
 
 ## Shared changes of the integration work
 
-- First round: `main.rs` (one line), `lib.rs` (`run_to_end`, and `request_stop` calls `workspaces::stop_now`).
+- First round: `lib.rs` (`request_stop` calls `workspaces::stop_now`). Its `run_to_end` is gone again, and `main.rs` is as on `dev`.
 - Round 2: `commands.rs` (`create_rule`).
+- The third review's rework: in stage B's handoff.
 
 ## Tests
 
@@ -144,7 +149,7 @@ See "Verification" for what was run.
 |---|---|
 | `an_expired_command_waits_for_nothing`, `an_expired_command_doesnt_wait_for_edit` | One deadline for all waits of a command |
 | `a_root_is_let_go_at_the_deadline_while_edit_is_held` | `RootWrite::acquire` |
-| `a_stop_ends_every_wait_of_a_command` | Edit, registration, root, disk. `edit` goes on waiting. |
+| `a_stop_ends_every_wait_of_a_command` | Edit, registration, root, disk, the record of a process. `edit` goes on waiting. |
 | `a_stop_leaves_a_look_at_the_disk_that_hangs` | Command, daemon and runtime end while the look still hangs |
 | `a_stop_interrupts_an_operation_that_waits_for_its_root` | Its outcome |
 | `a_stop_is_bounded_and_closes_at_its_end`, `a_stop_waits_for_a_slow_cleanup` | `stop_all` |
@@ -160,12 +165,13 @@ Without a test: that a look at the disk is off the runtime and outside Edit in e
 
 ## Verification
 
-On the final code of round 2 (Linux, Rust 1.99.1):
+After the rework of the third review (Linux, Rust 1.99.1):
 - `cargo fmt --all -- --check`, `git diff --check` and clippy `-p atrium-daemon --all-targets -- -D warnings`: clean.
-- All `atrium-daemon` tests: 347 passed, 0 failed, 34 ignored. The ignored ones belong to other tasks: `m2s1_adversarial` 15, `m2s1_streams` 12, `m2s1_terminals` 7.
-- The unit tests, `m2s1_checks`, `m2s1_sessions`, `m2s1_recovery` and `m2s1_worktrees` 12 more times, 4 copies at once: no failure.
+- All `atrium-daemon` tests: 366 passed, 0 failed, 34 ignored. The ignored ones belong to other tasks: `m2s1_adversarial` 15, `m2s1_streams` 12, `m2s1_terminals` 7. After that run only three lines of `m2s1_git.rs` changed, for clippy.
+- On the final code, 4 copies at once: the unit tests, `m2s1_git`, `m2s1_worktrees`, `m2s1_workspaces`, `m2s1_recovery`, `m2s1_checks` and `m2s1_sessions`. No failure.
 
 Defects put back one at a time in a copy, since deleted:
+- The third review's rework: 33, and each makes a test fail (stage B's handoff).
 - Round 2: 18, of which 17 make a test fail. For one of them, the last look's comparison of the folder, a test had to be added first. Not caught: the last look's question whether the run was cancelled, because the runner asks again right before it starts the process.
 - Before: 21 for the first integration round, 29 for the rework of stage B. Stage B's and stage C's handoffs list their own.
 
@@ -181,7 +187,7 @@ Defects put back one at a time in a copy, since deleted:
 
 ## Known limits
 
-- **What Astra's review of A and B found** (above) is open. It reproduced removals and a commit that hit a replaced checkout, so the rules described here don't yet keep all that S3, S5 and S7 promise.
+- **What is open of Astra's third review** (above). It reproduced removals and a commit that hit a replaced checkout, so the rules described here don't yet keep all that S3, S5 and S7 promise.
 - **A folder that was deleted and made again** is known by when it was born. Not seen: one made again within about 5 minutes of the creation, with the same inode (#68). On a file system without birth times Atrium removes no worktree. Stage B's handoff has the details.
 - The subscription never merges updates (`Keep`). A queue above 8 MiB closes the connection until M2S1-07b's work on `conn.rs`.
 - Stage C's known limits are in its handoff.

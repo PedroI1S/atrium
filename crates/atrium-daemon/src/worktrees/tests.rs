@@ -1,7 +1,7 @@
 //! What can't be arranged through the socket.
 use super::*;
 use crate::blocks::Recorder;
-use crate::checks::tests::git;
+use crate::checks::tests::{Bench, git, isolated, native, stop, until};
 use crate::workspaces::tests::{registered, start, with_git};
 use atrium_host::supervise::ProcessRecorder;
 
@@ -34,6 +34,95 @@ fn creation(root: &RootId, path: PathBuf, commit: &str, created_ms: u64) -> Work
         created_ms,
         updated_ms: 0,
     }
+}
+
+/// S7, S14: after `DeadlineExceeded` nothing is made or deleted, though the
+/// store was only slow. What a crash would find meanwhile does nothing either.
+#[tokio::test]
+async fn deadline_wins_during_initial_store() {
+    use atrium_protocol::wire::LocationRequest;
+    if !isolated("worktrees::tests::deadline_wins_during_initial_store").await {
+        return;
+    }
+    const MINE: &str = "wt_2222222222222222";
+    let late = async |what: &str| {
+        let bench = Bench::new("[checks]\nx = 'true'").await;
+        let inner = bench.inner();
+        let root = Path::new(&bench.main.path);
+        git(root, &["branch", "atrium/new"]);
+        // A creation that failed before it made a folder: its removal is the
+        // branch's.
+        let gone = root.with_file_name("gone");
+        let mut mine = creation(&bench.main.root_id, gone, "c", now_ms());
+        mine.state = failed("it failed");
+        mine.op = None;
+        let edit = inner.ws.edit(inner).await.unwrap();
+        save(&edit, &bench.main.workspace_id, &mine, |_| {})
+            .await
+            .unwrap();
+        drop(edit);
+        let before = inner.ws.store.worktrees().await.unwrap();
+        assert_eq!(before.len(), 3);
+
+        let (workspace_id, root_id) = (bench.main.workspace_id.clone(), bench.main.root_id.clone());
+        let (name, base) = ("other".to_owned(), None);
+        let held = bench.gates.after("put_worktree");
+        let long = async {
+            match what {
+                "removal" => {
+                    let removal = DaemonCommand::RemoveWorktree {
+                        worktree_id: WorktreeId(MINE.into()),
+                        discard_changes: true,
+                        branch: BranchDeletion::Force,
+                    };
+                    command(inner, removal).await
+                }
+                "creation" => {
+                    let creation = DaemonCommand::CreateWorktree {
+                        workspace_id,
+                        root_id,
+                        name,
+                        base,
+                    };
+                    command(inner, creation).await
+                }
+                _ => {
+                    let location = LocationRequest::NewWorktree {
+                        workspace_id,
+                        root_id,
+                        name,
+                        base,
+                    };
+                    let agent = native(atrium_protocol::policy::Preset::Normal);
+                    crate::sessions::start_in(inner, agent, None, location).await
+                }
+            }
+        };
+        let answer = tokio::join!(long, held.reached()).0;
+        assert_eq!(answer, Err(deadline()), "{what}");
+        bench.gates.clear("put_worktree");
+        for t in inner.ws.store.worktrees().await.unwrap() {
+            let nothing = match &t.op {
+                None => true,
+                Some(WorktreeOp::Create { branch_created, .. }) => {
+                    t.leaf.is_none() && !branch_created
+                }
+                Some(WorktreeOp::Remove { .. }) => false,
+            };
+            assert!(nothing, "{what}: {t:?}");
+        }
+        drop(held);
+        until(async || crate::git_ops::running(inner) == 0).await;
+        let now = inner.ws.store.worktrees().await.unwrap();
+        assert_eq!(now, before, "{what}");
+        assert_eq!(inner.hub().ws.trees.len(), before.len());
+        let branches = std::fs::read_dir(root.join(".git/refs/heads/atrium")).unwrap();
+        assert_eq!(branches.count(), 1, "{what}");
+        let threads = crate::commands::list_threads(inner).await.unwrap();
+        assert_eq!(threads.len(), 0, "{what}");
+        stop(bench.daemon).await;
+    };
+    tokio::join!(late("removal"), late("creation"), late("session"));
 }
 
 /// The same inode isn't the same folder: it has to be as old as its record.
@@ -174,6 +263,81 @@ fn the_refusal_of_a_folder_says_what_is_there() {
     refused(&leaf, "is gone");
     std::os::unix::fs::symlink(&moved, &leaf).unwrap();
     refused(&leaf, "was replaced");
+}
+
+/// A cleanup goes on after a stop, but not for longer than the stop waits:
+/// its git is refused then, and the intent or the message says what is left.
+#[tokio::test]
+async fn an_overdue_cleanup_is_ended() {
+    let name = "worktrees::tests::an_overdue_cleanup_is_ended";
+    let Some(dir) = with_git(name).await else {
+        return;
+    };
+    let daemon = start(&dir).await;
+    let inner = daemon.inner.clone();
+    let (root_id, main) = registered(&inner, &dir.join("main")).await;
+    let root = root_record(inner.ws.store.as_ref(), &root_id)
+        .await
+        .unwrap();
+    let workspace = inner.hub().ws.trees[&main].workspace_id.clone();
+    let by = Instant::now() + 10 * COMMAND_DEADLINE;
+    let guard = RootWrite::acquire(&inner, &root_id, None, by)
+        .await
+        .unwrap();
+    let place = private_folder();
+    let base = place.path().canonicalize().unwrap().join("wt");
+    let running = CancelToken::default();
+    let made = async |name: &str, commit: &str| {
+        let mut t = creation(&root_id, base.join(name), commit, now_ms());
+        let made = create::make(&inner, &guard, &workspace, &root, &mut t, &running);
+        (made.await.map(drop), t)
+    };
+    // It makes the folder, and then there is no such commit.
+    let nothing = "1".repeat(40);
+    let failed = |made| match made {
+        Err(Stop::Failed(message)) => message,
+        _ => panic!("it can't be made"),
+    };
+    let (cleaned, t) = made("cleaned", &nothing).await;
+    assert!(!failed(cleaned).contains("Not cleaned up"));
+    assert!(!t.path.exists());
+    let ctx = context(&root_id, None, &root.path, None, by, &running);
+    let commit = guard.git().resolve(&ctx, &repo(&root), "dev").await;
+    let (ready, mut t) = made("ready", &commit.unwrap()).await;
+    assert!(ready.is_ok());
+    (t.op, t.state) = (None, WorktreeState::Ready);
+    let edit = inner.ws.edit(&inner).await.unwrap();
+    save(&edit, &workspace, &t, |_| {}).await.unwrap();
+    drop(edit);
+
+    // What `stop_within` does when its time is over. It ends a process that
+    // runs already, and no other one is recorded.
+    let late = late_context(&inner, &root_id, &t.worktree_id, &t.path, None);
+    assert!(!late.cancel.is_cancelled());
+    inner.ws.cleanup_token().cancel();
+    assert!(late.cancel.is_cancelled());
+    let remove = DaemonCommand::RemoveWorktree {
+        worktree_id: t.worktree_id.clone(),
+        discard_changes: true,
+        branch: BranchDeletion::Force,
+    };
+    drop(guard);
+    command(&inner, remove).await.unwrap();
+    let mut state = WorktreeState::Removing;
+    until(async || {
+        let trees = inner.ws.store.worktrees().await.unwrap();
+        let tree = trees.into_iter().find(|w| w.worktree_id == t.worktree_id);
+        state = tree.expect("its record stays").state;
+        state != WorktreeState::Removing
+    })
+    .await;
+    assert!(matches!(state, WorktreeState::Failed { .. }), "{state:?}");
+
+    drop(inner);
+    daemon.stop(true);
+    tokio::time::timeout(COMMAND_DEADLINE, daemon.stopped())
+        .await
+        .unwrap();
 }
 
 /// A creation that is cancelled before it made anything makes nothing. One

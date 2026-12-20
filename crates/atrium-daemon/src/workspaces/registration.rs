@@ -4,7 +4,7 @@ use atrium_protocol::wire::ServerMessage::*;
 
 fn root_path(inner: &Inner, raw: &str) -> Result<PathBuf, Failure> {
     let path = Path::new(raw);
-    if raw.len() > MAX_PATH_BYTES
+    if !fits(raw, MAX_PATH_BYTES)
         || !path.is_absolute()
         || path.parent().is_none()
         || path == inner.home

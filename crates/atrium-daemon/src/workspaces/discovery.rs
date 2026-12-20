@@ -2,8 +2,9 @@
 //! refresh status, run a filter or probe an untrusted linked checkout.
 use super::*;
 use crate::now_ms;
+use crate::worktrees::in_main;
 use atrium_core::{StoreError, StoreResult, WorktreeRecord};
-use atrium_git::{GitCtx, GitError, RepoInfo, WorktreeEntry};
+use atrium_git::{Git, GitCtx, GitError, RepoInfo, WorktreeEntry};
 use atrium_host::supervise::ProcessOwner;
 use atrium_protocol::terminal::TerminalSummary;
 use atrium_protocol::wire::ServerMessage::*;
@@ -55,11 +56,12 @@ pub(super) fn git_error(inner: &Inner, error: GitError) -> Failure {
     }
 }
 
-fn context(inner: &Inner, path: &Path, id: Option<RootId>, deadline: Instant) -> GitCtx {
+/// For a folder that isn't registered.
+fn unregistered(inner: &Inner, path: &Path, deadline: Instant) -> GitCtx {
     GitCtx {
         owner: ProcessOwner::Git {
             op: None,
-            root: id,
+            root: None,
             worktree: None,
             path: path.into(),
         },
@@ -68,24 +70,61 @@ fn context(inner: &Inner, path: &Path, id: Option<RootId>, deadline: Instant) ->
     }
 }
 
-// Both Git methods canonicalize paths between subprocesses. Poll those
-// futures off the runtime workers; GitCtx bounds each process and we
-// still join the probe through cancellation and verified cleanup.
-async fn probe<T: Send + 'static>(
+/// Both git methods resolve paths between their processes, so they are polled
+/// on a thread that isn't the runtime's. `until` and a stop end the wait,
+/// but not before the process that is running then, which the same two end,
+/// is accounted for. What is left behind after that only looks at the disk:
+/// `atrium-git` asks both again before it starts another one.
+async fn probe<T, F>(
     inner: &Arc<Inner>,
-    work: impl Future<Output = Result<T, GitError>> + Send + 'static,
-) -> Result<T, Failure> {
-    tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(work))
-        .await
-        .map_err(internal)?
-        .map_err(|e| git_error(inner, e))
+    until: Instant,
+    work: impl FnOnce(Git) -> F + Send + 'static,
+) -> Result<T, Failure>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, GitError>>,
+{
+    probe_with(inner, Recorder::new(inner, None), until, work).await
+}
+
+pub(super) async fn probe_with<T, F>(
+    inner: &Arc<Inner>,
+    recorder: Arc<Recorder>,
+    until: Instant,
+    work: impl FnOnce(Git) -> F + Send + 'static,
+) -> Result<T, Failure>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, GitError>>,
+{
+    let git = git(inner, recorder.clone());
+    let runtime = tokio::runtime::Handle::current();
+    let (done, mut found) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("probe".into())
+        .spawn(move || {
+            let _ = done.send(runtime.block_on(work(git)));
+        })
+        .map_err(internal)?;
+    let stop = inner.ws.stop_token();
+    let found = match before(stop, until, async { Ok((&mut found).await) }).await {
+        Ok(found) => found,
+        Err(late) => tokio::select! {
+            biased;
+            found = &mut found => found,
+            () = recorder.idle() => return Err(late),
+        },
+    };
+    let found = found.map_err(internal)?;
+    found.map_err(|e| git_error(inner, e))
 }
 
 async fn discover(inner: &Arc<Inner>, ctx: &GitCtx, path: &Path) -> Result<RepoInfo, Failure> {
-    let git = git_read(inner);
-    let ctx = ctx.clone();
-    let target = path.to_owned();
-    let info = probe(inner, async move { git.discover(&ctx, &target).await }).await?;
+    let (probed, target) = (ctx.clone(), path.to_owned());
+    let info = probe(inner, ctx.deadline, async move |git: Git| {
+        git.discover(&probed, &target).await
+    })
+    .await?;
     if !info.is_main || info.repo.main != path {
         return Err(invalid("Expected the main checkout"));
     }
@@ -98,7 +137,7 @@ pub(super) async fn verify(
     until: Instant,
 ) -> Result<(), Failure> {
     blocks::can_spawn(inner)?;
-    let ctx = context(inner, &root.path, Some(root.root_id.clone()), until);
+    let ctx = in_main(inner, root, until);
     let info = discover(inner, &ctx, &root.path).await?;
     if info.repo.common_dir != root.common_dir {
         return Err(failure(ErrorCode::Precondition, "Repository changed"));
@@ -116,7 +155,10 @@ pub(super) async fn scan(
     let stop = inner.ws.stop_token();
     let target = path.clone();
     let checkout = disk(stop, until, move || config::Checkout::open(&target)).await?;
-    let ctx = context(inner, &path, known.map(|r| r.root_id.clone()), until);
+    let ctx = match known {
+        Some(root) => in_main(inner, root, until),
+        None => unregistered(inner, &path, until),
+    };
     let info = discover(inner, &ctx, &path).await?;
     let root = if let Some(root) = known {
         if info.repo.common_dir != root.common_dir {
@@ -132,8 +174,10 @@ pub(super) async fn scan(
             trusted_sha256: None,
         }
     };
-    let git = git_read(inner);
-    let entries = probe(inner, async move { git.worktrees(&ctx, &info.repo).await }).await?;
+    let entries = probe(inner, until, async move |git: Git| {
+        git.worktrees(&ctx, &info.repo).await
+    })
+    .await?;
     if entries
         .first()
         .is_none_or(|e| e.bare || e.path != root.path)
@@ -213,7 +257,7 @@ pub(super) async fn reconcile(
     let mut seen = std::collections::HashSet::new();
     let base = scan.entries.first().and_then(|main| {
         let name = main.branch.as_ref()?;
-        if name.len() > MAX_REF_BYTES {
+        if !fits(name, MAX_REF_BYTES) {
             return None;
         }
         Some(BaseRef {
@@ -225,8 +269,8 @@ pub(super) async fn reconcile(
     entries.retain(|e| {
         !e.bare
             && e.path.is_absolute()
-            && e.path.to_str().is_some_and(|p| p.len() <= MAX_PATH_BYTES)
-            && e.branch.as_ref().is_none_or(|b| b.len() <= MAX_REF_BYTES)
+            && e.path.to_str().is_some_and(|p| fits(p, MAX_PATH_BYTES))
+            && e.branch.as_ref().is_none_or(|b| fits(b, MAX_REF_BYTES))
             && seen.insert(e.path.clone())
     });
     // What is stored already is shown, even if its update isn't stored.

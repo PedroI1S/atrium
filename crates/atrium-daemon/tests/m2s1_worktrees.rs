@@ -83,6 +83,234 @@ async fn req2_discovery_up_to_cap_with_default_base() {
     rig.stop(true).await;
 }
 
+#[tokio::test]
+async fn changes_base_cannot_authorize_deletion() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    for name in ["self", "detached", "unborn", "alias", "same"] {
+        let tree = created(&mut c, &mut w, &ws, name).await;
+        let branch = tree.branch.unwrap();
+        let id = tree.worktree_id;
+        let path = Path::new(&tree.path);
+        if name == "self" {
+            commit_file(path, "only", "unique").await;
+            c.ok(Cmd::SetWorktreeBase {
+                worktree_id: id.clone(),
+                base: branch.clone(),
+            })
+            .await;
+        }
+        let tip = head(path).await;
+        match name {
+            "detached" => {
+                git(&root, &["checkout", "--detach"]).await;
+            }
+            "unborn" => {
+                git(&root, &["symbolic-ref", "HEAD", "refs/heads/unborn"]).await;
+            }
+            "alias" => {
+                git(
+                    &root,
+                    &["symbolic-ref", "refs/heads/alias", "refs/heads/dev"],
+                )
+                .await;
+                git(&root, &["symbolic-ref", "HEAD", "refs/heads/alias"]).await;
+            }
+            "same" => {
+                git(path, &["checkout", "--detach"]).await;
+                git(&root, &["checkout", &branch]).await;
+            }
+            _ => {}
+        }
+        c.ok(remove_cmd(&id, false, BranchDeletion::IfMerged)).await;
+        if name == "self" {
+            w.removed(&id).await.unwrap();
+        } else {
+            let message = w.removed(&id).await.unwrap_err();
+            assert!(message.contains("kept"), "{message}");
+            c.ok(remove_cmd(&id, false, BranchDeletion::Keep)).await;
+            w.forget_failure(&id);
+            w.removed(&id).await.unwrap();
+        }
+        assert_eq!(git(&root, &["rev-parse", &branch]).await, tip);
+        git(&root, &["symbolic-ref", "HEAD", "refs/heads/dev"]).await;
+    }
+    rig.stop(true).await;
+}
+
+/// Git says the same of a branch that it can't read as of one that isn't
+/// there: neither is taken for free, nor for deleted.
+#[tokio::test]
+async fn a_branch_that_cant_be_read_is_not_absent() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let tree = created(&mut c, &mut w, &ws, "mine").await;
+    let unknown = "1234567890123456789012345678901234567890\n";
+    for (name, broken) in [("mine", "garbage\n"), ("mine", unknown), ("new", unknown)] {
+        let file = root.join(".git/refs/heads/atrium").join(name);
+        fs::write(&file, broken).unwrap();
+        let cmd = match name {
+            "new" => create_cmd(&ws, name, None),
+            _ => remove_cmd(&tree.worktree_id, true, BranchDeletion::Force),
+        };
+        assert_eq!(c.refused(cmd).await, Code::GitFailed, "{broken:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+    }
+    // One that only `packed-refs` has.
+    let packed = root.join(".git/packed-refs");
+    fs::write(
+        &packed,
+        format!("{} refs/heads/atrium/old\n", unknown.trim()),
+    )
+    .unwrap();
+    assert_eq!(
+        c.refused(create_cmd(&ws, "old", None)).await,
+        Code::GitFailed
+    );
+    assert!(Path::new(&tree.path).exists());
+    assert_eq!(Watch::new(&rig).await.trees.len(), 2);
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn lookup_error_keeps_record() {
+    let script = r#"case "$*" in *'refs/heads/atrium/mine^{commit}'*) if test -f "$HOME/fail"; then echo "fatal: I/O error" >&2; exit 128; fi;; esac"#;
+    let Some(_) = isolated("lookup_error_keeps_record", script, "exit 9").await else {
+        return;
+    };
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let tree = created(&mut c, &mut w, &ws, "mine").await;
+    let id = tree.worktree_id;
+    fs::write(rig.home.join("fail"), "").unwrap();
+    assert_eq!(
+        c.refused(remove_cmd(&id, false, BranchDeletion::Force))
+            .await,
+        Code::GitFailed
+    );
+    assert!(Path::new(&tree.path).exists());
+    assert!(Watch::new(&rig).await.trees.contains_key(&id));
+    assert!(branches(&root).await.contains(&"atrium/mine".into()));
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn expired_reservation_cannot_recover() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let ws = add(&mut rig.dev().await, &root).await;
+    git(&root, &["branch", "reserved"]).await;
+    rig.stop(true).await;
+    let id = WorktreeId("wt_1234567890abcdef".into());
+    let row = WorktreeRecord {
+        worktree_id: id.clone(),
+        root_id: ws.roots[0].root_id.clone(),
+        path: rig.home.join("gone"),
+        kind: WorktreeKind::Owned,
+        branch: Some("reserved".into()),
+        base: None,
+        leaf: None,
+        state: WorktreeState::Removing,
+        op: None,
+        verdict_seq: 0,
+        created_ms: 1,
+        updated_ms: 2,
+    };
+    db(&rig).await.put_worktree(&row).await.unwrap();
+    rig.boot(|_| {}).await;
+    assert!(matches!(
+        Watch::new(&rig).await.trees[&id].state,
+        WorktreeState::Failed { .. }
+    ));
+    assert!(branches(&root).await.contains(&"reserved".into()));
+    rig.stop(true).await;
+}
+
+#[tokio::test]
+async fn escaped_semantic_boundaries() {
+    let mut rig = private_rig().await;
+    let root = repo(&rig, "main").await;
+    let mut c = rig.dev().await;
+    let ws = add(&mut c, &root).await;
+    let mut w = Watch::new(&rig).await;
+    let tree = main_of(&w);
+    let commit = |message| Cmd::Commit {
+        worktree_id: tree.clone(),
+        request: CommitRequest {
+            message,
+            files: vec![file_id("f")],
+            expected_head: w.trees[&tree].head.clone(),
+        },
+    };
+    let limit = MAX_COMMIT_MESSAGE_BYTES;
+    let exact = format!("{}\"\\\x01", "x".repeat(limit - 12));
+    assert_eq!(serde_json::to_vec(&exact).unwrap().len(), limit);
+    for text in [format!("{exact}!"), "\\".repeat(limit / 2 + 1)] {
+        assert_eq!(c.refused(commit(text)).await, Code::Invalid);
+    }
+    let pr = |title, body| Cmd::CreatePullRequest {
+        worktree_id: tree.clone(),
+        request: PullRequestRequest {
+            title,
+            body,
+            base: "dev".into(),
+            draft: false,
+        },
+    };
+    for cmd in [
+        pr("\"".repeat(MAX_PR_TITLE_BYTES / 2), "".into()),
+        pr("title".into(), "\n".repeat(MAX_PR_BODY_BYTES / 2)),
+        create_cmd(&ws, "name", Some(&"\"".repeat(MAX_REF_BYTES / 2))),
+        Cmd::PreparePush {
+            worktree_id: tree.clone(),
+            remote: Some("x".repeat(MAX_REMOTE_NAME_BYTES - 1)),
+        },
+    ] {
+        assert_eq!(c.refused(cmd).await, Code::Invalid);
+    }
+    fs::write(root.join("f"), "one").unwrap();
+    let accepted = commit(exact);
+    assert!(matches!(
+        run(&mut c, &mut w, accepted).await,
+        GitOpOutcome::Committed { .. }
+    ));
+    let long = PathBuf::from("\"".repeat(180))
+        .join("\"".repeat(180))
+        .join("\"".repeat(180));
+    fs::create_dir_all(root.join(long.parent().unwrap())).unwrap();
+    fs::write(root.join(long), "x").unwrap();
+    let diff: DiffSummary = serde_json::from_value(
+        c.ok(Cmd::GetDiff {
+            worktree_id: tree.clone(),
+            scope: DiffScope::Uncommitted,
+        })
+        .await,
+    )
+    .unwrap();
+    assert!(diff.files.is_empty());
+    assert_eq!(diff.omitted_files, 1);
+    let branch = "\"".repeat(130);
+    git(&root, &["checkout", "-b", &branch]).await;
+    assert_eq!(
+        c.refused(Cmd::GetCommitInfo {
+            worktree_id: tree.clone()
+        })
+        .await,
+        Code::Precondition
+    );
+    assert_eq!(c.refused(refresh_cmd(&tree)).await, Code::Precondition);
+    rig.stop(true).await;
+}
+
 /// S7.
 #[tokio::test]
 async fn s7_create_and_remove_owned_worktree() {

@@ -218,24 +218,43 @@ impl Inner {
 /// nothing starts later.
 pub(crate) struct Decision {
     pub(crate) until: std::time::Instant,
-    acts: Arc<OnceLock<bool>>,
+    made: Arc<OnceLock<Made>>,
+}
+
+enum Made {
+    /// The deadline came first.
+    Late,
+    /// The command acts, and its answer is still to come.
+    Acts,
+    /// The command goes on by itself, and this is its answer.
+    Accepted(Value),
 }
 
 impl Decision {
     #[cfg(test)]
     pub(crate) fn new(until: std::time::Instant) -> Self {
-        let acts = Arc::default();
-        Self { until, acts }
+        let made = Arc::default();
+        Self { until, made }
     }
 
     /// Ask it after the last wait. After `Ok` the client gets the command's
     /// own answer, even a moment late.
     pub(crate) fn act(&self, inner: &Inner) -> Result<(), Failure> {
+        self.make(inner, Made::Acts)
+    }
+
+    /// For a long operation, once it is stored in a way that starts nothing,
+    /// not even after a crash. After `Ok` the client gets `answer` at the
+    /// deadline, whatever the command still waits for.
+    pub(crate) fn accept(&self, inner: &Inner, answer: Value) -> Result<(), Failure> {
+        self.make(inner, Made::Accepted(answer))
+    }
+
+    fn make(&self, inner: &Inner, acts: Made) -> Result<(), Failure> {
         crate::workspaces::available(inner, self.until)?;
-        if *self.acts.get_or_init(|| true) {
-            Ok(())
-        } else {
-            Err(crate::workspaces::deadline())
+        match self.made.get_or_init(|| acts) {
+            Made::Late => Err(crate::workspaces::deadline()),
+            Made::Acts | Made::Accepted(_) => Ok(()),
         }
     }
 }
@@ -248,21 +267,23 @@ pub(crate) async fn run_decided<F>(
 where
     F: Future<Output = Result<Value, Failure>> + Send + 'static,
 {
-    let acts = Arc::new(OnceLock::new());
+    let made = Arc::new(OnceLock::new());
     let (done, result) = tokio::sync::oneshot::channel();
-    let decision = acts.clone();
+    let decision = made.clone();
     let answer = crate::workspaces::run_command(inner, move |inner, until| async move {
-        let acts = decision;
-        let result = run(inner, Decision { until, acts }).await;
+        let made = decision;
+        let result = run(inner, Decision { until, made }).await;
         let _ = done.send(result.clone());
         result
     })
     .await;
-    match answer {
-        Err((ErrorCode::DeadlineExceeded, _)) if *acts.get_or_init(|| false) => {
-            result.await.unwrap_or(answer)
-        }
-        answer => answer,
+    if !matches!(answer, Err((ErrorCode::DeadlineExceeded, _))) {
+        return answer;
+    }
+    match made.get_or_init(|| Made::Late) {
+        Made::Late => answer,
+        Made::Acts => result.await.unwrap_or(answer),
+        Made::Accepted(answer) => Ok(answer.clone()),
     }
 }
 
@@ -1218,6 +1239,72 @@ mod tests {
             get(RememberScope::Workspace, &thread),
             Ok(RuleScope::Workspace { workspace_id: ws })
         );
+    }
+
+    /// An export that was started is finished before the process ends, though
+    /// its connection is gone: dropping the runtime waits for it.
+    #[test]
+    fn shutdown_drains_export() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("thread.jsonl");
+        let shown = path.display().to_string();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let held = runtime.block_on(async move {
+            let bench = crate::checks::tests::Bench::new("").await;
+            let inner = bench.inner().clone();
+            let new = NewThread {
+                provider: Provider::Claude,
+                model: None,
+                effort: None,
+                preset: Preset::Home,
+                location: Location::Home,
+                title: "kept".into(),
+            };
+            let thread = inner.store.create_thread(new).await.unwrap().thread_id;
+            let incarnation = inner.store.begin_incarnation(&thread).await.unwrap();
+            let ended = atrium_protocol::agent::AgentEventEnvelope {
+                incarnation,
+                seq: 0,
+                at_ms: 1,
+                event: atrium_protocol::agent::AgentEvent::SessionEnded {
+                    exit_code: Some(0),
+                    reason: Some("the last line".into()),
+                },
+            };
+            let stored = inner.store.append(&thread, incarnation, vec![ended]);
+            stored.await.unwrap();
+            // The store has read: a runtime that ends starts no other read,
+            // and a longer export then takes its file back, as it always did.
+            let held = bench.gates.after("events_after");
+            let exported =
+                tokio::spawn(
+                    async move { export(&inner, thread, ExportFormat::Jsonl, shown).await },
+                );
+            held.reached().await;
+            bench.daemon.stop(true);
+            // What the end of its connection does to it.
+            exported.abort();
+            assert!(exported.await.unwrap_err().is_cancelled());
+            bench.daemon.stopped().await;
+            held
+        });
+        // As at the end of `main`. If it doesn't wait, it ends before the
+        // export may go on.
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            ended.send(()).unwrap();
+        });
+        let early = end.recv_timeout(Duration::from_millis(200));
+        drop(held);
+        assert!(early.is_err(), "the export was still under way");
+        end.recv_timeout(PROBE_PATIENCE).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("the last line"), "{written}");
     }
 
     #[test]

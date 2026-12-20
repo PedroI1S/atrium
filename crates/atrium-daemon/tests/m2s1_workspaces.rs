@@ -1117,22 +1117,10 @@ async fn old_git_is_refused_and_overdue_probes_are_reaped() {
         )
         .unwrap();
         fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
-        let status = common::soon(
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "old_git_is_refused_and_overdue_probes_are_reaped",
-                ])
-                .env_clear()
-                .env("PATH", dir.path())
-                .env("HOME", dir.path())
-                .env(CHILD, "1")
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await
-        .unwrap();
-        assert!(status.success());
+        let name = "old_git_is_refused_and_overdue_probes_are_reaped";
+        let dir = dir.path().as_os_str();
+        let env = [("PATH", dir), ("HOME", dir), (CHILD, dir)];
+        passes(name, &env, common::SOON).await;
         return;
     }
     let mut rig = Rig::in_folder(common::folder());
@@ -1185,24 +1173,10 @@ async fn shutdown_signals_the_session_while_git_is_still_running() {
         )
         .unwrap();
         fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
-        let status = common::soon(
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "shutdown_signals_the_session_while_git_is_still_running",
-                ])
-                .env_clear()
-                .env("PATH", dir.path())
-                .env("HOME", dir.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env(CHILD, "1")
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await
-        .unwrap();
-        assert!(status.success());
+        let name = "shutdown_signals_the_session_while_git_is_still_running";
+        let dir = dir.path().as_os_str();
+        let env = [("PATH", dir), ("HOME", dir), (CHILD, dir)];
+        passes(name, &env, common::SOON).await;
         return;
     }
     let mut rig = Rig::in_folder(common::folder());

@@ -1110,11 +1110,11 @@ pub(crate) async fn start_in(
     // worktree and its thread.
     commands::run_decided(inner, move |inner, decision| async move {
         let start = commands::prepare(&inner, agent, false)?;
-        let worktree = match location {
+        let (worktree, reserved) = match location {
             LocationRequest::Home => return Err(workspaces::invalid("Not a worktree")),
             LocationRequest::Existing { worktree_id } => {
                 workspaces::validate_id(&worktree_id.0, "wt_")?;
-                inner.usable(&worktree_id)?
+                (inner.usable(&worktree_id)?, None)
             }
             LocationRequest::NewWorktree {
                 workspace_id,
@@ -1123,23 +1123,31 @@ pub(crate) async fn start_in(
                 base,
             } => {
                 let until = decision.until;
-                crate::worktrees::create_for_session(
-                    &inner,
-                    workspace_id,
-                    root_id,
-                    name,
-                    base,
-                    until,
-                )
-                .await?
+                let reserved =
+                    crate::worktrees::reserve(&inner, workspace_id, root_id, name, base, until)
+                        .await?;
+                (reserved.summary.clone(), Some(reserved))
             }
         };
-        workspaces::available(&inner, decision.until)?;
         let location = Location::Worktree {
             workspace_id: worktree.workspace_id,
             worktree_id: worktree.worktree_id,
         };
-        commands::start_thread(&inner, start, message, location, Some(decision)).await
+        let until = decision.until;
+        let started = match workspaces::available(&inner, until) {
+            Ok(()) => {
+                commands::start_thread(&inner, start, message, location, Some(decision)).await
+            }
+            Err(refused) => Err(refused),
+        };
+        // One decision for both: the worktree is made only for a session that
+        // was accepted.
+        match (reserved, &started) {
+            (Some(reserved), Ok(_)) => reserved.start(&inner),
+            (Some(reserved), Err(_)) => reserved.undo(&inner),
+            (None, _) => {}
+        }
+        started
     })
     .await
 }

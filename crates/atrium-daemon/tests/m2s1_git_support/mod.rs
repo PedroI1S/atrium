@@ -74,21 +74,10 @@ pub async fn isolated(test: &str, git_also: &str, gh: &str) -> Option<Tools> {
     script(&bin.join("gh"), gh);
     let mut dirs = vec![bin];
     dirs.extend(std::env::split_paths(&path));
-    let status = tokio::time::timeout(
-        3 * PATIENCE,
-        tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env_clear()
-            .env("PATH", std::env::join_paths(dirs).unwrap())
-            .env("HOME", dir)
-            .env(CHILD, dir)
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(status.success());
+    let dirs = std::env::join_paths(dirs).unwrap();
+    let dir = dir.as_os_str();
+    let env = [("PATH", &*dirs), ("HOME", dir), (CHILD, dir)];
+    passes(test, &env, 3 * PATIENCE).await;
     None
 }
 
