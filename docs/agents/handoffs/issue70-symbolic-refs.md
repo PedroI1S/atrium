@@ -1,6 +1,6 @@
 # issue70-symbolic-refs handoff
 
-All five points of the brief are done, with one change that the orchestrator agreed to: a push whose tracking ref is already symbolic is refused before it starts (see "Push"). No public signature, contract or argv of S4 changed. Reworked after review rounds 1 to 4.
+All five points of the brief are done, with one change that the orchestrator agreed to: a push whose tracking ref is already symbolic is refused before it starts (see "Push"). No public signature, contract or argv of S4 changed. Reworked after review rounds 1 to 5.
 
 ## What each place did and does
 
@@ -66,7 +66,7 @@ Linux, Rust 1.99.1, `--offline --locked`.
 
 - `cargo fmt --all`, clippy for `atrium-git` (`--all-targets -- -D warnings`) and `cargo check -p atrium-daemon`: clean.
 - **Git 2.56.1: 259 passed, 0 failed, 0 ignored.** Unit 35, audit 10, edge_cases 21, issue70 31, m2s1_git 40, reaper 1, round2 28, round3 23, round4 32, round5 6, round6 10, round7 3, table 19. (Cargo's lines add up to 260: one `round2` test runs itself again in a child process.)
-- Four fixes of the orchestrator came after these two runs, with their tests, which haven't run on 2.39.5: `operation`; settings of what git doesn't take for a remote (round 2); and settings in a section without a name, which git reads as those of a remote named `.fetch`, `.url` or `.pushurl` (round 3: such a remote's refspec could still move another branch, and a push URL of that name went to another repository, on `dev` too); and a push URL of another remote that has a line break (round 4). With them, 264 passed on git 2.56.1.
+- Four fixes of the orchestrator came after these two runs, with their tests, which haven't run on 2.39.5: `operation`; settings of what git doesn't take for a remote (round 2); and settings in a section without a name, which git reads as those of a remote named `.fetch`, `.url` or `.pushurl` (round 3: such a remote's refspec could still move another branch, and a push URL of that name went to another repository, on `dev` too); and a push URL of another remote that has a line break (rounds 4 and 5; the first URL is compared whole, but git gives no way to tell where the later ones end, so a later one with a line equal to the push URL still refuses the push). With them, 264 passed on git 2.56.1.
 - **Git 2.39.5: the same 259 passed.** Built from the tag `v2.39.5` of github.com/git/git in a temporary folder, without curl, OpenSSL, Perl or gettext, and removed afterwards.
 - **Round 1's 15 new tests with the code of `d06288ef`** (a copy, git 2.56.1): 14 fail. The one that passes is the `insteadOf` test, which comes with no fix.
 - **The first 16 tests with `dev`'s `src/`:** 12 failed; the other 4 cover ordinary behaviour.

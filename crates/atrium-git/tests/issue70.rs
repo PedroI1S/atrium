@@ -731,13 +731,23 @@ async fn a_line_of_another_url_is_not_the_push_url() {
     f.cmd(&["remote", "add", "other", &format!("{url}\nmore")]);
     f.cmd(&["symbolic-ref", "refs/remotes/other/main", "refs/heads/dev"]);
     f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
-    // With a second URL, it can't be told from two that are one line each.
-    for second in ["file:///elsewhere", &url] {
-        f.cmd(&["config", "--add", "remote.other.url", second]);
+    let add = |url: &str| {
+        f.cmd(&["config", "--add", "remote.other.url", url]);
+    };
+    add("file:///elsewhere");
+    f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    // It is found as the last URL, and as the first.
+    for last in [true, false] {
+        if last {
+            add(&url);
+        } else {
+            f.cmd(&["config", "--replace-all", "remote.other.url", &url]);
+            add("file:///elsewhere");
+        }
         let result = f.git.push_spec(&f.ctx, f.path(), None).await;
         assert!(
             matches!(&result, Err(GitError::Precondition(m)) if m.contains("remotes/other/main")),
-            "{result:?}"
+            "{last}: {result:?}"
         );
     }
 }

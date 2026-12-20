@@ -243,17 +243,22 @@ impl Git {
         remote: &[u8],
         url: &str,
     ) -> Result<bool, GitError> {
+        let listed = |urls: &[u8]| {
+            urls.split(|b| *b == b'\n')
+                .any(|line| line == url.as_bytes())
+        };
         let all = self.push_urls(ctx, wt, remote, &["--all"]).await?;
-        let mut lines = all
-            .strip_suffix(b"\n")
-            .unwrap_or(&all)
-            .split(|b| *b == b'\n');
-        if !lines.clone().any(|line| line == url.as_bytes()) {
+        if !listed(&all) {
             return Ok(false);
         }
-        // Git prints the first URL alone without `--all`. If that is all of
-        // them, then several lines are one URL, and `url` has no line break.
-        Ok(lines.nth(1).is_none() || self.push_urls(ctx, wt, remote, &[]).await? != all)
+        // A URL can have line breaks, but `url` has none. Git prints the first
+        // one alone without `--all`, so that one is compared whole. In the
+        // others, a line that is equal counts.
+        let first = self.push_urls(ctx, wt, remote, &[]).await?;
+        Ok(match all.strip_prefix(&*first) {
+            Some(others) => first.strip_suffix(b"\n") == Some(url.as_bytes()) || listed(others),
+            None => true,
+        })
     }
     async fn push_urls(
         &self,
