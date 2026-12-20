@@ -243,16 +243,32 @@ impl Git {
         remote: &[u8],
         url: &str,
     ) -> Result<bool, GitError> {
-        let mut argv = args(&["remote", "get-url", "--push", "--all", "--"]);
+        let all = self.push_urls(ctx, wt, remote, &["--all"]).await?;
+        let mut lines = all
+            .strip_suffix(b"\n")
+            .unwrap_or(&all)
+            .split(|b| *b == b'\n');
+        if !lines.clone().any(|line| line == url.as_bytes()) {
+            return Ok(false);
+        }
+        // Git prints the first URL alone without `--all`. If that is all of
+        // them, then several lines are one URL, and `url` has no line break.
+        Ok(lines.nth(1).is_none() || self.push_urls(ctx, wt, remote, &[]).await? != all)
+    }
+    async fn push_urls(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        remote: &[u8],
+        all: &[&str],
+    ) -> Result<Vec<u8>, GitError> {
+        let mut argv = args(&[&["remote", "get-url", "--push"], all, &["--"]].concat());
         argv.push(OsStr::from_bytes(remote).into());
         let out = self.run(ctx, wt, &argv, false, None, &[]).await?;
         if out.overflow {
             return Err(pre("the list of a remote's push URLs is too large"));
         }
-        Ok(out
-            .bytes
-            .split(|b| *b == b'\n')
-            .any(|line| line == url.as_bytes()))
+        Ok(out.bytes)
     }
     pub(crate) async fn push_impl(
         &self,

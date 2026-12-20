@@ -722,6 +722,26 @@ async fn a_fetch_refspec_without_a_remote_name_is_that_of_another_remote() {
     assert_eq!(branch(&f, "dev"), dev);
 }
 
+/// Git prints one URL per line, also one that has a line break itself.
+#[tokio::test]
+async fn a_line_of_another_url_is_not_the_push_url() {
+    let f = fixture();
+    let _remote = origin(&f);
+    let url = f.cmd(&["config", "remote.origin.url"]);
+    f.cmd(&["remote", "add", "other", &format!("{url}\nmore")]);
+    f.cmd(&["symbolic-ref", "refs/remotes/other/main", "refs/heads/dev"]);
+    f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    // With a second URL, it can't be told from two that are one line each.
+    for second in ["file:///elsewhere", &url] {
+        f.cmd(&["config", "--add", "remote.other.url", second]);
+        let result = f.git.push_spec(&f.ctx, f.path(), None).await;
+        assert!(
+            matches!(&result, Err(GitError::Precondition(m)) if m.contains("remotes/other/main")),
+            "{result:?}"
+        );
+    }
+}
+
 /// S4: so `.url` can be a remote too, and a push to it would go to that
 /// remote's URL instead of the one shown.
 #[tokio::test]
