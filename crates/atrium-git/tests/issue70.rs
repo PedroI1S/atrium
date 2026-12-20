@@ -725,7 +725,10 @@ fn fits(message: &str) {
 async fn a_long_symbolic_target_does_not_push_out_the_advice() {
     let f = fixture();
     let repo = repo(&f).await;
-    let target = format!("refs/heads/{}", vec!["\"".repeat(210); 11].join("/"));
+    // A quote takes two bytes as JSON. macOS takes no path over 1024 bytes, so
+    // there git can't follow a target that would fill the message alone.
+    let parts = if cfg!(target_os = "macos") { 3 } else { 11 };
+    let target = format!("refs/heads/{}", vec!["\"".repeat(210); parts].join("/"));
     f.cmd(&["symbolic-ref", "refs/heads/mine", &target]);
     let dev = tip(&f, "dev");
     let result = f.git.delete_branch(&f.ctx, &repo, "mine", &dev, None).await;
