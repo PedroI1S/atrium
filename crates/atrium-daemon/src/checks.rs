@@ -69,6 +69,9 @@ struct Open {
     /// The worktree's folder when the run was accepted. It runs there or not
     /// at all.
     folder: Folder,
+    /// The runner calls may_start and both fingerprints in one task. The
+    /// fingerprint callback has no run id, and several slots can use a tree.
+    task: Option<tokio::task::Id>,
     /// The user cancelled it.
     cancelled: bool,
     /// Ends the wait for the store while a process is being recorded.
@@ -248,7 +251,7 @@ async fn enqueue(
     }
     let (selected, complete) = select(toml, names.as_deref())?;
     let config = atrium_checks::run_config(toml, sha256);
-    if room(inner, &tree, after_turn) == 0 {
+    if !room(inner, &tree.workspace_id) {
         return Err(failure(ErrorCode::LimitReached, "The check queue is full"));
     }
     let mut run = CheckRunSummary {
@@ -299,6 +302,7 @@ async fn enqueue(
         Open {
             run: run.clone(),
             folder,
+            task: None,
             cancelled: false,
             cancel: CancelToken::default(),
             cut: false,
@@ -347,25 +351,20 @@ async fn abandon(edit: Edit<'_>, run: CheckRunSummary) {
     }
 }
 
-/// Places left in the workspace's queue, not counting the automatic runs that
-/// this one would replace. Decided before the run is stored. What the store
-/// has queued is never less than what the runner has, so it can't refuse.
-/// While the store refuses ends, a replaced run would keep its row: it counts.
-fn room(inner: &Inner, tree: &WorktreeSummary, after_turn: bool) -> usize {
+/// S14 counts stored rows. Supersession and cancellation are asynchronous,
+/// so neither frees a place until record() has stored the end under Edit.
+fn room(inner: &Inner, workspace: &WorkspaceId) -> bool {
     let book = inner.ws.checks.book();
-    let replaces = after_turn && book.ends.is_empty();
-    let queued = book
+    let open = book
         .open
         .values()
-        .filter(|open| {
-            open.run.workspace_id == tree.workspace_id
-                && open.run.state == CheckRunState::Queued
-                && !(replaces
-                    && open.run.worktree_id == tree.worktree_id
-                    && matches!(open.run.trigger, CheckTrigger::AfterTurn { .. }))
-        })
+        .filter(|o| &o.run.workspace_id == workspace);
+    let queued = open
+        .clone()
+        .filter(|o| o.run.state == CheckRunState::Queued)
         .count();
-    MAX_QUEUED_RUNS_PER_WORKSPACE.saturating_sub(queued)
+    queued < MAX_QUEUED_RUNS_PER_WORKSPACE
+        && open.count() < MAX_QUEUED_RUNS_PER_WORKSPACE + MAX_RUNNER_SLOTS as usize
 }
 
 /// Cancels a queued or running run. `false`: the runner doesn't have it.
@@ -667,6 +666,7 @@ pub(crate) fn recovered(inner: &Inner, run: &CheckRunId, cleanup: Cleanup) {
 /// queued one isn't started either: after a restart nothing runs until the
 /// user, or a new turn, asks for it.
 pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
+    crate::sessions::recover_starts(inner).await?;
     let state = &inner.ws.checks;
     let data_dir = inner.options.paths.data_dir.canonicalize()?;
     let weak = Arc::downgrade(inner);

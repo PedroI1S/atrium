@@ -842,6 +842,48 @@ async fn a_worktree_made_again_during_a_run_gets_no_further_check() {
         "{refused:?}"
     );
     assert!(!home("two").exists());
+    assert_eq!(done.changed_during_run, None);
+    p.rig.stop(true).await;
+}
+
+/// The run in slot 1 can read the new checkout. Its presence doesn't
+/// authorize the closing fingerprint of the run in slot 0.
+#[tokio::test]
+async fn a_fingerprint_belongs_to_one_run_even_in_the_same_worktree() {
+    if !isolated("a_fingerprint_belongs_to_one_run_even_in_the_same_worktree").await {
+        return;
+    }
+    let mut p = Project::new(&format!(
+        "[checks]\nold = 'touch $HOME/old; {}'\nnew = 'touch $HOME/new; {}'",
+        waits("first"),
+        waits("second")
+    ))
+    .await;
+    p.settings(|s| s.runner_slots = 2).await;
+    let old = p.run(Some(&["old"])).await.run_id;
+    wait("old checkout", || home("old").exists()).await;
+    let moved = p.path.with_file_name("moved");
+    std::fs::rename(&p.path, &moved).unwrap();
+    std::fs::create_dir(&p.path).unwrap();
+    for file in [".git", "atrium.toml"] {
+        std::fs::rename(moved.join(file), p.path.join(file)).unwrap();
+    }
+    let calls = home("calls");
+    let filter = format!("echo >> '{}'; cat", calls.display());
+    git(&p.path, &["config", "filter.count.clean", &filter]).await;
+    std::fs::write(p.path.join(".git/info/attributes"), "marker filter=count\n").unwrap();
+    std::fs::write(p.path.join("marker"), "new").unwrap();
+    let new = p.run(Some(&["new"])).await.run_id;
+    wait("new checkout", || home("new").exists()).await;
+    let before = std::fs::read(&calls).unwrap();
+    assert!(!before.is_empty());
+    open("first");
+    let done = p.finished(&old).await;
+    assert_eq!(std::fs::read(&calls).unwrap(), before);
+    assert_eq!(done.changed_during_run, None);
+    open("second");
+    assert_eq!(p.finished(&new).await.changed_during_run, Some(false));
+    assert!(std::fs::read(calls).unwrap().len() > before.len());
     p.rig.stop(true).await;
 }
 
@@ -880,6 +922,45 @@ async fn a_replaced_slot_runs_no_check() {
     p.rig.stop(true).await;
 }
 
+#[tokio::test]
+async fn a_linked_or_writable_slots_root_stops_the_next_check() {
+    if !isolated("a_linked_or_writable_slots_root_stops_the_next_check").await {
+        return;
+    }
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for link in [true, false] {
+        let mut p = Project::new(&format!(
+            "[checks]\none = 'echo $ATRIUM_SHARED_DIR > $HOME/part; mv $HOME/part $HOME/slot; {}'\n\
+             two = 'touch $ATRIUM_SHARED_DIR/ran'",
+            waits("go")
+        ))
+        .await;
+        let run = p.run(None).await.run_id;
+        wait("the first check", || home("slot").exists()).await;
+        let path = std::fs::read_to_string(home("slot")).unwrap();
+        let slot = std::path::Path::new(path.trim());
+        let root = slot.ancestors().nth(2).unwrap();
+        let moved = root.with_file_name("moved");
+        if link {
+            std::fs::rename(root, &moved).unwrap();
+            symlink(&moved, root).unwrap();
+        } else {
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        open("go");
+        let done = p.finished(&run).await;
+        assert!(
+            matches!(done.results[1].status, CheckStatus::Error { .. }),
+            "{done:?}"
+        );
+        assert!(!slot.join("ran").exists());
+        p.rig.stop(true).await;
+        for file in ["go", "slot"] {
+            std::fs::remove_file(home(file)).unwrap();
+        }
+    }
+}
+
 /// S2: the first fingerprint can take a minute. What the user decides while it
 /// is taken counts: nothing has started yet.
 #[tokio::test]
@@ -894,7 +975,7 @@ async fn a_decision_during_the_first_fingerprint_counts() {
     git(&p.path, &["commit", "-m", "held"]).await;
     let (filtering, go) = (home("filtering"), home("filter"));
     let filter = format!(
-        "echo > '{}'; while test -d '{}' && ! test -e '{}'; do sleep 0.02; done; cat",
+        "echo \"$GIT_INDEX_FILE\" >> '{}'; while test -d '{}' && ! test -e '{}'; do sleep 0.02; done; cat",
         filtering.display(),
         home("").display(),
         go.display()
@@ -908,7 +989,7 @@ async fn a_decision_during_the_first_fingerprint_counts() {
     let queued = p.when(&run, |_| true).await;
     assert_eq!(queued.state, CheckRunState::Queued);
     p.trust(
-        "[checks]\nother = 'echo >> $HOME/other'\n\
+        "[checks]\nother = 'echo >> $HOME/other'\nbarrier = 'true'\n\
          [checks.policy]\nrun_after = \"turn\"",
     )
     .await;
@@ -920,6 +1001,21 @@ async fn a_decision_during_the_first_fingerprint_counts() {
     assert!(message.contains("configuration changed"), "{message}");
     assert_eq!(done.results[0].status, CheckStatus::Skipped);
 
+    // A complete run through the same slot puts both its fingerprints
+    // after the refused run. Only the latter's opening one was allowed.
+    let barrier = p.run(Some(&["barrier"])).await.run_id;
+    assert_eq!(
+        outcome(&p.finished(&barrier).await),
+        Some(&RunOutcome::Passed)
+    );
+    let fingerprints = || {
+        let calls = std::fs::read_to_string(&filtering).unwrap();
+        calls
+            .lines()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
+    assert_eq!(fingerprints(), 3);
     std::fs::remove_file(&go).unwrap();
     std::fs::remove_file(&filtering).unwrap();
     let (thread, mut script) = p.thread().await;
@@ -936,6 +1032,7 @@ async fn a_decision_during_the_first_fingerprint_counts() {
     let run = p.run(None).await.run_id;
     assert_eq!(outcome(&p.finished(&run).await), Some(&RunOutcome::Passed));
     assert!(home("other").exists());
+    assert_eq!(fingerprints(), 3);
     drop(script);
     p.rig.stop(true).await;
 }
@@ -979,6 +1076,28 @@ async fn what_is_too_long_is_invalid_first() {
     let longest = "a".repeat(MAX_CHECK_NAME_BYTES);
     let longer = "a".repeat(MAX_CHECK_NAME_BYTES + 1);
     let mut p = Project::new(&format!("[checks]\n{longest} = 'true'")).await;
+    let missing = WorktreeId("wt_0000000000000000".into());
+    assert_eq!(
+        p.wire.refused(run_cmd(&missing, None)).await,
+        Code::UnknownTarget
+    );
+    for names in [
+        vec![],
+        vec![longest.as_str(); MAX_CHECKS_PER_ROOT + 1],
+        vec![longer.as_str()],
+    ] {
+        assert_eq!(
+            p.wire.refused(run_cmd(&missing, Some(&names))).await,
+            Code::Invalid
+        );
+        assert_eq!(p.refused(Some(&names)).await, Code::Invalid);
+    }
+    let too_long = Cmd::RunChecks {
+        worktree_id: missing,
+        checks: None,
+        thread_id: Some(ThreadId("x".repeat(MAX_TEXT_BYTES + 1))),
+    };
+    assert_eq!(p.wire.refused(too_long).await, Code::Invalid);
     let thread = |p: &Project, length| Cmd::RunChecks {
         worktree_id: p.tree.clone(),
         checks: None,

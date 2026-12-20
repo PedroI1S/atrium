@@ -3,16 +3,112 @@
 use std::time::Instant;
 
 use atrium_protocol::limits::COMMAND_DEADLINE;
-use atrium_protocol::wire::DaemonCommand;
+use atrium_protocol::wire::{ClientMessage, CommandResult, DaemonCommand, ServerMessage};
+use serde_json::{Value, json};
+use tokio::net::UnixStream;
 
 use super::*;
-use crate::checks::tests::{Bench, SOON, native, stop, until};
+use crate::checks::tests::{Bench, SOON, connect, isolated, native, receive, send, stop, until};
 use crate::commands::{archive_thread, list_threads, prepare, resume_thread, start_thread};
 
 const CONFIG: &str = "[checks]\na = 'true'";
 
 async fn bench() -> Bench {
     Bench::new(CONFIG).await
+}
+
+async fn ask(client: &mut UnixStream, request_id: u64, command: DaemonCommand) {
+    send(
+        client,
+        json!(ClientMessage::Command {
+            request_id,
+            command
+        }),
+    )
+    .await;
+}
+
+async fn answer(client: &mut UnixStream, expected: u64) -> Result<Value, ErrorCode> {
+    let ServerMessage::Response { request_id, result } = receive(client).await else {
+        panic!("expected a command response")
+    };
+    assert_eq!(request_id, expected);
+    match result {
+        CommandResult::Ok { value } => Ok(value),
+        CommandResult::Err { code, .. } => Err(code),
+    }
+}
+
+fn start_linked(bench: &Bench) -> DaemonCommand {
+    DaemonCommand::StartThread {
+        agent: native(Preset::Normal),
+        message: None,
+        location: LocationRequest::Existing {
+            worktree_id: bench.linked.worktree_id.clone(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn removal_and_a_hidden_start_exclude_each_other() {
+    if !isolated("sessions::tests::removal_and_a_hidden_start_exclude_each_other").await {
+        return;
+    }
+    for reserved in [false, true] {
+        let mut bench = bench().await;
+        let mut starts = connect(bench.inner()).await;
+        let mut removes = connect(bench.inner()).await;
+        let call = if reserved {
+            "begin_incarnation"
+        } else {
+            "create_thread"
+        };
+        let held = bench.gates.before(call);
+        ask(&mut starts, 1, start_linked(&bench)).await;
+        held.reached().await;
+        let workspace_id = bench.main.workspace_id.clone();
+        let root_id = bench.main.root_id.clone();
+        ask(
+            &mut removes,
+            1,
+            DaemonCommand::RemoveRoot {
+                workspace_id: workspace_id.clone(),
+                root_id,
+            },
+        )
+        .await;
+        let expected = if reserved {
+            Err(ErrorCode::Busy)
+        } else {
+            Ok(Value::Null)
+        };
+        assert_eq!(answer(&mut removes, 1).await, expected);
+        ask(
+            &mut removes,
+            2,
+            DaemonCommand::RemoveWorkspace { workspace_id },
+        )
+        .await;
+        assert_eq!(answer(&mut removes, 2).await, expected);
+        drop(held);
+        let result = answer(&mut starts, 1).await;
+        if reserved {
+            result.unwrap();
+            drop(bench.agent().await);
+        } else {
+            assert_eq!(result, Err(ErrorCode::UnknownTarget));
+            assert!(bench.agents.try_recv().is_err());
+            assert!(bench.inner().store.threads().await.unwrap().is_empty());
+            for (request, command) in [
+                (2, DaemonCommand::ListThreads),
+                (3, DaemonCommand::ListInbox),
+            ] {
+                ask(&mut starts, request, command).await;
+                assert_eq!(answer(&mut starts, request).await.unwrap(), json!([]));
+            }
+        }
+        stop(bench.daemon).await;
+    }
 }
 
 /// `Busy` while a session of the workspace has no end in the store.
@@ -40,6 +136,9 @@ async fn resumable(bench: &mut Bench) -> ThreadId {
 /// answers later. Nor does it leave a thread or an open incarnation.
 #[tokio::test]
 async fn a_session_that_was_stored_too_late_never_starts() {
+    if !isolated("sessions::tests::a_session_that_was_stored_too_late_never_starts").await {
+        return;
+    }
     let mut bench = bench().await;
     let linked = bench.linked.clone();
     let stored = bench.gates.after("signal");
@@ -62,14 +161,52 @@ async fn a_session_that_was_stored_too_late_never_starts() {
     stop(bench.daemon).await;
 }
 
+/// A list can be read before the start and returned after it. Its old
+/// snapshot must not expose the unpublished thread, even with a known id.
+#[tokio::test]
+async fn a_list_cannot_publish_a_pending_start() {
+    if !isolated("sessions::tests::a_list_cannot_publish_a_pending_start").await {
+        return;
+    }
+    let mut bench = bench().await;
+    let held = bench.gates.before("signal");
+    let start = bench.start(&bench.linked);
+    held.reached().await;
+    let thread_id = bench
+        .inner()
+        .store
+        .threads()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .thread_id;
+    let mut client = connect(bench.inner()).await;
+    ask(&mut client, 1, DaemonCommand::GetThread { thread_id }).await;
+    assert_eq!(answer(&mut client, 1).await, Err(ErrorCode::UnknownThread));
+    let listed = bench.gates.after("threads");
+    ask(&mut client, 2, DaemonCommand::ListThreads).await;
+    listed.reached().await;
+    drop(held);
+    let accepted = start.await.unwrap().unwrap();
+    drop(listed);
+    assert_eq!(answer(&mut client, 2).await.unwrap(), json!([]));
+    assert_eq!(accepted.title, crate::commands::UNTITLED);
+    drop(bench.agent().await);
+    stop(bench.daemon).await;
+}
+
 /// D4: a start that the store refuses leaves nothing that a client sees, and
 /// what it stored before goes as soon as the store lets it.
 #[tokio::test]
 async fn a_start_the_store_refuses_is_taken_back() {
+    if !isolated("sessions::tests::a_start_the_store_refuses_is_taken_back").await {
+        return;
+    }
     let mut bench = bench().await;
     let linked = bench.linked.clone();
     let inner = bench.inner().clone();
-    for refused in ["begin_incarnation", "signal"] {
+    for refused in ["begin_incarnation", "signal", "rename"] {
         bench.gates.fail(refused);
         bench.gates.fail("archive");
         let error = bench.start(&linked).await.unwrap().unwrap_err();
@@ -86,10 +223,57 @@ async fn a_start_the_store_refuses_is_taken_back() {
     stop(bench.daemon).await;
 }
 
+/// A restart after any failed step finishes the same rollback. In particular,
+/// a failed append must leave the incarnation visible to M1 recovery.
+#[tokio::test]
+async fn a_restart_finishes_taking_back_a_failed_start() {
+    if !isolated("sessions::tests::a_restart_finishes_taking_back_a_failed_start").await {
+        return;
+    }
+    for (fail, also) in [
+        ("signal", "append"),
+        ("signal", "archive"),
+        ("begin_incarnation", "archive"),
+    ] {
+        let mut bench = bench().await;
+        let mut client = connect(bench.inner()).await;
+        bench.gates.fail(fail);
+        bench.gates.fail(also);
+        ask(&mut client, 1, start_linked(&bench)).await;
+        assert_eq!(answer(&mut client, 1).await, Err(ErrorCode::Internal));
+        assert!(bench.agents.try_recv().is_err());
+        assert_eq!(bench.inner().store.threads().await.unwrap().len(), 1);
+        let mut options = crate::Options::new(
+            bench.inner().options.paths.clone(),
+            bench.inner().options.home.clone(),
+        );
+        options.dev_socket = true;
+        options.unit_paths_runner = None;
+        stop(bench.daemon).await;
+        let daemon = crate::Daemon::start(options).await.unwrap();
+        let mut client = connect(&daemon.inner).await;
+        ask(&mut client, 1, DaemonCommand::ListThreads).await;
+        assert_eq!(answer(&mut client, 1).await.unwrap(), json!([]));
+        ask(
+            &mut client,
+            2,
+            DaemonCommand::RemoveWorkspace {
+                workspace_id: bench.main.workspace_id,
+            },
+        )
+        .await;
+        answer(&mut client, 2).await.unwrap();
+        stop(daemon).await;
+    }
+}
+
 /// A start that waits for `Edit` has nothing to wait for once the daemon
 /// stops, and leaves nothing.
 #[tokio::test]
 async fn a_stop_ends_a_start_that_waits_for_the_edit() {
+    if !isolated("sessions::tests::a_stop_ends_a_start_that_waits_for_the_edit").await {
+        return;
+    }
     let mut bench = bench().await;
     let linked = bench.linked.clone();
     let inner = bench.inner().clone();
@@ -107,9 +291,84 @@ async fn a_stop_ends_a_start_that_waits_for_the_edit() {
     stop(bench.daemon).await;
 }
 
+#[tokio::test]
+async fn a_resume_does_not_block_the_next_command_on_its_connection() {
+    if !isolated("sessions::tests::a_resume_does_not_block_the_next_command_on_its_connection")
+        .await
+    {
+        return;
+    }
+    let mut bench = bench().await;
+    let thread_id = resumable(&mut bench).await;
+    let held = bench.gates.before("resume_id");
+    let mut client = connect(bench.inner()).await;
+    ask(&mut client, 1, DaemonCommand::ResumeThread { thread_id }).await;
+    held.reached().await;
+    ask(&mut client, 2, DaemonCommand::ListInbox).await;
+    answer(&mut client, 2).await.unwrap();
+    drop(held);
+    answer(&mut client, 1).await.unwrap();
+    drop(bench.agent().await);
+    stop(bench.daemon).await;
+}
+
+/// Home resume used to run inline even when the client went away. Moving
+/// it off the reader must not drop a reservation half way through launch.
+#[tokio::test]
+async fn a_home_resume_survives_a_disconnect_during_launch() {
+    if !isolated("sessions::tests::a_home_resume_survives_a_disconnect_during_launch").await {
+        return;
+    }
+    let mut bench = bench().await;
+    let mut client = connect(bench.inner()).await;
+    ask(
+        &mut client,
+        1,
+        DaemonCommand::StartThread {
+            agent: native(Preset::Home),
+            message: None,
+            location: LocationRequest::Home,
+        },
+    )
+    .await;
+    let started: ThreadSummary =
+        serde_json::from_value(answer(&mut client, 1).await.unwrap()).unwrap();
+    let mut first = bench.agent().await;
+    first.named().await;
+    let thread_id = started.thread_id;
+    until(async || {
+        bench
+            .inner()
+            .store
+            .resume_id(&thread_id)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    drop(first);
+    until(async || bench.inner().sessions().is_empty()).await;
+    let slots = bench.inner().slow.available_permits();
+    let held = bench.gates.before("begin_incarnation");
+    ask(&mut client, 2, DaemonCommand::ResumeThread { thread_id }).await;
+    held.reached().await;
+    assert_eq!(bench.inner().slow.available_permits(), slots - 1);
+    drop(client);
+    until(async || bench.inner().slow.available_permits() == slots).await;
+    drop(held);
+    drop(bench.agent().await);
+    until(async || bench.inner().sessions().is_empty()).await;
+    stop(bench.daemon).await;
+}
+
 /// D2: the session before can take longer to end than a command may.
 #[tokio::test]
 async fn a_resume_answers_by_its_deadline_and_starts_nothing_after_it() {
+    if !isolated("sessions::tests::a_resume_answers_by_its_deadline_and_starts_nothing_after_it")
+        .await
+    {
+        return;
+    }
     let mut bench = bench().await;
     let linked = bench.linked.clone();
     let thread = bench.start(&linked).await.unwrap().unwrap().thread_id;
@@ -125,6 +384,13 @@ async fn a_resume_answers_by_its_deadline_and_starts_nothing_after_it() {
     assert_eq!(refused.0, ErrorCode::DeadlineExceeded);
     assert!(asked.elapsed() < COMMAND_DEADLINE + SOON / 4);
     assert!(!inner.sessions().is_empty(), "it was still ending");
+    // The outer deadline can answer first. The inner wait must also
+    // release its receiver before we let this agent finish.
+    until(async || live.done.receiver_count() == 0).await;
+    assert!(
+        !inner.sessions().is_empty(),
+        "the wait ended only with teardown"
+    );
     drop(agent);
     until(async || inner.sessions().is_empty()).await;
     // The next one starts exactly one agent: the refused one is out of it.
@@ -143,6 +409,9 @@ async fn a_resume_answers_by_its_deadline_and_starts_nothing_after_it() {
 /// resume that would start one.
 #[tokio::test]
 async fn an_archived_thread_gets_no_session() {
+    if !isolated("sessions::tests::an_archived_thread_gets_no_session").await {
+        return;
+    }
     let mut bench = bench().await;
     let inner = bench.inner().clone();
     let resume = |thread: &ThreadId| {
@@ -200,6 +469,9 @@ async fn an_archived_thread_gets_no_session() {
 /// same moment would win only some of them.
 #[tokio::test]
 async fn an_archived_home_thread_starts_no_agent() {
+    if !isolated("sessions::tests::an_archived_home_thread_starts_no_agent").await {
+        return;
+    }
     let mut bench = bench().await;
     let inner = bench.inner().clone();
     for _ in 0..10 {
