@@ -207,8 +207,13 @@ impl Git {
         at: &str,
     ) -> Result<(), GitError> {
         self.check_branch(ctx, &repo.main, branch).await?;
+        // Git makes no branch of this name either.
+        if branch == "HEAD" {
+            return Err(GitError::Invalid("a branch can't be named HEAD".into()));
+        }
         let commit = self.resolve(ctx, repo, at).await?;
         let reference = format!("refs/heads/{branch}");
+        self.refuse_symbolic(ctx, &repo.main, &reference).await?;
         if self
             .optional(
                 ctx,
@@ -220,14 +225,21 @@ impl Git {
         {
             return Err(GitError::Precondition("branch already exists".into()));
         }
+        // `git branch` would create the branch that a dangling symbolic ref
+        // points to. The empty old value: the ref must not exist. (Git 2.39
+        // replaces a dangling one that appeared since the check, and only it.)
+        let message = format!("branch: Created from {commit}");
+        let argv = [
+            "update-ref",
+            "--no-deref",
+            "-m",
+            &message,
+            &reference,
+            &commit,
+            "",
+        ];
         let (ending, result) = self
-            .run_write(
-                ctx,
-                &repo.main,
-                &runner::args(&["branch", "--", branch, &commit]),
-                false,
-                None,
-            )
+            .run_write(ctx, &repo.main, &runner::args(&argv), false, None)
             .await;
         let cleanup = commit::cleanup_ctx(ctx);
         if outcome::proven(
@@ -256,6 +268,7 @@ impl Git {
         self.check_branch(ctx, &repo.main, branch).await?;
         repository::semantic(expected_tip)?;
         let reference = format!("refs/heads/{branch}");
+        self.refuse_symbolic(ctx, &repo.main, &reference).await?;
         if self.resolve(ctx, repo, &reference).await? != expected_tip {
             return Err(GitError::Changed("branch"));
         }
@@ -287,31 +300,24 @@ impl Git {
                 return Err(GitError::Precondition("branch is not merged".into()));
             }
         }
+        // If the ref turned symbolic since the check, only that ref goes.
+        let argv = ["update-ref", "--no-deref", "-d", &reference, expected_tip];
         let (ending, result) = self
-            .run_write(
-                ctx,
-                &repo.main,
-                &runner::args(&["update-ref", "-d", &reference, expected_tip]),
-                false,
-                None,
-            )
+            .run_write(ctx, &repo.main, &runner::args(&argv), false, None)
             .await;
-        let cleanup = commit::cleanup_ctx(ctx);
-        if outcome::proven(
-            ending,
-            self.optional(
-                &cleanup,
-                &repo.main,
-                &["rev-parse", "--verify", "--end-of-options", &reference],
-            )
-            .await?
-            .is_none(),
-            false,
-        ) {
-            return Ok(());
+        if !matches!(ending, outcome::End::Zero) {
+            result?;
+            return Err(GitError::Unknown("branch deletion not verified".into()));
         }
-        result?;
-        Err(GitError::Unknown("branch deletion not verified".into()))
+        let cleanup = commit::cleanup_ctx(ctx);
+        self.prove_absent(&cleanup, &repo.main, &reference)
+            .await
+            .map_err(|e| {
+                GitError::Unknown(format!(
+                    "git deleted {reference}, but couldn't confirm that it is gone; check it \
+                     with `git show-ref`: {e}"
+                ))
+            })
     }
 
     /// Hold the root write lock until completion. Cancel and await this call; never drop its future.

@@ -176,6 +176,8 @@ impl Git {
     ) -> Result<WorktreeEntry, GitError> {
         self.check_branch(ctx, &repo.main, branch).await?;
         let reference = format!("refs/heads/{branch}");
+        // Every commit in the worktree would move the branch it points to.
+        self.refuse_symbolic(ctx, &repo.main, &reference).await?;
         self.resolve_at(ctx, &repo.main, &reference)
             .await
             .map_err(|e| match e {

@@ -68,6 +68,8 @@ impl Git {
             .await?;
         std::fs::canonicalize(path).map_err(GitError::Spawn)
     }
+    /// `None` is any failure of git, not proof that something doesn't exist.
+    /// Only for what is shown, or where git itself checks again as it writes.
     pub(crate) async fn optional(
         &self,
         ctx: &GitCtx,
@@ -79,6 +81,84 @@ impl Git {
             Err(GitError::Failed { .. }) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+    /// What `git config` with these arguments finds. It exits 1 if nothing
+    /// matches; any other failure is an error.
+    pub(crate) async fn config(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        argv: &[&str],
+    ) -> Result<Option<String>, GitError> {
+        match self.text(ctx, wt, &[&["config"], argv].concat()).await {
+            Ok(s) => Ok(Some(s)),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// What a symbolic ref points to, even if that doesn't exist. `None` is an
+    /// ordinary ref or none at all; git exits with another code than 1 for a
+    /// ref it can't read.
+    async fn symbolic_target(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        reference: &str,
+    ) -> Result<Option<String>, GitError> {
+        let argv = ["symbolic-ref", "--quiet", reference];
+        match self.text(ctx, wt, &argv).await {
+            Ok(target) => Ok(Some(target)),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// Refuses a symbolic ref, dangling or not, and one that git can't read.
+    /// The ref may still change before a write, so every write needs
+    /// `--no-deref` as well.
+    pub(crate) async fn refuse_symbolic(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        reference: &str,
+    ) -> Result<(), GitError> {
+        match self.symbolic_target(ctx, wt, reference).await {
+            Ok(None) => Ok(()),
+            Ok(Some(target)) => Err(GitError::Precondition(format!(
+                "{reference} is a symbolic ref to {target}, so writing it could change that \
+                 ref; nothing was changed. Remove the symbolic ref with \
+                 `git symbolic-ref --delete`, or use another branch"
+            ))),
+            Err(GitError::Failed {
+                code: Some(_),
+                stderr_tail,
+                ..
+            }) => Err(GitError::Precondition(format!(
+                "git can't read {reference}; nothing was changed. Check the repository with \
+                 `git fsck` and try again: {}",
+                stderr_tail.trim_end()
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+    /// Succeeds only if the ref doesn't exist. `verify` decides it with the ref
+    /// locked, and fails if the ref exists or can't be read. Git 2.39 passes a
+    /// dangling symbolic ref there, so that is asked first.
+    pub(crate) async fn prove_absent(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        reference: &str,
+    ) -> Result<(), GitError> {
+        if let Some(target) = self.symbolic_target(ctx, wt, reference).await? {
+            return Err(GitError::Precondition(format!(
+                "{reference} is now a symbolic ref to {target}"
+            )));
+        }
+        let input = format!("option no-deref\nverify {reference}\n");
+        let argv = args(&["update-ref", "--stdin"]);
+        self.run(ctx, wt, &argv, false, Some(input.into_bytes()), &[])
+            .await?;
+        Ok(())
     }
     pub(crate) async fn head(&self, ctx: &GitCtx, wt: &Path) -> Result<Option<String>, GitError> {
         match self.text(ctx, wt, &["rev-parse", "--verify", "HEAD"]).await {

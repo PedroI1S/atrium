@@ -12,6 +12,21 @@ pub(crate) fn url_valid(url: &str) -> bool {
         && !url.starts_with("ext::")
         && !url.starts_with("fd::")
 }
+/// The local ref that a fetch refspec stores `reference` in.
+fn fetched_into(refspec: &str, reference: &str) -> Option<String> {
+    let (from, to) = refspec
+        .strip_prefix('+')
+        .unwrap_or(refspec)
+        .split_once(':')?;
+    if to.is_empty() {
+        return None;
+    }
+    let Some((start, end)) = from.split_once('*') else {
+        return (from == reference).then(|| to.to_owned());
+    };
+    let name = reference.strip_prefix(start)?.strip_suffix(end)?;
+    Some(to.replacen('*', name, 1))
+}
 impl Git {
     pub(crate) async fn push_spec_impl(
         &self,
@@ -31,11 +46,7 @@ impl Git {
         let remote = match remote {
             Some(s) => s.to_owned(),
             None => self
-                .optional(
-                    ctx,
-                    wt,
-                    &["config", "--get", &format!("branch.{branch}.remote")],
-                )
+                .config(ctx, wt, &["--get", &format!("branch.{branch}.remote")])
                 .await?
                 .unwrap_or_else(|| "origin".into()),
         };
@@ -59,15 +70,10 @@ impl Git {
             return Err(pre("remote is not configured"));
         }
         if let Some(value) = self
-            .optional(
+            .config(
                 ctx,
                 wt,
-                &[
-                    "config",
-                    "--type=bool",
-                    "--get",
-                    &format!("remote.{remote}.mirror"),
-                ],
+                &["--type=bool", "--get", &format!("remote.{remote}.mirror")],
             )
             .await?
             && !["false", "no", "off", "0", ""].contains(&value.to_ascii_lowercase().as_str())
@@ -83,11 +89,7 @@ impl Git {
         }
         let url = urls[0].to_owned();
         let keys = self
-            .optional(
-                ctx,
-                wt,
-                &["config", "--name-only", "--get-regexp", "^remote\\."],
-            )
+            .config(ctx, wt, &["--name-only", "--get-regexp", "^remote\\."])
             .await?
             .unwrap_or_default();
         if keys.lines().any(|key| {
@@ -115,11 +117,10 @@ impl Git {
             }
         }
         if let Some(config) = self
-            .optional(
+            .config(
                 ctx,
                 wt,
                 &[
-                    "config",
                     "--null",
                     "--get-regexp",
                     "^url\\..*\\.(insteadof|pushinsteadof)$",
@@ -154,7 +155,7 @@ impl Git {
         } else {
             None
         };
-        Ok(PushSpec {
+        let spec = PushSpec {
             dest_ref: format!("refs/heads/{branch}"),
             branch,
             commit,
@@ -162,7 +163,55 @@ impl Git {
             url,
             remote_tip,
             commits,
-        })
+        };
+        // Last, so that `push` starts git right after it.
+        self.refuse_symbolic_tracking(ctx, wt, &tracking, &spec)
+            .await?;
+        Ok(spec)
+    }
+    /// Newer git writes a tracking ref as part of `git push <url>`, through a
+    /// symbolic one too, and has no option against it: the one that a fetch
+    /// refspec names, of a remote with this push URL. That needn't be the
+    /// chosen remote, nor `tracking`, which Atrium writes.
+    async fn refuse_symbolic_tracking(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        tracking: &str,
+        spec: &PushSpec,
+    ) -> Result<(), GitError> {
+        self.refuse_symbolic(ctx, wt, tracking).await?;
+        let argv = ["--null", "--get-regexp", r"^remote\..*\.fetch$"];
+        let refspecs = self.config(ctx, wt, &argv).await?.unwrap_or_default();
+        for record in refspecs.split('\0') {
+            let Some((key, refspec)) = record.split_once('\n') else {
+                continue;
+            };
+            let Some(written) = fetched_into(refspec, &spec.dest_ref) else {
+                continue;
+            };
+            if written == tracking {
+                continue;
+            }
+            let Err(refusal) = self.refuse_symbolic(ctx, wt, &written).await else {
+                continue;
+            };
+            let remote = key
+                .strip_prefix("remote.")
+                .and_then(|key| key.strip_suffix(".fetch"))
+                .unwrap_or_default();
+            let argv = ["remote", "get-url", "--push", "--all", "--", remote];
+            if remote == spec.remote
+                || self
+                    .text(ctx, wt, &argv)
+                    .await?
+                    .lines()
+                    .any(|url| url == spec.url)
+            {
+                return Err(refusal);
+            }
+        }
+        Ok(())
     }
     pub(crate) async fn push_impl(
         &self,
@@ -208,7 +257,19 @@ impl Git {
         {
             return Ok(false);
         }
+        let tracking = format!("refs/remotes/{}/{}", spec.remote, spec.branch);
+        // The ref comes first: if it can't be written, nothing else changes.
         let install = async {
+            self.refuse_symbolic(&cleanup, wt, &tracking).await?;
+            let argv = ["rev-parse", "--verify", "--end-of-options", &tracking];
+            let now = self.optional(&cleanup, wt, &argv).await?;
+            // Newer git has moved it already, as part of the push.
+            if now.as_ref() != Some(&spec.commit) {
+                // An empty old value: the push saw no ref.
+                let seen = spec.remote_tip.as_deref().unwrap_or_default();
+                let argv = ["update-ref", "--no-deref", &tracking, &spec.commit, seen];
+                self.text(&cleanup, wt, &argv).await?;
+            }
             self.text(
                 &cleanup,
                 wt,
@@ -226,16 +287,6 @@ impl Git {
                     "config",
                     &format!("branch.{}.merge", spec.branch),
                     &spec.dest_ref,
-                ],
-            )
-            .await?;
-            self.text(
-                &cleanup,
-                wt,
-                &[
-                    "update-ref",
-                    &format!("refs/remotes/{}/{}", spec.remote, spec.branch),
-                    &spec.commit,
                 ],
             )
             .await?;
