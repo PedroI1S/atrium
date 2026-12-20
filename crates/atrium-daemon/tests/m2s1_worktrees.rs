@@ -366,10 +366,14 @@ async fn configured_push_and_upstream_names_fit_on_the_wire() {
     git(&root, &["remote", "add", &name, "file:///unused"]).await;
     git(&root, &["config", "branch.dev.remote", &name]).await;
     assert_eq!(c.refused(push.clone()).await, Code::Precondition);
-    let url = format!("file:///{}", "x".repeat(MAX_PATH_BYTES - 9));
+    // Too long only as JSON: git looks for a file of this name too, and macOS
+    // takes no path of more than 1024 bytes.
+    let url = format!("file:///{}", "\"".repeat(MAX_PATH_BYTES / 2));
     git(&root, &["remote", "add", "origin", &url]).await;
     git(&root, &["config", "branch.dev.remote", "origin"]).await;
-    assert_eq!(c.refused(push).await, Code::Precondition);
+    let (code, message) = c.command(push).await.unwrap_err();
+    assert_eq!(code, Code::Precondition);
+    assert!(message.contains("URL is too long"), "{message}");
     let remote_branch = "x".repeat(248);
     git(
         &root,
