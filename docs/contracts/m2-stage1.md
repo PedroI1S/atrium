@@ -99,7 +99,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 Rules for the types below:
 - **Protocol types** (§3.1–3.4, including `CheckDef` and `RunConfig`) are `Serialize`/`Deserialize`, with `specta::Type` behind `ts`, as in M1.
 - **Persisted records** (§3.6, and `ProcessOwner`, `ProcessIdentity`, `WorktreeOp`, `LeafId` inside them) are `Serialize`/`Deserialize` (stored as JSON columns where they aren't plain columns), without `specta`.
-- **Runtime types** are neither: `CancelToken`, `GitCtx`, `Repo`, `RepoInfo`, `OwnedTree`, `WorktreeEntry`, `PushSpec`, `MergeSpec`, `GitError`, `PtySpec`, `Pty`, `DaemonInstall`, `VerifiedDaemon`, `RunnerConfig`, `RunRequest`, `StartDecision`, `RunError`, `AtriumToml`, `WorktreeConfig`, `Runner` and the traits.
+- **Runtime types** are neither: `CancelToken`, `GitCtx`, `Repo`, `RepoInfo`, `OwnedTree`, `BranchDelete`, `WorktreeEntry`, `PushSpec`, `MergeSpec`, `GitError`, `PtySpec`, `Pty`, `DaemonInstall`, `VerifiedDaemon`, `RunnerConfig`, `RunRequest`, `StartDecision`, `RunError`, `AtriumToml`, `WorktreeConfig`, `Runner` and the traits.
 - Enums with data use `#[serde(tag = "type", rename_all = "snake_case")]`.
 - Ids are transparent strings: a prefix plus 16 lowercase hex digits from a CSPRNG. The prefixes are `ws_`, `rt_`, `wt_`, `run_`, `term_`, `op_`, `blk_` and `pv_`.
 
@@ -354,6 +354,7 @@ pub struct Repo { pub main: PathBuf /* canonical main worktree */, pub common_di
 pub struct RepoInfo { pub repo: Repo, pub is_main: bool, pub version: (u32, u32, u32), pub head: Option<String>, pub branch: Option<String> }
 /// S7: what a folder must show before Atrium deletes it.
 pub struct OwnedTree<'a> { pub ino: u64 /* LeafId's */, pub mark: &'a str }
+pub enum BranchDelete { Deleted, Missing /* no ref has this name */, NotMerged /* `if_merged` was asked and doesn't hold */ }
 pub struct WorktreeEntry { pub path: PathBuf, pub head: Option<String>, pub branch: Option<String> /* None: detached, or a name that isn't UTF-8 */, pub bare: bool, pub locked: bool, pub prunable: bool }
 impl Git {
     pub fn new(program: Option<PathBuf>, base_env: Vec<(OsString, OsString)>, empty_hooks: PathBuf, recorder: Arc<dyn ProcessRecorder>) -> Self;
@@ -361,11 +362,12 @@ impl Git {
     pub async fn worktrees(&self, ctx: &GitCtx, repo: &Repo) -> Result<Vec<WorktreeEntry>, GitError>;        // automatic-safe
     pub async fn resolve(&self, ctx: &GitCtx, repo: &Repo, name: &str) -> Result<String, GitError>;          // automatic-safe; a commit
     pub async fn create_branch(&self, ctx: &GitCtx, repo: &Repo, branch: &str, at: &str, mark: &str) -> Result<(), GitError>;  // W, automatic-safe; fails if it exists; Invalid for a name with `]`; Ok only once it is marked (S7)
-    pub async fn delete_branch(&self, ctx: &GitCtx, repo: &Repo, branch: &str, expected_tip: &str, if_merged: bool, mark: &str) -> Result<(), GitError>; // W, automatic-safe; every condition of S7, in its order
+    pub async fn delete_branch(&self, ctx: &GitCtx, repo: &Repo, branch: &str, expected_tip: &str, if_merged: bool, mark: &str) -> Result<BranchDelete, GitError>; // W, automatic-safe; every condition of S7, in its order; nothing is changed unless `Deleted` or an error says so
+    pub async fn verify_branch(&self, ctx: &GitCtx, repo: &Repo, branch: &str, mark: &str) -> Result<(), GitError>; // S7. Automatic-safe; Precondition, and why, unless the branch exists, isn't symbolic and has this mark once
     pub fn create_leaf(&self, repo: &Repo, path: &Path) -> Result<(u64, u64) /* dev, ino: the daemon's LeafId */, GitError>;  // CR-36. W, automatic-safe (no git); S7's walk, missing parents, then the empty leaf; fails if it exists
     pub fn remove_empty_leaf(&self, path: &Path, leaf: (u64, u64)) -> Result<bool /* removed */, GitError>;  // CR-36. W, automatic-safe (no git); only if it is still that folder and empty
     pub async fn add_worktree(&self, ctx: &GitCtx, repo: &Repo, path: &Path, branch: &str) -> Result<WorktreeEntry, GitError>; // W; `path` is an empty leaf from `create_leaf`, `branch` an existing local branch
-    pub fn mark_worktree(&self, repo: &Repo, path: &Path, mark: &str) -> Result<(), GitError>;               // S7. W, automatic-safe (no git); Ok if it has this mark already, Precondition if it has another
+    pub fn mark_worktree(&self, repo: &Repo, path: &Path, owned: OwnedTree<'_>) -> Result<(), GitError>;      // S7. W, automatic-safe (no git); Ok if it has this mark already; Precondition if it has another, the folder has another ino, or git's folder for it has no `index` yet (the checkout isn't finished)
     pub fn verify_worktree(&self, repo: &Repo, path: &Path, mark: &str) -> Result<u64 /* the folder's ino */, GitError>; // S7. Automatic-safe (no git); Precondition, and why, if the worktree at `path` isn't the one with this mark
     pub async fn remove_worktree(&self, ctx: &GitCtx, repo: &Repo, path: &Path, owned: OwnedTree<'_>, discard_changes: bool) -> Result<(), GitError>; // W; compares `owned` last, right before git starts
     pub async fn status(&self, ctx: &GitCtx, wt: &Path, base_commit: Option<&str>) -> Result<GitSummary, GitError>;
@@ -616,6 +618,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
 - a chained rewrite (`a:` → `b:` → `c:`) is refused, and so is a URL that is also a remote's name;
 - an explicit `pushurl` is used;
 - option-shaped (`-oProxyCommand=…`) and `ext::` URLs are refused;
+- a symbolic tracking ref is refused, and so is a symbolic ref that a fetch refspec names;
 - a new branch gets its upstream;
 - a hook-rejected push gives `Failed` and no upstream.
 
@@ -674,29 +677,32 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
   - the leaf is created empty by Atrium (`create_leaf`), and its `LeafId` is stored, before git runs, for the record's whole life. A creation that fails or is recovered removes the leaf only if it is still that folder and empty (`remove_empty_leaf`; CR-36). After a crash between `create_leaf` and storing the `LeafId`, the empty folder stays and that path is refused until the user removes it.
 - **Branch:** Atrium creates it explicitly (`create_branch`) and stores `branch_created = true` only after that succeeds: a branch that exists already, or that somebody else makes at the same moment, is an error, even at the same commit. Then `add_worktree`, which is a success only if the registered worktree is complete: not locked, not prunable, and its folder belongs to this repository and branch (CR-38). That holds for a nonzero exit too: git passes on the status of a failing `post-checkout` hook after the worktree is complete, and the leaf was Atrium's, empty and not registered just before git ran (CR-39).
 - **Marks (#68).** A path, a name, a time or an inode says what is there now, not that Atrium made it. So Atrium leaves a mark, the `WorktreeId`, where git keeps the thing, and the mark goes when the thing goes:
-  - **the worktree:** a file `atrium`, the id as text, in git's own folder for it (`<common dir>/worktrees/<name>/`). It is written in one step, once the worktree is complete and before it is `Ready`. To find it, `<path>/.git` must be a regular file that names a direct child of `<common dir>/worktrees`, and that folder's `gitdir` file must name `<path>/.git` back. Both can hold relative paths. Neither these files nor the mark are read through a link. The mark stays through `git worktree move`, `repair` and `gc`. It is gone after a remove or a prune, also when a worktree is then added again in the same folder;
+  - **the worktree:** a file `atrium`, the id as text, in git's own folder for it (`<common dir>/worktrees/<name>/`). It is written in one step, once the worktree is complete and before it is `Ready`. To find it, `<path>/.git` must be a regular file that names a direct child of `<common dir>/worktrees`, and that folder's `gitdir` file must name `<path>/.git` back. Both can hold relative paths. No link is followed on the way: not in any part of `<path>`, nor for `worktrees`, `<name>`, these files or the mark. The mark stays through `git worktree move`, `repair` and `gc`. It is gone after a remove or a prune, also when a worktree is then added again in the same folder;
   - **the branch:** `branch.<name>.atrium-id` in the repository's own configuration file and no other (`git config --local --no-includes`), written right after Atrium has created the branch, in place of any value it finds. It counts only if it is there exactly once. `git branch -m` takes it along to the new name, and `git branch -D` removes it. Atrium makes no branch with `]` in its name, because git then leaves the configuration behind.
 - **What each mark allows.** A missing, unreadable, double or different mark never allows anything, and nothing restores one:
   - **Use:** every session, terminal, check and git operation in an `Owned` worktree first requires the worktree at its path to have its mark, a queued check again when it starts. An agent may switch, rename or rebase the branch there, and the user may restore the folder. A `Main` or `Discovered` worktree is whatever git has at its path: there `expected_head` and the previews (S3) bind a write to what the user saw.
   - **Deleting the folder:** the mark, and the inode of the stored `LeafId`. The device isn't compared: Linux can number its disks anew at each start. (`remove_empty_leaf`, which has no mark to go by, still compares both.)
   - **Deleting the branch:** only under the name in the record, which discovery and refresh never change for an `Owned` worktree, not symbolic, and with its mark.
 - **Removal** of `Owned` worktrees only, with no live session, terminal, run or operation there:
-  - **the folder** is looked at again right before git removes it. If it isn't Atrium's to delete, nothing is deleted and the worktree becomes `Failed`, with the reason and what the user can do;
-  - **the branch** is deleted only if the user asked for it and, in this order, it is Atrium's, it is checked out nowhere, it is at the recorded tip, and it is merged if that was asked. Only then is the mark removed, and the branch after it, so that no mark outlives its branch. If that last step fails, the branch stays and is the user's;
-  - `IfMerged` means merged into the branch that is checked out in the main checkout at that moment, as git names it. If that is none or the same one, the branch stays. The base chosen for Changes (S18) decides nothing here. `Force` gives up only this condition;
-  - **the record** goes once the folder is gone. A branch that isn't merged, or that no longer exists under its name, doesn't hold it. If the branch stays for another reason, the worktree is `Failed` with that reason;
-  - **nobody gets stuck:** for a `Failed` or `Missing` worktree, `RemoveWorktree` with `discard_changes: false` and `Keep` removes only the record and touches no folder and no branch. Blocks still refuse it (S13). What is at the path can then be discovered like any other worktree.
+  - **the folder** is looked at again right before git removes it. If nothing is at its path, this step is done. If what is there can't be shown to be Atrium's to delete, nothing is deleted and the worktree becomes `Failed`, with the reason and what the user can do;
+  - **the branch** is deleted only if the user asked for it. If no ref has its name, there is nothing to delete (`Missing`). Otherwise, in this order, it must be Atrium's, checked out nowhere, at the recorded tip, and merged if that was asked (if not, `NotMerged`). Only then is the mark removed, and the branch after it (`update-ref --no-deref -d`), so that no mark outlives its branch. If that last step fails, the branch stays and is the user's;
+  - `IfMerged` means merged into the branch that is checked out in the main checkout at that moment, as git names it. If that is none or the same one, it is `NotMerged`. The base chosen for Changes (S18) decides nothing here. `Force` gives up only this condition;
+  - **the record** goes once the folder is gone and the branch is `Deleted`, `Missing`, `NotMerged` or wasn't asked for. If the branch stays for another reason, the worktree is `Failed` with that reason;
+  - **nobody gets stuck:** if a worktree is already `Failed` or `Missing` and what is at its path can't be shown to be Atrium's to delete, `RemoveWorktree` with `discard_changes: false` and `Keep` removes only the record and touches no folder and no branch. Where the folder is still Atrium's, it is an ordinary removal. Blocks still refuse both (S13).
 - **Never:** Atrium never runs `git worktree prune`, and never removes a `Main` or `Discovered` worktree or a branch it didn't create.
-- **Recovery** acts only on a record's own `op`, `LeafId`, `branch_created` and marks. A creation that ended between git and the mark becomes `Ready`, and is marked then, if all of this holds: `branch_created` is stored, the branch has this mark, and the worktree is complete, on that branch, with the stored inode and without another mark. That deletes nothing. Otherwise it is `Failed`, and a folder that isn't empty stays. A branch that was created and not yet marked stays too.
-- **Outside this promise:** somebody with the user's account who copies or forges a mark on purpose, a copy of the whole repository put in its place, a branch that got the old name again although its configuration stayed (copied with `git branch -c`, overwritten with `-M`, `-C`, `-f` or `checkout -B`, deleted with `update-ref`, or deleted or renamed while the configuration was locked, or in other letter case on a file system that ignores it), and another program that changes the folder or the ref while git is already running (S3).
+- **Recovery** acts only on a record's own `op`, `LeafId`, `branch_created` and marks. A creation that ended between git and the mark becomes `Ready`, and is marked then, if all of this holds: `branch_created` is stored, the branch has this mark, and the worktree is complete, on that branch, with the stored inode and without another mark. Otherwise it is `Failed`, and a folder that isn't empty stays. A branch that was created and not yet marked stays too. An interrupted removal goes on with the branch and the record if nothing is at the path. If something is, it is `Failed` and nothing more is deleted: a folder is only ever removed when the user asks (S9).
+- **Outside this promise:** somebody with the user's account who copies or forges a mark on purpose, a copy of the whole repository or a snapshot of the folder's disk put in its place, a folder replaced by one with a copy of its `.git` file (Use takes it for the worktree, deleting doesn't), a branch that got the old name again although its configuration stayed (copied with `git branch -c`, overwritten with `-M`, `-C`, `-f` or `checkout -B`, deleted with `update-ref`, or deleted or renamed while the configuration was locked, or in other letter case on a file system that ignores it), and another program that changes the folder or the ref while git is already running (S3).
 
 **Test:**
 - symlink, `..`, other-owner and group-writable ancestors are refused;
 - a folder replaced before removal is refused, also between the last listing and the removal, with a copied `.git` file, and when a worktree was pruned and added again in the same folder;
 - a worktree that git moved away, with another one moved into its place, gets no commit, push, session or terminal, and no check, also none that was queued before;
-- relative worktree paths work, and a `.git`, `gitdir` or mark that is a link is refused;
+- relative worktree paths work, and a link is refused wherever it is: the worktree's path or a folder above it, git's folder for it, `.git`, `gitdir` or the mark;
+- a branch name with `]` is refused;
 - a mark in the global, an included or a worktree's own configuration counts for nothing, and neither does a double one;
 - a folder that was replaced, restored from a copy, or left half made can be taken off the list, and everything at its path stays;
+- a removal that git refused because of changes deletes the folder once they are gone, and doesn't just forget it;
+- with the folder already gone, `IfMerged` and `Force` still delete the branch by its own rule, also after a crash or a failed deletion;
 - another device number changes nothing;
 - a branch renamed, deleted or replaced under its old name stays, at the same commit and at another one, and so does one in another repository at the root's path;
 - an agent renames the branch, then a refresh and a restart: the removal keeps it;
@@ -719,7 +725,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
 **Test:** a marker mismatch, a symlinked slot, two data dirs, and a resize while a run is going.
 
 **S9. Atrium reads repository content only when the user acts.**
-- **Without a user action**, the daemon runs only the methods marked automatic-safe in §3.5 (`version`, `rev-parse`, `worktree list --porcelain`, `config --get`, `symbolic-ref` and `show-ref` to read, `check-ref-format`, `config --local --no-includes` to read, write and remove a branch's mark, and `branch`/`update-ref` for recovery's ref operations). Reading and writing a worktree's mark (S7) runs no git. This covers daemon start, discovery, recovery and any agent event.
+- **Without a user action**, the daemon runs only the methods marked automatic-safe in §3.5 (`version`, `rev-parse`, `worktree list --porcelain`, `config --get`, `symbolic-ref` and `show-ref` to read, `check-ref-format`, `config --local --no-includes` to read, write and remove a branch's mark, and `branch`/`update-ref` for recovery's ref operations). This covers daemon start, discovery, recovery and any agent event.
 - **Every** git command Atrium runs, automatic or not, adds `-c core.hooksPath=<empty dir> -c core.fsmonitor=false`, except `commit`, `merge`, `push` and `worktree add`, whose hooks run as the user's git runs them: those four get no variable of Atrium's that changes what a hook's own git does (`GIT_LITERAL_PATHSPECS`, `GIT_OPTIONAL_LOCKS`, `LC_ALL`); `GIT_TERMINAL_PROMPT=0` (S4) is the one exception. The empty dir is `<data_dir>/empty-hooks`, created 0700 and checked empty at start.
 - **Inherited variables:** no git command gets the repository variables of the daemon's own environment (the list of `git rev-parse --local-env-vars`: `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS` and the rest) nor `GIT_{LITERAL,GLOB,NOGLOB,ICASE}_PATHSPECS`, so it acts on the repository it was given (CR-36).
 - **On a user action** it may run status, diff, fingerprint, add, commit, merge and push. A user action is:
@@ -797,7 +803,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
   - a slot block: runs are no longer assigned to it.
 - **Lifting a block:**
   - `AcknowledgeBlock` removes only that one block;
-  - `LockFile` blocks (a lock file left by an interrupted write) clear only when a refresh finds the file gone, and **Atrium never deletes lock files**;
+  - `LockFile` blocks (a lock file left by an interrupted write) clear only when a refresh finds the file gone, and **Atrium never deletes lock files**. `RefreshWorktree` looks for them first, without git, so it clears them also where S7 then refuses the rest (a worktree that is gone or was replaced);
   - blocks are independent records, so recovery steps never overwrite one another.
 - **Blocks are never dropped.** There is no cap on recording them. At `BLOCKS_STOP_ALL` blocks, no new process starts anywhere until some are cleared.
 - **Removal:** `RemoveRoot` and `RemoveWorkspace` refuse (`Busy`/`Blocked`) while any live session, queued or running run, running git op, running terminal, process row or block belongs to the root or workspace (its worktrees and slots included). Finished history never refuses. `RemoveWorktree` already refuses the same for its worktree (S7). So no block loses the resource it names.
@@ -809,6 +815,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
 - a leader that exits while children remain;
 - each block stops exactly its resources;
 - acknowledging one block leaves the others;
+- a worktree with a `LockFile` block is removed or replaced from outside: a refresh lifts the block, and its record can go;
 - removing a root with a block or a queued run is refused, and with finished history only it succeeds;
 - acknowledging a block, then restarting, doesn't bring it back;
 - two unverified processes sharing a root give two root blocks, and acknowledging one leaves the other;
