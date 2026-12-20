@@ -1,7 +1,7 @@
 use crate::{Git, GitCtx, GitError, PushSpec, runner::args};
 use atrium_protocol::limits::{MAX_PATH_BYTES, MAX_REMOTE_NAME_BYTES};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::Path,
@@ -73,12 +73,9 @@ impl Git {
         {
             return Err(pre("invalid configured remote"));
         }
-        if !self
-            .listing(ctx, wt, &["remote"], None, &vec![])
-            .await?
-            .split(|b| *b == b'\n')
-            .any(|name| name == remote.as_bytes())
-        {
+        let remotes = self.listing(ctx, wt, &["remote"], None, &vec![]).await?;
+        let remotes: HashSet<_> = remotes.split(|b| *b == b'\n').collect();
+        if !remotes.contains(remote.as_bytes()) {
             return Err(pre("remote is not configured"));
         }
         if let Some(value) = self
@@ -176,7 +173,7 @@ impl Git {
             commits,
         };
         // Last, so that `push` starts git right after it.
-        self.refuse_symbolic_tracking(ctx, wt, &tracking, &spec)
+        self.refuse_symbolic_tracking(ctx, wt, &tracking, &spec, &remotes)
             .await?;
         Ok(spec)
     }
@@ -190,6 +187,7 @@ impl Git {
         wt: &Path,
         tracking: &str,
         spec: &PushSpec,
+        remotes: &HashSet<&[u8]>,
     ) -> Result<(), GitError> {
         self.refuse_symbolic(ctx, wt, tracking).await?;
         let argv = ["--null", "--get-regexp", r"^remote\..*\.fetch$"];
@@ -212,6 +210,11 @@ impl Git {
             else {
                 continue;
             };
+            // Git takes no name that is empty or starts with `/` for a remote,
+            // and ignores what is configured under it.
+            if remote.is_empty() || !remotes.contains(remote) {
+                continue;
+            }
             let matches = match matching.get(remote) {
                 Some(matches) => *matches,
                 None => {

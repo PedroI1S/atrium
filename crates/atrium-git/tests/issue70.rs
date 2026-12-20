@@ -671,6 +671,28 @@ async fn other_settings_that_are_not_utf8_do_not_stop_a_push() {
     }
 }
 
+/// Git ignores these two names, also where the URL is the same.
+#[tokio::test]
+async fn settings_of_what_is_no_remote_do_not_stop_a_push() {
+    let mut refused = vec![];
+    for name in ["/abs", ""] {
+        let f = fixture();
+        let _remote = origin(&f);
+        let url = f.cmd(&["config", "remote.origin.url"]);
+        let fetch = "+refs/heads/*:refs/remotes/x/*";
+        let text = format!("[remote \"{name}\"]\n\turl = {url}\n\tfetch = {fetch}\n");
+        append_config(&f, text.as_bytes());
+        f.cmd(&["symbolic-ref", "refs/remotes/x/main", "refs/heads/dev"]);
+        let dev = tip(&f, "dev");
+        match f.git.push_spec(&f.ctx, f.path(), None).await {
+            Ok(spec) => assert!(f.git.push(&f.ctx, f.path(), &spec).await.unwrap()),
+            Err(error) => refused.push((name, error)),
+        }
+        assert_eq!(tip(&f, "dev"), dev, "{name}");
+    }
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
 #[tokio::test]
 async fn a_symbolic_ref_whose_name_is_not_utf8_is_refused_by_name() {
     let f = fixture();

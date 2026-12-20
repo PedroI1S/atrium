@@ -1,6 +1,6 @@
 # issue70-symbolic-refs handoff
 
-All five points of the brief are done, with one change that the orchestrator agreed to: a push whose tracking ref is already symbolic is refused before it starts (see "Push"). No public signature, contract or argv of S4 changed. Rework round 1 is done and not committed.
+All five points of the brief are done, with one change that the orchestrator agreed to: a push whose tracking ref is already symbolic is refused before it starts (see "Push"). No public signature, contract or argv of S4 changed. Reworked after review rounds 1 and 2.
 
 ## What each place did and does
 
@@ -51,6 +51,7 @@ I went through every `let Err … else`, `is_ok_and`, `.ok()`, `is_ok()`, `unwra
 - **Ends in an error or the careful answer:** the merge base; the proofs after `create_branch`, `commit`, `merge` and `add_worktree`; `cleaned`; `upstream_set`; `remove_empty_leaf` ("not removed"); the missing-filter check ("uncertain").
 - **The legacy-remote check** in `push_spec`: where the file can't be looked at (no permission, a symlink loop), `rev-parse --git-path` has failed already (tried).
 - **`operation`** (merge, rebase and the like in progress) used `Path::exists`, so a state file that couldn't be looked at counted as none, also for `cleaned`. Now only `NotFound` does. Fixed by the orchestrator, with `a_state_file_that_cannot_be_followed_is_not_taken_for_none`.
+- **Four more that lead to no write, deletion or success** (review round 2): the `canonicalize` of a separate git folder in `worktrees`, `DiffFile.symlink`, the list of conflicts in `merge`, and the read-only snapshots.
 - **`head`** still uses `show-ref`, but a malformed branch fails earlier, in `symbolic-ref`. `git commit` refuses such a `HEAD` too (tried with both versions).
 
 ## `update-ref` instead of `git branch`
@@ -65,7 +66,7 @@ Linux, Rust 1.99.1, `--offline --locked`.
 
 - `cargo fmt --all`, clippy for `atrium-git` (`--all-targets -- -D warnings`) and `cargo check -p atrium-daemon`: clean.
 - **Git 2.56.1: 259 passed, 0 failed, 0 ignored.** Unit 35, audit 10, edge_cases 21, issue70 31, m2s1_git 40, reaper 1, round2 28, round3 23, round4 32, round5 6, round6 10, round7 3, table 19. (Cargo's lines add up to 260: one `round2` test runs itself again in a child process.)
-- The orchestrator's fix in `operation` came after these two runs. With it, 260 passed on git 2.56.1; its test hasn't run on 2.39.5.
+- Two fixes of the orchestrator came after these two runs: `operation`, and settings of what git doesn't take for a remote (`settings_of_what_is_no_remote_do_not_stop_a_push`, review round 2). With them, 261 passed on git 2.56.1. Their tests haven't run on 2.39.5.
 - **Git 2.39.5: the same 259 passed.** Built from the tag `v2.39.5` of github.com/git/git in a temporary folder, without curl, OpenSSL, Perl or gettext, and removed afterwards.
 - **Round 1's 15 new tests with the code of `d06288ef`** (a copy, git 2.56.1): 14 fail. The one that passes is the `insteadOf` test, which comes with no fix.
 - **The first 16 tests with `dev`'s `src/`:** 12 failed; the other 4 cover ordinary behaviour.
