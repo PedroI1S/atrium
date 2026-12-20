@@ -2,10 +2,21 @@
 //! symbolic ref, and a ref that can't be read is never taken for a missing one.
 mod support;
 use atrium_git::{Git, GitError, Repo};
-use atrium_protocol::git::{CommitRequest, MergeMode};
+use atrium_host::{
+    BoxFuture,
+    supervise::{ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder},
+};
+use atrium_protocol::{
+    git::{CommitRequest, DiffScope, GitOperation, MergeMode},
+    limits::MAX_TEXT_BYTES,
+};
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
+    io::Write,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use support::Fixture;
 
@@ -383,7 +394,8 @@ async fn a_push_that_would_write_through_a_symbolic_ref_is_refused() {
             COPY,
             NOWHERE,
         ),
-        // Git picks the remote by its URL.
+        // Git 2.56 writes no tracking ref if two remotes have the URL. Atrium
+        // doesn't count on that, and looks at the refs of both.
         (Some(CUSTOM), true, COPY, "refs/heads/dev"),
     ] {
         let case = format!("{refspec:?} {other_remote} {reference} {target}");
@@ -542,6 +554,355 @@ async fn a_push_is_not_prepared_if_the_config_cannot_be_read() {
             );
         }
     }
+}
+
+/// Records no process once the file is there.
+struct Failing(PathBuf);
+impl ProcessRecorder for Failing {
+    fn intent(&self, _: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
+        Box::pin(async {
+            if self.0.exists() {
+                return Err("disk full".into());
+            }
+            Ok(ProcessId(1))
+        })
+    }
+    fn confirm(&self, _: ProcessId, _: &ProcessIdentity) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn clear(&self, _: ProcessId) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn unverified(&self, _: ProcessId, _: &str) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+/// No command after the one that matches `pattern` can be recorded.
+fn unrecorded_after(f: &Fixture, pattern: &str) -> Git {
+    before(f, pattern, ":");
+    Git::new(
+        Some(f.path().join("hooks/git-wrapper")),
+        f.base_env(),
+        f.path().join("hooks/empty"),
+        Arc::new(Failing(fired(f))),
+    )
+}
+fn append_config(f: &Fixture, text: &[u8]) {
+    let path = f.path().join(".git/config");
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(text).unwrap();
+}
+
+const OTHER_URL: &str = "*'get-url --push --all -- other'*";
+const OTHER_REF: &str = "*'symbolic-ref '*'refs/remotes/other/main'*";
+
+/// Another remote with this push URL matters, and a question about it that has
+/// no answer is an error.
+#[tokio::test]
+async fn an_error_about_another_remote_stops_the_push() {
+    const URL: &str = OTHER_URL;
+    const REF: &str = OTHER_REF;
+    let f = fixture();
+    let _remote = origin(&f);
+    let url = f.cmd(&["config", "remote.origin.url"]);
+    f.cmd(&["remote", "add", "other", &url]);
+    for (question, end) in [
+        (URL, "kill -KILL $$"),
+        (URL, "exit 2"),
+        (REF, "kill -KILL $$"),
+    ] {
+        let _ = std::fs::remove_file(fired(&f));
+        let git = before(&f, question, end);
+        let result = git.push_spec(&f.ctx, f.path(), None).await;
+        assert!(fired(&f).exists(), "{question}");
+        assert!(
+            matches!(result, Err(GitError::Failed { .. })),
+            "{question}, {end}: {result:?}"
+        );
+    }
+    std::fs::remove_file(fired(&f)).unwrap();
+    let git = unrecorded_after(&f, URL);
+    let result = git.push_spec(&f.ctx, f.path(), None).await;
+    assert!(matches!(result, Err(GitError::Record(_))), "{result:?}");
+}
+
+/// So no question about them can fail, either.
+#[tokio::test]
+async fn the_refs_of_a_remote_with_another_url_are_never_asked_about() {
+    let f = fixture();
+    let _remote = origin(&f);
+    f.cmd(&["remote", "add", "other", "file:///elsewhere"]);
+    break_ref(&f, "refs/remotes/other/main");
+    let git = before(&f, OTHER_REF, "kill -KILL $$");
+    git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    assert!(!fired(&f).exists());
+}
+
+/// URLs are compared as bytes.
+#[tokio::test]
+async fn another_remote_whose_url_is_not_utf8_does_not_stop_a_push() {
+    let f = fixture();
+    let _remote = origin(&f);
+    append_config(
+        &f,
+        b"[remote \"other\"]\n\turl = file:///\xff\n\tfetch = +refs/heads/*:refs/remotes/other/*\n",
+    );
+    f.cmd(&["symbolic-ref", "refs/remotes/other/main", "refs/heads/dev"]);
+    f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+}
+
+/// So are names, refspecs and `insteadOf`.
+#[tokio::test]
+async fn other_settings_that_are_not_utf8_do_not_stop_a_push() {
+    for text in [
+        &b"[remote \"caf\xe9\"]\n\turl = file:///x\n"[..],
+        b"[remote \"other\"]\n\turl = file:///x\n\tfetch = +refs/heads/*:refs/\xff/*\n",
+        b"[url \"y:\"]\n\tinsteadOf = \xff\n",
+    ] {
+        let f = fixture();
+        let _remote = origin(&f);
+        append_config(&f, text);
+        let result = f.git.push_spec(&f.ctx, f.path(), None).await;
+        assert!(
+            result.is_ok(),
+            "{}: {result:?}",
+            String::from_utf8_lossy(text)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_symbolic_ref_whose_name_is_not_utf8_is_refused_by_name() {
+    let f = fixture();
+    let _remote = origin(&f);
+    if !support::supports_non_utf8_filenames(f.path()) {
+        return;
+    }
+    append_config(
+        &f,
+        b"[remote \"origin\"]\n\tfetch = +refs/heads/*:refs/\xff/*\n",
+    );
+    let linked = std::process::Command::new("git")
+        .current_dir(f.path())
+        .envs(f.base_env())
+        .arg("symbolic-ref")
+        .arg(OsStr::from_bytes(b"refs/\xff/main"))
+        .arg("refs/heads/dev")
+        .status()
+        .unwrap();
+    assert!(linked.success());
+    assert_symbolic(
+        f.git.push_spec(&f.ctx, f.path(), None).await,
+        "refs/\u{fffd}/main",
+        "refs/heads/dev",
+    );
+}
+
+#[tokio::test]
+async fn a_refspec_may_name_a_ref_that_looks_like_an_option() {
+    let f = fixture();
+    let _remote = origin(&f);
+    f.cmd(&["config", "remote.origin.fetch", "refs/heads/main:-foo"]);
+    let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    f.write(".git/-foo", "ref: refs/heads/dev\n");
+    let dev = branch(&f, "dev");
+    assert_symbolic(
+        f.git.push(&f.ctx, f.path(), &spec).await,
+        "-foo",
+        "refs/heads/dev",
+    );
+    assert_eq!(branch(&f, "dev"), dev);
+}
+
+/// S14: a message is at most `MAX_TEXT_BYTES` as JSON. It is cut where git or
+/// the repository speaks, not where it says what to do.
+fn fits(message: &str) {
+    let size = serde_json::to_vec(message).unwrap().len();
+    assert!(size <= MAX_TEXT_BYTES, "{size}");
+}
+
+#[tokio::test]
+async fn a_long_symbolic_target_does_not_push_out_the_advice() {
+    let f = fixture();
+    let repo = repo(&f).await;
+    let target = format!("refs/heads/{}", vec!["\"".repeat(210); 11].join("/"));
+    f.cmd(&["symbolic-ref", "refs/heads/mine", &target]);
+    let dev = tip(&f, "dev");
+    let result = f.git.delete_branch(&f.ctx, &repo, "mine", &dev, None).await;
+    let Err(GitError::Precondition(message)) = result else {
+        panic!("{result:?}");
+    };
+    fits(&message);
+    assert!(message.starts_with("refs/heads/mine is a symbolic ref to refs/heads/\"\""));
+    assert!(message.contains('…'), "{message}");
+    assert!(message.ends_with("`git symbolic-ref --delete`, or use another branch"));
+}
+
+/// Deletes `mine` while git has much to say before it fails.
+async fn noisy_deletion(pattern: &str) -> GitError {
+    let f = fixture();
+    let repo = repo(&f).await;
+    f.cmd(&["branch", "mine", "dev"]);
+    let noise = f.path().join("hooks/noise");
+    let text = format!("{}\nfatal: the reason\n", "\"\\\t".repeat(7000));
+    std::fs::write(&noise, text).unwrap();
+    let fail = format!("cat '{}' >&2; exit 128", noise.display());
+    before(&f, pattern, &fail)
+        .delete_branch(&f.ctx, &repo, "mine", &tip(&f, "dev"), None)
+        .await
+        .unwrap_err()
+}
+
+#[tokio::test]
+async fn a_noisy_git_does_not_push_out_the_advice_of_a_refusal() {
+    let error = noisy_deletion("*'symbolic-ref '*").await;
+    let GitError::Precondition(message) = error else {
+        panic!("{error:?}");
+    };
+    fits(&message);
+    for part in ["can't read refs/heads/mine", "`git fsck`", "…"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(message.ends_with("fatal: the reason"), "{message}");
+}
+
+#[tokio::test]
+async fn a_noisy_git_does_not_push_out_the_advice_after_a_deletion() {
+    let error = noisy_deletion("*'update-ref --stdin'*").await;
+    let GitError::Unknown(message) = error else {
+        panic!("{error:?}");
+    };
+    fits(&message);
+    for part in ["git deleted refs/heads/mine", "`git show-ref`", "…"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(message.ends_with("fatal: the reason"), "{message}");
+}
+
+/// Git takes `HEAD` for the checkout's commit, also if a branch has that name.
+#[tokio::test]
+async fn head_is_the_name_of_no_branch() {
+    let f = fixture();
+    let repo = repo(&f).await;
+    let dev = tip(&f, "dev");
+    f.cmd(&["update-ref", "refs/heads/HEAD", &dev]);
+    let folder = tempfile::tempdir_in(f.path().parent().unwrap()).unwrap();
+    let path = folder.path().join("leaf");
+    f.git.create_leaf(&repo, &path).unwrap();
+    let was = stored(&f);
+    for result in [
+        f.git.create_branch(&f.ctx, &repo, "HEAD", "dev").await,
+        f.git.delete_branch(&f.ctx, &repo, "HEAD", &dev, None).await,
+        f.git
+            .add_worktree(&f.ctx, &repo, &path, "HEAD")
+            .await
+            .map(|_| ()),
+        f.git
+            .merge_spec(&f.ctx, f.path(), "HEAD", "main", MergeMode::NoFf)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+    }
+    assert_eq!(stored(&f), was);
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+}
+
+/// An unborn `HEAD` takes three questions. An error of the second one isn't
+/// hidden by the answer to the first.
+#[tokio::test]
+async fn an_unborn_head_does_not_hide_a_later_error() {
+    let f = fixture();
+    f.cmd(&["checkout", "--orphan", "unborn"]);
+    let info = f.git.commit_info(&f.ctx, f.path()).await.unwrap();
+    assert_eq!(info.head, None);
+    let git = unrecorded_after(&f, "*'rev-parse --verify HEAD'*");
+    let result = git.commit_info(&f.ctx, f.path()).await;
+    assert!(matches!(result, Err(GitError::Record(_))), "{result:?}");
+}
+
+/// Git puts the base of an empty `insteadOf` before every URL, so the previewed
+/// one is never what it would push to.
+#[tokio::test]
+async fn an_empty_instead_of_rewrites_every_url_and_is_refused() {
+    for key in ["insteadOf", "pushInsteadOf"] {
+        let f = fixture();
+        let _remote = origin(&f);
+        let url = f.cmd(&["config", "remote.origin.url"]);
+        f.cmd(&["config", &format!("url.x:.{key}"), ""]);
+        let get = ["remote", "get-url", "--push", "origin"];
+        assert_eq!(f.cmd(&get), format!("x:{url}"));
+        let result = f.git.push_spec(&f.ctx, f.path(), None).await;
+        let Err(GitError::Precondition(message)) = result else {
+            panic!("{key}: {result:?}");
+        };
+        assert!(message.contains("not a fixed point"), "{message}");
+    }
+}
+
+/// Only exit 1 of `git config` means that nothing is set.
+#[tokio::test]
+async fn required_filters_that_cannot_be_read_are_not_taken_for_none() {
+    for end in ["exit 128", "kill -KILL $$"] {
+        let f = fixture();
+        f.write("initial", "changed\n");
+        let git = before(&f, "*'.required$'*", end);
+        let request = f.request(&["initial"], "changed");
+        let result = git.commit(&f.ctx, f.path(), &request).await;
+        assert!(fired(&f).exists());
+        assert!(matches!(result, Err(GitError::Failed { .. })), "{result:?}");
+        assert_eq!(Some(tip(&f, "main")), request.expected_head);
+    }
+}
+
+#[tokio::test]
+async fn a_partial_clone_that_cannot_be_told_is_an_error() {
+    for end in ["exit 128", "kill -KILL $$"] {
+        let f = fixture();
+        f.write("initial", "changed\n");
+        let git = before(&f, "*'.promisor$'*", end);
+        let result = git
+            .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
+            .await;
+        assert!(fired(&f).exists());
+        assert!(matches!(result, Err(GitError::Failed { .. })), "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_main_checkout_whose_setting_cannot_be_read_is_an_error() {
+    let f = fixture();
+    let separate = tempfile::tempdir().unwrap();
+    let [main, folder] = ["main", "folder"].map(|name| separate.path().join(name));
+    f.cmd(&[
+        "init",
+        "--separate-git-dir",
+        folder.to_str().unwrap(),
+        main.to_str().unwrap(),
+    ]);
+    f.git.discover(&f.ctx, &main).await.unwrap();
+    let git = before(&f, "*'--get core.worktree'*", "exit 128");
+    let result = git.discover(&f.ctx, &main).await;
+    assert!(fired(&f).exists());
+    assert!(matches!(result, Err(GitError::Failed { .. })), "{result:?}");
+}
+#[tokio::test]
+async fn a_state_file_that_cannot_be_followed_is_not_taken_for_none() {
+    let f = fixture();
+    let before = f.git.status(&f.ctx, f.path(), None).await.unwrap();
+    assert_eq!(before.operation, None);
+    // It is there, though nothing can be read through it.
+    let state = f.path().join(".git/rebase-merge");
+    std::os::unix::fs::symlink("rebase-merge", &state).unwrap();
+    let now = f.git.status(&f.ctx, f.path(), None).await.unwrap();
+    assert_eq!(now.operation, Some(GitOperation::Rebase));
+    let merge = f
+        .git
+        .merge_spec(&f.ctx, f.path(), "dev", "main", MergeMode::NoFf)
+        .await
+        .unwrap();
+    let blocker = "an operation is in progress";
+    assert!(merge.blockers.iter().any(|b| b == blocker));
 }
 
 /// `HEAD` may go through a symbolic branch. Git names the branch at its end,

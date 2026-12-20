@@ -207,10 +207,6 @@ impl Git {
         at: &str,
     ) -> Result<(), GitError> {
         self.check_branch(ctx, &repo.main, branch).await?;
-        // Git makes no branch of this name either.
-        if branch == "HEAD" {
-            return Err(GitError::Invalid("a branch can't be named HEAD".into()));
-        }
         let commit = self.resolve(ctx, repo, at).await?;
         let reference = format!("refs/heads/{branch}");
         self.refuse_symbolic(ctx, &repo.main, &reference).await?;
@@ -315,7 +311,8 @@ impl Git {
             .map_err(|e| {
                 GitError::Unknown(format!(
                     "git deleted {reference}, but couldn't confirm that it is gone; check it \
-                     with `git show-ref`: {e}"
+                     with `git show-ref`: {}",
+                    repository::reason(&e)
                 ))
             })
     }

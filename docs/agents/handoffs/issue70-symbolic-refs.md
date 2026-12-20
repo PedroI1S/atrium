@@ -1,6 +1,6 @@
 # issue70-symbolic-refs handoff
 
-All five points of the brief are done, with one change that the orchestrator agreed to: a push whose tracking ref is already symbolic is refused before it starts (see "Push"). No public signature, contract or argv of S4 changed. Not committed.
+All five points of the brief are done, with one change that the orchestrator agreed to: a push whose tracking ref is already symbolic is refused before it starts (see "Push"). No public signature, contract or argv of S4 changed. Rework round 1 is done and not committed.
 
 ## What each place did and does
 
@@ -23,15 +23,34 @@ A ref that git can't read is a `Precondition` in all of these. It names the ref 
 ## Push
 Git 2.56.1 writes a tracking ref itself as part of `git push <url>`, and follows a symbolic one. 2.39.5 doesn't. I read the rule in the 2.56.1 source (`repo_remote_for_push_tracking`, `remote.c`) and tried it: git takes the only remote with that push URL, and the ref that its fetch refspec names.
 
-- **Looked at before the push:** `refs/remotes/<remote>/<branch>`, and every ref that a fetch refspec of the chosen remote, or of another remote with the same push URL, maps the branch to. `refs/remotes/<remote>/HEAD` causes no refusal.
-- **Broader than git:** with two other remotes of that URL, or a negative refspec, git may write none of these refs, and a symbolic one is still refused.
+- **Remotes that matter:** the chosen one, and any other with the same push URL, compared as bytes. Only their refs are looked at: `refs/remotes/<remote>/<branch>`, and every ref that one of their fetch refspecs maps the branch to. `refs/remotes/<remote>/HEAD` causes no refusal.
+- **Broader than git in one case:** if two remotes have the URL, git 2.56.1 writes no tracking ref, and a symbolic one is still refused. I know the rule of only two versions, so the code doesn't count on it.
+- **Negative refspecs** don't stop git 2.56.1 from writing the ref when it pushes to a URL (tried), so refusing a symbolic one there is needed.
 - **After an ordinary push** the ref may already be at the pushed commit. A direct ref there is accepted as it is.
 
-## `optional` (a failure taken for "no")
-- **Now an error:** the four config questions of `push_spec` (the branch's remote, `mirror`, remote names, `insteadOf`). Only exit 1 means "not set". Before, a failing git skipped these guards.
-- **Left, git checks again as it writes:** `create_branch`'s "already exists" and `push_spec`'s `remote_tip`.
-- **Left, only leaves something out of a display:** the author, the count of commits ahead, the upstream, and the promisor question.
-- **Left, already ends in an error:** the merge base.
+## Rework round 1 (`docs/agents/reviews/issue70-neon-r1.md`)
+Findings 1 to 4 are correct and fixed.
+
+1. **Errors about other remotes:** a remote is first matched by name or push URL, and then its refs are checked. Every error on the way is returned. Refs of other remotes are never asked about.
+2. **Message length:** ref names and targets are cut to a quarter of `MAX_TEXT_BYTES`, git's text to its last half, both counted as JSON with S14's `cut` and `cut_tail`. The advice always stays.
+3. **Non-UTF-8 URLs:** compared as bytes. The same went wrong for a remote's name, a fetch refspec and an `insteadOf` value that aren't UTF-8; these are bytes now too.
+4. **`--` before the ref** in `symbolic-ref`.
+
+The four older bugs:
+- **`HEAD` as a branch:** refused in `check_branch`, so for `create_branch`, `add_worktree`, `delete_branch`, merge, push and pull request. A branch of that name can't be pushed, merged or deleted through Atrium any more. Git itself makes none.
+- **`head()`:** an error other than git's own failure is returned.
+- **`required_filters`:** only exit 1 means "none". Before, a commit went through after a failed lookup.
+- **Empty `insteadOf`: not a bug, the refusal stays.** Both git versions put its base before every URL (`x:file:///…`), so the push wouldn't go to the previewed URL, and S4 asks for this refusal. The exception is an entry whose base is empty as well, which changes nothing and is still refused, as S4 says. A new test shows what git does.
+
+### Where an error can still be taken for "no"
+I went through every `let Err … else`, `is_ok_and`, `.ok()`, `is_ok()`, `unwrap_or*`, `optional` and broad `Failed { .. }` match in `src/`.
+
+- **Two more fixed:** the promisor question (`fetch_missing`) and `core.worktree` in `worktrees` accepted any failure. Now only exit 1 does.
+- **Git checks again as it writes:** `create_branch`'s "already exists", `push_spec`'s `remote_tip`, and the look at the tracking ref after a push.
+- **Only a display:** the author, whether `gh` is installed, commits ahead, the upstream, counts and file sizes.
+- **Ends in an error or the careful answer:** the merge base; the proofs after `create_branch`, `commit`, `merge` and `add_worktree`; `cleaned`; `upstream_set`; `remove_empty_leaf` ("not removed"); the missing-filter check ("uncertain").
+- **The legacy-remote check** in `push_spec`: where the file can't be looked at (no permission, a symlink loop), `rev-parse --git-path` has failed already (tried).
+- **`operation`** (merge, rebase and the like in progress) used `Path::exists`, so a state file that couldn't be looked at counted as none, also for `cleaned`. Now only `NotFound` does. Fixed by the orchestrator, with `a_state_file_that_cannot_be_followed_is_not_taken_for_none`.
 - **`head`** still uses `show-ref`, but a malformed branch fails earlier, in `symbolic-ref`. `git commit` refuses such a `HEAD` too (tried with both versions).
 
 ## `update-ref` instead of `git branch`
@@ -44,12 +63,15 @@ Git 2.56.1 writes a tracking ref itself as part of `git push <url>`, and follows
 ## Verification
 Linux, Rust 1.99.1, `--offline --locked`.
 
-- `cargo fmt --all -- --check`, clippy for `atrium-git` (`--all-targets -- -D warnings`) and `cargo check -p atrium-daemon`: clean.
-- **Git 2.56.1: 244 passed, 0 failed, 0 ignored.** Unit 35, audit 10, edge_cases 21, issue70 16, m2s1_git 40, reaper 1, round2 28, round3 23, round4 32, round5 6, round6 10, round7 3, table 19.
-- **Git 2.39.5: the same 244 passed.** Built from the tag `v2.39.5` of github.com/git/git in a temporary folder, without curl, OpenSSL, Perl or gettext, and removed afterwards.
-- **`tests/issue70.rs` with the old `src/`** (a copy, git 2.56.1): 12 of 16 fail. The four that pass cover ordinary behaviour: deletion, creation, push, and `HEAD` through a symbolic branch. Each failing test stops at its first failing case, so later cases in the same test weren't seen failing.
+- `cargo fmt --all`, clippy for `atrium-git` (`--all-targets -- -D warnings`) and `cargo check -p atrium-daemon`: clean.
+- **Git 2.56.1: 259 passed, 0 failed, 0 ignored.** Unit 35, audit 10, edge_cases 21, issue70 31, m2s1_git 40, reaper 1, round2 28, round3 23, round4 32, round5 6, round6 10, round7 3, table 19. (Cargo's lines add up to 260: one `round2` test runs itself again in a child process.)
+- The orchestrator's fix in `operation` came after these two runs. With it, 260 passed on git 2.56.1; its test hasn't run on 2.39.5.
+- **Git 2.39.5: the same 259 passed.** Built from the tag `v2.39.5` of github.com/git/git in a temporary folder, without curl, OpenSSL, Perl or gettext, and removed afterwards.
+- **Round 1's 15 new tests with the code of `d06288ef`** (a copy, git 2.56.1): 14 fail. The one that passes is the `insteadOf` test, which comes with no fix.
+- **The first 16 tests with `dev`'s `src/`:** 12 failed; the other 4 cover ordinary behaviour.
+- A test stops at its first failing case, so later cases in the same test weren't seen failing. In round 1 that concerns the refspec and `insteadOf` rows of `other_settings_that_are_not_utf8_do_not_stop_a_push`, and the later rows of `an_error_about_another_remote_stops_the_push`.
 
-Options relied on, all run with 2.39.5: `update-ref --no-deref`, `-d`, `-m`, an empty old value, `--stdin` with `option no-deref` and `verify`; `symbolic-ref --quiet`; `remote get-url --push --all`.
+Options relied on, all run with 2.39.5: `update-ref --no-deref`, `-d`, `-m`, an empty old value, `--stdin` with `option no-deref` and `verify`; `symbolic-ref --quiet --`; `remote get-url --push --all --`.
 
 ## Not covered
 - **The tracking ref becomes symbolic while `git push` runs:** newer git writes through it. Not worked around, as agreed.

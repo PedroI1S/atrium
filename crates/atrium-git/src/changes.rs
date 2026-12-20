@@ -435,8 +435,12 @@ impl Git {
             ("REVERT_HEAD", GitOperation::Revert),
             ("BISECT_LOG", GitOperation::Bisect),
         ] {
-            if gitdir.join(name).exists() {
-                return Ok(Some(op));
+            // Whatever is there counts, also a link that leads nowhere, and only
+            // `NotFound` says that nothing is.
+            match std::fs::symlink_metadata(gitdir.join(name)) {
+                Ok(_) => return Ok(Some(op)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(GitError::Spawn(error)),
             }
         }
         Ok(None)

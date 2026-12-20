@@ -480,7 +480,7 @@ where
     drop(guard);
     result
 }
-fn cut_tail(s: &str, cap: usize) -> String {
+pub(crate) fn cut_tail(s: &str, cap: usize) -> String {
     let mut start = s.len();
     let mut used = 2;
     for (offset, c) in s.char_indices().rev() {

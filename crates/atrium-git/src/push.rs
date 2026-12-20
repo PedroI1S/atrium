@@ -1,6 +1,11 @@
 use crate::{Git, GitCtx, GitError, PushSpec, runner::args};
 use atrium_protocol::limits::{MAX_PATH_BYTES, MAX_REMOTE_NAME_BYTES};
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::Path,
+};
 fn pre(s: &str) -> GitError {
     GitError::Precondition(s.into())
 }
@@ -12,20 +17,27 @@ pub(crate) fn url_valid(url: &str) -> bool {
         && !url.starts_with("ext::")
         && !url.starts_with("fd::")
 }
-/// The local ref that a fetch refspec stores `reference` in.
-fn fetched_into(refspec: &str, reference: &str) -> Option<String> {
-    let (from, to) = refspec
-        .strip_prefix('+')
-        .unwrap_or(refspec)
-        .split_once(':')?;
+fn split_once(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
+    let n = bytes.iter().position(|b| *b == at)?;
+    Some((&bytes[..n], &bytes[n + 1..]))
+}
+/// The local ref that a fetch refspec stores `reference` in. A negative
+/// refspec has no `:`, and git doesn't heed it when it pushes to a URL.
+fn fetched_into(refspec: &[u8], reference: &str) -> Option<OsString> {
+    let refspec = refspec.strip_prefix(b"+").unwrap_or(refspec);
+    let (from, to) = split_once(refspec, b':')?;
     if to.is_empty() {
         return None;
     }
-    let Some((start, end)) = from.split_once('*') else {
-        return (from == reference).then(|| to.to_owned());
+    let reference = reference.as_bytes();
+    let written = match (split_once(from, b'*'), split_once(to, b'*')) {
+        (Some((start, end)), Some((before, after))) => {
+            let name = reference.strip_prefix(start)?.strip_suffix(end)?;
+            [before, name, after].concat()
+        }
+        _ => (from == reference).then(|| to.to_vec())?,
     };
-    let name = reference.strip_prefix(start)?.strip_suffix(end)?;
-    Some(to.replacen('*', name, 1))
+    Some(OsString::from_vec(written))
 }
 impl Git {
     pub(crate) async fn push_spec_impl(
@@ -62,10 +74,10 @@ impl Git {
             return Err(pre("invalid configured remote"));
         }
         if !self
-            .text(ctx, wt, &["remote"])
+            .listing(ctx, wt, &["remote"], None, &vec![])
             .await?
-            .lines()
-            .any(|name| name == remote)
+            .split(|b| *b == b'\n')
+            .any(|name| name == remote.as_bytes())
         {
             return Err(pre("remote is not configured"));
         }
@@ -89,13 +101,13 @@ impl Git {
         }
         let url = urls[0].to_owned();
         let keys = self
-            .config(ctx, wt, &["--name-only", "--get-regexp", "^remote\\."])
-            .await?
-            .unwrap_or_default();
-        if keys.lines().any(|key| {
-            key.strip_prefix("remote.")
-                .and_then(|s| s.rsplit_once('.'))
-                .is_some_and(|(name, _)| name == url)
+            .config_list(ctx, wt, &["--name-only", "--get-regexp", "^remote\\."])
+            .await?;
+        if keys.split(|b| *b == b'\n').any(|key| {
+            key.strip_prefix(b"remote.")
+                .and_then(|key| key.strip_prefix(url.as_bytes()))
+                .and_then(|key| key.strip_prefix(b"."))
+                .is_some_and(|variable| !variable.contains(&b'.'))
         }) {
             return Err(pre("expanded push URL names a configured remote"));
         }
@@ -112,28 +124,27 @@ impl Git {
                     ],
                 )
                 .await?;
+            // Where this may not look, `rev-parse` has failed already.
             if std::fs::symlink_metadata(location).is_ok() {
                 return Err(pre("expanded push URL names a legacy remote"));
             }
         }
-        if let Some(config) = self
-            .config(
-                ctx,
-                wt,
-                &[
-                    "--null",
-                    "--get-regexp",
-                    "^url\\..*\\.(insteadof|pushinsteadof)$",
-                ],
-            )
+        let argv = [
+            "--null",
+            "--get-regexp",
+            "^url\\..*\\.(insteadof|pushinsteadof)$",
+        ];
+        for record in self
+            .config_list(ctx, wt, &argv)
             .await?
+            .split(|b| *b == b'\0')
         {
-            for record in config.split('\0') {
-                if let Some((_, value)) = record.split_once('\n')
-                    && url.starts_with(value)
-                {
-                    return Err(pre("expanded push URL is not a fixed point"));
-                }
+            // An empty value is a prefix too: git puts the base before every
+            // URL.
+            if let Some((_, value)) = split_once(record, b'\n')
+                && url.as_bytes().starts_with(value)
+            {
+                return Err(pre("expanded push URL is not a fixed point"));
             }
         }
         let tracking = format!("refs/remotes/{remote}/{branch}");
@@ -182,9 +193,11 @@ impl Git {
     ) -> Result<(), GitError> {
         self.refuse_symbolic(ctx, wt, tracking).await?;
         let argv = ["--null", "--get-regexp", r"^remote\..*\.fetch$"];
-        let refspecs = self.config(ctx, wt, &argv).await?.unwrap_or_default();
-        for record in refspecs.split('\0') {
-            let Some((key, refspec)) = record.split_once('\n') else {
+        let refspecs = self.config_list(ctx, wt, &argv).await?;
+        // The remotes asked so far, and whether git may take their refspecs.
+        let mut matching = HashMap::from([(spec.remote.as_bytes(), true)]);
+        for record in refspecs.split(|b| *b == b'\0') {
+            let Some((key, refspec)) = split_once(record, b'\n') else {
                 continue;
             };
             let Some(written) = fetched_into(refspec, &spec.dest_ref) else {
@@ -193,25 +206,45 @@ impl Git {
             if written == tracking {
                 continue;
             }
-            let Err(refusal) = self.refuse_symbolic(ctx, wt, &written).await else {
+            let Some(remote) = key
+                .strip_prefix(b"remote.")
+                .and_then(|key| key.strip_suffix(b".fetch"))
+            else {
                 continue;
             };
-            let remote = key
-                .strip_prefix("remote.")
-                .and_then(|key| key.strip_suffix(".fetch"))
-                .unwrap_or_default();
-            let argv = ["remote", "get-url", "--push", "--all", "--", remote];
-            if remote == spec.remote
-                || self
-                    .text(ctx, wt, &argv)
-                    .await?
-                    .lines()
-                    .any(|url| url == spec.url)
-            {
-                return Err(refusal);
+            let matches = match matching.get(remote) {
+                Some(matches) => *matches,
+                None => {
+                    let matches = self.pushes_to(ctx, wt, remote, &spec.url).await?;
+                    matching.insert(remote, matches);
+                    matches
+                }
+            };
+            if matches {
+                self.refuse_symbolic(ctx, wt, &written).await?;
             }
         }
         Ok(())
+    }
+    /// Whether this is one of the remote's push URLs, byte for byte, as git
+    /// compares them.
+    async fn pushes_to(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        remote: &[u8],
+        url: &str,
+    ) -> Result<bool, GitError> {
+        let mut argv = args(&["remote", "get-url", "--push", "--all", "--"]);
+        argv.push(OsStr::from_bytes(remote).into());
+        let out = self.run(ctx, wt, &argv, false, None, &[]).await?;
+        if out.overflow {
+            return Err(pre("the list of a remote's push URLs is too large"));
+        }
+        Ok(out
+            .bytes
+            .split(|b| *b == b'\n')
+            .any(|line| line == url.as_bytes()))
     }
     pub(crate) async fn push_impl(
         &self,
