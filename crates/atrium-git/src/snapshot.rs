@@ -235,14 +235,11 @@ impl Git {
     /// The configuration keys of filters whose failure is fatal to git.
     async fn required_filters(&self, ctx: &GitCtx, wt: &Path) -> Result<Vec<OsString>, GitError> {
         let pattern = r"^filter\..*\.required$";
-        let argv = ["config", "-z", "--name-only", "--get-regexp", pattern];
-        match self.listing(ctx, wt, &argv, None, &vec![]).await {
-            Ok(keys) => Ok(fields(&keys)
-                .map(|key| OsString::from_vec(key.to_vec()))
-                .collect()),
-            Err(GitError::Failed { .. }) => Ok(vec![]),
-            Err(e) => Err(e),
-        }
+        let argv = ["-z", "--name-only", "--get-regexp", pattern];
+        let keys = self.config_list(ctx, wt, &argv).await?;
+        Ok(fields(&keys)
+            .map(|key| OsString::from_vec(key.to_vec()))
+            .collect())
     }
 
     /// Tracked files that differ from the index: the deleted ones, as git
@@ -601,8 +598,8 @@ impl Git {
         base: &str,
         snapshot: &Snapshot,
     ) -> Result<(), GitError> {
-        let key = ["config", "--get-regexp", r"^remote\..*\.promisor$"];
-        if self.optional(ctx, wt, &key).await?.is_none() {
+        let key = ["--get-regexp", r"^remote\..*\.promisor$"];
+        if self.config_list(ctx, wt, &key).await?.is_empty() {
             return Ok(());
         }
         let env = [

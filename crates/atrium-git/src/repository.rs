@@ -1,10 +1,36 @@
-use crate::{GIT_MIN_VERSION, Git, GitCtx, GitError, Repo, RepoInfo, WorktreeEntry, runner::args};
-use atrium_protocol::limits::{MAX_PATH_BYTES, MAX_REF_BYTES};
+use crate::{
+    GIT_MIN_VERSION, Git, GitCtx, GitError, Repo, RepoInfo, WorktreeEntry,
+    changes::cut,
+    runner::{args, cut_tail},
+};
+use atrium_protocol::limits::{MAX_PATH_BYTES, MAX_REF_BYTES, MAX_TEXT_BYTES};
 use std::{
-    ffi::OsString,
-    os::unix::ffi::OsStringExt,
+    ffi::{OsStr, OsString},
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
+
+/// A ref's name in a message. At most two of them and a `reason`'s worth of
+/// text fit into `MAX_TEXT_BYTES` (S14), so that a message is never cut at its
+/// end, where it says what to do.
+fn shown(name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(name);
+    cut(name.trim_end_matches('\n'), MAX_TEXT_BYTES / 4)
+}
+/// Why git failed, in a message: the end of what it said.
+pub(crate) fn reason(error: &GitError) -> String {
+    let text = match error {
+        GitError::Failed { stderr_tail, .. } if !stderr_tail.trim().is_empty() => {
+            stderr_tail.trim_end().to_owned()
+        }
+        error => error.to_string(),
+    };
+    let end = cut_tail(&text, MAX_TEXT_BYTES / 2 - '…'.len_utf8());
+    if end.len() < text.len() {
+        return format!("…{end}");
+    }
+    end
+}
 
 pub(crate) fn semantic(s: &str) -> Result<(), GitError> {
     if s.is_empty()
@@ -68,6 +94,8 @@ impl Git {
             .await?;
         std::fs::canonicalize(path).map_err(GitError::Spawn)
     }
+    /// `None` is any failure of git, not proof that something doesn't exist.
+    /// Only for what is shown, or where git itself checks again as it writes.
     pub(crate) async fn optional(
         &self,
         ctx: &GitCtx,
@@ -80,6 +108,99 @@ impl Git {
             Err(e) => Err(e),
         }
     }
+    /// What `git config` with these arguments finds. It exits 1 if nothing
+    /// matches; any other failure is an error.
+    pub(crate) async fn config(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        argv: &[&str],
+    ) -> Result<Option<String>, GitError> {
+        match self.text(ctx, wt, &[&["config"], argv].concat()).await {
+            Ok(s) => Ok(Some(s)),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// The same for a list, whose entries may be of any bytes; empty if nothing
+    /// matches.
+    pub(crate) async fn config_list(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        argv: &[&str],
+    ) -> Result<Vec<u8>, GitError> {
+        let argv = [&["config"], argv].concat();
+        match self.listing(ctx, wt, &argv, None, &vec![]).await {
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(vec![]),
+            result => result,
+        }
+    }
+    /// What a symbolic ref points to, even if that doesn't exist, for a
+    /// message. `None` is an ordinary ref or none at all; git exits with
+    /// another code than 1 for a ref it can't read.
+    async fn symbolic_target(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        reference: &OsStr,
+    ) -> Result<Option<String>, GitError> {
+        let mut argv = args(&["symbolic-ref", "--quiet", "--"]);
+        argv.push(reference.into());
+        match self.run(ctx, wt, &argv, false, None, &[]).await {
+            Ok(out) => Ok(Some(shown(&out.bytes))),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// Refuses a symbolic ref, dangling or not, and one that git can't read.
+    /// The ref may still change before a write, so every write needs
+    /// `--no-deref` as well.
+    pub(crate) async fn refuse_symbolic(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        reference: impl AsRef<OsStr>,
+    ) -> Result<(), GitError> {
+        let reference = reference.as_ref();
+        let name = shown(reference.as_bytes());
+        match self.symbolic_target(ctx, wt, reference).await {
+            Ok(None) => Ok(()),
+            Ok(Some(target)) => Err(GitError::Precondition(format!(
+                "{name} is a symbolic ref to {target}, so writing it could change that \
+                 ref; nothing was changed. Remove the symbolic ref with \
+                 `git symbolic-ref --delete`, or use another branch"
+            ))),
+            Err(error @ GitError::Failed { code: Some(_), .. }) => {
+                Err(GitError::Precondition(format!(
+                    "git can't read {name}; nothing was changed. Check the repository with \
+                     `git fsck` and try again: {}",
+                    reason(&error)
+                )))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    /// Succeeds only if the ref doesn't exist. `verify` decides it with the ref
+    /// locked, and fails if the ref exists or can't be read. Git 2.39 passes a
+    /// dangling symbolic ref there, so that is asked first.
+    pub(crate) async fn prove_absent(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        reference: &str,
+    ) -> Result<(), GitError> {
+        if let Some(target) = self.symbolic_target(ctx, wt, OsStr::new(reference)).await? {
+            return Err(GitError::Precondition(format!(
+                "it is now a symbolic ref to {target}"
+            )));
+        }
+        let input = format!("option no-deref\nverify {reference}\n");
+        let argv = args(&["update-ref", "--stdin"]);
+        self.run(ctx, wt, &argv, false, Some(input.into_bytes()), &[])
+            .await?;
+        Ok(())
+    }
     pub(crate) async fn head(&self, ctx: &GitCtx, wt: &Path) -> Result<Option<String>, GitError> {
         match self.text(ctx, wt, &["rev-parse", "--verify", "HEAD"]).await {
             Ok(head) => Ok(Some(head)),
@@ -89,7 +210,8 @@ impl Git {
                     .await
                 {
                     Ok(reference) => reference,
-                    Err(_) => return Err(error),
+                    Err(GitError::Failed { .. }) => return Err(error),
+                    Err(e) => return Err(e),
                 };
                 match self
                     .run(
@@ -121,6 +243,11 @@ impl Git {
         branch: &str,
     ) -> Result<(), GitError> {
         semantic(branch)?;
+        // Git makes no branch of this name, and takes it for the checkout's
+        // `HEAD` where a branch is meant.
+        if branch == "HEAD" {
+            return Err(GitError::Invalid("a branch can't be named HEAD".into()));
+        }
         self.text(
             ctx,
             wt,
@@ -273,7 +400,7 @@ impl Git {
             let key = ["config", "--path", "--get", "core.worktree"];
             let main = match self.path(ctx, &repo.main, &key).await {
                 Ok(configured) => repo.common_dir.join(configured),
-                Err(GitError::Failed { .. }) => {
+                Err(GitError::Failed { code: Some(1), .. }) => {
                     // From the main checkout Git can identify its toplevel;
                     // from a linked checkout the separate main is unknowable.
                     if self.git_dir(ctx, &repo.main).await? != repo.common_dir {

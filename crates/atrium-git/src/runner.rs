@@ -220,7 +220,7 @@ impl Git {
             ["push", ..] => (GIT_PUSH_TIMEOUT, true),
             ["merge", ..] => (GIT_MERGE_TIMEOUT, true),
             ["worktree", "add" | "remove", ..] => (GIT_WORKTREE_TIMEOUT, true),
-            ["update-ref", ..] | ["branch", "--", ..] => (COMMAND_DEADLINE, true),
+            ["update-ref", ..] => (COMMAND_DEADLINE, true),
             _ => (COMMAND_DEADLINE, false),
         };
         let push = verb.first() == Some(&"push");
@@ -480,7 +480,7 @@ where
     drop(guard);
     result
 }
-fn cut_tail(s: &str, cap: usize) -> String {
+pub(crate) fn cut_tail(s: &str, cap: usize) -> String {
     let mut start = s.len();
     let mut used = 2;
     for (offset, c) in s.char_indices().rev() {
