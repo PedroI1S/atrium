@@ -100,12 +100,15 @@ impl Git {
         let keys = self
             .config_list(ctx, wt, &["--name-only", "--get-regexp", "^remote\\."])
             .await?;
-        if keys.split(|b| *b == b'\n').any(|key| {
+        // Not every remote has a section of its name: `remote..url` makes one
+        // that is named `.url`.
+        let named = |key: &[u8]| {
             key.strip_prefix(b"remote.")
                 .and_then(|key| key.strip_prefix(url.as_bytes()))
                 .and_then(|key| key.strip_prefix(b"."))
                 .is_some_and(|variable| !variable.contains(&b'.'))
-        }) {
+        };
+        if remotes.contains(url.as_bytes()) || keys.split(|b| *b == b'\n').any(named) {
             return Err(pre("expanded push URL names a configured remote"));
         }
         for directory in ["remotes", "branches"] {
@@ -210,9 +213,11 @@ impl Git {
             else {
                 continue;
             };
-            // Git takes no name that is empty or starts with `/` for a remote,
-            // and ignores what is configured under it.
-            if remote.is_empty() || !remotes.contains(remote) {
+            // Git reads `remote..fetch` as a setting of the remote `.fetch`.
+            let remote = if remote.is_empty() { b".fetch" } else { remote };
+            // It takes no name that starts with `/` for a remote, and ignores
+            // what is configured under it.
+            if !remotes.contains(remote) {
                 continue;
             }
             let matches = match matching.get(remote) {

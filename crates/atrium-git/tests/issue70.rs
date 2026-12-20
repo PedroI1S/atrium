@@ -693,6 +693,58 @@ async fn settings_of_what_is_no_remote_do_not_stop_a_push() {
     assert!(refused.is_empty(), "{refused:?}");
 }
 
+/// Git reads `remote..fetch` as a setting of a remote named `.fetch`.
+#[tokio::test]
+async fn a_fetch_refspec_without_a_remote_name_is_that_of_another_remote() {
+    let f = fixture();
+    let remote = origin(&f);
+    let url = format!("file://{}", remote.path().display());
+    // `origin` has the same push URL, but git finds only `.fetch` by it.
+    f.cmd(&["config", "--unset", "remote.origin.url"]);
+    let text = format!(
+        "[url \"{url}\"]\n\tinsteadOf = origin\n[remote \".fetch\"]\n\turl = {url}\n\
+         [remote \"\"]\n\tfetch = +refs/heads/*:refs/remotes/x/*\n"
+    );
+    append_config(&f, text.as_bytes());
+    let spec = f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+    assert_eq!((&*spec.remote, &*spec.url), ("origin", &*url));
+    f.cmd(&["symbolic-ref", "refs/remotes/x/main", "refs/heads/dev"]);
+    let dev = branch(&f, "dev");
+    for result in [
+        f.git.push_spec(&f.ctx, f.path(), None).await.map(drop),
+        f.git.push(&f.ctx, f.path(), &spec).await.map(drop),
+    ] {
+        assert!(
+            matches!(&result, Err(GitError::Precondition(m)) if m.contains("refs/remotes/x/main")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(branch(&f, "dev"), dev);
+}
+
+/// S4: so `.url` can be a remote too, and a push to it would go to that
+/// remote's URL instead of the one shown.
+#[tokio::test]
+async fn a_url_that_is_the_name_of_a_remote_without_a_section_is_refused() {
+    let mut accepted = vec![];
+    for (name, text) in [
+        (".url", "url = file:///elsewhere"),
+        (".pushurl", "pushurl = file:///elsewhere"),
+        (".fetch", "fetch = +refs/heads/*:refs/remotes/x/*"),
+    ] {
+        let f = fixture();
+        let _remote = origin(&f);
+        f.cmd(&["config", "remote.origin.url", name]);
+        f.git.push_spec(&f.ctx, f.path(), None).await.unwrap();
+        append_config(&f, format!("[remote \"\"]\n\t{text}\n").as_bytes());
+        match f.git.push_spec(&f.ctx, f.path(), None).await {
+            Err(GitError::Precondition(m)) if m.contains("names a configured remote") => {}
+            result => accepted.push((name, result.map(|spec| spec.url))),
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
 #[tokio::test]
 async fn a_symbolic_ref_whose_name_is_not_utf8_is_refused_by_name() {
     let f = fixture();
