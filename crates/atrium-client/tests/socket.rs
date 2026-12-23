@@ -72,16 +72,29 @@ impl Peer {
         self.try_read().await.expect("the client is connected")
     }
 
-    async fn send_bytes(&mut self, kind: u8, payload: &[u8]) {
+    async fn send_bytes(&mut self, kind: u8, payload: &[u8]) -> std::io::Result<()> {
         let mut frame = (payload.len() as u32 + 1).to_be_bytes().to_vec();
         frame.push(kind);
         frame.extend_from_slice(payload);
-        soon(self.stream.write_all(&frame)).await.expect("writes");
+        soon(self.stream.write_all(&frame)).await
+    }
+
+    async fn refused(&mut self, kind: u8, payload: &[u8]) {
+        if let Err(error) = self.send_bytes(kind, payload).await {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "{error}"
+            );
+        }
     }
 
     async fn send(&mut self, message: &ServerMessage) {
         self.send_bytes(0, &serde_json::to_vec(message).expect("json"))
-            .await;
+            .await
+            .expect("writes");
     }
 
     async fn ok(&mut self, request_id: u64, value: Value) {
@@ -320,12 +333,16 @@ async fn a_welcome_for_another_version_or_role_fails() {
         let client = Client::start(options(daemon.socket.clone()));
         let mut peer = daemon.accept().await;
         peer.read().await;
-        peer.send(&ServerMessage::Welcome {
-            protocol_version,
-            daemon_version: "0.1.0".into(),
-            daemon_pid: 42,
-            role,
-        })
+        peer.refused(
+            0,
+            &serde_json::to_vec(&ServerMessage::Welcome {
+                protocol_version,
+                daemon_version: "0.1.0".into(),
+                daemon_pid: 42,
+                role,
+            })
+            .unwrap(),
+        )
         .await;
         let state = state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
         assert!(
@@ -506,6 +523,32 @@ async fn nothing_listening_calls_the_start_hook_once_and_connects_when_it_can() 
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// The app's hook refuses an `ATRIUM_DAEMON` that S16 would refuse later. A
+/// dead daemon's socket file must not make that look like a daemon starting.
+#[tokio::test]
+async fn a_hook_that_refuses_to_start_fails_the_connection_despite_a_stale_socket() {
+    let folder = folder();
+    let socket = folder.path().join("atriumd.sock");
+    drop(UnixListener::bind(&socket).expect("binds"));
+    assert!(socket.exists());
+    let client = Client::start(ClientOptions {
+        start_daemon: Some(Arc::new(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not that daemon",
+            ))
+        })),
+        ..options(socket)
+    });
+    let state = state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
+    assert_eq!(
+        state,
+        ConnectionState::Failed {
+            message: "not that daemon".into()
+        }
+    );
+}
+
 #[tokio::test]
 async fn an_unsafe_socket_is_never_connected_to_and_starts_nothing() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -570,7 +613,7 @@ async fn an_unsafe_socket_is_never_connected_to_and_starts_nothing() {
 async fn a_daemon_that_breaks_the_protocol_fails_the_connection_until_asked() {
     let bad: [(u8, &[u8], &str); 4] = [
         (9, b"{}", "invalid frame"),
-        (1, b"\0\0\0\x01x", "invalid frame"),
+        (1, b"\0\0\0", "invalid frame"),
         (0, b"{\"type\":\"nonsense\"}", "can't read"),
         (
             0,
@@ -584,7 +627,7 @@ async fn a_daemon_that_breaks_the_protocol_fails_the_connection_until_asked() {
         let mut peer = daemon.accept().await;
         peer.welcome().await;
         connected(&client).await;
-        peer.send_bytes(kind, payload).await;
+        peer.refused(kind, payload).await;
         let state = state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
         assert!(
             matches!(&state, ConnectionState::Failed { message } if message.contains(why)),

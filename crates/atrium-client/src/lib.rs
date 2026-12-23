@@ -14,7 +14,7 @@
 //!
 //! # For the bridge (M1-09a)
 //!
-//! - [`Client::start`] once. It connects in the background and keeps
+//! - [`Client::start_checked`] once for the app. It connects in the background and keeps
 //!   reconnecting; [`Client::connection`] and the `Connection` deliveries say
 //!   where it stands.
 //! - For each webview, [`Client::open_window`] and a task that forwards
@@ -47,6 +47,24 @@ mod codec;
 mod connection;
 mod delivery;
 mod state;
+mod streams;
+mod workspaces;
+pub use streams::{Stream, StreamEvent};
+
+pub use connection::replace_hello;
+
+/// The app supplies the platform check and retains its process pin. A
+/// missing pid is permitted only during the macOS interim rule.
+pub struct CheckedPeer {
+    pub pid: Option<u32>,
+    pub executable: PathBuf,
+}
+pub type PeerCheck =
+    Arc<dyn Fn(&tokio::net::UnixStream) -> Result<CheckedPeer, PathBuf> + Send + Sync>;
+
+pub fn unverified(path: &std::path::Path) -> String {
+    format!("Atrium couldn't verify its daemon ({})", path.display())
+}
 
 pub use delivery::{CommandError, ConnectionState, Delivery, Outgoing, Page};
 
@@ -84,6 +102,12 @@ impl fmt::Debug for ClientOptions {
             .finish_non_exhaustive()
     }
 }
+
+/// Names one state of the connection. Every change makes a new one, so a
+/// state that comes back (refused again by the same daemon) isn't mistaken
+/// for the earlier one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionVersion(u64);
 
 pub(crate) struct Shared {
     state: Mutex<State>,
@@ -129,25 +153,37 @@ pub struct Client {
 impl Client {
     /// Starts connecting, in a task on the current Tokio runtime, and
     /// returns at once.
+    /// Use this for Dev connections. An App connection without a verifier
+    /// always fails before Hello.
     pub fn start(options: ClientOptions) -> Self {
-        Self::start_with(options, Limits::default())
+        let path = options.socket.clone();
+        Self::start_checked(options, Arc::new(move |_| Err(path.clone())))
     }
 
-    fn start_with(options: ClientOptions, limits: Limits) -> Self {
-        let state = State::new(limits);
+    /// Check each App connection before Hello and corroborate the peer
+    /// again after its reply. The bridge keeps the pin for replacement.
+    pub fn start_checked(options: ClientOptions, check: PeerCheck) -> Self {
+        let state = State::new(Limits::default());
         let (connection, _) = watch::channel(state.connection().clone());
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
             connection,
         });
         let (control, commands) = mpsc::unbounded_channel();
-        tokio::spawn(connection::run(shared.clone(), options, commands));
+        tokio::spawn(connection::run(shared.clone(), options, check, commands));
         Self { shared, control }
     }
 
     /// The connection's state, to watch.
     pub fn connection(&self) -> watch::Receiver<ConnectionState> {
         self.shared.connection.subscribe()
+    }
+
+    /// The connection's state now and the version that names it, for
+    /// [`Client::reconnect_from`].
+    pub fn connection_now(&self) -> (ConnectionState, ConnectionVersion) {
+        self.shared
+            .with(|state| (state.connection().clone(), state.connection_version()))
     }
 
     /// Sends a command and waits for the daemon's answer: its value, or why
@@ -191,7 +227,15 @@ impl Client {
     /// Tries to connect again now: after `Incompatible` or `Failed`, which
     /// are not retried on their own, or to cut a backoff short.
     pub fn reconnect(&self) {
-        let _ = self.control.send(Control::Reconnect);
+        let _ = self.control.send(Control::Reconnect(None));
+    }
+
+    /// Like [`Client::reconnect`], for whoever decided it from an earlier
+    /// look at the connection: does nothing if the connection has changed
+    /// since `version`. The connection task itself compares them, so nothing
+    /// can change between the comparison and the attempt.
+    pub fn reconnect_from(&self, version: ConnectionVersion) {
+        let _ = self.control.send(Control::Reconnect(Some(version)));
     }
 
     /// Closes the connection. Windows receive what is queued, then end.
@@ -243,10 +287,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        let handle = &self.handle;
-        handle
-            .shared
-            .with(|state| state.close_window(&handle.label, handle.generation));
+        self.handle.close();
     }
 }
 
@@ -260,6 +301,13 @@ pub struct WindowHandle {
 }
 
 impl WindowHandle {
+    /// Revoke this generation immediately, even if its receiver is still
+    /// waiting for the runtime to cancel the forwarding task.
+    pub fn close(&self) {
+        self.shared
+            .with(|state| state.close_window(&self.label, self.generation));
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -275,6 +323,13 @@ impl WindowHandle {
     pub fn show_inbox(&self, show: bool) {
         self.shared
             .with(|state| state.show_inbox(&self.label, self.generation, show));
+    }
+
+    /// Subscribe this window to workspace updates on the ordinary JSON
+    /// queue. A local workspaces_reset starts each replacement snapshot.
+    pub fn subscribe_workspaces(&self) {
+        self.shared
+            .with(|s| s.subscribe_workspaces(&self.label, self.generation));
     }
 
     /// Starts viewing a thread: a [`Delivery::Snapshot`] follows once the

@@ -132,6 +132,9 @@ pub enum CommandError {
     /// again before deciding to repeat it.
     #[error("the connection dropped before the daemon answered")]
     UnknownOutcome,
+    /// The accepted prefix is queued. Only the trailing bytes were refused.
+    #[error("terminal input queue full ({unaccepted} bytes not accepted)")]
+    InputFull { unaccepted: usize },
     /// The daemon's answer.
     #[error("{message}")]
     Rejected { code: ErrorCode, message: String },

@@ -42,7 +42,6 @@ atrium-client = { path = "crates/atrium-client" }
 atrium-git = { path = "crates/atrium-git" }
 atrium-checks = { path = "crates/atrium-checks" }
 # M2 stage 1 contract §2: added at freeze.
-portable-pty = "0.9"
 toml = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -1517,6 +1517,66 @@ async fn a_chain_of_short_lived_descendants_is_waited_for_to_its_end() {
     terminate(&mut run.child, Duration::ZERO).await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_returns_with_sleeping_threads() {
+    if std::env::var_os("ATRIUM_TEST_SLEEPING_THREADS").is_some() {
+        for _ in 0..2 {
+            std::thread::spawn(|| std::thread::sleep(Duration::from_secs(60)));
+        }
+        // Return through the test harness's main with both threads still alive.
+    }
+}
+
+/// #54: the leader can lose its exe before Linux finishes removing its threads.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn spawn_recorded_identifies_fast_multithreaded_exit() {
+    const RUNS: usize = 1024;
+    let exe = std::env::current_exe().unwrap();
+    let mut failures = 0;
+    for i in 0..RUNS {
+        // Resolve "exe" to this test binary via /proc/self/exe. Varying
+        // the number of misses in the parent's PATH lookup after spawn
+        // moves identification through the short interval where threads exit.
+        let path = "/dev/null:".repeat(256 + 2 * i) + "/proc/self";
+        let mut command = Command::new("exe");
+        command
+            .env("PATH", path)
+            .args(["--exact", "helper_returns_with_sleeping_threads", "--quiet"])
+            .env("ATRIUM_TEST_SLEEPING_THREADS", "1")
+            .stdout(Stdio::null());
+        let mut child = match spawn_recorded(command) {
+            Ok(child) => child,
+            Err(failure) => {
+                eprintln!("spawn {i}: {failure:?}");
+                failures += 1;
+                continue;
+            }
+        };
+        let pid = child.child.id().unwrap();
+        // Check field 22 while the child still pins its pid.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let start_time = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap();
+        let status = child.child.wait().await.unwrap();
+        assert!(status.success());
+        assert_eq!(child.identity.pid, pid);
+        assert_eq!(child.identity.pgid, pid);
+        assert_eq!(
+            child.identity.start_time,
+            start_time.parse::<u64>().unwrap()
+        );
+        assert_eq!(child.identity.executable, exe);
+    }
+    assert_eq!(failures, 0, "{failures} failures in {RUNS} spawns");
+}
+
 const EXIT_HELPER_ENV: &str = "ATRIUM_TEST_EXIT_HELPER";
 
 /// Not a test of its own: the leader of the next one. It calls `exit` itself,
