@@ -11,6 +11,7 @@
 - **Task gate at 100% (D-120, PLAN §8.4):** merge a task only when its last review is "approve" with no open findings. Send every finding back to the same task as rework, whatever its severity; never open a new task for a finding or merge with known limits unless the task's owner records an exception. Don't offer "merge with known limits" as an option. **Exception (D-P012):** a finding about a bug that was already on `dev` before the task, which the task neither added nor made worse, goes to a new issue (labelled `task`, unassigned, linked in the task's pull request) instead of being rework.
 - Heavy or privacy-sensitive features (local models, VMs, free hosted AI) are always opt-in and off by default.
 - Follow the build orchestration in PLAN §8: cross-provider review, the escalation ladder, `scripts/agent-run` for Codex/`agy` workers.
+- **Claude Opus 5.6 (`claude-opus-5-6`) takes Opus 5.5's place (D-P015)** in every role that `PLAN.md` §8 or an older decision gives Opus 5.5, the orchestrator included.
 
 ## Workspace
 
