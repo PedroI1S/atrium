@@ -15,6 +15,7 @@
 //! items in [`supervise`] (process records, cancellation) and [`peer`] (the
 //! app checks its daemon). Their bodies are M2S1-04's and M2S1-09's.
 
+pub mod inherit;
 pub mod lifecycle;
 pub mod peer;
 pub mod process;

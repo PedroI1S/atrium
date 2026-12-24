@@ -1,7 +1,10 @@
 use crate::{Git, GitCtx, GitError, outcome::End, patch::Patch};
-use atrium_host::supervise::{
-    SupervisedChild, request_stop, spawn_recorded, terminate, terminate_blocking, wait_exited,
-    wait_group_exited,
+use atrium_host::{
+    inherit::inherit,
+    supervise::{
+        ProcessId, SupervisedChild, request_stop, spawn_recorded, terminate, terminate_blocking,
+        wait_exited, wait_group_exited,
+    },
 };
 use atrium_protocol::limits::{
     COMMAND_DEADLINE, GH_TIMEOUT, GIT_COMMIT_TIMEOUT, GIT_MERGE_TIMEOUT, GIT_PUSH_TIMEOUT,
@@ -67,8 +70,9 @@ async fn drain(
 #[derive(Default)]
 pub(crate) struct Input {
     pub stdin: Option<Vec<u8>>,
-    /// Open in the process under the same number (`inherited_path`). For a file
-    /// without a name: nothing of it is left, however either process ends.
+    /// Open in this process alone, and what it starts, under the same number
+    /// (`inherited_path`). For a file without a name: nothing of it is left,
+    /// however either process ends.
     pub file: Option<std::fs::File>,
 }
 impl From<Option<Vec<u8>>> for Input {
@@ -219,6 +223,18 @@ impl Git {
         })
         .await
     }
+    /// Clears the record of a process that never started, once `id` is known.
+    /// Left behind, it has no identity, and the next start can't tell that
+    /// nothing ran. Past the limit the task goes on alone.
+    async fn clear_unstarted(&self, id: impl Future<Output = Option<ProcessId>> + Send + 'static) {
+        let recorder = self.recorder.clone();
+        let clearing = tokio::spawn(async move {
+            if let Some(id) = id.await {
+                recorder.clear(id).await;
+            }
+        });
+        let _ = tokio::time::timeout(RECORD_CLEAR_TIMEOUT, clearing).await;
+    }
     async fn execute_owned<C: Collect>(
         &self,
         mut ctx: GitCtx,
@@ -275,6 +291,9 @@ impl Git {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(file) = input.file {
+            inherit(&mut command, file);
+        }
         let recorder = self.recorder.clone();
         let owner = ctx.owner.clone();
         let mut intent = tokio::spawn(async move { recorder.intent(&owner).await });
@@ -288,37 +307,20 @@ impl Git {
                 .map_err(|e| GitError::Unknown(e.to_string()))?
                 .map_err(GitError::Record)?,
             Err(refused) => {
-                // A record left behind has no identity, and the next start can't
-                // tell that nothing ran. Past the limit the task goes on alone.
-                let recorder = self.recorder.clone();
-                let clearing = tokio::spawn(async move {
-                    if let Ok(Ok(id)) = intent.await {
-                        recorder.clear(id).await;
-                    }
-                });
-                let _ = tokio::time::timeout(RECORD_CLEAR_TIMEOUT, clearing).await;
+                self.clear_unstarted(async { intent.await.ok()?.ok() })
+                    .await;
                 return Err(refused);
             }
         };
         if ctx.cancel.is_cancelled() || Instant::now() >= ctx.deadline {
-            self.recorder.clear(id).await;
+            self.clear_unstarted(std::future::ready(Some(id))).await;
             return Err(if ctx.cancel.is_cancelled() {
                 GitError::Cancelled { cleaned: true }
             } else {
                 GitError::Deadline
             });
         }
-        // Only now, and closed again right after: any process that this program
-        // starts in between inherits the file too.
-        if let Some(file) = &input.file
-            && let Err(error) = rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())
-        {
-            self.recorder.clear(id).await;
-            return Err(GitError::Spawn(error.into()));
-        }
-        let spawned = spawn_recorded(command);
-        drop(input.file);
-        let child = match spawned {
+        let child = match spawn_recorded(command) {
             Ok(c) => c,
             Err(failure) => {
                 let uncertain = failure.cleanup == Cleanup::Unverified;
@@ -712,6 +714,84 @@ mod tests {
         recorder.release.cancel();
         recorder.until("clear").await;
         assert_eq!(recorder.logged(), ["intent", "clear"]);
+    }
+
+    /// The call is cancelled in the moment its intent settles, and the clearing
+    /// lasts until `release`.
+    #[derive(Default)]
+    struct Tied {
+        log: Recorder,
+        cancel: CancelToken,
+        release: CancelToken,
+    }
+    impl ProcessRecorder for Tied {
+        fn intent(
+            &self,
+            owner: &ProcessOwner,
+        ) -> atrium_host::BoxFuture<'_, Result<ProcessId, String>> {
+            self.cancel.cancel();
+            self.log.intent(owner)
+        }
+        fn confirm(
+            &self,
+            id: ProcessId,
+            identity: &ProcessIdentity,
+        ) -> atrium_host::BoxFuture<'_, Result<(), String>> {
+            self.log.confirm(id, identity)
+        }
+        fn clear(&self, id: ProcessId) -> atrium_host::BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.release.cancelled().await;
+                self.log.clear(id).await;
+            })
+        }
+        fn unverified(&self, id: ProcessId, message: &str) -> atrium_host::BoxFuture<'_, ()> {
+            self.log.unverified(id, message)
+        }
+    }
+
+    /// Either of the two can be seen first, at random, so there are many calls.
+    #[tokio::test]
+    async fn a_cancel_as_the_intent_settles_waits_only_for_the_limit_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut calls = Vec::new();
+        for _ in 0..32 {
+            let recorder = Arc::new(Tied::default());
+            let (_, _, mut ctx) = held(dir.path(), Duration::from_secs(60));
+            ctx.cancel = recorder.cancel.clone();
+            let git = Git::new(None, vec![], dir.path().into(), recorder.clone());
+            let cwd = dir.path().to_owned();
+            let mut command = tokio::process::Command::new("/bin/sleep");
+            command.arg("20");
+            // Not through `operation`, which would pass the cancel on later.
+            let call = tokio::spawn(async move {
+                let input = Input::default();
+                git.execute_owned::<Output>(ctx, &cwd, command, input, &[], None)
+                    .await
+            });
+            calls.push((recorder, call));
+        }
+        for (recorder, call) in calls {
+            let result = tokio::time::timeout(Duration::from_secs(40), call)
+                .await
+                .expect("the answer comes before the clearing");
+            assert!(matches!(
+                result.unwrap(),
+                Err(GitError::Cancelled { cleaned: true })
+            ));
+            assert_eq!(*recorder.log.0.lock().unwrap(), ["intent"]);
+            // The clearing goes on without the call.
+            recorder.release.cancel();
+            let cleared = async {
+                while recorder.log.0.lock().unwrap().len() != 2 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), cleared)
+                .await
+                .expect("cleared");
+            assert_eq!(*recorder.log.0.lock().unwrap(), ["intent", "clear"]);
+        }
     }
     #[derive(Default)]
     struct Recorder(Mutex<Vec<&'static str>>, Mutex<Vec<u32>>, bool);

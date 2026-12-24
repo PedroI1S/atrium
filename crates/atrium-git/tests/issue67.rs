@@ -2,7 +2,10 @@
 //! in the temp folder. The process record after a cancel is in `runner.rs`.
 mod support;
 use atrium_git::{GitError, PushSpec};
-use atrium_protocol::{git::UpstreamStatus, limits::MAX_REF_BYTES};
+use atrium_protocol::{
+    git::{MergeMode, UpstreamStatus},
+    limits::MAX_REF_BYTES,
+};
 use std::path::{Path, PathBuf};
 use support::Fixture;
 
@@ -103,6 +106,86 @@ async fn a_push_to_a_ref_over_the_cap_is_refused() {
         assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
         assert_eq!(refs(), pushed);
     }
+}
+
+/// Outside a push, the cap is the branch name's own: `refs/heads/` in front of
+/// it doesn't count.
+#[tokio::test]
+async fn a_branch_up_to_the_cap_can_be_made_used_merged_and_deleted() {
+    let f = Fixture::new();
+    let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+    // Not in `/tmp`, which everybody can write to.
+    let folder = tempfile::tempdir_in(f.path().parent().unwrap()).unwrap();
+    let path = folder.path().join("leaf");
+    let with_prefix = MAX_REF_BYTES - "refs/heads/".len();
+    for unit in UNITS {
+        for bytes in [with_prefix, with_prefix + 1, MAX_REF_BYTES] {
+            let branch = name(bytes, unit);
+            let made = f.git.create_branch(&f.ctx, &repo, &branch, "main").await;
+            assert!(made.is_ok(), "{bytes}: {made:?}");
+
+            f.git.create_leaf(&repo, &path).unwrap();
+            let entry = f.git.add_worktree(&f.ctx, &repo, &path, &branch).await;
+            assert_eq!(entry.unwrap().branch.as_ref(), Some(&branch));
+            f.at(&path, &["commit", "--allow-empty", "-m", "in the branch"]);
+            let tip = f.at(&path, &["rev-parse", "HEAD"]);
+            let removed = f.git.remove_worktree(&f.ctx, &repo, &path, false).await;
+            removed.unwrap();
+
+            let spec = f
+                .git
+                .merge_spec(&f.ctx, f.path(), &branch, "main", MergeMode::FfOnly)
+                .await
+                .unwrap();
+            assert_eq!(spec.branch_commit, tip);
+            let merged = f.git.merge(&f.ctx, f.path(), &spec).await;
+            assert_eq!(merged.unwrap(), tip);
+            // As the target too.
+            let into = f
+                .git
+                .merge_spec(&f.ctx, f.path(), "main", &branch, MergeMode::FfOnly)
+                .await;
+            assert_eq!(into.unwrap().into_commit, tip);
+
+            let deleted = f
+                .git
+                .delete_branch(&f.ctx, &repo, &branch, &tip, Some("main"))
+                .await;
+            assert!(deleted.is_ok(), "{bytes}: {deleted:?}");
+            assert_eq!(heads(&f), "refs/heads/main");
+        }
+
+        // Git itself takes the longer name, and Atrium refuses it.
+        let branch = name(MAX_REF_BYTES + 1, unit);
+        let made = f.git.create_branch(&f.ctx, &repo, &branch, "main").await;
+        assert!(matches!(made, Err(GitError::Invalid(_))), "{made:?}");
+        assert_eq!(heads(&f), "refs/heads/main");
+        f.cmd(&["branch", &branch]);
+        let was = heads(&f);
+        let tip = f.cmd(&["rev-parse", "main"]);
+        f.git.create_leaf(&repo, &path).unwrap();
+        for result in [
+            f.git
+                .add_worktree(&f.ctx, &repo, &path, &branch)
+                .await
+                .map(|_| ()),
+            f.git
+                .merge_spec(&f.ctx, f.path(), &branch, "main", MergeMode::FfOnly)
+                .await
+                .map(|_| ()),
+            f.git
+                .delete_branch(&f.ctx, &repo, &branch, &tip, None)
+                .await,
+        ] {
+            assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
+        }
+        assert_eq!(heads(&f), was);
+        std::fs::remove_dir(&path).unwrap();
+        f.cmd(&["branch", "-D", &branch]);
+    }
+}
+fn heads(f: &Fixture) -> String {
+    f.cmd(&["for-each-ref", "--format=%(refname)", "refs/heads"])
 }
 
 const PROBE: &str = "ATRIUM_TEMP_PROBE";

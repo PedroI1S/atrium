@@ -9,7 +9,7 @@ use atrium_protocol::git::CommitRequest;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    io::{Seek, Write},
+    io::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -365,13 +365,8 @@ impl Git {
                 pathspecs.extend_from_slice(path);
                 pathspecs.push(0);
             }
-            // The message takes the only stdin there is, so the list needs a
-            // file. It has no name: nothing removes one that a killed daemon
-            // leaves in the temp folder.
-            let mut file = tempfile::tempfile().map_err(GitError::Spawn)?;
-            file.write_all(&pathspecs)
-                .and_then(|()| file.rewind())
-                .map_err(GitError::Spawn)?;
+            // The message takes the only stdin there is.
+            let file = nameless(&pathspecs).map_err(GitError::Spawn)?;
             let argv = args(&[
                 "commit",
                 "--only",
@@ -577,6 +572,17 @@ impl Git {
     }
 }
 
+/// A file with this content and without a name, open only for reading. Nothing
+/// would remove one that a killed daemon leaves in the temp folder, so nothing
+/// is written while it still has its name.
+fn nameless(content: &[u8]) -> std::io::Result<std::fs::File> {
+    let (mut writer, path) = tempfile::NamedTempFile::new()?.into_parts();
+    let reader = std::fs::File::open(&path)?;
+    path.close()?;
+    writer.write_all(content)?;
+    Ok(reader)
+}
+
 fn one_change() -> GitError {
     GitError::Invalid(
         "a file that became a folder, or a folder that became a file, is one change: \
@@ -609,6 +615,17 @@ mod tests {
         ] {
             assert_eq!(named_commit(output.as_bytes()), name, "{output:?}");
         }
+    }
+
+    #[test]
+    fn a_nameless_file_is_read_only() {
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let mut file = nameless(b"content").unwrap();
+        assert_eq!(file.metadata().unwrap().nlink(), 0);
+        assert!(file.write_all(b"other").is_err());
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"content");
     }
 
     #[test]

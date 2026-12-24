@@ -1,6 +1,6 @@
 # issue67-git-leftovers handoff
 
-The three points of the brief are done. No public signature and no contract changed. The writer ran no test; the verification below was run afterwards by the orchestrator.
+The three points of the brief are done, and so are the findings of review round 1 (see "Round 2"). No contract and no existing public signature changed; `atrium_host::inherit::inherit` is new. The writer ran no test; "Verified" below is the orchestrator's, for round 1 only.
 
 ## What changed
 
@@ -20,17 +20,44 @@ The three points of the brief are done. No public signature and no contract chan
 The two outputs are optional fields of an answer that is useful without them, so they are left out and the rest is sent. S14 also asks for a count, but these types have no field for one.
 
 **3. Files that nothing sweeps**
-- **A commit's list of paths** (`src/commit.rs`) is now a file without a name (`tempfile::tempfile`), which git inherits and opens as `/dev/fd/<n>`. The kernel drops it when the last process closes it, however that process ends.
+- **A commit's list of paths** (`src/commit.rs`) is now a file without a name, which git inherits read-only and opens as `/dev/fd/<n>`. The kernel drops it when the last process closes it, however that process ends.
   - Stdin isn't possible: S5 fixes `-F -`, so the message takes it. The command keeps S5's shape, `--pathspec-from-file=<private file>`.
   - The new `Input` in `runner.rs` carries stdin and this file. That is why `run_write` and `execute` have other arguments in `merge.rs`, `worktree.rs`, `pr.rs` and `lib.rs`.
-  - The file becomes inheritable right before the spawn, and Atrium closes it right after.
+  - Only git's own process gets the file, and Atrium closes its copy when the spawn returns (see "Round 2").
 - **The folder of a fingerprint** (`src/snapshot.rs`; diffs, status and the rename check of a commit use the same one) stays, as git opens its files by path. Two small measures:
   - it is named `atrium-git-<random>` instead of `.tmp<random>`, so that a person can tell whose it is. Nothing sweeps by that name;
   - the thread that copies the index now holds the folder. Before, a cancel or a deadline during the copy removed the folder while a file could still be made in it; the removal then failed and the folder stayed.
 
 **What a daemon killed during a fingerprint still leaves:** one folder per running fingerprint, diff, status or rename check, in the temp folder, with mode 0700. In it: a copy of the index (the names of all tracked files) and git objects with the content of the changed files. Until the system empties the temp folder, nothing removes it. A full fix needs a folder that the daemon owns and empties at start, passed to `Git::new`: a contract change, and `atrium-daemon`.
 
-## Tests
+## Round 2 (`docs/agents/reviews/issue67-git-leftovers-round1.md`)
+
+**Finding 1, branch names of 245 to 255 bytes: correct, fixed.** `branch_tip` (`src/repository.rs`) resolves `refs/heads/<branch>` for a name that `check_branch` has passed, without a cap on the prefix. `create_branch`, `delete_branch`, `add_worktree` and `merge_spec` (both branches) use it. `push` keeps the cap on `dest_ref`, so a branch of 245 to 255 bytes can be made, used, merged and deleted, but not pushed.
+
+**Finding 2, the inherited list of paths: correct, fixed.** Round 1's handoff understated it. The descriptor could be written, and it was inheritable in the whole daemon until `spawn_recorded` returned, which on Linux can poll for up to 50 ms. Any agent, check or other git started meanwhile got it, could change the list before git read it, and could hold it for its whole life.
+- **Only the child:** `atrium_host::inherit::inherit(&mut command, file)` takes close-on-exec off between `fork` and `execve`, in the child's own table. In the daemon it is never off. The command owns the file, and `spawn_recorded` drops the command when it returns.
+- **Read-only:** `nameless` (`src/commit.rs`) makes the named file, opens it a second time for reading, removes the name, and only then writes through the first handle, which it drops. If the name can't be removed, the commit fails before anything is written.
+- **Hooks still inherit it from git,** which passes on every descriptor that isn't close-on-exec, and so does what a hook starts. It is read-only and holds only this commit's own paths. "Read-only" is the descriptor: on Linux a process of the same user can open the file again for writing through `/proc/self/fd/<n>`. By the time a hook runs, git has read the list.
+
+**What `pre_exec` changes about the start of a commit's git:** std can't use `posix_spawn` with it, so it forks, sets up the child and calls `execvp`. Only a command with a file is affected, which is `git commit`. I know this from std's documentation and from the notes in `process.rs` and `supervise.rs`; std's source isn't installed here.
+- **When `spawn` returns:** only after `execve` has succeeded, as std waits on a pipe that closes with it.
+- **`identify_spawned` on Linux:** the kernel sets the new executable before it closes the close-on-exec descriptors. So `/proc/<pid>/exe` is git's at the first look, and the poll for the daemon's own path (`identify_after_vfork_exec`), which `posix_spawn` makes necessary, ends at once.
+- **On macOS:** `identify` reads a process that has already become git. No poll there, before or now.
+- **The process group** is set before the closure runs, so the check `pgid == pid` holds.
+- **Errors:** a failed `fcntl` or `execve` comes back with its `errno`, and std has reaped the child by then. `cleanup_after_spawn_error` treats it as before: `Verified`, except for `ENOMEM` and `ENOSPC`.
+- **#63's `supervise.rs`** (read on its branch) has the same `spawn_recorded` order and the same poll. Its new search for the program assumes the child's `PATH`, which is what `execvp` uses here. Nothing to change there.
+- **Cost:** a `fork` copies the daemon's page tables, once per commit.
+
+**"Already on dev", the cancel in the same moment: fixed.** `clear_unstarted` (`src/runner.rs`) is now the only way both cancel paths clear a record, with the same limit of 2 seconds.
+
+| New test | Without its fix |
+|---|---|
+| `a_branch_up_to_the_cap_can_be_made_used_merged_and_deleted` (`tests/issue67.rs`; 244, 245, 255 and 256 bytes, one-byte and three-byte characters) | fails at 245 |
+| `inherit::tests::only_the_commands_own_child_has_the_file` (`atrium-host`; the child waits before its `execve` while another thread starts a process) | fails if close-on-exec is taken off in the daemon |
+| `commit::tests::a_nameless_file_is_read_only` | fails with a descriptor that can be written |
+| `runner::tests::a_cancel_as_the_intent_settles_waits_only_for_the_limit_too` (32 calls, as `select!` picks at random) | fails, but for a negligible chance, after 40 seconds |
+
+## Tests (round 1)
 
 `tests/issue67.rs` is new. In `runner.rs`, two tests replace `interrupted_intent_finishes_then_clears_without_spawn`, which accepted a record cleared after the answer.
 
@@ -57,27 +84,29 @@ The three name tests use names of exactly the cap and one byte more, of one-byte
 ```
 cd ../atrium-wt/issue67-git-leftovers
 cargo fmt --all --check
-env CARGO_TARGET_DIR=/Users/pedro/.t cargo clippy -p atrium-git --all-targets --locked -- -D warnings
-env CARGO_TARGET_DIR=/Users/pedro/.t cargo test -p atrium-git --locked
-env CARGO_TARGET_DIR=/Users/pedro/.t cargo check -p atrium-daemon --locked
+env CARGO_TARGET_DIR=/Users/pedro/.t-67 cargo clippy -p atrium-git -p atrium-host --all-targets --locked -- -D warnings
+env CARGO_TARGET_DIR=/Users/pedro/.t-67 cargo test -p atrium-host --lib --locked inherit
+env CARGO_TARGET_DIR=/Users/pedro/.t-67 cargo test -p atrium-git --locked
+env CARGO_TARGET_DIR=/Users/pedro/.t-67 cargo check -p atrium-daemon --locked
 ```
 
-To see the tests fail without the fixes, in a copy of the worktree:
-- `git checkout 9f87af76 -- crates/atrium-git/src`, then `cargo test -p atrium-git --test issue67`: all five should fail.
-- With the new `src/`, replace the line `let _ = tokio::time::timeout(RECORD_CLEAR_TIMEOUT, clearing).await;` in `runner.rs` with `drop(clearing);`, then `cargo test -p atrium-git --lib runner::tests`: the two new tests should fail.
+To see the tests of round 2 fail without their fixes, in a copy of the worktree, one at a time:
+- `src/repository.rs` of `atrium-git`: in `branch_tip`, call `self.resolve_at(…)` instead of `self.commit_of(…)`. `cargo test -p atrium-git --test issue67 a_branch_up_to` should fail at 245 bytes.
+- `src/runner.rs`: replace `self.clear_unstarted(std::future::ready(Some(id))).await` with `self.recorder.clear(id).await`. `cargo test -p atrium-git --lib a_cancel_as` should fail after 40 seconds.
+- `src/commit.rs`: in `nameless`, open the reader with `std::fs::OpenOptions::new().read(true).write(true).open(&path)?`. `cargo test -p atrium-git --lib a_nameless` should fail.
+- `src/inherit.rs` of `atrium-host`: make the same `fcntl` call at the start of `inherit`, before `pre_exec`. `cargo test -p atrium-host --lib inherit` should fail.
 
-Please run it on Linux too. There `/dev/fd/<n>` opens the file again through `/proc`; on macOS it duplicates the descriptor. I tried only the macOS way, by hand, with a shell script and Apple's git 2.54.0: git read the list from a deleted file and committed only the selected path.
+For round 1 (done, see "Verified"): `git checkout 9f87af76 -- crates/atrium-git/src` for `tests/issue67.rs`, and `drop(clearing);` in place of the line with `RECORD_CLEAR_TIMEOUT, clearing` for the two older tests in `runner.rs`.
+
+Please run it on Linux too. There `/dev/fd/<n>` opens the file again through `/proc`; on macOS it duplicates the descriptor.
 
 ## Not covered
 - **The race of the index copy** has no test: nothing in the crate can hold the copy at that moment.
-- **Who else gets the list:** a hook inherits the descriptor from git, and so does any process that the daemon starts in the moment between. It is a file of path names, without a name of its own, that exists until they close it. Passing it to git alone would need `unsafe` code in `atrium-host`.
-- **On systems without `O_TMPFILE`** (macOS), `tempfile` makes the file and removes its name at once, before the list is written. A daemon killed exactly there leaves an empty file.
+- **A process that a hook leaves running** keeps the list's descriptor, and so the file's disk space, until it ends or closes it (see "Round 2").
+- **A daemon killed while the list's file still has its name** leaves an empty file in the temp folder. Between making it and removing the name there is only one `open`.
 - **`/dev/fd` is needed**, on Linux through `/proc`. Without it a commit fails and changes nothing.
 - **`CommitInfo.branch: None`** also means a detached `HEAD`, so a dialog can't tell the two apart. A field for it would be a change to the protocol.
+- **Other clearings of a record have no limit,** as on `dev`: after a failed spawn and after a process that ran.
 
 ## Found on the way, already on `dev`
-**Branches of 245 to 255 bytes** pass `check_branch`, but are then looked up as `refs/heads/<branch>`, which `semantic` refuses over 255 bytes. From reading the code, not tried:
-- `create_branch` makes the branch, can't verify it, and answers `Unknown` ("created branch not verified"). The branch stays;
-- `delete_branch`, `add_worktree` and `merge_spec` answer `Invalid` ("invalid ref") and change nothing.
-
-Not changed, as the brief names three fields. A fix would check the cap on the branch's own name and not on the ref that Atrium builds from it, or refuse such a branch in `check_branch`.
+Branches of 245 to 255 bytes, and a cancel in the moment the intent settles. Both are fixed in round 2.

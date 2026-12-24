@@ -246,7 +246,7 @@ impl Git {
         let cleanup = commit::cleanup_ctx(ctx);
         if outcome::proven(
             ending,
-            self.resolve_at(&cleanup, &repo.main, &reference)
+            self.branch_tip(&cleanup, &repo.main, branch)
                 .await
                 .is_ok_and(|tip| tip == commit),
             false,
@@ -271,7 +271,7 @@ impl Git {
         repository::semantic(expected_tip)?;
         let reference = format!("refs/heads/{branch}");
         self.refuse_symbolic(ctx, &repo.main, &reference).await?;
-        if self.resolve(ctx, repo, &reference).await? != expected_tip {
+        if self.branch_tip(ctx, &repo.main, branch).await? != expected_tip {
             return Err(GitError::Changed("branch"));
         }
         if self
