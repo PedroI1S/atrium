@@ -94,6 +94,10 @@ Round 2, against round 1's code. This column is what I expect from reading the c
 - The new tests on `dev`'s code: the seven named above fail, and `a_profile_without_a_file_or_a_table_is_uninspected` passes, as expected.
 - No real `codex` was run. Linux: only in CI.
 
+## Verified, round 2 (macOS, commit `9c8ec562`)
+- Format and clippy are clean. `atrium-agents`: 365 passed, 0 failed.
+- With round 1's code under round 2's tests, the four tests of findings 1, 2 and 4 fail. Without `OFlags::NONBLOCK` the pipe test fails; without the `is_file` check the device test does.
+
 ## For the verification task
 Run in the worktree, with the toolchain the repo pins:
 
