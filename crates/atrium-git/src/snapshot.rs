@@ -207,7 +207,12 @@ impl Git {
         ctx: &GitCtx,
         wt: &Path,
     ) -> Result<(tempfile::TempDir, Env), GitError> {
-        let dir = tempfile::tempdir().map_err(GitError::Spawn)?;
+        // Git opens what is in it by path until the last command, so it can't
+        // go earlier, and a killed daemon leaves it. The name says whose it is.
+        let dir = tempfile::Builder::new()
+            .prefix("atrium-git-")
+            .tempdir()
+            .map_err(GitError::Spawn)?;
         let index = dir.path().join("index");
         let objects = dir.path().join("objects");
         std::fs::create_dir(&objects).map_err(GitError::Spawn)?;
@@ -221,10 +226,15 @@ impl Git {
             ),
         ];
         let real_index = self.git_path(ctx, wt, "index").await?;
-        if !self
-            .blocking(ctx, move || copy_index(&real_index, &index))
-            .await?
-        {
+        // The copy goes on after a cancel. It holds the folder, which would
+        // otherwise be removed while a file is still being made in it.
+        let (dir, copied) = self
+            .blocking(ctx, move || {
+                let copied = copy_index(&real_index, &index)?;
+                Ok((dir, copied))
+            })
+            .await?;
+        if !copied {
             let argv = args(&["read-tree", "--empty"]);
             let env = with_config(&files, &[]);
             self.run(ctx, wt, &argv, false, None, &env).await?;

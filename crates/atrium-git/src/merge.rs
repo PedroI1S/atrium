@@ -111,7 +111,9 @@ impl Git {
                 &spec.branch_commit,
             ]),
         };
-        let (ending, result) = self.run_write(ctx, main, &argv, true, None).await;
+        let (ending, result) = self
+            .run_write(ctx, main, &argv, true, Default::default())
+            .await;
         let cleanup = cleanup_ctx(ctx);
         let path = self
             .path_to_head(&cleanup, main, Some(&spec.into_commit))

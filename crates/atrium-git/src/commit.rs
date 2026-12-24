@@ -2,13 +2,14 @@ use crate::{
     Git, GitCtx, GitError,
     changes::{Change, FileState, changes, diff_args, file_state, mode_and_path},
     outcome::End,
-    runner::{Output, args},
+    runner::{Input, Output, args, inherited_path},
     snapshot::{Snapshot, fields, nul_terminated},
 };
 use atrium_protocol::git::CommitRequest;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    io::{Seek, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -364,14 +365,26 @@ impl Git {
                 pathspecs.extend_from_slice(path);
                 pathspecs.push(0);
             }
-            let file = tempfile::NamedTempFile::new().map_err(GitError::Spawn)?;
-            std::fs::write(file.path(), pathspecs).map_err(GitError::Spawn)?;
-            let mut argv = args(&["commit", "--only", "-F", "-", "--pathspec-file-nul"]);
-            let mut option = std::ffi::OsString::from("--pathspec-from-file=");
-            option.push(file.path());
-            argv.push(option);
-            let message = req.message.as_bytes().to_vec();
-            let (end, output) = self.run_write(ctx, wt, &argv, true, Some(message)).await;
+            // The message takes the only stdin there is, so the list needs a
+            // file. It has no name: nothing removes one that a killed daemon
+            // leaves in the temp folder.
+            let mut file = tempfile::tempfile().map_err(GitError::Spawn)?;
+            file.write_all(&pathspecs)
+                .and_then(|()| file.rewind())
+                .map_err(GitError::Spawn)?;
+            let argv = args(&[
+                "commit",
+                "--only",
+                "-F",
+                "-",
+                "--pathspec-file-nul",
+                &format!("--pathspec-from-file={}", inherited_path(&file)),
+            ]);
+            let input = Input {
+                stdin: Some(req.message.as_bytes().to_vec()),
+                file: Some(file),
+            };
+            let (end, output) = self.run_write(ctx, wt, &argv, true, input).await;
             ending = end;
             output
         };

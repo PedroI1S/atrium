@@ -235,7 +235,13 @@ impl Git {
             "",
         ];
         let (ending, result) = self
-            .run_write(ctx, &repo.main, &runner::args(&argv), false, None)
+            .run_write(
+                ctx,
+                &repo.main,
+                &runner::args(&argv),
+                false,
+                Default::default(),
+            )
             .await;
         let cleanup = commit::cleanup_ctx(ctx);
         if outcome::proven(
@@ -299,7 +305,13 @@ impl Git {
         // If the ref turned symbolic since the check, only that ref goes.
         let argv = ["update-ref", "--no-deref", "-d", &reference, expected_tip];
         let (ending, result) = self
-            .run_write(ctx, &repo.main, &runner::args(&argv), false, None)
+            .run_write(
+                ctx,
+                &repo.main,
+                &runner::args(&argv),
+                false,
+                Default::default(),
+            )
             .await;
         if !matches!(ending, outcome::End::Zero) {
             result?;
@@ -442,6 +454,7 @@ impl Git {
         Ok(String::from_utf8_lossy(&hash).trim().to_owned())
     }
 
+    /// `branch` is also `None` if its name is over `MAX_REF_BYTES` (S14).
     pub async fn commit_info(&self, ctx: &GitCtx, wt: &Path) -> Result<CommitInfo, GitError> {
         let author = self
             .optional(ctx, wt, &["var", "GIT_AUTHOR_IDENT"])
@@ -466,7 +479,10 @@ impl Git {
         Ok(CommitInfo {
             author: changes::cut(&author, atrium_protocol::limits::MAX_TEXT_BYTES),
             head: self.head(ctx, wt).await?,
-            branch: self.branch(ctx, wt).await?,
+            branch: self
+                .branch(ctx, wt)
+                .await?
+                .filter(|name| name.len() <= atrium_protocol::limits::MAX_REF_BYTES),
             operation: self.operation(ctx, wt).await?,
             gh_installed,
         })

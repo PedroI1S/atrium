@@ -223,7 +223,9 @@ impl Git {
         let mut argv = args(&["worktree", "add", "--no-guess-remote", "--"]);
         argv.push(path.into());
         argv.push(branch.into());
-        let (ending, result) = self.run_write(ctx, &repo.main, &argv, true, None).await;
+        let (ending, result) = self
+            .run_write(ctx, &repo.main, &argv, true, Default::default())
+            .await;
         let cleanup = crate::commit::cleanup_ctx(ctx);
         // The leaf was empty and not registered, so a complete worktree is
         // this call's, however git ended: it also passes on the status of a
