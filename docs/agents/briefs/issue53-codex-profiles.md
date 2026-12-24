@@ -9,6 +9,7 @@ Codex profiles live in <name>.config.toml. Read the issue in full, with its comm
 ## Owned paths
 - `crates/atrium-agents/src/codex/settings.rs`
 - `docs/agents/handoffs/issue53-codex-profiles.md`
+- Since review round 1: one `rustix` line in `crates/atrium-agents/Cargo.toml`, and what `cargo` makes of it in `Cargo.lock`.
 
 ## What must hold
 1. For a profile named with `-p`/`--profile`, Atrium reads `$CODEX_HOME/<name>.config.toml` as a layer on top of the user's config, as Codex 0.177 does, and reports its settings and that file as their source.
