@@ -9,6 +9,7 @@ Atrium-git leaves nothing behind, and no ref name is over its cap. Read the issu
 ## Owned paths
 - `crates/atrium-git/**`
 - `docs/agents/handoffs/issue67-git-leftovers.md`
+- Since review round 1: `crates/atrium-host/src/inherit.rs` (new) and its `pub mod` line in `crates/atrium-host/src/lib.rs`. Not `supervise.rs`, which #63 owns.
 
 ## What must hold
 1. **A process record after a cancel** (`execute_owned`, `src/runner.rs`): a cancel or a deadline while `recorder.intent` is pending returns only once the intent has settled and its record is cleared, within a limit. After the limit it returns anyway, and the detached clearing goes on as today. The cancel's own answer doesn't change.
