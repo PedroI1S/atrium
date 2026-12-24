@@ -116,6 +116,12 @@ pub trait RunSink: Send + Sync {
     /// `fingerprint` (before) → `updated(Running)` → [per check:
     /// `updated(check Running)` → `output`* → `updated(check done)`] →
     /// `fingerprint` (after) → `updated(Finished)`.
+    ///
+    /// A failed `updated` pauses the runner. After the pause, a run that got
+    /// `Start` before it, also a running one, is asked about again before its
+    /// next process: `Hold` keeps it running without a process until `wake`,
+    /// `Reject` ends its check and the run as `Error`. No `fingerprint`
+    /// (after) if the run started no process.
     fn may_start(
         &self,
         run: &CheckRunId,

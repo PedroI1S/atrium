@@ -218,7 +218,7 @@ export type CheckRunSummary = {
 	complete: boolean,
 	config_sha256: string,
 	slot: number | null,
-	/**  `None` when either fingerprint failed. */
+	/**  `None` when either fingerprint failed, or when the run started no process. */
 	changed_during_run: boolean | null,
 	cleanup: Cleanup | null,
 	queued_at_ms: number,

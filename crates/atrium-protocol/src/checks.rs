@@ -91,7 +91,7 @@ pub struct CheckRunSummary {
     pub complete: bool,
     pub config_sha256: String,
     pub slot: Option<u32>,
-    /// `None` when either fingerprint failed.
+    /// `None` when either fingerprint failed, or when the run started no process.
     pub changed_during_run: Option<bool>,
     pub cleanup: Option<Cleanup>,
     pub queued_at_ms: u64,
