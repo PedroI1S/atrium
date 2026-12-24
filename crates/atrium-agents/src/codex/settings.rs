@@ -509,18 +509,16 @@ fn hook_handlers(v: &Value) -> Option<usize> {
 /// Reads one configuration file of at most [`MAX_CONFIG_BYTES`]. A folder, a
 /// pipe or a device is an error: reading one could block or never end.
 fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
-    // Before the open, which would block on a pipe that nobody writes to. A
-    // pipe that takes the file's place right after this check still blocks:
-    // that needs an open with `O_NONBLOCK`.
-    if !fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    read_open_config(fs::File::open(path)?)
-}
-
-/// Reads an opened configuration file. The check is on the file itself: the
-/// path may lead to something else by now.
-fn read_open_config(file: fs::File) -> std::io::Result<Vec<u8>> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Without `NONBLOCK`, opening a pipe waits for a writer. With `NOCTTY`, a
+    // terminal at the path doesn't become Atrium's own.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
+        .open(path)?;
+    // The opened file is checked, not the path, which may lead to something
+    // else by now.
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
@@ -1760,18 +1758,48 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Review round 1, finding 3: the opened file is checked, whatever the
-    /// path was when it was looked at.
+    /// Review round 1, finding 3: only a regular file is read.
     #[test]
     fn an_opened_device_is_not_an_empty_config() {
-        let device = fs::File::open("/dev/null").unwrap();
-        assert!(read_open_config(device).is_err());
+        assert!(read_config(Path::new("/dev/null")).is_err());
 
         let root = tmp_dir("open-config");
         let path = root.join("config.toml");
         write(&path, "model = \"gpt-5\"\n");
-        let bytes = read_open_config(fs::File::open(&path).unwrap()).unwrap();
-        assert_eq!(bytes, b"model = \"gpt-5\"\n");
+        assert_eq!(read_config(&path).unwrap(), b"model = \"gpt-5\"\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Review round 1, finding 3: a pipe that nobody writes to is a file that
+    /// can't be read, and doesn't hold up the session.
+    #[test]
+    fn a_named_pipe_without_a_writer_never_blocks() {
+        let root = tmp_dir("config-pipe");
+        fs::create_dir_all(root.join("codex")).unwrap();
+        for file in ["config.toml", "strict.config.toml"] {
+            // rustix has no `mkfifo` on macOS.
+            let made = std::process::Command::new("mkfifo")
+                .arg(root.join("codex").join(file))
+                .status()
+                .unwrap();
+            assert!(made.success(), "{file}: {made:?}");
+        }
+        // On its own thread: an open that waits would never come back.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cwd = root.clone();
+        std::thread::spawn(move || tx.send(inspect_args(&cwd, &["-p", "strict"])));
+        let i = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("opening a pipe waited for a writer");
+        assert_eq!(i.sources.len(), 2, "{:?}", i.sources);
+        assert!(i.sources.iter().all(|s| !s.inspected && s.sha256.is_none()));
+        assert_eq!(i.reasons.len(), 2, "{:?}", i.reasons);
+        assert!(
+            i.reasons
+                .iter()
+                .all(|r| r.message.contains("can't be read"))
+        );
+        assert!(gated_classes_are_unknown(&i));
         let _ = fs::remove_dir_all(&root);
     }
 

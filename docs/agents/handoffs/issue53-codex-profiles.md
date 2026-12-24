@@ -1,9 +1,9 @@
 # issue53-codex-profiles handoff
 
-Atrium now reads `$CODEX_HOME/<name>.config.toml` for the active Codex profile and reports it as the profile's source. All five points of the brief are done. Of the four findings of review round 1, three are fixed and one is fixed in part (see "Round 2"). The writer ran no test; the orchestrator verified round 1, and **round 2 isn't verified yet**.
+Atrium now reads `$CODEX_HOME/<name>.config.toml` for the active Codex profile and reports it as the profile's source. All five points of the brief are done. The four findings of review round 1 are fixed (see "Round 2"). The writer ran no test; the orchestrator verified round 1, and **round 2 isn't verified yet**.
 
 ## What changed
-Only `crates/atrium-agents/src/codex/settings.rs`.
+`crates/atrium-agents/src/codex/settings.rs`, and one `rustix` line each in `crates/atrium-agents/Cargo.toml` and `Cargo.lock` (no new package).
 
 1. **The file is a layer.** `read_profile_file` records it as an `ExplicitSettings` source (path, SHA-256, `inspected: true`). Its hooks, plugins and `model_reasoning_summary` count as the base config's do.
 2. **Plain names only.** The check from `profile_sets_summary` moved into `read_profile_file`, which is now the only reader of that file. A name that fails it reads nothing.
@@ -49,10 +49,8 @@ The findings of `docs/agents/reviews/issue53-codex-profiles-round1.md`:
 
 1. **Pairs: fixed.** One reader, `read_pair`, serves hooks, plugins, `profile` and `model_reasoning_summary`, as the table above shows. A plugin that a pair names is now a source too (`command line#plugins.<name>`), as it is in a file. The pair itself is never shown, since it may hold a secret.
 2. **Two profiles: fixed.** Both are reported. `active_profile` keeps #40's rule. The end of `config_pairs_come_before_the_profile_file`, which asserted the opposite, is replaced by a test of its own.
-3. **`read_config`: fixed in part.** The check is now also on the opened file, so a path that changes to `/dev/null` after the first check is refused. **Not fixed:** a path that changes to a named pipe between the check and the open still blocks.
+3. **`read_config`: fixed**, after the brief was widened to `Cargo.toml`. It opens once, without blocking (`O_NONBLOCK`), checks the opened file and then reads up to 4 MiB. There is no check on the path any more, so nothing can change in between. It also passes `O_NOCTTY`: a path that leads to a terminal is now opened before it is refused, and must not become the daemon's controlling terminal.
 4. **Plugins: fixed**, and the sentence above is corrected.
-
-**What finding 3 still needs.** `atrium-agents` depends on neither `rustix` nor `libc`, and this task doesn't own `Cargo.toml`. With `rustix = { version = "1", features = ["fs"] }` in `crates/atrium-agents/Cargo.toml` (and the new line in `Cargo.lock`; the workspace already builds `rustix`), `read_config` becomes one open, as `copy_index` in `crates/atrium-git/src/snapshot.rs` does it: `OpenOptions` with `.custom_flags(OFlags::NONBLOCK.bits() as i32)`, then `read_open_config`. The check on the path goes away. A test can then open a real pipe.
 
 ## Found on the way, already on `dev`
 Fixed here, because they made the report claim less than Codex has:
@@ -86,7 +84,8 @@ Round 2, against round 1's code. This column is what I expect from reading the c
 | `hooks_in_a_config_pair_are_found_in_every_spelling` | Fails |
 | `quoted_profile_and_summary_keys_are_read` | Fails |
 | `a_profile_flag_and_a_different_profile_pair_are_both_reported` | Fails |
-| `an_opened_device_is_not_an_empty_config` | Doesn't compile (`read_open_config` is new); with the check in that function removed, it fails |
+| `an_opened_device_is_not_an_empty_config` | Passes: round 1 checked the path. Fails without the `is_file` check |
+| `a_named_pipe_without_a_writer_never_blocks` | Passes, for the same reason. Fails after 20 s without `OFlags::NONBLOCK` |
 | `a_disabled_plugins_hooks_count_when_another_layer_names_it` | Fails |
 
 ## Verified, round 1 only (macOS, commit `515d183e`, a build folder used by one worktree at a time)
@@ -104,7 +103,7 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-53 cargo clippy --locked -p atrium-agents -
 env CARGO_TARGET_DIR=/Users/pedro/.t-53 cargo test --locked -p atrium-agents
 ```
 
-364 tests are expected (359 and five new ones). In both rounds I ran only `cargo fmt --all` and `cargo check -p atrium-agents --tests` (clean).
+365 tests are expected (359 and six new ones). In both rounds I ran only `cargo fmt --all` and `cargo check -p atrium-agents --tests` (clean).
 
 ## Not covered
 Assumptions about Codex that I couldn't check, since a worker never runs it:
@@ -114,4 +113,9 @@ Assumptions about Codex that I couldn't check, since a worker never runs it:
 - **`-p a -c profile=b`:** which one an older Codex loads. The report covers both, but `active_profile` may name the one it doesn't load. Codex 0.177 refuses the pair.
 - **How Codex reads a pair's key:** as TOML, or split at every dot with the quotes kept. Atrium reads quoted keys as TOML; if Codex doesn't, the report may name hooks that Codex won't run, not the other way round, as far as I can see.
 - **How Codex merges a plugin's settings across layers.** The report assumes it merges them key by key, which is the cautious reading.
-- Reading a named pipe isn't tested; the `/dev/null` cases cover the same checks.
+
+Not tested:
+- A path that changes while it is being read (finding 3's race). With one open there is no gap left to test; the pipe and device tests cover the two halves.
+- `O_NOCTTY`.
+
+The pipe test runs the `mkfifo` program directly, without a shell: `rustix` has no `mkfifo` on macOS.
