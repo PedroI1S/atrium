@@ -348,6 +348,46 @@ async fn s16_linux_requires_a_pid_even_when_the_checker_returns_ok() {
     );
 }
 
+/// A daemon that is exiting can still accept, and close before the client has
+/// asked who is there (#76). That is nobody listening, not a refusal.
+#[tokio::test]
+async fn a_daemon_that_closes_before_it_is_named_is_tried_again() {
+    for role in [ClientRole::App, ClientRole::Dev] {
+        let d = Daemon::new();
+        let c = Client::start_checked(
+            d.options(role.clone()),
+            Arc::new(|_| {
+                Ok(CheckedPeer {
+                    pid: Some(42),
+                    executable: "/safe/atriumd".into(),
+                })
+            }),
+        );
+        let mut connection = c.connection();
+        for _ in 0..4 {
+            tokio::select! {
+                peer = d.accept() => drop(peer),
+                state = connection.wait_for(|s| matches!(s, ConnectionState::Failed { .. })) => {
+                    panic!("{role:?}: {:?}", *state.unwrap());
+                }
+            }
+        }
+        let mut p = d.accept().await;
+        assert!(matches!(p.read().await, ClientMessage::Hello { .. }));
+        p.send(ServerMessage::Welcome {
+            daemon_pid: 42,
+            daemon_version: "current".into(),
+            protocol_version: PROTOCOL_VERSION,
+            role,
+        })
+        .await;
+        assert!(matches!(
+            settled(&c).await,
+            ConnectionState::Connected { .. }
+        ));
+    }
+}
+
 /// Replacing an older daemon asks to connect again because of a refusal it
 /// saw earlier. If the connection has moved on by then, the request neither
 /// cuts the newer attempt short nor retries the newer refusal, even one that
