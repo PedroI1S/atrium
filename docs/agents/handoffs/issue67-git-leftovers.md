@@ -1,6 +1,6 @@
 # issue67-git-leftovers handoff
 
-The three points of the brief are done, and so are the findings of review round 1 (see "Round 2"). No contract and no existing public signature changed; `atrium_host::inherit::inherit` is new. The writer ran no test; "Verified" below is the orchestrator's, for round 1 only.
+The three points of the brief are done, and so are the findings of review round 1 (see "Round 2"). No contract and no existing public signature changed; `atrium_host::inherit::inherit` is new. The writer ran no test; "Verified" below is the orchestrator's, for both rounds.
 
 ## What changed
 
@@ -78,6 +78,10 @@ The three name tests use names of exactly the cap and one byte more, of one-byte
 - `cargo test -p atrium-git`: every test passes, but not in one run. While other builds ran (load average above 20), `s14_file_diff_cut_by_serialized_size` and `req3_full_context_is_capped` ran past their own deadline (`Timeout`). Alone they passed 3 times out of 3, and the whole file `m2s1_git` (40 tests) also 3 out of 3. The file and the code of that deadline are the same as on `dev`.
 - With `dev`'s `src/`: all five tests of `tests/issue67.rs` fail. With `drop(clearing)`: the two new tests in `runner.rs` fail.
 - Linux: only in CI.
+
+**Round 2, commit `76c2116a`:**
+- Format and clippy are clean. `atrium-git` and `atrium-host`: every test passes, but not in one run. `req3_full_context_is_capped` and `a_unit_paths_command_that_outlasts_the_timeout_is_killed` failed while other builds ran (#94), and both files passed 3 times out of 3 alone.
+- Each of the four new tests fails with the small edit named below for it.
 
 ## For the verification task
 
