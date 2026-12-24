@@ -56,7 +56,7 @@ All use a throwaway `CODEX_HOME` and system folder.
 | `a_base_config_that_is_too_large_downgrades` | Fails |
 | `config_pairs_come_before_the_profile_file` | Fails |
 
-The right column is what I expect from reading the code, not a result. To prove it, keep the tests and `MAX_CONFIG_BYTES` (two tests use it) and restore the rest of the old code.
+The right column was written from reading the code, and the verification below confirmed it. To see it again, keep the tests and `MAX_CONFIG_BYTES` (two tests use it) and restore the rest of the old code.
 
 ## Verified (macOS, commit `515d183e`, a build folder used by one worktree at a time)
 - `cargo fmt --all --check` and `cargo clippy -p atrium-agents --all-targets -- -D warnings`: clean.
