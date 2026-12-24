@@ -1,6 +1,6 @@
 # issue67-git-leftovers handoff
 
-The three points of the brief are done. No public signature and no contract changed. **No test has been run**: only `cargo fmt --all` and `cargo check -p atrium-git --tests`, both clean.
+The three points of the brief are done. No public signature and no contract changed. The writer ran no test; the verification below was run afterwards by the orchestrator.
 
 ## What changed
 
@@ -45,6 +45,12 @@ The two outputs are optional fields of an answer that is useful without them, so
 | `a_fingerprint_removes_its_folder` (after a cancel and after a success) | fails only on the folder's name; the removal worked before |
 
 The three name tests use names of exactly the cap and one byte more, of one-byte and of three-byte characters.
+
+## Verified (macOS, commit `d73770fd`)
+- `cargo fmt --all --check` and `cargo clippy -p atrium-git --all-targets -- -D warnings`: clean.
+- `cargo test -p atrium-git`: every test passes, but not in one run. While other builds ran (load average above 20), `s14_file_diff_cut_by_serialized_size` and `req3_full_context_is_capped` ran past their own deadline (`Timeout`). Alone they passed 3 times out of 3, and the whole file `m2s1_git` (40 tests) also 3 out of 3. The file and the code of that deadline are the same as on `dev`.
+- With `dev`'s `src/`: all five tests of `tests/issue67.rs` fail. With `drop(clearing)`: the two new tests in `runner.rs` fail.
+- Linux: only in CI.
 
 ## For the verification task
 
