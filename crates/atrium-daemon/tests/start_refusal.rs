@@ -319,6 +319,63 @@ async fn held_instance_lock_connects_once_socket_appears() {
     drop(lock);
 }
 
+/// What an ending daemon leaves for a moment: its lock is held and its socket
+/// file is there, but nobody listens. The real `atriumd` started then ends
+/// because of the lock, and the client starts one again soon after.
+#[tokio::test]
+async fn a_daemon_that_met_an_ending_one_is_soon_started_again() {
+    let home = temp_home("atrium-ending-");
+    let paths = paths_for(home.path());
+    secure_dir(&paths.runtime_dir).expect("runtime dir");
+    secure_dir(&paths.logs_dir).expect("logs dir");
+    let lock = InstanceLock::acquire(&paths).expect("hold instance lock");
+    drop(UnixListener::bind(&paths.socket).expect("bind the old socket"));
+
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let inner = start_hook_for(home.path(), &paths);
+    let first = std::sync::Once::new();
+    // Only the first call starts a real daemon: the lock is still held then,
+    // so none is left running.
+    let hook: StartDaemon = Arc::new(move || {
+        let mut answer = Ok(());
+        first.call_once(|| answer = inner());
+        let _ = started.send(());
+        answer
+    });
+    let client = Client::start(ClientOptions {
+        socket: paths.socket.clone(),
+        name: "ending-test".into(),
+        role: ClientRole::Dev,
+        start_daemon: Some(hook),
+    });
+
+    timeout(Duration::from_secs(5), starts.recv())
+        .await
+        .expect("the hook runs")
+        .expect("hook alive");
+    let log = paths.logs_dir.join("atriumd.log");
+    timeout(Duration::from_secs(10), async {
+        while !std::fs::read_to_string(&log).is_ok_and(|log| log.contains("already running")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new daemon ends because of the lock");
+    drop(lock);
+    timeout(Duration::from_secs(5), starts.recv())
+        .await
+        .expect("the hook runs again soon")
+        .expect("hook alive");
+    assert!(
+        !matches!(
+            *client.connection().borrow(),
+            ConnectionState::Failed { .. }
+        ),
+        "the client keeps trying"
+    );
+    client.shutdown();
+}
+
 #[tokio::test]
 async fn default_paths_0755_logs_dir_refuses_open_private_log_and_falls_back_to_stderr_pipe() {
     if std::env::var_os("ATRIUM_N9_SUBPROCESS").as_deref()

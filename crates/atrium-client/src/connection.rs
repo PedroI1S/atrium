@@ -10,7 +10,8 @@
 //!   (connections that keep dropping before [`SETTLED`] are spaced like
 //!   failed attempts, so a daemon that welcomes and closes isn't hammered);
 //! - nothing is listening, or it closed before the handshake was over: call
-//!   the start hook, keep trying with backoff;
+//!   the start hook (again after a while, see [`starts`]), keep trying with
+//!   backoff;
 //! - the daemon answered `Incompatible`, the socket isn't safe, or the
 //!   daemon broke the protocol: stop, and wait for [`crate::Client::reconnect`].
 //!   None of these starts a daemon.
@@ -71,6 +72,22 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// The start hook runs on the first failed attempt and every this many
 /// after it.
 const START_EVERY: u32 = 20;
+
+/// The failed attempts in between on which it runs too: about 0.75 s, 2.5 s
+/// and 6.5 s after the first.
+const START_SOONER: [u32; 3] = [5, 7, 11];
+
+/// Whether the start hook runs after this failed attempt.
+///
+/// Once isn't enough. A daemon that is ending stops listening first and gives
+/// up its lock last, and a daemon started in between ends because of that
+/// lock. The hook's answer doesn't tell: the old daemon's socket file is still
+/// there, which looks like the new one being ready. So it runs again whatever
+/// it answered, and ever later: a daemon that holds the lock and never listens
+/// isn't met with one start after another.
+fn starts(attempt: u32) -> bool {
+    attempt % START_EVERY == 1 || START_SOONER.contains(&attempt)
+}
 
 /// A connection that lasted this long was a working one. One that dropped
 /// sooner is an early drop; the second in a row and those after it are
@@ -217,7 +234,7 @@ pub(crate) async fn run(
                 }
             }
             Ended::Unreachable => {
-                if attempt % START_EVERY == 1
+                if starts(attempt)
                     && let Some(start) = options.start_daemon.clone()
                 {
                     let failure = match tokio::task::spawn_blocking(move || start()).await {
@@ -756,6 +773,32 @@ mod tests {
         assert!(matches!(answer, Err(Ended::Unreachable)));
         #[cfg(target_os = "linux")]
         assert!(answer.is_ok());
+    }
+
+    /// The first start may meet the lock of a daemon that is ending. The next
+    /// ones come soon, and never one right after another.
+    #[test]
+    fn the_start_hook_runs_again_soon_and_ever_later() {
+        let mut waited = Duration::ZERO;
+        let mut starting = Vec::new();
+        for attempt in 1..=61 {
+            if starts(attempt) {
+                starting.push((attempt, waited.as_millis()));
+            }
+            waited += backoff(attempt);
+        }
+        assert_eq!(
+            starting,
+            [
+                (1, 0),
+                (5, 750),
+                (7, 2_550),
+                (11, 6_550),
+                (21, 16_550),
+                (41, 36_550),
+                (61, 56_550),
+            ]
+        );
     }
 
     #[test]

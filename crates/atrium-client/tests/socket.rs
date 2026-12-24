@@ -523,6 +523,46 @@ async fn nothing_listening_calls_the_start_hook_once_and_connects_when_it_can() 
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// A daemon that is ending has closed its listener, but still has its lock
+/// and its socket file. The daemon started meanwhile ends because of the
+/// lock, whether the hook saw that or took the socket file for its own.
+#[tokio::test]
+async fn a_start_that_met_an_ending_daemon_is_soon_repeated() {
+    for seen in [false, true] {
+        let folder = folder();
+        let socket = folder.path().join("atriumd.sock");
+        drop(UnixListener::bind(&socket).expect("binds"));
+        let calls = Arc::new(AtomicU32::new(0));
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let start: StartDaemon = Arc::new({
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _ = started.send(());
+                if seen {
+                    return Err(std::io::Error::other(
+                        "atriumd: another daemon is already running (pid 42), expected only one instance",
+                    ));
+                }
+                Ok(())
+            }
+        });
+        let client = Client::start(ClientOptions {
+            start_daemon: Some(start),
+            ..options(socket.clone())
+        });
+        soon(starts.recv()).await.expect("the hook ran");
+        // By now the old daemon has gone, and the second start works.
+        soon(starts.recv()).await.expect("the hook ran again");
+        std::fs::remove_file(&socket).expect("removes the old socket");
+        let listener = UnixListener::bind(&socket).expect("binds");
+        let (stream, _) = soon(listener.accept()).await.expect("accepts");
+        Peer { stream }.welcome().await;
+        connected(&client).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
 /// The app's hook refuses an `ATRIUM_DAEMON` that S16 would refuse later. A
 /// dead daemon's socket file must not make that look like a daemon starting.
 #[tokio::test]
