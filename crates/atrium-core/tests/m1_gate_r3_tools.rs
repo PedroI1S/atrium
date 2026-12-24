@@ -170,9 +170,6 @@ const LEAST_STEP: usize = 32 * 1024;
 /// on these lines) doesn't fit the last.
 const MARGINS: [usize; 2] = [64 * 1024, 256 * 1024];
 
-/// `limits::COMPUTE_BUDGET_ALLOC_BYTES`: a real call's memory budget.
-const CALL_ALLOC: usize = 64 * 128 * 1024;
-
 /// The temp world: a fake home with credentials, Atrium's data inside home
 /// and a second data folder outside it (`ROOT/var/atrium-parent/atrium`),
 /// Atrium's systemd unit and its drop-in folder protected (`atrium-self`),
@@ -1749,11 +1746,23 @@ fn word_check_keeps_its_hits_and_its_share(mut w: World) {
     w.dir("big");
     w.link(w.home().join(".ssh/id_rsa"), "big/a_klink");
     let blocked = [home(), home_prefix(&["rg"]), home_any()];
-    let stair = format!("rg {}sub/klink", search_word_stair(150));
+    let words = search_word_stair(150);
+    let stair = format!("rg {words}sub/klink");
     let settings = [home(), home_any(), full_access()];
     w.cmd(&settings, &stair, Want::Hard("credential-read"));
-    // The reserve finds that path too (M1-67): also without it (issue 55).
-    w.hard_on(&settings, "stair", &stair, CALL_ALLOC);
+    // This guards the one budget for all search words of a call. The line
+    // above passes without it too: `sub/klink` costs little, and the reserve
+    // finds it (M1-67). With an eighth of what is left for each word instead,
+    // the words leave too little for two long paths and the link. So the
+    // same words are read in both orders, without the reserve: the least
+    // budget that finds the link before the search words, and the eighth
+    // they may take, must find it after them (issue 55).
+    let paths = format!("{} ", "/a".repeat(2000)).repeat(2) + "sub/klink";
+    let before = format!("rg {paths} {words}");
+    let after = format!("rg {words}{paths}");
+    let least = w.least_alloc(&full_access(), &before, Want::Hard("credential-read"), 0);
+    let stair_on = (least + MARGINS[0]) * 8 / 7;
+    w.hard_on(&settings, "stair", &after, stair_on);
     let line = "rg -g big/* '^' empty";
     // Each match costs its whole path, so how many the check can record
     // depends on the root. `big` gets the first number of files on which it
@@ -1807,7 +1816,10 @@ fn word_check_keeps_its_hits_and_its_share(mut w: World) {
         }
     }
     // (shown with `--nocapture`, or when the test fails)
-    println!("root of {root}: {files} files in `big`, hit from {hit} bytes, edges {edges:?}");
+    println!(
+        "root of {root}: stair on {stair_on} bytes, {files} files in `big`, \
+         hit from {hit} bytes, edges {edges:?}"
+    );
     w.finish();
 }
 
