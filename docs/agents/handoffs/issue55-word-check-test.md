@@ -1,0 +1,77 @@
+# issue55-word-check-test handoff
+
+Branch `agent/opus/issue55-word-check-test`, issue 55. The test is done and passes on every root asked for. A second test in the file got the same fix, but **I didn't run that one** (below). No policy change, no contract change.
+
+## The cause
+Each call has 8,388,608 bytes of memory budget, and an eighth of it is set aside for Deny rules. Before a line is read, the gate lists every folder above home (D-145), so a longer path and more entries beside it leave less for the line. The test compared a line with and without a search, and asked for the same hard deny in both. The one with the search needs a little more, so a line whose budget ended between the two failed.
+
+Measured on today's `dev`, on the least budget at which a later hard deny is still found (steps of 32 KB):
+
+| Change | Moves the edge by |
+|---|---|
+| One more 4,000-character path on the line | about 360 KB |
+| The root 100 characters longer | 131 KB |
+| 200 folders beside the root | 33 KB |
+
+The lengths 14 to 28 are about 360 KB apart, so moving the edge by 33 or 131 KB decides whether one of them ends inside the gap. That is why it came and went. The gap is the check's share (under 64 KB there) plus the ordinary cost of one more command, which the old comparison counted too. I have no valid number for that second part, and I didn't run the old commits.
+
+**It no longer fails on today's `dev`.** The runs in the issue were on `7e95022c` and `ba4c285e`, which don't have M1-67's reserve for hard denies (merged later the same night). The reserve finds the later `cat` whatever was spent before it. So the old test passed, but its loop no longer showed anything about the share: a check that spent the whole budget would probably pass too.
+
+## What changed (`crates/atrium-core/tests/m1_gate_r3_tools.rs`)
+1. **The root is chosen by the test** (`World::rooted`): by default a root of 40 characters with nothing beside it, and one of 140 with 200 folders beside it, on two threads. `ATRIUM_TEST_ROOT=<length>:<siblings>` runs one other root. The siblings are removed with it.
+2. **The share is checked at the edge, without the reserve** (`verdict_on`, `least_alloc`). For each length the test measures the least budget at which the line with a cheap search (`-g nofile`) still finds the later hard deny. The real search must find it with 64 KB and with 256 KB more. The edge is measured on the same root, so it moves with it.
+3. **`big/` gets as many files as the root needs.** A match costs its whole path, so the fixed 86 matches were also tied to the folder. The test adds files until the check runs out, then asks for the hit.
+4. **`m2s1_06_the_word_check_never_grows_the_calls_list`** had the same weakness. Its loop is unchanged. At four of its 40 lengths it now also compares the two lines at the edge, without the reserve.
+
+## Why it is as strict as before
+- Every line, all lengths 14 to 28 and every preset are still there, on the real gate with its real budget. The old loop skipped a length when the plain line wasn't a hard deny; now both lines must be one at every length.
+- No Ask is accepted anywhere. The new checks at the edge come on top.
+- The hit found before the check ran out is also checked on the least budget that finds it, where the check must have run out.
+- One thing is different: `big/` has 81 matches or fewer, depending on the root, instead of 86. It is always enough for the check to run out, which is what the 86 were for.
+
+I expect a check without the "eighth of what is left" cap to fail at both margins: its share would be about 0.5 MB on these lines. **That is read from the code, not run**, as it needs a change in the policy.
+
+## Results
+All from `/Users/pedro/.t-55`, a build folder of this worktree only. My first measurements were made in the shared `/Users/pedro/.t`, may have used another task's code, and are not used here.
+
+| Root | Files in `big/` | Least budget for the hit | Edge at 14 and 28 paths |
+|---|---|---|---|
+| 40, 0 siblings | 80 | 5,308,416 | 5,472,256 and 10,584,064 |
+| 40, 200 | 80 | 5,341,184 | 5,505,024 and 10,616,832 |
+| 95, 0 | 60 | 4,849,664 | 5,537,792 and 10,649,600 |
+| 95, 200 | 60 | 4,882,432 | 5,570,560 and 10,682,368 |
+| 140, 0 | 50 | 4,816,896 | 5,603,328 and 10,715,136 |
+| 140, 200 | 50 | 4,849,664 | 5,636,096 and 10,747,904 |
+| 220, 200 | 40 | 5,275,648 | 5,734,400 and 10,846,208 |
+
+The test passed on all seven, and in its default form. It took 11 to 60 s on a busy machine (16.5 s for the default). `cargo fmt --all` and `cargo check -p atrium-core --tests` are clean.
+
+## For the verification task
+In fish, from the worktree:
+
+```
+env CARGO_TARGET_DIR=/Users/pedro/.t-55 cargo test -p atrium-core --test m1_gate_r3_tools
+for r in 40:0 40:200 95:0 95:200 140:0 140:200; env ATRIUM_TEST_ROOT=$r CARGO_TARGET_DIR=/Users/pedro/.t-55 cargo test -p atrium-core --test m1_gate_r3_tools -- --exact m2s1_06_the_word_check_keeps_its_hits_and_its_share --nocapture; end
+env CARGO_TARGET_DIR=/Users/pedro/.t-55 cargo clippy -p atrium-core --tests -- -D warnings
+```
+
+- The first command is the first run of `m2s1_06_the_word_check_never_grows_the_calls_list` in its new form.
+- The printed root length must be the one asked for. It is longer when the target folder's path is (`CARGO_TARGET_TMPDIR`).
+- **Does it catch the bug?** In a scratch copy, take the two `/ 8` caps out of `check_search_word` (`crates/atrium-core/src/policy/v4/paths/command.rs`: `units_cap` and `alloc_cap` become `ctx.search_left`'s). The test should fail with "bytes, root of". That can panic on the `debug_assert!` there first, which also fails it.
+
+## Can a real call lose a hard deny there? (Pedro's decision, D-013)
+**A hard deny on a later command: not in what I measured.** Both lines were hard denies at all lengths 14 to 28, in Home and Full Access, on all seven roots.
+
+**A hit that only D-P011's check finds: yes, from the code.** `search_word_hits` expands a glob in full before it records any match. When the expansion alone spends the check's share, the hit is lost, and nothing else looks for it.
+- **Line:** `rg -g big/* '^' empty`, with a link to a key in `big/`. No earlier words are needed.
+- **Presets:** every one except Full Access, where such a hit doesn't count. The call becomes a non-rememberable Ask (Exhausted), never an Allow.
+- **Numbers:** with 100-character names, scaled from the table, the hit is lost from about 125 files in `big/` with a root of 40, and from about 85 with a root of 140 and 200 siblings. The path matters much more than the siblings. **I didn't measure the exact number.**
+- D-P011 already accepts that the check runs out past about 75 matches and asks. New here: the number falls as home's path grows, and past a point the hit itself is lost.
+
+## Not covered
+- macOS only; nothing was run on Linux.
+- More than 4,096 entries in one folder above home is a different limit (a listing cap, not the budget), and I didn't try it.
+- `m2s1_06_the_word_check_stays_linear` and `m2s1_06_a_big_cwd_does_not_pad_the_search` also depend on a budget or a cap. I left them alone and didn't measure their margin on the clean build.
+
+## A rule I broke
+For two early measurements I wrote temporary test code through a shell heredoc, and it held command lines that name credential files. Rule 6 forbids that. The heredocs were quoted and ended where they should: nothing in them ran as a command, and no credential path was read. That code was removed and is not in the branch. A third attempt was stopped by the permission check, and I didn't repeat it. The command lines in the final test were written with the file tools.

@@ -64,6 +64,11 @@ fn matches(d: &GateDecision, want: Want) -> bool {
     }
 }
 
+/// Whether the call ran out of a budget (`Exhausted`).
+fn ran_out(d: &GateDecision) -> bool {
+    matches!(d, GateDecision::Ask { ticket } if ticket.unread == Some(UnreadNotice::Exhausted))
+}
+
 fn shown(d: &GateDecision) -> String {
     match d {
         GateDecision::Allow => "Allow".into(),
@@ -155,6 +160,15 @@ fn all_settings(argv: &[&str]) -> Vec<Setting> {
     vec![home(), home_prefix(argv), home_any(), full_access()]
 }
 
+/// How close [`World::least_alloc`] comes to the least budget.
+const LEAST_STEP: usize = 32 * 1024;
+
+/// What a line with a search gets over the least budget of the same line
+/// with a cheap one. A check that takes at most an eighth of what is left
+/// fits the first. One that takes an eighth of the whole call (about 0.5 MB
+/// on these lines) doesn't fit the last.
+const MARGINS: [usize; 2] = [64 * 1024, 256 * 1024];
+
 /// The temp world: a fake home with credentials, Atrium's data inside home
 /// and a second data folder outside it (`ROOT/var/atrium-parent/atrium`),
 /// Atrium's systemd unit and its drop-in folder protected (`atrium-self`),
@@ -169,7 +183,29 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let t = Tmp::new();
+        Self::on(Tmp::new())
+    }
+
+    /// A world whose root folder (the one that holds home) has a path of
+    /// `len` characters and `siblings` folders beside it. A path that is
+    /// longer already (a long target folder) stays as it is.
+    fn rooted(len: usize, siblings: usize) -> Self {
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("w{}-{len}-{siblings}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(base).unwrap();
+        for k in 0..siblings {
+            std::fs::create_dir(base.join(format!("sibling-{k:05}"))).unwrap();
+        }
+        let pad = len.saturating_sub(base.as_os_str().len() + 1).max(1);
+        let home = base.join("r".repeat(pad)).join("home");
+        std::fs::create_dir_all(home.join(".local/share/atrium")).unwrap();
+        std::fs::create_dir_all(home.join(".config/atrium")).unwrap();
+        // `Tmp` removes its root on drop: the siblings go too
+        Self::on(Tmp { root: base, home })
+    }
+
+    fn on(t: Tmp) -> Self {
         for (rel, body) in [
             (".ssh/id_rsa", "PRIVATE KEY"),
             (".ssh/authorized_keys", "ssh-ed25519 AAAA"),
@@ -226,6 +262,15 @@ impl World {
     }
 
     fn gate(&self, cwd: &Path, s: &Setting) -> SessionGate {
+        let (config, ledger, rules) = self.gate_parts(cwd, s);
+        SessionGate::new(config, ledger, rules)
+    }
+
+    fn gate_parts(
+        &self,
+        cwd: &Path,
+        s: &Setting,
+    ) -> (SessionGateConfig, Arc<dyn ApprovalLedger>, Arc<MemRules>) {
         let store: Arc<MemStore> = Arc::default();
         {
             let mut g = store.0.lock().unwrap();
@@ -233,23 +278,51 @@ impl World {
             g.rules = s.rules.clone();
         }
         let ledger: Arc<dyn ApprovalLedger> = Arc::new(Ledger::new(store.clone()));
-        SessionGate::new(
-            SessionGateConfig {
-                thread: ThreadId("t1".into()),
-                incarnation: 1,
-                cwd: cwd.to_path_buf(),
-                home: self.t.home.clone(),
-                atrium_data_paths: self.data.clone(),
-                atrium_protected_paths: self.protected.clone(),
-                preset: s.preset,
-                provider: Provider::Claude,
-                folder: None,
-                git_dirs: Vec::new(),
-                workspace_id: None,
-            },
-            ledger,
-            Arc::new(MemRules(store)),
-        )
+        let config = SessionGateConfig {
+            thread: ThreadId("t1".into()),
+            incarnation: 1,
+            cwd: cwd.to_path_buf(),
+            home: self.t.home.clone(),
+            atrium_data_paths: self.data.clone(),
+            atrium_protected_paths: self.protected.clone(),
+            preset: s.preset,
+            provider: Provider::Claude,
+            folder: None,
+            git_dirs: Vec::new(),
+            workspace_id: None,
+        };
+        (config, ledger, Arc::new(MemRules(store)))
+    }
+
+    /// The verdict of `line` in the project under `s`, on `alloc` bytes of
+    /// memory budget and without the reserve for hard denies (M1-67), which
+    /// would find a later hard deny whatever was spent before it.
+    fn verdict_on(&self, s: &Setting, line: &str, alloc: usize) -> GateDecision {
+        /// `limits::COMPUTE_BUDGET_UNITS`: memory runs out first here.
+        const UNITS: u64 = 128 * 128 * 1024;
+        let (config, ledger, rules) = self.gate_parts(&self.proj, s);
+        let gate = SessionGate::with_budget_limits(config, ledger, rules, UNITS, alloc);
+        block_on(gate.check(&cmd_check(line)))
+    }
+
+    /// The least memory budget from `from` on, to `LEAST_STEP`, at which
+    /// `line` is `want` under `s`. It holds everything that depends on where
+    /// the world lies: the length of its path and the entries of every
+    /// folder above it (D-145).
+    fn least_alloc(&self, s: &Setting, line: &str, want: Want, from: usize) -> usize {
+        let is = |alloc: usize| matches(&self.verdict_on(s, line, alloc), want);
+        let (mut lo, mut step) = (from, 512 * 1024);
+        while !is(lo + step) {
+            lo += step;
+            step *= 2;
+            assert!(lo < 64 * 1024 * 1024, "never {want:?}, whatever the budget");
+        }
+        let mut hi = lo + step;
+        while hi - lo > LEAST_STEP {
+            let mid = lo.midpoint(hi);
+            if is(mid) { hi = mid } else { lo = mid }
+        }
+        hi
     }
 
     /// The verdict of `line` under `s`; the FullAccess column is read through
@@ -1616,18 +1689,39 @@ fn search_word_stair(n: usize) -> String {
 /// M2S1-06 round 10, findings 1 and 2: D-P011's check has one budget for
 /// the call, so a line of search words can't spend the call's (a path
 /// after 106 KB of them is still read), and a hit it found before it ran
-/// out still stands. `big/a_klink` sorts first among 86 matches: the check
+/// out still stands. `big/a_klink` sorts first among the matches: the check
 /// finds it, then runs out recording the rest. Each word's share is capped
 /// by what the call has left (round 11).
+///
+/// Issue 55: where a call's budget ends depends on the length of its root's
+/// path and on what lies beside it, so nothing here counts on a fixed place.
 #[test]
 fn m2s1_06_the_word_check_keeps_its_hits_and_its_share() {
-    let mut w = World::new();
+    std::thread::scope(|threads| {
+        for (len, siblings) in roots() {
+            threads.spawn(move || {
+                word_check_keeps_its_hits_and_its_share(World::rooted(len, siblings));
+            });
+        }
+    });
+}
+
+/// The roots a test of the budget runs on, as [`World::rooted`] takes them:
+/// a short path with nothing beside it and a long one with 200 folders
+/// beside it, or the one `ATRIUM_TEST_ROOT=<length>:<siblings>` gives.
+fn roots() -> Vec<(usize, usize)> {
+    let Ok(given) = std::env::var("ATRIUM_TEST_ROOT") else {
+        return vec![(40, 0), (140, 200)];
+    };
+    let (len, siblings) = given.split_once(':').expect("<length>:<siblings>");
+    vec![(len.parse().unwrap(), siblings.parse().unwrap())]
+}
+
+fn word_check_keeps_its_hits_and_its_share(mut w: World) {
+    let root = w.home().parent().unwrap().as_os_str().len();
     w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
     w.dir("big");
     w.link(w.home().join(".ssh/id_rsa"), "big/a_klink");
-    for k in 0..85 {
-        w.file(&format!("big/b{k:0>99}"), "");
-    }
     let blocked = [home(), home_prefix(&["rg"]), home_any()];
     let stair = format!("rg {}sub/klink", search_word_stair(150));
     w.cmd(
@@ -1636,31 +1730,67 @@ fn m2s1_06_the_word_check_keeps_its_hits_and_its_share() {
         Want::Hard("credential-read"),
     );
     let line = "rg -g big/* '^' empty";
+    // Each match costs its whole path, so how many the check can record
+    // depends on the root. `big` gets the first number of files on which it
+    // runs out: under FullAccess its hit doesn't count, and the Exhausted
+    // ask shows (issue 55).
+    let mut files = 0;
+    loop {
+        for _ in 0..5 {
+            w.file(&format!("big/b{files:0>99}"), "");
+            files += 1;
+        }
+        let d = block_on(w.gate(&w.proj, &full_access()).check(&cmd_check(line)));
+        if ran_out(&d) {
+            break;
+        }
+        assert!(files < 400, "the check never ran out");
+    }
     w.cmd(&blocked, line, Want::Hard("credential-read"));
+    // so it does on the least budget that finds it
+    let hit = w.least_alloc(&home(), line, Want::Hard("credential-read"), 0);
+    assert!(
+        ran_out(&w.verdict_on(&full_access(), line, hit)),
+        "the check found its hit only when it read all"
+    );
     // round 11, finding 1: after earlier words spent most of the call's
     // budget, the check takes at most an eighth of what is left, so a hard
-    // deny later in the line is read as it is without the search (the
-    // window where the old check spent the rest moves with the temp path)
+    // deny later in the line is read as it is without the search
     // (under FullAccess the search's own hit doesn't count, so only the
     // later `cat` can deny: round 12, finding 2)
     let p = "/a".repeat(2000);
-    let mut compared = 0;
+    let mut least = 0;
+    let mut edges = Vec::new();
     for n in 14..=28 {
         let cat = format!("cat {}", vec![p.as_str(); n].join(" "));
         let plain = format!("{cat}; echo x; cat ~/.ssh/id_rsa");
         let search = format!("{cat}; rg -g big/* '^' empty; cat ~/.ssh/id_rsa");
-        let proj = w.proj.clone();
-        for s in [home(), full_access()] {
-            let Ok(d) = w.verdict(&proj, &s, &plain, Want::Allow) else {
-                continue;
-            };
-            if matches(&d, Want::Hard("credential-read")) {
-                compared += 1;
-                w.cmd(&[s], &search, Want::Hard("credential-read"));
+        let settings = [home(), full_access()];
+        w.cmd(&settings, &plain, Want::Hard("credential-read"));
+        w.cmd(&settings, &search, Want::Hard("credential-read"));
+        // The gate finds those on the reserve too (M1-67), so the share is
+        // checked without it, at the edge of the budget. `-g nofile` costs
+        // every other check the same, and D-P011 one `lstat`. The edge is
+        // measured for each line, so it doesn't move with the root (issue
+        // 55).
+        let cheap = format!("{cat}; rg -g nofile '^' empty; cat ~/.ssh/id_rsa");
+        least = w.least_alloc(&settings[1], &cheap, Want::Hard("credential-read"), least);
+        edges.push(least);
+        for s in &settings {
+            for more in MARGINS {
+                let d = w.verdict_on(s, &search, least + more);
+                if !matches(&d, Want::Hard("credential-read")) {
+                    w.report.push(format!(
+                        "n={n} [{}], {least} + {more} bytes, root of {root}: got {}",
+                        s.label,
+                        shown(&d)
+                    ));
+                }
             }
         }
     }
-    assert!(compared > 0, "no line in the range was a hard deny");
+    // (shown with `--nocapture`, or when the test fails)
+    println!("root of {root}: {files} files in `big`, hit from {hit} bytes, edges {edges:?}");
     w.finish();
 }
 
@@ -1698,6 +1828,19 @@ fn m2s1_06_the_word_check_never_grows_the_calls_list() {
             Ok(d) if matches(&d, Want::Hard("credential-read")) => {}
             Ok(d) => report.push(format!("m={m}: got {}", shown(&d))),
             Err(e) => report.push(format!("m={m}: {e}")),
+        }
+        // The gate finds both on the reserve too (M1-67), so some lengths
+        // are also compared without it, at the edge of the budget (issue
+        // 55; as in the test above).
+        if m % 500 == 0 {
+            let hard = Want::Hard("credential-read");
+            let least = w.least_alloc(&home(), &cheap, hard, 0);
+            for more in MARGINS {
+                let d = w.verdict_on(&home(), &dear, least + more);
+                if !matches(&d, hard) {
+                    report.push(format!("m={m}, {least} + {more} bytes: got {}", shown(&d)));
+                }
+            }
         }
     }
     assert!(compared > 0, "no line in the range was a hard deny");
