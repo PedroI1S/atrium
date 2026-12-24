@@ -29,3 +29,6 @@ macOS 27: fmt and clippy (`atrium-client`, `atrium-daemon`, `atrium-app`, `--all
 ## Not covered
 - The real app window wasn't opened.
 - A stop that takes longer (sessions that end slowly) can still fall between two starts. The wait after the lock is free is at most the gap to the next start: 4 s in the first 6.5 s, 10 s up to attempt 21, about 20 s after that.
+
+## Found on the way, already on `dev`
+The review (`docs/agents/reviews/issue78-start-again-round1.md`) approved the change with no findings. An older bug is an issue now (D-P012): #82, the hook's early `Ok` and the start error that nobody sees while an old socket file is there.
