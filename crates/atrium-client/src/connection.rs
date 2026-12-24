@@ -9,7 +9,8 @@
 //! - the socket closed or stalled: reconnect at once, then with backoff
 //!   (connections that keep dropping before [`SETTLED`] are spaced like
 //!   failed attempts, so a daemon that welcomes and closes isn't hammered);
-//! - nothing is listening: call the start hook, keep trying with backoff;
+//! - nothing is listening, or it closed before the handshake was over: call
+//!   the start hook, keep trying with backoff;
 //! - the daemon answered `Incompatible`, the socket isn't safe, or the
 //!   daemon broke the protocol: stop, and wait for [`crate::Client::reconnect`].
 //!   None of these starts a daemon.
@@ -293,24 +294,7 @@ async fn connect(
         .map_err(|_| Ended::Unreachable)?;
     // The checks above were on the path; this one is on the connection
     // itself, whatever the path named by the time it was made.
-    match stream.peer_cred() {
-        Ok(peer) if peer.uid() == rustix::process::geteuid().as_raw() => {}
-        _ if options.role == ClientRole::App => {
-            return Err(refused("it isn't a process of this user", &options.socket));
-        }
-        Ok(_) => {
-            return Err(failed(format!(
-                "the process answering on {} belongs to another user",
-                options.socket.display()
-            )));
-        }
-        Err(e) => {
-            return Err(failed(format!(
-                "the process answering on {} can't be identified: {e}",
-                options.socket.display()
-            )));
-        }
-    }
+    same_user(stream.peer_cred().map(|peer| peer.uid()), options)?;
     let checked = if options.role == ClientRole::App {
         let peer = check(&stream).map_err(|path| failed(unverified(&path)))?;
         // Only macOS's interim rule connects without a verified pid (S16).
@@ -409,6 +393,30 @@ async fn connect(
         })),
         Ok(_) => Err(failed("the daemon answered `Hello` with something else")),
         Err(e) => Err(failed(format!("the daemon's handshake is invalid: {e}"))),
+    }
+}
+
+/// Whether the user the system names for the other end is this one.
+///
+/// macOS names nobody once the other end has closed (`ENOTCONN`). The socket
+/// of a daemon that is exiting can still take a connection and close right
+/// after it. That daemon has gone, like one that closes before it answers
+/// `Hello`; nothing was sent to it.
+fn same_user(peer: io::Result<u32>, options: &ClientOptions) -> Result<(), Ended> {
+    match peer {
+        Ok(uid) if uid == rustix::process::geteuid().as_raw() => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Err(Ended::Unreachable),
+        _ if options.role == ClientRole::App => {
+            Err(refused("it isn't a process of this user", &options.socket))
+        }
+        Ok(_) => Err(failed(format!(
+            "the process answering on {} belongs to another user",
+            options.socket.display()
+        ))),
+        Err(e) => Err(failed(format!(
+            "the process answering on {} can't be identified: {e}",
+            options.socket.display()
+        ))),
     }
 }
 
@@ -675,6 +683,79 @@ mod tests {
             ]
             .concat()
         );
+    }
+
+    fn options(role: ClientRole) -> ClientOptions {
+        ClientOptions {
+            socket: "/run/atriumd.sock".into(),
+            name: "test".into(),
+            role,
+            start_daemon: None,
+        }
+    }
+
+    /// `None` when the peer is accepted or gone; the message when refused.
+    fn refusal(answer: Result<(), Ended>) -> Option<String> {
+        match answer {
+            Err(Ended::Refused(ConnectionState::Failed { message })) => Some(message),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn only_a_peer_that_closed_is_tried_again() {
+        let me = rustix::process::geteuid().as_raw();
+        let closed = || io::Error::from_raw_os_error(rustix::io::Errno::NOTCONN.raw_os_error());
+        let other = || io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error());
+        for (role, stranger, unknown) in [
+            (
+                ClientRole::App,
+                unverified(Path::new("/run/atriumd.sock")),
+                unverified(Path::new("/run/atriumd.sock")),
+            ),
+            (
+                ClientRole::Dev,
+                "the process answering on /run/atriumd.sock belongs to another user".into(),
+                format!(
+                    "the process answering on /run/atriumd.sock can't be identified: {}",
+                    other()
+                ),
+            ),
+        ] {
+            let options = options(role);
+            assert!(same_user(Ok(me), &options).is_ok());
+            assert_eq!(
+                refusal(same_user(Ok(me.wrapping_add(1)), &options)),
+                Some(stranger)
+            );
+            assert_eq!(refusal(same_user(Err(other()), &options)), Some(unknown));
+            assert!(matches!(
+                same_user(Err(closed()), &options),
+                Err(Ended::Unreachable)
+            ));
+        }
+    }
+
+    /// Linux still names a peer that closed; the handshake then finds that it
+    /// is gone. macOS names nobody.
+    #[tokio::test]
+    async fn a_closed_connection_is_never_refused() {
+        let folder = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = folder.path().join("sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let stream = UnixStream::connect(&socket).await.unwrap();
+        drop(listener.accept().await.unwrap());
+        let peer = stream.peer_cred().map(|peer| peer.uid());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            peer.as_ref().unwrap_err().raw_os_error(),
+            Some(rustix::io::Errno::NOTCONN.raw_os_error())
+        );
+        let answer = same_user(peer, &options(ClientRole::App));
+        #[cfg(target_os = "macos")]
+        assert!(matches!(answer, Err(Ended::Unreachable)));
+        #[cfg(target_os = "linux")]
+        assert!(answer.is_ok());
     }
 
     #[test]
