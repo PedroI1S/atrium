@@ -1,6 +1,6 @@
 # Issue #63 · Three small gaps in identifying a child on Linux
 
-Changed: `crates/atrium-host/src/supervise.rs` with its unit tests, and `crates/atrium-host/tests/supervise.rs`. Written on a Mac: **no test was run**, and nothing was built for Linux. What was checked is at the end.
+Changed: `crates/atrium-host/src/supervise.rs` with its unit tests, and `crates/atrium-host/tests/supervise.rs`. Written on a Mac, where the writer ran no test. The verification below was run afterwards by the orchestrator, on macOS; Linux is built and tested only in CI. What was checked is at the end.
 
 ## What changed
 
@@ -52,6 +52,11 @@ macOS: `resolve_spawn_executable` gives what it gave (`is_file`, this process's 
 | 3 | `a_removed_task_is_no_process_unless_another_has_its_pid` | both | fails, also if -1 is taken for "no process" without a second read |
 
 The tests on both systems call functions that `dev` doesn't have, so "fails" means with that part of the fix taken out, not on `dev` as it is.
+
+## Verified (macOS, commit `e419933e`)
+- `cargo fmt --all --check` and `cargo clippy -p atrium-host --all-targets -- -D warnings`: clean.
+- `cargo test -p atrium-host`: every test passes, but not in one run. While other builds ran (load average above 20), five `lifecycle::unit_tests` with short time limits and `unlinked_running_executable_is_rejected_by_kill_recorded_and_verify_app_peer` failed; neither those tests nor the macOS code they use changed here. On a quieter machine the unit tests passed 3 times out of 3 (53 tests) and `adversarial_supervise` 5 out of 5.
+- Each part of the fix taken out by itself, one line at a time: the test for it fails, and only that one (`-1` as bad data: its two tests). That covers the six tests listed for both systems and the guard for a thread's `exe`.
 
 ## For the verification task
 
