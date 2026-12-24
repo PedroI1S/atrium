@@ -31,7 +31,7 @@ All in `crates/atrium-checks/src/runner.rs`. The public API is the same.
 The last column was written from reading the code; the verification below confirmed that the first four fail. Two older unit tests also check the new "was a process started" answer.
 
 ## Round 2
-Fixes for `docs/agents/reviews/issue69-check-runner-round1.md`. **No test has run on this round**, only `cargo fmt` and `cargo check --tests` on macOS.
+Fixes for `docs/agents/reviews/issue69-check-runner-round1.md`. Verified below.
 
 | Finding | Fix |
 |---|---|
@@ -41,7 +41,7 @@ Fixes for `docs/agents/reviews/issue69-check-runner-round1.md`. **No test has ru
 | 4 | The request for #64 below is corrected |
 | 5 | `Temp`, a drop guard, in all unit tests of `runner.rs` that make a folder |
 
-| New test | Without the fix (from reading the code) |
+| New test | Without the fix |
 |---|---|
 | `pause_before_a_check_asks_before_its_record` (unit; the pause is still active, or already over, when `check()` begins) | `intent` is called during the pause, and `may_start` never |
 | `held_check_takes_no_record_before_start` (unit; woken while still held, then started or cancelled; its `intent` fails unless the last answer was `Start`) | The first `wake` calls `intent`, and the check ends as `Error` |
@@ -60,6 +60,10 @@ cargo test -p atrium-checks --test m2s1_checks execute_only
 - `cargo test -p atrium-checks`: 68 passed, 0 failed.
 - With `dev`'s `runner.rs`: the four new tests of `m2s1_checks` fail. The fifth is a unit test that needs the new code's test hook, so it can't run there.
 - Linux: only in CI.
+
+**Round 2, commit `2b45a455`:**
+- Format and clippy are clean. `cargo test -p atrium-checks`: 72 passed, 0 failed. `atrium-daemon` compiles.
+- With round 1's `runner.rs`, the two new tests of `m2s1_checks` fail. With the pause count read at the start of `check()`, both new unit tests fail. With a `Hold` that doesn't take the permission back, `held_check_takes_no_record_before_start` fails.
 
 ## For the verification task
 ```
