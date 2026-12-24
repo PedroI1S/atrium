@@ -33,7 +33,7 @@ struct State {
     slots: HashMap<WorkspaceId, u32>,
     paused: bool,
     /// How often the runner was paused. A `may_start` answer from before the
-    /// last pause no longer counts.
+    /// last pause no longer counts (`Permit`).
     pauses: u64,
     closed: bool,
     generation: u64,
@@ -42,6 +42,13 @@ struct State {
     held: HashSet<(CheckRunId, u32)>,
     starting: HashMap<CheckRunId, RunRequest>,
     superseded: HashMap<CheckRunId, CheckRunId>,
+}
+/// What the last `may_start` of a run allowed, kept for all its checks.
+struct Permit {
+    slot: u32,
+    /// `State::pauses` when it was asked: a pause after that takes the `Start`
+    /// back. `None` after a `Hold`.
+    pauses: Option<u64>,
 }
 // A future can be dropped while waiting on the recorder or the pipe. Keep
 // the unreaped leader pinned until the group has gone, even on that path.
@@ -389,7 +396,7 @@ impl Inner {
         slot: u32,
         generation: u64,
     ) {
-        {
+        let mut permit = {
             let mut s = self.state.lock().unwrap();
             if s.paused && !s.closed && !token.is_cancelled() {
                 s.active.remove(&req.run_id);
@@ -405,7 +412,13 @@ impl Inner {
                 self.schedule();
                 return;
             }
-        }
+            // Read before `may_start` is asked: a pause during the call is
+            // later than what it looked at.
+            Permit {
+                slot,
+                pauses: Some(s.pauses),
+            }
+        };
         let decision = if token.is_cancelled() {
             StartDecision::Start
         } else {
@@ -484,7 +497,7 @@ impl Inner {
                             return;
                         }
                         let (result, cleanup, ran) = self
-                            .check(&req, def, slot, position as u32, &shared, &token)
+                            .check(&req, def, &mut permit, position as u32, &shared, &token)
                             .await;
                         started |= ran;
                         let unverified = cleanup == Cleanup::Unverified;
@@ -586,7 +599,7 @@ impl Inner {
         &self,
         req: &RunRequest,
         def: &CheckDef,
-        slot: u32,
+        permit: &mut Permit,
         position: u32,
         shared: &Path,
         token: &CancelToken,
@@ -638,71 +651,73 @@ impl Inner {
             let owner = ProcessOwner::CheckRun {
                 run: req.run_id.clone(),
                 worktree: req.worktree_id.clone(),
-                slot,
+                slot: permit.slot,
             };
             let mut command = Some(command);
-            // The pause count that the last `Start` covers: a pause after it
-            // takes it back. `None` after a `Hold`.
-            let mut allowed = Some(self.state.lock().unwrap().pauses);
-            // Recorder callbacks yield too. Revalidate the global pause and
-            // local cancellation after intent, and serialize spawn with the
-            // state transitions that can prohibit it.
-            let (id, spawned) = 'record: loop {
-                let id = self.recorder.intent(&owner).await?;
-                let same = match &folder {
-                    Ok(folder) => folder.still_at(&req.worktree_path),
-                    Err(e) => Err(e.clone()),
+            let mut record = None;
+            // Permission, then the record, then the process. `may_start` and
+            // the recorder yield, so each round looks at the global pause and
+            // the local cancellation again, and the spawn is serialized with
+            // the state transitions that can prohibit it.
+            let spawned = loop {
+                self.wait_unpaused(token).await;
+                let (pauses, generation) = {
+                    let s = self.state.lock().unwrap();
+                    if token.is_cancelled() {
+                        break None;
+                    }
+                    if s.paused {
+                        continue;
+                    }
+                    if let Some(id) = record
+                        && permit.pauses == Some(s.pauses)
+                    {
+                        let spawned_at = tokio::time::Instant::now();
+                        let spawned = self.spawn(command.take().unwrap());
+                        break Some((id, spawned_at, spawned));
+                    }
+                    (s.pauses, s.generation)
                 };
-                if let Err(message) = same {
-                    self.recorder.clear(id).await;
-                    return Err(message);
+                if permit.pauses == Some(pauses) {
+                    let id = self.recorder.intent(&owner).await?;
+                    let same = match &folder {
+                        Ok(folder) => folder.still_at(&req.worktree_path),
+                        Err(e) => Err(e.clone()),
+                    };
+                    if let Err(message) = same {
+                        self.recorder.clear(id).await;
+                        return Err(message);
+                    }
+                    record = Some(id);
+                    continue;
                 }
-                loop {
-                    self.wait_unpaused(token).await;
-                    let (pauses, generation) = {
-                        let s = self.state.lock().unwrap();
-                        if token.is_cancelled() {
-                            break 'record (id, None);
-                        }
-                        if s.paused {
-                            continue;
-                        }
-                        if allowed == Some(s.pauses) {
-                            let spawned_at = tokio::time::Instant::now();
-                            let spawned = self.spawn(command.take().unwrap());
-                            break 'record (id, Some((spawned_at, spawned)));
-                        }
-                        (s.pauses, s.generation)
-                    };
-                    // The run waited since it was allowed to start, and what
-                    // `may_start` looks at can have changed meanwhile.
-                    let decision = tokio::select! {
-                        _ = token.cancelled() => continue,
-                        decision = self.sink.may_start(&req.run_id, &req.worktree_id, slot, &req.config.sha256) => decision,
-                    };
-                    match decision {
-                        StartDecision::Start => allowed = Some(pauses),
-                        StartDecision::Reject { message } => {
-                            self.recorder.clear(id).await;
-                            return Err(message);
-                        }
-                        // Until `wake` the run keeps its slot, but no record:
-                        // nothing of it runs. Then it starts over.
-                        StartDecision::Hold => {
-                            allowed = None;
-                            self.recorder.clear(id).await;
-                            self.wait_woken(generation, token).await;
-                            if token.is_cancelled() {
-                                return Ok((CheckStatus::Cancelled, Cleanup::Verified));
-                            }
-                            continue 'record;
-                        }
+                // There was a pause since the run was allowed to start, and
+                // what `may_start` looks at can have changed meanwhile.
+                let decision = tokio::select! {
+                    _ = token.cancelled() => continue,
+                    decision = self.sink.may_start(&req.run_id, &req.worktree_id, permit.slot, &req.config.sha256) => decision,
+                };
+                if decision != StartDecision::Start
+                    && let Some(id) = record.take()
+                {
+                    self.recorder.clear(id).await;
+                }
+                match decision {
+                    StartDecision::Start => permit.pauses = Some(pauses),
+                    StartDecision::Reject { message } => return Err(message),
+                    // Until a `Start` the run keeps its slot, but no record:
+                    // nothing of it runs.
+                    StartDecision::Hold => {
+                        permit.pauses = None;
+                        self.wait_woken(generation, token).await;
                     }
                 }
             };
             drop(folder);
-            let Some((spawned_at, spawned)) = spawned else {
-                self.recorder.clear(id).await;
+            let Some((id, spawned_at, spawned)) = spawned else {
+                if let Some(id) = record {
+                    self.recorder.clear(id).await;
+                }
                 return Ok((CheckStatus::Cancelled, Cleanup::Verified));
             };
             started = !matches!(&spawned, Err(failure) if failure.cleanup == Cleanup::Verified);
@@ -872,10 +887,17 @@ impl Inner {
 /// is another folder, and its inode number isn't given away meanwhile.
 struct Folder(fs::File);
 impl Folder {
+    /// Asks for no permission to read: like `chdir`, a check only needs to be
+    /// able to enter the folder.
     fn open(path: &Path) -> io::Result<Self> {
+        // On macOS `O_EVTONLY` isn't enough: it still needs the read bit.
+        #[cfg(target_os = "macos")]
+        const ENTER_ONLY: i32 = libc::O_SEARCH;
+        #[cfg(not(target_os = "macos"))]
+        const ENTER_ONLY: i32 = libc::O_PATH | libc::O_DIRECTORY;
         OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY)
+            .custom_flags(ENTER_ONLY)
             .open(path)
             .map(Self)
     }
@@ -1126,6 +1148,20 @@ impl Log {
 #[cfg(test)]
 mod tests {
     include!("../tests/support/limits.rs");
+    /// Removed also when the test fails.
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("atrium-{name}-{}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     #[tokio::test]
     async fn pause_and_resize_barriers_prevent_slot_reservation() {
         let inner = Inner::new(
@@ -1239,8 +1275,8 @@ mod tests {
     #[tokio::test]
     async fn cancelled_final_drain_keeps_buffered_bytes_and_counts() {
         for mode in ["cancel", "shutdown", "timeout"] {
-            let dir = std::env::temp_dir().join(format!("atrium-drain-{}", std::process::id()));
-            fs::create_dir(&dir).unwrap();
+            let temp = Temp::new("drain");
+            let dir = temp.0.clone();
             let token = CancelToken::default();
             let sink = Arc::new(DrainSink {
                 token: token.clone(),
@@ -1282,7 +1318,9 @@ mod tests {
             if mode == "timeout" {
                 def.timeout_s = 3;
             }
-            let (result, _, started) = inner.check(&req, &def, 0, 0, &dir, &token).await;
+            let (result, _, started) = inner
+                .check(&req, &def, &mut permit(), 0, &dir, &token)
+                .await;
             assert_eq!(
                 result.status,
                 if mode == "timeout" {
@@ -1299,14 +1337,12 @@ mod tests {
                 fs::read(dir.join("checks/drain/0.log")).unwrap().len(),
                 4101
             );
-            fs::remove_dir_all(dir).unwrap();
         }
     }
     #[test]
     fn leftover_marker_temporary_is_retried() {
-        let dir =
-            std::env::temp_dir().join(format!("atrium-marker-collision-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let temp = Temp::new("marker-collision");
+        let dir = &temp.0;
         let leftover = dir.join("leftover");
         fs::write(&leftover, "old partial").unwrap();
         let mut candidates = [leftover.clone(), dir.join("fresh")].into_iter();
@@ -1327,14 +1363,11 @@ mod tests {
         .unwrap_err();
         assert_ne!(error.kind(), io::ErrorKind::AlreadyExists);
         assert!(!dir.join("write-error").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn existing_marker_needs_no_write_even_on_full_disk() {
-        let dir =
-            std::env::temp_dir().join(format!("atrium-marker-existing-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let marker = dir.join(".atrium-slot");
+        let temp = Temp::new("marker-existing");
+        let marker = temp.0.join(".atrium-slot");
         fs::write(&marker, b"valid").unwrap();
         ensure_marker(
             &marker,
@@ -1343,15 +1376,14 @@ mod tests {
             |_, _| panic!("a valid existing marker must never need a disk write"),
         )
         .unwrap();
-        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The folder at the worktree's path is replaced at the last moment: the
     /// check runs in the one that was looked at, not in the new one.
     #[tokio::test]
     async fn folder_replaced_right_before_the_spawn_is_not_entered() {
-        let dir = std::env::temp_dir().join(format!("atrium-cwd-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let temp = Temp::new("cwd");
+        let dir = temp.0.clone();
         let (tree, moved) = (dir.join("tree"), dir.join("moved"));
         fs::create_dir(&tree).unwrap();
         let recorder = Arc::new(Recorder(Mutex::new(vec![])));
@@ -1368,14 +1400,213 @@ mod tests {
             fs::rename(&from, to).unwrap();
             fs::create_dir(from).unwrap();
         }));
-        let req = RunRequest {
-            run_id: CheckRunId("cwd".into()),
+        let (req, def) = (one_check(&tree), touch_ran());
+        let (result, cleanup, started) = inner
+            .check(&req, &def, &mut permit(), 0, &dir, &CancelToken::default())
+            .await;
+        assert_eq!(result.status, CheckStatus::Passed);
+        assert_eq!(cleanup, Cleanup::Verified);
+        assert!(started);
+        assert!(moved.join("ran").exists());
+        assert!(!tree.join("ran").exists());
+        assert_eq!(*recorder.0.lock().unwrap(), vec!["clear"]);
+    }
+
+    /// Answers `may_start` from a list. Its `intent` fails unless the last
+    /// answer was `Start`, as the daemon's does while a block is there.
+    #[derive(Default)]
+    struct Asked {
+        answers: Mutex<VecDeque<StartDecision>>,
+        may: Mutex<bool>,
+        events: Mutex<Vec<&'static str>>,
+    }
+    impl RunSink for Asked {
+        fn may_start(
+            &self,
+            _: &CheckRunId,
+            _: &WorktreeId,
+            _: u32,
+            _: &str,
+        ) -> BoxFuture<'_, StartDecision> {
+            Box::pin(async {
+                self.events.lock().unwrap().push("may_start");
+                let answer = self.answers.lock().unwrap().pop_front().unwrap();
+                *self.may.lock().unwrap() = answer == StartDecision::Start;
+                answer
+            })
+        }
+        fn updated(&self, _: &CheckRunSummary) -> BoxFuture<'_, Result<(), String>> {
+            unreachable!()
+        }
+        fn fingerprint(&self, _: &WorktreeId, _: &Path) -> BoxFuture<'_, Result<String, String>> {
+            unreachable!()
+        }
+        fn output(&self, _: &CheckRunId, _: u32, _: &[u8]) {
+            unreachable!()
+        }
+    }
+    impl ProcessRecorder for Asked {
+        fn intent(&self, _: &ProcessOwner) -> BoxFuture<'_, Result<supervise::ProcessId, String>> {
+            Box::pin(async {
+                self.events.lock().unwrap().push("intent");
+                if *self.may.lock().unwrap() {
+                    Ok(supervise::ProcessId(1))
+                } else {
+                    Err("blocked".into())
+                }
+            })
+        }
+        fn confirm(
+            &self,
+            _: supervise::ProcessId,
+            _: &supervise::ProcessIdentity,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async {
+                self.events.lock().unwrap().push("confirm");
+                Ok(())
+            })
+        }
+        fn clear(&self, _: supervise::ProcessId) -> BoxFuture<'_, ()> {
+            Box::pin(async {
+                self.events.lock().unwrap().push("clear");
+            })
+        }
+        fn unverified(&self, _: supervise::ProcessId, _: &str) -> BoxFuture<'_, ()> {
+            Box::pin(async {
+                self.events.lock().unwrap().push("unverified");
+            })
+        }
+    }
+    /// Lets `check` run until it waits for a `wake`. No other step before its
+    /// process takes any time with `Asked`.
+    async fn waits(mut check: impl Future + Unpin) {
+        for _ in 0..3 {
+            tokio::select! {
+                biased;
+                _ = &mut check => panic!("the check must wait"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+
+    /// The pause came after the run's `Start`, and before this check.
+    #[tokio::test]
+    async fn pause_before_a_check_asks_before_its_record() {
+        for paused in [true, false] {
+            let temp = Temp::new("paused-check");
+            let dir = temp.0.clone();
+            let asked = Arc::new(Asked::default());
+            asked
+                .answers
+                .lock()
+                .unwrap()
+                .push_back(StartDecision::Start);
+            let config = RunnerConfig {
+                data_dir: dir.clone(),
+                slots_root: PathBuf::new(),
+            };
+            let inner = Inner::new(config, asked.clone(), asked.clone());
+            {
+                let mut state = inner.state.lock().unwrap();
+                state.paused = paused;
+                state.pauses = 1;
+            }
+            let (req, def) = (one_check(&dir), touch_ran());
+            let (token, mut permit) = (CancelToken::default(), permit());
+            {
+                let mut check = Box::pin(inner.check(&req, &def, &mut permit, 0, &dir, &token));
+                if paused {
+                    waits(&mut check).await;
+                    assert!(asked.events.lock().unwrap().is_empty());
+                    inner.wake();
+                }
+                let (result, cleanup, _) = tokio::time::timeout(EVENT_WAIT, check)
+                    .await
+                    .expect("the check must finish");
+                assert_eq!(result.status, CheckStatus::Passed);
+                assert_eq!(cleanup, Cleanup::Verified);
+            }
+            assert_eq!(
+                *asked.events.lock().unwrap(),
+                ["may_start", "intent", "confirm", "clear"]
+            );
+            assert!(dir.join("ran").exists());
+            // The run's next check needn't ask again.
+            assert_eq!(permit.pauses, Some(1));
+        }
+    }
+
+    /// Other things wake the runner while the check is still held.
+    #[tokio::test]
+    async fn held_check_takes_no_record_before_start() {
+        for cancel in [false, true] {
+            let temp = Temp::new("held-check");
+            let dir = temp.0.clone();
+            let asked = Arc::new(Asked::default());
+            asked.answers.lock().unwrap().extend([
+                StartDecision::Hold,
+                StartDecision::Hold,
+                StartDecision::Start,
+            ]);
+            let config = RunnerConfig {
+                data_dir: dir.clone(),
+                slots_root: PathBuf::new(),
+            };
+            let inner = Inner::new(config, asked.clone(), asked.clone());
+            inner.state.lock().unwrap().pauses = 1;
+            let (req, def) = (one_check(&dir), touch_ran());
+            let (token, mut permit) = (CancelToken::default(), permit());
+            let mut check = Box::pin(inner.check(&req, &def, &mut permit, 0, &dir, &token));
+            waits(&mut check).await;
+            assert_eq!(*asked.events.lock().unwrap(), ["may_start"]);
+            inner.wake();
+            waits(&mut check).await;
+            assert_eq!(*asked.events.lock().unwrap(), ["may_start", "may_start"]);
+            if cancel {
+                token.cancel();
+            } else {
+                inner.wake();
+            }
+            let (result, cleanup, started) = tokio::time::timeout(EVENT_WAIT, check)
+                .await
+                .expect("the check must finish");
+            assert_eq!(cleanup, Cleanup::Verified);
+            assert_eq!(started, !cancel);
+            assert_eq!(dir.join("ran").exists(), !cancel);
+            let mut events = vec!["may_start", "may_start"];
+            if cancel {
+                assert_eq!(result.status, CheckStatus::Cancelled);
+            } else {
+                assert_eq!(result.status, CheckStatus::Passed);
+                events.extend(["may_start", "intent", "confirm", "clear"]);
+            }
+            assert_eq!(*asked.events.lock().unwrap(), events);
+        }
+    }
+
+    /// As for a run that was allowed to start before any pause.
+    fn permit() -> Permit {
+        Permit {
+            slot: 0,
+            pauses: Some(0),
+        }
+    }
+    fn touch_ran() -> CheckDef {
+        CheckDef {
+            name: "test".into(),
+            command: "touch ran".into(),
+            timeout_s: 60,
+        }
+    }
+    fn one_check(dir: &Path) -> RunRequest {
+        RunRequest {
+            run_id: CheckRunId("one-check".into()),
             seq: 1,
             workspace_id: WorkspaceId("workspace".into()),
             worktree_id: WorktreeId("worktree".into()),
             thread_id: None,
-            worktree_path: tree.clone(),
-            root_path: dir.clone(),
+            worktree_path: dir.to_owned(),
+            root_path: dir.to_owned(),
             trigger: CheckTrigger::Manual,
             selected: vec![],
             complete: true,
@@ -1386,28 +1617,13 @@ mod tests {
                 env: vec![],
                 fail_fast: false,
             },
-        };
-        let def = CheckDef {
-            name: "test".into(),
-            command: "touch ran".into(),
-            timeout_s: 60,
-        };
-        let (result, cleanup, started) = inner
-            .check(&req, &def, 0, 0, &dir, &CancelToken::default())
-            .await;
-        assert_eq!(result.status, CheckStatus::Passed);
-        assert_eq!(cleanup, Cleanup::Verified);
-        assert!(started);
-        assert!(moved.join("ran").exists());
-        assert!(!tree.join("ran").exists());
-        assert_eq!(*recorder.0.lock().unwrap(), vec!["clear"]);
-        fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
     async fn failed_spawn_call_site_preserves_unverified_record() {
-        let dir = std::env::temp_dir().join(format!("atrium-spawn-hook-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let temp = Temp::new("spawn-hook");
+        let dir = temp.0.clone();
         let recorder = Arc::new(Recorder(Mutex::new(vec![])));
         let inner = Inner::new(
             RunnerConfig {
@@ -1449,7 +1665,7 @@ mod tests {
                         command: "touch MUST_NOT_RUN".into(),
                         timeout_s: 60,
                     },
-                    0,
+                    &mut permit(),
                     0,
                     &dir,
                     &CancelToken::default(),
@@ -1462,14 +1678,13 @@ mod tests {
         }
         assert_eq!(*recorder.0.lock().unwrap(), vec!["unverified", "clear"]);
         assert!(!dir.join("MUST_NOT_RUN").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
     use super::*;
 
     #[test]
     fn marker_publication_is_atomic_after_partial_write_failure() {
-        let dir = std::env::temp_dir().join(format!("atrium-marker-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let temp = Temp::new("marker");
+        let dir = &temp.0;
         let path = dir.join(".atrium-slot");
         let result = publish_marker_with(&path, |file| {
             file.write_all(b"partial")?;
@@ -1477,13 +1692,12 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!path.exists());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
         publish_marker(&path, b"complete").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"complete");
         assert!(publish_marker(&path, b"replacement").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"complete");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
     }
 
     #[test]

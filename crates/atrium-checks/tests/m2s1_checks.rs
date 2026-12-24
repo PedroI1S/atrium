@@ -1185,6 +1185,132 @@ async fn pause_after_intent_asks_again_before_the_spawn() {
     }
 }
 
+/// Run 2 may start, and then the runner is paused before its process: during
+/// the opening fingerprint, or between its two checks. It asks again, before
+/// it takes a record.
+#[tokio::test]
+async fn pause_before_or_between_checks_asks_again() {
+    for between in [false, true] {
+        for refused in [false, true] {
+            let h = Harness::new();
+            h.runner.set_slots(&WorkspaceId("ws_test".into()), 2);
+            let wait_for = |file: &str| format!("while [ ! -e {file} ]; do sleep 0.01; done");
+            let release = |file: &str| std::fs::write(h.temp.0.join(file), "").unwrap();
+            // Run 1 pauses the runner when its check has passed.
+            h.runner.enqueue(h.req(1, &wait_for("pause"))).unwrap();
+            h.running(1).await;
+            *h.sink.block_fingerprint.lock().unwrap() = !between;
+            h.sink
+                .fingerprint_entered
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut req = h.req(2, &wait_for("first"));
+            if !between {
+                req.config.checks.clear();
+            }
+            req.config.checks.push(CheckDef {
+                name: "last".into(),
+                command: "touch last".into(),
+                timeout_s: 60,
+            });
+            h.runner.enqueue(req).unwrap();
+            if between {
+                h.running(2).await;
+            } else {
+                wait_until(|| {
+                    h.sink
+                        .fingerprint_entered
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await;
+            }
+            *h.sink.fail_run_once.lock().unwrap() = Some(1);
+            release("pause");
+            wait_until(|| h.sink.fail_run_once.lock().unwrap().is_none()).await;
+            *h.sink.decision.lock().unwrap() = refused.then(|| StartDecision::Reject {
+                message: "configuration changed".into(),
+            });
+            *h.sink.block_fingerprint.lock().unwrap() = false;
+            release("first");
+            if between {
+                wait_until(|| {
+                    let rows = h.sink.rows.lock().unwrap();
+                    rows.iter()
+                        .any(|r| r.seq == 2 && r.results[0].status == CheckStatus::Passed)
+                })
+                .await;
+            }
+            h.runner.wake();
+            let row = h.done(2).await;
+            if refused {
+                let message = "configuration changed".to_owned();
+                assert_eq!(
+                    row.results.last().unwrap().status,
+                    CheckStatus::Error {
+                        message: message.clone()
+                    }
+                );
+                assert_eq!(
+                    row.state,
+                    CheckRunState::Finished {
+                        outcome: RunOutcome::Error { message }
+                    }
+                );
+            } else {
+                passed(&row);
+            }
+            assert_eq!(h.temp.0.join("last").exists(), !refused);
+            let count = |events: &Mutex<Vec<String>>, wanted: &str| {
+                let events = events.lock().unwrap();
+                events.iter().filter(|e| e.as_str() == wanted).count()
+            };
+            assert_eq!(count(&h.sink.events, "gate"), 3);
+            assert_eq!(
+                count(&h.recorder.events, "intent"),
+                1 + usize::from(between) + usize::from(!refused),
+                "a refused check takes no record"
+            );
+            tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+                .await
+                .expect("shutdown must finish");
+        }
+    }
+}
+
+/// `chdir` needs no permission to read a folder, and neither does a check.
+#[tokio::test]
+async fn check_runs_in_an_execute_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Mode(PathBuf);
+    impl Mode {
+        fn set(&self, mode: u32) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    impl Drop for Mode {
+        fn drop(&mut self) {
+            // Or the folder can't be removed.
+            self.set(0o700);
+        }
+    }
+    let h = Harness::new();
+    let tree = Mode(h.temp.0.join("tree"));
+    std::fs::create_dir(&tree.0).unwrap();
+    std::fs::write(tree.0.join("inside"), "").unwrap();
+    tree.set(0o111);
+    if std::fs::read_dir(&tree.0).is_ok() {
+        // Root reads it all the same.
+        return;
+    }
+    let mut req = h.req(1, "test -e inside && touch \"$ATRIUM_ROOT/ran\"");
+    req.worktree_path = tree.0.clone();
+    h.runner.enqueue(req).unwrap();
+    passed(&h.done(1).await);
+    assert!(h.temp.0.join("ran").exists());
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
+}
+
 /// `confirm` never returns here: the timeout ends the process all the same,
 /// and its record goes once the group has gone.
 #[tokio::test]
