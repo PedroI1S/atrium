@@ -1,0 +1,34 @@
+# issue76-exiting-daemon review, round 1 (Neon)
+
+## Verdict
+
+**approve** — no findings.
+
+## Findings
+
+None.
+
+## Already on dev
+
+1. **~16.5 s delay when `start_daemon` races an exiting daemon's lock** ([connection.rs](../../../crates/atrium-client/src/connection.rs#L213-L253), [lifecycle.rs](../../../crates/atrium-host/src/lifecycle.rs#L349-L352)): On `attempt == 1`, `Ended::Unreachable` runs `start_daemon` (`attempt % START_EVERY == 1`, where `START_EVERY = 20`). If an exiting daemon still holds its `InstanceLock` (or its socket file still exists when `spawn_detached_wait` checks `ready.exists()`), the newly spawned `atriumd` exits with `"another daemon is already running"`, `is_transient_start_error` ignores the error, and `run` will not invoke `start_daemon` again until `attempt == 21` (`50 + 100 + 200 + 400 + 800 + 15 × 1000 ms = 16.55 s`), even if the old daemon releases its lock milliseconds later. This already happens on `dev` whenever a closing daemon triggers `Unreachable` during `Hello` or `connect`; this change does not add or worsen it (previously macOS permanently transitioned to `Failed`).
+2. **Linux `App` check still refuses an exiting daemon once it drops its lock or exits** ([connection.rs](../../../crates/atrium-client/src/connection.rs#L297-L306), [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L277-L293), [peer.rs](../../../crates/atrium-host/src/peer.rs#L1079-L1172)): Because Linux `SO_PEERCRED` retains credentials after peer close/exit, `same_user` returns `Ok(())` and `connect` runs `Upgrade::verify`. If the exiting daemon has already exited or released its lock by then, `verify_daemon_peer` (`ESRCH`/`ENOENT`) or `read_lock` (`Lock::Free`) returns `Err(path)`, which `connect` maps to `Ended::Refused(Failed)` rather than `Unreachable`. This is the same `PeerCheck` error-granularity gap noted in the handoff for future M2S1-18 on macOS, already present on Linux on `dev`.
+
+## Checked and fine
+
+1. **Brief "What must hold" & security** ([connection.rs](../../../crates/atrium-client/src/connection.rs#L294-L317), [same_user](../../../crates/atrium-client/src/connection.rs#L399-L421)):
+   - `Err(e) if e.kind() == io::ErrorKind::NotConnected` matches before the role-specific refusal arms, returning `Err(Ended::Unreachable)` for both `App` and `Dev`. On Unix, `libc::ENOTCONN` is the sole errno mapped by `std` to `ErrorKind::NotConnected`, and `UnixStream::peer_cred()` only surfaces OS errors.
+   - Any other error and any named peer with `uid != geteuid()` fall through to the exact prior refusal arms and messages for both roles.
+   - `same_user(...)?` runs strictly before `check(&stream)`, `Hello` encoding/writing, and `session()`. No `Hello`, no command, and no `Connected` transition can occur for an unnamed or refused peer.
+   - S16 is unchanged: `PeerCheck` still runs on every `App` connection that passes `same_user`, and its failures remain final `Ended::Refused(Failed)`. A peer that would fail `same_user` or `PeerCheck` can only trigger `ENOTCONN` by closing its end before `peer_cred()`, which prevents it from receiving `Hello` or driving any state; at most it causes backoff retries and periodic runs of our own `start_daemon` hook, which a peer on the socket could already cause by closing before answering `Hello`.
+2. **`Unreachable` retry, backoff, start hook, and `replace_hello`** ([connection.rs](../../../crates/atrium-client/src/connection.rs#L213-L253), [replace_hello](../../../crates/atrium-client/src/connection.rs#L426-L447), [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L384-L396)):
+   - `Ended::Unreachable` always waits `backoff(attempt)` (50 ms doubling to 1000 ms) unless `start_daemon` returns a non-transient error (which moves to `Failed` and awaits `Control::Reconnect`); there is no busy loop.
+   - `replace_hello` calls `connect(options, &check, Some(mode))` directly (no retry loop, no `start_daemon`, no session). `Err(Ended::Unreachable)` maps to `Err(unverified(&options.socket))`, matching prior behavior without a misleading `"it isn't a process of this user"` log, and `Upgrade::replace` still re-checks `self.next(&old)` to reconnect if the old daemon has exited or freed its lock.
+3. **macOS and Linux platform claims** (assessed from prior knowledge of `tokio` 1.54.1, XNU, and Linux — `~/.cargo` was **not** read due to the home-folder restriction):
+   - **macOS:** `tokio`'s `UnixStream::peer_cred()` queries `getsockopt(SOL_LOCAL, LOCAL_PEEREPID)` and `getpeereid` (`getsockopt(SOL_LOCAL, LOCAL_PEERCRED)`). In XNU (`uipc_usrreq.c`), `unp_disconnect` clears `unp->unp_conn = NULL` on peer close (both after `accept`+`close` and when a listener closes with queued connections), causing `LOCAL_PEEREPID` to return `ENOTCONN`. `LOCAL_PEERCRED` (`getpeereid`) returns the connect-time cached `unp_peercred` when `UNP_HAVEPC` is set, or `ENOTCONN` for `SOCK_STREAM` otherwise. Thus `ENOTCONN` is the error produced on peer close in either ordering and even if the peer closes between the two calls.
+   - **Linux:** `tokio` calls `getsockopt(SOL_SOCKET, SO_PEERCRED)`. Linux attaches refcounted `sk_peer_cred`/`sk_peer_pid` at `connect` time and does not clear them on peer close, so `peer_cred()` still succeeds with the peer's UID and Linux behavior is unchanged.
+4. **Tests** ([connection.rs](../../../crates/atrium-client/src/connection.rs#L705-L759), [m2s1_client.rs](../../../crates/atrium-client/tests/m2s1_client.rs#L351-L389)):
+   - `only_a_peer_that_closed_is_tried_again`: deterministic unit test covering all four `same_user` outcomes and exact messages for both roles; fails without the fix on both OSes.
+   - `a_closed_connection_is_never_refused`: deterministic real-socket test (`drop(listener.accept().await.unwrap())` closes the fd synchronously before `peer_cred()`); asserts `ENOTCONN` → `Unreachable` on macOS (fails without the fix) and `Ok(())` on Linux.
+   - `a_daemon_that_closes_before_it_is_named_is_tried_again`: exercises the full `Client` loop for both roles across 4 immediate accept-and-drops plus a 5th `Welcome`. Total backoff per role is 750 ms against a 10 s `soon` timeout, so it will not flake on slow CI on either OS with the fix. (Because `Client` has no hook between `connect` and `peer_cred`, the end-to-end test relies on `d.accept()` running while `UnixStream::connect` awaits writability to hit `ENOTCONN` without the fix; the 4×2 attempts cover that in practice and `a_closed_connection_is_never_refused` covers the exact syscall deterministically.)
+5. **Comments, brief, handoff, and owned paths** ([brief](../../../docs/agents/briefs/issue76-exiting-daemon.md), [handoff](../../../docs/agents/handoffs/issue76-exiting-daemon.md)):
+   - Diff touches only owned paths (plus the task brief) and matches the descriptions in the doc comments, brief, and handoff.

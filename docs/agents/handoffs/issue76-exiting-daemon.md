@@ -31,3 +31,8 @@ macOS 27: fmt and clippy (`atrium-client`, `atrium-app`, `--all-targets -- -D wa
 ## Not covered
 - **The test that failed in CI** (`s16_interim_macos_sends_nothing_to_protocol_2`) doesn't fail on this machine: 0 of 100 runs, with the old code as well. That its failure was this race follows from its log line.
 - **M2S1-18 (#11):** once the macOS check looks at the connection, a daemon can also go while the check runs, or between the check and the greeting. The check's error has no reason in it, so the client can't tell that from a refusal today.
+
+## Found in review, already on `dev`
+The review (`docs/agents/reviews/issue76-exiting-daemon-round1.md`) approved the change with no findings. It named two older bugs, which are issues now (D-P012):
+- #78: the start hook isn't called again for about 16 s when the old daemon still held its lock.
+- #79: a daemon that exits while the app checks it is refused (Linux now, macOS with #11).
