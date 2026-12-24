@@ -182,6 +182,10 @@ pub(crate) fn live_processes(c: &Connection) -> StoreResult<Vec<(ThreadId, u32, 
     Ok(out)
 }
 
+/// Every thread's current incarnation that has events and no `SessionEnded`.
+/// For an archived thread, one without any event too: `threads` leaves the
+/// thread out, so nothing else would show it to recovery, and its open
+/// session would refuse the removal of its workspace for ever (S13).
 pub(crate) fn unfinished_incarnations(c: &Connection) -> StoreResult<Vec<(ThreadId, u32)>> {
     let mut stmt = c
         .prepare_cached(
@@ -189,10 +193,10 @@ pub(crate) fn unfinished_incarnations(c: &Connection) -> StoreResult<Vec<(Thread
              FROM threads t \
              JOIN sessions s ON s.thread_id = t.thread_id AND s.incarnation = t.incarnation \
              WHERE t.incarnation > 0 \
-               AND EXISTS ( \
+               AND (t.archived = 1 OR EXISTS ( \
                    SELECT 1 FROM events e \
                    WHERE e.thread_id = t.thread_id AND e.incarnation = t.incarnation \
-               ) \
+               )) \
                AND NOT EXISTS ( \
                    SELECT 1 FROM events e \
                    WHERE e.thread_id = t.thread_id AND e.incarnation = t.incarnation \

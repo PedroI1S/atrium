@@ -3,19 +3,26 @@
 
 mod common;
 
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use atrium_core::store::{Migration, SqliteStore, StoreOptions};
-use atrium_core::{NewThread, OpenItems, Signal, Store};
+use atrium_core::{
+    NewThread, OpenItems, RootRecord, Signal, Store, StoreError, WorkspaceRecord, WorktreeRecord,
+};
 use atrium_daemon::{Daemon, Options, StartError};
 use atrium_protocol::agent::{
     AgentEvent, AgentEventEnvelope, ApprovalDecision, MessageKind, Provider, SessionCommand,
     ToolKind,
 };
 use atrium_protocol::policy::Preset;
-use atrium_protocol::thread::{Cleanup, Location, ThreadId, ThreadState};
+use atrium_protocol::thread::{Cleanup, InboxItem, Location, ThreadId, ThreadState};
 use atrium_protocol::wire::{DaemonCommand, ErrorCode};
+use atrium_protocol::workspace::{
+    RootId, WorkspaceId, WorkspaceSettings, WorktreeId, WorktreeKind, WorktreeState,
+};
 use common::{Rig, Scripted, Start, Wire, kinds, native, soon};
 
 /// Set for the daemon process that the test kills.
@@ -843,5 +850,245 @@ async fn process_records_on_ended_or_exited_incarnations_are_cleared() {
     let _ = proc_a.child.wait().await;
     let _ = proc_b.child.kill().await;
     let _ = proc_b.child.wait().await;
+    assert_recorded_processes_count(&rig.paths.store, 0).await;
+}
+
+/// A workspace `ws` with the roots `rt_1` and `rt_2`, and a worktree in each
+/// (`wt_1`, `wt_2`). Only records: nothing is at their paths.
+async fn seed_workspace(store: &SqliteStore, folder: &Path) {
+    let ws = store.workspaces();
+    let path = |n: u32| folder.join(format!("root-{n}"));
+    ws.create_workspace(WorkspaceRecord {
+        workspace_id: WorkspaceId("ws".into()),
+        name: "a workspace".into(),
+        settings: WorkspaceSettings::default(),
+        roots: [1, 2]
+            .map(|n| RootRecord {
+                root_id: RootId(format!("rt_{n}")),
+                position: n - 1,
+                path: path(n),
+                common_dir: path(n).join(".git"),
+                trusted_sha256: None,
+            })
+            .into(),
+        created_ms: 1,
+        updated_ms: 1,
+    })
+    .await
+    .expect("creates the workspace");
+    for n in [1, 2] {
+        ws.put_worktree(&WorktreeRecord {
+            worktree_id: WorktreeId(format!("wt_{n}")),
+            root_id: RootId(format!("rt_{n}")),
+            path: path(n),
+            kind: WorktreeKind::Main,
+            branch: None,
+            base: None,
+            leaf: None,
+            state: WorktreeState::Ready,
+            op: None,
+            verdict_seq: 0,
+            created_ms: 1,
+            updated_ms: 1,
+        })
+        .await
+        .expect("puts the worktree");
+    }
+}
+
+/// A thread in `worktree` (or Home) whose session has begun and has no event.
+async fn begun(store: &SqliteStore, worktree: Option<&str>) -> ThreadId {
+    let thread = store
+        .create_thread(NewThread {
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            preset: Preset::Normal,
+            location: worktree.map_or(Location::Home, |id| Location::Worktree {
+                workspace_id: WorkspaceId("ws".into()),
+                worktree_id: WorktreeId(id.into()),
+            }),
+            title: "no events".into(),
+        })
+        .await
+        .expect("creates the thread")
+        .thread_id;
+    let incarnation = store.begin_incarnation(&thread).await.expect("begins");
+    assert_eq!(incarnation, 1);
+    store
+        .signal(&thread, Signal::Starting)
+        .await
+        .expect("signals starting");
+    thread
+}
+
+/// #66 (S13: finished history never refuses): a session archived before its
+/// first event is closed at the next start, once, and no longer stands in
+/// the way of removing its root and its workspace. The removals go through
+/// the store, as `RemoveRoot` and `RemoveWorkspace` do.
+#[tokio::test]
+async fn a_session_archived_before_its_first_event_frees_its_workspace() {
+    let folder = common::folder();
+    let paths = common::paths(folder.path());
+    atrium_host::lifecycle::secure_dir(&paths.data_dir).expect("secures data dir");
+    let ws_id = WorkspaceId("ws".into());
+    let root = RootId("rt_1".into());
+
+    let (starting, stopped, listed) = {
+        let store = SqliteStore::open(&paths.store, StoreOptions::default())
+            .await
+            .expect("opens store");
+        seed_workspace(&store, folder.path()).await;
+        let starting = begun(&store, Some("wt_1")).await;
+        store.archive(&starting).await.expect("archives");
+        // As `ArchiveThread` leaves a thread with a live session.
+        let stopped = begun(&store, Some("wt_2")).await;
+        store
+            .signal(&stopped, Signal::Stopped)
+            .await
+            .expect("signals stopped");
+        store.archive(&stopped).await.expect("archives");
+        let listed = begun(&store, None).await;
+
+        let ws = store.workspaces();
+        for refused in [
+            ws.remove_root(&ws_id, &root).await,
+            ws.remove_workspace(&ws_id).await,
+        ] {
+            assert!(matches!(refused, Err(StoreError::Busy(_))), "{refused:?}");
+        }
+        (starting, stopped, listed)
+    };
+
+    let mut rig = Rig::in_folder(folder);
+    let mut before = None;
+    for _ in 0..2 {
+        rig.boot(|_| {}).await;
+        let mut wire = rig.dev().await;
+        // Only the listed thread asks for the user.
+        let inbox: Vec<InboxItem> =
+            serde_json::from_value(wire.ok(DaemonCommand::ListInbox).await).expect("an inbox");
+        let asking: Vec<_> = inbox.into_iter().map(|item| item.thread_id).collect();
+        assert_eq!(asking, [Some(listed.clone())]);
+        drop(wire);
+        rig.stop(true).await;
+
+        let store = SqliteStore::open(&rig.paths.store, StoreOptions::default())
+            .await
+            .expect("opens store");
+        let shown = store.threads().await.expect("threads");
+        assert_eq!(shown.len(), 1, "the archived threads stay archived");
+        assert_eq!(shown[0].thread_id, listed);
+
+        // Nothing says whether the first one's provider had been started, so
+        // it isn't called finished: the same as for the listed thread.
+        let unverified = ThreadState::Interrupted {
+            cleanup: Cleanup::Unverified,
+        };
+        let mut after = Vec::new();
+        for (thread, state) in [
+            (&starting, &unverified),
+            (&stopped, &ThreadState::Ended),
+            (&listed, &unverified),
+        ] {
+            let summary = store
+                .thread(thread)
+                .await
+                .expect("reads")
+                .expect("a thread");
+            assert_eq!(summary.state, *state);
+            let events = store.events_after(thread, None, 10).await.expect("events");
+            assert_eq!(kinds(&events), ["session_ended"]);
+            after.push((summary, events));
+        }
+        // The second start changes nothing more.
+        assert_eq!(*before.get_or_insert_with(|| after.clone()), after);
+    }
+
+    let store = SqliteStore::open(&rig.paths.store, StoreOptions::default())
+        .await
+        .expect("opens store");
+    let ws = store.workspaces();
+    ws.remove_root(&ws_id, &root).await.expect("removes a root");
+    ws.remove_workspace(&ws_id)
+        .await
+        .expect("removes the workspace");
+}
+
+/// #66: the recorded process of such a session is handled as a listed
+/// thread's: killed if it is still the one recorded, otherwise left alone,
+/// and the thread says that its cleanup is unverified.
+#[tokio::test]
+async fn an_archived_session_without_events_gets_its_process_cleanup() {
+    let folder = common::folder();
+    let paths = common::paths(folder.path());
+    atrium_host::lifecycle::secure_dir(&paths.data_dir).expect("secures data dir");
+    let sleep = || {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("600");
+        atrium_host::supervise::spawn_group(command).expect("spawns sleep")
+    };
+    let mut ours = sleep();
+    let mut other = sleep();
+    let mut mismatched = other.identity.clone();
+    mismatched.start_time = mismatched.start_time.wrapping_add(1);
+
+    let (killed, spared) = {
+        let store = SqliteStore::open(&paths.store, StoreOptions::default())
+            .await
+            .expect("opens store");
+        seed_workspace(&store, folder.path()).await;
+        let killed = begun(&store, Some("wt_1")).await;
+        store
+            .set_process(&killed, 1, Some(ours.identity.clone()))
+            .await
+            .expect("records process");
+        store.archive(&killed).await.expect("archives");
+        let spared = begun(&store, Some("wt_2")).await;
+        store
+            .set_process(&spared, 1, Some(mismatched))
+            .await
+            .expect("records process");
+        store
+            .signal(&spared, Signal::Stopped)
+            .await
+            .expect("signals stopped");
+        store.archive(&spared).await.expect("archives");
+        (killed, spared)
+    };
+
+    // Reaped as soon as it dies: a zombie would still count as its group.
+    let reaped = tokio::spawn(async move { ours.child.wait().await });
+    let mut rig = Rig::in_folder(folder);
+    rig.boot(|_| {}).await;
+    rig.stop(true).await;
+    let other_alive = alive(other.identity.pid);
+    let _ = other.child.kill().await;
+    assert!(
+        other_alive,
+        "a process that isn't the recorded one is spared"
+    );
+    let status = soon(reaped).await.expect("joins").expect("waits");
+    assert_eq!(status.signal(), Some(9), "recovery killed the recorded one");
+
+    let store = SqliteStore::open(&rig.paths.store, StoreOptions::default())
+        .await
+        .expect("opens store");
+    for (thread, cleanup) in [(&killed, Cleanup::Verified), (&spared, Cleanup::Unverified)] {
+        let summary = store
+            .thread(thread)
+            .await
+            .expect("reads")
+            .expect("a thread");
+        assert_eq!(summary.state, ThreadState::Interrupted { cleanup });
+        let events = store.events_after(thread, None, 10).await.expect("events");
+        assert_eq!(kinds(&events), ["session_ended"]);
+    }
+    store
+        .workspaces()
+        .remove_workspace(&WorkspaceId("ws".into()))
+        .await
+        .expect("removes the workspace");
+    drop(store);
     assert_recorded_processes_count(&rig.paths.store, 0).await;
 }

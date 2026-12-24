@@ -2032,7 +2032,7 @@ async fn unfinished_incarnations_lists_open_current_incarnations_archived_or_not
     let fx = Fixture::new();
     let store = fx.open().await;
 
-    // Incarnation 0 and zero-event incarnations are omitted.
+    // Incarnation 0 and a listed thread's zero-event incarnation are omitted.
     let unstarted = store.create_thread(new_thread()).await.unwrap().thread_id;
     let (_zero_events, _) = started_thread(&store).await;
     assert!(store.unfinished_incarnations().await.unwrap().is_empty());
@@ -2145,6 +2145,63 @@ async fn unfinished_incarnations_lists_open_current_incarnations_archived_or_not
         )
         .unwrap();
     assert_eq!(b_process, None);
+}
+
+/// #66: `threads` leaves an archived thread out, so its incarnation without
+/// events is listed here, until its `SessionEnded` is stored.
+#[tokio::test]
+async fn unfinished_incarnations_lists_an_archived_incarnation_without_events() {
+    let fx = Fixture::new();
+    let store = fx.open().await;
+    let over = |seq| {
+        vec![env(
+            seq,
+            AgentEvent::SessionEnded {
+                exit_code: None,
+                reason: None,
+            },
+        )]
+    };
+
+    // Archived, but it never had a session.
+    let unstarted = store.create_thread(new_thread()).await.unwrap().thread_id;
+    store.archive(&unstarted).await.unwrap();
+    // Archived, and its session is over.
+    let (closed, inc) = started_thread(&store).await;
+    store.append(&closed, inc, over(0)).await.unwrap();
+    store.archive(&closed).await.unwrap();
+    assert!(store.unfinished_incarnations().await.unwrap().is_empty());
+
+    // Listed only once it is archived.
+    let (a, ai) = started_thread(&store).await;
+    assert!(store.unfinished_incarnations().await.unwrap().is_empty());
+    store.archive(&a).await.unwrap();
+    let expected = vec![(a.clone(), ai)];
+    assert_eq!(store.unfinished_incarnations().await.unwrap(), expected);
+
+    // A recovery that failed before the closing events is tried again.
+    store
+        .signal(
+            &a,
+            Signal::Recovered {
+                cleanup: Cleanup::Unverified,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.unfinished_incarnations().await.unwrap(), expected);
+    store.append(&a, ai, over(0)).await.unwrap();
+    assert!(store.unfinished_incarnations().await.unwrap().is_empty());
+
+    // The events of an incarnation before don't count for the current one.
+    let (b, bi) = started_thread(&store).await;
+    store.append(&b, bi, over(0)).await.unwrap();
+    let next = store.begin_incarnation(&b).await.unwrap();
+    store.archive(&b).await.unwrap();
+    assert_eq!(
+        store.unfinished_incarnations().await.unwrap(),
+        vec![(b.clone(), next)]
+    );
 }
 
 #[tokio::test]
