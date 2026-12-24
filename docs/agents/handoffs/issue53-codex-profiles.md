@@ -1,6 +1,6 @@
 # issue53-codex-profiles handoff
 
-Atrium now reads `$CODEX_HOME/<name>.config.toml` for the active Codex profile and reports it as the profile's source. All five points of the brief are done. Tests are written and compile; **none has been run** (verification task).
+Atrium now reads `$CODEX_HOME/<name>.config.toml` for the active Codex profile and reports it as the profile's source. All five points of the brief are done. The writer ran no test; the verification below was run afterwards by the orchestrator.
 
 ## What changed
 Only `crates/atrium-agents/src/codex/settings.rs`.
@@ -57,6 +57,12 @@ All use a throwaway `CODEX_HOME` and system folder.
 | `config_pairs_come_before_the_profile_file` | Fails |
 
 The right column is what I expect from reading the code, not a result. To prove it, keep the tests and `MAX_CONFIG_BYTES` (two tests use it) and restore the rest of the old code.
+
+## Verified (macOS, commit `515d183e`, a build folder used by one worktree at a time)
+- `cargo fmt --all --check` and `cargo clippy -p atrium-agents --all-targets -- -D warnings`: clean.
+- `cargo test -p atrium-agents`: 359 passed, 0 failed, 0 ignored.
+- The new tests on `dev`'s code: the seven named above fail, and `a_profile_without_a_file_or_a_table_is_uninspected` passes, as expected.
+- No real `codex` was run. Linux: only in CI.
 
 ## For the verification task
 Run in the worktree, with the toolchain the repo pins:
