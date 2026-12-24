@@ -1,6 +1,6 @@
 # issue79-daemon-gone-in-check handoff
 
-A daemon that closes or exits while the app checks it counts as gone, and the client tries again. Everything else that fails the check is still refused. All points of the brief are written; no test has been run yet (D-123).
+A daemon that closes or exits while the app checks it counts as gone, and the client tries again. Everything else that fails the check is still refused. All points of the brief are written.
 
 ## What changed
 - **`crates/atrium-client/src/lib.rs`:** a `PeerCheck` now fails with a `CheckError`: `Gone`, or `Refused(path)`. Before, it was only the path.
@@ -82,3 +82,8 @@ So far only `cargo fmt --all` and `cargo check -p atrium-client -p atrium-app --
 S16 says that a peer that exits during the check "is refused". It still gets nothing, but the app now tries again instead of showing the refusal. The code needs no contract change; the text could say so when S16 is next edited.
 
 Nothing else was found that was already on `dev`.
+
+## Verified (orchestrator, macOS)
+- Format and clippy are clean. `atrium-client` and `atrium-app`: 172 passed, 0 failed, 6 ignored. The whole workspace compiles.
+- With `Gone` handled as a failure in `connection.rs`, `a_daemon_that_is_gone_when_checked_is_tried_again`, `a_daemon_that_always_goes_during_its_check_is_not_hammered` and `a_replacement_that_meets_a_daemon_that_has_gone_is_an_error` fail. With `closes` returning `false`, its two tests in `upgrade.rs` fail.
+- The new tests of `m2s1_client.rs` and all of `upgrade.rs`, 20 times: all passed.
