@@ -20,7 +20,7 @@ use atrium_protocol::thread::{Cleanup, InboxItem, InboxReason, ThreadId, ThreadS
 use atrium_protocol::wire::{
     AgentLaunch, DaemonCommand, ErrorCode, ExportFormat, ProviderProbe, ServerMessage,
 };
-use common::{Rig, Script, Start, Wire, kinds, native, sha256_hex, soon};
+use common::{Rig, Script, Start, Wire, kinds, native, posted, sha256_hex, soon};
 use serde_json::{Value, json};
 
 fn resolve(
@@ -54,6 +54,22 @@ fn shutdown(thread: &ThreadId) -> DaemonCommand {
 
 async fn inbox(wire: &mut Wire) -> Vec<InboxItem> {
     serde_json::from_value(wire.ok(DaemonCommand::ListInbox).await).expect("an inbox")
+}
+
+/// Polls `ListInbox` until the inbox satisfies `check`. It follows a thread
+/// only after the store has the thread's new state and events, so seeing those
+/// (`thread_when`, `history`) isn't enough.
+async fn inbox_when(wire: &mut Wire, check: impl Fn(&[InboxItem]) -> bool) -> Vec<InboxItem> {
+    soon(async {
+        loop {
+            let items = inbox(wire).await;
+            if check(&items) {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
 }
 
 /// A thread with a session that has started and is in its first turn.
@@ -494,7 +510,7 @@ async fn a_session_that_dies_is_closed_in_order() {
 
 #[tokio::test]
 async fn a_session_that_cannot_start_fails_or_is_stopped() {
-    let rig = Rig::start().await;
+    let mut rig = Rig::start().await;
     let mut wire = rig.dev().await;
 
     *rig.adapter.start.lock().expect("lock") = Start::Fail;
@@ -512,15 +528,14 @@ async fn a_session_that_cannot_start_fails_or_is_stopped() {
     // A pre-session failure is exactly an error and the end.
     let history = wire.history(&failed.thread_id).await;
     assert_eq!(kinds(&history), ["error", "session_ended"]);
+    let items = inbox_when(&mut wire, |items| !items.is_empty()).await;
     assert_eq!(
-        inbox(&mut wire).await[0].reason,
+        items[0].reason,
         InboxReason::Failed,
         "it shows in the inbox"
     );
-    let notes = rig.notes();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].reason, NotifyReason::Failed);
-    assert_eq!(notes[0].thread_id, failed.thread_id);
+    let expected = [(&failed.thread_id, NotifyReason::Failed)];
+    posted(&rig, &expected, "the failed start notifies").await;
 
     // Stopped while the adapter is still starting: no error, just the end.
     *rig.adapter.start.lock().expect("lock") = Start::Hang;
@@ -552,6 +567,10 @@ async fn a_session_that_cannot_start_fails_or_is_stopped() {
             .await,
         ErrorCode::Invalid
     );
+
+    // The stop waits for both sessions' tasks, which post before they end.
+    rig.stop(true).await;
+    posted(&rig, &expected, "once, and nothing for the stopped one").await;
 }
 
 #[tokio::test]
@@ -935,12 +954,13 @@ async fn the_inbox_stream_follows_threads_without_following_every_token() {
     let items = inbox(&mut watcher).await;
     assert_eq!(items[0].reason, InboxReason::Approval);
     assert_eq!(items[0].detail.as_deref(), Some("touch a.txt"));
-    let notes = rig.notes();
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].reason, NotifyReason::Approval);
-    assert_eq!(notes[0].title, "Build fix");
+    let expected = [(&thread, NotifyReason::Approval)];
+    posted(&rig, &expected, "the approval notifies").await;
+    assert_eq!(rig.notes()[0].title, "Build fix");
 
-    // None for a thread someone is looking at.
+    // None for a thread someone is looking at. The update is sent before a
+    // notification would be posted, so that is checked once the daemon has
+    // stopped, at the end.
     let focused = wire.start_thread(native(), Some("second")).await.thread_id;
     let mut other = rig.script().await;
     other.started("native-2").await;
@@ -955,7 +975,6 @@ async fn the_inbox_stream_follows_threads_without_following_every_token() {
         summary.pending_approvals == 1
     })
     .await;
-    assert_eq!(rig.notes().len(), 1);
 
     // Archived by one connection: it leaves the list for every watcher,
     // and its session is told to stop.
@@ -1002,6 +1021,7 @@ async fn the_inbox_stream_follows_threads_without_following_every_token() {
     assert_eq!(all["inbox"][0]["reason"], "approval");
     other.ended(Some(0)).await;
     rig.stop(true).await;
+    posted(&rig, &expected, "once, and none for the focused thread").await;
 }
 
 #[tokio::test]
@@ -1661,9 +1681,13 @@ async fn a_dead_provider_nobody_reaped_is_not_called_stopped() {
             cleanup: Cleanup::Unverified
         }
     );
-    assert!(inbox(&mut wire).await.iter().any(|item| {
-        item.reason == InboxReason::CleanupUnverified && item.thread_id.as_ref() == Some(&thread)
-    }));
+    inbox_when(&mut wire, |items| {
+        items.iter().any(|item| {
+            item.reason == InboxReason::CleanupUnverified
+                && item.thread_id.as_ref() == Some(&thread)
+        })
+    })
+    .await;
     rig.stop(true).await;
 }
 
@@ -1809,9 +1833,13 @@ async fn a_stopped_session_with_unverified_cleanup_becomes_interrupted() {
             cleanup: Cleanup::Unverified
         }
     );
-    assert!(inbox(&mut wire).await.iter().any(|item| {
-        item.reason == InboxReason::CleanupUnverified && item.thread_id.as_ref() == Some(&thread)
-    }));
+    inbox_when(&mut wire, |items| {
+        items.iter().any(|item| {
+            item.reason == InboxReason::CleanupUnverified
+                && item.thread_id.as_ref() == Some(&thread)
+        })
+    })
+    .await;
     rig.stop(true).await;
 }
 

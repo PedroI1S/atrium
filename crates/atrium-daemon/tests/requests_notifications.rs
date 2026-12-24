@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use atrium_daemon::{
     NOTIFY_APPROVAL_SETTING, NOTIFY_FAILED_SETTING, NOTIFY_QUESTION_SETTING, NotifyReason,
 };
@@ -10,7 +8,7 @@ use serde_json::{Value, json};
 
 mod common;
 
-use common::{Rig, SOON, Start, native};
+use common::{Rig, Start, native, posted};
 
 fn fake_approval() -> AgentLaunch {
     AgentLaunch::Fake {
@@ -47,26 +45,6 @@ async fn set_setting(wire: &mut common::Wire, key: &str, value: Value) {
         value,
     })
     .await;
-}
-
-/// Waits, with a limit, until as many notifications as `expected` are there,
-/// then checks that they are exactly those, in order. A thread's new state is
-/// in the store, where `thread_when` reads it, before its notification is
-/// posted, so seeing the state isn't enough.
-///
-/// A notification that must not be there is only caught if it was posted by
-/// now: call this after something that comes later than its posting would.
-async fn posted(rig: &Rig, expected: &[(&ThreadId, NotifyReason)], what: &str) {
-    // Past the limit, the comparison below says which are missing.
-    let _ = tokio::time::timeout(SOON, async {
-        while rig.notes().len() < expected.len() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    let notes = rig.notes();
-    let seen: Vec<_> = notes.iter().map(|n| (&n.thread_id, n.reason)).collect();
-    assert_eq!(seen, expected, "{what}");
 }
 
 #[tokio::test]

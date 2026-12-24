@@ -14,7 +14,7 @@ use atrium_agents::{
     AdapterError, AgentAdapter, BoxFuture, GateDecision, Session, SessionConfig, ToolCheck,
     Transport,
 };
-use atrium_daemon::{Daemon, Notification, Notifier, Options, StartError};
+use atrium_daemon::{Daemon, Notification, Notifier, NotifyReason, Options, StartError};
 use atrium_host::lifecycle::{LifecycleError, Paths};
 use atrium_host::supervise::{self, SupervisedChild};
 use atrium_protocol::PROTOCOL_VERSION;
@@ -449,6 +449,26 @@ impl Rig {
     pub fn notes(&self) -> Vec<Notification> {
         self.notes.0.lock().expect("lock").clone()
     }
+}
+
+/// Waits, with a limit, until as many notifications as `expected` are there,
+/// then checks that they are exactly those, in order. A thread's new state is
+/// in the store, where `thread_when` reads it, before its notification is
+/// posted, so seeing the state isn't enough.
+///
+/// A notification that must not be there is only caught if it was posted by
+/// now: call this after something that comes later than its posting would.
+pub async fn posted(rig: &Rig, expected: &[(&ThreadId, NotifyReason)], what: &str) {
+    // Past the limit, the comparison below says which are missing.
+    let _ = tokio::time::timeout(SOON, async {
+        while rig.notes().len() < expected.len() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let notes = rig.notes();
+    let seen: Vec<_> = notes.iter().map(|n| (&n.thread_id, n.reason)).collect();
+    assert_eq!(seen, expected, "{what}");
 }
 
 /// Starts a daemon once the lock of the one before it is free. A process that
