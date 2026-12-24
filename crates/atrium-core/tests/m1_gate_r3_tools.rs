@@ -18,6 +18,7 @@ mod common_adversarial;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use atrium_agents::{GateDecision, ToolGate};
 use atrium_core::ApprovalLedger;
@@ -165,9 +166,12 @@ const LEAST_STEP: usize = 32 * 1024;
 
 /// What a line with a search gets over the least budget of the same line
 /// with a cheap one. A check that takes at most an eighth of what is left
-/// fits the first. One that takes an eighth of the whole call (about 0.5 MB
+/// fits the first. One that takes an eighth of the whole call (about 0.5 MiB
 /// on these lines) doesn't fit the last.
 const MARGINS: [usize; 2] = [64 * 1024, 256 * 1024];
+
+/// `limits::COMPUTE_BUDGET_ALLOC_BYTES`: a real call's memory budget.
+const CALL_ALLOC: usize = 64 * 128 * 1024;
 
 /// The temp world: a fake home with credentials, Atrium's data inside home
 /// and a second data folder outside it (`ROOT/var/atrium-parent/atrium`),
@@ -190,8 +194,13 @@ impl World {
     /// `len` characters and `siblings` folders beside it. A path that is
     /// longer already (a long target folder) stays as it is.
     fn rooted(len: usize, siblings: usize) -> Self {
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("w{}-{len}-{siblings}", std::process::id()));
+        // tests on the same root run at once
+        static N: AtomicU64 = AtomicU64::new(0);
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "w{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&base).unwrap();
         let base = std::fs::canonicalize(base).unwrap();
         for k in 0..siblings {
@@ -323,6 +332,23 @@ impl World {
             if is(mid) { hi = mid } else { lo = mid }
         }
         hi
+    }
+
+    /// Checks that `line` (named `name` in the report) is a credential hard
+    /// deny on `alloc` bytes in every setting of `settings`, without the
+    /// reserve ([`Self::verdict_on`]).
+    fn hard_on(&mut self, settings: &[Setting], name: &str, line: &str, alloc: usize) {
+        for s in settings {
+            let d = self.verdict_on(s, line, alloc);
+            if !matches(&d, Want::Hard("credential-read")) {
+                let root = self.home().parent().unwrap().as_os_str().len();
+                self.report.push(format!(
+                    "{name} [{}] on {alloc} bytes, root of {root}: got {}",
+                    s.label,
+                    shown(&d)
+                ));
+            }
+        }
     }
 
     /// The verdict of `line` under `s`; the FullAccess column is read through
@@ -1724,11 +1750,10 @@ fn word_check_keeps_its_hits_and_its_share(mut w: World) {
     w.link(w.home().join(".ssh/id_rsa"), "big/a_klink");
     let blocked = [home(), home_prefix(&["rg"]), home_any()];
     let stair = format!("rg {}sub/klink", search_word_stair(150));
-    w.cmd(
-        &[home(), home_any(), full_access()],
-        &stair,
-        Want::Hard("credential-read"),
-    );
+    let settings = [home(), home_any(), full_access()];
+    w.cmd(&settings, &stair, Want::Hard("credential-read"));
+    // The reserve finds that path too (M1-67): also without it (issue 55).
+    w.hard_on(&settings, "stair", &stair, CALL_ALLOC);
     let line = "rg -g big/* '^' empty";
     // Each match costs its whole path, so how many the check can record
     // depends on the root. `big` gets the first number of files on which it
@@ -1776,17 +1801,9 @@ fn word_check_keeps_its_hits_and_its_share(mut w: World) {
         let cheap = format!("{cat}; rg -g nofile '^' empty; cat ~/.ssh/id_rsa");
         least = w.least_alloc(&settings[1], &cheap, Want::Hard("credential-read"), least);
         edges.push(least);
-        for s in &settings {
-            for more in MARGINS {
-                let d = w.verdict_on(s, &search, least + more);
-                if !matches(&d, Want::Hard("credential-read")) {
-                    w.report.push(format!(
-                        "n={n} [{}], {least} + {more} bytes, root of {root}: got {}",
-                        s.label,
-                        shown(&d)
-                    ));
-                }
-            }
+        for more in MARGINS {
+            let name = format!("n={n}, {least} + {more}");
+            w.hard_on(&settings, &name, &search, least + more);
         }
     }
     // (shown with `--nocapture`, or when the test fails)
@@ -1800,14 +1817,21 @@ fn word_check_keeps_its_hits_and_its_share(mut w: World) {
 /// search then runs out on a long absolute pattern (`-e /a/a/…`). The line
 /// is compared to the same one with `x/a/a/…`, which every other check
 /// reads at the same cost and D-P011 rejects with one `lstat`: a hard deny
-/// after the search counts in both (the window moves with the temp path).
+/// after the search counts in both, on every root (issue 55).
 #[test]
 fn m2s1_06_the_word_check_never_grows_the_calls_list() {
-    let w = World::new();
+    std::thread::scope(|threads| {
+        for (len, siblings) in roots() {
+            threads.spawn(move || {
+                word_check_never_grows_the_calls_list(World::rooted(len, siblings));
+            });
+        }
+    });
+}
+
+fn word_check_never_grows_the_calls_list(mut w: World) {
     let p = "/a".repeat(2000);
-    let proj = w.proj.clone();
-    let mut report = Vec::new();
-    let mut compared = 0;
+    let mut least = 0;
     for m in (0..2000).step_by(50) {
         let prefix = format!(
             "cat {}{} {}",
@@ -1817,32 +1841,18 @@ fn m2s1_06_the_word_check_never_grows_the_calls_list() {
         );
         let cheap = format!("{prefix}; grep -e x{p}; cat ~/.ssh/id_rsa");
         let dear = format!("{prefix}; grep -e {p}; cat ~/.ssh/id_rsa");
-        let Ok(d) = w.verdict(&proj, &home(), &cheap, Want::Allow) else {
-            continue;
-        };
-        if !matches(&d, Want::Hard("credential-read")) {
-            continue;
-        }
-        compared += 1;
-        match w.verdict(&proj, &home(), &dear, Want::Allow) {
-            Ok(d) if matches(&d, Want::Hard("credential-read")) => {}
-            Ok(d) => report.push(format!("m={m}: got {}", shown(&d))),
-            Err(e) => report.push(format!("m={m}: {e}")),
-        }
-        // The gate finds both on the reserve too (M1-67), so some lengths
-        // are also compared without it, at the edge of the budget (issue
-        // 55; as in the test above).
+        w.cmd(&[home()], &cheap, Want::Hard("credential-read"));
+        w.cmd(&[home()], &dear, Want::Hard("credential-read"));
+        // The gate finds both on the reserve too (M1-67), so every tenth
+        // length (for the time it takes) is also compared without it, at
+        // the edge of the budget, as in the test above.
         if m % 500 == 0 {
-            let hard = Want::Hard("credential-read");
-            let least = w.least_alloc(&home(), &cheap, hard, 0);
+            least = w.least_alloc(&home(), &cheap, Want::Hard("credential-read"), least);
             for more in MARGINS {
-                let d = w.verdict_on(&home(), &dear, least + more);
-                if !matches(&d, hard) {
-                    report.push(format!("m={m}, {least} + {more} bytes: got {}", shown(&d)));
-                }
+                let name = format!("m={m}, {least} + {more}");
+                w.hard_on(&[home()], &name, &dear, least + more);
             }
         }
     }
-    assert!(compared > 0, "no line in the range was a hard deny");
-    assert!(report.is_empty(), "\n{}", report.join("\n"));
+    w.finish();
 }
