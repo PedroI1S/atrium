@@ -796,10 +796,43 @@ fn main() {
 }
 "#;
 
-    fn compile_helper(dir: &Path) -> PathBuf {
+    /// Its main thread exits as soon as it has started another. From then on it
+    /// is one thread at a time that starts the next and ends, for a minute at
+    /// least if nobody kills it.
+    const RELAY_HELPER: &str = r#"
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+unsafe extern "C" {
+    fn syscall(number: i64, ...) -> i64;
+}
+
+#[cfg(target_arch = "x86_64")]
+const SYS_EXIT: i64 = 60;
+#[cfg(target_arch = "aarch64")]
+const SYS_EXIT: i64 = 93;
+
+static LEFT: AtomicU32 = AtomicU32::new(600_000);
+
+fn relay() {
+    std::thread::sleep(Duration::from_micros(100));
+    if LEFT.fetch_sub(1, Ordering::Relaxed) > 1 {
+        std::thread::spawn(relay);
+    }
+}
+
+fn main() {
+    std::thread::spawn(relay);
+    // SAFETY: `exit(2)` ends the calling (main) thread only; the relay keeps
+    // the process alive.
+    unsafe { syscall(SYS_EXIT, 0i64) };
+}
+"#;
+
+    fn compile_helper(dir: &Path, source: &str) -> PathBuf {
         let src = dir.join("leader_exits.rs");
         let bin = dir.join("leader_exits");
-        std::fs::write(&src, HELPER).expect("write helper source");
+        std::fs::write(&src, source).expect("write helper source");
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let status = Command::new(rustc)
             .arg("--edition=2024")
@@ -821,7 +854,7 @@ fn main() {
     #[test]
     fn a_process_whose_main_thread_exited_is_still_identified_and_killed() {
         let dir = Dir::new();
-        let helper = compile_helper(&dir.0);
+        let helper = compile_helper(&dir.0, HELPER);
         let mut child = Command::new(&helper)
             .stdout(Stdio::piped())
             .process_group(0)
@@ -867,6 +900,45 @@ fn main() {
         assert_eq!(kill_recorded(&identity), Cleanup::Verified);
         let _ = reaper.join();
         assert!(!pid_exists(pid));
+    }
+
+    /// #63: the leader exits just after the first thread started, and the thread
+    /// that is asked in its place may have ended by then. The process lives all
+    /// the time, so no look says that it doesn't: neither `None` nor `ENOENT`.
+    #[test]
+    fn a_process_that_lives_on_in_new_threads_is_never_missing() {
+        const PROCESSES: usize = 20;
+        const LOOKS: usize = 200;
+        let dir = Dir::new();
+        let helper = compile_helper(&dir.0, RELAY_HELPER);
+        let expected = std::fs::canonicalize(&helper).unwrap();
+        for _ in 0..PROCESSES {
+            let mut child = Command::new(&helper)
+                .process_group(0)
+                .spawn()
+                .expect("spawn helper");
+            let pid = child.id();
+            let group = KillGroupGuard(pid);
+            let mut identified = 0;
+            let mut wrong = Vec::new();
+            for look in 0..LOOKS {
+                match identify(pid) {
+                    Ok(Some(live)) => {
+                        assert_eq!((live.pid, live.pgid), (pid, pid));
+                        identified += usize::from(live.executable == expected);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    missing => wrong.push((look, missing)),
+                }
+            }
+            let ended = child.try_wait().unwrap();
+            // Kills the group while its leader is unreaped.
+            drop(group);
+            child.wait().unwrap();
+            assert_eq!(ended, None, "the relay ran all the time");
+            assert!(wrong.is_empty(), "{wrong:?}");
+            assert!(identified > LOOKS / 2, "{identified} of {LOOKS}");
+        }
     }
 }
 

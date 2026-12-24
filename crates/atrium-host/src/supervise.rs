@@ -77,11 +77,7 @@ pub fn spawn_recorded(
     };
     let raw_program = PathBuf::from(command.as_std().get_program());
     let raw_cwd = command.as_std().get_current_dir().map(PathBuf::from);
-    let path_override = command
-        .as_std()
-        .get_envs()
-        .find_map(|(k, v)| (k == "PATH").then(|| v.map(std::ffi::OsString::from)))
-        .flatten();
+    let path = ChildPath::of(command.as_std());
 
     command.kill_on_drop(true);
     command.process_group(0);
@@ -94,12 +90,7 @@ pub fn spawn_recorded(
         return Err(left(io::Error::other("spawned child has no pid")));
     };
 
-    match identify_spawned(
-        pid,
-        &raw_program,
-        raw_cwd.as_deref(),
-        path_override.as_deref(),
-    ) {
+    match identify_spawned(pid, &raw_program, raw_cwd.as_deref(), &path) {
         Ok(identity) if identity.pgid == pid => Ok(SupervisedChild { child, identity }),
         Ok(identity) => {
             let _ = signal_group(pid, libc::SIGKILL);
@@ -768,9 +759,9 @@ fn identify_spawned(
     pid: u32,
     raw_program: &std::path::Path,
     raw_cwd: Option<&std::path::Path>,
-    path_override: Option<&std::ffi::OsStr>,
+    path: &ChildPath,
 ) -> io::Result<ProcessIdentity> {
-    let executable = resolve_spawn_executable(raw_program, raw_cwd, path_override);
+    let executable = resolve_spawn_executable(raw_program, raw_cwd, path);
     #[cfg(target_os = "linux")]
     let id = identify_after_vfork_exec(pid, &executable)?;
     #[cfg(not(target_os = "linux"))]
@@ -796,10 +787,36 @@ fn identify_spawned(
     })
 }
 
+/// `PATH` in the environment of a child this process spawns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChildPath {
+    /// The command doesn't mention it: this process's own.
+    Inherited,
+    Set(std::ffi::OsString),
+    /// The child has none.
+    Unset,
+}
+
+impl ChildPath {
+    /// After an `env_clear` without a new `PATH` this says `Inherited`, because
+    /// std has no stable way to ask for it (`Command::get_env_clear`).
+    fn of(command: &std::process::Command) -> Self {
+        match command.get_envs().find(|(name, _)| *name == "PATH") {
+            None => Self::Inherited,
+            Some((_, Some(path))) => Self::Set(path.to_owned()),
+            Some((_, None)) => Self::Unset,
+        }
+    }
+}
+
+/// The file that the spawn of `program` has run, as well as it can be told
+/// afterwards. A guess: only a child that is already gone is recorded with it. A
+/// wrong one can't get anything killed: recovery compares it with what the
+/// kernel says of the pid, and refuses if they differ.
 fn resolve_spawn_executable(
     program: &std::path::Path,
     cwd: Option<&std::path::Path>,
-    path_override: Option<&std::ffi::OsStr>,
+    path: &ChildPath,
 ) -> PathBuf {
     if program.components().count() > 1 || program.is_absolute() {
         let candidate = if program.is_absolute() {
@@ -811,18 +828,78 @@ fn resolve_spawn_executable(
         };
         return std::fs::canonicalize(&candidate).unwrap_or(candidate);
     }
-    let path_var = path_override
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    if let Some(paths) = path_var {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(program);
-            if candidate.is_file() {
-                return std::fs::canonicalize(&candidate).unwrap_or(candidate);
-            }
-        }
+    let own = std::env::var_os("PATH");
+    #[cfg(target_os = "linux")]
+    let found = first_in_path(program, &linux_search_path(path, own), cwd, can_execute);
+    #[cfg(not(target_os = "linux"))]
+    let found = match path {
+        ChildPath::Set(path) => Some(path.clone()),
+        ChildPath::Inherited | ChildPath::Unset => own,
     }
-    program.to_path_buf()
+    .and_then(|paths| first_in_path(program, &paths, None, |file| file.is_file()));
+    found.unwrap_or_else(|| program.to_path_buf())
+}
+
+/// The first file named `program` in the folders of `paths` that `runs`. A
+/// folder that isn't absolute is looked up from `cwd`.
+fn first_in_path(
+    program: &std::path::Path,
+    paths: &std::ffi::OsStr,
+    cwd: Option<&std::path::Path>,
+    runs: impl Fn(&std::path::Path) -> bool,
+) -> Option<PathBuf> {
+    std::env::split_paths(paths)
+        .map(|dir| match cwd {
+            Some(cwd) => cwd.join(dir).join(program),
+            None => dir.join(program),
+        })
+        .find(|candidate| runs(candidate))
+        .map(|found| std::fs::canonicalize(&found).unwrap_or(found))
+}
+
+/// Where the C library's `execvp` looks when there is no `PATH`: glibc (since
+/// 2.24) and musl.
+#[cfg(any(target_os = "linux", test))]
+const LIBC_DEFAULT_PATH: &str = if cfg!(target_env = "musl") {
+    "/usr/local/bin:/bin:/usr/bin"
+} else {
+    "/bin:/usr/bin"
+};
+
+/// The folders in which the spawn of a child with `path` looks for its program,
+/// given this process's `own` `PATH`.
+///
+/// It is always the child's `PATH` that counts. If the command changes it, std
+/// doesn't use `posix_spawnp`, which would look in this process's: it forks,
+/// puts the child's environment in place and calls `execvp`. So after an
+/// `env_remove("PATH")` the C library finds none and takes its own default, and
+/// never looks in this process's `PATH`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_search_path(path: &ChildPath, own: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    match path {
+        ChildPath::Set(path) => Some(path.clone()),
+        ChildPath::Inherited => own,
+        ChildPath::Unset => None,
+    }
+    .unwrap_or_else(|| LIBC_DEFAULT_PATH.into())
+}
+
+/// Whether `execve` lets this user run `file`: `execvp` goes on to the next
+/// folder after `EACCES`. Asked with the effective ids, as `execve` does. A
+/// script whose interpreter is missing passes here, but not there.
+#[cfg(any(target_os = "linux", test))]
+fn can_execute(file: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    if !file.is_file() {
+        return false;
+    }
+    let Ok(file) = std::ffi::CString::new(file.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `file` is a NUL-terminated string that lives through the call,
+    // and `faccessat` only reads it.
+    unsafe { libc::faccessat(libc::AT_FDCWD, file.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1199,11 +1276,17 @@ impl LinuxStat {
             _ => false,
         }
     }
+
+    /// Whether both were read from one process that stayed in its group.
+    fn is_same_task(&self, other: &Self) -> bool {
+        self.start_time == other.start_time && self.pgid == other.pgid
+    }
 }
 
-/// Parses Linux `/proc/<pid>/stat`.
+/// Parses Linux `/proc/<pid>/stat`. `None` for a group of -1: the kernel has
+/// already let go of the task that was read, so it has no process any more.
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_proc_stat(stat_text: &str) -> io::Result<LinuxStat> {
+fn parse_linux_proc_stat(stat_text: &str) -> io::Result<Option<LinuxStat>> {
     fn bad(what: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, what)
     }
@@ -1221,11 +1304,10 @@ fn parse_linux_proc_stat(stat_text: &str) -> io::Result<LinuxStat> {
         .ok_or_else(|| bad("empty stat state"))?;
     // Field 4: ppid (skip), field 5: pgrp
     let _ppid = fields.next();
-    let pgid: u32 = fields
-        .next()
-        .ok_or_else(|| bad("missing stat pgrp"))?
-        .parse()
-        .map_err(|_| bad("invalid stat pgrp"))?;
+    let pgid: Option<u32> = match fields.next().ok_or_else(|| bad("missing stat pgrp"))? {
+        "-1" => None,
+        pgrp => Some(pgrp.parse().map_err(|_| bad("invalid stat pgrp"))?),
+    };
     // Skip fields 6..=8 (session, tty_nr, tpgid) to reach field 9 (flags).
     let flags: u64 = fields
         .nth(3)
@@ -1244,13 +1326,43 @@ fn parse_linux_proc_stat(stat_text: &str) -> io::Result<LinuxStat> {
         .ok_or_else(|| bad("missing stat starttime"))?
         .parse()
         .map_err(|_| bad("invalid stat starttime"))?;
-    Ok(LinuxStat {
+    Ok(pgid.map(|pgid| LinuxStat {
         state,
         flags,
         num_threads,
         pgid,
         start_time,
-    })
+    }))
+}
+
+/// How often a stat is read before its answer is that it can't be told.
+#[cfg(any(target_os = "linux", test))]
+const STAT_READS: usize = 8;
+
+/// The stat of whoever has a pid now, given how to `read` its text (`None`:
+/// nobody has it).
+///
+/// A removed task (see [`parse_linux_proc_stat`]) isn't always the end of its
+/// process: when a thread other than the first calls `exec`, it takes over the
+/// pid and the old leader is removed. The pid has already passed on by then, so
+/// reading again tells: there is nobody, or there is the process that lives. It
+/// takes another such `exec` to be shown a removed task again.
+#[cfg(any(target_os = "linux", test))]
+fn linux_stat_with(
+    mut read: impl FnMut() -> io::Result<Option<String>>,
+) -> io::Result<Option<LinuxStat>> {
+    for _ in 0..STAT_READS {
+        let Some(text) = read()? else {
+            return Ok(None);
+        };
+        if let Some(stat) = parse_linux_proc_stat(&text)? {
+            return Ok(Some(stat));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "the process keeps changing its first thread; try again",
+    ))
 }
 
 /// What to make of an attempt to read `/proc/<pid>/exe`.
@@ -1313,49 +1425,162 @@ fn judge_exe_read(
 
 #[cfg(target_os = "linux")]
 fn read_linux_stat(pid: u32) -> io::Result<Option<LinuxStat>> {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(text) => parse_linux_proc_stat(&text).map(Some),
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) =>
-        {
-            Ok(None)
+    linux_stat_with(
+        || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(text) => Ok(Some(text)),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        },
+    )
+}
+
+/// What identifying a process asks about it.
+#[cfg(any(target_os = "linux", test))]
+trait TaskView {
+    /// `/proc/<pid>/stat`, or `None` if there is no process.
+    fn stat(&mut self) -> io::Result<Option<LinuxStat>>;
+    /// `/proc/<pid>/exe`, which is the first thread's.
+    fn exe(&mut self) -> io::Result<PathBuf>;
+    /// The same link of any other thread that has one.
+    fn thread_exe(&mut self) -> Option<PathBuf>;
+    /// Before look number `turn` after the first.
+    fn pause(&mut self, turn: u32);
+}
+
+/// Process `pid`, as `/proc` shows it.
+#[cfg(target_os = "linux")]
+struct LinuxTask {
+    pid: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl TaskView for LinuxTask {
+    fn stat(&mut self) -> io::Result<Option<LinuxStat>> {
+        read_linux_stat(self.pid)
+    }
+
+    fn exe(&mut self) -> io::Result<PathBuf> {
+        std::fs::read_link(format!("/proc/{}/exe", self.pid))
+    }
+
+    fn thread_exe(&mut self) -> Option<PathBuf> {
+        let leader = self.pid.to_string();
+        std::fs::read_dir(format!("/proc/{}/task", self.pid))
+            .ok()?
+            .flatten()
+            .filter(|task| task.file_name() != leader.as_str())
+            .find_map(|task| std::fs::read_link(task.path().join("exe")).ok())
+    }
+
+    fn pause(&mut self, turn: u32) {
+        if turn == 0 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        Err(err) => Err(err),
     }
 }
 
-/// `/proc/<pid>/exe`. For a thread-group leader that is exiting or has exited
-/// while other threads run (`num_threads > 1`), the leader may already have
-/// dropped its `mm` so its link is `ENOENT` even while the process lives
-/// (whatever `first.state` was): then a live thread's link, which is the same
-/// executable (threads share the `mm`), is read instead. If there is none,
-/// the leader's own error stands.
-#[cfg(target_os = "linux")]
-fn read_linux_exe(pid: u32, first: &LinuxStat) -> io::Result<PathBuf> {
-    let own = std::fs::read_link(format!("/proc/{pid}/exe"));
-    let Err(err) = &own else {
-        return own;
+/// What one look at a process (its stat, its `exe`, its stat again) says.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ExeLook {
+    /// Its stat from before the `exe` was read, and that `exe`.
+    Process(LinuxStat, PathBuf),
+    NoProcess,
+    /// The process is there, before and after, but no thread showed an `exe`.
+    NoExe {
+        first: LinuxStat,
+        after: LinuxStat,
+    },
+}
+
+/// Looks once at process `pid`.
+///
+/// A first thread that is exiting, or has exited while others run, may have
+/// dropped its `mm`, so its link is `ENOENT` while the process lives. Then
+/// another thread's link is read, which is the same executable (threads share
+/// the `mm`). They are looked for whatever the stat from before said: the first
+/// of them may have started since. What one of them shows counts only if the
+/// process still has several threads afterwards. If it hasn't, it may be dead,
+/// and is judged by its own link.
+#[cfg(any(target_os = "linux", test))]
+fn look_at_exe(pid: u32, task: &mut impl TaskView) -> io::Result<ExeLook> {
+    let Some(first) = task.stat()? else {
+        return Ok(ExeLook::NoProcess);
     };
-    if err.kind() != io::ErrorKind::NotFound || first.num_threads <= 1 {
-        return own;
+    if first.is_dead() {
+        return Ok(ExeLook::NoProcess);
     }
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return own;
+    let own = task.exe();
+    let from_thread = match &own {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => task.thread_exe(),
+        _ => None,
     };
-    for task in tasks.flatten() {
-        if task
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-            == Some(pid)
-        {
-            continue;
+    // Stat and exe are two reads, so the pid could be reused in between.
+    // Read stat again and let `judge_exe_read` compare what `first` gave.
+    let after = task.stat()?;
+    let exe = match from_thread {
+        Some(executable) if after.is_some_and(|after| after.num_threads > 1) => Ok(executable),
+        _ => own,
+    };
+    let verdict = judge_exe_read(
+        exe.as_ref().map(|_| ()).map_err(io::Error::kind),
+        &first,
+        after.as_ref(),
+    );
+    match (verdict, exe, after) {
+        (ExeVerdict::Identity, Ok(executable), _) => Ok(ExeLook::Process(first, executable)),
+        (ExeVerdict::NoProcess, _, _) => Ok(ExeLook::NoProcess),
+        (_, Err(err), _) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        (_, Err(_), Some(after)) if after.is_same_task(&first) => {
+            Ok(ExeLook::NoExe { first, after })
         }
-        if let Ok(executable) = std::fs::read_link(task.path().join("exe")) {
-            return Ok(executable);
+        _ => Err(io::Error::other(format!(
+            "pid {pid} changed while its identity was being read"
+        ))),
+    }
+}
+
+/// How many more times a process that shows no `exe` is looked at: about 10 ms.
+#[cfg(any(target_os = "linux", test))]
+const EXE_LOOKS: u32 = 10;
+
+/// Looks again at the process that was `first` and showed no `exe`: the thread
+/// that was asked may have ended just then, after starting another.
+///
+/// Only an `exe` of that same process is an answer. If it ends or changes
+/// meanwhile, or still shows none, that is an error, as it was after one look;
+/// the caller's next look will say what is there.
+#[cfg(any(target_os = "linux", test))]
+fn look_again_for_exe(
+    pid: u32,
+    first: &LinuxStat,
+    task: &mut impl TaskView,
+) -> io::Result<PathBuf> {
+    for turn in 0..EXE_LOOKS {
+        task.pause(turn);
+        match look_at_exe(pid, task)? {
+            ExeLook::Process(now, executable) if now.is_same_task(first) => return Ok(executable),
+            ExeLook::NoExe { first: now, .. } if now.is_same_task(first) => {}
+            _ => break,
         }
     }
-    own
+    Err(exe_unknown(pid))
+}
+
+/// Not `ENOENT`, which would read as if there were no process.
+#[cfg(any(target_os = "linux", test))]
+fn exe_unknown(pid: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("the executable of pid {pid} can't be read now; try again"),
+    )
 }
 
 /// The leader can drop its mm while other threads keep running. Even a
@@ -1397,52 +1622,33 @@ fn platform_identify(pid: u32, _raw_pid: i32) -> io::Result<Option<ProcessIdenti
 /// we just started and have not reaped.
 #[cfg(target_os = "linux")]
 fn linux_identify(pid: u32, spawned_exe: Option<&Path>) -> io::Result<Option<ProcessIdentity>> {
-    let Some(first) = read_linux_stat(pid)? else {
-        return Ok(None);
-    };
-    if first.is_dead() {
-        return Ok(None);
-    }
-    let exe = read_linux_exe(pid, &first);
-    // Stat and exe are two reads, so the pid could be reused in between.
-    // Read stat again and let `judge_exe_read` compare what `first` gave.
-    let after = read_linux_stat(pid)?;
-    let verdict = judge_exe_read(
-        exe.as_ref().map(|_| ()).map_err(io::Error::kind),
-        &first,
-        after.as_ref(),
-    );
-    let executable = match (verdict, exe) {
-        (ExeVerdict::Identity, Ok(executable)) => executable,
-        (ExeVerdict::NoProcess, _) => return Ok(None),
-        (ExeVerdict::Unverifiable, Err(err))
-            if let (Some(expected), Some(after)) = (spawned_exe, after)
-                && can_wait_for_spawned_exit(pid, err.kind(), &first, &after) =>
-        {
-            // Linux delays reporting the leader's exit to waitid until all
-            // its threads are gone. Keep the wait short on the caller's thread.
-            if !wait_until_exited_no_reap_sync(pid, Duration::from_millis(50))? {
-                return Err(err);
-            }
-            let timings = platform_zombie_timings(parse_raw_pid(pid)?)?;
-            if !spawned_exit_confirmed(&first, timings, peek_exit(pid)?) {
-                return Err(err);
-            }
-            expected.to_path_buf()
-        }
-        (_, Err(err)) => return Err(err),
-        (_, Ok(_)) => {
-            return Err(io::Error::other(format!(
-                "pid {pid} changed while its identity was being read"
-            )));
-        }
-    };
-    Ok(Some(ProcessIdentity {
+    let identity = |stat: LinuxStat, executable| ProcessIdentity {
         pid,
-        pgid: first.pgid,
-        start_time: first.start_time,
+        pgid: stat.pgid,
+        start_time: stat.start_time,
         executable,
-    }))
+    };
+    let mut task = LinuxTask { pid };
+    let (first, after) = match look_at_exe(pid, &mut task)? {
+        ExeLook::Process(stat, executable) => return Ok(Some(identity(stat, executable))),
+        ExeLook::NoProcess => return Ok(None),
+        ExeLook::NoExe { first, after } => (first, after),
+    };
+    // Linux delays reporting the leader's exit to waitid until all its threads
+    // are gone. Keep the wait short on the caller's thread. A child that hasn't
+    // exited by then lives, without its first thread.
+    if let Some(expected) = spawned_exe
+        && can_wait_for_spawned_exit(pid, io::ErrorKind::NotFound, &first, &after)
+        && wait_until_exited_no_reap_sync(pid, Duration::from_millis(50))?
+    {
+        let timings = platform_zombie_timings(parse_raw_pid(pid)?)?;
+        if !spawned_exit_confirmed(&first, timings, peek_exit(pid)?) {
+            return Err(exe_unknown(pid));
+        }
+        return Ok(Some(identity(first, expected.to_path_buf())));
+    }
+    let executable = look_again_for_exe(pid, &first, &mut task)?;
+    Ok(Some(identity(first, executable)))
 }
 
 /// Looks for living members of group `pgid`. The unreaped leader pins the group
@@ -1731,7 +1937,9 @@ pub(crate) fn identify_shell(
     cwd: &std::path::Path,
     path_env: Option<&std::ffi::OsStr>,
 ) -> io::Result<ProcessIdentity> {
-    identify_spawned(pid, program, Some(cwd), path_env)
+    // The terminal's environment is built from nothing.
+    let path = path_env.map_or(ChildPath::Unset, |path| ChildPath::Set(path.to_owned()));
+    identify_spawned(pid, program, Some(cwd), &path)
 }
 
 /// For [`crate::pty`]: how the shell, an unreaped child of this process,
@@ -2524,7 +2732,7 @@ mod unit_tests {
         // tpgid -1, flags 4194304 (field 9), ..., starttime 987654321 (field 22).
         let sample = "4242 (weird (comm) name\nline2) S 1 4242 4242 0 -1 4194304 \
             100 0 1 0 10 5 0 0 20 0 3 0 987654321 12345678 100";
-        let stat = parse_linux_proc_stat(sample).unwrap();
+        let stat = parse_linux_proc_stat(sample).unwrap().unwrap();
         assert_eq!(stat.state, 'S');
         assert_eq!(stat.pgid, 4242);
         assert_eq!(stat.flags, 4_194_304);
@@ -2539,6 +2747,405 @@ mod unit_tests {
         assert!(parse_linux_proc_stat(sample).is_err());
         assert!(parse_linux_proc_stat("no parenthesis").is_err());
     }
+
+    /// The text of `/proc/7/stat` with process group `pgrp`.
+    fn stat_text(pgrp: &str) -> String {
+        format!("7 (x) S 1 {pgrp} 7 0 -1 4194304 100 0 1 0 10 5 0 0 20 0 1 0 500 123 100")
+    }
+
+    /// #63: a group of -1 is a task that was removed, and nothing else is.
+    #[test]
+    fn linux_stat_parser_takes_only_group_minus_one_for_a_removed_task() {
+        assert_eq!(parse_linux_proc_stat(&stat_text("-1")).unwrap(), None);
+        let stat = parse_linux_proc_stat(&stat_text("7")).unwrap().unwrap();
+        assert_eq!((stat.pgid, stat.start_time), (7, 500));
+        for pgrp in ["-2", "-01", "-", "--1", "-1x", "x", "4294967296"] {
+            let err = parse_linux_proc_stat(&stat_text(pgrp)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{pgrp}");
+        }
+        // A text that is cut off is malformed, whatever its group.
+        for cut in ["7 (x) X 0 -1", "7 (x) X 0 -1 -1 0 -1 4194304 100 0"] {
+            let err = parse_linux_proc_stat(cut).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{cut}");
+        }
+    }
+
+    /// #63: what `linux_stat_with` says after these answers, the last of which
+    /// repeats, and how many it asked for.
+    fn stat_after(texts: &[Option<&str>]) -> (io::Result<Option<LinuxStat>>, usize) {
+        let mut reads = 0;
+        let stat = linux_stat_with(|| {
+            let text = texts[reads.min(texts.len() - 1)];
+            reads += 1;
+            Ok(text.map(stat_text))
+        });
+        (stat, reads)
+    }
+
+    #[test]
+    fn a_removed_task_is_no_process_unless_another_has_its_pid() {
+        // Reaped: nobody has the pid any more.
+        let (stat, reads) = stat_after(&[Some("-1"), None]);
+        assert_eq!((stat.unwrap(), reads), (None, 2));
+        // Another thread called `exec` and has the pid now: the process lives,
+        // so "no process" would be wrong.
+        let (stat, reads) = stat_after(&[Some("-1"), Some("7")]);
+        assert_eq!((stat.unwrap().map(|stat| stat.pgid), reads), (Some(7), 2));
+        // It can't be told: neither a process nor none, and not for ever.
+        let (stat, reads) = stat_after(&[Some("-1")]);
+        assert_eq!(stat.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(reads, STAT_READS);
+        // Everything else is said at once.
+        let (stat, reads) = stat_after(&[None]);
+        assert_eq!((stat.unwrap(), reads), (None, 1));
+        let (stat, reads) = stat_after(&[Some("-2")]);
+        assert_eq!(stat.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reads, 1);
+        let denied = linux_stat_with(|| Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// A folder of its own for one test, deleted at the end.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("atrium-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // As the kernel gives it (macOS: `/private/var`, not `/var`).
+            Self(std::fs::canonicalize(dir).unwrap())
+        }
+
+        /// Adds an empty file with `mode`.
+        fn file(&self, path: &str, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let path = self.0.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// #63: the search passes over what the kernel can't run, and looks up a
+    /// folder that isn't absolute from the child's.
+    #[test]
+    fn the_search_skips_what_this_user_cant_execute() {
+        let dir = TestDir::new("path-search");
+        dir.file("plain/tool", 0o644);
+        std::fs::create_dir_all(dir.0.join("folder/tool")).unwrap();
+        dir.file("first/tool", 0o755);
+        dir.file("second/tool", 0o755);
+        dir.file("tool", 0o755);
+
+        let tool = std::path::Path::new("tool");
+        let search = |paths: &str| {
+            first_in_path(tool, paths.as_ref(), Some(&dir.0), can_execute)
+                .map(|found| found.strip_prefix(&dir.0).unwrap().to_path_buf())
+        };
+        let found = |path: &str| Some(PathBuf::from(path));
+        assert_eq!(
+            search("missing:plain:folder:first:second"),
+            found("first/tool")
+        );
+        assert_eq!(search("second:first"), found("second/tool"));
+        // An empty entry is the child's folder itself.
+        assert_eq!(search("plain::first"), found("tool"));
+        assert_eq!(search("missing:plain:folder"), None);
+        // The same with folders that are absolute.
+        let absolute = ["plain", "first"].map(|name| dir.0.join(name));
+        let absolute = std::env::join_paths(absolute).unwrap();
+        assert_eq!(
+            search(absolute.to_str().expect("a temp folder in UTF-8")),
+            found("first/tool")
+        );
+    }
+
+    /// #63: the search is in the child's own `PATH`. Without one it is in the C
+    /// library's default, never in this process's.
+    #[test]
+    fn the_search_is_in_the_childs_own_path() {
+        let own = || Some(std::ffi::OsString::from("/ours"));
+        let mut command = std::process::Command::new("tool");
+        command.env("OTHER", "/other");
+        let path = ChildPath::of(&command);
+        assert_eq!(path, ChildPath::Inherited);
+        assert_eq!(linux_search_path(&path, own()), "/ours");
+        // This process has none either.
+        assert_eq!(linux_search_path(&path, None), LIBC_DEFAULT_PATH);
+
+        command.env("PATH", "/theirs");
+        let path = ChildPath::of(&command);
+        assert_eq!(path, ChildPath::Set("/theirs".into()));
+        assert_eq!(linux_search_path(&path, own()), "/theirs");
+
+        // An empty one isn't a missing one.
+        command.env("PATH", "");
+        assert_eq!(linux_search_path(&ChildPath::of(&command), own()), "");
+
+        command.env_remove("PATH");
+        let path = ChildPath::of(&command);
+        assert_eq!(path, ChildPath::Unset);
+        assert_eq!(linux_search_path(&path, own()), LIBC_DEFAULT_PATH);
+    }
+
+    /// #63: the same through a real spawn. The child is gone before it is
+    /// identified, so what is recorded is the search's answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_is_gone_is_recorded_with_the_file_that_ran() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = TestDir::new("path-spawn");
+        dir.file("plain/tool", 0o644);
+        std::fs::create_dir_all(dir.0.join("first")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.0.join("first/tool")).unwrap();
+
+        let mut command = std::process::Command::new("tool");
+        command
+            .args(["-c", "exit 0"])
+            .env("PATH", "plain:first")
+            .current_dir(&dir.0)
+            .process_group(0);
+        let mut child = command.spawn().expect("the kernel finds first/tool");
+        let pid = child.id();
+        let exited = wait_until_exited_no_reap_sync(pid, Duration::from_secs(60));
+        let found = identify_spawned(
+            pid,
+            std::path::Path::new("tool"),
+            Some(&dir.0),
+            &ChildPath::of(&command),
+        );
+        assert!(child.wait().unwrap().success());
+        assert!(exited.unwrap(), "it was gone when it was identified");
+        assert_eq!(
+            found.unwrap().executable,
+            std::fs::canonicalize("/bin/sh").unwrap()
+        );
+    }
+
+    /// #63: without a `PATH` the spawn finds the program where this file says
+    /// the C library looks. The child waits for input, so the kernel names its
+    /// executable.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn without_a_path_the_spawn_looks_in_the_default_folders() {
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "read _"])
+            .env_remove("PATH")
+            .stdin(std::process::Stdio::piped());
+        let mut child = spawn_recorded(command).expect("sh is in a default folder");
+        let live = identify(child.identity.pid);
+        terminate(&mut child, Duration::ZERO).await.unwrap();
+        assert_eq!(
+            live.unwrap().expect("it waits for input").executable,
+            resolve_spawn_executable(std::path::Path::new("sh"), None, &ChildPath::Unset)
+        );
+    }
+
+    /// One look at a process whose `/proc` entries say these things in turn.
+    #[derive(Clone, Copy)]
+    struct Shown {
+        first: Option<LinuxStat>,
+        exe: Result<&'static str, io::ErrorKind>,
+        thread_exe: Option<&'static str>,
+        after: Option<LinuxStat>,
+    }
+
+    /// Shows one of `looks` after the other, and the last one for ever.
+    struct ShownTask<'a> {
+        looks: &'a [Shown],
+        turn: usize,
+        /// Whether this look has read its first stat.
+        begun: bool,
+    }
+
+    impl<'a> ShownTask<'a> {
+        fn new(looks: &'a [Shown]) -> Self {
+            Self {
+                looks,
+                turn: 0,
+                begun: false,
+            }
+        }
+
+        fn now(&self) -> Shown {
+            self.looks[self.turn.min(self.looks.len() - 1)]
+        }
+    }
+
+    impl TaskView for ShownTask<'_> {
+        fn stat(&mut self) -> io::Result<Option<LinuxStat>> {
+            let again = std::mem::replace(&mut self.begun, true);
+            Ok(if again {
+                self.now().after
+            } else {
+                self.now().first
+            })
+        }
+
+        fn exe(&mut self) -> io::Result<PathBuf> {
+            self.now().exe.map(PathBuf::from).map_err(io::Error::from)
+        }
+
+        fn thread_exe(&mut self) -> Option<PathBuf> {
+            self.now().thread_exe.map(PathBuf::from)
+        }
+
+        fn pause(&mut self, turn: u32) {
+            assert_eq!(turn as usize, self.turn);
+            self.turn += 1;
+            self.begun = false;
+        }
+    }
+
+    const NO_EXE: Result<&str, io::ErrorKind> = Err(io::ErrorKind::NotFound);
+
+    /// A leader that has exited while `threads - 1` others run.
+    fn exited_leader(threads: u64) -> LinuxStat {
+        with_threads(stat('Z', LIVE | PF_EXITING, 500), threads)
+    }
+
+    /// #63: the first thread was started, and the leader exited, after the stat
+    /// was read. That stat shows one thread, but the process has another.
+    #[test]
+    fn a_leader_that_exits_after_a_late_first_thread_is_identified() {
+        let first = stat('S', LIVE, 500);
+        for after in [
+            exited_leader(2),
+            with_threads(stat('R', LIVE | PF_EXITING, 500), 2),
+        ] {
+            let shown = Shown {
+                first: Some(first),
+                exe: NO_EXE,
+                thread_exe: Some("/bin/live"),
+                after: Some(after),
+            };
+            assert_eq!(
+                look_at_exe(100, &mut ShownTask::new(&[shown])).unwrap(),
+                ExeLook::Process(first, "/bin/live".into()),
+                "{after:?}"
+            );
+        }
+    }
+
+    /// #63: another thread's `exe` makes nobody a living process who isn't, and
+    /// nobody the same process who may be another.
+    #[test]
+    fn a_threads_exe_counts_only_for_the_same_process_while_it_has_threads() {
+        let first = stat('S', LIVE, 500);
+        let look = |exe, after| {
+            let shown = Shown {
+                first: Some(first),
+                exe,
+                thread_exe: Some("/bin/live"),
+                after,
+            };
+            look_at_exe(100, &mut ShownTask::new(&[shown]))
+        };
+        // It has ended since, or is about to.
+        for after in [
+            None,
+            Some(exited_leader(1)),
+            Some(stat('X', LIVE | PF_EXITING, 500)),
+            Some(stat('R', LIVE | PF_EXITING, 500)),
+        ] {
+            assert_eq!(
+                look(NO_EXE, after).unwrap(),
+                ExeLook::NoProcess,
+                "{after:?}"
+            );
+        }
+        // One thread is left, and it isn't ending: it has just called `exec`,
+        // and its own link will say what it runs.
+        assert_eq!(
+            look(NO_EXE, Some(first)).unwrap(),
+            ExeLook::NoExe {
+                first,
+                after: first
+            }
+        );
+        // The pid is another process's, or the process has changed its group.
+        // Somebody lives there, so it isn't `ENOENT`.
+        for after in [
+            with_threads(stat('S', LIVE, 501), 2),
+            with_threads(stat('S', LIVE, 499), 2),
+            in_group(exited_leader(2), 200),
+            stat('S', LIVE, 501),
+        ] {
+            let err = look(NO_EXE, Some(after)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other, "{after:?}");
+        }
+        // A link that may not be read isn't replaced by another one.
+        let err = look(Err(io::ErrorKind::PermissionDenied), Some(exited_leader(2))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// #63: threads that end while they are looked for are looked for again, a
+    /// limited number of times, and only in the same process.
+    #[test]
+    fn a_process_that_shows_no_exe_is_looked_at_again() {
+        let leader = exited_leader(2);
+        let hidden = Shown {
+            first: Some(leader),
+            exe: NO_EXE,
+            thread_exe: None,
+            after: Some(leader),
+        };
+        assert_eq!(
+            look_at_exe(100, &mut ShownTask::new(&[hidden])).unwrap(),
+            ExeLook::NoExe {
+                first: leader,
+                after: leader
+            }
+        );
+        let again = |then: &[Shown]| {
+            let looks: Vec<Shown> = [hidden, hidden].iter().chain(then).copied().collect();
+            let mut task = ShownTask::new(&looks);
+            let found = look_again_for_exe(100, &leader, &mut task);
+            (found.map_err(|err| err.kind()), task.turn)
+        };
+        let found = Shown {
+            thread_exe: Some("/bin/live"),
+            ..hidden
+        };
+        assert_eq!(again(&[found]), (Ok("/bin/live".into()), 2));
+
+        // It lives and never shows one: "try again", not `ENOENT`.
+        let try_again = Err(io::ErrorKind::WouldBlock);
+        assert_eq!(again(&[]), (try_again.clone(), EXE_LOOKS as usize));
+
+        // It is gone, or another process has the pid, whose `exe` isn't the
+        // answer: refused, as after the first look.
+        let gone = Shown {
+            first: None,
+            ..hidden
+        };
+        assert_eq!(again(&[gone]), (try_again.clone(), 2));
+        for other in [stat('S', LIVE, 501), in_group(stat('S', LIVE, 500), 200)] {
+            let other = Shown {
+                first: Some(other),
+                exe: Ok("/bin/other"),
+                thread_exe: None,
+                after: Some(other),
+            };
+            assert_eq!(again(&[other]), (try_again.clone(), 2));
+        }
+        let denied = Shown {
+            exe: Err(io::ErrorKind::PermissionDenied),
+            ..hidden
+        };
+        assert_eq!(again(&[denied]), (Err(io::ErrorKind::PermissionDenied), 2));
+    }
+
     /// A task as `/proc/<pid>/stat` shows it: one thread, process group 100.
     fn stat(state: char, flags: u64, start_time: u64) -> LinuxStat {
         LinuxStat {
@@ -3299,8 +3906,8 @@ mod unit_tests {
         assert_eq!(start_time, live.start_time);
 
         let sh = Path::new("/bin/sh");
-        let expected_exe = resolve_spawn_executable(sh, None, None);
-        let fallback_id = identify_spawned(pid, sh, None, None)
+        let expected_exe = resolve_spawn_executable(sh, None, &ChildPath::Inherited);
+        let fallback_id = identify_spawned(pid, sh, None, &ChildPath::Inherited)
             .expect("identify_spawned must succeed for unreaped zombie");
         assert_eq!(fallback_id.pid, live.pid);
         assert_eq!(fallback_id.pgid, live.pgid);
@@ -3331,7 +3938,7 @@ mod unit_tests {
         assert_eq!(identify(pid).expect("identify after reap"), None);
         let err = platform_zombie_timings(raw_pid).expect_err("reaped child must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        let err = identify_spawned(pid, sh, None, None)
+        let err = identify_spawned(pid, sh, None, &ChildPath::Inherited)
             .expect_err("identify_spawned after reap must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
