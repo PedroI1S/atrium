@@ -1,6 +1,6 @@
 # issue69-check-runner handoff
 
-The check runner asks again after a pause, times a check from its spawn, skips the closing fingerprint of a run that started nothing, and starts the check in the folder that was looked at. All five points of the brief are written. **No test has run yet**: only `cargo fmt` and `cargo check` did, on macOS.
+The check runner asks again after a pause, times a check from its spawn, skips the closing fingerprint of a run that started nothing, and starts the check in the folder that was looked at. All five points of the brief are written. The writer ran no test; the verification below was run afterwards by the orchestrator.
 
 ## What changed
 All in `crates/atrium-checks/src/runner.rs`. The public API is the same.
@@ -28,7 +28,13 @@ All in `crates/atrium-checks/src/runner.rs`. The public API is the same.
 | `folder_replaced_during_intent_starts_nothing` | 4 | The check runs in the new folder |
 | `folder_replaced_right_before_the_spawn_is_not_entered` (unit test, `runner.rs`) | 4 | The same |
 
-The last column is from reading the code, not from a run. Two older unit tests also check the new "was a process started" answer.
+The last column was written from reading the code; the verification below confirmed that the first four fail. Two older unit tests also check the new "was a process started" answer.
+
+## Verified (macOS, commit `63cca861`)
+- `cargo fmt --all --check` and `cargo clippy -p atrium-checks --all-targets -- -D warnings`: clean.
+- `cargo test -p atrium-checks`: 68 passed, 0 failed.
+- With `dev`'s `runner.rs`: the four new tests of `m2s1_checks` fail. The fifth is a unit test that needs the new code's test hook, so it can't run there.
+- Linux: only in CI.
 
 ## For the verification task
 ```
