@@ -646,7 +646,7 @@ fn ambiguous_tail(chars: &[char], start: usize, tails: &mut Vec<String>, m: &mut
     }
 }
 
-type LexCache = HashMap<(String, u8), Rc<Lexed>>;
+pub(super) type LexCache = HashMap<(String, u8), Rc<Lexed>>;
 
 fn refresh_ids(l: &mut Lexed, m: &mut ComputeBudget) {
     let n = l.units.len() + l.units.iter().map(|u| u.compound.len()).sum::<usize>();
@@ -2880,7 +2880,6 @@ fn unwrap_readings_bounded(
             Some(&mut out),
             None,
             &mut inv_unbounded,
-            0,
             m,
         );
         if inv_unbounded {
@@ -3024,7 +3023,6 @@ fn unwrap_steps(
             Some(&mut extra_readings),
             None,
             &mut unbounded,
-            0,
             m,
         );
     }
@@ -3045,6 +3043,27 @@ fn unwrap_reading(
 ) -> (Vec<String>, bool, u32) {
     let mut unbounded = false;
     unwrap_reading_steps(argv, mask, resolve, None, cache, None, &mut unbounded, m)
+}
+
+/// The names [`unwrap_reading_steps`] reads through to the command behind
+/// them. It stops at any name not listed here, so `deny::stdin_is_data` can
+/// ask by the name alone (issue 48).
+pub(super) fn unwraps(name: &str) -> bool {
+    matches!(
+        name,
+        "{" | "}"
+            | "!"
+            | "do"
+            | "then"
+            | "else"
+            | "elif"
+            | "if"
+            | "while"
+            | "until"
+            | "coproc"
+            | "env"
+            | "arch"
+    ) || wrapper_opts(name).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3085,6 +3104,9 @@ fn unwrap_reading_steps(
             st.push(own_vec(&a, m));
         }
         let b = base(first, m).into_owned();
+        if !unwraps(&b) {
+            break;
+        }
         // options with a table, then `operands` words before the command
         let table = |a: &mut Vec<String>,
                      o: &Opts,
@@ -3667,6 +3689,12 @@ fn substituted_program_at(
     None
 }
 
+/// The names [`reads_stdin_as_script`] knows; it answers no for any other
+/// (issue 48, `deny::stdin_is_data`).
+pub(super) const STDIN_SCRIPTS: &[&str] = &[
+    "at", "batch", "script", "chroot", "crontab", "make", "gmake",
+];
+
 /// Commands that run their standard input as a script of commands without
 /// being a shell: `at`, `batch`, `crontab -`, `make -f -`, `script`.
 pub(super) fn reads_stdin_as_script(eff: &[String], m: &mut ComputeBudget) -> bool {
@@ -3678,7 +3706,11 @@ pub(super) fn reads_stdin_as_script(eff: &[String], m: &mut ComputeBudget) -> bo
         return false;
     }
     let stdin = |w: &str| matches!(w, "-" | "/dev/stdin" | "/dev/fd/0");
-    match &*base(first, m) {
+    let name = base(first, m);
+    if !STDIN_SCRIPTS.contains(&&*name) {
+        return false;
+    }
+    match &*name {
         // with `-f FILE` the job comes from the file, but a body given on
         // stdin is still read as one (it costs nothing to check)
         "at" | "batch" => true,
@@ -4493,22 +4525,6 @@ fn scan_env(
     }
 }
 
-fn push_bounded_str(
-    out: &mut Vec<String>,
-    val: String,
-    unbounded: &mut bool,
-    m: &mut ComputeBudget,
-) {
-    if contains_str(out, &val, m) {
-        return;
-    }
-    if out.len() < MAX_UNKNOWN_EMIT {
-        out.push(val);
-    } else {
-        *unbounded = true;
-    }
-}
-
 fn push_bounded_vec(
     out: &mut Vec<Vec<String>>,
     val: Vec<String>,
@@ -4525,12 +4541,174 @@ fn push_bounded_vec(
     }
 }
 
+/// [`push_bounded_vec`] for a text, given as the `parts` it joins: they are
+/// compared in place, and copied only when the text is kept.
+fn push_bounded_parts(
+    out: &mut Vec<String>,
+    parts: &[&str],
+    unbounded: &mut bool,
+    m: &mut ComputeBudget,
+) {
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    for kept in out.iter() {
+        // a text of another length is told apart without reading it
+        if spent(m, if kept.len() == len { len } else { 1 }) {
+            return;
+        }
+        let mut rest = (kept.len() == len).then_some(kept.as_str());
+        for p in parts {
+            rest = rest.and_then(|r| r.strip_prefix(p));
+        }
+        if rest.is_some() {
+            return;
+        }
+    }
+    if out.len() >= MAX_UNKNOWN_EMIT {
+        *unbounded = true;
+    } else if !spent_alloc(m, len) {
+        out.push(parts.concat());
+    }
+}
+
+/// [`push_bounded_vec`] of borrowed words, compared in place and copied only
+/// when they are kept.
+fn push_bounded_words(
+    out: &mut Vec<Vec<String>>,
+    val: &[&str],
+    unbounded: &mut bool,
+    m: &mut ComputeBudget,
+) {
+    if val.is_empty() {
+        return;
+    }
+    for kept in out.iter() {
+        if spent(m, 1) {
+            return;
+        }
+        let mut same = kept.len() == val.len();
+        for (k, w) in kept.iter().zip(val) {
+            if !same {
+                break;
+            }
+            if spent(m, if k.len() == w.len() { w.len() } else { 1 }) {
+                return;
+            }
+            same = k == w;
+        }
+        if same {
+            return;
+        }
+    }
+    if out.len() >= MAX_UNKNOWN_EMIT {
+        *unbounded = true;
+    } else if let Some(c) = own_words(val, m) {
+        out.push(c);
+    }
+}
+
+/// Charges and copies borrowed words (§8); `None` when the budget is spent.
+fn own_words(v: &[&str], m: &mut ComputeBudget) -> Option<Vec<String>> {
+    let bytes = v
+        .iter()
+        .map(|w| w.len() + std::mem::size_of::<String>())
+        .sum();
+    (!spent_alloc(m, bytes)).then(|| v.iter().map(|w| w.to_string()).collect())
+}
+
+/// Pushes `x`, the list's growth charged first (§8). `true` once the budget is
+/// spent: nothing is pushed.
+fn push_grown<T>(v: &mut Vec<T>, x: T, m: &mut ComputeBudget) -> bool {
+    if grow(v, m) {
+        return true;
+    }
+    v.push(x);
+    false
+}
+
+/// Room for `n` borrowed words, charged first (§8); `None` when the budget
+/// is spent.
+fn word_refs<'a>(n: usize, m: &mut ComputeBudget) -> Option<Vec<&'a str>> {
+    (!spent_alloc(m, n.saturating_mul(std::mem::size_of::<&str>()))).then(|| Vec::with_capacity(n))
+}
+
+/// The words of a command from one of them on, quoted and joined once: the
+/// text from any later word on is the end of it.
+struct QuotedTail {
+    text: String,
+    /// The index of the first word in `text`.
+    from: usize,
+    /// Where each word starts in `text`.
+    at: Vec<usize>,
+}
+
+impl QuotedTail {
+    /// `None` when the budget is spent.
+    fn new(a: &[&str], from: usize, m: &mut ComputeBudget) -> Option<Self> {
+        let words: Vec<String> = a.iter().skip(from).map(|w| quote(w, m)).collect();
+        if spent_alloc(
+            m,
+            strings_bytes(&words) + words.len() * std::mem::size_of::<usize>(),
+        ) {
+            return None;
+        }
+        let mut next = 0;
+        let at = words
+            .iter()
+            .map(|w| {
+                let at = next;
+                next += w.len() + 1;
+                at
+            })
+            .collect();
+        Some(Self {
+            text: words.join(" "),
+            from,
+            at,
+        })
+    }
+
+    /// The words from index `i` on; `None` when there are none.
+    fn after(&self, i: usize) -> Option<&str> {
+        let at = *self.at.get(i.checked_sub(self.from)?)?;
+        self.text.get(at..)
+    }
+}
+
 /// Fail-closed expansion for an unknown `env` or `command` invocation:
 /// treats every remaining non-option word as a possible start of the payload
 /// and collects every `-C`/`--chdir` and `-S`/`--split-string` value.
 #[allow(clippy::too_many_arguments)]
-fn expand_unknown_env_cmd(
+pub(super) fn expand_unknown_env_cmd(
     a: &[String],
+    is_env: bool,
+    depth: u8,
+    cache: &mut LexCache,
+    readings: Option<&mut Vec<Vec<String>>>,
+    payloads: Option<&mut Vec<String>>,
+    unbounded: &mut bool,
+    m: &mut ComputeBudget,
+) {
+    if a.len() > MAX_UNKNOWN_STARTS {
+        *unbounded = true;
+        return;
+    }
+    let Some(mut words) = word_refs(a.len(), m) else {
+        return;
+    };
+    words.extend(a.iter().map(String::as_str));
+    expand_unknown_words(
+        &words, is_env, depth, cache, readings, payloads, unbounded, 0, m,
+    );
+}
+
+/// [`expand_unknown_env_cmd`] on borrowed words. Every `S` of a short-option
+/// word is a reading of its own with the same words after it, so nothing here
+/// copies those words but a reading that is kept (`MAX_UNKNOWN_EMIT` at
+/// most), and the expansion ends once no reading could change anything
+/// (issue 48).
+#[allow(clippy::too_many_arguments)]
+fn expand_unknown_words(
+    a: &[&str],
     is_env: bool,
     depth: u8,
     cache: &mut LexCache,
@@ -4547,11 +4725,24 @@ fn expand_unknown_env_cmd(
     if m.is_exhausted() {
         return;
     }
-    let mut split_vals: Vec<(usize, String)> = vec![];
-    let mut chdir_vals: Vec<(usize, String)> = vec![];
+    // Every list asked for is full and one more reading was left out: the
+    // rest can only leave more out.
+    macro_rules! settled {
+        () => {
+            *unbounded
+                && readings
+                    .as_ref()
+                    .is_none_or(|r| r.len() >= MAX_UNKNOWN_EMIT)
+                && payloads
+                    .as_ref()
+                    .is_none_or(|p| p.len() >= MAX_UNKNOWN_EMIT)
+        };
+    }
+    let mut split_vals: Vec<(usize, &str)> = vec![];
+    let mut chdir_vals: Vec<(usize, &str)> = vec![];
     if is_env {
         for mi in 1..a.len() {
-            let w = &a[mi];
+            let w = a[mi];
             if spent(m, w.len()) {
                 return;
             }
@@ -4560,183 +4751,115 @@ fn expand_unknown_env_cmd(
             } else {
                 None
             };
-            let lw = long.as_deref().unwrap_or(w.as_str());
+            let lw = long.as_deref().unwrap_or(w);
+            // the value after `=` ends `w` too (`env_long` keeps it)
+            let value = |v: &str| &w[w.len() - v.len()..];
+            let next = a.get(mi + 1).copied();
             if lw == "--split-string" {
-                if let Some(v) = a.get(mi + 1) {
-                    split_vals.push((mi + 2, own(v, m)));
+                if let Some(v) = next
+                    && push_grown(&mut split_vals, (mi + 2, v), m)
+                {
+                    return;
                 }
             } else if let Some(v) = lw.strip_prefix("--split-string=") {
-                split_vals.push((mi + 1, own(v, m)));
+                if push_grown(&mut split_vals, (mi + 1, value(v)), m) {
+                    return;
+                }
             } else if lw == "--chdir" {
-                if let Some(v) = a.get(mi + 1) {
-                    chdir_vals.push((mi, own(v, m)));
+                if let Some(v) = next
+                    && push_grown(&mut chdir_vals, (mi, v), m)
+                {
+                    return;
                 }
             } else if let Some(v) = lw.strip_prefix("--chdir=") {
-                chdir_vals.push((mi, own(v, m)));
+                if push_grown(&mut chdir_vals, (mi, value(v)), m) {
+                    return;
+                }
             } else if w.starts_with('-') && !w.starts_with("--") {
                 // `w` starts with the one-byte `-`; `pos` is the byte index
                 // of a one-byte `S`/`C`, so every slice is at a char boundary
                 for (pos, _) in w[1..].match_indices('S') {
                     let after = &w[1 + pos + 1..];
-                    if !after.is_empty() {
-                        split_vals.push((mi + 1, own(after, m)));
-                    } else if let Some(v) = a.get(mi + 1) {
-                        split_vals.push((mi + 2, own(v, m)));
+                    let v = if after.is_empty() {
+                        next.map(|v| (mi + 2, v))
+                    } else {
+                        Some((mi + 1, after))
+                    };
+                    if let Some(v) = v
+                        && push_grown(&mut split_vals, v, m)
+                    {
+                        return;
                     }
                 }
                 for (pos, _) in w[1..].match_indices('C') {
                     let after = &w[1 + pos + 1..];
-                    if !after.is_empty() {
-                        chdir_vals.push((mi, own(after, m)));
-                    } else if let Some(v) = a.get(mi + 1) {
-                        chdir_vals.push((mi, own(v, m)));
+                    let v = if after.is_empty() { next } else { Some(after) };
+                    if let Some(v) = v
+                        && push_grown(&mut chdir_vals, (mi, v), m)
+                    {
+                        return;
                     }
                 }
             }
         }
     }
 
-    let with_tail = |tail: usize, s: &str, m: &mut ComputeBudget| -> String {
-        if tail >= a.len() {
-            own(s, m)
-        } else {
-            let tail_words: Vec<String> = a[tail..].iter().map(|w| quote(w, m)).collect();
-            if spent_alloc(m, s.len() + strings_bytes(&tail_words) + 1) {
-                return String::new();
-            }
-            format!("{s} {}", tail_words.join(" "))
+    // the words after the first value found, for every payload below (both
+    // lists are in the words' order)
+    let first = split_vals
+        .first()
+        .map(|v| v.0)
+        .into_iter()
+        .chain(chdir_vals.first().map(|c| c.0 + 1))
+        .min();
+    let quoted = match first {
+        Some(from) if payloads.is_some() => {
+            let Some(q) = QuotedTail::new(a, from, m) else {
+                return;
+            };
+            Some(q)
         }
+        _ => None,
     };
+    let after = |i: usize| quoted.as_ref().and_then(|q| q.after(i));
 
-    for (tail, s) in &split_vals {
-        if m.is_exhausted() {
+    for &(tail, s) in &split_vals {
+        if m.is_exhausted() || settled!() {
             return;
         }
         if let Some(p) = payloads.as_deref_mut() {
-            let t = with_tail(*tail, s, m);
-            push_bounded_str(p, t, unbounded, m);
+            match after(tail) {
+                Some(rest) => push_bounded_parts(p, &[s, " ", rest], unbounded, m),
+                None => push_bounded_parts(p, &[s], unbounded, m),
+            }
         }
         let (sw, depth_exceeded) = split_words(s, depth + 1, cache, m);
         if depth_exceeded {
             *unbounded = true;
         }
-        let mut sp = sw;
-        sp.extend(own_vec(&a[(*tail).min(a.len())..], m));
-        if !sp.is_empty() {
-            if sp.len() > MAX_UNKNOWN_STARTS {
-                *unbounded = true;
-            } else {
-                if let Some(r) = readings.as_deref_mut() {
-                    let c = own_vec(&sp, m);
-                    push_bounded_vec(r, c, unbounded, m);
-                }
-                if sp[0].starts_with('-') || is_assignment_word(&sp[0]) {
-                    let mut wrapped = vec!["env".to_string()];
-                    wrapped.extend(sp);
-                    expand_unknown_env_cmd(
-                        &wrapped,
-                        true,
-                        depth,
-                        cache,
-                        readings.as_deref_mut(),
-                        payloads.as_deref_mut(),
-                        unbounded,
-                        rec_depth + 1,
-                        m,
-                    );
-                } else {
-                    let b0 = base(&sp[0], m).into_owned();
-                    if b0 == "env" || b0 == "command" {
-                        expand_unknown_env_cmd(
-                            &sp,
-                            b0 == "env",
-                            depth,
-                            cache,
-                            readings.as_deref_mut(),
-                            payloads.as_deref_mut(),
-                            unbounded,
-                            rec_depth + 1,
-                            m,
-                        );
-                    } else if wrapper_opts(&b0).is_some() || b0 == "arch" {
-                        let mut local_unbounded = vec![];
-                        for r_sub in unwrap_readings_bounded(
-                            &sp,
-                            depth,
-                            cache,
-                            false,
-                            &mut local_unbounded,
-                            m,
-                        ) {
-                            if let Some(r) = readings.as_deref_mut() {
-                                push_bounded_vec(r, r_sub, unbounded, m);
-                            }
-                        }
-                        if !local_unbounded.is_empty() {
-                            *unbounded = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let is_script_or_flock = a
-        .first()
-        .is_some_and(|s| matches!(&*base(s, m), "script" | "flock"));
-    if is_script_or_flock && let Some(r) = readings.as_deref_mut() {
-        for mi in 1..a.len() {
-            let w = a[mi].as_str();
-            if spent(m, w.len()) {
-                return;
-            }
-            let cmd = if w == "-c"
-                || (w.starts_with("--")
-                    && !w.contains('=')
-                    && w.len() >= 3
-                    && "--command".starts_with(w))
-            {
-                a.get(mi + 1).map(|v| own(v, m))
-            } else if let Some((name, val)) = w.split_once('=') {
-                (name.len() >= 3 && "--command".starts_with(name)).then(|| own(val, m))
-            } else if w.starts_with('-') && !w.starts_with("--") && w.ends_with('c') {
-                a.get(mi + 1).map(|v| own(v, m))
-            } else {
-                None
-            };
-            if let Some(c) = cmd {
-                push_bounded_vec(r, vec!["sh".into(), "-c".into(), c], unbounded, m);
-            }
-        }
-    }
-
-    for i in 1..a.len() {
-        if m.is_exhausted() {
-            return;
-        }
-        let w = &a[i];
-        if w == "--" || is_assignment_word(w) || is_option(w) {
+        let rest = &a[tail.min(a.len())..];
+        if sw.len() + rest.len() > MAX_UNKNOWN_STARTS {
+            *unbounded = true;
             continue;
         }
-        let cand = &a[i..];
-        let mut resolved = own_vec(cand, m);
-        if resolved.is_empty() {
+        // (one more, for the `env` put in front below)
+        let Some(mut wrapped) = word_refs(1 + sw.len() + rest.len(), m) else {
             return;
-        }
-        if has_command_substitution(&resolved[0], m)
-            && let Some(name) = substituted_program_at(&resolved[0], depth, cache, m)
-        {
-            resolved[0] = name;
-        }
+        };
+        wrapped.push("env");
+        wrapped.extend(sw.iter().map(String::as_str));
+        wrapped.extend(rest);
+        let sp = &wrapped[1..];
+        let Some(&w0) = sp.first() else {
+            continue;
+        };
         if let Some(r) = readings.as_deref_mut() {
-            let c = own_vec(&resolved, m);
-            push_bounded_vec(r, c, unbounded, m);
+            push_bounded_words(r, sp, unbounded, m);
         }
-        let b0 = base(&resolved[0], m).into_owned();
-        if b0 == "env" || b0 == "command" {
-            expand_unknown_env_cmd(
-                &resolved,
-                b0 == "env",
+        if w0.starts_with('-') || is_assignment_word(w0) {
+            expand_unknown_words(
+                &wrapped,
+                true,
                 depth,
                 cache,
                 readings.as_deref_mut(),
@@ -4745,43 +4868,160 @@ fn expand_unknown_env_cmd(
                 rec_depth + 1,
                 m,
             );
-        } else if wrapper_opts(&b0).is_some() || b0 == "arch" {
-            let mut local_unbounded = vec![];
-            for r_sub in
-                unwrap_readings_bounded(&resolved, depth, cache, false, &mut local_unbounded, m)
-            {
-                if let Some(r) = readings.as_deref_mut() {
-                    push_bounded_vec(r, r_sub, unbounded, m);
-                }
+        } else {
+            expand_unknown_wrapper(
+                sp,
+                depth,
+                cache,
+                readings.as_deref_mut(),
+                payloads.as_deref_mut(),
+                unbounded,
+                rec_depth,
+                m,
+            );
+        }
+    }
+
+    let is_script_or_flock = a
+        .first()
+        .is_some_and(|s| matches!(&*base(s, m), "script" | "flock"));
+    if is_script_or_flock && let Some(r) = readings.as_deref_mut() {
+        for mi in 1..a.len() {
+            let w = a[mi];
+            if spent(m, w.len()) {
+                return;
             }
-            if !local_unbounded.is_empty() {
-                *unbounded = true;
+            let next = a.get(mi + 1).copied();
+            let cmd = if w == "-c"
+                || (w.starts_with("--")
+                    && !w.contains('=')
+                    && w.len() >= 3
+                    && "--command".starts_with(w))
+            {
+                next
+            } else if let Some((name, val)) = w.split_once('=') {
+                (name.len() >= 3 && "--command".starts_with(name)).then_some(val)
+            } else if w.starts_with('-') && !w.starts_with("--") && w.ends_with('c') {
+                next
+            } else {
+                None
+            };
+            if let Some(c) = cmd {
+                push_bounded_words(r, &["sh", "-c", c], unbounded, m);
             }
         }
+    }
+
+    for i in 1..a.len() {
+        if m.is_exhausted() || settled!() {
+            return;
+        }
+        let w = a[i];
+        if w == "--" || is_assignment_word(w) || is_option(w) {
+            continue;
+        }
+        let cand = &a[i..];
+        let name = if has_command_substitution(w, m) {
+            substituted_program_at(w, depth, cache, m)
+        } else {
+            None
+        };
+        let Some(mut resolved) = word_refs(cand.len(), m) else {
+            return;
+        };
+        resolved.push(name.as_deref().unwrap_or(w));
+        resolved.extend(&cand[1..]);
+        if let Some(r) = readings.as_deref_mut() {
+            push_bounded_words(r, &resolved, unbounded, m);
+        }
+        expand_unknown_wrapper(
+            &resolved,
+            depth,
+            cache,
+            readings.as_deref_mut(),
+            payloads.as_deref_mut(),
+            unbounded,
+            rec_depth,
+            m,
+        );
         if is_env && let Some(p) = payloads.as_deref_mut() {
-            for (mi, d) in &chdir_vals {
-                if *mi < i {
-                    let rest: Vec<String> = cand.iter().map(|cw| quote(cw, m)).collect();
-                    let qd = quote(d, m);
-                    if spent_alloc(m, qd.len() + strings_bytes(&rest) + 8) {
-                        return;
+            for &(mi, d) in &chdir_vals {
+                if mi < i
+                    && let Some(rest) = after(i)
+                {
+                    if m.is_exhausted() || (*unbounded && p.len() >= MAX_UNKNOWN_EMIT) {
+                        break;
                     }
-                    push_bounded_str(p, format!("cd {} && {}", qd, rest.join(" ")), unbounded, m);
+                    let qd = quote(d, m);
+                    push_bounded_parts(p, &["cd ", &qd, " && ", rest], unbounded, m);
                 }
             }
         }
     }
 
     if is_env && let Some(p) = payloads {
-        for (_, d) in &chdir_vals {
-            for (tail, s) in &split_vals {
-                let cmd = with_tail(*tail, s, m);
-                let qd = quote(d, m);
-                if spent_alloc(m, qd.len() + cmd.len() + 8) {
+        for &(_, d) in &chdir_vals {
+            if m.is_exhausted() || (*unbounded && p.len() >= MAX_UNKNOWN_EMIT) {
+                return;
+            }
+            let qd = quote(d, m);
+            for &(tail, s) in &split_vals {
+                if m.is_exhausted() || (*unbounded && p.len() >= MAX_UNKNOWN_EMIT) {
                     return;
                 }
-                push_bounded_str(p, format!("cd {qd} && {cmd}"), unbounded, m);
+                match after(tail) {
+                    Some(rest) => {
+                        let parts = ["cd ", &qd, " && ", s, " ", rest];
+                        push_bounded_parts(p, &parts, unbounded, m);
+                    }
+                    None => push_bounded_parts(p, &["cd ", &qd, " && ", s], unbounded, m),
+                }
             }
+        }
+    }
+}
+
+/// The readings of `words` when they run `env`, `command` or another wrapper
+/// themselves, for [`expand_unknown_words`].
+#[allow(clippy::too_many_arguments)]
+fn expand_unknown_wrapper(
+    words: &[&str],
+    depth: u8,
+    cache: &mut LexCache,
+    mut readings: Option<&mut Vec<Vec<String>>>,
+    payloads: Option<&mut Vec<String>>,
+    unbounded: &mut bool,
+    rec_depth: u8,
+    m: &mut ComputeBudget,
+) {
+    let Some(w0) = words.first() else {
+        return;
+    };
+    let b0 = base(w0, m).into_owned();
+    if b0 == "env" || b0 == "command" {
+        expand_unknown_words(
+            words,
+            b0 == "env",
+            depth,
+            cache,
+            readings,
+            payloads,
+            unbounded,
+            rec_depth + 1,
+            m,
+        );
+    } else if wrapper_opts(&b0).is_some() || b0 == "arch" {
+        let Some(words) = own_words(words, m) else {
+            return;
+        };
+        let mut local_unbounded = vec![];
+        for r_sub in unwrap_readings_bounded(&words, depth, cache, false, &mut local_unbounded, m) {
+            if let Some(r) = readings.as_deref_mut() {
+                push_bounded_vec(r, r_sub, unbounded, m);
+            }
+        }
+        if !local_unbounded.is_empty() {
+            *unbounded = true;
         }
     }
 }
@@ -4875,7 +5115,6 @@ fn env_payloads_bounded(
             None,
             Some(&mut out),
             &mut unbounded,
-            0,
             m,
         );
         if unbounded {

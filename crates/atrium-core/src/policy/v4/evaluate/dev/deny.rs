@@ -2179,18 +2179,8 @@ impl Sensitive {
         }
         let home_ssh = format!("{}/.ssh/", self.home);
         for anchor in ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", home_ssh.as_str()] {
-            let mut rest = t.as_str();
-            loop {
-                if spent(m, 2 * rest.len() + anchor.len()) {
-                    return None;
-                }
-                let Some(i) = rest.find(anchor) else { break };
-                // `i` is where `anchor` starts and `anchor` is whole
-                // chars, so `i + anchor.len()` is a char boundary
-                rest = &rest[i + anchor.len()..];
-                if Self::ssh_private_at(rest) {
-                    return Some("credential-read");
-                }
+            if Self::raw_ssh_names(&t, anchor, true, m)? > 0 {
+                return Some("credential-read");
             }
         }
         None
@@ -2210,34 +2200,57 @@ impl Sensitive {
         )
     }
 
-    /// The `~/.ssh/` names `raw_hit` reads after `anchor` in `t` (already
-    /// normal), counted: a private key's name, not a public or readable
-    /// file. Charged as `raw_hit` charges; `None` once spent.
-    fn raw_ssh_names(t: &str, anchor: &str, m: &mut ComputeBudget) -> Option<usize> {
+    /// The `~/.ssh/` names after `anchor` in `t` (already normal), counted:
+    /// a private key's name, not a public or readable file. With `first` it
+    /// stops at the first one. `None` once the budget is spent.
+    ///
+    /// The text is read once for all its names (issue 48): the look for
+    /// `anchor` is charged first, the bytes after the first name (the rest
+    /// of the look, and where each name ends) when that name isn't enough,
+    /// and each name after that by itself.
+    fn raw_ssh_names(t: &str, anchor: &str, first: bool, m: &mut ComputeBudget) -> Option<usize> {
+        if spent(m, 2 * t.len() + anchor.len()) {
+            return None;
+        }
         let mut n = 0;
-        let mut rest = t;
-        loop {
-            if spent(m, 2 * rest.len() + anchor.len()) {
+        let mut from = 0;
+        let mut ends = [0; 2];
+        let mut rest_charged = false;
+        while let Some(i) = t[from..].find(anchor) {
+            // `i` is where `anchor` starts and `anchor` is whole chars, so
+            // `from` is a char boundary
+            from += i + anchor.len();
+            if Self::ssh_private_at(t, from, &mut ends) {
+                n += 1;
+                if first {
+                    return Some(n);
+                }
+            }
+            let rest = if rest_charged {
+                0
+            } else {
+                2 * (t.len() - from)
+            };
+            rest_charged = true;
+            if spent(m, rest + anchor.len()) {
                 return None;
             }
-            let Some(i) = rest.find(anchor) else {
-                return Some(n);
-            };
-            rest = &rest[i + anchor.len()..];
-            if Self::ssh_private_at(rest) {
-                n += 1;
-            }
         }
+        Some(n)
     }
 
-    /// Whether the name at the start of `rest` (just after a `~/.ssh/`
-    /// anchor) is a private key's, not a public or readable file. The name
-    /// is read twice, ending at a blank or ``; | & ) ` `` and also at `< > (`
-    /// (M1-57 round 2, review round 1, finding 4: `id_rsa<.pub` is
-    /// `id_rsa` read from `.pub`), and either private reading counts, so
-    /// the second reading only adds hits (`~/.ssh/(id_rsa)` stays one).
-    /// Borrows `rest`, allocating nothing; the callers charge reading it.
-    fn ssh_private_at(rest: &str) -> bool {
+    /// Whether the name at `start` in `t` (just after a `~/.ssh/` anchor) is
+    /// a private key's, not a public or readable file. The name is read
+    /// twice, ending at a blank or ``; | & ) ` `` and also at `< > (` (M1-57
+    /// round 2, review round 1, finding 4: `id_rsa<.pub` is `id_rsa` read
+    /// from `.pub`), and either private reading counts, so the second
+    /// reading only adds hits (`~/.ssh/(id_rsa)` stays one). Allocates
+    /// nothing; the caller charges reading it.
+    ///
+    /// `ends` holds where each reading of the name before this one ended
+    /// (zeros at first). A name that starts inside that one ends where it
+    /// did, so names read in the text's order read each byte once.
+    fn ssh_private_at(t: &str, start: usize, ends: &mut [usize; 2]) -> bool {
         let private = |name: &str| {
             !name.is_empty()
                 && !(name.ends_with(".pub")
@@ -2245,15 +2258,18 @@ impl Sensitive {
                     || name == "config"
                     || name == "authorized_keys")
         };
-        let end = |more: bool| {
-            rest.find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, ';' | '|' | '&' | ')' | '`')
-                    || (more && matches!(c, '<' | '>' | '('))
-            })
-            .unwrap_or(rest.len())
-        };
-        private(&rest[..end(false)]) || private(&rest[..end(true)])
+        [false, true].into_iter().zip(ends).any(|(more, end)| {
+            if *end < start {
+                *end = t[start..]
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, ';' | '|' | '&' | ')' | '`')
+                            || (more && matches!(c, '<' | '>' | '('))
+                    })
+                    .map_or(t.len(), |i| start + i);
+            }
+            private(&t[start..*end])
+        })
     }
 
     /// D-210 (§6, §11 item 9): `raw_hit` on a call read in full, where a
@@ -2269,7 +2285,7 @@ impl Sensitive {
     /// whole text); otherwise only a pattern word holding a hitting form
     /// or anchor is read further, and each distinct one is looked for in
     /// the text once, its count kept.
-    fn raw_hit_outside(
+    pub(super) fn raw_hit_outside(
         &self,
         text: &str,
         patterns: &[String],
@@ -2299,7 +2315,7 @@ impl Sensitive {
         let home_ssh = format!("{}/.ssh/", self.home);
         let mut anchors: Vec<(&str, usize)> = vec![];
         for anchor in ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", home_ssh.as_str()] {
-            let n = Self::raw_ssh_names(&t, anchor, m)?;
+            let n = Self::raw_ssh_names(&t, anchor, false, m)?;
             if n > 0 {
                 if super::grow(&mut anchors, m) {
                     return None;
@@ -2366,8 +2382,8 @@ impl Sensitive {
         for (anchor, n) in anchors {
             let mut covered = 0usize;
             for (q, k) in &ps {
-                covered =
-                    covered.saturating_add(k.saturating_mul(Self::raw_ssh_names(q, anchor, m)?));
+                let names = Self::raw_ssh_names(q, anchor, false, m)?;
+                covered = covered.saturating_add(k.saturating_mul(names));
             }
             if n > covered {
                 return Some("credential-read");
@@ -5920,37 +5936,133 @@ pub(super) fn raw_words(t: &str, m: &mut ComputeBudget) -> Vec<String> {
     out
 }
 
-/// `curl … | sh` as text, for lines the lexer got wrong.
-fn raw_pipe_to_shell(t: &str, m: &mut ComputeBudget) -> bool {
+/// `curl … | sh` as text, for lines the lexer got wrong: the text after the
+/// first pipe that follows a downloader's name, up to a `;`, `&` or newline.
+///
+/// The text is read once for all the names in it (issue 48): names before
+/// the same pipe share it, and a pipe into a command that its name settles
+/// ([`stdin_is_data`]) reads no further than the name. A pipe into any other
+/// command reads the rest of its segment, charged each time.
+pub(super) fn raw_pipe_to_shell(t: &str, m: &mut ComputeBudget) -> bool {
     if spent(m, t.len()) || spent_alloc(m, t.len().saturating_mul(3)) {
         return false;
     }
     let l = t.to_lowercase();
     for dl in ["curl", "wget"] {
-        let mut rest = l.as_str();
-        loop {
-            if spent(m, rest.len()) {
-                return false;
+        if spent(m, l.len()) {
+            return false;
+        }
+        let Some(i) = l.find(dl) else { continue };
+        // `i` starts the ASCII `dl`, so it is a char boundary
+        let rest = &l[i..];
+        // the separators after that name, the names between them and the
+        // ends of the segments, each read once
+        if spent(m, 2 * rest.len()) {
+            return false;
+        }
+        let mut piece = 0;
+        let mut end = 0;
+        let mut run = Run::default();
+        for (at, sep) in rest.match_indices([';', '\n', '&', '|']) {
+            let named = rest[piece..at].contains(dl);
+            piece = at + 1;
+            if sep != "|" || !named {
+                continue;
             }
-            let Some(i) = rest.find(dl) else { break };
-            // `i` starts the ASCII `dl`, so `i + dl.len()` is a char boundary
-            rest = &rest[i + dl.len()..];
-            // §8: `dev` splits the rest of the text at every downloader
-            // name; charged as it is (see the handoff)
-            if spent(m, rest.len()) {
-                return false;
+            if end < at {
+                end = rest[at..]
+                    .find([';', '\n', '&'])
+                    .map_or(rest.len(), |k| at + k);
             }
-            let seg: &str = rest.split([';', '\n', '&']).next().unwrap_or("");
-            if let Some((_, after)) = seg.split_once('|') {
-                let w = raw_words(after, m);
-                let eff: Vec<String> = shell::unwrap(&w, m);
-                if reads_stdin_as_code(&eff, m) {
-                    return true;
-                }
+            let segment = &rest[..end];
+            if run.settles(segment, at + 1, m) {
+                continue;
+            }
+            let w = raw_words(&segment[at + 1..], m);
+            let eff: Vec<String> = shell::unwrap(&w, m);
+            if reads_stdin_as_code(&eff, m) {
+                return true;
             }
         }
     }
     false
+}
+
+/// The text without blanks that [`Run::settles`] read last, kept so that the
+/// pipes inside it (`curl|curl|…`) don't read it again.
+#[derive(Default)]
+struct Run {
+    end: usize,
+    /// After its last `/`, or its start.
+    name: usize,
+    /// After its last character that a plain name doesn't hold.
+    odd: usize,
+}
+
+impl Run {
+    /// Whether the command that starts at `from` in `t` never runs its stdin
+    /// as code, whatever its arguments: `raw_words`, `shell::unwrap` and
+    /// `reads_stdin_as_code` would read `t[from..]` and answer no. Called in
+    /// the order of the text; charged as it reads.
+    fn settles(&mut self, t: &str, from: usize, m: &mut ComputeBudget) -> bool {
+        let mut start = from;
+        for c in t[from..].chars() {
+            if spent(m, 1) {
+                return false;
+            }
+            if !c.is_whitespace() {
+                break;
+            }
+            start += c.len_utf8();
+        }
+        if start == t.len() {
+            // no command at all
+            return true;
+        }
+        if self.end <= start {
+            *self = Self {
+                end: t.len(),
+                name: start,
+                odd: 0,
+            };
+            for (k, c) in t[start..].char_indices() {
+                if spent(m, 1) {
+                    return false;
+                }
+                let next = start + k + c.len_utf8();
+                if c.is_whitespace() {
+                    self.end = start + k;
+                    break;
+                } else if c == '/' {
+                    self.name = next;
+                } else if matches!(c, '\'' | '"' | '`' | '$') || !c.is_ascii() {
+                    self.odd = next;
+                }
+            }
+        }
+        // a quote or a `$(` may carry the word past a blank, and only an
+        // ASCII name (lowercase already) is its own fold
+        if self.odd > start {
+            return false;
+        }
+        // the word is `t[start..self.end]`, all ASCII. Every name the checks
+        // know is shorter than this, and so is every prefix they look for.
+        const LONGEST: usize = 32;
+        let name = &t[self.name.max(start)..self.end];
+        let name = &name[..name.len().min(LONGEST)];
+        !spent(m, 2 * LONGEST) && stdin_is_data(name, m)
+    }
+}
+
+/// Whether a command with this plain name (no path, no `$`, no `` ` ``)
+/// never runs its stdin as code, whatever its arguments: no wrapper or
+/// reserved word that [`shell::unwrap`] reads through, and none of the names
+/// [`reads_stdin_as_code`] asks about.
+fn stdin_is_data(name: &str, m: &mut ComputeBudget) -> bool {
+    !(shell::unwraps(name)
+        || shell::STDIN_SCRIPTS.contains(&name)
+        || matches!(name, "source" | ".")
+        || is_interpreter(name, m))
 }
 
 /// Every `HARD_DENY_DEFAULTS` entry (in list order) the call hits, by
