@@ -1593,7 +1593,10 @@ fn i48_the_readings_of_an_env_word_are_unchanged() {
 /// costs, and a unit the raw text covers takes none.
 #[test]
 fn i48_the_list_of_p1s_units_is_charged_as_it_grows() {
-    let unit = |k: usize| {
+    // `echo a00; echo a01; …`: each command is 8 bytes, 10 with the `; `
+    let covering: Vec<String> = (0..5).map(|k| format!("echo a{k:02}")).collect();
+    let covering = covering.join("; ");
+    let unit = |k: usize, line: &str| {
         let argv = vec!["echo".to_string(), format!("a{k:02}")];
         BestEffortUnit {
             index: k,
@@ -1606,17 +1609,17 @@ fn i48_the_list_of_p1s_units_is_charged_as_it_grows() {
             piped: false,
             depth: 0,
             derived: false,
-            origin: None,
+            origin: UnitOrigin::ROOT.nest(10 * k, line.len()),
             tilde: vec![],
         }
     };
-    let alloc = |n: usize| {
-        let units: Vec<BestEffortUnit> = (0..n).map(unit).collect();
+    let alloc = |line: &str, n: usize| {
+        let units: Vec<BestEffortUnit> = (0..n).map(|k| unit(k, line)).collect();
         let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
         let before = m.remaining_alloc_bytes();
         let mut out = vec![];
         let r = check_command(
-            &["true".to_string()],
+            &[line.to_string()],
             &units,
             b"/h/u",
             ToolKind::Execute,
@@ -1628,12 +1631,187 @@ fn i48_the_list_of_p1s_units_is_charged_as_it_grows() {
         assert!(r.is_ok() && out.is_empty());
         before - m.remaining_alloc_bytes()
     };
-    let (third, fourth, fifth) = (alloc(3), alloc(4), alloc(5));
-    let step = (fifth - fourth).saturating_sub(fourth - third);
+    let steps = |line: &str| {
+        let (third, fourth, fifth) = (alloc(line, 3), alloc(line, 4), alloc(line, 5));
+        (fourth - third, fifth - fourth)
+    };
+    let (fourth, fifth) = steps("true");
+    let more = fifth.saturating_sub(fourth);
     assert!(
-        step >= 8 * std::mem::size_of::<shell::Unit>(),
-        "the fifth unit costs {step} bytes more than the fourth"
+        more >= 8 * std::mem::size_of::<shell::Unit>(),
+        "the fifth unit costs {more} bytes more than the fourth"
     );
+    // the same units, now read in the raw text too: each costs its own copy
+    // and nothing else
+    let (covered, last) = steps(&covering);
+    assert_eq!(covered, last, "a covered unit took room");
+    assert!(covered < fourth, "a covered unit was checked again");
+}
+
+/// Issue 48 (review round 1): the empty reading of a wrapper with no command
+/// (`nohup`, `exec`) takes none of the `MAX_UNKNOWN_EMIT` places and isn't
+/// noted as left out, as before. The line then asks everywhere from the first
+/// reading that is left out, not one sooner.
+#[test]
+fn i48_an_empty_reading_takes_no_place_at_the_limit() {
+    use crate::{PolicyEngine as _, PolicyInput, PolicyVerdict};
+    use atrium_protocol::agent::Provider;
+    use atrium_protocol::policy::{Preset, ToolSubject};
+    use std::path::Path;
+
+    let (home, cwd) = (Path::new("/h/u"), Path::new("/h/u/proj"));
+    let thread = atrium_protocol::thread::ThreadId("t1".into());
+    let verdict = |line: &str, preset: Preset| {
+        let check = atrium_agents::ToolCheck {
+            call_id: None,
+            kind: ToolKind::Execute,
+            name: "Bash".into(),
+            title: None,
+            input: serde_json::json!({ "command": line }),
+            subject: ToolSubject::Command {
+                line: line.into(),
+                cwd: None,
+            },
+            turn: 1,
+        };
+        let input = PolicyInput {
+            check: &check,
+            thread: &thread,
+            provider: Provider::Claude,
+            preset,
+            cwd,
+            home,
+            atrium_data_paths: &[],
+            atrium_protected_paths: &[],
+            resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
+        };
+        crate::policy::DefaultPolicy::new().evaluate(&input, &[])
+    };
+    for wrapper in ["nohup", "exec"] {
+        // `s` readings from the `S`s and one of the wrapper alone: 31, 32
+        // and 33 of them
+        for (s, left_out) in [(30, false), (31, false), (32, true)] {
+            let line = format!("env -Z -{} git {wrapper}", "S".repeat(s));
+            let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+            let mut m = budget();
+            let ((readings, r_out), (payloads, p_out)) = i48_expand(&argv, &mut m);
+            assert!(!m.is_exhausted());
+            assert_eq!((readings.len(), r_out), ((s + 1).min(32), left_out));
+            assert!(readings.iter().all(|r| !r.is_empty()), "{line}");
+            assert_eq!((payloads.len(), p_out), (s, false), "{line}");
+            for preset in [
+                Preset::Home,
+                Preset::Careful,
+                Preset::Normal,
+                Preset::Trusted,
+                Preset::FullAccess,
+            ] {
+                let v = verdict(&line, preset);
+                let ok = if preset == Preset::FullAccess && !left_out {
+                    matches!(v, PolicyVerdict::Allow { .. })
+                } else {
+                    matches!(v, PolicyVerdict::Ask)
+                };
+                assert!(ok, "{line} [{preset:?}]: {v:?}");
+            }
+        }
+    }
+}
+
+/// Issue 48 (review round 1): the words between a `-C` value and the command
+/// it is for are in no payload, so they aren't quoted; without a command
+/// nothing is.
+#[test]
+fn i48_words_in_no_payload_are_not_quoted() {
+    const LONG: usize = 100_000;
+    let option = format!("-{}", "a".repeat(LONG));
+    let assignment = format!("A={}", "a".repeat(LONG));
+    for (skipped, command) in [
+        (vec![option.as_str()], None),
+        (vec![option.as_str()], Some("ls")),
+        (vec!["--", assignment.as_str()], None),
+        (vec!["--", assignment.as_str()], Some("ls")),
+    ] {
+        let mut argv = vec!["env", "-Z", "-C/d"];
+        argv.extend(skipped);
+        argv.extend(command);
+        let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+        let mut m = budget();
+        let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+        let mut cache = shell::LexCache::default();
+        let (mut payloads, mut left_out) = (vec![], false);
+        let p = Some(&mut payloads);
+        shell::expand_unknown_env_cmd(&argv, true, 0, &mut cache, None, p, &mut left_out, &mut m);
+        let want: &[&str] = command.map_or(&[], |_| &["cd '/d' && 'ls'"]);
+        assert_eq!(payloads, want);
+        assert!(!left_out && !m.is_exhausted());
+        // each word is read once
+        let units = units - m.remaining_units();
+        assert!(units < 2 * LONG as u64, "{units} units");
+        let alloc = alloc - m.remaining_alloc_bytes();
+        assert!(alloc < 4_096, "{alloc} bytes");
+    }
+
+    // So a line keeps its hard denies near the end of the budget. The same
+    // words with `-C` last have nothing after it to quote on any reading:
+    // the memory that line takes, and less than one quoted copy more (5
+    // bytes for each), is enough.
+    const WORD: usize = 20_000;
+    let word = format!("A={}", "a".repeat(WORD));
+    let run = |line: &str, at: usize, hook: Option<&str>, limit: usize| {
+        let mut hooks = Hooks::default();
+        if let Some(path) = hook {
+            // P2's reading of the value in `-cf/dev/sda`
+            let value = WordHook {
+                value_flag: vec![path.into()],
+                ..WordHook::default()
+            };
+            let argv: Vec<&str> = line[at..].split(' ').collect();
+            exact_at(
+                &mut hooks,
+                line,
+                at,
+                &argv,
+                vec![WordHook::default(), value],
+            );
+        }
+        let mut m = ComputeBudget::new(u64::MAX / 4, limit);
+        let mut out = vec![];
+        let r = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &hooks,
+            &mut m,
+            &mut out,
+        );
+        let ids: Vec<&str> = out
+            .iter()
+            .filter_map(|p| match &p.outcome {
+                PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+                _ => None,
+            })
+            .collect();
+        (ids, r.is_ok(), limit - m.remaining_alloc_bytes())
+    };
+    for (tail, hook, id) in [
+        ("tar -cf/dev/sda", Some("/dev/sda"), "disk-wipe"),
+        // read as a path only here, not on M1-67's reserve
+        ("grep -f.npmrc x", None, "credential-read"),
+    ] {
+        let last = format!("env -Z {word} -C/d; ");
+        let first = format!("env -Z -C/d {word}; ");
+        let at = last.len();
+        let (ids, whole, taken) = run(&format!("{last}{tail}"), at, hook, usize::MAX / 4);
+        assert!(whole && ids.contains(&id), "{tail}: {ids:?}");
+        let (ids, whole, _) = run(&format!("{first}{tail}"), at, hook, taken + 3 * WORD);
+        assert!(whole && ids.contains(&id), "{tail}: {ids:?}");
+    }
 }
 
 /// Whether `text` holds a private `~/.ssh/` name, as `raw_hit` read it before

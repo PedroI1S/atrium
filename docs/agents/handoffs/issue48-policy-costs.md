@@ -36,12 +36,24 @@ In compute units. A call has 16,777,216.
 
 **Point 2 costs more, on purpose:** the list was free before. A slot is 312 bytes. The most it can add is about 640 KB (513 units, none covered by the raw text), 8% of the call's 8 MiB.
 
-**Other lines that cost slightly more:** at most 9,098 units (0.05% of the budget) among 500,000 generated `env` lines, and 806 among 12 million raw texts.
+**Other lines that cost slightly more:** among the lines generated in round 1, at most 9,098 units (0.05% of the budget) for `env` lines and 806 for raw texts. That is no upper limit: those lines had no long words, and round 1's code could add up to about 720,000 units and 600 KB on one (finding 2 below). Not measured again after round 2.
 
-A line that was already this close to its limit can now run out. It then asks, and its hard denies are still matched on M1-67's reserve. Nothing gets weaker.
+**A line that was already this close to its limit can now run out, and that can weaken its verdict.** It then asks, and M1-67's reserve still matches most of its hard denies, but not a path inside a short-option word (`grep -f.npmrc x`): that one becomes an Ask. After round 2 the largest cost of this kind is point 2's, which the issue asks for.
+
+## Round 2 (after review round 1)
+1. **Finding 1 (high): the code is unchanged, because `dev` has the same guard.** `push_bounded_vec` starts with `if val.is_empty() || contains_vec(out, &val, m)` on `origin/dev` (`6a781931`, `dev/shell.rs` line 4518) and on the commit this branch started from. Round 1 only moved the function.
+   - Read by hand, `env -Z -` + 31 `S` + ` git nohup` gets the same verdict on both: 32 readings, none left out, Allow under Full Access. The Ask starts at 32 `S`.
+   - Without the guard, the empty reading would take one of the 32 places. A reading that is a hard deny today could then be left out, and the line would ask instead.
+   - `i48_an_empty_reading_takes_no_place_at_the_limit` fixes this for `nohup` and `exec` at 31, 32 and 33 readings, in all five presets.
+   - An Ask as soon as the list is full would be stricter than `dev`. That is a policy decision, not part of this task.
+2. **Finding 2 (medium): fixed.** Quoting starts at the first word that a payload takes: the end of the first `-S` value, or the first word after `-C` that isn't an option, an assignment or `--`. With neither, nothing is quoted.
+   - The review's example, `tar -cf/dev/sda`, is blocked through P2's reading of the value, which the reserve has too. What the reserve doesn't read is a path in a short-option word, such as `grep -f.npmrc x`. The test covers both.
+3. **Finding 3 (low): fixed.** The test of point 2 now also runs the same units with a raw line that holds them.
+
+**Verdict comparison: written, not run by the writer.** A temporary test (not in the repository) writes the gate's verdicts for a generated corpus in all five presets, and a script compares two trees. Its result belongs here.
 
 ## How it was checked
-A scratch program (not in the repository) holds `shell.rs` whole and the raw-text functions of `deny.rs`, from `dev` and from this branch, on a stub budget:
+This is round 1; the program has not been run on round 2's code. A scratch program (not in the repository) holds `shell.rs` whole and the raw-text functions of `deny.rs`, from `dev` and from this branch, on a stub budget:
 - 12 million generated raw texts: the same answers, of which 1.86 million were `~/.ssh/` or credential hits and 127,000 pipe hits.
 - 500,000 generated lines with `env`, `command`, `script`, `flock` and `find -exec`: `shell::lex` gave the same units, readings, reasons and "unbounded" notes.
 - The new tests ran there too and passed, except the one for point 2 and the four whole-pass lines at the end of `i48_the_readings_of_an_env_word_are_unchanged`.
@@ -57,15 +69,17 @@ All in `dev/tests.rs`:
 | `i48_the_list_of_p1s_units_is_charged_as_it_grows` | fails (checked with `dev`'s `mod.rs`) |
 | `i48_repeated_ssh_names_are_read_once` | fails (its cost part) |
 | `i48_repeated_downloads_are_read_once` | fails (its cost part) |
+| `i48_words_in_no_payload_are_not_quoted` (round 2) | passes on `dev`, fails on round 1's code |
+| `i48_an_empty_reading_takes_no_place_at_the_limit` (round 2) | passes: guards the verdicts, and fails without the guard |
 | `i48_the_readings_of_an_env_word_are_unchanged` | passes: guards the verdicts |
 | `i48_ssh_names_beside_patterns_are_still_counted` | passes: guards the verdicts |
 | `i48_a_name_settles_a_pipe_only_when_no_argument_matters` | passes: guards the verdicts |
 
-"Fails" is worked out from the costs measured above, not from running the tests on `dev`. They also don't compile there as they are: `expand_unknown_env_cmd`, `LexCache`, `raw_hit_outside` and `raw_pipe_to_shell` became `pub(super)`, and the first lost its `rec_depth` argument.
+"Fails" is worked out from the costs measured above, not from running the tests on `dev`. The rows marked round 2 are worked out from the code alone: those two tests, and the new part of point 2's, have not run yet. They also don't compile there as they are: `expand_unknown_env_cmd`, `LexCache`, `raw_hit_outside` and `raw_pipe_to_shell` became `pub(super)`, and the first lost its `rec_depth` argument.
 
 The verdict tests hold the old raw-text loops as a reference, and compare every text of four tokens with them.
 
-## Verified (macOS, commit `f3b324d3`)
+## Verified (macOS, commit `f3b324d3`, before round 2)
 - `cargo fmt --all --check` and `cargo clippy -p atrium-core --all-targets -- -D warnings`: clean.
 - `cargo test -p atrium-core`: 999 passed and one failed, `pipe_to_shell_fan_out_is_linear_and_denied`: its last part has a limit of 2 seconds and took 3.5 while other builds ran. Repeated side by side with `dev`'s code, five times each at a load average of 25 to 28, it passed every time in both: 1.5 to 3.5 s for the whole test here, 1.5 to 3.7 s on `dev`.
 - All seven `i48_` tests pass, those that had never run included. With `dev`'s `mod.rs`, the test for point 2 fails and the other six pass.
@@ -86,6 +100,10 @@ To watch for: an older test that expects the Ask of a spent budget may now get t
 ## Not covered
 - **A pipe into a command whose arguments matter, repeated in one segment**, still reads the rest of the segment each time: 350 `curl x | sh f | ` (5.6 KB, no `;`, `&` or newline) cost 58,641,124 units before and 56,715,074 now, and 700 cost four times that. The same goes for a wrapper (`| env …`) or a quoted name (`| 'x'`). The answer depends on every later word (`-s` anywhere makes it a hit), so a cheaper reading means rewriting `unwrap` and `reads_stdin_as_code`. The line runs out and asks, as before.
 - **The issue's own `env` line, with 100 KB of words, still asks.** Each of the 32 readings kept is a command of its own, with its own copy of the words, and each is lexed and checked after the expansion. That is about 4,800 units per byte (12,300 before). With 60 `S`, the lexer alone now fits the budget up to about 3 KB of words, against about 1 KB before. Up to 32 `S`, each one more still adds a reading.
+
+- **Two quoted `-S` words are still quadratic**, as on `dev` (found by the review; the orchestrator opens an issue):
+  - `env -Z '-S;S;S;…;S' <20 words of 1 KB>`: every `S` gives the same reading, `S` and the words after it. The list never fills, so each value is lexed and each reading compared again.
+  - `env -Z '-S S S … S'`: all but the last 24 or so readings have more than 24 words (`MAX_UNKNOWN_STARTS`). They are lexed and then left out, so the list doesn't fill either.
 
 ## Found on the way, already on `dev`
 - **`env -Z -S-S-S…`**: each `S` opens an expansion inside the last, five levels deep, so the cost grows much faster than the line: 12 of them cost 5,925,690 units before and 1,351,969 now. With enough of them the lists fill and it stops early (60 cost 1,248,682). In between it can still run out and ask; I didn't measure where.

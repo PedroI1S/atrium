@@ -4525,6 +4525,9 @@ fn scan_env(
     }
 }
 
+/// Keeps `val` in `out`, up to `MAX_UNKNOWN_EMIT`; one more is noted in
+/// `unbounded`. An empty reading (a wrapper with no command, `nohup`) runs
+/// nothing: it takes no place from one that does, and isn't one left out.
 fn push_bounded_vec(
     out: &mut Vec<Vec<String>>,
     val: Vec<String>,
@@ -4804,13 +4807,21 @@ fn expand_unknown_words(
         }
     }
 
-    // the words after the first value found, for every payload below (both
-    // lists are in the words' order)
+    // whether the payload may start at `w`
+    let starts = |w: &str| !(w == "--" || is_assignment_word(w) || is_option(w));
+    // every payload below ends in the words from some index on: the first
+    // such index (both lists are in the words' order). A `-C` value is used
+    // only before a word the payload may start at, so the words skipped on
+    // the way there are not quoted, and none is when no such word follows.
     let first = split_vals
         .first()
         .map(|v| v.0)
         .into_iter()
-        .chain(chdir_vals.first().map(|c| c.0 + 1))
+        .chain(
+            chdir_vals
+                .first()
+                .and_then(|c| (c.0 + 1..a.len()).find(|&i| starts(a[i]))),
+        )
         .min();
     let quoted = match first {
         Some(from) if payloads.is_some() => {
@@ -4917,7 +4928,7 @@ fn expand_unknown_words(
             return;
         }
         let w = a[i];
-        if w == "--" || is_assignment_word(w) || is_option(w) {
+        if !starts(w) {
             continue;
         }
         let cand = &a[i..];
