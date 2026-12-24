@@ -414,8 +414,8 @@ impl Runner {
 pub trait RunSink: Send + Sync {
     /// Order per run, each awaited before the next: may_start → fingerprint (before) → updated(Running)
     /// → [per check: updated(check Running) → output* → updated(check done)] → fingerprint (after) → updated(Finished).
-    /// A failed `updated` pauses the runner. After the pause, a run that got `Start` before it, also a running one, is asked
-    /// about again before its next process. No fingerprint (after) if the run started no process.
+    /// A failed `updated` pauses the runner. After the pause, `may_start` is asked again before the next process of a run
+    /// whose `Start` was asked for before it, also of a running one. No fingerprint (after) if the run started no process.
     fn may_start(&self, run: &CheckRunId, worktree: &WorktreeId, slot: u32, config_sha256: &str) -> BoxFuture<'_, StartDecision>;
     /// Ok only once persisted. Err: the runner stops the run's processes (S13), starts nothing more until `wake`,
     /// and leaves the stored row as it was; recovery finishes it Interrupted.
@@ -428,7 +428,7 @@ pub trait RunSink: Send + Sync {
 
 `Hold` keeps the run queued until `wake`. `Reject` finishes it `Error`.
 
-For a run that is already running (#99), `Hold` keeps it running, in its slot, without a process or a process record, until `wake`; a cancel or `shutdown` ends the wait. `Reject` ends its current check and the run as `Error`. S2's four conditions decide here too. That the daemon starts no new runs while it stops is no reason to hold a run that is already running.
+For a run that is already running (#99), `Hold` keeps it running, in its slot, without a process or a process record, until `wake`; a cancel or `shutdown` ends the wait. `Reject` ends its current check and the run as `Error`. S2's four conditions decide here too. That the daemon starts no new runs while it waits for running turns to finish before it stops (`WhenIdle`, `SIGTERM`) is no reason to hold a run that is already running. Once it is stopping, S13 allows no new check process, and `Hold` is right for every run.
 
 ### 3.6 Store (`atrium-core`; `Store::workspaces() -> Arc<dyn WorkspaceStore>`)
 
@@ -572,7 +572,7 @@ Presets that can't be chosen:
   - untrusted bytes: `Untrusted`;
   - an empty selection or an unknown check name: `Invalid`.
 - **What a run executes:** exactly its stored `RunConfig`.
-- **At start**, `may_start` checks four things:
+- **At start**, and when asked again after a pause (§3.5), `may_start` checks four things:
   - the root's trusted hash still equals the run's; otherwise `Reject` ("configuration changed since it was queued");
   - the folder of an `Owned` worktree is still that worktree (S7, Use); otherwise `Reject`, with the reason;
   - no block covers the run's worktree, root or slot; otherwise `Hold`;

@@ -84,8 +84,9 @@ pub struct RunRequest {
     pub config: RunConfig,
 }
 
-/// `RunSink::may_start`'s answer. `Hold` keeps the run queued until
-/// [`Runner::wake`]; `Reject` finishes it `Error`.
+/// `RunSink::may_start`'s answer. `Hold` keeps a queued run queued, and a
+/// running one running without a process, until [`Runner::wake`]; `Reject`
+/// finishes it `Error`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartDecision {
     Start,
@@ -117,11 +118,13 @@ pub trait RunSink: Send + Sync {
     /// `updated(check Running)` → `output`* → `updated(check done)`] →
     /// `fingerprint` (after) → `updated(Finished)`.
     ///
-    /// A failed `updated` pauses the runner. After the pause, a run that got
-    /// `Start` before it, also a running one, is asked about again before its
-    /// next process: `Hold` keeps it running without a process until `wake`,
-    /// `Reject` ends its check and the run as `Error`. No `fingerprint`
-    /// (after) if the run started no process.
+    /// A failed `updated` pauses the runner. After the pause, `may_start` is
+    /// asked again before the next process of a run whose `Start` was asked for
+    /// before it, also of a running one. For a running run, `Hold` keeps it
+    /// running, in its slot, without a process or a process record, until
+    /// `wake`; a cancel or `shutdown` ends the wait. `Reject` ends its current
+    /// check and the run as `Error`. No `fingerprint` (after) if the run
+    /// started no process.
     fn may_start(
         &self,
         run: &CheckRunId,
