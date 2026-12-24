@@ -560,6 +560,8 @@ struct Recorder {
     confirm_delay: Mutex<bool>,
     blocked_intent: Mutex<Option<CheckRunId>>,
     intent_waiting: std::sync::atomic::AtomicBool,
+    /// This folder is replaced by an empty one while `intent` runs.
+    replace_folder: Mutex<Option<PathBuf>>,
     cleanup_complete: Arc<std::sync::atomic::AtomicBool>,
 }
 impl ProcessRecorder for Recorder {
@@ -572,6 +574,10 @@ impl ProcessRecorder for Recorder {
                 self.intent_waiting
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 wait_until(|| self.blocked_intent.lock().unwrap().as_ref() != Some(&run)).await;
+            }
+            if let Some(folder) = self.replace_folder.lock().unwrap().take() {
+                std::fs::rename(&folder, folder.with_extension("moved")).unwrap();
+                std::fs::create_dir(folder).unwrap();
             }
             let mut events = self.events.lock().unwrap();
             events.push("intent".into());
@@ -1067,6 +1073,218 @@ async fn pause_during_recorder_intent_prevents_spawn_until_wake() {
     assert_eq!(h.recorder.identities.lock().unwrap().len(), 1);
     h.runner.wake();
     passed(&h.done(2).await);
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
+}
+
+/// Run 2 is paused between its `intent` and its process. After the `wake` it
+/// asks `may_start` again, and only a `Start` starts the process.
+#[tokio::test]
+async fn pause_after_intent_asks_again_before_the_spawn() {
+    let count = |events: &Mutex<Vec<String>>, wanted: &str| {
+        let events = events.lock().unwrap();
+        events.iter().filter(|e| e.as_str() == wanted).count()
+    };
+    for answer in ["start", "reject", "hold", "hold-cancel", "hold-shutdown"] {
+        let h = Harness::new();
+        h.runner.set_slots(&WorkspaceId("ws_test".into()), 2);
+        let id = h.req(2, "").run_id;
+        *h.recorder.blocked_intent.lock().unwrap() = Some(id.clone());
+        h.runner.enqueue(h.req(2, "touch second")).unwrap();
+        wait_until(|| {
+            h.recorder
+                .intent_waiting
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        // Run 1's last check can't be stored: that pauses the runner.
+        *h.sink.fail_run_once.lock().unwrap() = Some(1);
+        h.runner.enqueue(h.req(1, "true")).unwrap();
+        wait_until(|| h.sink.fail_run_once.lock().unwrap().is_none()).await;
+        assert_eq!(count(&h.sink.events, "gate"), 2);
+        *h.sink.decision.lock().unwrap() = match answer {
+            "start" => None,
+            "reject" => Some(StartDecision::Reject {
+                message: "configuration changed".into(),
+            }),
+            _ => Some(StartDecision::Hold),
+        };
+        *h.recorder.blocked_intent.lock().unwrap() = None;
+        wait_until(|| count(&h.recorder.events, "intent") == 2).await;
+        h.runner.wake();
+        if answer.starts_with("hold") {
+            // Held: no process, no record and no end, until something happens.
+            wait_until(|| count(&h.recorder.events, "clear") == 2).await;
+            assert_eq!(count(&h.sink.events, "gate"), 3);
+            assert_eq!(h.recorder.identities.lock().unwrap().len(), 1);
+            assert_eq!(count(&h.sink.events, "finished"), 0);
+        }
+        match answer {
+            "hold" => {
+                *h.sink.decision.lock().unwrap() = None;
+                h.runner.wake();
+            }
+            "hold-cancel" => assert!(h.runner.cancel(&id)),
+            "hold-shutdown" => tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+                .await
+                .expect("shutdown must finish"),
+            _ => {}
+        }
+        let row = h.done(2).await;
+        let mut events = vec!["intent", "confirm", "clear", "intent"];
+        match answer {
+            "start" => {
+                passed(&row);
+                events.extend(["confirm", "clear"]);
+            }
+            "hold" => {
+                passed(&row);
+                events.extend(["clear", "intent", "confirm", "clear"]);
+            }
+            "reject" => {
+                let message = "configuration changed".to_owned();
+                assert_eq!(
+                    row.results[0].status,
+                    CheckStatus::Error {
+                        message: message.clone()
+                    }
+                );
+                assert_eq!(
+                    row.state,
+                    CheckRunState::Finished {
+                        outcome: RunOutcome::Error { message }
+                    }
+                );
+                events.push("clear");
+            }
+            _ => {
+                assert_eq!(row.results[0].status, CheckStatus::Cancelled);
+                assert_eq!(
+                    row.state,
+                    CheckRunState::Finished {
+                        outcome: RunOutcome::Cancelled
+                    }
+                );
+                events.push("clear");
+            }
+        }
+        assert_eq!(*h.recorder.events.lock().unwrap(), events, "{answer}");
+        assert_eq!(
+            count(&h.sink.events, "gate"),
+            if answer == "hold" { 4 } else { 3 },
+            "{answer}"
+        );
+        assert_eq!(
+            h.temp.0.join("second").exists(),
+            matches!(answer, "start" | "hold")
+        );
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
+    }
+}
+
+/// `confirm` never returns here: the timeout ends the process all the same,
+/// and its record goes once the group has gone.
+#[tokio::test]
+async fn timeout_runs_while_confirm_hangs() {
+    let h = Harness::new();
+    *h.recorder.confirm_delay.lock().unwrap() = true;
+    *h.recorder.confirm_ready.lock().unwrap() = Some(h.temp.0.join("never"));
+    let mut req = h.req(1, "while :; do sleep 0.02; done");
+    req.config.checks[0].timeout_s = 1;
+    h.runner.enqueue(req).unwrap();
+    let row = h.done(1).await;
+    assert_eq!(row.results[0].status, CheckStatus::TimedOut);
+    assert_eq!(row.cleanup, Some(Cleanup::Verified));
+    assert_eq!(h.recorder.identities.lock().unwrap().len(), 1);
+    assert_eq!(*h.recorder.events.lock().unwrap(), ["intent", "clear"]);
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
+}
+
+/// Only a run that started a check gets the closing fingerprint.
+#[tokio::test]
+async fn closing_fingerprint_needs_a_started_check() {
+    for (end, wanted) in [
+        ("cancel-before", 1),
+        ("refuse", 1),
+        ("cancel-during", 2),
+        ("refuse-second", 2),
+    ] {
+        let h = Harness::new();
+        *h.sink.block_fingerprint.lock().unwrap() = true;
+        *h.recorder.fail_intent.lock().unwrap() = end == "refuse";
+        let mut req = h.req(1, "while [ ! -e release ]; do sleep 0.01; done");
+        req.config.checks.push(CheckDef {
+            name: "second".into(),
+            command: "touch MUST_NOT_RUN".into(),
+            timeout_s: 60,
+        });
+        let id = req.run_id.clone();
+        h.runner.enqueue(req).unwrap();
+        wait_until(|| {
+            h.sink
+                .fingerprint_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        if end == "cancel-before" {
+            assert!(h.runner.cancel(&id));
+        }
+        *h.sink.block_fingerprint.lock().unwrap() = false;
+        if wanted == 2 {
+            h.running(1).await;
+        }
+        if end == "cancel-during" {
+            assert!(h.runner.cancel(&id));
+        }
+        if end == "refuse-second" {
+            *h.recorder.fail_intent.lock().unwrap() = true;
+            std::fs::write(h.temp.0.join("release"), "").unwrap();
+        }
+        let row = h.done(1).await;
+        let events = h.sink.events.lock().unwrap().clone();
+        assert_eq!(
+            events.iter().filter(|e| *e == "fingerprint").count(),
+            wanted,
+            "{end}"
+        );
+        assert_eq!(
+            row.changed_during_run,
+            (wanted == 2).then_some(false),
+            "{end}"
+        );
+        assert!(!h.temp.0.join("MUST_NOT_RUN").exists());
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
+    }
+}
+
+/// The folder that the recorder looked at isn't the one the runner holds.
+#[tokio::test]
+async fn folder_replaced_during_intent_starts_nothing() {
+    let h = Harness::new();
+    let tree = h.temp.0.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    *h.recorder.replace_folder.lock().unwrap() = Some(tree.clone());
+    let mut req = h.req(1, "touch ran");
+    req.worktree_path = tree.clone();
+    h.runner.enqueue(req).unwrap();
+    let row = h.done(1).await;
+    assert!(matches!(row.results[0].status, CheckStatus::Error { .. }));
+    assert!(matches!(
+        row.state,
+        CheckRunState::Finished {
+            outcome: RunOutcome::Error { .. }
+        }
+    ));
+    assert_eq!(*h.recorder.events.lock().unwrap(), ["intent", "clear"]);
+    assert!(!tree.join("ran").exists());
+    assert!(!tree.with_extension("moved").join("ran").exists());
     tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
