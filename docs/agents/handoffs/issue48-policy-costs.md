@@ -2,7 +2,7 @@
 
 Branch `agent/opus/issue48-policy-costs`, issue 48. No contract change. Point 4 is linear for most lines, not all: see "Not covered".
 
-**No test in the repository has been run**, only `cargo fmt` and `cargo check`. The figures and comparisons below come from a scratch program (see "How it was checked").
+The writer ran only `cargo fmt` and `cargo check`; the verification below was run afterwards by the orchestrator. The figures and comparisons below come from a scratch program (see "How it was checked").
 
 ## What changed
 1. **`env -Z -S…S`** (`dev/shell.rs`, `expand_unknown_env_cmd`).
@@ -54,7 +54,7 @@ All in `dev/tests.rs`:
 | Test | Without the fix |
 | --- | --- |
 | `i48_the_readings_of_an_env_word_share_the_words_after_it` | fails |
-| `i48_the_list_of_p1s_units_is_charged_as_it_grows` | should fail; never run |
+| `i48_the_list_of_p1s_units_is_charged_as_it_grows` | fails (checked with `dev`'s `mod.rs`) |
 | `i48_repeated_ssh_names_are_read_once` | fails (its cost part) |
 | `i48_repeated_downloads_are_read_once` | fails (its cost part) |
 | `i48_the_readings_of_an_env_word_are_unchanged` | passes: guards the verdicts |
@@ -64,6 +64,12 @@ All in `dev/tests.rs`:
 "Fails" is worked out from the costs measured above, not from running the tests on `dev`. They also don't compile there as they are: `expand_unknown_env_cmd`, `LexCache`, `raw_hit_outside` and `raw_pipe_to_shell` became `pub(super)`, and the first lost its `rec_depth` argument.
 
 The verdict tests hold the old raw-text loops as a reference, and compare every text of four tokens with them.
+
+## Verified (macOS, commit `f3b324d3`)
+- `cargo fmt --all --check` and `cargo clippy -p atrium-core --all-targets -- -D warnings`: clean.
+- `cargo test -p atrium-core`: 999 passed and one failed, `pipe_to_shell_fan_out_is_linear_and_denied`: its last part has a limit of 2 seconds and took 3.5 while other builds ran. Repeated side by side with `dev`'s code, five times each at a load average of 25 to 28, it passed every time in both: 1.5 to 3.5 s for the whole test here, 1.5 to 3.7 s on `dev`.
+- All seven `i48_` tests pass, those that had never run included. With `dev`'s `mod.rs`, the test for point 2 fails and the other six pass.
+- Linux: only in CI.
 
 ## For the verification task
 From the worktree, with its own build folder:
