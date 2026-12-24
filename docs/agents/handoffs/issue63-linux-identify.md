@@ -1,6 +1,6 @@
 # Issue #63 · Three small gaps in identifying a child on Linux
 
-Changed: `crates/atrium-host/src/supervise.rs` with its unit tests, and `crates/atrium-host/tests/supervise.rs`. Written on a Mac, where the writer ran no test. The verification below was run afterwards by the orchestrator, on macOS; Linux is built and tested only in CI. What was checked is at the end.
+Changed: `crates/atrium-host/src/supervise.rs` with its unit tests, and the new `crates/atrium-host/tests/leader_exited.rs`. Written on a Mac, where the writer ran no test. The verification below was run afterwards by the orchestrator, on macOS; Linux is built and tested only in CI. What was checked is at the end.
 
 ## What changed
 
@@ -18,7 +18,7 @@ Changed: `crates/atrium-host/src/supervise.rs` with its unit tests, and `crates/
 - A thread's link counts only if the process still has more than one thread in the stat read afterwards. Otherwise the process is judged by its own link, so one that has just died stays "no process".
 - If no thread shows a link, the process is looked at up to 10 more times (about 10 ms). Only the same start time and group are accepted.
 - After that the error is `WouldBlock` ("try again"), never `ENOENT`. A pid that changed hands in between is the existing "changed while its identity was being read" error, where `ENOENT` was possible before.
-- The wait of #54 for a child that was just spawned is as it was. If the child hasn't exited after it, the child is looked at again instead of failing at once. In that rare case a spawn can take 50 ms plus about 10 ms.
+- The wait of #54 for a child that was just spawned is as it was. If the child hasn't exited after it, the child is looked at again instead of failing at once. In that rare case identifying a spawned child takes up to about 60 ms, or about 110 ms if the wait for its `exec` (`VFORK_EXEC_POLL`, 50 ms) was nearly used up before.
 
 ### 3. A group of -1
 
@@ -47,7 +47,7 @@ macOS: `resolve_spawn_executable` gives what it gave (`is_file`, this process's 
 | 2 | `a_leader_that_exits_after_a_late_first_thread_is_identified` | both | fails if threads are looked for only when the first stat shows several |
 | 2 | `a_process_that_shows_no_exe_is_looked_at_again` | both | fails without the extra looks, with `ENOENT` at the end, or if another process's `exe` is accepted |
 | 2 | `a_threads_exe_counts_only_for_the_same_process_while_it_has_threads` | both | a guard for the new code: fails without the thread check afterwards |
-| 2 | `leader_exited::a_process_that_lives_on_in_new_threads_is_never_missing` | Linux | expected to fail with `ENOENT`; it is a race, so not certain |
+| 2 | `a_process_that_lives_on_in_new_threads_is_never_missing` (`tests/leader_exited.rs`) | Linux | expected to fail with `ENOENT`; it is a race, so not certain |
 | 3 | `linux_stat_parser_takes_only_group_minus_one_for_a_removed_task` | both | fails |
 | 3 | `a_removed_task_is_no_process_unless_another_has_its_pid` | both | fails, also if -1 is taken for "no process" without a second read |
 
@@ -71,11 +71,12 @@ On Linux, the same three, and the live tests several times, also while something
 ```sh
 cargo test --locked -p atrium-host --lib a_child_that_is_gone_is_recorded_with_the_file_that_ran
 cargo test --locked -p atrium-host --lib without_a_path_the_spawn_looks_in_the_default_folders
+cargo test --locked -p atrium-host --test leader_exited
 cargo test --locked -p atrium-host --test supervise leader_exited
 cargo test --locked -p atrium-host --test supervise spawn_recorded_identifies_fast_multithreaded_exit
 ```
 
-**Only Linux CI can show:** that the Linux code builds and passes Clippy there, the four tests marked "Linux" above, the #54 regression with the changed code around it, and that the helper program inside `a_process_that_lives_on_in_new_threads_is_never_missing` compiles. That helper starts several thousand threads a second for a moment, in the same test binary as the `wait_group_exited` tests: if one of those gets slow, look there first.
+**Only Linux CI can show:** that the Linux code builds and passes Clippy there, the four tests marked "Linux" above, the #54 regression with the changed code around it, and that the helper program inside `a_process_that_lives_on_in_new_threads_is_never_missing` compiles. That helper starts several thousand threads a second for a moment, so its test has a file of its own: `cargo test` runs test binaries one after the other, so it isn't beside the `wait_group_exited` tests.
 
 **Checked here:** `cargo fmt`, and `cargo check -p atrium-host --tests` on macOS. For a moment the new Linux-only code and tests were also switched on in the macOS test build, and they type-checked against macOS's std and `libc`. In the sources of `libc` 0.2.191, `faccessat` and `AT_EACCESS` are there for Linux.
 
@@ -92,3 +93,15 @@ cargo test --locked -p atrium-host --test supervise spawn_recorded_identifies_fa
 - **A process name that isn't UTF-8** makes `read_linux_stat` fail with `InvalidData`, because it reads the stat as a string. It is refused, never taken for something else. `may_be_living_member` already handles any bytes.
 
 No contract change and no other path is needed.
+
+## Round 2
+
+The three findings of [round 1](../reviews/issue63-linux-identify-round1.md). The production code didn't change.
+
+1. **The live test proves what it looks at.** It keeps asking until the leader shows `Z` (at most 10 s, then it fails), and only then does its 200 looks. After them the leader must still be `Z` and the process must still have more than one thread. A leader doesn't leave `Z`, and a process without threads gets no new ones, so both held during all the looks. In both phases any answer but an identity or `WouldBlock` fails the test at once, and in the second one the executable must be the helper's.
+2. **It has its own file**, `tests/leader_exited.rs`. `tests/supervise.rs` is as on `dev` again. The new file repeats a few lines of its `leader_exited` module (the temp folder, compiling the helper).
+3. **The bound for a spawn** above now says about 60 ms, or about 110 ms with the wait for `exec`.
+
+Found while doing this: the first version asked `try_wait` before it killed the helper's group. If the helper had ended early, that would have reaped it, and the kill could have gone to a group that wasn't the test's any more. The helper is now killed and reaped in one place, in that order.
+
+Checked: `cargo fmt`, and `cargo check -p atrium-host --tests` on macOS, also with the new file switched on there for a moment. **Not run:** any test. The new file is empty on macOS, so only Linux CI builds and runs it, helper included.
