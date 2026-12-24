@@ -8,6 +8,7 @@ The notification tests wait for the notification. Read the issue in full, with i
 
 ## Owned paths
 - `crates/atrium-daemon/tests/requests_notifications.rs`
+- `crates/atrium-daemon/tests/sessions.rs` and `crates/atrium-daemon/tests/common/mod.rs` (added after the first round: the same early reads)
 - `docs/agents/handoffs/issue65-flaky-notifications.md`
 
 ## What must hold
@@ -20,7 +21,7 @@ The notification tests wait for the notification. Read the issue in full, with i
 The handoff has the command for a repeat run under load (the issue saw 1 to 5 failures in 1,200).
 
 ## Not here
-`crates/atrium-daemon/src/**` (another person's open task), and the shared test support.
+`crates/atrium-daemon/src/**` (another person's open task).
 
 ## Never
 A real provider (`claude`, `codex`, `agy`), a real credential path, a signal to a process that the test didn't start, or test data in a shell heredoc. No push, no merge, no other branch.
