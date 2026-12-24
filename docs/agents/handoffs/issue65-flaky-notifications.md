@@ -83,3 +83,8 @@ Nothing below was run by the worker, except `cargo fmt --all` and `cargo check -
 
 ## Found on the way, already on `dev`
 The early reads in `sessions.rs` were found in round 1 and are fixed here. Nothing else is open, except the fixed sleep for the archived thread described above.
+
+## Verified (orchestrator, macOS)
+- Format and clippy are clean. `atrium-daemon`: 131 passed, 0 failed, 76 ignored.
+- The defects (a) to (h) behave as predicted above. `dev`'s versions of the tests fail under (a) and (b).
+- The issue's test, alone, 1,200 runs at 16 at a time on 10 cores: 1,200 passed. The five changed tests, 240 runs each at the same load: all passed.
