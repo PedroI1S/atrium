@@ -105,3 +105,5 @@ The three findings of [round 1](../reviews/issue63-linux-identify-round1.md). Th
 Found while doing this: the first version asked `try_wait` before it killed the helper's group. If the helper had ended early, that would have reaped it, and the kill could have gone to a group that wasn't the test's any more. The helper is now killed and reaped in one place, in that order.
 
 Checked: `cargo fmt`, and `cargo check -p atrium-host --tests` on macOS, also with the new file switched on there for a moment. **Not run:** any test. The new file is empty on macOS, so only Linux CI builds and runs it, helper included.
+
+**Verified (macOS):** round 2 changes no production code. Format and clippy are clean, and `tests/supervise.rs` is `dev`'s again. The new file is empty on macOS: only CI on Linux builds and runs it.
