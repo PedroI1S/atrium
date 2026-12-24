@@ -2,7 +2,7 @@
 
 A session archived before its first event is now closed at the next start, and no longer blocks the removal of its root or workspace. All points of the brief are done. Two sentences in files I don't own need new words (see "Asked for").
 
-**No test was run.** The code only passed `cargo fmt` and `cargo check --tests`.
+The writer ran only `cargo fmt` and `cargo check --tests`; the verification below was run afterwards by the orchestrator.
 
 ## What changed
 - **`crates/atrium-core/src/store/reader.rs`:** `unfinished_incarnations` also returns the current incarnation of an **archived** thread that has no events. A listed thread without events is still left out, as before.
@@ -41,7 +41,13 @@ The cleanup of an archived session without events, the same as for a listed one:
 - `a_session_archived_before_its_first_event_frees_its_workspace` (`atrium-daemon/tests/recovery.rs`): the case of the issue. The removals are `Busy`; the daemon starts twice; then `remove_root` and `remove_workspace` succeed. It also checks the states, the inbox, that the threads stay archived, and that the second start changes nothing. A listed thread without events is the control.
 - `an_archived_session_without_events_gets_its_process_cleanup` (same file): one recorded process is killed, one with another start time is spared. Both are `sleep`s that the test starts.
 
-I expect all three to fail without the change in `reader.rs`. The two daemon tests would stop at the thread's state, before they reach the removal.
+All three fail without the change in `reader.rs`.
+
+## Verified (macOS, commit `2aff8392`, a build folder used by one worktree at a time)
+- `cargo fmt --all --check` and `cargo clippy -p atrium-core -p atrium-daemon --all-targets -- -D warnings`: clean.
+- `cargo test -p atrium-core -p atrium-daemon`: 1,127 passed, 0 failed, 77 ignored (the stubs of open M2 tasks).
+- With `dev`'s `reader.rs`: exactly the three new tests fail; `store` has 32 others passing, `recovery` 7.
+- Linux: only in CI.
 
 ## For the verification task
 ```
