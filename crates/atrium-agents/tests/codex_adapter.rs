@@ -16,6 +16,7 @@ use atrium_agents::{
     MAX_QUEUED_MESSAGES, McpServer, Normalizer, PermissionPolicy, SHUTDOWN_GRACE, Session,
     SessionConfig, ToolCheck, ToolGate, Transport,
 };
+use atrium_host::supervise::{ProcessIdentity, kill_recorded};
 use atrium_protocol::agent::{
     AgentEvent, ApprovalDecision, MessageBody, MessageKind, QuestionAnswer, RequestOutcome,
     SessionCommand, ToolKind, ToolStatus, TurnOutcome,
@@ -252,17 +253,15 @@ fn group_alive(pgid: u32) -> bool {
     alive(&format!("-{pgid}"))
 }
 
-/// Kills the session's process group if the test fails before it has seen the
-/// group end. Drop it once that is seen.
-struct KillGroupOnFailure(u32);
+/// Kills the session's process group if the test fails, but only while the
+/// session's own process still runs: the adapter reaps the group itself, and
+/// the number may be another's by then. Drop it once the session has ended.
+struct KillGroupOnFailure(ProcessIdentity);
 
 impl Drop for KillGroupOnFailure {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", self.0)])
-                .stderr(std::process::Stdio::null())
-                .status();
+            let _ = kill_recorded(&self.0);
         }
     }
 }
@@ -315,7 +314,7 @@ async fn shutdown(mut session: Session) -> Vec<AgentEvent> {
 #[tokio::test]
 async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let dir = scratch("saturation");
-    let (options, wire) = tapped(&dir);
+    let (options, made) = counted(opts(&dir));
     let mut cfg = config(&dir, "flood", allow());
     cfg.env.push(("FAKE_GRANDCHILD".into(), "1".into()));
     let session = CodexAdapter::with_options(options)
@@ -323,7 +322,7 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
         .await
         .unwrap();
     let process = session.process.clone().expect("ProcessIdentity reported");
-    let group = KillGroupOnFailure(process.pgid);
+    let group = KillGroupOnFailure(process.clone());
     let Session {
         mut events,
         commands,
@@ -336,15 +335,14 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let grandchild = wait_pid(&dir.join("grandchild.pid")).await;
     assert!(alive(&grandchild) && group_alive(process.pgid));
 
-    // Wait for the event channel and the adapter's backlog to fill. The
-    // session's first events, which aren't deltas, take a few places.
-    let delta = "stdout item/agentMessage/delta";
+    // Wait for the event channel and the adapter's backlog to fill: then it has
+    // stopped reading.
     let fill_end = Instant::now() + SOON;
-    while events.len() < events.max_capacity() || seen_at(&wire, delta).len() + 10 <= BUFFERED {
+    while events.len() < events.max_capacity() || made.load(Ordering::Acquire) < BUFFERED {
         assert!(
             Instant::now() < fill_end,
-            "the adapter took {} deltas and queued {} events",
-            seen_at(&wire, delta).len(),
+            "never full: {} of {BUFFERED} events made, {} queued",
+            made.load(Ordering::Acquire),
             events.len()
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -357,10 +355,10 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     tokio::time::timeout(SHUTDOWN_GRACE + KILLED_SOON, commands.closed())
         .await
         .expect("driver closed commands channel");
+    drop(group);
     assert!(!alive(&pid), "leader {pid} must be reaped");
     assert!(!alive(&grandchild), "grandchild {grandchild} must be gone");
     assert!(!group_alive(process.pgid), "process group must be empty");
-    drop(group);
 
     let mut last = None;
     let mut ended_count = 0;
@@ -406,6 +404,23 @@ fn tapped(dir: &Path) -> (CodexOptions, Wire) {
         ..opts(dir)
     };
     (options, wire)
+}
+
+/// Adds a count of the events that the adapter has made so far: a normalizer
+/// of the test's own sees the same inputs, after the tap that is already there.
+fn counted(mut options: CodexOptions) -> (CodexOptions, Arc<AtomicUsize>) {
+    let made = Arc::new(AtomicUsize::new(0));
+    let count = made.clone();
+    let normalizer = Mutex::new(CodexNormalizer::new());
+    let tap = options.tap.take();
+    options.tap = Some(Arc::new(move |input: &AdapterInput, ms| {
+        if let Some(tap) = &tap {
+            tap(input, ms);
+        }
+        let events = normalizer.lock().unwrap().on_input(input);
+        count.fetch_add(events.len(), Ordering::AcqRel);
+    }));
+    (options, made)
 }
 
 /// Where each entry equal to `entry` is in the log.
@@ -633,19 +648,15 @@ fn assert_whole(evs: &[AgentEvent]) {
     }
 }
 
-/// Floods the first turn, stops it once `ready` says so, and queues another
-/// message; nothing is read before `unread` has passed. Then both turns must
-/// come out whole, in a session that is still open. `add_hooks`: the hooks
-/// change in between, which is reported before the second turn starts.
-async fn stop_under_back_pressure(
-    name: &str,
-    flood: usize,
-    add_hooks: bool,
-    ready: impl Fn(&Session, &Wire) -> bool,
-    unread: Duration,
-) {
+/// Floods the first turn, stops it once the adapter has taken the whole flood
+/// or can't take more of it, and queues another message; nothing is read
+/// before `unread` has passed. Then both turns must come out whole, in a
+/// session that is still open. `add_hooks`: the hooks change in between, which
+/// is reported before the second turn starts.
+async fn stop_under_back_pressure(name: &str, flood: usize, add_hooks: bool, unread: Duration) {
     let dir = scratch(name);
     let (options, wire) = tapped(&dir);
+    let (options, made) = counted(options);
     let mut cfg = config(&dir, "flood", allow());
     cfg.env.push(("FAKE_FLOOD_COUNT".into(), flood.to_string()));
     let mut session = CodexAdapter::with_options(options)
@@ -654,8 +665,17 @@ async fn stop_under_back_pressure(
         .unwrap();
     session.commands.send(say("flood")).await.unwrap();
     let end = Instant::now() + SOON;
-    while !ready(&session, &wire) {
-        assert!(Instant::now() < end, "{flood}: the flood never got there");
+    let deltas = || seen_at(&wire, "stdout item/agentMessage/delta").len();
+    while session.events.len() < session.events.max_capacity()
+        || (made.load(Ordering::Acquire) < BUFFERED && deltas() < flood)
+    {
+        assert!(
+            Instant::now() < end,
+            "{flood}: the flood never got there: {} deltas, {} events made, {} queued",
+            deltas(),
+            made.load(Ordering::Acquire),
+            session.events.len()
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     if add_hooks {
@@ -699,18 +719,7 @@ const BUFFERED: usize = atrium_agents::EVENT_BUFFER + 4096;
 /// is full and stays unread for longer than the grace period (5 s).
 #[tokio::test]
 async fn stop_works_while_events_go_unread() {
-    stop_under_back_pressure(
-        "stop-unread",
-        20_000,
-        false,
-        |session, wire| {
-            // The session's first events come before the deltas.
-            session.events.len() == session.events.max_capacity()
-                && seen_at(wire, "stdout item/agentMessage/delta").len() + 10 > BUFFERED
-        },
-        Duration::from_secs(6),
-    )
-    .await;
+    stop_under_back_pressure("stop-unread", 20_000, false, Duration::from_secs(6)).await;
 }
 
 /// The same around the moment the buffer fills: the turn's own last events
@@ -721,18 +730,7 @@ async fn stop_at_the_edge_of_a_full_buffer_loses_nothing() {
     for (flood, add_hooks) in
         (BUFFERED - 8..=BUFFERED + 2).flat_map(|flood| [(flood, false), (flood, true)])
     {
-        stop_under_back_pressure(
-            "stop-edge",
-            flood,
-            add_hooks,
-            move |session, wire| {
-                session.events.len() == session.events.max_capacity()
-                    && seen_at(wire, "stdout item/agentMessage/delta").len() + 10
-                        > flood.min(BUFFERED)
-            },
-            Duration::from_millis(100),
-        )
-        .await;
+        stop_under_back_pressure("stop-edge", flood, add_hooks, Duration::from_millis(100)).await;
     }
 }
 
@@ -797,8 +795,9 @@ async fn an_interrupt_the_child_ignores_ends_the_session() {
     })
     .await;
     let pid = wait_pid(&dir.join("pids.txt")).await;
-    let pgid = session.process.as_ref().unwrap().pgid;
-    let _group = KillGroupOnFailure(pgid);
+    let process = session.process.clone().unwrap();
+    let pgid = process.pgid;
+    let group = KillGroupOnFailure(process);
 
     let t = Instant::now();
     session
@@ -809,11 +808,9 @@ async fn an_interrupt_the_child_ignores_ends_the_session() {
     // The turn never ends by itself: without the deadline this times out. The
     // grace period for an interrupt is as long as the one for a shutdown.
     let evs = next_matching(&mut session, ended).await;
-    assert!(
-        t.elapsed() >= SHUTDOWN_GRACE,
-        "ended after {:?}",
-        t.elapsed()
-    );
+    let took = t.elapsed();
+    drop(group);
+    assert!(took >= SHUTDOWN_GRACE, "ended after {took:?}");
     assert!(evs.iter().any(|e| matches!(
         e,
         AgentEvent::TurnCompleted {
@@ -845,7 +842,8 @@ async fn start_dropped_and_leader_exits_kill_process_group() {
         .unwrap_err();
     assert!(matches!(err, AdapterError::Handshake(_)));
     let identity = spawned.lock().unwrap().clone().expect("on_spawn called");
-    let _group = KillGroupOnFailure(identity.pgid);
+    // The leader is reaped by now, so nothing here may signal its group. A
+    // grandchild that survives ends by itself after 60 s.
     let grandchild = wait_pid(&dir.join("grandchild.pid")).await;
     // Wait for terminate_blocking / terminate to reap.
     let end = Instant::now() + KILLED_SOON;
@@ -1965,19 +1963,9 @@ async fn saturation_declines_approvals_questions_and_reports_dropped_events() {
         notify: Arc::new(Notify::new()),
         seen_asks: Arc::new(AtomicUsize::new(0)),
     });
-    // The events the adapter has made so far: a normalizer of the test's own
-    // sees the same inputs.
-    let made = Arc::new(AtomicUsize::new(0));
-    let count = made.clone();
-    let normalizer = Mutex::new(CodexNormalizer::new());
-
     let mut cfg = config(&dir, "flood-then-ask", gate.clone());
     cfg.env.push(("FAKE_FLOOD_COUNT".into(), "5500".into()));
-    let mut options = opts(&dir);
-    options.tap = Some(Arc::new(move |input: &AdapterInput, _ms| {
-        let events = normalizer.lock().unwrap().on_input(input);
-        count.fetch_add(events.len(), Ordering::AcqRel);
-    }));
+    let (options, made) = counted(opts(&dir));
 
     let session = CodexAdapter::with_options(options)
         .start(cfg, Transport::Local)

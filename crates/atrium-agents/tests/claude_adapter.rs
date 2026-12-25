@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use atrium_agents::claude::{ClaudeAdapter, ClaudeOptions};
+use atrium_agents::claude::{ClaudeAdapter, ClaudeNormalizer, ClaudeOptions};
 use atrium_agents::{
     AdapterError, AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, EVENT_BUFFER,
-    GateDecision, MAX_QUEUED_MESSAGES, McpServer, PermissionPolicy, SHUTDOWN_GRACE, Session,
-    SessionConfig, ToolCheck, ToolGate, Transport,
+    GateDecision, MAX_QUEUED_MESSAGES, McpServer, Normalizer, PermissionPolicy, SHUTDOWN_GRACE,
+    Session, SessionConfig, ToolCheck, ToolGate, Transport,
 };
+use atrium_host::supervise::{ProcessIdentity, identify, kill_recorded};
 use atrium_protocol::agent::{
     AgentEvent, ApprovalDecision, MessageBody, MessageKind, QuestionAnswer, RequestOutcome,
     SessionCommand, ToolKind, ToolStatus, TurnOutcome,
@@ -265,17 +266,24 @@ fn group_alive(pgid: u32) -> bool {
     alive(&format!("-{pgid}"))
 }
 
-/// Kills the session's process group if the test fails before it has seen the
-/// group end. Drop it once that is seen.
-struct KillGroupOnFailure(u32);
+/// Kills the group of a process of this test's if the test fails, but only
+/// while that same process still runs: the adapter reaps the group itself, and
+/// the number may be another's by then. Drop the one for the session's process
+/// once the session has ended.
+struct KillGroupOnFailure(ProcessIdentity);
+
+impl KillGroupOnFailure {
+    /// For a process known to run.
+    fn of(pid: &str) -> Self {
+        let live = identify(pid.trim().parse().unwrap()).unwrap();
+        Self(live.expect("the process runs"))
+    }
+}
 
 impl Drop for KillGroupOnFailure {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", self.0)])
-                .stderr(std::process::Stdio::null())
-                .status();
+            let _ = kill_recorded(&self.0);
         }
     }
 }
@@ -346,7 +354,7 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     };
     let session = start(cfg, options).await.unwrap();
     let process = session.process.clone().expect("the process is reported");
-    let group = KillGroupOnFailure(process.pgid);
+    let group = KillGroupOnFailure(process.clone());
     let Session {
         mut events,
         commands,
@@ -354,17 +362,19 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     } = session;
     commands.send(say("go")).await.unwrap();
 
-    // Let the flood fill the event channel and the adapter's backlog. The
-    // session's first events, which aren't from the flood, take a few places.
+    // Let the flood fill the event channel and the adapter's backlog: then it
+    // has stopped reading. A normalizer of the test's own sees the same inputs
+    // and counts the events they make.
     let end = Instant::now() + SOON;
-    let mut read = 0;
-    while read + 10 < BUFFERED || events.len() < events.max_capacity() {
+    let mut normalizer = ClaudeNormalizer::new();
+    let mut made = 0;
+    while made < BUFFERED || events.len() < events.max_capacity() {
         while let Ok(line) = taps.try_recv() {
-            read += usize::from(matches!(line.input, AdapterInput::Stdout { .. }));
+            made += normalizer.on_input_at(&line.input, Some(line.ms)).len();
         }
         assert!(
             Instant::now() < end,
-            "the adapter took {read} records and queued {} events",
+            "never full: {made} of {BUFFERED} events made, {} queued",
             events.len()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -372,6 +382,7 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let pid = wait_pid(&dir.join("pids.txt")).await;
     let grandchild = wait_pid(&dir.join("grandchild.pid")).await;
     assert!(alive(&grandchild) && group_alive(process.pgid));
+    let _grandchild = KillGroupOnFailure::of(&grandchild);
 
     commands.send(SessionCommand::Interrupt).await.unwrap();
     wait_file(&dir.join("interrupted")).await;
@@ -380,10 +391,10 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     tokio::time::timeout(SHUTDOWN_GRACE + SOON, commands.closed())
         .await
         .expect("the session stopped taking commands");
+    drop(group);
     assert!(!alive(&pid), "child {pid} was reaped");
     assert!(!alive(&grandchild), "grandchild {grandchild} is gone");
     assert!(!group_alive(process.pgid), "the process group is gone");
-    drop(group);
 
     // Now the receiver drains: the closing events and `SessionEnded` arrive,
     // exactly once, last.
@@ -423,8 +434,9 @@ async fn an_interrupt_the_child_ignores_ends_the_session() {
     })
     .await;
     let pid = wait_pid(&dir.join("pids.txt")).await;
-    let pgid = session.process.as_ref().unwrap().pgid;
-    let _group = KillGroupOnFailure(pgid);
+    let process = session.process.clone().unwrap();
+    let pgid = process.pgid;
+    let group = KillGroupOnFailure(process);
 
     let t = Instant::now();
     session
@@ -434,11 +446,9 @@ async fn an_interrupt_the_child_ignores_ends_the_session() {
         .unwrap();
     // The turn never ends by itself: without the deadline this times out.
     let evs = next_matching(&mut session, ended).await;
-    assert!(
-        t.elapsed() >= SHUTDOWN_GRACE,
-        "ended after {:?}",
-        t.elapsed()
-    );
+    let took = t.elapsed();
+    drop(group);
+    assert!(took >= SHUTDOWN_GRACE, "ended after {took:?}");
     assert!(evs.iter().any(|e| matches!(
         e,
         AgentEvent::TurnCompleted {
@@ -1199,12 +1209,14 @@ async fn shutdown_kills_the_whole_process_group() {
     let session = start(config(&dir, "grandchild", allow()), opts())
         .await
         .unwrap();
-    let pgid = session.process.as_ref().unwrap().pgid;
-    let _group = KillGroupOnFailure(pgid);
+    let process = session.process.clone().unwrap();
+    let pgid = process.pgid;
+    let group = KillGroupOnFailure(process);
     session.commands.send(say("go")).await.unwrap();
     let grandchild = wait_pid(&dir.join("grandchild.pid")).await;
     let child = wait_pid(&dir.join("pids.txt")).await;
     assert!(alive(&grandchild) && alive(&child));
+    let _grandchild = KillGroupOnFailure::of(&grandchild);
 
     // Neither the child, which ignores the end of its stdin, nor the
     // grandchild (600 s) ends within this time by itself.
@@ -1216,6 +1228,7 @@ async fn shutdown_kills_the_whole_process_group() {
     tokio::time::timeout(SHUTDOWN_GRACE + SOON, session.commands.closed())
         .await
         .expect("the session ended");
+    drop(group);
     assert!(!alive(&child), "child survived");
     assert!(!alive(&grandchild), "grandchild survived");
     assert!(!group_alive(pgid));
@@ -1613,10 +1626,10 @@ async fn a_start_dropped_during_the_handshake_kills_the_process_group() {
     cfg.on_spawn = Some(Arc::new(move |id| seen.store(id.pgid, Ordering::SeqCst)));
     let marker = dir.join("grandchild.pid");
     let mut fut = Box::pin(start(cfg, opts()));
-    tokio::select! {
+    let _grandchild = tokio::select! {
         _ = &mut fut => panic!("the fake never answers initialize"),
-        _ = wait_pid(&marker) => {}
-    }
+        pid = wait_pid(&marker) => KillGroupOnFailure::of(&pid),
+    };
     drop(fut);
     let pgid = pgid.load(Ordering::SeqCst);
     assert!(pgid > 1);
@@ -1639,10 +1652,10 @@ async fn a_start_dropped_outside_a_runtime_kills_the_process_group() {
     cfg.on_spawn = Some(Arc::new(move |id| seen.store(id.pgid, Ordering::SeqCst)));
     let marker = dir.join("grandchild.pid");
     let mut fut = Box::pin(start(cfg, opts()));
-    tokio::select! {
+    let _grandchild = tokio::select! {
         _ = &mut fut => panic!("the fake never answers initialize"),
-        _ = wait_pid(&marker) => {}
-    }
+        pid = wait_pid(&marker) => KillGroupOnFailure::of(&pid),
+    };
     // No runtime on this thread: `Handle::try_current()` is an error there.
     std::thread::spawn(move || drop(fut)).join().unwrap();
     let pgid = pgid.load(Ordering::SeqCst);
@@ -1679,6 +1692,7 @@ async fn r3_a_start_dropped_outside_a_runtime_after_the_leader_exited_kills_the_
         _ = &mut fut => panic!("the grandchild holds stdout: the handshake never ends"),
         pid = wait_pid(&marker) => pid,
     };
+    let _grandchild = KillGroupOnFailure::of(&grandchild);
     let leader = pgid.load(Ordering::SeqCst).to_string();
     // Wait (polling `fut` too) until the leader is a zombie.
     let end = Instant::now() + SOON;
@@ -1702,13 +1716,10 @@ async fn r3_a_start_dropped_outside_a_runtime_after_the_leader_exited_kills_the_
     assert!(pgid > 1);
     let end = Instant::now() + SOON;
     while alive(&grandchild) {
-        if Instant::now() > end {
-            // Leave nothing behind, then fail.
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &grandchild])
-                .status();
-            panic!("the leader's child survived a drop outside a runtime");
-        }
+        assert!(
+            Instant::now() < end,
+            "the leader's child survived a drop outside a runtime"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!group_alive(pgid));
