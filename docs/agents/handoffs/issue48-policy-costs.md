@@ -74,9 +74,10 @@ On a call's own budget the lengths 20 to 31, and 60 and more, still ran out and 
 1. has a character other than a letter, a digit or one of `-_./:,=+@%`;
 2. is an option that `env` reads again: a short cluster with `S` or `C`, or a prefix of `--split-string` or `--chdir`;
 3. is a short option with more than digits behind its first letter (`-csudo`, `-f.npmrc`);
-4. or is dangerous by `dev`'s own list, also after its first `=`. This part is unchanged.
+4. is a long option with such an option after its `=` (`--quiet=-csudo`), or with a second long option and `=` there (`--quiet=--command=sudo`). Round 4 added this point;
+5. or is dangerous by `dev`'s own list, also after its first `=`. This part is unchanged.
 
-**Why nothing else can hide a name.** A reading can only make a new word by splitting, unquoting or expanding a text, or by taking a value out of an option. The first needs a character that point 1 stops: a space, a quote, `\` (so `\_`, `\t` and `\c`), `$`, `#`, an operator. The second is points 2 and 3, and the `=` in point 4. Without any of them, each word is what every reading sees, and `dev`'s list judges it as before. Removing the quotes, as the review proposed, is not enough: `-S '-Ssudo id'` and `\_sudo` hide the name without one.
+**Why nothing else can hide a name.** A reading can only make a new word by splitting, unquoting or expanding a text, or by taking a value out of an option. The first needs a character that point 1 stops: a space, a quote, `\` (so `\_`, `\t` and `\c`), `$`, `#`, an operator. The second is points 2 to 4, and the `=` in point 5. Without any of them, each word is what every reading sees, and `dev`'s list judges it as before. Removing the quotes, as the review proposed, is not enough: `-S '-Ssudo id'` and `\_sudo` hide the name without one.
 
 What it does not do: a plain word that `dev`'s list doesn't know (`launchctl` as a word of its own in a line of more than 24 words) is still judged by that list, as on `dev`.
 
@@ -114,7 +115,35 @@ The numbers of files and bytes are worked out from the code and the files' dates
 
 It is so on `dev` too: how much of a line fits the budget depends on how many files lie beside the home folder's ancestors.
 
-**Where a reading was left out**, the new check adds about one unit for each byte of the words noted. The two notes that round 3 no longer drops (`$(which env) …`, 64 intermediate commands) also cost a copy of the command's words and the check of them.
+**Where a reading was left out**, the new check adds about one unit for each byte of the words noted. The two notes that round 3 no longer drops (`$(which env) …`, more than 64 intermediate commands) also cost a copy of the command's words and the check of them.
+
+## Round 4 (after review round 3)
+All three findings were right.
+
+1. **`MAX_STEPS`: fixed.** `unwrap_steps` now says whether a step was left out, and only then is the note made. Exactly 64 steps no longer count.
+   - Only an `env` step counts, since the caller reads no other step any further. The others change nothing when they are left out.
+   - The comparison with earlier notes and the growth of their list are charged now.
+   - **Cost:** nothing until the list is full. With 64 steps kept and none left out, each further step has its first word read, and an `env` step is compared with the kept ones. That can't be free: only the comparison tells a repeated step from a new one. On the test's line of 64 steps it is 12 units out of 6,094,569, and no memory.
+2. **A value after `=`: fixed**, as point 4 of the rule above. It holds for long options only: point 3 already covers short ones, and no reading splits any other word there. `x=1`, `--color=no`, `CFLAGS=-O2`, `CFLAGS=-Wall`, `--message=text` and `--env=A=1` don't ask because of it. `--a=--b=…` counts by itself, so the work doesn't grow with the number of `=`.
+3. **Tests: added** (see "Tests").
+
+**Which harmless lines newly ask under Full Access, compared with round 3:** only lines where a reading was left out, such as `env -Z` with more than 24 words, and only when they have a long option whose value is an option too:
+- a short one with more than digits behind its letter, or with `S` or `C`: `--cflags=-Wall`, `--opt=-C`;
+- a long one with its own `=`: `--build-arg=--x=y`;
+- `--chdir`, `--split-string` or the start of one: `--x=--c`.
+
+The rule doesn't know which wrapper an option belongs to, so it also asks for long options that no wrapper has. Lines with exactly 64 steps ask less than in round 3.
+
+**How it was checked.** `cargo check`, and the scratch program again, with `shell.rs` of `e3276bd5` and of `a55e821c` against this one:
+- 300,000 random lines of wrappers: the same units, readings, reasons and notes, and exactly the same charges.
+- The test's line has no note with 64 steps and one with 65. Round 3's code notes both, round 2's neither.
+- 12 wrappers before `$(which env)` and 16 to 40 `-S`: noted now and in round 3, not in round 2.
+
+It runs the lexer only, not the word check in `deny.rs` or the gate.
+
+**Not verified:** no test, clippy or verdict comparison has run on round 4's code. The test with 64 steps expects an Allow under Full Access; its lexing takes 6.1 of the 16.8 million units, and I didn't measure what the rest of the gate takes.
+
+**Seen on the way, as on round 2's code:** behind `$(which env)`, a text in quotes inside another one is split at its spaces: `$(which env) -S '-S "x y"'` gives a command named `"x`. With nothing left out, no rule sees the name. With 12 wrappers in front, no other reading shows it either. It looks like the `env -S` forms of issue #109; I didn't look further.
 
 ## How it was checked
 This is round 1; the program has not been run on round 2's code. A scratch program (not in the repository) holds `shell.rs` whole and the raw-text functions of `deny.rs`, from `dev` and from this branch, on a stub budget:
@@ -134,7 +163,15 @@ All in `dev/tests.rs`:
 | `i48_repeated_ssh_names_are_read_once` | fails (its cost part) |
 | `i48_repeated_downloads_are_read_once` | fails (its cost part) |
 | `i48_a_command_in_a_reading_left_out_never_passes` (round 3) | fails on round 2's code, by the orchestrator's measurements |
-| `i48_a_line_with_nothing_left_out_costs_what_it_did` (round 3) | passes: guards the cost; not run yet |
+| The same, its lines from round 4 (not run yet): | |
+| `-C d` | fails without `C` in the short options of `option_could_hide_a_command` |
+| `--split-string x`, `--spl x`, `--chdir d`, `--ch d` | fail without its check of the two long names |
+| `--quiet=-csudo`, `--shared=-csudo` | fail without its look behind the `=` |
+| `--quiet=--command=sudo` | fails without the check of a second `=` |
+| `--quiet=--c=sudo` | fails only without both, since `--c` also starts `--chdir` |
+| 12 `nohup` before `$(which env) -S…` | fail when `lex_depth_uncached` drops the note again (`unwrap_readings`) |
+| `i48_steps_are_noted_only_when_one_is_left_out` (round 4, not run yet) | with 64 steps: fails on round 3's code (`>= MAX_STEPS`). With 65: fails without the note |
+| `i48_a_line_with_nothing_left_out_costs_what_it_did` (round 3) | passes: guards the cost |
 | `i48_words_in_no_payload_are_not_quoted` (round 2) | passes on `dev`, fails on round 1's code |
 | `i48_an_empty_reading_takes_no_place_at_the_limit` (round 2) | passes: guards the verdicts, and fails without the guard |
 | `i48_the_readings_of_an_env_word_are_unchanged` | passes: guards the verdicts |
@@ -148,7 +185,7 @@ The verdict tests hold the old raw-text loops as a reference, and compare every 
 ## Verified (orchestrator, macOS, commit `a55e821c`)
 Format and clippy are clean. `atrium-core`: 1,003 tests passed, none failed, 1 ignored. `i48_a_command_in_a_reading_left_out_never_passes` is among them.
 
-After that commit only one test and this file changed. The new test has been compiled (`cargo check`), not run.
+At `a9d82352`, with the test for the cost: 1,004 passed. Round 4 came after that and isn't verified yet.
 
 ## Verified (orchestrator, macOS, commit `e3276bd5`, before round 3)
 Format and clippy are clean. `atrium-core`: 1,002 tests passed, none failed, the new ones of round 2 among them.
