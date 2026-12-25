@@ -388,6 +388,38 @@ impl Inner {
             }
         }
     }
+    /// Gives the slot of a run that isn't `Running` yet back, and the run its
+    /// place in the queue.
+    fn requeue(
+        self: &Arc<Self>,
+        mut s: std::sync::MutexGuard<'_, State>,
+        req: RunRequest,
+        row: CheckRunSummary,
+        token: CancelToken,
+    ) {
+        s.active.remove(&req.run_id);
+        s.starting.remove(&req.run_id);
+        let index = s
+            .queue
+            .iter()
+            .position(|(r, _, _)| r.seq > req.seq)
+            .unwrap_or(s.queue.len());
+        s.queue.insert(index, (req, row, token));
+        drop(s);
+        self.notify.notify_waiters();
+        self.schedule();
+    }
+    /// `None` if it failed, or if a cancel or a stop came first. Dropping the
+    /// call then ends its git (§3.5). The caller's own task polls it: the
+    /// daemon knows the run by that.
+    async fn fingerprint(&self, req: &RunRequest, token: &CancelToken) -> Option<String> {
+        tokio::select! {
+            // Once cancelled, no git is even started.
+            biased;
+            _ = token.cancelled() => None,
+            seen = self.sink.fingerprint(&req.worktree_id, &req.worktree_path) => seen.ok(),
+        }
+    }
     async fn execute(
         self: Arc<Self>,
         req: RunRequest,
@@ -397,19 +429,9 @@ impl Inner {
         generation: u64,
     ) {
         let mut permit = {
-            let mut s = self.state.lock().unwrap();
+            let s = self.state.lock().unwrap();
             if s.paused && !s.closed && !token.is_cancelled() {
-                s.active.remove(&req.run_id);
-                s.starting.remove(&req.run_id);
-                let index = s
-                    .queue
-                    .iter()
-                    .position(|(r, _, _)| r.seq > req.seq)
-                    .unwrap_or(s.queue.len());
-                s.queue.insert(index, (req, row, token));
-                drop(s);
-                self.notify.notify_waiters();
-                self.schedule();
+                self.requeue(s, req, row, token);
                 return;
             }
             // Read before `may_start` is asked: a pause during the call is
@@ -437,20 +459,10 @@ impl Inner {
             {
                 let mut s = self.state.lock().unwrap();
                 if !token.is_cancelled() && !s.closed {
-                    s.active.remove(&req.run_id);
-                    s.starting.remove(&req.run_id);
                     if generation == s.generation {
                         s.held.insert((req.run_id.clone(), slot));
                     }
-                    let index = s
-                        .queue
-                        .iter()
-                        .position(|(r, _, _)| r.seq > req.seq)
-                        .unwrap_or(s.queue.len());
-                    s.queue.insert(index, (req, row, token));
-                    drop(s);
-                    self.notify.notify_waiters();
-                    self.schedule();
+                    self.requeue(s, req, row, token);
                     return;
                 }
             }
@@ -466,13 +478,23 @@ impl Inner {
                 Err(e) => RunOutcome::Error {
                     message: bounded(e),
                 },
-                Ok(shared) => {
-                    let before = self
-                        .sink
-                        .fingerprint(&req.worktree_id, &req.worktree_path)
-                        .await
-                        .ok();
-                    self.state.lock().unwrap().starting.remove(&req.run_id);
+                Ok(shared) => 'run: {
+                    let before = self.fingerprint(&req, &token).await;
+                    {
+                        let mut s = self.state.lock().unwrap();
+                        s.starting.remove(&req.run_id);
+                        if token.is_cancelled() {
+                            // As for any run cancelled before it was `Running`.
+                            break 'run RunOutcome::Cancelled;
+                        }
+                        // Paused now or since `may_start`: the run is still a
+                        // queued one, so it starts over. `may_start` is asked
+                        // again, and the tree is read as it is by then.
+                        if permit.pauses != Some(s.pauses) {
+                            self.requeue(s, req, row, token);
+                            return;
+                        }
+                    }
                     row.slot = Some(slot);
                     row.started_at_ms = Some(now());
                     row.state = CheckRunState::Running { position: 0 };
@@ -538,11 +560,7 @@ impl Inner {
                     // A run that started no check changed nothing: it ends at
                     // once, without git reading the whole tree again.
                     if started {
-                        let after = self
-                            .sink
-                            .fingerprint(&req.worktree_id, &req.worktree_path)
-                            .await
-                            .ok();
+                        let after = self.fingerprint(&req, &token).await;
                         row.changed_during_run = before.zip(after).map(|(a, b)| a != b);
                     }
                     outcome
@@ -728,23 +746,26 @@ impl Inner {
             let child = &mut guard.0;
             let mut buf = [0u8; 65536];
             // From the spawn, so that a store that hangs in `confirm` gives the
-            // check no more time. Its record then stays without an identity
-            // until the group has gone and `clear` removes it.
+            // check no more time. Nor does it hold up a cancel or a stop. The
+            // record then stays without an identity until the group has gone
+            // and `clear` removes it.
             let deadline =
                 tokio::time::sleep_until(spawned_at + Duration::from_secs(def.timeout_s as u64));
             tokio::pin!(deadline);
             let confirmed = tokio::select! {
+                // First, so that the store has the identity whenever it can.
                 biased;
-                confirmed = self.recorder.confirm(id, &child.identity) => Some(confirmed),
-                _ = &mut deadline => None,
+                confirmed = self.recorder.confirm(id, &child.identity) => Ok(confirmed),
+                _ = token.cancelled() => Err(CheckStatus::Cancelled),
+                _ = &mut deadline => Err(CheckStatus::TimedOut),
             };
-            let confirm_failed = matches!(confirmed, Some(Err(_)));
+            let confirm_failed = matches!(confirmed, Ok(Err(_)));
             let status = match confirmed {
-                None => CheckStatus::TimedOut,
-                Some(Err(e)) => CheckStatus::Error {
+                Err(cut_short) => cut_short,
+                Ok(Err(e)) => CheckStatus::Error {
                     message: bounded(e),
                 },
-                Some(Ok(())) => {
+                Ok(Ok(())) => {
                     let mut eof = false;
                     loop {
                         tokio::select! {

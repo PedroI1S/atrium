@@ -497,9 +497,11 @@ impl RunSink for Sink {
     }
     fn fingerprint(&self, _: &WorktreeId, _: &Path) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async {
+            let unanswered = Unanswered(self);
             self.fingerprint_entered
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             wait_until(|| !*self.block_fingerprint.lock().unwrap()).await;
+            std::mem::forget(unanswered);
             self.events.lock().unwrap().push("fingerprint".into());
             self.fingerprints
                 .lock()
@@ -507,6 +509,16 @@ impl RunSink for Sink {
                 .pop_front()
                 .unwrap_or(Ok("same".into()))
         })
+    }
+}
+/// Notes a fingerprint that was begun, and dropped before its answer.
+struct Unanswered<'a>(&'a Sink);
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        // Also dropped by a test that fails, maybe with the lock poisoned.
+        if let Ok(mut events) = self.0.events.lock() {
+            events.push("fingerprint-cut".into());
+        }
     }
 }
 #[cfg(target_os = "linux")]
@@ -1245,8 +1257,13 @@ async fn pause_before_or_between_checks_asks_again() {
                 let message = "configuration changed".to_owned();
                 assert_eq!(
                     row.results.last().unwrap().status,
-                    CheckStatus::Error {
-                        message: message.clone()
+                    if between {
+                        CheckStatus::Error {
+                            message: message.clone(),
+                        }
+                    } else {
+                        // The run was still a queued one.
+                        CheckStatus::Skipped
                     }
                 );
                 assert_eq!(
@@ -1331,13 +1348,223 @@ async fn timeout_runs_while_confirm_hangs() {
         .expect("shutdown must finish");
 }
 
-/// Only a run that started a check gets the closing fingerprint.
+/// Ends run 1. A shutdown returns once nothing of it is left.
+async fn end_run(h: &Harness, how: &str) {
+    if how == "cancel" {
+        assert!(h.runner.cancel(&h.req(1, "").run_id));
+    } else {
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
+    }
+}
+
+/// `confirm` never returns here either: a cancel or a stop ends the whole
+/// group all the same, then the record goes, and then the slot is free.
+#[tokio::test]
+async fn cancel_and_shutdown_run_while_confirm_hangs() {
+    for how in ["cancel", "shutdown"] {
+        let h = Harness::new();
+        *h.recorder.confirm_delay.lock().unwrap() = true;
+        *h.recorder.confirm_ready.lock().unwrap() = Some(h.temp.0.join("never"));
+        let command = "sleep 60 & printf '%s' $! > child; touch ready; wait";
+        h.runner.enqueue(h.req(1, command)).unwrap();
+        wait_until(|| h.temp.0.join("ready").exists()).await;
+        assert_eq!(*h.recorder.events.lock().unwrap(), ["intent"]);
+        end_run(&h, how).await;
+        let row = h.done(1).await;
+        assert_eq!(row.results[0].status, CheckStatus::Cancelled, "{how}");
+        assert_eq!(
+            row.state,
+            CheckRunState::Finished {
+                outcome: RunOutcome::Cancelled
+            }
+        );
+        assert_eq!(row.cleanup, Some(Cleanup::Verified));
+        assert_eq!(*h.recorder.events.lock().unwrap(), ["intent", "clear"]);
+        let child = std::fs::read_to_string(h.temp.0.join("child")).unwrap();
+        assert!(matches!(
+            process_state(child.parse().unwrap()),
+            None | Some(b'Z')
+        ));
+        if how == "cancel" {
+            *h.recorder.confirm_delay.lock().unwrap() = false;
+            h.runner.enqueue(h.req(2, "true")).unwrap();
+            let next = h.done(2).await;
+            passed(&next);
+            assert_eq!(next.slot, Some(0));
+        }
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
+    }
+}
+
+/// The fingerprint never returns here: a cancel or a stop drops it. The
+/// opening one is dropped before the run is reported as running.
+#[tokio::test]
+async fn cancel_and_shutdown_end_a_hanging_fingerprint() {
+    for closing in [false, true] {
+        for how in ["cancel", "shutdown"] {
+            let h = Harness::new();
+            *h.sink.block_fingerprint.lock().unwrap() = !closing;
+            let command = "while [ ! -e release ]; do sleep 0.01; done";
+            h.runner.enqueue(h.req(1, command)).unwrap();
+            if closing {
+                h.running(1).await;
+                h.sink
+                    .fingerprint_entered
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                *h.sink.block_fingerprint.lock().unwrap() = true;
+                std::fs::write(h.temp.0.join("release"), "").unwrap();
+            }
+            wait_until(|| {
+                h.sink
+                    .fingerprint_entered
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
+            end_run(&h, how).await;
+            let row = h.done(1).await;
+            assert_eq!(row.changed_during_run, None);
+            let (events, records) = if closing {
+                // Every check had passed when the cancel came.
+                passed(&row);
+                (
+                    vec![
+                        "gate",
+                        "fingerprint",
+                        "running",
+                        "check-running",
+                        "check-done",
+                        "fingerprint-cut",
+                        "finished",
+                    ],
+                    vec!["intent", "confirm", "clear"],
+                )
+            } else {
+                assert_eq!(
+                    row.state,
+                    CheckRunState::Finished {
+                        outcome: RunOutcome::Cancelled
+                    }
+                );
+                (vec!["gate", "fingerprint-cut", "finished"], vec![])
+            };
+            assert_eq!(*h.sink.events.lock().unwrap(), events, "{how}");
+            assert_eq!(*h.recorder.events.lock().unwrap(), records, "{how}");
+            tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+                .await
+                .expect("shutdown must finish");
+        }
+    }
+}
+
+/// Run 2 is in its opening fingerprint when the runner is paused. It isn't
+/// reported as running before the `wake`, nor before a new `Start`.
+#[tokio::test]
+async fn pause_during_the_opening_fingerprint_keeps_the_run_queued() {
+    for then in ["start", "reject", "hold", "cancel"] {
+        let h = Harness::new();
+        h.runner.set_slots(&WorkspaceId("ws_test".into()), 2);
+        let count = |wanted: &str| {
+            let events = h.sink.events.lock().unwrap();
+            events.iter().filter(|e| e.as_str() == wanted).count()
+        };
+        let reported = || h.sink.rows.lock().unwrap().iter().any(|r| r.seq == 2);
+        h.runner
+            .enqueue(h.req(1, "while [ ! -e pause ]; do sleep 0.01; done"))
+            .unwrap();
+        h.running(1).await;
+        *h.sink.block_fingerprint.lock().unwrap() = true;
+        h.sink
+            .fingerprint_entered
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        h.runner.enqueue(h.req(2, "touch ran")).unwrap();
+        wait_until(|| {
+            h.sink
+                .fingerprint_entered
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        // Run 1's check can't be stored: that pauses the runner.
+        *h.sink.fail_run_once.lock().unwrap() = Some(1);
+        std::fs::write(h.temp.0.join("pause"), "").unwrap();
+        wait_until(|| h.sink.fail_run_once.lock().unwrap().is_none()).await;
+        *h.sink.decision.lock().unwrap() = match then {
+            "reject" => Some(StartDecision::Reject {
+                message: "configuration changed".into(),
+            }),
+            "hold" => Some(StartDecision::Hold),
+            _ => None,
+        };
+        *h.sink.block_fingerprint.lock().unwrap() = false;
+        // Nothing is waited for between the fingerprint and the report, so
+        // the report would be there too.
+        wait_until(|| count("fingerprint") == 2).await;
+        assert!(!reported(), "{then}: reported while paused");
+        let before = h.sink.events.lock().unwrap().len();
+        if then == "cancel" {
+            assert!(h.runner.cancel(&h.req(2, "").run_id));
+        } else {
+            h.runner.wake();
+        }
+        if then == "hold" {
+            // Asked for each of the two slots.
+            wait_until(|| count("gate") == 4).await;
+            assert!(!reported(), "reported while held");
+            *h.sink.decision.lock().unwrap() = None;
+            h.runner.wake();
+        }
+        let row = h.done(2).await;
+        let ran = matches!(then, "start" | "hold");
+        let mut events = match then {
+            "hold" => vec!["gate", "gate", "gate"],
+            "cancel" => vec![],
+            _ => vec!["gate"],
+        };
+        if ran {
+            passed(&row);
+            events.extend([
+                "fingerprint",
+                "running",
+                "check-running",
+                "check-done",
+                "fingerprint",
+            ]);
+        } else {
+            let outcome = if then == "cancel" {
+                RunOutcome::Cancelled
+            } else {
+                RunOutcome::Error {
+                    message: "configuration changed".into(),
+                }
+            };
+            assert_eq!(row.state, CheckRunState::Finished { outcome });
+            assert_eq!(row.results[0].status, CheckStatus::Skipped);
+        }
+        events.push("finished");
+        assert_eq!(h.sink.events.lock().unwrap()[before..], events, "{then}");
+        assert_eq!(h.temp.0.join("ran").exists(), ran);
+        assert_eq!(
+            h.recorder.identities.lock().unwrap().len(),
+            1 + usize::from(ran)
+        );
+        assert!(h.recorder.by_id.lock().unwrap().is_empty());
+        tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+            .await
+            .expect("shutdown must finish");
+    }
+}
+
+/// Only a run that started a check, and wasn't cancelled, gets the closing
+/// fingerprint.
 #[tokio::test]
 async fn closing_fingerprint_needs_a_started_check() {
     for (end, wanted) in [
-        ("cancel-before", 1),
+        ("cancel-before", 0),
         ("refuse", 1),
-        ("cancel-during", 2),
+        ("cancel-during", 1),
         ("refuse-second", 2),
     ] {
         let h = Harness::new();
@@ -1361,7 +1588,7 @@ async fn closing_fingerprint_needs_a_started_check() {
             assert!(h.runner.cancel(&id));
         }
         *h.sink.block_fingerprint.lock().unwrap() = false;
-        if wanted == 2 {
+        if matches!(end, "cancel-during" | "refuse-second") {
             h.running(1).await;
         }
         if end == "cancel-during" {
