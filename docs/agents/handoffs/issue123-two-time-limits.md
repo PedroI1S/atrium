@@ -11,7 +11,23 @@ The three policy tests pass, 0.1 s together. What they spend of the 7 MiB that a
 | `fix3_finding3_glob_variant_cap_performance` | 288 KiB | 3,584 KiB |
 | `fix4_finding3_glob_escape_total_variant_cap_performance` | 864 KiB | 3,584 KiB |
 
-The limit of the first stays at half of the budget and no lower, because #109 changes how nested `env -S` values are read. Nothing else here has been run.
+The limit of the first stays at half of the budget and no lower, because #109 changes how nested `env -S` values are read.
+
+The full run of core, agents, daemon, git and checks at `c89a7159`, before the rework below: 1,853 passed, 0 failed, 77 ignored. Nothing has been run since, and no defect was tried.
+
+## Rework after review round 1
+All five findings were right, and all are fixed. So are the three points marked "Already on dev".
+
+| Finding | Now |
+|---|---|
+| 1. `Daemons` could kill another `atriumd` | A process is recorded only if it is the daemon of the test's own home: its whole identity (pid, start time, program) is in the test's lock file, or it listens on the test's socket. A slow child that is still `env` is looked at again until it is that daemon or has ended, for up to 60 s more. If it is still neither, it is left alone. |
+| 2. The time before the spawn counted as grace | The test's recorder notes the time in `intent` (before the spawn), in `confirm` (after it) and in `clear` (the processes are gone). The grace is counted from the first to the last. If the spawn took 2.5 s or more, the try shows nothing. The status is checked first. `req7_...` had the same hole with `duration_ms`, and has the same fix. The two `cancel_...` tests also use the time of `clear`. |
+| 3. The hook could run before the test had the connection | It waits for it (`OnceLock::wait`, which does what the review's `Condvar` would). |
+| 4. A wall clock set back looked like 0 s | No wall clock any more: the time counts from the last look (every 10 ms) at which git was still there. A step back that is smaller than the wait would have passed the review's fix. |
+| 5. The writers ended themselves at the limit | They live 60 s by themselves, and the limit stays 20 s. |
+| On dev: raw pids in `m2s1_checks.rs` | A pid counts only if its process is in the check's group (`Harness::still_runs`). |
+| On dev: writers left if a test fails early | `InFolder` kills every process whose working folder is the test's own, also when the test fails. |
+| On dev: holders left in `round5.rs` | Each try (`Try`) ends its holder and waits until it is gone. |
 
 ## What changed, test by test
 "Found" marks a test that the brief doesn't name by line.
@@ -42,7 +58,7 @@ Common cause: the start hook waited 1 s (0.5 s in the last test) for `atriumd` t
 | All six | No login shell is asked (`ATRIUM_NO_PATH_EXTRAS=1`). The hook waits until the daemon ends, up to 60 s. All waits are 60 s. |
 | `a_daemon_that_met_an_ending_one_is_soon_started_again` | "Soon" was 5 s. It is now counted in the client's attempts: the hook must run again before attempt 20. |
 
-- A daemon that should refuse and doesn't is now ended: `run_atriumd` kills its child after 60 s (before, it hung for ever), and `Daemons` kills one that the hook started, by its recorded identity.
+- A daemon that should refuse and doesn't is now ended: `run_atriumd` kills its child after 60 s (before, it hung for ever), and `Daemons` kills one that the hook started, but only if it is shown to be the daemon of the test's own home. One that neither takes the lock nor listens within the two minutes is not killed.
 - `Daemons` is dropped before the lock is released. Before, a hook that ran at that moment could have started a real daemon that stayed.
 
 ### `crates/atrium-daemon/tests/adversarial_socket.rs`
@@ -62,9 +78,11 @@ Common cause: the start hook waited 1 s (0.5 s in the last test) for `atriumd` t
 | `timeout_allows_descendant_cleanup_after_shell_exit`, `timeout_gives_sigterm_ignoring_descendant_full_grace` | The shell and its descendant had to be ready within the check's 3 s | If not, again with 6 and then 12 s, for up to a minute |
 | `cancel_allows_...`, `cancel_gives_...` | The same 3 s, though they cancel | The check's timeout is 60 s |
 | Both `..._allows_descendant_cleanup_...` | The cleanup has the product's 5 s, and its last output 100 ms | Again only if the whole 5 s were used up, or only the last output is missing. A descendant killed earlier fails at once. |
-| `req7_timeout_sigterm_then_sigkill` | The shell had to set its trap within 3 s | The same retry. The lower limit is now the timeout and the whole grace (was 5.9 s of 8 s). |
+| `req7_timeout_sigterm_then_sigkill` | The shell had to set its trap within 3 s | The same retry. The lower limit is now the whole grace after the timeout (was 5.9 s of 8 s, from before the spawn). |
 | `shutdown_shortens_existing_stop`, `confirm_failure_skips_grace_for_sigterm_ignoring_command` | 4 s | The stop must take less than the 5 s of the full grace, which the defect always needs. A slower one is tried again, for up to a minute. |
-| `detached_continuous_output_has_bounded_final_drain` (Linux) | 5 s | The run must finish within the 20 s that its writers live. A slower one is tried again. The writers are now killed only if their working folder is this test's own. |
+| `detached_continuous_output_has_bounded_final_drain` (Linux) | 5 s | The run must finish within 20 s, while its writers still write (they live 60 s). A slower one is tried again. The writers are now killed only if their working folder is this test's own. |
+
+`cancel_and_shutdown_run_while_confirm_hangs` and `natural_leader_exit_kills_remaining_group_members` changed only in how they look at a pid.
 
 ## Commands for the verification task
 From the worktree; they work in fish and bash.
@@ -110,7 +128,7 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 
 **client**, `src/connection.rs`
 - (l) `is_transient_start_error`: remove the part with "another daemon is already running". Both `held_...` tests fail: "must not park client in Failed", "client must not park in Failed after raced start" or "client unexpectedly entered Failed". So does `a_daemon_that_met_...`, after 60 s: "the hook runs again".
-- (m) `const START_SOONER: [u32; 0] = [];`. `a_daemon_that_met_...` fails after about 17 s: "the hook runs again soon, not at Some(Connecting { attempt: 21 })".
+- (m) `const START_SOONER: [u32; 0] = [];`. `a_daemon_that_met_...` fails after about 17 s: "the hook runs again soon, not at Connecting { attempt: 21 }".
 
 **daemon**, `src/lib.rs`, `src/server.rs`
 - (n) `Daemon::start`: remove `secure_dir(&paths.logs_dir)?;`. The 0755 and the symlink test fail after 60 s: "atriumd didn't refuse, it kept running". Look with `pgrep` that none is left.
@@ -125,7 +143,7 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 
 **checks**, `src/runner.rs`
 - (t) `if stopping { let _ = supervise::request_stop(child); }`: remove. `req7_...` fails: "no SIGTERM came". Both `..._allows_descendant_cleanup_...` fail after a minute: "the descendant had cleaned up: false".
-- (u) `if stopping && !confirm_failed` becomes `if false`. `req7_...` fails: "killed after 3... ms". The four descendant tests fail: "descendant killed after ...".
+- (u) `if stopping && !confirm_failed` becomes `if false`. `req7_...` fails: "killed ... after its timeout". The four descendant tests fail: "descendant killed after ...". To see it at a longer timeout too, start `let mut timeout_s` in `descendant_stop` and in `req7_...` at 6 or 12.
 - (v) `supervise::wait_group_exited(child)` becomes `supervise::wait_exited(child)`: the grace ends with the shell. The four descendant tests fail as in (u); `req7_...` doesn't, and shouldn't.
 - (w) `let deadline = stop_deadline;` instead of the block that looks at `shutdown_deadline`. `shutdown_shortens_existing_stop` fails after a minute: "the command got its full grace".
 - (x) `if stopping && !confirm_failed` becomes `if stopping`. `confirm_failure_skips_grace_...` fails in the same way.
@@ -134,6 +152,7 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 ## Not covered, or not certain
 - **Linux only:** `round5.rs`'s test and the detached test of `m2s1_checks.rs`. I type-checked both on macOS by opening their `cfg` for a moment, but they have never run. Two things to look at in CI: that git's `post-commit` hook has the `git commit` process as its parent (`$PPID`), and that `/proc/<pid>/cwd` of the writers is the test's folder.
 - In the Claude test the gate has 300 ms to open the approval. On a machine where a check with its database write always takes longer, the test fails after a minute: "no approval was open when the request was given up". Only another fake could change that.
+- Defects (u) and (v): the time before the spawn can't hide them any more. A runner that stands still for more than 2.5 s between the check's timeout, or the cancel, and the end of its processes still can, for that one try. The test can't see the moment of the signal.
 - The tests that try again hide a defect that shows only now and then.
 - `gate_withdraw.rs` no longer notices a withdrawal that takes between 10 or 20 s and 60 s.
 - The byte-by-byte test no longer notices a deadline that is a few seconds late.
