@@ -20,7 +20,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use atrium_client::{
@@ -286,12 +286,40 @@ fn next(
     }
 }
 
+/// An older daemon that was asked to stop, or that the user was asked to
+/// quit, and what shows that it has gone.
+struct Leaving {
+    refusal: ConnectionVersion,
+    old: Arc<Old>,
+    lock: File,
+    limit: Duration,
+}
+
 /// The wait for an older daemon to exit. At most one, and only the newest
-/// [`Upgrade::replace`] has it.
+/// [`Upgrade::replace`] has it: its own, or an earlier call's that it took
+/// over.
 #[derive(Default)]
 struct Wait {
     turn: u64,
     task: Option<AbortHandle>,
+    /// What `task` waits for. The task owns it.
+    leaving: Weak<Leaving>,
+}
+
+impl Wait {
+    fn runs(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    /// Ends the wait, if any, and gives the turn to a new caller.
+    fn next_turn(&mut self) -> u64 {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.leaving = Weak::new();
+        self.turn += 1;
+        self.turn
+    }
 }
 
 /// One call of [`Upgrade::replace`], and what it answers: the refusal that
@@ -442,8 +470,9 @@ impl Upgrade {
 
     /// Stops the older daemon that refused `client`, and connects again once
     /// it has exited. Answers after at most about `limit`; the wait goes on
-    /// until the daemon exits, or a newer call, a reconnect or the end of
-    /// the client cancels it.
+    /// until the daemon exits, or a reconnect or the end of the client
+    /// cancels it. A newer call ends this one, and takes the wait over until
+    /// it has its own: if it fails, the daemon that was asked still exits.
     ///
     /// `Ok` means the app is connecting again, that this call was cancelled,
     /// or that the daemon was asked to finish its running turns first and is
@@ -454,7 +483,7 @@ impl Upgrade {
         mode: StopMode,
         limit: Duration,
     ) -> Result<(), String> {
-        let turn = self.cancel();
+        let turn = self.take_turn(client);
         // The connection task publishes Connecting before updating the pin.
         // Read the refusal while holding the same lock to capture its pin.
         let (pin, (state, refusal)) = {
@@ -485,6 +514,14 @@ impl Upgrade {
             .pin
             .as_ref()
             .map_or_else(|| self.path(), |p| p.executable.clone());
+        let leaving = |lock| {
+            Arc::new(Leaving {
+                refusal,
+                old: old.clone(),
+                lock,
+                limit,
+            })
+        };
 
         let lock = match self.next(&old) {
             Next::Reconnect => {
@@ -499,7 +536,7 @@ impl Upgrade {
                     .as_ref()
                     .map_or(path, |(_, holder)| holder.executable.clone());
                 if let Some((lock, _)) = held {
-                    self.wait_for_exit(&call, old, lock, limit);
+                    self.wait_for_exit(&call, leaving(lock));
                 }
                 return Err(format!(
                     "Please quit the older Atrium daemon (pid {pid}, {})",
@@ -508,8 +545,12 @@ impl Upgrade {
             }
             Next::Stop(lock) => lock,
         };
+        let leaving = leaving(lock);
         let stopped = self.stop(&old, mode).await;
         if self.superseded(&call) {
+            if stopped.is_ok() {
+                self.hand_over(client, leaving);
+            }
             return Ok(());
         }
         if let Err(error) = stopped {
@@ -523,7 +564,8 @@ impl Upgrade {
             };
         }
         let finishing = mode == StopMode::WhenIdle && old.running_turns > 0;
-        let Some(mut wait) = self.wait_for_exit(&call, old, lock, limit) else {
+        let Some(mut wait) = self.wait_for_exit(&call, leaving.clone()) else {
+            self.hand_over(client, leaving);
             return Ok(());
         };
         match tokio::time::timeout(limit, &mut wait).await {
@@ -575,19 +617,33 @@ impl Upgrade {
     /// Ends the wait, if any. Returns the turn of the caller, who alone may
     /// start the next one.
     pub fn cancel(&self) -> u64 {
+        self.waiting().next_turn()
+    }
+
+    /// Gives a new call the turn, and with it the wait of the call before,
+    /// which goes on until the new one has its own. That call itself ends.
+    fn take_turn(self: &Arc<Self>, client: &Client) -> u64 {
         let mut wait = self.waiting();
-        if let Some(task) = wait.task.take() {
-            task.abort();
+        let earlier = wait.leaving.upgrade();
+        let turn = wait.next_turn();
+        if let Some(leaving) = earlier {
+            self.start_wait(&mut wait, client, leaving, std::future::ready(()));
         }
-        wait.turn += 1;
-        wait.turn
+        turn
+    }
+
+    /// For a call that lost its turn while it asked `leaving` to stop: the
+    /// newer call waits for it, unless it waits already. It may have failed
+    /// by now, and then nobody else would.
+    fn hand_over(self: &Arc<Self>, client: &Client, leaving: Arc<Leaving>) {
+        let mut wait = self.waiting();
+        if !wait.runs() {
+            self.start_wait(&mut wait, client, leaving, std::future::ready(()));
+        }
     }
 
     pub fn is_waiting(&self) -> bool {
-        self.waiting()
-            .task
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
+        self.waiting().runs()
     }
 
     /// Whether `call` has nothing left to do or to report: a newer one took
@@ -607,18 +663,16 @@ impl Upgrade {
         }
     }
 
-    /// Waits in a task until `old` has released `lock` or exited, then
+    /// Waits in a task until the daemon has released its lock or exited, then
     /// connects again. `None` when the turn has passed. Any change of the
     /// connection ends it too, at the next look: somebody reconnected, or
     /// the client is closing.
     fn wait_for_exit(
         self: &Arc<Self>,
         call: &Call,
-        old: Arc<Old>,
-        lock: File,
-        limit: Duration,
+        leaving: Arc<Leaving>,
     ) -> Option<JoinHandle<Result<(), String>>> {
-        self.wait_for_exit_with(call, old, lock, limit, std::future::ready(()))
+        self.wait_for_exit_with(call, leaving, std::future::ready(()))
     }
 
     /// [`Upgrade::wait_for_exit`], with something to await between seeing
@@ -627,28 +681,49 @@ impl Upgrade {
     fn wait_for_exit_with(
         self: &Arc<Self>,
         call: &Call,
-        old: Arc<Old>,
-        lock: File,
-        limit: Duration,
+        leaving: Arc<Leaving>,
         saw_exit: impl Future<Output = ()> + Send + 'static,
     ) -> Option<JoinHandle<Result<(), String>>> {
         let mut wait = self.waiting();
         if wait.turn != call.turn {
             return None;
         }
-        let (this, call) = (self.clone(), call.clone());
+        // A wait that can't start leaves the one that runs alone.
+        if let Err(error) = released(&leaving.lock) {
+            return Some(tokio::spawn(std::future::ready(Err(error.to_string()))));
+        }
+        Some(self.start_wait(&mut wait, &call.client, leaving, saw_exit))
+    }
+
+    /// Starts the wait of the call whose turn it is, in place of the one that
+    /// runs, if any.
+    fn start_wait(
+        self: &Arc<Self>,
+        wait: &mut Wait,
+        client: &Client,
+        leaving: Arc<Leaving>,
+        saw_exit: impl Future<Output = ()> + Send + 'static,
+    ) -> JoinHandle<Result<(), String>> {
+        let this = self.clone();
+        let call = Call {
+            turn: wait.turn,
+            client: client.clone(),
+            refusal: leaving.refusal,
+        };
+        wait.leaving = Arc::downgrade(&leaving);
         let task = tokio::spawn(async move {
             let since = Instant::now();
             loop {
                 if this.superseded(&call) {
                     return Ok(());
                 }
-                if released(&lock).map_err(|error| error.to_string())? || old.gone() {
+                if released(&leaving.lock).map_err(|error| error.to_string())? || leaving.old.gone()
+                {
                     saw_exit.await;
                     this.reconnect(&call);
                     return Ok(());
                 }
-                let pause = if since.elapsed() < limit {
+                let pause = if since.elapsed() < leaving.limit {
                     POLL
                 } else {
                     SLOW_POLL
@@ -656,13 +731,19 @@ impl Upgrade {
                 tokio::time::sleep(pause).await;
             }
         });
-        wait.task = Some(task.abort_handle());
-        Some(task)
+        if let Some(earlier) = wait.task.replace(task.abort_handle()) {
+            earlier.abort();
+        }
+        task
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use atrium_protocol::wire::{ClientMessage, ClientRole, ServerMessage};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
     use super::*;
 
     #[test]
@@ -861,7 +942,7 @@ mod tests {
         let options = ClientOptions {
             socket: dir.join("daemon.sock"),
             name: "upgrade-test".into(),
-            role: atrium_protocol::wire::ClientRole::App,
+            role: ClientRole::App,
             start_daemon: Some(Arc::new(|| {
                 Err(io::Error::new(io::ErrorKind::InvalidInput, "no daemon"))
             })),
@@ -916,6 +997,314 @@ mod tests {
         })
     }
 
+    fn leaving(call: &Call, lock: File) -> Arc<Leaving> {
+        Arc::new(Leaving {
+            refusal: call.refusal,
+            old: old(),
+            lock,
+            limit: LIMIT,
+        })
+    }
+
+    async fn until(mut met: impl FnMut() -> bool) {
+        let polls = async {
+            while !met() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(LIMIT, polls).await.unwrap();
+    }
+
+    /// The app's next `Hello`, and what it asks for. Skips connections that
+    /// the app gave up before it said anything.
+    async fn hello(listener: &UnixListener) -> (UnixStream, Option<StopMode>) {
+        let said = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let Ok(length) = stream.read_u32().await else {
+                    continue;
+                };
+                let mut frame = vec![0; length as usize];
+                stream.read_exact(&mut frame).await.unwrap();
+                let ClientMessage::Hello { replace, .. } =
+                    serde_json::from_slice(&frame[1..]).unwrap()
+                else {
+                    panic!("not a Hello");
+                };
+                return (stream, replace);
+            }
+        };
+        tokio::time::timeout(LIMIT, said).await.unwrap()
+    }
+
+    /// Answers `Hello` as the older daemon `pid`.
+    async fn refuse(stream: &mut UnixStream, pid: u32) {
+        let message = serde_json::to_vec(&ServerMessage::Incompatible {
+            protocol_version: 4,
+            message: "old".into(),
+            daemon_version: "old".into(),
+            daemon_pid: pid,
+            running_turns: 1,
+        })
+        .unwrap();
+        let mut frame = (message.len() as u32 + 1).to_be_bytes().to_vec();
+        frame.push(0);
+        frame.extend(message);
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    /// A client that the older daemon `pid` refused. The test answers for
+    /// that daemon, so this client doesn't check it; `replace` does.
+    async fn refused(
+        dir: &Path,
+        listener: &UnixListener,
+        pid: u32,
+        log: Log,
+    ) -> (Arc<Upgrade>, Client) {
+        let options = ClientOptions {
+            socket: dir.join("daemon.sock"),
+            name: "upgrade-test".into(),
+            role: ClientRole::App,
+            start_daemon: None,
+        };
+        let install = DaemonInstall::Dev { dir: dir.into() };
+        let upgrade = Upgrade::with_log(options.clone(), dir.join("daemon.lock"), install, log);
+        let executable = dir.join("atriumd");
+        let check: PeerCheck = Arc::new(move |_| {
+            Ok(CheckedPeer {
+                pid: Some(pid),
+                executable: executable.clone(),
+            })
+        });
+        let client = Client::start_checked(options, check);
+        refuse(&mut hello(listener).await.0, pid).await;
+        until(|| is_refused(&client)).await;
+        (upgrade, client)
+    }
+
+    fn is_refused(client: &Client) -> bool {
+        matches!(
+            client.connection_now().0,
+            ConnectionState::Incompatible { .. }
+        )
+    }
+
+    /// An app that an older daemon refused, and that daemon's lock. The lock
+    /// file is empty, so `replace` refuses to ask the daemon.
+    struct App {
+        _folder: tempfile::TempDir,
+        dir: PathBuf,
+        held: Arc<File>,
+        listener: UnixListener,
+        upgrade: Arc<Upgrade>,
+        client: Client,
+    }
+
+    impl App {
+        /// `exits`: the daemon releases its lock while a call is refused.
+        async fn new(exits: bool) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = tempfile::tempdir().unwrap();
+            let dir = folder.path().canonicalize().unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let held = Arc::new(File::create(dir.join("daemon.lock")).unwrap());
+            held.try_lock().unwrap();
+            let listener = UnixListener::bind(dir.join("daemon.sock")).unwrap();
+            let lock = held.clone();
+            let log = Box::new(move |_: &str| {
+                if exits {
+                    lock.unlock().unwrap();
+                }
+            });
+            let (upgrade, client) = refused(&dir, &listener, std::process::id(), log).await;
+            Self {
+                _folder: folder,
+                dir,
+                held,
+                listener,
+                upgrade,
+                client,
+            }
+        }
+
+        fn lock(&self) -> File {
+            File::open(self.dir.join("daemon.lock")).unwrap()
+        }
+
+        /// A call that asked the daemon to stop, and waits.
+        fn first_waits(&self) -> JoinHandle<Result<(), String>> {
+            let first = call(self.upgrade.cancel(), &self.client);
+            self.upgrade
+                .wait_for_exit(&first, leaving(&first, self.lock()))
+                .unwrap()
+        }
+
+        async fn replace(&self) -> Result<(), String> {
+            let now = StopMode::Now;
+            self.upgrade.replace(&self.client, now, LIMIT).await
+        }
+
+        async fn replace_fails(&self) {
+            let message = unverified(&self.dir.join("atriumd"));
+            assert_eq!(self.replace().await, Err(message));
+        }
+
+        /// The app connects again by itself.
+        async fn connects(&self) {
+            assert_eq!(hello(&self.listener).await.1, None);
+        }
+    }
+
+    /// The daemon was asked by the first call. It exits after the second
+    /// one, or in the middle of it.
+    #[tokio::test]
+    async fn a_call_that_fails_leaves_the_wait_before_it() {
+        for exits_meanwhile in [false, true] {
+            let app = App::new(exits_meanwhile).await;
+            let first = app.first_waits();
+            app.replace_fails().await;
+            // The first call has nothing left to report (`replace`).
+            let ended = tokio::time::timeout(LIMIT, first).await.unwrap();
+            assert!(ended.unwrap_err().is_cancelled());
+            if !exits_meanwhile {
+                assert!(app.upgrade.is_waiting());
+                app.held.unlock().unwrap();
+            }
+            app.connects().await;
+            app.client.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_fails_starts_no_wait_of_its_own() {
+        let app = App::new(false).await;
+        app.replace_fails().await;
+        assert!(!app.upgrade.is_waiting());
+        // Nor does it bring one back that was cancelled.
+        let _first = app.first_waits();
+        app.upgrade.cancel();
+        app.replace_fails().await;
+        assert!(!app.upgrade.is_waiting());
+        app.client.shutdown();
+    }
+
+    /// The older daemon keeps its lock, so only the change of the connection
+    /// can end the wait.
+    #[tokio::test]
+    async fn a_wait_that_a_failed_call_left_ends_with_its_refusal() {
+        for reconnects in [true, false] {
+            let app = App::new(false).await;
+            let _first = app.first_waits();
+            app.replace_fails().await;
+            assert!(app.upgrade.is_waiting());
+            if reconnects {
+                let stale = call(0, &app.client);
+                app.client.reconnect();
+                let (mut stream, _) = hello(&app.listener).await;
+                refuse(&mut stream, std::process::id()).await;
+                let refused_again =
+                    || app.client.connection_now().1 != stale.refusal && is_refused(&app.client);
+                until(refused_again).await;
+                until(|| !app.upgrade.is_waiting()).await;
+                // The same for a wait that hasn't looked since, when another
+                // call fails: that one answers the newer refusal.
+                let turn = app.upgrade.cancel();
+                let stale = Call { turn, ..stale };
+                app.upgrade
+                    .wait_for_exit(&stale, leaving(&stale, app.lock()))
+                    .unwrap();
+                app.replace_fails().await;
+            } else {
+                app.client.shutdown();
+            }
+            until(|| !app.upgrade.is_waiting()).await;
+            app.client.shutdown();
+        }
+    }
+
+    /// A lock that can't even be looked at.
+    fn no_lock() -> File {
+        #[cfg(target_os = "linux")]
+        {
+            let path = rustix::fs::OFlags::PATH.bits() as i32;
+            let mut options = OpenOptions::new();
+            options.read(true).custom_flags(path).open("/").unwrap()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
+            File::from(std::os::fd::OwnedFd::from(socket))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_newer_wait_that_starts_replaces_the_one_before() {
+        let app = App::new(false).await;
+        let first = call(app.upgrade.cancel(), &app.client);
+        let earlier = leaving(&first, app.lock());
+        app.upgrade.wait_for_exit(&first, earlier.clone()).unwrap();
+
+        let second = call(app.upgrade.take_turn(&app.client), &app.client);
+        let wait = |lock| app.upgrade.wait_for_exit(&second, leaving(&second, lock));
+        let ended = tokio::time::timeout(LIMIT, wait(no_lock()).unwrap()).await;
+        assert!(ended.unwrap().unwrap().is_err());
+        assert!(app.upgrade.is_waiting());
+
+        let held = tempfile::NamedTempFile::new().unwrap();
+        held.as_file().try_lock().unwrap();
+        wait(File::open(held.path()).unwrap()).unwrap();
+        // Nobody released the first lock: that wait was ended.
+        until(|| Arc::strong_count(&earlier) == 1).await;
+        assert!(app.upgrade.is_waiting());
+        held.as_file().unlock().unwrap();
+        app.connects().await;
+        app.client.shutdown();
+    }
+
+    /// Without a check (the interim rule) this test can be the daemon that
+    /// is asked. On Linux, see `linux::a_request_that_fails_leaves_the_wait_before_it`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn interim_a_request_that_fails_leaves_the_wait_before_it() {
+        let app = App::new(false).await;
+        let lock = app.dir.join("daemon.lock");
+        std::fs::write(&lock, serde_json::to_vec(&identity()).unwrap()).unwrap();
+        let _first = app.first_waits();
+        let (failed, asked) = tokio::join!(app.replace(), async {
+            // Hangs up without an answer.
+            hello(&app.listener).await.1
+        });
+        assert_eq!(asked, Some(StopMode::Now));
+        assert!(failed.is_err());
+        assert!(app.upgrade.is_waiting());
+        app.held.unlock().unwrap();
+        app.connects().await;
+        app.client.shutdown();
+    }
+
+    /// The daemon hears the first call only after the second has failed. It
+    /// stops all the same, so somebody has to wait for it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn interim_a_request_that_a_failed_call_overtook_is_waited_for() {
+        let app = App::new(false).await;
+        let lock = app.dir.join("daemon.lock");
+        std::fs::write(&lock, serde_json::to_vec(&identity()).unwrap()).unwrap();
+        let (first, ()) = tokio::join!(app.replace(), async {
+            let (mut stream, asked) = hello(&app.listener).await;
+            assert_eq!(asked, Some(StopMode::Now));
+            std::fs::write(&lock, b"{").unwrap();
+            app.replace_fails().await;
+            assert!(!app.upgrade.is_waiting());
+            refuse(&mut stream, std::process::id()).await;
+        });
+        assert_eq!(first, Ok(()));
+        assert!(app.upgrade.is_waiting());
+        app.held.unlock().unwrap();
+        app.connects().await;
+        app.client.shutdown();
+    }
+
     /// A cancelled wait can be past its last pause already, where aborting
     /// its task is too late. Its turn still stops it.
     #[tokio::test]
@@ -934,7 +1323,7 @@ mod tests {
         held.as_file().try_lock().unwrap();
         let wait = |call| {
             let lock = File::open(held.path()).unwrap();
-            upgrade.wait_for_exit(call, old(), lock, LIMIT)
+            upgrade.wait_for_exit(call, leaving(call, lock))
         };
         assert!(wait(&passed).is_none());
         assert!(!upgrade.is_waiting());
@@ -967,7 +1356,7 @@ mod tests {
         let held = tempfile::NamedTempFile::new().unwrap();
         held.as_file().try_lock().unwrap();
         let lock = File::open(held.path()).unwrap();
-        let waiting = upgrade.wait_for_exit(&call, old(), lock, LIMIT).unwrap();
+        let waiting = upgrade.wait_for_exit(&call, leaving(&call, lock)).unwrap();
         let ended = tokio::time::timeout(LIMIT, waiting).await;
         ended.unwrap().unwrap().unwrap();
         client.shutdown();
@@ -991,7 +1380,7 @@ mod tests {
             resumed.await.unwrap();
         };
         let waiting = upgrade
-            .wait_for_exit_with(&call, old(), lock, LIMIT, hold)
+            .wait_for_exit_with(&call, leaving(&call, lock), hold)
             .unwrap();
         held.as_file().unlock().unwrap();
         tokio::time::timeout(LIMIT, sees_exit)
@@ -1011,9 +1400,6 @@ mod tests {
     mod linux {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::mpsc;
-
-        use atrium_protocol::wire::ClientRole;
-        use tokio::net::UnixListener;
 
         use super::*;
 
@@ -1182,6 +1568,39 @@ mod tests {
             assert!(second.try_wait().unwrap().is_none());
             first.kill().await.unwrap();
             second.kill().await.unwrap();
+        }
+
+        /// The daemon is the one that refused the app and holds its lock, so
+        /// it may be asked. But this test answers on the socket, not that
+        /// daemon, and the request fails.
+        #[tokio::test]
+        async fn a_request_that_fails_leaves_the_wait_before_it() {
+            let fixture = Fixture::new();
+            let lock = fixture.dir.join("daemon.lock");
+            let held = File::create(&lock).unwrap();
+            held.try_lock().unwrap();
+            let (mut daemon, stream) = fixture.daemon().await;
+            let pid = daemon.id().unwrap();
+            let id = atrium_host::supervise::identify(pid).unwrap().unwrap();
+            std::fs::write(&lock, serde_json::to_vec(&id).unwrap()).unwrap();
+            let (lines, log) = mpsc::channel();
+            let log_line = Box::new(move |line: &str| lines.send(line.to_string()).unwrap());
+            let (upgrade, client) = refused(&fixture.dir, &fixture.listener, pid, log_line).await;
+            let pin = upgrade.verify(&stream).unwrap().map(Arc::new);
+            *upgrade.pin.lock().unwrap() = pin;
+
+            let first = call(upgrade.cancel(), &client);
+            let asked = leaving(&first, File::open(&lock).unwrap());
+            upgrade.wait_for_exit(&first, asked).unwrap();
+            let failed = upgrade.replace(&client, StopMode::Now, LIMIT).await;
+            assert_eq!(failed, Err(unverified(&fixture.dir.join("atriumd"))));
+            let line = log.try_recv().unwrap();
+            assert!(line.contains("its process"), "it was never asked: {line}");
+            assert!(upgrade.is_waiting());
+            held.unlock().unwrap();
+            assert_eq!(hello(&fixture.listener).await.1, None);
+            client.shutdown();
+            daemon.kill().await.unwrap();
         }
 
         /// The kill can land anywhere in the check, which still passes while
