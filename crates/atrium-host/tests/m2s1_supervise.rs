@@ -4,8 +4,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use atrium_host::supervise::{
-    CancelToken, identify, spawn_group, terminate, terminate_blocking, wait_exited,
-    wait_group_exited,
+    CancelToken, ProcessIdentity, SupervisedChild, Termination, identify, spawn_group, terminate,
+    terminate_blocking, wait_exited, wait_group_exited,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -21,9 +21,18 @@ fn pid_exists(pid: u32) -> bool {
 /// the 600 s that the descendants sleep.
 const SOON: Duration = Duration::from_secs(60);
 
-/// Kills a group spawned here if the test ends before `terminate` has. Set it
-/// to 0 once the leader is reaped: the number is free for others then.
+/// Kills a group spawned here if the test ends before `terminate` has.
 struct KillGroupGuard(u32);
+
+impl KillGroupGuard {
+    /// Call right after `terminate`, before anything can fail: disarms the
+    /// guard if the leader is reaped, since the number is free for others then.
+    fn settle(&mut self, ended: &std::io::Result<Termination>, child: &SupervisedChild) {
+        if ended.is_ok() || child.child.id().is_none() {
+            self.0 = 0;
+        }
+    }
+}
 
 impl Drop for KillGroupGuard {
     fn drop(&mut self) {
@@ -33,6 +42,32 @@ impl Drop for KillGroupGuard {
             // SAFETY: best-effort test cleanup of a group spawned here while
             // its leader is still unreaped (`raw > 1` so `-raw <= -2`).
             unsafe { libc::kill(-raw, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Kills a descendant if the test fails and it still runs. It isn't this
+/// test's to reap, so its pid may be another's by then: that one would have a
+/// later start time.
+struct KillOnFailure(ProcessIdentity);
+
+impl KillOnFailure {
+    /// For a process known to run.
+    fn of(pid: u32) -> Self {
+        Self(identify(pid).expect("identify").expect("child is alive"))
+    }
+}
+
+impl Drop for KillOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Ok(Some(live)) = identify(self.0.pid)
+            && live.start_time == self.0.start_time
+            && let Ok(raw) = i32::try_from(live.pid)
+            && raw > 1
+        {
+            // SAFETY: `raw > 1`, and it is the process that the test started.
+            unsafe { libc::kill(raw, libc::SIGKILL) };
         }
     }
 }
@@ -75,15 +110,14 @@ async fn s13_leader_exiting_with_children_is_terminated() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(pid_exists(leader), "the leader must still be unreaped");
-    for pid in &children {
-        let identity = identify(*pid).expect("identify").expect("child is alive");
-        assert_eq!(identity.pgid, leader);
+    let left: Vec<_> = children.iter().map(|pid| KillOnFailure::of(*pid)).collect();
+    for child in &left {
+        assert_eq!(child.0.pgid, leader);
     }
 
-    let ended = terminate(&mut child, SOON)
-        .await
-        .expect("the group is verified empty");
-    guard.0 = 0;
+    let ended = terminate(&mut child, SOON).await;
+    guard.settle(&ended, &child);
+    let ended = ended.expect("the group is verified empty");
     assert_eq!(ended.exit_code, Some(5));
     assert!(!ended.killed, "the leader exited by itself");
     for pid in children.into_iter().chain([leader]) {
@@ -184,8 +218,10 @@ fn wait_group_exited_timeout_cancels_cleanly_without_stalling_runtime() {
     );
 
     let leader = child.identity.pid;
-    let ended = terminate_blocking(&mut child, Duration::ZERO).expect("terminate_blocking");
-    guard.0 = 0;
+    let _left = KillOnFailure::of(descendant);
+    let ended = terminate_blocking(&mut child, Duration::ZERO);
+    guard.settle(&ended, &child);
+    let ended = ended.expect("terminate_blocking");
     assert_eq!(ended.exit_code, Some(4));
     assert!(!ended.killed);
     assert!(!pid_exists(leader), "leader survived");

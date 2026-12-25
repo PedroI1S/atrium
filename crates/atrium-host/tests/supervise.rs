@@ -40,6 +40,14 @@ impl KillGroupGuard {
     fn disarm(&mut self) {
         self.0 = 0;
     }
+
+    /// Call right after `terminate`, before anything can fail: disarms the
+    /// guard if the leader is reaped, also when `terminate` failed later.
+    fn settle(&mut self, ended: &std::io::Result<Termination>, sup: &SupervisedChild) {
+        if ended.is_ok() || sup.child.id().is_none() {
+            self.disarm();
+        }
+    }
 }
 
 impl Drop for KillGroupGuard {
@@ -79,6 +87,36 @@ impl Drop for KillPidGuard {
     }
 }
 
+/// Kills the process that `recorded` describes, if it is still that one. Only
+/// the start time is compared: a later process with the same pid has a later
+/// one, while the group and the executable of the same process can change.
+fn kill_same(recorded: &ProcessIdentity) {
+    if let Ok(Some(live)) = identify(recorded.pid)
+        && live.start_time == recorded.start_time
+    {
+        drop(KillPidGuard(recorded.pid));
+    }
+}
+
+/// Kills a descendant if the test fails, with [`kill_same`]: it isn't this
+/// test's to reap, so it may be gone, and its pid another's.
+struct KillOnFailure(ProcessIdentity);
+
+impl KillOnFailure {
+    /// For a process known to run.
+    fn of(pid: u32) -> Self {
+        Self(identify(pid).unwrap().expect("the process runs"))
+    }
+}
+
+impl Drop for KillOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            kill_same(&self.0);
+        }
+    }
+}
+
 #[tokio::test]
 async fn child_spawning_grandchildren_is_fully_gone_after_terminate() {
     let mut cmd = Command::new("/bin/sh");
@@ -114,10 +152,11 @@ async fn child_spawning_grandchildren_is_fully_gone_after_terminate() {
         assert_eq!(id.pgid, sup.identity.pgid);
     }
 
-    let term = terminate(&mut sup, Duration::from_millis(80))
-        .await
-        .expect("terminate");
-    guard.disarm();
+    let _left = [pid_a, pid_b].map(KillOnFailure::of);
+
+    let ended = terminate(&mut sup, Duration::from_millis(80)).await;
+    guard.settle(&ended, &sup);
+    let term = ended.expect("terminate");
     assert!(term.killed, "group should have been killed after grace");
     assert_eq!(term.exit_code, None);
 
@@ -174,9 +213,11 @@ async fn leader_exiting_early_still_has_descendants_killed() {
 
     assert!(pid_exists(child_pid));
     assert!(pid_exists(grandchild_pid));
+    let _left = [child_pid, grandchild_pid].map(KillOnFailure::of);
 
-    let term = terminate(&mut sup, SOON).await.expect("terminate");
-    guard.disarm();
+    let ended = terminate(&mut sup, SOON).await;
+    guard.settle(&ended, &sup);
+    let term = ended.expect("terminate");
     assert!(!term.killed, "leader exited before grace expired");
     assert_eq!(term.exit_code, Some(7));
 
@@ -423,7 +464,8 @@ async fn kill_recorded_returns_verified_when_gone_leader_group_drains_within_tim
         // 50 ms is well above the 2 ms drain poll interval, so `kill_recorded`
         // must enter its polling loop while leaving ~1.95 s of margin inside
         // `GROUP_DRAIN_TIMEOUT`. The releaser thread releases the member with an
-        // explicit message and reaps it directly (no PID 1 reap hop).
+        // explicit message and reaps it directly (no PID 1 reap hop). The guards
+        // go with it: the group is empty once the member is reaped.
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             member_stdin
@@ -433,13 +475,13 @@ async fn kill_recorded_returns_verified_when_gone_leader_group_drains_within_tim
             drop(member_stdin);
             let status = member.wait().expect("reap member");
             member_guard.disarm();
+            group_guard.disarm();
             assert!(status.success(), "member exited with {status:?}");
         });
         let started = std::time::Instant::now();
         let cleanup = kill_recorded(&recorded);
         let elapsed = started.elapsed();
         releaser.join().expect("releaser");
-        group_guard.disarm();
         assert!(!pid_exists(member_pid));
         assert!(!group_exists(recorded.pgid));
 
@@ -590,20 +632,25 @@ fn kill_recorded_kills_matching_live_orphan_group() {
 
     let recorded = identify(leader_pid).unwrap().expect("orphan leader alive");
     assert_eq!(recorded.pgid, leader_pid);
-    assert!(pid_exists(child_pid));
+    let child = identify(child_pid).unwrap().expect("its child alive");
 
     // The launcher plays the role of init: it reaps the killed leader while
     // `kill_recorded` waits for the group to drain (an unreaped zombie keeps
     // the group alive, so `kill_recorded` would rightly say `Unverified`).
-    let reaper = std::thread::spawn(move || launcher.wait());
-    assert_eq!(kill_recorded(&recorded), Cleanup::Verified);
+    let reaper = std::thread::spawn(move || {
+        let _ = launcher.wait();
+        launcher_guard.disarm();
+        group_guard.disarm();
+    });
+    let cleanup = kill_recorded(&recorded);
+    let left = [leader_pid, child_pid].map(pid_exists);
+    // If they are left, end them, or the reaper waits for the leader's 300 s.
+    kill_same(&recorded);
+    kill_same(&child);
     let _ = reaper.join();
-    launcher_guard.disarm();
-    group_guard.disarm();
-
+    assert_eq!(cleanup, Cleanup::Verified);
     // `Verified` means that the group is empty, so the child is gone too.
-    assert!(!pid_exists(leader_pid));
-    assert!(!pid_exists(child_pid));
+    assert_eq!(left, [false, false], "the leader and its child are gone");
 }
 
 #[tokio::test]
@@ -648,7 +695,7 @@ fn terminate_blocking_kills_group_with_grandchild_while_spawning_runtime_is_bloc
         .build()
         .expect("current_thread runtime");
 
-    let (mut sup, mut guard, pid_a, pid_b) = rt.block_on(async {
+    let (sup, guard, pid_a, pid_b) = rt.block_on(async {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg(
@@ -687,11 +734,17 @@ fn terminate_blocking_kills_group_with_grandchild_while_spawning_runtime_is_bloc
     for pid in [leader_pid, pid_a, pid_b] {
         assert!(pid_exists(pid), "expected pid {pid} alive before terminate");
     }
+    let _left = [pid_a, pid_b].map(KillOnFailure::of);
 
     // Keep the spawning `current_thread` runtime alive and blocked in `join()`
     // while another thread terminates and reaps the child without a runtime.
     let term = std::thread::spawn(move || {
-        let term = terminate_blocking(&mut sup, Duration::ZERO).expect("terminate_blocking");
+        // In this order, so that the guard is dropped before the child.
+        let mut sup = sup;
+        let mut guard = guard;
+        let ended = terminate_blocking(&mut sup, Duration::ZERO);
+        guard.settle(&ended, &sup);
+        let term = ended.expect("terminate_blocking");
         assert!(
             sup.child.id().is_none(),
             "tokio Child must record the leader as reaped"
@@ -701,7 +754,6 @@ fn terminate_blocking_kills_group_with_grandchild_while_spawning_runtime_is_bloc
     })
     .join()
     .expect("terminate thread");
-    guard.disarm();
 
     assert!(term.killed);
     assert_eq!(term.exit_code, None);
@@ -747,9 +799,11 @@ fn terminate_blocking_after_spawning_runtime_dropped_handles_early_exit_leader()
 
     let leader_pid = sup.identity.pid;
     assert!(pid_exists(grandchild_pid));
+    let _left = KillOnFailure::of(grandchild_pid);
 
-    let term = terminate_blocking(&mut sup, SOON).expect("terminate_blocking");
-    guard.disarm();
+    let ended = terminate_blocking(&mut sup, SOON);
+    guard.settle(&ended, &sup);
+    let term = ended.expect("terminate_blocking");
     assert!(!term.killed, "leader exited before grace expired");
     assert_eq!(term.exit_code, Some(7));
     assert!(sup.child.id().is_none());
@@ -777,7 +831,7 @@ mod leader_exited {
     use atrium_host::supervise::{ProcessIdentity, identify, kill_recorded};
     use atrium_protocol::thread::Cleanup;
 
-    use super::{KillGroupGuard, SOON, pid_exists};
+    use super::{KillGroupGuard, SOON, kill_same, pid_exists};
 
     struct Dir(PathBuf);
 
@@ -893,11 +947,17 @@ fn main() {
 
         // The identity matches, so recovery kills the group; the parent
         // (this test) plays init and reaps once the process is gone.
-        let reaper = std::thread::spawn(move || child.wait());
-        assert_eq!(kill_recorded(&identity), Cleanup::Verified);
+        let reaper = std::thread::spawn(move || {
+            let _ = child.wait();
+            group.disarm();
+        });
+        let cleanup = kill_recorded(&identity);
+        let left = pid_exists(pid);
+        // If it is left, end it, or the reaper waits for its 600 s.
+        kill_same(&identity);
         let _ = reaper.join();
-        group.disarm();
-        assert!(!pid_exists(pid));
+        assert_eq!(cleanup, Cleanup::Verified);
+        assert!(!left, "the process is gone");
     }
 }
 
@@ -1060,7 +1120,7 @@ fn terminate_blocking_soon(
     mut sup: SupervisedChild,
     grace: Duration,
 ) -> (std::io::Result<Termination>, bool) {
-    let leader_pid = sup.identity.pid;
+    let leader = sup.identity.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let term = terminate_blocking(&mut sup, grace);
@@ -1068,9 +1128,9 @@ fn terminate_blocking_soon(
         let _ = tx.send((term, reaped));
     });
     let Ok(ended) = rx.recv_timeout(SOON) else {
-        // The worker is blocked reaping the leader, which is still unreaped,
-        // so its pid is ours to kill. Then fail.
-        drop(KillPidGuard(leader_pid));
+        // The worker waits for the leader: end it, unless the worker reaped it
+        // just now. Then fail.
+        kill_same(&leader);
         let _ = worker.join();
         panic!("terminate_blocking waited for a leader that it should have killed");
     };
