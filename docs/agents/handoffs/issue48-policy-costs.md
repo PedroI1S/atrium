@@ -132,7 +132,9 @@ All three findings were right.
 - a long one with its own `=`: `--build-arg=--x=y`;
 - `--chdir`, `--split-string` or the start of one: `--x=--c`.
 
-The rule doesn't know which wrapper an option belongs to, so it also asks for long options that no wrapper has. Lines with exactly 64 steps ask less than in round 3.
+The rule doesn't know which wrapper an option belongs to, so it also asks for long options that no wrapper has.
+
+Lines with exactly 64 steps are no longer noted as left out. No line is known whose verdict changes by that: the test's line is denied as too large to check.
 
 **How it was checked.** `cargo check`, and the scratch program again, with `shell.rs` of `e3276bd5` and of `a55e821c` against this one:
 - 300,000 random lines of wrappers: the same units, readings, reasons and notes, and exactly the same charges. None of them reached 64 steps (round 3's code would have charged differently), so they show that ordinary lines didn't change, not that the new code at the limit is right. Only the test's lines of 61 to 65 steps cover that.
@@ -143,7 +145,15 @@ It runs the lexer only, not the word check in `deny.rs` or the gate.
 
 **A rule not kept:** round 4 allowed edit tools only. One small scratch program (`one.rs`, not committed) was written and changed with shell heredocs and a Python script, with test lines in it. They name no credential file, and none was run as a command. The repository files were changed with the edit tools and `cargo fmt` only.
 
-**Not verified:** no test, clippy or verdict comparison has run on round 4's code. The test with 64 steps expects an Allow under Full Access; its lexing takes 6.1 of the 16.8 million units, and I didn't measure what the rest of the gate takes.
+**Verified by the orchestrator** at `e417d31e`: `cargo fmt` and clippy are clean, and every `atrium-core` test passed but `i48_steps_are_noted_only_when_one_is_left_out`. Its lexer part passed for 64 steps, but it also expected an Allow under Full Access, and the gate says `Deny`, "too large to check". By the orchestrator's finding that is a size limit, not the budget.
+
+The expected verdict was wrong, not the code. The orchestrator asked the real gate for 90 lines of this form, on `dev` and on this branch, with 1 to 5 texts and 1 to 11 `nohup`, and both agree on all of them:
+- with 4 texts, both allow up to 7 `nohup`, then ask;
+- with 5 texts and 9 or 11 `nohup`, both deny as too large.
+
+The test now checks only what the lexer notes, and that the budget isn't spent. So no test shows what the `MAX_STEPS` note does to a verdict: with 65 steps, "asks because a step was left out" can't be told from "too large".
+
+**Not verified:** the corrected test has been compiled, not run. Its round with 65 steps has never run in the repository, since the test stopped in the first round; the scratch program gave one note there.
 
 **Seen on the way, as on round 2's code:** behind `$(which env)`, a text in quotes inside another one is split at its spaces: `$(which env) -S '-S "x y"'` gives a command named `"x`. With nothing left out, no rule sees the name. With 12 wrappers in front, no other reading shows it either. It looks like the `env -S` forms of issue #109; I didn't look further.
 
@@ -165,14 +175,14 @@ All in `dev/tests.rs`:
 | `i48_repeated_ssh_names_are_read_once` | fails (its cost part) |
 | `i48_repeated_downloads_are_read_once` | fails (its cost part) |
 | `i48_a_command_in_a_reading_left_out_never_passes` (round 3) | fails on round 2's code, by the orchestrator's measurements |
-| The same, its lines from round 4 (not run yet): | |
+| The same, its lines from round 4 (they pass): | |
 | `-C d` | fails without `C` in the short options of `option_could_hide_a_command` |
 | `--split-string x`, `--spl x`, `--chdir d`, `--ch d` | fail without its check of the two long names |
 | `--quiet=-csudo`, `--shared=-csudo` | fail without its look behind the `=` |
 | `--quiet=--command=sudo` | fails without the check of a second `=` |
 | `--quiet=--c=sudo` | fails only without both, since `--c` also starts `--chdir` |
 | 12 `nohup` before `$(which env) -S…` | fail when `lex_depth_uncached` drops the note again (`unwrap_readings`) |
-| `i48_steps_are_noted_only_when_one_is_left_out` (round 4, not run yet) | with 64 steps: fails on round 3's code (`>= MAX_STEPS`). With 65: fails without the note |
+| `i48_steps_are_noted_only_when_one_is_left_out` (round 4, the lexer only; not run since it was corrected) | with 64 steps: fails on round 3's code (`>= MAX_STEPS`). With 65: fails without the note |
 | `i48_a_line_with_nothing_left_out_costs_what_it_did` (round 3) | passes: guards the cost |
 | `i48_words_in_no_payload_are_not_quoted` (round 2) | passes on `dev`, fails on round 1's code |
 | `i48_an_empty_reading_takes_no_place_at_the_limit` (round 2) | passes: guards the verdicts, and fails without the guard |
@@ -187,7 +197,7 @@ The verdict tests hold the old raw-text loops as a reference, and compare every 
 ## Verified (orchestrator, macOS, commit `a55e821c`)
 Format and clippy are clean. `atrium-core`: 1,003 tests passed, none failed, 1 ignored. `i48_a_command_in_a_reading_left_out_never_passes` is among them.
 
-At `a9d82352`, with the test for the cost: 1,004 passed. Round 4 came after that and isn't verified yet.
+At `a9d82352`, with the test for the cost: 1,004 passed. For round 4, see its section.
 
 ## Verified (orchestrator, macOS, commit `e3276bd5`, before round 3)
 Format and clippy are clean. `atrium-core`: 1,002 tests passed, none failed, the new ones of round 2 among them.

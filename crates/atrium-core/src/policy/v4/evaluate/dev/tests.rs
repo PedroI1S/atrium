@@ -1829,7 +1829,8 @@ fn i48_a_command_in_a_reading_left_out_never_passes() {
 
 /// Issue 48 (review round 3): the commands on the way through the wrappers
 /// are noted as left out when an `env` didn't fit in `MAX_STEPS`, not when
-/// they just fit.
+/// they just fit. Only the lexer is asked: the gate denies the line with 64
+/// steps as too large to check, so a verdict wouldn't show the note.
 #[test]
 fn i48_steps_are_noted_only_when_one_is_left_out() {
     // each `-Z` may take the `-S` text after it, so every text is the command
@@ -1848,11 +1849,6 @@ fn i48_steps_are_noted_only_when_one_is_left_out() {
         assert!(!m.is_exhausted(), "{end}");
         let noted = l.unbounded_unknown_words.len();
         assert_eq!(noted, usize::from(left_out), "{end}");
-        for (preset, v) in i48_verdicts(&line) {
-            let allowed = matches!(v, PolicyVerdict::Allow { .. });
-            let want = preset == Preset::FullAccess && !left_out;
-            assert_eq!(allowed, want, "{v:?} [{preset:?}]: {end}");
-        }
     }
 }
 
