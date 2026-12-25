@@ -12,6 +12,7 @@ The tests that the issue and its comment name no longer fail on a busy machine, 
 - `crates/atrium-host/src/lifecycle.rs`: the `unit_tests` module only
 - `crates/atrium-git/tests/m2s1_git.rs`
 - `crates/atrium-daemon/tests/sessions.rs`
+- `crates/atrium-daemon/tests/common/mod.rs`: `SOON` and the deadline of `start_once_free` only (added after review round 1)
 - `docs/agents/handoffs/issue94-short-time-limits.md`
 
 ## What must hold
