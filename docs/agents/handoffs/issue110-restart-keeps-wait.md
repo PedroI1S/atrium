@@ -1,6 +1,6 @@
 # issue110-restart-keeps-wait handoff
 
-When a second "Restart it" fails, the app still waits for the older daemon that the first one asked to stop, and connects when it exits. Written and checked with `cargo check` on macOS; **no test has been run**.
+When a second "Restart it" fails, the app still waits for the older daemon that the first one asked to stop, and connects when it exits. The orchestrator ran the tests; see "Verified".
 
 ## What changed
 The fix is only in `app/src-tauri/src/upgrade.rs`.
@@ -62,6 +62,9 @@ cargo clippy -p atrium-app --all-targets -- -D warnings
 cargo test -p atrium-app --lib upgrade::
 cargo test -p atrium-app --test m2s1_bridge
 ```
+
+## Verified (orchestrator, macOS, commit `6f08da09`)
+Format and clippy are clean. `atrium-app`: 118 tests passed, none failed, 3 ignored. Each change in the table above was tried, and the tests named there failed. The exceptions: the Linux test, which only CI runs, and `[true, false]`, which nobody tried.
 
 ## Not covered
 - **The Linux code was only read, not compiled:** `linux::a_request_that_fails_leaves_the_wait_before_it` and the Linux half of `no_lock` (it opens `/` with `O_PATH`, which `flock` should refuse).
