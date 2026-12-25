@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ByteProvenance, Cap, CodeExecution, CommandUnit, ComputeBudget,
-    DerivedDestinations, ExhaustReason, Exhausted, FileType, FilterDialect, FoldRules, FsCaps, Hit,
-    HitMatch, HitSource, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, PipelineId,
-    ProtectedSet, ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target, TargetOrigin,
-    TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word, WrapperKind,
+    DerivedDestinations, ExhaustReason, Exhausted, FileType, FilterDialect, FoldRules, FsCap,
+    FsCaps, Hit, HitMatch, HitSource, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult,
+    PipelineId, ProtectedSet, ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target,
+    TargetOrigin, TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word,
+    WrapperKind,
 };
 use crate::policy::v4::lex::fold_command_word;
 use crate::policy::v4::paths::PathResolver;
@@ -691,7 +692,7 @@ fn searches_in_doubt(
         let shared = SharedSensitive::for_protected_budgeted(s.protected, &mut s.budget)?;
         let probes = shared.hard_deny_probes(&mut s.budget)?;
         if finished {
-            resolved_roots(out, &mut searches, &mut s.budget)?;
+            expanded_roots(out, &mut searches, &mut s.budget)?;
         }
         for search in &mut searches {
             doubt_roots(search, !finished, start, &probes, s)?;
@@ -729,6 +730,18 @@ fn searches_in_doubt(
     (run.hits, run.exhausted)
 }
 
+/// Whether a walk stopped at a cap that all the walks of a call share. The
+/// words of a long line that name nothing spend those too, before the tree
+/// that is searched. (A tree with too many entries stops at its own.)
+fn walk_ran_short(r: &PartResult) -> bool {
+    matches!(
+        r.outcome,
+        PartOutcome::Unread(UnreadReason::WalkCapReached(
+            FsCap::DirOpens | FsCap::Stats | FsCap::LinkReads | FsCap::Canonicalizations
+        ))
+    )
+}
+
 /// Reads the words of each search again, and where P2 ran it.
 fn read_doubts<'a>(
     doubtful: &[(&'a CommandUnit, &'a ToolEffects)],
@@ -762,8 +775,8 @@ fn read_doubts<'a>(
     Ok(())
 }
 
-/// The paths P2 resolved for the words of the searches.
-fn resolved_roots<'a>(
+/// What P2 expanded the glob words of the searches to.
+fn expanded_roots<'a>(
     out: &'a ResolvedCallPaths,
     searches: &mut [DoubtedSearch<'a>],
     budget: &mut ComputeBudget,
@@ -785,7 +798,12 @@ fn resolved_roots<'a>(
         else {
             continue;
         };
-        if let Some(&n) = of_unit.get(unit)
+        let Some(&n) = of_unit.get(unit) else {
+            continue;
+        };
+        let word = &searches[n].unit.argv[*argv_index];
+        budget.charge(word.len() as u64 + 1)?;
+        if word.has_unquoted_glob()
             && is_recursive_root_role(searches[n].role(*argv_index))
             && matches!(t.resolution, TargetResolution::Resolved { .. })
         {
@@ -795,19 +813,20 @@ fn resolved_roots<'a>(
     Ok(())
 }
 
-/// Adds the cwds of a tree search (D-P010) to its roots and, with `words`,
-/// what its words name; then keeps each path once. The roots found before
-/// the budget is spent stay.
+/// Adds to the roots of a search what its words name (its glob words only
+/// with `globs`: P2 may have expanded them) and, for a tree search, the cwds
+/// (D-P010); then keeps each path once. The roots found before the budget is
+/// spent stay.
 fn doubt_roots(
     search: &mut DoubtedSearch<'_>,
-    words: bool,
+    globs: bool,
     start: &[u8],
     probes: &[(Vec<u8>, &'static str)],
     s: &mut Stage<'_>,
 ) -> Result<(), Exhausted> {
     let unit = search.unit.index;
     let named: Vec<usize> = (1..search.unit.argv.len())
-        .filter(|&i| words && is_recursive_root_role(search.role(i)))
+        .filter(|&i| is_recursive_root_role(search.role(i)))
         .collect();
     s.budget.charge(search.unit.argv.len() as u64 + 1)?;
     s.budget.charge_alloc(named.len() * 8)?;
@@ -825,7 +844,10 @@ fn doubt_roots(
             if let Some(w) = word {
                 s.budget.charge(2 * w.len() as u64 + 1)?;
                 let anywhere = is_absolute_or_tilde(w);
-                if anywhere && n > 0 || !anywhere && search.cwds.is_empty() {
+                if anywhere && n > 0
+                    || !anywhere && search.cwds.is_empty()
+                    || !globs && w.has_unquoted_glob()
+                {
                     continue;
                 }
                 // most words of a long line are options and their values,
@@ -2783,10 +2805,13 @@ pub(crate) fn resolve_command_targets_impl(
     let search_outcomes = std::mem::take(&mut ctx.search.outcomes);
     let search_exhausted = ctx.search.exhausted.take();
     let too_large = ctx.stopped_too_large;
-    let finished = exhausted_err.is_none() && !budget.is_exhausted() && !caps.padded();
     let (in_doubt, doubt_exhausted) = if too_large {
         (Vec::new(), None)
     } else {
+        let finished = exhausted_err.is_none()
+            && !budget.is_exhausted()
+            && !caps.padded()
+            && !out.outcomes.iter().any(walk_ran_short);
         let line = (units, effects, &visited[..]);
         searches_in_doubt(line, start_cwd, finished, protected, resolver, caps, &out)
     };
