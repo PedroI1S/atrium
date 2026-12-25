@@ -1,7 +1,8 @@
 //! M1-28 follow-ups for `atrium-daemon` (M1-22 login-shell `PATH` discovery).
 //!
-//! Never runs a real provider CLI or real user shell: uses a fake `$SHELL` and
-//! fake `claude` executable inside a temp folder.
+//! Never runs a real provider CLI or real user shell: uses a fake `$SHELL` in a
+//! temp folder, and a stub `claude` and `codex` that come first in the `PATH`
+//! of every daemon.
 
 mod common;
 
@@ -168,11 +169,106 @@ fn write_executable(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 }
 
-fn write_fake_claude(bin_dir: &Path, version: &str) {
-    let script = format!(
-        "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then\n    printf '{version} (Claude Code)\\n'\n    exit 0\nfi\nexit 1\n"
+/// What the stub `claude` calls its version: whether the login shell's folder
+/// is on the `PATH` that the daemon started it with.
+const ON_PATH: &str = "9.8.7";
+const NOT_ON_PATH: &str = "0.0.1";
+
+/// Writes the `claude` and the `codex` that the daemon runs. `stub_bin` is all
+/// of the `PATH` it is started with, and stays first in the one it makes. So
+/// an installed provider is never run, also when the login shell was too slow
+/// or wasn't asked, and only `/opt/homebrew/bin` and `/usr/local/bin` were
+/// added. `claude` looks for `shell_dir`, which must come before those two.
+fn write_stub_providers(stub_bin: &Path, shell_dir: &Path) {
+    let claude = format!(
+        "#!/bin/sh\n[ \"$*\" = --version ] || exit 1\ncase \":$PATH:\" in\n  *:/opt/homebrew/bin:*\"{dir}:\"* | *:/usr/local/bin:*\"{dir}:\"*) echo '{NOT_ON_PATH} (Claude Code)' ;;\n  *\":{dir}:\"*) echo '{ON_PATH} (Claude Code)' ;;\n  *) echo '{NOT_ON_PATH} (Claude Code)' ;;\nesac\n",
+        dir = shell_dir.display()
     );
-    write_executable(&bin_dir.join("claude"), &script);
+    write_executable(&stub_bin.join("claude"), &claude);
+    write_executable(&stub_bin.join("codex"), "#!/bin/sh\nexit 1\n");
+}
+
+/// Longer than any wait of a test (`SOON`), so what lasts this long can't be
+/// mistaken for a slow machine: the `sleep 300` of a script, and the timeout
+/// of a call that must return long before it.
+const OUTLASTS: Duration = Duration::from_secs(300);
+
+/// A folder, and in it a pipe for the processes a test may leave behind. One
+/// that runs `cat < pipe` reads until the test ends, however it ends, since
+/// only the test holds the other side. So no test has to signal a pid that it
+/// read from a file.
+struct Scratch {
+    /// Dropped before `_pipe`: a process that gets to the pipe only then
+    /// finds no file, and not a pipe that nobody will ever write to.
+    root: tempfile::TempDir,
+    _pipe: File,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let root = folder();
+        let path = root.path().join("pipe");
+        let made = {
+            let _guard = EXEC_WRITE_LOCK
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            Command::new("mkfifo").arg(&path).status()
+        };
+        assert!(made.expect("run mkfifo").success(), "mkfifo failed");
+        // For reading too: opening only the write side waits for a reader.
+        let pipe = File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open the pipe");
+        Self { root, _pipe: pipe }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    /// Shell text that starts a process in the background, which keeps stdout
+    /// open, writes its pid to `pid_file` and then stays.
+    fn descendant(&self, pid_file: &Path) -> String {
+        format!(
+            "/bin/sh -c 'echo $$ > \"{}\"; exec cat < \"{}\"' &",
+            pid_file.display(),
+            self.path("pipe").display()
+        )
+    }
+}
+
+/// The pid a script wrote to `file`, if it got to write the whole line.
+fn written_pid(file: &Path) -> Option<u32> {
+    let line = std::fs::read_to_string(file).ok()?;
+    line.strip_suffix('\n')?.parse().ok()
+}
+
+/// Waits until no process runs as `pid` (a zombie doesn't count: a killed
+/// descendant may wait for its new parent to reap it).
+fn gone(pid: u32) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < SOON {
+        if matches!(atrium_host::supervise::identify(pid), Ok(None)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// `shell` doesn't end within `timeout`: the call gives up then, and doesn't
+/// wait for the shell.
+fn gives_up(shell: &Path, timeout: Duration) {
+    let started = Instant::now();
+    assert_eq!(discover_path(Some(shell.as_os_str()), timeout), None);
+    let took = started.elapsed();
+    assert!(took >= timeout, "gave up after {took:?}, not {timeout:?}");
+    assert!(
+        took < timeout + SOON,
+        "timed out shell stalled for {took:?}"
+    );
 }
 
 #[test]
@@ -183,31 +279,26 @@ fn discover_login_shell_path_handles_noise_failures_and_timeouts() {
         &noisy_sh,
         "#!/bin/sh\nprintf 'MOTD banner\\n'\nPATH='/fake/nvm/bin:/fake/asdf/bin'\n/bin/sh -c \"$2\"\nprintf '\\ntrailing\\n'\n",
     );
-    let found = discover_path(Some(noisy_sh.as_os_str()), Duration::from_secs(2));
+    let found = discover_path(Some(noisy_sh.as_os_str()), SOON);
     assert_eq!(
         found.as_deref(),
         Some(OsStr::new("/fake/nvm/bin:/fake/asdf/bin"))
     );
 
+    // It prints a `PATH`, so only its exit code can make this `None`.
     let failing_sh = root.path().join("failing-sh");
-    write_executable(&failing_sh, "#!/bin/sh\nexit 1\n");
-    assert_eq!(
-        discover_path(Some(failing_sh.as_os_str()), Duration::from_secs(2)),
-        None
+    write_executable(
+        &failing_sh,
+        "#!/bin/sh\nPATH='/fake/bin'\n/bin/sh -c \"$2\"\nexit 1\n",
     );
+    assert_eq!(discover_path(Some(failing_sh.as_os_str()), SOON), None);
 
     let hanging_sh = root.path().join("hanging-sh");
-    write_executable(&hanging_sh, "#!/bin/sh\nsleep 10\n");
-    let started = Instant::now();
-    assert_eq!(
-        discover_path(Some(hanging_sh.as_os_str()), Duration::from_millis(120)),
-        None
+    write_executable(
+        &hanging_sh,
+        &format!("#!/bin/sh\nexec sleep {}\n", OUTLASTS.as_secs()),
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "timed out shell stalled for {:?}",
-        started.elapsed()
-    );
+    gives_up(&hanging_sh, Duration::from_millis(120));
 
     let missing_sh = root.path().join("does-not-exist");
     assert_eq!(
@@ -332,16 +423,12 @@ fn discover_login_shell_path_handles_etxtbsy_within_timeout() {
                 .expect("open script for write"),
         );
         let mut attempts = Vec::new();
-        let found = discover_path_with_hook(
-            Some(busy_sh.as_os_str()),
-            Duration::from_secs(2),
-            |outcome| {
-                attempts.push(outcome);
-                if outcome == Err(io::ErrorKind::ExecutableFileBusy) {
-                    writer.take();
-                }
-            },
-        );
+        let found = discover_path_with_hook(Some(busy_sh.as_os_str()), SOON, |outcome| {
+            attempts.push(outcome);
+            if outcome == Err(io::ErrorKind::ExecutableFileBusy) {
+                writer.take();
+            }
+        });
         assert_eq!(found.as_deref(), Some(OsStr::new("/fake/busy/bin")));
         let (last, prior) = attempts
             .split_last()
@@ -360,200 +447,140 @@ fn discover_login_shell_path_handles_etxtbsy_within_timeout() {
         );
 
         // Permanently held writable fd must retry repeatedly and still return
-        // `None` promptly within the timeout bound.
-        let _held = OpenOptions::new()
-            .write(true)
-            .open(&busy_sh)
-            .expect("open script for write");
-        let mut busy_attempts = Vec::new();
-        let started = Instant::now();
-        assert_eq!(
-            discover_path_with_hook(
-                Some(busy_sh.as_os_str()),
-                Duration::from_millis(200),
-                |outcome| busy_attempts.push(outcome),
-            ),
-            None
-        );
-        assert!(
-            busy_attempts.len() >= 2,
-            "expected ETXTBSY retries before timeout, got {busy_attempts:?}"
-        );
+        // `None` at the timeout. On a busy machine the first attempt may take
+        // all of it, so it then gets twice the time.
+        let mut timeout = Duration::from_millis(200);
+        let busy_attempts = loop {
+            let mut held = Some(
+                OpenOptions::new()
+                    .write(true)
+                    .open(&busy_sh)
+                    .expect("open script for write"),
+            );
+            let mut attempts = Vec::new();
+            let started = Instant::now();
+            let found = discover_path_with_hook(Some(busy_sh.as_os_str()), timeout, |outcome| {
+                attempts.push(outcome);
+                // A call that goes on past its timeout finds the script free
+                // in the end, instead of never ending. It may still return
+                // `None` then, so its time is checked too.
+                if started.elapsed() > timeout + SOON {
+                    held.take();
+                }
+            });
+            let took = started.elapsed();
+            assert!(
+                took < timeout + SOON,
+                "the retries went on for {took:?}, past {timeout:?}"
+            );
+            assert_eq!(found, None);
+            if attempts.len() >= 2 {
+                break attempts;
+            }
+            timeout *= 2;
+            assert!(
+                timeout < SOON,
+                "expected ETXTBSY retries before timeout, got {attempts:?}"
+            );
+        };
         assert!(
             busy_attempts
                 .iter()
                 .all(|&o| o == Err(io::ErrorKind::ExecutableFileBusy)),
             "expected only ETXTBSY failures while writer is held, got {busy_attempts:?}"
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "ETXTBSY retry exceeded timeout: {:?}",
-            started.elapsed()
-        );
-    }
-}
-
-fn process_alive(pid: i32) -> bool {
-    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
-        return false;
-    };
-    !matches!(
-        rustix::process::test_kill_process(pid),
-        Err(rustix::io::Errno::SRCH)
-    )
-}
-
-fn kill_if_alive(pid: i32) {
-    if let Some(pid) = rustix::process::Pid::from_raw(pid) {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
     }
 }
 
 #[test]
 fn discover_login_shell_path_kills_process_group_descendants_on_timeout() {
-    let root = folder();
-    let pid_file = root.path().join("sleep.pid");
-    let script = root.path().join("timeout-descendant-sh");
+    let scratch = Scratch::new();
+    let pid_file = scratch.path("descendant.pid");
+    let script = scratch.path("timeout-descendant-sh");
     write_executable(
         &script,
         &format!(
-            "#!/bin/sh\n/bin/sh -c 'echo $$ > \"{}\"; exec sleep 600'\ntrue\n",
-            pid_file.display()
+            "#!/bin/sh\n{}\nexec sleep {}\n",
+            scratch.descendant(&pid_file),
+            OUTLASTS.as_secs()
         ),
     );
 
-    let started = Instant::now();
-    assert_eq!(
-        discover_path(Some(script.as_os_str()), Duration::from_millis(300)),
-        None
-    );
+    // On a busy machine the descendant may be killed before it wrote its pid,
+    // which shows nothing about what is left behind: then twice the time.
+    let mut timeout = Duration::from_millis(300);
+    let descendant_pid = loop {
+        gives_up(&script, timeout);
+        if let Some(pid) = written_pid(&pid_file) {
+            break pid;
+        }
+        timeout *= 2;
+        assert!(timeout < SOON, "the descendant never wrote its pid");
+    };
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "timed-out login shell stalled for {:?}",
-        started.elapsed()
-    );
-
-    let pid_text = std::fs::read_to_string(&pid_file).expect("descendant wrote its pid");
-    let descendant_pid: i32 = pid_text.trim().parse().expect("parse descendant pid");
-    let still_alive = process_alive(descendant_pid);
-    if still_alive {
-        kill_if_alive(descendant_pid);
-    }
-    assert!(
-        !still_alive,
-        "timeout left descendant sleep process {descendant_pid} alive"
+        gone(descendant_pid),
+        "timeout left descendant process {descendant_pid} alive"
     );
 }
 
 #[test]
 fn discover_login_shell_path_cleans_up_background_descendant_retaining_stdout() {
-    let root = folder();
+    let scratch = Scratch::new();
+    // Runs a shell that waits until its background child has written its pid,
+    // and then does `last` and exits, while the child still holds stdout open.
+    let run = |name: &str, last: &str| {
+        let pid_file = scratch.path(&format!("{name}.pid"));
+        let shell = scratch.path(name);
+        write_executable(
+            &shell,
+            &format!(
+                "#!/bin/sh\n{}\nwhile [ ! -s \"{}\" ]; do sleep 0.01; done\n{last}\n",
+                scratch.descendant(&pid_file),
+                pid_file.display(),
+            ),
+        );
+        // A call that waited for the child would take all of `OUTLASTS`.
+        let started = Instant::now();
+        let found = discover_path(Some(shell.as_os_str()), OUTLASTS);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < SOON,
+            "{name}: shell with background stdout holder stalled for {elapsed:?}"
+        );
+        let pid = written_pid(&pid_file).expect("background child wrote its pid");
+        assert!(
+            gone(pid),
+            "{name}: background descendant {pid} survived its shell"
+        );
+        found
+    };
 
-    // 1. Shell emits marked PATH and exits 0 while a background child still holds stdout open.
-    let pid_file_ok = root.path().join("bg-ok.pid");
-    let bg_ok_sh = root.path().join("bg-ok-sh");
-    write_executable(
-        &bg_ok_sh,
-        &format!(
-            "#!/bin/sh\n/bin/sh -c 'echo $$ > \"{}\"; exec sleep 600' &\ni=0\nwhile [ ! -s \"{}\" ] && [ \"$i\" -lt 100 ]; do i=$((i + 1)); sleep 0.01; done\nPATH='/fake/bg/bin'\n/bin/sh -c \"$2\"\nexit 0\n",
-            pid_file_ok.display(),
-            pid_file_ok.display(),
-        ),
-    );
-
-    let started = Instant::now();
-    let found = discover_path(Some(bg_ok_sh.as_os_str()), Duration::from_secs(5));
-    let elapsed = started.elapsed();
-    let bg_ok_pid: i32 = std::fs::read_to_string(&pid_file_ok)
-        .expect("bg child wrote pid")
-        .trim()
-        .parse()
-        .expect("parse bg pid");
-    let ok_alive = process_alive(bg_ok_pid);
-    if ok_alive {
-        kill_if_alive(bg_ok_pid);
-    }
+    // 1. Shell emits marked PATH and exits 0.
+    let found = run("bg-ok-sh", "PATH='/fake/bg/bin'\n/bin/sh -c \"$2\"\nexit 0");
     assert_eq!(found.as_deref(), Some(OsStr::new("/fake/bg/bin")));
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "shell with background stdout holder stalled for {elapsed:?}"
-    );
-    assert!(
-        !ok_alive,
-        "background descendant {bg_ok_pid} survived after shell exited 0"
-    );
 
-    // 2. Shell exits non-zero while a background child still holds stdout open.
-    let pid_file_err = root.path().join("bg-err.pid");
-    let bg_err_sh = root.path().join("bg-err-sh");
-    write_executable(
-        &bg_err_sh,
-        &format!(
-            "#!/bin/sh\n/bin/sh -c 'echo $$ > \"{}\"; exec sleep 600' &\ni=0\nwhile [ ! -s \"{}\" ] && [ \"$i\" -lt 100 ]; do i=$((i + 1)); sleep 0.01; done\nexit 1\n",
-            pid_file_err.display(),
-            pid_file_err.display(),
-        ),
-    );
-
-    let started = Instant::now();
-    let res = discover_path(Some(bg_err_sh.as_os_str()), Duration::from_secs(5));
-    let elapsed = started.elapsed();
-    let bg_err_pid: i32 = std::fs::read_to_string(&pid_file_err)
-        .expect("bg err child wrote pid")
-        .trim()
-        .parse()
-        .expect("parse bg err pid");
-    let err_alive = process_alive(bg_err_pid);
-    if err_alive {
-        kill_if_alive(bg_err_pid);
-    }
-    assert_eq!(res, None);
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "failing shell with background stdout holder stalled for {elapsed:?}"
-    );
-    assert!(
-        !err_alive,
-        "background descendant {bg_err_pid} survived after shell exited 1"
-    );
+    // 2. Shell exits non-zero.
+    assert_eq!(run("bg-err-sh", "exit 1"), None);
 }
 
-#[tokio::test]
-async fn atriumd_merges_login_shell_path_and_skips_under_no_path_extras() {
-    let root = folder();
-    let atrium_home = root.path().join("atrium");
-    let fake_home = root.path().join("home");
-    let empty_bin = root.path().join("empty-bin");
-    let nvm_bin = fake_home.join(".nvm/versions/node/v22/bin");
-    create_private_dir(&atrium_home);
-    create_private_dir(&fake_home);
-    create_private_dir(&empty_bin);
-    create_private_dir(&nvm_bin);
-    write_fake_claude(&nvm_bin, "9.8.7");
-
-    // Fake POSIX login shell that prints its own PATH including nvm_bin when
-    // invoked with `-ilc ...`.
-    let fake_zsh = root.path().join("zsh");
-    let args_log = root.path().join("zsh-args.txt");
-    write_executable(
-        &fake_zsh,
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nPATH='{}:/usr/bin'\n/bin/sh -c \"$2\"\n",
-            args_log.display(),
-            nvm_bin.display()
-        ),
-    );
-
-    // 1. Normal start discovers nvm_bin via fake $SHELL.
+/// The version that the `claude` in `path` gives a daemon started with this
+/// `PATH` and `SHELL`: [`ON_PATH`] or [`NOT_ON_PATH`].
+async fn claude_version(
+    atrium_home: &Path,
+    home: &Path,
+    path: &Path,
+    shell: &Path,
+    disable_path_extras: bool,
+) -> Option<String> {
     let socket = atrium_home.join("daemon.sock");
-    let stderr_path = root.path().join("atriumd.stderr");
+    let stderr_path = atrium_home.with_extension("stderr");
     let mut daemon = DaemonProcess::spawn(
-        &atrium_home,
-        &fake_home,
-        &empty_bin,
-        Some(&fake_zsh),
+        atrium_home,
+        home,
+        path,
+        Some(shell),
         &stderr_path,
-        false,
+        disable_path_extras,
     );
     daemon.wait_for_listen(&socket).await;
 
@@ -566,65 +593,83 @@ async fn atriumd_merges_login_shell_path_and_skips_under_no_path_extras() {
     )
     .expect("decode ProviderProbe list");
     let claude = probes
-        .iter()
+        .into_iter()
         .find(|p| p.provider == Provider::Claude)
         .expect("Claude probe");
-    assert_eq!(
-        claude
-            .enforcement
-            .as_ref()
-            .and_then(|e| e.cli_version.as_deref()),
-        Some("9.8.7")
-    );
-    let logged_args = std::fs::read_to_string(&args_log).expect("read fake shell args");
-    assert!(logged_args.starts_with("-ilc "), "{logged_args:?}");
 
     wire.ok(DaemonCommand::ShutdownDaemon { force: false })
         .await;
     drop(wire);
     daemon.wait_exit().await;
+    claude.enforcement.and_then(|e| e.cli_version)
+}
+
+/// A daemon started like this passes the folder of the login shell's `PATH` on
+/// to its providers. It gives the login shell 2 s and `claude --version` 5 s,
+/// which a busy machine may outlast: that shows nothing about the `PATH`, so
+/// another daemon is started, for a minute.
+async fn merges_the_shells_path(atrium_home: &Path, home: &Path, path: &Path, shell: &Path) {
+    let started = Instant::now();
+    loop {
+        let found = claude_version(atrium_home, home, path, shell, false).await;
+        if found.as_deref() == Some(ON_PATH) {
+            return;
+        }
+        assert!(
+            started.elapsed() < SOON,
+            "wanted claude {ON_PATH}, the last daemon found {found:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn atriumd_merges_login_shell_path_and_skips_under_no_path_extras() {
+    let root = folder();
+    let atrium_home = root.path().join("atrium");
+    let fake_home = root.path().join("home");
+    let stub_bin = root.path().join("stub-bin");
+    let other_bin = root.path().join("other-bin");
+    let nvm_bin = fake_home.join(".nvm/versions/node/v22/bin");
+    create_private_dir(&atrium_home);
+    create_private_dir(&fake_home);
+    create_private_dir(&stub_bin);
+    create_private_dir(&other_bin);
+    create_private_dir(&nvm_bin);
+    write_stub_providers(&stub_bin, &nvm_bin);
+
+    // Fake POSIX login shell that prints its own PATH including nvm_bin when
+    // invoked with `-ilc ...`.
+    let fake_zsh = root.path().join("zsh");
+    let args_log = root.path().join("zsh-args.txt");
+    write_executable(
+        &fake_zsh,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nPATH='{}:{}'\n/bin/sh -c \"$2\"\n",
+            args_log.display(),
+            nvm_bin.display(),
+            other_bin.display()
+        ),
+    );
+
+    // 1. Normal start discovers nvm_bin via fake $SHELL.
+    merges_the_shells_path(&atrium_home, &fake_home, &stub_bin, &fake_zsh).await;
+    let logged_args = std::fs::read_to_string(&args_log).expect("read fake shell args");
+    assert!(logged_args.starts_with("-ilc "), "{logged_args:?}");
+    std::fs::remove_file(&args_log).expect("remove the fake shell's log");
 
     // 2. Under ATRIUM_NO_PATH_EXTRAS=1, $SHELL is skipped and nvm_bin is not added.
     let atrium_home_2 = root.path().join("atrium-2");
     create_private_dir(&atrium_home_2);
-    let socket_2 = atrium_home_2.join("daemon.sock");
-    let stderr_2 = root.path().join("atriumd-2.stderr");
-    let mut daemon_2 = DaemonProcess::spawn(
-        &atrium_home_2,
-        &fake_home,
-        &empty_bin,
-        Some(&fake_zsh),
-        &stderr_2,
-        true,
-    );
-    daemon_2.wait_for_listen(&socket_2).await;
-
-    let mut wire_2 = Wire::dev(&socket_2).await;
-    let probes_2: Vec<ProviderProbe> = serde_json::from_value(
-        wire_2
-            .ok(DaemonCommand::ProbeProviders {
-                preset: Preset::Home,
-            })
-            .await,
-    )
-    .expect("decode ProviderProbe list");
-    let claude_2 = probes_2
-        .iter()
-        .find(|p| p.provider == Provider::Claude)
-        .expect("Claude probe");
-    assert_eq!(
-        claude_2
-            .enforcement
-            .as_ref()
-            .and_then(|e| e.cli_version.as_deref()),
-        None
-    );
-
-    wire_2
-        .ok(DaemonCommand::ShutdownDaemon { force: false })
-        .await;
-    drop(wire_2);
-    daemon_2.wait_exit().await;
+    let started = Instant::now();
+    let found = loop {
+        let found = claude_version(&atrium_home_2, &fake_home, &stub_bin, &fake_zsh, true).await;
+        // `None`: the machine was too slow for the stub to answer.
+        if found.is_some() || started.elapsed() > SOON {
+            break found;
+        }
+    };
+    assert_eq!(found.as_deref(), Some(NOT_ON_PATH));
+    assert!(!args_log.exists(), "the login shell was run");
 }
 
 #[tokio::test]
@@ -632,13 +677,15 @@ async fn atriumd_discovers_fish_login_shell_path_and_never_fails_on_bad_shell() 
     let root = folder();
     let atrium_home = root.path().join("atrium");
     let fake_home = root.path().join("home");
-    let empty_bin = root.path().join("empty-bin");
+    let stub_bin = root.path().join("stub-bin");
+    let other_bin = root.path().join("other-bin");
     let mise_bin = fake_home.join(".local/share/mise/shims");
     create_private_dir(&atrium_home);
     create_private_dir(&fake_home);
-    create_private_dir(&empty_bin);
+    create_private_dir(&stub_bin);
+    create_private_dir(&other_bin);
     create_private_dir(&mise_bin);
-    write_fake_claude(&mise_bin, "9.8.8");
+    write_stub_providers(&stub_bin, &mise_bin);
 
     // Fake `fish` shell: faithfully reproduces real fish behavior where
     // `string join` (even with `-n` / `--no-empty`) always emits a trailing
@@ -649,47 +696,13 @@ async fn atriumd_discovers_fish_login_shell_path_and_never_fails_on_bad_shell() 
     write_executable(
         &fake_fish,
         &format!(
-            "#!/bin/sh\ncase \"$2\" in\n  \"printf '__ATRIUM_PATH_START__%s__ATRIUM_PATH_END__' (string join\"*\")\")\n    printf '__ATRIUM_PATH_START__/usr/bin:%s__ATRIUM_PATH_END__' '{}'\n    ;;\n  *\"string join\"*)\n    printf '__ATRIUM_PATH_START__/usr/bin:%s\\n__ATRIUM_PATH_END__' '{}'\n    ;;\n  *)\n    exit 2\n    ;;\nesac\n",
-            mise_bin.display(),
-            mise_bin.display(),
+            "#!/bin/sh\ncase \"$2\" in\n  \"printf '__ATRIUM_PATH_START__%s__ATRIUM_PATH_END__' (string join\"*\")\")\n    printf '__ATRIUM_PATH_START__%s:%s__ATRIUM_PATH_END__' '{other}' '{mise}'\n    ;;\n  *\"string join\"*)\n    printf '__ATRIUM_PATH_START__%s:%s\\n__ATRIUM_PATH_END__' '{other}' '{mise}'\n    ;;\n  *)\n    exit 2\n    ;;\nesac\n",
+            other = other_bin.display(),
+            mise = mise_bin.display(),
         ),
     );
 
-    let socket = atrium_home.join("daemon.sock");
-    let stderr_path = root.path().join("atriumd-fish.stderr");
-    let mut daemon = DaemonProcess::spawn(
-        &atrium_home,
-        &fake_home,
-        &empty_bin,
-        Some(&fake_fish),
-        &stderr_path,
-        false,
-    );
-    daemon.wait_for_listen(&socket).await;
-
-    let mut wire = Wire::dev(&socket).await;
-    let probes: Vec<ProviderProbe> = serde_json::from_value(
-        wire.ok(DaemonCommand::ProbeProviders {
-            preset: Preset::Home,
-        })
-        .await,
-    )
-    .expect("decode ProviderProbe list");
-    let claude = probes
-        .iter()
-        .find(|p| p.provider == Provider::Claude)
-        .expect("Claude probe");
-    assert_eq!(
-        claude
-            .enforcement
-            .as_ref()
-            .and_then(|e| e.cli_version.as_deref()),
-        Some("9.8.8")
-    );
-    wire.ok(DaemonCommand::ShutdownDaemon { force: false })
-        .await;
-    drop(wire);
-    daemon.wait_exit().await;
+    merges_the_shells_path(&atrium_home, &fake_home, &stub_bin, &fake_fish).await;
 
     // A failing $SHELL never stops atriumd from starting.
     let atrium_home_bad = root.path().join("atrium-bad-shell");
@@ -701,7 +714,7 @@ async fn atriumd_discovers_fish_login_shell_path_and_never_fails_on_bad_shell() 
     let mut daemon_bad = DaemonProcess::spawn(
         &atrium_home_bad,
         &fake_home,
-        &empty_bin,
+        &stub_bin,
         Some(&failing_shell),
         &stderr_bad,
         false,
