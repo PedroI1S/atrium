@@ -670,13 +670,16 @@ async fn full_storage_interrupts_running_turns_and_refuses_new_ones() {
         }
     );
     assert_eq!(busy_script.command().await, SessionCommand::Shutdown);
-    // What it still streams is refused, and its closing events are stored
-    // all the same, continuing the stored sequence. The session is told to
-    // stop again once the delta was refused; the closing events come after
-    // that, so they are never part of the refused batch.
+    // What it still streams is refused, and with it everything the session
+    // sends later, or its history would have a hole: the daemon stores the
+    // closing events itself, continuing the stored sequence. The daemon reads
+    // the events in batches, and nothing visible here says where one ends. So
+    // more closing events follow than fit in the delta's batch: whatever the
+    // timing, some come in a batch of their own, which the store would take.
     busy_script.delta("m", "more").await;
-    assert_eq!(busy_script.command().await, SessionCommand::Shutdown);
-    busy_script.turn_done(1).await;
+    for _ in 0..atrium_agents::EVENT_BUFFER {
+        busy_script.turn_done(1).await;
+    }
     busy_script.ended(Some(0)).await;
     soon(async {
         while kinds(&wire.history(&busy).await).last() != Some(&"session_ended") {
@@ -983,8 +986,12 @@ async fn the_inbox_stream_follows_threads_without_following_every_token() {
     .await;
 
     // Archived by one connection: it leaves the list for every watcher,
-    // and its session is told to stop.
+    // and its session is told to stop. The session's task holds the adapter
+    // until it returns, which is after the last update it could send. It may
+    // return at any time from here on (the daemon gives it only so long to
+    // stop), so the holders are counted before.
     watcher.aside.clear();
+    let holders = Arc::strong_count(&rig.adapter);
     wire.ok(DaemonCommand::ArchiveThread {
         thread_id: thread.clone(),
     })
@@ -995,13 +1002,13 @@ async fn the_inbox_stream_follows_threads_without_following_every_token() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["thread_id"], focused.0);
     let seen: Vec<ServerMessage> = watcher.aside.drain(..).collect();
-    assert!(seen.contains(&ServerMessage::ThreadRemoved {
-        thread_id: thread.clone()
-    }));
-    // Whatever its session does afterwards, no update for it follows. The
-    // session's task holds the adapter until it returns, which is after the
-    // last update it could send.
-    let holders = Arc::strong_count(&rig.adapter);
+    let removed = ServerMessage::ThreadRemoved {
+        thread_id: thread.clone(),
+    };
+    let removed = seen.iter().position(|message| *message == removed);
+    let after = &seen[removed.expect("it was removed")..];
+    // Whatever its session does afterwards, no update for it follows.
+    assert!(updates_of(after, &thread).is_empty(), "{after:?}");
     script.die();
     common::until(|| Arc::strong_count(&rig.adapter) < holders).await;
     let items = inbox(&mut watcher).await;
@@ -1525,8 +1532,9 @@ async fn a_snapshot_is_made_once_a_day_when_no_turn_runs() {
     // Not again at the next look: today's exists. A snapshot holds up every
     // append until it is made, so an event that is stored says that the
     // snapshots begun before it are done, the first one here and any wrong
-    // one after the wait. The daemon's timer runs in this test's runtime and
-    // is due first, so it has looked again when the wait is over.
+    // one during the wait. The wait gives the daemon time for several looks.
+    // Nothing visible says that it had one: on a stalled machine a wrong
+    // snapshot could be missed, but a right daemon can't fail.
     let mut wire = rig.dev().await;
     let thread = wire.start_thread(native(), Some("go")).await.thread_id;
     let mut script = rig.script().await;
@@ -1534,8 +1542,15 @@ async fn a_snapshot_is_made_once_a_day_when_no_turn_runs() {
     wire.thread_when(&thread, |summary| summary.state == ThreadState::Idle)
         .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    script.turn(1).await;
-    wire.thread_when(&thread, |summary| summary.state == ThreadState::Running)
+    // (not a turn: while one runs, no snapshot is made at all)
+    let before = wire.thread(&thread).await.last_event;
+    script
+        .emit(AgentEvent::ContextUpdated {
+            used_tokens: 1,
+            window_tokens: None,
+        })
+        .await;
+    wire.thread_when(&thread, |summary| summary.last_event > before)
         .await;
     assert_eq!(count(), 1);
     let file = std::fs::read_dir(&dir)
@@ -1548,6 +1563,9 @@ async fn a_snapshot_is_made_once_a_day_when_no_turn_runs() {
     assert_eq!(mode & 0o777, 0o600);
 
     // With none left, a new one is due, but not while a turn runs.
+    script.turn(1).await;
+    wire.thread_when(&thread, |summary| summary.state == ThreadState::Running)
+        .await;
     std::fs::remove_file(&file).expect("removes");
     tokio::time::sleep(Duration::from_millis(300)).await;
     let before = wire.thread(&thread).await.last_event;
