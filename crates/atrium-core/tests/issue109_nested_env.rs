@@ -438,6 +438,8 @@ fn a_known_folder_is_known_only_where_a_path_starts() {
         ("env -iS 's${HOME}udo id'", PRIV),
         ("env --ignore-environment -S 's${PWD}udo id'", PRIV),
         ("env -S 'r${SHELL}m -rf /'", RM),
+        ("env -S 'r${HOME}m -rf /'", RM),
+        ("env -S 's${PWD}udo id'", PRIV),
         ("A=HO; unset ${A}ME; env -S 's${HOME}udo id'", PRIV),
         ("env -i -S '${HOME}/bin/tool x'", ASK),
         ("env -S '-i env -S \"\\${HOME}/bin/tool\"'", ASK),
