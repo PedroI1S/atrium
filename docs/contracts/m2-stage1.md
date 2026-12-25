@@ -98,7 +98,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 
 Rules for the types below:
 - **Protocol types** (§3.1–3.4, including `CheckDef` and `RunConfig`) are `Serialize`/`Deserialize`, with `specta::Type` behind `ts`, as in M1.
-- **Persisted records** (§3.6, and `ProcessOwner`, `ProcessIdentity`, `WorktreeOp`, `LeafId` inside them) are `Serialize`/`Deserialize` (stored as JSON columns where they aren't plain columns), without `specta`.
+- **Persisted records** (§3.6, and `ProcessOwner`, `ProcessIdentity`, `KernelId`, `WorktreeOp`, `LeafId` inside them) are `Serialize`/`Deserialize` (stored as JSON columns where they aren't plain columns), without `specta`.
 - **Runtime types** are neither: `CancelToken`, `GitCtx`, `Repo`, `RepoInfo`, `OwnedTree`, `BranchDelete`, `WorktreeEntry`, `PushSpec`, `MergeSpec`, `GitError`, `PtySpec`, `Pty`, `DaemonInstall`, `VerifiedDaemon`, `RunnerConfig`, `RunRequest`, `StartDecision`, `RunError`, `AtriumToml`, `WorktreeConfig`, `Runner` and the traits.
 - Enums with data use `#[serde(tag = "type", rename_all = "snake_case")]`.
 - Ids are transparent strings: a prefix plus 16 lowercase hex digits from a CSPRNG. The prefixes are `ws_`, `rt_`, `wt_`, `run_`, `term_`, `op_`, `blk_` and `pv_`.
@@ -287,7 +287,12 @@ ResizeTerminal { terminal_id, cols, rows } / DetachStream { stream_id: u32 } / C
 ### 3.5 Crate interfaces used by another task
 
 ```rust
-// atrium_host::supervise (new items; M1's spawn_group / terminate / kill_recorded unchanged)
+// atrium_host::supervise (new items; M1's spawn_group / terminate / kill_recorded keep their signatures)
+/// What the kernel gives to one process only, and what that process keeps when it runs another program (#117; the rule is in `m1.md` §10).
+/// `ProcessIdentity` gains `#[serde(default, skip_serializing_if = "Option::is_none")] pub kernel_id: Option<KernelId>`. Only `spawn_group`,
+/// `spawn_recorded` and `Pty::spawn` fill it, while the child is unreaped. `identify` leaves it `None`, so whoever writes a newer `identify`
+/// over a record keeps the record's `kernel_id`. `None` also in an older record, and where the system has no such number.
+pub struct KernelId { pub boot: String /* Linux `boot_id`, macOS `kern.bootsessionuuid` */, pub number: u64 /* macOS `p_uniqueid`; Linux 6.9 or later, 64-bit: the inode of a pidfd */ }
 pub struct ProcessId(pub i64);
 #[derive(Clone, Default)] pub struct CancelToken(/* Arc<tokio::sync::watch::Sender<bool>> */);
 impl CancelToken { pub fn cancel(&self); pub fn is_cancelled(&self) -> bool; pub async fn cancelled(&self); }
@@ -797,7 +802,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
   5. `clear` after a verified-empty group or session.
 
   A failing `confirm` kills the group, and the operation fails with `Record` (a push with `Unknown`, S4; a commit or merge that landed all the same is the success that S5 or S6 can prove).
-- **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`).
+- **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`). A process that has run another program since it was recorded is still the recorded one if its `KernelId` matches (`m1.md` §10).
 - **Disposition:** a process row exists only while its cleanup is pending. Once retired unverified, the uncertainty lives only in its blocks, one per affected resource, each acknowledged on its own. A restart never recreates a block that was acknowledged, and never claims a verified cleanup that didn't happen.
 - **What an unverified cleanup blocks** (persisted `CleanupUnverified` blocks):
   - for a check: its worktree, its root and its slot;
