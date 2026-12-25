@@ -548,11 +548,11 @@ fn paths_that_do_not_exist_yet_are_still_resolved() {
 #[test]
 fn hostile_paths_do_not_break_the_gate() {
     let t = world();
-    let g = t.gate(Preset::Home, vec![]);
     let long_name = "a".repeat(300);
-    let long_path = format!("{}/x", "d/".repeat(2000));
-    let started = std::time::Instant::now();
-    for line in [
+    // Long enough that work growing with the square of its 3,000 parts spends
+    // the budget (over 9 MB, where a check has 7.3).
+    let long_path = format!("{}/x", "d/".repeat(3000));
+    let lines = [
         &format!("cat {long_name}"),
         &format!("cat {long_path}"),
         "cat \u{0}",
@@ -572,16 +572,36 @@ fn hostile_paths_do_not_break_the_gate() {
         "cat --",
         "cat ''",
         "cat \"\"",
-    ] {
-        let d = block_on(g.gate.check(&cmd_check(line)));
-        // only that it returns, and that the zero-width variants of a
-        // credential name don't get a different answer than a plain file
-        let _ = d;
+    ]
+    .map(str::to_owned);
+    // The checks run on a thread of their own, so that one that never returns
+    // fails the test instead of hanging it.
+    let (tx, answers) = std::sync::mpsc::channel();
+    let (g, asked) = (t.gate(Preset::Home, vec![]), lines.clone());
+    std::thread::spawn(move || {
+        for line in asked {
+            if tx.send(block_on(g.gate.check(&cmd_check(&line)))).is_err() {
+                return;
+            }
+        }
+    });
+    for line in &lines {
+        let start: String = line.chars().take(40).collect();
+        // Which answer it is doesn't matter here, only that there is one, and
+        // that it didn't cost the whole budget. The budget bounds a check to
+        // a few seconds; only work that isn't charged to it can take 60.
+        let d = answers
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{start:?}: no answer from the gate ({e})"));
+        if matches!(&d, GateDecision::Ask { ticket }
+            if ticket.unread == Some(atrium_protocol::agent::UnreadNotice::Exhausted))
+        {
+            fail(format!("{start:?}: spent the whole budget"));
+        }
     }
-    assert!(started.elapsed().as_secs() < 20);
     // zero-width and BOM characters are other file names, not `.npmrc`; the
     // gate must not be fooled the other way either: `.npmrc` stays blocked
-    deny(&g, "cat .npmrc");
+    deny(&t.gate(Preset::Home, vec![]), "cat .npmrc");
     finish();
 }
 
